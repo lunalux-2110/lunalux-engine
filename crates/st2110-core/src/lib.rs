@@ -7,6 +7,8 @@
 
 pub mod pgroup;
 pub mod rtp;
+pub mod scanline;
+pub mod srd;
 
 /// RTP media clock rate for ST 2110-20 video streams (Hz).
 pub const VIDEO_RTP_CLOCK_HZ: u32 = 90_000;
