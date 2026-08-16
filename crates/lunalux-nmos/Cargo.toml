@@ -1,0 +1,13 @@
+[package]
+name = "lunalux-nmos"
+description = "NMOS IS-04 discovery and IS-05 connection management node."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[dependencies]
+lunalux-sdp.workspace = true
+lunalux-stream.workspace = true
+thiserror.workspace = true

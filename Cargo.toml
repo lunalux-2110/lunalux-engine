@@ -1,0 +1,36 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/st2110-core",
+    "crates/lunalux-sdp",
+    "crates/lunalux-timebase",
+    "crates/lunalux-net",
+    "crates/lunalux-stream",
+    "crates/lunalux-nmos",
+    "tools/lunalux-probe",
+    "tools/lunalux-pattern",
+]
+
+[workspace.package]
+version = "0.0.1"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/lunalux-2110/lunalux-engine"
+authors = ["LunaLux 2110 contributors"]
+
+[workspace.dependencies]
+# Sibling crates — members depend on each other through here.
+st2110-core = { path = "crates/st2110-core" }
+lunalux-sdp = { path = "crates/lunalux-sdp" }
+lunalux-timebase = { path = "crates/lunalux-timebase" }
+lunalux-net = { path = "crates/lunalux-net" }
+lunalux-stream = { path = "crates/lunalux-stream" }
+lunalux-nmos = { path = "crates/lunalux-nmos" }
+
+# External deps are added here as task briefs justify them (see
+# ../lunalux-meta/interfaces/conventions.md — every new dep needs a reason).
+thiserror = "2"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1

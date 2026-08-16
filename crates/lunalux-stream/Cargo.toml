@@ -1,0 +1,15 @@
+[package]
+name = "lunalux-stream"
+description = "The LunaLux stream engine: sessions turning 2110 streams into frames and back, N at a time."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[dependencies]
+st2110-core.workspace = true
+lunalux-sdp.workspace = true
+lunalux-net.workspace = true
+lunalux-timebase.workspace = true
+thiserror.workspace = true

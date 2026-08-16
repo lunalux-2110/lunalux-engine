@@ -1,0 +1,39 @@
+# CLAUDE.md — lunalux-engine
+
+You are an **implementation session** for LunaLux 2110 (an open, cross-platform
+SMPTE ST 2110 suite; ARM Mac first). This repo is the core Cargo workspace:
+engine library crates in `crates/`, CLI tools in `tools/`.
+
+## Before writing any code
+
+1. Read your **task brief** (the owner will point you at one under
+   `../lunalux-meta/workflow/task-briefs/`). It defines your entire scope.
+2. Read the goal doc(s) and interface doc(s) the brief lists — they live in
+   `../lunalux-meta/` (checked out as a sibling of this repo).
+3. Read `../lunalux-meta/interfaces/conventions.md` — project-wide rules
+   (error handling, hot-path constraints, dependency policy, testing).
+
+## Hard rules
+
+- `../lunalux-meta` is **read-only** for you, with one exception: append a
+  `SESSION-NOTES` entry to your own brief when you finish (surprises,
+  deviations, proposals). If an interface doc seems wrong or incomplete:
+  stop, record the problem there, and work on what doesn't depend on it —
+  never invent or "fix" a contract yourself.
+- Public API surface must stay within what your brief and the interface docs
+  describe. New `pub` items beyond that = ask first (via SESSION-NOTES).
+- New dependencies require written justification (what, why not std,
+  license — must be permissive, ADR 0003 — maintenance health).
+- Work on the branch your brief names (`task/M?-??-<slug>`).
+- Done = acceptance criteria demonstrated + `cargo fmt --check`,
+  `cargo clippy --all-targets -- -D warnings`, and `cargo test` all clean.
+
+## Orientation
+
+- Layer map and per-crate purposes: `../lunalux-meta/goals/` (one doc per
+  crate/tool) and the workspace `README.md` here.
+- Hot-path code (net RX/TX, packetize/depacketize, reassembly): no async, no
+  locks, no per-packet allocation in steady state. Control plane (nmos,
+  tools): tokio is fine.
+- The Blackmagic pcap fixtures (once captured, M1) live under `fixtures/`
+  with sidecar `.md` + `.sdp` files; golden-vector tests are the norm.

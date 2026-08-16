@@ -1,0 +1,11 @@
+[package]
+name = "st2110-core"
+description = "Pure SMPTE ST 2110 packet and pixel math: RTP, 2110-20 packetization, pgroups. No I/O."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[dependencies]
+thiserror.workspace = true

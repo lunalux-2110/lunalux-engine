@@ -1,0 +1,12 @@
+[package]
+name = "lunalux-pattern"
+description = "LunaLux Pattern: test pattern and static image ST 2110 sender."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[dependencies]
+st2110-core.workspace = true
+lunalux-sdp.workspace = true

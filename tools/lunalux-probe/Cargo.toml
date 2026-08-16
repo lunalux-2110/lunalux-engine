@@ -1,0 +1,12 @@
+[package]
+name = "lunalux-probe"
+description = "LunaLux Probe: CLI analyzer for ST 2110 streams — pcap or live, stats and PNG frame dumps."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[dependencies]
+st2110-core.workspace = true
+lunalux-sdp.workspace = true
