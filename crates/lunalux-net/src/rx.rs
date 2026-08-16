@@ -1,0 +1,758 @@
+//! The receive path: configured socket → dedicated thread → bounded queue.
+//!
+//! ```text
+//!   RxSocketConfig ──bind──▶ RxSocket ─┐
+//!   RxSocketConfig ──bind──▶ RxSocket ─┼─▶ spawn_rx ─▶ RX thread ─▶ SPSC ─▶ RxReceiver
+//!   BufferPool ────────────────────────┘                  │
+//!   Arc<dyn TimeBase> ────────────────────────────────────┴─▶ RxStats
+//! ```
+//!
+//! The RX thread owns the sockets, never allocates, never blocks on the
+//! consumer, and counts every datagram it cannot deliver. Everything it
+//! knows is bytes and timestamps — RTP lives a layer up.
+
+use std::io;
+use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, UdpSocket};
+use std::os::fd::AsRawFd;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Arc;
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+use lunalux_timebase::TimeBase;
+use socket2::{Domain, Protocol, Socket, Type};
+
+use crate::error::NetError;
+use crate::iface::{InterfaceSelector, ResolvedInterface};
+use crate::packet::{FlowId, RxPacket};
+use crate::pool::BufferPool;
+use crate::spsc;
+
+/// Default `SO_RCVBUF` request. A 1080p59.94 flow is ~3 Gb/s, so 8 MiB is
+/// ~20 ms of slack against a scheduling hiccup. Kernels cap this hard —
+/// always read [`RxSocket::recv_buffer_bytes`] to find out what you got.
+pub const DEFAULT_RECV_BUFFER_BYTES: usize = 8 * 1024 * 1024;
+
+/// Below this, a large-buffer request has failed so badly that we stop
+/// halving and keep whatever default the kernel gave us.
+const MIN_RECV_BUFFER_BYTES: usize = 256 * 1024;
+
+/// Datagrams read from one socket before moving to the next, so a busy flow
+/// cannot starve its neighbours. This loop is also where `recvmmsg(2)`
+/// would slot in on Linux (out of scope for M2-01): one syscall filling N
+/// pool buffers instead of N syscalls.
+const RECV_BURST: usize = 64;
+
+/// `poll` timeout. The wake socket makes shutdown immediate, so this is
+/// only a backstop against a lost wakeup.
+const POLL_TIMEOUT_MS: libc::c_int = 200;
+
+/// How to open one receive socket.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RxSocketConfig {
+    /// Address to bind. For multicast this is the group and port, and the
+    /// socket is bound *to the group address*, which makes the kernel
+    /// filter by destination for us — two flows on the same port but
+    /// different groups then land on their own sockets. For unicast it is
+    /// the local address and port to listen on.
+    pub bind: SocketAddrV4,
+    /// Which interface to join the group on. [`InterfaceSelector::Default`]
+    /// lets the kernel choose, which is only ever right on a single-homed
+    /// host.
+    pub interface: InterfaceSelector,
+    /// Sources for a source-specific (SSM, IGMPv3) join. Empty means an
+    /// any-source (ASM) join. Ignored for a unicast bind.
+    pub sources: Vec<Ipv4Addr>,
+    /// `SO_RCVBUF` to request. Reduced by halving until the kernel accepts
+    /// it; the accepted size is reported by
+    /// [`RxSocket::recv_buffer_bytes`].
+    pub recv_buffer_bytes: usize,
+    /// Set `SO_REUSEPORT` as well as `SO_REUSEADDR`.
+    ///
+    /// Platform semantics, which differ enough to matter:
+    /// - **Darwin/BSD**: `SO_REUSEADDR` alone does *not* let two sockets
+    ///   bind the same multicast address and port; `SO_REUSEPORT` is what
+    ///   does. Two Probe instances watching one group need it, so it
+    ///   defaults to `true` here.
+    /// - **Linux**: `SO_REUSEADDR` is sufficient for multicast, and
+    ///   `SO_REUSEPORT` additionally turns on load-balancing across the
+    ///   bound sockets — for unicast that would mean each socket sees only
+    ///   *some* datagrams, which is never what a receiver wants. It
+    ///   defaults to `false` there.
+    pub reuse_port: bool,
+}
+
+impl RxSocketConfig {
+    /// Receive an IPv4 multicast group, any-source (ASM).
+    pub fn multicast(group: Ipv4Addr, port: u16) -> Self {
+        Self {
+            bind: SocketAddrV4::new(group, port),
+            interface: InterfaceSelector::Default,
+            sources: Vec::new(),
+            recv_buffer_bytes: DEFAULT_RECV_BUFFER_BYTES,
+            reuse_port: cfg!(target_vendor = "apple"),
+        }
+    }
+
+    /// Receive unicast on a local address and port (no join). Useful for
+    /// testing the pipeline and for the occasional unicast 2110 sender.
+    pub fn unicast(bind: SocketAddrV4) -> Self {
+        Self {
+            bind,
+            interface: InterfaceSelector::Default,
+            sources: Vec::new(),
+            recv_buffer_bytes: DEFAULT_RECV_BUFFER_BYTES,
+            reuse_port: false,
+        }
+    }
+
+    /// Join on a specific interface.
+    pub fn with_interface(mut self, interface: InterfaceSelector) -> Self {
+        self.interface = interface;
+        self
+    }
+
+    /// Add a source to accept, turning the join into an IGMPv3
+    /// source-specific one. `a=source-filter` in the SDP maps here.
+    pub fn with_source(mut self, source: Ipv4Addr) -> Self {
+        self.sources.push(source);
+        self
+    }
+
+    /// Request a different `SO_RCVBUF`.
+    pub fn with_recv_buffer_bytes(mut self, bytes: usize) -> Self {
+        self.recv_buffer_bytes = bytes;
+        self
+    }
+
+    /// Override the platform default for `SO_REUSEPORT`.
+    pub fn with_reuse_port(mut self, reuse_port: bool) -> Self {
+        self.reuse_port = reuse_port;
+        self
+    }
+}
+
+/// A bound, joined, ready-to-read receive socket.
+///
+/// Created before the RX thread starts so that every failure a human can
+/// fix (no such interface, group refused, permission denied) is reported
+/// synchronously, with the syscall that failed.
+#[derive(Debug)]
+pub struct RxSocket {
+    socket: UdpSocket,
+    local_addr: SocketAddrV4,
+    recv_buffer_bytes: usize,
+    interface: ResolvedInterface,
+    group: Option<Ipv4Addr>,
+    sources: Vec<Ipv4Addr>,
+}
+
+impl RxSocket {
+    /// Open, configure, bind and join per `config`.
+    pub fn bind(config: &RxSocketConfig) -> Result<Self, NetError> {
+        let interface = config.interface.resolve()?;
+        let group = config.bind.ip();
+        let is_multicast = group.is_multicast();
+        if !is_multicast && !config.sources.is_empty() {
+            return Err(NetError::NotMulticast { addr: *group });
+        }
+
+        let socket = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))
+            .map_err(NetError::socket("socket(AF_INET, SOCK_DGRAM)"))?;
+
+        // Both reuse options must be set before bind to have any effect.
+        socket
+            .set_reuse_address(true)
+            .map_err(NetError::socket("SO_REUSEADDR"))?;
+        if config.reuse_port {
+            socket
+                .set_reuse_port(true)
+                .map_err(NetError::socket("SO_REUSEPORT"))?;
+        }
+
+        let recv_buffer_bytes = set_recv_buffer_best_effort(&socket, config.recv_buffer_bytes)
+            .map_err(NetError::socket("SO_RCVBUF"))?;
+
+        socket
+            .bind(&SocketAddr::V4(config.bind).into())
+            .map_err(NetError::socket("bind"))?;
+
+        if is_multicast {
+            if config.sources.is_empty() {
+                // ASM: the kernel emits an IGMPv3 exclude-nothing report.
+                socket
+                    .join_multicast_v4(group, &interface.addr)
+                    .map_err(NetError::socket("IP_ADD_MEMBERSHIP"))?;
+            } else {
+                for source in &config.sources {
+                    socket
+                        .join_ssm_v4(source, group, &interface.addr)
+                        .map_err(NetError::socket("IP_ADD_SOURCE_MEMBERSHIP"))?;
+                }
+            }
+        }
+
+        socket
+            .set_nonblocking(true)
+            .map_err(NetError::socket("O_NONBLOCK"))?;
+
+        let socket = UdpSocket::from(socket);
+        let local_addr = match socket.local_addr() {
+            Ok(SocketAddr::V4(v4)) => v4,
+            Ok(_) => config.bind,
+            Err(e) => return Err(NetError::socket("getsockname")(e)),
+        };
+
+        Ok(Self {
+            socket,
+            local_addr,
+            recv_buffer_bytes,
+            interface,
+            group: is_multicast.then_some(*group),
+            sources: config.sources.clone(),
+        })
+    }
+
+    /// The address the socket actually bound (port resolved if 0 was asked
+    /// for).
+    pub fn local_addr(&self) -> SocketAddrV4 {
+        self.local_addr
+    }
+
+    /// The receive buffer the kernel actually gave us, as reported by
+    /// `getsockopt`.
+    ///
+    /// Read this, do not assume the request was honoured. Linux reports
+    /// double what was set (it counts its own bookkeeping) and clamps to
+    /// `net.core.rmem_max`; Darwin clamps to `kern.ipc.maxsockbuf` and
+    /// fails the `setsockopt` outright rather than clamping, which is why
+    /// [`RxSocket::bind`] halves its way down to something acceptable.
+    pub fn recv_buffer_bytes(&self) -> usize {
+        self.recv_buffer_bytes
+    }
+
+    /// The interface the group was joined on (empty for
+    /// [`InterfaceSelector::Default`]).
+    pub fn interface_name(&self) -> &str {
+        &self.interface.name
+    }
+
+    /// The multicast group joined, if this is a multicast socket.
+    pub fn group(&self) -> Option<Ipv4Addr> {
+        self.group
+    }
+
+    /// The sources accepted by an SSM join; empty for an ASM join.
+    pub fn sources(&self) -> &[Ipv4Addr] {
+        &self.sources
+    }
+}
+
+/// Ask for `requested` bytes of receive buffer; halve until the kernel
+/// stops refusing. Returns the size `getsockopt` reports afterwards.
+fn set_recv_buffer_best_effort(socket: &Socket, requested: usize) -> io::Result<usize> {
+    let mut want = requested;
+    while want >= MIN_RECV_BUFFER_BYTES {
+        if socket.set_recv_buffer_size(want).is_ok() {
+            break;
+        }
+        want /= 2;
+    }
+    socket.recv_buffer_size()
+}
+
+/// Counters for everything the RX thread does with a datagram.
+///
+/// packet-model.md rule 3: every drop increments a named counter. These are
+/// plain relaxed atomics — a counter bump per packet is a few nanoseconds,
+/// and monitoring threads read them with [`RxStats::snapshot`].
+#[derive(Debug, Default)]
+pub struct RxStats {
+    packets: AtomicU64,
+    bytes: AtomicU64,
+    drops_pool_exhausted: AtomicU64,
+    drops_queue_full: AtomicU64,
+    recv_errors: AtomicU64,
+    maybe_truncated: AtomicU64,
+}
+
+impl RxStats {
+    /// A consistent-enough view for reporting. Counters are read one at a
+    /// time, so a snapshot taken mid-packet may show a datagram counted as
+    /// received but not yet in `packets`; over any reporting interval that
+    /// is noise, and no count is ever lost.
+    pub fn snapshot(&self) -> RxStatsSnapshot {
+        RxStatsSnapshot {
+            packets: self.packets.load(Ordering::Relaxed),
+            bytes: self.bytes.load(Ordering::Relaxed),
+            drops_pool_exhausted: self.drops_pool_exhausted.load(Ordering::Relaxed),
+            drops_queue_full: self.drops_queue_full.load(Ordering::Relaxed),
+            recv_errors: self.recv_errors.load(Ordering::Relaxed),
+            maybe_truncated: self.maybe_truncated.load(Ordering::Relaxed),
+        }
+    }
+}
+
+/// A read of [`RxStats`] at one moment.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RxStatsSnapshot {
+    /// Datagrams handed to the consumer queue.
+    pub packets: u64,
+    /// Payload bytes in those datagrams (UDP payload only — no IP/UDP
+    /// headers, so this undercounts wire bytes by 28 per packet).
+    pub bytes: u64,
+    /// Datagrams received and thrown away because no pool buffer was free:
+    /// the consumer is holding buffers or is behind. Raise the pool size or
+    /// consume faster.
+    pub drops_pool_exhausted: u64,
+    /// Datagrams received and thrown away because the consumer queue was
+    /// full: the consumer is behind. Raise the queue size or consume
+    /// faster.
+    pub drops_queue_full: u64,
+    /// `recv` failures other than "would block" — these are unusual and
+    /// worth showing to a human.
+    pub recv_errors: u64,
+    /// Datagrams that exactly filled their buffer, so they *may* have been
+    /// truncated by the kernel. Not a drop, but a sign the pool's
+    /// `buffer_bytes` is too small for the stream's MTU.
+    pub maybe_truncated: u64,
+}
+
+impl RxStatsSnapshot {
+    /// Datagrams the RX thread took off the socket, delivered or not.
+    pub fn received(&self) -> u64 {
+        self.packets + self.drops_pool_exhausted + self.drops_queue_full
+    }
+
+    /// Datagrams received but not delivered. The number that matters.
+    pub fn drops(&self) -> u64 {
+        self.drops_pool_exhausted + self.drops_queue_full
+    }
+}
+
+/// Shutdown signal for the RX thread.
+///
+/// A flag alone is not enough: the thread spends its life inside `poll`,
+/// and a flag set by another thread is not seen until `poll` returns. So
+/// the flag is paired with a loopback UDP socket the thread also polls —
+/// signalling sets the flag and sends one byte to it, which makes `poll`
+/// return immediately. (The alternatives: `SO_RCVTIMEO`, which only bounds
+/// the delay rather than removing it; or a signal + `EINTR`, which is
+/// hostile to any process embedding us.)
+#[derive(Debug)]
+struct Waker {
+    flag: AtomicBool,
+    socket: UdpSocket,
+    addr: SocketAddr,
+}
+
+impl Waker {
+    fn new() -> Result<Self, NetError> {
+        let socket = UdpSocket::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0))
+            .map_err(NetError::socket("bind(wake socket)"))?;
+        socket
+            .set_nonblocking(true)
+            .map_err(NetError::socket("O_NONBLOCK(wake socket)"))?;
+        let addr = socket
+            .local_addr()
+            .map_err(NetError::socket("getsockname(wake socket)"))?;
+        Ok(Self {
+            flag: AtomicBool::new(false),
+            socket,
+            addr,
+        })
+    }
+
+    fn signal(&self) {
+        self.flag.store(true, Ordering::Release);
+        // Failure here is survivable: the poll timeout still bounds how
+        // long the thread takes to notice the flag.
+        let _ = self.socket.send_to(&[0u8], self.addr);
+    }
+
+    fn is_signalled(&self) -> bool {
+        self.flag.load(Ordering::Acquire)
+    }
+}
+
+/// The consumer's handle on a running RX thread.
+///
+/// Dropping it shuts the thread down: the queue's consumer end goes away,
+/// the waker fires, and the thread is joined. Everything the thread owns
+/// (sockets, pool handle) is released by the time the drop returns.
+#[derive(Debug)]
+pub struct RxReceiver {
+    queue: spsc::Consumer<RxPacket>,
+    stats: Arc<RxStats>,
+    waker: Arc<Waker>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl RxReceiver {
+    /// Take the next packet, or `None` if none is queued. Never blocks.
+    pub fn try_recv(&self) -> Option<RxPacket> {
+        self.queue.try_pop()
+    }
+
+    /// Wait up to `timeout` for a packet.
+    ///
+    /// Convenience for tools and tests, *not* for a real consumer thread:
+    /// it polls with a short sleep rather than parking, because the queue
+    /// deliberately has no condvar on the RX thread's side (a lock on the
+    /// hot path is exactly what the hot-path rules forbid). Real consumers
+    /// call [`RxReceiver::try_recv`] from their own loop.
+    pub fn recv_timeout(&self, timeout: Duration) -> Option<RxPacket> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            if let Some(packet) = self.try_recv() {
+                return Some(packet);
+            }
+            if Instant::now() >= deadline {
+                return None;
+            }
+            thread::sleep(Duration::from_micros(100));
+        }
+    }
+
+    /// Packets waiting in the queue right now.
+    pub fn queued(&self) -> usize {
+        self.queue.len()
+    }
+
+    /// Whether the RX thread is still running.
+    pub fn is_running(&self) -> bool {
+        !self.queue.is_disconnected()
+    }
+
+    /// The live counters, shareable with a monitoring thread.
+    pub fn stats(&self) -> Arc<RxStats> {
+        Arc::clone(&self.stats)
+    }
+
+    /// Counters as of now.
+    pub fn stats_snapshot(&self) -> RxStatsSnapshot {
+        self.stats.snapshot()
+    }
+
+    /// Stop the RX thread and wait for it, returning the final counters.
+    ///
+    /// Equivalent to dropping the receiver, except you get the numbers and
+    /// know the thread is gone.
+    pub fn shutdown(mut self) -> RxStatsSnapshot {
+        self.stop();
+        self.stats.snapshot()
+    }
+
+    fn stop(&mut self) {
+        self.waker.signal();
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+impl Drop for RxReceiver {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+/// Start the RX thread for `sockets`.
+///
+/// The thread owns the sockets for its lifetime, stamps every datagram with
+/// `timebase`, and pushes into a queue holding `queue_capacity` packets
+/// (rounded up to a power of two). Both the pool and the queue are bounded:
+/// when either is exhausted the datagram is dropped and counted, and the
+/// thread keeps reading — it never blocks on the consumer.
+pub fn spawn_rx(
+    sockets: Vec<RxSocket>,
+    pool: BufferPool,
+    timebase: Arc<dyn TimeBase>,
+    queue_capacity: usize,
+) -> Result<RxReceiver, NetError> {
+    if sockets.is_empty() {
+        return Err(NetError::InvalidSocketSet {
+            reason: "at least one socket is required",
+        });
+    }
+    if sockets.len() > u16::MAX as usize {
+        return Err(NetError::InvalidSocketSet {
+            reason: "more sockets than FlowId can label",
+        });
+    }
+    if queue_capacity == 0 {
+        return Err(NetError::InvalidQueueCapacity);
+    }
+
+    let (producer, consumer) = spsc::channel::<RxPacket>(queue_capacity);
+    let waker = Arc::new(Waker::new()?);
+    let stats = Arc::new(RxStats::default());
+
+    let thread_waker = Arc::clone(&waker);
+    let thread_stats = Arc::clone(&stats);
+    let thread = thread::Builder::new()
+        .name("lunalux-rx".to_string())
+        .spawn(move || {
+            // Real-time thread priority per platform belongs here (goal
+            // doc); M2-01 runs at default priority.
+            rx_loop(
+                sockets,
+                pool,
+                timebase,
+                producer,
+                thread_stats,
+                thread_waker,
+            );
+        })
+        .map_err(|source| NetError::SpawnRxThread { source })?;
+
+    Ok(RxReceiver {
+        queue: consumer,
+        stats,
+        waker,
+        thread: Some(thread),
+    })
+}
+
+/// The RX thread body. Everything it allocates, it allocates here, before
+/// the loop.
+fn rx_loop(
+    sockets: Vec<RxSocket>,
+    pool: BufferPool,
+    timebase: Arc<dyn TimeBase>,
+    queue: spsc::Producer<RxPacket>,
+    stats: Arc<RxStats>,
+    waker: Arc<Waker>,
+) {
+    let wake_slot = sockets.len();
+    let mut fds: Vec<libc::pollfd> = sockets
+        .iter()
+        .map(|s| libc::pollfd {
+            fd: s.socket.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        })
+        .chain(std::iter::once(libc::pollfd {
+            fd: waker.socket.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        }))
+        .collect();
+
+    // Somewhere to throw datagrams that arrive with the pool empty. They
+    // must still be read: leaving them in the socket buffer would keep the
+    // fd readable and spin this loop at 100% CPU.
+    let mut discard = vec![0u8; pool.buffer_bytes()];
+    let mut wake_drain = [0u8; 64];
+
+    while !waker.is_signalled() && !queue.is_disconnected() {
+        for fd in fds.iter_mut() {
+            fd.revents = 0;
+        }
+        // SAFETY: `fds` is a live, correctly sized array of `pollfd` whose
+        // descriptors are owned by `sockets` and `waker`, both alive for
+        // the whole loop. `poll` writes only `revents`.
+        let ready =
+            unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, POLL_TIMEOUT_MS) };
+        if ready < 0 {
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            stats.recv_errors.fetch_add(1, Ordering::Relaxed);
+            break;
+        }
+        if ready == 0 {
+            continue;
+        }
+
+        if fds[wake_slot].revents != 0 {
+            while waker.socket.recv_from(&mut wake_drain).is_ok() {}
+            if waker.is_signalled() {
+                break;
+            }
+        }
+
+        for (index, socket) in sockets.iter().enumerate() {
+            if fds[index].revents & (libc::POLLIN | libc::POLLERR | libc::POLLHUP) == 0 {
+                continue;
+            }
+            drain_socket(
+                &socket.socket,
+                FlowId(index as u16),
+                &pool,
+                timebase.as_ref(),
+                &queue,
+                &stats,
+                &mut discard,
+            );
+        }
+    }
+}
+
+/// Read up to [`RECV_BURST`] datagrams from one socket.
+#[allow(clippy::too_many_arguments)]
+fn drain_socket(
+    socket: &UdpSocket,
+    flow: FlowId,
+    pool: &BufferPool,
+    timebase: &dyn TimeBase,
+    queue: &spsc::Producer<RxPacket>,
+    stats: &RxStats,
+    discard: &mut [u8],
+) {
+    for _ in 0..RECV_BURST {
+        let Some(mut buf) = pool.acquire() else {
+            // Pool empty: read the datagram anyway so the socket drains,
+            // and count it as lost. This is the honest version of "we
+            // couldn't keep up".
+            match socket.recv_from(discard) {
+                Ok(_) => {
+                    stats.drops_pool_exhausted.fetch_add(1, Ordering::Relaxed);
+                    continue;
+                }
+                Err(e) => {
+                    note_recv_error(&e, stats);
+                    return;
+                }
+            }
+        };
+
+        let capacity = buf.capacity();
+        // `recv_from` rather than `recv`: an unconnected UDP socket needs a
+        // source address slot, and `SocketAddr` is stack-only, so this
+        // stays allocation-free. The source is not used yet — SSM filtering
+        // is the kernel's job — but it is where a per-source counter would
+        // read from.
+        match socket.recv_from(buf.fill_mut()) {
+            Ok((len, _src)) => {
+                // Stamp as close to the recv as we can get without kernel
+                // timestamping (packet-model.md leaves SO_TIMESTAMP open).
+                let rx_time = timebase.now();
+                buf.set_len(len);
+                if len == capacity {
+                    stats.maybe_truncated.fetch_add(1, Ordering::Relaxed);
+                }
+                let packet = RxPacket {
+                    data: buf,
+                    rx_time,
+                    flow,
+                };
+                match queue.try_push(packet) {
+                    Ok(()) => {
+                        stats.packets.fetch_add(1, Ordering::Relaxed);
+                        stats.bytes.fetch_add(len as u64, Ordering::Relaxed);
+                    }
+                    Err(rejected) => {
+                        // Dropping the packet returns its buffer to the
+                        // pool, which is why the RX thread can keep going.
+                        drop(rejected);
+                        stats.drops_queue_full.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+            }
+            Err(e) => {
+                note_recv_error(&e, stats);
+                return;
+            }
+        }
+    }
+}
+
+/// "Would block" means the socket is drained, which is the normal way out
+/// of a burst; anything else is worth counting.
+fn note_recv_error(err: &io::Error, stats: &RxStats) {
+    match err.kind() {
+        io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted => {}
+        _ => {
+            stats.recv_errors.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn multicast_config_defaults_match_the_platform() {
+        let group = Ipv4Addr::new(239, 100, 1, 1);
+        let config = RxSocketConfig::multicast(group, 20000);
+        assert_eq!(config.bind, SocketAddrV4::new(group, 20000));
+        assert!(config.sources.is_empty(), "defaults to an ASM join");
+        assert_eq!(config.recv_buffer_bytes, DEFAULT_RECV_BUFFER_BYTES);
+        assert_eq!(config.reuse_port, cfg!(target_vendor = "apple"));
+    }
+
+    #[test]
+    fn builders_compose() {
+        let config = RxSocketConfig::multicast(Ipv4Addr::new(239, 1, 2, 3), 5004)
+            .with_interface(InterfaceSelector::Name("en7".into()))
+            .with_source(Ipv4Addr::new(10, 0, 0, 5))
+            .with_source(Ipv4Addr::new(10, 0, 0, 6))
+            .with_recv_buffer_bytes(1 << 20)
+            .with_reuse_port(true);
+        assert_eq!(config.interface, InterfaceSelector::Name("en7".into()));
+        assert_eq!(config.sources.len(), 2);
+        assert_eq!(config.recv_buffer_bytes, 1 << 20);
+        assert!(config.reuse_port);
+    }
+
+    #[test]
+    fn source_filters_require_a_multicast_group() {
+        let config = RxSocketConfig::unicast(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0))
+            .with_source(Ipv4Addr::new(10, 0, 0, 5));
+        let err = RxSocket::bind(&config).unwrap_err();
+        assert!(matches!(err, NetError::NotMulticast { .. }), "{err:?}");
+    }
+
+    #[test]
+    fn unicast_bind_reports_its_port_and_buffer() {
+        let config = RxSocketConfig::unicast(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0));
+        let socket = RxSocket::bind(&config).unwrap();
+        assert_ne!(socket.local_addr().port(), 0, "ephemeral port not resolved");
+        assert_eq!(socket.group(), None);
+        assert!(socket.sources().is_empty());
+        // Deliberately loose: what the kernel grants is policy, not our
+        // business (macOS gives the full 8 MiB with the default
+        // kern.ipc.maxsockbuf; Linux clamps to net.core.rmem_max, which is
+        // ~208 KiB out of the box, and then reports double). All this
+        // asserts is that we report *something* the caller can act on.
+        assert!(
+            socket.recv_buffer_bytes() >= 64 * 1024,
+            "SO_RCVBUF collapsed to {}",
+            socket.recv_buffer_bytes()
+        );
+    }
+
+    #[test]
+    fn spawn_rejects_degenerate_arguments() {
+        let pool = BufferPool::new(4, 64).unwrap();
+        let timebase: Arc<dyn TimeBase> = Arc::new(lunalux_timebase::SystemTimeBase::new());
+
+        let err = spawn_rx(Vec::new(), pool.clone(), Arc::clone(&timebase), 4).unwrap_err();
+        assert!(matches!(err, NetError::InvalidSocketSet { .. }), "{err:?}");
+
+        let socket = RxSocket::bind(&RxSocketConfig::unicast(SocketAddrV4::new(
+            Ipv4Addr::LOCALHOST,
+            0,
+        )))
+        .unwrap();
+        let err = spawn_rx(vec![socket], pool, timebase, 0).unwrap_err();
+        assert!(matches!(err, NetError::InvalidQueueCapacity), "{err:?}");
+    }
+
+    #[test]
+    fn stats_snapshot_arithmetic() {
+        let snap = RxStatsSnapshot {
+            packets: 10,
+            bytes: 1000,
+            drops_pool_exhausted: 3,
+            drops_queue_full: 2,
+            recv_errors: 0,
+            maybe_truncated: 1,
+        };
+        assert_eq!(snap.drops(), 5);
+        assert_eq!(snap.received(), 15);
+    }
+}

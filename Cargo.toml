@@ -41,6 +41,19 @@ thiserror = "2"
 clap = { version = "4", features = ["derive"] }
 png = "0.18"
 
+# lunalux-net (M2-01): socket control and the handful of POSIX calls that
+# have no std equivalent. Both MIT OR Apache-2.0.
+#   socket2 — the ecosystem's standard safe wrapper over setsockopt/
+#   getsockopt/multicast joins (SO_REUSEPORT, SO_RCVBUF, IP_ADD_MEMBERSHIP,
+#   IP_ADD_SOURCE_MEMBERSHIP). std::net exposes none of these; hand-rolling
+#   it would mean writing the same per-platform FFI with more unsafe and
+#   less review. Maintained by the rust-lang org (tokio/mio depend on it).
+#   libc — interface enumeration (getifaddrs), MTU (SIOCGIFMTU ioctl) and
+#   readiness (poll) are FFI-only; libc is the rust-lang-owned binding crate
+#   every alternative would wrap anyway. Already in our tree transitively.
+libc = "0.2"
+socket2 = { version = "0.6", features = ["all"] }
+
 # Dev-only deps (M1-01): proptest for pack/unpack round-trip properties,
 # criterion for micro-benchmarks. Both MIT OR Apache-2.0, boring, widely
 # used; hand-rolling either would just re-derive them worse.
