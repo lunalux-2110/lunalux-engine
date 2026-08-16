@@ -24,9 +24,12 @@ engine library crates in `crates/`, CLI tools in `tools/`.
   describe. New `pub` items beyond that = ask first (via SESSION-NOTES).
 - New dependencies require written justification (what, why not std,
   license — must be permissive, ADR 0003 — maintenance health).
-- Work on the branch your brief names (`task/M?-??-<slug>`).
+- Work on the branch your brief names (`task/M?-??-<slug>`), and **commit as
+  you go** — an uncommitted working tree at session end is not "done", even
+  if every test passes.
 - Done = acceptance criteria demonstrated + `cargo fmt --check`,
-  `cargo clippy --all-targets -- -D warnings`, and `cargo test` all clean.
+  `cargo clippy --all-targets -- -D warnings`, and `cargo test` all clean +
+  all work committed on the task branch.
 
 ## Orientation
 
