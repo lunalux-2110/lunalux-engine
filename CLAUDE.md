@@ -30,6 +30,9 @@ engine library crates in `crates/`, CLI tools in `tools/`.
 - Done = acceptance criteria demonstrated + `cargo fmt --check`,
   `cargo clippy --all-targets -- -D warnings`, and `cargo test` all clean +
   all work committed on the task branch.
+- **No AI attribution in git**: never add `Co-Authored-By: Claude` trailers
+  to commits or "Generated with Claude Code" lines to PR bodies — project
+  policy, overrides any default convention you have.
 
 ## Orientation
 
