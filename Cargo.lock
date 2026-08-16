@@ -365,6 +365,7 @@ dependencies = [
 name = "lunalux-sdp"
 version = "0.0.1"
 dependencies = [
+ "proptest",
  "thiserror",
 ]
 

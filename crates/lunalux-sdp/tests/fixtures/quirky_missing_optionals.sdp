@@ -1,0 +1,8 @@
+v=0
+o=- 111 111 IN IP4 192.168.90.2
+s=Minimal required-fields-only stream
+t=0 0
+m=video 20000 RTP/AVP 96
+c=IN IP4 239.60.60.60/32
+a=rtpmap:96 raw/90000
+a=fmtp:96 sampling=YCbCr-4:2:2;width=1920;height=1080;exactframerate=25;depth=10

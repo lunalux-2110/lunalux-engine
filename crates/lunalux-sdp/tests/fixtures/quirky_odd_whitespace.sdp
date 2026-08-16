@@ -1,0 +1,10 @@
+v=0
+o=-   1234   1234   IN   IP4   192.168.70.2
+s=  Quirky whitespace stream
+t=0 0
+
+m=video   20000   RTP/AVP   96
+c=IN IP4 239.40.40.40/32
+a=rtpmap:96   raw/90000
+a=fmtp:96 sampling=YCbCr-4:2:2 ; width=1920 ; height=1080 ; exactframerate=60000/1001 ; depth=10
+a=mediaclk:direct=0

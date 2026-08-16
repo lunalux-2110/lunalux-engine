@@ -1,0 +1,10 @@
+v=0
+o=- 3000000000 3000000001 IN IP4 10.0.0.5
+s=LunaLux 1080i59.94 interlaced test stream
+t=0 0
+m=video 20000 RTP/AVP 96
+c=IN IP4 239.10.10.10/32
+a=rtpmap:96 raw/90000
+a=fmtp:96 sampling=YCbCr-4:2:2;width=1920;height=1080;exactframerate=30000/1001;depth=10;TP=2110TPN;TROFF=100;CMAX=1200;interlace;segmented
+a=ts-refclk:ptp=IEEE1588-2008:00-11-22-FF-FE-33-44-55:0
+a=mediaclk:direct=0

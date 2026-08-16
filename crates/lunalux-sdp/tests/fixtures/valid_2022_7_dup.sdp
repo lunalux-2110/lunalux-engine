@@ -1,0 +1,19 @@
+v=0
+o=- 555555 555555 IN IP4 192.168.50.2
+s=LunaLux ST 2022-7 dual-path stream
+t=0 0
+a=group:DUP 1 2
+m=video 20000 RTP/AVP 96
+c=IN IP4 239.20.20.20/32
+a=mid:1
+a=rtpmap:96 raw/90000
+a=fmtp:96 sampling=YCbCr-4:2:2;width=1920;height=1080;exactframerate=60000/1001;depth=10
+a=ts-refclk:ptp=IEEE1588-2008:AA-BB-CC-DD-EE-FF-00-11:0
+a=mediaclk:direct=0
+m=video 20000 RTP/AVP 96
+c=IN IP4 239.20.20.21/32
+a=mid:2
+a=rtpmap:96 raw/90000
+a=fmtp:96 sampling=YCbCr-4:2:2;width=1920;height=1080;exactframerate=60000/1001;depth=10
+a=ts-refclk:ptp=IEEE1588-2008:AA-BB-CC-DD-EE-FF-00-11:0
+a=mediaclk:direct=0

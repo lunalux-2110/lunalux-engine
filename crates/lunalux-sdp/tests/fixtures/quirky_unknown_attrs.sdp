@@ -1,0 +1,12 @@
+v=0
+o=- 987654321 987654321 IN IP4 192.168.80.2
+s=Quirky unknown-attributes stream
+t=0 0
+a=group:LS 1 2
+a=x-vendor-note:hello from a weird encoder
+m=video 20000 RTP/AVP 96
+c=IN IP4 239.50.50.50/32
+a=rtpmap:96 raw/90000
+a=fmtp:96 sampling=YCbCr-4:2:2;width=1920;height=1080;exactframerate=60000/1001;depth=10;TCS=SDR
+a=x-custom-flag
+a=mediaclk:direct=0
