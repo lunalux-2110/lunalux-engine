@@ -1,0 +1,435 @@
+//! Interface enumeration: what NICs exist, which are up, what they can do.
+//!
+//! Tools and the future Settings app ask "what's 10G, what's up, what's the
+//! MTU"; the RX path asks "which local address do I join this group on".
+//! Both are answered here, from `getifaddrs(3)` plus one `SIOCGIFMTU` ioctl
+//! per interface. There is no std equivalent for either — this is the
+//! crate's justification for the `libc` dependency.
+
+use std::collections::HashMap;
+use std::ffi::CStr;
+use std::io;
+use std::net::Ipv4Addr;
+use std::os::fd::AsRawFd;
+use std::ptr;
+
+use socket2::{Domain, Socket, Type};
+
+use crate::error::NetError;
+
+/// The `SIOCGIFMTU` ioctl request number.
+///
+/// Hard-coded per platform rather than taken from `libc` because the
+/// constant is not exposed for every target we build on. Both values are
+/// fixed kernel ABI: Linux `include/uapi/linux/sockios.h` defines `0x8921`;
+/// Darwin `sys/sockio.h` defines `_IOWR('i', 51, struct ifreq)`, which
+/// encodes to `0xc020_6933` for the 32-byte Darwin `ifreq`.
+#[cfg(target_os = "linux")]
+const SIOCGIFMTU: libc::c_ulong = 0x8921;
+#[cfg(target_vendor = "apple")]
+const SIOCGIFMTU: libc::c_ulong = 0xc020_6933;
+
+/// A `struct ifreq` big enough for every platform we target.
+///
+/// Declared locally instead of using `libc::ifreq` because the union member
+/// layout differs across targets and we only ever read `ifr_mtu`, which is
+/// the first member of the union (an `int`) on both Linux and Darwin. The
+/// payload is sized to the largest `ifreq` we care about (Linux, 40 bytes
+/// total) so the kernel can never write past it.
+#[cfg(any(target_os = "linux", target_vendor = "apple"))]
+#[repr(C)]
+struct IfReq {
+    name: [libc::c_char; libc::IF_NAMESIZE],
+    payload: [u8; 24],
+}
+
+/// What an interface says about itself, decoded from `ifa_flags`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct InterfaceFlags {
+    /// `IFF_UP`: administratively enabled.
+    pub is_up: bool,
+    /// `IFF_RUNNING`: the driver believes the link is usable (cable in).
+    pub is_running: bool,
+    /// `IFF_LOOPBACK`.
+    pub is_loopback: bool,
+    /// `IFF_MULTICAST`: the interface can carry multicast. Notably *false*
+    /// for Linux's `lo`, which is why multicast-on-loopback tests skip
+    /// there — see `tests/loopback_rx.rs`.
+    pub supports_multicast: bool,
+}
+
+/// One network interface as the OS describes it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Interface {
+    /// Kernel name (`en0`, `eth0`, `lo0`, …).
+    pub name: String,
+    /// Kernel interface index, as used by `IP_ADD_MEMBERSHIP` with
+    /// `ip_mreqn` and by IPv6 scope IDs. Never 0 for a real interface.
+    pub index: u32,
+    /// IPv4 addresses assigned to the interface, in `getifaddrs` order.
+    pub ipv4: Vec<Ipv4Addr>,
+    /// Decoded `ifa_flags`.
+    pub flags: InterfaceFlags,
+    /// Link MTU, or `None` if the `SIOCGIFMTU` ioctl was refused.
+    pub mtu: Option<u32>,
+}
+
+impl Interface {
+    /// The address to hand to an IPv4 multicast join for this interface.
+    pub fn primary_ipv4(&self) -> Option<Ipv4Addr> {
+        self.ipv4.first().copied()
+    }
+
+    /// Up, running, and able to carry multicast — the precondition for
+    /// receiving a 2110 flow on it.
+    pub fn is_usable_for_multicast(&self) -> bool {
+        self.flags.is_up && self.flags.is_running && self.flags.supports_multicast
+    }
+}
+
+/// How a caller names the interface a socket should use.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum InterfaceSelector {
+    /// Let the kernel pick (`INADDR_ANY`) — fine for a single-homed host,
+    /// wrong for anything with a media network and a management network,
+    /// which is every real 2110 deployment.
+    #[default]
+    Default,
+    /// By kernel name, e.g. `en7`.
+    Name(String),
+    /// By kernel index.
+    Index(u32),
+    /// By one of the interface's IPv4 addresses.
+    Address(Ipv4Addr),
+}
+
+/// An [`InterfaceSelector`] resolved against the live interface list.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ResolvedInterface {
+    /// Empty for [`InterfaceSelector::Default`].
+    pub name: String,
+    /// 0 for [`InterfaceSelector::Default`].
+    pub index: u32,
+    /// `INADDR_ANY` for [`InterfaceSelector::Default`]; this is what the
+    /// IPv4 multicast join options take.
+    pub addr: Ipv4Addr,
+}
+
+impl InterfaceSelector {
+    pub(crate) fn resolve(&self) -> Result<ResolvedInterface, NetError> {
+        let matched = match self {
+            InterfaceSelector::Default => {
+                return Ok(ResolvedInterface {
+                    name: String::new(),
+                    index: 0,
+                    addr: Ipv4Addr::UNSPECIFIED,
+                })
+            }
+            InterfaceSelector::Name(name) => list_interfaces()?
+                .into_iter()
+                .find(|i| &i.name == name)
+                .ok_or_else(|| NetError::InterfaceNotFound { name: name.clone() })?,
+            InterfaceSelector::Index(index) => list_interfaces()?
+                .into_iter()
+                .find(|i| i.index == *index)
+                .ok_or(NetError::InterfaceIndexNotFound { index: *index })?,
+            InterfaceSelector::Address(addr) => list_interfaces()?
+                .into_iter()
+                .find(|i| i.ipv4.contains(addr))
+                .ok_or(NetError::InterfaceAddressNotFound { addr: *addr })?,
+        };
+        let addr = matched
+            .primary_ipv4()
+            .ok_or_else(|| NetError::InterfaceHasNoIpv4 {
+                name: matched.name.clone(),
+            })?;
+        Ok(ResolvedInterface {
+            name: matched.name,
+            index: matched.index,
+            addr,
+        })
+    }
+}
+
+/// Decode `ifa_flags` into the four bits we care about.
+///
+/// Split out from the FFI walk so it can be tested without a kernel.
+fn decode_flags(flags: u32) -> InterfaceFlags {
+    let has = |bit: libc::c_int| flags & (bit as u32) != 0;
+    InterfaceFlags {
+        is_up: has(libc::IFF_UP),
+        is_running: has(libc::IFF_RUNNING),
+        is_loopback: has(libc::IFF_LOOPBACK),
+        supports_multicast: has(libc::IFF_MULTICAST),
+    }
+}
+
+/// Every interface the OS reports, in `getifaddrs` order.
+///
+/// Interfaces with no IPv4 address are included (with an empty `ipv4`) —
+/// callers diagnosing "why can't I see my stream" need to know the NIC
+/// exists but has no address.
+pub fn list_interfaces() -> Result<Vec<Interface>, NetError> {
+    let raw = raw_interfaces().map_err(|source| NetError::EnumerateInterfaces { source })?;
+
+    // One scratch socket for every MTU ioctl; failures are non-fatal.
+    let scratch = Socket::new(Domain::IPV4, Type::DGRAM, None).ok();
+
+    Ok(raw
+        .into_iter()
+        .map(|(name, flags, ipv4)| {
+            let index = if_nametoindex(&name);
+            let mtu = scratch.as_ref().and_then(|s| interface_mtu(s, &name));
+            Interface {
+                index,
+                ipv4,
+                flags: decode_flags(flags),
+                mtu,
+                name,
+            }
+        })
+        .collect())
+}
+
+/// The interface with this kernel name, if any.
+pub fn find_interface(name: &str) -> Result<Option<Interface>, NetError> {
+    Ok(list_interfaces()?.into_iter().find(|i| i.name == name))
+}
+
+/// Walk `getifaddrs` once, aggregating addresses per interface name.
+///
+/// Returns `(name, ifa_flags, ipv4 addresses)` in first-seen order.
+fn raw_interfaces() -> io::Result<Vec<(String, u32, Vec<Ipv4Addr>)>> {
+    let mut list: *mut libc::ifaddrs = ptr::null_mut();
+    // SAFETY: `getifaddrs` writes a linked list pointer into `list` on
+    // success and touches nothing else. We free it exactly once below,
+    // after the walk, and never return early in between.
+    if unsafe { libc::getifaddrs(&mut list) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+
+    let mut order: Vec<(String, u32, Vec<Ipv4Addr>)> = Vec::new();
+    let mut seen: HashMap<String, usize> = HashMap::new();
+
+    let mut cur = list;
+    while !cur.is_null() {
+        // SAFETY: `cur` is a non-null node of the list `getifaddrs` just
+        // built; it stays valid until `freeifaddrs`. `ifa_name` is a
+        // NUL-terminated string owned by that allocation.
+        let (name, flags, addr) = unsafe {
+            let node = &*cur;
+            cur = node.ifa_next;
+            let name = CStr::from_ptr(node.ifa_name).to_string_lossy().into_owned();
+            (name, node.ifa_flags as u32, node.ifa_addr)
+        };
+
+        let slot = match seen.get(&name) {
+            Some(&i) => i,
+            None => {
+                seen.insert(name.clone(), order.len());
+                order.push((name, flags, Vec::new()));
+                order.len() - 1
+            }
+        };
+        // Flags are per-interface, but only the entry that carries them
+        // first is authoritative; later entries for the same interface
+        // repeat them, so OR-ing would be wrong. Keep the first.
+        if let Some(v4) = ipv4_of(addr) {
+            order[slot].2.push(v4);
+        }
+    }
+
+    // SAFETY: `list` is exactly what `getifaddrs` returned and has not been
+    // freed yet; the walk above only read from it.
+    unsafe { libc::freeifaddrs(list) };
+    Ok(order)
+}
+
+/// Extract an IPv4 address from a `sockaddr`, if that's what it is.
+fn ipv4_of(addr: *const libc::sockaddr) -> Option<Ipv4Addr> {
+    if addr.is_null() {
+        return None;
+    }
+    // SAFETY: `addr` points to a `sockaddr` inside the `getifaddrs`
+    // allocation. We read `sa_family` first and only reinterpret as
+    // `sockaddr_in` once it says `AF_INET`, which guarantees the larger
+    // read is in bounds. Unaligned reads keep this sound regardless of how
+    // the kernel packed the list.
+    unsafe {
+        if (*addr).sa_family as libc::c_int != libc::AF_INET {
+            return None;
+        }
+        let sin = ptr::read_unaligned(addr as *const libc::sockaddr_in);
+        Some(Ipv4Addr::from(u32::from_be(sin.sin_addr.s_addr)))
+    }
+}
+
+/// `if_nametoindex`, or 0 if the interface vanished between calls.
+fn if_nametoindex(name: &str) -> u32 {
+    let Some(cname) = c_ifname(name) else {
+        return 0;
+    };
+    // SAFETY: `cname` is a NUL-terminated buffer of at least IF_NAMESIZE
+    // bytes that outlives the call.
+    unsafe { libc::if_nametoindex(cname.as_ptr()) }
+}
+
+/// Ask the kernel for an interface's MTU. `None` if the ioctl is refused.
+#[cfg(any(target_os = "linux", target_vendor = "apple"))]
+fn interface_mtu(scratch: &Socket, name: &str) -> Option<u32> {
+    let cname = c_ifname(name)?;
+    let mut req = IfReq {
+        name: cname,
+        payload: [0u8; 24],
+    };
+    // SAFETY: `SIOCGIFMTU` reads the name out of `req` and writes an `int`
+    // MTU back into the union at the start of `payload`. `IfReq` is at
+    // least as large as the `ifreq` the kernel expects on both targets, so
+    // the kernel cannot write out of bounds. `scratch` owns a live fd.
+    let rc = unsafe { libc::ioctl(scratch.as_raw_fd(), SIOCGIFMTU as _, &mut req) };
+    if rc != 0 {
+        return None;
+    }
+    let mtu = i32::from_ne_bytes([
+        req.payload[0],
+        req.payload[1],
+        req.payload[2],
+        req.payload[3],
+    ]);
+    u32::try_from(mtu).ok()
+}
+
+/// Other Unixes get `None` rather than a guessed ioctl number. macOS and
+/// Linux are the supported targets; anything else still enumerates, it just
+/// does not report MTU.
+#[cfg(not(any(target_os = "linux", target_vendor = "apple")))]
+fn interface_mtu(_scratch: &Socket, _name: &str) -> Option<u32> {
+    None
+}
+
+/// A NUL-terminated, `IF_NAMESIZE`-sized copy of an interface name.
+fn c_ifname(name: &str) -> Option<[libc::c_char; libc::IF_NAMESIZE]> {
+    let bytes = name.as_bytes();
+    if bytes.is_empty() || bytes.len() >= libc::IF_NAMESIZE || bytes.contains(&0) {
+        return None;
+    }
+    let mut out = [0 as libc::c_char; libc::IF_NAMESIZE];
+    for (dst, src) in out.iter_mut().zip(bytes) {
+        *dst = *src as libc::c_char;
+    }
+    Some(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn flags_decode_independently() {
+        let none = decode_flags(0);
+        assert_eq!(none, InterfaceFlags::default());
+
+        let up = decode_flags(libc::IFF_UP as u32);
+        assert!(up.is_up);
+        assert!(!up.is_running && !up.is_loopback && !up.supports_multicast);
+
+        let all = decode_flags(
+            (libc::IFF_UP | libc::IFF_RUNNING | libc::IFF_LOOPBACK | libc::IFF_MULTICAST) as u32,
+        );
+        assert_eq!(
+            all,
+            InterfaceFlags {
+                is_up: true,
+                is_running: true,
+                is_loopback: true,
+                supports_multicast: true,
+            }
+        );
+    }
+
+    #[test]
+    fn ifname_rejects_unusable_names() {
+        assert!(c_ifname("").is_none());
+        assert!(c_ifname("en0\0bad").is_none());
+        assert!(c_ifname(&"e".repeat(libc::IF_NAMESIZE)).is_none());
+        assert!(c_ifname("en0").is_some());
+    }
+
+    /// Every host we support has a loopback interface with 127.0.0.1 on it.
+    #[test]
+    fn enumerates_loopback() {
+        let ifaces = list_interfaces().expect("getifaddrs");
+        assert!(!ifaces.is_empty(), "no interfaces at all");
+
+        let lo = ifaces
+            .iter()
+            .find(|i| i.flags.is_loopback)
+            .expect("no loopback interface");
+        assert!(lo.flags.is_up, "loopback should be up");
+        assert!(lo.index > 0, "loopback should have a kernel index");
+        assert!(
+            lo.ipv4.contains(&Ipv4Addr::LOCALHOST),
+            "loopback {} has no 127.0.0.1: {:?}",
+            lo.name,
+            lo.ipv4
+        );
+        assert!(
+            lo.mtu.is_some_and(|m| m >= 1024),
+            "loopback MTU looks wrong: {:?}",
+            lo.mtu
+        );
+    }
+
+    #[test]
+    fn find_interface_matches_enumeration() {
+        let first = list_interfaces().expect("getifaddrs").remove(0);
+        let found = find_interface(&first.name).expect("getifaddrs");
+        assert_eq!(found.as_ref(), Some(&first));
+        assert_eq!(
+            find_interface("definitely-not-an-interface").expect("getifaddrs"),
+            None
+        );
+    }
+
+    #[test]
+    fn selector_resolves_by_name_index_and_address() {
+        let lo = list_interfaces()
+            .expect("getifaddrs")
+            .into_iter()
+            .find(|i| i.flags.is_loopback && !i.ipv4.is_empty())
+            .expect("no addressed loopback");
+
+        let by_name = InterfaceSelector::Name(lo.name.clone()).resolve().unwrap();
+        let by_index = InterfaceSelector::Index(lo.index).resolve().unwrap();
+        let by_addr = InterfaceSelector::Address(lo.ipv4[0]).resolve().unwrap();
+        assert_eq!(by_name, by_index);
+        assert_eq!(by_name, by_addr);
+        assert_eq!(by_name.addr, lo.ipv4[0]);
+
+        let default = InterfaceSelector::Default.resolve().unwrap();
+        assert_eq!(default.addr, Ipv4Addr::UNSPECIFIED);
+        assert_eq!(default.index, 0);
+    }
+
+    #[test]
+    fn selector_reports_missing_interfaces() {
+        let err = InterfaceSelector::Name("nope0".into())
+            .resolve()
+            .unwrap_err();
+        assert!(matches!(err, NetError::InterfaceNotFound { .. }), "{err:?}");
+
+        let err = InterfaceSelector::Index(u32::MAX).resolve().unwrap_err();
+        assert!(
+            matches!(err, NetError::InterfaceIndexNotFound { .. }),
+            "{err:?}"
+        );
+
+        let err = InterfaceSelector::Address(Ipv4Addr::new(203, 0, 113, 7))
+            .resolve()
+            .unwrap_err();
+        assert!(
+            matches!(err, NetError::InterfaceAddressNotFound { .. }),
+            "{err:?}"
+        );
+    }
+}

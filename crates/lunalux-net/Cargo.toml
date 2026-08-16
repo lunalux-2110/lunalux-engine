@@ -10,3 +10,13 @@ authors.workspace = true
 [dependencies]
 lunalux-timebase.workspace = true
 thiserror.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+socket2.workspace = true
+
+# The loopback tests need IP_MULTICAST_IF on the *sending* socket to force
+# traffic onto the loopback interface; std::net::UdpSocket has no such
+# setter. Same already-justified dependency as above, no new one.
+[target.'cfg(unix)'.dev-dependencies]
+socket2.workspace = true
