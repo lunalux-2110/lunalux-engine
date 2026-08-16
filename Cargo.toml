@@ -31,6 +31,12 @@ lunalux-nmos = { path = "crates/lunalux-nmos" }
 # ../lunalux-meta/interfaces/conventions.md — every new dep needs a reason).
 thiserror = "2"
 
+# Dev-only deps (M1-01): proptest for pack/unpack round-trip properties,
+# criterion for micro-benchmarks. Both MIT OR Apache-2.0, boring, widely
+# used; hand-rolling either would just re-derive them worse.
+proptest = "1"
+criterion = "0.5"
+
 [profile.release]
 lto = "thin"
 codegen-units = 1

@@ -5,6 +5,9 @@
 //! `../lunalux-meta/goals/st2110-core.md`. First real modules (RTP header
 //! codec, YCbCr 4:2:2 10-bit pgroups) land with task brief M1-01.
 
+pub mod pgroup;
+pub mod rtp;
+
 /// RTP media clock rate for ST 2110-20 video streams (Hz).
 pub const VIDEO_RTP_CLOCK_HZ: u32 = 90_000;
 
