@@ -1,0 +1,31 @@
+{
+  "streams": [
+    {
+      "dst_ip": "239.10.10.1",
+      "dst_port": 5004,
+      "ssrc": 3968947689,
+      "payload_type": 96,
+      "packets": 21600,
+      "frames": 5,
+      "marker_packets": 5,
+      "bytes": 27259200,
+      "duration_ns": 82745000,
+      "bitrate_bps": 2635489758,
+      "loss": {
+        "gap_count": 0,
+        "gaps": []
+      },
+      "inter_packet_ns": {
+        "min": 0,
+        "mean": 3831,
+        "max": 697000,
+        "p99": 117000
+      }
+    }
+  ],
+  "skipped": {
+    "pcap_records": 21602,
+    "non_udp_ipv4": 0,
+    "non_rtp": 2
+  }
+}
