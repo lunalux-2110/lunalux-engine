@@ -1,8 +1,11 @@
 //! ST 2110-20 payload header: RFC 4175 §4.2 Sample Row Data (SRD) framing.
 //!
 //! Every 2110-20 RTP payload starts with a 16-bit Extended Sequence Number,
-//! followed by 1..=3 chained SRD headers (one per scan-line fragment carried
-//! in the packet), followed by the pixel data for each SRD in header order.
+//! followed by one or more chained SRD headers (one per scan-line fragment
+//! carried in the packet — RFC 4175 sets no protocol limit, though this
+//! crate's own builder never chains more than [`MAX_SRD_SEGMENTS`] and
+//! [`parse`] stops liberally accepting more at [`MAX_PARSE_SRD_SEGMENTS`]),
+//! followed by the pixel data for each SRD in header order.
 //!
 //! ```text
 //! byte:    0        1
@@ -30,8 +33,24 @@
 
 use thiserror::Error;
 
-/// Max SRD headers a single 2110-20 payload may chain (RFC 4175 §4.2).
+/// Max SRD headers [`build_into`] will chain into one payload. RFC 4175 sets
+/// no protocol limit here, but this crate's only builder
+/// ([`crate::scanline::Packetizer`]) never needs more than 3 fragments per
+/// packet at any sane MTU/geometry combination, so the build side keeps this
+/// tight cap. The *parse* side must be liberal (see [`MAX_PARSE_SRD_SEGMENTS`]).
 pub const MAX_SRD_SEGMENTS: usize = 3;
+
+/// Max SRD headers [`parse`] will chain-follow in one payload before giving
+/// up with [`SrdParseError::TooManySegments`].
+///
+/// RFC 4175 §4.2 sets **no** protocol limit on chained SRDs — a sender using
+/// a small pixel format (e.g. narrow, low-resolution formats) can legally
+/// pack many short rows into one packet. Receivers must be liberal, so this
+/// is a generous engineering cap (bounds the fixed-size array [`Srd`] parses
+/// into, keeping this module allocation-free) rather than a protocol limit.
+/// 64 comfortably covers every real-world packing this project expects to
+/// see; a payload chaining more than that is almost certainly corrupt.
+pub const MAX_PARSE_SRD_SEGMENTS: usize = 64;
 
 /// Wire size of one SRD header, in bytes.
 pub const SRD_HEADER_LEN: usize = 6;
@@ -60,17 +79,18 @@ pub struct SrdSegment<'a> {
     pub data: &'a [u8],
 }
 
-/// A parsed 2110-20 payload: the extended sequence number and 1..=3 SRD
-/// segments, each borrowing its data from the input slice.
+/// A parsed 2110-20 payload: the extended sequence number and 1..=64 SRD
+/// segments (see [`MAX_PARSE_SRD_SEGMENTS`]), each borrowing its data from
+/// the input slice.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Srd<'a> {
     pub ext_seq_num: u16,
-    segments: [SrdSegment<'a>; MAX_SRD_SEGMENTS],
+    segments: [SrdSegment<'a>; MAX_PARSE_SRD_SEGMENTS],
     segment_count: u8,
 }
 
 impl<'a> Srd<'a> {
-    /// The 1..=3 parsed SRD segments, in wire order.
+    /// The 1..=[`MAX_PARSE_SRD_SEGMENTS`] parsed SRD segments, in wire order.
     pub fn segments(&self) -> &[SrdSegment<'a>] {
         &self.segments[..self.segment_count as usize]
     }
@@ -86,7 +106,7 @@ pub enum SrdParseError {
         "truncated SRD header at byte {at}: need {SRD_HEADER_LEN} bytes, {available} available"
     )]
     TruncatedHeader { at: usize, available: usize },
-    #[error("SRD chain at byte {at} exceeds max {MAX_SRD_SEGMENTS} segments")]
+    #[error("SRD chain at byte {at} exceeds engineering cap of {MAX_PARSE_SRD_SEGMENTS} segments")]
     TooManySegments { at: usize },
     #[error("SRD data at byte {at} overruns payload: need {needed} bytes, {available} available")]
     TruncatedData {
@@ -108,13 +128,13 @@ pub fn parse(bytes: &[u8]) -> Result<Srd<'_>, SrdParseError> {
     }
     let ext_seq_num = u16::from_be_bytes([bytes[0], bytes[1]]);
 
-    let mut lengths = [0u16; MAX_SRD_SEGMENTS];
-    let mut segments = [SrdSegment::default(); MAX_SRD_SEGMENTS];
+    let mut lengths = [0u16; MAX_PARSE_SRD_SEGMENTS];
+    let mut segments = [SrdSegment::default(); MAX_PARSE_SRD_SEGMENTS];
     let mut count = 0usize;
     let mut cursor = EXT_SEQ_NUM_LEN;
 
     loop {
-        if count == MAX_SRD_SEGMENTS {
+        if count == MAX_PARSE_SRD_SEGMENTS {
             return Err(SrdParseError::TooManySegments { at: cursor });
         }
         if bytes.len() < cursor + SRD_HEADER_LEN {
@@ -350,18 +370,42 @@ mod tests {
 
     #[test]
     fn malformed_too_many_segments_is_error_not_panic() {
-        // 3 headers all with C=1, chaining a 4th that never arrives.
+        // MAX_PARSE_SRD_SEGMENTS headers all with C=1, chaining one more
+        // that never arrives.
         let mut bytes = vec![0x00, 0x00];
-        for _ in 0..3 {
+        for _ in 0..MAX_PARSE_SRD_SEGMENTS {
             bytes.extend_from_slice(&[0x00, 0x00, 0x00, 0x00, 0x80, 0x00]); // len=0,F=0,row=0,C=1,offset=0
         }
         let err = parse(&bytes).unwrap_err();
         assert_eq!(
             err,
             SrdParseError::TooManySegments {
-                at: EXT_SEQ_NUM_LEN + 3 * SRD_HEADER_LEN
+                at: EXT_SEQ_NUM_LEN + MAX_PARSE_SRD_SEGMENTS * SRD_HEADER_LEN
             }
         );
+    }
+
+    #[test]
+    fn golden_liberal_parse_accepts_more_than_three_chained_segments() {
+        // RFC 4175 sets no chain limit; a small pixel format can legally
+        // pack many short row fragments into one payload. This exercises
+        // exactly MAX_PARSE_SRD_SEGMENTS chained headers (one more than the
+        // old cap of 3), each with 1 byte of data, and expects a clean
+        // parse (the relaxed M1-04 parse-side cap).
+        let mut bytes = vec![0x00, 0x00];
+        for i in 0..MAX_PARSE_SRD_SEGMENTS {
+            let continuation = i + 1 < MAX_PARSE_SRD_SEGMENTS;
+            let c_bit = if continuation { 0x80 } else { 0x00 };
+            bytes.extend_from_slice(&[0x00, 0x01, 0x00, 0x00, c_bit, 0x00]); // len=1,F=0,row=0,offset=0
+        }
+        for i in 0..MAX_PARSE_SRD_SEGMENTS {
+            bytes.push(i as u8);
+        }
+        let srd = parse(&bytes).unwrap();
+        assert_eq!(srd.segments().len(), MAX_PARSE_SRD_SEGMENTS);
+        for (i, seg) in srd.segments().iter().enumerate() {
+            assert_eq!(seg.data, &[i as u8]);
+        }
     }
 
     #[test]

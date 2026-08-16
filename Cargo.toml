@@ -31,6 +31,16 @@ lunalux-nmos = { path = "crates/lunalux-nmos" }
 # ../lunalux-meta/interfaces/conventions.md — every new dep needs a reason).
 thiserror = "2"
 
+# lunalux-probe (M1-04): CLI arg parsing and PNG output. Both pre-justified
+# by the task brief: clap is the Rust ecosystem's standard argument parser
+# (MIT OR Apache-2.0, would just be re-derived worse by hand); png is a
+# pure-Rust, ubiquitous PNG encoder/decoder (MIT OR Apache-2.0) — writing a
+# correct DEFLATE+PNG encoder by hand is exactly the kind of format this
+# project's build-our-own preference doesn't apply to (unlike pcap, whose
+# format is small and stable enough to hand-roll).
+clap = { version = "4", features = ["derive"] }
+png = "0.18"
+
 # Dev-only deps (M1-01): proptest for pack/unpack round-trip properties,
 # criterion for micro-benchmarks. Both MIT OR Apache-2.0, boring, widely
 # used; hand-rolling either would just re-derive them worse.

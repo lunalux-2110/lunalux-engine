@@ -10,3 +10,6 @@ authors.workspace = true
 [dependencies]
 st2110-core.workspace = true
 lunalux-sdp.workspace = true
+clap.workspace = true
+png.workspace = true
+thiserror.workspace = true

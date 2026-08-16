@@ -5,6 +5,7 @@
 //! `../lunalux-meta/goals/st2110-core.md`. First real modules (RTP header
 //! codec, YCbCr 4:2:2 10-bit pgroups) land with task brief M1-01.
 
+pub mod convert;
 pub mod pgroup;
 pub mod rtp;
 pub mod scanline;
