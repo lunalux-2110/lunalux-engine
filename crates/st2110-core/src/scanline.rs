@@ -82,6 +82,16 @@ fn validate_geometry(width: u32, height: u32) -> Result<usize, ScanlineError> {
     Ok(rb)
 }
 
+/// Byte length of a whole row-major frame buffer at this geometry:
+/// `height * row_bytes(width)`, with both dimensions validated.
+///
+/// This is the length [`Packetizer::new`] and [`Depacketizer::place`]
+/// require of a frame buffer, and the size a pooled frame buffer is
+/// allocated at.
+pub fn frame_bytes(width: u32, height: u32) -> Result<usize, ScanlineError> {
+    Ok(validate_geometry(width, height)? * height as usize)
+}
+
 /// One packetized payload's metadata.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PacketizedPayload {
