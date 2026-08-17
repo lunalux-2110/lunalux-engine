@@ -61,6 +61,40 @@ pub struct ClockQuality {
 pub trait TimeBase: Send + Sync {
     fn now(&self) -> MediaTime;
     fn quality(&self) -> ClockQuality;
+
+    /// The raw platform monotonic-clock reading, in nanoseconds, that
+    /// `now()` is derived from *right now* — `None` for a backend with no
+    /// real clock underneath it (e.g. a manually-advanced test clock).
+    ///
+    /// Exists so a caller holding a timestamp taken independently in the
+    /// *same* raw clock domain — the motivating case is a kernel receive
+    /// timestamp read out of `recvmsg` control data — can anchor it into
+    /// this backend's `MediaTime` via [`TimeBase::media_time_from_raw_ns`]
+    /// without this trait ever naming which raw clock that domain is
+    /// (`mach_absolute_time` on Darwin, `CLOCK_MONOTONIC_RAW` on Linux —
+    /// see the crate-level docs). A backend overriding this must read the
+    /// exact same clock its `now()` does, at the same scale.
+    fn raw_clock_ns(&self) -> Option<u64> {
+        None
+    }
+
+    /// Map a nanosecond reading from [`TimeBase::raw_clock_ns`]'s clock
+    /// domain, taken in the past, into this backend's `MediaTime`.
+    ///
+    /// Works by bracketing `raw_ns` against a fresh `(now(), raw_clock_ns())`
+    /// pair taken back-to-back and carrying the difference: `raw_ns` is
+    /// necessarily at or before the live raw reading, so `raw_ns -
+    /// live_raw_ns` is a (non-positive) offset that applies equally to
+    /// `now()` because both clocks tick at the same rate over a window this
+    /// short — microseconds in the receive-timestamp case, never more than
+    /// the scheduling gap between the two calls. `None` when this backend
+    /// exposes no raw clock to anchor against.
+    fn media_time_from_raw_ns(&self, raw_ns: u64) -> Option<MediaTime> {
+        let live_raw_ns = self.raw_clock_ns()?;
+        let live_media = self.now();
+        let delta_ns = raw_ns as i64 - live_raw_ns as i64;
+        Some(MediaTime(live_media.0.saturating_add(delta_ns)))
+    }
 }
 
 /// Backend (a): the free-running system monotonic clock.
@@ -101,6 +135,10 @@ impl TimeBase for SystemTimeBase {
             source: "system-monotonic".to_string(),
         }
     }
+
+    fn raw_clock_ns(&self) -> Option<u64> {
+        Some(sys::now_ns())
+    }
 }
 
 #[cfg(test)]
@@ -119,6 +157,71 @@ mod tests {
     fn system_timebase_reports_free_running() {
         let tb = SystemTimeBase::new();
         assert_eq!(tb.quality().state, ClockState::FreeRunning);
+    }
+
+    #[test]
+    fn system_timebase_exposes_a_raw_clock() {
+        let tb = SystemTimeBase::new();
+        let a = tb
+            .raw_clock_ns()
+            .expect("SystemTimeBase always has a raw clock");
+        let b = tb
+            .raw_clock_ns()
+            .expect("SystemTimeBase always has a raw clock");
+        assert!(b >= a);
+    }
+
+    /// A raw reading taken "now" must map back to (approximately) `now()`.
+    #[test]
+    fn media_time_from_raw_ns_round_trips_a_live_reading() {
+        let tb = SystemTimeBase::new();
+        let raw = tb.raw_clock_ns().unwrap();
+        let mapped = tb.media_time_from_raw_ns(raw).expect("has a raw clock");
+        let now = tb.now();
+        // Several calls happened between the raw read and `now()`, so allow
+        // a generous window — this guards the arithmetic, not scheduler
+        // jitter.
+        assert!(
+            (now.0 - mapped.0).abs() < 10_000_000,
+            "mapped {mapped:?} vs now {now:?}"
+        );
+    }
+
+    /// A raw reading taken slightly in the past must map to a `MediaTime`
+    /// slightly before `now()`, by the same amount — this is the exact
+    /// shape a kernel receive timestamp arrives in.
+    #[test]
+    fn media_time_from_raw_ns_preserves_a_past_offset() {
+        let tb = SystemTimeBase::new();
+        let past_raw = tb.raw_clock_ns().unwrap();
+        std::thread::sleep(Duration::from_millis(5));
+        let mapped = tb.media_time_from_raw_ns(past_raw).unwrap();
+        let now = tb.now();
+        let observed_gap_ns = now.0 - mapped.0;
+        assert!(
+            (3_000_000..50_000_000).contains(&observed_gap_ns),
+            "expected roughly a 5ms-old reading to map ~5ms behind now(), got {observed_gap_ns} ns"
+        );
+    }
+
+    /// A backend that never overrides `raw_clock_ns` (the default) must
+    /// decline to anchor rather than inventing a mapping.
+    #[test]
+    fn media_time_from_raw_ns_is_none_without_a_raw_clock() {
+        struct NoRawClock;
+        impl TimeBase for NoRawClock {
+            fn now(&self) -> MediaTime {
+                MediaTime(0)
+            }
+            fn quality(&self) -> ClockQuality {
+                ClockQuality {
+                    state: ClockState::FreeRunning,
+                    est_error: None,
+                    source: "no-raw-clock".to_string(),
+                }
+            }
+        }
+        assert!(NoRawClock.media_time_from_raw_ns(123).is_none());
     }
 
     /// Scaling sanity: a wall-clock sleep should read back as roughly the

@@ -177,7 +177,12 @@ fn delivers_every_datagram_with_zero_drops() {
     assert_eq!(snap.bytes, bytes_sent as u64);
     assert_eq!(snap.drops(), 0, "unexpected drops: {snap:?}");
     assert_eq!(snap.recv_errors, 0);
-    assert_eq!(snap.maybe_truncated, 0);
+    assert_eq!(snap.truncated, 0);
+    // MockTimeBase has no raw clock underneath it (`raw_clock_ns` is the
+    // trait's default `None`), so every packet here takes the fallback
+    // path — which is exactly what makes the exact-arithmetic assertion
+    // below meaningful: it is testing the fallback stamp, on purpose.
+    assert_eq!(snap.rx_time_fallbacks, COUNT as u64, "{snap:?}");
 
     let packets: Vec<RxPacket> = std::iter::from_fn(|| rx.recv_timeout(Duration::from_millis(200)))
         .take(COUNT)
@@ -308,21 +313,93 @@ fn pool_exhaustion_drops_are_counted_exactly() {
     assert_eq!(snap.packets, POOL as u64 + 2, "{snap:?}");
 }
 
-/// A datagram larger than the pool's buffers is flagged, not silently
-/// accepted as if it were whole.
+/// A datagram larger than the pool's buffers is dropped and counted exactly
+/// — `MSG_TRUNC` truth, not the old "exactly filled the buffer" guess. The
+/// old behaviour (deliver it anyway, silently clipped to `buffer_bytes`)
+/// handed a corrupt, incomplete RTP payload upward; this is the M2-04 fix.
 #[test]
-fn oversized_datagrams_are_flagged() {
+fn oversized_datagrams_are_dropped_and_counted_exactly() {
     let pool = BufferPool::new(8, 128).unwrap();
     let timebase: Arc<dyn TimeBase> = Arc::new(SystemTimeBase::new());
     let (rx, addr) = unicast_rx(&pool, timebase, 8);
 
     send_datagrams(addr, 1, 400);
     let snap = wait_for_received(&rx, 1);
-    assert_eq!(snap.packets, 1);
-    assert_eq!(snap.maybe_truncated, 1, "truncation went unreported");
+    assert_eq!(
+        snap.packets, 0,
+        "a truncated datagram must not be delivered"
+    );
+    assert_eq!(snap.truncated, 1, "truncation went uncounted: {snap:?}");
+    assert_eq!(snap.drops(), 1, "{snap:?}");
 
-    let packet = rx.recv_timeout(SETTLE).expect("packet");
-    assert_eq!(packet.data.len(), 128, "truncated to the buffer size");
+    assert!(
+        rx.try_recv().is_none(),
+        "a truncated datagram must not reach the consumer queue"
+    );
+    wait_for_pool_in_use(&pool, 0); // the buffer went straight back, unheld
+}
+
+// ---------------------------------------------------------------------
+// Kernel receive timestamps
+// ---------------------------------------------------------------------
+
+/// A timebase with no raw clock underneath it (the trait's default) must
+/// force every packet through the fallback path, on every platform — the
+/// path Linux always takes for `rx_time`, and the path any platform takes
+/// when the timebase itself can't anchor a kernel stamp.
+#[test]
+fn missing_a_raw_clock_forces_the_fallback_and_it_is_counted() {
+    const COUNT: usize = 16;
+    const STEP_NS: i64 = 1_000;
+
+    let pool = BufferPool::new(64, 1500).unwrap();
+    let clock = MockTimeBase::new(STEP_NS);
+    let (rx, addr) = unicast_rx(&pool, clock.clone(), 64);
+
+    send_datagrams(addr, COUNT, 100);
+    let snap = wait_for_received(&rx, COUNT as u64);
+
+    assert_eq!(snap.packets, COUNT as u64, "{snap:?}");
+    assert_eq!(
+        snap.rx_time_fallbacks, COUNT as u64,
+        "every packet should have taken the fallback: {snap:?}"
+    );
+}
+
+/// macOS delivers `SCM_TIMESTAMP_MONOTONIC` on every UDP datagram
+/// (TR-01 finding 4, loopback-verified there too) — so with a real
+/// `SystemTimeBase`, which does expose a raw clock, the fallback counter
+/// must stay at zero and every `rx_time` must be monotonically
+/// non-decreasing, matching kernel delivery order.
+#[cfg(target_os = "macos")]
+#[test]
+fn kernel_receive_timestamps_are_taken_on_macos() {
+    const COUNT: usize = 64;
+
+    let pool = BufferPool::new(128, 1500).unwrap();
+    let timebase: Arc<dyn TimeBase> = Arc::new(SystemTimeBase::new());
+    let (rx, addr) = unicast_rx(&pool, timebase, 128);
+
+    send_datagrams(addr, COUNT, 200);
+    let snap = wait_for_received(&rx, COUNT as u64);
+
+    assert_eq!(snap.packets, COUNT as u64, "{snap:?}");
+    assert_eq!(snap.drops(), 0, "{snap:?}");
+    assert_eq!(
+        snap.rx_time_fallbacks, 0,
+        "kernel stamp was not taken on macOS loopback: {snap:?}"
+    );
+
+    let mut previous = MediaTime(i64::MIN);
+    for i in 0..COUNT {
+        let packet = rx.recv_timeout(SETTLE).expect("queued packet");
+        assert!(
+            packet.rx_time >= previous,
+            "packet {i}: rx_time went backwards: {previous:?} then {:?}",
+            packet.rx_time
+        );
+        previous = packet.rx_time;
+    }
 }
 
 // ---------------------------------------------------------------------
