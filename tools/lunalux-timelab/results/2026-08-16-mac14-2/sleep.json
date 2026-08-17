@@ -1,0 +1,2264 @@
+{
+  "tool": "lunalux-timelab",
+  "tool_version": "0.0.1",
+  "command": "sleep",
+  "started_utc": "2026-08-17T00:19:46Z",
+  "machine": {
+    "model": "Mac14,2",
+    "slug": "mac14-2",
+    "cpu": "Apple M2",
+    "arch": "aarch64",
+    "logical_cpus": 8,
+    "performance_cpus": 4,
+    "efficiency_cpus": 4,
+    "memory_bytes": 25769803776,
+    "os_product_version": "26.6",
+    "kernel_version": "25.6.0",
+    "load_average": [
+      3.250977,
+      2.871094,
+      2.753418
+    ],
+    "power_source": "AC Power",
+    "low_power_mode": false
+  },
+  "config": {
+    "intervals_ns": [
+      3704,
+      10000,
+      100000,
+      1000000
+    ],
+    "methods": [
+      "thread-sleep",
+      "nanosleep",
+      "mach-wait-until",
+      "spin-hybrid",
+      "spin"
+    ],
+    "priorities": [
+      "default",
+      "qos-user-interactive",
+      "time-constraint"
+    ],
+    "samples": 50000,
+    "warmup": 200,
+    "max_run_secs": 5,
+    "spin_margin_ns": 100000
+  },
+  "results": {
+    "packet_cadence_ns": 3704,
+    "runs": [
+      {
+        "method": "thread-sleep",
+        "interval_ns": 3704,
+        "priority": {
+          "requested": "default",
+          "applied": true,
+          "detail": "left at thread default",
+          "qos_readback": "default",
+          "time_constraint_readback": null
+        },
+        "error_ns": {
+          "n": 50000,
+          "min": 0,
+          "p50": 2375,
+          "p90": 3125,
+          "p99": 7333,
+          "max": 26416,
+          "mean": 2509.61778,
+          "stddev": 1074.6349
+        },
+        "achieved_interval_ns": {
+          "n": 50000,
+          "min": 41,
+          "p50": 4000,
+          "p90": 4958,
+          "p99": 9791,
+          "max": 29833,
+          "mean": 4038.2603,
+          "stddev": 1446.814784
+        },
+        "reanchors": 2961,
+        "late_fraction": 0.99938,
+        "cpu_fraction": 0.316489,
+        "wall_ns": 201923791,
+        "sustained": false
+      },
+      {
+        "method": "thread-sleep",
+        "interval_ns": 3704,
+        "priority": {
+          "requested": "qos-user-interactive",
+          "applied": true,
+          "detail": "pthread_set_qos_class_self_np(user-interactive): ok",
+          "qos_readback": "user-interactive",
+          "time_constraint_readback": null
+        },
+        "error_ns": {
+          "n": 50000,
+          "min": 0,
+          "p50": 2375,
+          "p90": 3000,
+          "p99": 6375,
+          "max": 49333,
+          "mean": 2478.26566,
+          "stddev": 995.374999
+        },
+        "achieved_interval_ns": {
+          "n": 50000,
+          "min": 41,
+          "p50": 4000,
+          "p90": 4708,
+          "p99": 9083,
+          "max": 53041,
+          "mean": 3989.13966,
+          "stddev": 1346.401388
+        },
+        "reanchors": 2581,
+        "late_fraction": 0.99954,
+        "cpu_fraction": 0.318893,
+        "wall_ns": 199467791,
+        "sustained": false
+      },
+      {
+        "method": "thread-sleep",
+        "interval_ns": 3704,
+        "priority": {
+          "requested": "time-constraint",
+          "applied": false,
+          "detail": "thread_policy_set(TIME_CONSTRAINT, period=89 computation=44 constraint=89 ticks): (os/kern) invalid argument (4)",
+          "qos_readback": "default",
+          "time_constraint_readback": null
+        },
+        "error_ns": {
+          "n": 50000,
+          "min": 0,
+          "p50": 2333,
+          "p90": 2916,
+          "p99": 6041,
+          "max": 56916,
+          "mean": 2437.11992,
+          "stddev": 1006.681298
+        },
+        "achieved_interval_ns": {
+          "n": 50000,
+          "min": 41,
+          "p50": 4000,
+          "p90": 4125,
+          "p99": 8791,
+          "max": 60625,
+          "mean": 3931.2272,
+          "stddev": 1308.431562
+        },
+        "reanchors": 1947,
+        "late_fraction": 0.99958,
+        "cpu_fraction": 0.318134,
+        "wall_ns": 196571291,
+        "sustained": false
+      },
+      {
+        "method": "nanosleep",
+        "interval_ns": 3704,
+        "priority": {
+          "requested": "default",
+          "applied": true,
+          "detail": "left at thread default",
+          "qos_readback": "default",
+          "time_constraint_readback": null
+        },
+        "error_ns": {
+          "n": 50000,
+          "min": 0,
+          "p50": 2000,
+          "p90": 2583,
+          "p99": 5625,
+          "max": 14250,
+          "mean": 2105.8145,
+          "stddev": 916.850961
+        },
+        "achieved_interval_ns": {
+          "n": 50000,
+          "min": 41,
+          "p50": 4000,
+          "p90": 4166,
+          "p99": 8250,
+          "max": 17625,
+          "mean": 3882.24806,
+          "stddev": 1148.257246
+        },
+        "reanchors": 1483,
+        "late_fraction": 0.99972,
+        "cpu_fraction": 0.221268,
+        "wall_ns": 194124916,
+        "sustained": false
+      },
+      {
+        "method": "nanosleep",
+        "interval_ns": 3704,
+        "priority": {
+          "requested": "qos-user-interactive",
+          "applied": true,
+          "detail": "pthread_set_qos_class_self_np(user-interactive): ok",
+          "qos_readback": "user-interactive",
+          "time_constraint_readback": null
+        },
+        "error_ns": {
+          "n": 50000,
+          "min": 0,
+          "p50": 1958,
+          "p90": 2541,
+          "p99": 5916,
+          "max": 54958,
+          "mean": 2089.24028,
+          "stddev": 1005.481211
+        },
+        "achieved_interval_ns": {
+          "n": 50000,
+          "min": 41,
+          "p50": 4000,
+          "p90": 4041,
+          "p99": 8500,
+          "max": 58666,
+          "mean": 3888.35754,
+          "stddev": 1214.391864
+        },
+        "reanchors": 1454,
+        "late_fraction": 0.99968,
+        "cpu_fraction": 0.216333,
+        "wall_ns": 194430583,
+        "sustained": false
+      },
+      {
+        "method": "nanosleep",
+        "interval_ns": 3704,
+        "priority": {
+          "requested": "time-constraint",
+          "applied": false,
+          "detail": "thread_policy_set(TIME_CONSTRAINT, period=89 computation=44 constraint=89 ticks): (os/kern) invalid argument (4)",
+          "qos_readback": "default",
+          "time_constraint_readback": null
+        },
+        "error_ns": {
+          "n": 50000,
+          "min": 0,
+          "p50": 2000,
+          "p90": 2583,
+          "p99": 6000,
+          "max": 24333,
+          "mean": 2105.89004,
+          "stddev": 945.55566
+        },
+        "achieved_interval_ns": {
+          "n": 50000,
+          "min": 41,
+          "p50": 4000,
+          "p90": 4125,
+          "p99": 8416,
+          "max": 25791,
+          "mean": 3893.7069,
+          "stddev": 1168.742459
+        },
+        "reanchors": 1564,
+        "late_fraction": 0.99966,
+        "cpu_fraction": 0.220552,
+        "wall_ns": 194698416,
+        "sustained": false
+      },
+      {
+        "method": "mach-wait-until",
+        "interval_ns": 3704,
+        "priority": {
+          "requested": "default",
+          "applied": true,
+          "detail": "left at thread default",
+          "qos_readback": "default",
+          "time_constraint_readback": null
+        },
+        "error_ns": {
+          "n": 50000,
+          "min": 0,
+          "p50": 1916,
+          "p90": 2458,
+          "p99": 7000,
+          "max": 66750,
+          "mean": 2090.24132,
+          "stddev": 1589.992823
+        },
+        "achieved_interval_ns": {
+          "n": 50000,
+          "min": 41,
+          "p50": 4000,
+          "p90": 4041,
+          "p99": 9541,
+          "max": 70458,
+          "mean": 3961.44984,
+          "stddev": 1717.399379
+        },
+        "reanchors": 1572,
+        "late_fraction": 0.99972,
+        "cpu_fraction": 0.207376,
+        "wall_ns": 198083708,
+        "sustained": false
+      },
+      {
+        "method": "mach-wait-until",
+        "interval_ns": 3704,
+        "priority": {
+          "requested": "qos-user-interactive",
+          "applied": true,
+          "detail": "pthread_set_qos_class_self_np(user-interactive): ok",
+          "qos_readback": "user-interactive",
+          "time_constraint_readback": null
+        },
+        "error_ns": {
+          "n": 50000,
+          "min": 0,
+          "p50": 1916,
+          "p90": 2458,
+          "p99": 6791,
+          "max": 65375,
+          "mean": 2082.5567,
+          "stddev": 1551.145922
+        },
+        "achieved_interval_ns": {
+          "n": 50000,
+          "min": 41,
+          "p50": 4000,
+          "p90": 4041,
+          "p99": 9250,
+          "max": 69083,
+          "mean": 3954.19702,
+          "stddev": 1679.196076
+        },
+        "reanchors": 1554,
+        "late_fraction": 0.99964,
+        "cpu_fraction": 0.208683,
+        "wall_ns": 197721041,
+        "sustained": false
+      },
+      {
+        "method": "mach-wait-until",
+        "interval_ns": 3704,
+        "priority": {
+          "requested": "time-constraint",
+          "applied": false,
+          "detail": "thread_policy_set(TIME_CONSTRAINT, period=89 computation=44 constraint=89 ticks): (os/kern) invalid argument (4)",
+          "qos_readback": "default",
+          "time_constraint_readback": null
+        },
+        "error_ns": {
+          "n": 50000,
+          "min": 0,
+          "p50": 1916,
+          "p90": 2500,
+          "p99": 6375,
+          "max": 58000,
+          "mean": 2064.1654,
+          "stddev": 1307.289843
+        },
+        "achieved_interval_ns": {
+          "n": 50000,
+          "min": 41,
+          "p50": 4000,
+          "p90": 4083,
+          "p99": 8708,
+          "max": 61000,
+          "mean": 3918.45682,
+          "stddev": 1463.2633
+        },
+        "reanchors": 1490,
+        "late_fraction": 0.99972,
+        "cpu_fraction": 0.206734,
+        "wall_ns": 195934458,
+        "sustained": false
+      },
+      {
+        "method": "spin-hybrid",
+        "interval_ns": 3704,
+        "priority": {
+          "requested": "default",
+          "applied": true,
+          "detail": "left at thread default",
+          "qos_readback": "default",
+          "time_constraint_readback": null
+        },
+        "error_ns": {
+          "n": 50000,
+          "min": 0,
+          "p50": 0,
+          "p90": 0,
+          "p99": 0,
+          "max": 25958,
+          "mean": 15.71794,
+          "stddev": 440.210561
+        },
+        "achieved_interval_ns": {
+          "n": 50000,
+          "min": 166,
+          "p50": 3708,
+          "p90": 3708,
+          "p99": 3708,
+          "max": 29666,
+          "mean": 3722.6408,
+          "stddev": 442.839841
+        },
+        "reanchors": 65,
+        "late_fraction": 0.00454,
+        "cpu_fraction": 0.999673,
+        "wall_ns": 186148375,
+        "sustained": false
+      },
+      {
+        "method": "spin-hybrid",
+        "interval_ns": 3704,
+        "priority": {
+          "requested": "qos-user-interactive",
+          "applied": true,
+          "detail": "pthread_set_qos_class_self_np(user-interactive): ok",
+          "qos_readback": "user-interactive",
+          "time_constraint_readback": null
+        },
+        "error_ns": {
+          "n": 50000,
+          "min": 0,
+          "p50": 0,
+          "p90": 0,
+          "p99": 0,
+          "max": 50375,
+          "mean": 19.32888,
+          "stddev": 572.861587
+        },
+        "achieved_interval_ns": {
+          "n": 50000,
+          "min": 166,
+          "p50": 3708,
+          "p90": 3708,
+          "p99": 3708,
+          "max": 54083,
+          "mean": 3726.53326,
+          "stddev": 574.118328
+        },
+        "reanchors": 69,
+        "late_fraction": 0.00446,
+        "cpu_fraction": 0.999355,
+        "wall_ns": 186343000,
+        "sustained": false
+      },
+      {
+        "method": "spin-hybrid",
+        "interval_ns": 3704,
+        "priority": {
+          "requested": "time-constraint",
+          "applied": false,
+          "detail": "thread_policy_set(TIME_CONSTRAINT, period=89 computation=44 constraint=89 ticks): (os/kern) invalid argument (4)",
+          "qos_readback": "default",
+          "time_constraint_readback": null
+        },
+        "error_ns": {
+          "n": 50000,
+          "min": 0,
+          "p50": 0,
+          "p90": 0,
+          "p99": 0,
+          "max": 43166,
+          "mean": 20.73294,
+          "stddev": 579.458723
+        },
+        "achieved_interval_ns": {
+          "n": 50000,
+          "min": 83,
+          "p50": 3708,
+          "p90": 3708,
+          "p99": 3708,
+          "max": 46875,
+          "mean": 3727.8834,
+          "stddev": 580.756385
+        },
+        "reanchors": 77,
+        "late_fraction": 0.00476,
+        "cpu_fraction": 0.999572,
+        "wall_ns": 186410625,
+        "sustained": false
+      },
+      {
+        "method": "spin",
+        "interval_ns": 3704,
+        "priority": {
+          "requested": "default",
+          "applied": true,
+          "detail": "left at thread default",
+          "qos_readback": "default",
+          "time_constraint_readback": null
+        },
+        "error_ns": {
+          "n": 50000,
+          "min": 0,
+          "p50": 0,
+          "p90": 0,
+          "p99": 0,
+          "max": 25250,
+          "mean": 20.06198,
+          "stddev": 525.367888
+        },
+        "achieved_interval_ns": {
+          "n": 50000,
+          "min": 41,
+          "p50": 3708,
+          "p90": 3708,
+          "p99": 3708,
+          "max": 28958,
+          "mean": 3727.04586,
+          "stddev": 527.32681
+        },
+        "reanchors": 76,
+        "late_fraction": 0.00494,
+        "cpu_fraction": 0.999706,
+        "wall_ns": 186368708,
+        "sustained": false
+      },
+      {
+        "method": "spin",
+        "interval_ns": 3704,
+        "priority": {
+          "requested": "qos-user-interactive",
+          "applied": true,
+          "detail": "pthread_set_qos_class_self_np(user-interactive): ok",
+          "qos_readback": "user-interactive",
+          "time_constraint_readback": null
+        },
+        "error_ns": {
+          "n": 50000,
+          "min": 0,
+          "p50": 0,
+          "p90": 0,
+          "p99": 0,
+          "max": 32500,
+          "mean": 13.90628,
+          "stddev": 419.940557
+        },
+        "achieved_interval_ns": {
+          "n": 50000,
+          "min": 291,
+          "p50": 3708,
+          "p90": 3708,
+          "p99": 3708,
+          "max": 36208,
+          "mean": 3721.14172,
+          "stddev": 421.517533
+        },
+        "reanchors": 59,
+        "late_fraction": 0.00448,
+        "cpu_fraction": 0.999726,
+        "wall_ns": 186073333,
+        "sustained": false
+      },
+      {
+        "method": "spin",
+        "interval_ns": 3704,
+        "priority": {
+          "requested": "time-constraint",
+          "applied": false,
+          "detail": "thread_policy_set(TIME_CONSTRAINT, period=89 computation=44 constraint=89 ticks): (os/kern) invalid argument (4)",
+          "qos_readback": "default",
+          "time_constraint_readback": null
+        },
+        "error_ns": {
+          "n": 50000,
+          "min": 0,
+          "p50": 0,
+          "p90": 0,
+          "p99": 0,
+          "max": 29291,
+          "mean": 18.30666,
+          "stddev": 558.080932
+        },
+        "achieved_interval_ns": {
+          "n": 50000,
+          "min": 125,
+          "p50": 3708,
+          "p90": 3708,
+          "p99": 3708,
+          "max": 33000,
+          "mean": 3725.6175,
+          "stddev": 559.343352
+        },
+        "reanchors": 62,
+        "late_fraction": 0.00388,
+        "cpu_fraction": 0.999881,
+        "wall_ns": 186297291,
+        "sustained": false
+      },
+      {
+        "method": "thread-sleep",
+        "interval_ns": 10000,
+        "priority": {
+          "requested": "default",
+          "applied": true,
+          "detail": "left at thread default",
+          "qos_readback": "default",
+          "time_constraint_readback": null
+        },
+        "error_ns": {
+          "n": 50000,
+          "min": 0,
+          "p50": 3916,
+          "p90": 4666,
+          "p99": 12000,
+          "max": 83958,
+          "mean": 4032.2053,
+          "stddev": 1608.491436
+        },
+        "achieved_interval_ns": {
+          "n": 50000,
+          "min": 41,
+          "p50": 10416,
+          "p90": 10791,
+          "p99": 18666,
+          "max": 93958,
+          "mean": 10210.29276,
+          "stddev": 1922.647869
+        },
+        "reanchors": 716,
+        "late_fraction": 0.99992,
+        "cpu_fraction": 0.147242,
+        "wall_ns": 510535166,
+        "sustained": false
+      },
+      {
+        "method": "thread-sleep",
+        "interval_ns": 10000,
+        "priority": {
+          "requested": "qos-user-interactive",
+          "applied": true,
+          "detail": "pthread_set_qos_class_self_np(user-interactive): ok",
+          "qos_readback": "user-interactive",
+          "time_constraint_readback": null
+        },
+        "error_ns": {
+          "n": 50000,
+          "min": 0,
+          "p50": 3916,
+          "p90": 4666,
+          "p99": 12000,
+          "max": 49250,
+          "mean": 4026.56482,
+          "stddev": 1493.444448
+        },
+        "achieved_interval_ns": {
+          "n": 50000,
+          "min": 41,
+          "p50": 10375,
+          "p90": 10833,
+          "p99": 18666,
+          "max": 59250,
+          "mean": 10190.41516,
+          "stddev": 1812.589074
+        },
+        "reanchors": 661,
+        "late_fraction": 0.99996,
+        "cpu_fraction": 0.14778,
+        "wall_ns": 509541083,
+        "sustained": false
+      },
+      {
+        "method": "thread-sleep",
+        "interval_ns": 10000,
+        "priority": {
+          "requested": "time-constraint",
+          "applied": false,
+          "detail": "thread_policy_set(TIME_CONSTRAINT, period=240 computation=120 constraint=240 ticks): (os/kern) invalid argument (4)",
+          "qos_readback": "default",
+          "time_constraint_readback": null
+        },
+        "error_ns": {
+          "n": 50000,
+          "min": 1458,
+          "p50": 3916,
+          "p90": 4666,
+          "p99": 11875,
+          "max": 53666,
+          "mean": 4000.38116,
+          "stddev": 1390.084696
+        },
+        "achieved_interval_ns": {
+          "n": 50000,
+          "min": 1958,
+          "p50": 10333,
+          "p90": 10791,
+          "p99": 18625,
+          "max": 53791,
+          "mean": 10169.09872,
+          "stddev": 1704.568168
+        },
+        "reanchors": 616,
+        "late_fraction": 1,
+        "cpu_fraction": 0.145708,
+        "wall_ns": 508475708,
+        "sustained": false
+      },
+      {
+        "method": "nanosleep",
+        "interval_ns": 10000,
+        "priority": {
+          "requested": "default",
+          "applied": true,
+          "detail": "left at thread default",
+          "qos_readback": "default",
+          "time_constraint_readback": null
+        },
+        "error_ns": {
+          "n": 50000,
+          "min": 0,
+          "p50": 3333,
+          "p90": 4291,
+          "p99": 11208,
+          "max": 56166,
+          "mean": 3530.95394,
+          "stddev": 1480.92627
+        },
+        "achieved_interval_ns": {
+          "n": 50000,
+          "min": 41,
+          "p50": 10291,
+          "p90": 10791,
+          "p99": 18625,
+          "max": 64125,
+          "mean": 10162.10612,
+          "stddev": 1747.046444
+        },
+        "reanchors": 577,
+        "late_fraction": 0.99998,
+        "cpu_fraction": 0.103157,
+        "wall_ns": 508124208,
+        "sustained": false
+      },
+      {
+        "method": "nanosleep",
+        "interval_ns": 10000,
+        "priority": {
+          "requested": "qos-user-interactive",
+          "applied": true,
+          "detail": "pthread_set_qos_class_self_np(user-interactive): ok",
+          "qos_readback": "user-interactive",
+          "time_constraint_readback": null
+        },
+        "error_ns": {
+          "n": 50000,
+          "min": 0,
+          "p50": 3333,
+          "p90": 4208,
+          "p99": 12000,
+          "max": 43625,
+          "mean": 3524.008,
+          "stddev": 1543.83974
+        },
+        "achieved_interval_ns": {
+          "n": 50000,
+          "min": 41,
+          "p50": 10375,
+          "p90": 10791,
+          "p99": 18666,
+          "max": 47250,
+          "mean": 10187.28052,
+          "stddev": 1805.409191
+        },
+        "reanchors": 660,
+        "late_fraction": 0.99998,
+        "cpu_fraction": 0.1033,
+        "wall_ns": 509383625,
+        "sustained": false
+      },
+      {
+        "method": "nanosleep",
+        "interval_ns": 10000,
+        "priority": {
+          "requested": "time-constraint",
+          "applied": false,
+          "detail": "thread_policy_set(TIME_CONSTRAINT, period=240 computation=120 constraint=240 ticks): (os/kern) invalid argument (4)",
+          "qos_readback": "default",
+          "time_constraint_readback": null
+        },
+        "error_ns": {
+          "n": 50000,
+          "min": 83,
+          "p50": 3333,
+          "p90": 4250,
+          "p99": 9541,
+          "max": 81833,
+          "mean": 3529.48374,
+          "stddev": 1359.988555
+        },
+        "achieved_interval_ns": {
+          "n": 50000,
+          "min": 125,
+          "p50": 10250,
+          "p90": 10833,
+          "p99": 16500,
+          "max": 81958,
+          "mean": 10132.80826,
+          "stddev": 1619.401748
+        },
+        "reanchors": 483,
+        "late_fraction": 1,
+        "cpu_fraction": 0.103365,
+        "wall_ns": 506659791,
+        "sustained": false
+      },
+      {
+        "method": "mach-wait-until",
+        "interval_ns": 10000,
+        "priority": {
+          "requested": "default",
+          "applied": true,
+          "detail": "left at thread default",
+          "qos_readback": "default",
+          "time_constraint_readback": null
+        },
+        "error_ns": {
+          "n": 50000,
+          "min": 0,
+          "p50": 3333,
+          "p90": 4166,
+          "p99": 8625,
+          "max": 58333,
+          "mean": 3506.43256,
+          "stddev": 1326.564836
+        },
+        "achieved_interval_ns": {
+          "n": 50000,
+          "min": 41,
+          "p50": 10208,
+          "p90": 10875,
+          "p99": 15458,
+          "max": 64833,
+          "mean": 10114.75288,
+          "stddev": 1575.247567
+        },
+        "reanchors": 380,
+        "late_fraction": 0.99998,
+        "cpu_fraction": 0.098883,
+        "wall_ns": 505757833,
+        "sustained": false
+      },
+      {
+        "method": "mach-wait-until",
+        "interval_ns": 10000,
+        "priority": {
+          "requested": "qos-user-interactive",
+          "applied": true,
+          "detail": "pthread_set_qos_class_self_np(user-interactive): ok",
+          "qos_readback": "user-interactive",
+          "time_constraint_readback": null
+        },
+        "error_ns": {
+          "n": 50000,
+          "min": 0,
+          "p50": 3333,
+          "p90": 4083,
+          "p99": 13333,
+          "max": 53000,
+          "mean": 3451.07328,
+          "stddev": 1622.959357
+        },
+        "achieved_interval_ns": {
+          "n": 50000,
+          "min": 83,
+          "p50": 10333,
+          "p90": 10791,
+          "p99": 20000,
+          "max": 63000,
+          "mean": 10195.00064,
+          "stddev": 1836.645282
+        },
+        "reanchors": 631,
+        "late_fraction": 0.99998,
+        "cpu_fraction": 0.099591,
+        "wall_ns": 509770166,
+        "sustained": false
+      },
+      {
+        "method": "mach-wait-until",
+        "interval_ns": 10000,
+        "priority": {
+          "requested": "time-constraint",
+          "applied": false,
+          "detail": "thread_policy_set(TIME_CONSTRAINT, period=240 computation=120 constraint=240 ticks): (os/kern) invalid argument (4)",
+          "qos_readback": "default",
+          "time_constraint_readback": null
+        },
+        "error_ns": {
+          "n": 50000,
+          "min": 0,
+          "p50": 3333,
+          "p90": 4250,
+          "p99": 9875,
+          "max": 4133958,
+          "mean": 3714.34266,
+          "stddev": 18706.298547
+        },
+        "achieved_interval_ns": {
+          "n": 50000,
+          "min": 83,
+          "p50": 10166,
+          "p90": 10916,
+          "p99": 16583,
+          "max": 4143958,
+          "mean": 10257.34316,
+          "stddev": 18747.157195
+        },
+        "reanchors": 483,
+        "late_fraction": 0.99988,
+        "cpu_fraction": 0.097027,
+        "wall_ns": 512885625,
+        "sustained": false
+      },
+      {
+        "method": "spin-hybrid",
+        "interval_ns": 10000,
+        "priority": {
+          "requested": "default",
+          "applied": true,
+          "detail": "left at thread default",
+          "qos_readback": "default",
+          "time_constraint_readback": null
+        },
+        "error_ns": {
+          "n": 50000,
+          "min": 0,
+          "p50": 0,
+          "p90": 0,
+          "p99": 41,
+          "max": 49916,
+          "mean": 73.57864,
+          "stddev": 1073.788013
+        },
+        "achieved_interval_ns": {
+          "n": 50000,
+          "min": 41,
+          "p50": 10000,
+          "p90": 10000,
+          "p99": 10041,
+          "max": 59916,
+          "mean": 10051.841,
+          "stddev": 1137.873548
+        },
+        "reanchors": 155,
+        "late_fraction": 0.0114,
+        "cpu_fraction": 0.999038,
+        "wall_ns": 502592125,
+        "sustained": false
+      },
+      {
+        "method": "spin-hybrid",
+        "interval_ns": 10000,
+        "priority": {
+          "requested": "qos-user-interactive",
+          "applied": true,
+          "detail": "pthread_set_qos_class_self_np(user-interactive): ok",
+          "qos_readback": "user-interactive",
+          "time_constraint_readback": null
+        },
+        "error_ns": {
+          "n": 50000,
+          "min": 0,
+          "p50": 0,
+          "p90": 0,
+          "p99": 41,
+          "max": 52416,
+          "mean": 70.73526,
+          "stddev": 1023.060681
+        },
+        "achieved_interval_ns": {
+          "n": 50000,
+          "min": 41,
+          "p50": 10000,
+          "p90": 10000,
+          "p99": 10041,
+          "max": 62416,
+          "mean": 10051.72744,
+          "stddev": 1083.379069
+        },
+        "reanchors": 163,
+        "late_fraction": 0.01122,
+        "cpu_fraction": 0.999354,
+        "wall_ns": 502586500,
+        "sustained": false
+      },
+      {
+        "method": "spin-hybrid",
+        "interval_ns": 10000,
+        "priority": {
+          "requested": "time-constraint",
+          "applied": false,
+          "detail": "thread_policy_set(TIME_CONSTRAINT, period=240 computation=120 constraint=240 ticks): (os/kern) invalid argument (4)",
+          "qos_readback": "default",
+          "time_constraint_readback": null
+        },
+        "error_ns": {
+          "n": 50000,
+          "min": 0,
+          "p50": 0,
+          "p90": 0,
+          "p99": 41,
+          "max": 50125,
+          "mean": 65.70276,
+          "stddev": 1012.549914
+        },
+        "achieved_interval_ns": {
+          "n": 50000,
+          "min": 41,
+          "p50": 10000,
+          "p90": 10000,
+          "p99": 10041,
+          "max": 60125,
+          "mean": 10047.35824,
+          "stddev": 1066.294513
+        },
+        "reanchors": 146,
+        "late_fraction": 0.01086,
+        "cpu_fraction": 0.999358,
+        "wall_ns": 502368041,
+        "sustained": false
+      },
+      {
+        "method": "spin",
+        "interval_ns": 10000,
+        "priority": {
+          "requested": "default",
+          "applied": true,
+          "detail": "left at thread default",
+          "qos_readback": "default",
+          "time_constraint_readback": null
+        },
+        "error_ns": {
+          "n": 50000,
+          "min": 0,
+          "p50": 0,
+          "p90": 0,
+          "p99": 4541,
+          "max": 1572583,
+          "mean": 192.64484,
+          "stddev": 7793.334859
+        },
+        "achieved_interval_ns": {
+          "n": 50000,
+          "min": 125,
+          "p50": 10000,
+          "p90": 10000,
+          "p99": 14125,
+          "max": 1582583,
+          "mean": 10151.78126,
+          "stddev": 7808.680463
+        },
+        "reanchors": 270,
+        "late_fraction": 0.01968,
+        "cpu_fraction": 0.988258,
+        "wall_ns": 507589375,
+        "sustained": false
+      },
+      {
+        "method": "spin",
+        "interval_ns": 10000,
+        "priority": {
+          "requested": "qos-user-interactive",
+          "applied": true,
+          "detail": "pthread_set_qos_class_self_np(user-interactive): ok",
+          "qos_readback": "user-interactive",
+          "time_constraint_readback": null
+        },
+        "error_ns": {
+          "n": 50000,
+          "min": 0,
+          "p50": 0,
+          "p90": 0,
+          "p99": 2750,
+          "max": 357666,
+          "mean": 124.14378,
+          "stddev": 2197.75351
+        },
+        "achieved_interval_ns": {
+          "n": 50000,
+          "min": 83,
+          "p50": 10000,
+          "p90": 10000,
+          "p99": 12416,
+          "max": 367666,
+          "mean": 10081.79488,
+          "stddev": 2243.910541
+        },
+        "reanchors": 198,
+        "late_fraction": 0.02064,
+        "cpu_fraction": 0.991545,
+        "wall_ns": 504086666,
+        "sustained": false
+      },
+      {
+        "method": "spin",
+        "interval_ns": 10000,
+        "priority": {
+          "requested": "time-constraint",
+          "applied": false,
+          "detail": "thread_policy_set(TIME_CONSTRAINT, period=240 computation=120 constraint=240 ticks): (os/kern) invalid argument (4)",
+          "qos_readback": "default",
+          "time_constraint_readback": null
+        },
+        "error_ns": {
+          "n": 50000,
+          "min": 0,
+          "p50": 0,
+          "p90": 0,
+          "p99": 83,
+          "max": 791708,
+          "mean": 93.5209,
+          "stddev": 3726.723604
+        },
+        "achieved_interval_ns": {
+          "n": 50000,
+          "min": 41,
+          "p50": 10000,
+          "p90": 10000,
+          "p99": 10041,
+          "max": 801583,
+          "mean": 10064.55424,
+          "stddev": 3745.514555
+        },
+        "reanchors": 125,
+        "late_fraction": 0.01388,
+        "cpu_fraction": 0.993051,
+        "wall_ns": 503227875,
+        "sustained": false
+      },
+      {
+        "method": "thread-sleep",
+        "interval_ns": 100000,
+        "priority": {
+          "requested": "default",
+          "applied": true,
+          "detail": "left at thread default",
+          "qos_readback": "default",
+          "time_constraint_readback": null
+        },
+        "error_ns": {
+          "n": 50000,
+          "min": 4208,
+          "p50": 23333,
+          "p90": 25250,
+          "p99": 30541,
+          "max": 1508791,
+          "mean": 23758.10276,
+          "stddev": 7357.755573
+        },
+        "achieved_interval_ns": {
+          "n": 50000,
+          "min": 6208,
+          "p50": 100000,
+          "p90": 102125,
+          "p99": 107125,
+          "max": 1608791,
+          "mean": 100059.86576,
+          "stddev": 7765.026599
+        },
+        "reanchors": 10,
+        "late_fraction": 1,
+        "cpu_fraction": 0.029868,
+        "wall_ns": 5003009083,
+        "sustained": false
+      },
+      {
+        "method": "thread-sleep",
+        "interval_ns": 100000,
+        "priority": {
+          "requested": "qos-user-interactive",
+          "applied": true,
+          "detail": "pthread_set_qos_class_self_np(user-interactive): ok",
+          "qos_readback": "user-interactive",
+          "time_constraint_readback": null
+        },
+        "error_ns": {
+          "n": 50000,
+          "min": 416,
+          "p50": 23250,
+          "p90": 26083,
+          "p99": 35333,
+          "max": 529583,
+          "mean": 24020.54492,
+          "stddev": 7221.014659
+        },
+        "achieved_interval_ns": {
+          "n": 50000,
+          "min": 875,
+          "p50": 100000,
+          "p90": 102500,
+          "p99": 112083,
+          "max": 573083,
+          "mean": 100179.99794,
+          "stddev": 7909.453495
+        },
+        "reanchors": 44,
+        "late_fraction": 1,
+        "cpu_fraction": 0.030028,
+        "wall_ns": 5009015916,
+        "sustained": false
+      },
+      {
+        "method": "thread-sleep",
+        "interval_ns": 100000,
+        "priority": {
+          "requested": "time-constraint",
+          "applied": true,
+          "detail": "thread_policy_set(TIME_CONSTRAINT, period=2400 computation=1200 constraint=2400 ticks): ok",
+          "qos_readback": "unspecified",
+          "time_constraint_readback": {
+            "period_ns": 100000,
+            "computation_ns": 50000,
+            "constraint_ns": 100000,
+            "preemptible": false
+          }
+        },
+        "error_ns": {
+          "n": 50000,
+          "min": 1208,
+          "p50": 4000,
+          "p90": 5916,
+          "p99": 10125,
+          "max": 46000,
+          "mean": 4418.43596,
+          "stddev": 1707.345217
+        },
+        "achieved_interval_ns": {
+          "n": 50000,
+          "min": 59041,
+          "p50": 100000,
+          "p90": 101708,
+          "p99": 105833,
+          "max": 142000,
+          "mean": 99999.67614,
+          "stddev": 2219.26107
+        },
+        "reanchors": 0,
+        "late_fraction": 1,
+        "cpu_fraction": 0.027857,
+        "wall_ns": 4999999708,
+        "sustained": true
+      },
+      {
+        "method": "nanosleep",
+        "interval_ns": 100000,
+        "priority": {
+          "requested": "default",
+          "applied": true,
+          "detail": "left at thread default",
+          "qos_readback": "default",
+          "time_constraint_readback": null
+        },
+        "error_ns": {
+          "n": 50000,
+          "min": 2625,
+          "p50": 22500,
+          "p90": 24875,
+          "p99": 31083,
+          "max": 9817708,
+          "mean": 23530.56066,
+          "stddev": 57101.421584
+        },
+        "achieved_interval_ns": {
+          "n": 50000,
+          "min": 17166,
+          "p50": 100000,
+          "p90": 102166,
+          "p99": 108541,
+          "max": 9917708,
+          "mean": 100542.32672,
+          "stddev": 57321.989346
+        },
+        "reanchors": 24,
+        "late_fraction": 1,
+        "cpu_fraction": 0.021262,
+        "wall_ns": 5027132375,
+        "sustained": false
+      },
+      {
+        "method": "nanosleep",
+        "interval_ns": 100000,
+        "priority": {
+          "requested": "qos-user-interactive",
+          "applied": true,
+          "detail": "pthread_set_qos_class_self_np(user-interactive): ok",
+          "qos_readback": "user-interactive",
+          "time_constraint_readback": null
+        },
+        "error_ns": {
+          "n": 50000,
+          "min": 1791,
+          "p50": 22875,
+          "p90": 24875,
+          "p99": 30958,
+          "max": 1607125,
+          "mean": 23307.43922,
+          "stddev": 8205.657019
+        },
+        "achieved_interval_ns": {
+          "n": 50000,
+          "min": 6000,
+          "p50": 100041,
+          "p90": 102083,
+          "p99": 108166,
+          "max": 1676541,
+          "mean": 100100.20006,
+          "stddev": 8639.860704
+        },
+        "reanchors": 23,
+        "late_fraction": 1,
+        "cpu_fraction": 0.021031,
+        "wall_ns": 5005026083,
+        "sustained": false
+      },
+      {
+        "method": "nanosleep",
+        "interval_ns": 100000,
+        "priority": {
+          "requested": "time-constraint",
+          "applied": true,
+          "detail": "thread_policy_set(TIME_CONSTRAINT, period=2400 computation=1200 constraint=2400 ticks): ok",
+          "qos_readback": "unspecified",
+          "time_constraint_readback": {
+            "period_ns": 100000,
+            "computation_ns": 50000,
+            "constraint_ns": 100000,
+            "preemptible": false
+          }
+        },
+        "error_ns": {
+          "n": 50000,
+          "min": 1250,
+          "p50": 2583,
+          "p90": 4666,
+          "p99": 9000,
+          "max": 39833,
+          "mean": 3151.90262,
+          "stddev": 1758.07491
+        },
+        "achieved_interval_ns": {
+          "n": 50000,
+          "min": 63583,
+          "p50": 100000,
+          "p90": 101708,
+          "p99": 105875,
+          "max": 137250,
+          "mean": 99999.66156,
+          "stddev": 2347.751972
+        },
+        "reanchors": 0,
+        "late_fraction": 1,
+        "cpu_fraction": 0.021502,
+        "wall_ns": 4999999208,
+        "sustained": true
+      },
+      {
+        "method": "mach-wait-until",
+        "interval_ns": 100000,
+        "priority": {
+          "requested": "default",
+          "applied": true,
+          "detail": "left at thread default",
+          "qos_readback": "default",
+          "time_constraint_readback": null
+        },
+        "error_ns": {
+          "n": 50000,
+          "min": 2416,
+          "p50": 22333,
+          "p90": 24708,
+          "p99": 28541,
+          "max": 4149250,
+          "mean": 22960.49198,
+          "stddev": 19377.020793
+        },
+        "achieved_interval_ns": {
+          "n": 50000,
+          "min": 6166,
+          "p50": 100000,
+          "p90": 102291,
+          "p99": 106458,
+          "max": 4226375,
+          "mean": 100156.33068,
+          "stddev": 19504.704539
+        },
+        "reanchors": 13,
+        "late_fraction": 1,
+        "cpu_fraction": 0.020022,
+        "wall_ns": 5007832458,
+        "sustained": false
+      },
+      {
+        "method": "mach-wait-until",
+        "interval_ns": 100000,
+        "priority": {
+          "requested": "qos-user-interactive",
+          "applied": true,
+          "detail": "pthread_set_qos_class_self_np(user-interactive): ok",
+          "qos_readback": "user-interactive",
+          "time_constraint_readback": null
+        },
+        "error_ns": {
+          "n": 50000,
+          "min": 8166,
+          "p50": 22083,
+          "p90": 24541,
+          "p99": 27750,
+          "max": 80166,
+          "mean": 22611.15834,
+          "stddev": 1657.122481
+        },
+        "achieved_interval_ns": {
+          "n": 50000,
+          "min": 50416,
+          "p50": 100000,
+          "p90": 102250,
+          "p99": 105416,
+          "max": 155541,
+          "mean": 99999.73654,
+          "stddev": 2306.554027
+        },
+        "reanchors": 0,
+        "late_fraction": 1,
+        "cpu_fraction": 0.020732,
+        "wall_ns": 4999999541,
+        "sustained": true
+      },
+      {
+        "method": "mach-wait-until",
+        "interval_ns": 100000,
+        "priority": {
+          "requested": "time-constraint",
+          "applied": true,
+          "detail": "thread_policy_set(TIME_CONSTRAINT, period=2400 computation=1200 constraint=2400 ticks): ok",
+          "qos_readback": "unspecified",
+          "time_constraint_readback": {
+            "period_ns": 100000,
+            "computation_ns": 50000,
+            "constraint_ns": 100000,
+            "preemptible": false
+          }
+        },
+        "error_ns": {
+          "n": 50000,
+          "min": 916,
+          "p50": 2458,
+          "p90": 4625,
+          "p99": 7583,
+          "max": 27458,
+          "mean": 2892.97202,
+          "stddev": 1528.906666
+        },
+        "achieved_interval_ns": {
+          "n": 50000,
+          "min": 75333,
+          "p50": 100000,
+          "p90": 101875,
+          "p99": 104916,
+          "max": 124166,
+          "mean": 99999.6048,
+          "stddev": 1957.155623
+        },
+        "reanchors": 0,
+        "late_fraction": 1,
+        "cpu_fraction": 0.020514,
+        "wall_ns": 4999996208,
+        "sustained": true
+      },
+      {
+        "method": "spin-hybrid",
+        "interval_ns": 100000,
+        "priority": {
+          "requested": "default",
+          "applied": true,
+          "detail": "left at thread default",
+          "qos_readback": "default",
+          "time_constraint_readback": null
+        },
+        "error_ns": {
+          "n": 50000,
+          "min": 0,
+          "p50": 0,
+          "p90": 0,
+          "p99": 0,
+          "max": 42625,
+          "mean": 44.34218,
+          "stddev": 822.266653
+        },
+        "achieved_interval_ns": {
+          "n": 50000,
+          "min": 57375,
+          "p50": 100000,
+          "p90": 100000,
+          "p99": 100000,
+          "max": 142625,
+          "mean": 99999.99352,
+          "stddev": 1159.878087
+        },
+        "reanchors": 0,
+        "late_fraction": 0.0087,
+        "cpu_fraction": 0.999794,
+        "wall_ns": 4999999791,
+        "sustained": true
+      },
+      {
+        "method": "spin-hybrid",
+        "interval_ns": 100000,
+        "priority": {
+          "requested": "qos-user-interactive",
+          "applied": true,
+          "detail": "pthread_set_qos_class_self_np(user-interactive): ok",
+          "qos_readback": "user-interactive",
+          "time_constraint_readback": null
+        },
+        "error_ns": {
+          "n": 50000,
+          "min": 0,
+          "p50": 0,
+          "p90": 0,
+          "p99": 0,
+          "max": 36333,
+          "mean": 41.38804,
+          "stddev": 768.971315
+        },
+        "achieved_interval_ns": {
+          "n": 50000,
+          "min": 63666,
+          "p50": 100000,
+          "p90": 100000,
+          "p99": 100000,
+          "max": 136333,
+          "mean": 99999.99364,
+          "stddev": 1078.472243
+        },
+        "reanchors": 0,
+        "late_fraction": 0.00816,
+        "cpu_fraction": 0.999772,
+        "wall_ns": 4999999833,
+        "sustained": true
+      },
+      {
+        "method": "spin-hybrid",
+        "interval_ns": 100000,
+        "priority": {
+          "requested": "time-constraint",
+          "applied": true,
+          "detail": "thread_policy_set(TIME_CONSTRAINT, period=2400 computation=1200 constraint=2400 ticks): ok",
+          "qos_readback": "unspecified",
+          "time_constraint_readback": {
+            "period_ns": 100000,
+            "computation_ns": 50000,
+            "constraint_ns": 100000,
+            "preemptible": false
+          }
+        },
+        "error_ns": {
+          "n": 50000,
+          "min": 0,
+          "p50": 41,
+          "p90": 83,
+          "p99": 21083,
+          "max": 11882375,
+          "mean": 2448.36206,
+          "stddev": 95418.883938
+        },
+        "achieved_interval_ns": {
+          "n": 50000,
+          "min": 458,
+          "p50": 100000,
+          "p90": 100041,
+          "p99": 119625,
+          "max": 11982333,
+          "mean": 101934.37406,
+          "stddev": 95499.844599
+        },
+        "reanchors": 122,
+        "late_fraction": 0.70306,
+        "cpu_fraction": 0.969377,
+        "wall_ns": 5096709083,
+        "sustained": false
+      },
+      {
+        "method": "spin",
+        "interval_ns": 100000,
+        "priority": {
+          "requested": "default",
+          "applied": true,
+          "detail": "left at thread default",
+          "qos_readback": "default",
+          "time_constraint_readback": null
+        },
+        "error_ns": {
+          "n": 50000,
+          "min": 0,
+          "p50": 0,
+          "p90": 0,
+          "p99": 41,
+          "max": 188875,
+          "mean": 53.83002,
+          "stddev": 1150.637449
+        },
+        "achieved_interval_ns": {
+          "n": 50000,
+          "min": 67791,
+          "p50": 100000,
+          "p90": 100000,
+          "p99": 100000,
+          "max": 288875,
+          "mean": 100003.77058,
+          "stddev": 1390.23249
+        },
+        "reanchors": 1,
+        "late_fraction": 0.01018,
+        "cpu_fraction": 0.999661,
+        "wall_ns": 5000184208,
+        "sustained": false
+      },
+      {
+        "method": "spin",
+        "interval_ns": 100000,
+        "priority": {
+          "requested": "qos-user-interactive",
+          "applied": true,
+          "detail": "pthread_set_qos_class_self_np(user-interactive): ok",
+          "qos_readback": "user-interactive",
+          "time_constraint_readback": null
+        },
+        "error_ns": {
+          "n": 50000,
+          "min": 0,
+          "p50": 0,
+          "p90": 0,
+          "p99": 0,
+          "max": 46083,
+          "mean": 45.99162,
+          "stddev": 810.157239
+        },
+        "achieved_interval_ns": {
+          "n": 50000,
+          "min": 53916,
+          "p50": 100000,
+          "p90": 100000,
+          "p99": 100000,
+          "max": 146083,
+          "mean": 99999.99268,
+          "stddev": 1135.268023
+        },
+        "reanchors": 0,
+        "late_fraction": 0.00954,
+        "cpu_fraction": 0.999738,
+        "wall_ns": 4999999625,
+        "sustained": true
+      },
+      {
+        "method": "spin",
+        "interval_ns": 100000,
+        "priority": {
+          "requested": "time-constraint",
+          "applied": true,
+          "detail": "thread_policy_set(TIME_CONSTRAINT, period=2400 computation=1200 constraint=2400 ticks): ok",
+          "qos_readback": "unspecified",
+          "time_constraint_readback": {
+            "period_ns": 100000,
+            "computation_ns": 50000,
+            "constraint_ns": 100000,
+            "preemptible": false
+          }
+        },
+        "error_ns": {
+          "n": 50000,
+          "min": 0,
+          "p50": 41,
+          "p90": 83,
+          "p99": 17750,
+          "max": 26354375,
+          "mean": 2300.26296,
+          "stddev": 130835.235918
+        },
+        "achieved_interval_ns": {
+          "n": 50000,
+          "min": 375,
+          "p50": 100000,
+          "p90": 100041,
+          "p99": 116916,
+          "max": 26454291,
+          "mean": 101824.6452,
+          "stddev": 130884.473792
+        },
+        "reanchors": 102,
+        "late_fraction": 0.7063,
+        "cpu_fraction": 0.971051,
+        "wall_ns": 5091240166,
+        "sustained": false
+      },
+      {
+        "method": "thread-sleep",
+        "interval_ns": 1000000,
+        "priority": {
+          "requested": "default",
+          "applied": true,
+          "detail": "left at thread default",
+          "qos_readback": "default",
+          "time_constraint_readback": null
+        },
+        "error_ns": {
+          "n": 5000,
+          "min": 16375,
+          "p50": 216375,
+          "p90": 230708,
+          "p99": 274375,
+          "max": 1210958,
+          "mean": 217589.1806,
+          "stddev": 37024.213166
+        },
+        "achieved_interval_ns": {
+          "n": 5000,
+          "min": 103833,
+          "p50": 1000291,
+          "p90": 1017416,
+          "p99": 1179875,
+          "max": 1978791,
+          "mean": 1000475.0304,
+          "stddev": 52165.333545
+        },
+        "reanchors": 2,
+        "late_fraction": 1,
+        "cpu_fraction": 0.016667,
+        "wall_ns": 5002373125,
+        "sustained": false
+      },
+      {
+        "method": "thread-sleep",
+        "interval_ns": 1000000,
+        "priority": {
+          "requested": "qos-user-interactive",
+          "applied": true,
+          "detail": "pthread_set_qos_class_self_np(user-interactive): ok",
+          "qos_readback": "user-interactive",
+          "time_constraint_readback": null
+        },
+        "error_ns": {
+          "n": 5000,
+          "min": 15916,
+          "p50": 216458,
+          "p90": 230375,
+          "p99": 288541,
+          "max": 2063041,
+          "mean": 219426.9726,
+          "stddev": 51902.803755
+        },
+        "achieved_interval_ns": {
+          "n": 5000,
+          "min": 550250,
+          "p50": 1000291,
+          "p90": 1017083,
+          "p99": 1170291,
+          "max": 2825625,
+          "mean": 1001669.311,
+          "stddev": 58762.118834
+        },
+        "reanchors": 6,
+        "late_fraction": 1,
+        "cpu_fraction": 0.016408,
+        "wall_ns": 5008345291,
+        "sustained": false
+      },
+      {
+        "method": "thread-sleep",
+        "interval_ns": 1000000,
+        "priority": {
+          "requested": "time-constraint",
+          "applied": true,
+          "detail": "thread_policy_set(TIME_CONSTRAINT, period=24000 computation=12000 constraint=24000 ticks): ok",
+          "qos_readback": "unspecified",
+          "time_constraint_readback": {
+            "period_ns": 1000000,
+            "computation_ns": 500000,
+            "constraint_ns": 1000000,
+            "preemptible": false
+          }
+        },
+        "error_ns": {
+          "n": 5000,
+          "min": 6833,
+          "p50": 18500,
+          "p90": 26125,
+          "p99": 45625,
+          "max": 70916,
+          "mean": 19353.3008,
+          "stddev": 6525.94907
+        },
+        "achieved_interval_ns": {
+          "n": 5000,
+          "min": 946750,
+          "p50": 999791,
+          "p90": 1007041,
+          "p99": 1025583,
+          "max": 1055458,
+          "mean": 999998.2886,
+          "stddev": 7810.362744
+        },
+        "reanchors": 0,
+        "late_fraction": 1,
+        "cpu_fraction": 0.016044,
+        "wall_ns": 4999990625,
+        "sustained": true
+      },
+      {
+        "method": "nanosleep",
+        "interval_ns": 1000000,
+        "priority": {
+          "requested": "default",
+          "applied": true,
+          "detail": "left at thread default",
+          "qos_readback": "default",
+          "time_constraint_readback": null
+        },
+        "error_ns": {
+          "n": 5000,
+          "min": 12416,
+          "p50": 211541,
+          "p90": 224083,
+          "p99": 261083,
+          "max": 1288541,
+          "mean": 210852.837,
+          "stddev": 35587.987245
+        },
+        "achieved_interval_ns": {
+          "n": 5000,
+          "min": 294416,
+          "p50": 1000083,
+          "p90": 1015958,
+          "p99": 1196750,
+          "max": 2075875,
+          "mean": 1000481.2394,
+          "stddev": 50020.314464
+        },
+        "reanchors": 2,
+        "late_fraction": 1,
+        "cpu_fraction": 0.010486,
+        "wall_ns": 5002405833,
+        "sustained": false
+      },
+      {
+        "method": "nanosleep",
+        "interval_ns": 1000000,
+        "priority": {
+          "requested": "qos-user-interactive",
+          "applied": true,
+          "detail": "pthread_set_qos_class_self_np(user-interactive): ok",
+          "qos_readback": "user-interactive",
+          "time_constraint_readback": null
+        },
+        "error_ns": {
+          "n": 5000,
+          "min": 10250,
+          "p50": 211833,
+          "p90": 225541,
+          "p99": 260458,
+          "max": 1322375,
+          "mean": 212083.078,
+          "stddev": 33259.693158
+        },
+        "achieved_interval_ns": {
+          "n": 5000,
+          "min": 167750,
+          "p50": 1000250,
+          "p90": 1016333,
+          "p99": 1205125,
+          "max": 2111541,
+          "mean": 1000266.8804,
+          "stddev": 49224.716398
+        },
+        "reanchors": 1,
+        "late_fraction": 1,
+        "cpu_fraction": 0.010752,
+        "wall_ns": 5001334291,
+        "sustained": false
+      },
+      {
+        "method": "nanosleep",
+        "interval_ns": 1000000,
+        "priority": {
+          "requested": "time-constraint",
+          "applied": true,
+          "detail": "thread_policy_set(TIME_CONSTRAINT, period=24000 computation=12000 constraint=24000 ticks): ok",
+          "qos_readback": "unspecified",
+          "time_constraint_readback": {
+            "period_ns": 1000000,
+            "computation_ns": 500000,
+            "constraint_ns": 1000000,
+            "preemptible": false
+          }
+        },
+        "error_ns": {
+          "n": 5000,
+          "min": 2958,
+          "p50": 12625,
+          "p90": 18166,
+          "p99": 28916,
+          "max": 65583,
+          "mean": 12782.6936,
+          "stddev": 5019.342467
+        },
+        "achieved_interval_ns": {
+          "n": 5000,
+          "min": 953750,
+          "p50": 999875,
+          "p90": 1006458,
+          "p99": 1017541,
+          "max": 1053791,
+          "mean": 999999.9056,
+          "stddev": 6110.609838
+        },
+        "reanchors": 0,
+        "late_fraction": 1,
+        "cpu_fraction": 0.009755,
+        "wall_ns": 4999999291,
+        "sustained": true
+      },
+      {
+        "method": "mach-wait-until",
+        "interval_ns": 1000000,
+        "priority": {
+          "requested": "default",
+          "applied": true,
+          "detail": "left at thread default",
+          "qos_readback": "default",
+          "time_constraint_readback": null
+        },
+        "error_ns": {
+          "n": 5000,
+          "min": 13541,
+          "p50": 209541,
+          "p90": 224666,
+          "p99": 345333,
+          "max": 5073958,
+          "mean": 214939.3802,
+          "stddev": 104591.811784
+        },
+        "achieved_interval_ns": {
+          "n": 5000,
+          "min": 71958,
+          "p50": 1000333,
+          "p90": 1019875,
+          "p99": 1241208,
+          "max": 5802958,
+          "mean": 1004282.3046,
+          "stddev": 116420.082456
+        },
+        "reanchors": 11,
+        "late_fraction": 1,
+        "cpu_fraction": 0.008779,
+        "wall_ns": 5021410000,
+        "sustained": false
+      },
+      {
+        "method": "mach-wait-until",
+        "interval_ns": 1000000,
+        "priority": {
+          "requested": "qos-user-interactive",
+          "applied": true,
+          "detail": "pthread_set_qos_class_self_np(user-interactive): ok",
+          "qos_readback": "user-interactive",
+          "time_constraint_readback": null
+        },
+        "error_ns": {
+          "n": 5000,
+          "min": 8708,
+          "p50": 209166,
+          "p90": 224166,
+          "p99": 320583,
+          "max": 18483541,
+          "mean": 214726.3864,
+          "stddev": 264702.666183
+        },
+        "achieved_interval_ns": {
+          "n": 5000,
+          "min": 419500,
+          "p50": 1000125,
+          "p90": 1021791,
+          "p99": 1202916,
+          "max": 19266625,
+          "mean": 1005071.588,
+          "stddev": 267810.678069
+        },
+        "reanchors": 5,
+        "late_fraction": 1,
+        "cpu_fraction": 0.00843,
+        "wall_ns": 5025355500,
+        "sustained": false
+      },
+      {
+        "method": "mach-wait-until",
+        "interval_ns": 1000000,
+        "priority": {
+          "requested": "time-constraint",
+          "applied": true,
+          "detail": "thread_policy_set(TIME_CONSTRAINT, period=24000 computation=12000 constraint=24000 ticks): ok",
+          "qos_readback": "unspecified",
+          "time_constraint_readback": {
+            "period_ns": 1000000,
+            "computation_ns": 500000,
+            "constraint_ns": 1000000,
+            "preemptible": false
+          }
+        },
+        "error_ns": {
+          "n": 5000,
+          "min": 2708,
+          "p50": 10583,
+          "p90": 16750,
+          "p99": 29416,
+          "max": 92250,
+          "mean": 11074.2078,
+          "stddev": 5213.887814
+        },
+        "achieved_interval_ns": {
+          "n": 5000,
+          "min": 928000,
+          "p50": 999875,
+          "p90": 1007041,
+          "p99": 1017916,
+          "max": 1085958,
+          "mean": 999998.742,
+          "stddev": 6534.396629
+        },
+        "reanchors": 0,
+        "late_fraction": 1,
+        "cpu_fraction": 0.008552,
+        "wall_ns": 4999993000,
+        "sustained": true
+      },
+      {
+        "method": "spin-hybrid",
+        "interval_ns": 1000000,
+        "priority": {
+          "requested": "default",
+          "applied": true,
+          "detail": "left at thread default",
+          "qos_readback": "default",
+          "time_constraint_readback": null
+        },
+        "error_ns": {
+          "n": 5000,
+          "min": 0,
+          "p50": 109000,
+          "p90": 124958,
+          "p99": 228958,
+          "max": 1971666,
+          "mean": 113751.2218,
+          "stddev": 67729.180747
+        },
+        "achieved_interval_ns": {
+          "n": 5000,
+          "min": 25250,
+          "p50": 1000166,
+          "p90": 1021208,
+          "p99": 1151833,
+          "max": 2971625,
+          "mean": 1002552.043,
+          "stddev": 78909.836212
+        },
+        "reanchors": 9,
+        "late_fraction": 0.9958,
+        "cpu_fraction": 0.008733,
+        "wall_ns": 5012759250,
+        "sustained": false
+      },
+      {
+        "method": "spin-hybrid",
+        "interval_ns": 1000000,
+        "priority": {
+          "requested": "qos-user-interactive",
+          "applied": true,
+          "detail": "pthread_set_qos_class_self_np(user-interactive): ok",
+          "qos_readback": "user-interactive",
+          "time_constraint_readback": null
+        },
+        "error_ns": {
+          "n": 5000,
+          "min": 0,
+          "p50": 108791,
+          "p90": 122875,
+          "p99": 227250,
+          "max": 3442375,
+          "mean": 112427.1556,
+          "stddev": 69434.100466
+        },
+        "achieved_interval_ns": {
+          "n": 5000,
+          "min": 144375,
+          "p50": 1000333,
+          "p90": 1020125,
+          "p99": 1146708,
+          "max": 4336458,
+          "mean": 1001295.5064,
+          "stddev": 83504.132859
+        },
+        "reanchors": 3,
+        "late_fraction": 0.9932,
+        "cpu_fraction": 0.008441,
+        "wall_ns": 5006477458,
+        "sustained": false
+      },
+      {
+        "method": "spin-hybrid",
+        "interval_ns": 1000000,
+        "priority": {
+          "requested": "time-constraint",
+          "applied": true,
+          "detail": "thread_policy_set(TIME_CONSTRAINT, period=24000 computation=12000 constraint=24000 ticks): ok",
+          "qos_readback": "unspecified",
+          "time_constraint_readback": {
+            "period_ns": 1000000,
+            "computation_ns": 500000,
+            "constraint_ns": 1000000,
+            "preemptible": false
+          }
+        },
+        "error_ns": {
+          "n": 5000,
+          "min": 0,
+          "p50": 41,
+          "p90": 83,
+          "p99": 125,
+          "max": 666,
+          "mean": 42.3888,
+          "stddev": 33.641314
+        },
+        "achieved_interval_ns": {
+          "n": 5000,
+          "min": 999333,
+          "p50": 1000000,
+          "p90": 1000041,
+          "p99": 1000083,
+          "max": 1000666,
+          "mean": 999999.7402,
+          "stddev": 40.324899
+        },
+        "reanchors": 0,
+        "late_fraction": 0.7398,
+        "cpu_fraction": 0.097325,
+        "wall_ns": 4999996916,
+        "sustained": true
+      },
+      {
+        "method": "spin",
+        "interval_ns": 1000000,
+        "priority": {
+          "requested": "default",
+          "applied": true,
+          "detail": "left at thread default",
+          "qos_readback": "default",
+          "time_constraint_readback": null
+        },
+        "error_ns": {
+          "n": 5000,
+          "min": 0,
+          "p50": 0,
+          "p90": 0,
+          "p99": 83,
+          "max": 58208,
+          "mean": 81.169,
+          "stddev": 1299.628472
+        },
+        "achieved_interval_ns": {
+          "n": 5000,
+          "min": 941791,
+          "p50": 1000000,
+          "p90": 1000000,
+          "p99": 1000041,
+          "max": 1058208,
+          "mean": 999999.9892,
+          "stddev": 1831.106566
+        },
+        "reanchors": 0,
+        "late_fraction": 0.0142,
+        "cpu_fraction": 0.997712,
+        "wall_ns": 4999995708,
+        "sustained": true
+      },
+      {
+        "method": "spin",
+        "interval_ns": 1000000,
+        "priority": {
+          "requested": "qos-user-interactive",
+          "applied": true,
+          "detail": "pthread_set_qos_class_self_np(user-interactive): ok",
+          "qos_readback": "user-interactive",
+          "time_constraint_readback": null
+        },
+        "error_ns": {
+          "n": 5000,
+          "min": 0,
+          "p50": 0,
+          "p90": 0,
+          "p99": 0,
+          "max": 39666,
+          "mean": 69.4204,
+          "stddev": 1279.27994
+        },
+        "achieved_interval_ns": {
+          "n": 5000,
+          "min": 960333,
+          "p50": 1000000,
+          "p90": 1000000,
+          "p99": 1000000,
+          "max": 1039666,
+          "mean": 999999.992,
+          "stddev": 1811.862829
+        },
+        "reanchors": 0,
+        "late_fraction": 0.01,
+        "cpu_fraction": 0.998637,
+        "wall_ns": 4999999083,
+        "sustained": true
+      },
+      {
+        "method": "spin",
+        "interval_ns": 1000000,
+        "priority": {
+          "requested": "time-constraint",
+          "applied": true,
+          "detail": "thread_policy_set(TIME_CONSTRAINT, period=24000 computation=12000 constraint=24000 ticks): ok",
+          "qos_readback": "unspecified",
+          "time_constraint_readback": {
+            "period_ns": 1000000,
+            "computation_ns": 500000,
+            "constraint_ns": 1000000,
+            "preemptible": false
+          }
+        },
+        "error_ns": {
+          "n": 5000,
+          "min": 0,
+          "p50": 41,
+          "p90": 83,
+          "p99": 106125,
+          "max": 7665208,
+          "mean": 10486.7652,
+          "stddev": 169889.940192
+        },
+        "achieved_interval_ns": {
+          "n": 5000,
+          "min": 128625,
+          "p50": 1000000,
+          "p90": 1000041,
+          "p99": 1090291,
+          "max": 8220375,
+          "mean": 1006991.7762,
+          "stddev": 166430.466509
+        },
+        "reanchors": 13,
+        "late_fraction": 0.6004,
+        "cpu_fraction": 0.964539,
+        "wall_ns": 5034960125,
+        "sustained": false
+      }
+    ]
+  }
+}
