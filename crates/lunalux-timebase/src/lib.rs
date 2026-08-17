@@ -27,6 +27,15 @@ use std::time::Duration;
 
 mod sys;
 
+/// The manual-advance test clock timebase-trait.md rule 4 promises. Behind
+/// the `mock` feature so production builds don't ship test scaffolding;
+/// always compiled for this crate's own tests.
+#[cfg(any(feature = "mock", test))]
+pub mod mock;
+
+#[cfg(any(feature = "mock", test))]
+pub use mock::MockTimeBase;
+
 /// Nanoseconds in the shared media timebase.
 ///
 /// TAI-like when PTP-locked; arbitrary-but-monotonic when free-running.

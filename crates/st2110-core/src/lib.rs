@@ -6,7 +6,9 @@
 //! codec, YCbCr 4:2:2 10-bit pgroups) land with task brief M1-01.
 
 pub mod convert;
+pub mod format;
 pub mod pgroup;
+pub mod reassemble;
 pub mod rtp;
 pub mod scanline;
 pub mod srd;
