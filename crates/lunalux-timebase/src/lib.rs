@@ -17,8 +17,8 @@
 //! step inside a 31 s window on an ordinary, unremarkable machine. See
 //! `../lunalux-meta/research/01-macos-clocks-and-timers.md` (finding 1) for
 //! the measurements. `SystemTimeBase` instead reads `mach_absolute_time`
-//! directly, scaled by `mach_timebase_info` ([`sys::darwin`]); on Linux it
-//! reads `CLOCK_MONOTONIC_RAW` ([`sys::linux`]), the matching
+//! directly, scaled by `mach_timebase_info` (`sys::darwin`); on Linux it
+//! reads `CLOCK_MONOTONIC_RAW` (`sys::linux`), the matching
 //! no-frequency-correction clock. **This is the only place in the workspace
 //! that may read an OS clock API** — every other crate consumes
 //! [`TimeBase`].
@@ -67,9 +67,9 @@ pub trait TimeBase: Send + Sync {
 ///
 /// Epoch is process-start. Quality honestly reports `FreeRunning` — this is
 /// the M0/M1 backend and the permanent fallback on every platform. Reads
-/// the raw hardware counter directly ([`sys`]) rather than going through
-/// `std::time::Instant` — see the crate-level docs for why that distinction
-/// matters on Darwin.
+/// the raw hardware counter directly (the crate-private `sys` module)
+/// rather than going through `std::time::Instant` — see the crate-level
+/// docs for why that distinction matters on Darwin.
 pub struct SystemTimeBase {
     origin_ns: u64,
 }
