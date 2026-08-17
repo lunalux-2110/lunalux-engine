@@ -8,3 +8,13 @@ repository.workspace = true
 authors.workspace = true
 
 [dependencies]
+
+# TB-01: the Linux raw-clock backend (`clock_gettime(CLOCK_MONOTONIC_RAW)`)
+# is FFI-only — no std equivalent exposes a specific clock id. Darwin's
+# backend needs no such dependency: `mach_absolute_time` and
+# `mach_timebase_info` are declared directly (see sys/darwin.rs), following
+# lunalux-timelab's precedent that libc deprecated its `mach_*` surface.
+# libc is already justified workspace-wide (lunalux-net, M2-01) — MIT OR
+# Apache-2.0, rust-lang-org maintained.
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = { workspace = true }
