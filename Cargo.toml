@@ -9,6 +9,7 @@ members = [
     "crates/lunalux-nmos",
     "tools/lunalux-probe",
     "tools/lunalux-pattern",
+    "tools/lunalux-timelab",
 ]
 
 [workspace.package]

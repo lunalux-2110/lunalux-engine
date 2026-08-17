@@ -501,6 +501,14 @@ name = "lunalux-timebase"
 version = "0.0.1"
 
 [[package]]
+name = "lunalux-timelab"
+version = "0.0.1"
+dependencies = [
+ "clap",
+ "libc",
+]
+
+[[package]]
 name = "memchr"
 version = "2.8.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"

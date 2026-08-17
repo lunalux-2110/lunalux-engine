@@ -1,0 +1,338 @@
+{
+  "tool": "lunalux-timelab",
+  "tool_version": "0.0.1",
+  "command": "clocks",
+  "started_utc": "2026-08-17T00:16:57Z",
+  "machine": {
+    "model": "Mac14,2",
+    "slug": "mac14-2",
+    "cpu": "Apple M2",
+    "arch": "aarch64",
+    "logical_cpus": 8,
+    "performance_cpus": 4,
+    "efficiency_cpus": 4,
+    "memory_bytes": 25769803776,
+    "os_product_version": "26.6",
+    "kernel_version": "25.6.0",
+    "load_average": [
+      2.932617,
+      2.812988,
+      2.731445
+    ],
+    "power_source": "AC Power",
+    "low_power_mode": false
+  },
+  "config": {
+    "reads": 1000000,
+    "batch": 1000,
+    "warmup_batches": 50,
+    "resolution_reads": 200000,
+    "drift_secs": 30,
+    "drift_samples": 301
+  },
+  "results": {
+    "mach_timebase": {
+      "numer": 125,
+      "denom": 3,
+      "ns_per_tick": 41.666667
+    },
+    "clocks": [
+      {
+        "name": "mach_absolute_time",
+        "api": "mach_absolute_time()",
+        "unit": "mach ticks",
+        "monotonic": true,
+        "nominal_resolution_ns": 41.666667,
+        "min_step_ns": 41,
+        "repeat_fraction": 0.744389,
+        "min_step_is_upper_bound": false,
+        "read_cost_ns": {
+          "n": 1000,
+          "min": 7.333,
+          "p50": 7.916,
+          "p90": 7.958,
+          "p99": 8,
+          "max": 9.75,
+          "mean": 7.698332,
+          "stddev": 0.267001
+        }
+      },
+      {
+        "name": "CLOCK_MONOTONIC",
+        "api": "clock_gettime(CLOCK_MONOTONIC)",
+        "unit": "ns",
+        "monotonic": true,
+        "nominal_resolution_ns": null,
+        "min_step_ns": 1000,
+        "repeat_fraction": 0.971315,
+        "min_step_is_upper_bound": false,
+        "read_cost_ns": {
+          "n": 1000,
+          "min": 21.208,
+          "p50": 22.791,
+          "p90": 25,
+          "p99": 25.875,
+          "max": 47.416,
+          "mean": 23.121168,
+          "stddev": 1.717516
+        }
+      },
+      {
+        "name": "CLOCK_MONOTONIC_RAW",
+        "api": "clock_gettime(CLOCK_MONOTONIC_RAW)",
+        "unit": "ns",
+        "monotonic": true,
+        "nominal_resolution_ns": null,
+        "min_step_ns": 41,
+        "repeat_fraction": 0.550908,
+        "min_step_is_upper_bound": false,
+        "read_cost_ns": {
+          "n": 1000,
+          "min": 14.875,
+          "p50": 15.5,
+          "p90": 15.875,
+          "p99": 21.25,
+          "max": 44.458,
+          "mean": 15.697763,
+          "stddev": 1.532104
+        }
+      },
+      {
+        "name": "CLOCK_MONOTONIC_RAW/nsec_np",
+        "api": "clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW)",
+        "unit": "ns",
+        "monotonic": true,
+        "nominal_resolution_ns": null,
+        "min_step_ns": 41,
+        "repeat_fraction": 0.688908,
+        "min_step_is_upper_bound": false,
+        "read_cost_ns": {
+          "n": 1000,
+          "min": 9.375,
+          "p50": 9.416,
+          "p90": 9.958,
+          "p99": 13.791,
+          "max": 30.833,
+          "mean": 9.71172,
+          "stddev": 1.190769
+        }
+      },
+      {
+        "name": "CLOCK_UPTIME_RAW",
+        "api": "clock_gettime(CLOCK_UPTIME_RAW)",
+        "unit": "ns",
+        "monotonic": true,
+        "nominal_resolution_ns": null,
+        "min_step_ns": 41,
+        "repeat_fraction": 0.600288,
+        "min_step_is_upper_bound": false,
+        "read_cost_ns": {
+          "n": 1000,
+          "min": 14.791,
+          "p50": 14.875,
+          "p90": 15,
+          "p99": 20.291,
+          "max": 34.75,
+          "mean": 15.07499,
+          "stddev": 1.343892
+        }
+      },
+      {
+        "name": "CLOCK_REALTIME",
+        "api": "clock_gettime(CLOCK_REALTIME)",
+        "unit": "ns",
+        "monotonic": false,
+        "nominal_resolution_ns": null,
+        "min_step_ns": 1000,
+        "repeat_fraction": 0.98378,
+        "min_step_is_upper_bound": false,
+        "read_cost_ns": {
+          "n": 1000,
+          "min": 13.708,
+          "p50": 13.833,
+          "p90": 14.083,
+          "p99": 19.833,
+          "max": 50.125,
+          "mean": 14.169328,
+          "stddev": 1.851849
+        }
+      },
+      {
+        "name": "std::time::Instant",
+        "api": "Instant::now().duration_since(origin)",
+        "unit": "ns",
+        "monotonic": true,
+        "nominal_resolution_ns": null,
+        "min_step_ns": 41,
+        "repeat_fraction": 0.430322,
+        "min_step_is_upper_bound": false,
+        "read_cost_ns": {
+          "n": 1000,
+          "min": 21.291,
+          "p50": 21.583,
+          "p90": 21.916,
+          "p99": 30.333,
+          "max": 40.541,
+          "mean": 21.971286,
+          "stddev": 1.795572
+        }
+      }
+    ],
+    "drift": {
+      "reference": "mach_absolute_time",
+      "window_ns": 31071912584,
+      "samples": 301,
+      "per_clock": [
+        {
+          "name": "mach_absolute_time",
+          "elapsed_ns": 31071912584,
+          "ppm_vs_reference": 0,
+          "max_residual_ns": 0
+        },
+        {
+          "name": "CLOCK_MONOTONIC",
+          "elapsed_ns": 31060443000,
+          "ppm_vs_reference": -369.130287,
+          "max_residual_ns": 10085051.393536
+        },
+        {
+          "name": "CLOCK_MONOTONIC_RAW",
+          "elapsed_ns": 31071913833,
+          "ppm_vs_reference": 0.040197,
+          "max_residual_ns": 100684.585224
+        },
+        {
+          "name": "CLOCK_MONOTONIC_RAW/nsec_np",
+          "elapsed_ns": 31071914083,
+          "ppm_vs_reference": 0.048243,
+          "max_residual_ns": 103554.331661
+        },
+        {
+          "name": "CLOCK_UPTIME_RAW",
+          "elapsed_ns": 31071914125,
+          "ppm_vs_reference": 0.049595,
+          "max_residual_ns": 109309.505066
+        },
+        {
+          "name": "CLOCK_REALTIME",
+          "elapsed_ns": 31060444928,
+          "ppm_vs_reference": -369.068237,
+          "max_residual_ns": 10140422.782097
+        },
+        {
+          "name": "std::time::Instant",
+          "elapsed_ns": 31071914500,
+          "ppm_vs_reference": 0.061663,
+          "max_residual_ns": 123782.624729
+        }
+      ],
+      "pairwise_ppm": [
+        {
+          "a": "mach_absolute_time",
+          "b": "CLOCK_MONOTONIC",
+          "ppm": 369.266594
+        },
+        {
+          "a": "mach_absolute_time",
+          "b": "CLOCK_MONOTONIC_RAW",
+          "ppm": -0.040197
+        },
+        {
+          "a": "mach_absolute_time",
+          "b": "CLOCK_MONOTONIC_RAW/nsec_np",
+          "ppm": -0.048243
+        },
+        {
+          "a": "mach_absolute_time",
+          "b": "CLOCK_UPTIME_RAW",
+          "ppm": -0.049595
+        },
+        {
+          "a": "mach_absolute_time",
+          "b": "CLOCK_REALTIME",
+          "ppm": 369.204499
+        },
+        {
+          "a": "mach_absolute_time",
+          "b": "std::time::Instant",
+          "ppm": -0.061663
+        },
+        {
+          "a": "CLOCK_MONOTONIC",
+          "b": "CLOCK_MONOTONIC_RAW",
+          "ppm": -369.170469
+        },
+        {
+          "a": "CLOCK_MONOTONIC",
+          "b": "CLOCK_MONOTONIC_RAW/nsec_np",
+          "ppm": -369.178512
+        },
+        {
+          "a": "CLOCK_MONOTONIC",
+          "b": "CLOCK_UPTIME_RAW",
+          "ppm": -369.179863
+        },
+        {
+          "a": "CLOCK_MONOTONIC",
+          "b": "CLOCK_REALTIME",
+          "ppm": -0.062073
+        },
+        {
+          "a": "CLOCK_MONOTONIC",
+          "b": "std::time::Instant",
+          "ppm": -369.191927
+        },
+        {
+          "a": "CLOCK_MONOTONIC_RAW",
+          "b": "CLOCK_MONOTONIC_RAW/nsec_np",
+          "ppm": -0.008046
+        },
+        {
+          "a": "CLOCK_MONOTONIC_RAW",
+          "b": "CLOCK_UPTIME_RAW",
+          "ppm": -0.009398
+        },
+        {
+          "a": "CLOCK_MONOTONIC_RAW",
+          "b": "CLOCK_REALTIME",
+          "ppm": 369.244711
+        },
+        {
+          "a": "CLOCK_MONOTONIC_RAW",
+          "b": "std::time::Instant",
+          "ppm": -0.021466
+        },
+        {
+          "a": "CLOCK_MONOTONIC_RAW/nsec_np",
+          "b": "CLOCK_UPTIME_RAW",
+          "ppm": -0.001352
+        },
+        {
+          "a": "CLOCK_MONOTONIC_RAW/nsec_np",
+          "b": "CLOCK_REALTIME",
+          "ppm": 369.252759
+        },
+        {
+          "a": "CLOCK_MONOTONIC_RAW/nsec_np",
+          "b": "std::time::Instant",
+          "ppm": -0.01342
+        },
+        {
+          "a": "CLOCK_UPTIME_RAW",
+          "b": "CLOCK_REALTIME",
+          "ppm": 369.254112
+        },
+        {
+          "a": "CLOCK_UPTIME_RAW",
+          "b": "std::time::Instant",
+          "ppm": -0.012069
+        },
+        {
+          "a": "CLOCK_REALTIME",
+          "b": "std::time::Instant",
+          "ppm": -369.129878
+        }
+      ]
+    }
+  }
+}
