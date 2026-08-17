@@ -9,6 +9,9 @@
 //! - `timelab sleep` — wakeup error for four wait strategies across the
 //!   intervals a paced ST 2110 sender cares about, at several thread
 //!   priorities.
+//! - `timelab constraint-sweep` — which parameter of the Mach
+//!   time-constraint policy the grant floor binds on, and what a granted
+//!   small-budget reservation actually delivers.
 //! - `timelab socket-ts` — whether the kernel's UDP receive timestamp beats
 //!   a userspace clock read after `recvmsg`.
 //!
@@ -41,9 +44,13 @@ mod stats;
 #[cfg(target_os = "macos")]
 mod cmd_clocks;
 #[cfg(target_os = "macos")]
+mod cmd_constraint;
+#[cfg(target_os = "macos")]
 mod cmd_sleep;
 #[cfg(target_os = "macos")]
 mod cmd_socket_ts;
+#[cfg(target_os = "macos")]
+mod pacing;
 #[cfg(target_os = "macos")]
 mod sys;
 
@@ -108,6 +115,55 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// Which parameter the Mach time-constraint grant floor binds on.
+    ConstraintSweep {
+        /// Grid `period` values, nanoseconds.
+        #[arg(long, value_delimiter = ',', default_values_t = [3_704u64, 10_000, 25_000, 50_000, 100_000, 250_000, 1_000_000, 10_000_000])]
+        period_ns: Vec<u64>,
+        /// Grid `computation` values, nanoseconds — swept independently of
+        /// the period, which is the whole point of this subcommand.
+        #[arg(long, value_delimiter = ',', default_values_t = [1_000u64, 5_000, 10_000, 25_000, 50_000, 100_000, 500_000])]
+        computation_ns: Vec<u64>,
+        /// What to put in `constraint` for each grid cell.
+        #[arg(long, value_delimiter = ',', value_enum, default_values_t = ConstraintModeArg::value_variants().to_vec())]
+        constraint_mode: Vec<ConstraintModeArg>,
+        /// Whether to map the grid with `preemptible` set, clear, or both.
+        #[arg(long, value_enum, default_value_t = PreemptibleArg::Both)]
+        preemptible: PreemptibleArg,
+        /// Periods the pacing phase measures. The two below TR-01's 100 us
+        /// floor are there to be measured whenever the kernel grants them.
+        #[arg(long, value_delimiter = ',', default_values_t = [25_000u64, 50_000, 100_000, 200_000, 500_000, 1_000_000])]
+        pace_period_ns: Vec<u64>,
+        /// Computation budgets the pacing phase declares.
+        #[arg(long, value_delimiter = ',', default_values_t = [10_000u64, 25_000, 50_000, 100_000])]
+        pace_computation_ns: Vec<u64>,
+        /// Fractions of the declared budget the paced thread spends. Values
+        /// above 1.0 overrun it deliberately.
+        #[arg(long, value_delimiter = ',', default_values_t = [0.1f64, 0.5, 1.5])]
+        budget_use: Vec<f64>,
+        /// Skip the pure-spin control row (a thread that never sleeps) on
+        /// each granted reservation.
+        #[arg(long)]
+        no_spin_control: bool,
+        /// Recorded wakeups per pacing run, before the time cap.
+        #[arg(long, default_value_t = 50_000)]
+        samples: usize,
+        /// Wakeups discarded before recording starts.
+        #[arg(long, default_value_t = 200)]
+        warmup: usize,
+        /// Ceiling on one pacing run's wall time.
+        #[arg(long, default_value_t = 2.0)]
+        max_run_secs: f64,
+        /// Bisection stops when the bracket is this narrow; 0 means one
+        /// mach tick.
+        #[arg(long, default_value_t = 0)]
+        bisect_tolerance_ns: u64,
+        /// Map grants and boundaries only — skip the pacing phase.
+        #[arg(long)]
+        no_pacing: bool,
+        #[arg(long)]
+        json: bool,
+    },
     /// Kernel UDP receive timestamps vs a post-recvmsg clock read.
     SocketTs {
         /// Recorded packets per pass.
@@ -152,6 +208,34 @@ enum PriorityArg {
     Default,
     QosUserInteractive,
     TimeConstraint,
+}
+
+/// What a grid cell puts in the policy's `constraint` field, as CLI values.
+#[derive(Debug, Copy, Clone, PartialEq, Eq, ValueEnum)]
+enum ConstraintModeArg {
+    Computation,
+    HalfPeriod,
+    Period,
+    TwicePeriod,
+}
+
+/// Which values of the policy's `preemptible` flag to map.
+#[derive(Debug, Copy, Clone, PartialEq, Eq, ValueEnum)]
+enum PreemptibleArg {
+    No,
+    Yes,
+    Both,
+}
+
+#[cfg(target_os = "macos")]
+impl PreemptibleArg {
+    fn values(self) -> Vec<bool> {
+        match self {
+            PreemptibleArg::No => vec![false],
+            PreemptibleArg::Yes => vec![true],
+            PreemptibleArg::Both => vec![false, true],
+        }
+    }
 }
 
 fn main() -> ExitCode {
@@ -229,6 +313,51 @@ fn run(command: Command) -> Result<(), String> {
             );
             Ok(())
         }
+        Command::ConstraintSweep {
+            period_ns,
+            computation_ns,
+            constraint_mode,
+            preemptible,
+            pace_period_ns,
+            pace_computation_ns,
+            budget_use,
+            no_spin_control,
+            samples,
+            warmup,
+            max_run_secs,
+            bisect_tolerance_ns,
+            no_pacing,
+            json,
+        } => {
+            let cfg = cmd_constraint::Config {
+                periods_ns: period_ns,
+                computations_ns: computation_ns,
+                constraint_modes: constraint_mode
+                    .into_iter()
+                    .map(ConstraintModeArg::into_mode)
+                    .collect(),
+                preemptible: preemptible.values(),
+                pace_periods_ns: pace_period_ns,
+                pace_computations_ns: pace_computation_ns,
+                budget_use,
+                spin_control: !no_spin_control,
+                samples,
+                warmup,
+                max_run_secs,
+                bisect_tolerance_ns,
+                run_pacing: !no_pacing,
+            };
+            let report = cmd_constraint::run(&cfg);
+            emit(
+                "constraint-sweep",
+                &machine,
+                cfg.to_json(),
+                cmd_constraint::to_json(&report),
+                cmd_constraint::render_text(&report),
+                json,
+            );
+            Ok(())
+        }
         Command::SocketTs {
             packets,
             warmup,
@@ -300,6 +429,19 @@ impl MethodArg {
             MethodArg::MachWaitUntil => cmd_sleep::Method::MachWaitUntil,
             MethodArg::SpinHybrid => cmd_sleep::Method::SpinHybrid,
             MethodArg::Spin => cmd_sleep::Method::Spin,
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl ConstraintModeArg {
+    fn into_mode(self) -> cmd_constraint::ConstraintMode {
+        use cmd_constraint::ConstraintMode;
+        match self {
+            ConstraintModeArg::Computation => ConstraintMode::EqComputation,
+            ConstraintModeArg::HalfPeriod => ConstraintMode::HalfPeriod,
+            ConstraintModeArg::Period => ConstraintMode::EqPeriod,
+            ConstraintModeArg::TwicePeriod => ConstraintMode::TwicePeriod,
         }
     }
 }

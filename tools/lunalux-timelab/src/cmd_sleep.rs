@@ -1,49 +1,21 @@
 //! `timelab sleep` — can a userspace macOS thread hold a packet cadence?
 //!
-//! Each run paces a thread to an absolute deadline schedule and records
-//! where it actually woke up. The schedule, exactly:
+//! Each run paces a thread to the absolute deadline schedule documented in
+//! [`crate::pacing`] and records where it actually woke up, for every
+//! combination of wait strategy, target interval and thread priority.
 //!
-//! ```text
-//!   deadline = now + interval
-//!   loop {
-//!       wait_until(deadline)
-//!       actual = now()
-//!       record(actual - deadline)          <- "error"
-//!       deadline += interval
-//!       if deadline <= actual {            <- could not keep up
-//!           reanchors += 1
-//!           deadline = actual + interval
-//!       }
-//!   }
-//! ```
-//!
-//! Absolute deadlines, not repeated relative sleeps, because that is what a
-//! paced sender does: a relative sleep accumulates every wakeup's overshoot
-//! into permanent lateness. The re-anchor keeps `error` a measure of *one
-//! wait's* precision even when the method cannot sustain the rate; how
-//! often it fires (`reanchors`) is the separate, blunter answer to "can
-//! this method hold the cadence at all", and `achieved_interval` says what
-//! rate it managed instead.
-//!
-//! CPU consumption is reported alongside, because "holds a 3.7 us cadence"
-//! and "holds a 3.7 us cadence while burning a whole core" are different
-//! engineering answers.
-//!
-//! macOS APIs consulted: `nanosleep(2)`, `mach_wait_until(2)` (the only
-//! absolute-deadline wait on this platform), `clock_gettime(2)` with
-//! `CLOCK_THREAD_CPUTIME_ID`, plus the priority APIs documented in
-//! [`crate::sys::priority`]. `std::thread::sleep` is included because it is
-//! what engine code would reach for by default.
+//! The wait strategies and the loop itself live in [`crate::pacing`]; the
+//! priority APIs in [`crate::sys::priority`]. What this module adds is the
+//! matrix, the per-combination thread, and the report.
 
-use std::hint::black_box;
 use std::thread;
-use std::time::Duration;
 
 use crate::json::Json;
+use crate::pacing::{self, Outcome};
 use crate::stats::{fmt_ns, Summary};
-use crate::sys::clock::{mach_now, MachTimebase};
-use crate::sys::ffi;
 use crate::sys::priority::{self, PriorityKind, PriorityOutcome};
+
+pub use crate::pacing::Method;
 
 /// The 1080p59.94 packet cadence the brief names as the target to beat.
 ///
@@ -55,94 +27,6 @@ use crate::sys::priority::{self, PriorityKind, PriorityOutcome};
 /// conclusions do not turn on which is used; the brief's number is the
 /// default so the findings doc matches the question that was asked.
 pub const PACKET_CADENCE_NS: u64 = 3_704;
-
-/// How a thread waits for its next deadline.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Method {
-    /// `std::thread::sleep` with the remaining duration.
-    ThreadSleep,
-    /// `nanosleep(2)` with the remaining duration.
-    Nanosleep,
-    /// `mach_wait_until(2)` with the deadline itself — no relative
-    /// conversion, no rounding.
-    MachWaitUntil,
-    /// `mach_wait_until` until `deadline - spin_margin`, then busy-wait on
-    /// `mach_absolute_time`. Degenerates to a pure spin when the interval
-    /// is shorter than the margin.
-    SpinHybrid,
-    /// Pure busy-wait. Not a shippable strategy at scale — it is the floor
-    /// every other method is measured against.
-    Spin,
-}
-
-impl Method {
-    pub fn name(self) -> &'static str {
-        match self {
-            Method::ThreadSleep => "thread-sleep",
-            Method::Nanosleep => "nanosleep",
-            Method::MachWaitUntil => "mach-wait-until",
-            Method::SpinHybrid => "spin-hybrid",
-            Method::Spin => "spin",
-        }
-    }
-
-    /// Blocks until `deadline` (mach ticks), by this method.
-    #[inline]
-    fn wait_until(self, deadline: u64, spin_margin_ticks: u64, tb: &MachTimebase) {
-        match self {
-            Method::ThreadSleep => {
-                if let Some(rem) = remaining_ns(deadline, tb) {
-                    thread::sleep(Duration::from_nanos(rem));
-                }
-            }
-            Method::Nanosleep => {
-                if let Some(rem) = remaining_ns(deadline, tb) {
-                    let req = libc::timespec {
-                        tv_sec: (rem / 1_000_000_000) as libc::time_t,
-                        tv_nsec: (rem % 1_000_000_000) as libc::c_long,
-                    };
-                    // SAFETY: `nanosleep` reads one `timespec` through the
-                    // pointer and writes nothing (null remainder pointer).
-                    unsafe { libc::nanosleep(&req, std::ptr::null_mut()) };
-                }
-            }
-            Method::MachWaitUntil => {
-                if mach_now() < deadline {
-                    // SAFETY: scalar argument, no pointers. A deadline in
-                    // the past returns immediately.
-                    unsafe { ffi::mach_wait_until(deadline) };
-                }
-            }
-            Method::SpinHybrid => {
-                let wake = deadline.saturating_sub(spin_margin_ticks);
-                if mach_now() < wake {
-                    // SAFETY: as above.
-                    unsafe { ffi::mach_wait_until(wake) };
-                }
-                spin_until(deadline);
-            }
-            Method::Spin => spin_until(deadline),
-        }
-    }
-}
-
-/// Nanoseconds left until `deadline`, or `None` if it has already passed.
-#[inline]
-fn remaining_ns(deadline: u64, tb: &MachTimebase) -> Option<u64> {
-    let now = mach_now();
-    if deadline <= now {
-        None
-    } else {
-        Some(tb.ticks_to_ns(deadline - now))
-    }
-}
-
-#[inline]
-fn spin_until(deadline: u64) {
-    while black_box(mach_now()) < deadline {
-        std::hint::spin_loop();
-    }
-}
 
 /// Knobs for one `sleep` run.
 #[derive(Debug, Clone)]
@@ -164,8 +48,7 @@ pub struct Config {
 impl Config {
     /// Samples actually taken for `interval_ns`, after the time cap.
     pub fn samples_for(&self, interval_ns: u64) -> usize {
-        let cap = (self.max_run_secs * 1e9 / interval_ns.max(1) as f64) as usize;
-        self.samples.min(cap.max(100))
+        pacing::samples_for(self.samples, self.max_run_secs, interval_ns)
     }
 
     pub fn to_json(&self) -> Json {
@@ -276,78 +159,31 @@ fn run_one(cfg: &Config, method: Method, interval_ns: u64, prio: PriorityKind) -
     let spin_margin_ns = cfg.spin_margin_ns;
 
     thread::spawn(move || {
-        let tb = MachTimebase::get();
-        let outcome = priority::apply(prio, interval_ns);
-        let interval_ticks = tb.ns_to_ticks(interval_ns).max(1);
-        let spin_margin_ticks = tb.ns_to_ticks(spin_margin_ns);
-
-        let mut errors: Vec<f64> = Vec::with_capacity(samples);
-        let mut achieved: Vec<f64> = Vec::with_capacity(samples);
-        let mut reanchors = 0usize;
-
-        let mut deadline = mach_now() + interval_ticks;
-        let mut prev_wake: Option<u64> = None;
-        let mut cpu_start = 0u64;
-        let mut wall_start = 0u64;
-
-        for i in 0..(warmup + samples) {
-            if i == warmup {
-                cpu_start = ffi::thread_cpu_time_ns();
-                wall_start = mach_now();
-            }
-            method.wait_until(deadline, spin_margin_ticks, &tb);
-            let actual = mach_now();
-
-            if i >= warmup {
-                errors.push(signed_ticks_to_ns(actual, deadline, &tb));
-                if let Some(prev) = prev_wake {
-                    achieved.push(tb.ticks_to_ns(actual.saturating_sub(prev)) as f64);
-                }
-            }
-            prev_wake = Some(actual);
-
-            deadline += interval_ticks;
-            if deadline <= actual {
-                if i >= warmup {
-                    reanchors += 1;
-                }
-                deadline = actual + interval_ticks;
-            }
-        }
-
-        let wall_ns = tb.ticks_to_ns(mach_now().saturating_sub(wall_start)) as f64;
-        let cpu_ns = ffi::thread_cpu_time_ns().saturating_sub(cpu_start) as f64;
-        let late_fraction = crate::stats::fraction_above(&errors, 0.0);
+        let priority = priority::apply(prio, interval_ns);
+        let Outcome {
+            error_ns,
+            achieved_interval_ns,
+            reanchors,
+            late_fraction,
+            cpu_fraction,
+            wall_ns,
+            ..
+        } = pacing::pace(method, interval_ns, spin_margin_ns, warmup, samples);
 
         RunReport {
             method,
             interval_ns,
-            priority: outcome,
-            error_ns: Summary::of(&mut errors).expect("every run records at least one wakeup"),
-            achieved_interval_ns: Summary::of(&mut achieved)
-                .expect("every run records at least two wakeups"),
+            priority,
+            error_ns,
+            achieved_interval_ns,
             reanchors,
             late_fraction,
-            cpu_fraction: if wall_ns > 0.0 {
-                cpu_ns / wall_ns
-            } else {
-                f64::NAN
-            },
+            cpu_fraction,
             wall_ns,
         }
     })
     .join()
     .expect("measurement thread does not panic")
-}
-
-/// `actual - deadline` in nanoseconds, keeping the sign that unsigned tick
-/// counters would otherwise destroy.
-fn signed_ticks_to_ns(actual: u64, deadline: u64, tb: &MachTimebase) -> f64 {
-    if actual >= deadline {
-        tb.ticks_to_ns(actual - deadline) as f64
-    } else {
-        -(tb.ticks_to_ns(deadline - actual) as f64)
-    }
 }
 
 pub fn render_text(report: &Report) -> String {
@@ -454,14 +290,6 @@ mod tests {
         assert_eq!(cfg.samples_for(1_000), 1_000_000);
         // The floor keeps a pathological interval from producing no data.
         assert_eq!(cfg.samples_for(u64::MAX), 100);
-    }
-
-    #[test]
-    fn signed_error_keeps_its_sign() {
-        let tb = MachTimebase { numer: 1, denom: 1 };
-        assert_eq!(signed_ticks_to_ns(1_500, 1_000, &tb), 500.0);
-        assert_eq!(signed_ticks_to_ns(1_000, 1_500, &tb), -500.0);
-        assert_eq!(signed_ticks_to_ns(1_000, 1_000, &tb), 0.0);
     }
 
     #[test]
