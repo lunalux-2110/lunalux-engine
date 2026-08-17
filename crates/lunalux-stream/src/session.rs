@@ -1,0 +1,447 @@
+//! One receiver session: a thread that turns packets into frames.
+//!
+//! ```text
+//!   PacketSource ─▶ session thread ─▶ FrameSender ─▶ FrameReceiver (consumer)
+//!                        │
+//!                        ├─ st2110_core::rtp / srd     (parse)
+//!                        ├─ st2110_core::reassemble    (frame lifecycle)
+//!                        ├─ st2110_core::scanline      (pixel placement)
+//!                        ├─ FramePool                  (buffers)
+//!                        └─ SessionStats               (counters)
+//! ```
+//!
+//! The thread owns everything on that list, which is what makes sessions
+//! independent: one session's slow consumer, empty frame pool or dead source
+//! cannot touch another's, because there is no shared mutable state between
+//! them at all. Nothing here allocates after startup, nothing blocks on the
+//! consumer, and nothing is discarded without a counter moving.
+
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::thread::{self, JoinHandle};
+use std::time::Duration;
+
+use lunalux_net::{FlowId, RxPacket};
+use lunalux_timebase::MediaTime;
+use st2110_core::reassemble::{
+    DiscardReason, FrameAssembler, FrameReport, PacketMeta, PacketOutcome,
+};
+use st2110_core::rtp;
+use st2110_core::scanline::Depacketizer;
+use st2110_core::srd::{self, SrdSegment};
+
+use crate::config::ReceiverConfig;
+use crate::error::StreamError;
+use crate::frame::{FrameBuf, FrameIntegrity, FramePool, VideoFrame};
+use crate::queue::{self, FrameReceiver, FrameSender};
+use crate::source::PacketSource;
+use crate::stats::{SessionStats, SessionStatsSnapshot};
+
+/// Packets processed before the loop comes up for air to publish counters and
+/// check for shutdown. At 1080p59.94 (~270k packets/s) this is ~4 ms of
+/// packets, so shutdown is prompt and the counter refresh is cheap.
+const DRAIN_BURST: usize = 1024;
+
+/// How long the thread sleeps when its source has nothing. Short enough that
+/// a 2110 flow never waits on it (packets arrive every few microseconds),
+/// long enough that an idle session is not a spinning core.
+const IDLE_SLEEP: Duration = Duration::from_micros(200);
+
+/// Identifies a session within an [`Engine`](crate::Engine).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct SessionId(pub u64);
+
+impl std::fmt::Display for SessionId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "session-{}", self.0)
+    }
+}
+
+/// A running receiver session. Dropping it stops the session and joins its
+/// thread; every buffer the session owned is released by the time drop
+/// returns.
+#[derive(Debug)]
+pub struct ReceiverSession {
+    id: SessionId,
+    name: String,
+    stats: Arc<SessionStats>,
+    stop: Arc<AtomicBool>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl ReceiverSession {
+    /// Start a session reading `source`, delivering frames through the
+    /// returned [`FrameReceiver`].
+    ///
+    /// `flow` selects which of a shared source's flows belongs to this
+    /// session ([`FlowId`] is the index of the socket within the set given to
+    /// `spawn_rx`); packets from any other flow are counted and ignored.
+    pub fn spawn<S: PacketSource + 'static>(
+        id: SessionId,
+        config: ReceiverConfig,
+        source: S,
+        flow: FlowId,
+    ) -> Result<(Self, FrameReceiver), StreamError> {
+        if config.frame_pool_frames <= config.frame_queue_capacity {
+            return Err(StreamError::InvalidFramePool {
+                reason: "the frame pool must hold more frames than the delivery queue, or a full \
+                         queue leaves the session nothing to fill",
+            });
+        }
+        let depacketizer = Depacketizer::new(config.width, config.height)?;
+        let pool = FramePool::for_geometry(
+            &config.format,
+            config.width,
+            config.height,
+            config.frame_pool_frames,
+        )?;
+        let (tx, rx) = queue::channel(config.frame_queue_capacity)?;
+
+        let stats = Arc::new(SessionStats::default());
+        let stop = Arc::new(AtomicBool::new(false));
+        let name = config.name.clone();
+
+        let core = Core {
+            source,
+            flow,
+            payload_type: config.payload_type,
+            config,
+            depacketizer,
+            assembler: FrameAssembler::new(),
+            pool,
+            tx,
+            stats: Arc::clone(&stats),
+            current: Current::Idle,
+            joined_mid_stream: true,
+            resyncs_seen: 0,
+        };
+
+        let thread_stop = Arc::clone(&stop);
+        let thread = thread::Builder::new()
+            .name(format!("lunalux-session-{}", id.0))
+            .spawn(move || run(core, thread_stop))
+            .map_err(|source| StreamError::SpawnSessionThread { source })?;
+
+        Ok((
+            Self {
+                id,
+                name,
+                stats,
+                stop,
+                thread: Some(thread),
+            },
+            rx,
+        ))
+    }
+
+    /// This session's identity within its engine.
+    pub fn id(&self) -> SessionId {
+        self.id
+    }
+
+    /// The name from the configuration (the SDP session name, by default).
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// Counters as of now.
+    pub fn stats(&self) -> SessionStatsSnapshot {
+        self.stats.snapshot()
+    }
+
+    /// The live counters, shareable with a monitoring thread. They outlive
+    /// the session, so a final read after teardown still works.
+    pub fn stats_handle(&self) -> Arc<SessionStats> {
+        Arc::clone(&self.stats)
+    }
+
+    /// Whether the session thread is still running. A session whose source
+    /// has ended stops on its own.
+    pub fn is_running(&self) -> bool {
+        self.thread.as_ref().is_some_and(|t| !t.is_finished())
+    }
+
+    /// Stop the session and wait for its thread, returning the final
+    /// counters. Equivalent to dropping it, except you get the numbers and
+    /// know the thread is gone.
+    pub fn stop(mut self) -> SessionStatsSnapshot {
+        self.stop_and_join();
+        self.stats.snapshot()
+    }
+
+    fn stop_and_join(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+impl Drop for ReceiverSession {
+    fn drop(&mut self) {
+        self.stop_and_join();
+    }
+}
+
+/// The frame buffer being filled, or why there isn't one.
+enum Current {
+    /// No frame in flight.
+    Idle,
+    /// Filling this buffer; `arrival` is when the frame's first packet
+    /// arrived.
+    Filling { buf: FrameBuf, arrival: MediaTime },
+    /// A frame is in flight but will not be delivered — no buffer was free,
+    /// or the session joined the stream mid-frame. Its packets are counted
+    /// and thrown away until the next frame starts.
+    Abandoned,
+}
+
+/// Everything one session thread owns.
+struct Core<S: PacketSource> {
+    source: S,
+    flow: FlowId,
+    payload_type: Option<u8>,
+    config: ReceiverConfig,
+    depacketizer: Depacketizer,
+    assembler: FrameAssembler,
+    pool: FramePool,
+    tx: FrameSender,
+    stats: Arc<SessionStats>,
+    current: Current,
+    /// True until the first frame boundary is behind us: the very first frame
+    /// a session sees may have started before the session did.
+    joined_mid_stream: bool,
+    resyncs_seen: u64,
+}
+
+/// The session thread body. Allocates nothing: every buffer it uses was
+/// allocated before it started.
+fn run<S: PacketSource>(mut core: Core<S>, stop: Arc<AtomicBool>) {
+    while !stop.load(Ordering::Acquire) {
+        let mut received = 0usize;
+        while received < DRAIN_BURST {
+            match core.source.try_recv() {
+                Some(packet) => {
+                    core.on_packet(&packet);
+                    received += 1;
+                }
+                None => break,
+            }
+            // The packet's buffer returns to the packet pool here, as soon as
+            // its pixels have been copied into the frame.
+        }
+        core.publish_source_stats();
+        if received == 0 {
+            if !core.source.is_running() {
+                break;
+            }
+            thread::sleep(IDLE_SLEEP);
+        }
+    }
+    // Whatever was in flight is reported as it stands: a partial frame at
+    // teardown is delivered flagged damaged, not silently dropped.
+    core.finish_in_flight();
+    core.publish_source_stats();
+}
+
+impl<S: PacketSource> Core<S> {
+    fn on_packet(&mut self, packet: &RxPacket) {
+        if packet.flow != self.flow {
+            self.stats.packets_ignored_flow(1);
+            return;
+        }
+        let Ok(rtp) = rtp::parse(&packet.data) else {
+            self.stats.parse_errors_rtp(1);
+            return;
+        };
+        if let Some(expected) = self.payload_type {
+            if rtp.header.payload_type != expected {
+                self.stats.packets_wrong_payload_type(1);
+                return;
+            }
+        }
+        let Ok(parsed) = srd::parse(rtp.payload) else {
+            self.stats.parse_errors_srd(1);
+            return;
+        };
+
+        let meta = PacketMeta::new(
+            parsed.ext_seq_num,
+            rtp.header.sequence_number,
+            rtp.header.timestamp,
+            rtp.header.marker,
+        );
+        let step = self.assembler.push(meta);
+        self.note_resyncs();
+
+        if let Some(report) = step.finished_before {
+            self.finish_frame(report);
+        }
+        match step.packet {
+            PacketOutcome::Place { starts_frame } => {
+                if starts_frame {
+                    self.start_frame(parsed.segments(), packet.rx_time);
+                }
+                self.place(parsed.segments());
+            }
+            PacketOutcome::Discard(DiscardReason::Duplicate) => self.stats.packets_duplicate(1),
+            PacketOutcome::Discard(DiscardReason::TooLate) => self.stats.packets_too_late(1),
+        }
+        if let Some(report) = step.finished_with {
+            self.finish_frame(report);
+        }
+    }
+
+    /// Take a buffer for a frame that is just starting, or decide the frame
+    /// cannot be delivered.
+    fn start_frame(&mut self, segments: &[SrdSegment], arrival: MediaTime) {
+        // A session that joined a stream mid-frame has no way to know what it
+        // missed: sequence numbers only prove loss *between* two packets we
+        // saw. If the first frame does not begin at the top-left of the
+        // image, drop it rather than deliver a frame that looks complete and
+        // is not.
+        if self.joined_mid_stream && !starts_at_image_origin(segments) {
+            self.stats.frames_dropped_partial_start(1);
+            self.current = Current::Abandoned;
+            return;
+        }
+        self.current = match self.pool.acquire() {
+            Some(buf) => Current::Filling { buf, arrival },
+            None => {
+                // Every frame buffer is still held by the consumer or the
+                // queue. Honest failure: count it, keep receiving.
+                self.stats.frames_dropped_no_buffer(1);
+                Current::Abandoned
+            }
+        };
+    }
+
+    fn place(&mut self, segments: &[SrdSegment]) {
+        match &mut self.current {
+            Current::Filling { buf, .. } => match self.depacketizer.place(segments, buf) {
+                Ok(()) => self.stats.packets_placed(1),
+                // The segment does not fit the geometry the SDP declared:
+                // a sender/description mismatch, not packet loss.
+                Err(_) => self.stats.placement_errors(1),
+            },
+            // The frame this packet belongs to was abandoned at its start.
+            Current::Abandoned => self.stats.packets_dropped_no_frame(1),
+            // Cannot happen: the assembler only asks for placement while a
+            // frame is open. Counted rather than ignored, so a future bug
+            // here shows up in the numbers instead of vanishing.
+            Current::Idle => self.stats.packets_dropped_no_frame(1),
+        }
+    }
+
+    /// A frame is finished: account for it and hand it to the consumer.
+    fn finish_frame(&mut self, report: FrameReport) {
+        // Loss is loss whether or not the frame it belonged to survives.
+        if report.missing_packets > 0 {
+            self.stats.packets_lost(report.missing_packets as u64);
+            self.stats.loss_events(report.loss_events as u64);
+            if let Some(position) = report.last_loss {
+                self.stats.set_last_loss(position);
+            }
+        }
+        if report.reordered_packets > 0 {
+            self.stats
+                .packets_reordered(report.reordered_packets as u64);
+        }
+        self.joined_mid_stream = false;
+
+        let (buf, arrival) = match std::mem::replace(&mut self.current, Current::Idle) {
+            Current::Filling { buf, arrival } => (buf, arrival),
+            // Already counted where it was abandoned.
+            Current::Abandoned | Current::Idle => return,
+        };
+
+        let integrity = if report.is_complete() {
+            self.stats.frames_completed(1);
+            FrameIntegrity::Complete
+        } else {
+            self.stats.frames_damaged(1);
+            FrameIntegrity::Damaged {
+                missing_packets: report.missing_packets,
+            }
+        };
+
+        let frame = VideoFrame {
+            format: self.config.format,
+            width: self.config.width,
+            height: self.config.height,
+            data: buf,
+            rtp_time: report.rtp_timestamp,
+            arrival,
+            integrity,
+            index: report.index,
+        };
+        if self.tx.send(frame).dropped_a_frame() {
+            self.stats.frames_dropped_consumer(1);
+        }
+    }
+
+    /// Close the frame in flight at teardown or end of stream.
+    fn finish_in_flight(&mut self) {
+        if let Some(report) = self.assembler.flush() {
+            self.finish_frame(report);
+        }
+    }
+
+    fn note_resyncs(&mut self) {
+        let resyncs = self.assembler.resyncs();
+        if resyncs != self.resyncs_seen {
+            self.stats.sequence_resyncs(resyncs - self.resyncs_seen);
+            self.resyncs_seen = resyncs;
+        }
+    }
+
+    fn publish_source_stats(&self) {
+        self.stats.set_rx(self.source.stats_snapshot());
+    }
+}
+
+/// Whether these segments begin at the top-left of the image — the signature
+/// of a frame's first packet, and the only evidence available that a session
+/// did not join part-way through a frame.
+fn starts_at_image_origin(segments: &[SrdSegment]) -> bool {
+    segments
+        .first()
+        .is_some_and(|s| s.row_number == 0 && s.pixel_offset == 0 && !s.field)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn session_ids_read_well_in_diagnostics() {
+        assert_eq!(SessionId(3).to_string(), "session-3");
+    }
+
+    #[test]
+    fn image_origin_is_row_zero_offset_zero_first_field() {
+        let at_origin = SrdSegment {
+            row_number: 0,
+            field: false,
+            pixel_offset: 0,
+            data: &[],
+        };
+        assert!(starts_at_image_origin(&[at_origin]));
+        assert!(!starts_at_image_origin(&[]));
+        assert!(!starts_at_image_origin(&[SrdSegment {
+            row_number: 4,
+            ..at_origin
+        }]));
+        assert!(!starts_at_image_origin(&[SrdSegment {
+            pixel_offset: 2,
+            ..at_origin
+        }]));
+        assert!(
+            !starts_at_image_origin(&[SrdSegment {
+                field: true,
+                ..at_origin
+            }]),
+            "the second field of an interlaced frame also starts at row 0"
+        );
+    }
+}

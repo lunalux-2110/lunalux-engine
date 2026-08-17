@@ -13,3 +13,8 @@ lunalux-sdp.workspace = true
 lunalux-net.workspace = true
 lunalux-timebase.workspace = true
 thiserror.workspace = true
+
+[dev-dependencies]
+# The manual-advance clock timebase-trait.md rule 4 promises: replaying a
+# capture through a session must not depend on real time.
+lunalux-timebase = { workspace = true, features = ["mock"] }

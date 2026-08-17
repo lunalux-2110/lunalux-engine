@@ -1,0 +1,375 @@
+//! The session → consumer frame handoff: bounded, newest-wins, blocking on
+//! the consumer's side only.
+//!
+//! frame-model.md leaves "callback vs channel" open and leans channel; this
+//! is the channel, and the M2-02 SESSION-NOTES propose it as the resolution.
+//! The rules it implements are the ones the goal doc fixes: **a slow consumer
+//! causes counted frame drops, never an RX stall**. When the queue is full
+//! the *oldest* frame is evicted so the newest is always available — a
+//! display that falls behind should show the current picture, not crawl
+//! through a backlog.
+//!
+//! # Why a mutex is allowed here
+//!
+//! conventions.md forbids locks on the hot path: net RX/TX, packetize,
+//! reassembly — the per-packet code. This queue is not that. It is touched
+//! once per *frame* (60 times a second, not 270 000), never by the RX
+//! thread, and the critical section is a `VecDeque` push plus a `notify`.
+//! What that buys is a consumer that can *block* until the next frame
+//! arrives, which is what a display thread actually wants and what no
+//! lock-free ring gives us for free. The queue's capacity is allocated once,
+//! in [`channel`], so sending a frame allocates nothing.
+
+use std::collections::VecDeque;
+use std::fmt;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
+
+use crate::error::StreamError;
+use crate::frame::VideoFrame;
+
+/// What happened to a frame handed to [`FrameSender::send`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Delivery {
+    /// Queued for the consumer.
+    Queued,
+    /// Queued, and the oldest queued frame was evicted to make room: the
+    /// consumer is not keeping up.
+    EvictedOldest,
+    /// Nobody is listening any more (the [`FrameReceiver`] was dropped), so
+    /// the frame was discarded.
+    NoConsumer,
+}
+
+impl Delivery {
+    /// Whether a frame was lost to make this delivery happen.
+    pub fn dropped_a_frame(self) -> bool {
+        matches!(self, Delivery::EvictedOldest | Delivery::NoConsumer)
+    }
+}
+
+struct Shared {
+    /// Frames waiting, oldest first. Capacity is reserved up front and never
+    /// exceeded, so this never reallocates.
+    queue: Mutex<VecDeque<VideoFrame>>,
+    /// Signalled when a frame is queued or an endpoint disconnects.
+    ready: Condvar,
+    capacity: usize,
+    sender_alive: AtomicBool,
+    receiver_alive: AtomicBool,
+}
+
+impl fmt::Debug for Shared {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("FrameQueue")
+            .field("capacity", &self.capacity)
+            .field("queued", &self.lock().len())
+            .field("sender_alive", &self.sender_alive.load(Ordering::Relaxed))
+            .field(
+                "receiver_alive",
+                &self.receiver_alive.load(Ordering::Relaxed),
+            )
+            .finish()
+    }
+}
+
+impl Shared {
+    /// Take the lock, ignoring poisoning: a consumer thread that panicked
+    /// while holding a frame must not take the session down with it. The
+    /// data behind the lock is a queue of frames — there is no invariant a
+    /// panic can have left half-applied.
+    fn lock(&self) -> MutexGuard<'_, VecDeque<VideoFrame>> {
+        self.queue.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+/// Create a frame channel holding at most `capacity` frames.
+pub fn channel(capacity: usize) -> Result<(FrameSender, FrameReceiver), StreamError> {
+    if capacity == 0 {
+        return Err(StreamError::InvalidFrameQueue {
+            reason: "a frame queue must hold at least one frame",
+        });
+    }
+    let shared = Arc::new(Shared {
+        queue: Mutex::new(VecDeque::with_capacity(capacity)),
+        ready: Condvar::new(),
+        capacity,
+        sender_alive: AtomicBool::new(true),
+        receiver_alive: AtomicBool::new(true),
+    });
+    Ok((
+        FrameSender {
+            shared: Arc::clone(&shared),
+        },
+        FrameReceiver { shared },
+    ))
+}
+
+/// The session's end of the frame channel.
+#[derive(Debug)]
+pub struct FrameSender {
+    shared: Arc<Shared>,
+}
+
+impl FrameSender {
+    /// Hand a frame to the consumer. Never blocks, never fails: if there is
+    /// no room the oldest frame is evicted, and if there is no consumer the
+    /// frame is dropped. Both are reported so the caller can count them.
+    pub fn send(&self, frame: VideoFrame) -> Delivery {
+        if !self.shared.receiver_alive.load(Ordering::Acquire) {
+            return Delivery::NoConsumer;
+        }
+        let mut queue = self.shared.lock();
+        let evicted = if queue.len() >= self.shared.capacity {
+            // Dropping the evicted frame here returns its buffer to the
+            // frame pool, which is what lets the session keep going.
+            queue.pop_front().is_some()
+        } else {
+            false
+        };
+        queue.push_back(frame);
+        drop(queue);
+        self.shared.ready.notify_one();
+        if evicted {
+            Delivery::EvictedOldest
+        } else {
+            Delivery::Queued
+        }
+    }
+
+    /// Whether a consumer is still listening.
+    pub fn has_consumer(&self) -> bool {
+        self.shared.receiver_alive.load(Ordering::Acquire)
+    }
+}
+
+impl Drop for FrameSender {
+    fn drop(&mut self) {
+        self.shared.sender_alive.store(false, Ordering::Release);
+        // Wake a consumer blocked in `recv` so it sees the disconnect.
+        let _guard = self.shared.lock();
+        self.shared.ready.notify_all();
+    }
+}
+
+/// The consumer's end of the frame channel.
+///
+/// Dropping it tells the session nobody is listening; the session keeps
+/// running (and keeps counting) rather than dying, because a session's
+/// lifetime belongs to whoever started it.
+#[derive(Debug)]
+pub struct FrameReceiver {
+    shared: Arc<Shared>,
+}
+
+impl FrameReceiver {
+    /// Take the oldest queued frame, or `None` if none is waiting. Never
+    /// blocks.
+    pub fn try_recv(&self) -> Option<VideoFrame> {
+        self.shared.lock().pop_front()
+    }
+
+    /// Take the newest queued frame, discarding any older ones — what a
+    /// display wants after a stall, when the backlog is stale by definition.
+    /// Returns the frame and how many older frames it dropped.
+    pub fn try_recv_latest(&self) -> Option<(VideoFrame, usize)> {
+        let mut queue = self.shared.lock();
+        let newest = queue.pop_back()?;
+        let discarded = queue.len();
+        queue.clear();
+        Some((newest, discarded))
+    }
+
+    /// Wait up to `timeout` for a frame. `None` means the timeout expired or
+    /// the session ended.
+    pub fn recv_timeout(&self, timeout: Duration) -> Option<VideoFrame> {
+        let deadline = Instant::now() + timeout;
+        let mut queue = self.shared.lock();
+        loop {
+            if let Some(frame) = queue.pop_front() {
+                return Some(frame);
+            }
+            if !self.shared.sender_alive.load(Ordering::Acquire) {
+                return None;
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return None;
+            }
+            let (guard, result) = self
+                .shared
+                .ready
+                .wait_timeout(queue, remaining)
+                .unwrap_or_else(|e| e.into_inner());
+            queue = guard;
+            if result.timed_out() && queue.is_empty() {
+                return None;
+            }
+        }
+    }
+
+    /// Block until a frame arrives, or the session ends (`None`).
+    pub fn recv(&self) -> Option<VideoFrame> {
+        let mut queue = self.shared.lock();
+        loop {
+            if let Some(frame) = queue.pop_front() {
+                return Some(frame);
+            }
+            if !self.shared.sender_alive.load(Ordering::Acquire) {
+                return None;
+            }
+            queue = self
+                .shared
+                .ready
+                .wait(queue)
+                .unwrap_or_else(|e| e.into_inner());
+        }
+    }
+
+    /// Frames waiting right now. A snapshot.
+    pub fn queued(&self) -> usize {
+        self.shared.lock().len()
+    }
+
+    /// Frames this queue holds before it starts evicting.
+    pub fn capacity(&self) -> usize {
+        self.shared.capacity
+    }
+
+    /// Whether the session feeding this queue is still alive.
+    pub fn is_connected(&self) -> bool {
+        self.shared.sender_alive.load(Ordering::Acquire)
+    }
+}
+
+impl Drop for FrameReceiver {
+    fn drop(&mut self) {
+        self.shared.receiver_alive.store(false, Ordering::Release);
+        // Release the frames still queued (returning their buffers to the
+        // pool) rather than holding them until the session goes away.
+        self.shared.lock().clear();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::frame::{FrameIntegrity, FramePool, VideoFrame};
+    use lunalux_timebase::MediaTime;
+    use st2110_core::format::{Colorimetry, VideoFormat};
+
+    fn pool() -> FramePool {
+        // 4x2 pixels: 20 bytes a frame, so these tests allocate nothing
+        // worth noticing.
+        FramePool::for_geometry(&VideoFormat::ycbcr422_10(Colorimetry::Bt709), 4, 2, 8).unwrap()
+    }
+
+    fn frame(pool: &FramePool, index: u64) -> VideoFrame {
+        VideoFrame {
+            format: VideoFormat::ycbcr422_10(Colorimetry::Bt709),
+            width: 4,
+            height: 2,
+            data: pool.acquire().expect("pool has room"),
+            rtp_time: index as u32 * 1500,
+            arrival: MediaTime(index as i64),
+            integrity: FrameIntegrity::Complete,
+            index,
+        }
+    }
+
+    #[test]
+    fn zero_capacity_is_rejected() {
+        assert!(channel(0).is_err());
+    }
+
+    #[test]
+    fn frames_arrive_in_order() {
+        let pool = pool();
+        let (tx, rx) = channel(4).unwrap();
+        for i in 0..3 {
+            assert_eq!(tx.send(frame(&pool, i)), Delivery::Queued);
+        }
+        assert_eq!(rx.queued(), 3);
+        for i in 0..3 {
+            assert_eq!(rx.try_recv().unwrap().index, i);
+        }
+        assert!(rx.try_recv().is_none());
+    }
+
+    #[test]
+    fn a_full_queue_evicts_the_oldest_and_recycles_its_buffer() {
+        let pool = pool();
+        let (tx, rx) = channel(2).unwrap();
+        tx.send(frame(&pool, 0));
+        tx.send(frame(&pool, 1));
+        assert_eq!(pool.in_use(), 2);
+
+        assert_eq!(tx.send(frame(&pool, 2)), Delivery::EvictedOldest);
+        assert_eq!(pool.in_use(), 2, "the evicted frame's buffer went back");
+        assert_eq!(rx.queued(), 2);
+        assert_eq!(rx.try_recv().unwrap().index, 1, "frame 0 was the eviction");
+        assert_eq!(rx.try_recv().unwrap().index, 2);
+    }
+
+    #[test]
+    fn try_recv_latest_skips_the_backlog() {
+        let pool = pool();
+        let (tx, rx) = channel(4).unwrap();
+        for i in 0..3 {
+            tx.send(frame(&pool, i));
+        }
+        let (newest, discarded) = rx.try_recv_latest().unwrap();
+        assert_eq!(newest.index, 2);
+        assert_eq!(discarded, 2);
+        assert_eq!(rx.queued(), 0);
+        drop(newest);
+        assert_eq!(pool.in_use(), 0, "the skipped frames were recycled too");
+    }
+
+    #[test]
+    fn a_dropped_consumer_is_reported_not_fatal() {
+        let pool = pool();
+        let (tx, rx) = channel(2).unwrap();
+        tx.send(frame(&pool, 0));
+        drop(rx);
+        assert!(!tx.has_consumer());
+        assert_eq!(tx.send(frame(&pool, 1)), Delivery::NoConsumer);
+        assert_eq!(pool.in_use(), 0, "queued frames released with the consumer");
+    }
+
+    #[test]
+    fn recv_blocks_until_a_frame_arrives() {
+        let pool = pool();
+        let (tx, rx) = channel(2).unwrap();
+        let sender = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(20));
+            tx.send(frame(&pool, 42));
+            tx // keep the sender alive until the receiver has its frame
+        });
+        let frame = rx.recv().expect("a frame arrives");
+        assert_eq!(frame.index, 42);
+        drop(sender.join().unwrap());
+    }
+
+    #[test]
+    fn recv_returns_none_when_the_session_ends() {
+        let (tx, rx) = channel(2).unwrap();
+        let joiner = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(10));
+            drop(tx);
+        });
+        assert!(rx.recv().is_none(), "a dead session unblocks the consumer");
+        assert!(!rx.is_connected());
+        joiner.join().unwrap();
+    }
+
+    #[test]
+    fn recv_timeout_expires_without_a_frame() {
+        let (tx, rx) = channel(2).unwrap();
+        let start = Instant::now();
+        assert!(rx.recv_timeout(Duration::from_millis(15)).is_none());
+        assert!(start.elapsed() >= Duration::from_millis(10));
+        drop(tx);
+    }
+}

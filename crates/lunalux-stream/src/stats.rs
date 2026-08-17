@@ -1,0 +1,363 @@
+//! Per-session counters, in the counter discipline M2-01 established.
+//!
+//! packet-model.md rule 3: *every* drop, everywhere, increments a named
+//! counter visible to Probe — silent loss is the cardinal sin of this
+//! project. These are the session-level names (the network-level ones stay
+//! exactly as `RxStatsSnapshot` fixed them, and are carried through in
+//! [`SessionStatsSnapshot::rx`] so one snapshot explains a whole receive
+//! path). The M2-02 SESSION-NOTES propose them for the same stability
+//! treatment.
+//!
+//! All plain relaxed atomics: a counter bump costs a few nanoseconds on the
+//! session thread, and monitoring threads read them with
+//! [`SessionStats::snapshot`].
+
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use lunalux_net::RxStatsSnapshot;
+use st2110_core::reassemble::LossPosition;
+
+/// Live session counters, shared between the session thread that writes them
+/// and whoever reads them.
+#[derive(Debug, Default)]
+pub struct SessionStats {
+    packets_placed: AtomicU64,
+    packets_ignored_flow: AtomicU64,
+    packets_wrong_payload_type: AtomicU64,
+    packets_duplicate: AtomicU64,
+    packets_too_late: AtomicU64,
+    packets_dropped_no_frame: AtomicU64,
+    packets_reordered: AtomicU64,
+    packets_lost: AtomicU64,
+    loss_events: AtomicU64,
+    /// `at_ext_seq << 32 | missing`, or 0 for "no loss yet" — packed so a
+    /// reader never sees a position from one gap with a size from another.
+    last_loss: AtomicU64,
+    parse_errors_rtp: AtomicU64,
+    parse_errors_srd: AtomicU64,
+    placement_errors: AtomicU64,
+    frames_completed: AtomicU64,
+    frames_damaged: AtomicU64,
+    frames_dropped_consumer: AtomicU64,
+    frames_dropped_no_buffer: AtomicU64,
+    frames_dropped_partial_start: AtomicU64,
+    sequence_resyncs: AtomicU64,
+    /// Mirror of the packet source's counters, refreshed by the session
+    /// thread once per drain cycle (not per packet) so a stats reader can
+    /// see the whole path without holding the source.
+    rx: RxMirror,
+}
+
+macro_rules! counter {
+    ($name:ident, $doc:expr) => {
+        #[doc = $doc]
+        pub fn $name(&self, by: u64) {
+            self.$name.fetch_add(by, Ordering::Relaxed);
+        }
+    };
+}
+
+impl SessionStats {
+    counter!(packets_placed, "Count packets placed into a frame buffer.");
+    counter!(
+        packets_ignored_flow,
+        "Count packets that arrived on a flow this session does not serve."
+    );
+    counter!(
+        packets_wrong_payload_type,
+        "Count packets whose RTP payload type is not the one the SDP declared."
+    );
+    counter!(packets_duplicate, "Count packets already seen.");
+    counter!(
+        packets_too_late,
+        "Count packets for a frame that has already been handed off."
+    );
+    counter!(
+        packets_dropped_no_frame,
+        "Count packets whose frame had already been abandoned (no buffer, or a mid-frame join)."
+    );
+    counter!(
+        packets_reordered,
+        "Count packets that arrived out of order but still in time."
+    );
+    counter!(packets_lost, "Count packets detected missing.");
+    counter!(loss_events, "Count distinct gaps detected.");
+    counter!(
+        parse_errors_rtp,
+        "Count datagrams whose RTP header would not parse."
+    );
+    counter!(
+        parse_errors_srd,
+        "Count payloads whose 2110-20 SRD headers would not parse."
+    );
+    counter!(
+        placement_errors,
+        "Count segments that would not fit the declared geometry."
+    );
+    counter!(frames_completed, "Count frames assembled whole.");
+    counter!(frames_damaged, "Count frames assembled with holes.");
+    counter!(
+        frames_dropped_consumer,
+        "Count assembled frames the consumer never saw (queue full or gone)."
+    );
+    counter!(
+        frames_dropped_no_buffer,
+        "Count frames abandoned because the frame pool was empty."
+    );
+    counter!(
+        frames_dropped_partial_start,
+        "Count frames abandoned because the session joined the stream mid-frame."
+    );
+    counter!(
+        sequence_resyncs,
+        "Count sequence-space restarts (sender restart, SSRC reuse)."
+    );
+
+    /// Record where the most recent still-standing gap was.
+    pub fn set_last_loss(&self, loss: LossPosition) {
+        let packed = ((loss.at_ext_seq as u64) << 32) | loss.missing.max(1) as u64;
+        self.last_loss.store(packed, Ordering::Relaxed);
+    }
+
+    /// Refresh the mirrored packet-source counters.
+    pub fn set_rx(&self, snapshot: RxStatsSnapshot) {
+        self.rx.store(snapshot);
+    }
+
+    /// A consistent-enough view for reporting. Counters are read one at a
+    /// time, so a snapshot taken mid-packet can show a packet counted in one
+    /// place and not yet the other; over any reporting interval that is
+    /// noise, and no count is ever lost.
+    pub fn snapshot(&self) -> SessionStatsSnapshot {
+        let packed = self.last_loss.load(Ordering::Relaxed);
+        SessionStatsSnapshot {
+            packets_placed: self.packets_placed.load(Ordering::Relaxed),
+            packets_ignored_flow: self.packets_ignored_flow.load(Ordering::Relaxed),
+            packets_wrong_payload_type: self.packets_wrong_payload_type.load(Ordering::Relaxed),
+            packets_duplicate: self.packets_duplicate.load(Ordering::Relaxed),
+            packets_too_late: self.packets_too_late.load(Ordering::Relaxed),
+            packets_dropped_no_frame: self.packets_dropped_no_frame.load(Ordering::Relaxed),
+            packets_reordered: self.packets_reordered.load(Ordering::Relaxed),
+            packets_lost: self.packets_lost.load(Ordering::Relaxed),
+            loss_events: self.loss_events.load(Ordering::Relaxed),
+            last_loss: (packed != 0).then_some(LossPosition {
+                at_ext_seq: (packed >> 32) as u32,
+                missing: packed as u32,
+            }),
+            parse_errors_rtp: self.parse_errors_rtp.load(Ordering::Relaxed),
+            parse_errors_srd: self.parse_errors_srd.load(Ordering::Relaxed),
+            placement_errors: self.placement_errors.load(Ordering::Relaxed),
+            frames_completed: self.frames_completed.load(Ordering::Relaxed),
+            frames_damaged: self.frames_damaged.load(Ordering::Relaxed),
+            frames_dropped_consumer: self.frames_dropped_consumer.load(Ordering::Relaxed),
+            frames_dropped_no_buffer: self.frames_dropped_no_buffer.load(Ordering::Relaxed),
+            frames_dropped_partial_start: self.frames_dropped_partial_start.load(Ordering::Relaxed),
+            sequence_resyncs: self.sequence_resyncs.load(Ordering::Relaxed),
+            rx: self.rx.load(),
+        }
+    }
+}
+
+/// A read of [`SessionStats`] at one moment.
+///
+/// Field names are API: Probe and CI golden files key off them, exactly as
+/// they do for `RxStatsSnapshot`. Renaming one is a breaking change that
+/// updates its consumers in the same commit.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SessionStatsSnapshot {
+    /// Packets whose pixel data was placed into a frame.
+    pub packets_placed: u64,
+    /// Packets for another flow on a shared packet source: not loss.
+    pub packets_ignored_flow: u64,
+    /// Packets whose RTP payload type is not this session's.
+    pub packets_wrong_payload_type: u64,
+    /// Packets whose sequence number had already been seen.
+    pub packets_duplicate: u64,
+    /// Packets that arrived after their frame was handed off. Real loss from
+    /// the frame's point of view, and evidence of reordering beyond what the
+    /// reassembler will wait for.
+    pub packets_too_late: u64,
+    /// Packets belonging to a frame that had already been abandoned, because
+    /// no frame buffer was free or the session joined the stream mid-frame.
+    pub packets_dropped_no_frame: u64,
+    /// Packets that arrived out of order but in time to be placed. Not loss;
+    /// a network-health signal.
+    pub packets_reordered: u64,
+    /// Packets detected missing from frames (summed sequence gaps).
+    pub packets_lost: u64,
+    /// Distinct gaps behind `packets_lost`.
+    pub loss_events: u64,
+    /// Where the most recent still-standing gap was, if any.
+    pub last_loss: Option<LossPosition>,
+    /// Datagrams that were not parseable RTP.
+    pub parse_errors_rtp: u64,
+    /// RTP payloads that were not parseable ST 2110-20 SRD payloads.
+    pub parse_errors_srd: u64,
+    /// Segments that did not fit the declared geometry — a sender/SDP
+    /// mismatch, not packet loss.
+    pub placement_errors: u64,
+    /// Frames assembled whole (delivered, or dropped by the queue).
+    pub frames_completed: u64,
+    /// Frames assembled with holes, delivered flagged per frame-model.md.
+    pub frames_damaged: u64,
+    /// Assembled frames the consumer never saw: the queue was full
+    /// (newest-wins) or the consumer had gone.
+    pub frames_dropped_consumer: u64,
+    /// Frames abandoned mid-assembly because no frame buffer was free.
+    pub frames_dropped_no_buffer: u64,
+    /// Frames abandoned because the session started mid-frame and could not
+    /// know what it had missed.
+    pub frames_dropped_partial_start: u64,
+    /// Sequence-space restarts seen (sender restart, SSRC reuse).
+    pub sequence_resyncs: u64,
+    /// The packet source's own counters, as of the session thread's last
+    /// refresh.
+    pub rx: RxStatsSnapshot,
+}
+
+impl SessionStatsSnapshot {
+    /// Frames the session assembled: complete plus damaged.
+    pub fn frames_assembled(&self) -> u64 {
+        self.frames_completed + self.frames_damaged
+    }
+
+    /// Frames that never reached the consumer, for any reason.
+    pub fn frames_dropped(&self) -> u64 {
+        self.frames_dropped_consumer
+            + self.frames_dropped_no_buffer
+            + self.frames_dropped_partial_start
+    }
+
+    /// Packets this session took off the source and did not place.
+    pub fn packets_discarded(&self) -> u64 {
+        self.packets_ignored_flow
+            + self.packets_wrong_payload_type
+            + self.packets_duplicate
+            + self.packets_too_late
+            + self.packets_dropped_no_frame
+            + self.parse_errors_rtp
+            + self.parse_errors_srd
+    }
+}
+
+/// Mirrors `RxStatsSnapshot` in atomics so the session thread can publish it
+/// for readers that do not own the packet source.
+#[derive(Debug, Default)]
+struct RxMirror {
+    packets: AtomicU64,
+    bytes: AtomicU64,
+    drops_pool_exhausted: AtomicU64,
+    drops_queue_full: AtomicU64,
+    recv_errors: AtomicU64,
+    maybe_truncated: AtomicU64,
+}
+
+impl RxMirror {
+    fn store(&self, s: RxStatsSnapshot) {
+        self.packets.store(s.packets, Ordering::Relaxed);
+        self.bytes.store(s.bytes, Ordering::Relaxed);
+        self.drops_pool_exhausted
+            .store(s.drops_pool_exhausted, Ordering::Relaxed);
+        self.drops_queue_full
+            .store(s.drops_queue_full, Ordering::Relaxed);
+        self.recv_errors.store(s.recv_errors, Ordering::Relaxed);
+        self.maybe_truncated
+            .store(s.maybe_truncated, Ordering::Relaxed);
+    }
+
+    fn load(&self) -> RxStatsSnapshot {
+        RxStatsSnapshot {
+            packets: self.packets.load(Ordering::Relaxed),
+            bytes: self.bytes.load(Ordering::Relaxed),
+            drops_pool_exhausted: self.drops_pool_exhausted.load(Ordering::Relaxed),
+            drops_queue_full: self.drops_queue_full.load(Ordering::Relaxed),
+            recv_errors: self.recv_errors.load(Ordering::Relaxed),
+            maybe_truncated: self.maybe_truncated.load(Ordering::Relaxed),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn counters_start_at_zero_and_only_go_up() {
+        let stats = SessionStats::default();
+        assert_eq!(stats.snapshot(), SessionStatsSnapshot::default());
+
+        stats.packets_placed(3);
+        stats.frames_completed(1);
+        stats.frames_damaged(2);
+        stats.frames_dropped_consumer(1);
+        let snap = stats.snapshot();
+        assert_eq!(snap.packets_placed, 3);
+        assert_eq!(snap.frames_assembled(), 3);
+        assert_eq!(snap.frames_dropped(), 1);
+    }
+
+    #[test]
+    fn last_loss_round_trips_through_its_packed_word() {
+        let stats = SessionStats::default();
+        assert_eq!(stats.snapshot().last_loss, None);
+        stats.set_last_loss(LossPosition {
+            at_ext_seq: 0xDEAD_BEEF,
+            missing: 17,
+        });
+        assert_eq!(
+            stats.snapshot().last_loss,
+            Some(LossPosition {
+                at_ext_seq: 0xDEAD_BEEF,
+                missing: 17
+            })
+        );
+    }
+
+    /// A gap recorded at sequence 0 with size 0 would pack to the same word
+    /// as "no loss"; sizes are floored at 1 so it cannot happen.
+    #[test]
+    fn a_gap_at_sequence_zero_is_still_reported() {
+        let stats = SessionStats::default();
+        stats.set_last_loss(LossPosition {
+            at_ext_seq: 0,
+            missing: 0,
+        });
+        assert_eq!(
+            stats.snapshot().last_loss,
+            Some(LossPosition {
+                at_ext_seq: 0,
+                missing: 1
+            })
+        );
+    }
+
+    #[test]
+    fn rx_counters_are_mirrored_for_readers_without_the_source() {
+        let stats = SessionStats::default();
+        stats.set_rx(RxStatsSnapshot {
+            packets: 10,
+            bytes: 1000,
+            drops_pool_exhausted: 1,
+            drops_queue_full: 2,
+            recv_errors: 0,
+            maybe_truncated: 3,
+        });
+        let snap = stats.snapshot();
+        assert_eq!(snap.rx.packets, 10);
+        assert_eq!(snap.rx.drops(), 3);
+        assert_eq!(snap.rx.maybe_truncated, 3);
+    }
+
+    #[test]
+    fn discard_helper_sums_every_reason_a_packet_is_not_placed() {
+        let stats = SessionStats::default();
+        stats.packets_ignored_flow(1);
+        stats.packets_wrong_payload_type(2);
+        stats.packets_duplicate(3);
+        stats.packets_too_late(4);
+        stats.packets_dropped_no_frame(5);
+        stats.parse_errors_rtp(6);
+        stats.parse_errors_srd(7);
+        assert_eq!(stats.snapshot().packets_discarded(), 28);
+    }
+}
