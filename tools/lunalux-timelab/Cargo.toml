@@ -1,0 +1,12 @@
+[package]
+name = "lunalux-timelab"
+description = "LunaLux Timelab: rerunnable measurements of macOS clock, timer and socket-timestamp behaviour for the timing research track."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[dependencies]
+clap.workspace = true
+libc.workspace = true
