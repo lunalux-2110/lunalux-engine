@@ -238,16 +238,29 @@ impl PoolBuf {
         self.len = self.len.min(len);
     }
 
-    /// The whole buffer, for a `recv` to write into.
-    pub(crate) fn fill_mut(&mut self) -> &mut [u8] {
+    /// The whole buffer (`capacity()` bytes), for a writer to fill.
+    ///
+    /// The RX thread hands this to `recv`. It is also how any other filler
+    /// of pooled buffers works — `lunalux-stream` reuses this pool for
+    /// frame buffers, and its reassembly path writes scan-line fragments
+    /// here — which is why this and [`PoolBuf::set_len`] are public rather
+    /// than private to the receive path. Bytes outside the region a writer
+    /// touches are whatever the buffer's previous user left behind (the
+    /// pool recycles, it does not clear), so declare the valid length with
+    /// [`PoolBuf::set_len`] and never read past it.
+    pub fn fill_mut(&mut self) -> &mut [u8] {
         // SAFETY: this `PoolBuf` holds `index`, and the free stack cannot
         // hand it out again until `drop` returns it, so no other reference
         // to this element exists. `&mut self` rules out aliasing here.
         unsafe { &mut *self.inner.buffers[self.index as usize].get() }
     }
 
-    /// Declare how many bytes a `recv` wrote. Clamped to the capacity.
-    pub(crate) fn set_len(&mut self, len: usize) {
+    /// Declare how many bytes the writer wrote — the region [`Deref`] then
+    /// exposes. Clamped to the capacity.
+    ///
+    /// Only the code that filled the buffer knows this, which is why it is
+    /// separate from [`PoolBuf::fill_mut`] rather than inferred.
+    pub fn set_len(&mut self, len: usize) {
         self.len = len.min(self.capacity());
     }
 }
