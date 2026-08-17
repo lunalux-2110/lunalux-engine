@@ -249,7 +249,8 @@ struct RxMirror {
     drops_pool_exhausted: AtomicU64,
     drops_queue_full: AtomicU64,
     recv_errors: AtomicU64,
-    maybe_truncated: AtomicU64,
+    truncated: AtomicU64,
+    rx_time_fallbacks: AtomicU64,
 }
 
 impl RxMirror {
@@ -261,8 +262,9 @@ impl RxMirror {
         self.drops_queue_full
             .store(s.drops_queue_full, Ordering::Relaxed);
         self.recv_errors.store(s.recv_errors, Ordering::Relaxed);
-        self.maybe_truncated
-            .store(s.maybe_truncated, Ordering::Relaxed);
+        self.truncated.store(s.truncated, Ordering::Relaxed);
+        self.rx_time_fallbacks
+            .store(s.rx_time_fallbacks, Ordering::Relaxed);
     }
 
     fn load(&self) -> RxStatsSnapshot {
@@ -272,7 +274,8 @@ impl RxMirror {
             drops_pool_exhausted: self.drops_pool_exhausted.load(Ordering::Relaxed),
             drops_queue_full: self.drops_queue_full.load(Ordering::Relaxed),
             recv_errors: self.recv_errors.load(Ordering::Relaxed),
-            maybe_truncated: self.maybe_truncated.load(Ordering::Relaxed),
+            truncated: self.truncated.load(Ordering::Relaxed),
+            rx_time_fallbacks: self.rx_time_fallbacks.load(Ordering::Relaxed),
         }
     }
 }
@@ -340,12 +343,15 @@ mod tests {
             drops_pool_exhausted: 1,
             drops_queue_full: 2,
             recv_errors: 0,
-            maybe_truncated: 3,
+            truncated: 3,
+            rx_time_fallbacks: 7,
         });
         let snap = stats.snapshot();
         assert_eq!(snap.rx.packets, 10);
-        assert_eq!(snap.rx.drops(), 3);
-        assert_eq!(snap.rx.maybe_truncated, 3);
+        // Post-M2-04, `truncated` counts as a drop (MSG_TRUNC = datagram lost).
+        assert_eq!(snap.rx.drops(), 6);
+        assert_eq!(snap.rx.truncated, 3);
+        assert_eq!(snap.rx.rx_time_fallbacks, 7);
     }
 
     #[test]
