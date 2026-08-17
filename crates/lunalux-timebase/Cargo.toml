@@ -7,4 +7,10 @@ license.workspace = true
 repository.workspace = true
 authors.workspace = true
 
+[features]
+# The manual-advance `MockTimeBase` (timebase-trait.md rule 4). Off by
+# default: it is test scaffolding, so only crates that test against a clock
+# they control pull it into their public surface.
+mock = []
+
 [dependencies]
