@@ -30,9 +30,13 @@ pub struct RxPacket {
     /// The full UDP payload (RTP header included — this crate does not
     /// parse RTP), exactly as many bytes as were received.
     pub data: PoolBuf,
-    /// Receive time, read from the injected timebase immediately after the
-    /// `recv` that produced this packet returned. Software stamp: it
-    /// includes kernel queueing and our own scheduling delay.
+    /// Receive time: the kernel's own receive timestamp when the platform
+    /// and this datagram delivered one (packet-model.md's ratified
+    /// `rx_time` source — `SCM_TIMESTAMP_MONOTONIC` on Darwin, mapped into
+    /// the injected timebase), otherwise the injected timebase read
+    /// immediately after `recv` returned. The two are not distinguishable
+    /// from this field alone; [`crate::RxStatsSnapshot::rx_time_fallbacks`]
+    /// counts how often the fallback was taken.
     pub rx_time: MediaTime,
     /// Which socket it arrived on.
     pub flow: FlowId,

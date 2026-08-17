@@ -56,6 +56,8 @@ mod spsc;
 mod iface;
 #[cfg(unix)]
 mod rx;
+#[cfg(unix)]
+mod sys;
 
 pub use error::NetError;
 pub use packet::{FlowId, RxPacket};

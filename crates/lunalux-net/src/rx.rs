@@ -196,6 +196,13 @@ impl RxSocket {
             .set_nonblocking(true)
             .map_err(NetError::socket("O_NONBLOCK"))?;
 
+        // Best-effort kernel receive timestamp (packet-model.md's ratified
+        // `rx_time` source, TR-01 finding 4): real on Darwin, a silent
+        // no-op everywhere else, so this never fails the bind. Order
+        // relative to `bind` doesn't matter for this option, unlike the
+        // reuse flags above.
+        crate::sys::enable_kernel_timestamps(socket.as_raw_fd());
+
         let socket = UdpSocket::from(socket);
         let local_addr = match socket.local_addr() {
             Ok(SocketAddr::V4(v4)) => v4,
@@ -273,7 +280,8 @@ pub struct RxStats {
     drops_pool_exhausted: AtomicU64,
     drops_queue_full: AtomicU64,
     recv_errors: AtomicU64,
-    maybe_truncated: AtomicU64,
+    truncated: AtomicU64,
+    rx_time_fallbacks: AtomicU64,
 }
 
 impl RxStats {
@@ -288,12 +296,22 @@ impl RxStats {
             drops_pool_exhausted: self.drops_pool_exhausted.load(Ordering::Relaxed),
             drops_queue_full: self.drops_queue_full.load(Ordering::Relaxed),
             recv_errors: self.recv_errors.load(Ordering::Relaxed),
-            maybe_truncated: self.maybe_truncated.load(Ordering::Relaxed),
+            truncated: self.truncated.load(Ordering::Relaxed),
+            rx_time_fallbacks: self.rx_time_fallbacks.load(Ordering::Relaxed),
         }
     }
 }
 
 /// A read of [`RxStats`] at one moment.
+///
+/// Breaking change from M2-01 (packet-model.md's stability rule for this
+/// type): `maybe_truncated` — a guess, and explicitly not a drop — is gone,
+/// replaced by `truncated` (exact, via `MSG_TRUNC`, and *is* a drop) and
+/// `rx_time_fallbacks` (new). Any consumer matching on field names,
+/// including Probe's stats JSON schema and its golden files, must move with
+/// this in the same commit — none exists yet in this codebase (Probe
+/// currently analyzes pcap files only, no live RX coupling), so nothing
+/// else needed updating this time; noted for whoever adds that coupling.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct RxStatsSnapshot {
     /// Datagrams handed to the consumer queue.
@@ -312,21 +330,30 @@ pub struct RxStatsSnapshot {
     /// `recv` failures other than "would block" — these are unusual and
     /// worth showing to a human.
     pub recv_errors: u64,
-    /// Datagrams that exactly filled their buffer, so they *may* have been
-    /// truncated by the kernel. Not a drop, but a sign the pool's
-    /// `buffer_bytes` is too small for the stream's MTU.
-    pub maybe_truncated: u64,
+    /// Datagrams the kernel reported as truncated (`MSG_TRUNC`): larger
+    /// than the pool's `buffer_bytes`, so the tail was discarded before we
+    /// ever saw it. A drop — the payload we would hand upward is
+    /// incomplete — and a sign `buffer_bytes` is too small for the
+    /// stream's MTU.
+    pub truncated: u64,
+    /// Datagrams stamped with a post-`recv` clock read because no kernel
+    /// receive timestamp was available (wrong platform, or the control
+    /// message was absent this time). Not a drop — the packet was
+    /// delivered — but the honesty packet-model.md's `rx_time` decision
+    /// asked for: without this counter, a fallback stamp is
+    /// indistinguishable from a kernel one.
+    pub rx_time_fallbacks: u64,
 }
 
 impl RxStatsSnapshot {
     /// Datagrams the RX thread took off the socket, delivered or not.
     pub fn received(&self) -> u64 {
-        self.packets + self.drops_pool_exhausted + self.drops_queue_full
+        self.packets + self.drops_pool_exhausted + self.drops_queue_full + self.truncated
     }
 
     /// Datagrams received but not delivered. The number that matters.
     pub fn drops(&self) -> u64 {
-        self.drops_pool_exhausted + self.drops_queue_full
+        self.drops_pool_exhausted + self.drops_queue_full + self.truncated
     }
 }
 
@@ -544,6 +571,9 @@ fn rx_loop(
     // fd readable and spin this loop at 100% CPU.
     let mut discard = vec![0u8; pool.buffer_bytes()];
     let mut wake_drain = [0u8; 64];
+    // Control-message scratch space for `recvmsg`, reused across every
+    // datagram on every socket — allocated once here, never in the loop.
+    let mut cbuf = [0u8; crate::sys::CONTROL_BUF_LEN];
 
     while !waker.is_signalled() && !queue.is_disconnected() {
         for fd in fds.iter_mut() {
@@ -585,6 +615,7 @@ fn rx_loop(
                 &queue,
                 &stats,
                 &mut discard,
+                &mut cbuf,
             );
         }
     }
@@ -600,12 +631,15 @@ fn drain_socket(
     queue: &spsc::Producer<RxPacket>,
     stats: &RxStats,
     discard: &mut [u8],
+    cbuf: &mut [u8],
 ) {
+    let fd = socket.as_raw_fd();
     for _ in 0..RECV_BURST {
         let Some(mut buf) = pool.acquire() else {
             // Pool empty: read the datagram anyway so the socket drains,
             // and count it as lost. This is the honest version of "we
-            // couldn't keep up".
+            // couldn't keep up". No control data needed for a datagram
+            // we're about to throw away regardless, so plain `recv_from`.
             match socket.recv_from(discard) {
                 Ok(_) => {
                     stats.drops_pool_exhausted.fetch_add(1, Ordering::Relaxed);
@@ -618,21 +652,36 @@ fn drain_socket(
             }
         };
 
-        let capacity = buf.capacity();
-        // `recv_from` rather than `recv`: an unconnected UDP socket needs a
-        // source address slot, and `SocketAddr` is stack-only, so this
-        // stays allocation-free. The source is not used yet — SSM filtering
-        // is the kernel's job — but it is where a per-source counter would
-        // read from.
-        match socket.recv_from(buf.fill_mut()) {
-            Ok((len, _src)) => {
-                // Stamp as close to the recv as we can get without kernel
-                // timestamping (packet-model.md leaves SO_TIMESTAMP open).
-                let rx_time = timebase.now();
-                buf.set_len(len);
-                if len == capacity {
-                    stats.maybe_truncated.fetch_add(1, Ordering::Relaxed);
+        match crate::sys::recv(fd, buf.fill_mut(), cbuf) {
+            Ok(received) => {
+                if received.truncated {
+                    // The buffer we handed the kernel does not hold the
+                    // whole datagram; `buf` drops here and returns to the
+                    // pool untouched. Rule 3: every drop is counted. No
+                    // `rx_time` to stamp or fallback to count either — a
+                    // dropped datagram was never delivered.
+                    stats.truncated.fetch_add(1, Ordering::Relaxed);
+                    continue;
                 }
+
+                // Stamp as close to the recv as we can get: the kernel's
+                // own receive timestamp when it delivered one
+                // (packet-model.md's ratified `rx_time` source), else the
+                // same post-recv clock read as before — counted, never
+                // silent, so a fallback is never mistaken for a stamp.
+                let rx_time = match received
+                    .kernel_stamp_ns
+                    .and_then(|raw_ns| timebase.media_time_from_raw_ns(raw_ns))
+                {
+                    Some(stamped) => stamped,
+                    None => {
+                        stats.rx_time_fallbacks.fetch_add(1, Ordering::Relaxed);
+                        timebase.now()
+                    }
+                };
+
+                let len = received.len;
+                buf.set_len(len);
                 let packet = RxPacket {
                     data: buf,
                     rx_time,
@@ -750,9 +799,10 @@ mod tests {
             drops_pool_exhausted: 3,
             drops_queue_full: 2,
             recv_errors: 0,
-            maybe_truncated: 1,
+            truncated: 1,
+            rx_time_fallbacks: 4,
         };
-        assert_eq!(snap.drops(), 5);
-        assert_eq!(snap.received(), 15);
+        assert_eq!(snap.drops(), 6, "truncated datagrams count as drops now");
+        assert_eq!(snap.received(), 16);
     }
 }
