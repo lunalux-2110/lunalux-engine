@@ -1,0 +1,10 @@
+{
+  "duration_secs": 45,
+  "max_ns": 38928625,
+  "min_ns": 239792,
+  "p50_ns": 33724208,
+  "p90_ns": 35655583,
+  "p99_ns": 36338375,
+  "samples": 1281,
+  "session_stats": "Some(SessionStatsSnapshot { packets_placed: 5572840, packets_ignored_flow: 0, packets_wrong_payload_type: 0, packets_duplicate: 0, packets_too_late: 0, packets_dropped_no_frame: 1087, packets_reordered: 0, packets_lost: 6084317, loss_events: 680, last_loss: Some(LossPosition { at_ext_seq: 1545661594, missing: 7995 }), parse_errors_rtp: 0, parse_errors_srd: 0, placement_errors: 0, frames_completed: 1281, frames_damaged: 679, frames_damaged_at_teardown: 1, frames_dropped_consumer: 0, frames_dropped_no_buffer: 0, frames_dropped_partial_start: 1, sequence_resyncs: 0, rx: RxStatsSnapshot { packets: 5573927, bytes: 6800190940, drops_pool_exhausted: 0, drops_queue_full: 0, recv_errors: 0, truncated: 0, rx_time_fallbacks: 0 } })"
+}

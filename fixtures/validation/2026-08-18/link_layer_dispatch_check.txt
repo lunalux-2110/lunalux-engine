@@ -1,0 +1,46 @@
+Bracketing the 600s headline run (2026-08-18) at three layers on en5,
+to localize where the ~52% loss actually happens. All deltas are
+system-wide cumulative counters, bracketed exactly around the run's
+start/end (same files as netstat_{if,ip,udp}_{before,after}_headline.txt).
+
+  interface (en5 Ipkts, all traffic):      156,676,966  (   261,128 pkt/s)  -- Ierrs stayed 0 the whole run
+  IP layer (total packets received):        76,374,506  (   127,291 pkt/s)
+  UDP layer (datagrams received):           76,359,100  (   127,265 pkt/s)
+  UDP layer (delivered to a socket):        75,202,300  (   125,337 pkt/s)
+  UDP layer (dropped, full socket bufs):             0  (the 2026-08-17 mechanism -- exactly zero this time)
+
+probe live itself over the same window: packets_placed=75,190,806,
+packets_lost=80,322,735 (ratio 0.5165) -- close to the system-wide
+UDP-delivered figure above (75,202,300; the small gap is other UDP
+traffic on the machine during the window, e.g. PTP, mDNS).
+
+Reading: the interface receives essentially the full wire rate
+(261,128 pkt/s -- the 1080p60 stream's expected 259,200 pkt/s,
+confirmed independently by a concurrent tcpdump/BPF capture earlier
+this session: ~259k pkt/s captured, 0 kernel-side BPF drops).
+But the IP layer's OWN receive counter already shows only
+~127,291 pkt/s -- about 49% of what the interface saw. UDP then
+delivers essentially everything IP handed it (98.5% -- IP and
+UDP agree with each other almost exactly), and this session's socket
+received essentially all of its own share of that.
+
+So roughly half the wire's packets are lost in the gap between "the
+NIC driver has the frame" and "the IP stack's own packet-received
+counter increments" -- upstream of ip_input, upstream of udp_input,
+and upstream of the `dropped due to full socket buffers` counter that
+caught the 2026-08-17 session's failure (that counter is exactly 0
+this run, confirmed both here and in three separate shorter brackets
+earlier this session). This is a DIFFERENT mechanism than 2026-08-17
+found, and a different one than the loopback livelock M2-06 fixed:
+loopback traffic never passes through a NIC driver at all, so this
+layer does not exist there -- which is consistent with M2-06's own
+SESSION-NOTES flagging that loopback could not settle the real ceiling
+("the true receive ceiling is unknown and above that").
+
+`net.link.generic.system.rcvq_maxlen` (256) is the standing candidate:
+a small, fixed-depth generic-network-link dispatch queue between the
+driver and protocol input that sits exactly at this boundary. This
+session did not instrument it directly -- no corresponding drop
+counter was found under `sysctl net.link.generic`, and confirming the
+hypothesis needs dtrace/Instruments on the kernel's `dlil` input path,
+beyond what this session's tools reach.
