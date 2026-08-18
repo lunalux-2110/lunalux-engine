@@ -1,0 +1,402 @@
+{
+  "tool": "lunalux-timelab",
+  "tool_version": "0.0.1",
+  "command": "socket-ts",
+  "started_utc": "2026-08-18T20:27:44Z",
+  "machine": {
+    "model": "Mac14,2",
+    "slug": "mac14-2",
+    "cpu": "Apple M2",
+    "arch": "aarch64",
+    "logical_cpus": 8,
+    "performance_cpus": 4,
+    "efficiency_cpus": 4,
+    "memory_bytes": 25769803776,
+    "os_product_version": "26.6",
+    "kernel_version": "25.6.0",
+    "load_average": [
+      2.971191,
+      5.62793,
+      4.585938
+    ],
+    "power_source": "AC Power",
+    "low_power_mode": false
+  },
+  "config": {
+    "packets": 5000,
+    "warmup": 200,
+    "interval_ns": 100000,
+    "payload_bytes": 1440,
+    "load_spin_threads": 8,
+    "load_flood_threads": 2,
+    "run_loaded": true
+  },
+  "results": {
+    "passes": [
+      {
+        "mode": "SO_TIMESTAMP",
+        "loaded": false,
+        "setsockopt": [
+          {
+            "option": "SO_TIMESTAMP",
+            "result": "ok"
+          }
+        ],
+        "packets_sent": 5201,
+        "packets_received": 5000,
+        "recv_timeouts": 0,
+        "packets_without_stamp": 0,
+        "stamps": [
+          {
+            "kind": "SCM_TIMESTAMP",
+            "count": 5000,
+            "stamp_to_userspace_ns": {
+              "n": 5000,
+              "min": 1964,
+              "p50": 3411,
+              "p90": 4616,
+              "p99": 8064,
+              "max": 73482,
+              "mean": 3649.0502,
+              "stddev": 1618.02244
+            },
+            "send_to_stamp_ns": {
+              "n": 5000,
+              "min": 3775,
+              "p50": 6441,
+              "p90": 8992,
+              "p99": 19540,
+              "max": 47253,
+              "mean": 7064.4204,
+              "stddev": 3208.843776
+            },
+            "granularity_ns": 1000
+          }
+        ],
+        "send_to_userspace_ns": {
+          "n": 5000,
+          "min": 7333,
+          "p50": 10042,
+          "p90": 13542,
+          "p99": 23875,
+          "max": 80625,
+          "mean": 10713.4706,
+          "stddev": 3710.452483
+        }
+      },
+      {
+        "mode": "SO_TIMESTAMP",
+        "loaded": true,
+        "setsockopt": [
+          {
+            "option": "SO_TIMESTAMP",
+            "result": "ok"
+          }
+        ],
+        "packets_sent": 5201,
+        "packets_received": 5000,
+        "recv_timeouts": 0,
+        "packets_without_stamp": 0,
+        "stamps": [
+          {
+            "kind": "SCM_TIMESTAMP",
+            "count": 5000,
+            "stamp_to_userspace_ns": {
+              "n": 5000,
+              "min": 2582,
+              "p50": 4895,
+              "p90": 6243,
+              "p99": 10832,
+              "max": 322866,
+              "mean": 5199.3804,
+              "stddev": 5687.600759
+            },
+            "send_to_stamp_ns": {
+              "n": 5000,
+              "min": -705,
+              "p50": 3526,
+              "p90": 6051,
+              "p99": 9445,
+              "max": 128490,
+              "mean": 3797.6076,
+              "stddev": 2890.3109
+            },
+            "granularity_ns": 1000
+          }
+        ],
+        "send_to_userspace_ns": {
+          "n": 5000,
+          "min": 4958,
+          "p50": 8416,
+          "p90": 11166,
+          "p99": 20000,
+          "max": 326125,
+          "mean": 8996.988,
+          "stddev": 6411.219093
+        }
+      },
+      {
+        "mode": "SO_TIMESTAMP_MONOTONIC",
+        "loaded": false,
+        "setsockopt": [
+          {
+            "option": "SO_TIMESTAMP_MONOTONIC",
+            "result": "ok"
+          }
+        ],
+        "packets_sent": 5201,
+        "packets_received": 5000,
+        "recv_timeouts": 0,
+        "packets_without_stamp": 0,
+        "stamps": [
+          {
+            "kind": "SCM_TIMESTAMP_MONOTONIC",
+            "count": 5000,
+            "stamp_to_userspace_ns": {
+              "n": 5000,
+              "min": 2375,
+              "p50": 3167,
+              "p90": 4083,
+              "p99": 7417,
+              "max": 32250,
+              "mean": 3455.1884,
+              "stddev": 1078.705793
+            },
+            "send_to_stamp_ns": {
+              "n": 5000,
+              "min": 3958,
+              "p50": 5583,
+              "p90": 7917,
+              "p99": 17750,
+              "max": 47125,
+              "mean": 6143.3082,
+              "stddev": 2736.83987
+            },
+            "granularity_ns": 41.666667
+          }
+        ],
+        "send_to_userspace_ns": {
+          "n": 5000,
+          "min": 6875,
+          "p50": 9125,
+          "p90": 12125,
+          "p99": 21416,
+          "max": 79375,
+          "mean": 9598.4966,
+          "stddev": 3150.359579
+        }
+      },
+      {
+        "mode": "SO_TIMESTAMP_MONOTONIC",
+        "loaded": true,
+        "setsockopt": [
+          {
+            "option": "SO_TIMESTAMP_MONOTONIC",
+            "result": "ok"
+          }
+        ],
+        "packets_sent": 5201,
+        "packets_received": 5000,
+        "recv_timeouts": 0,
+        "packets_without_stamp": 0,
+        "stamps": [
+          {
+            "kind": "SCM_TIMESTAMP_MONOTONIC",
+            "count": 5000,
+            "stamp_to_userspace_ns": {
+              "n": 5000,
+              "min": 2167,
+              "p50": 3125,
+              "p90": 4000,
+              "p99": 8833,
+              "max": 108583,
+              "mean": 3432.1006,
+              "stddev": 2611.357218
+            },
+            "send_to_stamp_ns": {
+              "n": 5000,
+              "min": 1625,
+              "p50": 4959,
+              "p90": 7500,
+              "p99": 10625,
+              "max": 53167,
+              "mean": 5332.3658,
+              "stddev": 2043.918382
+            },
+            "granularity_ns": 41.666667
+          }
+        ],
+        "send_to_userspace_ns": {
+          "n": 5000,
+          "min": 4375,
+          "p50": 8292,
+          "p90": 11042,
+          "p99": 17125,
+          "max": 113375,
+          "mean": 8764.4664,
+          "stddev": 3373.840282
+        }
+      },
+      {
+        "mode": "both",
+        "loaded": false,
+        "setsockopt": [
+          {
+            "option": "SO_TIMESTAMP",
+            "result": "ok"
+          },
+          {
+            "option": "SO_TIMESTAMP_MONOTONIC",
+            "result": "ok"
+          }
+        ],
+        "packets_sent": 5201,
+        "packets_received": 5000,
+        "recv_timeouts": 0,
+        "packets_without_stamp": 0,
+        "stamps": [
+          {
+            "kind": "SCM_TIMESTAMP",
+            "count": 5000,
+            "stamp_to_userspace_ns": {
+              "n": 5000,
+              "min": -3899,
+              "p50": -140,
+              "p90": 2242,
+              "p99": 4752,
+              "max": 32449,
+              "mean": -44.3876,
+              "stddev": 1976.764136
+            },
+            "send_to_stamp_ns": {
+              "n": 5000,
+              "min": 4547,
+              "p50": 9308,
+              "p90": 12253,
+              "p99": 21373,
+              "max": 46636,
+              "mean": 9613.8978,
+              "stddev": 3040.604379
+            },
+            "granularity_ns": 1000
+          },
+          {
+            "kind": "SCM_TIMESTAMP_MONOTONIC",
+            "count": 5000,
+            "stamp_to_userspace_ns": {
+              "n": 5000,
+              "min": 2375,
+              "p50": 3041,
+              "p90": 3833,
+              "p99": 7125,
+              "max": 33250,
+              "mean": 3298.965,
+              "stddev": 1044.084602
+            },
+            "send_to_stamp_ns": {
+              "n": 5000,
+              "min": 3708,
+              "p50": 5750,
+              "p90": 8041,
+              "p99": 18208,
+              "max": 41625,
+              "mean": 6270.5452,
+              "stddev": 2676.181045
+            },
+            "granularity_ns": 41.666667
+          }
+        ],
+        "send_to_userspace_ns": {
+          "n": 5000,
+          "min": 6625,
+          "p50": 9167,
+          "p90": 11958,
+          "p99": 22000,
+          "max": 51083,
+          "mean": 9569.5102,
+          "stddev": 3000.696138
+        }
+      },
+      {
+        "mode": "both",
+        "loaded": true,
+        "setsockopt": [
+          {
+            "option": "SO_TIMESTAMP",
+            "result": "ok"
+          },
+          {
+            "option": "SO_TIMESTAMP_MONOTONIC",
+            "result": "ok"
+          }
+        ],
+        "packets_sent": 5201,
+        "packets_received": 5000,
+        "recv_timeouts": 0,
+        "packets_without_stamp": 0,
+        "stamps": [
+          {
+            "kind": "SCM_TIMESTAMP",
+            "count": 5000,
+            "stamp_to_userspace_ns": {
+              "n": 5000,
+              "min": 3428,
+              "p50": 6186,
+              "p90": 7799,
+              "p99": 11379,
+              "max": 2392267,
+              "mean": 7231.5038,
+              "stddev": 45237.345889
+            },
+            "send_to_stamp_ns": {
+              "n": 5000,
+              "min": -2544,
+              "p50": 2618,
+              "p90": 5197,
+              "p99": 10041,
+              "max": 198033,
+              "mean": 2874.0872,
+              "stddev": 3695.983087
+            },
+            "granularity_ns": 1000
+          },
+          {
+            "kind": "SCM_TIMESTAMP_MONOTONIC",
+            "count": 5000,
+            "stamp_to_userspace_ns": {
+              "n": 5000,
+              "min": 2041,
+              "p50": 3125,
+              "p90": 4208,
+              "p99": 9333,
+              "max": 2389292,
+              "mean": 4317.914,
+              "stddev": 45232.88087
+            },
+            "send_to_stamp_ns": {
+              "n": 5000,
+              "min": 1875,
+              "p50": 5417,
+              "p90": 7917,
+              "p99": 13125,
+              "max": 202167,
+              "mean": 5787.677,
+              "stddev": 3647.139285
+            },
+            "granularity_ns": 41.666667
+          }
+        ],
+        "send_to_userspace_ns": {
+          "n": 5000,
+          "min": 4541,
+          "p50": 8750,
+          "p90": 11542,
+          "p99": 20334,
+          "max": 2398167,
+          "mean": 10105.591,
+          "stddev": 45442.574794
+        }
+      }
+    ]
+  }
+}
