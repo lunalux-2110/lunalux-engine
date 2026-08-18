@@ -10,6 +10,8 @@ use std::io::{BufRead, BufReader, Read as _};
 use std::net::{Ipv4Addr, SocketAddrV4, UdpSocket};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 
 use st2110_core::rtp::{self, RtpHeader, MAX_CSRC};
@@ -104,6 +106,52 @@ fn send_frames(port: u16) {
             sequence = sequence.wrapping_add(1);
         }
         std::thread::sleep(FRAME_PERIOD);
+    }
+}
+
+/// Sends frames back-to-back, forever, until `stop` is set — with a sleep
+/// of `FRAME_PERIOD / 5` between *packets* rather than between frames, so a
+/// stop landing at an arbitrary instant is very likely to land mid-frame.
+/// This is the shape M2-05's live reproduction used: unlike [`send_frames`],
+/// which finishes cleanly on a frame boundary before `--duration` expires
+/// and so never exercises the teardown flush, a real hardware source never
+/// stops on its own.
+fn send_frames_until_stopped(port: u16, stop: &Arc<AtomicBool>) {
+    let sender = UdpSocket::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)).expect("bind sender");
+    let target = SocketAddrV4::new(Ipv4Addr::LOCALHOST, port);
+    let mut sequence: u16 = 0;
+    let mut packet = [0u8; 1500];
+    let mut payload = [0u8; PAYLOAD_BUDGET];
+    let mut frame = 0u32;
+    while !stop.load(Ordering::Relaxed) {
+        let bytes = frame_bytes(frame);
+        let mut packetizer =
+            Packetizer::new(WIDTH, HEIGHT, false, &bytes, PAYLOAD_BUDGET).expect("packetizer");
+        while let Some(built) = packetizer
+            .next_into(0, &mut payload)
+            .expect("payload fits its budget")
+        {
+            let header = RtpHeader {
+                marker: built.is_last,
+                payload_type: PAYLOAD_TYPE,
+                sequence_number: sequence,
+                timestamp: FIRST_TIMESTAMP.wrapping_add(frame.wrapping_mul(TICKS_PER_FRAME)),
+                ssrc: SSRC,
+                csrc: [0; MAX_CSRC],
+                csrc_count: 0,
+                extension: None,
+                padding_len: None,
+            };
+            let len = rtp::build_into(&mut packet, &header, None, &payload[..built.len])
+                .expect("RTP packet fits");
+            sender.send_to(&packet[..len], target).expect("send");
+            sequence = sequence.wrapping_add(1);
+            std::thread::sleep(FRAME_PERIOD / 5);
+            if stop.load(Ordering::Relaxed) {
+                return;
+            }
+        }
+        frame = frame.wrapping_add(1);
     }
 }
 
@@ -261,4 +309,86 @@ fn manual_mode_without_an_sdp_file_also_joins_and_reports() {
         "{stdout}"
     );
     assert!(success, "{stdout}");
+}
+
+/// M2-05's regression test: against a source that is still streaming when
+/// `--duration` expires (the normal case with real hardware, which never
+/// stops on its own), teardown flushes the frame in flight and delivers it
+/// flagged damaged. That is `probe live` ending, not the stream failing, so
+/// it must be counted in `frames_damaged_at_teardown` (0 or 1 per session)
+/// rather than `frames_damaged`, and must not fail the exit code.
+#[test]
+fn probe_live_exits_clean_when_teardown_interrupts_a_continuously_sending_source() {
+    let dir = scratch_dir("live_self_test_teardown");
+    let port = free_port();
+    let sdp = write_sdp(&dir, port);
+
+    let mut child = Command::new(probe_bin())
+        .args([
+            "live",
+            sdp.to_str().unwrap(),
+            "--json",
+            "--interval",
+            "0.2",
+            "--duration",
+            "1.0",
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn probe live");
+
+    let mut stderr = BufReader::new(child.stderr.take().expect("stderr piped"));
+    let mut line = String::new();
+    loop {
+        line.clear();
+        let n = stderr.read_line(&mut line).expect("read stderr");
+        assert!(n > 0, "probe live exited before joining its socket");
+        if line.contains("probe live: joined") {
+            break;
+        }
+    }
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let sender_thread = {
+        let stop = Arc::clone(&stop);
+        std::thread::spawn(move || send_frames_until_stopped(port, &stop))
+    };
+
+    // Read to EOF, i.e. until `--duration` elapses and `probe live` exits —
+    // the sender above is still going the entire time, exactly as a real,
+    // continuously-transmitting source would be.
+    let mut stdout = String::new();
+    child
+        .stdout
+        .take()
+        .expect("stdout piped")
+        .read_to_string(&mut stdout)
+        .expect("read stdout to EOF (process exit)");
+    let status = child.wait().expect("probe live exits");
+
+    // Only stop the sender now that the child (and so the session it hosts)
+    // has already torn down: the teardown flush must be caused by `probe
+    // live` ending, not by the source going quiet first.
+    stop.store(true, Ordering::Relaxed);
+    sender_thread.join().expect("sender thread stops cleanly");
+
+    let last = stdout
+        .lines()
+        .rfind(|l| !l.is_empty())
+        .expect("at least one stats line");
+
+    assert_eq!(
+        json_u64(last, "frames_damaged"),
+        0,
+        "a live-caused teardown flush must not land in frames_damaged:\n{stdout}"
+    );
+    assert!(
+        json_u64(last, "frames_damaged_at_teardown") <= 1,
+        "at most one frame can be in flight at teardown:\n{stdout}"
+    );
+    assert!(
+        status.success(),
+        "probe live should exit clean against a healthy, still-sending source:\n{stdout}"
+    );
 }

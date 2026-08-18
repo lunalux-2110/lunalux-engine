@@ -275,7 +275,7 @@ impl<S: PacketSource> Core<S> {
         self.note_resyncs();
 
         if let Some(report) = step.finished_before {
-            self.finish_frame(report);
+            self.finish_frame(report, false);
         }
         match step.packet {
             PacketOutcome::Place { starts_frame } => {
@@ -288,7 +288,7 @@ impl<S: PacketSource> Core<S> {
             PacketOutcome::Discard(DiscardReason::TooLate) => self.stats.packets_too_late(1),
         }
         if let Some(report) = step.finished_with {
-            self.finish_frame(report);
+            self.finish_frame(report, false);
         }
     }
 
@@ -334,7 +334,12 @@ impl<S: PacketSource> Core<S> {
     }
 
     /// A frame is finished: account for it and hand it to the consumer.
-    fn finish_frame(&mut self, report: FrameReport) {
+    ///
+    /// `at_teardown` is true only for the frame [`Self::finish_in_flight`]
+    /// closes at session end: a lifecycle artifact (frame-model.md), not a
+    /// stream-health signal, so it is counted separately from ordinary
+    /// damage.
+    fn finish_frame(&mut self, report: FrameReport, at_teardown: bool) {
         // Loss is loss whether or not the frame it belonged to survives.
         if report.missing_packets > 0 {
             self.stats.packets_lost(report.missing_packets as u64);
@@ -359,7 +364,11 @@ impl<S: PacketSource> Core<S> {
             self.stats.frames_completed(1);
             FrameIntegrity::Complete
         } else {
-            self.stats.frames_damaged(1);
+            if at_teardown {
+                self.stats.frames_damaged_at_teardown(1);
+            } else {
+                self.stats.frames_damaged(1);
+            }
             FrameIntegrity::Damaged {
                 missing_packets: report.missing_packets,
             }
@@ -383,7 +392,7 @@ impl<S: PacketSource> Core<S> {
     /// Close the frame in flight at teardown or end of stream.
     fn finish_in_flight(&mut self) {
         if let Some(report) = self.assembler.flush() {
-            self.finish_frame(report);
+            self.finish_frame(report, true);
         }
     }
 

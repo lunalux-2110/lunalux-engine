@@ -38,6 +38,7 @@ pub struct SessionStats {
     placement_errors: AtomicU64,
     frames_completed: AtomicU64,
     frames_damaged: AtomicU64,
+    frames_damaged_at_teardown: AtomicU64,
     frames_dropped_consumer: AtomicU64,
     frames_dropped_no_buffer: AtomicU64,
     frames_dropped_partial_start: AtomicU64,
@@ -97,6 +98,10 @@ impl SessionStats {
     counter!(frames_completed, "Count frames assembled whole.");
     counter!(frames_damaged, "Count frames assembled with holes.");
     counter!(
+        frames_damaged_at_teardown,
+        "Count the one frame in flight, if any, flushed damaged at session end."
+    );
+    counter!(
         frames_dropped_consumer,
         "Count assembled frames the consumer never saw (queue full or gone)."
     );
@@ -149,6 +154,7 @@ impl SessionStats {
             placement_errors: self.placement_errors.load(Ordering::Relaxed),
             frames_completed: self.frames_completed.load(Ordering::Relaxed),
             frames_damaged: self.frames_damaged.load(Ordering::Relaxed),
+            frames_damaged_at_teardown: self.frames_damaged_at_teardown.load(Ordering::Relaxed),
             frames_dropped_consumer: self.frames_dropped_consumer.load(Ordering::Relaxed),
             frames_dropped_no_buffer: self.frames_dropped_no_buffer.load(Ordering::Relaxed),
             frames_dropped_partial_start: self.frames_dropped_partial_start.load(Ordering::Relaxed),
@@ -199,7 +205,17 @@ pub struct SessionStatsSnapshot {
     /// Frames assembled whole (delivered, or dropped by the queue).
     pub frames_completed: u64,
     /// Frames assembled with holes, delivered flagged per frame-model.md.
+    /// Excludes the teardown flush (see `frames_damaged_at_teardown`): this
+    /// field is a stream-health signal, and stopping is not damage.
     pub frames_damaged: u64,
+    /// The frame in flight when the session tore down or the source ran dry,
+    /// flushed and delivered flagged `Damaged` (frame-model.md policy 7) but
+    /// counted here instead of `frames_damaged`: a lifecycle artifact, not
+    /// evidence the stream is unhealthy, symmetric with
+    /// `frames_dropped_partial_start` for the mid-stream-join case (policy
+    /// 6). At most one frame is ever in flight at teardown, so this is 0 or
+    /// 1 per session.
+    pub frames_damaged_at_teardown: u64,
     /// Assembled frames the consumer never saw: the queue was full
     /// (newest-wins) or the consumer had gone.
     pub frames_dropped_consumer: u64,
@@ -216,9 +232,10 @@ pub struct SessionStatsSnapshot {
 }
 
 impl SessionStatsSnapshot {
-    /// Frames the session assembled: complete plus damaged.
+    /// Frames the session assembled: complete, damaged, and the one damaged
+    /// by teardown, if any — all of them were delivered to the consumer.
     pub fn frames_assembled(&self) -> u64 {
-        self.frames_completed + self.frames_damaged
+        self.frames_completed + self.frames_damaged + self.frames_damaged_at_teardown
     }
 
     /// Frames that never reached the consumer, for any reason.
@@ -292,10 +309,11 @@ mod tests {
         stats.packets_placed(3);
         stats.frames_completed(1);
         stats.frames_damaged(2);
+        stats.frames_damaged_at_teardown(1);
         stats.frames_dropped_consumer(1);
         let snap = stats.snapshot();
         assert_eq!(snap.packets_placed, 3);
-        assert_eq!(snap.frames_assembled(), 3);
+        assert_eq!(snap.frames_assembled(), 4);
         assert_eq!(snap.frames_dropped(), 1);
     }
 
