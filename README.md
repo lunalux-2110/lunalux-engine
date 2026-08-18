@@ -16,6 +16,14 @@ One Cargo workspace, layered bottom-up:
 | `crates/lunalux-nmos` | NMOS IS-04/IS-05 node (control plane). |
 | `tools/lunalux-probe` | CLI analyzer: pcap/live → stats, PNG frame dumps. |
 | `tools/lunalux-pattern` | Test pattern / static image sender. |
+| `tools/lunalux-timelab` | Rerunnable measurements of macOS clock, timer and socket-timestamp behaviour. |
+| `tools/lunalux-viewer-dev` | Dev viewer: a stream in a window, pgroups → RGB on the GPU. |
+
+Plus one directory that belongs to no crate:
+
+| Directory | What it is |
+|-----------|-----------|
+| `shaders/` | The shared WGSL library (ADR 0004): GPU pixel-format conversion, written once and reused by every consumer, validated against the CPU reference in `st2110-core`. |
 
 ## Building
 
@@ -26,6 +34,11 @@ cargo build            # everything
 cargo test             # everything
 cargo test -p st2110-core   # one crate
 ```
+
+The GPU tests (`tools/lunalux-viewer-dev`) need a wgpu adapter — Metal on
+macOS, Vulkan or DX12 elsewhere. Where there is none they skip with a
+message saying the shader was **not** validated in that run, rather than
+passing quietly.
 
 ## Project docs
 
