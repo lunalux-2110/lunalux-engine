@@ -32,6 +32,7 @@
 //!   the mismatch (stream fps vs display fps) a person opens this tool to
 //!   see.
 
+use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -42,6 +43,7 @@ use winit::keyboard::{Key, NamedKey};
 use winit::window::{Window, WindowId};
 
 use crate::gpu::GpuContext;
+use crate::snapshot::Snapshot;
 use crate::source::RunningSource;
 use crate::unpack::{Unpacker, OUTPUT_FORMAT};
 use crate::viewstats::ViewStats;
@@ -56,6 +58,12 @@ const BLIT_WGSL: &str = include_str!("blit.wgsl");
 /// path honest from the first redraw.
 const INITIAL_SIZE: (u32, u32) = (960, 540);
 
+/// How often to redraw while the compositor is giving us no drawable.
+/// Slow enough to cost nothing, often enough that the frame queue keeps
+/// being drained — a viewer that stopped listening would make the session
+/// count evictions for as long as it stayed hidden.
+const HIDDEN_REDRAW_INTERVAL: Duration = Duration::from_millis(100);
+
 /// Run the viewer until the window closes, or until `duration` elapses if
 /// one is given. Returns the session's final counters.
 ///
@@ -66,6 +74,7 @@ const INITIAL_SIZE: (u32, u32) = (960, 540);
 pub fn run(
     source: RunningSource,
     duration: Option<Duration>,
+    snapshot: Option<Snapshot>,
 ) -> Result<lunalux_stream::SessionStatsSnapshot, String> {
     let event_loop = EventLoop::new().map_err(|e| format!("creating the event loop: {e}"))?;
     // Redraw continuously: `PresentMode::Fifo` is what actually paces us,
@@ -79,6 +88,8 @@ pub fn run(
         show_overlay: true,
         startup_error: None,
         deadline: duration.map(|d| Instant::now() + d),
+        snapshot,
+        next_redraw: Instant::now(),
     };
     event_loop
         .run_app(&mut app)
@@ -106,6 +117,12 @@ struct Viewer {
     startup_error: Option<String>,
     /// When to close on our own, for a scripted run.
     deadline: Option<Instant>,
+    /// A pending `--snapshot` request, if one was asked for.
+    snapshot: Option<Snapshot>,
+    /// When the next redraw is due. Vsync paces a visible window (the
+    /// interval is zero, so redraws are requested back to back and the
+    /// present call blocks); a hidden one is paced by this.
+    next_redraw: Instant,
 }
 
 /// Everything that exists only once there is a window: `winit` creates
@@ -124,6 +141,17 @@ struct WindowState {
     /// Whether a frame has ever been unpacked, i.e. whether the texture
     /// holds a picture worth blitting.
     has_picture: bool,
+    /// Set when the compositor hands out no drawable: the window is
+    /// occluded by another, minimised, or the surface timed out. Cleared on
+    /// the next successful acquire.
+    ///
+    /// Worth a flag rather than an early `return` alone. `PresentMode::Fifo`
+    /// is what paces a *visible* window — the present call blocks on vsync
+    /// — so a redraw that never reaches a present is not paced by anything,
+    /// and the loop spins as fast as the CPU allows. Measured before this
+    /// existed: half a million redraws in three seconds behind a terminal
+    /// window, and an overlay cheerfully reporting 49,318 fps.
+    no_drawable: bool,
 }
 
 /// The fullscreen pass that puts the unpacked texture on screen.
@@ -146,7 +174,14 @@ impl ApplicationHandler for Viewer {
             .map(|s| format!("LunaLux dev viewer — {}", s.description()))
             .unwrap_or_else(|| "LunaLux dev viewer".to_string());
         match WindowState::new(event_loop, &title) {
-            Ok(state) => self.window = Some(state),
+            Ok(state) => {
+                // Come to the front. A viewer that opens behind the
+                // terminal it was launched from is occluded, which on
+                // macOS means the compositor hands out no drawable at all
+                // and the window stays blank until someone clicks it.
+                state.window.focus_window();
+                self.window = Some(state);
+            }
             Err(error) => {
                 self.startup_error = Some(error);
                 event_loop.exit();
@@ -154,16 +189,34 @@ impl ApplicationHandler for Viewer {
         }
     }
 
+    /// Where the redraw cadence is actually decided: ask for the next
+    /// redraw when it is due, and otherwise tell the event loop how long it
+    /// may sleep.
+    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        let Some(state) = self.window.as_ref() else {
+            return;
+        };
+        if Instant::now() >= self.next_redraw {
+            event_loop.set_control_flow(ControlFlow::Poll);
+            state.window.request_redraw();
+        } else {
+            event_loop.set_control_flow(ControlFlow::WaitUntil(self.next_redraw));
+        }
+    }
+
     fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
         let Some(state) = self.window.as_mut() else {
             return;
         };
-        // egui gets first refusal on input; it reports whether it consumed
-        // the event, which for an overlay with no widgets is almost never.
-        let response = state.egui_state.on_window_event(&state.window, &event);
-        if response.repaint {
-            state.window.request_redraw();
-        }
+        // egui gets first refusal on input. Its `repaint` hint is
+        // deliberately ignored: this viewer already redraws continuously,
+        // and acting on the hint here means requesting a redraw *from
+        // inside the redraw event* — egui asks for a repaint after every
+        // event, `RedrawRequested` included — which preempts
+        // `ControlFlow::WaitUntil` and turns the loop into a spin. That is
+        // what `about_to_wait` is for; there is exactly one thing deciding
+        // the cadence, and it is not this.
+        let _ = state.egui_state.on_window_event(&state.window, &event);
 
         match event {
             WindowEvent::CloseRequested => event_loop.exit(),
@@ -173,12 +226,22 @@ impl ApplicationHandler for Viewer {
                     Key::Named(NamedKey::Escape) => event_loop.exit(),
                     Key::Character("q") => event_loop.exit(),
                     Key::Character("h") => self.show_overlay = !self.show_overlay,
+                    Key::Character("s") => {
+                        if let Some(snapshot) = self.snapshot.as_mut() {
+                            snapshot.retrigger();
+                        }
+                    }
                     _ => {}
                 }
             }
             WindowEvent::RedrawRequested => {
                 if let Some(source) = self.source.as_ref() {
-                    state.redraw(source, &mut self.stats, self.show_overlay);
+                    state.redraw(
+                        source,
+                        &mut self.stats,
+                        self.show_overlay,
+                        self.snapshot.as_mut(),
+                    );
                 }
                 // Two things close the window without the user: a
                 // non-looping replay running out, and a `--duration`
@@ -192,7 +255,20 @@ impl ApplicationHandler for Viewer {
                 if source_ended || time_up {
                     event_loop.exit();
                 }
-                state.window.request_redraw();
+                // An occluded window is redrawn slowly rather than not at
+                // all: frames still have to be taken off the queue (the
+                // session must not stall behind a consumer that stopped
+                // listening), but there is no reason to do it at vsync
+                // when nothing is visible. The next redraw is *scheduled*
+                // rather than requested here — `request_redraw` preempts
+                // `ControlFlow::WaitUntil`, so asking for one immediately
+                // would spin however long the wait said.
+                self.next_redraw = Instant::now()
+                    + if state.no_drawable {
+                        HIDDEN_REDRAW_INTERVAL
+                    } else {
+                        Duration::ZERO
+                    };
             }
             _ => {}
         }
@@ -272,6 +348,7 @@ impl WindowState {
             egui_state,
             egui_renderer,
             has_picture: false,
+            no_drawable: false,
         })
     }
 
@@ -287,23 +364,66 @@ impl WindowState {
             .configure(&self.gpu.device, &self.surface_config);
     }
 
-    fn redraw(&mut self, source: &RunningSource, stats: &mut ViewStats, show_overlay: bool) {
+    fn redraw(
+        &mut self,
+        source: &RunningSource,
+        stats: &mut ViewStats,
+        show_overlay: bool,
+        mut snapshot: Option<&mut Snapshot>,
+    ) {
         let now = Instant::now();
         stats.record_redraw(now);
         self.take_newest_frame(source, stats, now);
 
+        let overlay = self.run_overlay(source, stats, now, show_overlay);
+        // Upload egui's textures *now*, not when a drawable is acquired.
+        // A pass of the overlay hands over its texture changes exactly
+        // once — the font atlas arrives with the very first one — so
+        // skipping the upload on a redraw that turns out to have nothing
+        // to draw into (an occluded window) loses the atlas permanently
+        // and every later overlay renders from a texture that was never
+        // filled in. This needs no encoder, so there is no reason to make
+        // it wait for one.
+        self.upload_overlay_textures(&overlay);
+
+        // The snapshot renders the same scene into a texture of its own
+        // rather than copying the swapchain. That costs one extra pass on
+        // the rare frames it happens, and buys a `--snapshot` that works
+        // when the compositor is handing out no drawable at all — a window
+        // behind another window, a minimised window, a machine with no
+        // display attached. What is written is what the viewer draws,
+        // which is the thing worth checking.
+        if snapshot.as_mut().is_some_and(|s| s.due(self.has_picture)) {
+            let snapshot = snapshot.as_mut().expect("just checked");
+            match self.render_snapshot(&overlay, snapshot.path()) {
+                Ok(()) => eprintln!("viewer-dev: wrote {}", snapshot.path().display()),
+                Err(e) => eprintln!("viewer-dev: {e}"),
+            }
+            snapshot.mark_taken();
+        }
+
         use wgpu::CurrentSurfaceTexture as Acquired;
         let frame = match self.surface.get_current_texture() {
-            Acquired::Success(frame) | Acquired::Suboptimal(frame) => frame,
+            Acquired::Success(frame) | Acquired::Suboptimal(frame) => {
+                self.no_drawable = false;
+                frame
+            }
             // Lost and outdated surfaces happen on resize and on display
             // changes; reconfiguring and skipping this redraw is the whole
-            // recovery. Timeout and occlusion just mean "not now".
+            // recovery.
             Acquired::Lost | Acquired::Outdated => {
                 self.surface
                     .configure(&self.gpu.device, &self.surface_config);
                 return;
             }
-            Acquired::Timeout | Acquired::Occluded => return,
+            // No drawable: another window is over this one, it is
+            // minimised, or the compositor simply did not produce one in
+            // time. Either way there is nothing to render into and nothing
+            // to pace against, so the redraw loop is told to back off.
+            Acquired::Occluded | Acquired::Timeout => {
+                self.no_drawable = true;
+                return;
+            }
             Acquired::Validation => {
                 eprintln!("viewer-dev: the surface raised a validation error; skipping a redraw");
                 return;
@@ -319,62 +439,8 @@ impl WindowState {
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("viewer redraw"),
             });
-
-        let overlay = self.run_overlay(source, stats, now, show_overlay);
         let egui_jobs = self.prepare_overlay(&mut encoder, &overlay);
-
-        {
-            let mut pass = encoder
-                .begin_render_pass(&wgpu::RenderPassDescriptor {
-                    label: Some("viewer blit + overlay"),
-                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                        view: &view,
-                        depth_slice: None,
-                        resolve_target: None,
-                        ops: wgpu::Operations {
-                            // The letterbox bars, and the whole window
-                            // before the first frame arrives.
-                            load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
-                            store: wgpu::StoreOp::Store,
-                        },
-                    })],
-                    depth_stencil_attachment: None,
-                    timestamp_writes: None,
-                    occlusion_query_set: None,
-                    multiview_mask: None,
-                })
-                .forget_lifetime();
-
-            if let (Some(bind_group), Some(unpacker)) =
-                (self.blit.bind_group.as_ref(), self.unpacker.as_ref())
-            {
-                if self.has_picture {
-                    let (x, y, w, h) = letterbox(
-                        unpacker.width(),
-                        unpacker.height(),
-                        self.surface_config.width,
-                        self.surface_config.height,
-                    );
-                    pass.set_viewport(x, y, w, h, 0.0, 1.0);
-                    pass.set_pipeline(&self.blit.pipeline);
-                    pass.set_bind_group(0, bind_group, &[]);
-                    pass.draw(0..3, 0..1);
-                    // egui draws in window coordinates, so hand the
-                    // viewport back before it runs.
-                    pass.set_viewport(
-                        0.0,
-                        0.0,
-                        self.surface_config.width as f32,
-                        self.surface_config.height as f32,
-                        0.0,
-                        1.0,
-                    );
-                }
-            }
-
-            self.egui_renderer
-                .render(&mut pass, &overlay.primitives, &overlay.screen);
-        }
+        self.draw_scene(&mut encoder, &view, &overlay);
 
         self.gpu
             .queue
@@ -387,6 +453,94 @@ impl WindowState {
         for id in &overlay.free_textures {
             self.egui_renderer.free_texture(id);
         }
+    }
+
+    /// Draw the picture and the overlay into `target`.
+    ///
+    /// The whole visible output of this tool, in one place, so the
+    /// swapchain and a snapshot cannot drift into showing different things.
+    fn draw_scene(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        target: &wgpu::TextureView,
+        overlay: &Overlay,
+    ) {
+        let mut pass = encoder
+            .begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("viewer blit + overlay"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: target,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        // The letterbox bars, and the whole window before
+                        // the first frame arrives.
+                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            })
+            .forget_lifetime();
+
+        let (width, height) = (self.surface_config.width, self.surface_config.height);
+        if let (Some(bind_group), Some(unpacker), true) = (
+            self.blit.bind_group.as_ref(),
+            self.unpacker.as_ref(),
+            self.has_picture,
+        ) {
+            let (x, y, w, h) = letterbox(unpacker.width(), unpacker.height(), width, height);
+            pass.set_viewport(x, y, w, h, 0.0, 1.0);
+            pass.set_pipeline(&self.blit.pipeline);
+            pass.set_bind_group(0, bind_group, &[]);
+            pass.draw(0..3, 0..1);
+            // egui draws in window coordinates, so hand the viewport back
+            // before it runs.
+            pass.set_viewport(0.0, 0.0, width as f32, height as f32, 0.0, 1.0);
+        }
+
+        self.egui_renderer
+            .render(&mut pass, &overlay.primitives, &overlay.screen);
+    }
+
+    /// Draw the scene into a texture of its own and write it out as a PNG.
+    fn render_snapshot(&mut self, overlay: &Overlay, path: &Path) -> Result<(), String> {
+        let (width, height) = (self.surface_config.width, self.surface_config.height);
+        let texture = self.gpu.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("viewer snapshot target"),
+            size: wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            // Same format as the window, so the snapshot goes through the
+            // same pipeline and the same colour handling.
+            format: self.surface_config.format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+
+        let mut encoder = self
+            .gpu
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("viewer snapshot"),
+            });
+        let egui_jobs = self.prepare_overlay(&mut encoder, overlay);
+        self.draw_scene(&mut encoder, &view, overlay);
+        let capture = crate::snapshot::record(&self.gpu.device, &mut encoder, &texture);
+        self.gpu
+            .queue
+            .submit(egui_jobs.into_iter().chain([encoder.finish()]));
+
+        crate::snapshot::write_png(&self.gpu.device, &capture, path)
     }
 
     /// Take the newest queued frame, if any, and unpack it on the GPU.
@@ -481,11 +635,8 @@ impl WindowState {
         }
     }
 
-    fn prepare_overlay(
-        &mut self,
-        encoder: &mut wgpu::CommandEncoder,
-        overlay: &Overlay,
-    ) -> Vec<wgpu::CommandBuffer> {
+    /// Apply the texture changes one overlay pass produced.
+    fn upload_overlay_textures(&mut self, overlay: &Overlay) {
         // Iteration order does not matter: each entry is an independent
         // upload to its own texture.
         #[allow(clippy::iter_over_hash_type)]
@@ -495,6 +646,14 @@ impl WindowState {
                     .update_texture(&self.gpu.device, &self.gpu.queue, *id, delta);
             }
         }
+    }
+
+    /// Upload the overlay's geometry for a paint into one target.
+    fn prepare_overlay(
+        &mut self,
+        encoder: &mut wgpu::CommandEncoder,
+        overlay: &Overlay,
+    ) -> Vec<wgpu::CommandBuffer> {
         self.egui_renderer.update_buffers(
             &self.gpu.device,
             &self.gpu.queue,

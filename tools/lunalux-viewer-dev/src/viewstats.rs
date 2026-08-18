@@ -31,9 +31,17 @@ use st2110_core::VIDEO_RTP_CLOCK_HZ;
 /// while you watch a stream that has recovered.
 const DAMAGE_FLASH: Duration = Duration::from_millis(600);
 
-/// Frames the stream-rate estimate averages over. About a third of a
-/// second at 60 fps: long enough to be steady, short enough to react.
+/// Frame periods the stream-rate estimate is taken over. About a third of
+/// a second at 60 fps: long enough to be steady, short enough to react.
 const RATE_WINDOW: usize = 20;
+
+/// The longest per-frame RTP-timestamp step still treated as a frame
+/// period: one second of the 90 kHz video clock. Anything longer is not a
+/// frame rate — it is a discontinuity, and the two that matter here are a
+/// looping replay wrapping back to the start of its capture and a receiver
+/// resynchronising after a wild sequence jump. Including those is how an
+/// overlay ends up claiming a 60 fps stream runs at 285 fps.
+const MAX_FRAME_TICKS: u32 = VIDEO_RTP_CLOCK_HZ;
 
 /// A rate measured by counting events against the clock.
 #[derive(Debug)]
@@ -85,8 +93,12 @@ pub struct ViewStats {
     last_damage: Option<(Instant, u32)>,
     last_index: Option<u64>,
     last_integrity: Option<FrameIntegrity>,
-    /// Recent frames' RTP timestamps, for the stream-rate estimate.
-    recent_rtp: Vec<u32>,
+    /// The previous frame's timestamp and index, for the next period.
+    previous: Option<(u32, u64)>,
+    /// Recent per-frame periods in 90 kHz ticks, for the stream-rate
+    /// estimate. Fractional because a period is a timestamp gap divided by
+    /// the number of frames that spanned it.
+    recent_periods: Vec<f64>,
     display_rate: RateMeter,
     started: Instant,
 }
@@ -103,7 +115,8 @@ impl ViewStats {
             last_damage: None,
             last_index: None,
             last_integrity: None,
-            recent_rtp: Vec::with_capacity(RATE_WINDOW),
+            previous: None,
+            recent_periods: Vec::with_capacity(RATE_WINDOW),
             display_rate: RateMeter::new(now),
             started: now,
         }
@@ -134,10 +147,33 @@ impl ViewStats {
             self.last_damage = Some((now, missing_packets));
         }
 
-        if self.recent_rtp.len() == RATE_WINDOW {
-            self.recent_rtp.remove(0);
+        // Periods, not endpoints, and *per assembled frame* rather than
+        // per displayed frame. Two corrections, both necessary:
+        //
+        //   - The span from the oldest to the newest timestamp is only a
+        //     rate if nothing discontinuous happened in between, and with
+        //     a looping replay something does.
+        //   - This viewer takes the newest queued frame and drops the rest
+        //     (`try_recv_latest`), so consecutive frames it *sees* are
+        //     often several frames apart on the wire. Dividing the
+        //     timestamp gap by the `index` gap recovers what the sender is
+        //     doing, which is what "stream fps" claims to report. Without
+        //     it, a viewer showing every third frame of a 30 fps stream
+        //     confidently reports 10 fps — and blames the sender.
+        if let Some((previous_rtp, previous_index)) = self.previous {
+            let ticks = frame.rtp_time.wrapping_sub(previous_rtp) as f64;
+            let frames = frame.index.saturating_sub(previous_index) as f64;
+            if frames > 0.0 {
+                let period = ticks / frames;
+                if period > 0.0 && period <= MAX_FRAME_TICKS as f64 {
+                    if self.recent_periods.len() == RATE_WINDOW {
+                        self.recent_periods.remove(0);
+                    }
+                    self.recent_periods.push(period);
+                }
+            }
         }
-        self.recent_rtp.push(frame.rtp_time);
+        self.previous = Some((frame.rtp_time, frame.index));
     }
 
     /// Record that the window redrew.
@@ -180,23 +216,25 @@ impl ViewStats {
 
     /// The sender's frame rate, from the frames' own RTP timestamps.
     ///
-    /// `None` until enough frames have arrived, and `None` for a stream
-    /// whose timestamps do not advance (a still frame repeated at the same
-    /// timestamp is not a rate). Wrapping is handled by `wrapping_sub`: the
-    /// 90 kHz clock wraps every ~13 hours and a wrap must not read as a
-    /// 13-hour frame period.
+    /// The *median* recent frame period, not the mean: a median ignores an
+    /// outlier entirely, so one long gap — a stall, a frame the viewer
+    /// missed — moves the reading not at all, while a genuine rate change
+    /// moves it as soon as it is the common case. Periods that are not
+    /// frame periods at all (see [`MAX_FRAME_TICKS`]) never enter the
+    /// window.
+    ///
+    /// `None` until at least one period has been seen, and `None` for a
+    /// stream whose timestamps do not advance — a still frame repeated at
+    /// one timestamp is not a rate. The 90 kHz clock wraps every ~13 hours
+    /// and `wrapping_sub` keeps that from reading as a 13-hour period.
     pub fn stream_fps(&self) -> Option<f64> {
-        let first = *self.recent_rtp.first()?;
-        let last = *self.recent_rtp.last()?;
-        let frames = self.recent_rtp.len() as u32;
-        if frames < 2 {
+        if self.recent_periods.is_empty() {
             return None;
         }
-        let ticks = last.wrapping_sub(first);
-        if ticks == 0 {
-            return None;
-        }
-        Some((frames - 1) as f64 * VIDEO_RTP_CLOCK_HZ as f64 / ticks as f64)
+        let mut periods = self.recent_periods.clone();
+        periods.sort_by(f64::total_cmp);
+        let median = periods[periods.len() / 2];
+        Some(VIDEO_RTP_CLOCK_HZ as f64 / median)
     }
 
     /// Whether the damaged-frame indicator should be lit right now, and
@@ -312,6 +350,57 @@ mod tests {
             stats.record_frame(&frame(&pool, i, 90_000, FrameIntegrity::Complete), now);
         }
         assert_eq!(stats.stream_fps(), None);
+    }
+
+    #[test]
+    fn a_looping_replay_still_reads_as_the_rate_it_was_captured_at() {
+        // A five-frame capture played round and round: every sixth frame
+        // wraps the RTP timestamp back to the start. Averaging endpoints
+        // over a window that straddles those seams is how this reported
+        // 285 fps for a 60 fps capture; the median of real frame periods
+        // does not care.
+        let pool = pool();
+        let mut stats = ViewStats::new();
+        let now = Instant::now();
+        for i in 0..60u64 {
+            let rtp = (i % 5) as u32 * 1500;
+            stats.record_frame(&frame(&pool, i, rtp, FrameIntegrity::Complete), now);
+        }
+        let fps = stats.stream_fps().expect("plenty of frames");
+        assert!((fps - 60.0).abs() < 1e-9, "{fps}");
+    }
+
+    #[test]
+    fn frames_this_viewer_skipped_do_not_slow_the_reported_stream_rate() {
+        // A 60 fps stream where the viewer only looks at every third
+        // frame — exactly what `try_recv_latest` does when the display
+        // cannot keep up. The sender is still running at 60.
+        let pool = pool();
+        let mut stats = ViewStats::new();
+        let now = Instant::now();
+        for step in 0..20u64 {
+            let index = step * 3;
+            let rtp = index as u32 * 1500;
+            stats.record_frame(&frame(&pool, index, rtp, FrameIntegrity::Complete), now);
+        }
+        let fps = stats.stream_fps().expect("plenty of frames");
+        assert!((fps - 60.0).abs() < 1e-9, "{fps}");
+        assert_eq!(stats.index_gaps(), 38, "and the skipping is still reported");
+    }
+
+    #[test]
+    fn one_long_stall_does_not_move_the_reported_rate() {
+        let pool = pool();
+        let mut stats = ViewStats::new();
+        let now = Instant::now();
+        let mut rtp = 0u32;
+        for i in 0..30u64 {
+            // One frame arrives a third of a second late, the rest at 60.
+            rtp = rtp.wrapping_add(if i == 15 { 30_000 } else { 1500 });
+            stats.record_frame(&frame(&pool, i, rtp, FrameIntegrity::Complete), now);
+        }
+        let fps = stats.stream_fps().expect("plenty of frames");
+        assert!((fps - 60.0).abs() < 1e-9, "{fps}");
     }
 
     #[test]

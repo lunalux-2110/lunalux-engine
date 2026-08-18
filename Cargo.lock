@@ -1562,6 +1562,7 @@ dependencies = [
  "lunalux-sdp",
  "lunalux-stream",
  "lunalux-timebase",
+ "png",
  "pollster",
  "st2110-core",
  "thiserror 2.0.20",

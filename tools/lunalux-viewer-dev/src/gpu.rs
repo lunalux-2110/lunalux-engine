@@ -99,6 +99,14 @@ impl GpuContext {
         }))
         .map_err(|e| GpuError::NoDevice(e.to_string()))?;
 
+        // Without this, a wgpu validation error goes to the `log` crate,
+        // which this tool installs no subscriber for — so a mis-shaped
+        // pipeline shows up as a blank window and no explanation. It cost
+        // an afternoon once (M3-01); it costs three lines to prevent.
+        device.on_uncaptured_error(std::sync::Arc::new(|error| {
+            eprintln!("wgpu error: {error}");
+        }));
+
         Ok(Self {
             instance,
             adapter,

@@ -18,6 +18,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use clap::Parser;
+use lunalux_viewer_dev::snapshot::Snapshot;
 use lunalux_viewer_dev::source::{self, SourceSpec};
 use lunalux_viewer_dev::{app, pcap};
 
@@ -88,7 +89,17 @@ struct Cli {
     /// a run repeatable instead of something to close by hand.
     #[arg(long, value_name = "SECONDS")]
     duration: Option<f64>,
+
+    /// Write what the window is showing to this PNG, once the picture has
+    /// settled. Press `s` in the window for another.
+    #[arg(long, value_name = "FILE")]
+    snapshot: Option<PathBuf>,
 }
+
+/// How long to let the viewer run before a `--snapshot` fires. Long enough
+/// for the stream to be running and for the overlay's rate meters, which
+/// publish once a second, to show numbers rather than dashes.
+const SNAPSHOT_WARMUP: std::time::Duration = std::time::Duration::from_millis(2500);
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
@@ -116,7 +127,11 @@ fn run(cli: Cli) -> Result<(), String> {
     let duration = cli
         .duration
         .map(|secs| std::time::Duration::from_secs_f64(secs.max(0.0)));
-    let stats = app::run(source, duration)?;
+    let snapshot = cli
+        .snapshot
+        .clone()
+        .map(|path| Snapshot::new(path, SNAPSHOT_WARMUP));
+    let stats = app::run(source, duration, snapshot)?;
     // The counters are the honest account of what was received; printing
     // them on exit means a session that looked fine but was quietly losing
     // packets does not get away with it.
