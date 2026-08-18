@@ -1,12 +1,13 @@
 //! `recvmsg` + control data: the honest version of "how big was that
 //! datagram, and when did the kernel see it."
 //!
-//! Two things live here instead of in `rx.rs`: the platform receive-
+//! Three things live here instead of in `rx.rs`: the platform receive-
 //! timestamp option (Darwin's `SO_TIMESTAMP_MONOTONIC`; nothing else this
 //! crate targets has a monotonic-domain kernel stamp available without much
-//! deeper plumbing — see [`Received`]'s docs) and the `recvmsg(2)` call
-//! itself, since decoding `MSG_TRUNC` and control messages needs the raw
-//! `msghdr` shape `std::net::UdpSocket` does not expose.
+//! deeper plumbing — see [`Received`]'s docs), the `recvmsg(2)` call itself
+//! (decoding `MSG_TRUNC` and control messages needs the raw `msghdr` shape
+//! `std::net::UdpSocket` does not expose), and [`RecvBatch`] — the seam
+//! that turns N datagrams into one syscall where the platform has a way.
 
 use std::io;
 use std::os::fd::RawFd;
@@ -19,6 +20,7 @@ pub(crate) const CONTROL_BUF_LEN: usize = 64;
 
 /// One `recvmsg(2)` result: what `recv_from` could tell us, plus the two
 /// things it could not.
+#[derive(Debug, Clone, Copy)]
 pub(crate) struct Received {
     /// The datagram's real length. Equal to the bytes written into `buf`
     /// unless `truncated` is set, in which case this is the *original*
@@ -142,6 +144,24 @@ fn kernel_stamp_ns(_msg: &libc::msghdr) -> Option<u64> {
     None
 }
 
+/// The same walk, entered from a bare control-data pointer and length —
+/// which is all [`RecvBatch`] has, since `recvmsg_x` reports per-message
+/// control data in a `msghdr_x` rather than a `msghdr`.
+#[cfg(target_os = "macos")]
+fn kernel_stamp_ns_from(control: *const libc::c_void, controllen: libc::socklen_t) -> Option<u64> {
+    if control.is_null() || controllen == 0 {
+        return None;
+    }
+    // SAFETY: zeroing is the documented way to initialize a `msghdr`; only
+    // the two control fields are read by the CMSG_* macros below, and they
+    // are set to the caller's own live control area and the length the
+    // kernel reported writing into it.
+    let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
+    msg.msg_control = control as *mut libc::c_void;
+    msg.msg_controllen = controllen as _;
+    kernel_stamp_ns(&msg)
+}
+
 /// The Darwin symbols `libc` does not expose, plus the tick→ns scaling
 /// `SCM_TIMESTAMP_MONOTONIC` needs to be usable at all.
 #[cfg(target_os = "macos")]
@@ -161,10 +181,32 @@ mod darwin {
         denom: u32,
     }
 
+    /// `THREAD_TIME_CONSTRAINT_POLICY` — `<mach/thread_policy.h>`. `libc`
+    /// provides the matching [`libc::thread_time_constraint_policy`] struct
+    /// but not the flavor id.
+    pub(super) const THREAD_TIME_CONSTRAINT_POLICY: libc::thread_policy_flavor_t = 2;
+
+    /// `THREAD_TIME_CONSTRAINT_POLICY_COUNT` — `<mach/thread_policy.h>`:
+    /// the struct's four 32-bit fields.
+    pub(super) const THREAD_TIME_CONSTRAINT_POLICY_COUNT: libc::mach_msg_type_number_t = 4;
+
     extern "C" {
         /// `mach_timebase_info(3)` — the tick-to-nanosecond ratio for this
         /// machine. A fixed hardware property, queried once and cached.
         fn mach_timebase_info(info: *mut MachTimebaseInfo) -> i32;
+
+        /// `mach_thread_self(3)` — a send right to the calling thread's
+        /// port. The caller owns the right and must deallocate it.
+        pub(super) fn mach_thread_self() -> libc::mach_port_t;
+
+        /// `mach_task_self(3)` — the calling task's port.
+        pub(super) fn mach_task_self() -> libc::mach_port_t;
+
+        /// `mach_port_deallocate(3)` — release a right acquired above.
+        pub(super) fn mach_port_deallocate(
+            task: libc::mach_port_t,
+            name: libc::mach_port_t,
+        ) -> libc::kern_return_t;
     }
 
     fn timebase_info() -> MachTimebaseInfo {
@@ -179,6 +221,19 @@ mod darwin {
             }
             info
         })
+    }
+
+    /// The inverse of [`ticks_to_ns`], for handing the kernel a
+    /// reservation in the units `thread_policy_set` judges. Saturating at
+    /// `u32::MAX` because that is the width of every field in
+    /// `thread_time_constraint_policy`.
+    pub(super) fn ns_to_ticks(ns: u64) -> u32 {
+        let info = timebase_info();
+        if info.numer == 0 {
+            return ns.min(u32::MAX as u64) as u32;
+        }
+        let ticks = (ns as u128) * (info.denom as u128) / (info.numer as u128);
+        ticks.min(u32::MAX as u128) as u32
     }
 
     /// `ticks * numer / denom`, widened to `u128` so the multiply cannot
@@ -209,4 +264,610 @@ mod darwin {
             );
         }
     }
+}
+
+// =====================================================================
+// Batched receive
+// =====================================================================
+
+/// Datagrams one [`RecvBatch`] asks for per syscall.
+///
+/// M2-06 measured the RX thread draining ~7 datagrams per `poll` at
+/// 1080p60 rate, so most batches are far short of this; the cost of asking
+/// for more than arrives is one `iovec` and one `msghdr_x` slot of scratch,
+/// which is why this is sized for the overload case rather than the median.
+pub(crate) const RECV_BATCH: usize = 64;
+
+/// Preallocated scratch for receiving many datagrams per syscall.
+///
+/// One of these lives on the RX thread for its whole life. Nothing here
+/// allocates after [`RecvBatch::new`] — the hot-path rule in
+/// `conventions.md` — and the same three-call shape works on every
+/// platform:
+///
+/// 1. [`RecvBatch::set_buffer`] for each slot that has a pool buffer,
+/// 2. [`RecvBatch::recv`] once,
+/// 3. [`RecvBatch::message`] for each datagram it reports.
+///
+/// On Darwin step 2 is a single `recvmsg_x`; everywhere else it is a loop
+/// of `recvmsg` that stops at the first `EWOULDBLOCK`, so callers see
+/// identical behaviour and only the syscall count changes.
+pub(crate) struct RecvBatch {
+    /// Where each slot's datagram went and what came with it, filled by
+    /// [`RecvBatch::recv`] and read back by [`RecvBatch::message`].
+    #[cfg(not(target_os = "macos"))]
+    results: Box<[Received]>,
+    #[cfg(not(target_os = "macos"))]
+    iovs: Box<[libc::iovec]>,
+    #[cfg(not(target_os = "macos"))]
+    control: Box<[u8]>,
+
+    #[cfg(target_os = "macos")]
+    inner: darwin_batch::Batch,
+}
+
+impl RecvBatch {
+    /// Scratch for up to `capacity` datagrams. Allocated once, on the RX
+    /// thread, before the loop starts.
+    pub(crate) fn new(capacity: usize) -> Self {
+        #[cfg(target_os = "macos")]
+        {
+            Self {
+                inner: darwin_batch::Batch::new(capacity),
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            Self {
+                results: (0..capacity)
+                    .map(|_| Received {
+                        len: 0,
+                        truncated: false,
+                        kernel_stamp_ns: None,
+                    })
+                    .collect::<Vec<_>>()
+                    .into_boxed_slice(),
+                iovs: (0..capacity)
+                    .map(|_| libc::iovec {
+                        iov_base: std::ptr::null_mut(),
+                        iov_len: 0,
+                    })
+                    .collect::<Vec<_>>()
+                    .into_boxed_slice(),
+                control: vec![0u8; capacity * CONTROL_BUF_LEN].into_boxed_slice(),
+            }
+        }
+    }
+
+    /// Point slot `index` at `buf`, where the kernel will write one
+    /// datagram.
+    ///
+    /// `buf` must stay alive and untouched until the [`RecvBatch::recv`]
+    /// that follows has returned — the caller holds the pool buffers for
+    /// exactly that long.
+    pub(crate) fn set_buffer(&mut self, index: usize, buf: &mut [u8]) {
+        #[cfg(target_os = "macos")]
+        {
+            self.inner.set_buffer(index, buf);
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            self.iovs[index] = libc::iovec {
+                iov_base: buf.as_mut_ptr() as *mut libc::c_void,
+                iov_len: buf.len(),
+            };
+        }
+    }
+
+    /// Receive up to `count` datagrams into the slots prepared above.
+    ///
+    /// Returns how many arrived — never more than `count`, and `0` only if
+    /// `count` was `0`. As with a plain non-blocking `recvmsg`, an empty
+    /// socket is `Err` of kind `WouldBlock`; a short batch means the socket
+    /// is drained and is the normal way a burst ends.
+    pub(crate) fn recv(&mut self, fd: RawFd, count: usize) -> io::Result<usize> {
+        if count == 0 {
+            return Ok(0);
+        }
+        #[cfg(target_os = "macos")]
+        {
+            self.inner.recv(fd, count)
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            for index in 0..count {
+                // SAFETY: `set_buffer` filled this slot with a pointer to a
+                // live buffer of `iov_len` bytes, which the caller holds
+                // for the duration of this call.
+                let buf = unsafe {
+                    std::slice::from_raw_parts_mut(
+                        self.iovs[index].iov_base as *mut u8,
+                        self.iovs[index].iov_len,
+                    )
+                };
+                let cbuf =
+                    &mut self.control[index * CONTROL_BUF_LEN..(index + 1) * CONTROL_BUF_LEN];
+                match recv(fd, buf, cbuf) {
+                    Ok(received) => self.results[index] = received,
+                    Err(e) if index > 0 && e.kind() == io::ErrorKind::WouldBlock => {
+                        return Ok(index)
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+            Ok(count)
+        }
+    }
+
+    /// What landed in slot `index` of the last [`RecvBatch::recv`]. Only
+    /// meaningful for slots that call reported as filled.
+    pub(crate) fn message(&self, index: usize) -> Received {
+        #[cfg(target_os = "macos")]
+        {
+            self.inner.message(index)
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            self.results[index]
+        }
+    }
+
+    /// Which receive path is live *right now*.
+    ///
+    /// Deliberately a runtime answer, not `cfg!`: the Darwin path falls
+    /// back permanently the first time `recvmsg_x` turns out not to be
+    /// there, and a bench artifact that recorded the compiled-in path would
+    /// then be recording a fiction.
+    pub(crate) fn path() -> &'static str {
+        #[cfg(target_os = "macos")]
+        {
+            darwin_batch::Batch::path()
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            "recvmsg loop (portable: one syscall per datagram)"
+        }
+    }
+}
+
+#[cfg(test)]
+mod batch_tests {
+    use super::*;
+
+    /// The fast path must actually be the one compiled in on Darwin. This
+    /// is the regression guard for the whole point of M2-06: if a future
+    /// edit quietly drops back to one syscall per datagram, the throughput
+    /// tests would still pass on an idle machine and only the hardware
+    /// bench would notice.
+    #[test]
+    fn the_platform_batch_path_is_the_one_in_use() {
+        let path = RecvBatch::path();
+        if cfg!(target_os = "macos") {
+            assert!(
+                path.contains("recvmsg_x"),
+                "macOS lost its batch path: {path}"
+            );
+        } else {
+            assert!(path.contains("recvmsg loop"), "unexpected path: {path}");
+        }
+    }
+
+    /// Scratch for a burst is allocated once, up front — the hot-path rule.
+    #[test]
+    fn a_batch_can_be_built_and_pointed_at_buffers() {
+        let mut batch = RecvBatch::new(RECV_BATCH);
+        let mut buf = [0u8; 1500];
+        batch.set_buffer(0, &mut buf);
+        // Nothing received yet; this only proves the wiring holds together.
+        assert_eq!(
+            batch.recv(-1, 0).unwrap(),
+            0,
+            "a zero-count batch is a no-op"
+        );
+    }
+}
+
+/// Darwin's batched receive: `recvmsg_x(2)`.
+///
+/// # Why a semi-private syscall
+///
+/// macOS has no `recvmmsg`. `recvmsg_x` is its equivalent — declared in
+/// `<sys/socket.h>` but outside POSIX, exported from `libsystem_kernel.dylib`,
+/// and long relied on by serious networking software (WireGuard/Tailscale,
+/// Chromium's QUIC stack). M2-06 measured why it is worth the risk: at
+/// 1080p60 the portable path spends ~1.14 `recvmsg` calls *plus* ~0.14
+/// `poll` calls per datagram, and the syscall is essentially the entire
+/// per-packet budget (~30% of a core at 259k pkt/s, of which the profile
+/// puts >98% inside `recvmsg` itself).
+///
+/// # The risk, stated honestly
+///
+/// It is not a stable, documented API. Apple could change or withdraw it
+/// in any release. Two things contain that: the portable `recvmsg` loop
+/// above is a complete, always-compiled implementation of the same
+/// behaviour, and [`Batch::recv`] falls back to it permanently the first
+/// time `recvmsg_x` fails in a way that suggests it is not there
+/// (`ENOSYS`/`EINVAL`), so a future macOS that drops it degrades to the
+/// M2-01 performance profile instead of failing to receive.
+///
+/// # The behavioural difference that matters
+///
+/// `recvmsg_x` does **not** set `MSG_TRUNC` in `msg_flags`, and its
+/// `msg_datalen` reports the *clipped* length, not the datagram's real
+/// size (measured, M2-06). Taken naively that silently reintroduces the
+/// bug M2-04 fixed: an over-long datagram delivered as a short, corrupt
+/// one. So every slot gets a second one-byte `iovec` after the pool
+/// buffer: a datagram that fits reports its true length, and one that does
+/// not spills into the sentinel and reports `buffer_bytes + 1`. Truncation
+/// is therefore still *exact* — `datalen > buffer_bytes` — rather than
+/// M2-04's rejected "it filled the buffer exactly" guess, which would have
+/// mis-flagged a datagram of exactly `buffer_bytes`.
+#[cfg(target_os = "macos")]
+mod darwin_batch {
+    use std::io;
+    use std::os::fd::RawFd;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use super::{kernel_stamp_ns_from, Received, CONTROL_BUF_LEN};
+
+    /// `struct msghdr_x` — `<sys/socket.h>`. 56 bytes on arm64 and x86_64
+    /// (asserted in the tests below), laid out exactly as the header
+    /// declares it.
+    #[repr(C)]
+    #[derive(Debug, Clone, Copy)]
+    pub(super) struct MsghdrX {
+        msg_name: *mut libc::c_void,
+        msg_namelen: libc::socklen_t,
+        msg_iov: *mut libc::iovec,
+        msg_iovlen: libc::c_int,
+        msg_control: *mut libc::c_void,
+        msg_controllen: libc::socklen_t,
+        msg_flags: libc::c_int,
+        msg_datalen: usize,
+    }
+
+    extern "C" {
+        /// `recvmsg_x(2)` — receive `cnt` datagrams into `msgp`, returning
+        /// how many arrived. Datagram sockets only.
+        fn recvmsg_x(
+            s: libc::c_int,
+            msgp: *const MsghdrX,
+            cnt: libc::c_uint,
+            flags: libc::c_int,
+        ) -> isize;
+    }
+
+    /// Set once `recvmsg_x` has proved absent, so the fallback costs one
+    /// relaxed load per batch rather than a failing syscall per batch.
+    static UNAVAILABLE: AtomicBool = AtomicBool::new(false);
+
+    pub(super) struct Batch {
+        msgs: Box<[MsghdrX]>,
+        /// Two per slot: the pool buffer, then the one-byte truncation
+        /// sentinel. Boxed so the pointers `msgs` holds into it stay valid
+        /// when the `Batch` itself moves.
+        iovs: Box<[[libc::iovec; 2]]>,
+        sentinels: Box<[u8]>,
+        control: Box<[u8]>,
+    }
+
+    impl Batch {
+        pub(super) fn new(capacity: usize) -> Self {
+            let mut batch = Self {
+                msgs: vec![
+                    MsghdrX {
+                        msg_name: std::ptr::null_mut(),
+                        msg_namelen: 0,
+                        msg_iov: std::ptr::null_mut(),
+                        msg_iovlen: 2,
+                        msg_control: std::ptr::null_mut(),
+                        msg_controllen: 0,
+                        msg_flags: 0,
+                        msg_datalen: 0,
+                    };
+                    capacity
+                ]
+                .into_boxed_slice(),
+                iovs: vec![
+                    [libc::iovec {
+                        iov_base: std::ptr::null_mut(),
+                        iov_len: 0,
+                    }; 2];
+                    capacity
+                ]
+                .into_boxed_slice(),
+                sentinels: vec![0u8; capacity].into_boxed_slice(),
+                control: vec![0u8; capacity * CONTROL_BUF_LEN].into_boxed_slice(),
+            };
+
+            // Wire each message to its own iovec pair and control area.
+            // Done after boxing: these are pointers into heap allocations,
+            // which do not move when `batch` is returned by value.
+            for index in 0..capacity {
+                batch.iovs[index][1] = libc::iovec {
+                    iov_base: &mut batch.sentinels[index] as *mut u8 as *mut libc::c_void,
+                    iov_len: 1,
+                };
+                batch.msgs[index].msg_iov = batch.iovs[index].as_mut_ptr();
+                batch.msgs[index].msg_control =
+                    batch.control[index * CONTROL_BUF_LEN..].as_mut_ptr() as *mut libc::c_void;
+            }
+            batch
+        }
+
+        pub(super) fn set_buffer(&mut self, index: usize, buf: &mut [u8]) {
+            self.iovs[index][0] = libc::iovec {
+                iov_base: buf.as_mut_ptr() as *mut libc::c_void,
+                iov_len: buf.len(),
+            };
+        }
+
+        pub(super) fn recv(&mut self, fd: RawFd, count: usize) -> io::Result<usize> {
+            if UNAVAILABLE.load(Ordering::Relaxed) {
+                return self.recv_one_at_a_time(fd, count);
+            }
+
+            // The kernel writes `msg_controllen`, `msg_flags` and
+            // `msg_datalen`; reset them so a short batch cannot be read as
+            // the previous batch's leftovers.
+            for msg in self.msgs[..count].iter_mut() {
+                msg.msg_controllen = CONTROL_BUF_LEN as libc::socklen_t;
+                msg.msg_flags = 0;
+                msg.msg_datalen = 0;
+            }
+
+            // SAFETY: `msgs[..count]` are fully initialized `msghdr_x`
+            // values whose `msg_iov` points at this struct's own boxed
+            // iovec pairs and whose `msg_control` points at
+            // `CONTROL_BUF_LEN` bytes of this struct's own boxed control
+            // area. Slot `i`'s first iovec was pointed at a live caller
+            // buffer of `iov_len` bytes by `set_buffer`, and the caller
+            // holds those buffers across this call. The kernel writes no
+            // more than each `iov_len` and `msg_controllen` allows.
+            let n = unsafe { recvmsg_x(fd, self.msgs.as_ptr(), count as libc::c_uint, 0) };
+            if n >= 0 {
+                return Ok(n as usize);
+            }
+
+            let err = io::Error::last_os_error();
+            // ENOSYS/EINVAL here means this kernel does not have the call
+            // (or no longer takes it in this shape) rather than "no data":
+            // stop asking, and serve this batch from the portable path.
+            let missing = matches!(
+                err.raw_os_error(),
+                Some(libc::ENOSYS) | Some(libc::EINVAL) | Some(libc::EOPNOTSUPP)
+            );
+            if missing {
+                UNAVAILABLE.store(true, Ordering::Relaxed);
+                return self.recv_one_at_a_time(fd, count);
+            }
+            Err(err)
+        }
+
+        /// The always-available path: one `recvmsg` per datagram, stopping
+        /// at the first `EWOULDBLOCK`. Used when `recvmsg_x` is not there.
+        fn recv_one_at_a_time(&mut self, fd: RawFd, count: usize) -> io::Result<usize> {
+            for index in 0..count {
+                // SAFETY: as in `recv` — slot `index`'s first iovec points
+                // at a live caller buffer of `iov_len` bytes.
+                let buf = unsafe {
+                    std::slice::from_raw_parts_mut(
+                        self.iovs[index][0].iov_base as *mut u8,
+                        self.iovs[index][0].iov_len,
+                    )
+                };
+                let cbuf =
+                    &mut self.control[index * CONTROL_BUF_LEN..(index + 1) * CONTROL_BUF_LEN];
+                match super::recv(fd, buf, cbuf) {
+                    Ok(received) => {
+                        self.msgs[index].msg_datalen = received.len;
+                        // Re-encode "truncated" the way `message` reads it
+                        // below, so both paths decode identically.
+                        if received.truncated {
+                            self.msgs[index].msg_datalen = self.iovs[index][0].iov_len + 1;
+                        }
+                        self.msgs[index].msg_controllen = match received.kernel_stamp_ns {
+                            Some(_) => CONTROL_BUF_LEN as libc::socklen_t,
+                            None => 0,
+                        };
+                    }
+                    Err(e) if index > 0 && e.kind() == io::ErrorKind::WouldBlock => {
+                        return Ok(index)
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+            Ok(count)
+        }
+
+        /// Whether `recvmsg_x` is still in use, or the fallback has taken
+        /// over for the life of the process.
+        pub(super) fn path() -> &'static str {
+            if UNAVAILABLE.load(Ordering::Relaxed) {
+                "recvmsg loop (Darwin fallback: recvmsg_x unavailable)"
+            } else {
+                "recvmsg_x (Darwin batch)"
+            }
+        }
+
+        pub(super) fn message(&self, index: usize) -> Received {
+            let msg = &self.msgs[index];
+            let capacity = self.iovs[index][0].iov_len;
+            // The sentinel iovec is what makes this exact: anything that
+            // did not fit spilled into it and reports `capacity + 1`.
+            let truncated = msg.msg_datalen > capacity;
+            Received {
+                len: msg.msg_datalen,
+                truncated,
+                kernel_stamp_ns: kernel_stamp_ns_from(
+                    msg.msg_control as *const libc::c_void,
+                    msg.msg_controllen,
+                ),
+            }
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn msghdr_x_matches_the_kernel_layout() {
+            // If this ever fails, `recvmsg_x` is being handed a struct the
+            // kernel does not recognise and the fallback is the only safe
+            // path — see this module's docs on API stability.
+            assert_eq!(std::mem::size_of::<MsghdrX>(), 56);
+            assert_eq!(std::mem::align_of::<MsghdrX>(), 8);
+        }
+    }
+}
+
+// =====================================================================
+// RX thread scheduling
+// =====================================================================
+
+/// The real-time reservation actually in force on an RX thread.
+///
+/// Reported rather than assumed, because ADR 0009 measured that
+/// `KERN_SUCCESS` does not mean "what you asked for": the kernel silently
+/// raises `computation` to `constraint / 2` when a request is below that.
+/// [`RxReceiver::thread_policy`](crate::RxReceiver::thread_policy) returns
+/// `None` when the thread runs at ordinary priority — because the platform
+/// has no such band, or because the kernel refused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RxThreadPolicy {
+    /// How often the reservation assumes the thread wants CPU.
+    pub period_ns: u64,
+    /// CPU time reserved within each period.
+    pub computation_ns: u64,
+    /// Deadline by which that computation must complete.
+    pub constraint_ns: u64,
+}
+
+/// Ask for a real-time reservation for the calling RX thread.
+///
+/// # Why
+///
+/// M2-06 measured the failure mode M2-HW-01 hit: under offered overload the
+/// receive path's *achieved* throughput collapses rather than saturating —
+/// on loopback, 752k pkt/s offered drove achieved down to 231k, worse than
+/// the 487k the same code sustained when offered less. The RX thread is not
+/// short of work to do, it is short of CPU: whoever is delivering the
+/// packets (a NIC driver's input thread on real hardware, the sending
+/// threads on loopback) preempts the one thread that drains the socket.
+/// That is textbook receive livelock, and a scheduling reservation is the
+/// documented lever for it on this platform (research/01 finding 3).
+///
+/// # Sizing, per ADR 0009
+///
+/// `constraint = 2 x computation`, never `constraint = period`: research/02
+/// found the kernel silently raises `computation` to `constraint / 2`, so
+/// the natural-looking sizing quietly buys a much larger reservation than
+/// intended. The numbers come from this crate's own profile: the RX thread
+/// costs ~30% of a core at 1080p60 rate, so 150 µs of computation per
+/// 500 µs period is the real duty cycle with headroom, not a guess.
+///
+/// # The honesty rule, and where it bites
+///
+/// ADR 0009's amended clause 2: the scheduler hard-demotes a real-time
+/// thread that never blocks within a period. The RX thread blocks in
+/// `poll`, so it satisfies that rule *while it is keeping up* — which is
+/// the state this reservation exists to preserve. Under sustained overload
+/// `poll` returns immediately every time and the thread stops yielding,
+/// which is exactly the demotion trigger; see the M2-06 SESSION-NOTES,
+/// where this is measured rather than assumed.
+///
+/// Best-effort: a refusal leaves the thread at its default priority, which
+/// is the M2-01 behaviour and still correct, just more easily starved.
+#[cfg(target_os = "macos")]
+pub(crate) fn elevate_receive_thread() -> Option<RxThreadPolicy> {
+    /// How often the reservation assumes the RX thread wants CPU. At
+    /// 1080p60 it is woken roughly every 27 µs by arriving bursts, so a
+    /// 500 µs period is many wakeups long — deliberately: the reservation
+    /// is a floor on CPU share, not a wakeup timer (research/01 finding 2:
+    /// per-packet waking is impossible on this platform).
+    const PERIOD_NS: u64 = 500_000;
+    /// The measured duty cycle at full rate, with headroom.
+    const COMPUTATION_NS: u64 = 150_000;
+    /// ADR 0009's rule, stated as arithmetic so it cannot drift.
+    const CONSTRAINT_NS: u64 = COMPUTATION_NS * 2;
+
+    let period = darwin::ns_to_ticks(PERIOD_NS);
+    let computation = darwin::ns_to_ticks(COMPUTATION_NS);
+    let constraint = darwin::ns_to_ticks(CONSTRAINT_NS);
+
+    let mut policy = libc::thread_time_constraint_policy {
+        period,
+        computation,
+        constraint,
+        preemptible: 0,
+    };
+
+    // SAFETY: `mach_thread_self` returns a send right to the calling
+    // thread's port. `thread_policy_set` reads exactly `count` `integer_t`s
+    // through the pointer, and `THREAD_TIME_CONSTRAINT_POLICY_COUNT` is the
+    // four 32-bit fields of the struct passed, so it cannot read past it.
+    // The right is deallocated below, as `mach_thread_self` requires.
+    let rc = unsafe {
+        let port = darwin::mach_thread_self();
+        let rc = libc::thread_policy_set(
+            port,
+            darwin::THREAD_TIME_CONSTRAINT_POLICY,
+            &mut policy as *mut _ as libc::thread_policy_t,
+            darwin::THREAD_TIME_CONSTRAINT_POLICY_COUNT,
+        );
+        darwin::mach_port_deallocate(darwin::mach_task_self(), port);
+        rc
+    };
+    if rc != 0 {
+        return None;
+    }
+
+    // ADR 0009: `KERN_SUCCESS` does not mean "what you asked for". Report
+    // what is actually in force, never the request.
+    read_receive_thread_policy()
+}
+
+/// Read back the reservation actually in force on the calling thread.
+#[cfg(target_os = "macos")]
+fn read_receive_thread_policy() -> Option<RxThreadPolicy> {
+    let mut policy = libc::thread_time_constraint_policy {
+        period: 0,
+        computation: 0,
+        constraint: 0,
+        preemptible: 0,
+    };
+    let mut count = darwin::THREAD_TIME_CONSTRAINT_POLICY_COUNT;
+    let mut get_default: libc::boolean_t = 0;
+
+    // SAFETY: mirrors the set above — `count` describes the same four-field
+    // struct, both out-pointers are live locals, and the port right is
+    // released immediately after.
+    let rc = unsafe {
+        let port = darwin::mach_thread_self();
+        let rc = libc::thread_policy_get(
+            port,
+            darwin::THREAD_TIME_CONSTRAINT_POLICY,
+            &mut policy as *mut _ as libc::thread_policy_t,
+            &mut count,
+            &mut get_default,
+        );
+        darwin::mach_port_deallocate(darwin::mach_task_self(), port);
+        rc
+    };
+    if rc != 0 || get_default != 0 {
+        return None;
+    }
+    Some(RxThreadPolicy {
+        period_ns: darwin::ticks_to_ns(policy.period as u64),
+        computation_ns: darwin::ticks_to_ns(policy.computation as u64),
+        constraint_ns: darwin::ticks_to_ns(policy.constraint as u64),
+    })
+}
+
+/// Nothing to ask for: no platform this crate targets besides Darwin has an
+/// unprivileged real-time band worth reaching for from a library.
+#[cfg(not(target_os = "macos"))]
+pub(crate) fn elevate_receive_thread() -> Option<RxThreadPolicy> {
+    None
 }

@@ -70,3 +70,5 @@ pub use rx::{
     spawn_rx, RxReceiver, RxSocket, RxSocketConfig, RxStats, RxStatsSnapshot,
     DEFAULT_RECV_BUFFER_BYTES,
 };
+#[cfg(unix)]
+pub use sys::RxThreadPolicy;

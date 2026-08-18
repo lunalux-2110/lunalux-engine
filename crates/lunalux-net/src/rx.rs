@@ -15,7 +15,7 @@ use std::io;
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, UdpSocket};
 use std::os::fd::AsRawFd;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{mpsc, Arc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -25,8 +25,9 @@ use socket2::{Domain, Protocol, Socket, Type};
 use crate::error::NetError;
 use crate::iface::{InterfaceSelector, ResolvedInterface};
 use crate::packet::{FlowId, RxPacket};
-use crate::pool::BufferPool;
+use crate::pool::{BufferPool, PoolBuf};
 use crate::spsc;
+use crate::sys::RxThreadPolicy;
 
 /// Default `SO_RCVBUF` request. A 1080p59.94 flow is ~3 Gb/s, so 8 MiB is
 /// ~20 ms of slack against a scheduling hiccup. Kernels cap this hard —
@@ -38,10 +39,14 @@ pub const DEFAULT_RECV_BUFFER_BYTES: usize = 8 * 1024 * 1024;
 const MIN_RECV_BUFFER_BYTES: usize = 256 * 1024;
 
 /// Datagrams read from one socket before moving to the next, so a busy flow
-/// cannot starve its neighbours. This loop is also where `recvmmsg(2)`
-/// would slot in on Linux (out of scope for M2-01): one syscall filling N
-/// pool buffers instead of N syscalls.
-const RECV_BURST: usize = 64;
+/// cannot starve its neighbours.
+///
+/// Since M2-06 this is also the batch size: the whole burst is *one*
+/// syscall via [`crate::sys::RecvBatch`] (`recvmsg_x` on Darwin, a
+/// `recvmsg` loop elsewhere), not one syscall per datagram. The fairness
+/// property is unchanged — at most this many datagrams come off one socket
+/// before the next gets a turn.
+const RECV_BURST: usize = crate::sys::RECV_BATCH;
 
 /// `poll` timeout. The wake socket makes shutdown immediate, so this is
 /// only a backstop against a lost wakeup.
@@ -413,6 +418,7 @@ pub struct RxReceiver {
     stats: Arc<RxStats>,
     waker: Arc<Waker>,
     thread: Option<JoinHandle<()>>,
+    thread_policy: Option<RxThreadPolicy>,
 }
 
 impl RxReceiver {
@@ -449,6 +455,32 @@ impl RxReceiver {
     /// Whether the RX thread is still running.
     pub fn is_running(&self) -> bool {
         !self.queue.is_disconnected()
+    }
+
+    /// Which receive syscall the RX thread is actually using, for the
+    /// record in a benchmark artifact.
+    ///
+    /// A runtime answer rather than a build-time one: Darwin's batched
+    /// `recvmsg_x` is a semi-private call this crate falls back from
+    /// permanently if a future macOS stops providing it, and the fallback
+    /// costs one syscall per datagram instead of one per burst — a large
+    /// enough throughput difference that a measurement which did not record
+    /// which path it took cannot be interpreted.
+    pub fn receive_path(&self) -> &'static str {
+        crate::sys::RecvBatch::path()
+    }
+
+    /// The real-time reservation the RX thread is actually running under,
+    /// or `None` if it runs at ordinary thread priority.
+    ///
+    /// Read this rather than assuming the elevation worked: it is
+    /// best-effort (an unprivileged process may be refused) and, per
+    /// ADR 0009, a granted reservation is not necessarily the one that was
+    /// asked for. A `None` here is not an error — receiving is still
+    /// correct at default priority, just easier for a busy machine to
+    /// starve, which is the M2-06 failure mode.
+    pub fn thread_policy(&self) -> Option<RxThreadPolicy> {
+        self.thread_policy
     }
 
     /// The live counters, shareable with a monitoring thread.
@@ -517,11 +549,21 @@ pub fn spawn_rx(
 
     let thread_waker = Arc::clone(&waker);
     let thread_stats = Arc::clone(&stats);
+    // The RX thread reports its own scheduling back before it starts
+    // receiving, so `RxReceiver::thread_policy` is exact from the moment
+    // `spawn_rx` returns rather than eventually-correct. One rendezvous at
+    // startup, never touched again — this is not the hot path.
+    let (policy_tx, policy_rx) = mpsc::sync_channel::<Option<RxThreadPolicy>>(1);
     let thread = thread::Builder::new()
         .name("lunalux-rx".to_string())
         .spawn(move || {
-            // Real-time thread priority per platform belongs here (goal
-            // doc); M2-01 runs at default priority.
+            // Ask for a real-time reservation before touching a socket
+            // (M2-06). Best-effort by design: a refusal leaves the thread
+            // at default priority, which still receives correctly — it is
+            // just easier for a busy machine to starve. What is actually
+            // in force is read back and published for
+            // [`RxReceiver::thread_policy`].
+            let _ = policy_tx.send(crate::sys::elevate_receive_thread());
             rx_loop(
                 sockets,
                 pool,
@@ -533,11 +575,16 @@ pub fn spawn_rx(
         })
         .map_err(|source| NetError::SpawnRxThread { source })?;
 
+    // A send error means the thread died before it could report; the
+    // receiver below will see the disconnected queue and say so.
+    let thread_policy = policy_rx.recv().unwrap_or(None);
+
     Ok(RxReceiver {
         queue: consumer,
         stats,
         waker,
         thread: Some(thread),
+        thread_policy,
     })
 }
 
@@ -571,9 +618,16 @@ fn rx_loop(
     // fd readable and spin this loop at 100% CPU.
     let mut discard = vec![0u8; pool.buffer_bytes()];
     let mut wake_drain = [0u8; 64];
-    // Control-message scratch space for `recvmsg`, reused across every
-    // datagram on every socket — allocated once here, never in the loop.
+    // Control-message scratch space for the single-datagram `recvmsg` the
+    // discard path still uses, reused across every socket.
     let mut cbuf = [0u8; crate::sys::CONTROL_BUF_LEN];
+    // The batch machinery: message headers, iovecs and control areas for a
+    // whole burst, plus somewhere to hold the pool buffers the kernel is
+    // writing into. Both allocated once, here, and reused for the life of
+    // the thread — `bufs` is emptied at the end of every drain but keeps
+    // its capacity, so the hot path never allocates.
+    let mut batch = crate::sys::RecvBatch::new(RECV_BURST);
+    let mut bufs: Vec<PoolBuf> = Vec::with_capacity(RECV_BURST);
 
     while !waker.is_signalled() && !queue.is_disconnected() {
         for fd in fds.iter_mut() {
@@ -616,12 +670,20 @@ fn rx_loop(
                 &stats,
                 &mut discard,
                 &mut cbuf,
+                &mut batch,
+                &mut bufs,
             );
         }
     }
 }
 
-/// Read up to [`RECV_BURST`] datagrams from one socket.
+/// Read up to [`RECV_BURST`] datagrams from one socket, in one syscall
+/// where the platform allows it.
+///
+/// The shape M2-06 arrived at: take as many pool buffers as the burst
+/// wants, hand them all to the kernel at once, then place what came back
+/// and give the surplus straight home. A batch that comes back short means
+/// the socket is drained, which is the normal way a burst ends.
 #[allow(clippy::too_many_arguments)]
 fn drain_socket(
     socket: &UdpSocket,
@@ -632,79 +694,101 @@ fn drain_socket(
     stats: &RxStats,
     discard: &mut [u8],
     cbuf: &mut [u8],
+    batch: &mut crate::sys::RecvBatch,
+    bufs: &mut Vec<PoolBuf>,
 ) {
     let fd = socket.as_raw_fd();
-    for _ in 0..RECV_BURST {
-        let Some(mut buf) = pool.acquire() else {
-            // Pool empty: read the datagram anyway so the socket drains,
-            // and count it as lost. This is the honest version of "we
-            // couldn't keep up". No control data needed for a datagram
-            // we're about to throw away regardless, so plain `recv_from`.
-            match socket.recv_from(discard) {
-                Ok(_) => {
-                    stats.drops_pool_exhausted.fetch_add(1, Ordering::Relaxed);
-                    continue;
-                }
-                Err(e) => {
-                    note_recv_error(&e, stats);
-                    return;
-                }
+
+    // Take what the pool can spare, up to a full burst.
+    debug_assert!(bufs.is_empty(), "the previous drain left buffers behind");
+    while bufs.len() < RECV_BURST {
+        let Some(buf) = pool.acquire() else { break };
+        bufs.push(buf);
+    }
+    if bufs.is_empty() {
+        drain_to_discard(fd, stats, discard, cbuf);
+        return;
+    }
+
+    for (slot, buf) in bufs.iter_mut().enumerate() {
+        batch.set_buffer(slot, buf.fill_mut());
+    }
+
+    let count = match batch.recv(fd, bufs.len()) {
+        Ok(count) => count,
+        Err(e) => {
+            // Nothing was written into any buffer; they all go home.
+            bufs.clear();
+            note_recv_error(&e, stats);
+            return;
+        }
+    };
+
+    for (slot, mut buf) in bufs.drain(..count).enumerate() {
+        let received = batch.message(slot);
+
+        if received.truncated {
+            // The buffer we handed the kernel does not hold the whole
+            // datagram; `buf` drops here and returns to the pool
+            // untouched. Rule 3: every drop is counted. No `rx_time` to
+            // stamp or fall back to either — a dropped datagram was never
+            // delivered.
+            stats.truncated.fetch_add(1, Ordering::Relaxed);
+            continue;
+        }
+
+        // Stamp as close to the recv as we can get: the kernel's own
+        // receive timestamp when it delivered one (packet-model.md's
+        // ratified `rx_time` source), else a clock read now — counted,
+        // never silent, so a fallback is never mistaken for a stamp.
+        let rx_time = match received
+            .kernel_stamp_ns
+            .and_then(|raw_ns| timebase.media_time_from_raw_ns(raw_ns))
+        {
+            Some(stamped) => stamped,
+            None => {
+                stats.rx_time_fallbacks.fetch_add(1, Ordering::Relaxed);
+                timebase.now()
             }
         };
 
-        match crate::sys::recv(fd, buf.fill_mut(), cbuf) {
-            Ok(received) => {
-                if received.truncated {
-                    // The buffer we handed the kernel does not hold the
-                    // whole datagram; `buf` drops here and returns to the
-                    // pool untouched. Rule 3: every drop is counted. No
-                    // `rx_time` to stamp or fallback to count either — a
-                    // dropped datagram was never delivered.
-                    stats.truncated.fetch_add(1, Ordering::Relaxed);
-                    continue;
-                }
-
-                // Stamp as close to the recv as we can get: the kernel's
-                // own receive timestamp when it delivered one
-                // (packet-model.md's ratified `rx_time` source), else the
-                // same post-recv clock read as before — counted, never
-                // silent, so a fallback is never mistaken for a stamp.
-                let rx_time = match received
-                    .kernel_stamp_ns
-                    .and_then(|raw_ns| timebase.media_time_from_raw_ns(raw_ns))
-                {
-                    Some(stamped) => stamped,
-                    None => {
-                        stats.rx_time_fallbacks.fetch_add(1, Ordering::Relaxed);
-                        timebase.now()
-                    }
-                };
-
-                let len = received.len;
-                buf.set_len(len);
-                let packet = RxPacket {
-                    data: buf,
-                    rx_time,
-                    flow,
-                };
-                match queue.try_push(packet) {
-                    Ok(()) => {
-                        stats.packets.fetch_add(1, Ordering::Relaxed);
-                        stats.bytes.fetch_add(len as u64, Ordering::Relaxed);
-                    }
-                    Err(rejected) => {
-                        // Dropping the packet returns its buffer to the
-                        // pool, which is why the RX thread can keep going.
-                        drop(rejected);
-                        stats.drops_queue_full.fetch_add(1, Ordering::Relaxed);
-                    }
-                }
+        let len = received.len;
+        buf.set_len(len);
+        let packet = RxPacket {
+            data: buf,
+            rx_time,
+            flow,
+        };
+        match queue.try_push(packet) {
+            Ok(()) => {
+                stats.packets.fetch_add(1, Ordering::Relaxed);
+                stats.bytes.fetch_add(len as u64, Ordering::Relaxed);
             }
-            Err(e) => {
-                note_recv_error(&e, stats);
-                return;
+            Err(rejected) => {
+                // Dropping the packet returns its buffer to the pool,
+                // which is why the RX thread can keep going.
+                drop(rejected);
+                stats.drops_queue_full.fetch_add(1, Ordering::Relaxed);
             }
         }
+    }
+
+    // Buffers the kernel had no datagram for. Returning them here rather
+    // than holding them to the next round is what keeps `pool.in_use()`
+    // meaning what the tests assert it means.
+    bufs.clear();
+}
+
+/// The pool is empty and a datagram is waiting. Read it anyway so the
+/// socket drains — leaving it would keep the fd readable and spin the loop
+/// at 100% CPU — and count it as lost. The honest version of "we couldn't
+/// keep up".
+fn drain_to_discard(fd: std::os::fd::RawFd, stats: &RxStats, discard: &mut [u8], cbuf: &mut [u8]) {
+    match crate::sys::recv(fd, discard, cbuf) {
+        Ok(_) => {
+            stats.drops_pool_exhausted.fetch_add(1, Ordering::Relaxed);
+        }
+        Err(e) => note_recv_error(&e, stats),
     }
 }
 
