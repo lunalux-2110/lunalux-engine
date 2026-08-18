@@ -26,6 +26,11 @@
 //! **Always `--release`.** The report prints the build profile, because the
 //! M2-HW-01 artifacts never recorded theirs. `LUNALUX_SESSION_BENCH_SECS`
 //! shortens the run while iterating.
+//!
+//! **One full-rate harness at a time.** `cargo test` runs test binaries in
+//! parallel, and two of these on one machine measure each other rather than
+//! the receiver — loudly enough to look like a real regression. Run this
+//! and `lunalux-net`'s `rx_throughput` as separate commands, as above.
 
 use std::fmt;
 use std::net::{Ipv4Addr, SocketAddrV4, UdpSocket};

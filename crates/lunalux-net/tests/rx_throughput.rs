@@ -44,7 +44,7 @@
 use std::fmt;
 use std::net::{Ipv4Addr, SocketAddrV4, UdpSocket};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -558,6 +558,27 @@ fn run_multi_flow_bench(params: BenchParams, flows: usize) -> Vec<BenchReport> {
 // Tests
 // ---------------------------------------------------------------------
 
+/// Serializes the full-rate tests against each other.
+///
+/// `cargo test` runs tests in parallel by default, and two full-rate
+/// harnesses on one machine do not measure throughput — they measure each
+/// other. Left unguarded, `--ignored` with no name filter runs both of the
+/// tests below at once and the single-flow one reports ~77% loss, which is
+/// a spectacularly misleading way to fail: it looks exactly like the
+/// M2-HW-01 pathology this task exists to fix. Taking this lock is what
+/// makes the documented command in the module docs correct as written,
+/// rather than correct only if the reader also knows to pass
+/// `--test-threads=1`.
+static FULL_RATE: Mutex<()> = Mutex::new(());
+
+/// Poisoning is irrelevant here — the lock guards a machine, not data — so
+/// a panicking test must not wedge every test after it.
+fn full_rate_guard() -> MutexGuard<'static, ()> {
+    FULL_RATE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
 /// The M2-06 acceptance criterion: a full-rate 1080p60 flow, sustained for
 /// a minute, with no loss attributable to us.
 ///
@@ -570,6 +591,7 @@ fn run_multi_flow_bench(params: BenchParams, flows: usize) -> Vec<BenchReport> {
 #[test]
 #[ignore = "full-rate: takes ACCEPTANCE_SECS and saturates two cores; run with --ignored"]
 fn sustains_1080p60_over_loopback_without_loss() {
+    let _serialized = full_rate_guard();
     let params = BenchParams::acceptance().with_env_overrides();
     let report = run_bench(params);
     println!("{report}");
@@ -654,6 +676,7 @@ fn the_harness_accounts_for_every_datagram_at_a_gentle_rate() {
 #[test]
 #[ignore = "full-rate: three concurrent 1080p60 flows; run with --ignored"]
 fn sustains_three_concurrent_1080p60_flows() {
+    let _serialized = full_rate_guard();
     const FLOWS: usize = 3;
     let params = BenchParams::acceptance().with_env_overrides();
     let reports = run_multi_flow_bench(params, FLOWS);
