@@ -18,3 +18,7 @@ thiserror.workspace = true
 # The manual-advance clock timebase-trait.md rule 4 promises: replaying a
 # capture through a session must not depend on real time.
 lunalux-timebase = { workspace = true, features = ["mock"] }
+# M2-06's full-rate session harness builds its own 1080p60 flow from an SDP,
+# the same way a real receiver is configured. Already a dependency of the
+# crate under test — no new third-party code.
+lunalux-sdp.workspace = true
