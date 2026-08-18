@@ -163,7 +163,8 @@ impl Engine {
     ) -> Result<Receiver, StreamError> {
         let id = SessionId(self.next_id);
         let name = config.name.clone();
-        let (session, frames) = ReceiverSession::spawn(id, config, source, flow)?;
+        let (session, frames) =
+            ReceiverSession::spawn(id, config, source, flow, Arc::clone(&self.timebase))?;
         let stats = session.stats_handle();
         self.next_id += 1;
         self.sessions.push(session);

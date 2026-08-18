@@ -22,7 +22,7 @@ use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use lunalux_net::{FlowId, RxPacket};
-use lunalux_timebase::MediaTime;
+use lunalux_timebase::{MediaTime, TimeBase};
 use st2110_core::reassemble::{
     DiscardReason, FrameAssembler, FrameReport, PacketMeta, PacketOutcome,
 };
@@ -34,6 +34,7 @@ use crate::config::ReceiverConfig;
 use crate::error::StreamError;
 use crate::frame::{FrameBuf, FrameIntegrity, FramePool, VideoFrame};
 use crate::queue::{self, FrameReceiver, FrameSender};
+use crate::rate::RateEstimator;
 use crate::source::PacketSource;
 use crate::stats::{SessionStats, SessionStatsSnapshot};
 
@@ -76,11 +77,18 @@ impl ReceiverSession {
     /// `flow` selects which of a shared source's flows belongs to this
     /// session ([`FlowId`] is the index of the socket within the set given to
     /// `spawn_rx`); packets from any other flow are counted and ignored.
+    ///
+    /// `timebase` is the engine's clock. A session needs it for exactly one
+    /// thing — reading the moment a finished frame is handed over, which is
+    /// the far end of the arrival→delivery latency M2-HW-01 had to measure
+    /// from outside the engine because nothing in here could. Packet arrival
+    /// stamps still come from the packets themselves.
     pub fn spawn<S: PacketSource + 'static>(
         id: SessionId,
         config: ReceiverConfig,
         source: S,
         flow: FlowId,
+        timebase: Arc<dyn TimeBase>,
     ) -> Result<(Self, FrameReceiver), StreamError> {
         if config.frame_pool_frames <= config.frame_queue_capacity {
             return Err(StreamError::InvalidFramePool {
@@ -105,6 +113,8 @@ impl ReceiverSession {
             source,
             flow,
             payload_type: config.payload_type,
+            rate: RateEstimator::new(config.frame_rate),
+            timebase,
             config,
             depacketizer,
             assembler: FrameAssembler::new(),
@@ -201,6 +211,12 @@ struct Core<S: PacketSource> {
     source: S,
     flow: FlowId,
     payload_type: Option<u8>,
+    /// The engine's clock, read once per delivered frame for the latency
+    /// figure. Never read per packet.
+    timebase: Arc<dyn TimeBase>,
+    /// Sender rate and clock drift, per ADR 0010 decision 1: fed one
+    /// sample per assembled frame.
+    rate: RateEstimator,
     config: ReceiverConfig,
     depacketizer: Depacketizer,
     assembler: FrameAssembler,
@@ -384,6 +400,23 @@ impl<S: PacketSource> Core<S> {
             integrity,
             index: report.index,
         };
+
+        // The two measurements this frame makes possible, both taken
+        // before it is handed over (after that it belongs to the consumer
+        // and may already have been dropped).
+        //
+        // Arrival→delivery is the far end of the gap M2-HW-01 flagged: the
+        // frame's first packet landed at `arrival`, and this is the moment
+        // it becomes available to a consumer.
+        let delivered_at = self.timebase.now();
+        self.stats
+            .record_latency_ns(delivered_at.0.saturating_sub(arrival.0).max(0) as u64);
+        // And the sender's rate and clock, which no receiver may assume
+        // (ADR 0010 decision 1). Fed from the frame's own identity and
+        // timing, so it costs one call per frame and nothing per packet.
+        let estimate = self.rate.observe(frame.index, frame.rtp_time, arrival);
+        self.stats.set_rate(estimate);
+
         if self.tx.send(frame).dropped_a_frame() {
             self.stats.frames_dropped_consumer(1);
         }

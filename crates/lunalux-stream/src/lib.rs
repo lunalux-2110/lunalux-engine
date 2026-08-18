@@ -62,6 +62,20 @@
 //!    queues; there is no shared mutable state between two sessions, so one
 //!    failing or lagging cannot affect another.
 //!
+//! # Clocks: nothing is assumed, everything is measured
+//!
+//! ADR 0010 decision 1: a receiver must never assume its clock runs at the
+//! sender's rate. A free-running sender ±50 ppm away gains or loses a frame
+//! every five or six minutes, which is slow enough to look like a mystery
+//! and fast enough to ruin a show. So every session measures the
+//! relationship instead — [`RateEstimator`] turns the two timelines a frame
+//! already carries (the sender's RTP timestamp and our kernel arrival stamp)
+//! into a sender rate, a clock-drift figure in ppm, and a
+//! [`RateState`] saying how much measurement is behind them, all published
+//! in [`SessionStatsSnapshot::rate`]. [`DisplayPacer`] is what a display
+//! does about it: drop and repeat on a schedule derived from that estimate,
+//! with both counted ([`PacingStats`]).
+//!
 //! # Testing it without hardware
 //!
 //! A session reads a [`PacketSource`] — the handoff surface
@@ -75,7 +89,10 @@ mod config;
 mod engine;
 mod error;
 mod frame;
+mod latency;
+mod pacing;
 mod queue;
+mod rate;
 mod session;
 mod source;
 mod stats;
@@ -88,7 +105,10 @@ pub use config::{
 pub use engine::{Engine, Receiver};
 pub use error::{ConfigError, StreamError};
 pub use frame::{FrameBuf, FrameIntegrity, FramePool, VideoFrame};
+pub use latency::LatencySnapshot;
+pub use pacing::{DisplayPacer, PacingStats, Tick};
 pub use queue::{channel, Delivery, FrameReceiver, FrameSender};
+pub use rate::{RateEstimate, RateEstimator, RateState};
 pub use session::{ReceiverSession, SessionId};
 pub use source::PacketSource;
 pub use stats::{SessionStats, SessionStatsSnapshot};

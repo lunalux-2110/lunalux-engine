@@ -18,7 +18,10 @@ use std::net::Ipv4Addr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use lunalux_stream::{Engine, FrameIntegrity, ReceiverConfig, SessionStatsSnapshot, VideoFrame};
+use lunalux_stream::{
+    Engine, FrameIntegrity, LatencySnapshot, RateEstimate, RateState, ReceiverConfig,
+    SessionStatsSnapshot, VideoFrame,
+};
 use lunalux_timebase::{MediaTime, MockTimeBase, TimeBase};
 use support::{Capture, FrameFacts, ReplaySource};
 
@@ -39,6 +42,13 @@ const PACKETS_PER_FRAME: usize = 4320;
 /// ~3.86 µs a packet is the real cadence; any fixed step would do, since the
 /// point is only that the timing is a function of the capture.
 const PACKET_INTERVAL: Duration = Duration::from_nanos(3_858);
+
+/// Arrival→delivery latency this replay must produce, exactly. A frame's
+/// `arrival` is its *first* packet's stamp and it is delivered when its
+/// last packet has been processed, so the gap is the whole frame's worth
+/// of packets bar one — a pure function of the capture and the step above,
+/// which is what makes it assertable rather than merely plausible.
+const EXPECTED_LATENCY_NS: u64 = (PACKETS_PER_FRAME as u64 - 1) * PACKET_INTERVAL.as_nanos() as u64;
 
 /// Standard 100% 8-bar colour bars, left to right — the pattern the hardware
 /// generator fed the capture. Textbook RGB values, independent of anything
@@ -173,6 +183,22 @@ fn the_oracle_capture_delivers_five_complete_frames_with_exact_stats() {
                 bytes: stats.rx.bytes,
                 ..Default::default()
             },
+            // Five frames is a sixteenth of a second: four frame periods
+            // of baseline, which is nowhere near enough to publish a ppm
+            // figure from, and the estimator says so rather than
+            // extrapolating (M3-02).
+            rate: RateEstimate {
+                state: RateState::Settling,
+                baseline_frames: EXPECTED_FRAMES as u64 - 1,
+                ..Default::default()
+            },
+            latency: LatencySnapshot {
+                samples: EXPECTED_FRAMES as u64,
+                p50_ns: Some(EXPECTED_LATENCY_NS),
+                p99_ns: Some(EXPECTED_LATENCY_NS),
+                max_ns: Some(EXPECTED_LATENCY_NS),
+                mean_ns: Some(EXPECTED_LATENCY_NS),
+            },
             ..Default::default()
         },
         "every counter but the byte total is exact; nothing was lost, \
@@ -289,9 +315,31 @@ fn injected_loss_is_accounted_for_exactly_and_stalls_nothing() {
                 bytes: stats.rx.bytes,
                 ..Default::default()
             },
+            // Checked below instead: injected loss moves the moment each
+            // frame is finished by a packet or two, which is a fact about
+            // the injection rather than about the counters this assertion
+            // is pinning down.
+            rate: stats.rate,
+            latency: stats.latency,
             ..Default::default()
         },
         "loss is counted once, and nothing else is"
+    );
+    assert_eq!(
+        stats.rate,
+        RateEstimate {
+            state: RateState::Settling,
+            baseline_frames: EXPECTED_FRAMES as u64 - 1,
+            ..Default::default()
+        },
+        "loss is not a media-timeline discontinuity: no resets, and still \
+         nowhere near enough baseline to publish a rate"
+    );
+    assert_eq!(stats.latency.samples, EXPECTED_FRAMES as u64);
+    assert_eq!(
+        stats.latency.max_ns,
+        Some(EXPECTED_LATENCY_NS),
+        "the slowest frame still took one frame's worth of packets to arrive"
     );
     let last_loss = stats.last_loss.expect("a loss position is reported");
     assert_eq!(
