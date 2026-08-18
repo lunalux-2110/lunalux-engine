@@ -1,16 +1,21 @@
 //! LunaLux Probe — the swiss-army-knife CLI for looking at ST 2110 streams.
 //!
-//! Goal doc: `../lunalux-meta/goals/lunalux-probe.md`. M1 scope: classic
-//! pcap input only (live capture arrives with `lunalux-stream` at M2).
+//! Goal doc: `../lunalux-meta/goals/lunalux-probe.md`. M1 scope was pcap
+//! input only; M2 (`probe live`) adds a real `lunalux-stream` receiver
+//! session, so Probe no longer needs a capture in hand to look at a stream.
 
 mod analyze;
 mod cmd_dump;
 mod cmd_info;
+mod cmd_live;
 mod cmd_stats;
+mod json;
 mod pcap;
+mod png_writer;
 mod unwrap;
 
 use clap::{Parser, Subcommand};
+use std::net::Ipv4Addr;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
@@ -27,7 +32,12 @@ struct Cli {
 enum Command {
     /// Identify streams in a pcap: packet count, payload type, byte rate,
     /// inferred geometry and frame cadence.
-    Info { pcap: PathBuf },
+    Info {
+        pcap: PathBuf,
+        /// Emit the stable machine-readable JSON form.
+        #[arg(long)]
+        json: bool,
+    },
     /// Per-stream packet/frame counts, ext-seq loss detection, inter-packet
     /// timing, and bitrate.
     Stats {
@@ -53,12 +63,58 @@ enum Command {
         #[arg(long)]
         sdp: Option<PathBuf>,
     },
+    /// Join a stream live via a real `lunalux-stream` receiver session:
+    /// periodic stats lines, optional PNG snapshots, and an exit code that
+    /// reflects whether anything unexplained was dropped.
+    Live {
+        /// SDP file describing the stream to join.
+        sdp: Option<PathBuf>,
+        /// Manual mode (no SDP): multicast group or unicast address.
+        /// Needs --port and --width/--height.
+        #[arg(long)]
+        addr: Option<Ipv4Addr>,
+        /// Manual mode: UDP port.
+        #[arg(long)]
+        port: Option<u16>,
+        /// Manual mode: frame width in pixels.
+        #[arg(long)]
+        width: Option<u32>,
+        /// Manual mode: frame height in pixels.
+        #[arg(long)]
+        height: Option<u32>,
+        /// Accept only this RTP payload type (overrides the SDP's, if one
+        /// was given).
+        #[arg(long)]
+        payload_type: Option<u8>,
+        /// Join on this interface, by kernel name (e.g. `en7`).
+        #[arg(long)]
+        iface: Option<String>,
+        /// Seconds between stats lines.
+        #[arg(long, default_value_t = 1.0)]
+        interval: f64,
+        /// Emit stats lines as JSON (one object per line) instead of text.
+        #[arg(long)]
+        json: bool,
+        /// Write a PNG snapshot every N assembled frames.
+        #[arg(long, value_name = "N")]
+        png_every: Option<u64>,
+        /// Write a PNG snapshot of every damaged frame.
+        #[arg(long)]
+        png_on_damage: bool,
+        /// Output directory for PNG snapshots. Required with
+        /// --png-every/--png-on-damage.
+        #[arg(long, value_name = "DIR")]
+        png_dir: Option<PathBuf>,
+        /// Stop after this many seconds (omit to run until interrupted).
+        #[arg(long)]
+        duration: Option<f64>,
+    },
 }
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
     match run(cli.command) {
-        Ok(()) => ExitCode::SUCCESS,
+        Ok(code) => code,
         Err(msg) => {
             eprintln!("probe: {msg}");
             ExitCode::FAILURE
@@ -66,13 +122,17 @@ fn main() -> ExitCode {
     }
 }
 
-fn run(command: Command) -> Result<(), String> {
+fn run(command: Command) -> Result<ExitCode, String> {
     match command {
-        Command::Info { pcap } => {
+        Command::Info { pcap, json } => {
             let data = read_file(&pcap)?;
             let analysis = analyze::analyze(&data).map_err(|e| e.to_string())?;
-            print!("{}", cmd_info::render_text(&analysis));
-            Ok(())
+            if json {
+                print!("{}", cmd_info::render_json(&analysis));
+            } else {
+                print!("{}", cmd_info::render_text(&analysis));
+            }
+            Ok(ExitCode::SUCCESS)
         }
         Command::Stats { pcap, json } => {
             let data = read_file(&pcap)?;
@@ -83,7 +143,7 @@ fn run(command: Command) -> Result<(), String> {
             } else {
                 print!("{}", cmd_stats::render_text(&analysis, &stats));
             }
-            Ok(())
+            Ok(ExitCode::SUCCESS)
         }
         Command::Dump {
             pcap,
@@ -107,7 +167,43 @@ fn run(command: Command) -> Result<(), String> {
                     key.dst_ip, key.dst_port, key.ssrc, frames
                 );
             }
-            Ok(())
+            Ok(ExitCode::SUCCESS)
+        }
+        Command::Live {
+            sdp,
+            addr,
+            port,
+            width,
+            height,
+            payload_type,
+            iface,
+            interval,
+            json,
+            png_every,
+            png_on_damage,
+            png_dir,
+            duration,
+        } => {
+            let healthy = cmd_live::run(cmd_live::LiveOptions {
+                sdp,
+                addr,
+                port,
+                width,
+                height,
+                payload_type,
+                iface,
+                interval_secs: interval,
+                json,
+                png_every,
+                png_on_damage,
+                png_dir,
+                duration_secs: duration,
+            })?;
+            Ok(if healthy {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::FAILURE
+            })
         }
     }
 }

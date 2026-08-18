@@ -165,9 +165,9 @@ fn run_probe(args: &[&str]) -> String {
     String::from_utf8(output.stdout).unwrap()
 }
 
-/// Facts about a stream scraped from `probe info`'s text output — the only
-/// place geometry and cadence are reported (`stats --json` doesn't carry
-/// geometry at all).
+/// Facts about a stream read from `probe info --json`'s first stream
+/// entry — the machine-readable schema `cmd_info::render_json` defines,
+/// replacing the text-scraping M1-05 flagged as debt.
 struct InfoFacts {
     dst_ip: String,
     dst_port: u16,
@@ -177,49 +177,46 @@ struct InfoFacts {
     fps: f64,
 }
 
-fn parse_info_output(stdout: &str) -> InfoFacts {
-    let mut dst_ip = None;
-    let mut dst_port = None;
-    let mut payload_type = None;
-    let mut width = None;
-    let mut height = None;
-    let mut fps = None;
+/// Pulls one field's raw value out of `probe`'s hand-written JSON by
+/// searching for `"key":` and reading up to the next `,`/`}`/newline. Not
+/// a general JSON parser (this workspace has no `serde` dependency, per
+/// conventions.md's "build our own" preference) — safe here because the
+/// output's exact shape is `cmd_info::render_json`'s, which this test
+/// pins by construction.
+fn json_field<'a>(json: &'a str, key: &str) -> &'a str {
+    let needle = format!("\"{key}\":");
+    let start = json
+        .find(&needle)
+        .unwrap_or_else(|| panic!("key {key:?} not found in {json}"))
+        + needle.len();
+    let rest = json[start..].trim_start();
+    let end = rest
+        .find([',', '}', '\n'])
+        .expect("a JSON value is followed by a delimiter");
+    rest[..end].trim()
+}
 
-    for raw_line in stdout.lines() {
-        let line = raw_line.trim();
-        if let Some(rest) = line.strip_prefix("stream ") {
-            let addr = rest
-                .split_whitespace()
-                .next()
-                .expect("stream line has addr");
-            let (ip, port) = addr.split_once(':').expect("addr is ip:port");
-            dst_ip = Some(ip.to_string());
-            dst_port = Some(port.parse().expect("port is numeric"));
-        } else if let Some(rest) = line.strip_prefix("payload_type: ") {
-            payload_type = Some(rest.parse().expect("payload_type is numeric"));
-        } else if let Some(rest) = line.strip_prefix("geometry: ") {
-            let dims = rest
-                .split_whitespace()
-                .next()
-                .expect("geometry line has dims");
-            let (w, h) = dims.split_once('x').expect("dims are WxH");
-            width = Some(w.parse().expect("width is numeric"));
-            height = Some(h.parse().expect("height is numeric"));
-        } else if let Some(rest) = line.strip_prefix("frame_cadence: ") {
-            let start = rest.rfind("(~").expect("frame_cadence has fps in parens");
-            let tail = &rest[start + 2..];
-            let end = tail.find(" fps").expect("fps suffix present");
-            fps = Some(tail[..end].parse().expect("fps is numeric"));
-        }
-    }
+fn parse_info_json(stdout: &str) -> InfoFacts {
+    let stream = stdout
+        .split_once("\"streams\": [")
+        .map(|(_, rest)| rest)
+        .expect("info --json has a streams array");
 
     InfoFacts {
-        dst_ip: dst_ip.expect("stream line present"),
-        dst_port: dst_port.expect("stream line present"),
-        payload_type: payload_type.expect("payload_type line present"),
-        width: width.expect("geometry line present"),
-        height: height.expect("geometry line present"),
-        fps: fps.expect("frame_cadence line present"),
+        dst_ip: json_field(stream, "dst_ip").trim_matches('"').to_string(),
+        dst_port: json_field(stream, "dst_port")
+            .parse()
+            .expect("dst_port is numeric"),
+        payload_type: json_field(stream, "payload_type")
+            .parse()
+            .expect("payload_type is numeric"),
+        width: json_field(stream, "width")
+            .parse()
+            .expect("width is numeric"),
+        height: json_field(stream, "height")
+            .parse()
+            .expect("height is numeric"),
+        fps: json_field(stream, "fps").parse().expect("fps is numeric"),
     }
 }
 
@@ -228,8 +225,8 @@ fn info_matches_ground_truth(fx: &OracleFixture) {
         return;
     };
 
-    let stdout = run_probe(&["info", pcap.to_str().unwrap()]);
-    let facts = parse_info_output(&stdout);
+    let stdout = run_probe(&["info", "--json", pcap.to_str().unwrap()]);
+    let facts = parse_info_json(&stdout);
 
     assert_eq!(facts.dst_ip, fx.dst_ip, "multicast address mismatch");
     assert_eq!(facts.dst_port, fx.dst_port, "port mismatch");
@@ -371,8 +368,8 @@ fn sdp_agrees_with_pcap(fx: &OracleFixture) {
         .expect("fixture SDP media has an rtpmap");
     let sdp_fps = video.exactframerate.num as f64 / video.exactframerate.den as f64;
 
-    let stdout = run_probe(&["info", pcap.to_str().unwrap()]);
-    let facts = parse_info_output(&stdout);
+    let stdout = run_probe(&["info", "--json", pcap.to_str().unwrap()]);
+    let facts = parse_info_json(&stdout);
 
     assert_eq!(video.width, facts.width, "SDP/pcap width disagree");
     assert_eq!(video.height, facts.height, "SDP/pcap height disagree");

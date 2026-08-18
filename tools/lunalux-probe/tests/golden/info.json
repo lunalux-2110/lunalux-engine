@@ -1,0 +1,26 @@
+{
+  "streams": [
+    {
+      "dst_ip": "239.1.1.1",
+      "dst_port": 20000,
+      "ssrc": 305419896,
+      "payload_type": 96,
+      "packets": 36,
+      "bytes": 19944,
+      "duration_ns": 17500000,
+      "byte_rate_bps": 9117257,
+      "geometry": { "width": 64, "height": 36 },
+      "frame_cadence": {
+        "frame_count": 3,
+        "marker_packets": 3,
+        "avg_frame_interval_ns": 6000000,
+        "fps": 166.66666666666666
+      }
+    }
+  ],
+  "skipped": {
+    "pcap_records": 36,
+    "non_udp_ipv4": 0,
+    "non_rtp": 0
+  }
+}
