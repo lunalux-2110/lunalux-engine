@@ -1,0 +1,2 @@
+viewer-dev: synthetic 64x36@30 — loopback 127.0.0.1:56412 — sender clock +5000 ppm (drift test)
+viewer-dev: rendering on Apple M2 (IntegratedGpu, metal backend, driver unreported)
