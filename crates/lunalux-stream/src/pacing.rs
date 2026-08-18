@@ -194,6 +194,11 @@ impl DisplayPacer {
         };
         let period = period_ns as i64;
 
+        // Read the queue's depth *before* taking anything out of it: the
+        // question the relief valve asks is whether the session is one
+        // frame away from evicting, and that is about what the session can
+        // see, not about what this pacer has already picked up.
+        let queue_full = frames.queued() >= frames.capacity();
         if self.pending.is_none() {
             self.pending = frames.try_recv();
         }
@@ -208,31 +213,41 @@ impl DisplayPacer {
             .next_due
             .get_or_insert(MediaTime(now.0 + TARGET_DELAY_PERIODS * period));
 
-        // The relief valve, checked before the schedule and not after: a
-        // full queue means the session's next frame evicts one, and it
-        // fills precisely when the schedule is running *behind*, which is
-        // the case an "only when due" check never reaches.
-        let queue_full = frames.queued() >= frames.capacity();
-        if !queue_full && now < due {
-            return self.repeat_or_idle();
-        }
-
-        // A whole period late means the frame in hand should already have
-        // been replaced: hand it back to the pool and take the next, as
-        // many times as the backlog requires.
-        while now.0 - due.0 >= period {
-            let Some(next) = frames.try_recv() else { break };
-            self.pending = Some(next);
-            self.stats.frames_skipped_pacing += 1;
-            due = MediaTime(due.0 + period);
-        }
-
-        if queue_full {
+        if now < due {
+            // Not due. Ordinarily that is a repeat — but not if the queue
+            // is full, because then the schedule is slow enough that the
+            // session's next frame would evict one, and a frame dropped
+            // for want of a consumer is *our* fault landing in its
+            // counters. This is the relief valve, and it is the only place
+            // queue occupancy decides anything.
+            if !queue_full {
+                return self.repeat_or_idle();
+            }
             if let Some((newest, discarded)) = frames.try_recv_latest() {
                 self.pending = Some(newest);
                 self.stats.frames_skipped_pacing += discarded as u64 + 1;
+            }
+            // A schedule that has never shown a frame is not being
+            // *re*-synchronised — it is starting. A viewer's session runs
+            // while its window and GPU are still being built, so the queue
+            // is routinely full by the first refresh; calling that a resync
+            // would report a fault on every clean run. What it passed over
+            // is still counted as skipped, because it really was.
+            if self.shown_anything {
                 self.stats.schedule_resyncs += 1;
-                due = now;
+            }
+            due = now;
+        } else {
+            // Due, and a whole period late means the frame in hand should
+            // already have been replaced: hand it back to the pool and take
+            // the next, as many times as the backlog requires. Showing a
+            // frame drains the queue by one on its own, so a full queue
+            // needs no further help down this path.
+            while now.0 - due.0 >= period {
+                let Some(next) = frames.try_recv() else { break };
+                self.pending = Some(next);
+                self.stats.frames_skipped_pacing += 1;
+                due = MediaTime(due.0 + period);
             }
         }
 
@@ -521,6 +536,26 @@ mod tests {
             "and the session never had to drop a frame itself: {stats:?}"
         );
         assert!(bench.max_queued <= 3, "queued {}", bench.max_queued);
+    }
+
+    /// A display that starts after its session has been running finds the
+    /// queue already full. That is a start, not a fault: the backlog is
+    /// counted as skipped and nothing is reported as a resync.
+    #[test]
+    fn a_backlog_already_waiting_at_the_first_refresh_is_not_a_resync() {
+        let (tx, frames) = channel(3).expect("a valid queue");
+        let mut sender = Sender::new(tx, 6);
+        let mut pacer = pacer_at(60);
+        for n in 0..3 {
+            sender.send(MediaTime(n * 16_666_667));
+        }
+        assert_eq!(frames.queued(), 3, "the queue was full before we looked");
+
+        let tick = pacer.tick(&frames, MediaTime(50_000_000));
+        assert_eq!(tick.frame().expect("the newest").index, 2);
+        let stats = pacer.stats();
+        assert_eq!(stats.schedule_resyncs, 0, "nothing to re-synchronise yet");
+        assert_eq!(stats.frames_skipped_pacing, 2, "but the backlog is counted");
     }
 
     #[test]

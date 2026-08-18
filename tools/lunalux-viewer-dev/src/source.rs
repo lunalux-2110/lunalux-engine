@@ -19,6 +19,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use lunalux_net::{FlowId, InterfaceSelector};
+use lunalux_sdp::model::Rational;
 use lunalux_stream::{
     Engine, Receiver, ReceiverConfig, SessionStatsSnapshot, DEFAULT_FRAME_POOL_FRAMES,
     DEFAULT_FRAME_QUEUE_CAPACITY, DEFAULT_PACKET_BUFFER_BYTES, DEFAULT_PACKET_POOL_BUFFERS,
@@ -61,7 +62,15 @@ pub enum SourceSpec {
     },
     /// Generate a stream on loopback and receive it — live path, no
     /// hardware.
-    Synthetic { width: u32, height: u32, fps: u32 },
+    Synthetic {
+        width: u32,
+        height: u32,
+        fps: u32,
+        /// How far the generator's clock runs from the rate it declares.
+        /// Non-zero is `--drift-test`: a deliberately mismatched sender,
+        /// so the clock adaptation has something real to adapt to.
+        drift_ppm: f64,
+    },
 }
 
 /// A session that is running, plus whatever has to stay alive for it to
@@ -69,6 +78,10 @@ pub enum SourceSpec {
 pub struct RunningSource {
     engine: Engine,
     receiver: Receiver,
+    /// The stream's declared frame rate, for the pacer's schedule until
+    /// the estimator has measured a real one. `0/1` when nothing declared
+    /// it (a manually-configured live stream or a capture with no SDP).
+    frame_rate: Rational,
     /// One line naming what is being watched, for the window title.
     description: String,
     /// Kept alive: dropping it stops the generator thread. Only `Some` for
@@ -87,6 +100,18 @@ impl RunningSource {
 
     pub fn stats(&self) -> SessionStatsSnapshot {
         self.receiver.stats()
+    }
+
+    /// The rate the stream's description declared.
+    pub fn frame_rate(&self) -> Rational {
+        self.frame_rate
+    }
+
+    /// The engine's clock — the same one frame arrivals are stamped with,
+    /// which is what makes it the only clock a display pacer may schedule
+    /// against.
+    pub fn timebase(&self) -> &Arc<dyn TimeBase> {
+        self.engine.timebase()
     }
 
     /// Stop the session and wait for its thread, returning its final
@@ -141,7 +166,12 @@ pub fn start(spec: &SourceSpec) -> Result<RunningSource, String> {
             *payload_type,
             iface.as_deref(),
         ),
-        SourceSpec::Synthetic { width, height, fps } => start_synthetic(*width, *height, *fps),
+        SourceSpec::Synthetic {
+            width,
+            height,
+            fps,
+            drift_ppm,
+        } => start_synthetic(*width, *height, *fps, *drift_ppm),
     }
 }
 
@@ -234,6 +264,7 @@ fn start_pcap(
         if looping { ", looping" } else { "" }
     );
 
+    let frame_rate = config.frame_rate;
     let clock: Arc<dyn TimeBase> = Arc::new(SystemTimeBase::new());
     let mut engine = Engine::new(Arc::clone(&clock));
     let source = PcapReplaySource::new(
@@ -250,6 +281,7 @@ fn start_pcap(
     Ok(RunningSource {
         engine,
         receiver,
+        frame_rate,
         description,
         _generator: None,
     })
@@ -297,6 +329,7 @@ fn start_live(
         config.name, config.bind, config.width, config.height
     );
 
+    let frame_rate = config.frame_rate;
     let clock: Arc<dyn TimeBase> = Arc::new(SystemTimeBase::new());
     let mut engine = Engine::new(clock);
     let receiver = engine.add_receiver(config).map_err(|e| e.to_string())?;
@@ -304,16 +337,22 @@ fn start_live(
     Ok(RunningSource {
         engine,
         receiver,
+        frame_rate,
         description,
         _generator: None,
     })
 }
 
-fn start_synthetic(width: u32, height: u32, fps: u32) -> Result<RunningSource, String> {
+fn start_synthetic(
+    width: u32,
+    height: u32,
+    fps: u32,
+    drift_ppm: f64,
+) -> Result<RunningSource, String> {
     // The receiving port has to be free *before* the generator starts
     // aiming at it, and the session is what binds it.
     let port = synthetic::free_port().map_err(|e| format!("finding a free UDP port: {e}"))?;
-    let generator = SyntheticSender::spawn(port, width, height, fps)
+    let generator = SyntheticSender::spawn(port, width, height, fps, drift_ppm)
         .map_err(|e| format!("starting the synthetic sender: {e}"))?;
 
     let parsed = lunalux_sdp::parse(&generator.sdp())
@@ -321,8 +360,15 @@ fn start_synthetic(width: u32, height: u32, fps: u32) -> Result<RunningSource, S
     let config = ReceiverConfig::from_stream_description(&parsed.description)
         .map_err(|e| format!("the generated stream is not receivable: {e}"))?;
 
-    let description = format!("synthetic {width}x{height}@{fps} — loopback 127.0.0.1:{port}");
+    let drift = if drift_ppm == 0.0 {
+        String::new()
+    } else {
+        format!(" — sender clock {drift_ppm:+.0} ppm (drift test)")
+    };
+    let description =
+        format!("synthetic {width}x{height}@{fps} — loopback 127.0.0.1:{port}{drift}");
 
+    let frame_rate = config.frame_rate;
     let clock: Arc<dyn TimeBase> = Arc::new(SystemTimeBase::new());
     let mut engine = Engine::new(clock);
     let receiver = engine.add_receiver(config).map_err(|e| e.to_string())?;
@@ -330,6 +376,7 @@ fn start_synthetic(width: u32, height: u32, fps: u32) -> Result<RunningSource, S
     Ok(RunningSource {
         engine,
         receiver,
+        frame_rate,
         description,
         _generator: Some(generator),
     })
@@ -373,7 +420,7 @@ fn manual_config(addr: Ipv4Addr, port: u16, width: u32, height: u32) -> Receiver
         format: VideoFormat::ycbcr422_10(Colorimetry::Unspecified),
         width,
         height,
-        frame_rate: lunalux_sdp::model::Rational::new(0, 1),
+        frame_rate: Rational::new(0, 1),
         frame_pool_frames: DEFAULT_FRAME_POOL_FRAMES,
         frame_queue_capacity: DEFAULT_FRAME_QUEUE_CAPACITY,
         packet_pool_buffers: DEFAULT_PACKET_POOL_BUFFERS,

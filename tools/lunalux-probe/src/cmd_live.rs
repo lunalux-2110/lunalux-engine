@@ -239,7 +239,7 @@ fn render_text(elapsed: Duration, name: &str, s: &SessionStatsSnapshot) -> Strin
     format!(
         "[{:>8.2}s] {name}: frames {} ok / {} damaged / {} at_teardown / {} dropped (consumer {}, \
          no_buffer {}, partial_start {}) | packets {} placed / {} lost ({} events) | rx {} pkts, \
-         {} drops, {} fallbacks | resyncs {}\n",
+         {} drops, {} fallbacks | resyncs {} | {} | latency p50 {} p99 {}\n",
         elapsed.as_secs_f64(),
         s.frames_completed,
         s.frames_damaged,
@@ -255,7 +255,50 @@ fn render_text(elapsed: Duration, name: &str, s: &SessionStatsSnapshot) -> Strin
         s.rx.drops(),
         s.rx.rx_time_fallbacks,
         s.sequence_resyncs,
+        render_rate(&s.rate),
+        millis(s.latency.p50_ns),
+        millis(s.latency.p99_ns),
     )
+}
+
+/// The clock line: what the sender's rate measured out at, and how far its
+/// clock is from ours (ADR 0010 decision 1). Dashes while the estimator is
+/// still gathering a baseline — the state is printed alongside so a dash
+/// reads as "not yet", not as "zero".
+fn render_rate(rate: &lunalux_stream::RateEstimate) -> String {
+    match (rate.source_fps(), rate.drift_ppm()) {
+        (Some(fps), Some(drift)) => format!(
+            "rate {fps:.4} fps, drift {drift:+.1} ppm, media {} ({}{})",
+            match rate.media_ppm() {
+                Some(media) => format!("{media:+.1} ppm"),
+                None => "-- ppm".to_string(),
+            },
+            rate.state,
+            if rate.resets > 0 {
+                format!(", {} resets", rate.resets)
+            } else {
+                String::new()
+            }
+        ),
+        _ => format!("rate -- ({})", rate.state),
+    }
+}
+
+fn millis(ns: Option<u64>) -> String {
+    match ns {
+        Some(ns) => format!("{:.1}ms", ns as f64 / 1e6),
+        None => "--".to_string(),
+    }
+}
+
+/// A `u64` or JSON `null`.
+fn json_u64(value: Option<u64>) -> String {
+    value.map_or_else(|| "null".to_string(), |v| v.to_string())
+}
+
+/// An `i64` or JSON `null`.
+fn json_i64(value: Option<i64>) -> String {
+    value.map_or_else(|| "null".to_string(), |v| v.to_string())
 }
 
 /// One JSON object per stats tick, newline-terminated (JSON Lines) so a
@@ -270,6 +313,26 @@ fn render_json(elapsed: Duration, name: &str, s: &SessionStatsSnapshot) -> Strin
         ),
         None => "null".to_string(),
     };
+    // The two structured members mirror `SessionStatsSnapshot`'s own
+    // sub-structs, field for field, exactly as `rx` already does.
+    let rate = format!(
+        "{{\"state\":\"{}\",\"source_period_ns\":{},\"media_ppb\":{},\"drift_ppb\":{},\
+         \"baseline_frames\":{},\"resets\":{}}}",
+        s.rate.state,
+        json_u64(s.rate.source_period_ns),
+        json_i64(s.rate.media_ppb),
+        json_i64(s.rate.drift_ppb),
+        s.rate.baseline_frames,
+        s.rate.resets,
+    );
+    let latency = format!(
+        "{{\"samples\":{},\"p50_ns\":{},\"p99_ns\":{},\"max_ns\":{},\"mean_ns\":{}}}",
+        s.latency.samples,
+        json_u64(s.latency.p50_ns),
+        json_u64(s.latency.p99_ns),
+        json_u64(s.latency.max_ns),
+        json_u64(s.latency.mean_ns),
+    );
     format!(
         "{{\"elapsed_ms\":{},\"name\":{},\"packets_placed\":{},\"packets_ignored_flow\":{},\
          \"packets_wrong_payload_type\":{},\"packets_duplicate\":{},\"packets_too_late\":{},\
@@ -280,7 +343,8 @@ fn render_json(elapsed: Duration, name: &str, s: &SessionStatsSnapshot) -> Strin
          \"frames_dropped_consumer\":{},\"frames_dropped_no_buffer\":{},\
          \"frames_dropped_partial_start\":{},\"sequence_resyncs\":{},\
          \"rx\":{{\"packets\":{},\"bytes\":{},\"drops_pool_exhausted\":{},\
-         \"drops_queue_full\":{},\"recv_errors\":{},\"truncated\":{},\"rx_time_fallbacks\":{}}}}}\n",
+         \"drops_queue_full\":{},\"recv_errors\":{},\"truncated\":{},\"rx_time_fallbacks\":{}}},\
+         \"rate\":{rate},\"latency\":{latency}}}\n",
         elapsed.as_millis() as u64,
         json::escape(name),
         s.packets_placed,
@@ -377,6 +441,49 @@ mod tests {
         assert!(line.contains("\"frames_damaged_at_teardown\":0"));
         assert!(line.contains("\"last_loss\":null"));
         assert!(line.contains("\"rx\":{"));
+        // The clock figures: absent means null, never a confident zero.
+        assert!(line.contains("\"rate\":{\"state\":\"settling\""));
+        assert!(line.contains("\"drift_ppb\":null"));
+        assert!(line.contains("\"latency\":{\"samples\":0"));
+        assert!(line.contains("\"p99_ns\":null"));
+    }
+
+    /// A measured session prints its clock figures rather than dashes,
+    /// and the text line names all three (ADR 0010 decision 1).
+    #[test]
+    fn a_measured_rate_and_latency_reach_both_renderings() {
+        let s = SessionStatsSnapshot {
+            rate: lunalux_stream::RateEstimate {
+                state: lunalux_stream::RateState::Locked,
+                source_period_ns: Some(16_683_333),
+                media_ppb: Some(-999_001),
+                drift_ppb: Some(50_400),
+                baseline_frames: 1234,
+                resets: 2,
+            },
+            latency: lunalux_stream::LatencySnapshot {
+                samples: 600,
+                p50_ns: Some(16_700_000),
+                p99_ns: Some(19_100_000),
+                max_ns: Some(23_400_000),
+                mean_ns: Some(16_800_000),
+            },
+            ..Default::default()
+        };
+
+        let text = render_text(Duration::from_secs(5), "SDI 1", &s);
+        assert!(text.contains("rate 59.9401 fps"), "{text}");
+        assert!(text.contains("drift +50.4 ppm"), "{text}");
+        assert!(text.contains("media -999.0 ppm"), "{text}");
+        assert!(text.contains("locked, 2 resets"), "{text}");
+        assert!(text.contains("latency p50 16.7ms p99 19.1ms"), "{text}");
+
+        let json = render_json(Duration::from_secs(5), "SDI 1", &s);
+        assert!(json.contains("\"drift_ppb\":50400"), "{json}");
+        assert!(json.contains("\"media_ppb\":-999001"), "{json}");
+        assert!(json.contains("\"baseline_frames\":1234"), "{json}");
+        assert!(json.contains("\"p99_ns\":19100000"), "{json}");
+        assert!(json.ends_with("}\n"), "{json}");
     }
 
     #[test]

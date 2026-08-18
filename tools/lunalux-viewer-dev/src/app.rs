@@ -6,10 +6,10 @@
 //! is short on purpose. The per-frame sequence is the whole of it:
 //!
 //! ```text
-//!   redraw ─▶ try_recv_latest ──▶ Unpacker::upload + dispatch  (compute)
+//!   redraw ─▶ DisplayPacer::tick ─▶ Unpacker::upload + dispatch (compute)
 //!                 │                            │
-//!            (nothing new:                      ▼
-//!             show the last frame)     RGBA8 texture ─▶ blit into the
+//!            (Repeat: show the                  ▼
+//!             last frame again)        RGBA8 texture ─▶ blit into the
 //!                                                       letterboxed
 //!                                                       viewport
 //!                                                          │
@@ -20,17 +20,20 @@
 //!
 //! Two decisions worth stating:
 //!
-//! - **`try_recv_latest`, never `recv`.** A display that falls behind
-//!   should show the current picture, not crawl through a backlog — the
-//!   reason frame-model.md put that method on the queue. Frames it skips
-//!   are visible as `index` gaps on the overlay rather than silently
-//!   absorbed.
+//! - **The frame to show is chosen by [`DisplayPacer`], not by the
+//!   queue.** M3-01's viewer took the newest queued frame every redraw,
+//!   which is right about the long run and wrong about every individual
+//!   refresh: with two free-running clocks (ADR 0010) and ordinary arrival
+//!   jitter, "whatever is queued" judders on a stream that is perfect. The
+//!   pacer instead keeps a schedule derived from the session's measured
+//!   sender rate and reports its repeats and skips as counts. What the
+//!   viewer adds is only the vsync tick and the picture.
 //! - **The redraw loop is driven by vsync, not by frame arrival.** With
 //!   `PresentMode::Fifo` the present call paces this thread at the
 //!   display's refresh rate, and the stream's rate is reported separately.
 //!   Making the window redraw on frame arrival instead would hide exactly
 //!   the mismatch (stream fps vs display fps) a person opens this tool to
-//!   see.
+//!   see — and would leave the pacer nothing to pace against.
 
 use std::path::Path;
 use std::sync::Arc;
@@ -41,6 +44,8 @@ use winit::event::WindowEvent;
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::{Key, NamedKey};
 use winit::window::{Window, WindowId};
+
+use lunalux_stream::{DisplayPacer, PacingStats, SessionStatsSnapshot, Tick};
 
 use crate::gpu::GpuContext;
 use crate::snapshot::Snapshot;
@@ -64,8 +69,16 @@ const INITIAL_SIZE: (u32, u32) = (960, 540);
 /// count evictions for as long as it stayed hidden.
 const HIDDEN_REDRAW_INTERVAL: Duration = Duration::from_millis(100);
 
+/// What a completed run measured: the session's counters and the display
+/// pacer's.
+#[derive(Debug, Default)]
+pub struct RunReport {
+    pub session: SessionStatsSnapshot,
+    pub pacing: PacingStats,
+}
+
 /// Run the viewer until the window closes, or until `duration` elapses if
-/// one is given. Returns the session's final counters.
+/// one is given. Returns the session's final counters and the pacer's.
 ///
 /// The deadline exists so a run can be scripted: `--duration 10` makes the
 /// viewer a repeatable measurement (open, show, report counters, exit)
@@ -75,13 +88,14 @@ pub fn run(
     source: RunningSource,
     duration: Option<Duration>,
     snapshot: Option<Snapshot>,
-) -> Result<lunalux_stream::SessionStatsSnapshot, String> {
+) -> Result<RunReport, String> {
     let event_loop = EventLoop::new().map_err(|e| format!("creating the event loop: {e}"))?;
     // Redraw continuously: `PresentMode::Fifo` is what actually paces us,
     // and `Poll` keeps the loop from waiting for input that never comes.
     event_loop.set_control_flow(ControlFlow::Poll);
 
     let mut app = Viewer {
+        pacer: DisplayPacer::new(source.frame_rate()),
         source: Some(source),
         stats: ViewStats::new(),
         window: None,
@@ -98,17 +112,24 @@ pub fn run(
     if let Some(error) = app.startup_error {
         return Err(error);
     }
-    Ok(app
-        .source
-        .take()
-        .map(RunningSource::shutdown)
-        .unwrap_or_default())
+    Ok(RunReport {
+        session: app
+            .source
+            .take()
+            .map(RunningSource::shutdown)
+            .unwrap_or_default(),
+        pacing: app.pacer.stats(),
+    })
 }
 
 struct Viewer {
     /// `Option` only so it can be moved out and shut down cleanly at the
     /// end; it is `Some` for the whole run.
     source: Option<RunningSource>,
+    /// Decides, each refresh, whether a new frame goes up. Owned here
+    /// rather than in `WindowState` because it outlives the window: its
+    /// counts are part of the run's report.
+    pacer: DisplayPacer,
     stats: ViewStats,
     window: Option<WindowState>,
     show_overlay: bool,
@@ -238,6 +259,7 @@ impl ApplicationHandler for Viewer {
                 if let Some(source) = self.source.as_ref() {
                     state.redraw(
                         source,
+                        &mut self.pacer,
                         &mut self.stats,
                         self.show_overlay,
                         self.snapshot.as_mut(),
@@ -367,15 +389,22 @@ impl WindowState {
     fn redraw(
         &mut self,
         source: &RunningSource,
+        pacer: &mut DisplayPacer,
         stats: &mut ViewStats,
         show_overlay: bool,
         mut snapshot: Option<&mut Snapshot>,
     ) {
         let now = Instant::now();
         stats.record_redraw(now);
-        self.take_newest_frame(source, stats, now);
+        // One snapshot per redraw, shared by the pacer and the overlay:
+        // the estimate the display paces against and the estimate the
+        // overlay reports must be the same estimate, or the picture and
+        // the numbers explaining it drift apart.
+        let session = source.stats();
+        pacer.update(&session.rate);
+        self.advance_picture(source, pacer, stats, now);
 
-        let overlay = self.run_overlay(source, stats, now, show_overlay);
+        let overlay = self.run_overlay(source, &session, pacer.stats(), stats, now, show_overlay);
         // Upload egui's textures *now*, not when a drawable is acquired.
         // A pass of the overlay hands over its texture changes exactly
         // once — the font atlas arrives with the very first one — so
@@ -543,9 +572,22 @@ impl WindowState {
         crate::snapshot::write_png(&self.gpu.device, &capture, path)
     }
 
-    /// Take the newest queued frame, if any, and unpack it on the GPU.
-    fn take_newest_frame(&mut self, source: &RunningSource, stats: &mut ViewStats, now: Instant) {
-        let Some((frame, _stale)) = source.receiver().frames().try_recv_latest() else {
+    /// Ask the pacer what to show this refresh, and unpack it on the GPU
+    /// if the answer is a new frame.
+    ///
+    /// `Repeat` needs no work at all: the unpacked texture still holds the
+    /// last frame, so the blit below puts the same picture up again. That
+    /// is what a repeat *is*, and doing nothing is the honest
+    /// implementation of it.
+    fn advance_picture(
+        &mut self,
+        source: &RunningSource,
+        pacer: &mut DisplayPacer,
+        stats: &mut ViewStats,
+        now: Instant,
+    ) {
+        let media_now = source.timebase().now();
+        let Tick::Show(frame) = pacer.tick(source.receiver().frames(), media_now) else {
             return;
         };
         stats.record_frame(&frame, now);
@@ -605,9 +647,12 @@ struct Overlay {
 }
 
 impl WindowState {
+    #[allow(clippy::too_many_arguments)]
     fn run_overlay(
         &mut self,
         source: &RunningSource,
+        session: &SessionStatsSnapshot,
+        pacing: PacingStats,
         stats: &ViewStats,
         now: Instant,
         show: bool,
@@ -615,7 +660,7 @@ impl WindowState {
         let raw_input = self.egui_state.take_egui_input(&self.window);
         self.egui_context.begin_pass(raw_input);
         if show {
-            draw_overlay(&self.egui_context, source, stats, now);
+            draw_overlay(&self.egui_context, source, session, pacing, stats, now);
         }
         let output = self.egui_context.end_pass();
         self.egui_state
@@ -664,11 +709,17 @@ impl WindowState {
     }
 }
 
-/// The overlay itself: geometry, both frame rates, this viewer's own
-/// drops, the damage indicator, and the session counters that say whether
-/// the stream is healthy.
-fn draw_overlay(ctx: &egui::Context, source: &RunningSource, stats: &ViewStats, now: Instant) {
-    let session = source.stats();
+/// The overlay itself: geometry, the three rates, what the clocks are
+/// doing to each other, this viewer's own drops, the damage indicator, and
+/// the session counters that say whether the stream is healthy.
+fn draw_overlay(
+    ctx: &egui::Context,
+    source: &RunningSource,
+    session: &SessionStatsSnapshot,
+    pacing: PacingStats,
+    stats: &ViewStats,
+    now: Instant,
+) {
     egui::Window::new("stream")
         .title_bar(false)
         .resizable(false)
@@ -692,6 +743,38 @@ fn draw_overlay(ctx: &egui::Context, source: &RunningSource, stats: &ViewStats, 
                 stats.frames_shown(),
                 stats.index_gaps(),
                 stats.largest_gap()
+            ));
+
+            // ADR 0010 decision 1, on screen: what the sender's clock is
+            // doing relative to ours, and what this display did about it.
+            // Never assumed — the estimator says how much measurement is
+            // behind the numbers, and dashes mean "not yet", not "zero".
+            ui.separator();
+            ui.label(format!(
+                "sender     {} fps measured, {} ({})",
+                rate(session.rate.source_fps()),
+                ppm(session.rate.drift_ppm(), "drift"),
+                session.rate.state
+            ));
+            ui.label(format!(
+                "media      {} vs the SDP's {}",
+                ppm(session.rate.media_ppm(), "offset"),
+                declared_rate(source),
+            ));
+            ui.label(format!(
+                "pacing     {} repeated / {} skipped{}",
+                pacing.frames_repeated,
+                pacing.frames_skipped_pacing,
+                if pacing.schedule_resyncs > 0 {
+                    format!(" / {} resyncs", pacing.schedule_resyncs)
+                } else {
+                    String::new()
+                }
+            ));
+            ui.label(format!(
+                "latency    p50 {} / p99 {} arrival to delivery",
+                millis(session.latency.p50_ns),
+                millis(session.latency.p99_ns),
             ));
 
             ui.separator();
@@ -746,6 +829,34 @@ fn rate(value: Option<f64>) -> String {
     match value {
         Some(fps) => format!("{fps:6.2}"),
         None => "  --  ".to_string(),
+    }
+}
+
+/// A ppm figure with its sign, or a dash while it is unknown. A dash is
+/// deliberately not a zero: "we have not measured it yet" and "the clocks
+/// agree" are different claims, and only one of them is safe to make.
+fn ppm(value: Option<f64>, label: &str) -> String {
+    match value {
+        Some(ppm) => format!("{ppm:+.1} ppm {label}"),
+        None => format!("-- ppm {label}"),
+    }
+}
+
+fn millis(ns: Option<u64>) -> String {
+    match ns {
+        Some(ns) => format!("{:5.1} ms", ns as f64 / 1e6),
+        None => "  --  ".to_string(),
+    }
+}
+
+/// What the stream's description claimed its rate was, for the line that
+/// reports how far the sender is from it.
+fn declared_rate(source: &RunningSource) -> String {
+    let rate = source.frame_rate();
+    if rate.num == 0 {
+        "(undeclared)".to_string()
+    } else {
+        format!("{rate} fps")
     }
 }
 
