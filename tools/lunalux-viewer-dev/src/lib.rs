@@ -1,0 +1,32 @@
+//! LunaLux dev viewer: an ST 2110 stream in a window, unpacked to RGB on
+//! the GPU.
+//!
+//! Goal doc: ADR 0004 (`../lunalux-meta/decisions/0004-graphics-and-gui.md`),
+//! which carves this tool out as the "internal dev tool" egui is allowed in
+//! and calls it explicitly throwaway-adjacent: **its value is proving the
+//! wgpu video path, not its chrome.** So the parts worth reading twice are
+//! [`unpack`] (the shader and its CPU-parity contract) and [`gpu`] (how a
+//! device is obtained, with and without a window); the window itself is
+//! deliberately plain.
+//!
+//! ```text
+//!   pcap fixture ──┐
+//!                  ├─▶ PacketSource ─▶ lunalux-stream session ─▶ VideoFrame
+//!   live socket ───┘                                              │
+//!                                                   wire-native pgroups
+//!                                                                 ▼
+//!                            unpack_ycbcr422_10.wgsl  (compute, on the GPU)
+//!                                                                 ▼
+//!                                        RGBA8 texture ─▶ blit ─▶ window
+//! ```
+//!
+//! This is a package with a library target only so its pieces can be
+//! tested: `tests/shader_cpu_parity.rs` runs the shader headlessly against
+//! `st2110_core::convert`, which is the one acceptance criterion of M3-01
+//! that a screenshot cannot demonstrate. Nothing outside this package is
+//! meant to depend on it.
+
+pub mod gpu;
+pub mod pcap;
+pub mod replay;
+pub mod unpack;
