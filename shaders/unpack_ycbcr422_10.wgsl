@@ -159,8 +159,9 @@ fn unpack(@builtin(global_invocation_id) gid: vec3<u32>) {
 // the tie correctly and the f32 path can land on the other side of it,
 // which costs exactly 1 LSB in that component.
 //
-// Measured exhaustively over the 10-bit code space (M3-01; the census is
-// checked in as `tests/convert_precision.rs` so it cannot drift silently):
+// Measured exhaustively over the 10-bit code space (M3-01), with the
+// census checked in as `tests/convert_precision.rs` so it cannot drift
+// silently — the R and B figures are asserted exactly there:
 //
 //   R: 3 of 2^20 (y, cr) pairs differ, by 1 LSB
 //   B: 4 of 2^20 (y, cb) pairs differ, by 1 LSB
@@ -168,8 +169,18 @@ fn unpack(@builtin(global_invocation_id) gid: vec3<u32>) {
 //
 // The closest non-tie approach to a half-integer anywhere in the space is
 // 2.4e-7, well inside f32's ~1.5e-5 resolution at that scale and well
-// outside f64's ~3e-14 — so this gap is inherent to computing in f32, not
-// an artifact of how the expression is written, and no reordering of these
-// operations removes it. Real picture content does not sit on those codes:
-// the golden vectors, the Blackmagic oracle frame and the synthetic
-// odd-geometry frame all match byte for byte.
+// outside f64's ~3e-14. So the gap is inherent to computing in f32, not an
+// artifact of how this expression is written: no reordering of these
+// operations removes it, and neither does the fused multiply-add a backend
+// may contract them into. (Writing the whole thing in exact integer
+// arithmetic would remove it, at the cost of emulating 64-bit integers in
+// WGSL — not a trade this display path is worth making. Recorded in the
+// M3-01 SESSION-NOTES in case a later consumer disagrees.)
+//
+// What that means in practice, measured on an Apple M2 (Metal): across the
+// golden vectors, a 128x64 sweep of the code space, the full 1920x1080
+// Blackmagic oracle frame and the odd-geometry frames, exactly one
+// component in one 64x36 test frame differs — and the exact value there is
+// a *perfect* tie (255 * (210-64)/876 = 42.5 with no remainder at all),
+// where nothing computed in finite precision can be said to be wrong.
+// Real picture content does not sit on those codes.
