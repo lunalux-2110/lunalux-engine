@@ -211,6 +211,10 @@ fn maybe_write_png(opts: &LiveOptions, frame: &VideoFrame) -> Result<(), String>
 /// - `frames_dropped_partial_start` — frame-model.md's ratified policy 6:
 ///   a live join always costs the one frame that was already in flight
 ///   when the session started; that is not evidence of a broken stream.
+/// - `frames_damaged_at_teardown` — frame-model.md's ratified policy 7: the
+///   one frame in flight when the session stops is flushed damaged rather
+///   than dropped silently; that is `probe live` (or any receiver) ending,
+///   not the stream misbehaving.
 fn has_unexplained_drops(s: &SessionStatsSnapshot) -> bool {
     s.rx.drops() > 0
         || s.packets_lost > 0
@@ -233,12 +237,13 @@ fn print_stats(json: bool, elapsed: Duration, name: &str, snap: &SessionStatsSna
 /// One compact, human-readable line per stats tick.
 fn render_text(elapsed: Duration, name: &str, s: &SessionStatsSnapshot) -> String {
     format!(
-        "[{:>8.2}s] {name}: frames {} ok / {} damaged / {} dropped (consumer {}, no_buffer {}, \
-         partial_start {}) | packets {} placed / {} lost ({} events) | rx {} pkts, {} drops, {} \
-         fallbacks | resyncs {}\n",
+        "[{:>8.2}s] {name}: frames {} ok / {} damaged / {} at_teardown / {} dropped (consumer {}, \
+         no_buffer {}, partial_start {}) | packets {} placed / {} lost ({} events) | rx {} pkts, \
+         {} drops, {} fallbacks | resyncs {}\n",
         elapsed.as_secs_f64(),
         s.frames_completed,
         s.frames_damaged,
+        s.frames_damaged_at_teardown,
         s.frames_dropped(),
         s.frames_dropped_consumer,
         s.frames_dropped_no_buffer,
@@ -271,7 +276,8 @@ fn render_json(elapsed: Duration, name: &str, s: &SessionStatsSnapshot) -> Strin
          \"packets_dropped_no_frame\":{},\"packets_reordered\":{},\"packets_lost\":{},\
          \"loss_events\":{},\"last_loss\":{last_loss},\"parse_errors_rtp\":{},\
          \"parse_errors_srd\":{},\"placement_errors\":{},\"frames_completed\":{},\
-         \"frames_damaged\":{},\"frames_dropped_consumer\":{},\"frames_dropped_no_buffer\":{},\
+         \"frames_damaged\":{},\"frames_damaged_at_teardown\":{},\
+         \"frames_dropped_consumer\":{},\"frames_dropped_no_buffer\":{},\
          \"frames_dropped_partial_start\":{},\"sequence_resyncs\":{},\
          \"rx\":{{\"packets\":{},\"bytes\":{},\"drops_pool_exhausted\":{},\
          \"drops_queue_full\":{},\"recv_errors\":{},\"truncated\":{},\"rx_time_fallbacks\":{}}}}}\n",
@@ -291,6 +297,7 @@ fn render_json(elapsed: Duration, name: &str, s: &SessionStatsSnapshot) -> Strin
         s.placement_errors,
         s.frames_completed,
         s.frames_damaged,
+        s.frames_damaged_at_teardown,
         s.frames_dropped_consumer,
         s.frames_dropped_no_buffer,
         s.frames_dropped_partial_start,
@@ -319,6 +326,15 @@ mod tests {
         let s = SessionStatsSnapshot {
             frames_dropped_partial_start: 1,
             frames_dropped_consumer: 5,
+            ..Default::default()
+        };
+        assert!(!has_unexplained_drops(&s));
+    }
+
+    #[test]
+    fn a_teardown_flushed_frame_alone_is_explained() {
+        let s = SessionStatsSnapshot {
+            frames_damaged_at_teardown: 1,
             ..Default::default()
         };
         assert!(!has_unexplained_drops(&s));
@@ -358,6 +374,7 @@ mod tests {
         assert!(line.contains("\"elapsed_ms\":1500"));
         assert!(line.contains("\"name\":\"SDI 1\""));
         assert!(line.contains("\"frames_completed\":0"));
+        assert!(line.contains("\"frames_damaged_at_teardown\":0"));
         assert!(line.contains("\"last_loss\":null"));
         assert!(line.contains("\"rx\":{"));
     }
