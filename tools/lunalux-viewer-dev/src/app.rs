@@ -734,7 +734,7 @@ fn draw_overlay(
                 .unwrap_or_else(|| "waiting for the first frame".into());
             ui.label(format!("geometry   {geometry}"));
             ui.label(format!(
-                "stream     {} fps (from RTP timestamps)",
+                "stream     {} fps on the sender's clock (RTP timestamps)",
                 rate(stats.stream_fps())
             ));
             ui.label(format!("display    {} fps", rate(stats.display_fps())));
@@ -750,8 +750,11 @@ fn draw_overlay(
             // Never assumed — the estimator says how much measurement is
             // behind the numbers, and dashes mean "not yet", not "zero".
             ui.separator();
+            // The same rate as the "stream" line above, measured against
+            // *our* clock instead of the sender's. The difference between
+            // the two lines is the drift, which is the whole point.
             ui.label(format!(
-                "sender     {} fps measured, {} ({})",
+                "sender     {} fps on ours — {} ({})",
                 rate(session.rate.source_fps()),
                 ppm(session.rate.drift_ppm(), "drift"),
                 session.rate.state

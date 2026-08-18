@@ -51,17 +51,52 @@
 //!
 //! # Discontinuities
 //!
-//! The gate on what enters the fit is M3-01's lesson, generalised: the
-//! per-frame period is the RTP-timestamp gap divided by the
-//! [`VideoFrame::index`](crate::VideoFrame::index) gap, and anything more
-//! than [`GATE`] away from the recent median is not a frame period at all
-//! — it is a sender restart, an SSRC reuse, a looping replay, or a genuine
-//! rate change. Dividing by the index gap is what makes that gate immune
-//! to *loss*: three lost frames triple the timestamp gap and the index gap
-//! together, and the period comes out unchanged. So a discontinuity here
-//! really is a discontinuity of the sender's media timeline, and the
-//! honest response is to throw the baseline away and start again —
-//! counted in [`RateEstimate::resets`], never silently.
+//! The gate on what enters the fit is M3-01's lesson, generalised. The
+//! question at each frame is *how many frame periods have passed*, and
+//! the honest answer comes from the sender's own timestamps: round the
+//! timestamp gap to the nearest multiple of the recent median period. If
+//! the gap is not within [`GATE`] of a multiple — or is more than
+//! [`MAX_MISSING_PERIODS`] of them — it is not a frame period at all: it
+//! is a sender restart, an SSRC reuse, a looping replay, or a genuine
+//! rate change.
+//!
+//! Inferring the count from timestamps rather than from the
+//! [`VideoFrame::index`](crate::VideoFrame::index) gap is what makes the
+//! gate immune to *loss*, and the distinction matters more than it looks.
+//! Frames damaged by loss still arrive and still advance the index, so an
+//! index gap would cope with those. Frames lost *entirely* — every packet
+//! of them gone, which is an ordinary event on a link losing half its
+//! packets — never reach the assembler at all, so the index advances by
+//! one while the timestamps advance by two periods. Divide by the index
+//! gap there and every such frame reads as the sender doubling its
+//! period, which would reset the estimator over and over on exactly the
+//! degraded link where a drift figure is most worth having.
+//!
+//! So a discontinuity here really is a discontinuity of the sender's
+//! media timeline, and the honest response is to throw the baseline away
+//! and start again — counted in [`RateEstimate::resets`], never silently.
+//!
+//! # The one ambiguity, and which way it is resolved
+//!
+//! A sender that halves its frame rate and a sender that keeps its rate
+//! while every other frame goes missing produce *identical* wire
+//! evidence: consecutive delivered frames, two nominal periods of
+//! timestamp between them. No receiver can tell them apart, so this one
+//! chooses, and the choice is **frames went missing**.
+//!
+//! Two reasons. The measurement: reading it as loss keeps the baseline,
+//! and therefore keeps the drift figure, which is exactly what a link bad
+//! enough to lose whole frames most needs; reading it as a rate change
+//! throws away twenty seconds of measurement every time the link hiccups.
+//! And the picture: the two readings put the same thing on screen anyway
+//! — at "60 fps with half the frames missing" the schedule stays at
+//! 16.7 ms and every second refresh finds nothing and repeats, which is
+//! the same cadence as "30 fps" and is reported honestly as repeats
+//! either way.
+//!
+//! A rate change that is *not* near a multiple of the old one — 60 to 45,
+//! say — fails the gate and does reset, because there is no reading of it
+//! that keeps the timeline continuous.
 
 use lunalux_sdp::model::Rational;
 use lunalux_timebase::MediaTime;
@@ -92,6 +127,18 @@ const MAX_PERIOD_TICKS: f64 = VIDEO_RTP_CLOCK_HZ as f64;
 /// The fastest: one tick per frame, i.e. 90 000 fps. Nothing real is here;
 /// it exists so a zero or negative period cannot enter the fit.
 const MIN_PERIOD_TICKS: f64 = 1.0;
+
+/// The most frame periods one timestamp gap may span and still count as a
+/// gap rather than a break: one second at 60 fps.
+///
+/// Some bound is necessary, and not only because a second-long hole in a
+/// video stream is worth re-anchoring over. A sender that restarts picks
+/// an essentially random new timestamp, and *any* large gap is within
+/// rounding distance of some multiple of the frame period — so without a
+/// ceiling, a restart would be accepted as "sixty thousand frames passed"
+/// about half the time. With one, the odds of a random restart slipping
+/// through are this bound against the whole 32-bit timestamp space.
+const MAX_MISSING_PERIODS: f64 = 60.0;
 
 /// Baseline needed before any figure is published at all. Two seconds of
 /// 60 fps is ~120 samples, which brings a millisecond of arrival jitter
@@ -155,9 +202,13 @@ impl std::fmt::Display for RateState {
 pub struct RateEstimate {
     /// How much measurement is behind these numbers.
     pub state: RateState,
-    /// Measured interval between frames *on the receiver's clock*, in
-    /// nanoseconds. `None` until a baseline exists. This is what a display
-    /// paces against.
+    /// How long one frame period of the sender's media timeline takes on
+    /// *this receiver's* clock, in nanoseconds. `None` until a baseline
+    /// exists. This is what a display paces against — note that it is the
+    /// sender's cadence, not the rate frames happen to be arriving at: on
+    /// a link losing whole frames the two differ, and a display should
+    /// keep the sender's cadence and repeat, not slow down to match the
+    /// damage.
     pub source_period_ns: Option<u64>,
     /// Sender media rate against the rate its SDP declares, in parts per
     /// billion, from RTP timestamps alone. Positive means the sender is
@@ -230,6 +281,9 @@ struct Fit {
     sy: f64,
     sxx: f64,
     sxy: f64,
+    /// Frame periods spanned, accumulated from what the timestamps say
+    /// rather than from the index — see the module docs on lost frames.
+    frames: u64,
     first: Option<Sample>,
     last: Option<Sample>,
 }
@@ -245,7 +299,7 @@ impl Fit {
         };
     }
 
-    fn push(&mut self, sample: Sample) {
+    fn push(&mut self, sample: Sample, periods: u64) {
         let Some(first) = self.first else {
             self.start(sample);
             return;
@@ -257,6 +311,7 @@ impl Fit {
         self.sy += y;
         self.sxx += x * x;
         self.sxy += x * y;
+        self.frames += periods;
         self.last = Some(sample);
     }
 
@@ -269,10 +324,7 @@ impl Fit {
     }
 
     fn frames(&self) -> u64 {
-        match (self.first, self.last) {
-            (Some(first), Some(last)) => last.index - first.index,
-            _ => 0,
-        }
+        self.frames
     }
 
     /// Receiver seconds per media second. `None` when the fit is
@@ -293,7 +345,7 @@ impl Fit {
     /// are integers the sender chose, with no clock of ours involved.
     fn media_period_ticks(&self) -> Option<f64> {
         let (first, last) = (self.first?, self.last?);
-        let frames = last.index.checked_sub(first.index)?;
+        let frames = self.frames;
         if frames == 0 {
             return None;
         }
@@ -363,18 +415,12 @@ impl RateEstimator {
         match self.previous {
             None => self.anchor(index, rtp_time, arrival),
             Some(previous) => {
-                let frames = index.saturating_sub(previous.index);
                 let ticks = i64::from(rtp_time.wrapping_sub(self.previous_raw));
                 let arrival_step = arrival.0 - previous.arrival_ns;
-                let period = if frames == 0 {
-                    // Two frames with the same index cannot both be real;
-                    // nothing can be measured from the pair.
-                    f64::NAN
-                } else {
-                    ticks as f64 / frames as f64
-                };
+                let periods = self.periods_spanned(ticks, index, previous.index);
+                let period = ticks as f64 / periods;
 
-                if !self.is_continuous(period, arrival_step) {
+                if !self.is_continuous(period, periods, arrival_step) {
                     self.estimate.resets += 1;
                     self.reset_baseline();
                     return self.anchor(index, rtp_time, arrival);
@@ -389,7 +435,7 @@ impl RateEstimator {
                 };
                 self.previous = Some(sample);
                 self.previous_raw = rtp_time;
-                self.extend(sample);
+                self.extend(sample, periods as u64);
                 self.publish();
                 self.estimate
             }
@@ -432,11 +478,30 @@ impl RateEstimator {
         };
     }
 
+    /// How many frame periods this timestamp gap spans.
+    ///
+    /// The sender's own timestamps answer it once there is a median to
+    /// round against, which is what keeps entirely-lost frames from
+    /// reading as a rate change (module docs). Before there is one, the
+    /// index gap is the best available answer — and in the ordinary case
+    /// of no loss the two agree exactly.
+    fn periods_spanned(&self, ticks: i64, index: u64, previous_index: u64) -> f64 {
+        match self.median_period() {
+            Some(median) if median > 0.0 => (ticks as f64 / median).round().max(1.0),
+            _ => index.saturating_sub(previous_index).max(1) as f64,
+        }
+    }
+
     /// Whether this frame continues the sender's media timeline, or breaks
     /// it. See the module docs: the period is loss-immune by construction,
     /// so a break here is the sender's, not the network's.
-    fn is_continuous(&self, period: f64, arrival_step: i64) -> bool {
+    fn is_continuous(&self, period: f64, periods: f64, arrival_step: i64) -> bool {
         if !period.is_finite() || !(MIN_PERIOD_TICKS..=MAX_PERIOD_TICKS).contains(&period) {
+            return false;
+        }
+        if !(1.0..=MAX_MISSING_PERIODS).contains(&periods) {
+            // Too long a hole to call a gap. Whatever the sender did, the
+            // measurement either side of it should not be joined up.
             return false;
         }
         if arrival_step <= 0 {
@@ -473,10 +538,10 @@ impl RateEstimator {
 
     /// Add a sample to the sliding pair of fits, retiring `current` for
     /// `next` once it has spanned a whole [`WINDOW`].
-    fn extend(&mut self, sample: Sample) {
-        self.current.push(sample);
+    fn extend(&mut self, sample: Sample, periods: u64) {
+        self.current.push(sample, periods);
         if self.next.started {
-            self.next.push(sample);
+            self.next.push(sample, periods);
         } else if self.current.span_ns() >= WINDOW / 2 {
             self.next.start(sample);
         }
@@ -667,7 +732,9 @@ mod tests {
         assert_eq!(before.state, RateState::Locked);
         assert_eq!(before.resets, 0);
 
-        cadence.retune(30, 0.0);
+        // 45 fps: not a multiple of 60, so there is no reading of the new
+        // timestamps that continues the old timeline.
+        cadence.retune(45, 0.0);
         let just_after = cadence.frame(0.0);
         assert_eq!(just_after.resets, 1, "the step is counted");
         assert_eq!(
@@ -676,21 +743,78 @@ mod tests {
             "and nothing measured before the step is claimed to describe after it"
         );
 
-        let after = cadence.run(30 * 30);
+        let after = cadence.run(45 * 30);
         assert_eq!(after.state, RateState::Locked);
         assert_eq!(after.resets, 1, "one step, one reset — it does not re-trip");
         let fps = 1e9 / after.source_period_ns.unwrap() as f64;
-        assert!((fps - 30.0).abs() < 0.01, "relearned {fps} fps");
+        assert!((fps - 45.0).abs() < 0.01, "relearned {fps} fps");
         assert_eq!(
             after.media_ppb,
-            Some(-500_000_000),
+            Some(-250_000_000),
             "and the SDP, which still says 60, is now half a million ppm wrong — \
              which is the honest report, not a fault in the measurement"
         );
     }
 
-    /// Loss must not look like a discontinuity: the period is a timestamp
-    /// gap over an *index* gap, so losing frames leaves it unchanged.
+    /// Frames lost *entirely* — no packet of them ever arrives, so the
+    /// assembler never sees them and the index never counts them — must
+    /// read as loss, not as the sender slowing down. This is the case an
+    /// index-gap estimator gets wrong, and the reason the frame count is
+    /// inferred from the sender's timestamps instead.
+    #[test]
+    fn frames_that_never_arrive_at_all_do_not_reset_the_estimator() {
+        let mut estimator = RateEstimator::new(Rational::new(60, 1));
+        let (mut rtp, mut arrival) = (0u32, 0i64);
+        let mut index = 0u64;
+        let mut estimate = RateEstimate::default();
+        for step in 1..=(60 * 30u64) {
+            // Every tenth frame vanishes without trace: two periods of
+            // timestamp and of arrival time, but only one frame of index.
+            let vanished = step % 10 == 0;
+            index += 1;
+            rtp = rtp.wrapping_add(if vanished { 3000 } else { 1500 });
+            arrival += if vanished { 33_333_334 } else { 16_666_667 };
+            estimate = estimator.observe(index, rtp, MediaTime(arrival));
+        }
+        assert_eq!(estimate.resets, 0, "a hole is not a rate change");
+        assert_eq!(estimate.state, RateState::Locked);
+        assert_eq!(
+            estimate.media_ppb,
+            Some(0),
+            "the sender is still doing exactly 60; some of it did not arrive"
+        );
+        assert!(estimate.drift_ppm().unwrap().abs() < 1.0);
+    }
+
+    /// The documented ambiguity, pinned down so a later reader knows it
+    /// was decided rather than overlooked: a sender that halves its rate
+    /// is read as one whose frames are going missing, because the wire
+    /// cannot tell the two apart and this reading keeps the measurement.
+    #[test]
+    fn a_halved_rate_is_read_as_missing_frames_and_keeps_the_baseline() {
+        let mut cadence = Cadence::new(60, 0.0);
+        let before = cadence.run(60 * 30);
+        assert_eq!(before.state, RateState::Locked);
+
+        cadence.retune(30, 0.0);
+        let after = cadence.run(30 * 30);
+        assert_eq!(after.resets, 0, "no reset, so no measurement was lost");
+        assert_eq!(after.state, RateState::Locked);
+        assert_eq!(
+            after.media_ppb,
+            Some(0),
+            "the sender's declared 60 is still believed"
+        );
+        let fps = after.source_fps().expect("still locked");
+        assert!(
+            (fps - 60.0).abs() < 0.05,
+            "the schedule stays on the 60 fps cadence, and the display \
+             repeats through the holes: {fps}"
+        );
+    }
+
+    /// Loss that still delivers a (damaged) frame leaves both the index
+    /// gap and the timestamp gap intact, and must equally not reset.
     #[test]
     fn losing_frames_does_not_reset_the_estimator() {
         let mut estimator = RateEstimator::new(Rational::new(60, 1));

@@ -337,11 +337,13 @@ fn five_hundred_ppm_is_the_same_story_ten_times_as_fast() {
     assert!(outcome.max_presentation_age_ns < 3 * DISPLAY_PERIOD_NS);
 }
 
-/// A sender that changes rate mid-run: the estimator resets once, visibly,
-/// and the display follows the new cadence instead of pacing forever
-/// against the old one.
+/// A sender that halves its rate mid-run. Per `rate.rs`'s documented
+/// resolution of the halving/loss ambiguity the estimator reads this as
+/// frames going missing rather than as a rate change — so it keeps its
+/// baseline — and the display arrives at the right picture regardless, by
+/// holding the 60 fps schedule and repeating through the holes.
 #[test]
-fn a_rate_step_is_survived_by_both_the_estimator_and_the_display() {
+fn a_halved_sender_rate_is_survived_without_losing_the_measurement() {
     let mut sim = Simulation::new(0.0);
     sim.run(60 * 60);
     assert_eq!(sim.estimator.estimate().resets, 0);
@@ -353,19 +355,20 @@ fn a_rate_step_is_survived_by_both_the_estimator_and_the_display() {
     let outcome = &sim.outcome;
 
     assert_eq!(
-        outcome.estimate.resets, 1,
-        "one step, counted once: {:?}",
+        outcome.estimate.resets, 0,
+        "no reset, so the drift figure survived the change: {:?}",
         outcome.estimate
     );
     assert_eq!(outcome.estimate.state, RateState::Locked);
-    let fps = outcome
-        .estimate
-        .source_fps()
-        .expect("the new rate was learned");
-    assert!((fps - 30.0).abs() < 0.05, "relearned {fps} fps");
+    assert!(
+        outcome.estimate.drift_ppm().unwrap().abs() < 1.0,
+        "and it is still right: {:?}",
+        outcome.estimate.drift_ppm()
+    );
 
-    // At half the refresh rate every frame is shown twice: over the two
-    // minutes after the step, repeats and new frames are roughly equal.
+    // Every frame is shown twice: over the two minutes after the change,
+    // repeats and new frames are roughly equal — which is exactly what a
+    // 30 fps stream on a 60 Hz display should look like.
     let shown = outcome.pacing.frames_shown - before.frames_shown;
     let repeated = outcome.pacing.frames_repeated - before.frames_repeated;
     assert!(
@@ -373,8 +376,38 @@ fn a_rate_step_is_survived_by_both_the_estimator_and_the_display() {
         "30 fps on a 60 Hz display is one repeat per frame, got {shown} shown / \
          {repeated} repeated"
     );
-    assert_eq!(outcome.evictions, 0, "and nothing was lost across the step");
+    assert_eq!(outcome.evictions, 0, "and nothing was lost across the change");
     assert!(outcome.max_presentation_age_ns < 4 * DISPLAY_PERIOD_NS);
+}
+
+/// A rate change that is *not* near a multiple of the old one has no
+/// reading that keeps the timeline continuous, so it does reset — once,
+/// visibly — and the display follows the new cadence.
+#[test]
+fn a_rate_change_to_an_unrelated_cadence_resets_once_and_relearns() {
+    let mut sim = Simulation::new(0.0);
+    sim.run(60 * 60);
+    let before = sim.pacer.stats();
+
+    sim.retune(45, 0.0);
+    sim.run(45 * 120);
+    let outcome = &sim.outcome;
+
+    assert_eq!(
+        outcome.estimate.resets, 1,
+        "one change, counted once: {:?}",
+        outcome.estimate
+    );
+    assert_eq!(outcome.estimate.state, RateState::Locked);
+    let fps = outcome
+        .estimate
+        .source_fps()
+        .expect("the new rate was learned");
+    assert!((fps - 45.0).abs() < 0.05, "relearned {fps} fps");
+    assert_eq!(outcome.evictions, 0);
+
+    let shown = outcome.pacing.frames_shown - before.frames_shown;
+    assert!(shown > 0, "and the display kept showing frames across it");
 }
 
 /// The estimate that drives all of the above is published where a

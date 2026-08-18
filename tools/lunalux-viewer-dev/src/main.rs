@@ -119,6 +119,14 @@ struct Cli {
     /// settled. Press `s` in the window for another.
     #[arg(long, value_name = "FILE")]
     snapshot: Option<PathBuf>,
+
+    /// How long to let the run settle before `--snapshot` fires. The
+    /// default is enough for a picture and the once-a-second rate meters;
+    /// the rate estimator needs twenty seconds or so before it calls
+    /// itself locked, so a snapshot meant as evidence of the *drift*
+    /// figure wants a larger number here.
+    #[arg(long, value_name = "SECONDS")]
+    snapshot_after: Option<f64>,
 }
 
 /// How long to let the viewer run before a `--snapshot` fires. Long enough
@@ -152,10 +160,11 @@ fn run(cli: Cli) -> Result<(), String> {
     let duration = cli
         .duration
         .map(|secs| std::time::Duration::from_secs_f64(secs.max(0.0)));
-    let snapshot = cli
-        .snapshot
-        .clone()
-        .map(|path| Snapshot::new(path, SNAPSHOT_WARMUP));
+    let warmup = cli
+        .snapshot_after
+        .map(|secs| std::time::Duration::from_secs_f64(secs.max(0.0)))
+        .unwrap_or(SNAPSHOT_WARMUP);
+    let snapshot = cli.snapshot.clone().map(|path| Snapshot::new(path, warmup));
     let report = app::run(source, duration, snapshot)?;
     let stats = report.session;
     // The counters are the honest account of what was received; printing
