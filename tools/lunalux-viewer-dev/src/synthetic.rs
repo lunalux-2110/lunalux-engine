@@ -16,6 +16,14 @@
 //!    keep it honest is for the everyday development picture to be an odd
 //!    size.
 //!
+//! It can also lie about its rate on purpose. `--drift-test <ppm>` runs
+//! the generator's wall clock at an offset from the rate its SDP declares
+//! and its RTP timestamps count — which is exactly what a free-running
+//! IPMX sender looks like from a receiver whose crystal differs (ADR 0010
+//! decision 1), only exaggerated so the consequences arrive in a minute
+//! instead of in six. The timestamps stay nominal because that is what a
+//! sender does: it counts its own clock and has no idea ours disagrees.
+//!
 //! The pixels are produced the same way a sender would: pgroups packed by
 //! `st2110_core::pgroup`, split into SRD fragments by
 //! `st2110_core::scanline::Packetizer`, wrapped in RTP headers by
@@ -68,6 +76,7 @@ pub struct SyntheticSender {
     width: u32,
     height: u32,
     fps: u32,
+    drift_ppm: f64,
     stop: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
 }
@@ -75,10 +84,16 @@ pub struct SyntheticSender {
 impl SyntheticSender {
     /// Start sending `width` x `height` at `fps` to `127.0.0.1:port`.
     ///
+    /// `drift_ppm` offsets the generator's *wall-clock* cadence from the
+    /// rate it declares and timestamps: at `+500` it emits frames 500 ppm
+    /// faster than its own SDP says, which a receiver should measure as
+    /// +500 ppm of clock drift and zero media-rate error. Zero is an
+    /// honest sender.
+    ///
     /// Binds only its own ephemeral source socket; the *receiving* port is
     /// the caller's to choose (and to have found free), because the session
     /// this feeds binds it.
-    pub fn spawn(port: u16, width: u32, height: u32, fps: u32) -> io::Result<Self> {
+    pub fn spawn(port: u16, width: u32, height: u32, fps: u32, drift_ppm: f64) -> io::Result<Self> {
         // Reject geometry the wire cannot carry here, where the message can
         // name the flag that caused it, rather than inside a worker thread.
         scanline::frame_bytes(width, height).map_err(|e| {
@@ -94,16 +109,22 @@ impl SyntheticSender {
             let stop = Arc::clone(&stop);
             std::thread::Builder::new()
                 .name("viewer-dev synthetic".into())
-                .spawn(move || send_loop(socket, port, width, height, fps, &stop))?
+                .spawn(move || send_loop(socket, port, width, height, fps, drift_ppm, &stop))?
         };
         Ok(Self {
             port,
             width,
             height,
             fps,
+            drift_ppm,
             stop,
             thread: Some(thread),
         })
+    }
+
+    /// How far this generator's cadence is offset from what it declares.
+    pub fn drift_ppm(&self) -> f64 {
+        self.drift_ppm
     }
 
     /// An SDP describing what this sender is emitting, so the receiver side
@@ -178,7 +199,16 @@ fn draw(frame: &mut [u8], width: u32, height: u32, tick: u64, groups: &mut Vec<P
     }
 }
 
-fn send_loop(socket: UdpSocket, port: u16, width: u32, height: u32, fps: u32, stop: &AtomicBool) {
+#[allow(clippy::too_many_arguments)]
+fn send_loop(
+    socket: UdpSocket,
+    port: u16,
+    width: u32,
+    height: u32,
+    fps: u32,
+    drift_ppm: f64,
+    stop: &AtomicBool,
+) {
     let target = SocketAddrV4::new(Ipv4Addr::LOCALHOST, port);
     let frame_len = scanline::frame_bytes(width, height).expect("geometry was validated");
     let mut frame = vec![0u8; frame_len];
@@ -186,7 +216,10 @@ fn send_loop(socket: UdpSocket, port: u16, width: u32, height: u32, fps: u32, st
     let mut packet = [0u8; 1500];
     let mut payload = [0u8; PAYLOAD_BUDGET];
 
-    let period = Duration::from_secs_f64(1.0 / fps as f64);
+    // The declared rate and the actual cadence, deliberately allowed to
+    // differ: `ticks_per_frame` is what a sender counts (nominal, always),
+    // `period` is how fast its clock actually runs.
+    let period = Duration::from_secs_f64(1.0 / (f64::from(fps) * (1.0 + drift_ppm / 1e6)));
     let ticks_per_frame = VIDEO_RTP_CLOCK_HZ / fps;
     let mut sequence: u16 = 0;
     let mut tick: u64 = 0;
@@ -300,14 +333,31 @@ mod tests {
     #[test]
     fn geometry_the_wire_cannot_carry_is_refused_before_a_thread_starts() {
         // Odd width: 4:2:2 has no way to carry half a pixel group.
-        let err = SyntheticSender::spawn(9999, 65, 36, 30).unwrap_err();
+        let err = SyntheticSender::spawn(9999, 65, 36, 30, 0.0).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
         assert!(err.to_string().contains("65x36"), "{err}");
     }
 
+    /// A drifting generator still *declares* its nominal rate: the whole
+    /// point is that the description and the clock disagree, which is what
+    /// a receiver has to measure rather than assume (ADR 0010).
+    #[test]
+    fn a_drifting_generator_still_declares_its_nominal_rate() {
+        let sender = SyntheticSender::spawn(free_port().unwrap(), 64, 36, 30, 500.0).unwrap();
+        assert_eq!(sender.drift_ppm(), 500.0);
+        let parsed = lunalux_sdp::parse(&sender.sdp()).expect("the generated SDP parses");
+        let config = lunalux_stream::ReceiverConfig::from_stream_description(&parsed.description)
+            .expect("and is receivable");
+        assert_eq!(
+            config.frame_rate,
+            lunalux_sdp::model::Rational::new(30, 1),
+            "the SDP says 30; the clock is what runs fast"
+        );
+    }
+
     #[test]
     fn the_generated_sdp_describes_what_is_actually_sent() {
-        let sender = SyntheticSender::spawn(free_port().unwrap(), 64, 36, 30).unwrap();
+        let sender = SyntheticSender::spawn(free_port().unwrap(), 64, 36, 30, 0.0).unwrap();
         let parsed = lunalux_sdp::parse(&sender.sdp()).expect("the generated SDP parses");
         let config = lunalux_stream::ReceiverConfig::from_stream_description(&parsed.description)
             .expect("and describes a stream this engine can receive");

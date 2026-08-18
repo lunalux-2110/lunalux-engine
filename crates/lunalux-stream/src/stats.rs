@@ -12,10 +12,17 @@
 //! session thread, and monitoring threads read them with
 //! [`SessionStats::snapshot`].
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 
 use lunalux_net::RxStatsSnapshot;
 use st2110_core::reassemble::LossPosition;
+
+use crate::latency::{LatencyHistogram, LatencySnapshot};
+use crate::rate::{RateEstimate, RateState};
+
+/// Sentinel for "no value" in the packed rate figures. A real ppb reading
+/// is at most a few million; `i64::MIN` cannot be one.
+const PPB_UNKNOWN: i64 = i64::MIN;
 
 /// Live session counters, shared between the session thread that writes them
 /// and whoever reads them.
@@ -47,6 +54,11 @@ pub struct SessionStats {
     /// thread once per drain cycle (not per packet) so a stats reader can
     /// see the whole path without holding the source.
     rx: RxMirror,
+    /// The rate estimator's published figures (ADR 0010 decision 1),
+    /// refreshed once per assembled frame.
+    rate: RateMirror,
+    /// Arrival→delivery latency, one sample per delivered frame.
+    latency: LatencyHistogram,
 }
 
 macro_rules! counter {
@@ -129,6 +141,16 @@ impl SessionStats {
         self.rx.store(snapshot);
     }
 
+    /// Publish what the rate estimator currently believes.
+    pub fn set_rate(&self, estimate: RateEstimate) {
+        self.rate.store(estimate);
+    }
+
+    /// Record one frame's arrival→delivery time, in nanoseconds.
+    pub fn record_latency_ns(&self, ns: u64) {
+        self.latency.record(ns);
+    }
+
     /// A consistent-enough view for reporting. Counters are read one at a
     /// time, so a snapshot taken mid-packet can show a packet counted in one
     /// place and not yet the other; over any reporting interval that is
@@ -160,6 +182,8 @@ impl SessionStats {
             frames_dropped_partial_start: self.frames_dropped_partial_start.load(Ordering::Relaxed),
             sequence_resyncs: self.sequence_resyncs.load(Ordering::Relaxed),
             rx: self.rx.load(),
+            rate: self.rate.load(),
+            latency: self.latency.snapshot(),
         }
     }
 }
@@ -229,6 +253,12 @@ pub struct SessionStatsSnapshot {
     /// The packet source's own counters, as of the session thread's last
     /// refresh.
     pub rx: RxStatsSnapshot,
+    /// What the sender's rate and clock are measured to be doing, per
+    /// ADR 0010 decision 1. Never assumed from the SDP: `media_ppb` is
+    /// precisely the measurement of how far the SDP is from the truth.
+    pub rate: RateEstimate,
+    /// Arrival→delivery latency percentiles for this session.
+    pub latency: LatencySnapshot,
 }
 
 impl SessionStatsSnapshot {
@@ -293,6 +323,77 @@ impl RxMirror {
             recv_errors: self.recv_errors.load(Ordering::Relaxed),
             truncated: self.truncated.load(Ordering::Relaxed),
             rx_time_fallbacks: self.rx_time_fallbacks.load(Ordering::Relaxed),
+        }
+    }
+}
+
+/// Mirrors [`RateEstimate`] in atomics so a monitoring thread can read
+/// the estimator's answer without touching the estimator, which belongs
+/// to the session thread.
+///
+/// The optional figures use sentinels rather than a separate validity
+/// flag: a reader can never see a "valid" bit that belongs to a different
+/// write than the value beside it. That is also why `Default` is written
+/// out rather than derived — a mirror nothing has written yet must read as
+/// "nothing known", and a derived default would read as "exactly zero
+/// ppb", which is a confident claim about a stream not one frame of which
+/// has been seen.
+#[derive(Debug)]
+struct RateMirror {
+    /// 0 = settling, 1 = locked.
+    locked: AtomicU64,
+    /// 0 = no estimate.
+    source_period_ns: AtomicU64,
+    media_ppb: AtomicI64,
+    drift_ppb: AtomicI64,
+    baseline_frames: AtomicU64,
+    resets: AtomicU64,
+}
+
+impl RateMirror {
+    fn store(&self, estimate: RateEstimate) {
+        self.locked.store(
+            u64::from(estimate.state == RateState::Locked),
+            Ordering::Relaxed,
+        );
+        self.source_period_ns
+            .store(estimate.source_period_ns.unwrap_or(0), Ordering::Relaxed);
+        self.media_ppb
+            .store(estimate.media_ppb.unwrap_or(PPB_UNKNOWN), Ordering::Relaxed);
+        self.drift_ppb
+            .store(estimate.drift_ppb.unwrap_or(PPB_UNKNOWN), Ordering::Relaxed);
+        self.baseline_frames
+            .store(estimate.baseline_frames, Ordering::Relaxed);
+        self.resets.store(estimate.resets, Ordering::Relaxed);
+    }
+
+    fn load(&self) -> RateEstimate {
+        let ppb = |value: i64| (value != PPB_UNKNOWN).then_some(value);
+        let period = self.source_period_ns.load(Ordering::Relaxed);
+        RateEstimate {
+            state: if self.locked.load(Ordering::Relaxed) == 1 {
+                RateState::Locked
+            } else {
+                RateState::Settling
+            },
+            source_period_ns: (period != 0).then_some(period),
+            media_ppb: ppb(self.media_ppb.load(Ordering::Relaxed)),
+            drift_ppb: ppb(self.drift_ppb.load(Ordering::Relaxed)),
+            baseline_frames: self.baseline_frames.load(Ordering::Relaxed),
+            resets: self.resets.load(Ordering::Relaxed),
+        }
+    }
+}
+
+impl Default for RateMirror {
+    fn default() -> Self {
+        Self {
+            locked: AtomicU64::new(0),
+            source_period_ns: AtomicU64::new(0),
+            media_ppb: AtomicI64::new(PPB_UNKNOWN),
+            drift_ppb: AtomicI64::new(PPB_UNKNOWN),
+            baseline_frames: AtomicU64::new(0),
+            resets: AtomicU64::new(0),
         }
     }
 }
