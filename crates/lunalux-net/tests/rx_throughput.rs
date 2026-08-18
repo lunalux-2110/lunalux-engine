@@ -71,9 +71,13 @@ const PPS_1080P60: u64 = 4320 * 60;
 const DATAGRAM_BYTES: usize = 1220;
 
 /// Datagrams the sender emits back-to-back before re-checking the clock.
-/// A real 2110 sender bursts too (ADR 0008), and pacing every single packet
-/// would make the *sender* the thing under test.
-const SEND_BURST: u64 = 32;
+///
+/// A real 2110 sender bursts too (ADR 0008) — a 1080p60 sender emits 4320
+/// packets per 16.67 ms frame — and pacing every single packet would make
+/// the *sender* the thing under test. 128 puts the burst period at ~494 µs
+/// at 1080p60 rate, long enough that [`pace_until`] sleeps most of it
+/// instead of spinning.
+const SEND_BURST: u64 = 128;
 
 /// Long enough that a startup transient cannot dominate, and the duration
 /// the acceptance criterion names.
@@ -331,7 +335,10 @@ fn udp_sockbuf_drops() -> Option<u64> {
 /// receiver. Spinning the tail is exactly the honest spin-hybrid ADR 0008
 /// specifies for the real sender.
 fn pace_until(start: Instant, target: Duration) {
-    const SPIN_TAIL: Duration = Duration::from_micros(300);
+    /// How much of the wait to spin rather than sleep. Kept small on
+    /// purpose: at three concurrent flows a 300 µs spin tail cost each
+    /// sender most of a core and starved the very receivers under test.
+    const SPIN_TAIL: Duration = Duration::from_micros(150);
     loop {
         let elapsed = start.elapsed();
         if elapsed >= target {
@@ -386,8 +393,20 @@ fn run_sender(target: SocketAddrV4, params: BenchParams, offered: &AtomicU64) {
     }
 }
 
-/// Run one measurement and return everything that can be said about it.
-fn run_bench(params: BenchParams) -> BenchReport {
+/// One receive flow under test: its own socket, RX thread and consumer —
+/// the shape `lunalux-stream` gives each session, and the shape M2-HW-01
+/// ran three of (as three `probe live` processes).
+struct Flow {
+    addr: SocketAddrV4,
+    granted_recv_buffer: usize,
+    thread_policy: Option<RxThreadPolicy>,
+    receive_path: &'static str,
+    stop: Arc<AtomicBool>,
+    consumer: thread::JoinHandle<(u64, RxStatsSnapshot)>,
+}
+
+/// Bind, start the RX thread, and start a consumer draining it.
+fn start_flow(params: BenchParams) -> Flow {
     let socket = RxSocket::bind(
         &RxSocketConfig::unicast(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0))
             .with_recv_buffer_bytes(params.recv_buffer_bytes),
@@ -408,7 +427,14 @@ fn run_bench(params: BenchParams) -> BenchReport {
     let stop = Arc::new(AtomicBool::new(false));
     let consumer_stop = Arc::clone(&stop);
     let consumer = thread::spawn(move || {
+        // Spin briefly on an empty queue, then yield. A pure spin costs a
+        // whole core per flow, which on an 8-core machine makes the
+        // multi-flow measurement a study of the harness rather than of the
+        // receiver; yielding keeps the consumer responsive without
+        // pretending it needs a core to itself.
+        const SPINS_BEFORE_YIELD: u32 = 256;
         let mut delivered: u64 = 0;
+        let mut idle_spins: u32 = 0;
         while !consumer_stop.load(Ordering::Relaxed) {
             let mut idle = true;
             while let Some(packet) = rx.try_recv() {
@@ -417,23 +443,64 @@ fn run_bench(params: BenchParams) -> BenchReport {
                 drop(packet); // buffer straight back to the pool
             }
             if idle {
-                std::hint::spin_loop();
+                idle_spins += 1;
+                if idle_spins >= SPINS_BEFORE_YIELD {
+                    idle_spins = 0;
+                    thread::yield_now();
+                } else {
+                    std::hint::spin_loop();
+                }
+            } else {
+                idle_spins = 0;
             }
         }
         (delivered, rx.shutdown())
     });
+
+    Flow {
+        addr,
+        granted_recv_buffer,
+        thread_policy,
+        receive_path,
+        stop,
+        consumer,
+    }
+}
+
+impl Flow {
+    /// Stop the consumer and fold everything measured into a report.
+    fn finish(self, params: BenchParams, elapsed: Duration, offered: u64) -> BenchReport {
+        self.stop.store(true, Ordering::Relaxed);
+        let (delivered_to_consumer, rx) = self.consumer.join().expect("consumer thread");
+        BenchReport {
+            params,
+            elapsed,
+            offered,
+            delivered_to_consumer,
+            rx,
+            granted_recv_buffer: self.granted_recv_buffer,
+            kernel_sockbuf_drops: None,
+            thread_policy: self.thread_policy,
+            receive_path: self.receive_path,
+        }
+    }
+}
+
+/// Run one measurement and return everything that can be said about it.
+fn run_bench(params: BenchParams) -> BenchReport {
+    let flow = start_flow(params);
+    let addr = flow.addr;
 
     // Let the RX thread reach `poll` before the first datagram lands, so
     // startup is not measured as loss.
     thread::sleep(Duration::from_millis(50));
 
     let offered = Arc::new(AtomicU64::new(0));
-    let sender_offered = Arc::clone(&offered);
     let before = udp_sockbuf_drops();
     let started = Instant::now();
     let senders: Vec<_> = (0..params.senders)
         .map(|_| {
-            let offered = Arc::clone(&sender_offered);
+            let offered = Arc::clone(&offered);
             thread::spawn(move || run_sender(addr, params, &offered))
         })
         .collect();
@@ -444,20 +511,47 @@ fn run_bench(params: BenchParams) -> BenchReport {
 
     thread::sleep(DRAIN_SETTLE);
     let after = udp_sockbuf_drops();
-    stop.store(true, Ordering::Relaxed);
-    let (delivered_to_consumer, rx_stats) = consumer.join().expect("consumer thread");
 
-    BenchReport {
-        params,
-        elapsed,
-        offered: offered.load(Ordering::Relaxed),
-        delivered_to_consumer,
-        rx: rx_stats,
-        granted_recv_buffer,
-        kernel_sockbuf_drops: before.zip(after).map(|(a, b)| b.saturating_sub(a)),
-        thread_policy,
-        receive_path,
+    let mut report = flow.finish(params, elapsed, offered.load(Ordering::Relaxed));
+    report.kernel_sockbuf_drops = before.zip(after).map(|(a, b)| b.saturating_sub(a));
+    report
+}
+
+/// Run `flows` independent receive flows at once, each with its own socket,
+/// RX thread, consumer and sender.
+///
+/// This is the M2-HW-01 three-stream shape without the hardware: three
+/// separate `probe live` processes each ran exactly this. What that session
+/// could not explain was the *shape* of the degradation — per-process CPU
+/// fell to ~20% while per-stream loss got worse (86.9%, against 71.9% for
+/// one stream alone), which does not look like any one receiver being the
+/// bottleneck.
+fn run_multi_flow_bench(params: BenchParams, flows: usize) -> Vec<BenchReport> {
+    let started_flows: Vec<Flow> = (0..flows).map(|_| start_flow(params)).collect();
+    thread::sleep(Duration::from_millis(50));
+
+    let offered: Vec<Arc<AtomicU64>> = (0..flows).map(|_| Arc::new(AtomicU64::new(0))).collect();
+    let started = Instant::now();
+    let senders: Vec<_> = started_flows
+        .iter()
+        .zip(offered.iter())
+        .map(|(flow, offered)| {
+            let addr = flow.addr;
+            let offered = Arc::clone(offered);
+            thread::spawn(move || run_sender(addr, params, &offered))
+        })
+        .collect();
+    for sender in senders {
+        sender.join().expect("sender thread");
     }
+    let elapsed = started.elapsed();
+    thread::sleep(DRAIN_SETTLE);
+
+    started_flows
+        .into_iter()
+        .zip(offered.iter())
+        .map(|(flow, offered)| flow.finish(params, elapsed, offered.load(Ordering::Relaxed)))
+        .collect()
 }
 
 // ---------------------------------------------------------------------
@@ -540,4 +634,84 @@ fn the_harness_accounts_for_every_datagram_at_a_gentle_rate() {
         report.rx.received() - report.rx.drops(),
         "counter arithmetic disagrees with itself:\n{report}"
     );
+}
+
+/// The M2-HW-01 three-stream shape: three independent 1080p60 flows at
+/// once, each with its own socket, RX thread and consumer.
+///
+/// That session saw all three degrade to 86.9% loss — *worse* per stream
+/// than one stream alone managed — while per-process CPU fell to ~20%, and
+/// concluded a different, shared bottleneck was in play. This is the same
+/// arrangement with the hardware taken out of it, which is the only part of
+/// that question a loopback harness can answer: it exercises three
+/// independent receivers competing for CPU and for one host network stack,
+/// but *not* the NIC's multicast dispatch across three groups, which is the
+/// other candidate and cannot be reproduced here.
+///
+/// ```text
+/// cargo test --release -p lunalux-net --test rx_throughput -- --ignored --nocapture
+/// ```
+#[test]
+#[ignore = "full-rate: three concurrent 1080p60 flows; run with --ignored"]
+fn sustains_three_concurrent_1080p60_flows() {
+    const FLOWS: usize = 3;
+    let params = BenchParams::acceptance().with_env_overrides();
+    let reports = run_multi_flow_bench(params, FLOWS);
+
+    let mut offered = 0u64;
+    let mut received = 0u64;
+    for (index, report) in reports.iter().enumerate() {
+        println!("--- flow {index} ---\n{report}\n");
+        offered += report.offered;
+        received += report.rx.received();
+    }
+    println!(
+        "=== aggregate: {:.0} pkt/s offered, {:.0} pkt/s received across {FLOWS} flows ===",
+        offered as f64 / reports[0].elapsed.as_secs_f64(),
+        received as f64 / reports[0].elapsed.as_secs_f64(),
+    );
+
+    if cfg!(debug_assertions) {
+        panic!("this measures nothing in a debug build — rerun with --release");
+    }
+
+    // App-level counters are meaningful whatever the offered rate turned
+    // out to be: nothing the RX thread actually took off a socket may go
+    // missing without a name, on any flow.
+    for (index, report) in reports.iter().enumerate() {
+        assert_eq!(report.rx.recv_errors, 0, "flow {index}:\n{report}");
+        assert_eq!(report.rx.drops(), 0, "flow {index} app loss:\n{report}");
+    }
+
+    // Whether the *receiver* can be judged at all depends on whether this
+    // machine could offer three full-rate flows in the first place.
+    let short = reports
+        .iter()
+        .any(|r| r.offered_pps() < params.target_pps as f64 * 0.98);
+    if short {
+        let offered: f64 = reports.iter().map(|r| r.offered_pps()).sum();
+        let received: f64 = reports.iter().map(|r| r.achieved_pps()).sum();
+        eprintln!(
+            "SKIP sustains_three_concurrent_1080p60_flows: this machine could only offer \
+             {offered:.0} pkt/s aggregate ({:.0} per flow, against {} wanted). A loopback \
+             harness has to generate its load on the machine under test, and this host's \
+             loopback send path shares a ceiling near 610k pkt/s regardless of burst size — \
+             so three full-rate flows cannot be *offered* here, let alone judged. What this \
+             run does show: the receivers took {received:.0} pkt/s aggregate with every \
+             app-level counter at zero. The three-stream question M2-HW-01 raised needs the \
+             bench, where the load comes from the Blackmagic box and the Mac only receives — \
+             see that brief's rerun instructions.",
+            offered / reports.len() as f64,
+            params.target_pps,
+        );
+        return;
+    }
+
+    for (index, report) in reports.iter().enumerate() {
+        assert_eq!(
+            report.total_loss(),
+            0,
+            "flow {index} lost datagrams — the M2-HW-01 three-stream shape:\n{report}"
+        );
+    }
 }
