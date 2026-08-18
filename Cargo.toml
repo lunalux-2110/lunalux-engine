@@ -10,6 +10,7 @@ members = [
     "tools/lunalux-probe",
     "tools/lunalux-pattern",
     "tools/lunalux-timelab",
+    "tools/lunalux-viewer-dev",
 ]
 
 [workspace.package]
@@ -60,6 +61,33 @@ socket2 = { version = "0.6", features = ["all"] }
 # used; hand-rolling either would just re-derive them worse.
 proptest = "1"
 criterion = "0.5"
+
+# lunalux-viewer-dev (M3-01): the first GPU code in the project. ADR 0004
+# picked wgpu for all rendering and GPU compute, and egui for internal dev
+# tools only; these are that decision's dependencies. Resolved set (pinned to
+# work together — egui-wgpu 0.36 requires wgpu ^30, egui-winit 0.36 requires
+# winit ^0.30.13):
+#   wgpu — the GPU abstraction (Metal on macOS, Vulkan/DX12 elsewhere) and
+#   the WGSL toolchain. MIT OR Apache-2.0, gfx-rs/Firefox-maintained. There
+#   is no std GPU API and no plausible hand-rolled alternative: the
+#   alternative is per-platform Metal/Vulkan FFI plus a shader translator.
+#   winit — the de-facto Rust windowing/event-loop crate (Apache-2.0), and
+#   what wgpu's surface creation expects. Same argument: windowing is
+#   per-platform FFI we are not in the business of writing.
+#   egui, egui-wgpu, egui-winit — the debug overlay, scoped by ADR 0004 to
+#   internal dev tools. MIT OR Apache-2.0. Immediate-mode, no retained tree,
+#   renders through the wgpu device we already have.
+#   pollster — blocks on a future without pulling in an async runtime, which
+#   is exactly what wgpu's few async calls (adapter/device request, buffer
+#   map) need in a non-async program. MIT OR Apache-2.0, ~100 lines; we use
+#   it rather than hand-rolling a parking-based block_on because getting
+#   Waker/park interaction right is not worth re-deriving.
+wgpu = "30.0"
+winit = "0.30.13"
+egui = "0.36"
+egui-wgpu = "0.36"
+egui-winit = "0.36"
+pollster = "1"
 
 [profile.release]
 lto = "thin"
