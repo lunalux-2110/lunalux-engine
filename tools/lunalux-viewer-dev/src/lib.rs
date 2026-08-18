@@ -26,7 +26,11 @@
 //! that a screenshot cannot demonstrate. Nothing outside this package is
 //! meant to depend on it.
 
+pub mod app;
 pub mod gpu;
 pub mod pcap;
 pub mod replay;
+pub mod source;
+pub mod synthetic;
 pub mod unpack;
+pub mod viewstats;
