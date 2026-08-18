@@ -102,18 +102,18 @@ use lunalux_sdp::model::Rational;
 use lunalux_timebase::MediaTime;
 use st2110_core::VIDEO_RTP_CLOCK_HZ;
 
-/// Frame periods kept for the discontinuity gate's median. About a third
-/// of a second at 60 fps — long enough to be steady, short enough that a
-/// deliberate rate change is the common case again within a few frames of
-/// the reset it causes.
+/// Frame periods kept for the scale below. About a third of a second at
+/// 60 fps — long enough to be steady, short enough that a deliberate rate
+/// change is the common case again within a few frames of the reset it
+/// causes.
 const SHORT_WINDOW: usize = 20;
 
-/// Periods needed before the median is trusted to gate anything. Below
-/// this everything is accepted: a gate built from one sample would lock
-/// the estimator onto whatever the first two frames happened to look like.
+/// Periods needed before the scale is trusted. Below this the index gap
+/// is used instead: a scale built from one sample would lock the
+/// estimator onto whatever the first two frames happened to look like.
 const MIN_GATE_SAMPLES: usize = 4;
 
-/// How far a frame period may sit from the recent median and still count
+/// How far a frame period may sit from the recent scale and still count
 /// as the same cadence. Wide on purpose: this separates *cadences*
 /// (60 fps vs 50 fps is 20%) from noise, and RTP timestamps of a
 /// 1000/1001 stream legitimately alternate between two adjacent integers.
@@ -417,6 +417,10 @@ impl RateEstimator {
             Some(previous) => {
                 let ticks = i64::from(rtp_time.wrapping_sub(self.previous_raw));
                 let arrival_step = arrival.0 - previous.arrival_ns;
+                // Both taken before `remember_period` moves the window on,
+                // so the count and the judgement of whether it can be
+                // trusted describe the same estimator state.
+                let counted = self.count_scale().is_some();
                 let periods = self.periods_spanned(ticks, index, previous.index);
                 let period = ticks as f64 / periods;
 
@@ -435,7 +439,7 @@ impl RateEstimator {
                 };
                 self.previous = Some(sample);
                 self.previous_raw = rtp_time;
-                self.extend(sample, periods as u64);
+                self.extend(sample, periods as u64, counted);
                 self.publish();
                 self.estimate
             }
@@ -480,14 +484,15 @@ impl RateEstimator {
 
     /// How many frame periods this timestamp gap spans.
     ///
-    /// The sender's own timestamps answer it once there is a median to
-    /// round against, which is what keeps entirely-lost frames from
-    /// reading as a rate change (module docs). Before there is one, the
-    /// index gap is the best available answer — and in the ordinary case
-    /// of no loss the two agree exactly.
+    /// The sender's own timestamps answer it, rounded against a scale —
+    /// which is what keeps entirely-lost frames from reading as a rate
+    /// change (module docs). Only when there is no scale at all (a
+    /// receiver configured without an SDP, in its first few frames) does
+    /// the index gap have to stand in, and in the ordinary case of no loss
+    /// the two agree exactly anyway.
     fn periods_spanned(&self, ticks: i64, index: u64, previous_index: u64) -> f64 {
-        match self.median_period() {
-            Some(median) if median > 0.0 => (ticks as f64 / median).round().max(1.0),
+        match self.count_scale() {
+            Some(scale) if scale > 0.0 => (ticks as f64 / scale).round().max(1.0),
             _ => index.saturating_sub(previous_index).max(1) as f64,
         }
     }
@@ -510,8 +515,8 @@ impl RateEstimator {
             // against.
             return false;
         }
-        match self.median_period() {
-            Some(median) => (period - median).abs() <= GATE * median,
+        match self.observed_scale() {
+            Some(scale) => (period - scale).abs() <= GATE * scale,
             None => true,
         }
     }
@@ -522,23 +527,72 @@ impl RateEstimator {
         self.filled = (self.filled + 1).min(SHORT_WINDOW);
     }
 
-    /// The median of the recent accepted periods, or `None` while there
-    /// are too few to gate with. A median rather than a mean so that a
-    /// single odd period — the frame either side of a brief stall — moves
-    /// the gate not at all.
-    fn median_period(&self) -> Option<f64> {
+    /// The scale the gate works against: the **smallest** recent accepted
+    /// period, or `None` while there are too few to trust.
+    ///
+    /// The smallest rather than the median or the mean, and the reason is
+    /// the one asymmetry available here: frames going missing can only
+    /// make an observed timestamp gap *larger* than one frame period,
+    /// never smaller. So the minimum converges on the true period as soon
+    /// as any one adjacent pair of frames arrives with nothing lost
+    /// between them, and it cannot be dragged upwards by a link losing
+    /// whole frames — which a median can, and did.
+    ///
+    /// Precision is not a concern even though a minimum is a coarser
+    /// statistic than a median: this value is only ever used to *round*
+    /// with, and rounding needs the scale to be right to within [`GATE`],
+    /// not to the tick. The exact frame period is measured elsewhere, from
+    /// the fit, where it is a ratio of integers and a 1000/1001 sender
+    /// comes out at 1501.5 ticks rather than at either neighbour.
+    fn observed_scale(&self) -> Option<f64> {
         if self.filled < MIN_GATE_SAMPLES {
             return None;
         }
-        let mut sorted = [0.0f64; SHORT_WINDOW];
-        sorted[..self.filled].copy_from_slice(&self.periods[..self.filled]);
-        sorted[..self.filled].sort_by(f64::total_cmp);
-        Some(sorted[self.filled / 2])
+        self.periods[..self.filled]
+            .iter()
+            .copied()
+            .fold(f64::INFINITY, f64::min)
+            .into()
+    }
+
+    /// The scale to *count* periods against, which is not quite the same
+    /// question as the gate's.
+    ///
+    /// Until enough frames have been seen to have an observed scale, the
+    /// rate the SDP declared stands in. That matters more than it sounds:
+    /// counting is exact arithmetic on the sender's own integers, so a
+    /// reference that is merely in the right neighbourhood makes every
+    /// count right from the second frame onwards, and a link already
+    /// losing whole frames when the session starts — the Blackmagic bench,
+    /// where about a sixth never arrive — no longer has a bootstrap to
+    /// get wrong. Before this, an index gap that undercounted during those
+    /// first frames left a permanent deficit in the fit's frame total and
+    /// a media-rate error decaying as 1/t: −1670 ppm at twenty seconds,
+    /// −834 at forty, on a sender that was exactly on its declared rate.
+    ///
+    /// The declared rate is used *only* here, and never for the gate. A
+    /// sender that disagrees with its own SDP by more than [`GATE`] must
+    /// still be able to bootstrap — gating on a wrong declaration would
+    /// reject every frame it ever sent, forever.
+    fn count_scale(&self) -> Option<f64> {
+        self.observed_scale().or(self.nominal_period_ticks)
     }
 
     /// Add a sample to the sliding pair of fits, retiring `current` for
     /// `next` once it has spanned a whole [`WINDOW`].
-    fn extend(&mut self, sample: Sample, periods: u64) {
+    ///
+    /// `counted` says whether this sample's period count came from a
+    /// scale or from the index gap. Only counted samples may join a fit:
+    /// the media rate is the fit's tick total over its frame total, so a
+    /// single guessed count leaves a permanent deficit in that
+    /// denominator, visible as an error decaying as 1/t rather than as
+    /// noise. An uncounted sample re-anchors the fit instead.
+    fn extend(&mut self, sample: Sample, periods: u64, counted: bool) {
+        if !counted {
+            self.current.start(sample);
+            self.next = Fit::default();
+            return;
+        }
         self.current.push(sample, periods);
         if self.next.started {
             self.next.push(sample, periods);
@@ -784,6 +838,40 @@ mod tests {
             "the sender is still doing exactly 60; some of it did not arrive"
         );
         assert!(estimate.drift_ppm().unwrap().abs() < 1.0);
+    }
+
+    /// The bench's regression, in miniature. A link that is already
+    /// losing whole frames when the session *starts* gives the estimator
+    /// nothing clean to bootstrap from, and the first design let that
+    /// contaminate the media rate permanently: the frame total came out
+    /// short by a constant, so the reported offset decayed as 1/t instead
+    /// of sitting at zero (−1670 ppm at twenty seconds, −834 at forty, on
+    /// a sender that was exactly on rate).
+    #[test]
+    fn heavy_loss_from_the_very_first_frame_does_not_bias_the_media_rate() {
+        let mut estimator = RateEstimator::new(Rational::new(60, 1));
+        let (mut rtp, mut arrival) = (0u32, 0i64);
+        let mut index = 0u64;
+        let mut estimate = RateEstimate::default();
+        // A sixth of frames vanish outright, starting immediately — the
+        // Blackmagic link's shape. Frames 1 and 2 are among them, so the
+        // bootstrap has no clean pair to look at until frame 4.
+        for step in 1..=(60 * 60u64) {
+            let vanished = step % 6 <= 2;
+            index += 1;
+            rtp = rtp.wrapping_add(if vanished { 3000 } else { 1500 });
+            arrival += if vanished { 33_333_334 } else { 16_666_667 };
+            estimate = estimator.observe(index, rtp, MediaTime(arrival));
+        }
+        assert_eq!(estimate.state, RateState::Locked);
+        assert_eq!(
+            estimate.media_ppb,
+            Some(0),
+            "the sender is exactly on its declared rate, however much of \
+             it went missing"
+        );
+        assert!(estimate.drift_ppm().unwrap().abs() < 1.0);
+        assert_eq!(estimate.resets, 0);
     }
 
     /// The documented ambiguity, pinned down so a later reader knows it

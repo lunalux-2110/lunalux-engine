@@ -376,7 +376,10 @@ fn a_halved_sender_rate_is_survived_without_losing_the_measurement() {
         "30 fps on a 60 Hz display is one repeat per frame, got {shown} shown / \
          {repeated} repeated"
     );
-    assert_eq!(outcome.evictions, 0, "and nothing was lost across the change");
+    assert_eq!(
+        outcome.evictions, 0,
+        "and nothing was lost across the change"
+    );
     assert!(outcome.max_presentation_age_ns < 4 * DISPLAY_PERIOD_NS);
 }
 

@@ -184,9 +184,10 @@ fn the_oracle_capture_delivers_five_complete_frames_with_exact_stats() {
                 ..Default::default()
             },
             // Five frames is a sixteenth of a second: four frame periods
-            // of baseline, which is nowhere near enough to publish a ppm
-            // figure from, and the estimator says so rather than
-            // extrapolating (M3-02).
+            // of baseline (the SDP's declared rate is what lets all four
+            // be counted from the first gap onwards), which is nowhere
+            // near enough to publish a ppm figure from — and the
+            // estimator says so rather than extrapolating (M3-02).
             rate: RateEstimate {
                 state: RateState::Settling,
                 baseline_frames: EXPECTED_FRAMES as u64 - 1,
