@@ -220,6 +220,25 @@ fn info_matches_golden() {
 }
 
 #[test]
+fn info_json_matches_golden() {
+    let dir = scratch_dir("info_json");
+    let pcap_path = dir.join("synthetic.pcap");
+    write_pcap(&pcap_path, &build_records());
+
+    let output = Command::new(probe_bin())
+        .args(["info", "--json", pcap_path.to_str().unwrap()])
+        .output()
+        .expect("running probe info --json");
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert_matches_golden(&stdout, "info.json");
+}
+
+#[test]
 fn stats_json_matches_golden() {
     let dir = scratch_dir("stats_json");
     let pcap_path = dir.join("synthetic.pcap");

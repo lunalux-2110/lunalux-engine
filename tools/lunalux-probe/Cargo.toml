@@ -13,3 +13,9 @@ lunalux-sdp.workspace = true
 clap.workspace = true
 png.workspace = true
 thiserror.workspace = true
+# M2-03: `probe live` joins a stream via a real receiver session instead of
+# reading a pcap. Both are existing workspace crates (M2-01/M2-02), not new
+# external dependencies.
+lunalux-net.workspace = true
+lunalux-stream.workspace = true
+lunalux-timebase.workspace = true
