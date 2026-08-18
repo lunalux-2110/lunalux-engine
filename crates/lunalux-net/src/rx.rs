@@ -236,9 +236,14 @@ impl RxSocket {
     ///
     /// Read this, do not assume the request was honoured. Linux reports
     /// double what was set (it counts its own bookkeeping) and clamps to
-    /// `net.core.rmem_max`; Darwin clamps to `kern.ipc.maxsockbuf` and
-    /// fails the `setsockopt` outright rather than clamping, which is why
-    /// [`RxSocket::bind`] halves its way down to something acceptable.
+    /// `net.core.rmem_max`. Darwin clamps to `kern.ipc.maxsockbuf`
+    /// silently: M2-06 measured a 16 MiB request on a host with an 8 MiB
+    /// `kern.ipc.maxsockbuf` return `KERN_SUCCESS` with 8 MiB in force,
+    /// rather than failing as this comment previously claimed. The halving
+    /// in [`RxSocket::bind`] therefore usually does not iterate at all on
+    /// Darwin; it is kept because a refusal is still possible (and is the
+    /// documented behaviour on other BSDs), and because asking for less is
+    /// always better than binding with whatever default was there.
     pub fn recv_buffer_bytes(&self) -> usize {
         self.recv_buffer_bytes
     }
