@@ -49,8 +49,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use lunalux_net::{
-    spawn_rx, BufferPool, RxSocket, RxSocketConfig, RxStatsSnapshot, RxThreadPolicy,
-    DEFAULT_RECV_BUFFER_BYTES,
+    spawn_rx_with, BufferPool, InterfaceSelector, NetError, ReceivePath, ReceivePathPreference,
+    RxConfig, RxSocket, RxSocketConfig, RxStatsSnapshot, RxThreadPolicy, DEFAULT_RECV_BUFFER_BYTES,
 };
 use lunalux_timebase::{SystemTimeBase, TimeBase};
 
@@ -97,6 +97,9 @@ const DRAIN_SETTLE: Duration = Duration::from_millis(500);
 // Parameters
 // ---------------------------------------------------------------------
 
+/// The loopback interface, which a BPF tap has to be bound to by name.
+const LOOPBACK: &str = "lo0";
+
 #[derive(Debug, Clone, Copy)]
 struct BenchParams {
     seconds: u64,
@@ -107,6 +110,10 @@ struct BenchParams {
     queue_capacity: usize,
     recv_buffer_bytes: usize,
     senders: usize,
+    /// Which receive backend this run is measuring. Named, never
+    /// inferred: a throughput figure whose backend was left to chance
+    /// cannot be compared with any other.
+    path: ReceivePathPreference,
 }
 
 impl BenchParams {
@@ -121,7 +128,14 @@ impl BenchParams {
             queue_capacity: QUEUE_CAPACITY,
             recv_buffer_bytes: DEFAULT_RECV_BUFFER_BYTES,
             senders: 1,
+            path: ReceivePathPreference::Socket,
         }
+    }
+
+    /// The same shape, measured over the BPF backend (ADR 0012).
+    fn over_bpf(mut self) -> Self {
+        self.path = ReceivePathPreference::Bpf;
+        self
     }
 
     /// Apply the `LUNALUX_RX_BENCH_*` overrides, so one build can sweep a
@@ -186,7 +200,7 @@ struct BenchReport {
     granted_recv_buffer: usize,
     kernel_sockbuf_drops: Option<u64>,
     thread_policy: Option<RxThreadPolicy>,
-    receive_path: &'static str,
+    receive_path: ReceivePath,
 }
 
 impl BenchReport {
@@ -277,12 +291,25 @@ impl fmt::Display for BenchReport {
         )?;
         writeln!(
             f,
-            "app loss:           {} pkt   (pool {}, queue {}, truncated {})",
+            "app loss:           {} pkt   (pool {}, queue {}, truncated {}, checksum {})",
             self.rx.drops(),
             self.rx.drops_pool_exhausted,
             self.rx.drops_queue_full,
-            self.rx.truncated
+            self.rx.truncated,
+            self.rx.drops_bad_checksum
         )?;
+        if self.receive_path.is_link_layer() {
+            writeln!(
+                f,
+                "BPF kernel drops:   {} frame   <- the tap's own buffer overran (BIOCGSTATS)",
+                self.rx.drops_bpf_kernel
+            )?;
+            writeln!(
+                f,
+                "not our flow:       {} frame",
+                self.rx.packets_ignored_flow
+            )?;
+        }
         writeln!(f, "recv errors:        {}", self.rx.recv_errors)?;
         writeln!(f, "rx_time fallbacks:  {}", self.rx.rx_time_fallbacks)?;
         if let Some(drops) = self.kernel_sockbuf_drops {
@@ -400,16 +427,24 @@ struct Flow {
     addr: SocketAddrV4,
     granted_recv_buffer: usize,
     thread_policy: Option<RxThreadPolicy>,
-    receive_path: &'static str,
+    receive_path: ReceivePath,
     stop: Arc<AtomicBool>,
     consumer: thread::JoinHandle<(u64, RxStatsSnapshot)>,
 }
 
 /// Bind, start the RX thread, and start a consumer draining it.
-fn start_flow(params: BenchParams) -> Flow {
+///
+/// `None` when the run asked for a backend this host cannot provide — the
+/// BPF path on a machine without the `access_bpf` grant. Skipping is the
+/// only honest answer there: falling back would report a socket-path
+/// number under a BPF heading.
+fn start_flow(params: BenchParams) -> Option<Flow> {
+    // A BPF tap must be bound to a named interface; the socket path does
+    // not care, and naming one changes nothing about what it measures.
     let socket = RxSocket::bind(
         &RxSocketConfig::unicast(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0))
-            .with_recv_buffer_bytes(params.recv_buffer_bytes),
+            .with_recv_buffer_bytes(params.recv_buffer_bytes)
+            .with_interface(InterfaceSelector::Name(LOOPBACK.into())),
     )
     .expect("bind loopback receive socket");
     let addr = socket.local_addr();
@@ -417,7 +452,22 @@ fn start_flow(params: BenchParams) -> Flow {
 
     let pool = BufferPool::new(params.pool_buffers, params.datagram_bytes).expect("pool");
     let timebase: Arc<dyn TimeBase> = Arc::new(SystemTimeBase::new());
-    let rx = spawn_rx(vec![socket], pool, timebase, params.queue_capacity).expect("spawn rx");
+    let rx = match spawn_rx_with(
+        vec![socket],
+        pool,
+        timebase,
+        &RxConfig::new(params.queue_capacity).with_path(params.path),
+    ) {
+        Ok(rx) => rx,
+        Err(NetError::BpfUnavailable { reason }) => {
+            eprintln!(
+                "SKIP: this host cannot open a BPF device ({reason}). On macOS run \
+                 lunalux-meta/workflow/setup-macos-bpf-capture.sh once."
+            );
+            return None;
+        }
+        Err(other) => panic!("spawn rx: {other}"),
+    };
     let thread_policy = rx.thread_policy();
     let receive_path = rx.receive_path();
 
@@ -457,14 +507,14 @@ fn start_flow(params: BenchParams) -> Flow {
         (delivered, rx.shutdown())
     });
 
-    Flow {
+    Some(Flow {
         addr,
         granted_recv_buffer,
         thread_policy,
         receive_path,
         stop,
         consumer,
-    }
+    })
 }
 
 impl Flow {
@@ -487,8 +537,9 @@ impl Flow {
 }
 
 /// Run one measurement and return everything that can be said about it.
-fn run_bench(params: BenchParams) -> BenchReport {
-    let flow = start_flow(params);
+/// `None` when this host cannot provide the backend the run asked for.
+fn run_bench(params: BenchParams) -> Option<BenchReport> {
+    let flow = start_flow(params)?;
     let addr = flow.addr;
 
     // Let the RX thread reach `poll` before the first datagram lands, so
@@ -514,7 +565,7 @@ fn run_bench(params: BenchParams) -> BenchReport {
 
     let mut report = flow.finish(params, elapsed, offered.load(Ordering::Relaxed));
     report.kernel_sockbuf_drops = before.zip(after).map(|(a, b)| b.saturating_sub(a));
-    report
+    Some(report)
 }
 
 /// Run `flows` independent receive flows at once, each with its own socket,
@@ -527,7 +578,9 @@ fn run_bench(params: BenchParams) -> BenchReport {
 /// one stream alone), which does not look like any one receiver being the
 /// bottleneck.
 fn run_multi_flow_bench(params: BenchParams, flows: usize) -> Vec<BenchReport> {
-    let started_flows: Vec<Flow> = (0..flows).map(|_| start_flow(params)).collect();
+    let started_flows: Vec<Flow> = (0..flows)
+        .map(|_| start_flow(params).expect("the socket path is always available"))
+        .collect();
     thread::sleep(Duration::from_millis(50));
 
     let offered: Vec<Arc<AtomicU64>> = (0..flows).map(|_| Arc::new(AtomicU64::new(0))).collect();
@@ -593,7 +646,7 @@ fn full_rate_guard() -> MutexGuard<'static, ()> {
 fn sustains_1080p60_over_loopback_without_loss() {
     let _serialized = full_rate_guard();
     let params = BenchParams::acceptance().with_env_overrides();
-    let report = run_bench(params);
+    let report = run_bench(params).expect("the socket path is always available");
     println!("{report}");
 
     // Not `assert!(!cfg!(debug_assertions))`: that is a constant, and the
@@ -638,7 +691,7 @@ fn the_harness_accounts_for_every_datagram_at_a_gentle_rate() {
         target_pps: 20_000,
         ..BenchParams::acceptance()
     };
-    let report = run_bench(params);
+    let report = run_bench(params).expect("the socket path is always available");
     println!("{report}");
 
     assert!(report.offered > 0, "nothing was sent:\n{report}");
@@ -655,6 +708,100 @@ fn the_harness_accounts_for_every_datagram_at_a_gentle_rate() {
         report.rx.packets,
         report.rx.received() - report.rx.drops(),
         "counter arithmetic disagrees with itself:\n{report}"
+    );
+}
+
+/// The M2-06 acceptance criterion again, over the BPF backend — the
+/// M2-09 acceptance criterion.
+///
+/// Loopback cannot reproduce the *reason* BPF exists (the dispatch ceiling
+/// research/04 measured is a property of a real NIC's input path, and
+/// loopback does not have one), so a clean result here is not the M2 exit.
+/// What it does prove, without hardware, is that the backend itself
+/// sustains full 1080p60 rate: the filter, the chunk walk, the unwrap, the
+/// demux and the copy into a pool buffer, at 259k pkt/s, with the tap's
+/// own kernel drop counter read and asserted at zero.
+///
+/// ```text
+/// cargo test --release -p lunalux-net --test rx_throughput -- --ignored --nocapture
+/// ```
+#[test]
+#[ignore = "full-rate: takes ACCEPTANCE_SECS and saturates two cores; run with --ignored"]
+fn sustains_1080p60_over_loopback_bpf_without_loss() {
+    let _serialized = full_rate_guard();
+    let params = BenchParams::acceptance().over_bpf().with_env_overrides();
+    let Some(report) = run_bench(params) else {
+        return; // no BPF on this host; start_flow already said so
+    };
+    println!("{report}");
+
+    if cfg!(debug_assertions) {
+        panic!("this measures nothing in a debug build — rerun with --release:\n{report}");
+    }
+    assert_eq!(
+        report.receive_path,
+        ReceivePath::Bpf,
+        "this run did not measure the BPF path:\n{report}"
+    );
+    assert!(
+        report.offered_pps() >= params.target_pps as f64 * 0.98,
+        "the sender never reached the target rate ({:.0} of {} pkt/s), so this run proves \
+         nothing about the receiver:\n{report}",
+        report.offered_pps(),
+        params.target_pps
+    );
+    assert_eq!(report.rx.recv_errors, 0, "recv errors:\n{report}");
+    assert_eq!(
+        report.rx.drops(),
+        0,
+        "datagrams reached the RX thread and were dropped:\n{report}"
+    );
+    assert_eq!(
+        report.rx.drops_bpf_kernel, 0,
+        "the tap's kernel buffer overran — the reader did not keep up:\n{report}"
+    );
+    assert_eq!(
+        report.rx.packets_ignored_flow, 0,
+        "the filter and the parser disagree about what belongs to this flow:\n{report}"
+    );
+    assert_eq!(report.total_loss(), 0, "loss:\n{report}");
+}
+
+/// The BPF path's counterpart to
+/// [`the_harness_accounts_for_every_datagram_at_a_gentle_rate`]: keeps the
+/// backend exercised in ordinary `cargo test` runs, at a rate a loaded CI
+/// runner can meet, asserting plumbing rather than loss.
+#[test]
+fn the_bpf_path_accounts_for_every_datagram_at_a_gentle_rate() {
+    let params = BenchParams {
+        seconds: 1,
+        target_pps: 20_000,
+        ..BenchParams::acceptance().over_bpf()
+    };
+    let Some(report) = run_bench(params) else {
+        return;
+    };
+    println!("{report}");
+
+    assert_eq!(report.receive_path, ReceivePath::Bpf);
+    assert!(report.offered > 0, "nothing was sent:\n{report}");
+    assert_eq!(report.rx.recv_errors, 0, "{report}");
+    assert!(
+        report.delivered_to_consumer > 0,
+        "nothing reached the consumer:\n{report}"
+    );
+    assert!(
+        report.delivered_to_consumer <= report.offered,
+        "more delivered than sent:\n{report}"
+    );
+    assert_eq!(
+        report.rx.packets,
+        report.rx.received() - report.rx.drops(),
+        "counter arithmetic disagrees with itself:\n{report}"
+    );
+    assert_eq!(
+        report.rx.packets_ignored_flow, 0,
+        "somebody else's traffic reached the demux:\n{report}"
     );
 }
 

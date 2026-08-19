@@ -69,6 +69,14 @@ pub enum NetError {
     #[error("invalid RX socket set: {reason}")]
     InvalidSocketSet { reason: &'static str },
 
+    /// [`crate::spawn_rx_with`] was told to use the BPF receive path and
+    /// could not. Only ever returned for
+    /// [`crate::ReceivePathPreference::Bpf`] — the default preference
+    /// falls back to the socket path instead and reports the same reason
+    /// through [`crate::RxReceiver::receive_path_note`].
+    #[error("the BPF receive path is unavailable: {reason}")]
+    BpfUnavailable { reason: String },
+
     /// The OS refused to start the RX thread.
     #[error("spawning the RX thread failed: {source}")]
     SpawnRxThread {

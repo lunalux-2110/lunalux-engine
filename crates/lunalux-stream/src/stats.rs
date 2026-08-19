@@ -298,6 +298,9 @@ struct RxMirror {
     recv_errors: AtomicU64,
     truncated: AtomicU64,
     rx_time_fallbacks: AtomicU64,
+    packets_ignored_flow: AtomicU64,
+    drops_bad_checksum: AtomicU64,
+    drops_bpf_kernel: AtomicU64,
 }
 
 impl RxMirror {
@@ -312,6 +315,12 @@ impl RxMirror {
         self.truncated.store(s.truncated, Ordering::Relaxed);
         self.rx_time_fallbacks
             .store(s.rx_time_fallbacks, Ordering::Relaxed);
+        self.packets_ignored_flow
+            .store(s.packets_ignored_flow, Ordering::Relaxed);
+        self.drops_bad_checksum
+            .store(s.drops_bad_checksum, Ordering::Relaxed);
+        self.drops_bpf_kernel
+            .store(s.drops_bpf_kernel, Ordering::Relaxed);
     }
 
     fn load(&self) -> RxStatsSnapshot {
@@ -323,6 +332,9 @@ impl RxMirror {
             recv_errors: self.recv_errors.load(Ordering::Relaxed),
             truncated: self.truncated.load(Ordering::Relaxed),
             rx_time_fallbacks: self.rx_time_fallbacks.load(Ordering::Relaxed),
+            packets_ignored_flow: self.packets_ignored_flow.load(Ordering::Relaxed),
+            drops_bad_checksum: self.drops_bad_checksum.load(Ordering::Relaxed),
+            drops_bpf_kernel: self.drops_bpf_kernel.load(Ordering::Relaxed),
         }
     }
 }
@@ -464,13 +476,23 @@ mod tests {
             recv_errors: 0,
             truncated: 3,
             rx_time_fallbacks: 7,
+            packets_ignored_flow: 11,
+            drops_bad_checksum: 4,
+            drops_bpf_kernel: 13,
         });
         let snap = stats.snapshot();
         assert_eq!(snap.rx.packets, 10);
-        // Post-M2-04, `truncated` counts as a drop (MSG_TRUNC = datagram lost).
-        assert_eq!(snap.rx.drops(), 6);
+        // Post-M2-04, `truncated` counts as a drop (MSG_TRUNC = datagram
+        // lost); post-M2-09 so does a datagram whose UDP checksum failed.
+        assert_eq!(snap.rx.drops(), 10);
         assert_eq!(snap.rx.truncated, 3);
         assert_eq!(snap.rx.rx_time_fallbacks, 7);
+        // The BPF path's own counters have to survive the mirror too, or a
+        // session snapshot would under-report loss that happened in the
+        // kernel's tap buffer.
+        assert_eq!(snap.rx.packets_ignored_flow, 11);
+        assert_eq!(snap.rx.drops_bad_checksum, 4);
+        assert_eq!(snap.rx.drops_bpf_kernel, 13);
     }
 
     #[test]

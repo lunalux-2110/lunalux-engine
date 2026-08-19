@@ -10,10 +10,30 @@
 //! The RX thread owns the sockets, never allocates, never blocks on the
 //! consumer, and counts every datagram it cannot deliver. Everything it
 //! knows is bytes and timestamps — RTP lives a layer up.
+//!
+//! # Two backends, one contract (ADR 0012)
+//!
+//! Where the datagrams come *from* is a runtime choice, reported by
+//! [`RxReceiver::receive_path`]:
+//!
+//! - **[`ReceivePath::Bpf`]** (Darwin) — frames are read from a
+//!   `/dev/bpf*` tap and unwrapped here, because research/04 measured
+//!   Darwin's protocol-input dispatch losing ~41–52% of a real 1080p60
+//!   stream while the same stream reached BPF intact. A UDP socket stays
+//!   open and joined purely so IGMP membership works.
+//! - **[`ReceivePath::SocketBatch`] / [`ReceivePath::SocketRecvmsg`]** —
+//!   ordinary UDP sockets, the M2-01…M2-06 path. Always compiled, always
+//!   the fallback, and the only path off Darwin.
+//!
+//! Selection is [`ReceivePathPreference::Auto`] by default: take BPF if the
+//! host allows it, else say so and use sockets. Everything above this
+//! module — [`RxPacket`], [`RxStatsSnapshot`], packet-model.md's contract —
+//! is identical either way.
 
+use std::fmt;
 use std::io;
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, UdpSocket};
-use std::os::fd::AsRawFd;
+use std::os::fd::{AsRawFd, RawFd};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc};
 use std::thread::{self, JoinHandle};
@@ -51,6 +71,201 @@ const RECV_BURST: usize = crate::sys::RECV_BATCH;
 /// `poll` timeout. The wake socket makes shutdown immediate, so this is
 /// only a backstop against a lost wakeup.
 const POLL_TIMEOUT_MS: libc::c_int = 200;
+
+/// Reads a BPF tap makes before returning to the poll loop.
+///
+/// One read hands over a whole chunk of frames, so this is already many
+/// thousands of packets; the cap exists so shutdown stays prompt when a
+/// tap is permanently busy, not to limit throughput.
+#[cfg(target_os = "macos")]
+const BPF_READS_PER_POLL: usize = 16;
+
+/// Drain rounds between `BIOCGSTATS` samples.
+///
+/// The kernel drop counter has to be read by syscall, and reading it per
+/// batch would give back the syscall the batching just saved. At full rate
+/// this still samples ~10 times a second, far more often than the kernel's
+/// 32-bit counter can wrap.
+#[cfg(target_os = "macos")]
+const BPF_STATS_EVERY: u32 = 64;
+
+/// Which mechanism the RX thread is actually taking packets off the
+/// network with.
+///
+/// A runtime answer, never a build-time one — ADR 0011's rule, extended by
+/// ADR 0012 to the backend as a whole. Both Darwin paths degrade
+/// permanently and silently when the platform withdraws something
+/// (`recvmsg_x` disappearing, `/dev/bpf*` being unreadable), so a bench
+/// artifact that recorded what was *compiled* rather than what *ran* would
+/// be recording a fiction. `lunalux-probe` prints this at session start
+/// for exactly that reason.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReceivePath {
+    /// A `/dev/bpf*` link-layer tap (Darwin, ADR 0012): frames are read
+    /// above the kernel's protocol-input dispatch and unwrapped here. A
+    /// UDP socket is still open and joined, for IGMP membership only.
+    Bpf,
+    /// UDP sockets, many datagrams per syscall — Darwin's `recvmsg_x`
+    /// (ADR 0011).
+    SocketBatch,
+    /// UDP sockets, one `recvmsg` per datagram: the portable path, and
+    /// what Darwin degrades to if `recvmsg_x` ever goes away.
+    SocketRecvmsg,
+}
+
+impl ReceivePath {
+    /// A sentence for a log line or an artifact header.
+    pub fn describe(self) -> &'static str {
+        match self {
+            ReceivePath::Bpf => "BPF tap (/dev/bpf*, Darwin link-layer capture)",
+            ReceivePath::SocketBatch => "recvmsg_x (Darwin batch)",
+            ReceivePath::SocketRecvmsg => "recvmsg loop (one syscall per datagram)",
+        }
+    }
+
+    /// Whether this path reads whole link-layer frames rather than
+    /// datagrams — which is what makes parsing, demux and checksums this
+    /// crate's job.
+    pub fn is_link_layer(self) -> bool {
+        matches!(self, ReceivePath::Bpf)
+    }
+}
+
+impl fmt::Display for ReceivePath {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.describe())
+    }
+}
+
+/// Which receive backend a caller wants, before the host gets a say.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ReceivePathPreference {
+    /// Use BPF where the platform and the host permission allow it, and
+    /// the socket path everywhere else. The default, and what a normal
+    /// application wants: on the bench it is the difference between a
+    /// clean 1080p60 and ~41% loss, and on a host without the capture
+    /// grant it simply works the way it did before.
+    #[default]
+    Auto,
+    /// Never use BPF. For A/B measurement, and for a host where an
+    /// operator would rather not grant packet capture.
+    Socket,
+    /// Fail [`spawn_rx_with`] if BPF is unavailable, instead of falling
+    /// back. For tests and benchmarks that would otherwise silently
+    /// measure the wrong thing.
+    Bpf,
+}
+
+/// Everything about an RX thread that is not its sockets, pool or clock.
+///
+/// [`spawn_rx`] builds one of these with defaults; [`spawn_rx_with`] takes
+/// it directly, which is how a benchmark forces or forbids the BPF path.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RxConfig {
+    /// Packets the RX → consumer queue holds, rounded up to a power of
+    /// two.
+    pub queue_capacity: usize,
+    /// Which backend to use. See [`ReceivePathPreference`].
+    pub path: ReceivePathPreference,
+    /// Kernel buffer to request per BPF tap. Darwin clamps this to
+    /// `debug.bpf_maxbufsize` (512 KiB out of the box) without failing, so
+    /// asking for more is harmless and gets whatever the host allows.
+    pub bpf_buffer_bytes: usize,
+    /// Verify the UDP checksum of every datagram on the BPF path.
+    ///
+    /// **Off by default** — ADR 0012's "documented deliberate skipping",
+    /// and the documentation is this:
+    ///
+    /// A tap sees frames as they sit in the kernel's mbuf, which for a
+    /// frame this host *originated* is before the checksum has been
+    /// computed. Measured (M2-09): 10 of 10 datagrams sent to ourselves
+    /// over `lo0` carry a checksum that does not verify, and the same is
+    /// true of any multicast flow a host both sends and receives. So
+    /// verification on by default would not catch corruption, it would
+    /// drop every locally-originated flow — a spectacular own goal, and
+    /// exactly the kind of silent, total loss this project treats as the
+    /// cardinal sin.
+    ///
+    /// What is lost by skipping: for genuinely inbound traffic the socket
+    /// path's `udp_input` does validate, so the BPF path accepts a
+    /// corrupted datagram the socket path would have dropped. The
+    /// Ethernet FCS still covers corruption on the segment itself; what
+    /// goes uncovered is end-to-end corruption through a router. Every
+    /// 2110 sender in `fixtures/` sends a zero checksum anyway (RFC 768
+    /// makes it optional over IPv4), so there is nothing to check on the
+    /// bench either way.
+    ///
+    /// Turning it on is one call, the arithmetic is tested, and failures
+    /// are counted in [`RxStatsSnapshot::drops_bad_checksum`] — worth
+    /// doing for a flow known to arrive from off-box with checksums.
+    pub verify_udp_checksum: bool,
+}
+
+impl RxConfig {
+    /// Defaults, with the queue capacity a caller must always choose.
+    pub fn new(queue_capacity: usize) -> Self {
+        Self {
+            queue_capacity,
+            path: ReceivePathPreference::default(),
+            #[cfg(target_os = "macos")]
+            bpf_buffer_bytes: crate::bpf::DEFAULT_BPF_BUFFER_BYTES,
+            #[cfg(not(target_os = "macos"))]
+            bpf_buffer_bytes: 0,
+            verify_udp_checksum: false,
+        }
+    }
+
+    /// Force, forbid, or auto-select the receive backend.
+    pub fn with_path(mut self, path: ReceivePathPreference) -> Self {
+        self.path = path;
+        self
+    }
+
+    /// Request a different per-tap BPF kernel buffer.
+    pub fn with_bpf_buffer_bytes(mut self, bytes: usize) -> Self {
+        self.bpf_buffer_bytes = bytes;
+        self
+    }
+
+    /// Turn UDP checksum verification on the BPF path on or off.
+    pub fn with_verify_udp_checksum(mut self, verify: bool) -> Self {
+        self.verify_udp_checksum = verify;
+        self
+    }
+
+    /// The preference after the `LUNALUX_RX_PATH` environment override.
+    ///
+    /// An escape hatch, not configuration: the acceptance runs go through
+    /// `scripts/bench-run.sh`, which this crate does not get to change, so
+    /// forcing the socket path for an A/B measurement has to be possible
+    /// without a recompile or a new flag. It applies **only** to
+    /// [`ReceivePathPreference::Auto`] — a caller that named a backend
+    /// meant it, and a test or benchmark that asked for one specific path
+    /// must never be quietly handed the other by an exported variable.
+    /// Anything unrecognised is ignored loudly rather than silently: a
+    /// typo that quietly measured the default would be worse than no
+    /// override at all.
+    fn effective_path(&self) -> ReceivePathPreference {
+        if self.path != ReceivePathPreference::Auto {
+            return self.path;
+        }
+        let Ok(raw) = std::env::var("LUNALUX_RX_PATH") else {
+            return self.path;
+        };
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "auto" => ReceivePathPreference::Auto,
+            "socket" => ReceivePathPreference::Socket,
+            "bpf" => ReceivePathPreference::Bpf,
+            other => {
+                eprintln!(
+                    "LUNALUX_RX_PATH: {other:?} is not one of auto/socket/bpf —                      keeping {:?}",
+                    self.path
+                );
+                self.path
+            }
+        }
+    }
+}
 
 /// How to open one receive socket.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -292,6 +507,9 @@ pub struct RxStats {
     recv_errors: AtomicU64,
     truncated: AtomicU64,
     rx_time_fallbacks: AtomicU64,
+    packets_ignored_flow: AtomicU64,
+    drops_bad_checksum: AtomicU64,
+    drops_bpf_kernel: AtomicU64,
 }
 
 impl RxStats {
@@ -308,6 +526,9 @@ impl RxStats {
             recv_errors: self.recv_errors.load(Ordering::Relaxed),
             truncated: self.truncated.load(Ordering::Relaxed),
             rx_time_fallbacks: self.rx_time_fallbacks.load(Ordering::Relaxed),
+            packets_ignored_flow: self.packets_ignored_flow.load(Ordering::Relaxed),
+            drops_bad_checksum: self.drops_bad_checksum.load(Ordering::Relaxed),
+            drops_bpf_kernel: self.drops_bpf_kernel.load(Ordering::Relaxed),
         }
     }
 }
@@ -353,17 +574,55 @@ pub struct RxStatsSnapshot {
     /// asked for: without this counter, a fallback stamp is
     /// indistinguishable from a kernel one.
     pub rx_time_fallbacks: u64,
+    /// Datagrams the BPF tap delivered that are not one of the configured
+    /// flows, or that could not be unwrapped at all (a fragment, a frame
+    /// with a link type we do not parse, a truncated header).
+    ///
+    /// Always zero on the socket path, where the kernel does the demux.
+    /// On the BPF path the filter already rejects almost everything in the
+    /// kernel, so a large number here means the filter and the parser
+    /// disagree — which is worth knowing. **Not** counted in
+    /// [`RxStatsSnapshot::received`]: these are somebody else's packets,
+    /// and folding them in would corrupt every loss ratio computed from
+    /// this snapshot.
+    pub packets_ignored_flow: u64,
+    /// Datagrams of one of our flows whose UDP checksum did not verify.
+    ///
+    /// A drop: the payload is not what the sender sent. Only ever non-zero
+    /// on the BPF path — on the socket path `udp_input` has already done
+    /// this check, and a datagram that failed it never reaches us. A
+    /// sender that leaves the checksum zero (RFC 768 permits it over IPv4,
+    /// and the Blackmagic sender in `fixtures/` does) is not counted here:
+    /// there is nothing to disagree with.
+    pub drops_bad_checksum: u64,
+    /// Frames the kernel's BPF buffer overran before the RX thread read
+    /// them, from `BIOCGSTATS`.
+    ///
+    /// The BPF path's equivalent of `netstat`'s "dropped due to full
+    /// socket buffers": loss that happened *before* us, which is why it is
+    /// outside [`RxStatsSnapshot::received`] and
+    /// [`RxStatsSnapshot::drops`] — it is not a datagram this thread ever
+    /// held. It is still ours to report (packet-model.md rule 3), and it
+    /// is the number that says whether the reader kept up with the tap.
+    pub drops_bpf_kernel: u64,
 }
 
 impl RxStatsSnapshot {
-    /// Datagrams the RX thread took off the socket, delivered or not.
+    /// Datagrams of a configured flow the RX thread took off the socket
+    /// or the tap, delivered or not.
     pub fn received(&self) -> u64 {
-        self.packets + self.drops_pool_exhausted + self.drops_queue_full + self.truncated
+        self.packets + self.drops()
     }
 
     /// Datagrams received but not delivered. The number that matters.
+    ///
+    /// Kernel-side loss (`drops_bpf_kernel`, and the socket path's
+    /// `netstat` counter) is deliberately outside this: those datagrams
+    /// never reached this thread, so counting them here would make
+    /// `received()` claim packets we never held. Report them alongside,
+    /// never folded in.
     pub fn drops(&self) -> u64 {
-        self.drops_pool_exhausted + self.drops_queue_full + self.truncated
+        self.drops_pool_exhausted + self.drops_queue_full + self.truncated + self.drops_bad_checksum
     }
 }
 
@@ -424,6 +683,8 @@ pub struct RxReceiver {
     waker: Arc<Waker>,
     thread: Option<JoinHandle<()>>,
     thread_policy: Option<RxThreadPolicy>,
+    path: ReceivePath,
+    path_note: Option<String>,
 }
 
 impl RxReceiver {
@@ -462,17 +723,28 @@ impl RxReceiver {
         !self.queue.is_disconnected()
     }
 
-    /// Which receive syscall the RX thread is actually using, for the
-    /// record in a benchmark artifact.
+    /// Which backend the RX thread is actually taking packets off the
+    /// network with, for the record in a benchmark artifact.
     ///
-    /// A runtime answer rather than a build-time one: Darwin's batched
-    /// `recvmsg_x` is a semi-private call this crate falls back from
-    /// permanently if a future macOS stops providing it, and the fallback
-    /// costs one syscall per datagram instead of one per burst — a large
-    /// enough throughput difference that a measurement which did not record
-    /// which path it took cannot be interpreted.
-    pub fn receive_path(&self) -> &'static str {
-        crate::sys::RecvBatch::path()
+    /// A runtime answer rather than a build-time one, and exact from the
+    /// moment [`spawn_rx`] returns: both Darwin paths can degrade without
+    /// asking (a future macOS withdrawing `recvmsg_x`; `/dev/bpf*` being
+    /// unreadable on this host), and the throughput difference between
+    /// them is large enough that a measurement which did not record which
+    /// path it took cannot be interpreted.
+    pub fn receive_path(&self) -> ReceivePath {
+        self.path
+    }
+
+    /// Why the preferred backend is not the one in use, if it is not.
+    ///
+    /// `None` means nothing was given up. `Some(reason)` is the honest
+    /// half of "BPF is never a hard requirement to run" (ADR 0012): the
+    /// fallback happens, and it says so — with the syscall that refused
+    /// and what a human can do about it — rather than leaving a bench run
+    /// to be explained by its loss figures.
+    pub fn receive_path_note(&self) -> Option<&str> {
+        self.path_note.as_deref()
     }
 
     /// The real-time reservation the RX thread is actually running under,
@@ -521,18 +793,37 @@ impl Drop for RxReceiver {
     }
 }
 
-/// Start the RX thread for `sockets`.
+/// Start the RX thread for `sockets`, with default settings.
 ///
 /// The thread owns the sockets for its lifetime, stamps every datagram with
 /// `timebase`, and pushes into a queue holding `queue_capacity` packets
 /// (rounded up to a power of two). Both the pool and the queue are bounded:
 /// when either is exhausted the datagram is dropped and counted, and the
 /// thread keeps reading — it never blocks on the consumer.
+///
+/// The backend is chosen at run time: BPF where the host allows it, the
+/// socket path otherwise. Ask [`RxReceiver::receive_path`] which one you
+/// got, and [`spawn_rx_with`] to decide it yourself.
 pub fn spawn_rx(
     sockets: Vec<RxSocket>,
     pool: BufferPool,
     timebase: Arc<dyn TimeBase>,
     queue_capacity: usize,
+) -> Result<RxReceiver, NetError> {
+    spawn_rx_with(sockets, pool, timebase, &RxConfig::new(queue_capacity))
+}
+
+/// [`spawn_rx`], with the backend and its settings under the caller's
+/// control.
+///
+/// Everything a human can fix is reported here, synchronously, before the
+/// thread starts — including which backend was selected and, if it was not
+/// the preferred one, why not.
+pub fn spawn_rx_with(
+    sockets: Vec<RxSocket>,
+    pool: BufferPool,
+    timebase: Arc<dyn TimeBase>,
+    config: &RxConfig,
 ) -> Result<RxReceiver, NetError> {
     if sockets.is_empty() {
         return Err(NetError::InvalidSocketSet {
@@ -544,11 +835,13 @@ pub fn spawn_rx(
             reason: "more sockets than FlowId can label",
         });
     }
-    if queue_capacity == 0 {
+    if config.queue_capacity == 0 {
         return Err(NetError::InvalidQueueCapacity);
     }
 
-    let (producer, consumer) = spsc::channel::<RxPacket>(queue_capacity);
+    let (backend, path, path_note) = select_backend(sockets, &pool, config)?;
+
+    let (producer, consumer) = spsc::channel::<RxPacket>(config.queue_capacity);
     let waker = Arc::new(Waker::new()?);
     let stats = Arc::new(RxStats::default());
 
@@ -559,6 +852,7 @@ pub fn spawn_rx(
     // `spawn_rx` returns rather than eventually-correct. One rendezvous at
     // startup, never touched again — this is not the hot path.
     let (policy_tx, policy_rx) = mpsc::sync_channel::<Option<RxThreadPolicy>>(1);
+    let verify_udp_checksum = config.verify_udp_checksum;
     let thread = thread::Builder::new()
         .name("lunalux-rx".to_string())
         .spawn(move || {
@@ -569,14 +863,26 @@ pub fn spawn_rx(
             // in force is read back and published for
             // [`RxReceiver::thread_policy`].
             let _ = policy_tx.send(crate::sys::elevate_receive_thread());
-            rx_loop(
-                sockets,
-                pool,
-                timebase,
-                producer,
-                thread_stats,
-                thread_waker,
-            );
+            match backend {
+                Backend::Sockets(sockets) => rx_loop(
+                    sockets,
+                    pool,
+                    timebase,
+                    producer,
+                    thread_stats,
+                    thread_waker,
+                ),
+                #[cfg(target_os = "macos")]
+                Backend::Bpf(taps) => bpf_rx_loop(
+                    taps,
+                    pool,
+                    timebase,
+                    producer,
+                    thread_stats,
+                    thread_waker,
+                    verify_udp_checksum,
+                ),
+            }
         })
         .map_err(|source| NetError::SpawnRxThread { source })?;
 
@@ -590,7 +896,131 @@ pub fn spawn_rx(
         waker,
         thread: Some(thread),
         thread_policy,
+        path,
+        path_note,
     })
+}
+
+/// What the RX thread reads from.
+enum Backend {
+    /// The M2-01…M2-06 path: UDP sockets, batched where the platform
+    /// offers it. Always compiled, and the only path off Darwin.
+    Sockets(Vec<RxSocket>),
+    /// ADR 0012's link-layer tap.
+    #[cfg(target_os = "macos")]
+    Bpf(BpfBackend),
+}
+
+impl Backend {
+    /// Hand the backend the sockets it must keep open to keep working,
+    /// and drop the rest.
+    ///
+    /// On the BPF path a *multicast* socket is finished with: its group
+    /// has already been re-joined on a membership-only socket, and closing
+    /// it is what stops the kernel delivering 3 Gb/s into a buffer nobody
+    /// reads. A *unicast* socket is not: closing it would make this host
+    /// answer the sender with ICMP port-unreachable for every datagram, so
+    /// it stays bound and pays for kernel delivery it does not use. Every
+    /// real 2110 flow is multicast, which is why the asymmetry is
+    /// acceptable rather than something to solve.
+    fn retain_sockets(&mut self, sockets: Vec<RxSocket>) {
+        match self {
+            // The socket backend already owns its sockets; anything handed
+            // here is a duplicate set and closes as it goes out of scope.
+            Backend::Sockets(_) => drop(sockets),
+            #[cfg(target_os = "macos")]
+            Backend::Bpf(backend) => {
+                backend.unicast = sockets
+                    .into_iter()
+                    .filter(|socket| socket.group().is_none())
+                    .collect();
+            }
+        }
+    }
+}
+
+/// Which receive path the socket backend is currently on — a runtime
+/// answer, because `recvmsg_x` can withdraw itself mid-process.
+fn socket_receive_path() -> ReceivePath {
+    if crate::sys::RecvBatch::is_batched() {
+        ReceivePath::SocketBatch
+    } else {
+        ReceivePath::SocketRecvmsg
+    }
+}
+
+/// Pick the backend, honouring the preference and falling back honestly.
+///
+/// The fallback is the whole point of ADR 0012's first clause: BPF is
+/// never a hard requirement to run. What it must never be is *silent*, so
+/// the reason travels back with the choice and ends up on
+/// [`RxReceiver::receive_path_note`].
+fn select_backend(
+    sockets: Vec<RxSocket>,
+    pool: &BufferPool,
+    config: &RxConfig,
+) -> Result<(Backend, ReceivePath, Option<String>), NetError> {
+    let preference = config.effective_path();
+    if preference == ReceivePathPreference::Socket {
+        return Ok((Backend::Sockets(sockets), socket_receive_path(), None));
+    }
+
+    match try_open_bpf(&sockets, pool, config) {
+        Ok((mut backend, note)) => {
+            // Only now, with the taps open and filtered, do the bound
+            // multicast sockets go away — replaced by the membership-only
+            // sockets `open` already created, so the group is never left
+            // and rejoined. Unicast sockets stay; see `retain_sockets`.
+            backend.retain_sockets(sockets);
+            Ok((backend, ReceivePath::Bpf, note))
+        }
+        Err(reason) if preference == ReceivePathPreference::Bpf => {
+            Err(NetError::BpfUnavailable { reason })
+        }
+        Err(reason) => Ok((
+            Backend::Sockets(sockets),
+            socket_receive_path(),
+            Some(format!(
+                "BPF requested but unavailable ({reason}); receiving on the UDP socket \
+                 path instead"
+            )),
+        )),
+    }
+}
+
+/// Open the BPF backend, or say why not in one sentence a human can act
+/// on.
+#[cfg(target_os = "macos")]
+fn try_open_bpf(
+    sockets: &[RxSocket],
+    pool: &BufferPool,
+    config: &RxConfig,
+) -> Result<(Backend, Option<String>), String> {
+    match BpfBackend::open(sockets, pool, config) {
+        Ok(backend) => {
+            let note = backend.note();
+            Ok((Backend::Bpf(backend), note))
+        }
+        Err(source) => Err(source.to_string()),
+    }
+}
+
+/// Off Darwin there is no backend to open. Linux's equivalent is
+/// `AF_PACKET`/`PACKET_MMAP` and may not be needed at all — a different
+/// stack, `recvmmsg` available, and the dispatch ceiling ADR 0012 works
+/// around has never been measured there. ADR 0012: leave a seam, build
+/// nothing.
+#[cfg(not(target_os = "macos"))]
+fn try_open_bpf(
+    _sockets: &[RxSocket],
+    _pool: &BufferPool,
+    _config: &RxConfig,
+) -> Result<(Backend, Option<String>), String> {
+    Err(
+        "the BPF receive path is Darwin-only (ADR 0012); Linux's equivalent would be \
+         AF_PACKET, which is a documented seam and not built"
+            .to_string(),
+    )
 }
 
 /// The RX thread body. Everything it allocates, it allocates here, before
@@ -603,26 +1033,12 @@ fn rx_loop(
     stats: Arc<RxStats>,
     waker: Arc<Waker>,
 ) {
-    let wake_slot = sockets.len();
-    let mut fds: Vec<libc::pollfd> = sockets
-        .iter()
-        .map(|s| libc::pollfd {
-            fd: s.socket.as_raw_fd(),
-            events: libc::POLLIN,
-            revents: 0,
-        })
-        .chain(std::iter::once(libc::pollfd {
-            fd: waker.socket.as_raw_fd(),
-            events: libc::POLLIN,
-            revents: 0,
-        }))
-        .collect();
+    let mut poller = Poller::new(sockets.iter().map(|s| s.socket.as_raw_fd()), &waker);
 
     // Somewhere to throw datagrams that arrive with the pool empty. They
     // must still be read: leaving them in the socket buffer would keep the
     // fd readable and spin this loop at 100% CPU.
     let mut discard = vec![0u8; pool.buffer_bytes()];
-    let mut wake_drain = [0u8; 64];
     // Control-message scratch space for the single-datagram `recvmsg` the
     // discard path still uses, reused across every socket.
     let mut cbuf = [0u8; crate::sys::CONTROL_BUF_LEN];
@@ -635,35 +1051,14 @@ fn rx_loop(
     let mut bufs: Vec<PoolBuf> = Vec::with_capacity(RECV_BURST);
 
     while !waker.is_signalled() && !queue.is_disconnected() {
-        for fd in fds.iter_mut() {
-            fd.revents = 0;
-        }
-        // SAFETY: `fds` is a live, correctly sized array of `pollfd` whose
-        // descriptors are owned by `sockets` and `waker`, both alive for
-        // the whole loop. `poll` writes only `revents`.
-        let ready =
-            unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, POLL_TIMEOUT_MS) };
-        if ready < 0 {
-            let err = io::Error::last_os_error();
-            if err.kind() == io::ErrorKind::Interrupted {
-                continue;
-            }
-            stats.recv_errors.fetch_add(1, Ordering::Relaxed);
-            break;
-        }
-        if ready == 0 {
-            continue;
-        }
-
-        if fds[wake_slot].revents != 0 {
-            while waker.socket.recv_from(&mut wake_drain).is_ok() {}
-            if waker.is_signalled() {
-                break;
-            }
+        match poller.wait(&waker, &stats) {
+            PollOutcome::Ready => {}
+            PollOutcome::Idle => continue,
+            PollOutcome::Stop => break,
         }
 
         for (index, socket) in sockets.iter().enumerate() {
-            if fds[index].revents & (libc::POLLIN | libc::POLLERR | libc::POLLHUP) == 0 {
+            if !poller.is_ready(index) {
                 continue;
             }
             drain_socket(
@@ -679,6 +1074,85 @@ fn rx_loop(
                 &mut bufs,
             );
         }
+    }
+}
+
+/// The `poll` skeleton both backends sit on: N sources plus the wake
+/// socket, with the wake handling and the error accounting in one place.
+struct Poller {
+    fds: Vec<libc::pollfd>,
+    wake_slot: usize,
+    wake_drain: [u8; 64],
+}
+
+/// What one [`Poller::wait`] means for the loop around it.
+enum PollOutcome {
+    /// At least one source is readable.
+    Ready,
+    /// Nothing to do — timed out, or interrupted.
+    Idle,
+    /// Shut down: the waker fired, or `poll` failed for good.
+    Stop,
+}
+
+impl Poller {
+    fn new(sources: impl Iterator<Item = RawFd>, waker: &Waker) -> Self {
+        let fds: Vec<libc::pollfd> = sources
+            .map(|fd| libc::pollfd {
+                fd,
+                events: libc::POLLIN,
+                revents: 0,
+            })
+            .chain(std::iter::once(libc::pollfd {
+                fd: waker.socket.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            }))
+            .collect();
+        Self {
+            wake_slot: fds.len() - 1,
+            fds,
+            wake_drain: [0u8; 64],
+        }
+    }
+
+    fn wait(&mut self, waker: &Waker, stats: &RxStats) -> PollOutcome {
+        for fd in self.fds.iter_mut() {
+            fd.revents = 0;
+        }
+        // SAFETY: `fds` is a live, correctly sized array of `pollfd` whose
+        // descriptors are owned by the caller's sources and by `waker`,
+        // both alive for the whole loop. `poll` writes only `revents`.
+        let ready = unsafe {
+            libc::poll(
+                self.fds.as_mut_ptr(),
+                self.fds.len() as libc::nfds_t,
+                POLL_TIMEOUT_MS,
+            )
+        };
+        if ready < 0 {
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::Interrupted {
+                return PollOutcome::Idle;
+            }
+            stats.recv_errors.fetch_add(1, Ordering::Relaxed);
+            return PollOutcome::Stop;
+        }
+        if ready == 0 {
+            return PollOutcome::Idle;
+        }
+
+        if self.fds[self.wake_slot].revents != 0 {
+            while waker.socket.recv_from(&mut self.wake_drain).is_ok() {}
+            if waker.is_signalled() {
+                return PollOutcome::Stop;
+            }
+        }
+        PollOutcome::Ready
+    }
+
+    fn is_ready(&self, index: usize) -> bool {
+        self.fds[index].revents & (libc::POLLIN | libc::POLLERR | libc::POLLHUP) != 0
     }
 }
 
@@ -808,6 +1282,385 @@ fn note_recv_error(err: &io::Error, stats: &RxStats) {
     }
 }
 
+// =====================================================================
+// The BPF backend (ADR 0012)
+// =====================================================================
+
+/// Bytes of link-layer and IP header the snaplen must allow for on top of
+/// the pool's buffer size: Ethernet (14) + one 802.1Q tag (4) + a maximal
+/// IPv4 header (60) + UDP (8), rounded up.
+///
+/// Sizing the snaplen this way is what makes truncation *exact* on this
+/// path, the same property ADR 0011 item 2 fixed for the batch socket
+/// path: a datagram whose payload fits the pool buffer is always captured
+/// whole, so a clipped capture means — with certainty, not as a guess —
+/// that the datagram was too big for the pool.
+#[cfg(target_os = "macos")]
+const BPF_HEADER_HEADROOM: usize = 128;
+
+/// One configured flow, as the tap-side demux sees it.
+#[cfg(target_os = "macos")]
+#[derive(Debug, Clone, Copy)]
+struct BpfRoute {
+    /// Index into the backend's taps.
+    tap: usize,
+    dst_ip: Ipv4Addr,
+    dst_port: u16,
+    flow: FlowId,
+}
+
+/// Everything the RX thread needs to receive over BPF.
+#[cfg(target_os = "macos")]
+struct BpfBackend {
+    taps: Vec<crate::bpf::BpfTap>,
+    routes: Vec<BpfRoute>,
+    /// Sockets held open *only* so the kernel keeps the IGMP membership
+    /// and the NIC's multicast filter (ADR 0012 clause 2). Bound to an
+    /// ephemeral port rather than the flow's, so no datagram is ever
+    /// delivered to them and no socket buffer overruns behind our back.
+    _memberships: Vec<UdpSocket>,
+    /// Unicast sockets, kept bound exactly as they were — filled in by
+    /// [`Backend::retain_sockets`], which explains why. Never read: held
+    /// open for the whole life of the thread purely so the kernel keeps
+    /// the port bound.
+    unicast: Vec<RxSocket>,
+    /// Human-readable summary of what was opened, for
+    /// [`RxReceiver::receive_path_note`].
+    note: String,
+}
+
+#[cfg(target_os = "macos")]
+impl BpfBackend {
+    /// Open one tap per interface in `sockets`, filtered to exactly those
+    /// flows, and take over their IGMP memberships.
+    ///
+    /// Any error here is a reason to fall back, never to fail: the caller
+    /// turns it into a note and receives on sockets instead.
+    fn open(sockets: &[RxSocket], pool: &BufferPool, config: &RxConfig) -> io::Result<Self> {
+        use crate::bpf::{BpfTap, FlowFilter};
+
+        // Group the flows by the interface they arrive on: a BPF device
+        // binds to exactly one, and a 2022-7 pair is the ordinary reason
+        // to have two.
+        let mut interfaces: Vec<String> = Vec::new();
+        let mut filters: Vec<Vec<FlowFilter>> = Vec::new();
+        let mut routes: Vec<BpfRoute> = Vec::new();
+
+        for (index, socket) in sockets.iter().enumerate() {
+            let interface = socket.interface_name();
+            if interface.is_empty() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "the socket set does not name an interface (InterfaceSelector::Default), \
+                     and a BPF tap must be bound to one",
+                ));
+            }
+            let dst_ip = socket.group().unwrap_or(*socket.local_addr().ip());
+            if dst_ip.is_unspecified() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "a socket bound to 0.0.0.0 has no destination address to filter on",
+                ));
+            }
+            let dst_port = socket.local_addr().port();
+
+            let tap = match interfaces.iter().position(|name| name == interface) {
+                Some(existing) => existing,
+                None => {
+                    interfaces.push(interface.to_string());
+                    filters.push(Vec::new());
+                    interfaces.len() - 1
+                }
+            };
+            filters[tap].push(FlowFilter { dst_ip, dst_port });
+            routes.push(BpfRoute {
+                tap,
+                dst_ip,
+                dst_port,
+                flow: FlowId(index as u16),
+            });
+        }
+
+        let snaplen = pool.buffer_bytes() + BPF_HEADER_HEADROOM;
+        let mut taps = Vec::with_capacity(interfaces.len());
+        for (interface, flows) in interfaces.iter().zip(&filters) {
+            taps.push(BpfTap::open(
+                interface,
+                flows,
+                config.bpf_buffer_bytes,
+                snaplen,
+            )?);
+        }
+
+        // Take over the memberships *before* the caller drops the bound
+        // sockets, so the group is never left and rejoined.
+        let memberships = open_membership_sockets(sockets)?;
+
+        let mut note = String::new();
+        for tap in &taps {
+            if !note.is_empty() {
+                note.push_str("; ");
+            }
+            note.push_str(&format!(
+                "{} on {} ({:?} frames, {} KiB kernel buffer, snaplen {})",
+                tap.device(),
+                tap.interface(),
+                tap.link(),
+                tap.buffer_bytes() / 1024,
+                snaplen
+            ));
+        }
+        Ok(Self {
+            taps,
+            routes,
+            _memberships: memberships,
+            unicast: Vec::new(),
+            note: format!("BPF receive path: {note}"),
+        })
+    }
+
+    /// What was opened, for the record. Not a fallback warning — this path
+    /// is the preferred one — but the same honesty: a bench artifact
+    /// should say which device and which buffer size produced it.
+    fn note(&self) -> Option<String> {
+        Some(self.note.clone())
+    }
+}
+
+/// Re-join every multicast group on a socket the flow's traffic will never
+/// be delivered to.
+///
+/// The trick, and why it is worth it: IGMP membership is a property of a
+/// socket and an interface, not of a port. A socket bound to an ephemeral
+/// port keeps the group joined — so the switch keeps forwarding and the
+/// NIC keeps accepting — while no datagram ever matches it, so no socket
+/// buffer fills and no kernel drop counter moves. Without this the
+/// bypassed socket would sit there overflowing at 3 Gb/s, and every
+/// `netstat` reading taken during a bench run would be unreadable.
+#[cfg(target_os = "macos")]
+fn open_membership_sockets(sockets: &[RxSocket]) -> io::Result<Vec<UdpSocket>> {
+    let mut memberships = Vec::new();
+    for socket in sockets {
+        let Some(group) = socket.group() else {
+            continue;
+        };
+        let membership = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))?;
+        membership.set_reuse_address(true)?;
+        membership.bind(&SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0)).into())?;
+        if socket.sources().is_empty() {
+            membership.join_multicast_v4(&group, &socket.interface.addr)?;
+        } else {
+            for source in socket.sources() {
+                membership.join_ssm_v4(source, &group, &socket.interface.addr)?;
+            }
+        }
+        memberships.push(UdpSocket::from(membership));
+    }
+    Ok(memberships)
+}
+
+/// The RX thread body for the BPF backend.
+///
+/// Same contract as [`rx_loop`] — never allocate, never block on the
+/// consumer, count everything — over frames instead of datagrams.
+#[cfg(target_os = "macos")]
+fn bpf_rx_loop(
+    backend: BpfBackend,
+    pool: BufferPool,
+    timebase: Arc<dyn TimeBase>,
+    queue: spsc::Producer<RxPacket>,
+    stats: Arc<RxStats>,
+    waker: Arc<Waker>,
+    verify_udp_checksum: bool,
+) {
+    // `memberships` and `unicast` are never touched again: they are held
+    // to the end of this function because closing either would change what
+    // the kernel delivers. Destructured with real bindings, not `_`, which
+    // would drop them here and take the IGMP membership with them.
+    let BpfBackend {
+        mut taps,
+        routes,
+        _memberships,
+        unicast: _held_unicast,
+        note: _,
+    } = backend;
+
+    let mut poller = Poller::new(taps.iter().map(|tap| tap.as_raw_fd()), &waker);
+    let mut rounds: u32 = 0;
+
+    while !waker.is_signalled() && !queue.is_disconnected() {
+        match poller.wait(&waker, &stats) {
+            PollOutcome::Ready => {}
+            PollOutcome::Idle => continue,
+            PollOutcome::Stop => break,
+        }
+
+        for (index, tap) in taps.iter_mut().enumerate() {
+            if !poller.is_ready(index) {
+                continue;
+            }
+            drain_tap(
+                tap,
+                index,
+                &routes,
+                &pool,
+                timebase.as_ref(),
+                &queue,
+                &stats,
+                verify_udp_checksum,
+            );
+        }
+
+        rounds = rounds.wrapping_add(1);
+        if rounds.is_multiple_of(BPF_STATS_EVERY) {
+            sample_kernel_drops(&mut taps, &stats);
+        }
+    }
+
+    // The last word on what the kernel dropped: a run that ended between
+    // samples must not lose the tail of its own loss figure.
+    sample_kernel_drops(&mut taps, &stats);
+}
+
+/// Fold each tap's `BIOCGSTATS` delta into the counters.
+#[cfg(target_os = "macos")]
+fn sample_kernel_drops(taps: &mut [crate::bpf::BpfTap], stats: &RxStats) {
+    for tap in taps.iter_mut() {
+        let dropped = tap.sample_kernel_drops();
+        if dropped > 0 {
+            stats.drops_bpf_kernel.fetch_add(dropped, Ordering::Relaxed);
+        }
+    }
+}
+
+/// Read what one tap has waiting and place every frame of ours.
+#[allow(clippy::too_many_arguments)]
+#[cfg(target_os = "macos")]
+fn drain_tap(
+    tap: &mut crate::bpf::BpfTap,
+    tap_index: usize,
+    routes: &[BpfRoute],
+    pool: &BufferPool,
+    timebase: &dyn TimeBase,
+    queue: &spsc::Producer<RxPacket>,
+    stats: &RxStats,
+    verify_udp_checksum: bool,
+) {
+    let link = tap.link();
+    for _ in 0..BPF_READS_PER_POLL {
+        match tap.read_chunk() {
+            Ok(0) => break,
+            Ok(_) => {}
+            Err(e) => {
+                // "Would block" is the normal end of a burst, exactly as
+                // on a non-blocking socket.
+                note_recv_error(&e, stats);
+                break;
+            }
+        }
+        for frame in tap.frames() {
+            place_frame(
+                frame,
+                link,
+                tap_index,
+                routes,
+                pool,
+                timebase,
+                queue,
+                stats,
+                verify_udp_checksum,
+            );
+        }
+    }
+}
+
+/// Turn one captured frame into a delivered [`RxPacket`], or into exactly
+/// one counter.
+///
+/// This is the function that replaces `ether_input` → `ip_input` →
+/// `udp_input` for us, and packet-model.md rule 3 applies to every branch
+/// of it: nothing leaves here uncounted.
+#[allow(clippy::too_many_arguments)]
+#[cfg(target_os = "macos")]
+fn place_frame(
+    frame: crate::bpf::CapturedFrame<'_>,
+    link: crate::link::LinkType,
+    tap_index: usize,
+    routes: &[BpfRoute],
+    pool: &BufferPool,
+    timebase: &dyn TimeBase,
+    queue: &spsc::Producer<RxPacket>,
+    stats: &RxStats,
+    verify_udp_checksum: bool,
+) {
+    // The snaplen leaves room for every header plus a whole pool buffer,
+    // so a clipped capture means the datagram was larger than the pool
+    // buffer — the same "too big to deliver whole" drop the socket path
+    // reports from `MSG_TRUNC`, detected exactly rather than guessed.
+    if frame.clipped() {
+        stats.truncated.fetch_add(1, Ordering::Relaxed);
+        return;
+    }
+
+    let Ok(packet) = crate::link::unwrap_frame(link, frame.bytes) else {
+        // Not ours to place: a fragment, a link type we do not parse, a
+        // frame the kernel filter let through that the parser disagrees
+        // with. Counted, never silent.
+        stats.packets_ignored_flow.fetch_add(1, Ordering::Relaxed);
+        return;
+    };
+
+    let Some(route) = routes.iter().find(|route| {
+        route.tap == tap_index && route.dst_port == packet.dst_port && route.dst_ip == packet.dst_ip
+    }) else {
+        stats.packets_ignored_flow.fetch_add(1, Ordering::Relaxed);
+        return;
+    };
+
+    if packet.payload.len() > pool.buffer_bytes() {
+        stats.truncated.fetch_add(1, Ordering::Relaxed);
+        return;
+    }
+
+    if verify_udp_checksum && !packet.checksum_ok() {
+        stats.drops_bad_checksum.fetch_add(1, Ordering::Relaxed);
+        return;
+    }
+
+    let Some(mut buf) = pool.acquire() else {
+        stats.drops_pool_exhausted.fetch_add(1, Ordering::Relaxed);
+        return;
+    };
+
+    let len = packet.payload.len();
+    buf.fill_mut()[..len].copy_from_slice(packet.payload);
+    buf.set_len(len);
+
+    // BPF stamps frames from a wall clock (`bh_tstamp` is a `timeval`),
+    // and Darwin has no `BIOCSTSTAMP` to ask for the monotonic domain
+    // packet-model.md ratified — so every packet on this path takes the
+    // fallback stamp, and every one of them says so. A wall-clock stamp
+    // smuggled into a monotonic field would be worse than no stamp.
+    stats.rx_time_fallbacks.fetch_add(1, Ordering::Relaxed);
+    let rx_time = timebase.now();
+
+    let packet = RxPacket {
+        data: buf,
+        rx_time,
+        flow: route.flow,
+    };
+    match queue.try_push(packet) {
+        Ok(()) => {
+            stats.packets.fetch_add(1, Ordering::Relaxed);
+            stats.bytes.fetch_add(len as u64, Ordering::Relaxed);
+        }
+        Err(rejected) => {
+            drop(rejected);
+            stats.drops_queue_full.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -890,8 +1743,84 @@ mod tests {
             recv_errors: 0,
             truncated: 1,
             rx_time_fallbacks: 4,
+            packets_ignored_flow: 100,
+            drops_bad_checksum: 5,
+            drops_bpf_kernel: 1000,
         };
-        assert_eq!(snap.drops(), 6, "truncated datagrams count as drops now");
-        assert_eq!(snap.received(), 16);
+        assert_eq!(
+            snap.drops(),
+            11,
+            "truncated and checksum-failed datagrams are drops"
+        );
+        assert_eq!(snap.received(), 21);
+    }
+
+    /// Kernel-side loss and other people's packets stay *outside* the
+    /// received/dropped arithmetic. Folding either in would make
+    /// `received()` claim datagrams this thread never held, and every
+    /// loss ratio computed from a snapshot would be wrong.
+    #[test]
+    fn kernel_side_and_foreign_packets_are_outside_the_arithmetic() {
+        let ours = RxStatsSnapshot {
+            packets: 10,
+            ..Default::default()
+        };
+        let noisy = RxStatsSnapshot {
+            packets_ignored_flow: 9_000,
+            drops_bpf_kernel: 9_000,
+            ..ours
+        };
+        assert_eq!(noisy.received(), ours.received());
+        assert_eq!(noisy.drops(), ours.drops());
+    }
+
+    /// The path a caller asked to be impossible is refused rather than
+    /// quietly swapped: `ReceivePathPreference::Bpf` means "fail if you
+    /// cannot", which is what a benchmark needs so it never measures the
+    /// wrong backend and reports it as the right one.
+    #[test]
+    fn demanding_bpf_without_an_interface_fails_instead_of_falling_back() {
+        let pool = BufferPool::new(4, 1500).unwrap();
+        let timebase: Arc<dyn TimeBase> = Arc::new(lunalux_timebase::SystemTimeBase::new());
+        let socket = RxSocket::bind(&RxSocketConfig::unicast(SocketAddrV4::new(
+            Ipv4Addr::LOCALHOST,
+            0,
+        )))
+        .unwrap();
+        let config = RxConfig::new(4).with_path(ReceivePathPreference::Bpf);
+        match spawn_rx_with(vec![socket], pool, timebase, &config) {
+            Err(NetError::BpfUnavailable { .. }) => {}
+            Err(other) => panic!("wrong error: {other:?}"),
+            Ok(rx) => {
+                // A host where the loopback tap *is* available answers the
+                // demand rather than failing it, which is equally correct.
+                assert_eq!(rx.receive_path(), ReceivePath::Bpf);
+            }
+        }
+    }
+
+    /// The socket path is always reachable, on every host, and says so.
+    #[test]
+    fn the_socket_path_is_always_available_and_reports_itself() {
+        let pool = BufferPool::new(4, 1500).unwrap();
+        let timebase: Arc<dyn TimeBase> = Arc::new(lunalux_timebase::SystemTimeBase::new());
+        let socket = RxSocket::bind(&RxSocketConfig::unicast(SocketAddrV4::new(
+            Ipv4Addr::LOCALHOST,
+            0,
+        )))
+        .unwrap();
+        let rx = spawn_rx_with(
+            vec![socket],
+            pool,
+            timebase,
+            &RxConfig::new(4).with_path(ReceivePathPreference::Socket),
+        )
+        .unwrap();
+        assert!(!rx.receive_path().is_link_layer());
+        assert_eq!(rx.receive_path_note(), None, "nothing was given up");
+        assert_eq!(
+            rx.receive_path() == ReceivePath::SocketBatch,
+            cfg!(target_os = "macos")
+        );
     }
 }

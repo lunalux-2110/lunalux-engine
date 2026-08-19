@@ -412,20 +412,18 @@ impl RecvBatch {
         }
     }
 
-    /// Which receive path is live *right now*.
+    /// Whether datagrams are still coming off the socket in batches, or
+    /// the platform fell back to one syscall each.
     ///
-    /// Deliberately a runtime answer, not `cfg!`: the Darwin path falls
-    /// back permanently the first time `recvmsg_x` turns out not to be
-    /// there, and a bench artifact that recorded the compiled-in path would
-    /// then be recording a fiction.
-    pub(crate) fn path() -> &'static str {
+    /// Deliberately a runtime answer, not `cfg!` — see [`RecvBatch::path`].
+    pub(crate) fn is_batched() -> bool {
         #[cfg(target_os = "macos")]
         {
-            darwin_batch::Batch::path()
+            darwin_batch::Batch::is_batched()
         }
         #[cfg(not(target_os = "macos"))]
         {
-            "recvmsg loop (portable: one syscall per datagram)"
+            false
         }
     }
 }
@@ -441,15 +439,11 @@ mod batch_tests {
     /// bench would notice.
     #[test]
     fn the_platform_batch_path_is_the_one_in_use() {
-        let path = RecvBatch::path();
-        if cfg!(target_os = "macos") {
-            assert!(
-                path.contains("recvmsg_x"),
-                "macOS lost its batch path: {path}"
-            );
-        } else {
-            assert!(path.contains("recvmsg loop"), "unexpected path: {path}");
-        }
+        assert_eq!(
+            RecvBatch::is_batched(),
+            cfg!(target_os = "macos"),
+            "the platform's batch path is not the one in use"
+        );
     }
 
     /// Scratch for a burst is allocated once, up front — the hot-path rule.
@@ -681,13 +675,10 @@ mod darwin_batch {
         }
 
         /// Whether `recvmsg_x` is still in use, or the fallback has taken
-        /// over for the life of the process.
-        pub(super) fn path() -> &'static str {
-            if UNAVAILABLE.load(Ordering::Relaxed) {
-                "recvmsg loop (Darwin fallback: recvmsg_x unavailable)"
-            } else {
-                "recvmsg_x (Darwin batch)"
-            }
+        /// over for the life of the process. The answer
+        /// [`crate::ReceivePath`] is built from.
+        pub(super) fn is_batched() -> bool {
+            !UNAVAILABLE.load(Ordering::Relaxed)
         }
 
         pub(super) fn message(&self, index: usize) -> Received {

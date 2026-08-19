@@ -9,7 +9,7 @@
 use std::fmt;
 use std::sync::Arc;
 
-use lunalux_net::{spawn_rx, BufferPool, FlowId, RxSocket, RxSocketConfig};
+use lunalux_net::{spawn_rx, BufferPool, FlowId, ReceivePath, RxSocket, RxSocketConfig};
 use lunalux_timebase::TimeBase;
 
 use crate::config::ReceiverConfig;
@@ -31,6 +31,8 @@ pub struct Receiver {
     name: String,
     frames: FrameReceiver,
     stats: Arc<SessionStats>,
+    receive_path: Option<ReceivePath>,
+    receive_path_note: Option<String>,
 }
 
 impl Receiver {
@@ -52,6 +54,25 @@ impl Receiver {
     /// Counters as of now. Keeps working after the session is torn down.
     pub fn stats(&self) -> SessionStatsSnapshot {
         self.stats.snapshot()
+    }
+
+    /// Which receive backend this session's packets are arriving over, or
+    /// `None` for a session fed by something other than the network (a
+    /// replayed capture, a test harness).
+    ///
+    /// Worth surfacing this far up because it is not a detail: on Darwin
+    /// the difference between the BPF path and the socket path is the
+    /// difference between a clean 1080p60 and half of it (ADR 0012), so
+    /// any measurement that did not record which one it used cannot be
+    /// interpreted. `probe live` prints it at session start.
+    pub fn receive_path(&self) -> Option<ReceivePath> {
+        self.receive_path
+    }
+
+    /// Why the preferred receive backend is not the one in use, if it is
+    /// not — usually a host that has not been granted packet capture.
+    pub fn receive_path_note(&self) -> Option<&str> {
+        self.receive_path_note.as_deref()
     }
 
     /// Drop the handle but keep the frame queue.
@@ -144,8 +165,16 @@ impl Engine {
             config.packet_queue_capacity,
         )?;
 
+        // Captured before the source is moved into the session: this is
+        // the only moment the engine can see which backend was selected.
+        let receive_path = Some(source.receive_path());
+        let receive_path_note = source.receive_path_note().map(str::to_string);
+
         // One socket in the set, so this session's packets are flow 0.
-        self.add_receiver_with_source(config, source, FlowId(0))
+        let mut receiver = self.add_receiver_with_source(config, source, FlowId(0))?;
+        receiver.receive_path = receive_path;
+        receiver.receive_path_note = receive_path_note;
+        Ok(receiver)
     }
 
     /// Start a receiver session fed by a packet source you already have — a
@@ -173,6 +202,8 @@ impl Engine {
             name,
             frames,
             stats,
+            receive_path: None,
+            receive_path_note: None,
         })
     }
 

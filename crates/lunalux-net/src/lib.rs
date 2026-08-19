@@ -48,10 +48,13 @@
 //! `poll` call in the RX loop, nothing else.
 
 mod error;
+mod link;
 mod packet;
 mod pool;
 mod spsc;
 
+#[cfg(target_os = "macos")]
+mod bpf;
 #[cfg(unix)]
 mod iface;
 #[cfg(unix)]
@@ -60,6 +63,7 @@ mod rx;
 mod sys;
 
 pub use error::NetError;
+pub use link::{unwrap_ethernet, unwrap_frame, LinkType, SkipReason, UdpPacket};
 pub use packet::{FlowId, RxPacket};
 pub use pool::{BufferPool, PoolBuf};
 
@@ -67,8 +71,8 @@ pub use pool::{BufferPool, PoolBuf};
 pub use iface::{find_interface, list_interfaces, Interface, InterfaceFlags, InterfaceSelector};
 #[cfg(unix)]
 pub use rx::{
-    spawn_rx, RxReceiver, RxSocket, RxSocketConfig, RxStats, RxStatsSnapshot,
-    DEFAULT_RECV_BUFFER_BYTES,
+    spawn_rx, spawn_rx_with, ReceivePath, ReceivePathPreference, RxConfig, RxReceiver, RxSocket,
+    RxSocketConfig, RxStats, RxStatsSnapshot, DEFAULT_RECV_BUFFER_BYTES,
 };
 #[cfg(unix)]
 pub use sys::RxThreadPolicy;

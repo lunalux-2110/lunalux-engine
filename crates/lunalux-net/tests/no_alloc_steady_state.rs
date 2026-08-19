@@ -10,14 +10,23 @@
 //!
 //! It lives in its own test binary because `#[global_allocator]` is
 //! process-wide; the other tests should not pay for the counting.
+//!
+//! Both receive backends are held to it. The BPF path (M2-09) does more
+//! work per packet than the socket path — it walks a chunk, unwraps
+//! Ethernet/IPv4/UDP, demuxes and copies — and every piece of that had to
+//! be written to touch nothing but preallocated scratch. A test is the
+//! only way to know it stayed that way.
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::net::{Ipv4Addr, SocketAddrV4, UdpSocket};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
-use lunalux_net::{spawn_rx, BufferPool, RxSocket, RxSocketConfig};
+use lunalux_net::{
+    spawn_rx_with, BufferPool, InterfaceSelector, NetError, ReceivePath, ReceivePathPreference,
+    RxConfig, RxSocket, RxSocketConfig,
+};
 use lunalux_timebase::{SystemTimeBase, TimeBase};
 
 static ALLOCATIONS: AtomicU64 = AtomicU64::new(0);
@@ -51,21 +60,78 @@ unsafe impl GlobalAlloc for CountingAllocator {
 #[global_allocator]
 static ALLOCATOR: CountingAllocator = CountingAllocator;
 
+/// The loopback interface, which a BPF tap has to be bound to by name.
+const LOOPBACK: &str = "lo0";
+
+/// Serializes the measurements against each other.
+///
+/// The allocation counter is *process-wide* — that is the whole point of
+/// it — so two of these running at once measure each other's allocations
+/// and the one that finishes second fails for a reason that has nothing
+/// to do with the RX path. `cargo test` runs a binary's tests in parallel
+/// by default, so this lock is what makes the file correct as written
+/// rather than correct only with `--test-threads=1`.
+static MEASUREMENT: Mutex<()> = Mutex::new(());
+
+/// Poisoning is irrelevant — the lock guards a process, not data — so a
+/// panicking measurement must not wedge the other one.
+fn measurement_guard() -> MutexGuard<'static, ()> {
+    MEASUREMENT
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
 #[test]
 fn steady_state_receive_allocates_nothing() {
+    measure(ReceivePathPreference::Socket).expect("the socket path is always available");
+}
+
+/// The same proof for the BPF backend, which does the parsing, demux and
+/// copy the socket path gets from the kernel — all of it out of scratch
+/// allocated before the loop.
+#[test]
+fn steady_state_bpf_receive_allocates_nothing() {
+    if measure(ReceivePathPreference::Bpf).is_none() {
+        eprintln!(
+            "SKIP: this host cannot open a BPF device. On macOS run \
+             lunalux-meta/workflow/setup-macos-bpf-capture.sh once."
+        );
+    }
+}
+
+/// Run the measurement over one backend. `None` means this host cannot
+/// provide it — never a silent fallback, which would prove the wrong
+/// path allocates nothing.
+fn measure(preference: ReceivePathPreference) -> Option<()> {
+    let _serialized = measurement_guard();
+
     const WARMUP: usize = 16;
     const MEASURED: usize = 500;
     const LEN: usize = 1200;
 
     let pool = BufferPool::new(64, 1500).unwrap();
     let timebase: Arc<dyn TimeBase> = Arc::new(SystemTimeBase::new());
-    let socket = RxSocket::bind(&RxSocketConfig::unicast(SocketAddrV4::new(
-        Ipv4Addr::LOCALHOST,
-        0,
-    )))
+    let socket = RxSocket::bind(
+        &RxSocketConfig::unicast(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0))
+            .with_interface(InterfaceSelector::Name(LOOPBACK.into())),
+    )
     .expect("bind");
     let target = socket.local_addr();
-    let rx = spawn_rx(vec![socket], pool.clone(), timebase, 64).expect("spawn rx");
+    let rx = match spawn_rx_with(
+        vec![socket],
+        pool.clone(),
+        timebase,
+        &RxConfig::new(64).with_path(preference),
+    ) {
+        Ok(rx) => rx,
+        Err(NetError::BpfUnavailable { .. }) => return None,
+        Err(other) => panic!("spawn rx: {other}"),
+    };
+    assert_eq!(
+        rx.receive_path() == ReceivePath::Bpf,
+        preference == ReceivePathPreference::Bpf,
+        "this run measured a different backend than it asked for"
+    );
 
     let sender = UdpSocket::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)).expect("bind sender");
     let payload = vec![0x5au8; LEN];
@@ -86,6 +152,7 @@ fn steady_state_receive_allocates_nothing() {
 
     // Shut down first: with the RX thread joined, the pool accounting is
     // final (a running thread briefly holds a buffer across each recv).
+    let rx_path = rx.receive_path();
     let snapshot = rx.shutdown();
     assert_eq!(
         snapshot.received(),
@@ -96,9 +163,11 @@ fn steady_state_receive_allocates_nothing() {
     assert_eq!(pool.in_use(), 0, "every buffer went back to the pool");
     assert_eq!(
         allocations, 0,
-        "{allocations} heap allocations across {MEASURED} received packets — \
-         something on the RX path is allocating per packet"
+        "{allocations} heap allocations across {MEASURED} received packets on \
+         {:?} — something on the RX path is allocating per packet",
+        rx_path
     );
+    Some(())
 }
 
 /// Receive exactly one packet and drop it, returning its buffer to the
