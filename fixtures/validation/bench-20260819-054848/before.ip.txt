@@ -1,0 +1,44 @@
+ip:
+	965060739 total packets received
+		0 bad header checksum
+		2839807 headers (56796300 bytes) checksummed in software
+		0 with size smaller than minimum
+		0 with data size < data length
+		17521 with data size > data length
+			0 packet forced to software checksum
+		0 with ip length > max ip packet size
+		0 with header length < data size
+		0 with data length < header length
+		0 with bad options
+		0 with incorrect version number
+		0 fragment received
+			0 dropped (dup or out of space)
+			0 dropped after timeout
+			0 reassembled ok
+		938182728 packets for this host
+		2654 packets for unknown/unsupported protocol
+		0 packet forwarded (0 packet fast forwarded)
+		0 packet not forwardable
+		26878204 packets received for unknown multicast group
+		0 redirect sent
+		6183528 input packets not chained due to collision
+		958873706 input packets processed in a chain
+		2966 input packets unable to chain
+		119670759 input packet chains processed with length greater than 2
+		100297611 input packet chains processed with length greater than 4
+		0 input packet did not go through list processing path
+		0 input packet that passed the weak ES interface address match
+		0 input packet with no interface address match
+	439180476 packets sent from this host
+		0 packet sent with fabricated ip header
+		0 output packet dropped due to no bufs, etc.
+		0 output packet discarded due to no route
+		0 output datagram fragmented
+		0 fragment created
+		0 datagram that can't be fragmented
+		0 tunneling packet that can't find gif
+		0 datagram with bad address in header
+		0 packet dropped due to no bufs for control data
+		0 packet dropped due to NECP policy
+		1509025 headers (30182640 bytes) checksummed in software
+	1 open raw IP socket
