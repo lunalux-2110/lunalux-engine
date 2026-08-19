@@ -1,0 +1,1155 @@
+//! Darwin's BPF receive backend: `/dev/bpf*` as a packet source.
+//!
+//! # Why this exists
+//!
+//! research/04 measured a hard ceiling in Darwin's protocol-input dispatch:
+//! a real 1080p60 flow (259,200 pkt/s) arrives at the interface intact and
+//! ~41–52% of it never reaches `ip_input`, with every socket-level counter
+//! clean and every kernel tunable measured to make no difference. BPF taps
+//! at `dlil` input, *above* that layer, and the same session measured it
+//! carrying the whole stream with **zero** kernel drops at full snaplen.
+//! ADR 0012 accepts this as a second receive backend; M2-09 is that build.
+//!
+//! # What we take on by using it
+//!
+//! BPF hands over whole link-layer frames, so this crate becomes the thing
+//! that would otherwise be `ether_input`/`ip_input`/`udp_input`:
+//!
+//! - **Parsing** — Ethernet/VLAN/IPv4/UDP, in [`crate::link`], shared with
+//!   Probe rather than re-derived.
+//! - **Demux** — a tap sees the whole interface, so each datagram is
+//!   matched against the configured flows by destination address and port.
+//!   Anything else is counted (`packets_ignored_flow`) and dropped.
+//! - **Checksums** — nothing validated the datagram before us.
+//! - **Membership** — BPF is a tap, not a subscription. A UDP socket stays
+//!   open and joined so IGMP works exactly as it did (see
+//!   [`crate::rx`]'s membership sockets).
+//!
+//! # What we deliberately do not do
+//!
+//! - **No promiscuous mode.** A joined multicast group already reaches the
+//!   interface (that is what the NIC filter and IGMP are for), so the tap
+//!   sees our flow without it — and promiscuous mode would ask the kernel
+//!   to copy every frame on the segment into our buffer, which on a media
+//!   network is the opposite of what a receive path wants.
+//! - **No transmit.** ADR 0012 is receive-side only.
+//!
+//! # Seam for other platforms
+//!
+//! Linux's equivalent is `AF_PACKET` (with `PACKET_MMAP` for the ring), and
+//! Linux may need nothing at all — different stack, `recvmmsg` available,
+//! and the ceiling this works around has never been measured there. The
+//! shape to reuse is [`BpfTap::open`] → poll → [`BpfTap::read_chunk`] →
+//! iterate frames; nothing above it is Darwin-specific.
+
+use std::ffi::CString;
+use std::io;
+use std::net::Ipv4Addr;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+
+use crate::link::LinkType;
+
+/// Devices to try before giving up. Darwin clones a new `/dev/bpfN` node
+/// on demand, so a busy host can have many; 256 is the number the kernel
+/// itself stops at.
+const MAX_BPF_DEVICES: u32 = 256;
+
+/// Kernel buffer to ask for, in bytes.
+///
+/// Darwin clamps this to `debug.bpf_maxbufsize` (512 KiB out of the box,
+/// and `BPF_MAXBUFSIZE` in `<net/bpf.h>` is the same 0x80000), silently —
+/// so [`BpfTap::buffer_bytes`] reports what was actually granted and the
+/// bench artifact records it. At 1080p60 (~327 MB/s of frames) 512 KiB is
+/// ~1.6 ms of slack, which is the same order as the socket path's
+/// `SO_RCVBUF` headroom and was enough for tcpdump to hold the full rate
+/// with zero drops on this bench.
+pub(crate) const DEFAULT_BPF_BUFFER_BYTES: usize = 512 * 1024;
+
+/// One flow the tap should deliver: everything else it sees is counted and
+/// dropped.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct FlowFilter {
+    /// Destination address on the wire — the multicast group, or the local
+    /// address for a unicast bind.
+    pub dst_ip: Ipv4Addr,
+    pub dst_port: u16,
+}
+
+/// A frame the tap delivered, already located within the read chunk.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct CapturedFrame<'a> {
+    /// The captured bytes, link-layer header included.
+    pub bytes: &'a [u8],
+    /// The frame's length *on the wire*. Greater than `bytes.len()` means
+    /// the snaplen clipped it.
+    pub wire_len: usize,
+}
+
+impl CapturedFrame<'_> {
+    /// Whether the snaplen clipped this frame.
+    pub fn clipped(&self) -> bool {
+        self.wire_len > self.bytes.len()
+    }
+}
+
+/// An open, bound, filtered BPF capture device.
+///
+/// One of these per interface. It owns its kernel buffer mirror (allocated
+/// once, at open) and never allocates afterwards — the hot-path rule.
+#[derive(Debug)]
+pub(crate) struct BpfTap {
+    fd: OwnedFd,
+    device: String,
+    interface: String,
+    link: LinkType,
+    buffer: Box<[u8]>,
+    buffer_bytes: usize,
+    /// Bytes of the last [`BpfTap::read_chunk`] that hold frames.
+    filled: usize,
+    /// `bs_drop` at the last [`BpfTap::sample_kernel_drops`], for deltas.
+    /// `u_int` in the kernel, so this wraps every few hours at full rate
+    /// and the delta is taken with wrapping arithmetic.
+    last_drop_count: u32,
+}
+
+impl BpfTap {
+    /// Open a device, bind it to `interface`, and install a filter that
+    /// accepts exactly `flows`.
+    ///
+    /// Every failure here is a reason to fall back to the socket path, not
+    /// a reason to stop: the caller turns it into a note on
+    /// [`crate::RxReceiver::receive_path_note`].
+    pub fn open(
+        interface: &str,
+        flows: &[FlowFilter],
+        buffer_bytes: usize,
+        snaplen: usize,
+    ) -> io::Result<Self> {
+        if interface.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "a BPF tap must be bound to a named interface — \
+                 InterfaceSelector::Default cannot say which one",
+            ));
+        }
+        if flows.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "a BPF tap with no flows would capture nothing",
+            ));
+        }
+
+        let (fd, device) = open_device()?;
+
+        // BIOCSBLEN must precede BIOCSETIF: the kernel allocates the
+        // buffer when the interface is attached, and refuses to resize it
+        // afterwards. Darwin clamps rather than fails, and writes back
+        // what it gave us.
+        let mut want = buffer_bytes.min(u32::MAX as usize) as libc::c_uint;
+        ioctl(
+            fd.as_raw_fd(),
+            BIOCSBLEN,
+            &mut want as *mut _ as *mut libc::c_void,
+        )
+        .map_err(context("BIOCSBLEN"))?;
+        let granted = want as usize;
+
+        let mut ifr = IfReq::new(interface)?;
+        ioctl(
+            fd.as_raw_fd(),
+            BIOCSETIF,
+            &mut ifr as *mut _ as *mut libc::c_void,
+        )
+        .map_err(context("BIOCSETIF"))?;
+
+        // Immediate mode: hand us each batch as it lands rather than
+        // waiting for the buffer to fill. Without it a 512 KiB buffer at
+        // low rates would add hundreds of milliseconds of latency, and at
+        // high rates it makes no difference to throughput.
+        let mut on: libc::c_uint = 1;
+        ioctl(
+            fd.as_raw_fd(),
+            BIOCIMMEDIATE,
+            &mut on as *mut _ as *mut libc::c_void,
+        )
+        .map_err(context("BIOCIMMEDIATE"))?;
+
+        // `BIOCSSEESENT 0` — "do not show me frames this host sent" — is
+        // deliberately NOT set, and that is a measured decision rather
+        // than an omission. On Darwin the loopback interface presents its
+        // traffic to BPF as *sent*, so turning it off captures precisely
+        // nothing on `lo0` (measured, M2-09: 0 of 10 datagrams) and every
+        // loopback test would pass by receiving no packets at all — the
+        // worst possible failure. Left at the kernel default, `lo0`
+        // delivers each datagram exactly once, and on a real interface an
+        // inbound stream is unaffected either way. The cost is that a
+        // future LunaLux *sender* (M4) transmitting to a group this
+        // process also receives would see its own frames on the tap; the
+        // flow filter would accept them, so that is a seam to revisit
+        // when TX lands, not a problem M2 has.
+
+        let mut dlt: libc::c_uint = 0;
+        ioctl(
+            fd.as_raw_fd(),
+            BIOCGDLT,
+            &mut dlt as *mut _ as *mut libc::c_void,
+        )
+        .map_err(context("BIOCGDLT"))?;
+        let link = LinkType::from_dlt(dlt as u32).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::Unsupported,
+                format!(
+                    "interface '{interface}' has link type {dlt}, which this crate cannot parse"
+                ),
+            )
+        })?;
+
+        // The filter is what keeps this affordable: the kernel copies only
+        // frames belonging to a configured flow, so a media network
+        // carrying other people's 2110 does not cost us a single byte of
+        // buffer.
+        let program = filter::build(link, flows, snaplen).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("{} flows do not fit one BPF filter program", flows.len()),
+            )
+        })?;
+        let mut bf = BpfProgram {
+            bf_len: program.len() as libc::c_uint,
+            bf_insns: program.as_ptr() as *mut BpfInsn,
+        };
+        ioctl(
+            fd.as_raw_fd(),
+            BIOCSETF,
+            &mut bf as *mut _ as *mut libc::c_void,
+        )
+        .map_err(context("BIOCSETF"))?;
+
+        // Anything captured between BIOCSETIF and BIOCSETF got through
+        // without the filter; start clean.
+        let _ = ioctl(fd.as_raw_fd(), BIOCFLUSH, std::ptr::null_mut());
+
+        set_nonblocking(fd.as_raw_fd()).map_err(context("O_NONBLOCK"))?;
+
+        Ok(Self {
+            fd,
+            device,
+            interface: interface.to_string(),
+            link,
+            // The read buffer must be exactly the kernel's buffer length:
+            // BPF refuses a `read` of any other size.
+            buffer: vec![0u8; granted].into_boxed_slice(),
+            buffer_bytes: granted,
+            filled: 0,
+            last_drop_count: 0,
+        })
+    }
+
+    /// The device node this tap holds, for the record in an artifact.
+    pub fn device(&self) -> &str {
+        &self.device
+    }
+
+    /// The interface it is bound to.
+    pub fn interface(&self) -> &str {
+        &self.interface
+    }
+
+    /// The kernel buffer actually granted, which is not necessarily what
+    /// was asked for (Darwin clamps to `debug.bpf_maxbufsize`).
+    pub fn buffer_bytes(&self) -> usize {
+        self.buffer_bytes
+    }
+
+    /// The link type the interface reported, which decides how frames are
+    /// unwrapped.
+    pub fn link(&self) -> LinkType {
+        self.link
+    }
+
+    /// Read one chunk of frames. `Err(WouldBlock)` means nothing is
+    /// waiting, exactly as with a non-blocking socket.
+    ///
+    /// The chunk stays owned by the tap; [`BpfTap::frames`] walks it.
+    pub fn read_chunk(&mut self) -> io::Result<usize> {
+        self.filled = 0;
+        // SAFETY: `buffer` is a live, uniquely-borrowed allocation of
+        // exactly `buffer_bytes` bytes — the length BPF requires a read to
+        // use — and `read` writes no more than that.
+        let n = unsafe {
+            libc::read(
+                self.fd.as_raw_fd(),
+                self.buffer.as_mut_ptr() as *mut libc::c_void,
+                self.buffer.len(),
+            )
+        };
+        if n < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        self.filled = n as usize;
+        Ok(self.filled)
+    }
+
+    /// Walk the frames in the chunk the last [`BpfTap::read_chunk`]
+    /// returned.
+    pub fn frames(&self) -> FrameIter<'_> {
+        FrameIter {
+            chunk: &self.buffer[..self.filled],
+            offset: 0,
+        }
+    }
+
+    /// Frames the kernel dropped for want of buffer space since the last
+    /// call, via `BIOCGSTATS`.
+    ///
+    /// The honesty rule (packet-model.md rule 3) follows the packets: this
+    /// is loss, it is ours to report, and it is the one number that says
+    /// whether the reader kept up with the tap. Not called per frame — one
+    /// ioctl per read batch would be a syscall we just saved.
+    pub fn sample_kernel_drops(&mut self) -> u64 {
+        let mut stats = BpfStat {
+            bs_recv: 0,
+            bs_drop: 0,
+        };
+        if ioctl(
+            self.fd.as_raw_fd(),
+            BIOCGSTATS,
+            &mut stats as *mut _ as *mut libc::c_void,
+        )
+        .is_err()
+        {
+            return 0;
+        }
+        // `u_int`, so it wraps every few hours at full rate; sampled far
+        // more often than that, a wrapping delta is exact.
+        let delta = stats.bs_drop.wrapping_sub(self.last_drop_count);
+        self.last_drop_count = stats.bs_drop;
+        delta as u64
+    }
+}
+
+impl AsRawFd for BpfTap {
+    fn as_raw_fd(&self) -> RawFd {
+        self.fd.as_raw_fd()
+    }
+}
+
+/// Frames within one read chunk, each prefixed by a `struct bpf_hdr` and
+/// padded out to `BPF_ALIGNMENT`.
+pub(crate) struct FrameIter<'a> {
+    chunk: &'a [u8],
+    offset: usize,
+}
+
+impl<'a> Iterator for FrameIter<'a> {
+    type Item = CapturedFrame<'a>;
+
+    fn next(&mut self) -> Option<CapturedFrame<'a>> {
+        loop {
+            let remaining = self.chunk.len().checked_sub(self.offset)?;
+            if remaining < BPF_HDR_LEN {
+                return None;
+            }
+            let header = &self.chunk[self.offset..self.offset + BPF_HDR_LEN];
+            // Little-endian reads: this is our own kernel's memory, and
+            // the fields are host-order. `bh_hdrlen` is authoritative over
+            // `size_of::<bpf_hdr>()` — it includes the kernel's own
+            // alignment padding, which is why the struct is never indexed
+            // by a computed offset here.
+            let caplen =
+                u32::from_ne_bytes([header[8], header[9], header[10], header[11]]) as usize;
+            let datalen =
+                u32::from_ne_bytes([header[12], header[13], header[14], header[15]]) as usize;
+            let hdrlen = u16::from_ne_bytes([header[16], header[17]]) as usize;
+
+            // A header that does not describe a frame inside this chunk
+            // means the chunk is not what we think it is; stopping is the
+            // only safe move.
+            if hdrlen < BPF_HDR_LEN {
+                return None;
+            }
+            let start = self.offset.checked_add(hdrlen)?;
+            let end = start.checked_add(caplen)?;
+            if end > self.chunk.len() {
+                return None;
+            }
+            self.offset = word_align(end);
+
+            if caplen == 0 {
+                continue;
+            }
+            return Some(CapturedFrame {
+                bytes: &self.chunk[start..end],
+                wire_len: datalen,
+            });
+        }
+    }
+}
+
+/// `BPF_WORDALIGN` — round up to the next multiple of `sizeof(int32_t)`.
+fn word_align(x: usize) -> usize {
+    (x + 3) & !3
+}
+
+/// Open the first `/dev/bpf*` this process may have.
+///
+/// Darwin creates device nodes on demand, so "no free device" and "not
+/// permitted" are both normal answers on a host where something else is
+/// already capturing or where the `access_bpf` grant was never installed.
+/// Both come back as an error naming what to do about it.
+fn open_device() -> io::Result<(OwnedFd, String)> {
+    let mut last: Option<io::Error> = None;
+    for index in 0..MAX_BPF_DEVICES {
+        let path = format!("/dev/bpf{index}");
+        let c_path = CString::new(path.clone()).expect("no interior NUL in a formatted path");
+        // Read/write, then read-only: some ioctls historically want write
+        // access, but a read-only grant is enough to receive and is what a
+        // careful administrator would hand out.
+        for mode in [libc::O_RDWR, libc::O_RDONLY] {
+            // SAFETY: `c_path` is a live NUL-terminated string for the
+            // duration of the call; `open` takes no other pointer.
+            let fd = unsafe { libc::open(c_path.as_ptr(), mode | libc::O_CLOEXEC) };
+            if fd >= 0 {
+                // SAFETY: `fd` is a fresh, open descriptor this function
+                // owns and hands over exactly once.
+                return Ok((unsafe { OwnedFd::from_raw_fd(fd) }, path));
+            }
+            let err = io::Error::last_os_error();
+            let busy = matches!(
+                err.raw_os_error(),
+                Some(libc::EBUSY) | Some(libc::ENXIO) | Some(libc::ENOENT)
+            );
+            if busy {
+                last = Some(err);
+                break; // this node is taken; try the next index
+            }
+            last = Some(err);
+        }
+    }
+    Err(io::Error::other(format!(
+        "no usable /dev/bpf* device ({}). On macOS, packet capture needs the access_bpf \
+         group grant — see lunalux-meta/workflow/setup-macos-bpf-capture.sh",
+        last.map_or_else(|| "none exist".to_string(), |e| e.to_string())
+    )))
+}
+
+fn set_nonblocking(fd: RawFd) -> io::Result<()> {
+    // SAFETY: `fd` is open and owned by the caller for the duration; both
+    // calls take no pointers.
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    if flags < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+fn ioctl(fd: RawFd, request: libc::c_ulong, arg: *mut libc::c_void) -> io::Result<()> {
+    // SAFETY: every caller passes a pointer to a live local of exactly the
+    // type `request` is declared with in `<net/bpf.h>` (checked by the
+    // layout tests below), and the kernel writes no more than that type.
+    let rc = unsafe { libc::ioctl(fd, request, arg) };
+    if rc < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// Name the ioctl in the error, so a failure is actionable rather than a
+/// bare "Invalid argument" — the same rule [`crate::NetError`] follows.
+fn context(op: &'static str) -> impl FnOnce(io::Error) -> io::Error {
+    move |source| io::Error::new(source.kind(), format!("{op}: {source}"))
+}
+
+// =====================================================================
+// The `<net/bpf.h>` ABI
+// =====================================================================
+
+/// `_IOC` encoding from `<sys/ioccom.h>`: direction, parameter length,
+/// group and number packed into one 32-bit request.
+const IOC_VOID: libc::c_ulong = 0x2000_0000;
+const IOC_OUT: libc::c_ulong = 0x4000_0000;
+const IOC_IN: libc::c_ulong = 0x8000_0000;
+const IOCPARM_MASK: libc::c_ulong = 0x1fff;
+
+const fn ioc(dir: libc::c_ulong, group: u8, num: u8, len: usize) -> libc::c_ulong {
+    dir | (((len as libc::c_ulong) & IOCPARM_MASK) << 16)
+        | ((group as libc::c_ulong) << 8)
+        | (num as libc::c_ulong)
+}
+
+const fn iow(group: u8, num: u8, len: usize) -> libc::c_ulong {
+    ioc(IOC_IN, group, num, len)
+}
+const fn ior(group: u8, num: u8, len: usize) -> libc::c_ulong {
+    ioc(IOC_OUT, group, num, len)
+}
+const fn iowr(group: u8, num: u8, len: usize) -> libc::c_ulong {
+    ioc(IOC_IN | IOC_OUT, group, num, len)
+}
+
+/// `BIOCSBLEN` — `_IOWR('B', 102, u_int)`.
+const BIOCSBLEN: libc::c_ulong = iowr(b'B', 102, std::mem::size_of::<libc::c_uint>());
+/// `BIOCSETF` — `_IOW('B', 103, struct bpf_program)`.
+const BIOCSETF: libc::c_ulong = iow(b'B', 103, std::mem::size_of::<BpfProgram>());
+/// `BIOCFLUSH` — `_IO('B', 104)`.
+const BIOCFLUSH: libc::c_ulong = ioc(IOC_VOID, b'B', 104, 0);
+/// `BIOCGDLT` — `_IOR('B', 106, u_int)`.
+const BIOCGDLT: libc::c_ulong = ior(b'B', 106, std::mem::size_of::<libc::c_uint>());
+/// `BIOCSETIF` — `_IOW('B', 108, struct ifreq)`.
+const BIOCSETIF: libc::c_ulong = iow(b'B', 108, std::mem::size_of::<IfReq>());
+/// `BIOCGSTATS` — `_IOR('B', 111, struct bpf_stat)`.
+const BIOCGSTATS: libc::c_ulong = ior(b'B', 111, std::mem::size_of::<BpfStat>());
+/// `BIOCIMMEDIATE` — `_IOW('B', 112, u_int)`.
+const BIOCIMMEDIATE: libc::c_ulong = iow(b'B', 112, std::mem::size_of::<libc::c_uint>());
+/// `BIOCSSEESENT` — `_IOW('B', 119, u_int)`. Not issued; see
+/// [`BpfTap::open`] for why, and the layout test for why it is still
+/// spelled out here.
+#[cfg(test)]
+const BIOCSSEESENT: libc::c_ulong = iow(b'B', 119, std::mem::size_of::<libc::c_uint>());
+
+/// `struct bpf_hdr` — `<net/bpf.h>`. On LP64 Darwin `bh_tstamp` is a
+/// `struct timeval32` (two `int32_t`), so the struct is 8 + 4 + 4 + 2
+/// bytes, padded to 20.
+///
+/// The timestamp is deliberately **not read**: it is a wall-clock
+/// `timeval`, and packet-model.md's ratified `rx_time` source is the
+/// monotonic domain. Darwin's BPF has no `BIOCSTSTAMP` to ask for a
+/// monotonic stamp (FreeBSD does), so the BPF path stamps from the
+/// timebase after the read and counts every one of those in
+/// `rx_time_fallbacks` — honest, and never a wall-clock stamp smuggled
+/// into a monotonic field.
+const BPF_HDR_LEN: usize = 20;
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+struct BpfStat {
+    bs_recv: libc::c_uint,
+    bs_drop: libc::c_uint,
+}
+
+/// `struct bpf_program` — the filter handed to `BIOCSETF`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+struct BpfProgram {
+    bf_len: libc::c_uint,
+    bf_insns: *mut BpfInsn,
+}
+
+/// `struct bpf_insn` — one classic-BPF instruction, 8 bytes.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct BpfInsn {
+    code: u16,
+    jt: u8,
+    jf: u8,
+    k: u32,
+}
+
+/// `struct ifreq` as `BIOCSETIF` reads it: only the name matters.
+///
+/// Declared locally rather than taken from `libc` because the size is part
+/// of the ioctl *number* — `_IOW('B', 108, struct ifreq)` encodes it — so
+/// a struct that is the wrong size does not merely misread a field, it
+/// sends a request the kernel does not recognise. Darwin's `ifreq` is 32
+/// bytes: a 16-byte name plus a union whose largest member is a 16-byte
+/// `struct sockaddr`. The layout test below is the guard.
+#[repr(C)]
+struct IfReq {
+    name: [libc::c_char; libc::IF_NAMESIZE],
+    payload: [u8; 16],
+}
+
+impl IfReq {
+    fn new(interface: &str) -> io::Result<Self> {
+        let bytes = interface.as_bytes();
+        if bytes.len() >= libc::IF_NAMESIZE {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("interface name '{interface}' is too long"),
+            ));
+        }
+        let mut name = [0 as libc::c_char; libc::IF_NAMESIZE];
+        for (slot, byte) in name.iter_mut().zip(bytes) {
+            *slot = *byte as libc::c_char;
+        }
+        Ok(Self {
+            name,
+            payload: [0u8; 16],
+        })
+    }
+}
+
+// =====================================================================
+// The filter program
+// =====================================================================
+
+/// Building the classic-BPF program the kernel runs on every frame.
+///
+/// This is the difference between a receive path and a packet sniffer:
+/// with a filter that names the flows, the kernel copies our stream and
+/// nothing else, so a shared media segment costs us no buffer and no CPU.
+/// Written out as instructions rather than pulled from `libpcap` because
+/// the program is a dozen instructions of fixed shape and a compiler for
+/// tcpdump's filter language is not something this project needs.
+mod filter {
+    use super::{BpfInsn, FlowFilter};
+    use crate::link::{LinkType, AF_INET};
+
+    // Instruction classes and modifiers — `<net/bpf.h>`.
+    const LD: u16 = 0x00;
+    const LDX: u16 = 0x01;
+    const JMP: u16 = 0x05;
+    const RET: u16 = 0x06;
+
+    const W: u16 = 0x00;
+    const H: u16 = 0x08;
+    const B: u16 = 0x10;
+
+    const ABS: u16 = 0x20;
+    const IND: u16 = 0x40;
+    const MSH: u16 = 0xa0;
+
+    const JEQ: u16 = 0x10;
+    const JSET: u16 = 0x40;
+    const K: u16 = 0x00;
+
+    const ETHERTYPE_IPV4: u32 = 0x0800;
+    const ETHERTYPE_VLAN: u32 = 0x8100;
+    const IP_PROTO_UDP: u32 = 17;
+    /// Fragment-offset bits of the IPv4 flags/offset word. A frame with
+    /// any of them set is a later fragment: no UDP header to read.
+    const FRAG_OFFSET_MASK: u32 = 0x1fff;
+
+    /// Symbolic jump targets, resolved once the program's layout is
+    /// known. Classic BPF encodes jumps as unsigned offsets from the
+    /// following instruction, so every target must lie *forward* of the
+    /// jump — which is why accept and reject are appended last and the
+    /// blocks below are ordered the way they are.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum Target {
+        /// Fall through to the next instruction.
+        Next,
+        /// The instruction at this index in the program being built.
+        At(usize),
+        Accept,
+        Reject,
+    }
+
+    /// One instruction with unresolved jump targets.
+    #[derive(Debug, Clone, Copy)]
+    struct Pending {
+        code: u16,
+        jt: Target,
+        jf: Target,
+        k: u32,
+    }
+
+    fn stmt(code: u16, k: u32) -> Pending {
+        Pending {
+            code,
+            jt: Target::Next,
+            jf: Target::Next,
+            k,
+        }
+    }
+
+    fn jump(code: u16, k: u32, jt: Target, jf: Target) -> Pending {
+        Pending { code, jt, jf, k }
+    }
+
+    /// Build the program for `link` accepting `flows`, capturing at most
+    /// `snaplen` bytes of each frame.
+    ///
+    /// `None` when the program would not fit classic BPF's limits — more
+    /// flows than an 8-bit jump offset can reach past. The caller falls
+    /// back to the socket path rather than installing a filter that is
+    /// subtly wrong.
+    pub(super) fn build(
+        link: LinkType,
+        flows: &[FlowFilter],
+        snaplen: usize,
+    ) -> Option<Vec<BpfInsn>> {
+        let mut program: Vec<Pending> = Vec::new();
+
+        match link {
+            LinkType::Ethernet => {
+                // An untagged frame and a single-tagged one put the IPv4
+                // header at different offsets, and classic BPF cannot
+                // carry a computed base into an absolute load — so the IP
+                // block is emitted twice, once per offset.
+                let untagged_start = 5 + ip_block_len(flows.len());
+
+                program.push(stmt(LD | H | ABS, 12)); // 0: ethertype
+                program.push(jump(
+                    JMP | JEQ | K,
+                    ETHERTYPE_IPV4,
+                    Target::At(untagged_start),
+                    Target::Next,
+                )); // 1
+                program.push(jump(
+                    JMP | JEQ | K,
+                    ETHERTYPE_VLAN,
+                    Target::Next,
+                    Target::Reject,
+                )); // 2
+                program.push(stmt(LD | H | ABS, 16)); // 3: inner ethertype
+                program.push(jump(
+                    JMP | JEQ | K,
+                    ETHERTYPE_IPV4,
+                    Target::Next,
+                    Target::Reject,
+                )); // 4
+                program.extend(ip_block(18, 5, flows));
+                debug_assert_eq!(program.len(), untagged_start);
+                program.extend(ip_block(14, untagged_start, flows));
+            }
+            LinkType::Null => {
+                // 4 bytes of address family in the capturing host's byte
+                // order, so both orders are accepted (`ld` is big-endian).
+                program.push(stmt(LD | W | ABS, 0)); // 0
+                program.push(jump(JMP | JEQ | K, AF_INET, Target::At(3), Target::Next)); // 1
+                program.push(jump(
+                    JMP | JEQ | K,
+                    AF_INET.swap_bytes(),
+                    Target::Next,
+                    Target::Reject,
+                )); // 2
+                program.extend(ip_block(4, 3, flows)); // 3
+            }
+        }
+
+        resolve(program, snaplen)
+    }
+
+    /// Instructions [`ip_block`] emits for `flows`: four to qualify the
+    /// IP header, then five per flow.
+    ///
+    /// Spelled out separately because the Ethernet program needs to know
+    /// where the second copy of the block starts before it has built the
+    /// first one.
+    fn ip_block_len(flows: usize) -> usize {
+        4 + flows * 5
+    }
+
+    /// The per-flow test chain, for an IPv4 header starting at `base`,
+    /// emitted at program index `start`.
+    ///
+    /// Each flow is five instructions: reload the destination address,
+    /// compare, read the destination port through the IHL, compare. A
+    /// mismatch jumps to the *next flow's* first instruction rather than
+    /// rejecting, so two flows may share an address or a port without
+    /// shadowing each other — and, crucially, an address mismatch must
+    /// skip this flow's own port test rather than falling into it.
+    fn ip_block(base: u32, start: usize, flows: &[FlowFilter]) -> Vec<Pending> {
+        let mut block = Vec::with_capacity(4 + flows.len() * 5);
+        // protocol == UDP
+        block.push(stmt(LD | B | ABS, base + 9));
+        block.push(jump(
+            JMP | JEQ | K,
+            IP_PROTO_UDP,
+            Target::Next,
+            Target::Reject,
+        ));
+        // not a later fragment — there is no UDP header in one
+        block.push(stmt(LD | H | ABS, base + 6));
+        block.push(jump(
+            JMP | JSET | K,
+            FRAG_OFFSET_MASK,
+            Target::Reject,
+            Target::Next,
+        ));
+
+        for (index, flow) in flows.iter().enumerate() {
+            let last = index + 1 == flows.len();
+            // Five instructions per flow, the first four of the block
+            // already emitted: this is where the next flow's chain begins.
+            let next_flow = start + 4 + (index + 1) * 5;
+            let on_miss = if last {
+                Target::Reject
+            } else {
+                Target::At(next_flow)
+            };
+            // The port load clobbers A, so the address is reloaded per
+            // flow. Four extra instructions per flow is nothing against
+            // the copies the filter avoids.
+            block.push(stmt(LD | W | ABS, base + 16));
+            block.push(jump(
+                JMP | JEQ | K,
+                u32::from(flow.dst_ip),
+                Target::Next,
+                on_miss,
+            ));
+            // X = IPv4 header length, so options are skipped.
+            block.push(stmt(LDX | B | MSH, base));
+            block.push(stmt(LD | H | IND, base + 2));
+            block.push(jump(
+                JMP | JEQ | K,
+                u32::from(flow.dst_port),
+                Target::Accept,
+                on_miss,
+            ));
+        }
+        block
+    }
+
+    /// Resolve symbolic targets into the relative offsets classic BPF
+    /// encodes, appending the two return instructions.
+    fn resolve(program: Vec<Pending>, snaplen: usize) -> Option<Vec<BpfInsn>> {
+        let accept = program.len();
+        let reject = program.len() + 1;
+        let mut out = Vec::with_capacity(program.len() + 2);
+
+        for (index, pending) in program.iter().enumerate() {
+            let offset = |target: Target| -> Option<u8> {
+                let at = match target {
+                    Target::Next => return Some(0),
+                    Target::At(at) => at,
+                    Target::Accept => accept,
+                    Target::Reject => reject,
+                };
+                // Forward-only, and within an 8-bit offset.
+                u8::try_from(at.checked_sub(index + 1)?).ok()
+            };
+            let (jt, jf) = if pending.code & 0x07 == JMP {
+                (offset(pending.jt)?, offset(pending.jf)?)
+            } else {
+                (0, 0)
+            };
+            out.push(BpfInsn {
+                code: pending.code,
+                jt,
+                jf,
+                k: pending.k,
+            });
+        }
+
+        // Accept: capture `snaplen` bytes. Reject: capture nothing, which
+        // is how a BPF filter says "not interested".
+        out.push(BpfInsn {
+            code: RET | K,
+            jt: 0,
+            jf: 0,
+            k: u32::try_from(snaplen).ok()?,
+        });
+        out.push(BpfInsn {
+            code: RET | K,
+            jt: 0,
+            jf: 0,
+            k: 0,
+        });
+        Some(out)
+    }
+
+    /// Run a program against a frame the way the kernel would, for the
+    /// tests below: enough of a classic-BPF interpreter to prove the
+    /// generated program means what the comments claim.
+    #[cfg(test)]
+    pub(super) fn simulate(program: &[BpfInsn], frame: &[u8]) -> u32 {
+        let mut pc = 0usize;
+        let mut a: u32 = 0;
+        let mut x: u32 = 0;
+        loop {
+            let insn = *program.get(pc).expect("ran off the end of the program");
+            pc += 1;
+            let class = insn.code & 0x07;
+            let size = insn.code & 0x18;
+            let mode = insn.code & 0xe0;
+            match class {
+                LD => {
+                    let at = match mode {
+                        ABS => insn.k as usize,
+                        IND => insn.k as usize + x as usize,
+                        _ => panic!("unsupported ld mode {mode:#x}"),
+                    };
+                    a = match size {
+                        W => match frame.get(at..at + 4) {
+                            Some(b) => u32::from_be_bytes([b[0], b[1], b[2], b[3]]),
+                            None => return 0,
+                        },
+                        H => match frame.get(at..at + 2) {
+                            Some(b) => u16::from_be_bytes([b[0], b[1]]) as u32,
+                            None => return 0,
+                        },
+                        B => match frame.get(at) {
+                            Some(b) => *b as u32,
+                            None => return 0,
+                        },
+                        _ => panic!("unsupported ld size {size:#x}"),
+                    };
+                }
+                LDX => {
+                    assert_eq!(mode, MSH, "only ldxb 4*([k]&0xf) is generated");
+                    x = match frame.get(insn.k as usize) {
+                        Some(b) => (*b as u32 & 0x0f) * 4,
+                        None => return 0,
+                    };
+                }
+                JMP => {
+                    let taken = match insn.code & 0xf0 {
+                        JEQ => a == insn.k,
+                        JSET => a & insn.k != 0,
+                        other => panic!("unsupported jmp op {other:#x}"),
+                    };
+                    pc += if taken {
+                        insn.jt as usize
+                    } else {
+                        insn.jf as usize
+                    };
+                }
+                RET => return insn.k,
+                other => panic!("unsupported class {other:#x}"),
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::link::{unwrap_frame, AF_INET};
+
+    /// The one number in this module that cannot be derived at runtime:
+    /// `bh_hdrlen` tells us the real header length per frame, but the
+    /// iterator needs a minimum before it can read `bh_hdrlen` at all.
+    #[test]
+    fn the_bpf_header_minimum_matches_the_darwin_layout() {
+        // timeval32 (8) + caplen (4) + datalen (4) + hdrlen (2) → 18,
+        // padded to the struct's 4-byte alignment.
+        assert_eq!(BPF_HDR_LEN, 20);
+        assert_eq!(word_align(18), 20);
+        assert_eq!(word_align(20), 20);
+        assert_eq!(word_align(21), 24);
+    }
+
+    /// The `_IOC` arithmetic, checked against the numbers `<net/bpf.h>`
+    /// encodes. Getting one of these wrong is a silently wrong ioctl on a
+    /// device we do have permission for, which is far worse than a clean
+    /// failure.
+    #[test]
+    fn ioctl_request_numbers_match_the_header() {
+        assert_eq!(BIOCSBLEN, 0xc004_4266);
+        assert_eq!(BIOCFLUSH, 0x2000_4268);
+        assert_eq!(BIOCGDLT, 0x4004_426a);
+        assert_eq!(BIOCIMMEDIATE, 0x8004_4270);
+        assert_eq!(BIOCSSEESENT, 0x8004_4277);
+        assert_eq!(BIOCGSTATS, 0x4008_426f);
+        // Pointer-sized members, so these two are checked structurally.
+        assert_eq!(BIOCSETF, iow(b'B', 103, std::mem::size_of::<BpfProgram>()));
+        assert_eq!(BIOCSETIF, iow(b'B', 108, std::mem::size_of::<IfReq>()));
+        assert_eq!(std::mem::size_of::<IfReq>(), 32, "Darwin's ifreq");
+        assert_eq!(std::mem::size_of::<BpfInsn>(), 8);
+    }
+
+    fn ethernet_frame(vlan: bool, dst: Ipv4Addr, port: u16, payload_len: usize) -> Vec<u8> {
+        let mut f = vec![0xAA; 6];
+        f.extend_from_slice(&[0xBB; 6]);
+        if vlan {
+            f.extend_from_slice(&0x8100u16.to_be_bytes());
+            f.extend_from_slice(&0x0064u16.to_be_bytes());
+        }
+        f.extend_from_slice(&0x0800u16.to_be_bytes());
+        f.extend_from_slice(&ipv4_udp(dst, port, payload_len));
+        f
+    }
+
+    fn ipv4_udp(dst: Ipv4Addr, port: u16, payload_len: usize) -> Vec<u8> {
+        let udp_len = 8 + payload_len;
+        let mut ip = vec![0x45, 0x00];
+        ip.extend_from_slice(&((20 + udp_len) as u16).to_be_bytes());
+        ip.extend_from_slice(&[0, 0, 0, 0]); // id, flags/frag
+        ip.push(64);
+        ip.push(17);
+        ip.extend_from_slice(&[0, 0]);
+        ip.extend_from_slice(&[10, 0, 0, 5]);
+        ip.extend_from_slice(&dst.octets());
+        ip.extend_from_slice(&5000u16.to_be_bytes());
+        ip.extend_from_slice(&port.to_be_bytes());
+        ip.extend_from_slice(&(udp_len as u16).to_be_bytes());
+        ip.extend_from_slice(&[0, 0]);
+        ip.resize(ip.len() + payload_len, 0x5a);
+        ip
+    }
+
+    const SNAP: usize = 2048;
+
+    #[test]
+    fn the_ethernet_filter_accepts_only_the_configured_flows() {
+        let wanted = Ipv4Addr::new(239, 10, 10, 1);
+        let other = Ipv4Addr::new(239, 10, 10, 2);
+        let flows = [FlowFilter {
+            dst_ip: wanted,
+            dst_port: 20000,
+        }];
+        let program = filter::build(LinkType::Ethernet, &flows, SNAP).unwrap();
+
+        assert_eq!(
+            filter::simulate(&program, &ethernet_frame(false, wanted, 20000, 100)),
+            SNAP as u32,
+            "our own flow was rejected"
+        );
+        assert_eq!(
+            filter::simulate(&program, &ethernet_frame(true, wanted, 20000, 100)),
+            SNAP as u32,
+            "a VLAN-tagged copy of our flow was rejected"
+        );
+        assert_eq!(
+            filter::simulate(&program, &ethernet_frame(false, other, 20000, 100)),
+            0,
+            "another group's traffic was accepted"
+        );
+        assert_eq!(
+            filter::simulate(&program, &ethernet_frame(false, wanted, 20001, 100)),
+            0,
+            "another port on our group was accepted"
+        );
+    }
+
+    #[test]
+    fn the_ethernet_filter_rejects_non_udp_non_ipv4_and_fragments() {
+        let wanted = Ipv4Addr::new(239, 10, 10, 1);
+        let flows = [FlowFilter {
+            dst_ip: wanted,
+            dst_port: 20000,
+        }];
+        let program = filter::build(LinkType::Ethernet, &flows, SNAP).unwrap();
+
+        let mut arp = ethernet_frame(false, wanted, 20000, 100);
+        arp[12] = 0x08;
+        arp[13] = 0x06;
+        assert_eq!(filter::simulate(&program, &arp), 0, "ARP accepted");
+
+        let mut tcp = ethernet_frame(false, wanted, 20000, 100);
+        tcp[14 + 9] = 6;
+        assert_eq!(filter::simulate(&program, &tcp), 0, "TCP accepted");
+
+        let mut fragment = ethernet_frame(false, wanted, 20000, 100);
+        fragment[14 + 6] = 0x00;
+        fragment[14 + 7] = 0x20; // fragment offset 0x20
+        assert_eq!(
+            filter::simulate(&program, &fragment),
+            0,
+            "a later fragment was accepted"
+        );
+    }
+
+    /// Two flows on one tap: each is accepted, and neither the crossed
+    /// address/port pair nor a third group is.
+    #[test]
+    fn a_two_flow_filter_keeps_the_pairs_straight() {
+        let a = Ipv4Addr::new(239, 10, 10, 1);
+        let b = Ipv4Addr::new(239, 10, 10, 2);
+        let flows = [
+            FlowFilter {
+                dst_ip: a,
+                dst_port: 20000,
+            },
+            FlowFilter {
+                dst_ip: b,
+                dst_port: 20002,
+            },
+        ];
+        let program = filter::build(LinkType::Ethernet, &flows, SNAP).unwrap();
+
+        assert_eq!(
+            filter::simulate(&program, &ethernet_frame(false, a, 20000, 8)),
+            SNAP as u32
+        );
+        assert_eq!(
+            filter::simulate(&program, &ethernet_frame(false, b, 20002, 8)),
+            SNAP as u32
+        );
+        assert_eq!(
+            filter::simulate(&program, &ethernet_frame(false, a, 20002, 8)),
+            0,
+            "crossed pair accepted"
+        );
+        assert_eq!(
+            filter::simulate(&program, &ethernet_frame(false, b, 20000, 8)),
+            0,
+            "crossed pair accepted"
+        );
+    }
+
+    /// `lo0`'s DLT_NULL encapsulation, which is what the loopback tests
+    /// run over — in both byte orders, since the family word is written in
+    /// host order.
+    #[test]
+    fn the_null_filter_accepts_our_flow_in_either_byte_order() {
+        let wanted = Ipv4Addr::new(127, 0, 0, 1);
+        let flows = [FlowFilter {
+            dst_ip: wanted,
+            dst_port: 20000,
+        }];
+        let program = filter::build(LinkType::Null, &flows, SNAP).unwrap();
+
+        for family in [AF_INET.to_ne_bytes(), AF_INET.swap_bytes().to_ne_bytes()] {
+            let mut frame = family.to_vec();
+            frame.extend_from_slice(&ipv4_udp(wanted, 20000, 32));
+            assert_eq!(filter::simulate(&program, &frame), SNAP as u32);
+
+            let mut wrong = family.to_vec();
+            wrong.extend_from_slice(&ipv4_udp(wanted, 20001, 32));
+            assert_eq!(filter::simulate(&program, &wrong), 0);
+        }
+    }
+
+    /// The filter and the userspace parser must agree about what belongs
+    /// to a flow: a frame the kernel accepts must be one the parser can
+    /// unwrap, or the tap would deliver packets nobody can place.
+    #[test]
+    fn everything_the_filter_accepts_the_parser_can_unwrap() {
+        let wanted = Ipv4Addr::new(239, 10, 10, 1);
+        let flows = [FlowFilter {
+            dst_ip: wanted,
+            dst_port: 20000,
+        }];
+        let program = filter::build(LinkType::Ethernet, &flows, SNAP).unwrap();
+        for vlan in [false, true] {
+            let frame = ethernet_frame(vlan, wanted, 20000, 1200);
+            assert_eq!(filter::simulate(&program, &frame), SNAP as u32);
+            let packet = unwrap_frame(LinkType::Ethernet, &frame).expect("parser disagreed");
+            assert_eq!(packet.dst_ip, wanted);
+            assert_eq!(packet.dst_port, 20000);
+            assert_eq!(packet.payload.len(), 1200);
+        }
+    }
+
+    /// A program has to fit classic BPF's 8-bit jump offsets. Rather than
+    /// emit one that silently mis-jumps, `build` declines and the caller
+    /// falls back to the socket path.
+    #[test]
+    fn an_unencodable_program_is_declined_rather_than_mis_encoded() {
+        let flows: Vec<FlowFilter> = (0..64)
+            .map(|i| FlowFilter {
+                dst_ip: Ipv4Addr::new(239, 10, 10, i as u8),
+                dst_port: 20000 + i,
+            })
+            .collect();
+        assert!(filter::build(LinkType::Ethernet, &flows, SNAP).is_none());
+    }
+
+    /// The largest flow count that *does* encode still behaves.
+    #[test]
+    fn a_realistic_flow_count_encodes_and_works() {
+        let flows: Vec<FlowFilter> = (0..8)
+            .map(|i| FlowFilter {
+                dst_ip: Ipv4Addr::new(239, 10, 10, i as u8),
+                dst_port: 20000 + i,
+            })
+            .collect();
+        let program = filter::build(LinkType::Ethernet, &flows, SNAP).unwrap();
+        for flow in &flows {
+            let frame = ethernet_frame(false, flow.dst_ip, flow.dst_port, 16);
+            assert_eq!(
+                filter::simulate(&program, &frame),
+                SNAP as u32,
+                "flow {flow:?} rejected by its own filter"
+            );
+        }
+        let stranger = ethernet_frame(false, Ipv4Addr::new(239, 99, 99, 99), 20000, 16);
+        assert_eq!(filter::simulate(&program, &stranger), 0);
+    }
+}
