@@ -19,3 +19,6 @@ thiserror.workspace = true
 lunalux-net.workspace = true
 lunalux-stream.workspace = true
 lunalux-timebase.workspace = true
+# M3-03: the classic pcap reader moved to a shared dev crate once a third
+# caller (lunalux-viewer-dev) needed it too (M2-02's rule).
+lunalux-pcap.workspace = true

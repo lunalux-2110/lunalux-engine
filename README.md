@@ -14,6 +14,7 @@ One Cargo workspace, layered bottom-up:
 | `crates/lunalux-net` | Multicast UDP receive/send, pacing, platform fast paths. |
 | `crates/lunalux-stream` | Sessions: streams in ⇄ frames out, multi-stream engine. |
 | `crates/lunalux-nmos` | NMOS IS-04/IS-05 node (control plane). |
+| `crates/lunalux-pcap` | Classic pcap reading + fixture-replay `PacketSource`s. Dev/tool concern, not engine-core — apps must not need it. |
 | `tools/lunalux-probe` | CLI analyzer: pcap/live → stats, PNG frame dumps. |
 | `tools/lunalux-pattern` | Test pattern / static image sender. |
 | `tools/lunalux-timelab` | Rerunnable measurements of macOS clock, timer and socket-timestamp behaviour. |

@@ -8,7 +8,7 @@
 //! packets came from a file: the same RTP parsing, the same reassembly, the
 //! same delivery queue, the same counters.
 //!
-//! Two things this adds over the test replay sources:
+//! Two things this adds over [`crate::fixed_step::ReplaySource`]:
 //!
 //! - **Pacing from the capture's own timestamps.** A 1080p60 capture
 //!   replays at 60 fps because that is what its record timestamps say, not
@@ -36,7 +36,7 @@ use lunalux_timebase::TimeBase;
 
 use st2110_core::{reassemble, rtp, srd};
 
-use crate::pcap::CapturedPacket;
+use crate::capture::CapturedPacket;
 
 /// Byte offsets within the fixed RTP header, per RFC 3550 §5.1.
 const RTP_SEQUENCE_AT: usize = 2;
@@ -45,8 +45,8 @@ const RTP_TIMESTAMP_AT: usize = 4;
 /// How fast to hand packets to the session.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Pacing {
-    /// Follow the capture's record timestamps in real time — what the
-    /// viewer wants, so a 60 fps capture looks like 60 fps.
+    /// Follow the capture's record timestamps in real time — what a viewer
+    /// wants, so a 60 fps capture looks like 60 fps.
     Captured,
     /// Hand over packets as fast as the session will take them — what a
     /// test wants, so a parity check is not a wall-clock wait.

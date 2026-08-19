@@ -10,7 +10,6 @@ mod cmd_info;
 mod cmd_live;
 mod cmd_stats;
 mod json;
-mod pcap;
 mod png_writer;
 
 use clap::{Parser, Subcommand};

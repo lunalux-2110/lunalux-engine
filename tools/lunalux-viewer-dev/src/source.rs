@@ -28,8 +28,9 @@ use lunalux_stream::{
 use lunalux_timebase::{SystemTimeBase, TimeBase};
 use st2110_core::format::{Colorimetry, VideoFormat};
 
-use crate::pcap;
-use crate::replay::{Pacing, PcapReplaySource};
+use lunalux_pcap as pcap;
+use lunalux_pcap::{Pacing, PcapReplaySource};
+
 use crate::synthetic::{self, SyntheticSender};
 
 /// Where the viewer should get its frames.

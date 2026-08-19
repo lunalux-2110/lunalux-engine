@@ -20,9 +20,10 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use clap::Parser;
+use lunalux_pcap as pcap;
+use lunalux_viewer_dev::app;
 use lunalux_viewer_dev::snapshot::Snapshot;
 use lunalux_viewer_dev::source::{self, SourceSpec};
-use lunalux_viewer_dev::{app, pcap};
 
 /// Default synthetic geometry: 64x36. Small and non-broadcast on purpose —
 /// resolution independence is a manifesto point, and the cheapest way to

@@ -41,11 +41,11 @@ mod support;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use lunalux_pcap as pcap;
+use lunalux_pcap::{Pacing, PcapReplaySource};
 use lunalux_stream::{Engine, ReceiverConfig, VideoFrame};
 use lunalux_timebase::{SystemTimeBase, TimeBase};
 use lunalux_viewer_dev::gpu::{GpuContext, GpuError};
-use lunalux_viewer_dev::pcap;
-use lunalux_viewer_dev::replay::{Pacing, PcapReplaySource};
 use lunalux_viewer_dev::unpack::Unpacker;
 use st2110_core::pgroup::PixelGroup;
 use support::{

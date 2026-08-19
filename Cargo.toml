@@ -7,6 +7,7 @@ members = [
     "crates/lunalux-net",
     "crates/lunalux-stream",
     "crates/lunalux-nmos",
+    "crates/lunalux-pcap",
     "tools/lunalux-probe",
     "tools/lunalux-pattern",
     "tools/lunalux-timelab",
@@ -28,6 +29,7 @@ lunalux-timebase = { path = "crates/lunalux-timebase" }
 lunalux-net = { path = "crates/lunalux-net" }
 lunalux-stream = { path = "crates/lunalux-stream" }
 lunalux-nmos = { path = "crates/lunalux-nmos" }
+lunalux-pcap = { path = "crates/lunalux-pcap" }
 
 # External deps are added here as task briefs justify them (see
 # ../lunalux-meta/interfaces/conventions.md — every new dep needs a reason).

@@ -17,6 +17,10 @@ lunalux-sdp.workspace = true
 lunalux-net.workspace = true
 lunalux-stream.workspace = true
 lunalux-timebase.workspace = true
+# M3-03: the pcap reader and PcapReplaySource (with the loop-seam RTP
+# rewrite) moved to a shared dev crate once this tool became a third
+# caller for classic-pcap reading (M2-02's rule).
+lunalux-pcap.workspace = true
 clap.workspace = true
 thiserror.workspace = true
 # --snapshot writes what the window is showing to a PNG. Already a

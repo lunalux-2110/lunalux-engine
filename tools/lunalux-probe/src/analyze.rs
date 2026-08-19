@@ -8,8 +8,8 @@
 //! [`st2110_core::srd::parse`]. This keeps a stream's packet list cheap to
 //! build even for pcaps that turn out not to carry 2110-20 at all.
 
-use crate::pcap::{PcapError, PcapReader};
 use lunalux_net::unwrap_ethernet;
+use lunalux_pcap::{PcapError, PcapReader};
 use st2110_core::rtp::{self, RtpHeader};
 use std::collections::BTreeMap;
 use std::net::Ipv4Addr;
