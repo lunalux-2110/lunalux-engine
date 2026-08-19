@@ -351,11 +351,11 @@ impl<'a> Iterator for FrameIter<'a> {
                 return None;
             }
             let header = &self.chunk[self.offset..self.offset + BPF_HDR_MIN_LEN];
-            // Little-endian reads: this is our own kernel's memory, and
-            // the fields are host-order. `bh_hdrlen` is authoritative over
-            // `size_of::<bpf_hdr>()` — it includes the kernel's own
-            // alignment padding, which is why the struct is never indexed
-            // by a computed offset here.
+            // Native-endian: these bytes came from our own kernel, and
+            // `bpf_hdr`'s fields are host-order. `bh_hdrlen` is read from
+            // the frame rather than assumed, because it is not a constant
+            // — see [`BPF_HDR_MIN_LEN`], where assuming it cost a bench
+            // run.
             let caplen =
                 u32::from_ne_bytes([header[8], header[9], header[10], header[11]]) as usize;
             let datalen =
