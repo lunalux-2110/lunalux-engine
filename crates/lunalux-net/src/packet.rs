@@ -30,13 +30,25 @@ pub struct RxPacket {
     /// The full UDP payload (RTP header included — this crate does not
     /// parse RTP), exactly as many bytes as were received.
     pub data: PoolBuf,
-    /// Receive time: the kernel's own receive timestamp when the platform
-    /// and this datagram delivered one (packet-model.md's ratified
-    /// `rx_time` source — `SCM_TIMESTAMP_MONOTONIC` on Darwin, mapped into
-    /// the injected timebase), otherwise the injected timebase read
-    /// immediately after `recv` returned. The two are not distinguishable
-    /// from this field alone; [`crate::RxStatsSnapshot::rx_time_fallbacks`]
-    /// counts how often the fallback was taken.
+    /// Receive time, best available for whichever backend delivered this
+    /// packet ([`crate::ReceivePath`], readable from the receiver that
+    /// produced it):
+    ///
+    /// - **Socket path**: the kernel's own receive timestamp when the
+    ///   platform and this datagram delivered one (packet-model.md's
+    ///   ratified `rx_time` source — `SCM_TIMESTAMP_MONOTONIC` on Darwin,
+    ///   mapped into the injected timebase), otherwise the injected
+    ///   timebase read immediately after `recv` returned for this
+    ///   datagram alone. Per-packet resolution either way.
+    /// - **BPF path** (M3-04): Darwin's BPF has no monotonic-domain
+    ///   timestamp to offer, so every packet takes the injected timebase
+    ///   read once per `read()` batch, backdated within the batch by the
+    ///   kernel's own (wall-clock) `bh_tstamp` delta — honest about
+    ///   relative spacing, but never a per-packet kernel stamp.
+    ///
+    /// The two are not distinguishable from this field alone;
+    /// [`crate::RxStatsSnapshot::rx_time_fallbacks`] counts how often the
+    /// fallback was taken (always, on the BPF path — see its own doc).
     pub rx_time: MediaTime,
     /// Which socket it arrived on.
     pub flow: FlowId,

@@ -16,6 +16,22 @@
 //! whatever the consumer then does with it; a display's own latency is the
 //! display's to report.
 //!
+//! **Instrument, not just number** (M3-04): `VideoFrame::arrival` is only
+//! as precise as the backend that produced it, and the two backends are
+//! not the same instrument. `lunalux_net::RxPacket`'s docs have the detail;
+//! the short version is that the socket path timestamps every datagram
+//! individually, while Darwin's BPF path (`ReceivePath::Bpf`, no
+//! monotonic-domain kernel timestamp available at all) anchors once per
+//! `read()` batch and recovers relative spacing from the kernel's own
+//! `bh_tstamp` deltas within it — measured (10 s at 1080p60) as usually a
+//! single frame per batch, occasionally up to a few hundred spanning up to
+//! ~2 ms. A `LatencySnapshot` alone cannot tell you which applies: pair it
+//! with [`crate::Receiver::receive_path`] (kept out of this struct
+//! deliberately — see `SessionStats::drain`'s doc for why a
+//! host-dependent fact does not belong in a snapshot `oracle_replay`
+//! checks bit-for-bit) before comparing a p99 across two runs, machines,
+//! or backends.
+//!
 //! # Why a histogram
 //!
 //! Percentiles need a distribution, and the session thread cannot

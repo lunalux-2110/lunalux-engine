@@ -75,6 +75,12 @@ impl Receiver {
     /// difference between a clean 1080p60 and half of it (ADR 0012), so
     /// any measurement that did not record which one it used cannot be
     /// interpreted. `probe live` prints it at session start.
+    ///
+    /// It is also the resolution of every `rx_time` this session's packets
+    /// carry, and therefore of `stats().latency`'s arrival side (M3-04):
+    /// [`ReceivePath::Bpf`] means `rx_time` is anchored once per receive
+    /// batch, not stamped per packet by the kernel — see `crate::latency`'s
+    /// module docs.
     pub fn receive_path(&self) -> Option<ReceivePath> {
         self.receive_path
     }

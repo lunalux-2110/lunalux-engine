@@ -39,7 +39,7 @@ use std::sync::{mpsc, Arc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use lunalux_timebase::TimeBase;
+use lunalux_timebase::{MediaTime, TimeBase};
 use socket2::{Domain, Protocol, Socket, Type};
 
 use crate::error::NetError;
@@ -567,12 +567,25 @@ pub struct RxStatsSnapshot {
     /// incomplete — and a sign `buffer_bytes` is too small for the
     /// stream's MTU.
     pub truncated: u64,
-    /// Datagrams stamped with a post-`recv` clock read because no kernel
-    /// receive timestamp was available (wrong platform, or the control
-    /// message was absent this time). Not a drop — the packet was
-    /// delivered — but the honesty packet-model.md's `rx_time` decision
-    /// asked for: without this counter, a fallback stamp is
-    /// indistinguishable from a kernel one.
+    /// Datagrams whose `rx_time` did not come from a per-packet kernel
+    /// stamp. Not a drop — the packet was delivered — but the honesty
+    /// packet-model.md's `rx_time` decision asked for: without this
+    /// counter, a fallback stamp is indistinguishable from a kernel one.
+    ///
+    /// Meaning depends on [`ReceivePath`], readable from the same
+    /// receiver:
+    ///
+    /// - **Socket path**: counts a post-`recv` clock read taken because no
+    ///   kernel receive timestamp was available for *that* datagram (wrong
+    ///   platform, or the control message was absent this time). An alarm
+    ///   — rising here means the platform's kernel timestamp stopped
+    ///   working mid-run.
+    /// - **BPF path** (M3-04): counts *every* packet, always, because
+    ///   Darwin's BPF has no monotonic-domain timestamp to offer at all
+    ///   (see `crate::bpf`'s module docs). Not an alarm on this path —
+    ///   it is a structural constant equal to `packets` — but kept so a
+    ///   consumer reading this field alone, without knowing which backend
+    ///   produced it, is never told a BPF-anchored stamp is a kernel one.
     pub rx_time_fallbacks: u64,
     /// Datagrams the BPF tap delivered that are not one of the configured
     /// flows, or that could not be unwrapped at all (a fragment, a frame
@@ -1558,20 +1571,51 @@ fn drain_tap(
                 break;
             }
         }
-        for frame in tap.frames() {
-            place_frame(
-                frame,
-                link,
-                tap_index,
-                routes,
-                pool,
-                timebase,
-                queue,
-                stats,
-                verify_udp_checksum,
-            );
+
+        // M3-04: one monotonic read anchors every frame this chunk holds,
+        // measured (10 s at 1080p60 on the bench box, three runs) as
+        // usually exactly one frame (p50) but occasionally tens to a few
+        // hundred (p99 3, worst seen 409, spanning up to ~2.1 ms) — small
+        // next to a frame period, but real and cheap to recover. The last
+        // frame is the one nearest in real time to this read returning, so
+        // it anchors; earlier frames in the same chunk are backdated by
+        // their measured `bh_tstamp` delta from it. That recovers the
+        // kernel's own relative spacing inside the batch without ever
+        // trusting `bh_tstamp`'s wall-clock domain for the absolute value.
+        let anchor = timebase.now();
+        if let Some(last_tstamp_us) = tap.frames().last().map(|f| f.tstamp_us) {
+            for frame in tap.frames() {
+                let rx_time = anchor_rx_time(anchor, frame.tstamp_us, last_tstamp_us);
+                place_frame(
+                    frame,
+                    link,
+                    tap_index,
+                    routes,
+                    pool,
+                    rx_time,
+                    queue,
+                    stats,
+                    verify_udp_checksum,
+                );
+            }
         }
     }
+}
+
+/// Map one frame's kernel `bh_tstamp` (microseconds, wall-clock, honest
+/// only about *relative* spacing) onto the honest monotonic domain, given
+/// `anchor` — `timebase.now()` taken once for the whole read batch — and
+/// `last_tstamp_us`, the batch's most recent frame (nearest in real time to
+/// when the read returned, so it is what `anchor` corresponds to).
+///
+/// Every other frame in the batch is backdated from `anchor` by its
+/// measured delta from the last one: earlier frames get earlier
+/// (never later) `MediaTime` values, in the kernel's own relative order,
+/// and the last frame maps exactly onto `anchor`.
+#[cfg(target_os = "macos")]
+fn anchor_rx_time(anchor: MediaTime, frame_tstamp_us: i64, last_tstamp_us: i64) -> MediaTime {
+    let delta_ns = (frame_tstamp_us - last_tstamp_us) * 1_000;
+    MediaTime(anchor.0 + delta_ns)
 }
 
 /// Turn one captured frame into a delivered [`RxPacket`], or into exactly
@@ -1588,7 +1632,7 @@ fn place_frame(
     tap_index: usize,
     routes: &[BpfRoute],
     pool: &BufferPool,
-    timebase: &dyn TimeBase,
+    rx_time: MediaTime,
     queue: &spsc::Producer<RxPacket>,
     stats: &RxStats,
     verify_udp_checksum: bool,
@@ -1636,13 +1680,16 @@ fn place_frame(
     buf.fill_mut()[..len].copy_from_slice(packet.payload);
     buf.set_len(len);
 
-    // BPF stamps frames from a wall clock (`bh_tstamp` is a `timeval`),
-    // and Darwin has no `BIOCSTSTAMP` to ask for the monotonic domain
-    // packet-model.md ratified — so every packet on this path takes the
-    // fallback stamp, and every one of them says so. A wall-clock stamp
-    // smuggled into a monotonic field would be worse than no stamp.
+    // BPF has no `BIOCSTSTAMP` to ask for a monotonic domain, so `rx_time`
+    // here is never the kernel's own per-packet stamp: it is `timebase`
+    // anchored once per read batch plus `bh_tstamp`'s intra-batch delta
+    // (M3-04, see `drain_tap`). `rx_time_fallbacks` therefore still counts
+    // every BPF packet — it is not the leak alarm it is on the socket
+    // path (where a rising count means the kernel control message went
+    // missing); on this path it is a structural constant equal to
+    // `packets`, kept only so a consumer reading the counter alone, without
+    // knowing which backend produced it, is never lied to.
     stats.rx_time_fallbacks.fetch_add(1, Ordering::Relaxed);
-    let rx_time = timebase.now();
 
     let packet = RxPacket {
         data: buf,
@@ -1822,5 +1869,62 @@ mod tests {
             rx.receive_path() == ReceivePath::SocketBatch,
             cfg!(target_os = "macos")
         );
+    }
+
+    /// M3-04: the last frame in a batch is the anchor's own frame, so it
+    /// must map exactly onto `anchor` — the whole point of choosing the
+    /// last frame rather than the first.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_last_frame_in_a_batch_maps_exactly_onto_the_anchor() {
+        let anchor = MediaTime(1_000_000_000);
+        assert_eq!(anchor_rx_time(anchor, 555_000, 555_000), anchor);
+    }
+
+    /// Earlier frames in the same batch are backdated by their measured
+    /// `bh_tstamp` delta from the last one — recovering the kernel's own
+    /// relative spacing without ever trusting `bh_tstamp`'s absolute,
+    /// wall-clock value.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn earlier_frames_are_backdated_by_their_measured_delta() {
+        let anchor = MediaTime(1_000_000_000);
+        // 42 µs before the last frame in the batch.
+        let rx_time = anchor_rx_time(anchor, 555_000 - 42, 555_000);
+        assert_eq!(rx_time, MediaTime(1_000_000_000 - 42_000));
+    }
+
+    /// A batch of several frames maps to a strictly non-decreasing run of
+    /// `MediaTime`s in the kernel's own order — the property M3-02's
+    /// latency statistic actually needs (relative spacing), recovered even
+    /// though the batch's frames all take the fallback stamp.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_batch_maps_to_a_non_decreasing_run_in_kernel_order() {
+        let anchor = MediaTime(2_000_000_000);
+        let tstamps_us = [100_000i64, 100_001, 100_001, 100_004, 100_010];
+        let last = *tstamps_us.last().unwrap();
+        let mapped: Vec<MediaTime> = tstamps_us
+            .iter()
+            .map(|&t| anchor_rx_time(anchor, t, last))
+            .collect();
+        assert_eq!(mapped.last(), Some(&anchor), "the last frame anchors");
+        assert!(
+            mapped.windows(2).all(|w| w[0].0 <= w[1].0),
+            "kernel order must not be reordered: {mapped:?}"
+        );
+        // Total span matches the kernel's own measured span, converted to
+        // nanoseconds — nothing is lost or invented.
+        assert_eq!(mapped[0].0, anchor.0 - (last - tstamps_us[0]) * 1_000);
+    }
+
+    /// A single-frame batch (the common case, measured p50 at 1080p60) is
+    /// unaffected: its one frame anchors exactly, identical to the old
+    /// per-frame `timebase.now()` behaviour.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_single_frame_batch_is_unaffected() {
+        let anchor = MediaTime(42);
+        assert_eq!(anchor_rx_time(anchor, 9_999, 9_999), anchor);
     }
 }
