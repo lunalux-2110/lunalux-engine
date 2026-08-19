@@ -13,10 +13,12 @@
 //! [`SessionStats::snapshot`].
 
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
+use std::time::Duration;
 
 use lunalux_net::RxStatsSnapshot;
 use st2110_core::reassemble::LossPosition;
 
+use crate::drain::{DrainSnapshot, DrainStats};
 use crate::latency::{LatencyHistogram, LatencySnapshot};
 use crate::rate::{RateEstimate, RateState};
 
@@ -59,6 +61,9 @@ pub struct SessionStats {
     rate: RateMirror,
     /// Arrival→delivery latency, one sample per delivered frame.
     latency: LatencyHistogram,
+    /// What the session thread's drain loop is doing — the instrument that
+    /// makes `rx.drops_queue_full` explicable rather than merely counted.
+    drain: DrainStats,
 }
 
 macro_rules! counter {
@@ -151,6 +156,18 @@ impl SessionStats {
         self.latency.record(ns);
     }
 
+    /// Record one pass of the session thread's drain loop: `busy` spent
+    /// working, after `gap` spent not looking at the source, with `queued`
+    /// packets waiting when it did.
+    pub fn record_drain_pass(&self, gap: Duration, busy: Duration, queued: usize) {
+        self.drain.record_pass(gap, busy, queued);
+    }
+
+    /// Record how long handing one frame to the delivery queue took.
+    pub fn record_frame_handoff(&self, took: Duration) {
+        self.drain.record_frame_handoff(took);
+    }
+
     /// A consistent-enough view for reporting. Counters are read one at a
     /// time, so a snapshot taken mid-packet can show a packet counted in one
     /// place and not yet the other; over any reporting interval that is
@@ -184,6 +201,7 @@ impl SessionStats {
             rx: self.rx.load(),
             rate: self.rate.load(),
             latency: self.latency.snapshot(),
+            drain: self.drain.snapshot(),
         }
     }
 }
@@ -259,6 +277,10 @@ pub struct SessionStatsSnapshot {
     pub rate: RateEstimate,
     /// Arrival→delivery latency percentiles for this session.
     pub latency: LatencySnapshot,
+    /// What the session thread's drain loop did. Read alongside
+    /// `rx.drops_queue_full`: that says packets were lost between the RX
+    /// thread and this one, and these say why.
+    pub drain: DrainSnapshot,
 }
 
 impl SessionStatsSnapshot {

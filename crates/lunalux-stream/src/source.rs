@@ -29,6 +29,19 @@ pub trait PacketSource: Send {
     /// explains the whole path. A source with no network counters of its own
     /// returns `RxStatsSnapshot::default()`.
     fn stats_snapshot(&self) -> RxStatsSnapshot;
+
+    /// Packets waiting to be taken, if this source queues them. The session
+    /// thread samples it to publish a high-water mark, because the depth
+    /// this reaches is the margin left before `drops_queue_full` starts
+    /// counting.
+    ///
+    /// Defaults to 0: a source that hands packets over one at a time from
+    /// somewhere that cannot overflow (a replayed capture) has no depth to
+    /// report, and reporting a fictional one would put a number in
+    /// `DrainSnapshot::queue_depth_max` that means nothing.
+    fn queued(&self) -> usize {
+        0
+    }
 }
 
 impl PacketSource for RxReceiver {
@@ -42,5 +55,9 @@ impl PacketSource for RxReceiver {
 
     fn stats_snapshot(&self) -> RxStatsSnapshot {
         RxReceiver::stats_snapshot(self)
+    }
+
+    fn queued(&self) -> usize {
+        RxReceiver::queued(self)
     }
 }

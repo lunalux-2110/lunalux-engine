@@ -19,7 +19,7 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use lunalux_net::{FlowId, RxPacket};
 use lunalux_timebase::{MediaTime, TimeBase};
@@ -233,7 +233,15 @@ struct Core<S: PacketSource> {
 /// The session thread body. Allocates nothing: every buffer it uses was
 /// allocated before it started.
 fn run<S: PacketSource>(mut core: Core<S>, stop: Arc<AtomicBool>) {
+    // The two clock reads per pass that make `drops_queue_full` explicable
+    // (see [`crate::drain`]). Once per pass, never per packet: ~10 000 a
+    // second against 259 200 packets a second.
+    let mut looked_away = Instant::now();
     while !stop.load(Ordering::Acquire) {
+        let awake = Instant::now();
+        // Sampled before the drain, where the backlog that built up during
+        // the gap is still standing.
+        let queued = core.source.queued();
         let mut received = 0usize;
         while received < DRAIN_BURST {
             match core.source.try_recv() {
@@ -247,6 +255,13 @@ fn run<S: PacketSource>(mut core: Core<S>, stop: Arc<AtomicBool>) {
             // its pixels have been copied into the frame.
         }
         core.publish_source_stats();
+        let finished = Instant::now();
+        core.stats.record_drain_pass(
+            awake.saturating_duration_since(looked_away),
+            finished.saturating_duration_since(awake),
+            queued,
+        );
+        looked_away = finished;
         if received == 0 {
             if !core.source.is_running() {
                 break;
@@ -417,7 +432,14 @@ impl<S: PacketSource> Core<S> {
         let estimate = self.rate.observe(frame.index, frame.rtp_time, arrival);
         self.stats.set_rate(estimate);
 
-        if self.tx.send(frame).dropped_a_frame() {
+        // Timed because frame-model.md's delivery channel is the one lock
+        // on this thread's path, and "the session thread was stuck in the
+        // frame mutex" is a hypothesis a full RX queue is consistent with.
+        // 60 measurements a second, so the instrument costs nothing.
+        let handoff_started = Instant::now();
+        let delivery = self.tx.send(frame);
+        self.stats.record_frame_handoff(handoff_started.elapsed());
+        if delivery.dropped_a_frame() {
             self.stats.frames_dropped_consumer(1);
         }
     }
