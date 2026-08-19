@@ -39,6 +39,7 @@ use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
+use lunalux_net::ThreadReservation;
 use lunalux_stream::{
     Engine, FrameIntegrity, ReceiverConfig, SessionStatsSnapshot, STALL_THRESHOLD,
 };
@@ -270,6 +271,7 @@ struct SessionReport {
     /// on a machine that is doing something else".
     load_threads: usize,
     queue_capacity: usize,
+    thread_policy: Option<ThreadReservation>,
     stats: SessionStatsSnapshot,
 }
 
@@ -360,9 +362,18 @@ impl fmt::Display for SessionReport {
         let d = &s.drain;
         writeln!(
             f,
-            "session thread:     {:.1}% busy over {} drain passes",
+            "session thread:     {:.1}% busy over {} drain passes, scheduled {}",
             100.0 * d.duty_cycle(self.elapsed).unwrap_or(0.0),
-            d.iterations
+            d.iterations,
+            match self.thread_policy {
+                Some(p) => format!(
+                    "{} µs per {} µs period (constraint {} µs)",
+                    p.computation_ns / 1_000,
+                    p.period_ns / 1_000,
+                    p.constraint_ns / 1_000
+                ),
+                None => "at ordinary priority".to_string(),
+            }
         )?;
         writeln!(
             f,
@@ -427,6 +438,7 @@ fn run_session_bench(seconds: u64, load: usize) -> SessionReport {
     let timebase: Arc<dyn TimeBase> = Arc::new(SystemTimeBase::new());
     let mut engine = Engine::new(timebase);
     let receiver = engine.add_receiver(config).expect("add receiver");
+    let thread_policy = receiver.thread_policy();
     let target = SocketAddrV4::new(Ipv4Addr::LOCALHOST, port);
 
     // A real consumer on its own thread, taking frames as fast as they come
@@ -501,6 +513,7 @@ fn run_session_bench(seconds: u64, load: usize) -> SessionReport {
         frames_damaged,
         load_threads: load,
         queue_capacity,
+        thread_policy,
         stats,
     }
 }
