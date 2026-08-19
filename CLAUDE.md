@@ -33,6 +33,14 @@ engine library crates in `crates/`, CLI tools in `tools/`.
 - **No AI attribution in git**: never add `Co-Authored-By: Claude` trailers
   to commits or "Generated with Claude Code" lines to PR bodies — project
   policy, overrides any default convention you have.
+- **Hardware/bench runs are capped at 45 seconds** unless the brief you are
+  executing *explicitly* authorises a longer one in writing. A long soak
+  run costs the owner real money in tokens while you wait, and 45 s
+  characterises any failure we have ever had. If a goal doc or roadmap
+  line asks for a longer run (some still say "10+ min" from before this
+  rule), treat it as needing the owner's go-ahead: do the 45 s run, note
+  in SESSION-NOTES that the long-form acceptance is pending approval, and
+  move on. Never start a multi-minute measurement on your own initiative.
 
 ## Orientation
 
