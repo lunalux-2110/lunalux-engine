@@ -13,6 +13,14 @@
 //!   bug. On GitHub Actions that means the multicast tests exercise the
 //!   real join path on the macOS runner and skip on the Ubuntu one; the
 //!   unicast tests below cover the pipeline on both.
+//!
+//! Every receiver here is pinned to [`ReceivePathPreference::Socket`]
+//! (M3-04). This file predates the BPF backend (M2-09) and its exact
+//! `rx_time` arithmetic — one `now()` per datagram — is a socket-path
+//! claim; on a host with the `access_bpf` grant, naming a real interface
+//! (the multicast tests do, to join on it) would otherwise let `Auto`
+//! silently pick BPF, whose `rx_time` is batch-anchored, not per-packet.
+//! `bpf_rx.rs` is where that path's own contract is tested.
 
 use std::net::{Ipv4Addr, SocketAddrV4, UdpSocket};
 use std::sync::atomic::{AtomicI64, Ordering};
@@ -20,8 +28,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use lunalux_net::{
-    list_interfaces, spawn_rx, BufferPool, FlowId, Interface, InterfaceSelector, RxPacket,
-    RxReceiver, RxSocket, RxSocketConfig, RxStatsSnapshot,
+    list_interfaces, spawn_rx_with, BufferPool, FlowId, Interface, InterfaceSelector,
+    ReceivePathPreference, RxConfig, RxPacket, RxReceiver, RxSocket, RxSocketConfig,
+    RxStatsSnapshot,
 };
 use lunalux_timebase::{ClockQuality, ClockState, MediaTime, SystemTimeBase, TimeBase};
 
@@ -77,7 +86,13 @@ fn unicast_rx(
     )))
     .expect("bind loopback unicast socket");
     let addr = socket.local_addr();
-    let rx = spawn_rx(vec![socket], pool.clone(), timebase, queue_capacity).expect("spawn rx");
+    let rx = spawn_rx_with(
+        vec![socket],
+        pool.clone(),
+        timebase,
+        &RxConfig::new(queue_capacity).with_path(ReceivePathPreference::Socket),
+    )
+    .expect("spawn rx");
     (rx, addr)
 }
 
@@ -226,7 +241,13 @@ fn labels_packets_with_their_flow() {
     let addrs: Vec<SocketAddrV4> = sockets.iter().map(|s| s.local_addr()).collect();
     assert_ne!(addrs[0].port(), addrs[1].port());
 
-    let rx = spawn_rx(sockets, pool.clone(), timebase, 64).expect("spawn rx");
+    let rx = spawn_rx_with(
+        sockets,
+        pool.clone(),
+        timebase,
+        &RxConfig::new(64).with_path(ReceivePathPreference::Socket),
+    )
+    .expect("spawn rx");
     send_datagrams(addrs[1], 3, 32);
     send_datagrams(addrs[0], 2, 32);
     let snap = wait_for_received(&rx, 5);
@@ -485,7 +506,13 @@ fn multicast_asm_join_receives_on_loopback() {
 
     let pool = BufferPool::new(128, 1500).unwrap();
     let clock = MockTimeBase::new(STEP_NS);
-    let rx = spawn_rx(vec![socket], pool.clone(), clock.clone(), 128).expect("spawn rx");
+    let rx = spawn_rx_with(
+        vec![socket],
+        pool.clone(),
+        clock.clone(),
+        &RxConfig::new(128).with_path(ReceivePathPreference::Socket),
+    )
+    .expect("spawn rx");
 
     let sender = multicast_sender(lo_addr);
     let payload = vec![0x2110u32.to_be_bytes()[3]; LEN];
@@ -554,7 +581,13 @@ fn multicast_ssm_join_receives_from_the_named_source() {
 
     let pool = BufferPool::new(64, 1500).unwrap();
     let timebase: Arc<dyn TimeBase> = Arc::new(SystemTimeBase::new());
-    let rx = spawn_rx(vec![socket], pool.clone(), timebase, 64).expect("spawn rx");
+    let rx = spawn_rx_with(
+        vec![socket],
+        pool.clone(),
+        timebase,
+        &RxConfig::new(64).with_path(ReceivePathPreference::Socket),
+    )
+    .expect("spawn rx");
 
     let sender = multicast_sender(lo_addr);
     // Bind the sender to the loopback address so the source address the
