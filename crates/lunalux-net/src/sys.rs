@@ -717,16 +717,17 @@ mod darwin_batch {
 // RX thread scheduling
 // =====================================================================
 
-/// The real-time reservation actually in force on an RX thread.
+/// The real-time reservation actually in force on a thread.
 ///
 /// Reported rather than assumed, because ADR 0009 measured that
 /// `KERN_SUCCESS` does not mean "what you asked for": the kernel silently
 /// raises `computation` to `constraint / 2` when a request is below that.
-/// [`RxReceiver::thread_policy`](crate::RxReceiver::thread_policy) returns
+/// [`reserve_realtime`] and
+/// [`RxReceiver::thread_policy`](crate::RxReceiver::thread_policy) return
 /// `None` when the thread runs at ordinary priority — because the platform
 /// has no such band, or because the kernel refused.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct RxThreadPolicy {
+pub struct ThreadReservation {
     /// How often the reservation assumes the thread wants CPU.
     pub period_ns: u64,
     /// CPU time reserved within each period.
@@ -771,7 +772,7 @@ pub struct RxThreadPolicy {
 /// Best-effort: a refusal leaves the thread at its default priority, which
 /// is the M2-01 behaviour and still correct, just more easily starved.
 #[cfg(target_os = "macos")]
-pub(crate) fn elevate_receive_thread() -> Option<RxThreadPolicy> {
+pub(crate) fn elevate_receive_thread() -> Option<ThreadReservation> {
     /// How often the reservation assumes the RX thread wants CPU. At
     /// 1080p60 it is woken roughly every 27 µs by arriving bursts, so a
     /// 500 µs period is many wakeups long — deliberately: the reservation
@@ -780,12 +781,43 @@ pub(crate) fn elevate_receive_thread() -> Option<RxThreadPolicy> {
     const PERIOD_NS: u64 = 500_000;
     /// The measured duty cycle at full rate, with headroom.
     const COMPUTATION_NS: u64 = 150_000;
-    /// ADR 0009's rule, stated as arithmetic so it cannot drift.
-    const CONSTRAINT_NS: u64 = COMPUTATION_NS * 2;
 
-    let period = darwin::ns_to_ticks(PERIOD_NS);
-    let computation = darwin::ns_to_ticks(COMPUTATION_NS);
-    let constraint = darwin::ns_to_ticks(CONSTRAINT_NS);
+    reserve_realtime(PERIOD_NS, COMPUTATION_NS)
+}
+
+/// Ask for a real-time reservation for the **calling** thread: `computation`
+/// nanoseconds of CPU in every `period`, on the Mach time-constraint policy.
+///
+/// M2-06 established this as the lever that keeps a receive thread running
+/// on a busy machine, and M2-10 as the one that keeps the session thread
+/// behind it running too. Every rule the two ADRs attach to it lives here so
+/// that a caller cannot get it wrong:
+///
+/// - **`constraint = 2 x computation`** (ADR 0009), computed here rather
+///   than passed in: research/02 measured that the kernel silently raises
+///   `computation` to `constraint / 2`, so the natural-looking
+///   `constraint = period` quietly buys a much larger reservation than
+///   intended.
+/// - **The readback** (ADR 0011): what comes back is what
+///   `thread_policy_get` says is in force, never the request.
+///   `KERN_SUCCESS` does not mean "what you asked for", and a caller that
+///   logs its request has logged a wish.
+/// - **The honesty rule** (ADR 0009 clause 2): the scheduler hard-demotes a
+///   real-time thread that never blocks within a period. Only elevate a
+///   thread that genuinely sleeps or blocks in every period, and size
+///   `computation` from a measured duty cycle rather than from hope —
+///   admission control reserves what is declared.
+///
+/// Returns `None` if the platform has no such band or the kernel refused,
+/// which is not an error: the thread keeps running at ordinary priority.
+#[cfg(target_os = "macos")]
+pub fn reserve_realtime(period_ns: u64, computation_ns: u64) -> Option<ThreadReservation> {
+    // ADR 0009's rule, stated as arithmetic so it cannot drift.
+    let constraint_ns = computation_ns * 2;
+
+    let period = darwin::ns_to_ticks(period_ns);
+    let computation = darwin::ns_to_ticks(computation_ns);
+    let constraint = darwin::ns_to_ticks(constraint_ns);
 
     let mut policy = libc::thread_time_constraint_policy {
         period,
@@ -816,12 +848,12 @@ pub(crate) fn elevate_receive_thread() -> Option<RxThreadPolicy> {
 
     // ADR 0009: `KERN_SUCCESS` does not mean "what you asked for". Report
     // what is actually in force, never the request.
-    read_receive_thread_policy()
+    read_thread_reservation()
 }
 
 /// Read back the reservation actually in force on the calling thread.
 #[cfg(target_os = "macos")]
-fn read_receive_thread_policy() -> Option<RxThreadPolicy> {
+fn read_thread_reservation() -> Option<ThreadReservation> {
     let mut policy = libc::thread_time_constraint_policy {
         period: 0,
         computation: 0,
@@ -849,7 +881,7 @@ fn read_receive_thread_policy() -> Option<RxThreadPolicy> {
     if rc != 0 || get_default != 0 {
         return None;
     }
-    Some(RxThreadPolicy {
+    Some(ThreadReservation {
         period_ns: darwin::ticks_to_ns(policy.period as u64),
         computation_ns: darwin::ticks_to_ns(policy.computation as u64),
         constraint_ns: darwin::ticks_to_ns(policy.constraint as u64),
@@ -859,6 +891,13 @@ fn read_receive_thread_policy() -> Option<RxThreadPolicy> {
 /// Nothing to ask for: no platform this crate targets besides Darwin has an
 /// unprivileged real-time band worth reaching for from a library.
 #[cfg(not(target_os = "macos"))]
-pub(crate) fn elevate_receive_thread() -> Option<RxThreadPolicy> {
+pub(crate) fn elevate_receive_thread() -> Option<ThreadReservation> {
+    None
+}
+
+/// See the Darwin implementation. Elsewhere this is a no-op that says so,
+/// so a caller needs no `cfg` of its own.
+#[cfg(not(target_os = "macos"))]
+pub fn reserve_realtime(_period_ns: u64, _computation_ns: u64) -> Option<ThreadReservation> {
     None
 }
