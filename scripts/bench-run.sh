@@ -76,17 +76,40 @@ done <<< "$INFO"
 echo "  Format the box is sending: $FMT  (expect ~$(printf "%'d" "$EXPECTED") packets/second)"
 
 # --- is video actually flowing? -------------------------------------------
-A=$(netstat -I "$IFACE" -b 2>/dev/null | awk 'NR==2{print $5}')
-sleep 3
-B=$(netstat -I "$IFACE" -b 2>/dev/null | awk 'NR==2{print $5}')
-ARRIVING=$(( (B - A) / 3 ))
-if [ "$ARRIVING" -lt 1000 ]; then
-    echo "✗ No video arriving on $IFACE (only $ARRIVING packets/second)."
-    echo "  Turn on the test pattern generator and make sure it is plugged"
-    echo "  into the $CH input, then run this again."
+# NOTE: this MUST join the multicast group first. A NIC hardware-filters
+# multicast traffic nobody has joined, so an interface counter read without
+# a join shows ~0 even while the stream is arriving perfectly.
+ARRIVING=$(python3 - "$OUT/stream.sdp" "$IFACE" <<"PYEOF"
+import re, socket, struct, sys, time
+sdp = open(sys.argv[1]).read()
+grp = re.search(r"c=IN IP4 ([\d.]+)", sdp).group(1)
+port = int(re.search(r"m=video (\d+)", sdp).group(1))
+# local address on the bench interface
+import subprocess
+local = subprocess.run(["ipconfig", "getifaddr", sys.argv[2]],
+                       capture_output=True, text=True).stdout.strip() or "0.0.0.0"
+s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+s.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4 << 20)
+s.bind(("", port))
+s.setsockopt(socket.IPPROTO_IP, socket.IP_ADD_MEMBERSHIP,
+             struct.pack("4s4s", socket.inet_aton(grp), socket.inet_aton(local)))
+s.settimeout(2)
+n, t0 = 0, time.time()
+try:
+    while time.time() - t0 < 2.0:
+        s.recv(2000); n += 1
+except socket.timeout:
+    pass
+print(int(n / 2))
+PYEOF
+)
+if [ "${ARRIVING:-0}" -lt 1000 ]; then
+    echo "✗ No video arriving (only ${ARRIVING:-0} packets/second on the stream's"
+    echo "  multicast group). Check that the generator is on and feeding $CH."
     exit 1
 fi
-echo "  Arriving on the wire: $(printf "%'d" "$ARRIVING") packets/second"
+echo "  Arriving on the group: $(printf "%'d" "$ARRIVING")+ packets/second (sampled)"
 
 # --- measure --------------------------------------------------------------
 echo
@@ -96,7 +119,7 @@ snap() { netstat -s -p udp > "$OUT/$1.udp.txt"; netstat -s -p ip > "$OUT/$1.ip.t
          netstat -I "$IFACE" -b > "$OUT/$1.if.txt"; }
 { sysctl net.link.generic.system 2>/dev/null; sw_vers; date; } > "$OUT/env.txt"
 snap before
-target/release/lunalux-probe live "$OUT/stream.sdp" --json --interval 5 \
+target/release/lunalux-probe live "$OUT/stream.sdp" --iface "$IFACE" --json --interval 5 \
     --duration "$SECS" > "$OUT/run.jsonl" 2> "$OUT/run.stderr.log"
 snap after
 
@@ -131,7 +154,11 @@ print("  frames completed    : %s of %s" % (f"{d['frames_completed']:,}", f"{d['
 print("  kernel socket drops : %s   (0 = our receive code kept up)" % f"{sock_drop:,}")
 print("  IP layer saw        : %s packets during the run" % f"{ip_delta:,}")
 print()
-if pct < 1.0:
+if total == 0:
+    print("✗ MEASUREMENT FAILED — we received no packets at all.")
+    print("  The stream is on the wire but our receiver saw none of it.")
+    print("  Usually means the wrong network interface. See run.stderr.log.")
+elif pct < 1.0:
     print("✓ CLEAN. This format works end to end on this Mac.")
 elif sock_drop > 0:
     print("✗ Loss in OUR socket buffer — the receive code could not keep up.")
