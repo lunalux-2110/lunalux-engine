@@ -31,6 +31,7 @@ use st2110_core::scanline::Depacketizer;
 use st2110_core::srd::{self, SrdSegment};
 
 use crate::config::ReceiverConfig;
+use crate::drain::DrainSnapshot;
 use crate::error::StreamError;
 use crate::frame::{FrameBuf, FrameIntegrity, FramePool, VideoFrame};
 use crate::queue::{self, FrameReceiver, FrameSender};
@@ -203,6 +204,13 @@ impl ReceiverSession {
     /// Counters as of now.
     pub fn stats(&self) -> SessionStatsSnapshot {
         self.stats.snapshot()
+    }
+
+    /// What this session's thread has been doing between packets — the
+    /// instrument that makes a full RX queue explicable. See
+    /// [`SessionStats::drain`].
+    pub fn drain(&self) -> DrainSnapshot {
+        self.stats.drain()
     }
 
     /// The live counters, shareable with a monitoring thread. They outlive

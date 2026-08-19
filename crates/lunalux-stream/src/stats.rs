@@ -168,6 +168,21 @@ impl SessionStats {
         self.drain.record_frame_handoff(took);
     }
 
+    /// What the session thread's drain loop has been doing.
+    ///
+    /// Deliberately **not** part of [`SessionStatsSnapshot`]. That snapshot
+    /// is a function of the stream: replay the same capture through the
+    /// same code and every field comes back identical, which is what lets
+    /// `oracle_replay` assert whole snapshots against golden values. These
+    /// figures are a function of the *machine* — how long this thread went
+    /// unscheduled, how long a mutex was held — and folding a wall clock
+    /// into a golden vector would end that property for good. Read it
+    /// alongside `rx.drops_queue_full`: that says packets were lost between
+    /// the RX thread and this one, this says why.
+    pub fn drain(&self) -> DrainSnapshot {
+        self.drain.snapshot()
+    }
+
     /// A consistent-enough view for reporting. Counters are read one at a
     /// time, so a snapshot taken mid-packet can show a packet counted in one
     /// place and not yet the other; over any reporting interval that is
@@ -201,7 +216,6 @@ impl SessionStats {
             rx: self.rx.load(),
             rate: self.rate.load(),
             latency: self.latency.snapshot(),
-            drain: self.drain.snapshot(),
         }
     }
 }
@@ -277,10 +291,6 @@ pub struct SessionStatsSnapshot {
     pub rate: RateEstimate,
     /// Arrival→delivery latency percentiles for this session.
     pub latency: LatencySnapshot,
-    /// What the session thread's drain loop did. Read alongside
-    /// `rx.drops_queue_full`: that says packets were lost between the RX
-    /// thread and this one, and these say why.
-    pub drain: DrainSnapshot,
 }
 
 impl SessionStatsSnapshot {

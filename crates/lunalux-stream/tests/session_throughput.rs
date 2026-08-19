@@ -41,7 +41,7 @@ use std::time::{Duration, Instant};
 
 use lunalux_net::ThreadReservation;
 use lunalux_stream::{
-    Engine, FrameIntegrity, ReceiverConfig, SessionStatsSnapshot, STALL_THRESHOLD,
+    DrainSnapshot, Engine, FrameIntegrity, ReceiverConfig, SessionStatsSnapshot, STALL_THRESHOLD,
 };
 use lunalux_timebase::{SystemTimeBase, TimeBase};
 use st2110_core::rtp::{RtpHeader, MAX_CSRC};
@@ -273,6 +273,10 @@ struct SessionReport {
     queue_capacity: usize,
     thread_policy: Option<ThreadReservation>,
     stats: SessionStatsSnapshot,
+    /// Kept beside `stats` rather than inside it: what the session thread
+    /// did with its time is a fact about this machine, not about the
+    /// stream, and `SessionStatsSnapshot` stays a function of the stream.
+    drain: DrainSnapshot,
 }
 
 impl SessionReport {
@@ -359,7 +363,7 @@ impl fmt::Display for SessionReport {
             self.expected_frames()
         )?;
         writeln!(f, "sequence resyncs:   {}", s.sequence_resyncs)?;
-        let d = &s.drain;
+        let d = &self.drain;
         writeln!(
             f,
             "session thread:     {:.1}% busy over {} drain passes, scheduled {}",
@@ -439,6 +443,13 @@ fn run_session_bench(seconds: u64, load: usize) -> SessionReport {
     let mut engine = Engine::new(timebase);
     let receiver = engine.add_receiver(config).expect("add receiver");
     let thread_policy = receiver.thread_policy();
+    // Taken before the `Receiver` is consumed for its frame queue, and
+    // outlives the session, so the drain figures survive teardown exactly
+    // as the counters do.
+    let session_stats = engine
+        .session(receiver.id())
+        .expect("the session just started")
+        .stats_handle();
     let target = SocketAddrV4::new(Ipv4Addr::LOCALHOST, port);
 
     // A real consumer on its own thread, taking frames as fast as they come
@@ -515,6 +526,7 @@ fn run_session_bench(seconds: u64, load: usize) -> SessionReport {
         queue_capacity,
         thread_policy,
         stats,
+        drain: session_stats.drain(),
     }
 }
 
@@ -573,7 +585,7 @@ fn assert_nothing_was_lost(report: &SessionReport) {
         panic!("this measures nothing in a debug build — rerun with --release:\n{report}");
     }
     assert!(
-        report.stats.drain.iterations > 0,
+        report.drain.iterations > 0,
         "the session thread never ran at all:\n{report}"
     );
     assert!(
@@ -632,7 +644,7 @@ fn assert_nothing_was_lost(report: &SessionReport) {
 fn the_drain_instrument_reports_what_the_session_thread_did() {
     let report = run_session_bench(2, 0);
     println!("{report}");
-    let d = &report.stats.drain;
+    let d = &report.drain;
     assert!(d.iterations > 0, "no drain passes recorded:\n{report}");
     assert!(d.busy_ns > 0, "no busy time recorded:\n{report}");
     assert!(

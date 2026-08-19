@@ -15,6 +15,7 @@ use lunalux_net::{
 use lunalux_timebase::TimeBase;
 
 use crate::config::ReceiverConfig;
+use crate::drain::DrainSnapshot;
 use crate::error::StreamError;
 use crate::queue::FrameReceiver;
 use crate::session::{ReceiverSession, SessionId};
@@ -57,6 +58,12 @@ impl Receiver {
     /// Counters as of now. Keeps working after the session is torn down.
     pub fn stats(&self) -> SessionStatsSnapshot {
         self.stats.snapshot()
+    }
+
+    /// What this session's thread has been doing between packets, per
+    /// [`SessionStats::drain`]. Also keeps working after teardown.
+    pub fn drain(&self) -> DrainSnapshot {
+        self.stats.drain()
     }
 
     /// Which receive backend this session's packets are arriving over, or
