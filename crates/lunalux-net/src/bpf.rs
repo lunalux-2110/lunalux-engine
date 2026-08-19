@@ -347,10 +347,10 @@ impl<'a> Iterator for FrameIter<'a> {
     fn next(&mut self) -> Option<CapturedFrame<'a>> {
         loop {
             let remaining = self.chunk.len().checked_sub(self.offset)?;
-            if remaining < BPF_HDR_LEN {
+            if remaining < BPF_HDR_MIN_LEN {
                 return None;
             }
-            let header = &self.chunk[self.offset..self.offset + BPF_HDR_LEN];
+            let header = &self.chunk[self.offset..self.offset + BPF_HDR_MIN_LEN];
             // Little-endian reads: this is our own kernel's memory, and
             // the fields are host-order. `bh_hdrlen` is authoritative over
             // `size_of::<bpf_hdr>()` — it includes the kernel's own
@@ -365,7 +365,7 @@ impl<'a> Iterator for FrameIter<'a> {
             // A header that does not describe a frame inside this chunk
             // means the chunk is not what we think it is; stopping is the
             // only safe move.
-            if hdrlen < BPF_HDR_LEN {
+            if hdrlen < BPF_HDR_MIN_LEN {
                 return None;
             }
             let start = self.offset.checked_add(hdrlen)?;
@@ -510,9 +510,25 @@ const BIOCIMMEDIATE: libc::c_ulong = iow(b'B', 112, std::mem::size_of::<libc::c_
 #[cfg(test)]
 const BIOCSSEESENT: libc::c_ulong = iow(b'B', 119, std::mem::size_of::<libc::c_uint>());
 
-/// `struct bpf_hdr` — `<net/bpf.h>`. On LP64 Darwin `bh_tstamp` is a
-/// `struct timeval32` (two `int32_t`), so the struct is 8 + 4 + 4 + 2
-/// bytes, padded to 20.
+/// The fields of `struct bpf_hdr` — `<net/bpf.h>` — as bytes: on LP64
+/// Darwin `bh_tstamp` is a `struct timeval32` (two `int32_t`), then
+/// `bh_caplen` (4), `bh_datalen` (4) and `bh_hdrlen` (2). Eighteen.
+///
+/// **Not** `size_of::<bpf_hdr>()`, and the difference is the whole reason
+/// this constant is named "min". Each frame's real header length is
+/// `bh_hdrlen`, which BSD computes so that the *network-layer* header
+/// ends up word-aligned:
+///
+/// ```text
+/// bif_hdrlen = BPF_WORDALIGN(link_hdr_len + 18) - link_hdr_len
+/// ```
+///
+/// which is **18** for Ethernet (`BPF_WORDALIGN(32) - 14`) and **20** for
+/// `DLT_NULL` (`BPF_WORDALIGN(22) - 4`). Measured on this bench, M2-09,
+/// after a first cut that treated 20 as a floor and therefore silently
+/// discarded every Ethernet frame while working perfectly on loopback —
+/// the exact shape of bug the "must never pass by receiving nothing" rule
+/// in these tests exists to catch.
 ///
 /// The timestamp is deliberately **not read**: it is a wall-clock
 /// `timeval`, and packet-model.md's ratified `rx_time` source is the
@@ -521,7 +537,7 @@ const BIOCSSEESENT: libc::c_ulong = iow(b'B', 119, std::mem::size_of::<libc::c_u
 /// timebase after the read and counts every one of those in
 /// `rx_time_fallbacks` — honest, and never a wall-clock stamp smuggled
 /// into a monotonic field.
-const BPF_HDR_LEN: usize = 20;
+const BPF_HDR_MIN_LEN: usize = 18;
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
@@ -912,16 +928,79 @@ mod tests {
     use crate::link::{unwrap_frame, AF_INET};
 
     /// The one number in this module that cannot be derived at runtime:
-    /// `bh_hdrlen` tells us the real header length per frame, but the
-    /// iterator needs a minimum before it can read `bh_hdrlen` at all.
+    /// the iterator needs a minimum header size before it can read
+    /// `bh_hdrlen`, which is the real, per-link-type answer.
     #[test]
     fn the_bpf_header_minimum_matches_the_darwin_layout() {
-        // timeval32 (8) + caplen (4) + datalen (4) + hdrlen (2) → 18,
-        // padded to the struct's 4-byte alignment.
-        assert_eq!(BPF_HDR_LEN, 20);
+        // timeval32 (8) + caplen (4) + datalen (4) + hdrlen (2).
+        assert_eq!(BPF_HDR_MIN_LEN, 18);
+        // And the minimum really is a minimum: BSD word-aligns the
+        // *payload*, so Ethernet's `bh_hdrlen` is 18 and DLT_NULL's is 20.
+        // Treating 20 as the floor discards every Ethernet frame.
+        let bif_hdrlen = |link: usize| word_align(link + BPF_HDR_MIN_LEN) - link;
+        assert_eq!(bif_hdrlen(14), 18, "Ethernet");
+        assert_eq!(bif_hdrlen(4), 20, "DLT_NULL");
+        assert!(bif_hdrlen(14) >= BPF_HDR_MIN_LEN);
+        assert!(bif_hdrlen(4) >= BPF_HDR_MIN_LEN);
+
         assert_eq!(word_align(18), 20);
         assert_eq!(word_align(20), 20);
         assert_eq!(word_align(21), 24);
+    }
+
+    /// A chunk of two frames with an Ethernet-shaped `bh_hdrlen` of 18
+    /// walks correctly. This is the regression guard for the bug above:
+    /// it is expressible without a NIC, and without it only the bench
+    /// would have noticed.
+    #[test]
+    fn the_frame_walk_handles_both_header_lengths() {
+        for hdrlen in [18usize, 20] {
+            let payload: Vec<u8> = (0..60u8).collect();
+            let mut chunk = Vec::new();
+            for _ in 0..2 {
+                let start = chunk.len();
+                chunk.resize(start + hdrlen, 0);
+                chunk[start + 8..start + 12].copy_from_slice(&(payload.len() as u32).to_ne_bytes());
+                chunk[start + 12..start + 16]
+                    .copy_from_slice(&(payload.len() as u32).to_ne_bytes());
+                chunk[start + 16..start + 18].copy_from_slice(&(hdrlen as u16).to_ne_bytes());
+                chunk.extend_from_slice(&payload);
+                chunk.resize(word_align(chunk.len()), 0);
+            }
+
+            let frames: Vec<_> = FrameIter {
+                chunk: &chunk,
+                offset: 0,
+            }
+            .collect();
+            assert_eq!(frames.len(), 2, "bh_hdrlen {hdrlen}");
+            for frame in frames {
+                assert_eq!(frame.bytes, &payload[..], "bh_hdrlen {hdrlen}");
+                assert!(!frame.clipped());
+            }
+        }
+    }
+
+    /// A frame the snaplen clipped reports its true wire length, which is
+    /// what makes truncation exact rather than a guess.
+    #[test]
+    fn a_clipped_frame_reports_its_wire_length() {
+        let hdrlen = 18usize;
+        let mut chunk = vec![0u8; hdrlen];
+        chunk[8..12].copy_from_slice(&40u32.to_ne_bytes()); // caplen
+        chunk[12..16].copy_from_slice(&1500u32.to_ne_bytes()); // datalen
+        chunk[16..18].copy_from_slice(&(hdrlen as u16).to_ne_bytes());
+        chunk.extend_from_slice(&[0xAB; 40]);
+
+        let frame = FrameIter {
+            chunk: &chunk,
+            offset: 0,
+        }
+        .next()
+        .expect("one frame");
+        assert_eq!(frame.bytes.len(), 40);
+        assert_eq!(frame.wire_len, 1500);
+        assert!(frame.clipped());
     }
 
     /// The `_IOC` arithmetic, checked against the numbers `<net/bpf.h>`

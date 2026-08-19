@@ -59,12 +59,76 @@ for s in video:
 PYEOF
 
 echo
+# NOTE: this MUST join the multicast group before counting. A NIC
+# hardware-filters multicast nobody has joined, so an interface counter read
+# without a join shows ~0 even while the stream is arriving perfectly
+# (research/04, "two tooling bugs this exposed"). bench-run.sh was fixed for
+# this; this script was not, and it cost an M2-09 bench session by reporting
+# "NO VIDEO ARRIVING" for a stream that was arriving at full wire rate.
 echo "Measuring actual traffic on $IFACE for 3 seconds..."
-A=$(netstat -I "$IFACE" -b 2>/dev/null | awk 'NR==2{print $5}')
-sleep 3
-B=$(netstat -I "$IFACE" -b 2>/dev/null | awk 'NR==2{print $5}')
-RATE=$(( (B - A) / 3 ))
-echo "  $IFACE is receiving ~$RATE packets/second"
+RATE=$(python3 - "$API" "$IFACE" <<"PYARRIVE"
+import json, re, socket, struct, subprocess, sys, time
+
+api, iface = sys.argv[1], sys.argv[2]
+
+def curl(*args):
+    return subprocess.run(["curl", "-s", "-m", "5", *args],
+                          capture_output=True, text=True).stdout
+
+def fail():
+    print(0)
+    sys.exit(0)
+
+# Listen for the first sender the box says is actually transmitting.
+try:
+    senders = json.loads(curl(api + "/x-nmos/node/v1.3/senders"))
+except Exception:
+    fail()
+
+group = port = None
+for sender in senders:
+    active = curl(api + "/x-nmos/connection/v1.1/single/senders/%s/active" % sender["id"])
+    try:
+        if not json.loads(active).get("master_enable", False):
+            continue
+    except Exception:
+        continue
+    sdp = curl(api + "/x-nmos/connection/v1.1/single/senders/%s/transportfile" % sender["id"])
+    addr = re.search(r"c=IN IP4 ([0-9.]+)", sdp)
+    media = re.search(r"m=video ([0-9]+)", sdp)
+    if addr and media:
+        group, port = addr.group(1), int(media.group(1))
+        break
+if group is None:
+    fail()
+
+local = subprocess.run(["ipconfig", "getifaddr", iface],
+                       capture_output=True, text=True).stdout.strip()
+if not local:
+    fail()
+
+sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4 << 20)
+sock.bind(("", port))
+sock.setsockopt(socket.IPPROTO_IP, socket.IP_ADD_MEMBERSHIP,
+                struct.pack("4s4s", socket.inet_aton(group), socket.inet_aton(local)))
+sock.settimeout(2)
+seen, started = 0, time.time()
+try:
+    while time.time() - started < 3.0:
+        sock.recv(2000)
+        seen += 1
+except socket.timeout:
+    pass
+print(int(seen / 3))
+PYARRIVE
+)
+RATE=${RATE:-0}
+echo "  $IFACE is receiving ~$RATE packets/second on the sender's group"
+echo "  (sampled through a plain UDP socket, which at 1080p60 reads about half"
+echo "   the wire — that is the ceiling research/04 measured, not a fault. This"
+echo "   only has to prove video is arriving.)"
 echo
 if [ "$RATE" -lt 1000 ]; then
     echo "✗ NO VIDEO ARRIVING."
@@ -73,6 +137,8 @@ if [ "$RATE" -lt 1000 ]; then
     echo "  cable is not plugged into the SDI IN of the channel listed above."
     echo "  Fix that, then run this check again."
 else
-    echo "✓ Video is flowing. Expected: 720p60 ~113,000/s, 1080p60 ~255,000/s."
+    echo "✓ Video is flowing. Expected through a socket: 720p60 ~113,000/s,"
+    echo "  1080p60 ~125,000/s (half the wire). LunaLux itself receives the"
+    echo "  full rate over the BPF path — see ADR 0012."
     echo "  Ready to run:  bash scripts/bench-run.sh"
 fi
