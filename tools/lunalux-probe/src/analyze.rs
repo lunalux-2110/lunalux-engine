@@ -9,7 +9,7 @@
 //! build even for pcaps that turn out not to carry 2110-20 at all.
 
 use crate::pcap::{PcapError, PcapReader};
-use crate::unwrap::unwrap_ethernet;
+use lunalux_net::unwrap_ethernet;
 use st2110_core::rtp::{self, RtpHeader};
 use std::collections::BTreeMap;
 use std::net::Ipv4Addr;
@@ -54,7 +54,7 @@ pub struct Analysis<'a> {
 }
 
 /// pcap `network` (data-link type) value for Ethernet — the only link type
-/// [`crate::unwrap::unwrap_ethernet`] understands.
+/// [`lunalux_net::unwrap_ethernet`] understands.
 const LINKTYPE_ETHERNET: u32 = 1;
 
 #[derive(Debug, Error)]

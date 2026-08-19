@@ -95,7 +95,7 @@ pub struct PcapReader<'a> {
     nanos: bool,
     /// Data-link type (`network` field of the global header). `1` is
     /// Ethernet — the only value this module's caller
-    /// ([`crate::unwrap::unwrap_ethernet`]) understands.
+    /// ([`lunalux_net::unwrap_ethernet`]) understands.
     pub network: u32,
     /// Once set, iteration is over (fused): further calls to `next` return
     /// `None` even if bytes remain, so a caught error is reported exactly

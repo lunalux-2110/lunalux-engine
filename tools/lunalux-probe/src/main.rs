@@ -12,7 +12,6 @@ mod cmd_stats;
 mod json;
 mod pcap;
 mod png_writer;
-mod unwrap;
 
 use clap::{Parser, Subcommand};
 use std::net::Ipv4Addr;

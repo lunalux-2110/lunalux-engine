@@ -66,6 +66,16 @@ pub fn run(opts: LiveOptions) -> Result<bool, String> {
         receiver.name(),
         receiver.id()
     );
+    // Which backend the packets are coming over, printed before the first
+    // stats line so it lands in every artifact. On Darwin this is the
+    // difference between a clean 1080p60 and half of it (ADR 0012), and a
+    // bench run that did not record it cannot be interpreted afterwards.
+    if let Some(path) = receiver.receive_path() {
+        eprintln!("probe live: receive path: {path}");
+    }
+    if let Some(note) = receiver.receive_path_note() {
+        eprintln!("probe live: {note}");
+    }
 
     let start = Instant::now();
     let stats_interval = Duration::from_secs_f64(opts.interval_secs.max(0.01));
@@ -215,8 +225,15 @@ fn maybe_write_png(opts: &LiveOptions, frame: &VideoFrame) -> Result<(), String>
 ///   one frame in flight when the session stops is flushed damaged rather
 ///   than dropped silently; that is `probe live` (or any receiver) ending,
 ///   not the stream misbehaving.
+///
+/// Included on purpose: `rx.drops_bpf_kernel`. Those frames died in the
+/// tap's kernel buffer before the RX thread could read them, so they are
+/// outside `rx.drops()` — but they are still loss the receiver is
+/// responsible for (the reader did not keep up), and a run with a
+/// non-zero count is not a clean run.
 fn has_unexplained_drops(s: &SessionStatsSnapshot) -> bool {
     s.rx.drops() > 0
+        || s.rx.drops_bpf_kernel > 0
         || s.packets_lost > 0
         || s.frames_damaged > 0
         || s.frames_dropped_no_buffer > 0
@@ -239,7 +256,7 @@ fn render_text(elapsed: Duration, name: &str, s: &SessionStatsSnapshot) -> Strin
     format!(
         "[{:>8.2}s] {name}: frames {} ok / {} damaged / {} at_teardown / {} dropped (consumer {}, \
          no_buffer {}, partial_start {}) | packets {} placed / {} lost ({} events) | rx {} pkts, \
-         {} drops, {} fallbacks | resyncs {} | {} | latency p50 {} p99 {}\n",
+         {} drops, {} kernel-tap drops, {} fallbacks | resyncs {} | {} | latency p50 {} p99 {}\n",
         elapsed.as_secs_f64(),
         s.frames_completed,
         s.frames_damaged,
@@ -253,6 +270,7 @@ fn render_text(elapsed: Duration, name: &str, s: &SessionStatsSnapshot) -> Strin
         s.loss_events,
         s.rx.packets,
         s.rx.drops(),
+        s.rx.drops_bpf_kernel,
         s.rx.rx_time_fallbacks,
         s.sequence_resyncs,
         render_rate(&s.rate),
@@ -343,7 +361,8 @@ fn render_json(elapsed: Duration, name: &str, s: &SessionStatsSnapshot) -> Strin
          \"frames_dropped_consumer\":{},\"frames_dropped_no_buffer\":{},\
          \"frames_dropped_partial_start\":{},\"sequence_resyncs\":{},\
          \"rx\":{{\"packets\":{},\"bytes\":{},\"drops_pool_exhausted\":{},\
-         \"drops_queue_full\":{},\"recv_errors\":{},\"truncated\":{},\"rx_time_fallbacks\":{}}},\
+         \"drops_queue_full\":{},\"recv_errors\":{},\"truncated\":{},\"rx_time_fallbacks\":{},\
+         \"packets_ignored_flow\":{},\"drops_bad_checksum\":{},\"drops_bpf_kernel\":{}}},\
          \"rate\":{rate},\"latency\":{latency}}}\n",
         elapsed.as_millis() as u64,
         json::escape(name),
@@ -373,6 +392,9 @@ fn render_json(elapsed: Duration, name: &str, s: &SessionStatsSnapshot) -> Strin
         s.rx.recv_errors,
         s.rx.truncated,
         s.rx.rx_time_fallbacks,
+        s.rx.packets_ignored_flow,
+        s.rx.drops_bad_checksum,
+        s.rx.drops_bpf_kernel,
     )
 }
 
