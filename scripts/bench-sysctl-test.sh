@@ -1,52 +1,56 @@
 #!/bin/bash
-# Tests whether a bigger kernel dispatch queue fixes 1080p60.
+# Tests whether kernel input-polling settings fix 1080p60.
+# (Round 2: queue DEPTH was already tested 2026-08-19 — 256/1024/4096 made
+#  no difference. This round tests the polling cadence, the new prime
+#  suspect after that result.)
 #
-# Run it like this (it needs your password once, to change a kernel setting):
+# Run it like this (needs your password once; restores everything after,
+# even on Ctrl-C):
 #
 #     sudo bash scripts/bench-sysctl-test.sh
 #
-# Before you run it: set the generator to 1080p60.
-# It restores the original setting automatically, even if you Ctrl-C.
+# Before you run it: generator on 1080p60 into SDI 1.
 set -u
-KEY=net.link.generic.system.rcvq_maxlen
 cd "$(dirname "$0")/.." || exit 1
 
 if [ "$EUID" -ne 0 ]; then
-    echo "This one needs sudo (it changes a kernel setting, then puts it back):"
+    echo "This one needs sudo (it changes kernel settings, then puts them back):"
     echo "    sudo bash scripts/bench-sysctl-test.sh"
     exit 1
 fi
 
-ORIG=$(sysctl -n "$KEY")
-restore() { sysctl -w "$KEY=$ORIG" >/dev/null 2>&1; echo; echo "Kernel setting restored to $ORIG."; }
+K_POLL=net.link.generic.system.rxpoll
+K_IVAL=net.link.generic.system.rxpoll_interval_time
+ORIG_POLL=$(sysctl -n $K_POLL)
+ORIG_IVAL=$(sysctl -n $K_IVAL)
+restore() {
+    sysctl -w "$K_POLL=$ORIG_POLL"  >/dev/null 2>&1
+    sysctl -w "$K_IVAL=$ORIG_IVAL" >/dev/null 2>&1
+    echo; echo "Kernel settings restored ($K_POLL=$ORIG_POLL, interval=$ORIG_IVAL)."
+}
 trap restore EXIT INT TERM
 
-echo "Kernel receive-queue depth is currently: $ORIG"
-echo
-
-# Runs are executed as the normal user so output files aren't root-owned.
 RUNAS="${SUDO_USER:-$USER}"
-run_as_user() { sudo -u "$RUNAS" env "PATH=/Users/$RUNAS/.cargo/bin:$PATH" bash scripts/bench-run.sh; }
+# NOTE: SECS must be forwarded explicitly — sudo strips the environment.
+run_test() { sudo -u "$RUNAS" env "PATH=/Users/$RUNAS/.cargo/bin:$PATH" SECS=20 bash scripts/bench-run.sh; }
 
-for VALUE in "$ORIG" 1024 4096; do
-    if [ "$VALUE" != "$ORIG" ]; then
-        echo "================================================"
-        echo "Setting queue depth to $VALUE ..."
-        if ! sysctl -w "$KEY=$VALUE" >/dev/null 2>&1; then
-            echo "✗ The system refused to change this setting. Nothing more to try here."
-            break
-        fi
-        echo "Now: $(sysctl -n "$KEY")"
-    else
-        echo "================================================"
-        echo "Baseline run at the current setting ($ORIG)"
-    fi
-    echo
-    SECS=30 run_as_user
-    echo
-done
+banner() { echo; echo "================================================"; echo "$1"; echo; }
 
-echo "================================================"
-echo "Done. Compare the loss percentages printed above:"
-echo "  - if loss drops as the number goes up, this setting is the fix"
-echo "  - if loss stays ~50%, it is not, and the BPF path is next"
+banner "1 of 4: baseline (polling as-is: rxpoll=$ORIG_POLL, interval=${ORIG_IVAL}ns)"
+run_test
+
+banner "2 of 4: polling interval 1ms -> 200us"
+sysctl -w "$K_IVAL=200000" >/dev/null 2>&1 && run_test || echo "✗ setting refused"
+sysctl -w "$K_IVAL=$ORIG_IVAL" >/dev/null 2>&1
+
+banner "3 of 4: polling interval 1ms -> 50us"
+sysctl -w "$K_IVAL=50000" >/dev/null 2>&1 && run_test || echo "✗ setting refused"
+sysctl -w "$K_IVAL=$ORIG_IVAL" >/dev/null 2>&1
+
+banner "4 of 4: polling OFF (pure interrupt mode)"
+sysctl -w "$K_POLL=0" >/dev/null 2>&1 && run_test || echo "✗ setting refused"
+
+banner "Done. Compare the four loss percentages above:"
+echo "  - if any run is clean (<1%), that setting is the fix for 1080p60"
+echo "  - if all stay ~40-50%, kernel tuning is exhausted and the BPF"
+echo "    receive path (already proven at full rate) is the way forward"
