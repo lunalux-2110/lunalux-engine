@@ -911,6 +911,34 @@ enum Backend {
     Bpf(BpfBackend),
 }
 
+impl Backend {
+    /// Hand the backend the sockets it must keep open to keep working,
+    /// and drop the rest.
+    ///
+    /// On the BPF path a *multicast* socket is finished with: its group
+    /// has already been re-joined on a membership-only socket, and closing
+    /// it is what stops the kernel delivering 3 Gb/s into a buffer nobody
+    /// reads. A *unicast* socket is not: closing it would make this host
+    /// answer the sender with ICMP port-unreachable for every datagram, so
+    /// it stays bound and pays for kernel delivery it does not use. Every
+    /// real 2110 flow is multicast, which is why the asymmetry is
+    /// acceptable rather than something to solve.
+    fn retain_sockets(&mut self, sockets: Vec<RxSocket>) {
+        match self {
+            // The socket backend already owns its sockets; anything handed
+            // here is a duplicate set and closes as it goes out of scope.
+            Backend::Sockets(_) => drop(sockets),
+            #[cfg(target_os = "macos")]
+            Backend::Bpf(backend) => {
+                backend.unicast = sockets
+                    .into_iter()
+                    .filter(|socket| socket.group().is_none())
+                    .collect();
+            }
+        }
+    }
+}
+
 /// Which receive path the socket backend is currently on — a runtime
 /// answer, because `recvmsg_x` can withdraw itself mid-process.
 fn socket_receive_path() -> ReceivePath {
@@ -938,12 +966,12 @@ fn select_backend(
     }
 
     match try_open_bpf(&sockets, pool, config) {
-        Ok((backend, note)) => {
+        Ok((mut backend, note)) => {
             // Only now, with the taps open and filtered, do the bound
             // multicast sockets go away — replaced by the membership-only
             // sockets `open` already created, so the group is never left
-            // and rejoined.
-            drop(sockets);
+            // and rejoined. Unicast sockets stay; see `retain_sockets`.
+            backend.retain_sockets(sockets);
             Ok((backend, ReceivePath::Bpf, note))
         }
         Err(reason) if preference == ReceivePathPreference::Bpf => {
@@ -1291,12 +1319,11 @@ struct BpfBackend {
     /// ephemeral port rather than the flow's, so no datagram is ever
     /// delivered to them and no socket buffer overruns behind our back.
     _memberships: Vec<UdpSocket>,
-    /// Unicast sockets, kept bound exactly as they were. Closing one would
-    /// make the host answer the sender with ICMP port-unreachable for
-    /// every datagram, so a unicast flow on the BPF path still pays for
-    /// kernel delivery it does not use. Multicast — every real 2110
-    /// flow — has no such problem, which is why only these are retained.
-    _unicast: Vec<RxSocket>,
+    /// Unicast sockets, kept bound exactly as they were — filled in by
+    /// [`Backend::retain_sockets`], which explains why. Never read: held
+    /// open for the whole life of the thread purely so the kernel keeps
+    /// the port bound.
+    unicast: Vec<RxSocket>,
     /// Human-readable summary of what was opened, for
     /// [`RxReceiver::receive_path_note`].
     note: String,
@@ -1368,7 +1395,6 @@ impl BpfBackend {
         // Take over the memberships *before* the caller drops the bound
         // sockets, so the group is never left and rejoined.
         let memberships = open_membership_sockets(sockets)?;
-        let unicast = Vec::new();
 
         let mut note = String::new();
         for tap in &taps {
@@ -1388,7 +1414,7 @@ impl BpfBackend {
             taps,
             routes,
             _memberships: memberships,
-            _unicast: unicast,
+            unicast: Vec::new(),
             note: format!("BPF receive path: {note}"),
         })
     }
@@ -1447,11 +1473,15 @@ fn bpf_rx_loop(
     waker: Arc<Waker>,
     verify_udp_checksum: bool,
 ) {
+    // `memberships` and `unicast` are never touched again: they are held
+    // to the end of this function because closing either would change what
+    // the kernel delivers. Destructured with real bindings, not `_`, which
+    // would drop them here and take the IGMP membership with them.
     let BpfBackend {
         mut taps,
         routes,
         _memberships,
-        _unicast,
+        unicast: _held_unicast,
         note: _,
     } = backend;
 
