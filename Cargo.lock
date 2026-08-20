@@ -1534,7 +1534,12 @@ dependencies = [
 name = "lunalux-pattern"
 version = "0.0.1"
 dependencies = [
+ "clap",
+ "lunalux-net",
  "lunalux-sdp",
+ "lunalux-stream",
+ "lunalux-timebase",
+ "png",
  "st2110-core",
 ]
 
