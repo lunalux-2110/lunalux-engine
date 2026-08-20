@@ -83,6 +83,13 @@ pub(crate) struct CapturedFrame<'a> {
     /// The frame's length *on the wire*. Greater than `bytes.len()` means
     /// the snaplen clipped it.
     pub wire_len: usize,
+    /// `bh_tstamp` as microseconds-since-epoch, **wall-clock, not
+    /// monotonic** (see [`BPF_HDR_MIN_LEN`]). Never usable as an absolute
+    /// `rx_time`. What it *is* good for: subtracting two of these from the
+    /// same read chunk recovers the kernel's own relative spacing between
+    /// frames it captured together, which is what M3-04 anchors to a
+    /// single monotonic read per batch (`bh_tstamp_delta_ns` in `rx.rs`).
+    pub tstamp_us: i64,
 }
 
 impl CapturedFrame<'_> {
@@ -356,6 +363,9 @@ impl<'a> Iterator for FrameIter<'a> {
             // the frame rather than assumed, because it is not a constant
             // — see [`BPF_HDR_MIN_LEN`], where assuming it cost a bench
             // run.
+            let tv_sec = i32::from_ne_bytes([header[0], header[1], header[2], header[3]]);
+            let tv_usec = i32::from_ne_bytes([header[4], header[5], header[6], header[7]]);
+            let tstamp_us = tv_sec as i64 * 1_000_000 + tv_usec as i64;
             let caplen =
                 u32::from_ne_bytes([header[8], header[9], header[10], header[11]]) as usize;
             let datalen =
@@ -381,6 +391,7 @@ impl<'a> Iterator for FrameIter<'a> {
             return Some(CapturedFrame {
                 bytes: &self.chunk[start..end],
                 wire_len: datalen,
+                tstamp_us,
             });
         }
     }
@@ -530,13 +541,14 @@ const BIOCSSEESENT: libc::c_ulong = iow(b'B', 119, std::mem::size_of::<libc::c_u
 /// the exact shape of bug the "must never pass by receiving nothing" rule
 /// in these tests exists to catch.
 ///
-/// The timestamp is deliberately **not read**: it is a wall-clock
-/// `timeval`, and packet-model.md's ratified `rx_time` source is the
-/// monotonic domain. Darwin's BPF has no `BIOCSTSTAMP` to ask for a
-/// monotonic stamp (FreeBSD does), so the BPF path stamps from the
-/// timebase after the read and counts every one of those in
-/// `rx_time_fallbacks` — honest, and never a wall-clock stamp smuggled
-/// into a monotonic field.
+/// The timestamp (`bh_tstamp`, see [`CapturedFrame::tstamp_us`]) is read
+/// but never trusted as an absolute value: it is a wall-clock `timeval`,
+/// and packet-model.md's ratified `rx_time` source is the monotonic
+/// domain. Darwin's BPF has no `BIOCSTSTAMP` to ask for a monotonic stamp
+/// (FreeBSD does), so the BPF path anchors each read chunk to one
+/// `timebase.now()` call and uses `bh_tstamp` only for the *deltas*
+/// between frames inside that chunk (M3-04) — honest, and never a
+/// wall-clock stamp smuggled into a monotonic field on its own.
 const BPF_HDR_MIN_LEN: usize = 18;
 
 #[repr(C)]
@@ -979,6 +991,44 @@ mod tests {
                 assert!(!frame.clipped());
             }
         }
+    }
+
+    /// `bh_tstamp` (`tv_sec`, `tv_usec`) is combined into one
+    /// microsecond count per frame, in chunk order — the raw material
+    /// M3-04's batch anchoring subtracts to recover intra-batch spacing.
+    /// Not an absolute clock (see [`BPF_HDR_MIN_LEN`]'s doc), so this only
+    /// checks that the bytes are read as the fields they are.
+    #[test]
+    fn the_frame_walk_reads_bh_tstamp_as_microseconds() {
+        let hdrlen = 18usize;
+        let stamps = [(1_700_000_000i32, 250_000i32), (1_700_000_000, 250_003)];
+        let payload = [0xCDu8; 16];
+        let mut chunk = Vec::new();
+        for (tv_sec, tv_usec) in stamps {
+            let start = chunk.len();
+            chunk.resize(start + hdrlen, 0);
+            chunk[start..start + 4].copy_from_slice(&tv_sec.to_ne_bytes());
+            chunk[start + 4..start + 8].copy_from_slice(&tv_usec.to_ne_bytes());
+            chunk[start + 8..start + 12].copy_from_slice(&(payload.len() as u32).to_ne_bytes());
+            chunk[start + 12..start + 16].copy_from_slice(&(payload.len() as u32).to_ne_bytes());
+            chunk[start + 16..start + 18].copy_from_slice(&(hdrlen as u16).to_ne_bytes());
+            chunk.extend_from_slice(&payload);
+            chunk.resize(word_align(chunk.len()), 0);
+        }
+
+        let frames: Vec<_> = FrameIter {
+            chunk: &chunk,
+            offset: 0,
+        }
+        .collect();
+        assert_eq!(frames.len(), 2);
+        assert_eq!(frames[0].tstamp_us, 1_700_000_000_250_000);
+        assert_eq!(frames[1].tstamp_us, 1_700_000_000_250_003);
+        assert_eq!(
+            frames[1].tstamp_us - frames[0].tstamp_us,
+            3,
+            "the 3 µs gap the two frames were given must survive the read"
+        );
     }
 
     /// A frame the snaplen clipped reports its true wire length, which is
