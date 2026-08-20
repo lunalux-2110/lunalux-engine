@@ -1,0 +1,18 @@
+{
+  "activation": {
+    "activation_time": null,
+    "mode": null,
+    "requested_time": null
+  },
+  "master_enable": true,
+  "receiver_id": null,
+  "transport_params": [
+    {
+      "destination_ip": "239.10.10.1",
+      "destination_port": 5004,
+      "rtp_enabled": true,
+      "source_ip": "auto",
+      "source_port": "auto"
+    }
+  ]
+}

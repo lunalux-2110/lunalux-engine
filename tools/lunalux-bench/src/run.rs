@@ -1,0 +1,1147 @@
+//! Running a test: the tool does the protocol, the operator does the
+//! physical world, and nothing is measured until the setup has been
+//! verified.
+//!
+//! Every run is the same shape, whatever the test:
+//!
+//! 1. **Prepare** — find the channel, switch it on if it is off, read what
+//!    it is sending. All of it invisible to the operator.
+//! 2. **Ask, if something physical is needed** — "set the generator to
+//!    720p60", "switch the picture source on", "paste this command". The
+//!    run then *polls until it can see the change itself*: the device's own
+//!    stream description for a format, the wire for arriving video, the
+//!    system for a setting. A test never measures a setup it has not
+//!    verified (goal doc), because a run against the wrong setup is worse
+//!    than no run — it looks like evidence.
+//! 3. **Measure** — with live loss on screen.
+//! 4. **Explain and record** — verdict in words, layered counters, and a
+//!    folder of evidence that outlives the browser tab.
+
+use std::net::Ipv4Addr;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use lunalux_nmos::{NmosClient, Sender, StreamFormat, TcpTransport};
+use serde_json::{json, Value};
+
+use crate::arrival;
+use crate::catalog::{Requirement, Shape, TestDefinition};
+use crate::counters::{self, CounterDelta, SystemCounters};
+use crate::measure::{self, MeasurePlan, Measurement, StreamPlan, Tick};
+use crate::results::{ResultsStore, RunFolder};
+use crate::verdict::{self, Verdict};
+
+/// How often a guided step re-checks whether the operator's change has
+/// landed. Fast enough to feel immediate, slow enough not to hammer the
+/// device.
+const GUIDED_POLL: Duration = Duration::from_millis(1500);
+
+/// How long to sample the wire when a run checks video is really arriving.
+/// Longer than the status panel's sample: this one gates a measurement.
+const ARRIVAL_SAMPLE: Duration = Duration::from_secs(2);
+
+/// What the UI asked for.
+#[derive(Debug, Clone, Default)]
+pub struct RunRequest {
+    pub test_id: String,
+    /// Which channel, for tests that use one.
+    pub channel: Option<String>,
+    /// A format the operator asked for, by label (`720p60`). Absent means
+    /// "measure whatever is playing".
+    pub format_label: Option<String>,
+    pub seconds: Option<u64>,
+}
+
+/// Where a run has got to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Phase {
+    Preparing,
+    /// Waiting for a person to do something physical.
+    NeedsYou,
+    Measuring,
+    Done,
+    Failed,
+    /// Stopped by the operator.
+    Stopped,
+}
+
+impl Phase {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Phase::Preparing => "preparing",
+            Phase::NeedsYou => "needs-you",
+            Phase::Measuring => "measuring",
+            Phase::Done => "done",
+            Phase::Failed => "failed",
+            Phase::Stopped => "stopped",
+        }
+    }
+
+    pub fn is_finished(&self) -> bool {
+        matches!(self, Phase::Done | Phase::Failed | Phase::Stopped)
+    }
+}
+
+/// What the run is waiting for a person to do.
+#[derive(Debug, Clone)]
+pub struct Waiting {
+    /// The instruction, e.g. "Set the picture generator to 720p60".
+    pub instruction: String,
+    /// A command to paste, when the step needs one (the sweep). The tool
+    /// never runs these itself.
+    pub command: Option<String>,
+    /// True when the run is watching for the change itself and will
+    /// continue on its own; false when it needs the button pressed.
+    pub self_verifying: bool,
+}
+
+/// Live progress during a measurement.
+#[derive(Debug, Clone, Copy)]
+pub struct Progress {
+    pub seconds_done: f64,
+    pub seconds_total: f64,
+    pub loss_percent: f64,
+    pub packets_received: u64,
+    pub packets_lost: u64,
+}
+
+/// One point on the loss-over-time line.
+#[derive(Debug, Clone, Copy)]
+pub struct TickPoint {
+    pub seconds: f64,
+    pub loss_percent: f64,
+}
+
+/// Everything the UI shows about a run.
+#[derive(Debug, Clone)]
+pub struct RunState {
+    pub test_id: String,
+    pub test_name: String,
+    pub channels: Vec<String>,
+    /// The format actually measured, once known.
+    pub format: Option<String>,
+    /// What the operator asked for.
+    pub requested_format: String,
+    pub phase: Phase,
+    /// What is happening, or what went wrong — one sentence.
+    pub message: String,
+    /// What to do about it, when there is something to do.
+    pub advice: Option<String>,
+    /// Developer detail, for the log line under the message.
+    pub detail: Option<String>,
+    pub waiting: Option<Waiting>,
+    pub progress: Option<Progress>,
+    pub ticks: Vec<TickPoint>,
+    pub log: Vec<String>,
+    pub verdict: Option<Verdict>,
+    /// Extra figures a test wants shown (latency, per-stream loss).
+    pub highlights: Vec<(String, String)>,
+    /// Folders this run wrote, in order.
+    pub folders: Vec<String>,
+    pub started_unix_ms: u64,
+}
+
+impl RunState {
+    fn new(test: &TestDefinition, requested_format: String) -> Self {
+        Self {
+            test_id: test.id.to_string(),
+            test_name: test.name.to_string(),
+            channels: Vec::new(),
+            format: None,
+            requested_format,
+            phase: Phase::Preparing,
+            message: "Getting the bench ready…".to_string(),
+            advice: None,
+            detail: None,
+            waiting: None,
+            progress: None,
+            ticks: Vec::new(),
+            log: Vec::new(),
+            verdict: None,
+            highlights: Vec::new(),
+            folders: Vec::new(),
+            started_unix_ms: crate::clock::unix_ms(),
+        }
+    }
+}
+
+/// A run in flight: shared state plus the two flags the UI can set.
+#[derive(Debug)]
+pub struct RunHandle {
+    state: Mutex<RunState>,
+    stop: AtomicBool,
+    /// Set when the operator presses Continue on a guided step.
+    confirmed: AtomicBool,
+}
+
+impl RunHandle {
+    pub fn snapshot(&self) -> RunState {
+        self.state.lock().unwrap().clone()
+    }
+
+    pub fn stop(&self) {
+        self.stop.store(true, Ordering::Relaxed);
+    }
+
+    pub fn confirm(&self) {
+        self.confirmed.store(true, Ordering::Relaxed);
+    }
+
+    pub fn is_finished(&self) -> bool {
+        self.state.lock().unwrap().phase.is_finished()
+    }
+
+    fn stopping(&self) -> bool {
+        self.stop.load(Ordering::Relaxed)
+    }
+
+    fn take_confirmation(&self) -> bool {
+        self.confirmed.swap(false, Ordering::Relaxed)
+    }
+
+    fn update(&self, edit: impl FnOnce(&mut RunState)) {
+        edit(&mut self.state.lock().unwrap());
+    }
+
+    fn log(&self, line: impl Into<String>) {
+        let line = line.into();
+        self.update(|state| state.log.push(line));
+    }
+}
+
+/// What a run needs from the rest of the tool.
+#[derive(Clone)]
+pub struct RunContext {
+    pub device: NmosClient<TcpTransport>,
+    pub interface: String,
+    pub interface_address: Option<Ipv4Addr>,
+    pub results: ResultsStore,
+    /// Raised while a measurement is in progress, so the status poller
+    /// stops joining the same groups from a second socket.
+    pub measuring: Arc<AtomicBool>,
+}
+
+/// Starts a run on its own thread and hands back its handle.
+pub fn spawn(
+    context: RunContext,
+    test: &'static TestDefinition,
+    request: RunRequest,
+) -> Arc<RunHandle> {
+    // What the operator asked for, or failing that what the test itself
+    // declares it needs — a test that says "needs 720p60" guides the
+    // operator there whether or not the UI offered a choice.
+    let requirement = request
+        .format_label
+        .as_deref()
+        .and_then(Requirement::from_label)
+        .unwrap_or_else(|| test.requirement.clone());
+    let handle = Arc::new(RunHandle {
+        state: Mutex::new(RunState::new(test, requirement.label().to_string())),
+        stop: AtomicBool::new(false),
+        confirmed: AtomicBool::new(false),
+    });
+
+    let thread_handle = Arc::clone(&handle);
+    std::thread::Builder::new()
+        .name("bench-run".into())
+        .spawn(move || {
+            let outcome = execute(&context, &thread_handle, test, &request, &requirement);
+            context.measuring.store(false, Ordering::Relaxed);
+            if let Err(halt) = outcome {
+                thread_handle.update(|state| match halt {
+                    Halt::Stopped => {
+                        state.phase = Phase::Stopped;
+                        state.waiting = None;
+                        state.message = "Stopped.".to_string();
+                        state.advice = None;
+                    }
+                    Halt::Failed {
+                        message,
+                        advice,
+                        detail,
+                    } => {
+                        state.phase = Phase::Failed;
+                        state.waiting = None;
+                        state.message = message;
+                        state.advice = advice;
+                        state.detail = detail;
+                    }
+                });
+            }
+        })
+        .expect("a thread for the run");
+    handle
+}
+
+/// A run that ended early: the operator stopped it, or it could not go on.
+enum Halt {
+    Stopped,
+    Failed {
+        message: String,
+        advice: Option<String>,
+        detail: Option<String>,
+    },
+}
+
+impl Halt {
+    fn failed(message: impl Into<String>, advice: impl Into<String>) -> Self {
+        Halt::Failed {
+            message: message.into(),
+            advice: Some(advice.into()),
+            detail: None,
+        }
+    }
+}
+
+type Step<T> = Result<T, Halt>;
+
+fn execute(
+    context: &RunContext,
+    handle: &Arc<RunHandle>,
+    test: &'static TestDefinition,
+    request: &RunRequest,
+    requirement: &Requirement,
+) -> Step<()> {
+    match test.shape {
+        Shape::FormatLoss | Shape::Latency => {
+            let channel = request
+                .channel
+                .clone()
+                .unwrap_or_else(|| "SDI 1".to_string());
+            let prepared = prepare(context, handle, &channel, requirement)?;
+            let duration = test.duration(request.seconds);
+            let measurement = measure_and_record(
+                context,
+                handle,
+                test,
+                std::slice::from_ref(&prepared),
+                duration,
+                &json!({}),
+            )?;
+            if test.shape == Shape::Latency {
+                add_latency_highlights(handle, &measurement);
+            }
+            Ok(())
+        }
+        Shape::MultiStream => {
+            let mut prepared = Vec::new();
+            for sender in list_channels(context, handle)? {
+                prepared.push(prepare(context, handle, &sender, requirement)?);
+            }
+            let duration = test.duration(request.seconds);
+            let measurement =
+                measure_and_record(context, handle, test, &prepared, duration, &json!({}))?;
+            add_per_stream_highlights(handle, &measurement);
+            Ok(())
+        }
+        Shape::SysctlSweep => sweep(context, handle, test, request, requirement),
+    }
+}
+
+/// A channel, ready to measure: the device is sending it, the format has
+/// been verified, and video is arriving here.
+#[derive(Clone)]
+struct Prepared {
+    sender: Sender,
+    format: StreamFormat,
+}
+
+fn prepare(
+    context: &RunContext,
+    handle: &Arc<RunHandle>,
+    channel: &str,
+    requirement: &Requirement,
+) -> Step<Prepared> {
+    check_stop(handle)?;
+    handle.update(|state| {
+        state.phase = Phase::Preparing;
+        state.waiting = None;
+        state.message = format!("Getting {channel} ready…");
+        if !state.channels.iter().any(|c| c == channel) {
+            state.channels.push(channel.to_string());
+        }
+    });
+
+    let sender = context
+        .device
+        .find_video_sender(channel)
+        .map_err(|e| Halt::Failed {
+            message: capitalize(&e.to_string()),
+            advice: Some(e.what_to_do()),
+            detail: Some(e.detail()),
+        })?;
+
+    // The tool does the protocol, always. An operator should never be told
+    // to "enable the sender".
+    let state = context.device.active(&sender).map_err(|e| Halt::Failed {
+        message: capitalize(&e.to_string()),
+        advice: Some(e.what_to_do()),
+        detail: Some(e.detail()),
+    })?;
+    if !state.transmitting {
+        context
+            .device
+            .set_transmitting(&sender, true)
+            .map_err(|e| Halt::Failed {
+                message: capitalize(&e.to_string()),
+                advice: Some(e.what_to_do()),
+                detail: Some(e.detail()),
+            })?;
+        handle.log(format!("Switched {channel} on."));
+        // The device needs a moment to actually start sending.
+        std::thread::sleep(Duration::from_millis(500));
+    }
+
+    let format = await_format(context, handle, &sender, channel, requirement)?;
+    handle.update(|state| state.format = Some(format.label()));
+    handle.log(format!("{channel} is sending {}.", format.label()));
+
+    await_arrival(context, handle, channel, &format)?;
+    Ok(Prepared { sender, format })
+}
+
+/// Reads the channel's format, and — when the test needs a particular one —
+/// asks the operator to set it and waits until the *device* says it has.
+fn await_format(
+    context: &RunContext,
+    handle: &Arc<RunHandle>,
+    sender: &Sender,
+    channel: &str,
+    requirement: &Requirement,
+) -> Step<StreamFormat> {
+    let mut asked = false;
+    loop {
+        check_stop(handle)?;
+        let format = context.device.stream_format(sender);
+        match (&format, requirement) {
+            (Ok(format), Requirement::WhateverIsPresent) => return Ok(format.clone()),
+            (
+                Ok(format),
+                Requirement::Format {
+                    width, height, fps, ..
+                },
+            ) if format.matches(*width, *height, *fps) => {
+                if asked {
+                    handle.log(format!("{channel} is now {}, as asked.", format.label()));
+                }
+                return Ok(format.clone());
+            }
+            _ => {}
+        }
+
+        // Either there is no picture, or it is the wrong format. Both are
+        // things only a person standing at the bench can fix.
+        let (instruction, detail) = match (&format, requirement) {
+            (Err(error), _) => (
+                format!("{} {}", capitalize(&error.to_string()), error.what_to_do()),
+                Some(error.detail()),
+            ),
+            (Ok(current), Requirement::Format { label, .. }) => (
+                format!(
+                    "Set the picture generator feeding {channel} to {label}. It is sending {} \
+                     at the moment.",
+                    current.label()
+                ),
+                None,
+            ),
+            (Ok(_), Requirement::WhateverIsPresent) => unreachable!("handled above"),
+        };
+        if !asked {
+            handle.log(format!("Waiting for {channel}: {instruction}"));
+            asked = true;
+        }
+        handle.update(|state| {
+            state.phase = Phase::NeedsYou;
+            state.message = instruction.clone();
+            state.detail = detail.clone();
+            state.waiting = Some(Waiting {
+                instruction: instruction.clone(),
+                command: None,
+                self_verifying: true,
+            });
+        });
+        wait(handle, GUIDED_POLL)?;
+    }
+}
+
+/// Waits until video is actually arriving on this machine.
+fn await_arrival(
+    context: &RunContext,
+    handle: &Arc<RunHandle>,
+    channel: &str,
+    format: &StreamFormat,
+) -> Step<()> {
+    let Some(destination) = format.destination.clone() else {
+        return Err(Halt::failed(
+            format!("{channel} is not saying where it is sending."),
+            "Switch the channel off and on again from the panel; if it persists, restart the \
+             video device.",
+        ));
+    };
+    let group: Ipv4Addr = destination.ip.parse().map_err(|_| {
+        Halt::failed(
+            format!(
+                "{channel} gave an address this tool cannot use ({}).",
+                destination.ip
+            ),
+            "Report this — it is a fault in what the device is saying, not something you did.",
+        )
+    })?;
+    let Some(local) = context.interface_address else {
+        return Err(Halt::failed(
+            format!(
+                "This machine has no network address on {}.",
+                context.interface
+            ),
+            "Plug the bench network cable in, or restart the tool with the interface the video \
+             is on.",
+        ));
+    };
+
+    let mut asked = false;
+    loop {
+        check_stop(handle)?;
+        handle.update(|state| {
+            if !asked {
+                state.phase = Phase::Preparing;
+                state.message = format!("Checking video is really arriving from {channel}…");
+            }
+        });
+        match arrival::sample(group, destination.port, local, ARRIVAL_SAMPLE) {
+            Ok(sample) if sample.is_arriving() => {
+                handle.log(format!(
+                    "Video is arriving from {channel} ({} packets a second while sampling).",
+                    sample.packets_per_second
+                ));
+                return Ok(());
+            }
+            Ok(_) => {
+                let instruction = format!(
+                    "{channel} is switched on, but no video is arriving. Switch on the picture \
+                     source feeding it and check its cable."
+                );
+                if !asked {
+                    handle.log(instruction.clone());
+                    asked = true;
+                }
+                handle.update(|state| {
+                    state.phase = Phase::NeedsYou;
+                    state.message = instruction.clone();
+                    state.waiting = Some(Waiting {
+                        instruction: instruction.clone(),
+                        command: None,
+                        self_verifying: true,
+                    });
+                });
+            }
+            Err(detail) => {
+                return Err(Halt::Failed {
+                    message: format!("This machine could not listen for {channel}."),
+                    advice: Some(
+                        "Check that nothing else is already using that port, and that the bench \
+                         interface is the one the video is on."
+                            .to_string(),
+                    ),
+                    detail: Some(detail),
+                })
+            }
+        }
+        wait(handle, GUIDED_POLL)?;
+    }
+}
+
+/// The measurement, its evidence folder, and its verdict.
+fn measure_and_record(
+    context: &RunContext,
+    handle: &Arc<RunHandle>,
+    test: &TestDefinition,
+    prepared: &[Prepared],
+    duration: Duration,
+    extra: &Value,
+) -> Step<Measurement> {
+    check_stop(handle)?;
+    let folder = context.results.create_run().map_err(|e| Halt::Failed {
+        message: "This run could not be saved.".to_string(),
+        advice: Some(format!(
+            "Check that {} exists and can be written to.",
+            context.results.root().display()
+        )),
+        detail: Some(e.to_string()),
+    })?;
+    handle.update(|state| {
+        state.folders.push(folder.path.display().to_string());
+        state.phase = Phase::Measuring;
+        state.waiting = None;
+        state.message = format!("Measuring for {} seconds…", duration.as_secs());
+        state.progress = Some(Progress {
+            seconds_done: 0.0,
+            seconds_total: duration.as_secs_f64(),
+            loss_percent: 0.0,
+            packets_received: 0,
+            packets_lost: 0,
+        });
+        state.ticks.clear();
+    });
+
+    for stream in prepared {
+        let name = stream.sender.display_name().replace(['/', ' '], "-");
+        let _ = folder.write(&format!("stream-{name}.sdp"), &stream.format.sdp);
+    }
+    let sysctl = counters::sysctl_state();
+    let before = SystemCounters::read(&context.interface);
+    let _ = folder.write("before.interface.txt", &before.raw_interface);
+    let _ = folder.write("before.ip.txt", &before.raw_ip);
+    let _ = folder.write("before.udp.txt", &before.raw_udp);
+
+    let plan = MeasurePlan {
+        streams: prepared
+            .iter()
+            .map(|p| StreamPlan {
+                channel: p.sender.display_name().to_string(),
+                sdp: p.format.sdp.clone(),
+            })
+            .collect(),
+        interface: Some(context.interface.clone()),
+        duration,
+        // Five seconds: the cadence every archived run in
+        // fixtures/validation/ uses, so tick logs stay comparable.
+        tick_interval: Duration::from_secs(5),
+    };
+
+    context.measuring.store(true, Ordering::Relaxed);
+    let mut log = folder.tick_log().ok();
+    let total = duration.as_secs_f64();
+    let measurement = measure::run(
+        &plan,
+        |tick| {
+            if let Some(file) = log.as_mut() {
+                use std::io::Write;
+                let _ = writeln!(file, "{}", tick_json(tick));
+            }
+            handle.update(|state| {
+                state.progress = Some(Progress {
+                    seconds_done: tick.elapsed.as_secs_f64(),
+                    seconds_total: total,
+                    loss_percent: tick.loss_percent(),
+                    packets_received: tick.packets_placed(),
+                    packets_lost: tick.packets_lost(),
+                });
+                state.ticks.push(TickPoint {
+                    seconds: tick.elapsed.as_secs_f64(),
+                    loss_percent: tick.loss_percent(),
+                });
+            });
+        },
+        || handle.stopping(),
+    );
+    context.measuring.store(false, Ordering::Relaxed);
+
+    let measurement = measurement.map_err(|e| Halt::Failed {
+        message: capitalize(&e.to_string()),
+        advice: Some(e.what_to_do()),
+        detail: Some(e.detail()),
+    })?;
+
+    let after = SystemCounters::read(&context.interface);
+    let _ = folder.write("after.interface.txt", &after.raw_interface);
+    let _ = folder.write("after.ip.txt", &after.raw_ip);
+    let _ = folder.write("after.udp.txt", &after.raw_udp);
+    let delta = CounterDelta::between(&before, &after);
+
+    let format_label = prepared
+        .first()
+        .map(|p| p.format.label())
+        .unwrap_or_else(|| "this format".to_string());
+    let verdict = verdict::decide(&format_label, &measurement, &delta);
+    write_manifest(
+        context,
+        &folder,
+        test,
+        prepared,
+        &measurement,
+        &verdict,
+        &sysctl,
+        extra,
+    );
+
+    let stopped = handle.stopping();
+    handle.update(|state| {
+        state.phase = if stopped { Phase::Stopped } else { Phase::Done };
+        state.message = verdict.headline.clone();
+        state.advice = None;
+        state.verdict = Some(verdict.clone());
+        state.progress = Some(Progress {
+            seconds_done: measurement.elapsed.as_secs_f64(),
+            seconds_total: total,
+            loss_percent: measurement.loss_percent(),
+            packets_received: verdict.packets_received,
+            packets_lost: verdict.packets_lost,
+        });
+    });
+    handle.log(format!(
+        "Saved to {} — {}",
+        folder.path.display(),
+        verdict.headline
+    ));
+    if stopped {
+        return Err(Halt::Stopped);
+    }
+    Ok(measurement)
+}
+
+/// The kernel-setting sweep: prepare, wait, verify, measure, repeat — and
+/// always finish by handing back the command that restores the machine.
+fn sweep(
+    context: &RunContext,
+    handle: &Arc<RunHandle>,
+    test: &'static TestDefinition,
+    request: &RunRequest,
+    requirement: &Requirement,
+) -> Step<()> {
+    let channel = request
+        .channel
+        .clone()
+        .unwrap_or_else(|| "SDI 1".to_string());
+    let prepared = prepare(context, handle, &channel, requirement)?;
+    let duration = test.duration(request.seconds);
+
+    // Read every original *before* anything is changed, so the restore
+    // command is the machine as we found it, not as some earlier sweep
+    // left it.
+    let mut originals: Vec<(String, String)> = Vec::new();
+    for step in test.sweep {
+        if originals.iter().any(|(name, _)| name == step.setting) {
+            continue;
+        }
+        match counters::sysctl_get(step.setting) {
+            Some(value) => originals.push((step.setting.to_string(), value)),
+            None => {
+                return Err(Halt::failed(
+                    format!("This machine does not have the setting {}.", step.setting),
+                    "This sweep is written for macOS on Apple silicon; there is nothing to \
+                     change here.",
+                ))
+            }
+        }
+    }
+    let restore = sudo_command(&originals);
+    handle.log(format!("Settings as found: {}", describe(&originals)));
+
+    for (index, step) in test.sweep.iter().enumerate() {
+        let apply = sudo_command(&[(step.setting.to_string(), step.value.to_string())]);
+        let instruction = format!(
+            "Step {} of {}: paste this into a terminal, then press Continue.",
+            index + 1,
+            test.sweep.len()
+        );
+        handle.update(|state| {
+            state.phase = Phase::NeedsYou;
+            state.message = instruction.clone();
+            state.advice = Some(format!(
+                "This tool never changes a system setting itself. When the sweep finishes, it \
+                 gives you this to put everything back: {restore}"
+            ));
+            state.waiting = Some(Waiting {
+                instruction: instruction.clone(),
+                command: Some(apply.clone()),
+                self_verifying: false,
+            });
+        });
+        wait_for_confirmation(handle)?;
+
+        // Trust, then verify: the operator may have pasted it into the
+        // wrong window, or `sudo` may have refused.
+        let seen = counters::sysctl_get(step.setting).unwrap_or_default();
+        if seen.trim() != step.value {
+            handle.update(|state| {
+                state.phase = Phase::NeedsYou;
+                state.message = format!(
+                    "That setting has not changed — it is still {}. Run the command again and \
+                     press Continue.",
+                    if seen.is_empty() {
+                        "unreadable"
+                    } else {
+                        seen.trim()
+                    }
+                );
+                state.waiting = Some(Waiting {
+                    instruction: state.message.clone(),
+                    command: Some(apply.clone()),
+                    self_verifying: false,
+                });
+            });
+            wait_for_confirmation(handle)?;
+            let seen = counters::sysctl_get(step.setting).unwrap_or_default();
+            if seen.trim() != step.value {
+                return Err(Halt::failed(
+                    format!("{} could not be set to {}.", step.setting, step.value),
+                    "The sweep cannot continue without it. Nothing has been left changed that \
+                     you did not change yourself.",
+                ));
+            }
+        }
+        handle.log(format!("{} is now {}.", step.setting, step.value));
+
+        let extra = json!({
+            "sysctl_step": {
+                "setting": step.setting,
+                "value": step.value,
+                "step": index + 1,
+                "of": test.sweep.len(),
+                "originals": crate::results::settings_object(&originals),
+            }
+        });
+        measure_and_record(
+            context,
+            handle,
+            test,
+            std::slice::from_ref(&prepared),
+            duration,
+            &extra,
+        )?;
+        let verdict = handle.snapshot().verdict;
+        if let Some(verdict) = verdict {
+            handle.update(|state| {
+                state.highlights.push((
+                    format!("{} = {}", step.setting, step.value),
+                    format!(
+                        "{:.2}% loss — {}",
+                        verdict.loss_percent,
+                        verdict.outcome.as_str()
+                    ),
+                ));
+            });
+        }
+    }
+
+    handle.update(|state| {
+        state.phase = Phase::NeedsYou;
+        state.message = "Sweep finished. Paste this to put the machine back as it was.".to_string();
+        state.advice = Some(
+            "Nothing was changed by this tool; these are the values you set by hand.".to_string(),
+        );
+        state.waiting = Some(Waiting {
+            instruction: "Restore the settings, then press Continue.".to_string(),
+            command: Some(restore.clone()),
+            self_verifying: false,
+        });
+    });
+    wait_for_confirmation(handle)?;
+    handle.update(|state| {
+        state.phase = Phase::Done;
+        state.waiting = None;
+        state.message = "Sweep finished, and the settings are back as they were.".to_string();
+    });
+    Ok(())
+}
+
+fn sudo_command(settings: &[(String, String)]) -> String {
+    let args: Vec<String> = settings
+        .iter()
+        .map(|(name, value)| format!("{name}={value}"))
+        .collect();
+    format!("sudo sysctl -w {}", args.join(" "))
+}
+
+fn describe(settings: &[(String, String)]) -> String {
+    settings
+        .iter()
+        .map(|(name, value)| format!("{name}={value}"))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn list_channels(context: &RunContext, handle: &Arc<RunHandle>) -> Step<Vec<String>> {
+    let senders = context.device.video_senders().map_err(|e| Halt::Failed {
+        message: capitalize(&e.to_string()),
+        advice: Some(e.what_to_do()),
+        detail: Some(e.detail()),
+    })?;
+    let names: Vec<String> = senders
+        .iter()
+        .map(|s| s.display_name().to_string())
+        .collect();
+    handle.log(format!("Using every video output: {}.", names.join(", ")));
+    Ok(names)
+}
+
+fn add_latency_highlights(handle: &Arc<RunHandle>, measurement: &Measurement) {
+    let Some(stream) = measurement.streams.first() else {
+        return;
+    };
+    let ms = |ns: Option<u64>| match ns {
+        Some(ns) => format!("{:.2} ms", ns as f64 / 1e6),
+        None => "not measured".to_string(),
+    };
+    handle.update(|state| {
+        state
+            .highlights
+            .push(("Typical frame delay".into(), ms(stream.latency_p50_ns)));
+        state
+            .highlights
+            .push(("Slowest 1 in 100 frames".into(), ms(stream.latency_p99_ns)));
+        state
+            .highlights
+            .push(("Worst frame".into(), ms(stream.latency_max_ns)));
+    });
+}
+
+fn add_per_stream_highlights(handle: &Arc<RunHandle>, measurement: &Measurement) {
+    handle.update(|state| {
+        for stream in &measurement.streams {
+            state.highlights.push((
+                stream.channel.clone(),
+                format!(
+                    "{:.2}% loss · {} frames whole",
+                    stream.loss_percent(),
+                    stream.frames_completed
+                ),
+            ));
+        }
+    });
+}
+
+/// One tick as a JSONL line.
+///
+/// The top-level names are `probe live --json`'s, because every archived
+/// run in `fixtures/validation/` uses them and the sessions that read those
+/// runs should not need a second reader. Per-stream detail is added
+/// alongside for the multi-stream test.
+fn tick_json(tick: &Tick) -> String {
+    json!({
+        "elapsed_ms": tick.elapsed.as_millis() as u64,
+        "packets_placed": tick.packets_placed(),
+        "packets_lost": tick.packets_lost(),
+        "frames_completed": tick.frames_completed(),
+        "frames_damaged": tick.frames_damaged(),
+        "loss_percent": round2(tick.loss_percent()),
+        "streams": tick.streams.iter().map(|s| json!({
+            "name": s.channel,
+            "packets_placed": s.packets_placed,
+            "packets_lost": s.packets_lost,
+            "loss_events": s.loss_events,
+            "frames_completed": s.frames_completed,
+            "frames_damaged": s.frames_damaged,
+            "rx_received": s.rx_received,
+            "rx_drops": s.rx_drops,
+            "drops_bpf_kernel": s.rx_drops_bpf_kernel,
+            "latency_p50_ns": s.latency_p50_ns,
+            "latency_p99_ns": s.latency_p99_ns,
+            "latency_max_ns": s.latency_max_ns,
+        })).collect::<Vec<_>>(),
+    })
+    .to_string()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn write_manifest(
+    context: &RunContext,
+    folder: &RunFolder,
+    test: &TestDefinition,
+    prepared: &[Prepared],
+    measurement: &Measurement,
+    verdict: &Verdict,
+    sysctl: &[(String, String)],
+    extra: &Value,
+) {
+    let mut manifest = json!({
+        "schema": crate::results::MANIFEST_SCHEMA,
+        "id": folder.id,
+        "test": { "id": test.id, "name": test.name, "question": test.question },
+        "channels": prepared.iter().map(|p| p.sender.display_name().to_string()).collect::<Vec<_>>(),
+        "format": prepared.first().map(|p| p.format.label()),
+        "expected_packet_rate": prepared.first().map(|p| p.format.expected_packet_rate()),
+        "started": crate::clock::iso8601(),
+        "duration_seconds": round2(measurement.elapsed.as_secs_f64()),
+        "receive_path": measurement.receive_path,
+        "receive_path_note": measurement.receive_path_note,
+        "environment": crate::results::environment(&context.interface, sysctl),
+        "verdict": {
+            "outcome": verdict.outcome.as_str(),
+            "headline": verdict.headline,
+            "explanation": verdict.explanation,
+            "loss_percent": round2(verdict.loss_percent),
+            "packets_received": verdict.packets_received,
+            "packets_lost": verdict.packets_lost,
+            "frames_completed": verdict.frames_completed,
+            "frames_assembled": verdict.frames_assembled,
+            "layers": verdict.layers.iter().map(|l| json!({
+                "name": l.name, "value": l.value, "note": l.note,
+            })).collect::<Vec<_>>(),
+        },
+        "streams": measurement.streams.iter().map(|s| json!({
+            "channel": s.channel,
+            "packets_placed": s.packets_placed,
+            "packets_lost": s.packets_lost,
+            "loss_events": s.loss_events,
+            "loss_percent": round2(s.loss_percent()),
+            "frames_completed": s.frames_completed,
+            "frames_damaged": s.frames_damaged,
+            "rx_received": s.rx_received,
+            "rx_drops": s.rx_drops,
+            "drops_bpf_kernel": s.rx_drops_bpf_kernel,
+            "latency_p50_ns": s.latency_p50_ns,
+            "latency_p99_ns": s.latency_p99_ns,
+            "latency_max_ns": s.latency_max_ns,
+        })).collect::<Vec<_>>(),
+    });
+    if let (Some(manifest), Some(extra)) = (manifest.as_object_mut(), extra.as_object()) {
+        for (key, value) in extra {
+            manifest.insert(key.clone(), value.clone());
+        }
+    }
+    let _ = folder.write_manifest(&manifest);
+}
+
+fn round2(value: f64) -> f64 {
+    (value * 100.0).round() / 100.0
+}
+
+/// Sleeps, unless the run is being stopped.
+fn wait(handle: &Arc<RunHandle>, how_long: Duration) -> Step<()> {
+    let deadline = std::time::Instant::now() + how_long;
+    while std::time::Instant::now() < deadline {
+        check_stop(handle)?;
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    Ok(())
+}
+
+fn wait_for_confirmation(handle: &Arc<RunHandle>) -> Step<()> {
+    loop {
+        check_stop(handle)?;
+        if handle.take_confirmation() {
+            return Ok(());
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+fn check_stop(handle: &Arc<RunHandle>) -> Step<()> {
+    if handle.stopping() {
+        Err(Halt::Stopped)
+    } else {
+        Ok(())
+    }
+}
+
+fn capitalize(text: &str) -> String {
+    let mut chars = text.chars();
+    match chars.next() {
+        Some(first) => {
+            let rest: String = chars.collect();
+            let mut out = first.to_uppercase().to_string();
+            out.push_str(&rest);
+            if !out.ends_with('.') {
+                out.push('.');
+            }
+            out
+        }
+        None => String::new(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::measure::StreamTally;
+
+    fn tick(elapsed_ms: u64, placed: u64, lost: u64) -> Tick {
+        Tick {
+            elapsed: Duration::from_millis(elapsed_ms),
+            streams: vec![StreamTally {
+                channel: "SDI 1".into(),
+                packets_placed: placed,
+                packets_lost: lost,
+                loss_events: 1,
+                frames_completed: 300,
+                frames_damaged: 0,
+                rx_received: placed,
+                rx_drops: 0,
+                rx_drops_bpf_kernel: 0,
+                latency_p50_ns: Some(8_000_000),
+                latency_p99_ns: Some(19_100_000),
+                latency_max_ns: Some(21_000_000),
+            }],
+        }
+    }
+
+    #[test]
+    fn a_tick_line_keeps_the_field_names_the_archives_use() {
+        let line = tick_json(&tick(5000, 99_000, 1_000));
+        let value: Value = serde_json::from_str(&line).unwrap();
+        // The names probe live --json wrote, which every run under
+        // fixtures/validation/ is stored with.
+        assert_eq!(value["elapsed_ms"], 5000);
+        assert_eq!(value["packets_placed"], 99_000);
+        assert_eq!(value["packets_lost"], 1_000);
+        assert_eq!(value["frames_completed"], 300);
+        assert_eq!(value["loss_percent"], 1.0);
+        // Per-stream detail alongside, for the multi-stream test.
+        assert_eq!(value["streams"][0]["name"], "SDI 1");
+        assert_eq!(value["streams"][0]["latency_p99_ns"], 19_100_000);
+    }
+
+    #[test]
+    fn the_sweep_writes_commands_a_person_can_paste_and_undo() {
+        let apply = sudo_command(&[("net.link.generic.system.rcvq_maxlen".into(), "4096".into())]);
+        assert_eq!(
+            apply,
+            "sudo sysctl -w net.link.generic.system.rcvq_maxlen=4096"
+        );
+        let restore = sudo_command(&[
+            ("net.link.generic.system.rcvq_maxlen".into(), "256".into()),
+            ("net.link.generic.system.rxpoll".into(), "1".into()),
+        ]);
+        assert_eq!(
+            restore,
+            "sudo sysctl -w net.link.generic.system.rcvq_maxlen=256 net.link.generic.system.rxpoll=1"
+        );
+    }
+
+    #[test]
+    fn a_stopped_run_never_gets_stuck_waiting_for_a_person() {
+        let handle = Arc::new(RunHandle {
+            state: Mutex::new(RunState::new(
+                &crate::catalog::catalog()[0],
+                "whatever is playing".into(),
+            )),
+            stop: AtomicBool::new(false),
+            confirmed: AtomicBool::new(false),
+        });
+        let waiting = Arc::clone(&handle);
+        let waiter = std::thread::spawn(move || wait_for_confirmation(&waiting).is_err());
+        std::thread::sleep(Duration::from_millis(50));
+        handle.stop();
+        assert!(waiter.join().unwrap(), "stopping must break the wait");
+    }
+
+    #[test]
+    fn confirming_a_step_is_consumed_once_not_forever() {
+        let handle = Arc::new(RunHandle {
+            state: Mutex::new(RunState::new(
+                &crate::catalog::catalog()[3],
+                "whatever is playing".into(),
+            )),
+            stop: AtomicBool::new(false),
+            confirmed: AtomicBool::new(false),
+        });
+        handle.confirm();
+        assert!(handle.take_confirmation());
+        assert!(
+            !handle.take_confirmation(),
+            "one press must not satisfy the next step too"
+        );
+    }
+
+    #[test]
+    fn messages_from_errors_are_sentences() {
+        assert_eq!(
+            capitalize("cannot reach the device"),
+            "Cannot reach the device."
+        );
+        assert_eq!(capitalize("already a sentence."), "Already a sentence.");
+        assert_eq!(capitalize(""), "");
+    }
+}

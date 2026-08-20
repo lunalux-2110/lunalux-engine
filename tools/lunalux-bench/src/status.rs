@@ -1,0 +1,441 @@
+//! The bench at a glance: is the device there, what are its channels doing,
+//! and is video actually on the wire?
+//!
+//! The diagnosis this module exists for is the one that wasted bench
+//! sessions before the tool existed: **a device can report a channel as
+//! transmitting while nothing is arriving**, because the test-pattern
+//! generator feeding that input is off or unplugged. "On, but nothing
+//! arriving" has to be one glance, not one deduction (goal doc), so it is
+//! a state of its own here rather than something a reader infers from two
+//! numbers.
+
+use std::net::Ipv4Addr;
+use std::time::Duration;
+
+use lunalux_net::find_interface;
+use lunalux_nmos::{HttpTransport, NmosClient};
+
+use crate::arrival;
+
+/// How long to listen when checking a channel for arriving video. Long
+/// enough to count tens of thousands of packets at video rates, short
+/// enough that polling three channels stays under a couple of seconds.
+const ARRIVAL_SAMPLE: Duration = Duration::from_millis(600);
+
+/// What one channel is doing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChannelState {
+    /// Transmitting, and video is arriving here.
+    Live,
+    /// Transmitting as far as the device is concerned, but nothing is
+    /// arriving — the generator feeding it is off, or the cable is out.
+    SendingNothing,
+    /// Not transmitting. Normal: a channel we have not asked for.
+    Idle,
+    /// Transmitting or not, the device cannot describe a stream for it —
+    /// nothing is plugged into that input.
+    NoSignal,
+    /// We could not find out.
+    Unknown,
+}
+
+impl ChannelState {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            ChannelState::Live => "live",
+            ChannelState::SendingNothing => "sending-nothing",
+            ChannelState::Idle => "idle",
+            ChannelState::NoSignal => "no-signal",
+            ChannelState::Unknown => "unknown",
+        }
+    }
+}
+
+/// One channel, as the panel shows it.
+#[derive(Debug, Clone)]
+pub struct ChannelStatus {
+    /// The device's name for it, e.g. `SDI 1`.
+    pub name: String,
+    pub sender_id: String,
+    pub state: ChannelState,
+    pub transmitting: bool,
+    /// `1920x1080p60`, when the device is describing a stream.
+    pub format: Option<String>,
+    /// Where it is sending, as `address:port`.
+    pub destination: Option<String>,
+    /// Packets a second this format implies on the wire.
+    pub expected_packet_rate: u32,
+    /// Packets a second actually seen. `None` when not sampled (the
+    /// channel is idle, or a run is in progress).
+    pub arriving_packet_rate: Option<u32>,
+    /// One sentence about this channel, for a person.
+    pub note: String,
+}
+
+/// The whole bench, as of one poll.
+#[derive(Debug, Clone)]
+pub struct BenchStatus {
+    pub checked_at_unix_ms: u64,
+    pub endpoint: String,
+    pub interface_name: String,
+    /// The bench interface's address, when it has one. `None` means the
+    /// cable is out or the interface does not exist.
+    pub interface_address: Option<String>,
+    pub device_reachable: bool,
+    pub channels: Vec<ChannelStatus>,
+    /// The one line at the top of the page.
+    pub headline: String,
+    /// What to do about it, when something needs doing.
+    pub advice: Option<String>,
+    /// Developer detail behind a failure, for the log.
+    pub detail: Option<String>,
+    /// True when arrival sampling was skipped because a run is measuring —
+    /// the panel says so rather than showing stale or missing rates.
+    pub arrival_paused: bool,
+}
+
+impl BenchStatus {
+    /// Is everything a test needs in place: device reachable, a channel
+    /// live, an interface to receive on?
+    pub fn ready_to_test(&self) -> bool {
+        self.device_reachable
+            && self.interface_address.is_some()
+            && self.channels.iter().any(|c| c.state == ChannelState::Live)
+    }
+}
+
+/// Polls the device and (unless `sample_arrival` is false) the wire.
+///
+/// Arrival sampling is skipped while a measurement is running: joining the
+/// same groups from a second socket is extra work for a kernel that is,
+/// at the rates this bench cares about, the thing under test.
+pub fn poll<T: HttpTransport>(
+    device: &NmosClient<T>,
+    interface_name: &str,
+    sample_arrival: bool,
+) -> BenchStatus {
+    let interface = find_interface(interface_name).ok().flatten();
+    let interface_address = interface.as_ref().and_then(|i| i.primary_ipv4());
+
+    let mut status = BenchStatus {
+        checked_at_unix_ms: crate::clock::unix_ms(),
+        endpoint: device.endpoint(),
+        interface_name: interface_name.to_string(),
+        interface_address: interface_address.map(|a| a.to_string()),
+        device_reachable: false,
+        channels: Vec::new(),
+        headline: String::new(),
+        advice: None,
+        detail: None,
+        arrival_paused: !sample_arrival,
+    };
+
+    let senders = match device.video_senders() {
+        Ok(senders) => senders,
+        Err(error) => {
+            status.headline = capitalize(&error.to_string());
+            status.advice = Some(error.what_to_do());
+            status.detail = Some(error.detail());
+            return status;
+        }
+    };
+    status.device_reachable = true;
+
+    for sender in &senders {
+        let mut channel = ChannelStatus {
+            name: sender.display_name().to_string(),
+            sender_id: sender.id.clone(),
+            state: ChannelState::Unknown,
+            transmitting: false,
+            format: None,
+            destination: None,
+            expected_packet_rate: 0,
+            arriving_packet_rate: None,
+            note: String::new(),
+        };
+
+        match device.active(sender) {
+            Ok(state) => {
+                channel.transmitting = state.transmitting;
+                channel.destination = state.destination.map(|d| d.to_string());
+            }
+            Err(error) => {
+                channel.note = capitalize(&error.to_string());
+                status.channels.push(channel);
+                continue;
+            }
+        }
+
+        match device.stream_format(sender) {
+            Ok(format) => {
+                channel.expected_packet_rate = format.expected_packet_rate();
+                channel.destination = format
+                    .destination
+                    .as_ref()
+                    .map(|d| d.to_string())
+                    .or(channel.destination);
+                let group = format.destination.clone();
+                channel.format = Some(format.label());
+
+                if !channel.transmitting {
+                    channel.state = ChannelState::Idle;
+                    channel.note = format!("Off. It has {} ready to send.", format.label());
+                } else if !sample_arrival {
+                    channel.state = ChannelState::Live;
+                    channel.note = format!("Sending {}.", format.label());
+                } else {
+                    let sampled = group.and_then(|d| {
+                        let group: Ipv4Addr = d.ip.parse().ok()?;
+                        let local = interface_address?;
+                        arrival::sample(group, d.port, local, ARRIVAL_SAMPLE).ok()
+                    });
+                    channel.arriving_packet_rate = sampled.map(|a| a.packets_per_second);
+                    match sampled {
+                        Some(a) if a.is_arriving() => {
+                            channel.state = ChannelState::Live;
+                            channel.note =
+                                format!("Sending {} — and video is arriving here.", format.label());
+                        }
+                        Some(_) => {
+                            channel.state = ChannelState::SendingNothing;
+                            channel.note = format!(
+                                "Switched on, but no video is arriving. The picture source \
+                                 feeding {} is probably off, or its cable is out.",
+                                channel.name
+                            );
+                        }
+                        None => {
+                            channel.state = ChannelState::Unknown;
+                            channel.note = format!(
+                                "Sending {}, but this machine could not listen for it.",
+                                format.label()
+                            );
+                        }
+                    }
+                }
+            }
+            Err(error) => {
+                channel.state = ChannelState::NoSignal;
+                channel.note = format!("{} {}", capitalize(&error.to_string()), error.what_to_do());
+            }
+        }
+        status.channels.push(channel);
+    }
+
+    let (headline, advice) = summarize(&status);
+    status.headline = headline;
+    status.advice = advice;
+    status
+}
+
+/// The one line at the top, and the fix under it.
+fn summarize(status: &BenchStatus) -> (String, Option<String>) {
+    if status.interface_address.is_none() {
+        return (
+            format!(
+                "This machine has no network address on {}.",
+                status.interface_name
+            ),
+            Some(format!(
+                "Plug the bench network cable into {}, or start the tool with the interface \
+                 the video is on.",
+                status.interface_name
+            )),
+        );
+    }
+    if status.channels.is_empty() {
+        return (
+            "The video device is answering but showing no video outputs.".to_string(),
+            Some("Check that it has finished starting up.".to_string()),
+        );
+    }
+
+    let live: Vec<&ChannelStatus> = status
+        .channels
+        .iter()
+        .filter(|c| c.state == ChannelState::Live)
+        .collect();
+    let sending_nothing: Vec<&ChannelStatus> = status
+        .channels
+        .iter()
+        .filter(|c| c.state == ChannelState::SendingNothing)
+        .collect();
+
+    if let Some(channel) = sending_nothing.first() {
+        // The diagnosis the goal doc asks for by name.
+        return (
+            format!(
+                "{} is switched on, but no video is arriving here.",
+                channel.name
+            ),
+            Some(format!(
+                "Switch on the picture source feeding {}, and check its cable — the device is \
+                 sending an empty stream until then.",
+                channel.name
+            )),
+        );
+    }
+    if let Some(channel) = live.first() {
+        let formats = live
+            .iter()
+            .filter_map(|c| c.format.clone())
+            .collect::<Vec<_>>()
+            .join(", ");
+        return (
+            if live.len() == 1 {
+                format!(
+                    "{} is sending {} and it is arriving here. Ready to test.",
+                    channel.name, formats
+                )
+            } else {
+                format!(
+                    "{} channels are sending ({}) and arriving here. Ready to test.",
+                    live.len(),
+                    formats
+                )
+            },
+            None,
+        );
+    }
+    if status
+        .channels
+        .iter()
+        .all(|c| c.state == ChannelState::NoSignal)
+    {
+        return (
+            "The video device has no picture on any input.".to_string(),
+            Some(
+                "Switch on the picture source and plug it into one of the device's inputs."
+                    .to_string(),
+            ),
+        );
+    }
+    (
+        "Nothing is transmitting.".to_string(),
+        Some(
+            "Start a test and it will switch a channel on for you, or press Start on a channel."
+                .to_string(),
+        ),
+    )
+}
+
+fn capitalize(text: &str) -> String {
+    let mut chars = text.chars();
+    match chars.next() {
+        Some(first) => {
+            let rest: String = chars.collect();
+            let mut out = first.to_uppercase().to_string();
+            out.push_str(&rest);
+            if !out.ends_with('.') {
+                out.push('.');
+            }
+            out
+        }
+        None => String::new(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn status_with(channels: Vec<ChannelStatus>) -> BenchStatus {
+        BenchStatus {
+            checked_at_unix_ms: 0,
+            endpoint: "10.0.0.2:8090".into(),
+            interface_name: "en5".into(),
+            interface_address: Some("10.0.0.100".into()),
+            device_reachable: true,
+            channels,
+            headline: String::new(),
+            advice: None,
+            detail: None,
+            arrival_paused: false,
+        }
+    }
+
+    fn channel(name: &str, state: ChannelState) -> ChannelStatus {
+        ChannelStatus {
+            name: name.into(),
+            sender_id: "id".into(),
+            state,
+            transmitting: !matches!(state, ChannelState::Idle),
+            format: Some("1920x1080p60".into()),
+            destination: Some("239.10.10.1:5004".into()),
+            expected_packet_rate: 254_950,
+            arriving_packet_rate: match state {
+                ChannelState::Live => Some(125_000),
+                ChannelState::SendingNothing => Some(0),
+                _ => None,
+            },
+            note: String::new(),
+        }
+    }
+
+    #[test]
+    fn on_but_nothing_arriving_is_the_headline_not_a_deduction() {
+        let status = status_with(vec![
+            channel("SDI 1", ChannelState::SendingNothing),
+            channel("SDI 2", ChannelState::Idle),
+        ]);
+        let (headline, advice) = summarize(&status);
+        assert_eq!(
+            headline,
+            "SDI 1 is switched on, but no video is arriving here."
+        );
+        assert!(advice.unwrap().contains("Switch on the picture source"));
+        assert!(!status.ready_to_test());
+    }
+
+    #[test]
+    fn a_live_channel_says_ready_to_test_with_no_advice() {
+        let status = status_with(vec![
+            channel("SDI 1", ChannelState::Live),
+            channel("SDI 2", ChannelState::Idle),
+        ]);
+        let (headline, advice) = summarize(&status);
+        assert_eq!(
+            headline,
+            "SDI 1 is sending 1920x1080p60 and it is arriving here. Ready to test."
+        );
+        assert!(advice.is_none());
+        assert!(status.ready_to_test());
+    }
+
+    #[test]
+    fn several_live_channels_are_counted_rather_than_listed_one_by_one() {
+        let status = status_with(vec![
+            channel("SDI 1", ChannelState::Live),
+            channel("SDI 2", ChannelState::Live),
+        ]);
+        assert!(summarize(&status).0.starts_with("2 channels are sending"));
+    }
+
+    #[test]
+    fn everything_off_tells_the_operator_the_tool_will_do_it() {
+        let status = status_with(vec![channel("SDI 1", ChannelState::Idle)]);
+        let (headline, advice) = summarize(&status);
+        assert_eq!(headline, "Nothing is transmitting.");
+        assert!(advice.unwrap().contains("switch a channel on for you"));
+    }
+
+    #[test]
+    fn no_address_on_the_bench_interface_is_reported_before_anything_else() {
+        let mut status = status_with(vec![channel("SDI 1", ChannelState::Live)]);
+        status.interface_address = None;
+        let (headline, advice) = summarize(&status);
+        assert!(headline.contains("no network address on en5"));
+        assert!(advice.unwrap().contains("bench network cable"));
+        assert!(!status.ready_to_test());
+    }
+
+    #[test]
+    fn an_input_with_no_picture_is_a_cabling_message() {
+        let status = status_with(vec![channel("SDI 1", ChannelState::NoSignal)]);
+        let (headline, advice) = summarize(&status);
+        assert_eq!(headline, "The video device has no picture on any input.");
+        assert!(advice
+            .unwrap()
+            .contains("plug it into one of the device's inputs"));
+    }
+}

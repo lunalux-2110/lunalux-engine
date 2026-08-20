@@ -8,6 +8,7 @@ members = [
     "crates/lunalux-stream",
     "crates/lunalux-nmos",
     "crates/lunalux-pcap",
+    "tools/lunalux-bench",
     "tools/lunalux-probe",
     "tools/lunalux-pattern",
     "tools/lunalux-timelab",
@@ -90,6 +91,31 @@ egui = "0.36"
 egui-wgpu = "0.36"
 egui-winit = "0.36"
 pollster = "1"
+
+# lunalux-nmos + lunalux-bench (M2-08): JSON, and an HTTP server for the
+# bench UI. Both MIT OR Apache-2.0.
+#   serde_json — IS-04/IS-05 request and response bodies, and the bench's
+#   `manifest.json`. Probe hand-rolls its JSON *output* (one flat object,
+#   fields we choose), and that precedent stands; this is the other half of
+#   the problem — *parsing* nested JSON a device sends us, where a
+#   hand-rolled parser would be a novel source of bugs in the control path
+#   rather than a saving. Control plane only: nothing in the hot path
+#   touches it. The ecosystem's default, rust-lang-adjacent, no surprises.
+#   tiny_http — the bench UI's localhost web server, chosen per the M2-08
+#   brief's "minimal permissive HTTP crate". Blocking and thread-per-
+#   connection, so the tool needs no async runtime at all (tokio would be
+#   permitted here by conventions.md but is an enormous dependency for
+#   serving four routes to one browser). Non-TLS dependency set is four
+#   small crates (ascii, chunked_transfer, httpdate, log); TLS backends are
+#   optional features we leave off. 13M recent downloads; the crate has
+#   been stable rather than active since 0.12 (2022), which for an
+#   HTTP/1.1 server with this surface is the good kind of quiet. We bind
+#   localhost only and serve a single local operator, so its exposure is
+#   about as small as a network-facing dependency gets.
+#   The NMOS *client* deliberately does not use an HTTP crate: see
+#   crates/lunalux-nmos/src/http.rs for why.
+serde_json = "1"
+tiny_http = "0.12"
 
 [profile.release]
 lto = "thin"

@@ -1,0 +1,512 @@
+<!doctype html>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>LunaLux Bench</title>
+<style>
+  /* Everything inline: this page must render on a bench with no route to
+     the internet. Dark by default, because bench rooms usually are. */
+  :root {
+    color-scheme: dark light;
+    --bg: #14161a; --panel: #1c1f26; --edge: #2b303b; --ink: #e9edf5;
+    --dim: #98a2b8; --good: #4ade80; --bad: #f87171; --warn: #fbbf24;
+    --accent: #7dd3fc;
+  }
+  @media (prefers-color-scheme: light) {
+    :root {
+      --bg: #f4f6fa; --panel: #ffffff; --edge: #d9dfeb; --ink: #131720;
+      --dim: #5b6577; --good: #15803d; --bad: #b91c1c; --warn: #a16207;
+      --accent: #0369a1;
+    }
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; background: var(--bg); color: var(--ink);
+    font: 15px/1.5 -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  }
+  header {
+    padding: 18px 24px; border-bottom: 1px solid var(--edge);
+    display: flex; align-items: baseline; gap: 16px; flex-wrap: wrap;
+  }
+  header h1 { font-size: 18px; margin: 0; letter-spacing: .3px; }
+  header .where { color: var(--dim); font-size: 13px; }
+  main { max-width: 1000px; margin: 0 auto; padding: 24px; }
+  section { margin-bottom: 28px; }
+  h2 { font-size: 13px; text-transform: uppercase; letter-spacing: .08em;
+       color: var(--dim); margin: 0 0 10px; font-weight: 600; }
+  .panel { background: var(--panel); border: 1px solid var(--edge);
+           border-radius: 12px; padding: 18px; }
+  .headline { font-size: 20px; line-height: 1.35; margin: 0; }
+  .advice { color: var(--dim); margin: 8px 0 0; }
+  .detail { color: var(--dim); font-size: 12px; font-family: ui-monospace, monospace;
+            margin-top: 8px; word-break: break-all; }
+  .channels { display: grid; gap: 12px; margin-top: 16px;
+              grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); }
+  .channel { border: 1px solid var(--edge); border-radius: 10px; padding: 12px 14px; }
+  .channel h3 { margin: 0 0 4px; font-size: 15px; display: flex;
+                align-items: center; gap: 8px; }
+  .dot { width: 9px; height: 9px; border-radius: 50%; background: var(--dim); flex: none; }
+  .dot.live { background: var(--good); }
+  .dot.sending-nothing { background: var(--warn); }
+  .dot.no-signal, .dot.unknown { background: var(--bad); }
+  .channel p { margin: 4px 0 0; color: var(--dim); font-size: 13px; }
+  .channel .facts { font-family: ui-monospace, monospace; font-size: 12px; }
+  button {
+    font: inherit; color: var(--ink); background: var(--panel);
+    border: 1px solid var(--edge); border-radius: 8px; padding: 7px 12px;
+    cursor: pointer;
+  }
+  button:hover { border-color: var(--accent); }
+  button.primary { background: var(--accent); color: #08121b; border-color: transparent;
+                   font-weight: 600; }
+  button:disabled { opacity: .45; cursor: not-allowed; }
+  .row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin-top: 10px; }
+  .tests { display: grid; gap: 12px; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); }
+  .test { border: 1px solid var(--edge); border-radius: 10px; padding: 14px; background: var(--panel); }
+  .test h3 { margin: 0 0 4px; font-size: 15px; }
+  .test .q { color: var(--accent); font-size: 13px; margin: 0 0 6px; }
+  .test p { margin: 0; color: var(--dim); font-size: 13px; }
+  select, input[type=number] {
+    font: inherit; color: var(--ink); background: var(--bg);
+    border: 1px solid var(--edge); border-radius: 8px; padding: 6px 8px;
+  }
+  .bar { height: 8px; border-radius: 4px; background: var(--edge); overflow: hidden; margin: 12px 0; }
+  .bar span { display: block; height: 100%; background: var(--accent); width: 0; transition: width .4s; }
+  .big { font-size: 30px; font-variant-numeric: tabular-nums; }
+  .verdict.clean { border-left: 4px solid var(--good); padding-left: 14px; }
+  .verdict.lossy { border-left: 4px solid var(--bad); padding-left: 14px; }
+  .verdict.failed { border-left: 4px solid var(--warn); padding-left: 14px; }
+  table { width: 100%; border-collapse: collapse; margin-top: 12px; font-size: 13px; }
+  th, td { text-align: left; padding: 6px 8px; border-bottom: 1px solid var(--edge); }
+  td.num { text-align: right; font-family: ui-monospace, monospace;
+           font-variant-numeric: tabular-nums; }
+  th { color: var(--dim); font-weight: 600; }
+  code, .command {
+    font-family: ui-monospace, monospace; font-size: 13px;
+    background: var(--bg); border: 1px solid var(--edge); border-radius: 8px;
+    padding: 10px 12px; display: block; margin-top: 10px; word-break: break-all;
+  }
+  .log { font-family: ui-monospace, monospace; font-size: 12px; color: var(--dim);
+         margin-top: 14px; max-height: 160px; overflow-y: auto; }
+  .log div { padding: 1px 0; }
+  ul.history { list-style: none; padding: 0; margin: 0; }
+  ul.history li { border-bottom: 1px solid var(--edge); padding: 10px 4px;
+                  display: flex; gap: 12px; align-items: center; }
+  ul.history li:last-child { border-bottom: none; }
+  ul.history .what { flex: 1; min-width: 0; }
+  ul.history .what b { font-weight: 600; }
+  ul.history .what span { color: var(--dim); font-size: 12px; display: block;
+                          white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .pill { font-size: 11px; padding: 2px 8px; border-radius: 999px; border: 1px solid var(--edge);
+          color: var(--dim); }
+  .pill.clean { color: var(--good); border-color: var(--good); }
+  .pill.lossy { color: var(--bad); border-color: var(--bad); }
+  .pill.failed { color: var(--warn); border-color: var(--warn); }
+  .spark { display: block; width: 100%; height: 60px; margin-top: 10px; }
+  .hidden { display: none; }
+  .toast { position: fixed; bottom: 20px; left: 50%; transform: translateX(-50%);
+           background: var(--panel); border: 1px solid var(--edge); border-radius: 10px;
+           padding: 10px 16px; opacity: 0; transition: opacity .25s; pointer-events: none; }
+  .toast.show { opacity: 1; }
+</style>
+
+<header>
+  <h1>LunaLux Bench</h1>
+  <div class="where" id="where"></div>
+</header>
+
+<main>
+  <section>
+    <h2>The bench right now</h2>
+    <div class="panel">
+      <p class="headline" id="status-headline">Looking…</p>
+      <p class="advice hidden" id="status-advice"></p>
+      <p class="detail hidden" id="status-detail"></p>
+      <div class="channels" id="channels"></div>
+    </div>
+  </section>
+
+  <section id="run-section" class="hidden">
+    <h2>Test in progress</h2>
+    <div class="panel">
+      <h2 id="run-phase"></h2>
+      <p class="headline" id="run-message"></p>
+      <p class="advice hidden" id="run-advice"></p>
+      <div class="command hidden" id="run-command"></div>
+      <div class="row" id="run-buttons"></div>
+      <div class="bar hidden" id="run-bar"><span></span></div>
+      <div class="row hidden" id="run-numbers">
+        <div><span class="big" id="run-loss">—</span> <span class="advice">packets lost</span></div>
+      </div>
+      <svg class="spark hidden" id="run-spark" viewBox="0 0 300 60" preserveAspectRatio="none"></svg>
+      <div id="run-verdict"></div>
+      <div class="log" id="run-log"></div>
+    </div>
+  </section>
+
+  <section>
+    <h2>Tests</h2>
+    <div class="tests" id="tests"></div>
+  </section>
+
+  <section>
+    <h2>Earlier runs</h2>
+    <div class="panel">
+      <ul class="history" id="history"></ul>
+      <p class="advice" id="history-root"></p>
+    </div>
+  </section>
+</main>
+
+<div class="toast" id="toast"></div>
+
+<script>
+const $ = (id) => document.getElementById(id);
+// Every phase the run engine can report, in the operator's words.
+const PHASE_WORDS = {
+  'preparing': 'Getting ready',
+  'needs-you': 'Over to you',
+  'measuring': 'Measuring',
+  'done': 'Finished',
+  'failed': 'Could not run this test',
+  'stopped': 'Stopped',
+};
+let STATUS = null, CATALOG = null, RUN = null;
+
+async function getJSON(url) {
+  const response = await fetch(url);
+  return response.json();
+}
+async function postJSON(url, body) {
+  const response = await fetch(url, {
+    method: 'POST',
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify(body || {}),
+  });
+  const answer = await response.json();
+  if (answer && answer.error) toast(answer.error);
+  return answer;
+}
+function toast(text) {
+  const el = $('toast');
+  el.textContent = text;
+  el.classList.add('show');
+  setTimeout(() => el.classList.remove('show'), 3200);
+}
+function copy(text, said) {
+  navigator.clipboard.writeText(text).then(
+    () => toast(said || 'Copied.'),
+    () => toast('Could not copy — select it by hand.'));
+}
+function number(value) {
+  return value === null || value === undefined ? '—' : value.toLocaleString();
+}
+
+function renderStatus(status) {
+  STATUS = status;
+  $('where').textContent =
+    `device ${status.endpoint} · interface ${status.interface.name}` +
+    (status.interface.address ? ` (${status.interface.address})` : ' (no address)');
+  $('status-headline').textContent = status.headline;
+  show($('status-advice'), status.advice);
+  show($('status-detail'), status.detail);
+
+  const channels = $('channels');
+  channels.innerHTML = '';
+  for (const channel of status.channels) {
+    const card = document.createElement('div');
+    card.className = 'channel';
+    const rate = channel.arriving_packet_rate;
+    const arriving = status.arrival_paused
+      ? 'not checked while a test is running'
+      : (rate === null || rate === undefined
+          ? 'not checked'
+          : `${number(rate)} packets/second arriving`);
+    card.innerHTML = `
+      <h3><span class="dot ${channel.state}"></span>${escapeHtml(channel.name)}</h3>
+      <p>${escapeHtml(channel.note)}</p>
+      <p class="facts">${escapeHtml(channel.format || 'no picture')} ·
+        ${escapeHtml(channel.destination || 'nowhere')}</p>
+      <p class="facts">${escapeHtml(arriving)}</p>`;
+    const row = document.createElement('div');
+    row.className = 'row';
+    const button = document.createElement('button');
+    button.textContent = channel.transmitting ? 'Stop sending' : 'Start sending';
+    button.onclick = async () => {
+      button.disabled = true;
+      await postJSON('/api/channel', {channel: channel.name, on: !channel.transmitting});
+      refreshStatus();
+    };
+    row.appendChild(button);
+    card.appendChild(row);
+    channels.appendChild(card);
+  }
+}
+
+function renderCatalog(catalog) {
+  CATALOG = catalog;
+  const tests = $('tests');
+  tests.innerHTML = '';
+  for (const test of catalog.tests) {
+    const card = document.createElement('div');
+    card.className = 'test';
+    card.innerHTML = `<h3>${escapeHtml(test.name)}</h3>
+      <p class="q">${escapeHtml(test.question)}</p>
+      <p>${escapeHtml(test.detail)}</p>`;
+    if (test.steps && test.steps.length) {
+      const steps = document.createElement('p');
+      steps.className = 'facts advice';
+      steps.textContent = 'Steps: ' + test.steps.join(' · ');
+      card.appendChild(steps);
+    }
+
+    const row = document.createElement('div');
+    row.className = 'row';
+    let channelPicker = null, formatPicker = null;
+    if (test.picks_channel) {
+      channelPicker = document.createElement('select');
+      const names = (STATUS ? STATUS.channels : []).map((c) => c.name);
+      for (const name of names.length ? names : ['SDI 1']) {
+        const option = document.createElement('option');
+        option.value = name; option.textContent = name;
+        channelPicker.appendChild(option);
+      }
+      row.appendChild(channelPicker);
+    }
+    if (test.picks_format && test.formats.length) {
+      formatPicker = document.createElement('select');
+      for (const format of test.formats) {
+        const option = document.createElement('option');
+        option.value = format;
+        option.textContent = format === 'whatever is playing'
+          ? 'whatever is playing' : `needs ${format}`;
+        formatPicker.appendChild(option);
+      }
+      row.appendChild(formatPicker);
+    }
+    const seconds = document.createElement('input');
+    seconds.type = 'number'; seconds.min = '5'; seconds.max = '120';
+    seconds.value = test.default_seconds; seconds.style.width = '5.5em';
+    seconds.title = 'seconds to measure for';
+    row.appendChild(seconds);
+
+    const start = document.createElement('button');
+    start.className = 'primary';
+    start.textContent = 'Run this test';
+    start.onclick = async () => {
+      start.disabled = true;
+      await postJSON('/api/run/start', {
+        test: test.id,
+        channel: channelPicker ? channelPicker.value : null,
+        format: formatPicker ? formatPicker.value : null,
+        seconds: Number(seconds.value) || test.default_seconds,
+      });
+      start.disabled = false;
+      refreshRun();
+    };
+    row.appendChild(start);
+    card.appendChild(row);
+    tests.appendChild(card);
+  }
+}
+
+function renderRun(run) {
+  RUN = run;
+  const section = $('run-section');
+  if (!run) { section.classList.add('hidden'); return; }
+  section.classList.remove('hidden');
+
+  $('run-phase').textContent = PHASE_WORDS[run.phase] || run.phase;
+  $('run-message').textContent = run.message;
+  show($('run-advice'), run.advice);
+  show($('run-detail-holder'), null);
+
+  const command = $('run-command');
+  if (run.waiting && run.waiting.command) {
+    command.textContent = run.waiting.command;
+    command.classList.remove('hidden');
+    command.style.cursor = 'pointer';
+    command.title = 'Click to copy';
+    command.onclick = () => copy(run.waiting.command, 'Command copied — paste it in a terminal.');
+  } else {
+    command.classList.add('hidden');
+  }
+
+  const buttons = $('run-buttons');
+  buttons.innerHTML = '';
+  if (run.phase === 'needs-you' && run.waiting && !run.waiting.self_verifying) {
+    const go = document.createElement('button');
+    go.className = 'primary'; go.textContent = 'I have done that — continue';
+    go.onclick = () => postJSON('/api/run/continue').then(refreshRun);
+    buttons.appendChild(go);
+  }
+  if (!run.finished) {
+    const stop = document.createElement('button');
+    stop.textContent = 'Stop';
+    stop.onclick = () => postJSON('/api/run/stop').then(refreshRun);
+    buttons.appendChild(stop);
+  }
+  for (const folder of run.folders || []) {
+    const copyButton = document.createElement('button');
+    copyButton.textContent = 'Copy for analysis';
+    copyButton.onclick = () => copy(
+      `${folder}\n${run.test.name} · ${(run.channels || []).join(', ')} · ` +
+      `${run.format || ''} · ${run.verdict ? run.verdict.headline : run.message}`,
+      'Folder and summary copied.');
+    buttons.appendChild(copyButton);
+  }
+
+  const bar = $('run-bar'), numbers = $('run-numbers'), spark = $('run-spark');
+  if (run.progress && (run.phase === 'measuring' || run.finished)) {
+    bar.classList.remove('hidden'); numbers.classList.remove('hidden');
+    const done = run.progress.seconds_total
+      ? Math.min(100, 100 * run.progress.seconds_done / run.progress.seconds_total) : 0;
+    bar.firstElementChild.style.width = done + '%';
+    $('run-loss').textContent = run.progress.loss_percent.toFixed(2) + '%';
+    $('run-loss').style.color = run.progress.loss_percent < 1 ? 'var(--good)' : 'var(--bad)';
+  } else {
+    bar.classList.add('hidden'); numbers.classList.add('hidden');
+  }
+  drawSpark(spark, (run.ticks || []).map((t) => t.loss_percent));
+
+  const verdict = $('run-verdict');
+  verdict.innerHTML = '';
+  if (run.verdict) {
+    verdict.appendChild(verdictNode(run.verdict, run.highlights));
+  }
+
+  const log = $('run-log');
+  log.innerHTML = '';
+  for (const line of run.log || []) {
+    const div = document.createElement('div');
+    div.textContent = line;
+    log.appendChild(div);
+  }
+  log.scrollTop = log.scrollHeight;
+}
+
+function verdictNode(verdict, highlights) {
+  const box = document.createElement('div');
+  box.className = 'verdict ' + verdict.outcome;
+  box.style.marginTop = '18px';
+  const rows = (verdict.layers || []).map((layer) => `
+    <tr><td>${escapeHtml(layer.name)}</td>
+        <td class="num">${layer.value === null ? 'not readable' : number(layer.value)}</td>
+        <td class="advice">${escapeHtml(layer.note)}</td></tr>`).join('');
+  const extra = (highlights || []).map(([name, value]) => `
+    <tr><td>${escapeHtml(name)}</td><td class="num">${escapeHtml(value)}</td><td></td></tr>`).join('');
+  box.innerHTML = `
+    <p class="headline">${escapeHtml(verdict.headline)}</p>
+    <p class="advice">${escapeHtml(verdict.explanation)}</p>
+    <table>
+      <tr><th>What happened to the packets</th><th class="num">count</th><th></th></tr>
+      ${rows}
+      <tr><td>frames arrived whole</td>
+          <td class="num">${number(verdict.frames_completed)} of ${number(verdict.frames_assembled)}</td>
+          <td class="advice">a damaged frame is one with a hole in it</td></tr>
+      ${extra}
+    </table>`;
+  return box;
+}
+
+function drawSpark(svg, values) {
+  if (!values || values.length < 2) { svg.classList.add('hidden'); return; }
+  svg.classList.remove('hidden');
+  const max = Math.max(1, ...values);
+  const step = 300 / (values.length - 1);
+  const points = values.map((v, i) => `${(i * step).toFixed(1)},${(58 - 56 * v / max).toFixed(1)}`);
+  svg.innerHTML =
+    `<polyline fill="none" stroke="var(--accent)" stroke-width="2" points="${points.join(' ')}"></polyline>` +
+    `<text x="2" y="12" fill="var(--dim)" font-size="10">${max.toFixed(1)}% loss, tick by tick</text>`;
+}
+
+async function renderHistory() {
+  const history = await getJSON('/api/history?limit=25');
+  $('history-root').textContent = 'Saved under ' + history.root;
+  const list = $('history');
+  list.innerHTML = '';
+  for (const run of history.runs) {
+    const item = document.createElement('li');
+    const loss = run.loss_percent === null || run.loss_percent === undefined
+      ? '' : ` · ${run.loss_percent.toFixed(2)}% loss`;
+    item.innerHTML = `
+      <span class="pill ${escapeHtml(run.outcome)}">${escapeHtml(run.outcome)}</span>
+      <span class="what">
+        <b>${escapeHtml(run.test_name)}</b>
+        <span>${escapeHtml(run.id)} · ${escapeHtml((run.channels || []).join(', '))}
+          ${escapeHtml(run.format || '')}${escapeHtml(loss)}</span>
+      </span>`;
+    const open = document.createElement('button');
+    open.textContent = 'Look';
+    open.onclick = () => showDetail(run.id, item);
+    const copyButton = document.createElement('button');
+    copyButton.textContent = 'Copy for analysis';
+    copyButton.onclick = () => copy(run.for_analysis, 'Folder and summary copied.');
+    item.appendChild(open);
+    item.appendChild(copyButton);
+    list.appendChild(item);
+  }
+}
+
+async function showDetail(id, item) {
+  const detail = await getJSON('/api/history/detail?id=' + encodeURIComponent(id));
+  const existing = item.nextElementSibling;
+  if (existing && existing.classList.contains('detail-row')) { existing.remove(); return; }
+  const row = document.createElement('li');
+  row.className = 'detail-row';
+  const manifest = detail.manifest;
+  if (!manifest) {
+    row.innerHTML = '<span class="what advice">No manifest — this run is from before the tool existed.</span>';
+  } else {
+    const box = document.createElement('div');
+    box.className = 'what';
+    box.appendChild(verdictNode(manifest.verdict || {}, []));
+    const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+    svg.setAttribute('class', 'spark');
+    svg.setAttribute('viewBox', '0 0 300 60');
+    svg.setAttribute('preserveAspectRatio', 'none');
+    box.appendChild(svg);
+    drawSpark(svg, (detail.ticks || []).map((t) =>
+      t.loss_percent !== undefined ? t.loss_percent
+        : (100 * (t.packets_lost || 0) / Math.max(1, (t.packets_placed || 0) + (t.packets_lost || 0)))));
+    const facts = document.createElement('p');
+    facts.className = 'advice';
+    const env = manifest.environment || {};
+    facts.textContent = [
+      manifest.format, (manifest.channels || []).join(', '),
+      manifest.duration_seconds ? manifest.duration_seconds + ' s' : null,
+      manifest.receive_path, env.os, env.git_commit ? 'commit ' + env.git_commit : null,
+    ].filter(Boolean).join(' · ');
+    box.appendChild(facts);
+    row.appendChild(box);
+  }
+  item.after(row);
+}
+
+function show(el, text) {
+  if (!el) return;
+  if (text) { el.textContent = text; el.classList.remove('hidden'); }
+  else { el.classList.add('hidden'); }
+}
+function escapeHtml(text) {
+  return String(text === null || text === undefined ? '' : text)
+    .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;');
+}
+
+async function refreshStatus() { renderStatus(await getJSON('/api/status')); }
+async function refreshRun() {
+  const run = await getJSON('/api/run');
+  const wasRunning = RUN && !RUN.finished;
+  renderRun(run);
+  if (wasRunning && run && run.finished) renderHistory();
+}
+
+(async function start() {
+  await refreshStatus();
+  renderCatalog(await getJSON('/api/catalog'));
+  await refreshRun();
+  await renderHistory();
+  setInterval(refreshStatus, 3000);
+  setInterval(refreshRun, 1000);
+})();
+</script>

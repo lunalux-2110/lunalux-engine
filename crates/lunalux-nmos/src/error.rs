@@ -1,0 +1,269 @@
+//! What can go wrong talking to an NMOS device, named the way the person
+//! at the bench would name it.
+//!
+//! The bench tool puts these straight in front of an operator who does not
+//! know what IS-05 is, so the rule from the M2-08 brief applies here rather
+//! than in the UI layer: **one sentence for what is wrong
+//! ([`Display`](std::fmt::Display)), one sentence for what to do about it
+//! ([`NmosError::what_to_do`])**. "Sender 709b6c4f… master_enable false" is
+//! a bug; "SDI 1 is not transmitting" is the fix.
+//!
+//! HTTP status codes and JSON paths still appear — in the *detail* of a
+//! variant, so a developer reading a log can find the endpoint — but never
+//! as the whole message.
+
+use std::fmt;
+
+/// A failure talking to an NMOS node.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum NmosError {
+    /// The device did not answer at all: wrong address, powered off, cable
+    /// out, or a firewall in between.
+    #[error("cannot reach the video device at {endpoint}")]
+    Unreachable {
+        /// `host:port` we tried.
+        endpoint: String,
+        /// The underlying socket failure, for logs.
+        detail: String,
+    },
+
+    /// Something answered, but not the API we expect at that address.
+    #[error("the device at {endpoint} answered, but not like a video device we know")]
+    NotAnNmosDevice {
+        endpoint: String,
+        /// What was wrong with the response, for logs.
+        detail: String,
+    },
+
+    /// A request came back with a status we cannot use.
+    #[error("the video device refused a request ({status})")]
+    Refused {
+        /// HTTP status code.
+        status: u16,
+        /// Request path, for logs.
+        path: String,
+        /// First line of the device's error body, if it sent one.
+        detail: String,
+    },
+
+    /// The device answered, but the body was not the shape the NMOS specs
+    /// promise (missing field, wrong type).
+    #[error("the video device sent an answer this tool could not read")]
+    BadResponse {
+        /// Request path, for logs.
+        path: String,
+        /// What was missing or wrong, for logs.
+        detail: String,
+    },
+
+    /// No sender on the device carries that name.
+    #[error("this device has no video output called \"{name}\"")]
+    NoSuchSender {
+        /// The channel name asked for, e.g. `SDI 1`.
+        name: String,
+        /// The video outputs it does have, in the device's own words.
+        available: Vec<String>,
+    },
+
+    /// The device has no video senders at all — it answered IS-04, but
+    /// nothing on it sends video.
+    #[error("this device has no video outputs at all")]
+    NoVideoSenders,
+
+    /// The sender exists but the device will not describe its stream —
+    /// with this hardware that means nothing is plugged into that input.
+    #[error("\"{name}\" is not describing a video stream")]
+    NoTransportFile {
+        /// The channel name, e.g. `SDI 1`.
+        name: String,
+        /// Why the SDP was unusable, for logs.
+        detail: String,
+    },
+
+    /// The transport file arrived but would not parse as SDP.
+    #[error("the stream description for \"{name}\" could not be understood")]
+    BadTransportFile {
+        /// The channel name, e.g. `SDI 1`.
+        name: String,
+        /// The SDP parse error, for logs.
+        detail: String,
+    },
+}
+
+impl NmosError {
+    /// The operator's next physical or practical action, in one sentence.
+    ///
+    /// Every variant has one. A test that cannot run has to say why *and*
+    /// what to do about it (M2-08 brief), and "what to do" is not something
+    /// a UI layer can invent from an error code.
+    pub fn what_to_do(&self) -> String {
+        match self {
+            NmosError::Unreachable { endpoint, .. } => format!(
+                "Check that the device is powered on and its network cable is plugged in, \
+                 then check that {endpoint} is the right address for it."
+            ),
+            NmosError::NotAnNmosDevice { endpoint, .. } => format!(
+                "Something else is answering at {endpoint}. Check the address and port \
+                 against the device's network settings."
+            ),
+            NmosError::Refused { .. } => {
+                "The device is reachable but would not do this. Try again, and if it keeps \
+                 refusing, power-cycle the device."
+                    .to_string()
+            }
+            NmosError::BadResponse { .. } => {
+                "This is a fault in the device's answer, not something you did — report it \
+                 with the log line next to this message."
+                    .to_string()
+            }
+            NmosError::NoSuchSender { available, .. } => {
+                if available.is_empty() {
+                    "This device is showing no video outputs at all — check that it is the \
+                     device you meant."
+                        .to_string()
+                } else {
+                    format!(
+                        "Pick one of the outputs this device does have: {}.",
+                        available.join(", ")
+                    )
+                }
+            }
+            NmosError::NoVideoSenders => {
+                "Check that this is the video device you meant, and that it has finished \
+                 starting up."
+                    .to_string()
+            }
+            NmosError::NoTransportFile { name, .. } => format!(
+                "Plug a video source into the {name} input and switch it on — the device \
+                 only describes a stream once it has a signal to send."
+            ),
+            NmosError::BadTransportFile { .. } => {
+                "The device described its stream in a way this tool does not understand yet \
+                 — report it with the log line next to this message."
+                    .to_string()
+            }
+        }
+    }
+
+    /// The developer-facing detail behind the plain-English message: the
+    /// endpoint, status, or parse error. Empty when there is nothing to add.
+    pub fn detail(&self) -> String {
+        match self {
+            NmosError::Unreachable { detail, .. } | NmosError::NotAnNmosDevice { detail, .. } => {
+                detail.clone()
+            }
+            NmosError::Refused {
+                status,
+                path,
+                detail,
+            } => {
+                if detail.is_empty() {
+                    format!("HTTP {status} from {path}")
+                } else {
+                    format!("HTTP {status} from {path}: {detail}")
+                }
+            }
+            NmosError::BadResponse { path, detail } => format!("{path}: {detail}"),
+            NmosError::NoSuchSender { available, .. } => {
+                format!("device offers: [{}]", available.join(", "))
+            }
+            NmosError::NoVideoSenders => String::new(),
+            NmosError::NoTransportFile { detail, .. }
+            | NmosError::BadTransportFile { detail, .. } => detail.clone(),
+        }
+    }
+}
+
+/// Both halves of an [`NmosError`] on one line, for logs and CLI output.
+/// The UI shows the two sentences separately.
+pub struct Explained<'a>(pub &'a NmosError);
+
+impl fmt::Display for Explained<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{} — {}", self.0, self.0.what_to_do())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn messages_never_mention_the_protocol_to_the_operator() {
+        // The brief's rule: no jargon in the sentence the operator reads.
+        // (Statuses and paths live in `detail()`, which the UI logs.)
+        let jargon = [
+            "master_enable",
+            "IS-05",
+            "IS-04",
+            "SDP",
+            "NMOS",
+            "PATCH",
+            "HTTP",
+        ];
+        let errors = [
+            NmosError::Unreachable {
+                endpoint: "10.0.0.2:8090".into(),
+                detail: "connection refused".into(),
+            },
+            NmosError::NotAnNmosDevice {
+                endpoint: "10.0.0.2:8090".into(),
+                detail: "not json".into(),
+            },
+            NmosError::Refused {
+                status: 500,
+                path: "/x-nmos/…".into(),
+                detail: String::new(),
+            },
+            NmosError::BadResponse {
+                path: "/x-nmos/…".into(),
+                detail: "no id".into(),
+            },
+            NmosError::NoSuchSender {
+                name: "SDI 9".into(),
+                available: vec!["SDI 1".into()],
+            },
+            NmosError::NoVideoSenders,
+            NmosError::NoTransportFile {
+                name: "SDI 2".into(),
+                detail: "no m=video".into(),
+            },
+            NmosError::BadTransportFile {
+                name: "SDI 2".into(),
+                detail: "line 4".into(),
+            },
+        ];
+        for error in errors {
+            let sentence = format!("{error} {}", error.what_to_do());
+            for word in jargon {
+                assert!(
+                    !sentence.contains(word),
+                    "operator-facing text leaks {word:?}: {sentence}"
+                );
+            }
+            assert!(!error.what_to_do().is_empty(), "{error} has no advice");
+        }
+    }
+
+    #[test]
+    fn no_such_sender_lists_what_the_device_does_have() {
+        let error = NmosError::NoSuchSender {
+            name: "SDI 4".into(),
+            available: vec!["SDI 1".into(), "SDI 2".into()],
+        };
+        assert_eq!(
+            error.to_string(),
+            "this device has no video output called \"SDI 4\""
+        );
+        assert!(error.what_to_do().contains("SDI 1, SDI 2"));
+    }
+
+    #[test]
+    fn missing_transport_file_names_the_input_to_plug_into() {
+        let error = NmosError::NoTransportFile {
+            name: "SDI 2".into(),
+            detail: "empty body".into(),
+        };
+        assert!(error.what_to_do().contains("SDI 2 input"));
+    }
+}
