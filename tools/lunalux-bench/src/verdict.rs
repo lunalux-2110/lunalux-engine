@@ -179,7 +179,11 @@ fn layers(measurement: &Measurement, counters: &CounterDelta) -> Vec<Layer> {
         Layer {
             name: "dropped by a full receive buffer".into(),
             value: counters.udp_socket_drops,
-            note: "loss because we were too slow to empty it".into(),
+            // This is the machine's whole-system figure, not ours: on the
+            // capture path our video never passes through a socket buffer
+            // at all, so a number here with zero loss below is some other
+            // program's, not this run's.
+            note: "everything on this machine, not only this test".into(),
         },
     ];
     let received: u64 = measurement.streams.iter().map(|s| s.rx_received).sum();

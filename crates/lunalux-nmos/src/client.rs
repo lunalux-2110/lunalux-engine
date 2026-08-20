@@ -20,6 +20,18 @@ const NODE_API: &str = "/x-nmos/node/v1.3";
 /// IS-05 connection API version this client speaks.
 const CONNECTION_API: &str = "/x-nmos/connection/v1.1";
 
+/// How many times a *read* is attempted before the device is called
+/// unreachable, and how long to pause between attempts.
+///
+/// Observed on the bench 2026-08-19: a device that answers in two
+/// milliseconds either side of it can refuse a single connection while it
+/// is busy — one such blip failed a whole run that was otherwise fine.
+/// Reads are safe to repeat, so they are. Writes are not retried here even
+/// though this device's `master_enable` change happens to be idempotent:
+/// deciding that for every NMOS device is not this layer's call.
+const READ_ATTEMPTS: u32 = 3;
+const RETRY_PAUSE: Duration = Duration::from_millis(250);
+
 /// How long to wait on a device before calling it unreachable. Long enough
 /// for a busy device to answer, short enough that the bench UI's poll loop
 /// keeps its cadence when the device is off.
@@ -206,10 +218,7 @@ impl<T: HttpTransport> NmosClient<T> {
             "{CONNECTION_API}/single/senders/{}/transportfile",
             sender.id
         );
-        let response = self
-            .transport
-            .request(Method::Get, &path, None)
-            .map_err(|e| self.transport_error(e))?;
+        let response = self.read(&path)?;
         if response.status == 404 {
             return Err(self.no_such_sender(sender));
         }
@@ -234,10 +243,7 @@ impl<T: HttpTransport> NmosClient<T> {
 
     fn connection_state(&self, sender: &Sender, which: &str) -> Result<ConnectionState, NmosError> {
         let path = format!("{CONNECTION_API}/single/senders/{}/{which}", sender.id);
-        let response = self
-            .transport
-            .request(Method::Get, &path, None)
-            .map_err(|e| self.transport_error(e))?;
+        let response = self.read(&path)?;
         if response.status == 404 {
             return Err(self.no_such_sender(sender));
         }
@@ -262,11 +268,24 @@ impl<T: HttpTransport> NmosClient<T> {
         })
     }
 
+    /// A GET, retried through a busy device (see [`READ_ATTEMPTS`]).
+    fn read(&self, path: &str) -> Result<crate::http::HttpResponse, NmosError> {
+        let mut attempt = 1;
+        loop {
+            match self.transport.request(Method::Get, path, None) {
+                Ok(response) => return Ok(response),
+                Err(TransportError::Unreachable(detail)) if attempt < READ_ATTEMPTS => {
+                    attempt += 1;
+                    let _ = detail;
+                    std::thread::sleep(RETRY_PAUSE);
+                }
+                Err(error) => return Err(self.transport_error(error)),
+            }
+        }
+    }
+
     fn get_json(&self, path: &str) -> Result<Value, NmosError> {
-        let response = self
-            .transport
-            .request(Method::Get, path, None)
-            .map_err(|e| self.transport_error(e))?;
+        let response = self.read(path)?;
         if !response.is_success() {
             return Err(NmosError::Refused {
                 status: response.status,

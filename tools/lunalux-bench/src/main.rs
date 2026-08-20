@@ -1,35 +1,13 @@
-//! LunaLux Bench — the local web app that runs the hardware bench.
-//!
-//! Goal doc: `../lunalux-meta/goals/lunalux-bench.md`. It exists because
-//! terminal scripts turned out to be a poor interface for hardware work:
-//! they demanded jargon, made the operator run `curl` by hand, and then
-//! failed silently. This does every protocol ritual itself, says in plain
-//! language when something physical needs doing, verifies that it was done,
-//! measures, and keeps the evidence.
-//!
-//! ```text
-//! lunalux-bench --device 10.0.0.2 --iface en5
-//! → open http://127.0.0.1:7810
-//! ```
-
-mod app;
-mod arrival;
-mod catalog;
-mod clock;
-mod counters;
-mod measure;
-mod results;
-mod run;
-mod server;
-mod status;
-mod ui;
-mod verdict;
+//! LunaLux Bench — the binary. Everything it does lives in the library
+//! next door (`lib.rs`); this parses arguments and starts the server.
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
 use clap::Parser;
+use lunalux_bench::app::App;
+use lunalux_bench::server::serve;
 
 /// LunaLux Bench: run the hardware bench from a browser.
 #[derive(Parser)]
@@ -81,7 +59,7 @@ fn main() -> ExitCode {
         return ExitCode::SUCCESS;
     }
 
-    let app = app::App::new(&cli.device, cli.device_port, &cli.iface, results.clone());
+    let app = App::new(&cli.device, cli.device_port, &cli.iface, results.clone());
     app.spawn_status_poller();
 
     println!("LunaLux Bench");
@@ -93,7 +71,7 @@ fn main() -> ExitCode {
     println!();
     println!("{}", app.status().headline);
 
-    match server::serve(app, addr) {
+    match serve(app, addr) {
         Ok(()) => ExitCode::SUCCESS,
         Err(message) => {
             eprintln!("lunalux-bench: {message}");

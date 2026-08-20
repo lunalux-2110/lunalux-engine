@@ -334,3 +334,55 @@ fn a_device_that_refuses_a_change_reports_the_refusal_with_its_status() {
     assert!(error.detail().contains("500"));
     assert!(error.detail().contains("busy"));
 }
+
+/// A device that refuses the first `refusals` connections and then behaves.
+/// The bench saw exactly this on 2026-08-19: one refused connection from a
+/// device that was answering in two milliseconds either side of it.
+struct Flaky {
+    inner: Recorded,
+    refusals: Mutex<u32>,
+}
+
+impl HttpTransport for Flaky {
+    fn endpoint(&self) -> String {
+        self.inner.endpoint()
+    }
+
+    fn request(
+        &self,
+        method: Method,
+        path: &str,
+        json_body: Option<&str>,
+    ) -> Result<HttpResponse, TransportError> {
+        {
+            let mut left = self.refusals.lock().unwrap();
+            if *left > 0 {
+                *left -= 1;
+                return Err(TransportError::Unreachable(
+                    "10.0.0.2:8090: Connection refused".into(),
+                ));
+            }
+        }
+        self.inner.request(method, path, json_body)
+    }
+}
+
+#[test]
+fn a_single_refused_connection_does_not_lose_the_device() {
+    let device = NmosClient::with_transport(Flaky {
+        inner: Recorded::device(),
+        refusals: Mutex::new(2),
+    });
+    // Two refusals, then the real answer: a read gets through.
+    assert_eq!(device.video_senders().unwrap().len(), 3);
+}
+
+#[test]
+fn a_device_that_stays_away_is_still_reported_as_unreachable() {
+    let device = NmosClient::with_transport(Flaky {
+        inner: Recorded::device(),
+        refusals: Mutex::new(99),
+    });
+    let error = device.video_senders().unwrap_err();
+    assert!(matches!(error, NmosError::Unreachable { .. }), "{error:?}");
+}

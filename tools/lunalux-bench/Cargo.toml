@@ -7,6 +7,10 @@ license.workspace = true
 repository.workspace = true
 authors.workspace = true
 
+[lib]
+name = "lunalux_bench"
+path = "src/lib.rs"
+
 [[bin]]
 name = "lunalux-bench"
 path = "src/main.rs"
@@ -18,7 +22,16 @@ lunalux-sdp.workspace = true
 lunalux-stream.workspace = true
 lunalux-timebase.workspace = true
 clap.workspace = true
+serde_json.workspace = true
 socket2.workspace = true
 thiserror.workspace = true
-serde_json.workspace = true
 tiny_http.workspace = true
+
+# The smoke test builds a stream to measure, so it needs the packet
+# builders (st2110-core::rtp/srd::build_into) the engine parses.
+[dev-dependencies]
+st2110-core.workspace = true
+
+[[test]]
+name = "smoke"
+path = "tests/smoke.rs"
