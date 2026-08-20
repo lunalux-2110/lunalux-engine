@@ -1,0 +1,738 @@
+//! End-to-end transmit tests over loopback: pace, send, count, shut down.
+//!
+//! These are the ordinary-speed acceptance tests for task brief M4-01; the
+//! full-rate 45 s run lives in `tx_throughput.rs`. What they are careful
+//! about, beyond the receive side's habits:
+//!
+//! - **The counters must balance.** Every packet handed to
+//!   [`TxSender::try_send`] is either sent or counted as a drop, and the
+//!   tests assert the arithmetic rather than a bound.
+//! - **The burst structure is asserted as a shape, not a perfection.**
+//!   ADR 0008 promises gapped bursts and explicitly does *not* promise
+//!   even spacing inside them, so the assertions are about where the gaps
+//!   are, not how clean they look.
+//! - **Skipping, loudly**, exactly as `loopback_rx.rs` does: multicast on
+//!   loopback is not universal (Linux's `lo` has no `IFF_MULTICAST`).
+//!
+//! Every receiver here is pinned to [`ReceivePathPreference::Socket`] for
+//! the same reason `loopback_rx.rs` pins its own: this file reasons about
+//! per-packet `rx_time`, which is a socket-path claim.
+
+use std::net::{Ipv4Addr, SocketAddrV4};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use lunalux_net::{
+    list_interfaces, spawn_rx_with, spawn_tx, BufferPool, FlowId, Interface, InterfaceSelector,
+    ReceivePathPreference, RxConfig, RxReceiver, RxSocket, RxSocketConfig, SendPath, TxConfig,
+    TxPacket, TxSender, TxSocket, TxSocketConfig, TxStatsSnapshot,
+};
+use lunalux_timebase::{MediaTime, SystemTimeBase, TimeBase};
+
+/// How long a test waits for the two threads to account for every packet.
+/// Generous: CI runners are slow and loaded.
+const SETTLE: Duration = Duration::from_secs(5);
+
+/// Datagram size used throughout — a 12-byte RTP header plus a 2110-20
+/// payload, the shape `rx_throughput.rs` already measures against.
+const DATAGRAM_BYTES: usize = 1220;
+
+// ---------------------------------------------------------------------
+// Harness
+// ---------------------------------------------------------------------
+
+/// A receiver on 127.0.0.1 and a sender pointed at it.
+fn loopback_pair(pool_buffers: usize, config: &TxConfig) -> (RxReceiver, TxSender) {
+    let rx_socket = RxSocket::bind(&RxSocketConfig::unicast(SocketAddrV4::new(
+        Ipv4Addr::LOCALHOST,
+        0,
+    )))
+    .expect("bind loopback receive socket");
+    let target = rx_socket.local_addr();
+
+    let rx_timebase: Arc<dyn TimeBase> = Arc::new(SystemTimeBase::new());
+    let rx = spawn_rx_with(
+        vec![rx_socket],
+        BufferPool::new(pool_buffers, DATAGRAM_BYTES + 64).expect("rx pool"),
+        rx_timebase,
+        &RxConfig::new(pool_buffers).with_path(ReceivePathPreference::Socket),
+    )
+    .expect("spawn rx");
+
+    let tx = sender_to(target, pool_buffers, config);
+    (rx, tx)
+}
+
+/// A sender pointed at `target`, with its own pool and timebase.
+fn sender_to(target: SocketAddrV4, pool_buffers: usize, config: &TxConfig) -> TxSender {
+    let socket = TxSocket::open(&TxSocketConfig::unicast(target)).expect("open send socket");
+    let timebase: Arc<dyn TimeBase> = Arc::new(SystemTimeBase::new());
+    spawn_tx(
+        vec![socket],
+        BufferPool::new(pool_buffers, DATAGRAM_BYTES).expect("tx pool"),
+        timebase,
+        config,
+    )
+    .expect("spawn tx")
+}
+
+/// Fill a buffer with `index` in its first four bytes so the receiver can
+/// prove identity and ordering, and queue it for `depart`.
+///
+/// Retries both backpressure signals — an empty pool and a full queue —
+/// because neither is loss, and a test that treated them as failures would
+/// be testing the harness's patience rather than the sender.
+fn send_at(tx: &mut TxSender, index: u32, depart: MediaTime, len: usize) {
+    let deadline = Instant::now() + SETTLE;
+    let mut packet = loop {
+        if let Some(mut buffer) = tx.acquire() {
+            let bytes = buffer.fill_mut();
+            bytes[..4].copy_from_slice(&index.to_be_bytes());
+            bytes[4..len].fill(0xa5);
+            buffer.set_len(len);
+            break TxPacket {
+                data: buffer,
+                depart,
+                flow: FlowId(0),
+            };
+        }
+        assert!(Instant::now() < deadline, "pool never freed a buffer");
+        std::thread::sleep(Duration::from_micros(200));
+    };
+    loop {
+        match tx.try_send(packet) {
+            Ok(()) => return,
+            Err(returned) => {
+                assert!(Instant::now() < deadline, "queue never drained");
+                packet = returned;
+                std::thread::sleep(Duration::from_micros(200));
+            }
+        }
+    }
+}
+
+/// Wait until the sender has accounted for `expected` packets — sent plus
+/// dropped — which is the only honest definition of "it has finished".
+fn wait_for_accounted(tx: &TxSender, expected: u64) -> TxStatsSnapshot {
+    let deadline = Instant::now() + SETTLE;
+    loop {
+        let snapshot = tx.stats_snapshot();
+        if snapshot.accepted() >= expected || Instant::now() >= deadline {
+            return snapshot;
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+/// Drain the receiver until `expected` packets have arrived or time runs
+/// out, returning each packet's index and arrival time.
+fn drain(rx: &RxReceiver, expected: usize) -> Vec<(u32, MediaTime)> {
+    let deadline = Instant::now() + SETTLE;
+    let mut received = Vec::with_capacity(expected);
+    while received.len() < expected && Instant::now() < deadline {
+        match rx.try_recv() {
+            Some(packet) => {
+                let mut index = [0u8; 4];
+                index.copy_from_slice(&packet.data[..4]);
+                received.push((u32::from_be_bytes(index), packet.rx_time));
+            }
+            None => std::thread::sleep(Duration::from_micros(200)),
+        }
+    }
+    received
+}
+
+/// The loopback interface, if it can carry multicast at all.
+fn multicast_loopback() -> Option<Interface> {
+    list_interfaces()
+        .expect("enumerate interfaces")
+        .into_iter()
+        .find(|i| i.flags.is_loopback && i.is_usable_for_multicast() && !i.ipv4.is_empty())
+}
+
+// ---------------------------------------------------------------------
+// Delivery
+// ---------------------------------------------------------------------
+
+/// The happy path: everything offered is sent, everything sent arrives, in
+/// order, and every buffer comes back to both pools afterwards.
+#[test]
+fn sends_every_packet_in_order_with_zero_drops() {
+    const COUNT: u32 = 500;
+    const BURST_NS: u64 = 500_000;
+
+    let config = TxConfig::new(1024).with_burst_period_ns(BURST_NS);
+    let (rx, mut tx) = loopback_pair(1024, &config);
+
+    // Ten bursts' worth of packets, evenly spread across them.
+    let start = SystemTimeBase::new().now();
+    let interval_ns = (BURST_NS * 10 / COUNT as u64) as i64;
+    for index in 0..COUNT {
+        let depart = MediaTime(start.0 + index as i64 * interval_ns);
+        send_at(&mut tx, index, depart, DATAGRAM_BYTES);
+    }
+
+    let sent = wait_for_accounted(&tx, COUNT as u64);
+    let received = drain(&rx, COUNT as usize);
+
+    assert_eq!(sent.packets, COUNT as u64, "{sent:?}");
+    assert_eq!(sent.drops(), 0, "{sent:?}");
+    assert_eq!(sent.bytes, COUNT as u64 * DATAGRAM_BYTES as u64, "{sent:?}");
+    assert_eq!(received.len(), COUNT as usize, "packets that arrived");
+    let indices: Vec<u32> = received.iter().map(|(index, _)| *index).collect();
+    assert_eq!(indices, (0..COUNT).collect::<Vec<_>>(), "delivery order");
+
+    let final_stats = tx.shutdown();
+    assert_eq!(final_stats.drops_shutdown, 0, "{final_stats:?}");
+
+    let rx_stats = rx.shutdown();
+    assert_eq!(rx_stats.drops(), 0, "{rx_stats:?}");
+}
+
+/// The sender reports the syscall it is actually using, and the pacing
+/// parameters actually in force — never the request.
+#[test]
+fn the_send_path_and_pacing_in_force_are_reported() {
+    let config = TxConfig::new(64).with_burst_period_ns(250_000);
+    let (_rx, tx) = loopback_pair(64, &config);
+
+    assert_eq!(tx.send_path(), SendPath::SocketSend);
+    assert!(!tx.send_path().describe().is_empty());
+    assert_eq!(tx.late_threshold_ns(), 250_000, "defaults to one burst");
+
+    // Let at least one boundary happen so the pacer has published itself.
+    std::thread::sleep(Duration::from_millis(20));
+    let pacer = tx.pacer_snapshot();
+    assert!(
+        pacer.burst_period_ns.abs_diff(250_000) < 1_000,
+        "burst period in force: {pacer:?}"
+    );
+    assert!(pacer.bursts > 0, "the pacer never woke: {pacer:?}");
+}
+
+// ---------------------------------------------------------------------
+// Scheduling
+// ---------------------------------------------------------------------
+
+/// M2-10's pattern, on the sending side: the reservation the TX thread runs
+/// under is *read back* from the kernel, not echoed from the request.
+///
+/// The failure this guards against is the silent clamp research/02 found —
+/// a `KERN_SUCCESS` reservation twice the size of the one asked for, with
+/// nothing saying so. Asserting `constraint == 2 * computation` is
+/// asserting that the readback is a readback and that ADR 0009's sizing
+/// rule survived the round trip.
+#[cfg(target_os = "macos")]
+#[test]
+fn the_tx_thread_runs_under_the_reservation_it_declares() {
+    const BURST_NS: u64 = 1_000_000;
+    const COMPUTATION_NS: u64 = 300_000;
+
+    let config = TxConfig::new(64)
+        .with_burst_period_ns(BURST_NS)
+        .with_computation_ns(COMPUTATION_NS);
+    let (_rx, tx) = loopback_pair(64, &config);
+
+    let reservation = tx
+        .thread_reservation()
+        .expect("macOS grants an unprivileged time-constraint reservation");
+    assert_eq!(reservation.period_ns, BURST_NS, "{reservation:?}");
+    assert_eq!(
+        reservation.computation_ns, COMPUTATION_NS,
+        "the kernel silently resized the budget: {reservation:?}"
+    );
+    assert_eq!(
+        reservation.constraint_ns,
+        2 * reservation.computation_ns,
+        "ADR 0009's sizing rule is not what is in force: {reservation:?}"
+    );
+}
+
+/// The elevation is a request, and a caller may decline to make it.
+#[test]
+fn a_sender_can_decline_the_reservation() {
+    let config = TxConfig::new(64).without_elevation();
+    let (_rx, tx) = loopback_pair(64, &config);
+    assert!(tx.thread_reservation().is_none());
+}
+
+/// The pacer holds its cadence with nothing to send, and says so: idle
+/// boundaries are counted, and none of them re-anchors.
+#[test]
+fn an_idle_sender_still_paces_and_never_re_anchors() {
+    const BURST_NS: u64 = 500_000;
+    let config = TxConfig::new(64).with_burst_period_ns(BURST_NS);
+    let (_rx, tx) = loopback_pair(64, &config);
+
+    std::thread::sleep(Duration::from_millis(100));
+    let pacer = tx.pacer_snapshot();
+
+    // ~200 boundaries in 100 ms. A wide band: this asserts the pacer is
+    // running at roughly the right rate, not that a shared CI core gave it
+    // every slice on time.
+    assert!(
+        (50..400).contains(&pacer.bursts),
+        "{} boundaries in ~100 ms of {BURST_NS} ns pacing: {pacer:?}",
+        pacer.bursts
+    );
+    assert_eq!(
+        pacer.bursts_with_packets, 0,
+        "nothing was queued: {pacer:?}"
+    );
+    assert_eq!(
+        pacer.missed_boundaries, 0,
+        "an idle pacer fell behind its own cadence: {pacer:?}"
+    );
+    assert!(
+        pacer.emit_duty_cycle().unwrap_or(1.0) < 0.01,
+        "an idle pacer spent real time emitting: {pacer:?}"
+    );
+}
+
+// ---------------------------------------------------------------------
+// The burst shape (ADR 0008)
+// ---------------------------------------------------------------------
+
+/// Packets leave in gapped bursts, not evenly spaced — which is the whole
+/// design, so the receiver's inter-arrival stats must show it.
+///
+/// The assertion is deliberately about *shape*: most gaps tiny (packets
+/// within one burst, whose spacing ADR 0008 hands to the NIC) and a
+/// countable minority near the burst period (the boundaries themselves).
+/// It is not an assertion that any particular gap is any particular size.
+#[test]
+fn packets_arrive_in_bursts_with_gaps_at_the_boundaries() {
+    const BURSTS: u32 = 40;
+    const PER_BURST: u32 = 25;
+    const COUNT: u32 = BURSTS * PER_BURST;
+    const BURST_NS: u64 = 1_000_000;
+
+    let config = TxConfig::new(2048).with_burst_period_ns(BURST_NS);
+    let (rx, mut tx) = loopback_pair(2048, &config);
+
+    // Depart times evenly spread over BURSTS periods, so each boundary has
+    // exactly PER_BURST packets due.
+    let start = SystemTimeBase::new().now();
+    let interval_ns = (BURST_NS / PER_BURST as u64) as i64;
+    let feeder = std::thread::spawn(move || {
+        for index in 0..COUNT {
+            let depart = MediaTime(start.0 + index as i64 * interval_ns);
+            send_at(&mut tx, index, depart, DATAGRAM_BYTES);
+        }
+        wait_for_accounted(&tx, COUNT as u64);
+        (tx.stats_snapshot(), tx.pacer_snapshot())
+    });
+
+    let received = drain(&rx, COUNT as usize);
+    let (stats, pacer) = feeder.join().expect("feeder thread");
+
+    assert_eq!(stats.packets, COUNT as u64, "{stats:?}");
+    assert_eq!(stats.drops(), 0, "{stats:?}");
+    assert!(
+        received.len() >= COUNT as usize * 9 / 10,
+        "only {} of {COUNT} packets arrived",
+        received.len()
+    );
+
+    let gaps: Vec<i64> = received
+        .windows(2)
+        .map(|pair| pair[1].1 .0 - pair[0].1 .0)
+        .collect();
+    let boundary_gaps = gaps
+        .iter()
+        .filter(|gap| **gap > (BURST_NS / 2) as i64)
+        .count();
+    let intra_burst_gaps = gaps
+        .iter()
+        .filter(|gap| **gap < (BURST_NS / 10) as i64)
+        .count();
+
+    // Most arrivals are back-to-back inside a burst...
+    assert!(
+        intra_burst_gaps * 10 >= gaps.len() * 8,
+        "only {intra_burst_gaps} of {} gaps were intra-burst — this does \
+         not look like burst pacing at all",
+        gaps.len()
+    );
+    // ...and the boundaries show up as a countable minority of long gaps,
+    // one per burst give or take the ones the scheduler merged.
+    assert!(
+        (BURSTS as usize / 4..BURSTS as usize * 2).contains(&boundary_gaps),
+        "{boundary_gaps} boundary-sized gaps, expected roughly {BURSTS}"
+    );
+    // And the burst the pacer actually emitted is the burst that was due.
+    assert!(
+        pacer.burst_packets_max >= PER_BURST as u64,
+        "largest burst was {} packets, expected at least {PER_BURST}: {pacer:?}",
+        pacer.burst_packets_max
+    );
+}
+
+/// A packet is never emitted before the boundary at or after its target:
+/// the pacer may be up to one burst period early, never a whole one.
+#[test]
+fn nothing_departs_more_than_one_burst_period_early() {
+    const COUNT: u32 = 200;
+    const BURST_NS: u64 = 1_000_000;
+
+    let config = TxConfig::new(1024).with_burst_period_ns(BURST_NS);
+    let (rx, mut tx) = loopback_pair(1024, &config);
+
+    // One packet per burst period, ten periods into the future.
+    let timebase = SystemTimeBase::new();
+    let start = MediaTime(timebase.now().0 + 10 * BURST_NS as i64);
+    let feeder = std::thread::spawn(move || {
+        for index in 0..COUNT {
+            let depart = MediaTime(start.0 + index as i64 * BURST_NS as i64);
+            send_at(&mut tx, index, depart, 64);
+        }
+        wait_for_accounted(&tx, COUNT as u64);
+        tx.stats_snapshot()
+    });
+
+    let received = drain(&rx, COUNT as usize);
+    let stats = feeder.join().expect("feeder thread");
+    assert_eq!(stats.packets, COUNT as u64, "{stats:?}");
+    assert_eq!(stats.packets_late, 0, "nothing was queued late: {stats:?}");
+
+    assert!(!received.is_empty(), "nothing arrived");
+    for (index, arrival) in &received {
+        let target = start.0 + *index as i64 * BURST_NS as i64;
+        let earliness = target - arrival.0;
+        assert!(
+            earliness < 2 * BURST_NS as i64,
+            "packet {index} arrived {earliness} ns before its target, \
+             which is more than the one burst period the pacer may be early"
+        );
+    }
+}
+
+// ---------------------------------------------------------------------
+// Departure honesty
+// ---------------------------------------------------------------------
+
+/// A packet queued after its time has passed still goes out — and is
+/// counted late, with its lateness, rather than quietly pretending.
+#[test]
+fn packets_queued_after_their_time_are_counted_late() {
+    const COUNT: u32 = 50;
+    const BURST_NS: u64 = 500_000;
+    const BACKDATE_NS: i64 = 20_000_000;
+
+    let config = TxConfig::new(256).with_burst_period_ns(BURST_NS);
+    let (_rx, mut tx) = loopback_pair(256, &config);
+
+    // Every departure target is 20 ms in the past already.
+    let stale = MediaTime(SystemTimeBase::new().now().0 - BACKDATE_NS);
+    for index in 0..COUNT {
+        send_at(&mut tx, index, stale, DATAGRAM_BYTES);
+    }
+
+    let stats = wait_for_accounted(&tx, COUNT as u64);
+    assert_eq!(stats.packets, COUNT as u64, "{stats:?}");
+    assert_eq!(stats.drops(), 0, "late is not lost: {stats:?}");
+    assert_eq!(
+        stats.packets_late, COUNT as u64,
+        "every packet was 20 ms overdue: {stats:?}"
+    );
+    let mean = stats.mean_late_ns().expect("some packets were late");
+    assert!(
+        mean >= BACKDATE_NS as f64,
+        "mean lateness {mean} ns understates a {BACKDATE_NS} ns backdate: {stats:?}"
+    );
+    assert!(stats.late_ns_max >= mean as u64, "{stats:?}");
+}
+
+/// The threshold is the caller's to set, and a packet inside it is not
+/// late.
+#[test]
+fn a_packet_within_the_lateness_threshold_is_not_counted_late() {
+    const COUNT: u32 = 50;
+
+    let config = TxConfig::new(256)
+        .with_burst_period_ns(500_000)
+        .with_late_threshold_ns(1_000_000_000);
+    let (_rx, mut tx) = loopback_pair(256, &config);
+
+    let stale = MediaTime(SystemTimeBase::new().now().0 - 20_000_000);
+    for index in 0..COUNT {
+        send_at(&mut tx, index, stale, DATAGRAM_BYTES);
+    }
+
+    let stats = wait_for_accounted(&tx, COUNT as u64);
+    assert_eq!(stats.packets, COUNT as u64, "{stats:?}");
+    assert_eq!(
+        stats.packets_late, 0,
+        "a one-second threshold was exceeded by a 20 ms backdate: {stats:?}"
+    );
+    assert_eq!(stats.late_ns_total, 0, "{stats:?}");
+}
+
+// ---------------------------------------------------------------------
+// Backpressure and counted loss
+// ---------------------------------------------------------------------
+
+/// A full queue hands the packet back intact and counts the refusal. It is
+/// not a drop: nothing was destroyed.
+#[test]
+fn a_full_queue_hands_the_packet_back_and_counts_it() {
+    // A far-future departure means the TX thread stages one packet and
+    // never drains another, so the queue fills deterministically.
+    let config = TxConfig::new(2).with_burst_period_ns(1_000_000);
+    let (_rx, mut tx) = loopback_pair(16, &config);
+    let capacity = tx.queue_capacity();
+    let far_future = MediaTime(SystemTimeBase::new().now().0 + 60_000_000_000);
+
+    let mut accepted = 0;
+    let mut refused = 0;
+    for _ in 0..(capacity + 8) {
+        let mut buffer = tx.acquire().expect("pool is larger than the queue");
+        buffer.set_len(64);
+        let packet = TxPacket {
+            data: buffer,
+            depart: far_future,
+            flow: FlowId(0),
+        };
+        match tx.try_send(packet) {
+            Ok(()) => accepted += 1,
+            Err(returned) => {
+                refused += 1;
+                drop(returned); // the buffer goes straight back to the pool
+            }
+        }
+    }
+
+    // The TX thread may have staged one packet out of the queue, so the
+    // ring accepts capacity or capacity+1 before refusing.
+    assert!(
+        (capacity..=capacity + 1).contains(&accepted),
+        "queue of {capacity} accepted {accepted}"
+    );
+    assert!(refused > 0, "the queue never filled");
+
+    let stats = tx.stats_snapshot();
+    assert_eq!(stats.queue_full, refused as u64, "{stats:?}");
+    assert_eq!(
+        stats.drops(),
+        0,
+        "a refused offer is not a drop — nothing was destroyed: {stats:?}"
+    );
+}
+
+/// An empty pool is backpressure, counted, and it recovers once the sender
+/// has drained.
+#[test]
+fn pool_exhaustion_is_counted_and_recovers() {
+    const POOL: usize = 8;
+
+    let config = TxConfig::new(64).with_burst_period_ns(200_000);
+    let (_rx, mut tx) = loopback_pair(POOL, &config);
+
+    // Hold every buffer, then ask for one more.
+    let held: Vec<_> = (0..POOL)
+        .map(|_| tx.acquire().expect("pool buffer"))
+        .collect();
+    assert!(tx.acquire().is_none(), "the pool was not actually empty");
+    assert_eq!(tx.stats_snapshot().pool_exhausted, 1);
+    assert_eq!(
+        tx.stats_snapshot().drops(),
+        0,
+        "an empty pool destroyed nothing"
+    );
+
+    drop(held);
+    let now = SystemTimeBase::new().now();
+    send_at(&mut tx, 0, now, 64);
+    let stats = wait_for_accounted(&tx, 1);
+    assert_eq!(stats.packets, 1, "{stats:?}");
+    assert_eq!(stats.pool_exhausted, 1, "no further exhaustion: {stats:?}");
+}
+
+/// A packet naming a socket that does not exist is counted, not panicked
+/// and not silently discarded.
+#[test]
+fn an_unknown_flow_is_counted_rather_than_fatal() {
+    let config = TxConfig::new(64).with_burst_period_ns(200_000);
+    let (_rx, mut tx) = loopback_pair(64, &config);
+
+    let now = SystemTimeBase::new().now();
+    let mut buffer = tx.acquire().expect("pool buffer");
+    buffer.set_len(64);
+    tx.try_send(TxPacket {
+        data: buffer,
+        depart: now,
+        flow: FlowId(7), // only FlowId(0) exists
+    })
+    .expect("queue has room");
+
+    let stats = wait_for_accounted(&tx, 1);
+    assert_eq!(stats.drops_unknown_flow, 1, "{stats:?}");
+    assert_eq!(stats.packets, 0, "{stats:?}");
+    assert_eq!(
+        stats.drops(),
+        1,
+        "an undeliverable packet is a drop: {stats:?}"
+    );
+    assert!(tx.is_running(), "one bad packet stopped the thread");
+}
+
+/// Shutting down with packets still queued counts them rather than letting
+/// the buffers quietly return to the pool.
+#[test]
+fn shutdown_counts_what_it_never_sent() {
+    const QUEUED: u64 = 16;
+
+    let config = TxConfig::new(64).with_burst_period_ns(1_000_000);
+    let (_rx, mut tx) = loopback_pair(64, &config);
+
+    let far_future = MediaTime(SystemTimeBase::new().now().0 + 60_000_000_000);
+    for index in 0..QUEUED {
+        send_at(&mut tx, index as u32, far_future, 64);
+    }
+
+    let stats = tx.shutdown();
+    assert_eq!(stats.packets, 0, "nothing was due: {stats:?}");
+    assert_eq!(stats.drops_shutdown, QUEUED, "{stats:?}");
+    assert_eq!(
+        stats.accepted(),
+        QUEUED,
+        "the counters must balance: {stats:?}"
+    );
+}
+
+/// Dropping the sender stops the thread promptly — within a few burst
+/// periods, not a poll timeout.
+#[test]
+fn dropping_the_sender_stops_the_thread_promptly() {
+    let config = TxConfig::new(64).with_burst_period_ns(1_000_000);
+    let (_rx, tx) = loopback_pair(64, &config);
+
+    let start = Instant::now();
+    drop(tx);
+    let elapsed = start.elapsed();
+    assert!(
+        elapsed < Duration::from_millis(500),
+        "shutdown took {elapsed:?}"
+    );
+}
+
+// ---------------------------------------------------------------------
+// Multicast
+// ---------------------------------------------------------------------
+
+/// The multicast specifics — interface selection, TTL, and the loopback
+/// option this crate turns *off* by default — work against a real join.
+#[test]
+fn multicast_send_reaches_a_joined_receiver_on_loopback() {
+    let Some(interface) = multicast_loopback() else {
+        eprintln!("SKIP: no loopback interface carries multicast on this host");
+        return;
+    };
+    let address = interface.ipv4[0];
+    const GROUP: Ipv4Addr = Ipv4Addr::new(239, 100, 42, 7);
+    const PORT: u16 = 51_042;
+    const COUNT: u32 = 100;
+
+    let rx_socket = RxSocket::bind(
+        &RxSocketConfig::multicast(GROUP, PORT).with_interface(InterfaceSelector::Address(address)),
+    )
+    .expect("join the group");
+    let rx = spawn_rx_with(
+        vec![rx_socket],
+        BufferPool::new(512, DATAGRAM_BYTES + 64).expect("rx pool"),
+        Arc::new(SystemTimeBase::new()),
+        &RxConfig::new(512).with_path(ReceivePathPreference::Socket),
+    )
+    .expect("spawn rx");
+
+    let tx_config = TxSocketConfig::multicast(GROUP, PORT)
+        .with_interface(InterfaceSelector::Address(address))
+        .with_ttl(3)
+        // Off by default (see TxSocketConfig::multicast_loop); a host
+        // receiving its own multicast is exactly what this test is.
+        .with_multicast_loop(true);
+    let socket = TxSocket::open(&tx_config).expect("open multicast send socket");
+    assert_eq!(socket.destination(), SocketAddrV4::new(GROUP, PORT));
+    assert_eq!(socket.ttl(), 3, "the TTL asked for is the TTL in force");
+    assert_eq!(socket.interface_name(), interface.name);
+
+    let mut tx = spawn_tx(
+        vec![socket],
+        BufferPool::new(512, DATAGRAM_BYTES).expect("tx pool"),
+        Arc::new(SystemTimeBase::new()),
+        &TxConfig::new(512).with_burst_period_ns(500_000),
+    )
+    .expect("spawn tx");
+
+    let start = SystemTimeBase::new().now();
+    for index in 0..COUNT {
+        send_at(
+            &mut tx,
+            index,
+            MediaTime(start.0 + index as i64 * 20_000),
+            512,
+        );
+    }
+
+    let stats = wait_for_accounted(&tx, COUNT as u64);
+    let received = drain(&rx, COUNT as usize);
+    assert_eq!(stats.packets, COUNT as u64, "{stats:?}");
+    assert_eq!(stats.drops(), 0, "{stats:?}");
+    assert_eq!(received.len(), COUNT as usize, "packets that arrived");
+}
+
+/// Multicast loopback is off unless asked for: a receiver on this host
+/// hears nothing from a default-configured sender.
+///
+/// The IP stack's behaviour only — a BPF tap sees locally-originated frames
+/// regardless (`BIOCSSEESENT`), which is documented on the `tx` module and
+/// is why this test pins the socket receive path.
+#[test]
+fn multicast_loopback_is_off_by_default() {
+    let Some(interface) = multicast_loopback() else {
+        eprintln!("SKIP: no loopback interface carries multicast on this host");
+        return;
+    };
+    let address = interface.ipv4[0];
+    const GROUP: Ipv4Addr = Ipv4Addr::new(239, 100, 42, 8);
+    const PORT: u16 = 51_043;
+
+    let rx_socket = RxSocket::bind(
+        &RxSocketConfig::multicast(GROUP, PORT).with_interface(InterfaceSelector::Address(address)),
+    )
+    .expect("join the group");
+    let rx = spawn_rx_with(
+        vec![rx_socket],
+        BufferPool::new(64, DATAGRAM_BYTES + 64).expect("rx pool"),
+        Arc::new(SystemTimeBase::new()),
+        &RxConfig::new(64).with_path(ReceivePathPreference::Socket),
+    )
+    .expect("spawn rx");
+
+    let socket = TxSocket::open(
+        &TxSocketConfig::multicast(GROUP, PORT).with_interface(InterfaceSelector::Address(address)),
+    )
+    .expect("open multicast send socket");
+    let mut tx = spawn_tx(
+        vec![socket],
+        BufferPool::new(64, DATAGRAM_BYTES).expect("tx pool"),
+        Arc::new(SystemTimeBase::new()),
+        &TxConfig::new(64).with_burst_period_ns(200_000),
+    )
+    .expect("spawn tx");
+
+    let start = SystemTimeBase::new().now();
+    for index in 0..20 {
+        send_at(&mut tx, index, start, 512);
+    }
+    let stats = wait_for_accounted(&tx, 20);
+    assert_eq!(stats.packets, 20, "the datagrams did leave: {stats:?}");
+
+    std::thread::sleep(Duration::from_millis(100));
+    let rx_stats = rx.stats_snapshot();
+    assert_eq!(
+        rx_stats.received(),
+        0,
+        "IP_MULTICAST_LOOP defaulted to on: {rx_stats:?}"
+    );
+}

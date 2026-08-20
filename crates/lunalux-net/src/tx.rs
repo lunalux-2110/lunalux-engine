@@ -1,0 +1,1297 @@
+//! The transmit path: bounded queue → paced TX thread → configured socket.
+//!
+//! ```text
+//!   TxSocketConfig ──open──▶ TxSocket ─┐
+//!   BufferPool ──────────────────────┐ │
+//!   Arc<dyn TimeBase> ───────────────┼─┴─▶ spawn_tx ─▶ TxSender
+//!                                    │                    │ try_send(TxPacket)
+//!                                    │                    ▼
+//!                                    └──────────▶ SPSC ─▶ TX thread ─▶ send(2)
+//!                                                            │
+//!                                                            └─▶ TxStats
+//! ```
+//!
+//! The mirror of [`crate::rx`], and the same three rules: no async, no
+//! locks, no allocation once the pool is built. What is new here is *when*
+//! a packet leaves.
+//!
+//! # Burst pacing, not packet pacing (ADR 0008/0009)
+//!
+//! A 1080p59.94 sender emits ~259k packets a second — one every ~3.9 µs.
+//! research/01 measured that no macOS timer can wake a thread on that
+//! cadence: sleeping misses by about half the interval, and spinning costs
+//! a saturated core per stream and still gets preempted. So this sender
+//! does what ADR 0008 decided it would: the TX thread wakes on **burst
+//! boundaries** — one every [`DEFAULT_BURST_PERIOD_NS`] by default — and
+//! emits every packet due before the next boundary back-to-back. Spacing
+//! *within* a burst is the NIC's business, deliberately (ADR 0008
+//! clause 3).
+//!
+//! The burst period is the knob, and its trade is documented rather than
+//! guessed: research/02 measured ~5% of a core at 500 µs–1 ms boundaries,
+//! ~23% at 100 µs, ~49% at 50 µs, all at the same precision. **The floor is
+//! a CPU budget, not a scheduler limit** — the kernel validates only
+//! `50 µs ≤ computation ≤ 50 ms`, never the period.
+//!
+//! # What this sender claims, and what it does not
+//!
+//! ADR 0008 clause 4, restated here because this is the code it governs:
+//! **strict ST 2110-21 narrow-sender conformance is not reachable in
+//! software on macOS**, measured, and nothing in this module pretends
+//! otherwise. LunaLux is an IPMX-style asynchronous sender (ADR 0006/0010)
+//! — a free-running clock, honestly declared, with the receiver adapting.
+//! An SDP written for a flow this module sends may say `TP=2110TPW`; it
+//! must never say `TP=2110TPN`.
+//!
+//! The honest half of that promise is the counting.
+//! [`TxStatsSnapshot::packets_late`] says how often a packet left after the
+//! time it was asked to leave, and [`TxPacerSnapshot`] says how well the
+//! thread held its boundaries and what it cost — the sender-side reading of
+//! "report quality, don't fake it".
+//!
+//! # A host that sends and receives the same group
+//!
+//! Two platform behaviours are worth knowing before pointing a receiver at
+//! your own sender:
+//!
+//! - `IP_MULTICAST_LOOP` (this module's
+//!   [`TxSocketConfig::multicast_loop`], **off** by default) decides
+//!   whether the *IP stack* delivers a copy of a locally-originated
+//!   multicast datagram back to sockets on this host.
+//! - A **BPF tap does not care** (M2-09): `BIOCSSEESENT` defaults to on, so
+//!   a tap sees frames this host sent, loopback option or not. A host
+//!   running [`ReceivePath::Bpf`](crate::ReceivePath) on the same group it
+//!   is sending will therefore receive its own packets — and, because
+//!   a locally-originated frame is tapped *before* the checksum is
+//!   computed, with a zero UDP checksum. Documented, not solved: filtering
+//!   our own frames back out would need the tap to know the sender's
+//!   source address, which is a session-level fact this crate does not
+//!   have.
+
+use std::fmt;
+use std::io;
+use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, UdpSocket};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{mpsc, Arc};
+use std::thread::{self, JoinHandle};
+
+use lunalux_timebase::{MediaTime, TimeBase};
+use socket2::{Domain, Protocol, Socket, Type};
+
+use crate::error::NetError;
+use crate::iface::{InterfaceSelector, ResolvedInterface};
+use crate::pacer::BurstPacer;
+use crate::packet::TxPacket;
+use crate::pool::{BufferPool, PoolBuf};
+use crate::spsc;
+use crate::sys::{self, ThreadReservation};
+
+/// Default burst period: ADR 0008's default, unchanged by ADR 0009's
+/// amendment.
+///
+/// research/02 measured this boundary held to p99 ≈ 166 ns for ~5% of one
+/// core. Shorter periods are legal and smoother and cost CPU in proportion
+/// (~23% at 100 µs); longer ones are cheaper and burstier. Nothing in the
+/// kernel constrains this number — see [`TxConfig::with_burst_period_ns`].
+pub const DEFAULT_BURST_PERIOD_NS: u64 = 1_000_000;
+
+/// Default spin margin: how much of each wait is busy-waited rather than
+/// slept.
+///
+/// This is what buys the precision. `mach_wait_until` returns *near* its
+/// deadline, tens of microseconds late under load; the margin must cover
+/// that overshoot or the spin never runs and the boundary is only as good
+/// as the sleep. It is also the pacer's whole idle cost — 50 µs of every
+/// 1 ms is 5% of a core, which is exactly the figure research/02 measured
+/// for this configuration.
+pub const DEFAULT_SPIN_MARGIN_NS: u64 = 50_000;
+
+/// Default `SO_SNDBUF` request, sized like the receive side: a 1080p59.94
+/// flow is ~3 Gb/s, so 8 MiB is ~20 ms of slack against a scheduling
+/// hiccup on the *kernel's* side of the socket. Kernels cap this hard —
+/// read [`TxSocket::send_buffer_bytes`] for what was granted.
+pub const DEFAULT_SEND_BUFFER_BYTES: usize = 8 * 1024 * 1024;
+
+/// Below this, a large-buffer request has failed so badly that we stop
+/// halving and keep whatever default the kernel gave us.
+const MIN_SEND_BUFFER_BYTES: usize = 256 * 1024;
+
+/// Default multicast TTL.
+///
+/// Not 1 (the IP default), which confines a flow to the local link and is
+/// a genuinely confusing failure when a receiver one router away sees
+/// nothing; not 255 either. 64 is the ordinary unicast default and what
+/// 2110 senders on a routed media network want.
+pub const DEFAULT_MULTICAST_TTL: u32 = 64;
+
+/// Most packets one burst will emit before returning to the pacer.
+///
+/// A bound, not a target: at 1080p60 a 1 ms burst is ~259 packets, so this
+/// is roughly two frames' worth of backlog. It exists so that a caller that
+/// dumps an enormous queue at once cannot keep the thread inside one burst
+/// past its next shutdown check — and so a burst that hits this cap shows
+/// up as a re-anchor rather than as a mystery.
+const MAX_PACKETS_PER_BURST: usize = 8192;
+
+/// Fraction of the burst period the TX thread declares as its computation
+/// budget, on top of the spin margin, when the caller does not size the
+/// reservation itself.
+///
+/// Measured, not guessed (M4-01). Emitting a 1080p60 burst — ~259 `send`
+/// calls of 1220 bytes — cost **55.2% of a 1 ms period** over loopback on
+/// an M2 Air, worst burst 796 µs. Half the period plus the spin margin is
+/// therefore 550 µs of declared budget against ~600 µs of measured
+/// cost, which is the right side of honest for two reasons:
+///
+/// - Loopback is the *expensive* case. Every `send` there runs the
+///   receiver's whole input path inline on this thread; a real NIC hands
+///   the frame to a driver queue and returns. The default is sized for the
+///   measurement we have, and [`TxConfig::with_computation_ns`] exists for
+///   the one you make on your own hardware.
+/// - ADR 0009 clause 2 measured what the scheduler actually punishes, and
+///   it is not overrun (1.5× measured clean) — it is a thread that never
+///   blocks within a period. This one blocks for the ~350 µs it is not
+///   emitting, every period, and [`TxPacerSnapshot::missed_boundaries`] is the
+///   alarm for the day it stops.
+const EMIT_BUDGET_NUMERATOR: u64 = 1;
+const EMIT_BUDGET_DENOMINATOR: u64 = 2;
+
+/// The kernel's admission bounds on `computation` (research/02): outside
+/// them the reservation is simply refused, so a derived budget is clamped
+/// into range rather than silently costing the thread its elevation.
+const MIN_COMPUTATION_NS: u64 = 50_000;
+const MAX_COMPUTATION_NS: u64 = 50_000_000;
+
+// =====================================================================
+// Which syscall puts the bytes on the wire
+// =====================================================================
+
+/// The mechanism the TX thread is actually sending with.
+///
+/// A runtime answer, for the same reason [`crate::ReceivePath`] is one: a
+/// throughput number whose syscall path was left to chance cannot be
+/// compared with any other. Today there is one variant, and that is a
+/// measurement result rather than an omission — see the module's
+/// SESSION-NOTES and [`SendPath::describe`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SendPath {
+    /// One `send(2)` per datagram on a connected socket.
+    ///
+    /// Connected, so the kernel resolves the route once at
+    /// [`TxSocket::open`] rather than on every datagram, and the hot path
+    /// hands over a pointer and a length and nothing else.
+    SocketSend,
+}
+
+impl SendPath {
+    /// One sentence for a bench artifact or a `--version`-style banner.
+    pub fn describe(self) -> &'static str {
+        match self {
+            SendPath::SocketSend => {
+                "one send(2) per datagram on a connected UDP socket \
+                 (measured sufficient at 1080p60 rate; sendmsg_x batching \
+                 is the seam if a future rate demands it)"
+            }
+        }
+    }
+}
+
+impl fmt::Display for SendPath {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            SendPath::SocketSend => f.write_str("socket-send"),
+        }
+    }
+}
+
+// =====================================================================
+// Sockets
+// =====================================================================
+
+/// How to open one send socket.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TxSocketConfig {
+    /// Where the datagrams go: a multicast group and port, or a unicast
+    /// address and port. The socket is *connected* to it, so one socket
+    /// serves one destination and [`FlowId`](crate::FlowId) picks between them.
+    pub destination: SocketAddrV4,
+    /// Which interface to send from. [`InterfaceSelector::Default`] lets
+    /// the kernel's routing table choose, which on a multi-homed host —
+    /// the normal shape of a 2110 machine — is rarely what you meant.
+    pub interface: InterfaceSelector,
+    /// IP TTL. For multicast this is `IP_MULTICAST_TTL`, whose default
+    /// this crate overrides — see [`DEFAULT_MULTICAST_TTL`].
+    pub ttl: u32,
+    /// Whether the IP stack delivers a copy of each multicast datagram
+    /// back to sockets on this host (`IP_MULTICAST_LOOP`).
+    ///
+    /// Off by default, unlike the kernel: a stream this host originated is
+    /// not a stream this host received, and a receiver that quietly picks
+    /// up its own sender's packets has been the source of more than one
+    /// confusing measurement. Turn it on deliberately — the loopback tests
+    /// do. It has no effect on a BPF tap; see the module docs.
+    pub multicast_loop: bool,
+    /// `SO_SNDBUF` to request. Halved until the kernel accepts it; the
+    /// accepted size is reported by [`TxSocket::send_buffer_bytes`].
+    pub send_buffer_bytes: usize,
+}
+
+impl TxSocketConfig {
+    /// Send to an IPv4 multicast group.
+    pub fn multicast(group: Ipv4Addr, port: u16) -> Self {
+        Self {
+            destination: SocketAddrV4::new(group, port),
+            interface: InterfaceSelector::Default,
+            ttl: DEFAULT_MULTICAST_TTL,
+            multicast_loop: false,
+            send_buffer_bytes: DEFAULT_SEND_BUFFER_BYTES,
+        }
+    }
+
+    /// Send to a unicast address — the occasional point-to-point 2110
+    /// link, and what the loopback tests use when they are not exercising
+    /// a join.
+    pub fn unicast(destination: SocketAddrV4) -> Self {
+        Self {
+            destination,
+            interface: InterfaceSelector::Default,
+            ttl: DEFAULT_MULTICAST_TTL,
+            multicast_loop: false,
+            send_buffer_bytes: DEFAULT_SEND_BUFFER_BYTES,
+        }
+    }
+
+    /// Send from a specific interface.
+    pub fn with_interface(mut self, interface: InterfaceSelector) -> Self {
+        self.interface = interface;
+        self
+    }
+
+    /// Override the TTL.
+    pub fn with_ttl(mut self, ttl: u32) -> Self {
+        self.ttl = ttl;
+        self
+    }
+
+    /// Turn `IP_MULTICAST_LOOP` on (or off again).
+    pub fn with_multicast_loop(mut self, multicast_loop: bool) -> Self {
+        self.multicast_loop = multicast_loop;
+        self
+    }
+
+    /// Request a different `SO_SNDBUF`.
+    pub fn with_send_buffer_bytes(mut self, bytes: usize) -> Self {
+        self.send_buffer_bytes = bytes;
+        self
+    }
+}
+
+/// An open, configured, connected send socket.
+///
+/// Created before the TX thread starts, so every failure a human can fix
+/// (no such interface, permission denied, unroutable destination) is
+/// reported synchronously with the syscall that failed — the same contract
+/// [`crate::RxSocket::bind`] keeps.
+#[derive(Debug)]
+pub struct TxSocket {
+    socket: UdpSocket,
+    destination: SocketAddrV4,
+    local_addr: SocketAddrV4,
+    send_buffer_bytes: usize,
+    interface: ResolvedInterface,
+    ttl: u32,
+}
+
+impl TxSocket {
+    /// Open and configure per `config`, then connect to the destination.
+    pub fn open(config: &TxSocketConfig) -> Result<Self, NetError> {
+        let interface = config.interface.resolve()?;
+        let destination = config.destination;
+        let is_multicast = destination.ip().is_multicast();
+
+        let socket = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))
+            .map_err(NetError::socket("socket(AF_INET, SOCK_DGRAM)"))?;
+
+        let send_buffer_bytes = set_send_buffer_best_effort(&socket, config.send_buffer_bytes)
+            .map_err(NetError::socket("SO_SNDBUF"))?;
+
+        if is_multicast {
+            // Which interface the group leaves by. Without this the kernel
+            // picks from the routing table, which on a machine with a
+            // management port and a media port is a coin toss.
+            if !interface.name.is_empty() {
+                socket
+                    .set_multicast_if_v4(&interface.addr)
+                    .map_err(NetError::socket("IP_MULTICAST_IF"))?;
+            }
+            socket
+                .set_multicast_ttl_v4(config.ttl)
+                .map_err(NetError::socket("IP_MULTICAST_TTL"))?;
+            socket
+                .set_multicast_loop_v4(config.multicast_loop)
+                .map_err(NetError::socket("IP_MULTICAST_LOOP"))?;
+        } else {
+            socket
+                .set_ttl_v4(config.ttl)
+                .map_err(NetError::socket("IP_TTL"))?;
+            // A unicast socket has no `IP_MULTICAST_IF` to steer it, so
+            // naming an interface means binding its address as the source.
+            if !interface.name.is_empty() {
+                let bind = SocketAddrV4::new(interface.addr, 0);
+                socket
+                    .bind(&SocketAddr::V4(bind).into())
+                    .map_err(NetError::socket("bind(interface address)"))?;
+            }
+        }
+
+        // Connect, so the hot path is `send` rather than `sendto`: the
+        // route lookup and the destination copy happen once, here, instead
+        // of 259,000 times a second.
+        socket
+            .connect(&SocketAddr::V4(destination).into())
+            .map_err(NetError::socket("connect"))?;
+
+        // Non-blocking, because the TX thread must never wait on the
+        // kernel: a blocking `send` inside a burst would eat the pacing
+        // budget and, if it lasted a whole period, trip ADR 0009's
+        // never-blocked demotion. A refused datagram is a counted drop —
+        // see [`TxStatsSnapshot::drops_send_blocked`].
+        socket
+            .set_nonblocking(true)
+            .map_err(NetError::socket("O_NONBLOCK"))?;
+
+        let socket = UdpSocket::from(socket);
+        let local_addr = match socket.local_addr() {
+            Ok(SocketAddr::V4(v4)) => v4,
+            Ok(_) => SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0),
+            Err(e) => return Err(NetError::socket("getsockname")(e)),
+        };
+
+        Ok(Self {
+            socket,
+            destination,
+            local_addr,
+            send_buffer_bytes,
+            interface,
+            ttl: config.ttl,
+        })
+    }
+
+    /// Where this socket sends.
+    pub fn destination(&self) -> SocketAddrV4 {
+        self.destination
+    }
+
+    /// The source address the kernel chose (or that was bound), resolved
+    /// by `connect`. This is the address a receiver's SSM filter must
+    /// name, so it is worth printing rather than guessing.
+    pub fn local_addr(&self) -> SocketAddrV4 {
+        self.local_addr
+    }
+
+    /// The send buffer the kernel actually gave us, from `getsockopt`.
+    /// Read this, do not assume the request was honoured — the same
+    /// platform caveats as [`crate::RxSocket::recv_buffer_bytes`] apply.
+    pub fn send_buffer_bytes(&self) -> usize {
+        self.send_buffer_bytes
+    }
+
+    /// The interface sends leave by (empty for
+    /// [`InterfaceSelector::Default`]).
+    pub fn interface_name(&self) -> &str {
+        &self.interface.name
+    }
+
+    /// The TTL in force.
+    pub fn ttl(&self) -> u32 {
+        self.ttl
+    }
+}
+
+/// Ask for `requested` bytes of send buffer; halve until the kernel stops
+/// refusing. Returns the size `getsockopt` reports afterwards.
+fn set_send_buffer_best_effort(socket: &Socket, requested: usize) -> io::Result<usize> {
+    let mut want = requested;
+    while want >= MIN_SEND_BUFFER_BYTES {
+        if socket.set_send_buffer_size(want).is_ok() {
+            break;
+        }
+        want /= 2;
+    }
+    socket.send_buffer_size()
+}
+
+// =====================================================================
+// Configuration
+// =====================================================================
+
+/// How the TX thread paces, queues and declares itself.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TxConfig {
+    /// Packets the caller can have queued ahead of the TX thread, rounded
+    /// up to a power of two. This is the sender's lookahead: at 1080p60
+    /// rate, 8192 slots is ~32 ms of packets waiting to depart.
+    pub queue_capacity: usize,
+    /// Burst boundary spacing. See [`DEFAULT_BURST_PERIOD_NS`] for the
+    /// CPU-versus-smoothness trade this knob controls.
+    pub burst_period_ns: u64,
+    /// How much of each wait is spun rather than slept
+    /// ([`DEFAULT_SPIN_MARGIN_NS`]).
+    pub spin_margin_ns: u64,
+    /// How late a packet may leave before it is counted late. `None`
+    /// means one burst period, which is the smallest threshold this
+    /// sender can honestly hold: a target falling between two boundaries
+    /// is served by the boundary at or before it, so sub-burst precision
+    /// is not something a burst pacer has to sell.
+    pub late_threshold_ns: Option<u64>,
+    /// The `computation` to declare to the scheduler, in nanoseconds per
+    /// burst period. `None` derives it from the burst period and spin
+    /// margin — see [`TxConfig::computation_ns`].
+    ///
+    /// Whatever is asked for, what is *in force* is read back and reported
+    /// by [`TxSender::thread_reservation`] (ADR 0009: `KERN_SUCCESS` does
+    /// not mean "what you asked for").
+    pub computation_ns: Option<u64>,
+    /// Ask for no real-time reservation at all.
+    ///
+    /// For tests and for a caller that would rather be a good citizen than
+    /// a punctual one. The thread still paces; it is just easier for a busy
+    /// machine to knock off its boundaries.
+    pub elevate_thread: bool,
+}
+
+impl TxConfig {
+    /// Defaults: ADR 0008's ~1 ms burst, a 50 µs spin margin, a derived
+    /// reservation.
+    pub fn new(queue_capacity: usize) -> Self {
+        Self {
+            queue_capacity,
+            burst_period_ns: DEFAULT_BURST_PERIOD_NS,
+            spin_margin_ns: DEFAULT_SPIN_MARGIN_NS,
+            late_threshold_ns: None,
+            computation_ns: None,
+            elevate_thread: true,
+        }
+    }
+
+    /// Set the burst period.
+    ///
+    /// There is no scheduler floor here (research/02 overturned the belief
+    /// that there was): the kernel validates the *computation* budget,
+    /// never the period. What a shorter period costs is CPU — ~5% of a
+    /// core at 500 µs–1 ms, ~23% at 100 µs, ~49% at 50 µs, per stream.
+    pub fn with_burst_period_ns(mut self, ns: u64) -> Self {
+        self.burst_period_ns = ns;
+        self
+    }
+
+    /// Set the spin margin. Must cover the sleep's own overshoot to buy
+    /// anything; at or above the burst period it becomes a pure spin,
+    /// which is a whole core per stream.
+    pub fn with_spin_margin_ns(mut self, ns: u64) -> Self {
+        self.spin_margin_ns = ns;
+        self
+    }
+
+    /// Count a packet late only when it leaves more than this long after
+    /// its target.
+    pub fn with_late_threshold_ns(mut self, ns: u64) -> Self {
+        self.late_threshold_ns = Some(ns);
+        self
+    }
+
+    /// Declare a specific computation budget instead of the derived one.
+    pub fn with_computation_ns(mut self, ns: u64) -> Self {
+        self.computation_ns = Some(ns);
+        self
+    }
+
+    /// Run the TX thread at ordinary priority.
+    pub fn without_elevation(mut self) -> Self {
+        self.elevate_thread = false;
+        self
+    }
+
+    /// The lateness threshold in force.
+    pub fn late_threshold(&self) -> u64 {
+        self.late_threshold_ns.unwrap_or(self.burst_period_ns)
+    }
+
+    /// The computation budget this configuration will declare.
+    ///
+    /// The derivation, when the caller does not supply one: the spin
+    /// margin (spent every period, by construction) plus half the period
+    /// for emitting the burst (measured at 1080p60 — see
+    /// `EMIT_BUDGET_NUMERATOR`), clamped into the kernel's admission
+    /// window of 50 µs to 50 ms and never allowed to exceed the period
+    /// itself, because declaring more CPU than a period contains is not a
+    /// budget, it is a wish.
+    pub fn computation_ns(&self) -> u64 {
+        if let Some(ns) = self.computation_ns {
+            return ns;
+        }
+        let emit =
+            self.burst_period_ns.saturating_mul(EMIT_BUDGET_NUMERATOR) / EMIT_BUDGET_DENOMINATOR;
+        emit.saturating_add(self.spin_margin_ns)
+            .min(self.burst_period_ns.max(MIN_COMPUTATION_NS))
+            .clamp(MIN_COMPUTATION_NS, MAX_COMPUTATION_NS)
+    }
+}
+
+// =====================================================================
+// Counters
+// =====================================================================
+
+/// Counters for everything the TX thread does with a packet.
+///
+/// packet-model.md rule 3, on the sending side: every packet that does not
+/// reach the wire increments a named counter. Relaxed atomics, read by
+/// whoever is monitoring via [`TxStats::snapshot`].
+#[derive(Debug, Default)]
+pub struct TxStats {
+    packets: AtomicU64,
+    bytes: AtomicU64,
+    packets_late: AtomicU64,
+    late_ns_total: AtomicU64,
+    late_ns_max: AtomicU64,
+    drops_send_blocked: AtomicU64,
+    drops_send_error: AtomicU64,
+    drops_unknown_flow: AtomicU64,
+    drops_shutdown: AtomicU64,
+    queue_full: AtomicU64,
+    pool_exhausted: AtomicU64,
+}
+
+impl TxStats {
+    /// A consistent-enough view for reporting, with the same caveat as
+    /// [`crate::RxStats::snapshot`]: counters are read one at a time, so a
+    /// snapshot taken mid-burst can show a packet counted in one field and
+    /// not yet in another. No count is ever lost.
+    pub fn snapshot(&self) -> TxStatsSnapshot {
+        TxStatsSnapshot {
+            packets: self.packets.load(Ordering::Relaxed),
+            bytes: self.bytes.load(Ordering::Relaxed),
+            packets_late: self.packets_late.load(Ordering::Relaxed),
+            late_ns_total: self.late_ns_total.load(Ordering::Relaxed),
+            late_ns_max: self.late_ns_max.load(Ordering::Relaxed),
+            drops_send_blocked: self.drops_send_blocked.load(Ordering::Relaxed),
+            drops_send_error: self.drops_send_error.load(Ordering::Relaxed),
+            drops_unknown_flow: self.drops_unknown_flow.load(Ordering::Relaxed),
+            drops_shutdown: self.drops_shutdown.load(Ordering::Relaxed),
+            queue_full: self.queue_full.load(Ordering::Relaxed),
+            pool_exhausted: self.pool_exhausted.load(Ordering::Relaxed),
+        }
+    }
+}
+
+/// A read of [`TxStats`] at one moment.
+///
+/// The counter-placement rule ratified in M2-09 decides what belongs in
+/// [`TxStatsSnapshot::drops`]: a packet counts as a drop when **this
+/// sender held it and it never reached the wire**. `queue_full` and
+/// `pool_exhausted` are therefore outside it — nothing was destroyed,
+/// the caller was told no and still holds what it offered — while
+/// `drops_send_blocked`, `drops_send_error`, `drops_unknown_flow` and
+/// `drops_shutdown` are inside it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct TxStatsSnapshot {
+    /// Datagrams handed to the kernel.
+    pub packets: u64,
+    /// Payload bytes in those datagrams (UDP payload only, so this
+    /// undercounts wire bytes by 28 per packet, exactly as
+    /// [`crate::RxStatsSnapshot::bytes`] does).
+    pub bytes: u64,
+    /// Packets whose burst departed more than the configured threshold
+    /// after their target [`TxPacket::depart`].
+    ///
+    /// The sender-side honesty counter. A packet is timed from the
+    /// **boundary its burst left on**, not from the moment its own `send`
+    /// returned: ADR 0008 clause 3 gives intra-burst spacing to the NIC,
+    /// so claiming per-packet departure precision would be claiming
+    /// something this design deliberately does not have. Non-zero here
+    /// means either the caller queued packets after their time had passed,
+    /// or the thread could not hold its cadence — [`TxPacerSnapshot`]
+    /// distinguishes the two.
+    pub packets_late: u64,
+    /// Summed lateness of those packets, nanoseconds. With
+    /// `packets_late` this gives a mean without needing a histogram on the
+    /// hot path.
+    pub late_ns_total: u64,
+    /// The worst single lateness seen, nanoseconds.
+    pub late_ns_max: u64,
+    /// Packets the kernel had no room for (`EWOULDBLOCK`, `ENOBUFS`): the
+    /// send buffer or the interface queue was full.
+    ///
+    /// A drop, and the sender-side twin of
+    /// [`crate::RxStatsSnapshot::drops_queue_full`]. The packet is
+    /// discarded rather than retried on the next boundary, deliberately: a
+    /// retry would hold the queue behind a socket that may never drain,
+    /// turning counted loss into an invisible stall.
+    pub drops_send_blocked: u64,
+    /// Packets a `send` refused for any other reason — unusual, and worth
+    /// showing to a human.
+    pub drops_send_error: u64,
+    /// Packets naming a [`FlowId`](crate::FlowId) with no socket behind it.
+    ///
+    /// A caller bug, counted rather than panicked (conventions.md:
+    /// library crates never panic on bad input) and rather than silently
+    /// dropped (packet-model.md rule 3).
+    pub drops_unknown_flow: u64,
+    /// Packets still queued when the sender was shut down.
+    ///
+    /// Not an error — a caller that wants everything sent waits for the
+    /// counters to balance before dropping the sender — but never silent:
+    /// these packets were accepted and never transmitted.
+    pub drops_shutdown: u64,
+    /// Offers [`TxSender::try_send`] refused because the queue was full.
+    ///
+    /// **Not** a drop: the packet was handed straight back to the caller,
+    /// still intact, to retry or abandon as it sees fit. Counted anyway,
+    /// because a rising number here is the sender telling the caller it is
+    /// producing faster than the pacer will emit.
+    pub queue_full: u64,
+    /// Times [`TxSender::acquire`] found no free buffer.
+    ///
+    /// **Not** a drop either — no packet existed yet — but the other half
+    /// of the backpressure story: every buffer is in flight or in the
+    /// queue, and the pool is too small for the lookahead the caller
+    /// wants.
+    pub pool_exhausted: u64,
+}
+
+impl TxStatsSnapshot {
+    /// Packets this sender accepted responsibility for: sent, plus every
+    /// one it held and did not send.
+    pub fn accepted(&self) -> u64 {
+        self.packets + self.drops()
+    }
+
+    /// Packets accepted and never transmitted. The number that matters.
+    pub fn drops(&self) -> u64 {
+        self.drops_send_blocked
+            + self.drops_send_error
+            + self.drops_unknown_flow
+            + self.drops_shutdown
+    }
+
+    /// Mean lateness of the late packets, nanoseconds; `None` when none
+    /// were late.
+    pub fn mean_late_ns(&self) -> Option<f64> {
+        (self.packets_late > 0).then(|| self.late_ns_total as f64 / self.packets_late as f64)
+    }
+}
+
+/// How well the TX thread held its burst boundaries, and what that cost.
+///
+/// Separate from [`TxStatsSnapshot`] on purpose: packet-model.md's ratified
+/// machine/stream split says a snapshot that is a pure function of the
+/// *stream* stays golden-testable, and anything that is a function of the
+/// *machine* — [`ThreadReservation`], [`crate::ReceivePath`], this — lives
+/// beside it, never inside it. Two runs of the same stream on two machines
+/// must produce identical `TxStatsSnapshot`s and different
+/// `TxPacerSnapshot`s.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct TxPacerSnapshot {
+    /// The burst period in force, nanoseconds — measured through the
+    /// counter's own units, not echoed back from the request.
+    pub burst_period_ns: u64,
+    /// The spin margin in force, nanoseconds.
+    pub spin_margin_ns: u64,
+    /// Burst boundaries the thread woke on.
+    pub bursts: u64,
+    /// Boundaries at which at least one packet was due. The difference
+    /// from `bursts` is idle pacing — the thread holding its cadence with
+    /// nothing to send.
+    pub bursts_with_packets: u64,
+    /// Most packets emitted in one burst.
+    pub burst_packets_max: u64,
+    /// Burst boundaries that went by while a previous burst was still
+    /// being emitted, and were therefore never woken for.
+    ///
+    /// **The number to look at first.** Zero means the cadence held. Any
+    /// other number means the thread is at or past its capacity — and,
+    /// because a burst that fills its period is a burst that never
+    /// blocked, that it is approaching the demotion ADR 0009 measured the
+    /// scheduler handing to threads which never yield. The fix is a longer
+    /// burst period (more packets per wakeup, fewer wakeups) or less work
+    /// per packet, not a smaller one.
+    ///
+    /// The schedule itself survives: a missed boundary is skipped on the
+    /// original grid rather than re-anchored to the present, so the sender
+    /// catches up instead of keeping the delay forever. M4-01 measured
+    /// both behaviours; `crate::pacer` records why this one won.
+    pub missed_boundaries: u64,
+    /// Summed absolute boundary error, nanoseconds: how far each wakeup
+    /// landed from the boundary it aimed at.
+    pub boundary_error_ns_total: u64,
+    /// The worst single boundary error, nanoseconds. On an idle machine
+    /// this is a preemption, not a pacing failure — research/02 measured
+    /// p99 ≈ 166 ns at this configuration with maxima far above it.
+    pub boundary_error_ns_max: u64,
+    /// Summed time spent emitting bursts, nanoseconds.
+    pub emit_ns_total: u64,
+    /// The longest single burst emission, nanoseconds. Compare with
+    /// `burst_period_ns`: a burst approaching its period is the same
+    /// warning `missed_boundaries` gives, one step earlier.
+    pub emit_ns_max: u64,
+}
+
+impl TxPacerSnapshot {
+    /// Mean absolute boundary error, nanoseconds; `None` before the first
+    /// boundary.
+    pub fn mean_boundary_error_ns(&self) -> Option<f64> {
+        (self.bursts > 0).then(|| self.boundary_error_ns_total as f64 / self.bursts as f64)
+    }
+
+    /// Fraction of elapsed time spent emitting.
+    ///
+    /// The duty cycle a reservation's `computation` field is a promise
+    /// about — measure with this, then declare it via
+    /// [`TxConfig::with_computation_ns`]. It excludes the spin margin,
+    /// which is spent in every period by construction.
+    ///
+    /// The denominator counts the boundaries that went by *unwoken* as
+    /// well as the ones the thread woke for. Dividing by `bursts` alone
+    /// would be dividing elapsed emit time by less than the elapsed time,
+    /// which reports duty cycles above 100% for a sender that is merely
+    /// behind — a number that reads like an impossibility and is only a
+    /// mis-normalisation.
+    pub fn emit_duty_cycle(&self) -> Option<f64> {
+        let boundaries = self.bursts + self.missed_boundaries;
+        (boundaries > 0 && self.burst_period_ns > 0)
+            .then(|| self.emit_ns_total as f64 / (boundaries * self.burst_period_ns) as f64)
+    }
+}
+
+/// The live half of [`TxPacerSnapshot`], written only by the TX thread.
+#[derive(Debug, Default)]
+struct PacerCounters {
+    bursts: AtomicU64,
+    bursts_with_packets: AtomicU64,
+    burst_packets_max: AtomicU64,
+    missed_boundaries: AtomicU64,
+    boundary_error_ns_total: AtomicU64,
+    boundary_error_ns_max: AtomicU64,
+    emit_ns_total: AtomicU64,
+    emit_ns_max: AtomicU64,
+    /// Published once, by the TX thread, from the pacer it built.
+    burst_period_ns: AtomicU64,
+    spin_margin_ns: AtomicU64,
+}
+
+impl PacerCounters {
+    fn snapshot(&self) -> TxPacerSnapshot {
+        TxPacerSnapshot {
+            burst_period_ns: self.burst_period_ns.load(Ordering::Relaxed),
+            spin_margin_ns: self.spin_margin_ns.load(Ordering::Relaxed),
+            bursts: self.bursts.load(Ordering::Relaxed),
+            bursts_with_packets: self.bursts_with_packets.load(Ordering::Relaxed),
+            burst_packets_max: self.burst_packets_max.load(Ordering::Relaxed),
+            missed_boundaries: self.missed_boundaries.load(Ordering::Relaxed),
+            boundary_error_ns_total: self.boundary_error_ns_total.load(Ordering::Relaxed),
+            boundary_error_ns_max: self.boundary_error_ns_max.load(Ordering::Relaxed),
+            emit_ns_total: self.emit_ns_total.load(Ordering::Relaxed),
+            emit_ns_max: self.emit_ns_max.load(Ordering::Relaxed),
+        }
+    }
+}
+
+// =====================================================================
+// The sender handle
+// =====================================================================
+
+/// The caller's handle on a running TX thread.
+///
+/// Single-producer by construction: [`TxSender::try_send`] takes `&mut
+/// self`, because the queue behind it is the same lock-free SPSC ring the
+/// receive path uses and a second producer would corrupt it. Send the
+/// handle to whichever thread produces packets; do not share it.
+///
+/// Dropping it stops the thread, discarding anything still queued and
+/// counting it in [`TxStatsSnapshot::drops_shutdown`].
+#[derive(Debug)]
+pub struct TxSender {
+    queue: spsc::Producer<TxPacket>,
+    pool: BufferPool,
+    stats: Arc<TxStats>,
+    pacer: Arc<PacerCounters>,
+    stop: Arc<AtomicBool>,
+    thread: Option<JoinHandle<()>>,
+    reservation: Option<ThreadReservation>,
+    path: SendPath,
+    late_threshold_ns: u64,
+}
+
+impl TxSender {
+    /// Take a buffer to fill, or `None` if every one is in flight.
+    ///
+    /// The TX mirror of the receive path's pool discipline: the caller
+    /// fills this, wraps it in a [`TxPacket`] and hands it over; the buffer
+    /// returns to the pool when the TX thread has sent it. `None` is
+    /// backpressure, not loss — nothing has been dropped, there is simply
+    /// no free buffer yet — and it is counted in
+    /// [`TxStatsSnapshot::pool_exhausted`] so the condition is visible
+    /// rather than a mystery slowdown in the caller.
+    pub fn acquire(&self) -> Option<PoolBuf> {
+        match self.pool.acquire() {
+            Some(buf) => Some(buf),
+            None => {
+                self.stats.pool_exhausted.fetch_add(1, Ordering::Relaxed);
+                None
+            }
+        }
+    }
+
+    /// Queue a packet for departure, or hand it back if the queue is full.
+    ///
+    /// Never blocks and never allocates. `Err(packet)` means the caller is
+    /// producing faster than the pacer emits: retry it, or drop it and
+    /// decide for yourself what that means for your stream. The pool
+    /// buffer travels with the packet either way, so an abandoned packet
+    /// recycles its buffer when it falls out of scope.
+    ///
+    /// Queue packets in non-decreasing [`TxPacket::depart`] order — see
+    /// that type's contract for why.
+    pub fn try_send(&mut self, packet: TxPacket) -> Result<(), TxPacket> {
+        match self.queue.try_push(packet) {
+            Ok(()) => Ok(()),
+            Err(packet) => {
+                self.stats.queue_full.fetch_add(1, Ordering::Relaxed);
+                Err(packet)
+            }
+        }
+    }
+
+    /// Packets waiting to depart. A snapshot; the TX thread is draining it.
+    ///
+    /// Note this does not include the one packet the TX thread may be
+    /// holding back because it is not due yet, so `queued() == 0` is not
+    /// quite "everything has been sent". To wait for that, wait for the
+    /// counters to balance: `stats_snapshot().accepted()` equal to what
+    /// you offered.
+    pub fn queued(&self) -> usize {
+        self.queue.len()
+    }
+
+    /// Slots the queue holds — the requested capacity rounded up to a
+    /// power of two.
+    pub fn queue_capacity(&self) -> usize {
+        self.queue.capacity()
+    }
+
+    /// The buffer pool this sender draws from, for a caller that wants to
+    /// watch it or fill buffers on another thread.
+    pub fn pool(&self) -> &BufferPool {
+        &self.pool
+    }
+
+    /// Whether the TX thread is still running.
+    pub fn is_running(&self) -> bool {
+        !self.queue.is_disconnected()
+    }
+
+    /// The real-time reservation the TX thread is actually running under,
+    /// or `None` at ordinary priority.
+    ///
+    /// Read this rather than assuming: elevation is best-effort, and per
+    /// ADR 0009 a *granted* reservation is not necessarily the requested
+    /// one — the kernel silently raises `computation` to `constraint / 2`.
+    /// What comes back here is what `thread_policy_get` says is in force.
+    pub fn thread_reservation(&self) -> Option<ThreadReservation> {
+        self.reservation
+    }
+
+    /// Which syscall the TX thread is putting bytes on the wire with.
+    pub fn send_path(&self) -> SendPath {
+        self.path
+    }
+
+    /// The lateness threshold in force, nanoseconds.
+    pub fn late_threshold_ns(&self) -> u64 {
+        self.late_threshold_ns
+    }
+
+    /// The live counters, shareable with a monitoring thread.
+    pub fn stats(&self) -> Arc<TxStats> {
+        Arc::clone(&self.stats)
+    }
+
+    /// Stream counters as of now.
+    pub fn stats_snapshot(&self) -> TxStatsSnapshot {
+        self.stats.snapshot()
+    }
+
+    /// Pacing quality as of now.
+    pub fn pacer_snapshot(&self) -> TxPacerSnapshot {
+        self.pacer.snapshot()
+    }
+
+    /// Stop the TX thread and wait for it, returning the final counters.
+    ///
+    /// Anything still queued is discarded and counted in
+    /// [`TxStatsSnapshot::drops_shutdown`]; wait for the counters to
+    /// balance first if you meant to send it.
+    pub fn shutdown(mut self) -> TxStatsSnapshot {
+        self.stop();
+        self.stats.snapshot()
+    }
+
+    fn stop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+impl Drop for TxSender {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+// =====================================================================
+// Starting the thread
+// =====================================================================
+
+/// Start the TX thread for `sockets`.
+///
+/// The thread owns the sockets for its lifetime, wakes on burst boundaries
+/// per `config`, and emits every queued packet whose
+/// [`TxPacket::depart`] falls before the next boundary. It never blocks on
+/// the kernel and never allocates: a datagram the socket will not take is
+/// dropped and counted, exactly as the receive path drops what it cannot
+/// deliver.
+///
+/// `pool` is where [`TxSender::acquire`] draws buffers from. Size it from
+/// the lookahead you want — a buffer is in the pool's hands from the moment
+/// the caller fills it until the TX thread has sent it, so the pool must
+/// cover the queue plus whatever the caller holds while building a frame.
+///
+/// `timebase` is the clock [`TxPacket::depart`] is expressed in. It is read
+/// once per burst, not once per packet.
+pub fn spawn_tx(
+    sockets: Vec<TxSocket>,
+    pool: BufferPool,
+    timebase: Arc<dyn TimeBase>,
+    config: &TxConfig,
+) -> Result<TxSender, NetError> {
+    if sockets.is_empty() {
+        return Err(NetError::InvalidSocketSet {
+            reason: "at least one socket is required",
+        });
+    }
+    if sockets.len() > u16::MAX as usize {
+        return Err(NetError::InvalidSocketSet {
+            reason: "more sockets than FlowId can label",
+        });
+    }
+    if config.queue_capacity == 0 {
+        return Err(NetError::InvalidQueueCapacity);
+    }
+    if config.burst_period_ns == 0 {
+        return Err(NetError::InvalidBurstPeriod);
+    }
+
+    let (producer, consumer) = spsc::channel::<TxPacket>(config.queue_capacity);
+    let stats = Arc::new(TxStats::default());
+    let pacer_counters = Arc::new(PacerCounters::default());
+    let stop = Arc::new(AtomicBool::new(false));
+
+    let thread_stats = Arc::clone(&stats);
+    let thread_pacer = Arc::clone(&pacer_counters);
+    let thread_stop = Arc::clone(&stop);
+    // The TX thread reports its own scheduling back before it sends
+    // anything, so `TxSender::thread_reservation` is exact from the moment
+    // `spawn_tx` returns rather than eventually-correct — M2-06's
+    // rendezvous, reused. One handshake at startup, never touched again.
+    let (policy_tx, policy_rx) = mpsc::sync_channel::<Option<ThreadReservation>>(1);
+
+    let burst_period_ns = config.burst_period_ns;
+    let spin_margin_ns = config.spin_margin_ns;
+    let late_threshold_ns = config.late_threshold();
+    let computation_ns = config.computation_ns();
+    let elevate = config.elevate_thread;
+
+    let thread = thread::Builder::new()
+        .name("lunalux-tx".to_string())
+        .spawn(move || {
+            // ADR 0009's reservation, asked for before the first boundary.
+            // Best-effort: a refusal leaves the thread at default priority,
+            // where it still paces — just less punctually. `period` is the
+            // burst period because that is genuinely how often this thread
+            // wants CPU, unlike the RX thread whose reservation is a floor
+            // on CPU share rather than a wakeup timer.
+            let reservation = if elevate {
+                sys::reserve_realtime(burst_period_ns, computation_ns)
+            } else {
+                None
+            };
+            let _ = policy_tx.send(reservation);
+
+            tx_loop(
+                sockets,
+                timebase,
+                consumer,
+                thread_stats,
+                thread_pacer,
+                thread_stop,
+                TxLoopConfig {
+                    burst_period_ns,
+                    spin_margin_ns,
+                    late_threshold_ns,
+                },
+            );
+        })
+        .map_err(|source| NetError::SpawnTxThread { source })?;
+
+    // A send error means the thread died before it could report; the
+    // sender below will see the disconnected queue and say so.
+    let reservation = policy_rx.recv().unwrap_or(None);
+
+    Ok(TxSender {
+        queue: producer,
+        pool,
+        stats,
+        pacer: pacer_counters,
+        stop,
+        thread: Some(thread),
+        reservation,
+        path: SendPath::SocketSend,
+        late_threshold_ns,
+    })
+}
+
+/// What the TX thread needs from [`TxConfig`], flattened for the move into
+/// the closure.
+struct TxLoopConfig {
+    burst_period_ns: u64,
+    spin_margin_ns: u64,
+    late_threshold_ns: u64,
+}
+
+/// The TX thread: wake on a boundary, emit what is due, count everything.
+fn tx_loop(
+    sockets: Vec<TxSocket>,
+    timebase: Arc<dyn TimeBase>,
+    queue: spsc::Consumer<TxPacket>,
+    stats: Arc<TxStats>,
+    counters: Arc<PacerCounters>,
+    stop: Arc<AtomicBool>,
+    config: TxLoopConfig,
+) {
+    let mut pacer = BurstPacer::new(config.burst_period_ns, config.spin_margin_ns);
+    counters
+        .burst_period_ns
+        .store(pacer.period_ns(), Ordering::Relaxed);
+    counters
+        .spin_margin_ns
+        .store(pacer.spin_margin_ns(), Ordering::Relaxed);
+
+    // The one packet that has been taken off the queue and turned out not
+    // to be due yet. Holding it here is what lets the thread stop at the
+    // first not-yet-due packet without a peek operation on the ring — and
+    // it is the whole of this loop's steady-state state.
+    let mut held: Option<TxPacket> = None;
+
+    while !stop.load(Ordering::Acquire) {
+        let wake = pacer.wait();
+
+        counters.bursts.fetch_add(1, Ordering::Relaxed);
+        if wake.missed_boundaries > 0 {
+            counters
+                .missed_boundaries
+                .fetch_add(wake.missed_boundaries, Ordering::Relaxed);
+        }
+        let error_ns = wake.error_ns().unsigned_abs();
+        counters
+            .boundary_error_ns_total
+            .fetch_add(error_ns, Ordering::Relaxed);
+        counters
+            .boundary_error_ns_max
+            .fetch_max(error_ns, Ordering::Relaxed);
+
+        // One clock read per burst, not per packet. Every packet in this
+        // burst is timed from here: the burst boundary is when the burst
+        // departed, and ADR 0008 clause 3 gives everything finer than that
+        // to the NIC.
+        let boundary = timebase.now();
+        let horizon = MediaTime(boundary.0.saturating_add(config.burst_period_ns as i64));
+
+        let emit_start = sys::raw_now();
+        let mut sent = 0u64;
+        for _ in 0..MAX_PACKETS_PER_BURST {
+            let packet = match held.take().or_else(|| queue.try_pop()) {
+                Some(packet) => packet,
+                None => break,
+            };
+            if packet.depart > horizon {
+                held = Some(packet);
+                break;
+            }
+            emit(&sockets, packet, boundary, config.late_threshold_ns, &stats);
+            sent += 1;
+        }
+        let emit_ns = sys::raw_units_to_ns(sys::raw_now().saturating_sub(emit_start));
+        counters.emit_ns_total.fetch_add(emit_ns, Ordering::Relaxed);
+        counters.emit_ns_max.fetch_max(emit_ns, Ordering::Relaxed);
+        if sent > 0 {
+            counters.bursts_with_packets.fetch_add(1, Ordering::Relaxed);
+            counters
+                .burst_packets_max
+                .fetch_max(sent, Ordering::Relaxed);
+        }
+    }
+
+    // Shutdown: whatever is still queued was accepted and will not be
+    // sent. Say so rather than letting the buffers quietly return to the
+    // pool (packet-model.md rule 3).
+    let mut abandoned = held.take().is_some() as u64;
+    while queue.try_pop().is_some() {
+        abandoned += 1;
+    }
+    if abandoned > 0 {
+        stats.drops_shutdown.fetch_add(abandoned, Ordering::Relaxed);
+    }
+}
+
+/// Put one packet on the wire and account for it.
+///
+/// Takes the packet by value: whatever happens, the buffer goes back to the
+/// pool when this returns.
+#[inline]
+fn emit(
+    sockets: &[TxSocket],
+    packet: TxPacket,
+    boundary: MediaTime,
+    late_threshold_ns: u64,
+    stats: &TxStats,
+) {
+    let Some(socket) = sockets.get(packet.flow.0 as usize) else {
+        stats.drops_unknown_flow.fetch_add(1, Ordering::Relaxed);
+        return;
+    };
+
+    match socket.socket.send(&packet.data) {
+        Ok(bytes) => {
+            stats.packets.fetch_add(1, Ordering::Relaxed);
+            stats.bytes.fetch_add(bytes as u64, Ordering::Relaxed);
+        }
+        Err(e) => {
+            // `ENOBUFS` is the interface queue's version of `EWOULDBLOCK`
+            // and means the same thing to us: no room right now.
+            let blocked =
+                e.kind() == io::ErrorKind::WouldBlock || e.raw_os_error() == Some(libc::ENOBUFS);
+            if blocked {
+                stats.drops_send_blocked.fetch_add(1, Ordering::Relaxed);
+            } else {
+                stats.drops_send_error.fetch_add(1, Ordering::Relaxed);
+            }
+            return;
+        }
+    }
+
+    let late_ns = boundary.0.saturating_sub(packet.depart.0);
+    if late_ns > late_threshold_ns as i64 {
+        let late_ns = late_ns as u64;
+        stats.packets_late.fetch_add(1, Ordering::Relaxed);
+        stats.late_ns_total.fetch_add(late_ns, Ordering::Relaxed);
+        stats.late_ns_max.fetch_max(late_ns, Ordering::Relaxed);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_derived_computation_budget_is_admissible() {
+        // research/02's admission rule: 50 µs <= computation <= 50 ms, and
+        // never more CPU than the period contains.
+        for period_ns in [50_000u64, 100_000, 500_000, 1_000_000, 16_666_667] {
+            let config = TxConfig::new(1024).with_burst_period_ns(period_ns);
+            let computation = config.computation_ns();
+            assert!(
+                (MIN_COMPUTATION_NS..=MAX_COMPUTATION_NS).contains(&computation),
+                "{period_ns} ns period derived a {computation} ns budget"
+            );
+            assert!(
+                computation <= period_ns.max(MIN_COMPUTATION_NS),
+                "{period_ns} ns period derived a {computation} ns budget, \
+                 which is more CPU than the period contains"
+            );
+        }
+    }
+
+    #[test]
+    fn an_explicit_computation_budget_is_taken_as_given() {
+        let config = TxConfig::new(1024).with_computation_ns(123_456);
+        assert_eq!(config.computation_ns(), 123_456);
+    }
+
+    #[test]
+    fn the_default_lateness_threshold_is_one_burst_period() {
+        let config = TxConfig::new(1024).with_burst_period_ns(250_000);
+        assert_eq!(config.late_threshold(), 250_000);
+        assert_eq!(config.with_late_threshold_ns(1_000).late_threshold(), 1_000);
+    }
+
+    #[test]
+    fn drops_count_only_what_the_sender_held_and_never_sent() {
+        // The M2-09 placement rule, applied: an offer we refused and a
+        // buffer that did not exist are not losses.
+        let snapshot = TxStatsSnapshot {
+            packets: 10,
+            drops_send_blocked: 1,
+            drops_send_error: 2,
+            drops_unknown_flow: 3,
+            drops_shutdown: 4,
+            queue_full: 100,
+            pool_exhausted: 200,
+            ..Default::default()
+        };
+        assert_eq!(snapshot.drops(), 10);
+        assert_eq!(snapshot.accepted(), 20);
+    }
+
+    #[test]
+    fn lateness_reports_a_mean_only_when_something_was_late() {
+        let none = TxStatsSnapshot::default();
+        assert!(none.mean_late_ns().is_none());
+        let some = TxStatsSnapshot {
+            packets_late: 4,
+            late_ns_total: 1_000,
+            ..Default::default()
+        };
+        assert_eq!(some.mean_late_ns(), Some(250.0));
+    }
+
+    #[test]
+    fn pacer_quality_is_undefined_before_the_first_boundary() {
+        let empty = TxPacerSnapshot::default();
+        assert!(empty.mean_boundary_error_ns().is_none());
+        assert!(empty.emit_duty_cycle().is_none());
+    }
+
+    #[test]
+    fn the_duty_cycle_is_emit_time_over_paced_time() {
+        let snapshot = TxPacerSnapshot {
+            burst_period_ns: 1_000_000,
+            bursts: 1_000,
+            emit_ns_total: 300_000_000,
+            ..Default::default()
+        };
+        assert_eq!(snapshot.emit_duty_cycle(), Some(0.3));
+
+        // A sender that missed half its boundaries spent the same emit
+        // time over twice as much elapsed time, and must not report 60%.
+        let behind = TxPacerSnapshot {
+            burst_period_ns: 1_000_000,
+            bursts: 500,
+            missed_boundaries: 500,
+            emit_ns_total: 300_000_000,
+            ..Default::default()
+        };
+        assert_eq!(behind.emit_duty_cycle(), Some(0.3));
+    }
+}

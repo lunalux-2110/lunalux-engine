@@ -16,6 +16,11 @@
 //! Ethernet/IPv4/UDP, demuxes and copies — and every piece of that had to
 //! be written to touch nothing but preallocated scratch. A test is the
 //! only way to know it stayed that way.
+//!
+//! The transmit path (M4-01) is held to the same rule from the other
+//! direction: acquiring a buffer, filling it, queueing it, pacing to a
+//! burst boundary and sending it must not allocate either. See
+//! [`steady_state_transmit_allocates_nothing`].
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::net::{Ipv4Addr, SocketAddrV4, UdpSocket};
@@ -24,10 +29,11 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use lunalux_net::{
-    spawn_rx_with, BufferPool, InterfaceSelector, NetError, ReceivePath, ReceivePathPreference,
-    RxConfig, RxSocket, RxSocketConfig,
+    spawn_rx_with, spawn_tx, BufferPool, FlowId, InterfaceSelector, NetError, ReceivePath,
+    ReceivePathPreference, RxConfig, RxSocket, RxSocketConfig, TxConfig, TxPacket, TxSocket,
+    TxSocketConfig,
 };
-use lunalux_timebase::{SystemTimeBase, TimeBase};
+use lunalux_timebase::{MediaTime, SystemTimeBase, TimeBase};
 
 static ALLOCATIONS: AtomicU64 = AtomicU64::new(0);
 
@@ -97,6 +103,102 @@ fn steady_state_bpf_receive_allocates_nothing() {
              lunalux-meta/workflow/setup-macos-bpf-capture.sh once."
         );
     }
+}
+
+/// The same proof for the transmit path: a caller taking a pool buffer,
+/// filling it, queueing a [`TxPacket`] and the TX thread pacing and
+/// sending it, all with the allocator untouched.
+///
+/// The TX thread's own steady state is one packet of held-back state and a
+/// pacer built before the first boundary; everything else it touches was
+/// allocated by `spawn_tx`. Anything that allocates here allocates 259,000
+/// times a second on a real 1080p60 sender.
+#[test]
+fn steady_state_transmit_allocates_nothing() {
+    let _serialized = measurement_guard();
+
+    const WARMUP: usize = 16;
+    const MEASURED: usize = 500;
+    const LEN: usize = 1200;
+    // Short boundaries so 516 packets do not take a wall-clock age; this
+    // measures allocation, not pacing.
+    const BURST_NS: u64 = 200_000;
+
+    // A real receiver on the other end, so the sends are the ordinary
+    // path and not a socket writing into nowhere.
+    let sink = UdpSocket::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)).expect("bind sink");
+    sink.set_nonblocking(true).expect("O_NONBLOCK");
+    let target = match sink.local_addr().expect("getsockname") {
+        std::net::SocketAddr::V4(v4) => v4,
+        other => panic!("loopback bound to {other}"),
+    };
+
+    let pool = BufferPool::new(64, 1500).unwrap();
+    let socket = TxSocket::open(&TxSocketConfig::unicast(target)).expect("open send socket");
+    let timebase: Arc<dyn TimeBase> = Arc::new(SystemTimeBase::new());
+    let mut tx = spawn_tx(
+        vec![socket],
+        pool.clone(),
+        timebase,
+        &TxConfig::new(64).with_burst_period_ns(BURST_NS),
+    )
+    .expect("spawn tx");
+
+    // Warm up: the first packets pay for lazy initialisation in the TX
+    // thread (its pacer, the timebase's cached mach ratio) and in this one.
+    let mut sent = 0u64;
+    let send_one = |tx: &mut lunalux_net::TxSender, sent: &mut u64| {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if let Some(mut buffer) = tx.acquire() {
+                buffer.fill_mut()[..LEN].fill(0x5a);
+                buffer.set_len(LEN);
+                let packet = TxPacket {
+                    // Due immediately: every boundary emits what it has.
+                    data: buffer,
+                    depart: MediaTime(0),
+                    flow: FlowId(0),
+                };
+                if tx.try_send(packet).is_ok() {
+                    *sent += 1;
+                    return;
+                }
+            }
+            assert!(Instant::now() < deadline, "the sender never drained");
+            std::hint::spin_loop();
+        }
+    };
+
+    for _ in 0..WARMUP {
+        send_one(&mut tx, &mut sent);
+    }
+    while tx.stats_snapshot().accepted() < sent {
+        std::hint::spin_loop();
+    }
+
+    let before = ALLOCATIONS.load(Ordering::Relaxed);
+    for _ in 0..MEASURED {
+        send_one(&mut tx, &mut sent);
+    }
+    while tx.stats_snapshot().accepted() < sent {
+        std::hint::spin_loop();
+    }
+    let allocations = ALLOCATIONS.load(Ordering::Relaxed) - before;
+
+    // Shut down first: with the TX thread joined, the pool accounting is
+    // final and the counters cannot still be moving.
+    let snapshot = tx.shutdown();
+    assert_eq!(
+        snapshot.packets,
+        (WARMUP + MEASURED) as u64,
+        "the measured run was not the clean path we think it was: {snapshot:?}"
+    );
+    assert_eq!(snapshot.drops(), 0, "{snapshot:?}");
+    assert_eq!(pool.in_use(), 0, "every buffer went back to the pool");
+    assert_eq!(
+        allocations, 0,
+        "{allocations} heap allocations across {MEASURED} transmitted packets —          something on the TX path is allocating per packet"
+    );
 }
 
 /// Run the measurement over one backend. `None` means this host cannot

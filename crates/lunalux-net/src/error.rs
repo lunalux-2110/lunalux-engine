@@ -83,6 +83,20 @@ pub enum NetError {
         #[source]
         source: io::Error,
     },
+
+    /// [`crate::spawn_tx`] was given a zero burst period. There is no
+    /// scheduler floor on the period (research/02), but there is an
+    /// arithmetic one: a schedule whose boundaries are zero apart is not a
+    /// schedule.
+    #[error("TX burst period must be at least 1 ns")]
+    InvalidBurstPeriod,
+
+    /// The OS refused to start the TX thread.
+    #[error("spawning the TX thread failed: {source}")]
+    SpawnTxThread {
+        #[source]
+        source: io::Error,
+    },
 }
 
 impl NetError {
