@@ -50,7 +50,8 @@ use std::time::{Duration, Instant};
 
 use lunalux_net::{
     spawn_rx_with, BufferPool, InterfaceSelector, NetError, ReceivePath, ReceivePathPreference,
-    RxConfig, RxSocket, RxSocketConfig, RxStatsSnapshot, RxThreadPolicy, DEFAULT_RECV_BUFFER_BYTES,
+    RxConfig, RxSocket, RxSocketConfig, RxStatsSnapshot, ThreadReservation,
+    DEFAULT_RECV_BUFFER_BYTES,
 };
 use lunalux_timebase::{SystemTimeBase, TimeBase};
 
@@ -199,7 +200,7 @@ struct BenchReport {
     rx: RxStatsSnapshot,
     granted_recv_buffer: usize,
     kernel_sockbuf_drops: Option<u64>,
-    thread_policy: Option<RxThreadPolicy>,
+    thread_policy: Option<ThreadReservation>,
     receive_path: ReceivePath,
 }
 
@@ -426,7 +427,7 @@ fn run_sender(target: SocketAddrV4, params: BenchParams, offered: &AtomicU64) {
 struct Flow {
     addr: SocketAddrV4,
     granted_recv_buffer: usize,
-    thread_policy: Option<RxThreadPolicy>,
+    thread_policy: Option<ThreadReservation>,
     receive_path: ReceivePath,
     stop: Arc<AtomicBool>,
     consumer: thread::JoinHandle<(u64, RxStatsSnapshot)>,

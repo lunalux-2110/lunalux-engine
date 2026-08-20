@@ -47,7 +47,7 @@ use crate::iface::{InterfaceSelector, ResolvedInterface};
 use crate::packet::{FlowId, RxPacket};
 use crate::pool::{BufferPool, PoolBuf};
 use crate::spsc;
-use crate::sys::RxThreadPolicy;
+use crate::sys::ThreadReservation;
 
 /// Default `SO_RCVBUF` request. A 1080p59.94 flow is ~3 Gb/s, so 8 MiB is
 /// ~20 ms of slack against a scheduling hiccup. Kernels cap this hard —
@@ -682,7 +682,7 @@ pub struct RxReceiver {
     stats: Arc<RxStats>,
     waker: Arc<Waker>,
     thread: Option<JoinHandle<()>>,
-    thread_policy: Option<RxThreadPolicy>,
+    thread_policy: Option<ThreadReservation>,
     path: ReceivePath,
     path_note: Option<String>,
 }
@@ -756,7 +756,7 @@ impl RxReceiver {
     /// asked for. A `None` here is not an error — receiving is still
     /// correct at default priority, just easier for a busy machine to
     /// starve, which is the M2-06 failure mode.
-    pub fn thread_policy(&self) -> Option<RxThreadPolicy> {
+    pub fn thread_policy(&self) -> Option<ThreadReservation> {
         self.thread_policy
     }
 
@@ -851,7 +851,7 @@ pub fn spawn_rx_with(
     // receiving, so `RxReceiver::thread_policy` is exact from the moment
     // `spawn_rx` returns rather than eventually-correct. One rendezvous at
     // startup, never touched again — this is not the hot path.
-    let (policy_tx, policy_rx) = mpsc::sync_channel::<Option<RxThreadPolicy>>(1);
+    let (policy_tx, policy_rx) = mpsc::sync_channel::<Option<ThreadReservation>>(1);
     let verify_udp_checksum = config.verify_udp_checksum;
     let thread = thread::Builder::new()
         .name("lunalux-rx".to_string())

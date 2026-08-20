@@ -17,11 +17,11 @@
 //! consumer, and nothing is discarded without a counter moving.
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{mpsc, Arc};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use lunalux_net::{FlowId, RxPacket};
+use lunalux_net::{reserve_realtime, FlowId, RxPacket, ThreadReservation};
 use lunalux_timebase::{MediaTime, TimeBase};
 use st2110_core::reassemble::{
     DiscardReason, FrameAssembler, FrameReport, PacketMeta, PacketOutcome,
@@ -31,6 +31,7 @@ use st2110_core::scanline::Depacketizer;
 use st2110_core::srd::{self, SrdSegment};
 
 use crate::config::ReceiverConfig;
+use crate::drain::DrainSnapshot;
 use crate::error::StreamError;
 use crate::frame::{FrameBuf, FrameIntegrity, FramePool, VideoFrame};
 use crate::queue::{self, FrameReceiver, FrameSender};
@@ -47,6 +48,28 @@ const DRAIN_BURST: usize = 1024;
 /// a 2110 flow never waits on it (packets arrive every few microseconds),
 /// long enough that an idle session is not a spinning core.
 const IDLE_SLEEP: Duration = Duration::from_micros(200);
+
+/// How often the session thread's reservation assumes it wants CPU.
+///
+/// The same period the RX thread asks for (M2-06), and for the same reason:
+/// a reservation on this platform is a floor on CPU share, not a wakeup
+/// timer, so the period only has to be short enough that a stall inside one
+/// cannot overflow the queue. 500 µs is 130 packets of 1080p60 against a
+/// 4096-packet queue.
+const RESERVATION_PERIOD: Duration = Duration::from_micros(500);
+
+/// CPU reserved within each period: 20% of a core.
+///
+/// Sized from measurement, as ADR 0009 clause 2 requires — admission
+/// control reserves what is declared, so declaring more than is used takes
+/// capacity from every other real-time thread on the machine. M2-10
+/// measured this thread at **6.6–8.1% busy** sustaining 1080p60 on the
+/// bench machine (~300 ns per packet: RTP parse, SRD parse, and the pixel
+/// copy into the frame buffer). 100 µs of 500 µs is ~2.5x that, which is
+/// the headroom to *catch up* — a session that has just been preempted has
+/// a backlog to clear as well as the live rate to keep, and a reservation
+/// with no slack would never close the gap.
+const RESERVATION_COMPUTATION: Duration = Duration::from_micros(100);
 
 /// Identifies a session within an [`Engine`](crate::Engine).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -68,6 +91,7 @@ pub struct ReceiverSession {
     stats: Arc<SessionStats>,
     stop: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
+    thread_policy: Option<ThreadReservation>,
 }
 
 impl ReceiverSession {
@@ -127,10 +151,32 @@ impl ReceiverSession {
         };
 
         let thread_stop = Arc::clone(&stop);
+        // The session thread reports its own scheduling back before it
+        // starts draining, so `thread_policy` is exact from the moment
+        // `spawn` returns rather than eventually-correct — the same
+        // rendezvous `spawn_rx` uses, and just as much a startup-only cost.
+        let (policy_tx, policy_rx) = mpsc::sync_channel::<Option<ThreadReservation>>(1);
         let thread = thread::Builder::new()
             .name(format!("lunalux-session-{}", id.0))
-            .spawn(move || run(core, thread_stop))
+            .spawn(move || {
+                // M2-10: the asymmetry that cost the last 0.078%. M2-06
+                // gave the RX thread a reservation and this thread none,
+                // so a busy machine would stop scheduling it for ~16 ms at
+                // a time — long enough to overflow the queue between them,
+                // while the RX thread carried on filling it. Best-effort,
+                // exactly like the RX thread's: a refusal leaves ordinary
+                // priority, which still receives, just more starvably.
+                let _ = policy_tx.send(reserve_realtime(
+                    RESERVATION_PERIOD.as_nanos() as u64,
+                    RESERVATION_COMPUTATION.as_nanos() as u64,
+                ));
+                run(core, thread_stop)
+            })
             .map_err(|source| StreamError::SpawnSessionThread { source })?;
+
+        // A send error means the thread died before it could report; its
+        // absence then shows up as a session that is not running.
+        let thread_policy = policy_rx.recv().unwrap_or(None);
 
         Ok((
             Self {
@@ -139,6 +185,7 @@ impl ReceiverSession {
                 stats,
                 stop,
                 thread: Some(thread),
+                thread_policy,
             },
             rx,
         ))
@@ -159,10 +206,27 @@ impl ReceiverSession {
         self.stats.snapshot()
     }
 
+    /// What this session's thread has been doing between packets — the
+    /// instrument that makes a full RX queue explicable. See
+    /// [`SessionStats::drain`].
+    pub fn drain(&self) -> DrainSnapshot {
+        self.stats.drain()
+    }
+
     /// The live counters, shareable with a monitoring thread. They outlive
     /// the session, so a final read after teardown still works.
     pub fn stats_handle(&self) -> Arc<SessionStats> {
         Arc::clone(&self.stats)
+    }
+
+    /// The real-time reservation actually in force on this session's
+    /// thread, or `None` if it runs at ordinary priority — because the
+    /// platform has no such band, or because the kernel refused.
+    ///
+    /// Read back from the kernel rather than echoed from the request
+    /// (ADR 0011): `KERN_SUCCESS` does not mean "what you asked for".
+    pub fn thread_policy(&self) -> Option<ThreadReservation> {
+        self.thread_policy
     }
 
     /// Whether the session thread is still running. A session whose source
@@ -233,7 +297,15 @@ struct Core<S: PacketSource> {
 /// The session thread body. Allocates nothing: every buffer it uses was
 /// allocated before it started.
 fn run<S: PacketSource>(mut core: Core<S>, stop: Arc<AtomicBool>) {
+    // The two clock reads per pass that make `drops_queue_full` explicable
+    // (see [`crate::drain`]). Once per pass, never per packet: ~10 000 a
+    // second against 259 200 packets a second.
+    let mut looked_away = Instant::now();
     while !stop.load(Ordering::Acquire) {
+        let awake = Instant::now();
+        // Sampled before the drain, where the backlog that built up during
+        // the gap is still standing.
+        let queued = core.source.queued();
         let mut received = 0usize;
         while received < DRAIN_BURST {
             match core.source.try_recv() {
@@ -247,6 +319,13 @@ fn run<S: PacketSource>(mut core: Core<S>, stop: Arc<AtomicBool>) {
             // its pixels have been copied into the frame.
         }
         core.publish_source_stats();
+        let finished = Instant::now();
+        core.stats.record_drain_pass(
+            awake.saturating_duration_since(looked_away),
+            finished.saturating_duration_since(awake),
+            queued,
+        );
+        looked_away = finished;
         if received == 0 {
             if !core.source.is_running() {
                 break;
@@ -417,7 +496,14 @@ impl<S: PacketSource> Core<S> {
         let estimate = self.rate.observe(frame.index, frame.rtp_time, arrival);
         self.stats.set_rate(estimate);
 
-        if self.tx.send(frame).dropped_a_frame() {
+        // Timed because frame-model.md's delivery channel is the one lock
+        // on this thread's path, and "the session thread was stuck in the
+        // frame mutex" is a hypothesis a full RX queue is consistent with.
+        // 60 measurements a second, so the instrument costs nothing.
+        let handoff_started = Instant::now();
+        let delivery = self.tx.send(frame);
+        self.stats.record_frame_handoff(handoff_started.elapsed());
+        if delivery.dropped_a_frame() {
             self.stats.frames_dropped_consumer(1);
         }
     }

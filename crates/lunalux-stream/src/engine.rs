@@ -9,10 +9,13 @@
 use std::fmt;
 use std::sync::Arc;
 
-use lunalux_net::{spawn_rx, BufferPool, FlowId, ReceivePath, RxSocket, RxSocketConfig};
+use lunalux_net::{
+    spawn_rx, BufferPool, FlowId, ReceivePath, RxSocket, RxSocketConfig, ThreadReservation,
+};
 use lunalux_timebase::TimeBase;
 
 use crate::config::ReceiverConfig;
+use crate::drain::DrainSnapshot;
 use crate::error::StreamError;
 use crate::queue::FrameReceiver;
 use crate::session::{ReceiverSession, SessionId};
@@ -33,6 +36,7 @@ pub struct Receiver {
     stats: Arc<SessionStats>,
     receive_path: Option<ReceivePath>,
     receive_path_note: Option<String>,
+    thread_policy: Option<ThreadReservation>,
 }
 
 impl Receiver {
@@ -56,6 +60,12 @@ impl Receiver {
         self.stats.snapshot()
     }
 
+    /// What this session's thread has been doing between packets, per
+    /// [`SessionStats::drain`]. Also keeps working after teardown.
+    pub fn drain(&self) -> DrainSnapshot {
+        self.stats.drain()
+    }
+
     /// Which receive backend this session's packets are arriving over, or
     /// `None` for a session fed by something other than the network (a
     /// replayed capture, a test harness).
@@ -73,6 +83,17 @@ impl Receiver {
     /// not — usually a host that has not been granted packet capture.
     pub fn receive_path_note(&self) -> Option<&str> {
         self.receive_path_note.as_deref()
+    }
+
+    /// The real-time reservation in force on this session's thread, or
+    /// `None` at ordinary priority.
+    ///
+    /// Surfaced here for the same reason as `receive_path`: it is the
+    /// difference between a session that keeps draining its queue on a busy
+    /// machine and one that does not (M2-10), so a measurement that did not
+    /// record it cannot be interpreted.
+    pub fn thread_policy(&self) -> Option<ThreadReservation> {
+        self.thread_policy
     }
 
     /// Drop the handle but keep the frame queue.
@@ -195,6 +216,7 @@ impl Engine {
         let (session, frames) =
             ReceiverSession::spawn(id, config, source, flow, Arc::clone(&self.timebase))?;
         let stats = session.stats_handle();
+        let thread_policy = session.thread_policy();
         self.next_id += 1;
         self.sessions.push(session);
         Ok(Receiver {
@@ -204,6 +226,7 @@ impl Engine {
             stats,
             receive_path: None,
             receive_path_note: None,
+            thread_policy,
         })
     }
 

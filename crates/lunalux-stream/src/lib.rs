@@ -86,6 +86,7 @@
 //! involved (`tests/oracle_replay.rs`).
 
 mod config;
+mod drain;
 mod engine;
 mod error;
 mod frame;
@@ -102,6 +103,7 @@ pub use config::{
     DEFAULT_FRAME_QUEUE_CAPACITY, DEFAULT_PACKET_BUFFER_BYTES, DEFAULT_PACKET_POOL_BUFFERS,
     DEFAULT_PACKET_QUEUE_CAPACITY,
 };
+pub use drain::{DrainSnapshot, STALL_THRESHOLD};
 pub use engine::{Engine, Receiver};
 pub use error::{ConfigError, StreamError};
 pub use frame::{FrameBuf, FrameIntegrity, FramePool, VideoFrame};

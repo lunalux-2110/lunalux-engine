@@ -13,10 +13,12 @@
 //! [`SessionStats::snapshot`].
 
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
+use std::time::Duration;
 
 use lunalux_net::RxStatsSnapshot;
 use st2110_core::reassemble::LossPosition;
 
+use crate::drain::{DrainSnapshot, DrainStats};
 use crate::latency::{LatencyHistogram, LatencySnapshot};
 use crate::rate::{RateEstimate, RateState};
 
@@ -59,6 +61,9 @@ pub struct SessionStats {
     rate: RateMirror,
     /// Arrival→delivery latency, one sample per delivered frame.
     latency: LatencyHistogram,
+    /// What the session thread's drain loop is doing — the instrument that
+    /// makes `rx.drops_queue_full` explicable rather than merely counted.
+    drain: DrainStats,
 }
 
 macro_rules! counter {
@@ -149,6 +154,33 @@ impl SessionStats {
     /// Record one frame's arrival→delivery time, in nanoseconds.
     pub fn record_latency_ns(&self, ns: u64) {
         self.latency.record(ns);
+    }
+
+    /// Record one pass of the session thread's drain loop: `busy` spent
+    /// working, after `gap` spent not looking at the source, with `queued`
+    /// packets waiting when it did.
+    pub fn record_drain_pass(&self, gap: Duration, busy: Duration, queued: usize) {
+        self.drain.record_pass(gap, busy, queued);
+    }
+
+    /// Record how long handing one frame to the delivery queue took.
+    pub fn record_frame_handoff(&self, took: Duration) {
+        self.drain.record_frame_handoff(took);
+    }
+
+    /// What the session thread's drain loop has been doing.
+    ///
+    /// Deliberately **not** part of [`SessionStatsSnapshot`]. That snapshot
+    /// is a function of the stream: replay the same capture through the
+    /// same code and every field comes back identical, which is what lets
+    /// `oracle_replay` assert whole snapshots against golden values. These
+    /// figures are a function of the *machine* — how long this thread went
+    /// unscheduled, how long a mutex was held — and folding a wall clock
+    /// into a golden vector would end that property for good. Read it
+    /// alongside `rx.drops_queue_full`: that says packets were lost between
+    /// the RX thread and this one, this says why.
+    pub fn drain(&self) -> DrainSnapshot {
+        self.drain.snapshot()
     }
 
     /// A consistent-enough view for reporting. Counters are read one at a

@@ -131,6 +131,37 @@ fn a_session_on_a_real_socket_receives_real_frames() {
     assert!(stats.rx.packets > 0, "{stats:#?}");
 }
 
+/// The session thread asks for the reservation M2-10 sized for it, and
+/// reports back what the kernel actually granted.
+///
+/// Asserting the numbers matters as much as asserting that *some*
+/// reservation exists: ADR 0009 measured the kernel silently raising
+/// `computation` to `constraint / 2`, so a session could be running under a
+/// reservation twice the size of the one in the source and nothing would
+/// say so. What this checks is that the readback is a readback.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_session_thread_runs_under_the_reservation_it_declares() {
+    let port = free_port();
+    let parsed = lunalux_sdp::parse(&sdp(port)).expect("SDP parses");
+    let config = ReceiverConfig::from_stream_description(&parsed.description).expect("receivable");
+    let timebase: Arc<dyn TimeBase> = Arc::new(SystemTimeBase::new());
+    let mut engine = Engine::new(timebase);
+    let receiver = engine.add_receiver(config).expect("bind and start");
+
+    let policy = receiver
+        .thread_policy()
+        .expect("macOS grants an unprivileged time-constraint reservation");
+    assert_eq!(policy.period_ns, 500_000, "{policy:?}");
+    assert_eq!(policy.computation_ns, 100_000, "{policy:?}");
+    assert_eq!(
+        policy.constraint_ns,
+        2 * policy.computation_ns,
+        "ADR 0009's sizing rule is not what is in force: {policy:?}"
+    );
+    engine.shutdown();
+}
+
 #[test]
 fn a_stream_description_that_cannot_be_received_never_opens_a_socket() {
     let port = free_port();

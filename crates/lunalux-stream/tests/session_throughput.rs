@@ -39,7 +39,10 @@ use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use lunalux_stream::{Engine, FrameIntegrity, ReceiverConfig, SessionStatsSnapshot};
+use lunalux_net::ThreadReservation;
+use lunalux_stream::{
+    DrainSnapshot, Engine, FrameIntegrity, ReceiverConfig, SessionStatsSnapshot, STALL_THRESHOLD,
+};
 use lunalux_timebase::{SystemTimeBase, TimeBase};
 use st2110_core::rtp::{RtpHeader, MAX_CSRC};
 use st2110_core::scanline::{self, Packetizer};
@@ -89,6 +92,43 @@ fn bench_seconds() -> u64 {
         Ok(raw) => raw.parse().unwrap_or(ACCEPTANCE_SECS),
         Err(_) => ACCEPTANCE_SECS,
     }
+}
+
+/// Busy-loop threads to run against the session, so the scheduler has to
+/// choose between it and something else.
+///
+/// One per core by default. M2-HW-01's loaded scenario used six busy
+/// *processes*, and M2-06 reproduced its receive-side collapse that way;
+/// this is the same idea aimed one layer up, at the thread that drains the
+/// RX queue.
+fn load_threads() -> usize {
+    match std::env::var("LUNALUX_SESSION_BENCH_LOAD") {
+        Ok(raw) => raw.parse().unwrap_or(0),
+        Err(_) => thread::available_parallelism().map_or(2, |n| n.get()),
+    }
+}
+
+/// Occupy `count` cores until the returned flag is set.
+///
+/// Deliberately dumb: a tight integer loop with no syscalls and no memory
+/// traffic worth speaking of, so what it competes for is CPU time and
+/// nothing else. A `black_box` keeps the optimiser from noticing that the
+/// arithmetic is pointless.
+fn spawn_load(count: usize, stop: &Arc<AtomicBool>) -> Vec<thread::JoinHandle<()>> {
+    (0..count)
+        .map(|_| {
+            let stop = Arc::clone(stop);
+            thread::spawn(move || {
+                let mut x = 0u64;
+                while !stop.load(Ordering::Relaxed) {
+                    for _ in 0..4096 {
+                        x = x.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+                    }
+                    std::hint::black_box(x);
+                }
+            })
+        })
+        .collect()
 }
 
 /// A frame whose every byte is derived from its offset, so a spot check
@@ -226,7 +266,17 @@ struct SessionReport {
     frames_seen: u64,
     frames_complete: u64,
     frames_damaged: u64,
+    /// Busy-loop threads that were competing with the session for CPU, if
+    /// any: the difference between "does it keep up" and "does it keep up
+    /// on a machine that is doing something else".
+    load_threads: usize,
+    queue_capacity: usize,
+    thread_policy: Option<ThreadReservation>,
     stats: SessionStatsSnapshot,
+    /// Kept beside `stats` rather than inside it: what the session thread
+    /// did with its time is a fact about this machine, not about the
+    /// stream, and `SessionStatsSnapshot` stays a function of the stream.
+    drain: DrainSnapshot,
 }
 
 impl SessionReport {
@@ -255,6 +305,12 @@ impl fmt::Display for SessionReport {
              {PPS_1080P60} pkt/s target"
         )?;
         writeln!(f, "elapsed:            {:.2} s", self.elapsed.as_secs_f64())?;
+        writeln!(
+            f,
+            "competing load:     {} busy threads on {} cores",
+            self.load_threads,
+            thread::available_parallelism().map_or(0, |n| n.get())
+        )?;
         writeln!(
             f,
             "offered:            {} pkt ({:.0} pkt/s)",
@@ -306,7 +362,44 @@ impl fmt::Display for SessionReport {
             self.frames_damaged,
             self.expected_frames()
         )?;
-        write!(f, "sequence resyncs:   {}", s.sequence_resyncs)
+        writeln!(f, "sequence resyncs:   {}", s.sequence_resyncs)?;
+        let d = &self.drain;
+        writeln!(
+            f,
+            "session thread:     {:.1}% busy over {} drain passes, scheduled {}",
+            100.0 * d.duty_cycle(self.elapsed).unwrap_or(0.0),
+            d.iterations,
+            match self.thread_policy {
+                Some(p) => format!(
+                    "{} µs per {} µs period (constraint {} µs)",
+                    p.computation_ns / 1_000,
+                    p.period_ns / 1_000,
+                    p.constraint_ns / 1_000
+                ),
+                None => "at ordinary priority".to_string(),
+            }
+        )?;
+        writeln!(
+            f,
+            "  stalls (>{} ms):    {} (worst {:.2} ms, mean {:.2} ms, {:.3}% of the run)",
+            STALL_THRESHOLD.as_millis(),
+            d.stalls,
+            d.stall_max_ns as f64 / 1e6,
+            d.mean_stall_ns().unwrap_or(0) as f64 / 1e6,
+            100.0 * d.stall_total_ns as f64 / self.elapsed.as_nanos().max(1) as f64
+        )?;
+        writeln!(
+            f,
+            "  rx queue high-water:{} of {} packets",
+            d.queue_depth_max, self.queue_capacity
+        )?;
+        write!(
+            f,
+            "  frame handoff:      worst {:.1} µs, mean {:.1} µs over {} frames",
+            d.frame_handoff_max_ns as f64 / 1e3,
+            d.mean_frame_handoff_ns().unwrap_or(0) as f64 / 1e3,
+            d.frame_handoffs
+        )
     }
 }
 
@@ -338,16 +431,25 @@ fn sdp(port: u16) -> String {
     )
 }
 
-fn run_session_bench(seconds: u64) -> SessionReport {
+fn run_session_bench(seconds: u64, load: usize) -> SessionReport {
     let template = packetize_one_frame();
 
     let port = free_port();
     let parsed = lunalux_sdp::parse(&sdp(port)).expect("parse sdp");
     let config = ReceiverConfig::from_stream_description(&parsed.description).expect("config");
+    let queue_capacity = config.packet_queue_capacity;
 
     let timebase: Arc<dyn TimeBase> = Arc::new(SystemTimeBase::new());
     let mut engine = Engine::new(timebase);
     let receiver = engine.add_receiver(config).expect("add receiver");
+    let thread_policy = receiver.thread_policy();
+    // Taken before the `Receiver` is consumed for its frame queue, and
+    // outlives the session, so the drain figures survive teardown exactly
+    // as the counters do.
+    let session_stats = engine
+        .session(receiver.id())
+        .expect("the session just started")
+        .stats_handle();
     let target = SocketAddrV4::new(Ipv4Addr::LOCALHOST, port);
 
     // A real consumer on its own thread, taking frames as fast as they come
@@ -386,6 +488,11 @@ fn run_session_bench(seconds: u64) -> SessionReport {
         (seen, complete, damaged)
     });
 
+    // The competing load starts before the stream does, so the scheduler
+    // has already made its mind up about who runs where by the time the
+    // first packet lands.
+    let load_stop = Arc::new(AtomicBool::new(false));
+    let loaders = spawn_load(load, &load_stop);
     thread::sleep(Duration::from_millis(50));
 
     let offered = Arc::new(AtomicU64::new(0));
@@ -397,7 +504,11 @@ fn run_session_bench(seconds: u64) -> SessionReport {
 
     thread::sleep(DRAIN_SETTLE);
     stop.store(true, Ordering::Relaxed);
+    load_stop.store(true, Ordering::Relaxed);
     let (frames_seen, frames_complete, frames_damaged) = consumer.join().expect("consumer thread");
+    for loader in loaders {
+        loader.join().expect("load thread");
+    }
 
     let stats = engine
         .shutdown()
@@ -411,7 +522,11 @@ fn run_session_bench(seconds: u64) -> SessionReport {
         frames_seen,
         frames_complete,
         frames_damaged,
+        load_threads: load,
+        queue_capacity,
+        thread_policy,
         stats,
+        drain: session_stats.drain(),
     }
 }
 
@@ -427,13 +542,52 @@ fn run_session_bench(seconds: u64) -> SessionReport {
 #[test]
 #[ignore = "full-rate: runs for a minute at 259k pkt/s; run with --ignored"]
 fn a_session_sustains_1080p60_without_loss() {
-    let seconds = bench_seconds();
-    let report = run_session_bench(seconds);
+    let report = run_session_bench(bench_seconds(), 0);
+    println!("{report}");
+    assert_nothing_was_lost(&report);
+}
+
+/// The same flow, on a machine that is busy — one CPU-bound thread per
+/// core competing with the session for time.
+///
+/// This is the M2-10 harness. An idle machine cannot reproduce what M2-09
+/// measured on hardware: with the receive path itself clean, the only
+/// packets still being lost were `drops_queue_full`, the bounded RX →
+/// session queue overflowing while the session thread was not running.
+/// That is a scheduling failure, and a scheduling failure needs something
+/// to compete with before it will show itself.
+///
+/// It is a *stronger* test than the hardware run it stands in for: the
+/// bench machine was not running eight busy threads.
+#[test]
+#[ignore = "full-rate: runs for a minute at 259k pkt/s under load; run with --ignored"]
+fn a_session_sustains_1080p60_on_a_busy_machine() {
+    let load = load_threads();
+    assert!(
+        load > 0,
+        "this test measures contention; LUNALUX_SESSION_BENCH_LOAD=0 makes it the idle one"
+    );
+    let report = run_session_bench(bench_seconds(), load);
     println!("{report}");
 
+    assert_nothing_was_lost(&report);
+    assert_eq!(
+        report.stats.rx.drops_queue_full, 0,
+        "the session thread stopped draining the RX queue for long enough to overflow it:\n\
+         {report}"
+    );
+}
+
+/// Every way this pipeline is allowed to notice a problem, asserted to be
+/// silent. Shared so the idle and loaded runs cannot drift apart.
+fn assert_nothing_was_lost(report: &SessionReport) {
     if cfg!(debug_assertions) {
         panic!("this measures nothing in a debug build — rerun with --release:\n{report}");
     }
+    assert!(
+        report.drain.iterations > 0,
+        "the session thread never ran at all:\n{report}"
+    );
     assert!(
         report.offered_pps() >= PPS_1080P60 as f64 * 0.98,
         "the sender never reached 1080p60 rate ({:.0} of {PPS_1080P60} pkt/s), so this run \
@@ -479,5 +633,30 @@ fn a_session_sustains_1080p60_without_loss() {
     assert!(
         s.frames_damaged <= s.frames_damaged_at_teardown + 1,
         "frames were damaged in flight, not just at teardown:\n{report}"
+    );
+}
+
+/// The instrument itself, at a rate anyone can run: the drain figures must
+/// be populated by an ordinary short session, or the numbers the loaded run
+/// reports would be measuring nothing.
+#[test]
+#[ignore = "full-rate: brief, but still sends at 259k pkt/s; run with --ignored"]
+fn the_drain_instrument_reports_what_the_session_thread_did() {
+    let report = run_session_bench(2, 0);
+    println!("{report}");
+    let d = &report.drain;
+    assert!(d.iterations > 0, "no drain passes recorded:\n{report}");
+    assert!(d.busy_ns > 0, "no busy time recorded:\n{report}");
+    assert!(
+        d.duty_cycle(report.elapsed).is_some_and(|c| c < 1.0),
+        "a duty cycle at or above 1.0 is not a measurement, it is a bug:\n{report}"
+    );
+    assert!(
+        d.frame_handoffs > 0 && d.frame_handoff_max_ns > 0,
+        "frames were delivered but no handoff was timed:\n{report}"
+    );
+    assert!(
+        d.queue_depth_max > 0,
+        "the RX queue never had a packet in it when the session looked:\n{report}"
     );
 }

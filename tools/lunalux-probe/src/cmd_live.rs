@@ -13,9 +13,9 @@ use std::time::{Duration, Instant};
 
 use lunalux_net::InterfaceSelector;
 use lunalux_stream::{
-    Engine, ReceiverConfig, SessionStatsSnapshot, VideoFrame, DEFAULT_FRAME_POOL_FRAMES,
-    DEFAULT_FRAME_QUEUE_CAPACITY, DEFAULT_PACKET_BUFFER_BYTES, DEFAULT_PACKET_POOL_BUFFERS,
-    DEFAULT_PACKET_QUEUE_CAPACITY,
+    DrainSnapshot, Engine, ReceiverConfig, SessionStatsSnapshot, VideoFrame,
+    DEFAULT_FRAME_POOL_FRAMES, DEFAULT_FRAME_QUEUE_CAPACITY, DEFAULT_PACKET_BUFFER_BYTES,
+    DEFAULT_PACKET_POOL_BUFFERS, DEFAULT_PACKET_QUEUE_CAPACITY,
 };
 use lunalux_timebase::{SystemTimeBase, TimeBase};
 use st2110_core::format::{Colorimetry, VideoFormat};
@@ -76,6 +76,19 @@ pub fn run(opts: LiveOptions) -> Result<bool, String> {
     if let Some(note) = receiver.receive_path_note() {
         eprintln!("probe live: {note}");
     }
+    // And how the session thread is scheduled, for the same reason: M2-10
+    // measured the difference between a reservation and ordinary priority
+    // as the difference between a queue that stays near empty and one that
+    // overflows on a busy machine.
+    match receiver.thread_policy() {
+        Some(p) => eprintln!(
+            "probe live: session thread: {} µs reserved per {} µs period (constraint {} µs)",
+            p.computation_ns / 1_000,
+            p.period_ns / 1_000,
+            p.constraint_ns / 1_000
+        ),
+        None => eprintln!("probe live: session thread: ordinary priority (no reservation granted)"),
+    }
 
     let start = Instant::now();
     let stats_interval = Duration::from_secs_f64(opts.interval_secs.max(0.01));
@@ -99,6 +112,7 @@ pub fn run(opts: LiveOptions) -> Result<bool, String> {
                 now.duration_since(start),
                 receiver.name(),
                 &receiver.stats(),
+                &receiver.drain(),
             );
             last_print = now;
         }
@@ -114,10 +128,20 @@ pub fn run(opts: LiveOptions) -> Result<bool, String> {
     }
 
     let elapsed = start.elapsed();
+    // Read before the session is stopped and the last drain pass recorded:
+    // both handles keep working afterwards, but the counters and the drain
+    // figures should describe the same instant.
     let final_stats = engine
         .stop_session(receiver.id())
         .unwrap_or_else(|| receiver.stats());
-    print_stats(opts.json, elapsed, receiver.name(), &final_stats);
+    let final_drain = receiver.drain();
+    print_stats(
+        opts.json,
+        elapsed,
+        receiver.name(),
+        &final_stats,
+        &final_drain,
+    );
 
     Ok(!has_unexplained_drops(&final_stats))
 }
@@ -243,20 +267,32 @@ fn has_unexplained_drops(s: &SessionStatsSnapshot) -> bool {
         || s.placement_errors > 0
 }
 
-fn print_stats(json: bool, elapsed: Duration, name: &str, snap: &SessionStatsSnapshot) {
+fn print_stats(
+    json: bool,
+    elapsed: Duration,
+    name: &str,
+    snap: &SessionStatsSnapshot,
+    drain: &DrainSnapshot,
+) {
     if json {
-        println!("{}", render_json(elapsed, name, snap));
+        println!("{}", render_json(elapsed, name, snap, drain));
     } else {
-        print!("{}", render_text(elapsed, name, snap));
+        print!("{}", render_text(elapsed, name, snap, drain));
     }
 }
 
 /// One compact, human-readable line per stats tick.
-fn render_text(elapsed: Duration, name: &str, s: &SessionStatsSnapshot) -> String {
+fn render_text(
+    elapsed: Duration,
+    name: &str,
+    s: &SessionStatsSnapshot,
+    d: &DrainSnapshot,
+) -> String {
     format!(
         "[{:>8.2}s] {name}: frames {} ok / {} damaged / {} at_teardown / {} dropped (consumer {}, \
          no_buffer {}, partial_start {}) | packets {} placed / {} lost ({} events) | rx {} pkts, \
-         {} drops, {} kernel-tap drops, {} fallbacks | resyncs {} | {} | latency p50 {} p99 {}\n",
+         {} drops, {} kernel-tap drops, {} fallbacks | resyncs {} | {} | latency p50 {} p99 {} | \
+         session {} stalls (worst {}), rx queue peak {}\n",
         elapsed.as_secs_f64(),
         s.frames_completed,
         s.frames_damaged,
@@ -276,6 +312,9 @@ fn render_text(elapsed: Duration, name: &str, s: &SessionStatsSnapshot) -> Strin
         render_rate(&s.rate),
         millis(s.latency.p50_ns),
         millis(s.latency.p99_ns),
+        d.stalls,
+        millis(Some(d.stall_max_ns)),
+        d.queue_depth_max,
     )
 }
 
@@ -323,7 +362,12 @@ fn json_i64(value: Option<i64>) -> String {
 /// consumer can tail and parse `probe live --json` line by line. Field
 /// names mirror [`SessionStatsSnapshot`] exactly — the ratified counter
 /// names frame-model.md fixes.
-fn render_json(elapsed: Duration, name: &str, s: &SessionStatsSnapshot) -> String {
+fn render_json(
+    elapsed: Duration,
+    name: &str,
+    s: &SessionStatsSnapshot,
+    d: &DrainSnapshot,
+) -> String {
     let last_loss = match s.last_loss {
         Some(l) => format!(
             "{{\"at_ext_seq\":{},\"missing\":{}}}",
@@ -342,6 +386,24 @@ fn render_json(elapsed: Duration, name: &str, s: &SessionStatsSnapshot) -> Strin
         json_i64(s.rate.drift_ppb),
         s.rate.baseline_frames,
         s.rate.resets,
+    );
+    // Why the drain figures are here at all: M2-09's residual loss was
+    // entirely `rx.drops_queue_full`, and nothing in the artifact could say
+    // whether the session thread had been starved, blocked, or simply
+    // outrun. Now it can.
+    let drain = format!(
+        "{{\"iterations\":{},\"busy_ns\":{},\"stalls\":{},\"stall_max_ns\":{},\
+         \"stall_total_ns\":{},\"queue_depth_max\":{},\"frame_handoffs\":{},\
+         \"frame_handoff_max_ns\":{},\"frame_handoff_total_ns\":{}}}",
+        d.iterations,
+        d.busy_ns,
+        d.stalls,
+        d.stall_max_ns,
+        d.stall_total_ns,
+        d.queue_depth_max,
+        d.frame_handoffs,
+        d.frame_handoff_max_ns,
+        d.frame_handoff_total_ns,
     );
     let latency = format!(
         "{{\"samples\":{},\"p50_ns\":{},\"p99_ns\":{},\"max_ns\":{},\"mean_ns\":{}}}",
@@ -363,7 +425,7 @@ fn render_json(elapsed: Duration, name: &str, s: &SessionStatsSnapshot) -> Strin
          \"rx\":{{\"packets\":{},\"bytes\":{},\"drops_pool_exhausted\":{},\
          \"drops_queue_full\":{},\"recv_errors\":{},\"truncated\":{},\"rx_time_fallbacks\":{},\
          \"packets_ignored_flow\":{},\"drops_bad_checksum\":{},\"drops_bpf_kernel\":{}}},\
-         \"rate\":{rate},\"latency\":{latency}}}\n",
+         \"rate\":{rate},\"latency\":{latency},\"drain\":{drain}}}\n",
         elapsed.as_millis() as u64,
         json::escape(name),
         s.packets_placed,
@@ -454,7 +516,12 @@ mod tests {
     #[test]
     fn json_line_is_well_formed_and_carries_ratified_field_names() {
         let s = SessionStatsSnapshot::default();
-        let line = render_json(Duration::from_millis(1500), "SDI 1", &s);
+        let line = render_json(
+            Duration::from_millis(1500),
+            "SDI 1",
+            &s,
+            &DrainSnapshot::default(),
+        );
         assert!(line.starts_with('{'));
         assert!(line.ends_with("}\n"));
         assert!(line.contains("\"elapsed_ms\":1500"));
@@ -493,25 +560,50 @@ mod tests {
             ..Default::default()
         };
 
-        let text = render_text(Duration::from_secs(5), "SDI 1", &s);
+        // A session thread that stalled twice, for the queue-pressure half
+        // of the line: these are the figures M2-10 added, and a run that
+        // reported them as zero when they were not would be worse than one
+        // that never reported them.
+        let d = DrainSnapshot {
+            iterations: 100_000,
+            busy_ns: 330_000_000,
+            stalls: 2,
+            stall_max_ns: 10_110_000,
+            stall_total_ns: 15_000_000,
+            queue_depth_max: 3792,
+            frame_handoffs: 300,
+            frame_handoff_max_ns: 117_200,
+            frame_handoff_total_ns: 960_000,
+        };
+        let text = render_text(Duration::from_secs(5), "SDI 1", &s, &d);
         assert!(text.contains("rate 59.9401 fps"), "{text}");
         assert!(text.contains("drift +50.4 ppm"), "{text}");
         assert!(text.contains("media -999.0 ppm"), "{text}");
         assert!(text.contains("locked, 2 resets"), "{text}");
         assert!(text.contains("latency p50 16.7ms p99 19.1ms"), "{text}");
+        assert!(text.contains("session 2 stalls (worst 10.1ms)"), "{text}");
+        assert!(text.contains("rx queue peak 3792"), "{text}");
 
-        let json = render_json(Duration::from_secs(5), "SDI 1", &s);
+        let json = render_json(Duration::from_secs(5), "SDI 1", &s, &d);
         assert!(json.contains("\"drift_ppb\":50400"), "{json}");
         assert!(json.contains("\"media_ppb\":-999001"), "{json}");
         assert!(json.contains("\"baseline_frames\":1234"), "{json}");
         assert!(json.contains("\"p99_ns\":19100000"), "{json}");
+        assert!(json.contains("\"drain\":{\"iterations\":100000"), "{json}");
+        assert!(json.contains("\"stall_max_ns\":10110000"), "{json}");
+        assert!(json.contains("\"queue_depth_max\":3792"), "{json}");
         assert!(json.ends_with("}\n"), "{json}");
     }
 
     #[test]
     fn a_name_with_special_characters_does_not_break_the_json_line() {
         let s = SessionStatsSnapshot::default();
-        let line = render_json(Duration::ZERO, "weird \"name\"\nhere", &s);
+        let line = render_json(
+            Duration::ZERO,
+            "weird \"name\"\nhere",
+            &s,
+            &DrainSnapshot::default(),
+        );
         assert!(line.contains("\"name\":\"weird \\\"name\\\"\\nhere\""));
     }
 }
