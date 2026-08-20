@@ -28,8 +28,6 @@
 
 pub mod app;
 pub mod gpu;
-pub mod pcap;
-pub mod replay;
 pub mod snapshot;
 pub mod source;
 pub mod synthetic;

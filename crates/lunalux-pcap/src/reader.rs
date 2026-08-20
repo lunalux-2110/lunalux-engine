@@ -19,6 +19,13 @@
 //!
 //! pcapng is explicitly out of scope (see task brief) — a pcapng file's
 //! first 4 bytes (`0x0A0D0D0A`) are rejected here as [`PcapError::UnknownMagic`].
+//!
+//! This is the one classic-pcap parser in the tree (M3-03): the container
+//! format only, deliberately — the Ethernet/VLAN/IPv4/UDP unwrap above it
+//! lives in `lunalux_net::link` (M2-09 moved it there so the BPF receive
+//! path and this crate share exactly one copy). [`crate::capture`] wires
+//! the two together for the common "give me this stream's UDP payloads"
+//! case.
 
 use thiserror::Error;
 
@@ -53,12 +60,14 @@ pub enum PcapError {
         incl_len: u32,
         orig_len: u32,
     },
+    #[error("pcap link-layer type {found} is not Ethernet (1) — only Ethernet captures can be unwrapped to UDP")]
+    UnsupportedLinkType { found: u32 },
 }
 
 /// One captured packet: capture timestamp plus the bytes actually captured
 /// (`incl_len`, which may be less than `orig_len` if the capture snaplen
-/// truncated it — `lunalux-probe` treats a snap-truncated record like any
-/// other short frame further down the parse pipeline, not specially here).
+/// truncated it — a snap-truncated record is treated like any other short
+/// frame further down the parse pipeline, not specially here).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PcapRecord<'a> {
     pub ts_seconds: u32,
@@ -94,8 +103,8 @@ pub struct PcapReader<'a> {
     big_endian: bool,
     nanos: bool,
     /// Data-link type (`network` field of the global header). `1` is
-    /// Ethernet — the only value this module's caller
-    /// ([`lunalux_net::unwrap_ethernet`]) understands.
+    /// Ethernet — the only value [`lunalux_net::unwrap_ethernet`] and
+    /// [`crate::capture`] understand.
     pub network: u32,
     /// Once set, iteration is over (fused): further calls to `next` return
     /// `None` even if bytes remain, so a caught error is reported exactly

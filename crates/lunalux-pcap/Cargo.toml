@@ -1,0 +1,20 @@
+[package]
+name = "lunalux-pcap"
+description = "Classic pcap reading and fixture-replay helpers shared by LunaLux's dev tools and tests — a dev/tool concern, not engine-core (apps must not need it)."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[features]
+# The manual-advance ReplaySource (timebase-trait.md rule 4): deterministic
+# fixture replay for a test's own clock, not something a tool binary needs.
+mock = ["lunalux-timebase/mock"]
+
+[dependencies]
+st2110-core.workspace = true
+lunalux-net.workspace = true
+lunalux-stream.workspace = true
+lunalux-timebase.workspace = true
+thiserror.workspace = true

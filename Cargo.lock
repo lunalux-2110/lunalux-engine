@@ -1503,11 +1503,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "lunalux-pcap"
+version = "0.0.1"
+dependencies = [
+ "lunalux-net",
+ "lunalux-stream",
+ "lunalux-timebase",
+ "st2110-core",
+ "thiserror 2.0.20",
+]
+
+[[package]]
 name = "lunalux-probe"
 version = "0.0.1"
 dependencies = [
  "clap",
  "lunalux-net",
+ "lunalux-pcap",
  "lunalux-sdp",
  "lunalux-stream",
  "lunalux-timebase",
@@ -1529,6 +1541,7 @@ name = "lunalux-stream"
 version = "0.0.1"
 dependencies = [
  "lunalux-net",
+ "lunalux-pcap",
  "lunalux-sdp",
  "lunalux-timebase",
  "st2110-core",
@@ -1559,6 +1572,7 @@ dependencies = [
  "egui-wgpu",
  "egui-winit",
  "lunalux-net",
+ "lunalux-pcap",
  "lunalux-sdp",
  "lunalux-stream",
  "lunalux-timebase",
