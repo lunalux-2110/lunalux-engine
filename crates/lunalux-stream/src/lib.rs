@@ -48,6 +48,55 @@
 //! # }
 //! ```
 //!
+//! # The send path, end to end (M4-02)
+//!
+//! ```text
+//!   SenderConfig  ──▶ Engine::add_sender ──▶ TxSocket ×2 + BufferPool + TX thread
+//!        │                    │                            (lunalux-net: burst pacer)
+//!        │                    ▼
+//!        │            sender thread ◀── FrameSender ◀── Sender::submit (producer)
+//!        │                 │
+//!        │                 ├ free-running media clock  (RTP timestamps, exact rational)
+//!        │                 ├ Packetizer                (st2110-core: 2110-20 payloads)
+//!        │                 ├ rtp::build_into           (headers, marker, ext-seq)
+//!        │                 ├ crate::rtcp               (Sender Reports on port+1)
+//!        │                 └ SenderStats               (counters, no silent drops)
+//!        ▼
+//!   Sender::sdp()  — what we are, declared: ts-refclk, TP=2110TPW, exact geometry
+//! ```
+//!
+//! ```no_run
+//! use std::net::{Ipv4Addr, SocketAddrV4};
+//! use std::sync::Arc;
+//! use lunalux_sdp::model::Rational;
+//! use lunalux_stream::{Engine, SenderConfig};
+//! use lunalux_timebase::{SystemTimeBase, TimeBase};
+//! use st2110_core::format::{Colorimetry, VideoFormat};
+//!
+//! # fn main() -> Result<(), Box<dyn std::error::Error>> {
+//! let config = SenderConfig::new(
+//!     SocketAddrV4::new(Ipv4Addr::new(239, 100, 0, 1), 5004),
+//!     VideoFormat::ycbcr422_10(Colorimetry::Bt709),
+//!     1920,
+//!     1080,
+//!     Rational::new(60, 1),
+//! )?;
+//!
+//! let timebase: Arc<dyn TimeBase> = Arc::new(SystemTimeBase::new());
+//! let mut engine = Engine::new(timebase);
+//! let sender = engine.add_sender(config)?;
+//! println!("{}", sender.sdp());          // hand this to a receiver
+//!
+//! while let Some(mut frame) = sender.acquire() {
+//!     frame.fill_mut().fill(0x80);       // wire-native pgroups go here
+//!     sender.submit(frame);              // never blocks; newest wins
+//! }
+//! eprintln!("{:#?}", sender.stats());
+//! engine.shutdown();
+//! # Ok(())
+//! # }
+//! ```
+//!
 //! # The three rules this crate is built around
 //!
 //! 1. **A slow consumer never stalls RX.** The delivery queue is bounded and
@@ -61,6 +110,13 @@
 //! 3. **Sessions are independent.** Each owns its thread, its pools and its
 //!    queues; there is no shared mutable state between two sessions, so one
 //!    failing or lagging cannot affect another.
+//!
+//! All three hold in both directions. A sender's producer that outruns the
+//! media clock loses the *oldest* queued frame, counted
+//! ([`SenderStatsSnapshot::frames_dropped_queue_full`]); a producer that
+//! falls behind loses a slot on the grid, counted
+//! ([`SenderStatsSnapshot::slots_skipped`]) — and never the media clock's
+//! accuracy, which is what keeps a receiver's rate estimator locked.
 //!
 //! # Clocks: nothing is assumed, everything is measured
 //!
@@ -94,9 +150,14 @@ mod latency;
 mod pacing;
 mod queue;
 mod rate;
+mod sender;
+mod sender_config;
+mod sender_stats;
 mod session;
 mod source;
 mod stats;
+
+pub mod rtcp;
 
 pub use config::{
     video_format_from_fmtp, ReceiverConfig, DEFAULT_FRAME_POOL_FRAMES,
@@ -104,13 +165,20 @@ pub use config::{
     DEFAULT_PACKET_QUEUE_CAPACITY,
 };
 pub use drain::{DrainSnapshot, STALL_THRESHOLD};
-pub use engine::{Engine, Receiver};
+pub use engine::{host_clock_identity, Engine, Receiver, Sender};
 pub use error::{ConfigError, StreamError};
 pub use frame::{FrameBuf, FrameIntegrity, FramePool, VideoFrame};
 pub use latency::LatencySnapshot;
 pub use pacing::{DisplayPacer, PacingStats, Tick};
 pub use queue::{channel, Delivery, FrameReceiver, FrameSender};
 pub use rate::{RateEstimate, RateEstimator, RateState};
+pub use sender::SenderSession;
+pub use sender_config::{
+    total_lines_for_height, SenderConfig, DEFAULT_PAYLOAD_BUDGET, DEFAULT_RTCP_INTERVAL_NS,
+    DEFAULT_SEND_POOL_FRAMES, DEFAULT_SEND_QUEUE_CAPACITY, DEFAULT_TX_BUFFER_BYTES,
+    DEFAULT_TX_POOL_BUFFERS, DEFAULT_TX_QUEUE_CAPACITY, SMPTE_STANDARD_NUMBER, TP_MODE,
+};
+pub use sender_stats::{SenderStats, SenderStatsSnapshot};
 pub use session::{ReceiverSession, SessionId};
 pub use source::PacketSource;
 pub use stats::{SessionStats, SessionStatsSnapshot};

@@ -66,6 +66,33 @@ pub enum ConfigError {
     ExclusiveSourceFilter,
     #[error("SDP media section {index} declares port 0 (an inactive stream)")]
     InactivePort { index: usize },
+
+    // --- sender-side (M4-02) ------------------------------------------
+    // A sender's configuration is the primary fact rather than something
+    // a device declared, so these name the field of `SenderConfig` at
+    // fault. They are the same kind of statement as the ones above: what
+    // to change, not what broke inside us.
+    #[error("frame rate {num}/{den} is not a rate: both parts must be non-zero")]
+    InvalidFrameRate { num: u32, den: u32 },
+    #[error(
+        "scan mode `{scan}` cannot be sent: this engine packetizes progressive frames only — \
+         field-2 row numbering is unverified against real hardware, exactly as the receive side \
+         declines it (st2110-core open question)"
+    )]
+    UnsupportedScanForSender { scan: String },
+    #[error("payload budget {budget} bytes cannot carry this geometry: {source}")]
+    UnsupportedPayloadBudget {
+        budget: usize,
+        #[source]
+        source: ScanlineError,
+    },
+    #[error(
+        "payload budget {budget} bytes plus a 12-byte RTP header does not fit a {buffer}-byte \
+         packet buffer"
+    )]
+    PayloadBudgetExceedsBuffer { budget: usize, buffer: usize },
+    #[error("invalid sender frame pool: {reason}")]
+    InvalidSendPool { reason: &'static str },
 }
 
 /// Anything that can stop a session from existing or running.
