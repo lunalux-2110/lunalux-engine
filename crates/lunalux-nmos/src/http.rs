@@ -1,0 +1,485 @@
+//! The HTTP the NMOS client speaks, behind a trait so tests can answer it.
+//!
+//! # Why this is hand-rolled rather than a crate
+//!
+//! This client makes exactly four request shapes (`GET` two JSON documents,
+//! `GET` one text document, `PATCH` one small JSON body) against one device
+//! on a directly-attached LAN, over plain HTTP — NMOS node APIs are
+//! unencrypted by default and the bench link has no third party on it. What
+//! an HTTP client crate would add on top of that is a TLS stack, connection
+//! pooling, redirects, proxies and compression, none of which this uses,
+//! and it would sit *below* [`HttpTransport`] anyway: the seam the fixture
+//! tests need exists either way. `lunalux-nmos` is a library crate that M6
+//! and, later, shipping products inherit, so its dependency list is worth
+//! keeping to the ones that earn their place (conventions.md: "when in
+//! doubt, build our own").
+//!
+//! The bench *server* went the other way and took a crate — see the
+//! justification in the workspace `Cargo.toml`. Serving a browser means
+//! accepting request shapes we do not control; talking to this device does
+//! not.
+//!
+//! What is implemented, deliberately: HTTP/1.1 request/response, status
+//! line, headers, `Content-Length` and `chunked` bodies, `Connection:
+//! close`. What is not: TLS, keep-alive, redirects, content negotiation,
+//! compression, authentication.
+
+use std::io::{Read, Write};
+use std::net::{TcpStream, ToSocketAddrs};
+use std::time::Duration;
+
+/// Bodies larger than this are refused rather than buffered. An IS-04
+/// sender list from a big device is tens of kilobytes; a megabyte is
+/// already a device fault, and this stops a broken one from filling memory.
+const MAX_BODY_BYTES: usize = 8 * 1024 * 1024;
+
+/// The HTTP methods the NMOS client uses. IS-05 activations are `PATCH`;
+/// everything else is a read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Method {
+    Get,
+    Patch,
+}
+
+impl Method {
+    fn as_str(self) -> &'static str {
+        match self {
+            Method::Get => "GET",
+            Method::Patch => "PATCH",
+        }
+    }
+}
+
+/// One HTTP response: the status code and the body as text.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HttpResponse {
+    pub status: u16,
+    pub body: String,
+}
+
+impl HttpResponse {
+    /// 2xx.
+    pub fn is_success(&self) -> bool {
+        (200..300).contains(&self.status)
+    }
+}
+
+/// Why a request did not produce a response.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum TransportError {
+    /// Nothing answered: refused, timed out, no route, bad name.
+    #[error("{0}")]
+    Unreachable(String),
+    /// Something answered but not in HTTP we can read.
+    #[error("{0}")]
+    Protocol(String),
+}
+
+/// How the NMOS client reaches a device. Implemented by [`TcpTransport`]
+/// for real hardware and by recorded-response fakes in tests — that seam is
+/// what makes the client testable in CI without a device on the bench
+/// (M2-08 Stage A).
+pub trait HttpTransport: Send + Sync {
+    /// `host:port`, for error messages that have to tell an operator which
+    /// address did not answer.
+    fn endpoint(&self) -> String;
+
+    /// Performs one request. `json_body` is sent as `application/json` when
+    /// present. A 4xx/5xx is a normal `Ok` — only "no usable response at
+    /// all" is an `Err`.
+    fn request(
+        &self,
+        method: Method,
+        path: &str,
+        json_body: Option<&str>,
+    ) -> Result<HttpResponse, TransportError>;
+}
+
+/// Borrowing a transport is enough to drive a client with it: this is what
+/// lets a test hold on to a recorded transport (to inspect the requests it
+/// was given) while a [`crate::NmosClient`] uses it.
+impl<T: HttpTransport + ?Sized> HttpTransport for &T {
+    fn endpoint(&self) -> String {
+        (**self).endpoint()
+    }
+
+    fn request(
+        &self,
+        method: Method,
+        path: &str,
+        json_body: Option<&str>,
+    ) -> Result<HttpResponse, TransportError> {
+        (**self).request(method, path, json_body)
+    }
+}
+
+/// A blocking HTTP/1.1 client over one TCP connection per request.
+///
+/// One connection per request (`Connection: close`) is deliberate: the
+/// bench polls a device a few times a second, so pooling would buy nothing
+/// measurable and cost the state machine that goes with it.
+#[derive(Debug, Clone)]
+pub struct TcpTransport {
+    host: String,
+    port: u16,
+    timeout: Duration,
+}
+
+impl TcpTransport {
+    /// Talks to `host:port`, giving up on connect, read or write after
+    /// `timeout`. The bench UI polls on a timer, so this timeout is what
+    /// keeps a dead device from stalling the poll thread.
+    pub fn new(host: impl Into<String>, port: u16, timeout: Duration) -> Self {
+        Self {
+            host: host.into(),
+            port,
+            timeout,
+        }
+    }
+
+    fn connect(&self) -> Result<TcpStream, TransportError> {
+        let endpoint = format!("{}:{}", self.host, self.port);
+        let mut last = format!("no address found for {endpoint}");
+        let addrs = endpoint
+            .to_socket_addrs()
+            .map_err(|e| TransportError::Unreachable(format!("{endpoint}: {e}")))?;
+        for addr in addrs {
+            match TcpStream::connect_timeout(&addr, self.timeout) {
+                Ok(stream) => {
+                    // Both directions need a deadline: a device that
+                    // accepts the connection and then says nothing is a
+                    // failure mode we have actually seen on this bench.
+                    stream
+                        .set_read_timeout(Some(self.timeout))
+                        .and_then(|()| stream.set_write_timeout(Some(self.timeout)))
+                        .map_err(|e| TransportError::Unreachable(format!("{endpoint}: {e}")))?;
+                    return Ok(stream);
+                }
+                Err(e) => last = format!("{endpoint}: {e}"),
+            }
+        }
+        Err(TransportError::Unreachable(last))
+    }
+}
+
+impl HttpTransport for TcpTransport {
+    fn endpoint(&self) -> String {
+        format!("{}:{}", self.host, self.port)
+    }
+
+    fn request(
+        &self,
+        method: Method,
+        path: &str,
+        json_body: Option<&str>,
+    ) -> Result<HttpResponse, TransportError> {
+        let mut stream = self.connect()?;
+        let request = render_request(method, path, &self.endpoint(), json_body);
+        stream
+            .write_all(request.as_bytes())
+            .and_then(|()| stream.flush())
+            .map_err(|e| TransportError::Unreachable(format!("sending {path}: {e}")))?;
+        read_response(&mut stream)
+    }
+}
+
+/// The request bytes, split out so a test can read them without a socket.
+fn render_request(method: Method, path: &str, endpoint: &str, json_body: Option<&str>) -> String {
+    let mut request = format!(
+        "{} {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: lunalux-bench/{}\r\nAccept: */*\r\nConnection: close\r\n",
+        method.as_str(),
+        path,
+        endpoint,
+        env!("CARGO_PKG_VERSION"),
+    );
+    match json_body {
+        Some(body) => {
+            request.push_str("Content-Type: application/json\r\n");
+            request.push_str(&format!("Content-Length: {}\r\n\r\n", body.len()));
+            request.push_str(body);
+        }
+        None => request.push_str("\r\n"),
+    }
+    request
+}
+
+/// How the response body's end is signalled.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Framing {
+    Length(usize),
+    Chunked,
+    /// No framing header: the body ends when the connection does. Legal in
+    /// HTTP/1.1 responses and what `Connection: close` invites.
+    UntilClose,
+}
+
+struct Head {
+    status: u16,
+    framing: Framing,
+    body_at: usize,
+}
+
+fn read_response(stream: &mut impl Read) -> Result<HttpResponse, TransportError> {
+    let mut buf: Vec<u8> = Vec::with_capacity(8192);
+    let mut scratch = [0u8; 8192];
+    let mut head: Option<Head> = None;
+
+    loop {
+        if head.is_none() {
+            if let Some(end) = find_header_end(&buf) {
+                head = Some(parse_head(&buf[..end])?);
+            }
+        }
+        if let Some(head) = &head {
+            if body_complete(&buf[head.body_at..], head.framing) {
+                break;
+            }
+        }
+
+        let n = stream
+            .read(&mut scratch)
+            .map_err(|e| TransportError::Unreachable(format!("reading the answer: {e}")))?;
+        if n == 0 {
+            break; // connection closed
+        }
+        buf.extend_from_slice(&scratch[..n]);
+        if buf.len() > MAX_BODY_BYTES {
+            return Err(TransportError::Protocol(format!(
+                "the answer was larger than {MAX_BODY_BYTES} bytes"
+            )));
+        }
+    }
+
+    let head = head.ok_or_else(|| {
+        TransportError::Protocol(format!(
+            "the answer was not HTTP ({} bytes, no header end)",
+            buf.len()
+        ))
+    })?;
+    let raw = &buf[head.body_at..];
+    let body = match head.framing {
+        Framing::Length(n) => {
+            if raw.len() < n {
+                return Err(TransportError::Protocol(format!(
+                    "the answer was cut short ({} of {n} bytes)",
+                    raw.len()
+                )));
+            }
+            String::from_utf8_lossy(&raw[..n]).into_owned()
+        }
+        Framing::Chunked => dechunk(raw)?,
+        Framing::UntilClose => String::from_utf8_lossy(raw).into_owned(),
+    };
+    Ok(HttpResponse {
+        status: head.status,
+        body,
+    })
+}
+
+fn find_header_end(buf: &[u8]) -> Option<usize> {
+    buf.windows(4).position(|w| w == b"\r\n\r\n").map(|i| i + 4)
+}
+
+fn parse_head(head: &[u8]) -> Result<Head, TransportError> {
+    let text = String::from_utf8_lossy(head);
+    let mut lines = text.split("\r\n");
+    let status_line = lines.next().unwrap_or_default();
+    let status = status_line
+        .split_whitespace()
+        .nth(1)
+        .and_then(|code| code.parse::<u16>().ok())
+        .ok_or_else(|| {
+            TransportError::Protocol(format!("expected an HTTP status, got {status_line:?}"))
+        })?;
+
+    let mut framing = Framing::UntilClose;
+    for line in lines {
+        let Some((name, value)) = line.split_once(':') else {
+            continue;
+        };
+        let value = value.trim();
+        if name.eq_ignore_ascii_case("transfer-encoding")
+            && value.to_ascii_lowercase().contains("chunked")
+        {
+            // Chunked wins over Content-Length if a device sends both
+            // (RFC 9112 §6.1), which is exactly when Content-Length lies.
+            framing = Framing::Chunked;
+        } else if name.eq_ignore_ascii_case("content-length") && framing != Framing::Chunked {
+            let n = value.parse::<usize>().map_err(|_| {
+                TransportError::Protocol(format!("unreadable content length {value:?}"))
+            })?;
+            framing = Framing::Length(n);
+        }
+    }
+    Ok(Head {
+        status,
+        framing,
+        body_at: head.len(),
+    })
+}
+
+fn body_complete(body: &[u8], framing: Framing) -> bool {
+    match framing {
+        Framing::Length(n) => body.len() >= n,
+        // The terminal chunk. Trailers after it are not read: no NMOS
+        // device sends them and ignoring them costs one closed connection.
+        Framing::Chunked => body
+            .windows(5)
+            .any(|w| w == b"0\r\n\r\n" || w == b"\r\n0\r\n"),
+        Framing::UntilClose => false,
+    }
+}
+
+fn dechunk(mut raw: &[u8]) -> Result<String, TransportError> {
+    let mut out: Vec<u8> = Vec::with_capacity(raw.len());
+    loop {
+        let line_end = raw
+            .windows(2)
+            .position(|w| w == b"\r\n")
+            .ok_or_else(|| TransportError::Protocol("a chunk header never ended".into()))?;
+        let header = String::from_utf8_lossy(&raw[..line_end]);
+        // "1a3; ext=value" — the extension after ';' is ignorable.
+        let size_text = header.split(';').next().unwrap_or("").trim();
+        let size = usize::from_str_radix(size_text, 16).map_err(|_| {
+            TransportError::Protocol(format!("unreadable chunk size {size_text:?}"))
+        })?;
+        raw = &raw[line_end + 2..];
+        if size == 0 {
+            return Ok(String::from_utf8_lossy(&out).into_owned());
+        }
+        if raw.len() < size {
+            return Err(TransportError::Protocol(
+                "a chunk was shorter than it claimed".into(),
+            ));
+        }
+        out.extend_from_slice(&raw[..size]);
+        raw = &raw[size..];
+        if raw.starts_with(b"\r\n") {
+            raw = &raw[2..];
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+    use std::net::TcpListener;
+
+    fn read(bytes: &str) -> Result<HttpResponse, TransportError> {
+        read_response(&mut Cursor::new(bytes.as_bytes().to_vec()))
+    }
+
+    #[test]
+    fn content_length_body_is_read_exactly() {
+        let response =
+            read("HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhellotrailing junk").unwrap();
+        assert_eq!(response.status, 200);
+        assert_eq!(response.body, "hello");
+        assert!(response.is_success());
+    }
+
+    #[test]
+    fn a_404_body_is_a_response_not_an_error() {
+        // The device answers unknown sender ids with a JSON 404; the client
+        // layer turns that into NoSuchSender, so the transport must not.
+        let response = read(
+            "HTTP/1.1 404 Not Found\r\nContent-Type: application/json\r\nContent-Length: 24\r\n\r\n{\"code\":404,\"error\":\"x\"}",
+        )
+        .unwrap();
+        assert_eq!(response.status, 404);
+        assert!(!response.is_success());
+        assert!(response.body.contains("404"));
+    }
+
+    #[test]
+    fn chunked_bodies_are_reassembled() {
+        let response = read(
+            "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n4\r\nv=0\n\r\n3\r\ns=x\r\n0\r\n\r\n",
+        )
+        .unwrap();
+        assert_eq!(response.body, "v=0\ns=x");
+    }
+
+    #[test]
+    fn chunk_extensions_are_ignored() {
+        let response = read(
+            "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2; ext=1\r\nok\r\n0\r\n\r\n",
+        )
+        .unwrap();
+        assert_eq!(response.body, "ok");
+    }
+
+    #[test]
+    fn a_body_without_framing_ends_with_the_connection() {
+        let response = read("HTTP/1.1 200 OK\r\nServer: odd\r\n\r\nwhatever").unwrap();
+        assert_eq!(response.body, "whatever");
+    }
+
+    #[test]
+    fn a_truncated_content_length_body_is_a_protocol_error() {
+        let error = read("HTTP/1.1 200 OK\r\nContent-Length: 99\r\n\r\nshort").unwrap_err();
+        assert!(matches!(error, TransportError::Protocol(_)), "{error:?}");
+    }
+
+    #[test]
+    fn something_that_is_not_http_is_a_protocol_error() {
+        let error = read("hello?\r\n\r\n").unwrap_err();
+        assert!(matches!(error, TransportError::Protocol(_)), "{error:?}");
+        let error = read("").unwrap_err();
+        assert!(matches!(error, TransportError::Protocol(_)), "{error:?}");
+    }
+
+    #[test]
+    fn requests_carry_host_and_json_content_length() {
+        let get = render_request(Method::Get, "/senders", "10.0.0.2:8090", None);
+        assert!(get.starts_with("GET /senders HTTP/1.1\r\n"));
+        assert!(get.contains("Host: 10.0.0.2:8090\r\n"));
+        assert!(get.ends_with("\r\n\r\n"));
+
+        let body = "{\"master_enable\":true}";
+        let patch = render_request(Method::Patch, "/staged", "10.0.0.2:8090", Some(body));
+        assert!(patch.starts_with("PATCH /staged HTTP/1.1\r\n"));
+        assert!(patch.contains("Content-Type: application/json\r\n"));
+        assert!(patch.contains(&format!("Content-Length: {}\r\n", body.len())));
+        assert!(patch.ends_with(&format!("\r\n\r\n{body}")));
+    }
+
+    /// A real socket round trip: the transport is the one part of this
+    /// crate a recorded fixture cannot exercise.
+    #[test]
+    fn tcp_transport_round_trips_against_a_local_server() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut seen = [0u8; 1024];
+            let n = stream.read(&mut seen).unwrap();
+            let request = String::from_utf8_lossy(&seen[..n]).into_owned();
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nhi")
+                .unwrap();
+            request
+        });
+
+        let transport = TcpTransport::new("127.0.0.1", port, Duration::from_secs(5));
+        let response = transport
+            .request(Method::Patch, "/staged", Some("{\"a\":1}"))
+            .unwrap();
+        assert_eq!(response.status, 200);
+        assert_eq!(response.body, "hi");
+
+        let request = server.join().unwrap();
+        assert!(request.starts_with("PATCH /staged HTTP/1.1"), "{request}");
+        assert!(request.ends_with("{\"a\":1}"), "{request}");
+    }
+
+    #[test]
+    fn nothing_listening_is_unreachable_not_a_panic() {
+        // Port 1 on loopback: reserved, and nothing in CI binds it.
+        let transport = TcpTransport::new("127.0.0.1", 1, Duration::from_millis(500));
+        let error = transport.request(Method::Get, "/", None).unwrap_err();
+        assert!(matches!(error, TransportError::Unreachable(_)), "{error:?}");
+        assert_eq!(transport.endpoint(), "127.0.0.1:1");
+    }
+}

@@ -1,0 +1,18 @@
+{
+  "activation": {
+    "activation_time": "172608:454043980",
+    "mode": "activate_immediate",
+    "requested_time": "172608:453975980"
+  },
+  "master_enable": false,
+  "receiver_id": null,
+  "transport_params": [
+    {
+      "destination_ip": "239.10.10.3",
+      "destination_port": 5006,
+      "rtp_enabled": true,
+      "source_ip": "10.0.0.2",
+      "source_port": 5004
+    }
+  ]
+}
