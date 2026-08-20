@@ -114,6 +114,22 @@ impl fmt::Display for FilterMode {
     }
 }
 
+/// `a=rtcp:<port> [<nettype> <addrtype> <address>]` (RFC 3605): the
+/// transport address this media section's RTCP is sent to and received on.
+///
+/// ST 2110 senders conventionally leave it implicit — RTP on an even port,
+/// RTCP on the next one up — and ADR 0010 decision 2 has LunaLux state it
+/// explicitly rather than rely on that convention. The optional address
+/// suffix is kept as the verbatim text after the port: this crate has no
+/// use for a separate RTCP address, and preserving the tail round-trips a
+/// device that sends one without pretending to interpret it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Rtcp {
+    pub port: u16,
+    /// Everything after the port, if anything (e.g. `"IN IP4 10.0.0.7"`).
+    pub address: Option<String>,
+}
+
 /// `a=group:DUP <mid> <mid>` (ST 2022-7 seamless redundancy): the listed
 /// `mid`s (media section identifiers, `a=mid:`) carry duplicate essence.
 /// Parsed, not honored — see the task brief's scope.
@@ -157,6 +173,9 @@ pub struct MediaDescription {
     /// Media-level `c=`, if present (overrides the session-level one).
     pub connection: Option<ConnectionData>,
     pub source_filter: Option<SourceFilter>,
+    /// `a=rtcp:` (RFC 3605), if present: where this stream's RTCP goes when
+    /// it is not the default `port + 1`.
+    pub rtcp: Option<Rtcp>,
     /// `a=mid:`, if present (referenced by `a=group:DUP` at session level).
     pub mid: Option<String>,
     pub rtpmap: Vec<RtpMap>,

@@ -12,8 +12,8 @@ use crate::error::{ParseOutcome, SdpError, SdpWarning};
 use crate::fmtp;
 use crate::model::{
     AddrType, ConnectionData, Direction, GroupDup, MediaClk, MediaClkKind, MediaDescription,
-    MediaType, Origin, RawAttribute, RawLine, RtpMap, SourceFilter, StreamDescription, Timing,
-    TsRefClk, TsRefClkSource, VideoFmtp,
+    MediaType, Origin, RawAttribute, RawLine, Rtcp, RtpMap, SourceFilter, StreamDescription,
+    Timing, TsRefClk, TsRefClkSource, VideoFmtp,
 };
 
 struct SourceLine<'a> {
@@ -277,6 +277,7 @@ struct MediaBuilder {
     media_info: Option<String>,
     connection: Option<ConnectionData>,
     source_filter: Option<SourceFilter>,
+    rtcp: Option<Rtcp>,
     mid: Option<String>,
     rtpmap: Vec<RtpMap>,
     /// `(line, payload_type, params)` from the (at most one, typed) `a=fmtp`
@@ -347,6 +348,22 @@ fn handle_media_attribute(
                 b.unknown_attributes.push(RawAttribute { name, value: val });
             }
         },
+        "rtcp" => {
+            let raw = val.unwrap_or_default();
+            match attrs::parse_rtcp(&raw) {
+                Some(r) => b.rtcp = Some(r),
+                None => {
+                    warnings.push(SdpWarning::UnknownAttribute {
+                        line,
+                        name: name.clone(),
+                    });
+                    b.unknown_attributes.push(RawAttribute {
+                        name,
+                        value: Some(raw),
+                    });
+                }
+            }
+        }
         "source-filter" => {
             let raw = val.unwrap_or_default();
             match attrs::parse_source_filter(&raw) {
@@ -383,6 +400,7 @@ fn finish_media(b: MediaBuilder, warnings: &mut Vec<SdpWarning>) -> MediaDescrip
         media_info,
         connection,
         source_filter,
+        rtcp,
         mid,
         rtpmap,
         fmtp_raw,
@@ -493,6 +511,7 @@ fn finish_media(b: MediaBuilder, warnings: &mut Vec<SdpWarning>) -> MediaDescrip
         media_info,
         connection,
         source_filter,
+        rtcp,
         mid,
         rtpmap,
         payload_type,
@@ -625,6 +644,7 @@ pub fn parse(text: &str) -> Result<ParseOutcome, SdpError> {
             media_info: None,
             connection: None,
             source_filter: None,
+            rtcp: None,
             mid: None,
             rtpmap: Vec::new(),
             fmtp_raw: None,

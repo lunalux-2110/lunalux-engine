@@ -62,6 +62,9 @@ fn write_media(out: &mut String, m: &MediaDescription) {
     if let Some(mid) = &m.mid {
         push_line(out, &format!("a=mid:{mid}"));
     }
+    if let Some(r) = &m.rtcp {
+        push_line(out, &format!("a=rtcp:{}", attrs::format_rtcp(r)));
+    }
     for r in &m.rtpmap {
         push_line(out, &format!("a=rtpmap:{}", attrs::format_rtpmap(r)));
     }

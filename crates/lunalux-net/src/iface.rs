@@ -72,12 +72,38 @@ pub struct Interface {
     pub flags: InterfaceFlags,
     /// Link MTU, or `None` if the `SIOCGIFMTU` ioctl was refused.
     pub mtu: Option<u32>,
+    /// The interface's 48-bit hardware (MAC) address, or `None` for an
+    /// interface that has none — loopback, tunnels, and anything whose
+    /// link-layer address is not 6 bytes.
+    ///
+    /// Read from the same `getifaddrs` walk as everything else here (the
+    /// `AF_LINK` entry on Darwin, `AF_PACKET` on Linux). M4-02 needs it
+    /// for one thing: RFC 7273's `a=ts-refclk:localmac=<mac>`, which is
+    /// how a free-running sender *identifies* the clock it is free-running
+    /// on, so that a receiver can tell two streams off one sender's clock
+    /// from two streams off two.
+    pub mac: Option<[u8; 6]>,
 }
 
 impl Interface {
     /// The address to hand to an IPv4 multicast join for this interface.
     pub fn primary_ipv4(&self) -> Option<Ipv4Addr> {
         self.ipv4.first().copied()
+    }
+
+    /// This interface's MAC formatted the way RFC 7273 spells one:
+    /// six upper-case hex octets separated by dashes.
+    pub fn mac_string(&self) -> Option<String> {
+        self.mac.map(|m| {
+            let mut s = String::with_capacity(17);
+            for (i, byte) in m.iter().enumerate() {
+                if i > 0 {
+                    s.push('-');
+                }
+                s.push_str(&format!("{byte:02X}"));
+            }
+            s
+        })
     }
 
     /// Up, running, and able to carry multicast — the precondition for
@@ -177,7 +203,7 @@ pub fn list_interfaces() -> Result<Vec<Interface>, NetError> {
 
     Ok(raw
         .into_iter()
-        .map(|(name, flags, ipv4)| {
+        .map(|(name, flags, ipv4, mac)| {
             let index = if_nametoindex(&name);
             let mtu = scratch.as_ref().and_then(|s| interface_mtu(s, &name));
             Interface {
@@ -185,6 +211,7 @@ pub fn list_interfaces() -> Result<Vec<Interface>, NetError> {
                 ipv4,
                 flags: decode_flags(flags),
                 mtu,
+                mac,
                 name,
             }
         })
@@ -198,8 +225,10 @@ pub fn find_interface(name: &str) -> Result<Option<Interface>, NetError> {
 
 /// Walk `getifaddrs` once, aggregating addresses per interface name.
 ///
-/// Returns `(name, ifa_flags, ipv4 addresses)` in first-seen order.
-fn raw_interfaces() -> io::Result<Vec<(String, u32, Vec<Ipv4Addr>)>> {
+/// Returns `(name, ifa_flags, ipv4 addresses, mac)` in first-seen order.
+type RawInterface = (String, u32, Vec<Ipv4Addr>, Option<[u8; 6]>);
+
+fn raw_interfaces() -> io::Result<Vec<RawInterface>> {
     let mut list: *mut libc::ifaddrs = ptr::null_mut();
     // SAFETY: `getifaddrs` writes a linked list pointer into `list` on
     // success and touches nothing else. We free it exactly once below,
@@ -208,7 +237,7 @@ fn raw_interfaces() -> io::Result<Vec<(String, u32, Vec<Ipv4Addr>)>> {
         return Err(io::Error::last_os_error());
     }
 
-    let mut order: Vec<(String, u32, Vec<Ipv4Addr>)> = Vec::new();
+    let mut order: Vec<RawInterface> = Vec::new();
     let mut seen: HashMap<String, usize> = HashMap::new();
 
     let mut cur = list;
@@ -227,7 +256,7 @@ fn raw_interfaces() -> io::Result<Vec<(String, u32, Vec<Ipv4Addr>)>> {
             Some(&i) => i,
             None => {
                 seen.insert(name.clone(), order.len());
-                order.push((name, flags, Vec::new()));
+                order.push((name, flags, Vec::new(), None));
                 order.len() - 1
             }
         };
@@ -236,6 +265,11 @@ fn raw_interfaces() -> io::Result<Vec<(String, u32, Vec<Ipv4Addr>)>> {
         // repeat them, so OR-ing would be wrong. Keep the first.
         if let Some(v4) = ipv4_of(addr) {
             order[slot].2.push(v4);
+        }
+        // The link-layer entry is a separate node of the same list, so the
+        // MAC arrives on its own pass over this interface's name.
+        if let Some(mac) = mac_of(addr) {
+            order[slot].3 = Some(mac);
         }
     }
 
@@ -262,6 +296,93 @@ fn ipv4_of(addr: *const libc::sockaddr) -> Option<Ipv4Addr> {
         let sin = ptr::read_unaligned(addr as *const libc::sockaddr_in);
         Some(Ipv4Addr::from(u32::from_be(sin.sin_addr.s_addr)))
     }
+}
+
+/// Extract a 48-bit hardware address from a `sockaddr`, if that's what it
+/// is: the `AF_LINK` node `getifaddrs` emits for each interface on Darwin.
+///
+/// The address does not sit at a fixed offset — a `sockaddr_dl` packs the
+/// interface *name* and then the link address into one variable-length
+/// `sdl_data` tail — so the walk is: check the family, read the two
+/// lengths, and only then read the address, having proved it lies inside
+/// the `sdl_len` bytes the kernel says this node occupies.
+#[cfg(target_vendor = "apple")]
+fn mac_of(addr: *const libc::sockaddr) -> Option<[u8; 6]> {
+    if addr.is_null() {
+        return None;
+    }
+    // The offset of `sdl_data` within `sockaddr_dl`, computed from a local
+    // of that type rather than hard-coded, so a platform that lays the
+    // header out differently is still read correctly. `addr_of!` on an
+    // uninitialized local forms a pointer without reading through it.
+    let probe = std::mem::MaybeUninit::<libc::sockaddr_dl>::uninit();
+    let probe_base = probe.as_ptr();
+    // SAFETY: `probe_base` points at a live (if uninitialized) local of
+    // exactly this type, so the field pointer is in bounds; nothing is
+    // dereferenced, only its address taken.
+    let data_offset =
+        unsafe { ptr::addr_of!((*probe_base).sdl_data) as usize - probe_base as usize };
+
+    // SAFETY: `addr` points to a `sockaddr` inside the `getifaddrs`
+    // allocation, which is at least `sa_len` bytes long. `sa_family` is
+    // read first and the three length fields only once it says `AF_LINK`;
+    // every subsequent byte read is bounds-checked against `sdl_len`, the
+    // kernel's own statement of this node's size. Unaligned reads
+    // throughout, because nothing promises how the list was packed.
+    unsafe {
+        if (*addr).sa_family as libc::c_int != libc::AF_LINK {
+            return None;
+        }
+        let dl = addr as *const libc::sockaddr_dl;
+        let total = ptr::addr_of!((*dl).sdl_len).read_unaligned() as usize;
+        let name_len = ptr::addr_of!((*dl).sdl_nlen).read_unaligned() as usize;
+        let addr_len = ptr::addr_of!((*dl).sdl_alen).read_unaligned() as usize;
+        if addr_len != 6 || data_offset + name_len + addr_len > total {
+            return None;
+        }
+        let base = (addr as *const u8).add(data_offset + name_len);
+        let mut mac = [0u8; 6];
+        for (i, byte) in mac.iter_mut().enumerate() {
+            *byte = base.add(i).read_unaligned();
+        }
+        Some(mac)
+    }
+}
+
+/// The Linux spelling of the same thing: an `AF_PACKET` node carrying a
+/// fixed-layout `sockaddr_ll`.
+#[cfg(target_os = "linux")]
+fn mac_of(addr: *const libc::sockaddr) -> Option<[u8; 6]> {
+    if addr.is_null() {
+        return None;
+    }
+    // SAFETY: as `ipv4_of` — `sa_family` is read first and the larger
+    // read only happens once it says `AF_PACKET`, which guarantees the
+    // node really is a `sockaddr_ll`. Unaligned, for the same reason.
+    unsafe {
+        if (*addr).sa_family as libc::c_int != libc::AF_PACKET {
+            return None;
+        }
+        let ll = ptr::read_unaligned(addr as *const libc::sockaddr_ll);
+        if ll.sll_halen != 6 {
+            return None;
+        }
+        Some([
+            ll.sll_addr[0],
+            ll.sll_addr[1],
+            ll.sll_addr[2],
+            ll.sll_addr[3],
+            ll.sll_addr[4],
+            ll.sll_addr[5],
+        ])
+    }
+}
+
+/// Other Unixes enumerate without hardware addresses rather than guess at
+/// a third link-layer `sockaddr` layout.
+#[cfg(not(any(target_os = "linux", target_vendor = "apple")))]
+fn mac_of(_addr: *const libc::sockaddr) -> Option<[u8; 6]> {
+    None
 }
 
 /// `if_nametoindex`, or 0 if the interface vanished between calls.
@@ -323,6 +444,37 @@ fn c_ifname(name: &str) -> Option<[libc::c_char; libc::IF_NAMESIZE]> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Whatever this machine's interfaces are, the hardware addresses
+    /// read off them have to be either absent or well-formed — a
+    /// half-decoded `sockaddr_dl` would show up here as a MAC of the
+    /// wrong shape rather than as a plausible-looking wrong number.
+    #[test]
+    fn hardware_addresses_are_absent_or_well_formed() {
+        let interfaces = list_interfaces().expect("this host has interfaces");
+        assert!(!interfaces.is_empty());
+        for iface in &interfaces {
+            if iface.flags.is_loopback {
+                assert_eq!(
+                    iface.mac, None,
+                    "loopback has no link-layer address: {iface:?}"
+                );
+            }
+            let Some(text) = iface.mac_string() else {
+                continue;
+            };
+            assert_eq!(text.len(), 17, "{text} is not six dashed octets");
+            assert_eq!(text.split('-').count(), 6, "{text}");
+            assert!(
+                text.chars().all(|c| c.is_ascii_hexdigit() || c == '-'),
+                "{text} is not hex"
+            );
+            assert!(
+                text.chars().all(|c| !c.is_ascii_lowercase()),
+                "RFC 7273 spells a MAC in upper case: {text}"
+            );
+        }
+    }
 
     #[test]
     fn flags_decode_independently() {
