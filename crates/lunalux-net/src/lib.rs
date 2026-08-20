@@ -35,10 +35,50 @@
 //! # }
 //! ```
 //!
+//! # Sending (M4-01)
+//!
+//! ```no_run
+//! use std::net::Ipv4Addr;
+//! use std::sync::Arc;
+//! use lunalux_net::{spawn_tx, BufferPool, FlowId, InterfaceSelector, TxConfig,
+//!                   TxPacket, TxSocket, TxSocketConfig};
+//! use lunalux_timebase::{MediaTime, SystemTimeBase, TimeBase};
+//!
+//! # fn main() -> Result<(), Box<dyn std::error::Error>> {
+//! let config = TxSocketConfig::multicast(Ipv4Addr::new(239, 100, 0, 1), 5004)
+//!     .with_interface(InterfaceSelector::Name("en7".into()));
+//! let socket = TxSocket::open(&config)?;
+//!
+//! let pool = BufferPool::new(8192, 1500)?;
+//! let timebase: Arc<dyn TimeBase> = Arc::new(SystemTimeBase::new());
+//! let mut tx = spawn_tx(vec![socket], pool, Arc::clone(&timebase), &TxConfig::new(8192))?;
+//!
+//! let mut depart = timebase.now();
+//! while let Some(mut buffer) = tx.acquire() {
+//!     let len = { let bytes = buffer.fill_mut(); bytes[..12].fill(0); 12 };
+//!     buffer.set_len(len);                  // RTP was written by a layer up
+//!     depart = MediaTime(depart.0 + 3_858); // one 1080p59.94 packet interval
+//!     let packet = TxPacket { data: buffer, depart, flow: FlowId(0) };
+//!     if tx.try_send(packet).is_err() {
+//!         break;                            // queue full: the pacer decides when
+//!     }
+//! }
+//! eprintln!("{:?} {:?}", tx.stats_snapshot(), tx.pacer_snapshot());
+//! # Ok(())
+//! # }
+//! ```
+//!
+//! The TX thread wakes on burst boundaries (~1 ms by default) and emits
+//! everything due before the next one — never per packet, which macOS
+//! cannot do (ADR 0008/0009, research/01–02). What it achieved is
+//! reported, not assumed: see [`TxStatsSnapshot::packets_late`] and
+//! [`TxPacerSnapshot`].
+//!
 //! Three rules hold everywhere below this line, from
 //! `../lunalux-meta/interfaces/conventions.md`: no async, no locks, and no
 //! per-packet allocation once the pool is built. A packet that cannot be
-//! delivered is dropped *and counted* — see [`RxStatsSnapshot`].
+//! delivered is dropped *and counted* — see [`RxStatsSnapshot`] and
+//! [`TxStatsSnapshot`].
 //!
 //! # Platforms
 //!
@@ -53,6 +93,9 @@ mod packet;
 mod pool;
 mod spsc;
 
+#[cfg(unix)]
+mod pacer;
+
 #[cfg(target_os = "macos")]
 mod bpf;
 #[cfg(unix)]
@@ -61,10 +104,12 @@ mod iface;
 mod rx;
 #[cfg(unix)]
 mod sys;
+#[cfg(unix)]
+mod tx;
 
 pub use error::NetError;
 pub use link::{unwrap_ethernet, unwrap_frame, LinkType, SkipReason, UdpPacket};
-pub use packet::{FlowId, RxPacket};
+pub use packet::{FlowId, RxPacket, TxPacket};
 pub use pool::{BufferPool, PoolBuf};
 
 #[cfg(unix)]
@@ -76,3 +121,9 @@ pub use rx::{
 };
 #[cfg(unix)]
 pub use sys::{reserve_realtime, ThreadReservation};
+#[cfg(unix)]
+pub use tx::{
+    spawn_tx, SendPath, TxConfig, TxPacerSnapshot, TxSender, TxSocket, TxSocketConfig, TxStats,
+    TxStatsSnapshot, DEFAULT_BURST_PERIOD_NS, DEFAULT_MULTICAST_TTL, DEFAULT_SEND_BUFFER_BYTES,
+    DEFAULT_SPIN_MARGIN_NS,
+};

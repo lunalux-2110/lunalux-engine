@@ -126,6 +126,22 @@ impl<T> Producer<T> {
         Ok(())
     }
 
+    /// Items currently queued. A snapshot; the consumer may take more.
+    ///
+    /// The producer's view of the same number [`Consumer::len`] reports,
+    /// for a producer that has to decide whether to offer more work (the
+    /// TX path's `queued()`).
+    pub(crate) fn len(&self) -> usize {
+        let tail = self.ring.tail.0.load(Ordering::Relaxed);
+        let head = self.ring.head.0.load(Ordering::Acquire);
+        tail.wrapping_sub(head)
+    }
+
+    /// How many items the ring holds — the rounded-up capacity.
+    pub(crate) fn capacity(&self) -> usize {
+        self.ring.capacity()
+    }
+
     /// Whether the consumer has been dropped — the RX thread's cue to stop.
     pub(crate) fn is_disconnected(&self) -> bool {
         !self.ring.consumer_alive.load(Ordering::Acquire)

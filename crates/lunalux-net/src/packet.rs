@@ -53,3 +53,43 @@ pub struct RxPacket {
     /// Which socket it arrived on.
     pub flow: FlowId,
 }
+
+/// One UDP datagram to transmit, plus when it should leave.
+///
+/// The mirror image of [`RxPacket`], and packet-model.md rule 4's "the same
+/// pool/queue discipline applies in reverse": the buffer comes from a
+/// [`BufferPool`](crate::BufferPool), dropping the packet returns it, and
+/// the TX thread holds it only until the datagram is on its way.
+///
+/// # The departure-time contract (M4-01, proposed)
+///
+/// `depart` is a *target*, in the same [`MediaTime`] domain as the
+/// [`TimeBase`](lunalux_timebase::TimeBase) handed to
+/// [`spawn_tx`](crate::spawn_tx) — not a promise. ADR 0008 paces per burst,
+/// never per packet: the TX thread wakes on burst boundaries and emits
+/// everything due before the *next* one, so a packet leaves at the boundary
+/// at or before its target and is up to one burst period early. Ordering
+/// within a burst is the order it was queued in; spacing within a burst is
+/// the NIC's business (ADR 0008 clause 3).
+///
+/// Two rules the sender relies on, both cheap for a caller to keep:
+///
+/// - **Queue in non-decreasing `depart` order.** The TX thread looks at one
+///   packet at a time and stops at the first that is not yet due, so a
+///   packet queued behind a later-departing one waits for it.
+/// - **Queue ahead of time.** A packet handed over after its target has
+///   passed still goes out — on the next boundary, counted by
+///   [`TxStatsSnapshot::packets_late`](crate::TxStatsSnapshot::packets_late).
+#[derive(Debug)]
+pub struct TxPacket {
+    /// The datagram to send, exactly as it should appear on the wire
+    /// (this crate adds no headers and parses no RTP).
+    pub data: PoolBuf,
+    /// When this datagram should leave, in the sender's timebase.
+    pub depart: MediaTime,
+    /// Which configured socket to send it on: the index of the
+    /// [`TxSocket`](crate::TxSocket) in the set handed to
+    /// [`spawn_tx`](crate::spawn_tx), exactly as [`FlowId`] labels receive
+    /// sockets.
+    pub flow: FlowId,
+}

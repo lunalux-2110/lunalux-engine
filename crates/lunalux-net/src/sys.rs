@@ -195,6 +195,19 @@ mod darwin {
         /// machine. A fixed hardware property, queried once and cached.
         fn mach_timebase_info(info: *mut MachTimebaseInfo) -> i32;
 
+        /// `mach_absolute_time(3)` — the raw tick counter, and the domain
+        /// [`mach_wait_until`] deadlines are expressed in. ADR 0008
+        /// clause 5: timing-sensitive threads read raw clocks only, never
+        /// Darwin's NTP-disciplined `CLOCK_MONOTONIC`.
+        pub(super) fn mach_absolute_time() -> u64;
+
+        /// `mach_wait_until(2)` — block until `deadline`, in
+        /// `mach_absolute_time` units. The only macOS wait that takes an
+        /// *absolute* deadline rather than a relative duration, which is
+        /// what a paced sender needs: relative sleeps accumulate every
+        /// wakeup's overshoot into permanent lateness (research/01).
+        pub(super) fn mach_wait_until(deadline: u64) -> libc::kern_return_t;
+
         /// `mach_thread_self(3)` — a send right to the calling thread's
         /// port. The caller owns the right and must deallocate it.
         pub(super) fn mach_thread_self() -> libc::mach_port_t;
@@ -234,6 +247,17 @@ mod darwin {
         }
         let ticks = (ns as u128) * (info.denom as u128) / (info.numer as u128);
         ticks.min(u32::MAX as u128) as u32
+    }
+
+    /// [`ns_to_ticks`] without the `u32` saturation: the pacer's deadlines
+    /// are full-width counter values, not the 32-bit fields of
+    /// `thread_time_constraint_policy`.
+    pub(super) fn ns_to_ticks_u64(ns: u64) -> u64 {
+        let info = timebase_info();
+        if info.numer == 0 {
+            return ns;
+        }
+        (((ns as u128) * (info.denom as u128)) / (info.numer as u128)) as u64
     }
 
     /// `ticks * numer / denom`, widened to `u128` so the multiply cannot
@@ -900,4 +924,144 @@ pub(crate) fn elevate_receive_thread() -> Option<ThreadReservation> {
 #[cfg(not(target_os = "macos"))]
 pub fn reserve_realtime(_period_ns: u64, _computation_ns: u64) -> Option<ThreadReservation> {
     None
+}
+
+// =====================================================================
+// Burst pacing (TX)
+// =====================================================================
+//
+// Three calls, one per platform pair, are all [`crate::pacer`] needs: read
+// the raw counter, convert between its unit and nanoseconds, and block
+// until an absolute deadline in it. The unit is deliberately *not*
+// nanoseconds on Darwin — `mach_wait_until` takes `mach_absolute_time`
+// ticks, and converting a deadline on every wait would round it — so the
+// pacer works in "raw units" and only converts when reporting.
+
+/// Read the raw monotonic counter, in the unit [`wait_until_raw`] accepts.
+///
+/// Darwin: `mach_absolute_time` ticks (~41.7 ns each on Apple Silicon).
+/// Elsewhere: nanoseconds from `CLOCK_MONOTONIC`.
+#[inline]
+pub(crate) fn raw_now() -> u64 {
+    #[cfg(target_os = "macos")]
+    {
+        // SAFETY: no arguments, no pointers; reads a hardware counter.
+        unsafe { darwin::mach_absolute_time() }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let mut ts = libc::timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        // SAFETY: `clock_gettime` writes one `timespec` through the
+        // pointer, which is a live local.
+        unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) };
+        (ts.tv_sec as u64) * 1_000_000_000 + ts.tv_nsec as u64
+    }
+}
+
+/// Nanoseconds → raw units.
+#[inline]
+pub(crate) fn raw_units_from_ns(ns: u64) -> u64 {
+    #[cfg(target_os = "macos")]
+    {
+        darwin::ns_to_ticks_u64(ns)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        ns
+    }
+}
+
+/// Raw units → nanoseconds.
+#[inline]
+pub(crate) fn raw_units_to_ns(units: u64) -> u64 {
+    #[cfg(target_os = "macos")]
+    {
+        darwin::ticks_to_ns(units)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        units
+    }
+}
+
+/// Block until `deadline` (raw units), returning immediately if it has
+/// already passed.
+///
+/// Darwin gets `mach_wait_until`, the platform's only absolute-deadline
+/// wait. Everywhere else this is a relative `nanosleep` computed from a
+/// fresh clock read — which is what the portable fallback can offer, and
+/// why the pacer's precision claims are Darwin measurements (research/02).
+/// Either way the caller is expected to leave a spin margin: this returns
+/// *near* the deadline, not on it.
+#[inline]
+pub(crate) fn wait_until_raw(deadline: u64) {
+    let now = raw_now();
+    if deadline <= now {
+        return;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        // SAFETY: scalar argument, no pointers. A deadline already passed
+        // returns immediately, which the check above has ruled out anyway.
+        unsafe { darwin::mach_wait_until(deadline) };
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let remaining = deadline - now;
+        let req = libc::timespec {
+            tv_sec: (remaining / 1_000_000_000) as libc::time_t,
+            tv_nsec: (remaining % 1_000_000_000) as libc::c_long,
+        };
+        // SAFETY: `nanosleep` reads one `timespec` through the pointer and
+        // writes nothing (null remainder pointer).
+        unsafe { libc::nanosleep(&req, std::ptr::null_mut()) };
+    }
+}
+
+#[cfg(test)]
+mod pacing_tests {
+    use super::*;
+
+    #[test]
+    fn raw_units_round_trip_to_nanoseconds() {
+        // Not exact — a tick is coarser than a nanosecond on Darwin — but
+        // a round trip must land within one tick's worth of the input.
+        for ns in [1_000u64, 50_000, 1_000_000, 16_666_667] {
+            let back = raw_units_to_ns(raw_units_from_ns(ns));
+            let error = back.abs_diff(ns);
+            assert!(error <= 100, "{ns} ns round-tripped to {back} ns");
+        }
+    }
+
+    #[test]
+    fn the_raw_counter_advances() {
+        let a = raw_now();
+        let b = raw_now();
+        assert!(b >= a, "raw counter went backwards: {a} then {b}");
+    }
+
+    #[test]
+    fn waiting_for_a_past_deadline_returns_at_once() {
+        let start = raw_now();
+        wait_until_raw(start.saturating_sub(raw_units_from_ns(1_000_000)));
+        let elapsed_ns = raw_units_to_ns(raw_now().saturating_sub(start));
+        assert!(elapsed_ns < 1_000_000, "took {elapsed_ns} ns to not wait");
+    }
+
+    #[test]
+    fn waiting_reaches_the_deadline() {
+        let start = raw_now();
+        let deadline = start + raw_units_from_ns(2_000_000);
+        wait_until_raw(deadline);
+        // Only "not early" is asserted: how *late* a sleep returns is the
+        // measurement research/02 owns, and is why the pacer spins the
+        // last stretch instead of trusting this call.
+        assert!(
+            raw_now() >= deadline,
+            "wait_until_raw returned before its deadline"
+        );
+    }
 }
