@@ -76,6 +76,7 @@ fn handle(app: &Arc<App>, mut request: Request) {
             Ok(json!({ "ok": true }))
         }
         "/api/channel" => set_channel(app, &body),
+        "/api/receiver" => set_receiver(app, &body),
         "/api/history" => Ok(history_json(app, &query)),
         "/api/history/detail" => Ok(history_detail_json(app, &query)),
         _ => {
@@ -147,6 +148,28 @@ fn set_channel(app: &Arc<App>, body: &str) -> Result<Value, String> {
         .ok_or("No channel was named.")?;
     let on = body.get("on").and_then(Value::as_bool).unwrap_or(false);
     app.set_channel(channel, on)?;
+    Ok(json!({ "ok": true }))
+}
+
+/// Points a receiver at an SDP file, or switches it off — the M4 demo's
+/// "patch the box" step, without curl. `on: false` disconnects; otherwise
+/// `sdp_path` names the transport file to patch onto (what
+/// `lunalux-pattern --sdp-out <path>` writes).
+fn set_receiver(app: &Arc<App>, body: &str) -> Result<Value, String> {
+    let body: Value = serde_json::from_str(body).unwrap_or(Value::Null);
+    let channel = body
+        .get("channel")
+        .and_then(Value::as_str)
+        .ok_or("No channel was named.")?;
+    if body.get("on").and_then(Value::as_bool) == Some(false) {
+        app.disconnect_receiver(channel)?;
+        return Ok(json!({ "ok": true }));
+    }
+    let sdp_path = body
+        .get("sdp_path")
+        .and_then(Value::as_str)
+        .ok_or("No SDP file was given.")?;
+    app.patch_receiver(channel, sdp_path)?;
     Ok(json!({ "ok": true }))
 }
 

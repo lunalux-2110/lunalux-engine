@@ -14,7 +14,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use lunalux_net::find_interface;
-use lunalux_nmos::{NmosClient, TcpTransport};
+use lunalux_nmos::{NmosClient, StreamSource, TcpTransport};
 
 use crate::catalog;
 use crate::results::ResultsStore;
@@ -141,6 +141,40 @@ impl App {
             .map_err(|e| format!("{} {}", e, e.what_to_do()))?;
         // The panel should show the change without waiting for the next
         // poll, and the device needs a moment before it is true.
+        std::thread::sleep(Duration::from_millis(400));
+        self.refresh_status();
+        Ok(())
+    }
+
+    /// Points the box's receiver for `channel` (e.g. `"SDI 1"`) at the
+    /// stream described by the SDP file at `sdp_path` and switches it on —
+    /// the M4 demo's "patch the box onto lunalux-pattern" step, driven from
+    /// the panel instead of curl. `sdp_path` is what `lunalux-pattern
+    /// --sdp-out <path>` writes.
+    pub fn patch_receiver(&self, channel: &str, sdp_path: &str) -> Result<(), String> {
+        let receiver = self
+            .device
+            .find_video_receiver(channel)
+            .map_err(|e| format!("{} {}", e, e.what_to_do()))?;
+        let sdp = std::fs::read_to_string(sdp_path)
+            .map_err(|e| format!("Could not read {sdp_path}: {e}"))?;
+        self.device
+            .patch_receiver(&receiver, StreamSource::Sdp(&sdp), true)
+            .map_err(|e| format!("{} {}", e, e.what_to_do()))?;
+        std::thread::sleep(Duration::from_millis(400));
+        self.refresh_status();
+        Ok(())
+    }
+
+    /// Switches a receiver off by hand, from the panel.
+    pub fn disconnect_receiver(&self, channel: &str) -> Result<(), String> {
+        let receiver = self
+            .device
+            .find_video_receiver(channel)
+            .map_err(|e| format!("{} {}", e, e.what_to_do()))?;
+        self.device
+            .disconnect_receiver(&receiver)
+            .map_err(|e| format!("{} {}", e, e.what_to_do()))?;
         std::thread::sleep(Duration::from_millis(400));
         self.refresh_status();
         Ok(())

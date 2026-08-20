@@ -1,5 +1,6 @@
 //! The IS-04/IS-05 client: list a device's outputs, read whether they are
-//! transmitting, turn them on and off, and fetch what they are sending.
+//! transmitting, turn them on and off, and fetch what they are sending; list
+//! a device's inputs and patch one onto a stream.
 //!
 //! Every interaction here is a port of something `scripts/bench-check.sh`
 //! and `scripts/bench-run.sh` already proved against the bench hardware —
@@ -9,11 +10,14 @@
 
 use std::time::Duration;
 
+use lunalux_sdp::model::StreamDescription;
 use serde_json::Value;
 
 use crate::error::NmosError;
 use crate::http::{HttpTransport, Method, TcpTransport, TransportError};
-use crate::model::{ConnectionState, Destination, Essence, Sender, StreamFormat};
+use crate::model::{
+    self, ConnectionState, Destination, Essence, Receiver, ReceiverState, Sender, StreamFormat,
+};
 
 /// IS-04 node API version this client speaks. The bench device serves 1.3.
 const NODE_API: &str = "/x-nmos/node/v1.3";
@@ -36,6 +40,20 @@ const RETRY_PAUSE: Duration = Duration::from_millis(250);
 /// for a busy device to answer, short enough that the bench UI's poll loop
 /// keeps its cadence when the device is off.
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// What to point a receiver at, for [`NmosClient::patch_receiver`].
+///
+/// Either shape ends up read for the same two things — the video media's
+/// multicast group and port — via [`model::video_destination`]. `Sdp` is
+/// what a non-NMOS sender like `lunalux-pattern` gives a controller: it
+/// writes its own transport file rather than registering itself, so there
+/// is no [`StreamDescription`] until something parses that file.
+/// `Description` skips the reparse when the caller already has one, e.g.
+/// from [`NmosClient::stream_format`] on another device's sender.
+pub enum StreamSource<'a> {
+    Description(&'a StreamDescription),
+    Sdp(&'a str),
+}
 
 /// An NMOS device, seen from the controller side.
 ///
@@ -241,6 +259,246 @@ impl<T: HttpTransport> NmosClient<T> {
         Ok(response.body)
     }
 
+    /// Every receiver the device advertises.
+    pub fn receivers(&self) -> Result<Vec<Receiver>, NmosError> {
+        let path = format!("{NODE_API}/receivers");
+        let value = self.get_json(&path)?;
+        let array = value.as_array().ok_or_else(|| NmosError::NotAnNmosDevice {
+            endpoint: self.endpoint(),
+            detail: format!("{path} did not answer with a list of receivers"),
+        })?;
+
+        let mut receivers = Vec::with_capacity(array.len());
+        for entry in array {
+            let id =
+                entry
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| NmosError::BadResponse {
+                        path: path.clone(),
+                        detail: "a receiver in the list has no id".into(),
+                    })?;
+            let description = entry
+                .get("description")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            receivers.push(Receiver {
+                id: id.to_string(),
+                description: description.to_string(),
+                label: entry
+                    .get("label")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string(),
+                essence: Essence::from_description(description),
+            });
+        }
+        Ok(receivers)
+    }
+
+    /// The device's video inputs — where a controller can point a stream —
+    /// in the order a person reads them (`SDI 1`, `SDI 2`, `SDI 3`). Same
+    /// filter as [`NmosClient::video_senders`], same reason.
+    pub fn video_receivers(&self) -> Result<Vec<Receiver>, NmosError> {
+        let mut video: Vec<Receiver> = self
+            .receivers()?
+            .into_iter()
+            .filter(|r| r.essence == Essence::Video)
+            .collect();
+        if video.is_empty() {
+            return Err(NmosError::NoVideoReceivers);
+        }
+        video.sort_by(|a, b| a.description.cmp(&b.description));
+        Ok(video)
+    }
+
+    /// The video input the operator named, e.g. `"SDI 1"`. Matching is
+    /// case-insensitive and ignores surrounding space, same as
+    /// [`NmosClient::find_video_sender`].
+    pub fn find_video_receiver(&self, name: &str) -> Result<Receiver, NmosError> {
+        let video = self.video_receivers()?;
+        let wanted = name.trim().to_ascii_lowercase();
+        video
+            .iter()
+            .find(|r| r.description.trim().to_ascii_lowercase() == wanted)
+            .cloned()
+            .ok_or_else(|| NmosError::NoSuchReceiver {
+                name: name.to_string(),
+                available: video.iter().map(|r| r.description.clone()).collect(),
+            })
+    }
+
+    /// What a receiver is doing right now (IS-05 `active`).
+    pub fn receiver_active(&self, receiver: &Receiver) -> Result<ReceiverState, NmosError> {
+        self.receiver_connection_state(receiver, "active")
+    }
+
+    /// What a receiver would do on its next activation (IS-05 `staged`).
+    pub fn receiver_staged(&self, receiver: &Receiver) -> Result<ReceiverState, NmosError> {
+        self.receiver_connection_state(receiver, "staged")
+    }
+
+    /// Points a receiver at a stream and switches it on, immediately.
+    ///
+    /// The PATCH carries the SDP itself as `transport_file` rather than a
+    /// hand-built `transport_params`: an earlier version of this method
+    /// computed `multicast_ip`/`destination_port`/`interface_ip` from the
+    /// parsed description and got `setRxPeerSDP Failed: SDP parsing` back
+    /// from the bench converter for every value of `interface_ip` and
+    /// `source_ip` tried (`"auto"`, the box's own address, `"0.0.0.0"`).
+    /// Handing it the transport file verbatim and letting the box resolve
+    /// its own transport params — confirmed against the bench 2026-08-20,
+    /// `active` then read back exactly the multicast group and port — is
+    /// what actually works, and is a legal shape either way (IS-05 allows
+    /// a receiver PATCH to carry `transport_file` in place of
+    /// `transport_params`). `sender_id` is always sent as `null`: every
+    /// stream this controls is a non-NMOS sender (`lunalux-pattern`, or
+    /// any other box that just publishes an SDP), so there is never a
+    /// registered id to give. Both `master_enable` and
+    /// `activation.mode: activate_immediate` are always sent together —
+    /// [`NmosClient::set_transmitting`]'s doc comment has the hardware
+    /// reason, and M2-HW-01 confirmed it holds for the opposite direction
+    /// too, which is why [`NmosClient::disconnect_receiver`] carries the
+    /// same pair.
+    pub fn patch_receiver(
+        &self,
+        receiver: &Receiver,
+        source: StreamSource<'_>,
+        enable: bool,
+    ) -> Result<(), NmosError> {
+        // `Sdp` sends the caller's text back out byte for byte (parsed only
+        // to check it has video); `Description` has no text of its own, so
+        // one gets generated. Either way the box gets to parse it itself.
+        let owned;
+        let (description, sdp_text): (StreamDescription, &str) = match source {
+            StreamSource::Sdp(text) => {
+                let parsed = lunalux_sdp::parse(text).map_err(|e| NmosError::BadTransportFile {
+                    name: receiver.display_name().to_string(),
+                    detail: e.to_string(),
+                })?;
+                (parsed.description, text)
+            }
+            StreamSource::Description(description) => {
+                owned = description.to_sdp_string();
+                (description.clone(), owned.as_str())
+            }
+        };
+        if model::video_destination(&description).is_none() {
+            return Err(NmosError::NoTransportFile {
+                name: receiver.display_name().to_string(),
+                detail: "the stream description contains no video".into(),
+            });
+        }
+        self.patch_receiver_with_sdp(receiver, sdp_text, enable)
+    }
+
+    fn patch_receiver_with_sdp(
+        &self,
+        receiver: &Receiver,
+        sdp_text: &str,
+        enable: bool,
+    ) -> Result<(), NmosError> {
+        let path = format!("{CONNECTION_API}/single/receivers/{}/staged", receiver.id);
+        let body = serde_json::json!({
+            "sender_id": Value::Null,
+            "master_enable": enable,
+            "transport_file": {
+                "type": "application/sdp",
+                "data": sdp_text,
+            },
+            "activation": { "mode": "activate_immediate" },
+        })
+        .to_string();
+        let response = self
+            .transport
+            .request(Method::Patch, &path, Some(&body))
+            .map_err(|e| self.transport_error(e))?;
+        if response.status == 404 {
+            return Err(self.no_such_receiver(receiver));
+        }
+        if !response.is_success() {
+            return Err(NmosError::Refused {
+                status: response.status,
+                path,
+                detail: first_line(&response.body),
+            });
+        }
+        Ok(())
+    }
+
+    /// Disconnects a receiver: switches it off, carrying the same paired
+    /// activation `master_enable` needs in either direction (see
+    /// [`NmosClient::patch_receiver`]'s doc comment). Transport params are
+    /// left as they are — nothing is listening, so what they say does not
+    /// matter until the next [`NmosClient::patch_receiver`] sets them.
+    pub fn disconnect_receiver(&self, receiver: &Receiver) -> Result<(), NmosError> {
+        let path = format!("{CONNECTION_API}/single/receivers/{}/staged", receiver.id);
+        let body = serde_json::json!({
+            "master_enable": false,
+            "activation": { "mode": "activate_immediate" },
+        })
+        .to_string();
+        let response = self
+            .transport
+            .request(Method::Patch, &path, Some(&body))
+            .map_err(|e| self.transport_error(e))?;
+        if response.status == 404 {
+            return Err(self.no_such_receiver(receiver));
+        }
+        if !response.is_success() {
+            return Err(NmosError::Refused {
+                status: response.status,
+                path,
+                detail: first_line(&response.body),
+            });
+        }
+        Ok(())
+    }
+
+    fn receiver_connection_state(
+        &self,
+        receiver: &Receiver,
+        which: &str,
+    ) -> Result<ReceiverState, NmosError> {
+        let path = format!("{CONNECTION_API}/single/receivers/{}/{which}", receiver.id);
+        let response = self.read(&path)?;
+        if response.status == 404 {
+            return Err(self.no_such_receiver(receiver));
+        }
+        if !response.is_success() {
+            return Err(NmosError::Refused {
+                status: response.status,
+                path,
+                detail: first_line(&response.body),
+            });
+        }
+        let value: Value =
+            serde_json::from_str(&response.body).map_err(|e| NmosError::NotAnNmosDevice {
+                endpoint: self.endpoint(),
+                detail: format!("{path} did not answer with JSON: {e}"),
+            })?;
+        Ok(ReceiverState {
+            enabled: value
+                .get("master_enable")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+            listening_to: first_receiver_destination(&value),
+        })
+    }
+
+    /// A 404 on a receiver path means the device no longer has that
+    /// receiver — same reasoning as [`NmosClient::no_such_sender`].
+    fn no_such_receiver(&self, receiver: &Receiver) -> NmosError {
+        let available = self
+            .video_receivers()
+            .map(|list| list.iter().map(|r| r.description.clone()).collect())
+            .unwrap_or_default();
+        NmosError::NoSuchReceiver {
+            name: receiver.display_name().to_string(),
+            available,
+        }
+    }
+
     fn connection_state(&self, sender: &Sender, which: &str) -> Result<ConnectionState, NmosError> {
         let path = format!("{CONNECTION_API}/single/senders/{}/{which}", sender.id);
         let response = self.read(&path)?;
@@ -334,6 +592,33 @@ impl<T: HttpTransport> NmosClient<T> {
 fn first_destination(value: &Value) -> Option<Destination> {
     let params = value.get("transport_params")?.as_array()?.first()?;
     let ip = params.get("destination_ip")?.as_str()?;
+    if ip.is_empty() || ip == "auto" {
+        return None;
+    }
+    let port = params.get("destination_port")?;
+    let port = match port {
+        Value::Number(n) => u16::try_from(n.as_u64()?).ok()?,
+        Value::String(s) => s.parse().ok()?,
+        _ => return None,
+    };
+    Some(Destination {
+        ip: ip.to_string(),
+        port,
+    })
+}
+
+/// The first leg's multicast group from a receiver's IS-05 connection
+/// document.
+///
+/// A receiver names the same idea `multicast_ip`/`destination_port` where a
+/// sender's document calls it `destination_ip`/`destination_port` — that is
+/// the one shape difference between the two documents this crate has found
+/// on this hardware. An unresolved leg reads `null` for `multicast_ip` and
+/// `"auto"` for the port (captured 2026-08-20 from the bench receivers,
+/// which is what `r1-staged.json` holds this reading to).
+fn first_receiver_destination(value: &Value) -> Option<Destination> {
+    let params = value.get("transport_params")?.as_array()?.first()?;
+    let ip = params.get("multicast_ip")?.as_str()?;
     if ip.is_empty() || ip == "auto" {
         return None;
     }
