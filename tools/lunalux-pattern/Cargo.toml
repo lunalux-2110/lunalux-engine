@@ -10,3 +10,8 @@ authors.workspace = true
 [dependencies]
 st2110-core.workspace = true
 lunalux-sdp.workspace = true
+lunalux-net.workspace = true
+lunalux-stream.workspace = true
+lunalux-timebase.workspace = true
+clap.workspace = true
+png.workspace = true
