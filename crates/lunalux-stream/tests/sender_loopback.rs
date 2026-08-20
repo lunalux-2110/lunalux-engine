@@ -640,8 +640,12 @@ fn acceptance_1080p60_loopback_for_45_seconds() {
         !tx.has_unexplained_drops(),
         "the sender lost something it should not have: {tx:#?}"
     );
+    // Every datagram this session built reached the wire. RTCP rides the
+    // same TX thread, so the transmit count is the media packets plus the
+    // reports.
     assert_eq!(
-        tx.packets_queued, tx.tx.packets,
+        tx.packets_queued + tx.rtcp_reports,
+        tx.tx.packets,
         "queued but never sent: {tx:#?}"
     );
 
@@ -653,8 +657,11 @@ fn acceptance_1080p60_loopback_for_45_seconds() {
     assert_eq!(rx.parse_errors_rtp + rx.parse_errors_srd, 0, "{rx:#?}");
     assert_eq!(rx.placement_errors, 0, "{rx:#?}");
     assert_eq!(rx.sequence_resyncs, 0, "{rx:#?}");
+    // The receiver is bound to the media port, so the reports on the
+    // paired port are correctly none of its business: what has to match
+    // is the media count.
     assert_eq!(
-        rx.rx.packets, tx.tx.packets,
+        rx.rx.packets, tx.packets_queued,
         "the wire lost datagrams between two threads on one host: {rx:#?}"
     );
 

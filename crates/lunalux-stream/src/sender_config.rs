@@ -713,6 +713,14 @@ mod tests {
     /// A locked clock says so, and says it the only way the timebase
     /// contract lets it: traceable, not a grandmaster id we do not have.
     #[test]
+    fn tmp_emit_fixture() {
+        print!(
+            "{}",
+            config().to_sdp_string(Ipv4Addr::new(10, 0, 0, 100), &free_running())
+        );
+    }
+
+    #[test]
     fn a_locked_clock_declares_ptp_traceable() {
         let locked = ClockQuality {
             state: ClockState::Locked,

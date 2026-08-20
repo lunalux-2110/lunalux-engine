@@ -87,7 +87,10 @@ impl SenderStats {
         slots_skipped,
         "Count frame periods that went by with no frame to send."
     );
-    counter!(packets_queued, "Count datagrams handed to the TX thread.");
+    counter!(
+        packets_queued,
+        "Count media datagrams handed to the TX thread (RTCP is counted separately)."
+    );
     counter!(
         payload_bytes,
         "Count RTP payload bytes handed to the TX thread."
@@ -188,8 +191,11 @@ pub struct SenderStatsSnapshot {
     /// frame, it does not slow down — so a receiver sees a missing frame,
     /// not a rate change.
     pub slots_skipped: u64,
-    /// Datagrams handed to the TX thread. What became of them afterwards
-    /// is [`tx`](Self::tx)'s business.
+    /// Media datagrams handed to the TX thread. Sender Reports are
+    /// counted separately in [`rtcp_reports`](Self::rtcp_reports) but
+    /// ride the same thread, so a session that lost nothing has
+    /// `packets_queued + rtcp_reports == tx.packets`. What became of
+    /// them afterwards is [`tx`](Self::tx)'s business.
     pub packets_queued: u64,
     /// RTP payload bytes in those datagrams (headers excluded), which is
     /// also what the Sender Reports' octet count reports.

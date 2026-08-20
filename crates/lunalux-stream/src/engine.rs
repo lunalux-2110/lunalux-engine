@@ -545,24 +545,37 @@ impl Engine {
 /// The hardware address that identifies *this host's* free-running clock,
 /// for RFC 7273's `a=ts-refclk:localmac`.
 ///
-/// `selector`'s own interface first, then any non-loopback interface with
-/// a hardware address. The fallback is not a compromise: the clock a
-/// LunaLux sender free-runs on belongs to the machine, not to the NIC the
-/// flow happens to leave by, so borrowing another interface's MAC as the
-/// machine's name is exactly right — and it is what lets a sender on
-/// loopback, which has no hardware address at all, still say whose clock
-/// it is.
-///
 /// `None` when nothing on this host has one, in which case the SDP
 /// declares no reference clock rather than a false one.
 pub fn host_clock_identity(selector: &InterfaceSelector) -> Option<[u8; 6]> {
+    clock_identity_of(&list_interfaces().ok()?, selector)
+}
+
+/// The choosing half of [`host_clock_identity`], over a list rather than
+/// the live host, so the preference order can be tested.
+///
+/// `selector`'s own interface first. After that the fallback is not a
+/// compromise: the clock a LunaLux sender free-runs on belongs to the
+/// *machine*, not to the NIC the flow happens to leave by, so borrowing
+/// another interface's address as the machine's name is exactly right —
+/// and it is what lets a sender on loopback, which has no hardware
+/// address at all, still say whose clock it is.
+///
+/// Which one it borrows still matters, because the point of the
+/// identifier is that a human can recognise it. An ordinary host has a
+/// dozen interfaces and most of them are virtual or asleep, so the order
+/// is: a NIC that is up, running and addressed; then one that is merely
+/// up and running; then anything at all.
+fn clock_identity_of(
+    interfaces: &[lunalux_net::Interface],
+    selector: &InterfaceSelector,
+) -> Option<[u8; 6]> {
     // An all-zero address is what a tunnel or a placeholder reports. It
     // identifies nothing, so it is no better than saying nothing.
     fn identifies(mac: &[u8; 6]) -> bool {
         mac.iter().any(|b| *b != 0)
     }
 
-    let interfaces = list_interfaces().ok()?;
     let named = match selector {
         InterfaceSelector::Default => None,
         InterfaceSelector::Name(name) => interfaces.iter().find(|i| &i.name == name),
@@ -572,10 +585,18 @@ pub fn host_clock_identity(selector: &InterfaceSelector) -> Option<[u8; 6]> {
     if let Some(mac) = named.and_then(|i| i.mac).filter(identifies) {
         return Some(mac);
     }
-    interfaces
-        .iter()
-        .filter(|i| !i.flags.is_loopback)
-        .find_map(|i| i.mac.filter(identifies))
+
+    let candidates = || interfaces.iter().filter(|i| !i.flags.is_loopback);
+    let live_and_addressed = candidates()
+        .filter(|i| i.flags.is_up && i.flags.is_running && !i.ipv4.is_empty())
+        .find_map(|i| i.mac.filter(identifies));
+    live_and_addressed
+        .or_else(|| {
+            candidates()
+                .filter(|i| i.flags.is_up && i.flags.is_running)
+                .find_map(|i| i.mac.filter(identifies))
+        })
+        .or_else(|| candidates().find_map(|i| i.mac.filter(identifies)))
 }
 
 impl Drop for Engine {
@@ -589,7 +610,85 @@ impl Drop for Engine {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::net::Ipv4Addr;
+
+    use lunalux_net::{Interface, InterfaceFlags};
     use lunalux_timebase::MockTimeBase;
+
+    fn iface(name: &str, mac: Option<[u8; 6]>, ipv4: &[Ipv4Addr], up: bool) -> Interface {
+        Interface {
+            name: name.to_string(),
+            index: 1,
+            ipv4: ipv4.to_vec(),
+            flags: InterfaceFlags {
+                is_up: up,
+                is_running: up,
+                is_loopback: name.starts_with("lo"),
+                supports_multicast: !name.starts_with("lo"),
+            },
+            mtu: Some(1500),
+            mac,
+        }
+    }
+
+    const NPU: [u8; 6] = [0xDE, 0xA2, 0xBA, 0x6B, 0x31, 0x5D];
+    const NIC: [u8; 6] = [0x64, 0x4B, 0xF0, 0x14, 0x1F, 0x50];
+    const SLEEPING: [u8; 6] = [0x1C, 0x57, 0xDC, 0x3F, 0xE6, 0xF6];
+
+    /// The identifier is meant to be recognisable, so an ordinary host
+    /// full of virtual and sleeping interfaces must still name the NIC a
+    /// human would call the machine's.
+    #[test]
+    fn the_clock_identity_prefers_a_live_addressed_nic() {
+        let host = vec![
+            iface("lo0", None, &[Ipv4Addr::LOCALHOST], true),
+            iface("anpi1", Some(NPU), &[], true),
+            iface("utun3", Some([0; 6]), &[], true),
+            iface("en0", Some(SLEEPING), &[], false),
+            iface("en5", Some(NIC), &[Ipv4Addr::new(10, 0, 0, 100)], true),
+        ];
+        assert_eq!(
+            clock_identity_of(&host, &InterfaceSelector::Default),
+            Some(NIC)
+        );
+
+        // Naming an interface names its clock, live or not.
+        assert_eq!(
+            clock_identity_of(&host, &InterfaceSelector::Name("en0".into())),
+            Some(SLEEPING)
+        );
+        // Loopback has no address of its own, so the host's stands in.
+        assert_eq!(
+            clock_identity_of(&host, &InterfaceSelector::Name("lo0".into())),
+            Some(NIC)
+        );
+    }
+
+    /// With nothing addressed, a live interface still beats a sleeping
+    /// one — and an all-zero address is never an identity.
+    #[test]
+    fn the_clock_identity_falls_back_in_order_and_declines_a_null_address() {
+        let host = vec![
+            iface("lo0", None, &[Ipv4Addr::LOCALHOST], true),
+            iface("utun3", Some([0; 6]), &[], true),
+            iface("en0", Some(SLEEPING), &[], false),
+            iface("anpi1", Some(NPU), &[], true),
+        ];
+        assert_eq!(
+            clock_identity_of(&host, &InterfaceSelector::Default),
+            Some(NPU)
+        );
+
+        let nothing = vec![
+            iface("lo0", None, &[Ipv4Addr::LOCALHOST], true),
+            iface("utun3", Some([0; 6]), &[], true),
+        ];
+        assert_eq!(
+            clock_identity_of(&nothing, &InterfaceSelector::Default),
+            None,
+            "a host that cannot name its clock says nothing"
+        );
+    }
 
     #[test]
     fn a_new_engine_holds_no_sessions_and_reports_its_clock() {

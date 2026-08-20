@@ -45,6 +45,63 @@ fn every_valid_and_quirky_fixture_parses_without_error() {
     }
 }
 
+/// The SDP a LunaLux sender generates (M4-02), read back through the
+/// parser it will meet on every other device.
+///
+/// The same file is `lunalux-stream`'s golden vector for its generator,
+/// so between the two tests one artifact is pinned from both ends: what
+/// we emit, and that what we emit is fully typed and warning-free.
+#[test]
+fn our_own_sender_description_parses_with_nothing_untyped_and_nothing_to_warn_about() {
+    let text = fixture("valid_lunalux_sender.sdp");
+    let outcome = lunalux_sdp::parse(&text).expect("our own description parses");
+    assert!(
+        outcome.warnings.is_empty(),
+        "a description we generate must not warn our own parser: {:?}",
+        outcome.warnings
+    );
+
+    let media = &outcome.description.media[0];
+    assert_eq!(media.media_type, MediaType::Video);
+    assert_eq!(media.port, 5004);
+    assert_eq!(media.direction, Some(Direction::SendOnly));
+    assert_eq!(
+        media.rtcp.as_ref().map(|r| r.port),
+        Some(5005),
+        "the RTP/RTCP pairing ADR 0010 has senders state outright"
+    );
+
+    let video = media.video_format.as_ref().expect("a typed 2110-20 format");
+    assert_eq!(video.sampling, Sampling::YCbCr422);
+    assert_eq!(video.depth, 10);
+    assert_eq!((video.width, video.height), (1920, 1080));
+    assert_eq!(video.exactframerate, Rational::new(60, 1));
+    assert_eq!(video.colorimetry, Some(Colorimetry::Bt709));
+    assert_eq!(video.packing_mode, Some(PackingMode::General));
+    assert_eq!(
+        video.tp_mode,
+        Some(TpMode::Wide),
+        "ADR 0008 clause 4: a LunaLux sender never claims narrow"
+    );
+    assert!(!video.interlace && !video.segmented);
+    assert!(video.unrecognized.is_empty(), "{:?}", video.unrecognized);
+
+    // Free-running, and honest about whose clock it is free-running on.
+    assert_eq!(
+        media.ts_refclk.first().map(|t| &t.source),
+        Some(&TsRefClkSource::LocalMac {
+            mac: "64-4B-F0-14-1F-50".to_string()
+        })
+    );
+    assert_eq!(
+        media.mediaclk.as_ref().map(|m| &m.kind),
+        Some(&MediaClkKind::Direct { offset: 0 })
+    );
+
+    // And it survives a trip back out to text unchanged.
+    assert_eq!(outcome.description.to_sdp_string(), text);
+}
+
 #[test]
 fn error_truncated_produces_missing_line_error_with_line_number() {
     let text = fixture("error_truncated.sdp");
