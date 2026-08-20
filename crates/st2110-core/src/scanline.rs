@@ -162,6 +162,21 @@ impl<'a> Packetizer<'a> {
         self.row >= self.height
     }
 
+    /// Frame bytes consumed so far: the offset, within the row-major
+    /// frame buffer, of the first byte the *next* payload will carry.
+    ///
+    /// This is a position in the image, which is what a sender's departure
+    /// schedule is a function of. ST 2110-20 spreads a frame's packets
+    /// across the active part of the frame period in raster order, so the
+    /// packet carrying byte `b` of `frame_bytes` leaves at
+    /// `b / frame_bytes` of the way through that window — and reading the
+    /// position off the packetizer is exact, where counting packets and
+    /// dividing would depend on how many segments each payload happened
+    /// to pack.
+    pub fn bytes_emitted(&self) -> usize {
+        self.row as usize * self.row_bytes + self.row_offset
+    }
+
     /// Builds the next payload into `buf`, greedily packing up to
     /// [`MAX_SRD_SEGMENTS`] row fragments within `payload_budget`. Returns
     /// `Ok(None)` once the frame is exhausted.
@@ -291,6 +306,30 @@ impl Depacketizer {
 mod tests {
     use super::*;
     use crate::srd::SrdSegment;
+
+    /// A sender schedules departures by position in the image, so the
+    /// progress reading has to advance by exactly the pixel bytes each
+    /// payload carried — including across a row boundary, where a payload
+    /// may carry the tail of one row and the head of the next.
+    #[test]
+    fn bytes_emitted_tracks_the_position_in_the_frame() {
+        let frame = vec![7u8; frame_bytes(64, 4).unwrap()];
+        let total = frame.len();
+        // A budget that does not divide the 160-byte row, so payloads
+        // straddle rows and pack several segments.
+        let mut p = Packetizer::new(64, 4, false, &frame, 128).unwrap();
+        assert_eq!(p.bytes_emitted(), 0);
+
+        let mut buf = [0u8; 128];
+        let mut previous = 0usize;
+        while let Some(_built) = p.next_into(0, &mut buf).unwrap() {
+            let now = p.bytes_emitted();
+            assert!(now > previous, "no progress: {previous} -> {now}");
+            previous = now;
+        }
+        assert_eq!(p.bytes_emitted(), total, "the whole frame was emitted");
+        assert!(p.is_done());
+    }
 
     /// Hand-built two-row frame (4 pixels/row -> 2 pgroups/row -> 10 bytes/row),
     /// packetized with a budget too small for a whole row so the second row

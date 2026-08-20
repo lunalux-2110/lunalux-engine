@@ -217,9 +217,10 @@ fn media_description() -> impl Strategy<Value = MediaDescription> {
         ]),
         prop::option::of(ts_refclk()),
         prop::option::of(any::<u32>()),
+        prop::option::of(1024u16..=65535),
     )
         .prop_map(
-            |(essence, pt, port, mid, direction, ts_refclk_entry, mediaclk_offset)| {
+            |(essence, pt, port, mid, direction, ts_refclk_entry, mediaclk_offset, rtcp_port)| {
                 let (media_type, rtpmap, video_format, audio_format) = match essence {
                     Essence::Video(v) => (
                         MediaType::Video,
@@ -253,6 +254,10 @@ fn media_description() -> impl Strategy<Value = MediaDescription> {
                     media_info: None,
                     connection: None,
                     source_filter: None,
+                    rtcp: rtcp_port.map(|port| Rtcp {
+                        port,
+                        address: None,
+                    }),
                     mid,
                     rtpmap,
                     payload_type: Some(pt),

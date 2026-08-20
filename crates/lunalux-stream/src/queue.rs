@@ -142,6 +142,17 @@ impl FrameSender {
     pub fn has_consumer(&self) -> bool {
         self.shared.receiver_alive.load(Ordering::Acquire)
     }
+
+    /// Frames waiting to be taken. A snapshot; the consumer is draining
+    /// it.
+    ///
+    /// The receive path never needs this — a session that cannot deliver
+    /// counts the eviction and carries on. A *sender's* producer does:
+    /// it is the one number that says whether submitting another frame
+    /// will cost an older one.
+    pub fn queued(&self) -> usize {
+        self.shared.lock().len()
+    }
 }
 
 impl Drop for FrameSender {

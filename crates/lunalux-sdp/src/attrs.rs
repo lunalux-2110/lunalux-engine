@@ -3,7 +3,8 @@
 //! (RFC 4570), and `a=group:DUP` (ST 2022-7).
 
 use crate::model::{
-    AddrType, FilterMode, MediaClk, MediaClkKind, RtpMap, SourceFilter, TsRefClk, TsRefClkSource,
+    AddrType, FilterMode, MediaClk, MediaClkKind, Rtcp, RtpMap, SourceFilter, TsRefClk,
+    TsRefClkSource,
 };
 
 /// `a=rtpmap:<pt> <encoding-name>/<clock-rate>[/<encoding-params>]`.
@@ -162,6 +163,26 @@ pub(crate) fn format_source_filter(s: &SourceFilter) -> String {
     )
 }
 
+/// `a=rtcp:<port>[ <nettype> <addrtype> <address>]` (RFC 3605). The port is
+/// the only part this crate types; anything after it is preserved verbatim.
+pub(crate) fn parse_rtcp(value: &str) -> Option<Rtcp> {
+    let value = value.trim();
+    let mut it = value.splitn(2, char::is_whitespace);
+    let port = it.next()?.parse().ok()?;
+    let address = it.next().map(str::trim).filter(|a| !a.is_empty());
+    Some(Rtcp {
+        port,
+        address: address.map(str::to_string),
+    })
+}
+
+pub(crate) fn format_rtcp(r: &Rtcp) -> String {
+    match &r.address {
+        Some(a) => format!("{} {a}", r.port),
+        None => r.port.to_string(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -186,6 +207,40 @@ mod tests {
                 encoding_params: Some("8".to_string())
             })
         );
+    }
+
+    /// RFC 3605: the port alone is what ST 2110 senders write, and the
+    /// address form is what a device that disagrees writes. Both survive
+    /// a round trip.
+    #[test]
+    fn rtcp_parses_the_port_and_preserves_any_address_suffix() {
+        assert_eq!(
+            parse_rtcp("5005"),
+            Some(Rtcp {
+                port: 5005,
+                address: None
+            })
+        );
+        let with_address = parse_rtcp("5005 IN IP4 10.0.0.7").expect("RFC 3605 address form");
+        assert_eq!(
+            with_address,
+            Rtcp {
+                port: 5005,
+                address: Some("IN IP4 10.0.0.7".to_string())
+            }
+        );
+        assert_eq!(format_rtcp(&with_address), "5005 IN IP4 10.0.0.7");
+        assert_eq!(
+            format_rtcp(&Rtcp {
+                port: 5005,
+                address: None
+            }),
+            "5005"
+        );
+        // A port that is not a number is not an `a=rtcp` line we can type;
+        // the caller keeps it verbatim and warns.
+        assert_eq!(parse_rtcp("not-a-port"), None);
+        assert_eq!(parse_rtcp(""), None);
     }
 
     #[test]

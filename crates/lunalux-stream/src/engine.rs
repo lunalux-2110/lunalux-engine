@@ -7,17 +7,25 @@
 //! actually joins threads instead of hoping.
 
 use std::fmt;
+use std::net::SocketAddrV4;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use lunalux_net::{
-    spawn_rx, BufferPool, FlowId, ReceivePath, RxSocket, RxSocketConfig, ThreadReservation,
+    list_interfaces, spawn_rx, BufferPool, FlowId, InterfaceSelector, ReceivePath, RxSocket,
+    RxSocketConfig, SendPath, ThreadReservation, TxPacerSnapshot,
 };
-use lunalux_timebase::TimeBase;
+use lunalux_sdp::StreamDescription;
+use lunalux_timebase::{MediaTime, TimeBase};
 
 use crate::config::ReceiverConfig;
 use crate::drain::DrainSnapshot;
 use crate::error::StreamError;
-use crate::queue::FrameReceiver;
+use crate::frame::{FrameBuf, FrameIntegrity, FramePool, VideoFrame};
+use crate::queue::{Delivery, FrameReceiver, FrameSender};
+use crate::sender::SenderSession;
+use crate::sender_config::SenderConfig;
+use crate::sender_stats::{SenderStats, SenderStatsSnapshot};
 use crate::session::{ReceiverSession, SessionId};
 use crate::source::PacketSource;
 use crate::stats::{SessionStats, SessionStatsSnapshot};
@@ -108,6 +116,175 @@ impl Receiver {
     }
 }
 
+/// A producer's handle on one sender session: where its frames go in, what
+/// it is telling the world it is, and what its counters say.
+///
+/// Dropping it stops nothing directly (that is the engine's job), but a
+/// sender with no producer runs out of frames, which it reports as
+/// [`SenderStatsSnapshot::slots_skipped`] rather than as a fault.
+#[derive(Debug)]
+pub struct Sender {
+    id: SessionId,
+    name: String,
+    frames: FrameSender,
+    pool: FramePool,
+    stats: Arc<SenderStats>,
+    description: StreamDescription,
+    destination: SocketAddrV4,
+    local_addr: SocketAddrV4,
+    rtcp_port: Option<u16>,
+    send_path: SendPath,
+    thread_policy: Option<ThreadReservation>,
+    tx_thread_policy: Option<ThreadReservation>,
+    format: st2110_core::format::VideoFormat,
+    width: u32,
+    height: u32,
+    submitted: AtomicU64,
+}
+
+impl Sender {
+    /// Which session this belongs to.
+    pub fn id(&self) -> SessionId {
+        self.id
+    }
+
+    /// The session's name, which is also its SDP session name.
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// Take a frame buffer to fill, or `None` if every one is still in
+    /// flight.
+    ///
+    /// The frame-pool mirror of the receive path's: `None` is
+    /// backpressure, not loss — nothing has been dropped, the producer is
+    /// simply ahead of the media clock and should wait. The buffer's
+    /// contents are whatever the last frame left in it, so fill all of it.
+    pub fn acquire(&self) -> Option<FrameBuf> {
+        self.pool.acquire()
+    }
+
+    /// Hand a filled frame buffer to the sender.
+    ///
+    /// Never blocks and never fails. [`Delivery::EvictedOldest`] means the
+    /// producer is outrunning the media clock and the *oldest* queued
+    /// frame was dropped to make room — newest-wins, because a live source
+    /// that falls behind should send the current picture rather than crawl
+    /// through a backlog. [`Delivery::NoConsumer`] means the session has
+    /// stopped. Both are counted.
+    pub fn submit(&self, data: FrameBuf) -> Delivery {
+        let index = self.submitted.fetch_add(1, Ordering::Relaxed);
+        self.submit_frame(VideoFrame {
+            format: self.format,
+            width: self.width,
+            height: self.height,
+            data,
+            // Assigned by the session from its own media clock — a
+            // producer does not get to choose when a frame happens. See
+            // `submit_frame` for the whole list.
+            rtp_time: 0,
+            arrival: MediaTime(0),
+            integrity: FrameIntegrity::Complete,
+            index,
+        })
+    }
+
+    /// Submit a whole [`VideoFrame`] — for a producer that already has
+    /// one, such as a receiver session's output being relayed.
+    ///
+    /// Only [`VideoFrame::data`] is transmitted. `rtp_time`, `arrival`,
+    /// `integrity` and `index` describe a frame that was *received*, and a
+    /// sender assigns its own: its RTP timestamps come from its own
+    /// free-running media clock (see [`crate::sender`]), which is what
+    /// makes `a=mediaclk:direct` true of the stream it emits.
+    pub fn submit_frame(&self, frame: VideoFrame) -> Delivery {
+        let delivery = self.frames.send(frame);
+        match delivery {
+            Delivery::Queued => self.stats.frames_submitted(1),
+            Delivery::EvictedOldest => {
+                self.stats.frames_submitted(1);
+                self.stats.frames_dropped_queue_full(1);
+            }
+            Delivery::NoConsumer => self.stats.frames_dropped_no_session(1),
+        }
+        delivery
+    }
+
+    /// Frames the sender has accepted and not yet packetized.
+    pub fn queued(&self) -> usize {
+        self.frames.queued()
+    }
+
+    /// Bytes in one frame of this sender's format and geometry — the
+    /// length of every buffer [`acquire`](Self::acquire) hands out.
+    pub fn frame_bytes(&self) -> usize {
+        self.pool.frame_bytes()
+    }
+
+    /// Counters as of now. Keeps working after the session is torn down.
+    pub fn stats(&self) -> SenderStatsSnapshot {
+        self.stats.snapshot()
+    }
+
+    /// How well the TX thread held its burst boundaries, and what that
+    /// cost — a function of the machine, not of the stream, which is why
+    /// it is read separately from [`stats`](Self::stats). See
+    /// [`SenderStats::pacer`].
+    pub fn pacer(&self) -> TxPacerSnapshot {
+        self.stats.pacer()
+    }
+
+    /// The SDP describing what this sender is emitting: the description a
+    /// receiver needs, and the one NMOS will publish at M6.
+    ///
+    /// Generated from the running configuration and the session timebase's
+    /// own account of itself, so it declares what we honestly are — see
+    /// [`crate::sender_config`].
+    pub fn stream_description(&self) -> &StreamDescription {
+        &self.description
+    }
+
+    /// The same description as SDP text.
+    pub fn sdp(&self) -> String {
+        self.description.to_sdp_string()
+    }
+
+    /// Where this sender's RTP is going.
+    pub fn destination(&self) -> SocketAddrV4 {
+        self.destination
+    }
+
+    /// The local address the flow leaves from — the `o=` line's address
+    /// and the source a receiver's source-specific join will filter on.
+    pub fn local_addr(&self) -> SocketAddrV4 {
+        self.local_addr
+    }
+
+    /// Where this sender's RTCP Sender Reports are going, or `None` if it
+    /// is emitting none.
+    pub fn rtcp_port(&self) -> Option<u16> {
+        self.rtcp_port
+    }
+
+    /// Which syscall the TX thread is putting bytes on the wire with.
+    pub fn send_path(&self) -> SendPath {
+        self.send_path
+    }
+
+    /// The real-time reservation in force on this session's own thread,
+    /// or `None` at ordinary priority.
+    pub fn thread_policy(&self) -> Option<ThreadReservation> {
+        self.thread_policy
+    }
+
+    /// The reservation in force on the TX thread underneath it — the one
+    /// that actually holds the burst boundaries (ADR 0009). Read back
+    /// from the kernel, not echoed from the request.
+    pub fn tx_thread_policy(&self) -> Option<ThreadReservation> {
+        self.tx_thread_policy
+    }
+}
+
 /// Owns the running sessions and the clock they share.
 ///
 /// ```no_run
@@ -133,6 +310,7 @@ impl Receiver {
 pub struct Engine {
     timebase: Arc<dyn TimeBase>,
     sessions: Vec<ReceiverSession>,
+    senders: Vec<SenderSession>,
     next_id: u64,
 }
 
@@ -143,6 +321,7 @@ impl fmt::Debug for Engine {
         f.debug_struct("Engine")
             .field("clock", &self.timebase.quality().source)
             .field("sessions", &self.sessions.len())
+            .field("senders", &self.senders.len())
             .finish()
     }
 }
@@ -157,6 +336,7 @@ impl Engine {
         Self {
             timebase,
             sessions: Vec::new(),
+            senders: Vec::new(),
             next_id: 0,
         }
     }
@@ -236,6 +416,90 @@ impl Engine {
         })
     }
 
+    /// Open the sockets `config` describes and start a sender session on
+    /// them: frames in, a paced ST 2110-20 flow out, RTCP Sender Reports
+    /// on the paired port, and an SDP saying honestly what all of that is.
+    ///
+    /// The session gets its own thread, frame pool, packet pool and TX
+    /// thread, which is what makes it independent of every other session.
+    /// Failures a human can fix (no such interface, a destination that
+    /// will not open, a payload budget that cannot carry the geometry)
+    /// come back here, synchronously, before any thread is spawned.
+    ///
+    /// When `config.local_mac` is unset this fills it in, because RFC
+    /// 7273's `localmac` wants an identifier for *this host's* clock and
+    /// the engine is where the host is visible. See
+    /// [`host_clock_identity`].
+    pub fn add_sender(&mut self, config: SenderConfig) -> Result<Sender, StreamError> {
+        let mut config = config;
+        if config.local_mac.is_none() {
+            config.local_mac = host_clock_identity(&config.interface);
+        }
+
+        let id = SessionId(self.next_id);
+        let name = config.name.clone();
+        let (session, handles) =
+            SenderSession::spawn(id, config.clone(), Arc::clone(&self.timebase))?;
+
+        // Generated once the sockets are open, because two of its fields
+        // are only knowable then: the address the flow actually leaves
+        // from, and what the clock says about itself at session start.
+        let description =
+            config.to_stream_description(*handles.local_addr.ip(), &self.timebase.quality());
+
+        let stats = session.stats_handle();
+        let thread_policy = session.thread_policy();
+        self.next_id += 1;
+        self.senders.push(session);
+
+        Ok(Sender {
+            id,
+            name,
+            frames: handles.frames,
+            pool: handles.pool,
+            stats,
+            description,
+            destination: config.destination,
+            local_addr: handles.local_addr,
+            rtcp_port: config.rtcp_port,
+            send_path: handles.send_path,
+            thread_policy,
+            tx_thread_policy: handles.tx_reservation,
+            format: config.format,
+            width: config.width,
+            height: config.height,
+            submitted: AtomicU64::new(0),
+        })
+    }
+
+    /// Sender sessions currently running (or finished but not yet
+    /// removed).
+    pub fn senders(&self) -> &[SenderSession] {
+        &self.senders
+    }
+
+    /// How many sender sessions this engine holds.
+    pub fn sender_count(&self) -> usize {
+        self.senders.len()
+    }
+
+    /// One sender session by id.
+    pub fn sender(&self, id: SessionId) -> Option<&SenderSession> {
+        self.senders.iter().find(|s| s.id() == id)
+    }
+
+    /// Stop one sender and wait for its thread, returning its final
+    /// counters.
+    ///
+    /// The frame in flight is finished rather than truncated and the
+    /// packets already queued are given time to depart, so this takes up
+    /// to a frame period longer than it might — see [`crate::sender`] on
+    /// teardown.
+    pub fn stop_sender(&mut self, id: SessionId) -> Option<SenderStatsSnapshot> {
+        let index = self.senders.iter().position(|s| s.id() == id)?;
+        Some(self.senders.remove(index).stop())
+    }
+
     /// Sessions currently running (or finished but not yet removed).
     pub fn sessions(&self) -> &[ReceiverSession] {
         &self.sessions
@@ -258,14 +522,81 @@ impl Engine {
         Some(self.sessions.remove(index).stop())
     }
 
-    /// Stop every session and wait for their threads. Returns each session's
-    /// final counters, in the order they were added.
+    /// Stop every session this engine owns, receivers and senders alike,
+    /// and wait for their threads.
+    ///
+    /// Returns each *receiver's* final counters, in the order they were
+    /// added. Senders are stopped too — nothing is left running — but
+    /// their counters have a different shape, so read them with
+    /// [`stop_sender`](Self::stop_sender) beforehand if you want them.
     pub fn shutdown(&mut self) -> Vec<(SessionId, SessionStatsSnapshot)> {
+        // Senders first: a sender still emitting into a receiver this
+        // engine is about to stop would be teardown noise on the receive
+        // side, which frame-model.md's lifecycle rule asks us not to
+        // manufacture.
+        self.senders.clear();
         self.sessions
             .drain(..)
             .map(|session| (session.id(), session.stop()))
             .collect()
     }
+}
+
+/// The hardware address that identifies *this host's* free-running clock,
+/// for RFC 7273's `a=ts-refclk:localmac`.
+///
+/// `None` when nothing on this host has one, in which case the SDP
+/// declares no reference clock rather than a false one.
+pub fn host_clock_identity(selector: &InterfaceSelector) -> Option<[u8; 6]> {
+    clock_identity_of(&list_interfaces().ok()?, selector)
+}
+
+/// The choosing half of [`host_clock_identity`], over a list rather than
+/// the live host, so the preference order can be tested.
+///
+/// `selector`'s own interface first. After that the fallback is not a
+/// compromise: the clock a LunaLux sender free-runs on belongs to the
+/// *machine*, not to the NIC the flow happens to leave by, so borrowing
+/// another interface's address as the machine's name is exactly right —
+/// and it is what lets a sender on loopback, which has no hardware
+/// address at all, still say whose clock it is.
+///
+/// Which one it borrows still matters, because the point of the
+/// identifier is that a human can recognise it. An ordinary host has a
+/// dozen interfaces and most of them are virtual or asleep, so the order
+/// is: a NIC that is up, running and addressed; then one that is merely
+/// up and running; then anything at all.
+fn clock_identity_of(
+    interfaces: &[lunalux_net::Interface],
+    selector: &InterfaceSelector,
+) -> Option<[u8; 6]> {
+    // An all-zero address is what a tunnel or a placeholder reports. It
+    // identifies nothing, so it is no better than saying nothing.
+    fn identifies(mac: &[u8; 6]) -> bool {
+        mac.iter().any(|b| *b != 0)
+    }
+
+    let named = match selector {
+        InterfaceSelector::Default => None,
+        InterfaceSelector::Name(name) => interfaces.iter().find(|i| &i.name == name),
+        InterfaceSelector::Index(index) => interfaces.iter().find(|i| i.index == *index),
+        InterfaceSelector::Address(addr) => interfaces.iter().find(|i| i.ipv4.contains(addr)),
+    };
+    if let Some(mac) = named.and_then(|i| i.mac).filter(identifies) {
+        return Some(mac);
+    }
+
+    let candidates = || interfaces.iter().filter(|i| !i.flags.is_loopback);
+    let live_and_addressed = candidates()
+        .filter(|i| i.flags.is_up && i.flags.is_running && !i.ipv4.is_empty())
+        .find_map(|i| i.mac.filter(identifies));
+    live_and_addressed
+        .or_else(|| {
+            candidates()
+                .filter(|i| i.flags.is_up && i.flags.is_running)
+                .find_map(|i| i.mac.filter(identifies))
+        })
+        .or_else(|| candidates().find_map(|i| i.mac.filter(identifies)))
 }
 
 impl Drop for Engine {
@@ -279,7 +610,85 @@ impl Drop for Engine {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::net::Ipv4Addr;
+
+    use lunalux_net::{Interface, InterfaceFlags};
     use lunalux_timebase::MockTimeBase;
+
+    fn iface(name: &str, mac: Option<[u8; 6]>, ipv4: &[Ipv4Addr], up: bool) -> Interface {
+        Interface {
+            name: name.to_string(),
+            index: 1,
+            ipv4: ipv4.to_vec(),
+            flags: InterfaceFlags {
+                is_up: up,
+                is_running: up,
+                is_loopback: name.starts_with("lo"),
+                supports_multicast: !name.starts_with("lo"),
+            },
+            mtu: Some(1500),
+            mac,
+        }
+    }
+
+    const NPU: [u8; 6] = [0xDE, 0xA2, 0xBA, 0x6B, 0x31, 0x5D];
+    const NIC: [u8; 6] = [0x64, 0x4B, 0xF0, 0x14, 0x1F, 0x50];
+    const SLEEPING: [u8; 6] = [0x1C, 0x57, 0xDC, 0x3F, 0xE6, 0xF6];
+
+    /// The identifier is meant to be recognisable, so an ordinary host
+    /// full of virtual and sleeping interfaces must still name the NIC a
+    /// human would call the machine's.
+    #[test]
+    fn the_clock_identity_prefers_a_live_addressed_nic() {
+        let host = vec![
+            iface("lo0", None, &[Ipv4Addr::LOCALHOST], true),
+            iface("anpi1", Some(NPU), &[], true),
+            iface("utun3", Some([0; 6]), &[], true),
+            iface("en0", Some(SLEEPING), &[], false),
+            iface("en5", Some(NIC), &[Ipv4Addr::new(10, 0, 0, 100)], true),
+        ];
+        assert_eq!(
+            clock_identity_of(&host, &InterfaceSelector::Default),
+            Some(NIC)
+        );
+
+        // Naming an interface names its clock, live or not.
+        assert_eq!(
+            clock_identity_of(&host, &InterfaceSelector::Name("en0".into())),
+            Some(SLEEPING)
+        );
+        // Loopback has no address of its own, so the host's stands in.
+        assert_eq!(
+            clock_identity_of(&host, &InterfaceSelector::Name("lo0".into())),
+            Some(NIC)
+        );
+    }
+
+    /// With nothing addressed, a live interface still beats a sleeping
+    /// one — and an all-zero address is never an identity.
+    #[test]
+    fn the_clock_identity_falls_back_in_order_and_declines_a_null_address() {
+        let host = vec![
+            iface("lo0", None, &[Ipv4Addr::LOCALHOST], true),
+            iface("utun3", Some([0; 6]), &[], true),
+            iface("en0", Some(SLEEPING), &[], false),
+            iface("anpi1", Some(NPU), &[], true),
+        ];
+        assert_eq!(
+            clock_identity_of(&host, &InterfaceSelector::Default),
+            Some(NPU)
+        );
+
+        let nothing = vec![
+            iface("lo0", None, &[Ipv4Addr::LOCALHOST], true),
+            iface("utun3", Some([0; 6]), &[], true),
+        ];
+        assert_eq!(
+            clock_identity_of(&nothing, &InterfaceSelector::Default),
+            None,
+            "a host that cannot name its clock says nothing"
+        );
+    }
 
     #[test]
     fn a_new_engine_holds_no_sessions_and_reports_its_clock() {
