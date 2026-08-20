@@ -1,0 +1,381 @@
+//! The localhost web server and the JSON the page runs on.
+//!
+//! Every route is small and synchronous: the slow things (talking to the
+//! device, listening to the wire, measuring) happen on their own threads,
+//! and a request only ever reads what they published. That is what keeps
+//! the page responsive while a 45-second measurement is going.
+//!
+//! No authentication and no remote access by design (goal doc): it binds
+//! loopback and serves one operator on one machine.
+
+use std::net::SocketAddr;
+use std::sync::Arc;
+
+use serde_json::{json, Value};
+use tiny_http::{Header, Request, Response, Server};
+
+use crate::app::App;
+use crate::catalog::{self, Requirement};
+use crate::run::{RunRequest, RunState};
+use crate::status::BenchStatus;
+use crate::ui;
+use crate::verdict::Verdict;
+
+/// Browser requests are handled on a few threads so one slow client cannot
+/// stall the page. Four is plenty for a single operator with one tab.
+const WORKERS: usize = 4;
+
+/// Serves until the process is stopped.
+pub fn serve(app: Arc<App>, addr: SocketAddr) -> Result<(), String> {
+    let server = Server::http(addr).map_err(|e| format!("cannot listen on {addr}: {e}"))?;
+    let server = Arc::new(server);
+    let mut workers = Vec::with_capacity(WORKERS);
+    for _ in 0..WORKERS {
+        let server = Arc::clone(&server);
+        let app = Arc::clone(&app);
+        workers.push(
+            std::thread::Builder::new()
+                .name("bench-http".into())
+                .spawn(move || {
+                    for request in server.incoming_requests() {
+                        handle(&app, request);
+                    }
+                })
+                .map_err(|e| format!("cannot start a server thread: {e}"))?,
+        );
+    }
+    for worker in workers {
+        let _ = worker.join();
+    }
+    Ok(())
+}
+
+fn handle(app: &Arc<App>, mut request: Request) {
+    let url = request.url().to_string();
+    let (path, query) = match url.split_once('?') {
+        Some((path, query)) => (path.to_string(), query.to_string()),
+        None => (url, String::new()),
+    };
+    let body = read_body(&mut request);
+
+    let response = match path.as_str() {
+        "/" | "/index.html" => return respond_html(request, ui::PAGE),
+        "/api/status" => Ok(status_json(&app.status())),
+        "/api/catalog" => Ok(catalog_json()),
+        "/api/run" => Ok(match app.run_state() {
+            Some(state) => run_json(&state),
+            None => Value::Null,
+        }),
+        "/api/run/start" => start_run(app, &body),
+        "/api/run/stop" => {
+            app.stop_run();
+            Ok(json!({ "ok": true }))
+        }
+        "/api/run/continue" => {
+            app.confirm_step();
+            Ok(json!({ "ok": true }))
+        }
+        "/api/channel" => set_channel(app, &body),
+        "/api/history" => Ok(history_json(app, &query)),
+        "/api/history/detail" => Ok(history_detail_json(app, &query)),
+        _ => {
+            let response = Response::from_string("not found").with_status_code(404);
+            let _ = request.respond(response);
+            return;
+        }
+    };
+
+    match response {
+        Ok(value) => respond_json(request, 200, &value),
+        // A refusal an operator caused (no such test, a run already going)
+        // is a 400 with a sentence, not a stack trace.
+        Err(message) => respond_json(request, 400, &json!({ "error": message })),
+    }
+}
+
+fn read_body(request: &mut Request) -> String {
+    let mut body = String::new();
+    let _ = request.as_reader().read_to_string(&mut body);
+    body
+}
+
+fn respond_html(request: Request, page: &str) {
+    let header = Header::from_bytes(&b"Content-Type"[..], &b"text/html; charset=utf-8"[..])
+        .expect("a valid header");
+    let _ = request.respond(Response::from_string(page).with_header(header));
+}
+
+fn respond_json(request: Request, status: u16, value: &Value) {
+    let header =
+        Header::from_bytes(&b"Content-Type"[..], &b"application/json"[..]).expect("a valid header");
+    let response = Response::from_string(value.to_string())
+        .with_header(header)
+        .with_status_code(status);
+    let _ = request.respond(response);
+}
+
+fn start_run(app: &Arc<App>, body: &str) -> Result<Value, String> {
+    let body: Value = serde_json::from_str(body).unwrap_or(Value::Null);
+    let test_id = body
+        .get("test")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    let request = RunRequest {
+        test_id,
+        channel: body
+            .get("channel")
+            .and_then(Value::as_str)
+            .filter(|c| !c.is_empty())
+            .map(str::to_string),
+        format_label: body
+            .get("format")
+            .and_then(Value::as_str)
+            .filter(|f| !f.is_empty())
+            .map(str::to_string),
+        seconds: body.get("seconds").and_then(Value::as_u64),
+    };
+    app.start_run(request)?;
+    Ok(json!({ "ok": true }))
+}
+
+fn set_channel(app: &Arc<App>, body: &str) -> Result<Value, String> {
+    let body: Value = serde_json::from_str(body).unwrap_or(Value::Null);
+    let channel = body
+        .get("channel")
+        .and_then(Value::as_str)
+        .ok_or("No channel was named.")?;
+    let on = body.get("on").and_then(Value::as_bool).unwrap_or(false);
+    app.set_channel(channel, on)?;
+    Ok(json!({ "ok": true }))
+}
+
+fn status_json(status: &BenchStatus) -> Value {
+    json!({
+        "checked_at": status.checked_at_unix_ms,
+        "endpoint": status.endpoint,
+        "interface": {
+            "name": status.interface_name,
+            "address": status.interface_address,
+        },
+        "device_reachable": status.device_reachable,
+        "ready_to_test": status.ready_to_test(),
+        "headline": status.headline,
+        "advice": status.advice,
+        "detail": status.detail,
+        "arrival_paused": status.arrival_paused,
+        "channels": status.channels.iter().map(|c| json!({
+            "name": c.name,
+            "sender_id": c.sender_id,
+            "state": c.state.as_str(),
+            "transmitting": c.transmitting,
+            "format": c.format,
+            "destination": c.destination,
+            "expected_packet_rate": c.expected_packet_rate,
+            "arriving_packet_rate": c.arriving_packet_rate,
+            "note": c.note,
+        })).collect::<Vec<_>>(),
+    })
+}
+
+fn catalog_json() -> Value {
+    json!({
+        "tests": catalog::catalog().iter().map(|test| json!({
+            "id": test.id,
+            "name": test.name,
+            "question": test.question,
+            "detail": test.detail,
+            "default_seconds": test.default_duration.as_secs(),
+            "picks_channel": test.picks_channel,
+            "picks_format": test.picks_format,
+            "formats": if test.picks_format {
+                let mut formats = vec![Requirement::WhateverIsPresent.label().to_string()];
+                formats.extend(Requirement::OFFERED.iter().map(|r| r.label().to_string()));
+                formats
+            } else {
+                Vec::new()
+            },
+            "steps": test.sweep.iter().map(|s| format!("{}={}", s.setting, s.value))
+                .collect::<Vec<_>>(),
+        })).collect::<Vec<_>>(),
+    })
+}
+
+fn run_json(state: &RunState) -> Value {
+    json!({
+        "test": { "id": state.test_id, "name": state.test_name },
+        "channels": state.channels,
+        "format": state.format,
+        "requested_format": state.requested_format,
+        "phase": state.phase.as_str(),
+        "finished": state.phase.is_finished(),
+        "message": state.message,
+        "advice": state.advice,
+        "detail": state.detail,
+        "waiting": state.waiting.as_ref().map(|w| json!({
+            "instruction": w.instruction,
+            "command": w.command,
+            "self_verifying": w.self_verifying,
+        })),
+        "progress": state.progress.map(|p| json!({
+            "seconds_done": p.seconds_done,
+            "seconds_total": p.seconds_total,
+            "loss_percent": p.loss_percent,
+            "packets_received": p.packets_received,
+            "packets_lost": p.packets_lost,
+        })),
+        "ticks": state.ticks.iter().map(|t| json!({
+            "seconds": t.seconds, "loss_percent": t.loss_percent,
+        })).collect::<Vec<_>>(),
+        "log": state.log,
+        "highlights": state.highlights.iter().map(|(k, v)| json!([k, v]))
+            .collect::<Vec<_>>(),
+        "folders": state.folders,
+        "verdict": state.verdict.as_ref().map(verdict_json),
+        "started_at": state.started_unix_ms,
+    })
+}
+
+fn verdict_json(verdict: &Verdict) -> Value {
+    json!({
+        "outcome": verdict.outcome.as_str(),
+        "headline": verdict.headline,
+        "explanation": verdict.explanation,
+        "loss_percent": verdict.loss_percent,
+        "packets_received": verdict.packets_received,
+        "packets_lost": verdict.packets_lost,
+        "frames_completed": verdict.frames_completed,
+        "frames_assembled": verdict.frames_assembled,
+        "layers": verdict.layers.iter().map(|l| json!({
+            "name": l.name, "value": l.value, "note": l.note,
+        })).collect::<Vec<_>>(),
+    })
+}
+
+fn history_json(app: &Arc<App>, query: &str) -> Value {
+    let limit = query_value(query, "limit")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(40usize)
+        .clamp(1, 500);
+    json!({
+        "root": app.results().root().display().to_string(),
+        "runs": app.results().history(limit).iter().map(|run| json!({
+            "id": run.id,
+            "path": run.path,
+            "test_name": run.test_name,
+            "channels": run.channels,
+            "format": run.format,
+            "started": run.started,
+            "outcome": run.outcome,
+            "headline": run.headline,
+            "loss_percent": if run.loss_percent.is_finite() {
+                json!(run.loss_percent)
+            } else {
+                Value::Null
+            },
+            "has_manifest": run.has_manifest,
+            // What "copy for analysis" puts on the clipboard: the folder a
+            // session can read, and one line saying what is in it.
+            "for_analysis": format!("{}\n{}", run.path, run.summary()),
+        })).collect::<Vec<_>>(),
+    })
+}
+
+fn history_detail_json(app: &Arc<App>, query: &str) -> Value {
+    let Some(id) = query_value(query, "id") else {
+        return json!({ "error": "no run was named" });
+    };
+    json!({
+        "id": id,
+        "manifest": app.results().manifest(&id),
+        "ticks": app.results().ticks(&id),
+    })
+}
+
+/// One value out of a query string. Only the two shapes this UI sends
+/// (`limit=20`, `id=bench-…`) — no percent-decoding, because a run id is
+/// alphanumeric and a limit is a number.
+fn query_value(query: &str, key: &str) -> Option<String> {
+    query.split('&').find_map(|pair| {
+        let (name, value) = pair.split_once('=')?;
+        (name == key).then(|| value.to_string())
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::run::Phase;
+
+    #[test]
+    fn the_catalog_the_page_receives_lists_every_test_with_its_choices() {
+        let catalog = catalog_json();
+        let tests = catalog["tests"].as_array().unwrap();
+        assert_eq!(tests.len(), 4);
+        assert_eq!(tests[0]["id"], "format-loss");
+        assert_eq!(tests[0]["default_seconds"], 45);
+        // The guided-format choices, with "whatever is playing" first.
+        let formats = tests[0]["formats"].as_array().unwrap();
+        assert_eq!(formats[0], "whatever is playing");
+        assert!(formats.iter().any(|f| f == "720p60"));
+        // The sweep's steps are visible before it is started.
+        let sweep = tests.iter().find(|t| t["id"] == "sysctl-sweep").unwrap();
+        assert_eq!(sweep["steps"].as_array().unwrap().len(), 3);
+    }
+
+    #[test]
+    fn query_values_are_read_out_of_the_two_shapes_the_page_sends() {
+        assert_eq!(query_value("limit=20", "limit").as_deref(), Some("20"));
+        assert_eq!(
+            query_value("a=1&id=bench-20260819-120000", "id").as_deref(),
+            Some("bench-20260819-120000")
+        );
+        assert_eq!(query_value("", "id"), None);
+        assert_eq!(query_value("id", "id"), None);
+    }
+
+    /// The phases a page has to render. Listed here so a new phase cannot
+    /// be added without the UI hearing about it.
+    fn phase_names() -> [&'static str; 6] {
+        [
+            Phase::Preparing.as_str(),
+            Phase::NeedsYou.as_str(),
+            Phase::Measuring.as_str(),
+            Phase::Done.as_str(),
+            Phase::Failed.as_str(),
+            Phase::Stopped.as_str(),
+        ]
+    }
+
+    #[test]
+    fn every_phase_the_run_engine_can_report_is_one_the_page_knows() {
+        let page = ui::PAGE;
+        for phase in phase_names() {
+            assert!(
+                page.contains(phase),
+                "the page has no rendering for the {phase:?} phase"
+            );
+        }
+    }
+
+    #[test]
+    fn the_page_is_self_contained() {
+        // Same rule as our artifacts: no CDN, no external assets. A bench
+        // that has no route to the internet must still render the page.
+        let page = ui::PAGE;
+        for forbidden in [
+            "src=\"http",
+            "href=\"http",
+            "@import",
+            "<script src",
+            "<link rel=\"stylesheet\"",
+            "cdn.",
+            "googleapis",
+        ] {
+            assert!(
+                !page.contains(forbidden),
+                "the page reaches outside itself: {forbidden:?}"
+            );
+        }
+    }
+}

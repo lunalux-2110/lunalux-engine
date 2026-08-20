@@ -1,0 +1,29 @@
+//! The page, as one self-contained file.
+//!
+//! Inline CSS and JavaScript, no external assets — the same rule the
+//! project's artifacts follow, and here it is not a style preference: a
+//! bench machine is often on an isolated network with no route to the
+//! internet, and a page that needs a CDN is a page that does not open.
+
+/// The whole UI: HTML, CSS and JavaScript in one document.
+pub const PAGE: &str = include_str!("ui/index.html");
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_page_is_a_whole_document_with_the_panels_the_brief_asks_for() {
+        assert!(PAGE.starts_with("<!doctype html>"));
+        for panel in [
+            "The bench right now",
+            "Tests",
+            "Earlier runs",
+            "Test in progress",
+        ] {
+            assert!(PAGE.contains(panel), "the page has no {panel:?} section");
+        }
+        // The button Stage C names, by its label.
+        assert!(PAGE.contains("Copy for analysis"));
+    }
+}

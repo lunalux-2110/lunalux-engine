@@ -1,0 +1,24 @@
+[package]
+name = "lunalux-bench"
+description = "LunaLux Bench: the local web app that runs the hardware bench."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[[bin]]
+name = "lunalux-bench"
+path = "src/main.rs"
+
+[dependencies]
+lunalux-net.workspace = true
+lunalux-nmos.workspace = true
+lunalux-sdp.workspace = true
+lunalux-stream.workspace = true
+lunalux-timebase.workspace = true
+clap.workspace = true
+socket2.workspace = true
+thiserror.workspace = true
+serde_json.workspace = true
+tiny_http.workspace = true
