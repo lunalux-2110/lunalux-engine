@@ -74,9 +74,13 @@ pub fn sample(
             .map_err(|e| format!("joining {group} on {local}: {e}"))?;
     }
     // Shorter than the sample: a stream that stops mid-sample still
-    // returns, with the packets it did see.
+    // returns, with the packets it did see. Scaled to the sample itself —
+    // a caller asking for a brief burst (status.rs's recurring poll) should
+    // not have a fixed 250 ms floor dominate its own window; one clamped to
+    // 20 ms keeps the loop from busy-spinning on a silent group.
+    let read_timeout = (sample_for / 4).max(Duration::from_millis(20));
     socket
-        .set_read_timeout(Some(Duration::from_millis(250)))
+        .set_read_timeout(Some(read_timeout))
         .map_err(|e| format!("setting a read timeout: {e}"))?;
 
     let mut buf = [std::mem::MaybeUninit::<u8>::uninit(); 2048];

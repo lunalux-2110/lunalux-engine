@@ -17,10 +17,21 @@ use lunalux_nmos::{HttpTransport, NmosClient};
 
 use crate::arrival;
 
-/// How long to listen when checking a channel for arriving video. Long
-/// enough to count tens of thousands of packets at video rates, short
-/// enough that polling three channels stays under a couple of seconds.
-const ARRIVAL_SAMPLE: Duration = Duration::from_millis(600);
+/// How long to listen when checking a channel for arriving video.
+///
+/// Short, deliberately: this poll repeats every few seconds for as long as
+/// the tool runs, and `arrival::sample` reads every packet in its window
+/// rather than an interface counter (its own docs explain why).
+/// M4-08 measured that recurring cost at **92% of a core with three
+/// channels live** at the previous 600 ms window — a full-rate second
+/// receiver competing for exactly the dispatch capacity a real measurement
+/// needs. 150 ms still comfortably separates "nothing" from "something" at
+/// the rates this bench cares about (over the `ARRIVING_THRESHOLD` even a
+/// standard-definition stream clears it hundreds of times over in 150 ms),
+/// while cutting the recurring cost roughly to a quarter. A run's own
+/// measurement additionally pauses this poll outright (`App::measuring`);
+/// this is what keeps the idle cost down the rest of the time.
+const ARRIVAL_SAMPLE: Duration = Duration::from_millis(150);
 
 /// What one channel is doing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

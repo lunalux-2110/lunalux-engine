@@ -15,8 +15,9 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use lunalux_net::find_interface;
-use lunalux_nmos::{NmosClient, StreamSource, TcpTransport};
+use lunalux_nmos::{Destination, NmosClient, Receiver, StreamFormat, StreamSource, TcpTransport};
 
+use crate::arrival;
 use crate::catalog;
 use crate::results::ResultsStore;
 use crate::run::{self, RunContext, RunHandle, RunRequest, RunState};
@@ -25,6 +26,13 @@ use crate::watch::{self, SystemViewerLauncher, ViewerLauncher, WatchHandle, Watc
 
 /// How often the bench status refreshes when nobody is running a test.
 const POLL_INTERVAL: Duration = Duration::from_secs(3);
+
+/// How long to listen before patching a receiver, to check the stream it
+/// would be pointed at is actually on the wire. This is a single,
+/// deliberate check before an operator's own action — unlike
+/// `status::ARRIVAL_SAMPLE`'s recurring background cost, it happens once
+/// per Patch press, so it can afford to be sure rather than brief.
+const PRE_PATCH_ARRIVAL_CHECK: Duration = Duration::from_millis(600);
 
 pub struct App {
     device: NmosClient<TcpTransport>,
@@ -185,23 +193,48 @@ impl App {
     /// the M4 demo's "patch the box onto lunalux-pattern" step, driven from
     /// the panel instead of curl. `sdp_path` is what `lunalux-pattern
     /// --sdp-out <path>` writes.
-    pub fn patch_receiver(&self, channel: &str, sdp_path: &str) -> Result<(), String> {
+    ///
+    /// Three things are checked *before* anything is sent to the box, and
+    /// each refuses with one sentence naming what is missing rather than
+    /// letting the device accept a patch that points it at nothing: the SDP
+    /// file exists and parses, it names a video destination, and something
+    /// is actually arriving there. That last check is the fix for the
+    /// owner's reported gap — patching before `lunalux-pattern` has started,
+    /// or after its `--duration` has expired, used to succeed silently and
+    /// leave the box locked to a dead group with nothing in the UI saying
+    /// so (M4-06).
+    ///
+    /// On success the box's `active` document is re-read and the resolved
+    /// destination is returned so the caller can say e.g. "SDI 1 is now
+    /// receiving 239.20.20.1:6000" — never a silent success.
+    pub fn patch_receiver(&self, channel: &str, sdp_path: &str) -> Result<String, String> {
         let receiver = self
             .device
             .find_video_receiver(channel)
             .map_err(|e| format!("{} {}", e, e.what_to_do()))?;
+
         let sdp = std::fs::read_to_string(sdp_path)
             .map_err(|e| format!("Could not read {sdp_path}: {e}"))?;
+        let parsed = lunalux_sdp::parse(&sdp)
+            .map_err(|e| format!("{sdp_path} does not look like a valid SDP file: {e}"))?;
+        let format = StreamFormat::from_sdp(&sdp, &parsed.description)
+            .ok_or_else(|| format!("{sdp_path} describes no video."))?;
+        let destination = format
+            .destination
+            .ok_or_else(|| format!("{sdp_path} names no destination to join."))?;
+        self.check_arriving(&destination)?;
+
         self.device
             .patch_receiver(&receiver, StreamSource::Sdp(&sdp), true)
             .map_err(|e| format!("{} {}", e, e.what_to_do()))?;
         std::thread::sleep(Duration::from_millis(400));
         self.refresh_status();
-        Ok(())
+        Ok(self.confirm_patch(channel, &receiver))
     }
 
-    /// Switches a receiver off by hand, from the panel.
-    pub fn disconnect_receiver(&self, channel: &str) -> Result<(), String> {
+    /// Switches a receiver off by hand, from the panel. Re-reads `active`
+    /// afterwards and says so, the same honesty a successful patch gets.
+    pub fn disconnect_receiver(&self, channel: &str) -> Result<String, String> {
         let receiver = self
             .device
             .find_video_receiver(channel)
@@ -211,7 +244,71 @@ impl App {
             .map_err(|e| format!("{} {}", e, e.what_to_do()))?;
         std::thread::sleep(Duration::from_millis(400));
         self.refresh_status();
+        Ok(match self.device.receiver_active(&receiver) {
+            Ok(state) if !state.enabled => format!("{channel} disconnected."),
+            Ok(_) => format!(
+                "{channel} was told to disconnect, but the device still reports it as \
+                 receiving — check the box directly."
+            ),
+            Err(e) => format!(
+                "{channel} was told to disconnect, but that could not be confirmed: {} {}",
+                e,
+                e.what_to_do()
+            ),
+        })
+    }
+
+    /// Joins `destination` briefly and refuses if nothing is there — the
+    /// same technique (and threshold) `status::poll` uses, applied once
+    /// before an action instead of on a recurring poll. Reused rather than
+    /// re-derived: `arrival::sample`'s own docs are the reason an interface
+    /// counter would read zero here even with video arriving at full rate.
+    fn check_arriving(&self, destination: &Destination) -> Result<(), String> {
+        let group: Ipv4Addr = destination.ip.parse().map_err(|_| {
+            format!(
+                "{} is not an address this machine can join.",
+                destination.ip
+            )
+        })?;
+        let local = self.interface_address().ok_or_else(|| {
+            format!(
+                "This machine has no address on {} to listen with.",
+                self.interface
+            )
+        })?;
+        let arrival = arrival::sample(group, destination.port, local, PRE_PATCH_ARRIVAL_CHECK)
+            .map_err(|e| format!("Could not check whether video is arriving: {e}"))?;
+        if !arrival.is_arriving() {
+            return Err(format!(
+                "Nothing is arriving on {}:{} — is lunalux-pattern still running?",
+                destination.ip, destination.port
+            ));
+        }
         Ok(())
+    }
+
+    /// What to tell the operator once a patch has actually been sent: the
+    /// box's own `active` document, read back — success or failure stated
+    /// just as plainly (M4-06's "confirm and say so").
+    fn confirm_patch(&self, channel: &str, receiver: &Receiver) -> String {
+        match self.device.receiver_active(receiver) {
+            Ok(state) if state.enabled => match state.listening_to {
+                Some(dest) => format!("{channel} is now receiving {dest}."),
+                None => format!(
+                    "{channel} was patched, but the device has not resolved a destination for \
+                     it yet — check the box directly."
+                ),
+            },
+            Ok(_) => format!(
+                "{channel} was patched, but the device reports it is not receiving — check the \
+                 box directly."
+            ),
+            Err(e) => format!(
+                "{channel} was patched, but that could not be confirmed: {} {}",
+                e,
+                e.what_to_do()
+            ),
+        }
     }
 
     /// Opens a viewer window on `channel`'s picture, on this machine.

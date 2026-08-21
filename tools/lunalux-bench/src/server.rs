@@ -189,15 +189,15 @@ fn set_receiver(app: &Arc<App>, body: &str) -> Result<Value, String> {
         .and_then(Value::as_str)
         .ok_or("No channel was named.")?;
     if body.get("on").and_then(Value::as_bool) == Some(false) {
-        app.disconnect_receiver(channel)?;
-        return Ok(json!({ "ok": true }));
+        let message = app.disconnect_receiver(channel)?;
+        return Ok(json!({ "ok": true, "message": message }));
     }
     let sdp_path = body
         .get("sdp_path")
         .and_then(Value::as_str)
         .ok_or("No SDP file was given.")?;
-    app.patch_receiver(channel, sdp_path)?;
-    Ok(json!({ "ok": true }))
+    let message = app.patch_receiver(channel, sdp_path)?;
+    Ok(json!({ "ok": true, "message": message }))
 }
 
 fn start_watch(app: &Arc<App>, body: &str) -> Result<Value, String> {
