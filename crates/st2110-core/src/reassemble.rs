@@ -61,6 +61,10 @@
 //! at minimum the marker packet itself), and otherwise to the new frame (a
 //! frame whose leading rows never arrived). Either way the total is
 //! conserved: every gap is charged exactly once, to exactly one frame.
+//! Charging it to the previous frame does not exonerate the new one:
+//! sequence numbers cannot say where the gap divides, so the new frame opens
+//! with [`FrameReport::head_unproven`] set and cannot be reported `Complete`
+//! until something else proves its head, which nothing here ever does.
 //!
 //! **Late packets are trusted only where a hole was measured.** A packet
 //! behind the highest sequence number seen is placed (and un-counts one
@@ -170,14 +174,22 @@ pub struct FrameReport {
     pub first_ext_seq: u32,
     /// Extended sequence number of the last packet placed into the frame.
     pub last_ext_seq: u32,
+    /// True when this frame opened right after a gap that was charged
+    /// entirely to the *previous* frame (its tail was missing, so the
+    /// evidence pointed there) rather than split at the boundary — which
+    /// sequence numbers alone cannot do. This frame's own head is exactly
+    /// the packets that vanished, so `missing_packets == 0` here does not
+    /// mean the head was observed; it means nothing else was lost after it.
+    pub head_unproven: bool,
 }
 
 impl FrameReport {
-    /// A frame is complete when nothing is missing and the sender said it
-    /// was done. Anything else is damaged, and callers deliver it flagged
+    /// A frame is complete when nothing is missing, the sender said it was
+    /// done, and its own head was not the far side of a gap charged
+    /// elsewhere. Anything else is damaged, and callers deliver it flagged
     /// (frame-model.md v1 policy) rather than silently.
     pub fn is_complete(&self) -> bool {
-        self.marker_seen && self.missing_packets == 0
+        self.marker_seen && self.missing_packets == 0 && !self.head_unproven
     }
 }
 
@@ -261,6 +273,8 @@ struct OpenFrame {
     marker_seen: bool,
     first_ext_seq: u32,
     last_ext_seq: u32,
+    /// See [`FrameReport::head_unproven`].
+    head_unproven: bool,
 }
 
 impl OpenFrame {
@@ -276,6 +290,7 @@ impl OpenFrame {
             marker_seen: false,
             first_ext_seq: meta.ext_seq,
             last_ext_seq: meta.ext_seq,
+            head_unproven: false,
         }
     }
 
@@ -334,6 +349,7 @@ impl OpenFrame {
             marker_seen: self.marker_seen,
             first_ext_seq: self.first_ext_seq,
             last_ext_seq: self.last_ext_seq,
+            head_unproven: self.head_unproven,
         }
     }
 }
@@ -468,17 +484,24 @@ impl FrameAssembler {
         }
 
         // A frame boundary. Charge a straddling gap to whichever frame the
-        // evidence points at (see the module docs), then close.
+        // evidence points at (see the module docs), then close. Charging it
+        // to the previous frame does not clear the new frame: sequence
+        // numbers cannot say where the gap divides, so the new frame's own
+        // head is exactly as unproven as the packets that vanished, and it
+        // must not be reported `Complete` on that account alone (see
+        // [`FrameReport::head_unproven`]).
         let mut charged_to_previous = false;
         if let Some(open) = self.open.as_mut() {
-            if !open.marker_seen {
+            if !open.marker_seen && gap > 0 {
                 open.charge_gap(gap_at, gap);
                 charged_to_previous = true;
             }
         }
         let finished_before = self.close_open_frame();
         let mut open = OpenFrame::new(&meta);
-        if !charged_to_previous {
+        if charged_to_previous {
+            open.head_unproven = true;
+        } else {
             open.charge_gap(gap_at, gap);
         }
         self.open = Some(open);
@@ -765,7 +788,16 @@ mod tests {
                 missing: 1
             })
         );
-        assert!(reports[1].is_complete());
+        // Sequence numbers cannot say whether the one lost packet was
+        // frame 0's marker or frame 1's true first packet (M4-09): the gap
+        // was charged to frame 0, so frame 1 opens with an unproven head
+        // and cannot be called complete even though nothing else of it is
+        // missing.
+        let frame1 = reports[1];
+        assert!(frame1.marker_seen);
+        assert_eq!(frame1.missing_packets, 0);
+        assert!(frame1.head_unproven);
+        assert!(!frame1.is_complete(), "{frame1:?}");
     }
 
     #[test]
@@ -794,6 +826,45 @@ mod tests {
             })
         );
         assert_eq!(damaged.packets, 2);
+    }
+
+    #[test]
+    fn boundary_gap_leaves_the_new_frame_unproven_not_complete() {
+        // M4-08's reproduction: frame 0's marker and frame 1's first two
+        // packets are all lost in one run, so the boundary-straddling gap
+        // (seq 9, 10, 11) is charged entirely to frame 0 — its tail is what
+        // the evidence points at. Frame 1 must not be reported complete
+        // just because nothing *else* went missing from it: its own head
+        // is exactly what vanished.
+        let mut packets = stream(2, 10, 0);
+        packets.retain(|m| !(9..=11).contains(&m.ext_seq));
+        let mut asm = FrameAssembler::new();
+        let reports = run(&mut asm, &packets);
+
+        // Frame 1's marker arrives with nothing else outstanding, so (per
+        // this module's own delivery-timing policy) it closes immediately
+        // rather than waiting for stragglers — both frames close within
+        // this run.
+        assert_eq!(reports.len(), 2);
+        let frame0 = reports[0];
+        assert!(!frame0.marker_seen, "frame 0's marker was lost");
+        assert!(!frame0.is_complete());
+        assert_eq!(frame0.packets, 9);
+        assert_eq!(frame0.missing_packets, 3);
+
+        let frame1 = reports[1];
+        assert!(frame1.marker_seen, "frame 1's marker did arrive");
+        assert_eq!(frame1.packets, 8);
+        assert_eq!(frame1.missing_packets, 0, "no further loss inside frame 1");
+        assert!(
+            frame1.head_unproven,
+            "frame 1 opened right after a gap charged to frame 0"
+        );
+        assert!(
+            !frame1.is_complete(),
+            "frame 1's own head is exactly what the gap took: {frame1:?}"
+        );
+        assert!(asm.flush().is_none(), "nothing left open");
     }
 
     #[test]
@@ -1057,6 +1128,50 @@ mod proptests {
                 if r.is_complete() {
                     prop_assert_eq!(r.missing_packets, 0);
                     prop_assert!(r.marker_seen);
+                }
+            }
+        }
+
+        /// The invariant this module exists to protect (M4-09): a frame
+        /// reported `Complete` had every packet between its first and its
+        /// marker observed. Checked directly against the clean stream's
+        /// ground truth — not `missing_packets == 0`, the symptom a
+        /// boundary-straddling gap charged to the previous frame can zero
+        /// out without proving the new frame's head arrived.
+        ///
+        /// Sequence numbers before the very first packet this run ever
+        /// observed are excluded: nothing proves what preceded a mid-stream
+        /// join either (ratified policy 6), and that is a different, already
+        /// -handled policy, not this fix's concern.
+        #[test]
+        fn complete_frames_have_every_packet_between_first_and_marker(
+            frames in 2u32..8,
+            packets_per_frame in 2u32..8,
+            drop_bits in prop::collection::vec(any::<bool>(), 4..48),
+        ) {
+            let clean = stream(frames, packets_per_frame, 0);
+            let kept = keep(&clean, &drop_bits);
+            prop_assume!(kept.len() >= 2);
+
+            let first_observed = kept[0].ext_seq;
+            let kept_seqs: BTreeSet<u32> = kept.iter().map(|m| m.ext_seq).collect();
+            let outcome = drive(&kept);
+
+            for r in outcome.all_frames() {
+                if !r.is_complete() {
+                    continue;
+                }
+                let true_range = clean
+                    .iter()
+                    .filter(|m| m.rtp_timestamp == r.rtp_timestamp && m.ext_seq >= first_observed)
+                    .map(|m| m.ext_seq);
+                for seq in true_range {
+                    prop_assert!(
+                        kept_seqs.contains(&seq),
+                        "frame at rtp {} reported complete but seq {} was never observed",
+                        r.rtp_timestamp,
+                        seq
+                    );
                 }
             }
         }
