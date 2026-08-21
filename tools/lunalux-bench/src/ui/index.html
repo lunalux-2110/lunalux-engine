@@ -110,6 +110,13 @@
            background: var(--panel); border: 1px solid var(--edge); border-radius: 10px;
            padding: 10px 16px; opacity: 0; transition: opacity .25s; pointer-events: none; }
   .toast.show { opacity: 1; }
+  /* A patch/disconnect result stays on the panel until the next attempt —
+     a toast alone fades in 3.2s and is easy to miss while looking at a
+     monitor across the room, not at the browser (M4-06). */
+  .result { margin-top: 12px; padding: 10px 14px; border-radius: 8px; border: 1px solid var(--edge);
+            font-weight: 600; }
+  .result.ok { border-color: var(--good); color: var(--good); }
+  .result.bad { border-color: var(--bad); color: var(--bad); }
 </style>
 
 <header>
@@ -141,6 +148,7 @@
         <button class="primary" id="receiver-patch">Patch</button>
         <button id="receiver-disconnect">Disconnect</button>
       </div>
+      <p class="result hidden" id="receiver-result"></p>
     </div>
   </section>
 
@@ -629,18 +637,34 @@ async function refreshWatch() {
   if (STATUS) renderStatus(STATUS);
 }
 
+// A patch or disconnect result stays here — colored, labeled ok/bad — until
+// the next attempt replaces it, rather than only flashing in the toast that
+// every other button uses (M4-06: "errors must be impossible to miss").
+function showReceiverResult(answer) {
+  const el = $('receiver-result');
+  el.classList.remove('hidden', 'ok', 'bad');
+  if (answer && answer.error) {
+    el.textContent = answer.error;
+    el.classList.add('bad');
+  } else {
+    el.textContent = (answer && answer.message) || 'Done.';
+    el.classList.add('ok');
+  }
+}
 $('receiver-patch').onclick = async () => {
   const channel = $('receiver-channel').value.trim();
   const sdpPath = $('receiver-sdp-path').value.trim();
   if (!channel || !sdpPath) { toast('Name a channel and an SDP file first.'); return; }
   const answer = await postJSON('/api/receiver', {channel, sdp_path: sdpPath, on: true});
-  if (!answer.error) toast(`${channel} patched.`);
+  showReceiverResult(answer);
+  refreshStatus();
 };
 $('receiver-disconnect').onclick = async () => {
   const channel = $('receiver-channel').value.trim();
   if (!channel) { toast('Name a channel first.'); return; }
   const answer = await postJSON('/api/receiver', {channel, on: false});
-  if (!answer.error) toast(`${channel} disconnected.`);
+  showReceiverResult(answer);
+  refreshStatus();
 };
 
 (async function start() {
