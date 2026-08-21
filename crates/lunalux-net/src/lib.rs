@@ -116,8 +116,9 @@ pub use pool::{BufferPool, PoolBuf};
 pub use iface::{find_interface, list_interfaces, Interface, InterfaceFlags, InterfaceSelector};
 #[cfg(unix)]
 pub use rx::{
-    spawn_rx, spawn_rx_with, ReceivePath, ReceivePathPreference, RxConfig, RxReceiver, RxSocket,
-    RxSocketConfig, RxStats, RxStatsSnapshot, DEFAULT_RECV_BUFFER_BYTES,
+    spawn_rx, spawn_rx_flows, spawn_rx_with, ReceivePath, ReceivePathPreference, RxConfig, RxFlow,
+    RxReceiver, RxSocket, RxSocketConfig, RxStats, RxStatsSnapshot, RxThread,
+    DEFAULT_RECV_BUFFER_BYTES,
 };
 #[cfg(unix)]
 pub use sys::{reserve_realtime, ThreadReservation};

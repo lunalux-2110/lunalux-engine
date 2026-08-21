@@ -684,6 +684,122 @@ impl Waker {
     }
 }
 
+/// Where the RX thread puts a placed packet, and which counters move when
+/// it does.
+///
+/// Two shapes behind one hot-path type, because M4-08 needed a second one
+/// and two receive loops would have been two receive loops to keep
+/// correct:
+///
+/// - **One lane, every flow** — [`spawn_rx`]'s shape since M2-01. All the
+///   counters are the same object, so [`RxReceiver::stats_snapshot`] is
+///   the whole thread's account of itself exactly as it always was.
+/// - **One lane per flow** — [`spawn_rx_flows`]'s shape. Each flow gets
+///   its own queue and its own counters, so N sessions can read one tap
+///   without reading each other's numbers.
+///
+/// The branch costs a predictable test per packet and no allocation; the
+/// alternative — a shared queue that N consumers race for — would have
+/// cost a lock on the hot path, which the conventions forbid outright.
+struct Sink {
+    lanes: Box<[Lane]>,
+    /// Counters that belong to the *thread* or the *tap* rather than to
+    /// any one flow: `recv_errors`, `packets_ignored_flow`,
+    /// `drops_bpf_kernel`, and the truncation a BPF snaplen clipped before
+    /// there was a flow to blame. In the one-lane shape this is the same
+    /// object as `lanes[0].stats`, which is what keeps the M2-01 snapshot
+    /// bit-for-bit unchanged.
+    shared: Arc<RxStats>,
+    /// Whether `lanes` is indexed by [`FlowId`].
+    demuxed: bool,
+}
+
+struct Lane {
+    queue: spsc::Producer<RxPacket>,
+    stats: Arc<RxStats>,
+}
+
+impl Sink {
+    /// One queue serving every flow — the shape [`spawn_rx`] has always
+    /// had.
+    fn shared_lane(queue: spsc::Producer<RxPacket>, stats: Arc<RxStats>) -> Self {
+        Self {
+            lanes: vec![Lane {
+                queue,
+                stats: Arc::clone(&stats),
+            }]
+            .into_boxed_slice(),
+            shared: stats,
+            demuxed: false,
+        }
+    }
+
+    /// One queue and one set of counters per flow, plus the thread-level
+    /// counters no flow owns.
+    fn per_flow(lanes: Vec<Lane>, shared: Arc<RxStats>) -> Self {
+        debug_assert!(!lanes.is_empty(), "a sink with no lanes delivers nothing");
+        Self {
+            lanes: lanes.into_boxed_slice(),
+            shared,
+            demuxed: true,
+        }
+    }
+
+    #[inline]
+    fn lane(&self, flow: FlowId) -> &Lane {
+        if !self.demuxed {
+            return &self.lanes[0];
+        }
+        debug_assert!(
+            (flow.0 as usize) < self.lanes.len(),
+            "a FlowId outside the lane set"
+        );
+        // A `FlowId` is the index of its socket within the set this thread
+        // was given, so this cannot miss by construction. Falling back
+        // rather than indexing keeps a future caller's bug a misrouted
+        // packet instead of a dead RX thread.
+        self.lanes.get(flow.0 as usize).unwrap_or(&self.lanes[0])
+    }
+
+    /// Counters for one flow. Every per-packet counter goes through here.
+    #[inline]
+    fn flow(&self, flow: FlowId) -> &RxStats {
+        &self.lane(flow).stats
+    }
+
+    /// Counters for the thread and its taps.
+    #[inline]
+    fn shared(&self) -> &RxStats {
+        &self.shared
+    }
+
+    /// Hand a placed packet to its flow's consumer, counting either the
+    /// delivery or the overflow.
+    #[inline]
+    fn deliver(&self, packet: RxPacket) {
+        let lane = self.lane(packet.flow);
+        let len = packet.data.len() as u64;
+        match lane.queue.try_push(packet) {
+            Ok(()) => {
+                lane.stats.packets.fetch_add(1, Ordering::Relaxed);
+                lane.stats.bytes.fetch_add(len, Ordering::Relaxed);
+            }
+            Err(rejected) => {
+                // Dropping the packet returns its buffer to the pool,
+                // which is why the RX thread can keep going.
+                drop(rejected);
+                lane.stats.drops_queue_full.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+
+    /// Whether every consumer has gone away. One session dropping its
+    /// handle must not stop the flows its neighbours are still reading.
+    fn is_disconnected(&self) -> bool {
+        self.lanes.iter().all(|lane| lane.queue.is_disconnected())
+    }
+}
+
 /// The consumer's handle on a running RX thread.
 ///
 /// Dropping it shuts the thread down: the queue's consumer end goes away,
@@ -806,6 +922,179 @@ impl Drop for RxReceiver {
     }
 }
 
+/// One flow's consumer end of a shared RX thread ([`spawn_rx_flows`]).
+///
+/// Independent of every other flow on the same thread: its own bounded
+/// queue, its own counters, and its own lifetime. Dropping it stops
+/// nothing — the thread keeps serving the flows still being read, and this
+/// flow's packets are counted as `drops_queue_full` from the moment its
+/// queue fills. The thread stops when the [`RxThread`] is dropped (or when
+/// every flow has been).
+#[derive(Debug)]
+pub struct RxFlow {
+    flow: FlowId,
+    queue: spsc::Consumer<RxPacket>,
+    stats: Arc<RxStats>,
+    shared: Arc<RxStats>,
+}
+
+impl RxFlow {
+    /// Which flow this is: the index of its socket within the set given to
+    /// [`spawn_rx_flows`], and the value every [`RxPacket`] it yields
+    /// carries.
+    pub fn flow(&self) -> FlowId {
+        self.flow
+    }
+
+    /// Take the next packet of this flow, or `None` if none is queued.
+    /// Never blocks.
+    pub fn try_recv(&self) -> Option<RxPacket> {
+        self.queue.try_pop()
+    }
+
+    /// Packets of this flow waiting in its queue right now.
+    pub fn queued(&self) -> usize {
+        self.queue.len()
+    }
+
+    /// Whether the RX thread is still running.
+    pub fn is_running(&self) -> bool {
+        !self.queue.is_disconnected()
+    }
+
+    /// This flow's counters, plus the tap-level counters no flow owns.
+    ///
+    /// `packets`, `bytes`, `drops_pool_exhausted`, `drops_queue_full`,
+    /// `drops_bad_checksum`, `rx_time_fallbacks` and the socket path's
+    /// `truncated` are this flow's alone. `recv_errors`,
+    /// `packets_ignored_flow`, `drops_bpf_kernel` and the BPF path's
+    /// snaplen truncation belong to the thread and its taps: they are
+    /// reported here — identically to every other flow on the same tap —
+    /// because a session that cannot see them cannot explain its own
+    /// missing packets, and packet-model.md rule 3 says nothing is lost
+    /// silently. The consequence is that **summing snapshots across flows
+    /// multiplies those four**; [`RxThread::stats_snapshot`] is the total.
+    pub fn stats_snapshot(&self) -> RxStatsSnapshot {
+        add_snapshots(self.stats.snapshot(), self.shared.snapshot())
+    }
+}
+
+/// The owner of an RX thread serving N flows ([`spawn_rx_flows`]).
+///
+/// Holds the thread and the counters, not the packets: those go to the
+/// [`RxFlow`]s. Dropping it shuts the thread down and joins it, exactly as
+/// dropping an [`RxReceiver`] does.
+#[derive(Debug)]
+pub struct RxThread {
+    shared: Arc<RxStats>,
+    flows: Vec<Arc<RxStats>>,
+    waker: Arc<Waker>,
+    thread: Option<JoinHandle<()>>,
+    thread_policy: Option<ThreadReservation>,
+    path: ReceivePath,
+    path_note: Option<String>,
+}
+
+impl RxThread {
+    /// How many flows this thread serves.
+    pub fn flow_count(&self) -> usize {
+        self.flows.len()
+    }
+
+    /// Whether the thread is still running.
+    pub fn is_running(&self) -> bool {
+        self.thread.is_some()
+    }
+
+    /// Which backend this thread is taking packets off the network with.
+    /// See [`RxReceiver::receive_path`], which this mirrors exactly.
+    pub fn receive_path(&self) -> ReceivePath {
+        self.path
+    }
+
+    /// Why the preferred backend is not the one in use, if it is not. See
+    /// [`RxReceiver::receive_path_note`].
+    pub fn receive_path_note(&self) -> Option<&str> {
+        self.path_note.as_deref()
+    }
+
+    /// The real-time reservation in force on the thread, read back from
+    /// the kernel. See [`RxReceiver::thread_policy`].
+    pub fn thread_policy(&self) -> Option<ThreadReservation> {
+        self.thread_policy
+    }
+
+    /// The whole thread's counters: the tap-level ones plus every flow's,
+    /// each counted exactly once.
+    ///
+    /// This is the number to compare against what a sender offered across
+    /// all flows. A per-flow view is [`RxFlow::stats_snapshot`].
+    pub fn stats_snapshot(&self) -> RxStatsSnapshot {
+        self.flows
+            .iter()
+            .fold(self.shared.snapshot(), |total, flow| {
+                add_snapshots(total, flow.snapshot())
+            })
+    }
+
+    /// One flow's own counters, *without* the tap-level ones — the
+    /// per-flow half of [`RxFlow::stats_snapshot`], readable after that
+    /// flow's handle has been given away.
+    ///
+    /// `None` for a flow this thread does not serve.
+    pub fn flow_stats_snapshot(&self, flow: FlowId) -> Option<RxStatsSnapshot> {
+        self.flows.get(flow.0 as usize).map(|s| s.snapshot())
+    }
+
+    /// Stop the RX thread and wait for it, returning the final counters.
+    ///
+    /// Equivalent to dropping it, except you get the numbers and know the
+    /// thread is gone.
+    pub fn shutdown(mut self) -> RxStatsSnapshot {
+        self.stop();
+        self.stats_snapshot()
+    }
+
+    fn stop(&mut self) {
+        self.waker.signal();
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+impl Drop for RxThread {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+/// Field-wise addition of two snapshots.
+///
+/// Only ever used to combine counters that are counted in exactly one of
+/// its two arguments — a flow's and its tap's — so no count is ever
+/// doubled. Saturating rather than wrapping: a counter that overflowed
+/// `u64` would be a fiction either way, and pinning it at the maximum at
+/// least stays monotonic.
+fn add_snapshots(a: RxStatsSnapshot, b: RxStatsSnapshot) -> RxStatsSnapshot {
+    RxStatsSnapshot {
+        packets: a.packets.saturating_add(b.packets),
+        bytes: a.bytes.saturating_add(b.bytes),
+        drops_pool_exhausted: a
+            .drops_pool_exhausted
+            .saturating_add(b.drops_pool_exhausted),
+        drops_queue_full: a.drops_queue_full.saturating_add(b.drops_queue_full),
+        recv_errors: a.recv_errors.saturating_add(b.recv_errors),
+        truncated: a.truncated.saturating_add(b.truncated),
+        rx_time_fallbacks: a.rx_time_fallbacks.saturating_add(b.rx_time_fallbacks),
+        packets_ignored_flow: a
+            .packets_ignored_flow
+            .saturating_add(b.packets_ignored_flow),
+        drops_bad_checksum: a.drops_bad_checksum.saturating_add(b.drops_bad_checksum),
+        drops_bpf_kernel: a.drops_bpf_kernel.saturating_add(b.drops_bpf_kernel),
+    }
+}
+
 /// Start the RX thread for `sockets`, with default settings.
 ///
 /// The thread owns the sockets for its lifetime, stamps every datagram with
@@ -838,6 +1127,112 @@ pub fn spawn_rx_with(
     timebase: Arc<dyn TimeBase>,
     config: &RxConfig,
 ) -> Result<RxReceiver, NetError> {
+    validate_socket_set(&sockets, config)?;
+
+    let (backend, path, path_note) = select_backend(sockets, &pool, config)?;
+
+    let (producer, consumer) = spsc::channel::<RxPacket>(config.queue_capacity);
+    let stats = Arc::new(RxStats::default());
+    let sink = Sink::shared_lane(producer, Arc::clone(&stats));
+
+    let started = start_rx_thread(backend, pool, timebase, sink, config)?;
+
+    Ok(RxReceiver {
+        queue: consumer,
+        stats,
+        waker: started.waker,
+        thread: Some(started.thread),
+        thread_policy: started.thread_policy,
+        path,
+        path_note,
+    })
+}
+
+/// [`spawn_rx_with`], but with **one queue and one set of counters per
+/// flow** instead of one shared queue — the M4-08 shape.
+///
+/// # Why this exists
+///
+/// A BPF tap is a cost the kernel pays on *every* packet the interface
+/// receives, not just the ones that tap asked for: each open tap means
+/// another filter evaluation and another tap-point traversal for all of
+/// them. So N sessions that each call [`spawn_rx`] make the kernel do N
+/// times the work on one interface's traffic, which is the wrong way for a
+/// multi-signal receiver to scale. Measured on `lo0` at M4-08, with the
+/// offered load held at three 1080p60 flows and only the tap count varied:
+/// 190k, 110k and 61k packets per second per sender for one, two and three
+/// taps. `packet-model.md` anticipated the fix when it ratified `FlowId`
+/// — *"so one RX thread can serve multiple streams"* — and the BPF
+/// backend has opened one tap per *interface*, filtered to every flow on
+/// it, since M2-09; this is the consumer side catching up.
+///
+/// # What comes back
+///
+/// The [`RxThread`] owns the thread: hold it for as long as any flow is
+/// being read, and drop it (or call [`RxThread::shutdown`]) to stop
+/// receiving. The [`RxFlow`]s are handed out one per socket, in the order
+/// the sockets were given, and each is an independent consumer — a slow
+/// one overflows its own queue and nobody else's, and dropping one does
+/// not stop its neighbours.
+///
+/// # Counters
+///
+/// [`RxFlow::stats_snapshot`] is that flow's own account plus the
+/// tap-level counters no flow owns (`recv_errors`,
+/// `packets_ignored_flow`, `drops_bpf_kernel`, and snaplen truncation).
+/// Those describe the tap and are reported identically to every flow on
+/// it, so summing snapshots across flows multiplies them — read
+/// [`RxThread::stats_snapshot`] when you want the thread's total.
+pub fn spawn_rx_flows(
+    sockets: Vec<RxSocket>,
+    pool: BufferPool,
+    timebase: Arc<dyn TimeBase>,
+    config: &RxConfig,
+) -> Result<(RxThread, Vec<RxFlow>), NetError> {
+    let flow_count = validate_socket_set(&sockets, config)?;
+
+    let (backend, path, path_note) = select_backend(sockets, &pool, config)?;
+
+    let mut lanes = Vec::with_capacity(flow_count);
+    let mut flows = Vec::with_capacity(flow_count);
+    let shared = Arc::new(RxStats::default());
+    for index in 0..flow_count {
+        let (producer, consumer) = spsc::channel::<RxPacket>(config.queue_capacity);
+        let stats = Arc::new(RxStats::default());
+        lanes.push(Lane {
+            queue: producer,
+            stats: Arc::clone(&stats),
+        });
+        flows.push(RxFlow {
+            flow: FlowId(index as u16),
+            queue: consumer,
+            stats,
+            shared: Arc::clone(&shared),
+        });
+    }
+    let lane_stats: Vec<Arc<RxStats>> = lanes.iter().map(|l| Arc::clone(&l.stats)).collect();
+    let sink = Sink::per_flow(lanes, Arc::clone(&shared));
+
+    let started = start_rx_thread(backend, pool, timebase, sink, config)?;
+
+    Ok((
+        RxThread {
+            shared,
+            flows: lane_stats,
+            waker: started.waker,
+            thread: Some(started.thread),
+            thread_policy: started.thread_policy,
+            path,
+            path_note,
+        },
+        flows,
+    ))
+}
+
+/// The checks both spawn entry points make before a thread exists, so a
+/// caller's mistake is a synchronous error rather than a thread that
+/// receives nothing.
+fn validate_socket_set(sockets: &[RxSocket], config: &RxConfig) -> Result<usize, NetError> {
     if sockets.is_empty() {
         return Err(NetError::InvalidSocketSet {
             reason: "at least one socket is required",
@@ -851,19 +1246,34 @@ pub fn spawn_rx_with(
     if config.queue_capacity == 0 {
         return Err(NetError::InvalidQueueCapacity);
     }
+    Ok(sockets.len())
+}
 
-    let (backend, path, path_note) = select_backend(sockets, &pool, config)?;
+/// What [`start_rx_thread`] hands back: everything about the running
+/// thread that is not its queues.
+struct StartedThread {
+    thread: JoinHandle<()>,
+    waker: Arc<Waker>,
+    thread_policy: Option<ThreadReservation>,
+}
 
-    let (producer, consumer) = spsc::channel::<RxPacket>(config.queue_capacity);
+/// Start the RX thread on `backend`, delivering into `sink`.
+///
+/// The one place the thread is created, so the two spawn entry points
+/// cannot drift apart on the reservation, the waker or the rendezvous.
+fn start_rx_thread(
+    backend: Backend,
+    pool: BufferPool,
+    timebase: Arc<dyn TimeBase>,
+    sink: Sink,
+    config: &RxConfig,
+) -> Result<StartedThread, NetError> {
     let waker = Arc::new(Waker::new()?);
-    let stats = Arc::new(RxStats::default());
-
     let thread_waker = Arc::clone(&waker);
-    let thread_stats = Arc::clone(&stats);
     // The RX thread reports its own scheduling back before it starts
-    // receiving, so `RxReceiver::thread_policy` is exact from the moment
-    // `spawn_rx` returns rather than eventually-correct. One rendezvous at
-    // startup, never touched again — this is not the hot path.
+    // receiving, so `thread_policy` is exact from the moment the spawn
+    // returns rather than eventually-correct. One rendezvous at startup,
+    // never touched again — this is not the hot path.
     let (policy_tx, policy_rx) = mpsc::sync_channel::<Option<ThreadReservation>>(1);
     let verify_udp_checksum = config.verify_udp_checksum;
     let thread = thread::Builder::new()
@@ -873,25 +1283,16 @@ pub fn spawn_rx_with(
             // (M2-06). Best-effort by design: a refusal leaves the thread
             // at default priority, which still receives correctly — it is
             // just easier for a busy machine to starve. What is actually
-            // in force is read back and published for
-            // [`RxReceiver::thread_policy`].
+            // in force is read back and published for `thread_policy`.
             let _ = policy_tx.send(crate::sys::elevate_receive_thread());
             match backend {
-                Backend::Sockets(sockets) => rx_loop(
-                    sockets,
-                    pool,
-                    timebase,
-                    producer,
-                    thread_stats,
-                    thread_waker,
-                ),
+                Backend::Sockets(sockets) => rx_loop(sockets, pool, timebase, sink, thread_waker),
                 #[cfg(target_os = "macos")]
                 Backend::Bpf(taps) => bpf_rx_loop(
                     taps,
                     pool,
                     timebase,
-                    producer,
-                    thread_stats,
+                    sink,
                     thread_waker,
                     verify_udp_checksum,
                 ),
@@ -900,17 +1301,13 @@ pub fn spawn_rx_with(
         .map_err(|source| NetError::SpawnRxThread { source })?;
 
     // A send error means the thread died before it could report; the
-    // receiver below will see the disconnected queue and say so.
+    // caller's queues will show up disconnected and say so.
     let thread_policy = policy_rx.recv().unwrap_or(None);
 
-    Ok(RxReceiver {
-        queue: consumer,
-        stats,
+    Ok(StartedThread {
+        thread,
         waker,
-        thread: Some(thread),
         thread_policy,
-        path,
-        path_note,
     })
 }
 
@@ -1042,8 +1439,7 @@ fn rx_loop(
     sockets: Vec<RxSocket>,
     pool: BufferPool,
     timebase: Arc<dyn TimeBase>,
-    queue: spsc::Producer<RxPacket>,
-    stats: Arc<RxStats>,
+    sink: Sink,
     waker: Arc<Waker>,
 ) {
     let mut poller = Poller::new(sockets.iter().map(|s| s.socket.as_raw_fd()), &waker);
@@ -1063,8 +1459,8 @@ fn rx_loop(
     let mut batch = crate::sys::RecvBatch::new(RECV_BURST);
     let mut bufs: Vec<PoolBuf> = Vec::with_capacity(RECV_BURST);
 
-    while !waker.is_signalled() && !queue.is_disconnected() {
-        match poller.wait(&waker, &stats) {
+    while !waker.is_signalled() && !sink.is_disconnected() {
+        match poller.wait(&waker, sink.shared()) {
             PollOutcome::Ready => {}
             PollOutcome::Idle => continue,
             PollOutcome::Stop => break,
@@ -1079,8 +1475,7 @@ fn rx_loop(
                 FlowId(index as u16),
                 &pool,
                 timebase.as_ref(),
-                &queue,
-                &stats,
+                &sink,
                 &mut discard,
                 &mut cbuf,
                 &mut batch,
@@ -1182,14 +1577,16 @@ fn drain_socket(
     flow: FlowId,
     pool: &BufferPool,
     timebase: &dyn TimeBase,
-    queue: &spsc::Producer<RxPacket>,
-    stats: &RxStats,
+    sink: &Sink,
     discard: &mut [u8],
     cbuf: &mut [u8],
     batch: &mut crate::sys::RecvBatch,
     bufs: &mut Vec<PoolBuf>,
 ) {
     let fd = socket.as_raw_fd();
+    // Every counter this function moves belongs to the flow whose socket
+    // it is draining — the socket path knows the flow before it reads.
+    let stats = sink.flow(flow);
 
     // Take what the pool can spare, up to a full burst.
     debug_assert!(bufs.is_empty(), "the previous drain left buffers behind");
@@ -1244,25 +1641,12 @@ fn drain_socket(
             }
         };
 
-        let len = received.len;
-        buf.set_len(len);
-        let packet = RxPacket {
+        buf.set_len(received.len);
+        sink.deliver(RxPacket {
             data: buf,
             rx_time,
             flow,
-        };
-        match queue.try_push(packet) {
-            Ok(()) => {
-                stats.packets.fetch_add(1, Ordering::Relaxed);
-                stats.bytes.fetch_add(len as u64, Ordering::Relaxed);
-            }
-            Err(rejected) => {
-                // Dropping the packet returns its buffer to the pool,
-                // which is why the RX thread can keep going.
-                drop(rejected);
-                stats.drops_queue_full.fetch_add(1, Ordering::Relaxed);
-            }
-        }
+        });
     }
 
     // Buffers the kernel had no datagram for. Returning them here rather
@@ -1481,8 +1865,7 @@ fn bpf_rx_loop(
     backend: BpfBackend,
     pool: BufferPool,
     timebase: Arc<dyn TimeBase>,
-    queue: spsc::Producer<RxPacket>,
-    stats: Arc<RxStats>,
+    sink: Sink,
     waker: Arc<Waker>,
     verify_udp_checksum: bool,
 ) {
@@ -1501,8 +1884,8 @@ fn bpf_rx_loop(
     let mut poller = Poller::new(taps.iter().map(|tap| tap.as_raw_fd()), &waker);
     let mut rounds: u32 = 0;
 
-    while !waker.is_signalled() && !queue.is_disconnected() {
-        match poller.wait(&waker, &stats) {
+    while !waker.is_signalled() && !sink.is_disconnected() {
+        match poller.wait(&waker, sink.shared()) {
             PollOutcome::Ready => {}
             PollOutcome::Idle => continue,
             PollOutcome::Stop => break,
@@ -1518,21 +1901,20 @@ fn bpf_rx_loop(
                 &routes,
                 &pool,
                 timebase.as_ref(),
-                &queue,
-                &stats,
+                &sink,
                 verify_udp_checksum,
             );
         }
 
         rounds = rounds.wrapping_add(1);
         if rounds.is_multiple_of(BPF_STATS_EVERY) {
-            sample_kernel_drops(&mut taps, &stats);
+            sample_kernel_drops(&mut taps, sink.shared());
         }
     }
 
     // The last word on what the kernel dropped: a run that ended between
     // samples must not lose the tail of its own loss figure.
-    sample_kernel_drops(&mut taps, &stats);
+    sample_kernel_drops(&mut taps, sink.shared());
 }
 
 /// Fold each tap's `BIOCGSTATS` delta into the counters.
@@ -1555,8 +1937,7 @@ fn drain_tap(
     routes: &[BpfRoute],
     pool: &BufferPool,
     timebase: &dyn TimeBase,
-    queue: &spsc::Producer<RxPacket>,
-    stats: &RxStats,
+    sink: &Sink,
     verify_udp_checksum: bool,
 ) {
     let link = tap.link();
@@ -1566,8 +1947,9 @@ fn drain_tap(
             Ok(_) => {}
             Err(e) => {
                 // "Would block" is the normal end of a burst, exactly as
-                // on a non-blocking socket.
-                note_recv_error(&e, stats);
+                // on a non-blocking socket. A read error belongs to the
+                // tap, not to any one flow on it.
+                note_recv_error(&e, sink.shared());
                 break;
             }
         }
@@ -1593,8 +1975,7 @@ fn drain_tap(
                     routes,
                     pool,
                     rx_time,
-                    queue,
-                    stats,
+                    sink,
                     verify_udp_checksum,
                 );
             }
@@ -1633,16 +2014,20 @@ fn place_frame(
     routes: &[BpfRoute],
     pool: &BufferPool,
     rx_time: MediaTime,
-    queue: &spsc::Producer<RxPacket>,
-    stats: &RxStats,
+    sink: &Sink,
     verify_udp_checksum: bool,
 ) {
     // The snaplen leaves room for every header plus a whole pool buffer,
     // so a clipped capture means the datagram was larger than the pool
     // buffer — the same "too big to deliver whole" drop the socket path
     // reports from `MSG_TRUNC`, detected exactly rather than guessed.
+    // A clipped frame cannot be parsed back to a flow — the IPv4 total
+    // length no longer matches what was captured — so this one drop is
+    // the tap's rather than any flow's. It says the pool's buffers are
+    // too small for the traffic on this interface, which is a fact about
+    // the tap and true of every flow on it.
     if frame.clipped() {
-        stats.truncated.fetch_add(1, Ordering::Relaxed);
+        sink.shared().truncated.fetch_add(1, Ordering::Relaxed);
         return;
     }
 
@@ -1650,16 +2035,23 @@ fn place_frame(
         // Not ours to place: a fragment, a link type we do not parse, a
         // frame the kernel filter let through that the parser disagrees
         // with. Counted, never silent.
-        stats.packets_ignored_flow.fetch_add(1, Ordering::Relaxed);
+        sink.shared()
+            .packets_ignored_flow
+            .fetch_add(1, Ordering::Relaxed);
         return;
     };
 
     let Some(route) = routes.iter().find(|route| {
         route.tap == tap_index && route.dst_port == packet.dst_port && route.dst_ip == packet.dst_ip
     }) else {
-        stats.packets_ignored_flow.fetch_add(1, Ordering::Relaxed);
+        sink.shared()
+            .packets_ignored_flow
+            .fetch_add(1, Ordering::Relaxed);
         return;
     };
+
+    // Past the demux: from here every counter has a flow to belong to.
+    let stats = sink.flow(route.flow);
 
     if packet.payload.len() > pool.buffer_bytes() {
         stats.truncated.fetch_add(1, Ordering::Relaxed);
@@ -1691,21 +2083,11 @@ fn place_frame(
     // knowing which backend produced it, is never lied to.
     stats.rx_time_fallbacks.fetch_add(1, Ordering::Relaxed);
 
-    let packet = RxPacket {
+    sink.deliver(RxPacket {
         data: buf,
         rx_time,
         flow: route.flow,
-    };
-    match queue.try_push(packet) {
-        Ok(()) => {
-            stats.packets.fetch_add(1, Ordering::Relaxed);
-            stats.bytes.fetch_add(len as u64, Ordering::Relaxed);
-        }
-        Err(rejected) => {
-            drop(rejected);
-            stats.drops_queue_full.fetch_add(1, Ordering::Relaxed);
-        }
-    }
+    });
 }
 
 #[cfg(test)]

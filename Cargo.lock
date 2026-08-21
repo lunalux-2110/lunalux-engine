@@ -1585,6 +1585,7 @@ dependencies = [
  "lunalux-pcap",
  "lunalux-sdp",
  "lunalux-timebase",
+ "socket2",
  "st2110-core",
  "thiserror 2.0.20",
 ]

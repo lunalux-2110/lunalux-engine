@@ -20,9 +20,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use lunalux_net::{
-    list_interfaces, spawn_rx_with, BufferPool, FlowId, Interface, InterfaceSelector, NetError,
-    ReceivePath, ReceivePathPreference, RxConfig, RxReceiver, RxSocket, RxSocketConfig,
-    RxStatsSnapshot,
+    list_interfaces, spawn_rx_flows, spawn_rx_with, BufferPool, FlowId, Interface,
+    InterfaceSelector, NetError, ReceivePath, ReceivePathPreference, RxConfig, RxReceiver,
+    RxSocket, RxSocketConfig, RxStatsSnapshot,
 };
 use lunalux_timebase::{SystemTimeBase, TimeBase};
 
@@ -519,4 +519,98 @@ fn flow_ids_still_index_the_socket_set() {
         assert_eq!(packet.flow, FlowId(0));
     }
     rx.shutdown();
+}
+
+// ---------------------------------------------------------------------
+// One tap, many flows (M4-08)
+// ---------------------------------------------------------------------
+
+/// The point of the M4-08 wiring, stated as a test: three flows on one
+/// interface open **one** BPF device between them, not three.
+///
+/// This is the whole scaling argument. A tap is a cost the kernel pays on
+/// every packet the interface receives, not only the ones that tap wants,
+/// so three taps means three filter evaluations and three tap-point
+/// traversals for all of them. Measured on this interface with the offered
+/// load held at three 1080p60 flows and only the tap count varied: 190k,
+/// 110k and 61k packets per second per sender for one, two and three taps.
+/// If this assertion ever goes green-but-wrong — three devices in the note
+/// — the multistream receiver is back to scaling the wrong way, silently.
+#[test]
+fn three_flows_on_one_interface_share_one_tap() {
+    const PER_FLOW: usize = 40;
+
+    let pool = BufferPool::new(512, 1500).unwrap();
+    let sockets: Vec<RxSocket> = (0..3)
+        .map(|_| {
+            RxSocket::bind(
+                &RxSocketConfig::unicast(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0))
+                    .with_interface(InterfaceSelector::Name(LOOPBACK.into())),
+            )
+            .expect("bind")
+        })
+        .collect();
+    let addrs: Vec<SocketAddrV4> = sockets.iter().map(|s| s.local_addr()).collect();
+
+    let rx_config = RxConfig::new(512).with_path(ReceivePathPreference::Bpf);
+    let (thread, flows) = match spawn_rx_flows(sockets, pool.clone(), timebase(), &rx_config) {
+        Ok(pair) => pair,
+        Err(NetError::BpfUnavailable { reason }) => {
+            eprintln!(
+                "SKIP: this host cannot open a BPF device ({reason}). On macOS run \
+                 lunalux-meta/workflow/setup-macos-bpf-capture.sh once."
+            );
+            return;
+        }
+        Err(other) => panic!("unexpected failure: {other}"),
+    };
+    assert_eq!(thread.receive_path(), ReceivePath::Bpf);
+
+    let note = thread
+        .receive_path_note()
+        .expect("the BPF path always says what it opened")
+        .to_string();
+    assert_eq!(
+        note.matches("/dev/bpf").count(),
+        1,
+        "three flows on one interface must share one tap, not open one each: {note}"
+    );
+    eprintln!("BPF: {note}");
+    std::thread::sleep(Duration::from_millis(100));
+
+    for addr in &addrs {
+        send_datagrams(*addr, PER_FLOW, 400);
+    }
+
+    let deadline = Instant::now() + SETTLE;
+    while thread.stats_snapshot().received() < (3 * PER_FLOW) as u64 && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(2));
+    }
+
+    for (index, flow) in flows.iter().enumerate() {
+        let snapshot = flow.stats_snapshot();
+        assert_eq!(
+            snapshot.packets, PER_FLOW as u64,
+            "flow {index} did not get its own datagrams: {snapshot:?}"
+        );
+        assert_eq!(snapshot.drops(), 0, "flow {index}: {snapshot:?}");
+        assert_eq!(
+            snapshot.drops_bpf_kernel, 0,
+            "flow {index}: the tap overran at 120 datagrams: {snapshot:?}"
+        );
+
+        let mut seen = Vec::new();
+        while let Some(packet) = flow.try_recv() {
+            assert_eq!(packet.flow, FlowId(index as u16));
+            seen.push(packet.data[0]);
+        }
+        assert_eq!(
+            seen,
+            (0..PER_FLOW as u8).collect::<Vec<_>>(),
+            "flow {index} received the wrong datagrams, or in the wrong order"
+        );
+    }
+
+    let total = thread.shutdown();
+    assert_eq!(total.packets, (3 * PER_FLOW) as u64, "{total:?}");
 }
