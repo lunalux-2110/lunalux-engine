@@ -10,9 +10,12 @@
 //! the gradient's burnt-in counter and the optional moving element — so
 //! nothing here allocates once a run is under way.
 
+use std::time::Duration;
+
 use st2110_core::pgroup::{self, PixelGroup};
 
 use crate::color;
+use crate::overlay::Overlay;
 
 /// One frame's worth of pixel content, precomputed as far as geometry
 /// allows.
@@ -96,6 +99,22 @@ fn ramp_luma(pixel_x: usize, width: u32) -> u16 {
     (luma_black + frac * luma_range).round() as u16
 }
 
+/// The per-frame values `render_frame` needs beyond the pattern and
+/// geometry, bundled into one argument so the function stays under
+/// clippy's argument-count lint as the overlay grew it past a bare `tick`.
+pub struct FrameContext<'a> {
+    /// Frame number: what `draw_counter` and the moving band key off, and
+    /// the identity overlay's "frame" field.
+    pub tick: u64,
+    /// Wall-clock time since the sender started — the identity overlay's
+    /// running clock. Unused when `overlay` is `None`.
+    pub elapsed: Duration,
+    pub moving: bool,
+    /// `None` is `--overlay off`: draws nothing, and is what keeps this
+    /// frame's pixels identical to the pre-overlay implementation.
+    pub overlay: Option<&'a Overlay>,
+}
+
 /// Renders one frame into `frame` (already the right length: `height *
 /// row_bytes(width)`), reusing `groups` as row-sized scratch space so
 /// nothing here allocates after the first call.
@@ -104,8 +123,7 @@ pub fn render_frame(
     frame: &mut [u8],
     width: u32,
     height: u32,
-    tick: u64,
-    moving: bool,
+    ctx: &FrameContext,
     groups: &mut Vec<PixelGroup>,
 ) {
     let per_row = (width / 2) as usize;
@@ -126,10 +144,13 @@ pub fn render_frame(
             }
         }
         if is_gradient {
-            draw_counter(groups, row, width, height, tick);
+            draw_counter(groups, row, width, height, ctx.tick);
         }
-        if moving {
-            apply_moving_overlay(groups, row, tick);
+        if ctx.moving {
+            apply_moving_overlay(groups, row, ctx.tick);
+        }
+        if let Some(overlay) = ctx.overlay {
+            overlay.draw(groups, row, width, height, ctx.tick, ctx.elapsed);
         }
         let at = row as usize * row_bytes;
         pgroup::pack(groups, &mut frame[at..at + row_bytes])
@@ -236,20 +257,29 @@ mod tests {
     use super::*;
 
     fn render(pattern: &Pattern, width: u32, height: u32, tick: u64, moving: bool) -> Vec<u8> {
+        render_with(pattern, width, height, tick, moving, None)
+    }
+
+    fn render_with(
+        pattern: &Pattern,
+        width: u32,
+        height: u32,
+        tick: u64,
+        moving: bool,
+        overlay: Option<&Overlay>,
+    ) -> Vec<u8> {
         let row_bytes = st2110_core::format::PixelFormat::YCbCr422_10
             .row_bytes(width)
             .unwrap();
         let mut frame = vec![0u8; row_bytes * height as usize];
         let mut groups = Vec::new();
-        render_frame(
-            pattern,
-            &mut frame,
-            width,
-            height,
+        let ctx = FrameContext {
             tick,
+            elapsed: Duration::from_millis(tick * 16),
             moving,
-            &mut groups,
-        );
+            overlay,
+        };
+        render_frame(pattern, &mut frame, width, height, &ctx, &mut groups);
         frame
     }
 
@@ -309,5 +339,55 @@ mod tests {
         let moving_b = render(&pattern, 640, 480, 1, true);
         assert_ne!(still, moving_a);
         assert_ne!(moving_a, moving_b);
+    }
+
+    fn test_overlay() -> Overlay {
+        Overlay::new(
+            crate::overlay::OverlayPosition::TopLeft,
+            [
+                "LUNALUX-PATTERN".into(),
+                "HOST 10.0.0.5".into(),
+                "TO 239.1.1.1:6000".into(),
+                "1920X1080 @ 60  YCBCR-4:2:2 10-BIT".into(),
+            ],
+        )
+    }
+
+    #[test]
+    fn overlay_off_reproduces_the_bare_pattern_exactly() {
+        let pattern = Pattern::bars(100, 1920);
+        let without_arg = render(&pattern, 1920, 1080, 0, false);
+        let explicit_none = render_with(&pattern, 1920, 1080, 0, false, None);
+        assert_eq!(without_arg, explicit_none);
+    }
+
+    #[test]
+    fn overlay_on_changes_the_frame_every_pattern_type() {
+        let overlay = test_overlay();
+        for pattern in [
+            Pattern::bars(100, 1920),
+            Pattern::solid(512, 512, 512, 1920),
+            Pattern::gradient(1920),
+        ] {
+            let bare = render_with(&pattern, 1920, 1080, 0, false, None);
+            let overlaid = render_with(&pattern, 1920, 1080, 0, false, Some(&overlay));
+            assert_ne!(bare, overlaid, "overlay had no visible effect");
+        }
+    }
+
+    #[test]
+    fn overlay_clock_line_changes_between_ticks() {
+        let overlay = test_overlay();
+        let pattern = Pattern::bars(100, 1920);
+        let frame_a = render_with(&pattern, 1920, 1080, 0, false, Some(&overlay));
+        let frame_b = render_with(&pattern, 1920, 1080, 1, false, Some(&overlay));
+        assert_ne!(frame_a, frame_b);
+    }
+
+    #[test]
+    fn a_tiny_frame_skips_the_overlay_without_panicking() {
+        let overlay = test_overlay();
+        let pattern = Pattern::solid(512, 512, 512, 32);
+        let _ = render_with(&pattern, 32, 16, 0, false, Some(&overlay));
     }
 }

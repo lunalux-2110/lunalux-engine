@@ -9,6 +9,7 @@
 
 mod color;
 mod image;
+mod overlay;
 mod patterns;
 
 use std::net::SocketAddrV4;
@@ -17,7 +18,7 @@ use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use clap::{Args, Parser, Subcommand};
+use clap::{Args, Parser, Subcommand, ValueEnum};
 use lunalux_net::InterfaceSelector;
 use lunalux_sdp::model::Rational;
 use lunalux_stream::{Engine, SenderConfig, SenderStatsSnapshot};
@@ -25,7 +26,8 @@ use lunalux_timebase::{SystemTimeBase, TimeBase};
 use st2110_core::format::{Colorimetry, VideoFormat};
 use st2110_core::pgroup::PixelGroup;
 
-use patterns::Pattern;
+use overlay::{Overlay, OverlayPosition};
+use patterns::{FrameContext, Pattern};
 
 /// LunaLux Pattern: a controllable, known ST 2110-20 test signal source.
 #[derive(Parser)]
@@ -111,6 +113,37 @@ struct SendOpts {
     /// Sender name, used in the generated SDP's `s=` line.
     #[arg(long, default_value = "lunalux-pattern")]
     name: String,
+    /// Where to burn in the sender identity and running clock, or `off` to
+    /// disable it. `off` reproduces this pattern's pre-overlay pixels
+    /// exactly, which is what the golden-vector self-interop tests rely
+    /// on.
+    #[arg(long, value_enum, default_value_t = OverlayArg::TopLeft)]
+    overlay: OverlayArg,
+}
+
+/// `--overlay`'s CLI spelling. `Off` has no [`OverlayPosition`] counterpart
+/// — there is nothing to draw for it, so [`OverlayArg::position`] maps it
+/// to `None` rather than growing the position enum with a variant that
+/// would have to be rejected everywhere else it's used.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum OverlayArg {
+    Off,
+    TopLeft,
+    TopRight,
+    BottomLeft,
+    BottomRight,
+}
+
+impl OverlayArg {
+    fn position(self) -> Option<OverlayPosition> {
+        match self {
+            OverlayArg::Off => None,
+            OverlayArg::TopLeft => Some(OverlayPosition::TopLeft),
+            OverlayArg::TopRight => Some(OverlayPosition::TopRight),
+            OverlayArg::BottomLeft => Some(OverlayPosition::BottomLeft),
+            OverlayArg::BottomRight => Some(OverlayPosition::BottomRight),
+        }
+    }
 }
 
 fn parse_size(s: &str) -> Result<(u32, u32), String> {
@@ -202,6 +235,16 @@ fn run_send(pattern: Pattern, width: u32, height: u32, send: SendOpts) -> Result
     let mut engine = Engine::new(timebase);
     let sender = engine.add_sender(config).map_err(|e| e.to_string())?;
 
+    let overlay = send.overlay.position().map(|position| {
+        let lines = [
+            send.name.clone(),
+            format!("{} {}", hostname(), sender.local_addr().ip()),
+            format!("TO {}", sender.destination()),
+            format!("{width}X{height} @ {}  {}", send.rate, format.pixel),
+        ];
+        Overlay::new(position, lines)
+    });
+
     let sdp = sender.sdp();
     match send.sdp_out.as_deref() {
         Some("-") | None => print!("{sdp}"),
@@ -228,15 +271,13 @@ fn run_send(pattern: Pattern, width: u32, height: u32, send: SendOpts) -> Result
             std::thread::sleep(Duration::from_micros(200));
             continue;
         };
-        patterns::render_frame(
-            &pattern,
-            buf.fill_mut(),
-            width,
-            height,
+        let ctx = FrameContext {
             tick,
-            send.moving,
-            &mut groups,
-        );
+            elapsed: Instant::now().duration_since(start),
+            moving: send.moving,
+            overlay: overlay.as_ref(),
+        };
+        patterns::render_frame(&pattern, buf.fill_mut(), width, height, &ctx, &mut groups);
         while sender.queued() >= queue_capacity {
             std::thread::sleep(Duration::from_micros(200));
         }
@@ -260,6 +301,24 @@ fn run_send(pattern: Pattern, width: u32, height: u32, send: SendOpts) -> Result
 
     engine.shutdown();
     Ok(ExitCode::SUCCESS)
+}
+
+/// This host's name, for the overlay's identity block. `gethostname(3)` has
+/// no std equivalent (std deliberately stays off raw syscalls it can't make
+/// portable), so this is the one FFI call in an otherwise pure-std binary —
+/// the same justification `lunalux-net` already gives `libc` for
+/// `getifaddrs`.
+fn hostname() -> String {
+    let mut buf = [0u8; 256];
+    // SAFETY: `buf` is a valid, correctly-sized `c_char` buffer for the
+    // duration of the call; `gethostname` writes at most `buf.len()` bytes
+    // into it and nothing else.
+    let ok = unsafe { libc::gethostname(buf.as_mut_ptr().cast(), buf.len()) == 0 };
+    if !ok {
+        return "unknown-host".to_string();
+    }
+    let len = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+    String::from_utf8_lossy(&buf[..len]).into_owned()
 }
 
 fn print_stats(json: bool, elapsed: Duration, name: &str, stats: &SenderStatsSnapshot) {
