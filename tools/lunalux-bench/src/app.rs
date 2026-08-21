@@ -212,6 +212,8 @@ impl App {
         std::thread::sleep(Duration::from_millis(400));
         self.refresh_status();
         Ok(())
+    }
+
     /// Opens a viewer window on `channel`'s picture, on this machine.
     /// Refused if that channel already has one open — one at a time per
     /// sender (M4-04) — but a Test run's own viewer (a visual check, a

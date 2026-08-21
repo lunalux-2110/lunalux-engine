@@ -183,7 +183,6 @@ fn set_channel(app: &Arc<App>, body: &str) -> Result<Value, String> {
 /// `sdp_path` names the transport file to patch onto (what
 /// `lunalux-pattern --sdp-out <path>` writes).
 fn set_receiver(app: &Arc<App>, body: &str) -> Result<Value, String> {
-fn start_watch(app: &Arc<App>, body: &str) -> Result<Value, String> {
     let body: Value = serde_json::from_str(body).unwrap_or(Value::Null);
     let channel = body
         .get("channel")
@@ -198,6 +197,15 @@ fn start_watch(app: &Arc<App>, body: &str) -> Result<Value, String> {
         .and_then(Value::as_str)
         .ok_or("No SDP file was given.")?;
     app.patch_receiver(channel, sdp_path)?;
+    Ok(json!({ "ok": true }))
+}
+
+fn start_watch(app: &Arc<App>, body: &str) -> Result<Value, String> {
+    let body: Value = serde_json::from_str(body).unwrap_or(Value::Null);
+    let channel = body
+        .get("channel")
+        .and_then(Value::as_str)
+        .ok_or("No channel was named.")?;
     app.start_watch(channel)?;
     Ok(json!({ "ok": true }))
 }
