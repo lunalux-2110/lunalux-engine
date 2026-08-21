@@ -29,3 +29,4 @@ pub mod server;
 pub mod status;
 pub mod ui;
 pub mod verdict;
+pub mod watch;

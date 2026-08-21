@@ -16,10 +16,12 @@ use tiny_http::{Header, Request, Response, Server};
 
 use crate::app::App;
 use crate::catalog::{self, Requirement};
+use crate::results::ResultsStore;
 use crate::run::{RunRequest, RunState};
 use crate::status::BenchStatus;
 use crate::ui;
 use crate::verdict::Verdict;
+use crate::watch::WatchState;
 
 /// Browser requests are handled on a few threads so one slow client cannot
 /// stall the page. Four is plenty for a single operator with one tab.
@@ -63,7 +65,7 @@ fn handle(app: &Arc<App>, mut request: Request) {
         "/api/status" => Ok(status_json(&app.status())),
         "/api/catalog" => Ok(catalog_json()),
         "/api/run" => Ok(match app.run_state() {
-            Some(state) => run_json(&state),
+            Some(state) => run_json(&state, app.results()),
             None => Value::Null,
         }),
         "/api/run/start" => start_run(app, &body),
@@ -77,8 +79,12 @@ fn handle(app: &Arc<App>, mut request: Request) {
         }
         "/api/channel" => set_channel(app, &body),
         "/api/receiver" => set_receiver(app, &body),
+        "/api/watch" => Ok(watch_json(&app.watch_states(), app.results())),
+        "/api/watch/start" => start_watch(app, &body),
+        "/api/watch/stop" => stop_watch(app, &body),
         "/api/history" => Ok(history_json(app, &query)),
         "/api/history/detail" => Ok(history_detail_json(app, &query)),
+        "/api/history/snapshot" => return respond_snapshot(request, app, &query),
         _ => {
             let response = Response::from_string("not found").with_status_code(404);
             let _ = request.respond(response);
@@ -115,6 +121,26 @@ fn respond_json(request: Request, status: u16, value: &Value) {
     let _ = request.respond(response);
 }
 
+/// The one binary route: a run or watch folder's `viewer-dev --snapshot`
+/// PNG, served straight to an `<img>` tag (M4-04: "serve it inline").
+fn respond_snapshot(request: Request, app: &Arc<App>, query: &str) {
+    let Some(id) = query_value(query, "id") else {
+        let _ = request.respond(Response::from_string("no run id given").with_status_code(400));
+        return;
+    };
+    match app.results().snapshot_bytes(&id) {
+        Some(bytes) => {
+            let header = Header::from_bytes(&b"Content-Type"[..], &b"image/png"[..])
+                .expect("a valid header");
+            let _ = request.respond(Response::from_data(bytes).with_header(header));
+        }
+        None => {
+            let response = Response::from_string("no snapshot for this run").with_status_code(404);
+            let _ = request.respond(response);
+        }
+    }
+}
+
 fn start_run(app: &Arc<App>, body: &str) -> Result<Value, String> {
     let body: Value = serde_json::from_str(body).unwrap_or(Value::Null);
     let test_id = body
@@ -135,6 +161,7 @@ fn start_run(app: &Arc<App>, body: &str) -> Result<Value, String> {
             .filter(|f| !f.is_empty())
             .map(str::to_string),
         seconds: body.get("seconds").and_then(Value::as_u64),
+        watch: body.get("watch").and_then(Value::as_bool).unwrap_or(false),
     };
     app.start_run(request)?;
     Ok(json!({ "ok": true }))
@@ -156,6 +183,7 @@ fn set_channel(app: &Arc<App>, body: &str) -> Result<Value, String> {
 /// `sdp_path` names the transport file to patch onto (what
 /// `lunalux-pattern --sdp-out <path>` writes).
 fn set_receiver(app: &Arc<App>, body: &str) -> Result<Value, String> {
+fn start_watch(app: &Arc<App>, body: &str) -> Result<Value, String> {
     let body: Value = serde_json::from_str(body).unwrap_or(Value::Null);
     let channel = body
         .get("channel")
@@ -170,6 +198,17 @@ fn set_receiver(app: &Arc<App>, body: &str) -> Result<Value, String> {
         .and_then(Value::as_str)
         .ok_or("No SDP file was given.")?;
     app.patch_receiver(channel, sdp_path)?;
+    app.start_watch(channel)?;
+    Ok(json!({ "ok": true }))
+}
+
+fn stop_watch(app: &Arc<App>, body: &str) -> Result<Value, String> {
+    let body: Value = serde_json::from_str(body).unwrap_or(Value::Null);
+    let channel = body
+        .get("channel")
+        .and_then(Value::as_str)
+        .ok_or("No channel was named.")?;
+    app.stop_watch(channel)?;
     Ok(json!({ "ok": true }))
 }
 
@@ -209,8 +248,10 @@ fn catalog_json() -> Value {
             "question": test.question,
             "detail": test.detail,
             "default_seconds": test.default_duration.as_secs(),
+            "max_seconds": test.max_duration.as_secs(),
             "picks_channel": test.picks_channel,
             "picks_format": test.picks_format,
+            "watch": test.watch.as_str(),
             "formats": if test.picks_format {
                 let mut formats = vec![Requirement::WhateverIsPresent.label().to_string()];
                 formats.extend(Requirement::OFFERED.iter().map(|r| r.label().to_string()));
@@ -220,11 +261,30 @@ fn catalog_json() -> Value {
             },
             "steps": test.sweep.iter().map(|s| format!("{}={}", s.setting, s.value))
                 .collect::<Vec<_>>(),
+            "duration_presets": test.duration_presets.iter().map(|p| json!({
+                "label": p.label, "seconds": p.seconds,
+            })).collect::<Vec<_>>(),
         })).collect::<Vec<_>>(),
     })
 }
 
-fn run_json(state: &RunState) -> Value {
+/// The id a run/watch folder path was created with, for the snapshot URL —
+/// `results.rs` keys everything by this id, never by the full path.
+fn folder_id(path: &str) -> String {
+    std::path::Path::new(path)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or_default()
+        .to_string()
+}
+
+fn run_json(state: &RunState, results: &ResultsStore) -> Value {
+    let snapshot_url = state.folders.last().and_then(|f| {
+        let id = folder_id(f);
+        results
+            .has_snapshot(&id)
+            .then(|| format!("/api/history/snapshot?id={id}"))
+    });
     json!({
         "test": { "id": state.test_id, "name": state.test_name },
         "channels": state.channels,
@@ -256,6 +316,26 @@ fn run_json(state: &RunState) -> Value {
         "folders": state.folders,
         "verdict": state.verdict.as_ref().map(verdict_json),
         "started_at": state.started_unix_ms,
+        "snapshot_url": snapshot_url,
+    })
+}
+
+fn watch_json(states: &[WatchState], results: &ResultsStore) -> Value {
+    json!({
+        "channels": states.iter().map(|s| {
+            let snapshot_url = s.run_id.as_ref().and_then(|id| {
+                results.has_snapshot(id).then(|| format!("/api/history/snapshot?id={id}"))
+            });
+            json!({
+                "channel": s.channel,
+                "phase": s.phase.as_str(),
+                "finished": s.phase.is_finished(),
+                "message": s.message,
+                "advice": s.advice,
+                "started_at": s.started_unix_ms,
+                "snapshot_url": snapshot_url,
+            })
+        }).collect::<Vec<_>>(),
     })
 }
 
@@ -297,6 +377,7 @@ fn history_json(app: &Arc<App>, query: &str) -> Value {
                 Value::Null
             },
             "has_manifest": run.has_manifest,
+            "snapshot_url": run.has_snapshot.then(|| format!("/api/history/snapshot?id={}", run.id)),
             // What "copy for analysis" puts on the clipboard: the folder a
             // session can read, and one line saying what is in it.
             "for_analysis": format!("{}\n{}", run.path, run.summary()),
@@ -312,6 +393,7 @@ fn history_detail_json(app: &Arc<App>, query: &str) -> Value {
         "id": id,
         "manifest": app.results().manifest(&id),
         "ticks": app.results().ticks(&id),
+        "snapshot_url": app.results().has_snapshot(&id).then(|| format!("/api/history/snapshot?id={id}")),
     })
 }
 
@@ -329,14 +411,16 @@ fn query_value(query: &str, key: &str) -> Option<String> {
 mod tests {
     use super::*;
     use crate::run::Phase;
+    use crate::watch::WatchPhase;
 
     #[test]
     fn the_catalog_the_page_receives_lists_every_test_with_its_choices() {
         let catalog = catalog_json();
         let tests = catalog["tests"].as_array().unwrap();
-        assert_eq!(tests.len(), 4);
+        assert_eq!(tests.len(), 6);
         assert_eq!(tests[0]["id"], "format-loss");
         assert_eq!(tests[0]["default_seconds"], 45);
+        assert_eq!(tests[0]["watch"], "never");
         // The guided-format choices, with "whatever is playing" first.
         let formats = tests[0]["formats"].as_array().unwrap();
         assert_eq!(formats[0], "whatever is playing");
@@ -344,6 +428,17 @@ mod tests {
         // The sweep's steps are visible before it is started.
         let sweep = tests.iter().find(|t| t["id"] == "sysctl-sweep").unwrap();
         assert_eq!(sweep["steps"].as_array().unwrap().len(), 3);
+
+        // The visual check always opens a viewer; the soak may, and offers
+        // named duration choices instead of a free number of seconds.
+        let visual_check = tests.iter().find(|t| t["id"] == "visual-check").unwrap();
+        assert_eq!(visual_check["watch"], "always");
+        let soak = tests.iter().find(|t| t["id"] == "soak").unwrap();
+        assert_eq!(soak["watch"], "optional");
+        let presets = soak["duration_presets"].as_array().unwrap();
+        assert_eq!(presets.len(), 3);
+        assert_eq!(presets[2]["label"], "Until stopped");
+        assert_eq!(soak["max_seconds"], 24 * 3600);
     }
 
     #[test]
@@ -379,6 +474,57 @@ mod tests {
                 "the page has no rendering for the {phase:?} phase"
             );
         }
+    }
+
+    /// The phases a standalone watch can report, listed for the same reason
+    /// `phase_names` is: a new one added here must be added to the page.
+    fn watch_phase_names() -> [&'static str; 4] {
+        [
+            WatchPhase::Starting.as_str(),
+            WatchPhase::Live.as_str(),
+            WatchPhase::Stopped.as_str(),
+            WatchPhase::Failed.as_str(),
+        ]
+    }
+
+    #[test]
+    fn every_watch_phase_the_page_can_be_shown_is_one_it_knows_the_word_for() {
+        let page = ui::PAGE;
+        for phase in watch_phase_names() {
+            assert!(
+                page.contains(phase),
+                "the page has no rendering for the watch {phase:?} phase"
+            );
+        }
+    }
+
+    #[test]
+    fn a_watch_state_becomes_a_snapshot_link_only_once_the_file_exists() {
+        let dir = std::env::temp_dir().join(format!(
+            "lunalux-bench-server-watch-test-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(dir.join("bench-watchtest")).unwrap();
+        let results = ResultsStore::new(dir.clone());
+
+        let state = crate::watch::WatchState {
+            channel: "SDI 1".into(),
+            phase: WatchPhase::Stopped,
+            message: "Stopped watching.".into(),
+            advice: None,
+            started_unix_ms: 0,
+            run_id: Some("bench-watchtest".into()),
+        };
+        let json = watch_json(std::slice::from_ref(&state), &results);
+        assert_eq!(json["channels"][0]["snapshot_url"], Value::Null);
+
+        std::fs::write(dir.join("bench-watchtest").join("snapshot.png"), b"x").unwrap();
+        let json = watch_json(std::slice::from_ref(&state), &results);
+        assert_eq!(
+            json["channels"][0]["snapshot_url"],
+            "/api/history/snapshot?id=bench-watchtest"
+        );
+        std::fs::remove_dir_all(dir).ok();
     }
 
     #[test]
