@@ -28,9 +28,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use lunalux_net::{
-    list_interfaces, spawn_rx_with, BufferPool, FlowId, Interface, InterfaceSelector,
-    ReceivePathPreference, RxConfig, RxPacket, RxReceiver, RxSocket, RxSocketConfig,
-    RxStatsSnapshot,
+    list_interfaces, spawn_rx_flows, spawn_rx_with, BufferPool, FlowId, Interface,
+    InterfaceSelector, ReceivePathPreference, RxConfig, RxFlow, RxPacket, RxReceiver, RxSocket,
+    RxSocketConfig, RxStatsSnapshot, RxThread,
 };
 use lunalux_timebase::{ClockQuality, ClockState, MediaTime, SystemTimeBase, TimeBase};
 
@@ -625,4 +625,205 @@ fn multicast_ssm_join_receives_from_the_named_source() {
         );
         previous = packet.rx_time;
     }
+}
+
+// ---------------------------------------------------------------------
+// One RX thread, one queue per flow (M4-08)
+// ---------------------------------------------------------------------
+
+/// A set of `count` unicast flows on one shared RX thread.
+fn unicast_flows(
+    pool: &BufferPool,
+    queue_capacity: usize,
+    count: usize,
+) -> (RxThread, Vec<RxFlow>, Vec<SocketAddrV4>) {
+    let sockets: Vec<RxSocket> = (0..count)
+        .map(|_| {
+            RxSocket::bind(&RxSocketConfig::unicast(SocketAddrV4::new(
+                Ipv4Addr::LOCALHOST,
+                0,
+            )))
+            .expect("bind")
+        })
+        .collect();
+    let addrs: Vec<SocketAddrV4> = sockets.iter().map(|s| s.local_addr()).collect();
+    let timebase: Arc<dyn TimeBase> = Arc::new(SystemTimeBase::new());
+    let (thread, flows) = spawn_rx_flows(
+        sockets,
+        pool.clone(),
+        timebase,
+        &RxConfig::new(queue_capacity).with_path(ReceivePathPreference::Socket),
+    )
+    .expect("spawn rx flows");
+    (thread, flows, addrs)
+}
+
+/// Wait until the thread has accounted for `expected` datagrams across all
+/// its flows.
+fn wait_for_thread_received(thread: &RxThread, expected: u64) -> RxStatsSnapshot {
+    let deadline = Instant::now() + SETTLE;
+    loop {
+        let snap = thread.stats_snapshot();
+        if snap.received() >= expected || Instant::now() >= deadline {
+            return snap;
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+/// Each flow's handle yields its own datagrams and nobody else's, labelled
+/// with its own [`FlowId`].
+#[test]
+fn each_flow_gets_its_own_queue() {
+    let pool = BufferPool::new(64, 1500).unwrap();
+    let (thread, flows, addrs) = unicast_flows(&pool, 64, 3);
+    assert_eq!(thread.flow_count(), 3);
+    assert_eq!(
+        flows.iter().map(|f| f.flow()).collect::<Vec<_>>(),
+        vec![FlowId(0), FlowId(1), FlowId(2)],
+        "flows come back in the order their sockets were given"
+    );
+
+    send_datagrams(addrs[2], 5, 32);
+    send_datagrams(addrs[0], 2, 32);
+    send_datagrams(addrs[1], 3, 32);
+    wait_for_thread_received(&thread, 10);
+
+    let mut counts = [0usize; 3];
+    for (index, flow) in flows.iter().enumerate() {
+        while let Some(packet) = flow.try_recv() {
+            assert_eq!(
+                packet.flow,
+                FlowId(index as u16),
+                "a flow handed over another flow's packet"
+            );
+            counts[index] += 1;
+        }
+    }
+    assert_eq!(counts, [2, 3, 5]);
+}
+
+/// Counters are per flow, and the thread's total is their sum — which is
+/// what lets N sessions read one tap without reading each other's numbers.
+#[test]
+fn counters_are_per_flow_and_sum_to_the_thread() {
+    let pool = BufferPool::new(64, 1500).unwrap();
+    let (thread, flows, addrs) = unicast_flows(&pool, 64, 2);
+
+    send_datagrams(addrs[0], 4, 100);
+    send_datagrams(addrs[1], 7, 200);
+    wait_for_thread_received(&thread, 11);
+
+    let first = flows[0].stats_snapshot();
+    let second = flows[1].stats_snapshot();
+    assert_eq!(first.packets, 4, "{first:?}");
+    assert_eq!(first.bytes, 4 * 100, "{first:?}");
+    assert_eq!(second.packets, 7, "{second:?}");
+    assert_eq!(second.bytes, 7 * 200, "{second:?}");
+
+    let total = thread.stats_snapshot();
+    assert_eq!(total.packets, 11, "{total:?}");
+    assert_eq!(total.bytes, 4 * 100 + 7 * 200, "{total:?}");
+    assert_eq!(total.drops(), 0, "{total:?}");
+
+    // The same per-flow numbers are readable from the thread after the
+    // flow handles have been given away to sessions.
+    assert_eq!(
+        thread.flow_stats_snapshot(FlowId(1)).map(|s| s.packets),
+        Some(7)
+    );
+    assert!(thread.flow_stats_snapshot(FlowId(2)).is_none());
+}
+
+/// A consumer that stops reading overflows *its own* queue and nobody
+/// else's: the third rule of this crate ("sessions are independent") has to
+/// survive them sharing an RX thread, or the shared wiring would trade one
+/// scaling problem for a worse one.
+#[test]
+fn a_stalled_flow_does_not_starve_its_neighbours() {
+    const QUEUE: usize = 2;
+    const FLOODED: usize = 16;
+
+    // Pool far bigger than either queue, so the queue is the only limit.
+    let pool = BufferPool::new(256, 1500).unwrap();
+    let (thread, flows, addrs) = unicast_flows(&pool, QUEUE, 2);
+
+    // Flow 0 is never read: its queue fills and everything after that is a
+    // counted drop.
+    send_datagrams(addrs[0], FLOODED, 32);
+    wait_for_thread_received(&thread, FLOODED as u64);
+
+    let stalled = flows[0].stats_snapshot();
+    assert_eq!(stalled.packets, QUEUE as u64, "{stalled:?}");
+    assert_eq!(
+        stalled.drops_queue_full,
+        (FLOODED - QUEUE) as u64,
+        "{stalled:?}"
+    );
+
+    // Flow 1, meanwhile, is untouched — read it and every datagram is
+    // there.
+    send_datagrams(addrs[1], QUEUE, 32);
+    wait_for_thread_received(&thread, (FLOODED + QUEUE) as u64);
+    let healthy = flows[1].stats_snapshot();
+    assert_eq!(healthy.packets, QUEUE as u64, "{healthy:?}");
+    assert_eq!(healthy.drops_queue_full, 0, "{healthy:?}");
+    assert_eq!(flows[1].queued(), QUEUE);
+    for _ in 0..QUEUE {
+        assert!(flows[1].try_recv().is_some());
+    }
+}
+
+/// Dropping one flow's handle stops that flow's delivery and nothing else.
+/// The thread ends when the [`RxThread`] does.
+#[test]
+fn dropping_one_flow_leaves_the_others_running() {
+    let pool = BufferPool::new(64, 1500).unwrap();
+    let (thread, mut flows, addrs) = unicast_flows(&pool, 64, 2);
+
+    let survivor = flows.pop().expect("two flows");
+    drop(flows); // flow 0's consumer goes away
+
+    send_datagrams(addrs[1], 3, 32);
+    wait_for_thread_received(&thread, 3);
+    assert!(
+        survivor.is_running(),
+        "one consumer leaving stopped the thread"
+    );
+    let mut seen = 0;
+    while survivor.try_recv().is_some() {
+        seen += 1;
+    }
+    assert_eq!(seen, 3);
+
+    // Datagrams for the abandoned flow are still read off the socket and
+    // still counted — never silently discarded.
+    send_datagrams(addrs[0], 2, 32);
+    wait_for_thread_received(&thread, 5);
+    assert_eq!(
+        thread
+            .flow_stats_snapshot(FlowId(0))
+            .expect("flow 0 exists")
+            .received(),
+        2
+    );
+
+    let total = thread.shutdown();
+    assert_eq!(total.received(), 5, "{total:?}");
+    assert!(!survivor.is_running(), "the thread outlived its owner");
+}
+
+/// The set is validated before any thread exists, exactly as `spawn_rx`'s
+/// is: a caller's mistake is a synchronous error, not a thread that
+/// receives nothing.
+#[test]
+fn an_empty_flow_set_is_refused_synchronously() {
+    let pool = BufferPool::new(8, 1500).unwrap();
+    let timebase: Arc<dyn TimeBase> = Arc::new(SystemTimeBase::new());
+    let err = spawn_rx_flows(Vec::new(), pool, timebase, &RxConfig::new(8))
+        .expect_err("an empty socket set cannot receive");
+    assert!(
+        err.to_string().contains("at least one socket"),
+        "the error should say what to do about it: {err}"
+    );
 }

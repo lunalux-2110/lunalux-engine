@@ -7,7 +7,7 @@
 //! this trait, and it exists so the deterministic replay tests drive the real
 //! session code rather than a copy of it.
 
-use lunalux_net::{RxPacket, RxReceiver, RxStatsSnapshot};
+use lunalux_net::{RxFlow, RxPacket, RxReceiver, RxStatsSnapshot};
 
 /// A source of received packets for one session thread.
 ///
@@ -59,5 +59,31 @@ impl PacketSource for RxReceiver {
 
     fn queued(&self) -> usize {
         RxReceiver::queued(self)
+    }
+}
+
+/// One flow of a shared RX thread (`lunalux_net::spawn_rx_flows`), which is
+/// what [`Engine::add_receivers`](crate::Engine::add_receivers) gives each
+/// of its sessions.
+///
+/// The same handoff surface as [`RxReceiver`], one layer finer: this one
+/// yields only its own flow's packets and reports only its own flow's
+/// counters, so N sessions can share one BPF tap without reading each
+/// other's numbers.
+impl PacketSource for RxFlow {
+    fn try_recv(&mut self) -> Option<RxPacket> {
+        RxFlow::try_recv(self)
+    }
+
+    fn is_running(&self) -> bool {
+        RxFlow::is_running(self)
+    }
+
+    fn stats_snapshot(&self) -> RxStatsSnapshot {
+        RxFlow::stats_snapshot(self)
+    }
+
+    fn queued(&self) -> usize {
+        RxFlow::queued(self)
     }
 }

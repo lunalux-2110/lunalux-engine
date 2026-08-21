@@ -12,8 +12,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use lunalux_net::{
-    list_interfaces, spawn_rx, BufferPool, FlowId, InterfaceSelector, ReceivePath, RxSocket,
-    RxSocketConfig, SendPath, ThreadReservation, TxPacerSnapshot,
+    list_interfaces, spawn_rx, spawn_rx_flows, BufferPool, FlowId, InterfaceSelector, ReceivePath,
+    RxConfig, RxSocket, RxSocketConfig, RxThread, SendPath, ThreadReservation, TxPacerSnapshot,
 };
 use lunalux_sdp::StreamDescription;
 use lunalux_timebase::{MediaTime, TimeBase};
@@ -311,6 +311,12 @@ pub struct Engine {
     timebase: Arc<dyn TimeBase>,
     sessions: Vec<ReceiverSession>,
     senders: Vec<SenderSession>,
+    /// The shared RX threads [`Engine::add_receivers`] started, held for
+    /// as long as the sessions reading them. Dropping one stops its
+    /// thread, so the engine owns them rather than any single session —
+    /// no session on a shared thread can end the others' stream by going
+    /// away.
+    rx_threads: Vec<RxThread>,
     next_id: u64,
 }
 
@@ -322,6 +328,7 @@ impl fmt::Debug for Engine {
             .field("clock", &self.timebase.quality().source)
             .field("sessions", &self.sessions.len())
             .field("senders", &self.senders.len())
+            .field("rx_threads", &self.rx_threads.len())
             .finish()
     }
 }
@@ -337,6 +344,7 @@ impl Engine {
             timebase,
             sessions: Vec::new(),
             senders: Vec::new(),
+            rx_threads: Vec::new(),
             next_id: 0,
         }
     }
@@ -354,15 +362,7 @@ impl Engine {
     /// can fix (no such interface, group refused, permission denied) come back
     /// here, synchronously, before any thread is spawned.
     pub fn add_receiver(&mut self, config: ReceiverConfig) -> Result<Receiver, StreamError> {
-        let group = *config.bind.ip();
-        let mut socket_config = if group.is_multicast() {
-            RxSocketConfig::multicast(group, config.bind.port())
-        } else {
-            RxSocketConfig::unicast(config.bind)
-        };
-        socket_config.interface = config.interface.clone();
-        socket_config.sources = config.sources.clone();
-        let socket = RxSocket::bind(&socket_config)?;
+        let socket = RxSocket::bind(&socket_config_for(&config))?;
 
         let pool = BufferPool::new(config.packet_pool_buffers, config.packet_buffer_bytes)?;
         let source = spawn_rx(
@@ -382,6 +382,101 @@ impl Engine {
         receiver.receive_path = receive_path;
         receiver.receive_path_note = receive_path_note;
         Ok(receiver)
+    }
+
+    /// Open the sockets `configs` describe and start one receiver session
+    /// per config, **all reading one RX thread**.
+    ///
+    /// # Why this is not just `add_receiver` in a loop
+    ///
+    /// It is the difference between a receiver that scales to several
+    /// signals and one that does not. On Darwin each `add_receiver` opens
+    /// its own BPF tap, and a tap is a cost the kernel pays on *every*
+    /// packet the interface receives, not only the ones that tap wants:
+    /// N taps means N filter evaluations and N tap-point traversals for
+    /// all of them. M4-08 measured it on `lo0` with the offered load held
+    /// at three 1080p60 flows and only the tap count varied — 190k, 110k
+    /// and 61k packets per second per sender for one, two and three taps.
+    /// This wiring opens one tap, filtered to every configured flow, and
+    /// demuxes in userspace by [`FlowId`] — the arrangement
+    /// `packet-model.md` had in mind when it ratified `FlowId` *"so one RX
+    /// thread can serve multiple streams"*.
+    ///
+    /// Everything else is unchanged: each session still owns its own
+    /// thread, frame pool, delivery queue and counters, and a slow
+    /// consumer on one still cannot stall another. What they now share is
+    /// the packet pool and the RX thread, so the packet pool is sized as
+    /// the sum of what the configs asked for.
+    ///
+    /// # When to use which
+    ///
+    /// Prefer this whenever more than one stream is being received.
+    /// [`add_receiver`](Self::add_receiver) remains right for a single
+    /// stream, and for a stream that must be isolated from the others down
+    /// to the RX thread.
+    ///
+    /// Failures a human can fix (no such interface, group refused,
+    /// permission denied) come back here, synchronously, before any thread
+    /// is spawned. An empty `configs` is one of them: a shared RX thread
+    /// with no flows would receive nothing.
+    pub fn add_receivers(
+        &mut self,
+        configs: Vec<ReceiverConfig>,
+    ) -> Result<Vec<Receiver>, StreamError> {
+        if configs.is_empty() {
+            return Err(StreamError::NoReceivers);
+        }
+
+        let mut sockets = Vec::with_capacity(configs.len());
+        for config in &configs {
+            sockets.push(RxSocket::bind(&socket_config_for(config))?);
+        }
+
+        // One pool for the thread, sized as the sum of what the configs
+        // asked for: the buffers are held by whichever flow's packets are
+        // in flight, so a per-session share would leave a bursty stream
+        // starved while its neighbour's share sat idle. The queue depth
+        // stays per-flow — each session gets its own queue of the depth it
+        // asked for — so the largest request wins rather than the sum.
+        let pool_buffers: usize = configs.iter().map(|c| c.packet_pool_buffers).sum();
+        let buffer_bytes = configs
+            .iter()
+            .map(|c| c.packet_buffer_bytes)
+            .max()
+            .expect("configs is not empty");
+        let queue_capacity = configs
+            .iter()
+            .map(|c| c.packet_queue_capacity)
+            .max()
+            .expect("configs is not empty");
+
+        let pool = BufferPool::new(pool_buffers, buffer_bytes)?;
+        // The BPF kernel buffer scales itself with the flows on the tap —
+        // see `RxConfig::bpf_buffer_bytes`, which is per flow rather than
+        // per tap for exactly this reason.
+        let (rx_thread, flows) = spawn_rx_flows(
+            sockets,
+            pool,
+            Arc::clone(&self.timebase),
+            &RxConfig::new(queue_capacity),
+        )?;
+
+        // Captured before the thread is moved into the engine: every
+        // session on it shares one backend, so they all report the same
+        // answer, and it is the same answer `add_receiver` would give.
+        let receive_path = Some(rx_thread.receive_path());
+        let receive_path_note = rx_thread.receive_path_note().map(str::to_string);
+        self.rx_threads.push(rx_thread);
+
+        let mut receivers = Vec::with_capacity(configs.len());
+        for (config, flow) in configs.into_iter().zip(flows) {
+            let id = flow.flow();
+            let mut receiver = self.add_receiver_with_source(config, flow, id)?;
+            receiver.receive_path = receive_path;
+            receiver.receive_path_note = receive_path_note.clone();
+            receivers.push(receiver);
+        }
+        Ok(receivers)
     }
 
     /// Start a receiver session fed by a packet source you already have — a
@@ -535,11 +630,34 @@ impl Engine {
         // side, which frame-model.md's lifecycle rule asks us not to
         // manufacture.
         self.senders.clear();
-        self.sessions
+        let stopped: Vec<(SessionId, SessionStatsSnapshot)> = self
+            .sessions
             .drain(..)
             .map(|session| (session.id(), session.stop()))
-            .collect()
+            .collect();
+        // After the sessions, never before: a shared RX thread stopping
+        // first would show up in its sessions' counters as a stream that
+        // ended, which is teardown noise frame-model.md's lifecycle rule
+        // asks us not to manufacture.
+        self.rx_threads.clear();
+        stopped
     }
+}
+
+/// The socket one receiver config wants opened.
+///
+/// Shared by [`Engine::add_receiver`] and [`Engine::add_receivers`] so the
+/// two wirings can never disagree about what a config means.
+fn socket_config_for(config: &ReceiverConfig) -> RxSocketConfig {
+    let group = *config.bind.ip();
+    let mut socket_config = if group.is_multicast() {
+        RxSocketConfig::multicast(group, config.bind.port())
+    } else {
+        RxSocketConfig::unicast(config.bind)
+    };
+    socket_config.interface = config.interface.clone();
+    socket_config.sources = config.sources.clone();
+    socket_config
 }
 
 /// The hardware address that identifies *this host's* free-running clock,

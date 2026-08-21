@@ -108,6 +108,8 @@ pub enum StreamError {
     InvalidFramePool { reason: &'static str },
     #[error("invalid frame queue capacity: {reason}")]
     InvalidFrameQueue { reason: &'static str },
+    #[error("no receiver configurations: a shared RX thread with no flows would receive nothing")]
+    NoReceivers,
     #[error("spawning session thread: {source}")]
     SpawnSessionThread {
         #[source]

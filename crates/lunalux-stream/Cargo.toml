@@ -26,3 +26,10 @@ lunalux-sdp.workspace = true
 # use came from a from-scratch copy in tests/support/mod.rs until a third
 # caller (lunalux-viewer-dev) earned it a shared crate (M2-02's rule).
 lunalux-pcap = { workspace = true, features = ["mock"] }
+# M4-08: the multistream harness sends three 1080p60 flows into `lo0`, and
+# a multicast sender has to be pinned to that interface with
+# `IP_MULTICAST_IF` — the one socket option `std::net::UdpSocket` does not
+# expose. Already a workspace dependency and already a dependency of
+# `lunalux-net` (ADR 0003 permissive, MIT/Apache-2.0); no new third-party
+# code enters the build.
+socket2.workspace = true

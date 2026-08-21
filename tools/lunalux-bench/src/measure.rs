@@ -22,6 +22,36 @@ use lunalux_timebase::{SystemTimeBase, TimeBase};
 /// them to keep the counters honest.
 const POLL_INTERVAL: Duration = Duration::from_millis(20);
 
+/// Whether `LUNALUX_BENCH_RX_WIRING=per-session` asked for the pre-M4-08
+/// wiring: one RX thread and one BPF tap per channel.
+///
+/// A **diagnostic** facility rather than product surface — the same
+/// standing `LUNALUX_RX_PATH` has (ADR 0012). It exists so the before and
+/// after of M4-08 can be measured on one binary against one piece of
+/// hardware, which is the only way that comparison is worth anything.
+/// Nothing in the UI offers it, and it should retire when nothing needs
+/// the old wiring.
+///
+/// Anything unrecognised is ignored loudly rather than silently: a typo
+/// that quietly measured the default would be worse than no override at
+/// all.
+fn per_session_wiring_requested() -> bool {
+    let Ok(raw) = std::env::var("LUNALUX_BENCH_RX_WIRING") else {
+        return false;
+    };
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "per-session" => true,
+        "shared" => false,
+        other => {
+            eprintln!(
+                "LUNALUX_BENCH_RX_WIRING: {other:?} is not one of shared/per-session — \
+                 keeping the shared RX thread"
+            );
+            false
+        }
+    }
+}
+
 /// One stream to measure.
 #[derive(Debug, Clone)]
 pub struct StreamPlan {
@@ -243,6 +273,7 @@ pub fn run(
     let mut receive_path = None;
     let mut receive_path_note = None;
 
+    let mut configs = Vec::with_capacity(plan.streams.len());
     for stream in &plan.streams {
         let parsed = lunalux_sdp::parse(&stream.sdp).map_err(|e| MeasureError::BadSdp {
             channel: stream.channel.clone(),
@@ -258,17 +289,47 @@ pub fn run(
         if let Some(name) = &plan.interface {
             config.interface = InterfaceSelector::Name(name.clone());
         }
-        let receiver = engine
-            .add_receiver(config)
-            .map_err(|e| MeasureError::CannotJoin {
-                channel: stream.channel.clone(),
-                detail: e.to_string(),
-            })?;
+        configs.push(config);
+    }
+
+    // One RX thread and one BPF tap for the whole plan, not one per
+    // channel (M4-08). This is the measurement that made the difference
+    // matter: a tap is a cost the kernel pays on every packet the
+    // interface carries, so a multi-stream run wired one-tap-per-channel
+    // measures the tooling as much as the receiver.
+    let channels: Vec<String> = plan.streams.iter().map(|s| s.channel.clone()).collect();
+    let added =
+        if per_session_wiring_requested() {
+            // The A/B arm, and a **diagnostic** facility rather than product
+            // surface — the same standing `LUNALUX_RX_PATH` has (ADR 0012).
+            // It exists so the before-and-after of M4-08 can be measured on
+            // the same binary against the same hardware, which is the only
+            // way that comparison is worth anything. Nothing in the UI offers
+            // it, and it should retire when nothing needs the old wiring.
+            let mut receivers = Vec::with_capacity(configs.len());
+            for (config, channel) in configs.into_iter().zip(&channels) {
+                receivers.push(engine.add_receiver(config).map_err(|e| {
+                    MeasureError::CannotJoin {
+                        channel: channel.clone(),
+                        detail: e.to_string(),
+                    }
+                })?);
+            }
+            receivers
+        } else {
+            engine
+                .add_receivers(configs)
+                .map_err(|e| MeasureError::CannotJoin {
+                    channel: channels.first().cloned().unwrap_or_default(),
+                    detail: e.to_string(),
+                })?
+        };
+    for (receiver, channel) in added.into_iter().zip(channels) {
         if receive_path.is_none() {
             receive_path = receiver.receive_path().map(|p| p.to_string());
             receive_path_note = receiver.receive_path_note().map(str::to_string);
         }
-        joined.push((receiver.id(), stream.channel.clone()));
+        joined.push((receiver.id(), channel));
         receivers.push(receiver);
     }
 
