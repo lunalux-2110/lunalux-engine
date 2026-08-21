@@ -104,6 +104,7 @@ pub fn run(
         deadline: duration.map(|d| Instant::now() + d),
         snapshot,
         next_redraw: Instant::now(),
+        final_report: None,
     };
     event_loop
         .run_app(&mut app)
@@ -112,14 +113,17 @@ pub fn run(
     if let Some(error) = app.startup_error {
         return Err(error);
     }
-    Ok(RunReport {
+    // Every path that stops the loop (`Viewer::shutdown`) already built
+    // this; the fallback is only for the startup-error exit above, which
+    // returns before reaching here, and is otherwise dead but harmless.
+    Ok(app.final_report.take().unwrap_or_else(|| RunReport {
         session: app
             .source
             .take()
             .map(RunningSource::shutdown)
             .unwrap_or_default(),
         pacing: app.pacer.stats(),
-    })
+    }))
 }
 
 struct Viewer {
@@ -144,6 +148,11 @@ struct Viewer {
     /// interval is zero, so redraws are requested back to back and the
     /// present call blocks); a hidden one is paced by this.
     next_redraw: Instant,
+    /// Set by [`Viewer::shutdown`] once teardown has actually run. `run`
+    /// returns this rather than computing it fresh, so the report always
+    /// reflects a session that was stopped before its window's egui/wgpu
+    /// state was dropped, never the other way around.
+    final_report: Option<RunReport>,
 }
 
 /// Everything that exists only once there is a window: `winit` creates
@@ -182,6 +191,30 @@ struct Blit {
     sampler: wgpu::Sampler,
     /// Rebuilt whenever the unpacker's texture is (re)allocated.
     bind_group: Option<wgpu::BindGroup>,
+}
+
+impl Viewer {
+    /// Tear down in a defined order and stop the event loop: the session
+    /// first, so its receive thread winds down before anything it feeds
+    /// goes away, *then* the window's egui/wgpu state. Every path that
+    /// ends the loop — the user closing the window or quitting, a
+    /// non-looping source running out, a `--duration` deadline, or a
+    /// caught redraw panic — calls this rather than `event_loop.exit()`
+    /// directly, so teardown order never depends on whatever the active
+    /// event loop happens to be doing when the decision to exit is made.
+    fn shutdown(&mut self, event_loop: &ActiveEventLoop) {
+        let session = self
+            .source
+            .take()
+            .map(RunningSource::shutdown)
+            .unwrap_or_default();
+        self.final_report = Some(RunReport {
+            session,
+            pacing: self.pacer.stats(),
+        });
+        self.window = None;
+        event_loop.exit();
+    }
 }
 
 impl ApplicationHandler for Viewer {
@@ -240,12 +273,12 @@ impl ApplicationHandler for Viewer {
         let _ = state.egui_state.on_window_event(&state.window, &event);
 
         match event {
-            WindowEvent::CloseRequested => event_loop.exit(),
+            WindowEvent::CloseRequested => self.shutdown(event_loop),
             WindowEvent::Resized(size) => state.resize(size.width, size.height),
             WindowEvent::KeyboardInput { event, .. } if event.state.is_pressed() => {
                 match event.logical_key.as_ref() {
-                    Key::Named(NamedKey::Escape) => event_loop.exit(),
-                    Key::Character("q") => event_loop.exit(),
+                    Key::Named(NamedKey::Escape) => self.shutdown(event_loop),
+                    Key::Character("q") => self.shutdown(event_loop),
                     Key::Character("h") => self.show_overlay = !self.show_overlay,
                     Key::Character("s") => {
                         if let Some(snapshot) = self.snapshot.as_mut() {
@@ -257,13 +290,28 @@ impl ApplicationHandler for Viewer {
             }
             WindowEvent::RedrawRequested => {
                 if let Some(source) = self.source.as_ref() {
-                    state.redraw(
-                        source,
-                        &mut self.pacer,
-                        &mut self.stats,
-                        self.show_overlay,
-                        self.snapshot.as_mut(),
-                    );
+                    // `draw_rect` is an Objective-C → Rust callback, a
+                    // `nounwind` FFI boundary: a panic that reaches it
+                    // becomes an immediate `abort()` — a crash dialog
+                    // rather than a diagnosable failure (M3-05). Catching
+                    // here, before the stack unwinds anywhere near that
+                    // boundary, turns any future redraw panic into a
+                    // logged error and an orderly exit instead.
+                    let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        state.redraw(
+                            source,
+                            &mut self.pacer,
+                            &mut self.stats,
+                            self.show_overlay,
+                            self.snapshot.as_mut(),
+                        );
+                    }))
+                    .is_err();
+                    if panicked {
+                        eprintln!("viewer-dev: the redraw pass panicked; shutting down");
+                        self.shutdown(event_loop);
+                        return;
+                    }
                 }
                 // Two things close the window without the user: a
                 // non-looping replay running out, and a `--duration`
@@ -275,7 +323,8 @@ impl ApplicationHandler for Viewer {
                     && self.stats.frames_shown() > 0;
                 let time_up = self.deadline.is_some_and(|at| Instant::now() >= at);
                 if source_ended || time_up {
-                    event_loop.exit();
+                    self.shutdown(event_loop);
+                    return;
                 }
                 // An occluded window is redrawn slowly rather than not at
                 // all: frames still have to be taken off the queue (the
@@ -404,7 +453,8 @@ impl WindowState {
         pacer.update(&session.rate);
         self.advance_picture(source, pacer, stats, now);
 
-        let overlay = self.run_overlay(source, &session, pacer.stats(), stats, now, show_overlay);
+        let mut overlay =
+            self.run_overlay(source, &session, pacer.stats(), stats, now, show_overlay);
         // Upload egui's textures *now*, not when a drawable is acquired.
         // A pass of the overlay hands over its texture changes exactly
         // once — the font atlas arrives with the very first one — so
@@ -431,11 +481,36 @@ impl WindowState {
             snapshot.mark_taken();
         }
 
+        // No early `return` past this point: every branch below falls
+        // through to the texture-delta cleanup that follows the match, so
+        // a `TexturesDelta` is applied and released on every redraw
+        // outcome — including the ones with nothing to paint into. Egui's
+        // own `Drop` panics if any entry survives unconsumed (M3-05: that
+        // used to run only after a successful present, which aborted the
+        // process — via the `nounwind` `draw_rect` boundary — on any pass
+        // that returned early instead).
         use wgpu::CurrentSurfaceTexture as Acquired;
-        let frame = match self.surface.get_current_texture() {
+        match self.surface.get_current_texture() {
             Acquired::Success(frame) | Acquired::Suboptimal(frame) => {
                 self.no_drawable = false;
-                frame
+                let view = frame
+                    .texture
+                    .create_view(&wgpu::TextureViewDescriptor::default());
+
+                let mut encoder =
+                    self.gpu
+                        .device
+                        .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                            label: Some("viewer redraw"),
+                        });
+                let egui_jobs = self.prepare_overlay(&mut encoder, &overlay);
+                self.draw_scene(&mut encoder, &view, &overlay);
+
+                self.gpu
+                    .queue
+                    .submit(egui_jobs.into_iter().chain([encoder.finish()]));
+                self.window.pre_present_notify();
+                self.gpu.queue.present(frame);
             }
             // Lost and outdated surfaces happen on resize and on display
             // changes; reconfiguring and skipping this redraw is the whole
@@ -443,7 +518,6 @@ impl WindowState {
             Acquired::Lost | Acquired::Outdated => {
                 self.surface
                     .configure(&self.gpu.device, &self.surface_config);
-                return;
             }
             // No drawable: another window is over this one, it is
             // minimised, or the compositor simply did not produce one in
@@ -451,37 +525,22 @@ impl WindowState {
             // to pace against, so the redraw loop is told to back off.
             Acquired::Occluded | Acquired::Timeout => {
                 self.no_drawable = true;
-                return;
             }
             Acquired::Validation => {
                 eprintln!("viewer-dev: the surface raised a validation error; skipping a redraw");
-                return;
             }
         };
-        let view = frame
-            .texture
-            .create_view(&wgpu::TextureViewDescriptor::default());
-
-        let mut encoder = self
-            .gpu
-            .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("viewer redraw"),
-            });
-        let egui_jobs = self.prepare_overlay(&mut encoder, &overlay);
-        self.draw_scene(&mut encoder, &view, &overlay);
-
-        self.gpu
-            .queue
-            .submit(egui_jobs.into_iter().chain([encoder.finish()]));
-        self.window.pre_present_notify();
-        self.gpu.queue.present(frame);
 
         // egui's freed textures must be released *after* the paint that
-        // may still reference them.
-        for id in &overlay.free_textures {
+        // may still reference them — which this always is, whether or not
+        // a paint actually happened above: nothing painted this pass can
+        // reference a delta taken this same pass. Then the delta itself is
+        // cleared so it is empty, not just acted on, when it drops below.
+        #[allow(clippy::iter_over_hash_type)]
+        for id in &overlay.textures.free {
             self.egui_renderer.free_texture(id);
         }
+        overlay.textures.clear();
     }
 
     /// Draw the picture and the overlay into `target`.
@@ -642,8 +701,10 @@ struct Overlay {
     primitives: Vec<egui::ClippedPrimitive>,
     screen: egui_wgpu::ScreenDescriptor,
     /// Textures egui wants uploaded before this paint, and released after.
+    /// The caller (`WindowState::redraw`) is responsible for consuming
+    /// both `set` and `free` and then calling `clear()` on every path out
+    /// — epaint's `Drop` panics if either is non-empty when this drops.
     textures: egui::epaint::textures::TexturesDelta,
-    free_textures: Vec<egui::TextureId>,
 }
 
 impl WindowState {
@@ -675,7 +736,6 @@ impl WindowState {
                 size_in_pixels: [self.surface_config.width, self.surface_config.height],
                 pixels_per_point,
             },
-            free_textures: output.textures_delta.free.iter().copied().collect(),
             textures: output.textures_delta,
         }
     }
