@@ -1,0 +1,22 @@
+{
+  "activation": {
+    "activation_time": null,
+    "mode": null,
+    "requested_time": null
+  },
+  "master_enable": false,
+  "sender_id": null,
+  "transport_file": {
+    "data": null,
+    "type": null
+  },
+  "transport_params": [
+    {
+      "destination_port": 5004,
+      "interface_ip": "10.0.0.2",
+      "multicast_ip": null,
+      "rtp_enabled": true,
+      "source_ip": "0.0.0.0"
+    }
+  ]
+}

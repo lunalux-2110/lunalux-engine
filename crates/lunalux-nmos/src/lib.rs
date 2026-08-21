@@ -7,11 +7,12 @@
 //! # What exists today
 //!
 //! The **client** half — the controller side: list a device's senders, read
-//! and change whether they are transmitting, fetch what they are sending.
-//! It was written for LunaLux Bench (M2-08) and lives here rather than in
-//! the tool on purpose: it is exactly the client half of M6's scope, so M6
-//! inherits a client already proven against real hardware instead of
-//! starting cold.
+//! and change whether they are transmitting, fetch what they are sending;
+//! list a device's receivers and patch one onto a stream. It was written
+//! for LunaLux Bench (M2-08) and LunaLux Pattern's hardware demo (M4-05)
+//! and lives here rather than in a tool on purpose: it is exactly the
+//! client half of M6's scope, so M6 inherits a client already proven
+//! against real hardware instead of starting cold.
 //!
 //! The **node** half — registering LunaLux's own senders and receivers with
 //! a registry and answering IS-05 for them — is M6 and not written yet.
@@ -30,6 +31,21 @@
 //! # }
 //! ```
 //!
+//! Patching a receiver onto a non-NMOS sender's own SDP — `lunalux-pattern`,
+//! or anything else that writes a transport file instead of registering:
+//!
+//! ```no_run
+//! use lunalux_nmos::{NmosClient, StreamSource};
+//!
+//! # fn main() -> Result<(), Box<dyn std::error::Error>> {
+//! let device = NmosClient::connect("10.0.0.2", 8090);
+//! let receiver = device.find_video_receiver("SDI 1")?;
+//! let sdp = std::fs::read_to_string("pattern.sdp")?;
+//! device.patch_receiver(&receiver, StreamSource::Sdp(&sdp), true)?;
+//! # Ok(())
+//! # }
+//! ```
+//!
 //! Errors are written for the person at the bench: [`NmosError`] says what
 //! is wrong in one sentence and [`NmosError::what_to_do`] says what to do
 //! about it.
@@ -40,7 +56,9 @@ pub mod error;
 pub mod http;
 pub mod model;
 
-pub use client::{NmosClient, DEFAULT_TIMEOUT};
+pub use client::{NmosClient, StreamSource, DEFAULT_TIMEOUT};
 pub use error::{Explained, NmosError};
 pub use http::{HttpResponse, HttpTransport, Method, TcpTransport, TransportError};
-pub use model::{ConnectionState, Destination, Essence, Sender, StreamFormat};
+pub use model::{
+    ConnectionState, Destination, Essence, Receiver, ReceiverState, Sender, StreamFormat,
+};

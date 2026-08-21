@@ -65,7 +65,7 @@
   .test h3 { margin: 0 0 4px; font-size: 15px; }
   .test .q { color: var(--accent); font-size: 13px; margin: 0 0 6px; }
   .test p { margin: 0; color: var(--dim); font-size: 13px; }
-  select, input[type=number] {
+  select, input[type=number], input[type=text] {
     font: inherit; color: var(--ink); background: var(--bg);
     border: 1px solid var(--edge); border-radius: 8px; padding: 6px 8px;
   }
@@ -122,6 +122,22 @@
       <p class="advice hidden" id="status-advice"></p>
       <p class="detail hidden" id="status-detail"></p>
       <div class="channels" id="channels"></div>
+    </div>
+  </section>
+
+  <section>
+    <h2>Point a receiver at a stream</h2>
+    <div class="panel">
+      <p class="advice">
+        Patches the box's receiver onto a stream from a non-NMOS sender —
+        e.g. an SDP file <code style="display:inline;padding:1px 6px;">lunalux-pattern --sdp-out &lt;path&gt;</code> wrote.
+      </p>
+      <div class="row">
+        <input id="receiver-channel" type="text" placeholder="SDI 1" style="width:7em;">
+        <input id="receiver-sdp-path" type="text" placeholder="/path/to/pattern.sdp" style="flex:1; min-width:16em;">
+        <button class="primary" id="receiver-patch">Patch</button>
+        <button id="receiver-disconnect">Disconnect</button>
+      </div>
     </div>
   </section>
 
@@ -500,6 +516,20 @@ async function refreshRun() {
   renderRun(run);
   if (wasRunning && run && run.finished) renderHistory();
 }
+
+$('receiver-patch').onclick = async () => {
+  const channel = $('receiver-channel').value.trim();
+  const sdpPath = $('receiver-sdp-path').value.trim();
+  if (!channel || !sdpPath) { toast('Name a channel and an SDP file first.'); return; }
+  const answer = await postJSON('/api/receiver', {channel, sdp_path: sdpPath, on: true});
+  if (!answer.error) toast(`${channel} patched.`);
+};
+$('receiver-disconnect').onclick = async () => {
+  const channel = $('receiver-channel').value.trim();
+  if (!channel) { toast('Name a channel first.'); return; }
+  const answer = await postJSON('/api/receiver', {channel, on: false});
+  if (!answer.error) toast(`${channel} disconnected.`);
+};
 
 (async function start() {
   await refreshStatus();

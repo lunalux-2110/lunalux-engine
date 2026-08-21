@@ -1,0 +1,1517 @@
+[
+  {
+    "caps": {
+      "media_types": [
+        "video/smpte291"
+      ]
+    },
+    "description": "SDI 3/Ancillary",
+    "device_id": "36aacc54-6de9-5e8b-8ef2-db31360fdec9",
+    "format": "urn:x-nmos:format:data",
+    "id": "03faca63-7dfd-5414-9e3b-2944af915268",
+    "interface_bindings": [
+      "10GbE"
+    ],
+    "label": "SDI 3/Ancillary",
+    "subscription": {
+      "active": false,
+      "sender_id": null
+    },
+    "tags": {
+      "urn:blackmagic-design:sendreceive:index": [
+        "3/3"
+      ],
+      "urn:x-nmos:tag:grouphint/v1.0": [
+        "Receive2:Data:device"
+      ]
+    },
+    "transport": "urn:x-nmos:transport:rtp.mcast",
+    "version": "60:734621980"
+  },
+  {
+    "caps": {
+      "media_types": [
+        "video/smpte291"
+      ]
+    },
+    "description": "SDI 2/Ancillary",
+    "device_id": "5ce7b87c-8d2d-55ec-9207-5bd1a348c030",
+    "format": "urn:x-nmos:format:data",
+    "id": "7a7c152b-3b63-5455-a25d-feb2eea6cc8d",
+    "interface_bindings": [
+      "10GbE"
+    ],
+    "label": "SDI 2/Ancillary",
+    "subscription": {
+      "active": false,
+      "sender_id": null
+    },
+    "tags": {
+      "urn:blackmagic-design:sendreceive:index": [
+        "2/3"
+      ],
+      "urn:x-nmos:tag:grouphint/v1.0": [
+        "Receive1:Data:device"
+      ]
+    },
+    "transport": "urn:x-nmos:transport:rtp.mcast",
+    "version": "60:734667980"
+  },
+  {
+    "caps": {
+      "constraint_sets": [
+        {
+          "urn:x-nmos:cap:format:channel_count": {
+            "maximum": 64,
+            "minimum": 1
+          },
+          "urn:x-nmos:cap:format:sample_depth": {
+            "enum": [
+              16,
+              24
+            ]
+          },
+          "urn:x-nmos:cap:format:sample_rate": {
+            "enum": [
+              {
+                "denominator": 1,
+                "numerator": 48000
+              }
+            ]
+          },
+          "urn:x-nmos:cap:transport:packet_time": {
+            "enum": [
+              0.125
+            ]
+          }
+        },
+        {
+          "urn:x-nmos:cap:format:channel_count": {
+            "maximum": 64,
+            "minimum": 1
+          },
+          "urn:x-nmos:cap:format:sample_depth": {
+            "enum": [
+              16,
+              24
+            ]
+          },
+          "urn:x-nmos:cap:format:sample_rate": {
+            "enum": [
+              {
+                "denominator": 1,
+                "numerator": 48000
+              }
+            ]
+          },
+          "urn:x-nmos:cap:meta:preference": -1,
+          "urn:x-nmos:cap:transport:packet_time": {
+            "enum": [
+              1.0
+            ]
+          }
+        }
+      ],
+      "media_types": [
+        "audio/L24"
+      ],
+      "version": "0:0"
+    },
+    "description": "SDI 3/Audio",
+    "device_id": "36aacc54-6de9-5e8b-8ef2-db31360fdec9",
+    "format": "urn:x-nmos:format:audio",
+    "id": "42e383b9-6e95-5199-ab8f-a3a61ee7cc04",
+    "interface_bindings": [
+      "10GbE"
+    ],
+    "label": "SDI 3/Audio",
+    "subscription": {
+      "active": false,
+      "sender_id": null
+    },
+    "tags": {
+      "urn:blackmagic-design:sendreceive:index": [
+        "3/3"
+      ],
+      "urn:x-nmos:tag:grouphint/v1.0": [
+        "Receive2:Audio:device"
+      ]
+    },
+    "transport": "urn:x-nmos:transport:rtp.mcast",
+    "version": "60:734745980"
+  },
+  {
+    "caps": {
+      "media_types": [
+        "video/smpte291"
+      ]
+    },
+    "description": "SDI 1/Ancillary",
+    "device_id": "d8fad1d0-e39f-5b8b-9ae9-5bd5436a416b",
+    "format": "urn:x-nmos:format:data",
+    "id": "e3f9a13d-103f-58e1-a190-887129676cbc",
+    "interface_bindings": [
+      "10GbE"
+    ],
+    "label": "SDI 1/Ancillary",
+    "subscription": {
+      "active": false,
+      "sender_id": null
+    },
+    "tags": {
+      "urn:blackmagic-design:sendreceive:index": [
+        "1/3"
+      ],
+      "urn:x-nmos:tag:grouphint/v1.0": [
+        "Receive0:Data:device"
+      ]
+    },
+    "transport": "urn:x-nmos:transport:rtp.mcast",
+    "version": "60:734703980"
+  },
+  {
+    "caps": {
+      "constraint_sets": [
+        {
+          "urn:x-nmos:cap:format:color_sampling": {
+            "enum": [
+              "YCbCr-4:2:2"
+            ]
+          },
+          "urn:x-nmos:cap:format:colorspace": {
+            "enum": [
+              "BT709",
+              "BT2020",
+              "BT2100"
+            ]
+          },
+          "urn:x-nmos:cap:format:component_depth": {
+            "enum": [
+              10
+            ]
+          },
+          "urn:x-nmos:cap:format:frame_height": {
+            "enum": [
+              1080
+            ]
+          },
+          "urn:x-nmos:cap:format:frame_width": {
+            "enum": [
+              1920
+            ]
+          },
+          "urn:x-nmos:cap:format:grain_rate": {
+            "enum": [
+              {
+                "denominator": 1001,
+                "numerator": 24000
+              },
+              {
+                "denominator": 1,
+                "numerator": 24
+              },
+              {
+                "denominator": 1,
+                "numerator": 25
+              },
+              {
+                "denominator": 1001,
+                "numerator": 30000
+              },
+              {
+                "denominator": 1,
+                "numerator": 30
+              }
+            ]
+          },
+          "urn:x-nmos:cap:format:interlace_mode": {
+            "enum": [
+              "interlaced_psf"
+            ]
+          },
+          "urn:x-nmos:cap:format:transfer_characteristic": {
+            "enum": [
+              "SDR",
+              "HLG",
+              "PQ"
+            ]
+          },
+          "urn:x-nmos:cap:meta:label": "1080PsF"
+        },
+        {
+          "urn:x-nmos:cap:format:color_sampling": {
+            "enum": [
+              "YCbCr-4:2:2"
+            ]
+          },
+          "urn:x-nmos:cap:format:colorspace": {
+            "enum": [
+              "BT709",
+              "BT2020",
+              "BT2100"
+            ]
+          },
+          "urn:x-nmos:cap:format:component_depth": {
+            "enum": [
+              10
+            ]
+          },
+          "urn:x-nmos:cap:format:frame_height": {
+            "enum": [
+              1080
+            ]
+          },
+          "urn:x-nmos:cap:format:frame_width": {
+            "enum": [
+              1920
+            ]
+          },
+          "urn:x-nmos:cap:format:grain_rate": {
+            "enum": [
+              {
+                "denominator": 1,
+                "numerator": 25
+              },
+              {
+                "denominator": 1001,
+                "numerator": 30000
+              },
+              {
+                "denominator": 1,
+                "numerator": 30
+              }
+            ]
+          },
+          "urn:x-nmos:cap:format:interlace_mode": {
+            "enum": [
+              "interlaced_tff"
+            ]
+          },
+          "urn:x-nmos:cap:format:transfer_characteristic": {
+            "enum": [
+              "SDR",
+              "HLG",
+              "PQ"
+            ]
+          },
+          "urn:x-nmos:cap:meta:label": "1080i"
+        },
+        {
+          "urn:x-nmos:cap:format:color_sampling": {
+            "enum": [
+              "YCbCr-4:2:2"
+            ]
+          },
+          "urn:x-nmos:cap:format:colorspace": {
+            "enum": [
+              "BT709",
+              "BT2020",
+              "BT2100"
+            ]
+          },
+          "urn:x-nmos:cap:format:component_depth": {
+            "enum": [
+              10
+            ]
+          },
+          "urn:x-nmos:cap:format:frame_height": {
+            "enum": [
+              720
+            ]
+          },
+          "urn:x-nmos:cap:format:frame_width": {
+            "enum": [
+              1280
+            ]
+          },
+          "urn:x-nmos:cap:format:grain_rate": {
+            "enum": [
+              {
+                "denominator": 1,
+                "numerator": 50
+              },
+              {
+                "denominator": 1001,
+                "numerator": 60000
+              },
+              {
+                "denominator": 1,
+                "numerator": 60
+              }
+            ]
+          },
+          "urn:x-nmos:cap:format:interlace_mode": {
+            "enum": [
+              "progressive"
+            ]
+          },
+          "urn:x-nmos:cap:format:transfer_characteristic": {
+            "enum": [
+              "SDR",
+              "HLG",
+              "PQ"
+            ]
+          },
+          "urn:x-nmos:cap:meta:label": "720p"
+        },
+        {
+          "urn:x-nmos:cap:format:color_sampling": {
+            "enum": [
+              "YCbCr-4:2:2"
+            ]
+          },
+          "urn:x-nmos:cap:format:colorspace": {
+            "enum": [
+              "BT709",
+              "BT2020",
+              "BT2100"
+            ]
+          },
+          "urn:x-nmos:cap:format:component_depth": {
+            "enum": [
+              10
+            ]
+          },
+          "urn:x-nmos:cap:format:frame_height": {
+            "enum": [
+              1080
+            ]
+          },
+          "urn:x-nmos:cap:format:frame_width": {
+            "enum": [
+              1920
+            ]
+          },
+          "urn:x-nmos:cap:format:grain_rate": {
+            "enum": [
+              {
+                "denominator": 1001,
+                "numerator": 24000
+              },
+              {
+                "denominator": 1,
+                "numerator": 24
+              },
+              {
+                "denominator": 1,
+                "numerator": 25
+              },
+              {
+                "denominator": 1001,
+                "numerator": 30000
+              },
+              {
+                "denominator": 1,
+                "numerator": 30
+              },
+              {
+                "denominator": 1001,
+                "numerator": 48000
+              },
+              {
+                "denominator": 1,
+                "numerator": 48
+              },
+              {
+                "denominator": 1,
+                "numerator": 50
+              },
+              {
+                "denominator": 1001,
+                "numerator": 60000
+              },
+              {
+                "denominator": 1,
+                "numerator": 60
+              }
+            ]
+          },
+          "urn:x-nmos:cap:format:interlace_mode": {
+            "enum": [
+              "progressive"
+            ]
+          },
+          "urn:x-nmos:cap:format:transfer_characteristic": {
+            "enum": [
+              "SDR",
+              "HLG",
+              "PQ"
+            ]
+          },
+          "urn:x-nmos:cap:meta:label": "1080p"
+        },
+        {
+          "urn:x-nmos:cap:format:color_sampling": {
+            "enum": [
+              "YCbCr-4:2:2"
+            ]
+          },
+          "urn:x-nmos:cap:format:colorspace": {
+            "enum": [
+              "BT601"
+            ]
+          },
+          "urn:x-nmos:cap:format:component_depth": {
+            "enum": [
+              10
+            ]
+          },
+          "urn:x-nmos:cap:format:frame_height": {
+            "enum": [
+              576
+            ]
+          },
+          "urn:x-nmos:cap:format:frame_width": {
+            "enum": [
+              720
+            ]
+          },
+          "urn:x-nmos:cap:format:grain_rate": {
+            "enum": [
+              {
+                "denominator": 1,
+                "numerator": 25
+              }
+            ]
+          },
+          "urn:x-nmos:cap:format:interlace_mode": {
+            "enum": [
+              "interlaced_tff"
+            ]
+          },
+          "urn:x-nmos:cap:format:transfer_characteristic": {
+            "enum": [
+              "SDR"
+            ]
+          },
+          "urn:x-nmos:cap:meta:label": "PAL"
+        },
+        {
+          "urn:x-nmos:cap:format:color_sampling": {
+            "enum": [
+              "YCbCr-4:2:2"
+            ]
+          },
+          "urn:x-nmos:cap:format:colorspace": {
+            "enum": [
+              "BT601"
+            ]
+          },
+          "urn:x-nmos:cap:format:component_depth": {
+            "enum": [
+              10
+            ]
+          },
+          "urn:x-nmos:cap:format:frame_height": {
+            "enum": [
+              480,
+              486
+            ]
+          },
+          "urn:x-nmos:cap:format:frame_width": {
+            "enum": [
+              720
+            ]
+          },
+          "urn:x-nmos:cap:format:grain_rate": {
+            "enum": [
+              {
+                "denominator": 1001,
+                "numerator": 30000
+              }
+            ]
+          },
+          "urn:x-nmos:cap:format:interlace_mode": {
+            "enum": [
+              "interlaced_bff"
+            ]
+          },
+          "urn:x-nmos:cap:format:transfer_characteristic": {
+            "enum": [
+              "SDR"
+            ]
+          },
+          "urn:x-nmos:cap:meta:label": "NTSC"
+        }
+      ],
+      "media_types": [
+        "video/raw"
+      ],
+      "version": "0:0"
+    },
+    "description": "SDI 1",
+    "device_id": "d8fad1d0-e39f-5b8b-9ae9-5bd5436a416b",
+    "format": "urn:x-nmos:format:video",
+    "id": "15ca603c-a351-5d90-86c0-8d965fe6110b",
+    "interface_bindings": [
+      "10GbE"
+    ],
+    "label": "SDI 1",
+    "subscription": {
+      "active": false,
+      "sender_id": null
+    },
+    "tags": {
+      "urn:blackmagic-design:sendreceive:index": [
+        "1/3"
+      ],
+      "urn:x-nmos:tag:grouphint/v1.0": [
+        "Receive0:Video:device"
+      ]
+    },
+    "transport": "urn:x-nmos:transport:rtp.mcast",
+    "version": "60:734971980"
+  },
+  {
+    "caps": {
+      "constraint_sets": [
+        {
+          "urn:x-nmos:cap:format:channel_count": {
+            "maximum": 64,
+            "minimum": 1
+          },
+          "urn:x-nmos:cap:format:sample_depth": {
+            "enum": [
+              16,
+              24
+            ]
+          },
+          "urn:x-nmos:cap:format:sample_rate": {
+            "enum": [
+              {
+                "denominator": 1,
+                "numerator": 48000
+              }
+            ]
+          },
+          "urn:x-nmos:cap:transport:packet_time": {
+            "enum": [
+              0.125
+            ]
+          }
+        },
+        {
+          "urn:x-nmos:cap:format:channel_count": {
+            "maximum": 64,
+            "minimum": 1
+          },
+          "urn:x-nmos:cap:format:sample_depth": {
+            "enum": [
+              16,
+              24
+            ]
+          },
+          "urn:x-nmos:cap:format:sample_rate": {
+            "enum": [
+              {
+                "denominator": 1,
+                "numerator": 48000
+              }
+            ]
+          },
+          "urn:x-nmos:cap:meta:preference": -1,
+          "urn:x-nmos:cap:transport:packet_time": {
+            "enum": [
+              1.0
+            ]
+          }
+        }
+      ],
+      "media_types": [
+        "audio/L24"
+      ],
+      "version": "0:0"
+    },
+    "description": "SDI 1/Audio",
+    "device_id": "d8fad1d0-e39f-5b8b-9ae9-5bd5436a416b",
+    "format": "urn:x-nmos:format:audio",
+    "id": "80f27354-3665-54d1-a157-ec3c6337db28",
+    "interface_bindings": [
+      "10GbE"
+    ],
+    "label": "SDI 1/Audio",
+    "subscription": {
+      "active": false,
+      "sender_id": null
+    },
+    "tags": {
+      "urn:blackmagic-design:sendreceive:index": [
+        "1/3"
+      ],
+      "urn:x-nmos:tag:grouphint/v1.0": [
+        "Receive0:Audio:device"
+      ]
+    },
+    "transport": "urn:x-nmos:transport:rtp.mcast",
+    "version": "60:734879980"
+  },
+  {
+    "caps": {
+      "constraint_sets": [
+        {
+          "urn:x-nmos:cap:format:color_sampling": {
+            "enum": [
+              "YCbCr-4:2:2"
+            ]
+          },
+          "urn:x-nmos:cap:format:colorspace": {
+            "enum": [
+              "BT709",
+              "BT2020",
+              "BT2100"
+            ]
+          },
+          "urn:x-nmos:cap:format:component_depth": {
+            "enum": [
+              10
+            ]
+          },
+          "urn:x-nmos:cap:format:frame_height": {
+            "enum": [
+              1080
+            ]
+          },
+          "urn:x-nmos:cap:format:frame_width": {
+            "enum": [
+              1920
+            ]
+          },
+          "urn:x-nmos:cap:format:grain_rate": {
+            "enum": [
+              {
+                "denominator": 1001,
+                "numerator": 24000
+              },
+              {
+                "denominator": 1,
+                "numerator": 24
+              },
+              {
+                "denominator": 1,
+                "numerator": 25
+              },
+              {
+                "denominator": 1001,
+                "numerator": 30000
+              },
+              {
+                "denominator": 1,
+                "numerator": 30
+              }
+            ]
+          },
+          "urn:x-nmos:cap:format:interlace_mode": {
+            "enum": [
+              "interlaced_psf"
+            ]
+          },
+          "urn:x-nmos:cap:format:transfer_characteristic": {
+            "enum": [
+              "SDR",
+              "HLG",
+              "PQ"
+            ]
+          },
+          "urn:x-nmos:cap:meta:label": "1080PsF"
+        },
+        {
+          "urn:x-nmos:cap:format:color_sampling": {
+            "enum": [
+              "YCbCr-4:2:2"
+            ]
+          },
+          "urn:x-nmos:cap:format:colorspace": {
+            "enum": [
+              "BT709",
+              "BT2020",
+              "BT2100"
+            ]
+          },
+          "urn:x-nmos:cap:format:component_depth": {
+            "enum": [
+              10
+            ]
+          },
+          "urn:x-nmos:cap:format:frame_height": {
+            "enum": [
+              1080
+            ]
+          },
+          "urn:x-nmos:cap:format:frame_width": {
+            "enum": [
+              1920
+            ]
+          },
+          "urn:x-nmos:cap:format:grain_rate": {
+            "enum": [
+              {
+                "denominator": 1,
+                "numerator": 25
+              },
+              {
+                "denominator": 1001,
+                "numerator": 30000
+              },
+              {
+                "denominator": 1,
+                "numerator": 30
+              }
+            ]
+          },
+          "urn:x-nmos:cap:format:interlace_mode": {
+            "enum": [
+              "interlaced_tff"
+            ]
+          },
+          "urn:x-nmos:cap:format:transfer_characteristic": {
+            "enum": [
+              "SDR",
+              "HLG",
+              "PQ"
+            ]
+          },
+          "urn:x-nmos:cap:meta:label": "1080i"
+        },
+        {
+          "urn:x-nmos:cap:format:color_sampling": {
+            "enum": [
+              "YCbCr-4:2:2"
+            ]
+          },
+          "urn:x-nmos:cap:format:colorspace": {
+            "enum": [
+              "BT709",
+              "BT2020",
+              "BT2100"
+            ]
+          },
+          "urn:x-nmos:cap:format:component_depth": {
+            "enum": [
+              10
+            ]
+          },
+          "urn:x-nmos:cap:format:frame_height": {
+            "enum": [
+              720
+            ]
+          },
+          "urn:x-nmos:cap:format:frame_width": {
+            "enum": [
+              1280
+            ]
+          },
+          "urn:x-nmos:cap:format:grain_rate": {
+            "enum": [
+              {
+                "denominator": 1,
+                "numerator": 50
+              },
+              {
+                "denominator": 1001,
+                "numerator": 60000
+              },
+              {
+                "denominator": 1,
+                "numerator": 60
+              }
+            ]
+          },
+          "urn:x-nmos:cap:format:interlace_mode": {
+            "enum": [
+              "progressive"
+            ]
+          },
+          "urn:x-nmos:cap:format:transfer_characteristic": {
+            "enum": [
+              "SDR",
+              "HLG",
+              "PQ"
+            ]
+          },
+          "urn:x-nmos:cap:meta:label": "720p"
+        },
+        {
+          "urn:x-nmos:cap:format:color_sampling": {
+            "enum": [
+              "YCbCr-4:2:2"
+            ]
+          },
+          "urn:x-nmos:cap:format:colorspace": {
+            "enum": [
+              "BT709",
+              "BT2020",
+              "BT2100"
+            ]
+          },
+          "urn:x-nmos:cap:format:component_depth": {
+            "enum": [
+              10
+            ]
+          },
+          "urn:x-nmos:cap:format:frame_height": {
+            "enum": [
+              1080
+            ]
+          },
+          "urn:x-nmos:cap:format:frame_width": {
+            "enum": [
+              1920
+            ]
+          },
+          "urn:x-nmos:cap:format:grain_rate": {
+            "enum": [
+              {
+                "denominator": 1001,
+                "numerator": 24000
+              },
+              {
+                "denominator": 1,
+                "numerator": 24
+              },
+              {
+                "denominator": 1,
+                "numerator": 25
+              },
+              {
+                "denominator": 1001,
+                "numerator": 30000
+              },
+              {
+                "denominator": 1,
+                "numerator": 30
+              },
+              {
+                "denominator": 1001,
+                "numerator": 48000
+              },
+              {
+                "denominator": 1,
+                "numerator": 48
+              },
+              {
+                "denominator": 1,
+                "numerator": 50
+              },
+              {
+                "denominator": 1001,
+                "numerator": 60000
+              },
+              {
+                "denominator": 1,
+                "numerator": 60
+              }
+            ]
+          },
+          "urn:x-nmos:cap:format:interlace_mode": {
+            "enum": [
+              "progressive"
+            ]
+          },
+          "urn:x-nmos:cap:format:transfer_characteristic": {
+            "enum": [
+              "SDR",
+              "HLG",
+              "PQ"
+            ]
+          },
+          "urn:x-nmos:cap:meta:label": "1080p"
+        },
+        {
+          "urn:x-nmos:cap:format:color_sampling": {
+            "enum": [
+              "YCbCr-4:2:2"
+            ]
+          },
+          "urn:x-nmos:cap:format:colorspace": {
+            "enum": [
+              "BT601"
+            ]
+          },
+          "urn:x-nmos:cap:format:component_depth": {
+            "enum": [
+              10
+            ]
+          },
+          "urn:x-nmos:cap:format:frame_height": {
+            "enum": [
+              576
+            ]
+          },
+          "urn:x-nmos:cap:format:frame_width": {
+            "enum": [
+              720
+            ]
+          },
+          "urn:x-nmos:cap:format:grain_rate": {
+            "enum": [
+              {
+                "denominator": 1,
+                "numerator": 25
+              }
+            ]
+          },
+          "urn:x-nmos:cap:format:interlace_mode": {
+            "enum": [
+              "interlaced_tff"
+            ]
+          },
+          "urn:x-nmos:cap:format:transfer_characteristic": {
+            "enum": [
+              "SDR"
+            ]
+          },
+          "urn:x-nmos:cap:meta:label": "PAL"
+        },
+        {
+          "urn:x-nmos:cap:format:color_sampling": {
+            "enum": [
+              "YCbCr-4:2:2"
+            ]
+          },
+          "urn:x-nmos:cap:format:colorspace": {
+            "enum": [
+              "BT601"
+            ]
+          },
+          "urn:x-nmos:cap:format:component_depth": {
+            "enum": [
+              10
+            ]
+          },
+          "urn:x-nmos:cap:format:frame_height": {
+            "enum": [
+              480,
+              486
+            ]
+          },
+          "urn:x-nmos:cap:format:frame_width": {
+            "enum": [
+              720
+            ]
+          },
+          "urn:x-nmos:cap:format:grain_rate": {
+            "enum": [
+              {
+                "denominator": 1001,
+                "numerator": 30000
+              }
+            ]
+          },
+          "urn:x-nmos:cap:format:interlace_mode": {
+            "enum": [
+              "interlaced_bff"
+            ]
+          },
+          "urn:x-nmos:cap:format:transfer_characteristic": {
+            "enum": [
+              "SDR"
+            ]
+          },
+          "urn:x-nmos:cap:meta:label": "NTSC"
+        }
+      ],
+      "media_types": [
+        "video/raw"
+      ],
+      "version": "0:0"
+    },
+    "description": "SDI 3",
+    "device_id": "36aacc54-6de9-5e8b-8ef2-db31360fdec9",
+    "format": "urn:x-nmos:format:video",
+    "id": "fb1917be-0987-5a42-aa05-67b7dee9c21f",
+    "interface_bindings": [
+      "10GbE"
+    ],
+    "label": "SDI 3",
+    "subscription": {
+      "active": false,
+      "sender_id": null
+    },
+    "tags": {
+      "urn:blackmagic-design:sendreceive:index": [
+        "3/3"
+      ],
+      "urn:x-nmos:tag:grouphint/v1.0": [
+        "Receive2:Video:device"
+      ]
+    },
+    "transport": "urn:x-nmos:transport:rtp.mcast",
+    "version": "60:734843980"
+  },
+  {
+    "caps": {
+      "constraint_sets": [
+        {
+          "urn:x-nmos:cap:format:color_sampling": {
+            "enum": [
+              "YCbCr-4:2:2"
+            ]
+          },
+          "urn:x-nmos:cap:format:colorspace": {
+            "enum": [
+              "BT709",
+              "BT2020",
+              "BT2100"
+            ]
+          },
+          "urn:x-nmos:cap:format:component_depth": {
+            "enum": [
+              10
+            ]
+          },
+          "urn:x-nmos:cap:format:frame_height": {
+            "enum": [
+              1080
+            ]
+          },
+          "urn:x-nmos:cap:format:frame_width": {
+            "enum": [
+              1920
+            ]
+          },
+          "urn:x-nmos:cap:format:grain_rate": {
+            "enum": [
+              {
+                "denominator": 1001,
+                "numerator": 24000
+              },
+              {
+                "denominator": 1,
+                "numerator": 24
+              },
+              {
+                "denominator": 1,
+                "numerator": 25
+              },
+              {
+                "denominator": 1001,
+                "numerator": 30000
+              },
+              {
+                "denominator": 1,
+                "numerator": 30
+              }
+            ]
+          },
+          "urn:x-nmos:cap:format:interlace_mode": {
+            "enum": [
+              "interlaced_psf"
+            ]
+          },
+          "urn:x-nmos:cap:format:transfer_characteristic": {
+            "enum": [
+              "SDR",
+              "HLG",
+              "PQ"
+            ]
+          },
+          "urn:x-nmos:cap:meta:label": "1080PsF"
+        },
+        {
+          "urn:x-nmos:cap:format:color_sampling": {
+            "enum": [
+              "YCbCr-4:2:2"
+            ]
+          },
+          "urn:x-nmos:cap:format:colorspace": {
+            "enum": [
+              "BT709",
+              "BT2020",
+              "BT2100"
+            ]
+          },
+          "urn:x-nmos:cap:format:component_depth": {
+            "enum": [
+              10
+            ]
+          },
+          "urn:x-nmos:cap:format:frame_height": {
+            "enum": [
+              1080
+            ]
+          },
+          "urn:x-nmos:cap:format:frame_width": {
+            "enum": [
+              1920
+            ]
+          },
+          "urn:x-nmos:cap:format:grain_rate": {
+            "enum": [
+              {
+                "denominator": 1,
+                "numerator": 25
+              },
+              {
+                "denominator": 1001,
+                "numerator": 30000
+              },
+              {
+                "denominator": 1,
+                "numerator": 30
+              }
+            ]
+          },
+          "urn:x-nmos:cap:format:interlace_mode": {
+            "enum": [
+              "interlaced_tff"
+            ]
+          },
+          "urn:x-nmos:cap:format:transfer_characteristic": {
+            "enum": [
+              "SDR",
+              "HLG",
+              "PQ"
+            ]
+          },
+          "urn:x-nmos:cap:meta:label": "1080i"
+        },
+        {
+          "urn:x-nmos:cap:format:color_sampling": {
+            "enum": [
+              "YCbCr-4:2:2"
+            ]
+          },
+          "urn:x-nmos:cap:format:colorspace": {
+            "enum": [
+              "BT709",
+              "BT2020",
+              "BT2100"
+            ]
+          },
+          "urn:x-nmos:cap:format:component_depth": {
+            "enum": [
+              10
+            ]
+          },
+          "urn:x-nmos:cap:format:frame_height": {
+            "enum": [
+              720
+            ]
+          },
+          "urn:x-nmos:cap:format:frame_width": {
+            "enum": [
+              1280
+            ]
+          },
+          "urn:x-nmos:cap:format:grain_rate": {
+            "enum": [
+              {
+                "denominator": 1,
+                "numerator": 50
+              },
+              {
+                "denominator": 1001,
+                "numerator": 60000
+              },
+              {
+                "denominator": 1,
+                "numerator": 60
+              }
+            ]
+          },
+          "urn:x-nmos:cap:format:interlace_mode": {
+            "enum": [
+              "progressive"
+            ]
+          },
+          "urn:x-nmos:cap:format:transfer_characteristic": {
+            "enum": [
+              "SDR",
+              "HLG",
+              "PQ"
+            ]
+          },
+          "urn:x-nmos:cap:meta:label": "720p"
+        },
+        {
+          "urn:x-nmos:cap:format:color_sampling": {
+            "enum": [
+              "YCbCr-4:2:2"
+            ]
+          },
+          "urn:x-nmos:cap:format:colorspace": {
+            "enum": [
+              "BT709",
+              "BT2020",
+              "BT2100"
+            ]
+          },
+          "urn:x-nmos:cap:format:component_depth": {
+            "enum": [
+              10
+            ]
+          },
+          "urn:x-nmos:cap:format:frame_height": {
+            "enum": [
+              1080
+            ]
+          },
+          "urn:x-nmos:cap:format:frame_width": {
+            "enum": [
+              1920
+            ]
+          },
+          "urn:x-nmos:cap:format:grain_rate": {
+            "enum": [
+              {
+                "denominator": 1001,
+                "numerator": 24000
+              },
+              {
+                "denominator": 1,
+                "numerator": 24
+              },
+              {
+                "denominator": 1,
+                "numerator": 25
+              },
+              {
+                "denominator": 1001,
+                "numerator": 30000
+              },
+              {
+                "denominator": 1,
+                "numerator": 30
+              },
+              {
+                "denominator": 1001,
+                "numerator": 48000
+              },
+              {
+                "denominator": 1,
+                "numerator": 48
+              },
+              {
+                "denominator": 1,
+                "numerator": 50
+              },
+              {
+                "denominator": 1001,
+                "numerator": 60000
+              },
+              {
+                "denominator": 1,
+                "numerator": 60
+              }
+            ]
+          },
+          "urn:x-nmos:cap:format:interlace_mode": {
+            "enum": [
+              "progressive"
+            ]
+          },
+          "urn:x-nmos:cap:format:transfer_characteristic": {
+            "enum": [
+              "SDR",
+              "HLG",
+              "PQ"
+            ]
+          },
+          "urn:x-nmos:cap:meta:label": "1080p"
+        },
+        {
+          "urn:x-nmos:cap:format:color_sampling": {
+            "enum": [
+              "YCbCr-4:2:2"
+            ]
+          },
+          "urn:x-nmos:cap:format:colorspace": {
+            "enum": [
+              "BT601"
+            ]
+          },
+          "urn:x-nmos:cap:format:component_depth": {
+            "enum": [
+              10
+            ]
+          },
+          "urn:x-nmos:cap:format:frame_height": {
+            "enum": [
+              576
+            ]
+          },
+          "urn:x-nmos:cap:format:frame_width": {
+            "enum": [
+              720
+            ]
+          },
+          "urn:x-nmos:cap:format:grain_rate": {
+            "enum": [
+              {
+                "denominator": 1,
+                "numerator": 25
+              }
+            ]
+          },
+          "urn:x-nmos:cap:format:interlace_mode": {
+            "enum": [
+              "interlaced_tff"
+            ]
+          },
+          "urn:x-nmos:cap:format:transfer_characteristic": {
+            "enum": [
+              "SDR"
+            ]
+          },
+          "urn:x-nmos:cap:meta:label": "PAL"
+        },
+        {
+          "urn:x-nmos:cap:format:color_sampling": {
+            "enum": [
+              "YCbCr-4:2:2"
+            ]
+          },
+          "urn:x-nmos:cap:format:colorspace": {
+            "enum": [
+              "BT601"
+            ]
+          },
+          "urn:x-nmos:cap:format:component_depth": {
+            "enum": [
+              10
+            ]
+          },
+          "urn:x-nmos:cap:format:frame_height": {
+            "enum": [
+              480,
+              486
+            ]
+          },
+          "urn:x-nmos:cap:format:frame_width": {
+            "enum": [
+              720
+            ]
+          },
+          "urn:x-nmos:cap:format:grain_rate": {
+            "enum": [
+              {
+                "denominator": 1001,
+                "numerator": 30000
+              }
+            ]
+          },
+          "urn:x-nmos:cap:format:interlace_mode": {
+            "enum": [
+              "interlaced_bff"
+            ]
+          },
+          "urn:x-nmos:cap:format:transfer_characteristic": {
+            "enum": [
+              "SDR"
+            ]
+          },
+          "urn:x-nmos:cap:meta:label": "NTSC"
+        }
+      ],
+      "media_types": [
+        "video/raw"
+      ],
+      "version": "0:0"
+    },
+    "description": "SDI 2",
+    "device_id": "5ce7b87c-8d2d-55ec-9207-5bd1a348c030",
+    "format": "urn:x-nmos:format:video",
+    "id": "9e3f5bb1-2aa9-53a5-8367-9236228c3839",
+    "interface_bindings": [
+      "10GbE"
+    ],
+    "label": "SDI 2",
+    "subscription": {
+      "active": false,
+      "sender_id": null
+    },
+    "tags": {
+      "urn:blackmagic-design:sendreceive:index": [
+        "2/3"
+      ],
+      "urn:x-nmos:tag:grouphint/v1.0": [
+        "Receive1:Video:device"
+      ]
+    },
+    "transport": "urn:x-nmos:transport:rtp.mcast",
+    "version": "60:734927980"
+  },
+  {
+    "caps": {
+      "constraint_sets": [
+        {
+          "urn:x-nmos:cap:format:channel_count": {
+            "maximum": 64,
+            "minimum": 1
+          },
+          "urn:x-nmos:cap:format:sample_depth": {
+            "enum": [
+              16,
+              24
+            ]
+          },
+          "urn:x-nmos:cap:format:sample_rate": {
+            "enum": [
+              {
+                "denominator": 1,
+                "numerator": 48000
+              }
+            ]
+          },
+          "urn:x-nmos:cap:transport:packet_time": {
+            "enum": [
+              0.125
+            ]
+          }
+        },
+        {
+          "urn:x-nmos:cap:format:channel_count": {
+            "maximum": 64,
+            "minimum": 1
+          },
+          "urn:x-nmos:cap:format:sample_depth": {
+            "enum": [
+              16,
+              24
+            ]
+          },
+          "urn:x-nmos:cap:format:sample_rate": {
+            "enum": [
+              {
+                "denominator": 1,
+                "numerator": 48000
+              }
+            ]
+          },
+          "urn:x-nmos:cap:meta:preference": -1,
+          "urn:x-nmos:cap:transport:packet_time": {
+            "enum": [
+              1.0
+            ]
+          }
+        }
+      ],
+      "media_types": [
+        "audio/L24"
+      ],
+      "version": "0:0"
+    },
+    "description": "SDI 2/Audio",
+    "device_id": "5ce7b87c-8d2d-55ec-9207-5bd1a348c030",
+    "format": "urn:x-nmos:format:audio",
+    "id": "0e701573-c12a-5c24-8e61-65dc1c39040c",
+    "interface_bindings": [
+      "10GbE"
+    ],
+    "label": "SDI 2/Audio",
+    "subscription": {
+      "active": false,
+      "sender_id": null
+    },
+    "tags": {
+      "urn:blackmagic-design:sendreceive:index": [
+        "2/3"
+      ],
+      "urn:x-nmos:tag:grouphint/v1.0": [
+        "Receive1:Audio:device"
+      ]
+    },
+    "transport": "urn:x-nmos:transport:rtp.mcast",
+    "version": "60:734787980"
+  }
+]

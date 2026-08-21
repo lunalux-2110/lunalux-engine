@@ -70,6 +70,20 @@ pub enum NmosError {
     #[error("this device has no video outputs at all")]
     NoVideoSenders,
 
+    /// No receiver on the device carries that name.
+    #[error("this device has no video input called \"{name}\"")]
+    NoSuchReceiver {
+        /// The channel name asked for, e.g. `SDI 1`.
+        name: String,
+        /// The video inputs it does have, in the device's own words.
+        available: Vec<String>,
+    },
+
+    /// The device has no video receivers at all — it answered IS-04, but
+    /// nothing on it decodes video from the network.
+    #[error("this device has no video inputs at all")]
+    NoVideoReceivers,
+
     /// The sender exists but the device will not describe its stream —
     /// with this hardware that means nothing is plugged into that input.
     #[error("\"{name}\" is not describing a video stream")]
@@ -133,6 +147,23 @@ impl NmosError {
                  starting up."
                     .to_string()
             }
+            NmosError::NoSuchReceiver { available, .. } => {
+                if available.is_empty() {
+                    "This device is showing no video inputs at all — check that it is the \
+                     device you meant."
+                        .to_string()
+                } else {
+                    format!(
+                        "Pick one of the inputs this device does have: {}.",
+                        available.join(", ")
+                    )
+                }
+            }
+            NmosError::NoVideoReceivers => {
+                "Check that this is the video device you meant, and that it has finished \
+                 starting up."
+                    .to_string()
+            }
             NmosError::NoTransportFile { name, .. } => format!(
                 "Plug a video source into the {name} input and switch it on — the device \
                  only describes a stream once it has a signal to send."
@@ -168,6 +199,10 @@ impl NmosError {
                 format!("device offers: [{}]", available.join(", "))
             }
             NmosError::NoVideoSenders => String::new(),
+            NmosError::NoSuchReceiver { available, .. } => {
+                format!("device offers: [{}]", available.join(", "))
+            }
+            NmosError::NoVideoReceivers => String::new(),
             NmosError::NoTransportFile { detail, .. }
             | NmosError::BadTransportFile { detail, .. } => detail.clone(),
         }
@@ -224,6 +259,11 @@ mod tests {
                 available: vec!["SDI 1".into()],
             },
             NmosError::NoVideoSenders,
+            NmosError::NoSuchReceiver {
+                name: "SDI 9".into(),
+                available: vec!["SDI 1".into()],
+            },
+            NmosError::NoVideoReceivers,
             NmosError::NoTransportFile {
                 name: "SDI 2".into(),
                 detail: "no m=video".into(),
@@ -254,6 +294,19 @@ mod tests {
         assert_eq!(
             error.to_string(),
             "this device has no video output called \"SDI 4\""
+        );
+        assert!(error.what_to_do().contains("SDI 1, SDI 2"));
+    }
+
+    #[test]
+    fn no_such_receiver_lists_what_the_device_does_have() {
+        let error = NmosError::NoSuchReceiver {
+            name: "SDI 4".into(),
+            available: vec!["SDI 1".into(), "SDI 2".into()],
+        };
+        assert_eq!(
+            error.to_string(),
+            "this device has no video input called \"SDI 4\""
         );
         assert!(error.what_to_do().contains("SDI 1, SDI 2"));
     }

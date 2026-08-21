@@ -10,6 +10,25 @@ use std::fmt;
 
 use lunalux_sdp::model::{MediaType, Rational, StreamDescription};
 
+/// The video media section's multicast group and port, read the same way
+/// for a sender's transport file and for what a controller hands a
+/// receiver. `None` when the description has no video in it.
+pub(crate) fn video_destination(parsed: &StreamDescription) -> Option<Destination> {
+    let media = parsed
+        .media
+        .iter()
+        .find(|m| m.media_type == MediaType::Video)?;
+    let address = media
+        .connection
+        .as_ref()
+        .or(parsed.connection.as_ref())
+        .map(|c| c.address.clone())?;
+    Some(Destination {
+        ip: address,
+        port: media.port,
+    })
+}
+
 /// Which essence a sender carries, decided from its description.
 ///
 /// The Blackmagic converter names its nine senders `SDI 1`, `SDI 1/Audio`,
@@ -104,6 +123,50 @@ pub struct ConnectionState {
     pub destination: Option<Destination>,
 }
 
+/// One receiver as IS-04 lists it.
+///
+/// On the bench converter a receiver shares its physical channel's name
+/// with the matching sender (`"SDI 1"` is both an input the box can send
+/// from and an output it can decode a stream onto) — [`Essence`] and the
+/// description/label split are exactly [`Sender`]'s.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Receiver {
+    /// IS-04 receiver id (a UUID) — used in every IS-05 receiver path,
+    /// never shown to an operator.
+    pub id: String,
+    /// The device's own name for the channel, e.g. `SDI 1`.
+    pub description: String,
+    /// The device's label, when it differs from the description.
+    pub label: String,
+    pub essence: Essence,
+}
+
+impl Receiver {
+    /// The name to put in front of a person: the description if the device
+    /// gave one, else its label, else something that at least is not empty.
+    pub fn display_name(&self) -> &str {
+        if !self.description.is_empty() {
+            &self.description
+        } else if !self.label.is_empty() {
+            &self.label
+        } else {
+            "unnamed input"
+        }
+    }
+}
+
+/// A receiver's IS-05 connection state (`active` or `staged`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReceiverState {
+    /// Is this receiver decoding onto its SDI output? The device's
+    /// `master_enable`.
+    pub enabled: bool,
+    /// The multicast group and port it is listening to, when the device has
+    /// resolved one. `staged` may answer `"auto"`/`null` for a leg it has
+    /// not resolved yet, which is why this is optional rather than assumed.
+    pub listening_to: Option<Destination>,
+}
+
 /// The video a sender says it is sending, read from its transport file.
 #[derive(Debug, Clone, PartialEq)]
 pub struct StreamFormat {
@@ -180,20 +243,12 @@ impl StreamFormat {
             .iter()
             .find(|m| m.media_type == MediaType::Video)?;
         let fmtp = media.video_format.as_ref()?;
-        let address = media
-            .connection
-            .as_ref()
-            .or(parsed.connection.as_ref())
-            .map(|c| c.address.clone());
         Some(Self {
             width: fmtp.width,
             height: fmtp.height,
             frame_rate: fmtp.exactframerate,
             interlaced: fmtp.interlace,
-            destination: address.map(|ip| Destination {
-                ip,
-                port: media.port,
-            }),
+            destination: video_destination(parsed),
             sdp: sdp_text.to_string(),
         })
     }
@@ -293,5 +348,16 @@ mod tests {
             essence: Essence::Video,
         };
         assert_eq!(sender.display_name(), "Output 1");
+    }
+
+    #[test]
+    fn a_receiver_falls_back_to_its_label_for_a_name() {
+        let receiver = Receiver {
+            id: "x".into(),
+            description: String::new(),
+            label: "Input 1".into(),
+            essence: Essence::Video,
+        };
+        assert_eq!(receiver.display_name(), "Input 1");
     }
 }

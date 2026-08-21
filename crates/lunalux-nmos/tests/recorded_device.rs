@@ -9,10 +9,19 @@
 use std::collections::HashMap;
 use std::sync::Mutex;
 
-use lunalux_nmos::{HttpResponse, HttpTransport, Method, NmosClient, NmosError, TransportError};
+use lunalux_nmos::{
+    HttpResponse, HttpTransport, Method, NmosClient, NmosError, StreamSource, TransportError,
+};
 
 const SDI1: &str = "709b6c4f-e935-5b71-a323-8f93ceb872c7";
 const SDI2: &str = "3f552504-c2ee-5647-9bbc-07749f2f0336";
+
+// Receiver ids, captured from the same bench device 2026-08-20 alongside
+// the sender fixtures above — this is a Blackmagic bidirectional 2110
+// converter, so every SDI channel is both a sender (SDI-in to network) and
+// a receiver (network to SDI-out).
+const RX_SDI1: &str = "15ca603c-a351-5d90-86c0-8d965fe6110b";
+const RX_SDI2: &str = "9e3f5bb1-2aa9-53a5-8367-9236228c3839";
 
 /// A transport that answers from recorded bodies and remembers what it was
 /// asked, so a test can assert on the request as well as the response.
@@ -64,6 +73,26 @@ impl Recorded {
         ok(
             format!("/x-nmos/connection/v1.1/single/senders/{SDI1}/staged"),
             include_str!("fixtures/bmd-converter/staged-sdi1.json"),
+        );
+        ok(
+            "/x-nmos/node/v1.3/receivers".into(),
+            include_str!("fixtures/bmd-converter/receivers.json"),
+        );
+        ok(
+            format!("/x-nmos/connection/v1.1/single/receivers/{RX_SDI1}/active"),
+            include_str!("fixtures/bmd-converter/receiver-active-sdi1.json"),
+        );
+        ok(
+            format!("/x-nmos/connection/v1.1/single/receivers/{RX_SDI1}/staged"),
+            include_str!("fixtures/bmd-converter/receiver-staged-sdi1.json"),
+        );
+        ok(
+            format!("/x-nmos/connection/v1.1/single/receivers/{RX_SDI2}/active"),
+            include_str!("fixtures/bmd-converter/receiver-active-sdi2.json"),
+        );
+        ok(
+            format!("/x-nmos/connection/v1.1/single/receivers/{RX_SDI2}/staged"),
+            include_str!("fixtures/bmd-converter/receiver-staged-sdi2.json"),
         );
         Self {
             responses,
@@ -233,6 +262,190 @@ fn turning_a_sender_on_and_off_always_carries_the_activation() {
         assert_eq!(body["master_enable"], serde_json::json!(on));
         assert_eq!(body["activation"]["mode"], "activate_immediate");
     }
+}
+
+#[test]
+fn the_video_receivers_are_the_three_sdi_channels() {
+    let device = NmosClient::with_transport(Recorded::device());
+
+    // Nine receivers, same three-channels-times-three-essences shape as
+    // the senders — this box is bidirectional.
+    assert_eq!(device.receivers().unwrap().len(), 9);
+
+    let video = device.video_receivers().unwrap();
+    let names: Vec<&str> = video.iter().map(|r| r.description.as_str()).collect();
+    assert_eq!(names, ["SDI 1", "SDI 2", "SDI 3"]);
+    assert_eq!(video[0].id, RX_SDI1);
+}
+
+#[test]
+fn a_receiver_is_found_by_the_name_a_person_would_type() {
+    let device = NmosClient::with_transport(Recorded::device());
+    assert_eq!(device.find_video_receiver("SDI 1").unwrap().id, RX_SDI1);
+    assert_eq!(device.find_video_receiver(" sdi 2 ").unwrap().id, RX_SDI2);
+}
+
+#[test]
+fn asking_for_a_receiver_the_device_lacks_says_which_it_has() {
+    let device = NmosClient::with_transport(Recorded::device());
+    let error = device.find_video_receiver("SDI 4").unwrap_err();
+    let NmosError::NoSuchReceiver { name, available } = &error else {
+        panic!("wrong error: {error:?}");
+    };
+    assert_eq!(name, "SDI 4");
+    assert_eq!(available, &["SDI 1", "SDI 2", "SDI 3"]);
+    assert!(error.what_to_do().contains("SDI 1, SDI 2, SDI 3"));
+}
+
+#[test]
+fn receiver_active_and_staged_read_as_idle_before_anything_patches_them() {
+    // On the bench at capture time neither receiver had been patched onto
+    // anything yet: master_enable false, no multicast group resolved.
+    let device = NmosClient::with_transport(Recorded::device());
+    let receiver = device.find_video_receiver("SDI 1").unwrap();
+
+    let active = device.receiver_active(&receiver).unwrap();
+    assert!(!active.enabled);
+    assert_eq!(active.listening_to, None);
+
+    let staged = device.receiver_staged(&receiver).unwrap();
+    assert!(!staged.enabled);
+    assert_eq!(staged.listening_to, None);
+}
+
+#[test]
+fn a_patched_receivers_active_document_reads_the_group_it_resolved() {
+    // Captured 2026-08-20 from the M4 milestone demo: SDI 1's receiver
+    // after `patch_receiver` pointed it at lunalux-pattern's stream. The
+    // box resolved its own transport_params from the transport_file this
+    // crate sent it — this is what that resolution reads back as.
+    let transport = Recorded::device().with(
+        &format!("/x-nmos/connection/v1.1/single/receivers/{RX_SDI1}/active"),
+        200,
+        include_str!("fixtures/bmd-converter/receiver-active-sdi1-patched.json"),
+    );
+    let device = NmosClient::with_transport(transport);
+    let receiver = device.find_video_receiver("SDI 1").unwrap();
+    let active = device.receiver_active(&receiver).unwrap();
+    assert!(active.enabled);
+    assert_eq!(active.listening_to.unwrap().to_string(), "239.20.20.1:6000");
+}
+
+#[test]
+fn patching_a_receiver_from_a_non_nmos_senders_own_sdp_always_carries_the_activation() {
+    // lunalux-pattern never registers with this box's IS-04, so its own SDP
+    // — not a StreamDescription borrowed from another sender — is what a
+    // controller actually has on hand at the bench.
+    let transport = Recorded::device();
+    let device = NmosClient::with_transport(&transport);
+    let receiver = device.find_video_receiver("SDI 1").unwrap();
+    let sdp = include_str!("fixtures/bmd-converter/transportfile-sdi1.sdp");
+
+    device
+        .patch_receiver(&receiver, StreamSource::Sdp(sdp), true)
+        .unwrap();
+
+    let (method, path, body) = transport
+        .requests()
+        .into_iter()
+        .find(|(m, _, _)| *m == Method::Patch)
+        .expect("a PATCH was sent");
+    assert_eq!(method, Method::Patch);
+    assert_eq!(
+        path,
+        format!("/x-nmos/connection/v1.1/single/receivers/{RX_SDI1}/staged")
+    );
+    let body: serde_json::Value = serde_json::from_str(&body.unwrap()).unwrap();
+    assert_eq!(body["master_enable"], true);
+    assert_eq!(body["sender_id"], serde_json::Value::Null);
+    assert_eq!(body["activation"]["mode"], "activate_immediate");
+    // The bench converter rejects a hand-built transport_params (see
+    // patch_receiver's doc comment) but accepts the SDP verbatim.
+    assert_eq!(body["transport_file"]["type"], "application/sdp");
+    assert_eq!(body["transport_file"]["data"], sdp);
+}
+
+#[test]
+fn patching_a_receiver_from_an_already_parsed_description_skips_the_reparse() {
+    let transport = Recorded::device();
+    let device = NmosClient::with_transport(&transport);
+    let receiver = device.find_video_receiver("SDI 2").unwrap();
+    let sdp = include_str!("fixtures/bmd-converter/transportfile-sdi2.sdp");
+    let parsed = lunalux_sdp::parse(sdp).unwrap();
+
+    device
+        .patch_receiver(
+            &receiver,
+            StreamSource::Description(&parsed.description),
+            true,
+        )
+        .unwrap();
+
+    let (_, _, body) = transport
+        .requests()
+        .into_iter()
+        .find(|(m, _, _)| *m == Method::Patch)
+        .expect("a PATCH was sent");
+    let body: serde_json::Value = serde_json::from_str(&body.unwrap()).unwrap();
+    let data = body["transport_file"]["data"].as_str().unwrap();
+    // Regenerated from the parsed description, not passed through — so this
+    // checks the group survived the round trip rather than byte equality.
+    assert!(data.contains("239.10.10.2"), "{data}");
+}
+
+#[test]
+fn a_stream_description_with_no_video_refuses_to_patch_a_receiver() {
+    let device = NmosClient::with_transport(Recorded::device());
+    let receiver = device.find_video_receiver("SDI 2").unwrap();
+    let audio_only = include_str!("../../lunalux-sdp/tests/fixtures/valid_audio_l24.sdp");
+    let error = device
+        .patch_receiver(&receiver, StreamSource::Sdp(audio_only), true)
+        .unwrap_err();
+    assert!(
+        matches!(error, NmosError::NoTransportFile { .. }),
+        "{error:?}"
+    );
+}
+
+#[test]
+fn disconnecting_a_receiver_always_carries_the_activation() {
+    // The disable-direction hardware quirk M2-HW-01 confirmed for senders
+    // applies here too: master_enable false alone is accepted and does
+    // nothing without the paired activate_immediate.
+    let transport = Recorded::device();
+    let device = NmosClient::with_transport(&transport);
+    let receiver = device.find_video_receiver("SDI 1").unwrap();
+    device.disconnect_receiver(&receiver).unwrap();
+
+    let (method, path, body) = transport
+        .requests()
+        .into_iter()
+        .find(|(m, _, _)| *m == Method::Patch)
+        .expect("a PATCH was sent");
+    assert_eq!(method, Method::Patch);
+    assert_eq!(
+        path,
+        format!("/x-nmos/connection/v1.1/single/receivers/{RX_SDI1}/staged")
+    );
+    let body: serde_json::Value = serde_json::from_str(&body.unwrap()).unwrap();
+    assert_eq!(body["master_enable"], false);
+    assert_eq!(body["activation"]["mode"], "activate_immediate");
+}
+
+#[test]
+fn a_receiver_that_has_gone_away_is_reported_as_a_missing_channel() {
+    let transport = Recorded::device().with(
+        &format!("/x-nmos/connection/v1.1/single/receivers/{RX_SDI1}/active"),
+        404,
+        include_str!("fixtures/bmd-converter/error-unknown-sender.json"),
+    );
+    let device = NmosClient::with_transport(transport);
+    let receiver = device.find_video_receiver("SDI 1").unwrap();
+    let error = device.receiver_active(&receiver).unwrap_err();
+    assert!(
+        matches!(error, NmosError::NoSuchReceiver { .. }),
+        "{error:?}"
+    );
 }
 
 #[test]
