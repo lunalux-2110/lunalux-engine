@@ -72,9 +72,16 @@ const PPS_1080P60: u64 = PACKETS_PER_FRAME as u64 * FPS as u64;
 /// The interface a BPF tap has to be named, and the one the senders pin to.
 const LOOPBACK: &str = "lo0";
 
-/// Base of the group range: 239.77.8.1, .2, .3 — administratively scoped,
+/// Base of the group range: 239.77.x.1, .2, .3 — administratively scoped,
 /// and nothing else on a developer's machine is using it.
-const GROUP_BASE: [u8; 4] = [239, 77, 8, 0];
+///
+/// The third octet is this process's id, not a constant, and that is not
+/// cosmetic: two of these harnesses running at once on fixed groups join
+/// and send to *each other's* streams (the receive sockets set
+/// `SO_REUSEPORT`, so nothing refuses the second bind). The result looks
+/// like catastrophic loss in both, which cost this session a contaminated
+/// measurement before the groups were made per-process.
+const GROUP_PREFIX: [u8; 2] = [239, 77];
 const PORT_BASE: u16 = 5004;
 
 /// Default run length. The project caps bench-length runs at 45 s; 20 s is
@@ -170,8 +177,11 @@ fn multicast_sender(interface: Ipv4Addr, group: SocketAddrV4) -> UdpSocket {
 }
 
 fn group(index: usize) -> SocketAddrV4 {
-    let mut octets = GROUP_BASE;
-    octets[3] = 1 + index as u8;
+    // The low byte of the pid: enough to separate concurrent harnesses,
+    // and 0 and 255 are avoided because neither is a comfortable octet to
+    // read in a capture.
+    let run = 1 + (std::process::id() % 254) as u8;
+    let octets = [GROUP_PREFIX[0], GROUP_PREFIX[1], run, 1 + index as u8];
     SocketAddrV4::new(Ipv4Addr::from(octets), PORT_BASE + 2 * index as u16)
 }
 
@@ -286,13 +296,24 @@ fn run_sender(socket: &UdpSocket, template: &[Vec<u8>], seconds: u64, offered: &
 // The report
 // ---------------------------------------------------------------------
 
+/// What one stream's consumer actually got.
+#[derive(Debug, Default, Clone, Copy)]
+struct Delivered {
+    seen: u64,
+    complete: u64,
+    damaged: u64,
+    /// Frames delivered as [`FrameIntegrity::Complete`] whose pixels are
+    /// *not* what the sender put in them — a frame reported whole with a
+    /// hole in it, which is the one outcome this project calls the
+    /// cardinal sin. Zero on any run that lost nothing.
+    complete_but_wrong: u64,
+}
+
 struct StreamReport {
     index: usize,
     group: SocketAddrV4,
     offered: u64,
-    frames_seen: u64,
-    frames_complete: u64,
-    frames_damaged: u64,
+    delivered: Delivered,
     thread_policy: Option<ThreadReservation>,
     stats: SessionStatsSnapshot,
     drain: DrainSnapshot,
@@ -351,6 +372,14 @@ impl MultiReport {
 
     fn damaged(&self) -> u64 {
         self.streams.iter().map(|s| s.stats.frames_damaged).sum()
+    }
+
+    /// Frames handed to a consumer as whole that were not.
+    fn complete_but_wrong(&self) -> u64 {
+        self.streams
+            .iter()
+            .map(|s| s.delivered.complete_but_wrong)
+            .sum()
     }
 }
 
@@ -429,14 +458,15 @@ impl fmt::Display for MultiReport {
             writeln!(
                 f,
                 "    frames  {} complete, {} damaged ({} at teardown), {} expected; \
-                 delivered {} ({} complete, {} damaged)",
+                 delivered {} ({} complete, {} damaged, {} complete-but-wrong)",
                 st.frames_completed,
                 st.frames_damaged,
                 st.frames_damaged_at_teardown,
                 s.expected_frames(),
-                s.frames_seen,
-                s.frames_complete,
-                s.frames_damaged
+                s.delivered.seen,
+                s.delivered.complete,
+                s.delivered.damaged,
+                s.delivered.complete_but_wrong
             )?;
             writeln!(
                 f,
@@ -456,7 +486,12 @@ impl fmt::Display for MultiReport {
                 }
             )?;
         }
-        write!(f, "damaged frames, all streams: {}", self.damaged())
+        write!(
+            f,
+            "damaged frames, all streams: {} (and {} delivered complete-but-wrong)",
+            self.damaged(),
+            self.complete_but_wrong()
+        )
     }
 }
 
@@ -599,32 +634,36 @@ fn run_multistream_with_idle_taps(
             let consumer_stop = Arc::clone(&stop);
             let frames = receiver.into_frames();
             thread::spawn(move || {
-                let mut seen = 0u64;
-                let mut complete = 0u64;
-                let mut damaged = 0u64;
+                let mut delivered = Delivered::default();
                 while !consumer_stop.load(Ordering::Relaxed) {
                     let Some(frame) = frames.recv_timeout(Duration::from_millis(20)) else {
                         continue;
                     };
-                    seen += 1;
+                    delivered.seen += 1;
                     match frame.integrity {
                         FrameIntegrity::Complete => {
-                            complete += 1;
+                            delivered.complete += 1;
+                            // Counted, not asserted here. A panic on this
+                            // thread aborts the run and takes the whole
+                            // report with it — and the report is the point
+                            // of the diagnostic arms, which deliberately
+                            // run at loss rates where a frame wrongly
+                            // called complete is expected (see
+                            // SESSION-NOTES on the boundary-gap
+                            // misattribution in st2110-core). The
+                            // acceptance test asserts on the count.
                             let len = frame.data.len();
-                            for offset in [0, 1, len / 3, len / 2, len - 2, len - 1] {
-                                assert_eq!(
-                                    frame.data[offset],
-                                    expected_byte(index, offset),
-                                    "stream {index} frame {} byte {offset} is wrong: pixels \
-                                     landed in the wrong place, or in the wrong stream",
-                                    frame.index
-                                );
+                            let wrong = [0, 1, len / 3, len / 2, len - 2, len - 1]
+                                .into_iter()
+                                .any(|offset| frame.data[offset] != expected_byte(index, offset));
+                            if wrong {
+                                delivered.complete_but_wrong += 1;
                             }
                         }
-                        FrameIntegrity::Damaged { .. } => damaged += 1,
+                        FrameIntegrity::Damaged { .. } => delivered.damaged += 1,
                     }
                 }
-                (seen, complete, damaged)
+                delivered
             })
         })
         .collect();
@@ -670,14 +709,11 @@ fn run_multistream_with_idle_taps(
                 .find(|(sid, _)| *sid == id)
                 .map(|(_, snapshot)| *snapshot)
                 .expect("every session reports");
-            let (frames_seen, frames_complete, frames_damaged) = delivered[index];
             StreamReport {
                 index,
                 group: group(index),
                 offered: offered[index].load(Ordering::Relaxed),
-                frames_seen,
-                frames_complete,
-                frames_damaged,
+                delivered: delivered[index],
                 thread_policy,
                 stats,
                 drain: handle.drain(),
@@ -810,6 +846,10 @@ fn assert_nothing_was_lost(report: &MultiReport) {
         assert_eq!(
             st.frames_dropped_no_buffer, 0,
             "stream {index}: the frame pool ran dry:\n{report}"
+        );
+        assert_eq!(
+            s.delivered.complete_but_wrong, 0,
+            "stream {index}: a frame was delivered as whole and was not:\n{report}"
         );
 
         // The final frame is still in flight when the sender stops, and

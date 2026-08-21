@@ -167,9 +167,20 @@ pub struct RxConfig {
     pub queue_capacity: usize,
     /// Which backend to use. See [`ReceivePathPreference`].
     pub path: ReceivePathPreference,
-    /// Kernel buffer to request per BPF tap. Darwin clamps this to
-    /// `debug.bpf_maxbufsize` (512 KiB out of the box) without failing, so
-    /// asking for more is harmless and gets whatever the host allows.
+    /// Kernel buffer to request **per flow** on a BPF tap.
+    ///
+    /// Per flow, not per tap, because a tap carries every flow configured
+    /// on its interface (M2-09) and M4-08 made that the normal case: one
+    /// tap serving three 1080p60 streams sees three times the bytes, and
+    /// a buffer sized for one would hold a third of the slack. The tap
+    /// multiplies this by the flows it was given and asks for the total.
+    ///
+    /// Darwin clamps the request to `debug.bpf_maxbufsize` (512 KiB out
+    /// of the box) without failing, and [`RxReceiver::receive_path_note`]
+    /// reports what was actually granted — so asking for more is harmless
+    /// today and becomes real the moment an operator raises that sysctl,
+    /// whose own ceiling (`debug.bpf_bufsize_cap`) is 32 MiB. At 1080p60
+    /// the default 512 KiB is ~1.6 ms of one flow and ~0.5 ms of three.
     pub bpf_buffer_bytes: usize,
     /// Verify the UDP checksum of every datagram on the BPF path.
     ///
@@ -221,7 +232,7 @@ impl RxConfig {
         self
     }
 
-    /// Request a different per-tap BPF kernel buffer.
+    /// Request a different per-flow BPF kernel buffer.
     pub fn with_bpf_buffer_bytes(mut self, bytes: usize) -> Self {
         self.bpf_buffer_bytes = bytes;
         self
@@ -1781,12 +1792,12 @@ impl BpfBackend {
         let snaplen = pool.buffer_bytes() + BPF_HEADER_HEADROOM;
         let mut taps = Vec::with_capacity(interfaces.len());
         for (interface, flows) in interfaces.iter().zip(&filters) {
-            taps.push(BpfTap::open(
-                interface,
-                flows,
-                config.bpf_buffer_bytes,
-                snaplen,
-            )?);
+            // `bpf_buffer_bytes` is per *flow*: this tap carries all of
+            // them, so its buffer has to cover all of them. Darwin clamps
+            // and reports back, so over-asking costs nothing and the note
+            // records what was granted.
+            let want = config.bpf_buffer_bytes.saturating_mul(flows.len());
+            taps.push(BpfTap::open(interface, flows, want, snaplen)?);
         }
 
         // Take over the memberships *before* the caller drops the bound

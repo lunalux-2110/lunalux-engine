@@ -451,6 +451,9 @@ impl Engine {
             .expect("configs is not empty");
 
         let pool = BufferPool::new(pool_buffers, buffer_bytes)?;
+        // The BPF kernel buffer scales itself with the flows on the tap —
+        // see `RxConfig::bpf_buffer_bytes`, which is per flow rather than
+        // per tap for exactly this reason.
         let (rx_thread, flows) = spawn_rx_flows(
             sockets,
             pool,
