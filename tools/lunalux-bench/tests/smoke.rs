@@ -61,7 +61,7 @@ fn the_whole_tool_runs_a_test_and_writes_its_evidence() {
     // The page's own first three requests.
     let catalog = get(&page, "/api/catalog").unwrap();
     let tests = catalog["tests"].as_array().unwrap();
-    assert_eq!(tests.len(), 4, "the catalog lists every test");
+    assert_eq!(tests.len(), 6, "the catalog lists every test");
     assert_eq!(tests[0]["id"], "format-loss");
 
     let index = get_text(&page, "/").unwrap();

@@ -1,0 +1,631 @@
+//! Watch and the visual check, with no GPU and no window — the plumbing
+//! `run.rs` and `watch.rs` share with a real `viewer-dev`, driven through a
+//! fake [`lunalux_bench::watch::ViewerLauncher`] instead.
+//!
+//! This is the "headless CI coverage" M4-04 asks for: the spawn/reap/
+//! snapshot lifecycle proven end to end — over the same HTTP API the page
+//! uses — without a wgpu adapter or a display, which CI has neither of.
+
+use std::io::{Read, Write};
+use std::net::{SocketAddr, TcpListener, TcpStream, UdpSocket};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use serde_json::Value;
+use st2110_core::{rtp, srd};
+
+use lunalux_bench::watch::{ProcessState, ViewerArgs, ViewerLauncher, ViewerProcess};
+
+/// Stands in for a real PNG: small, ASCII, and enough to prove the bytes
+/// that were written are the bytes that come back over `/api/history/snapshot`.
+const FAKE_SNAPSHOT: &[u8] = b"not a real png -- just a marker for the test";
+
+/// A launcher that never touches a process or a GPU: it records every spawn
+/// and, when asked, drops a fake snapshot where `viewer-dev --snapshot`
+/// would have written a real one.
+struct FakeLauncher {
+    spawned: Arc<AtomicUsize>,
+    sdp_paths: Arc<Mutex<Vec<PathBuf>>>,
+    writes_snapshot: bool,
+    fails: bool,
+}
+
+struct FakeProcess {
+    killed: bool,
+}
+
+impl ViewerProcess for FakeProcess {
+    fn poll(&mut self) -> ProcessState {
+        if self.killed {
+            ProcessState::Exited { code: Some(0) }
+        } else {
+            ProcessState::Running
+        }
+    }
+    fn kill(&mut self) {
+        self.killed = true;
+    }
+}
+
+impl ViewerLauncher for FakeLauncher {
+    fn spawn(
+        &self,
+        args: &ViewerArgs,
+        _on_progress: &dyn Fn(String),
+    ) -> Result<Box<dyn ViewerProcess>, String> {
+        if self.fails {
+            return Err("no wgpu adapter on this fake".to_string());
+        }
+        self.spawned.fetch_add(1, Ordering::Relaxed);
+        self.sdp_paths.lock().unwrap().push(args.sdp_path.clone());
+        if self.writes_snapshot {
+            let _ = std::fs::write(&args.snapshot_path, FAKE_SNAPSHOT);
+        }
+        Ok(Box::new(FakeProcess { killed: false }))
+    }
+}
+
+#[test]
+fn a_standalone_watch_goes_live_writes_a_snapshot_and_stops_cleanly() {
+    let device = SenderOnlyDevice::start();
+    let results = temp_dir("watch-lifecycle");
+    let spawned = Arc::new(AtomicUsize::new(0));
+    let sdp_paths = Arc::new(Mutex::new(Vec::new()));
+    let launcher = Arc::new(FakeLauncher {
+        spawned: Arc::clone(&spawned),
+        sdp_paths: Arc::clone(&sdp_paths),
+        writes_snapshot: true,
+        fails: false,
+    });
+
+    let app = lunalux_bench::app::App::new_with_viewer(
+        "127.0.0.1",
+        device.port,
+        "lo0",
+        results.clone(),
+        launcher,
+    );
+    let page = serve(&app);
+
+    // Not being watched yet: stopping it is a refusal, not a silent no-op.
+    let stopped_early = post(&page, "/api/watch/stop", r#"{"channel":"SDI 1"}"#).unwrap();
+    assert!(stopped_early["error"]
+        .as_str()
+        .unwrap()
+        .contains("not being watched"));
+
+    let started = post(&page, "/api/watch/start", r#"{"channel":"SDI 1"}"#).unwrap();
+    assert_eq!(started["ok"], Value::Bool(true));
+
+    // Starting it again while it is live is refused too — one viewer at a
+    // time per sender (M4-04).
+    let again = post(&page, "/api/watch/start", r#"{"channel":"SDI 1"}"#).unwrap();
+    assert!(again["error"]
+        .as_str()
+        .unwrap()
+        .contains("Already watching"));
+
+    let live = wait_until(Duration::from_secs(5), || {
+        let watch = get(&page, "/api/watch")?;
+        let channel = watch["channels"][0].clone();
+        (channel["phase"] == "live").then_some(channel)
+    })
+    .expect("the watch never went live");
+    assert_eq!(live["channel"], "SDI 1");
+
+    assert_eq!(
+        spawned.load(Ordering::Relaxed),
+        1,
+        "the viewer was spawned exactly once"
+    );
+    let sdp_path = sdp_paths.lock().unwrap()[0].clone();
+    let sdp_text = std::fs::read_to_string(&sdp_path).unwrap();
+    assert!(
+        sdp_text.contains("m=video"),
+        "the SDP handed to the viewer has no video in it"
+    );
+
+    post(&page, "/api/watch/stop", r#"{"channel":"SDI 1"}"#).unwrap();
+    let stopped = wait_until(Duration::from_secs(5), || {
+        let watch = get(&page, "/api/watch")?;
+        let channel = watch["channels"][0].clone();
+        channel["finished"]
+            .as_bool()
+            .unwrap_or(false)
+            .then_some(channel)
+    })
+    .expect("the watch never finished");
+    assert_eq!(stopped["phase"], "stopped");
+    let snapshot_url = stopped["snapshot_url"].as_str().expect("no snapshot url");
+
+    let bytes = get_bytes(&page, snapshot_url);
+    assert_eq!(
+        bytes, FAKE_SNAPSHOT,
+        "the browser did not get the bytes the viewer wrote"
+    );
+
+    device.stop();
+    let _ = std::fs::remove_dir_all(results);
+}
+
+#[test]
+fn watching_a_channel_that_does_not_exist_says_so_in_one_sentence() {
+    let device = SenderOnlyDevice::start();
+    let results = temp_dir("watch-no-such-channel");
+    let launcher = Arc::new(FakeLauncher {
+        spawned: Arc::new(AtomicUsize::new(0)),
+        sdp_paths: Arc::new(Mutex::new(Vec::new())),
+        writes_snapshot: false,
+        fails: false,
+    });
+    let app = lunalux_bench::app::App::new_with_viewer(
+        "127.0.0.1",
+        device.port,
+        "lo0",
+        results.clone(),
+        launcher,
+    );
+
+    app.start_watch("SDI 9").unwrap();
+    let failed = wait_until(Duration::from_secs(5), || {
+        let states = app.watch_states();
+        states.first().cloned().filter(|s| s.phase.is_finished())
+    })
+    .expect("the watch never finished");
+    assert_eq!(failed.phase.as_str(), "failed");
+    assert!(!failed.message.is_empty());
+    // Failure honesty (M2-08 house style, M4-04 reuses it): a sentence a
+    // person can act on, never a bare protocol name.
+    assert!(!failed.message.contains("NoSuchSender"));
+    assert!(failed.advice.is_some());
+
+    device.stop();
+    let _ = std::fs::remove_dir_all(results);
+}
+
+#[test]
+fn a_viewer_that_fails_to_open_does_not_fail_the_run() {
+    let device = LoopbackDevice::start();
+    let results = temp_dir("watch-viewer-fails");
+    let sending = Arc::new(AtomicBool::new(true));
+    let sender = spawn_sender(device.stream_port, Arc::clone(&sending));
+    let launcher = Arc::new(FakeLauncher {
+        spawned: Arc::new(AtomicUsize::new(0)),
+        sdp_paths: Arc::new(Mutex::new(Vec::new())),
+        writes_snapshot: false,
+        fails: true,
+    });
+    let app = lunalux_bench::app::App::new_with_viewer(
+        "127.0.0.1",
+        device.port,
+        "lo0",
+        results.clone(),
+        launcher,
+    );
+    let page = serve(&app);
+
+    let started = post(
+        &page,
+        "/api/run/start",
+        r#"{"test":"visual-check","channel":"SDI 1","seconds":3}"#,
+    )
+    .unwrap();
+    assert_eq!(started["ok"], Value::Bool(true));
+
+    let run = wait_until(Duration::from_secs(30), || {
+        let run = get(&page, "/api/run")?;
+        run["finished"].as_bool().unwrap_or(false).then_some(run)
+    })
+    .expect("the run never finished");
+
+    // The window could not open, but the loss measurement — the thing the
+    // operator actually asked "does this look right" alongside — still
+    // ran and answered honestly.
+    assert_eq!(run["phase"], "done", "{}", run["message"]);
+    assert_eq!(run["verdict"]["outcome"], "clean");
+    assert!(
+        run["log"].as_array().unwrap().iter().any(|line| line
+            .as_str()
+            .unwrap_or("")
+            .contains("Could not open a viewer window")),
+        "no explanation logged for the missing window: {:?}",
+        run["log"]
+    );
+    assert_eq!(
+        run["snapshot_url"],
+        Value::Null,
+        "no viewer ran, so there is nothing to show"
+    );
+
+    sending.store(false, Ordering::Relaxed);
+    let _ = sender.join();
+    device.stop();
+    let _ = std::fs::remove_dir_all(results);
+}
+
+#[test]
+fn a_visual_check_opens_a_viewer_and_the_snapshot_lands_in_the_run_and_history() {
+    let device = LoopbackDevice::start();
+    let results = temp_dir("watch-visual-check");
+    let sending = Arc::new(AtomicBool::new(true));
+    let sender = spawn_sender(device.stream_port, Arc::clone(&sending));
+    let spawned = Arc::new(AtomicUsize::new(0));
+    let launcher = Arc::new(FakeLauncher {
+        spawned: Arc::clone(&spawned),
+        sdp_paths: Arc::new(Mutex::new(Vec::new())),
+        writes_snapshot: true,
+        fails: false,
+    });
+    let app = lunalux_bench::app::App::new_with_viewer(
+        "127.0.0.1",
+        device.port,
+        "lo0",
+        results.clone(),
+        launcher,
+    );
+    let page = serve(&app);
+
+    // "watch": false in the request — the visual check opens one anyway,
+    // because its policy is Always, not Optional.
+    let started = post(
+        &page,
+        "/api/run/start",
+        r#"{"test":"visual-check","channel":"SDI 1","seconds":3,"watch":false}"#,
+    )
+    .unwrap();
+    assert_eq!(started["ok"], Value::Bool(true));
+
+    let run = wait_until(Duration::from_secs(30), || {
+        let run = get(&page, "/api/run")?;
+        run["finished"].as_bool().unwrap_or(false).then_some(run)
+    })
+    .expect("the run never finished");
+    assert_eq!(run["phase"], "done", "{}", run["message"]);
+    assert_eq!(
+        spawned.load(Ordering::Relaxed),
+        1,
+        "a visual check must always open a viewer"
+    );
+
+    let run_snapshot_url = run["snapshot_url"]
+        .as_str()
+        .expect("no snapshot on the run view");
+    assert_eq!(get_bytes(&page, run_snapshot_url), FAKE_SNAPSHOT);
+
+    // And it is what "the result page" and its history both mean, per the
+    // brief: the same picture shows up looking the run up later.
+    let history = get(&page, "/api/history?limit=5").unwrap();
+    let entry = &history["runs"][0];
+    assert_eq!(entry["test_name"], "Visual check");
+    assert_eq!(
+        entry["snapshot_url"].as_str().unwrap(),
+        run_snapshot_url,
+        "the run view and the history must point at the same evidence"
+    );
+
+    sending.store(false, Ordering::Relaxed);
+    let _ = sender.join();
+    device.stop();
+    let _ = std::fs::remove_dir_all(results);
+}
+
+// ---------------------------------------------------------------------
+// Fixtures — deliberately small, separate stubs rather than reusing
+// `tests/smoke.rs`'s: a standalone watch never touches `active`/`staged`
+// at all, so a device that only answers `/senders` and `/transportfile`
+// is the honest minimum for the tests that do not need real packet flow.
+// ---------------------------------------------------------------------
+
+const WIDTH: u32 = 320;
+const HEIGHT: u32 = 64;
+const ROW_BYTES: usize = (WIDTH as usize) * 5 / 2;
+const PAYLOAD_TYPE: u8 = 96;
+
+/// Answers IS-04's sender list and IS-05's transport file only — enough
+/// for `find_video_sender` and `transport_file`, which is all a standalone
+/// watch ever calls.
+struct SenderOnlyDevice {
+    port: u16,
+    listener: Arc<TcpListener>,
+    running: Arc<AtomicBool>,
+}
+
+impl SenderOnlyDevice {
+    fn start() -> Self {
+        let listener = Arc::new(TcpListener::bind("127.0.0.1:0").unwrap());
+        let port = listener.local_addr().unwrap().port();
+        let running = Arc::new(AtomicBool::new(true));
+        let thread_listener = Arc::clone(&listener);
+        let thread_running = Arc::clone(&running);
+        std::thread::spawn(move || {
+            for stream in thread_listener.incoming() {
+                if !thread_running.load(Ordering::Relaxed) {
+                    return;
+                }
+                let Ok(mut stream) = stream else { continue };
+                let mut buf = [0u8; 2048];
+                let Ok(n) = stream.read(&mut buf) else {
+                    continue;
+                };
+                let request = String::from_utf8_lossy(&buf[..n]).into_owned();
+                let path = request.split_whitespace().nth(1).unwrap_or("/").to_string();
+                let (kind, body) = sender_only_answer(&path);
+                let _ = stream.write_all(
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: {kind}\r\nContent-Length: {}\r\n\
+                         Connection: close\r\n\r\n{body}",
+                        body.len()
+                    )
+                    .as_bytes(),
+                );
+            }
+        });
+        Self {
+            port,
+            listener,
+            running,
+        }
+    }
+
+    fn stop(&self) {
+        self.running.store(false, Ordering::Relaxed);
+        let _ = TcpStream::connect(self.listener.local_addr().unwrap());
+    }
+}
+
+fn sender_only_answer(path: &str) -> (&'static str, String) {
+    const SENDER: &str = "11111111-2222-3333-4444-555555555555";
+    if path.ends_with("/senders") {
+        return (
+            "application/json",
+            format!(r#"[{{"id":"{SENDER}","description":"SDI 1","label":"SDI 1"}}]"#),
+        );
+    }
+    if path.ends_with("/transportfile") {
+        return (
+            "application/sdp",
+            "v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\ns=SDI 1\r\nt=0 0\r\n\
+             m=video 5004 RTP/AVP 96\r\nc=IN IP4 239.10.10.1\r\n\
+             a=rtpmap:96 raw/90000\r\n\
+             a=fmtp:96 sampling=YCbCr-4:2:2; depth=10; width=320; height=64; \
+             exactframerate=60; colorimetry=BT709; PM=2110GPM; SSN=ST2110-20:2017; \
+             TP=2110TPN;\r\na=mediaclk:direct=0\r\n"
+                .to_string(),
+        );
+    }
+    ("application/json", "{}".to_string())
+}
+
+/// The full stub `tests/smoke.rs` uses — one video sender, always
+/// transmitting, describing a real loopback stream — for the tests that
+/// need an actual measurement to run alongside the (fake) viewer.
+struct LoopbackDevice {
+    port: u16,
+    stream_port: u16,
+    listener: Arc<TcpListener>,
+    running: Arc<AtomicBool>,
+}
+
+impl LoopbackDevice {
+    fn start() -> Self {
+        let stream_port = free_port();
+        let listener = Arc::new(TcpListener::bind("127.0.0.1:0").unwrap());
+        let port = listener.local_addr().unwrap().port();
+        let running = Arc::new(AtomicBool::new(true));
+        let thread_listener = Arc::clone(&listener);
+        let thread_running = Arc::clone(&running);
+        std::thread::spawn(move || {
+            for stream in thread_listener.incoming() {
+                if !thread_running.load(Ordering::Relaxed) {
+                    return;
+                }
+                let Ok(mut stream) = stream else { continue };
+                let mut buf = [0u8; 2048];
+                let Ok(n) = stream.read(&mut buf) else {
+                    continue;
+                };
+                let request = String::from_utf8_lossy(&buf[..n]).into_owned();
+                let path = request.split_whitespace().nth(1).unwrap_or("/").to_string();
+                let (kind, body) = loopback_answer(&path, stream_port);
+                let _ = stream.write_all(
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: {kind}\r\nContent-Length: {}\r\n\
+                         Connection: close\r\n\r\n{body}",
+                        body.len()
+                    )
+                    .as_bytes(),
+                );
+            }
+        });
+        Self {
+            port,
+            stream_port,
+            listener,
+            running,
+        }
+    }
+
+    fn stop(&self) {
+        self.running.store(false, Ordering::Relaxed);
+        let _ = TcpStream::connect(self.listener.local_addr().unwrap());
+    }
+}
+
+fn loopback_answer(path: &str, stream_port: u16) -> (&'static str, String) {
+    const SENDER: &str = "11111111-2222-3333-4444-555555555555";
+    if path.ends_with("/senders") {
+        return (
+            "application/json",
+            format!(r#"[{{"id":"{SENDER}","description":"SDI 1","label":"SDI 1"}}]"#),
+        );
+    }
+    if path.ends_with("/active") || path.ends_with("/staged") {
+        return (
+            "application/json",
+            format!(
+                r#"{{"master_enable":true,"transport_params":[
+                    {{"destination_ip":"127.0.0.1","destination_port":{stream_port}}}]}}"#
+            ),
+        );
+    }
+    if path.ends_with("/transportfile") {
+        return (
+            "application/sdp",
+            format!(
+                "v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\ns=SDI 1\r\nt=0 0\r\n\
+                 m=video {stream_port} RTP/AVP {PAYLOAD_TYPE}\r\nc=IN IP4 127.0.0.1\r\n\
+                 a=rtpmap:{PAYLOAD_TYPE} raw/90000\r\n\
+                 a=fmtp:{PAYLOAD_TYPE} sampling=YCbCr-4:2:2; depth=10; width={WIDTH}; \
+                 height={HEIGHT}; exactframerate=60; colorimetry=BT709; PM=2110GPM; \
+                 SSN=ST2110-20:2017; TP=2110TPN;\r\n\
+                 a=mediaclk:direct=0\r\n"
+            ),
+        );
+    }
+    ("application/json", "{}".to_string())
+}
+
+/// Sends a real 2110-20 stream to loopback until told to stop — identical
+/// in shape to `tests/smoke.rs`'s, kept local so this file does not depend
+/// on that one's internals.
+fn spawn_sender(port: u16, sending: Arc<AtomicBool>) -> std::thread::JoinHandle<()> {
+    std::thread::spawn(move || {
+        let socket = UdpSocket::bind("127.0.0.1:0").expect("a sending socket");
+        let row = vec![0x55u8; ROW_BYTES];
+        let mut packet = [0u8; 2048];
+        let mut sequence: u32 = 0;
+        let mut timestamp: u32 = 0;
+        let frame_time = Duration::from_micros(16_667);
+
+        while sending.load(Ordering::Relaxed) {
+            let frame_started = Instant::now();
+            for line in 0..HEIGHT as u16 {
+                let mut payload = [0u8; 2048];
+                let payload_len = srd::build_into(
+                    &mut payload,
+                    (sequence >> 16) as u16,
+                    &[srd::SrdSegment {
+                        row_number: line,
+                        field: false,
+                        pixel_offset: 0,
+                        data: &row,
+                    }],
+                )
+                .expect("a payload that fits");
+                let header = rtp::RtpHeader {
+                    marker: line == HEIGHT as u16 - 1,
+                    payload_type: PAYLOAD_TYPE,
+                    sequence_number: sequence as u16,
+                    timestamp,
+                    ssrc: 0x2110_2110,
+                    csrc: [0; 15],
+                    csrc_count: 0,
+                    extension: None,
+                    padding_len: None,
+                };
+                let len = rtp::build_into(&mut packet, &header, None, &payload[..payload_len])
+                    .expect("a packet that fits");
+                let _ = socket.send_to(&packet[..len], ("127.0.0.1", port));
+                sequence = sequence.wrapping_add(1);
+            }
+            timestamp = timestamp.wrapping_add(1500);
+            if let Some(rest) = frame_time.checked_sub(frame_started.elapsed()) {
+                std::thread::sleep(rest);
+            }
+        }
+    })
+}
+
+fn free_port() -> u16 {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.local_addr().unwrap().port()
+}
+
+fn temp_dir(name: &str) -> std::path::PathBuf {
+    let dir = std::env::temp_dir().join(format!(
+        "lunalux-bench-watch-smoke-{name}-{}-{:?}",
+        std::process::id(),
+        std::thread::current().id()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+/// Starts the page on its own thread and waits for it to answer, the same
+/// way `tests/smoke.rs` does.
+fn serve(app: &Arc<lunalux_bench::app::App>) -> String {
+    let page_port = free_port();
+    let page = format!("http://127.0.0.1:{page_port}");
+    let app = Arc::clone(app);
+    std::thread::spawn(move || {
+        let addr: SocketAddr = format!("127.0.0.1:{page_port}").parse().unwrap();
+        let _ = lunalux_bench::server::serve(app, addr);
+    });
+    wait_until(Duration::from_secs(5), || {
+        get(&page, "/api/catalog").map(|_| ())
+    })
+    .expect("the server never came up");
+    page
+}
+
+fn wait_until<T>(patience: Duration, mut attempt: impl FnMut() -> Option<T>) -> Option<T> {
+    let deadline = Instant::now() + patience;
+    while Instant::now() < deadline {
+        if let Some(value) = attempt() {
+            return Some(value);
+        }
+        std::thread::sleep(Duration::from_millis(150));
+    }
+    None
+}
+
+fn request(base: &str, path: &str, body: Option<&str>) -> Option<String> {
+    let addr = base.trim_start_matches("http://");
+    let mut stream = TcpStream::connect(addr).ok()?;
+    stream
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .ok()?;
+    let request = match body {
+        Some(body) => format!(
+            "POST {path} HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\n\
+             Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        ),
+        None => format!("GET {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n"),
+    };
+    stream.write_all(request.as_bytes()).ok()?;
+    let mut answer = Vec::new();
+    stream.read_to_end(&mut answer).ok()?;
+    let text = String::from_utf8_lossy(&answer);
+    let (_, body) = text.split_once("\r\n\r\n")?;
+    Some(body.to_string())
+}
+
+fn get(base: &str, path: &str) -> Option<Value> {
+    serde_json::from_str(&request(base, path, None)?).ok()
+}
+
+fn post(base: &str, path: &str, body: &str) -> Option<Value> {
+    serde_json::from_str(&request(base, path, Some(body))?).ok()
+}
+
+/// Fetches raw bytes (the snapshot route, not JSON), by finding the header
+/// boundary in the response and keeping the bytes exactly as sent.
+fn get_bytes(base: &str, path: &str) -> Vec<u8> {
+    let addr = base.trim_start_matches("http://");
+    let mut stream = TcpStream::connect(addr).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    let request = format!("GET {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n");
+    stream.write_all(request.as_bytes()).unwrap();
+    let mut answer = Vec::new();
+    stream.read_to_end(&mut answer).unwrap();
+    let boundary = answer
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .expect("no header/body boundary in the response");
+    answer[boundary + 4..].to_vec()
+}

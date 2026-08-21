@@ -8,6 +8,7 @@
 //! browser polling the page never waits on a device that has been
 //! unplugged.
 
+use std::collections::HashMap;
 use std::net::Ipv4Addr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -20,6 +21,7 @@ use crate::catalog;
 use crate::results::ResultsStore;
 use crate::run::{self, RunContext, RunHandle, RunRequest, RunState};
 use crate::status::{self, BenchStatus};
+use crate::watch::{self, SystemViewerLauncher, ViewerLauncher, WatchHandle, WatchState};
 
 /// How often the bench status refreshes when nobody is running a test.
 const POLL_INTERVAL: Duration = Duration::from_secs(3);
@@ -33,6 +35,16 @@ pub struct App {
     /// showing a finished run's verdict until another is started.
     run: Mutex<Option<Arc<RunHandle>>>,
     measuring: Arc<AtomicBool>,
+    /// One standalone Watch session per channel, keyed by the device's own
+    /// name for it (`SDI 1`) — "one viewer at a time per sender" (M4-04).
+    /// The entry for a channel stays after it stops, so the UI keeps
+    /// showing what happened until Watch is pressed again, the same way a
+    /// finished test run stays visible.
+    watches: Mutex<HashMap<String, Arc<WatchHandle>>>,
+    /// Spawns `viewer-dev`, for both a standalone Watch and a run whose
+    /// test opens one. Shared so both paths share one "has the binary been
+    /// built yet" check.
+    viewer: Arc<dyn ViewerLauncher>,
 }
 
 impl App {
@@ -41,6 +53,25 @@ impl App {
         port: u16,
         interface: &str,
         results_root: std::path::PathBuf,
+    ) -> Arc<Self> {
+        Self::new_with_viewer(
+            host,
+            port,
+            interface,
+            results_root,
+            Arc::new(SystemViewerLauncher),
+        )
+    }
+
+    /// [`App::new`] with the viewer launcher named explicitly — the seam
+    /// `tests/watch_smoke.rs` uses to drive a fake `viewer-dev` instead of
+    /// opening a real GPU window in CI.
+    pub fn new_with_viewer(
+        host: &str,
+        port: u16,
+        interface: &str,
+        results_root: std::path::PathBuf,
+        viewer: Arc<dyn ViewerLauncher>,
     ) -> Arc<Self> {
         let device = NmosClient::connect(host, port);
         let status = status::poll(&device, interface, false);
@@ -51,6 +82,8 @@ impl App {
             status: Mutex::new(status),
             run: Mutex::new(None),
             measuring: Arc::new(AtomicBool::new(false)),
+            watches: Mutex::new(HashMap::new()),
+            viewer,
         })
     }
 
@@ -110,6 +143,7 @@ impl App {
             interface_address: self.interface_address(),
             results: self.results.clone(),
             measuring: Arc::clone(&self.measuring),
+            viewer: Arc::clone(&self.viewer),
         };
         *current = Some(run::spawn(context, test, request));
         Ok(())
@@ -144,6 +178,52 @@ impl App {
         std::thread::sleep(Duration::from_millis(400));
         self.refresh_status();
         Ok(())
+    }
+
+    /// Opens a viewer window on `channel`'s picture, on this machine.
+    /// Refused if that channel already has one open — one at a time per
+    /// sender (M4-04) — but a Test run's own viewer (a visual check, a
+    /// watched soak) lives in `run.rs` and is not tracked here, so the two
+    /// do not contend with each other.
+    pub fn start_watch(&self, channel: &str) -> Result<(), String> {
+        let mut watches = self.watches.lock().unwrap();
+        if let Some(existing) = watches.get(channel) {
+            if !existing.is_finished() {
+                return Err(format!("Already watching {channel} — stop it first."));
+            }
+        }
+        let handle = watch::spawn(
+            self.device.clone(),
+            Arc::clone(&self.viewer),
+            self.interface.clone(),
+            self.results.clone(),
+            channel.to_string(),
+        );
+        watches.insert(channel.to_string(), handle);
+        Ok(())
+    }
+
+    pub fn stop_watch(&self, channel: &str) -> Result<(), String> {
+        let watches = self.watches.lock().unwrap();
+        match watches.get(channel) {
+            Some(handle) => {
+                handle.stop();
+                Ok(())
+            }
+            None => Err(format!("{channel} is not being watched.")),
+        }
+    }
+
+    /// Every channel with a watch session — live, or the last one that
+    /// stopped, the same "stays visible until pressed again" rule the Test
+    /// run panel follows.
+    pub fn watch_states(&self) -> Vec<WatchState> {
+        self.watches
+            .lock()
+            .unwrap()
+            .values()
+            .map(|handle| handle.snapshot())
+            .collect()
     }
 
     fn interface_address(&self) -> Option<Ipv4Addr> {

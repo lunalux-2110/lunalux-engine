@@ -92,6 +92,38 @@ pub struct SweepStep {
     pub value: &'static str,
 }
 
+/// Whether a test opens a viewer window on this machine while it measures
+/// (M4-04: "a picture convinces everyone else").
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WatchPolicy {
+    /// This test never opens a viewer.
+    Never,
+    /// This test always opens one for the run's duration — the visual
+    /// check's whole point.
+    Always,
+    /// The operator may ask for one when starting the run — the soak's
+    /// "optionally with the Watch window open".
+    Optional,
+}
+
+impl WatchPolicy {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            WatchPolicy::Never => "never",
+            WatchPolicy::Always => "always",
+            WatchPolicy::Optional => "optional",
+        }
+    }
+}
+
+/// A duration choice offered instead of a free-typed number of seconds —
+/// the soak's "10 min / 1 hr / until stopped".
+#[derive(Debug, Clone, Copy)]
+pub struct DurationPreset {
+    pub label: &'static str,
+    pub seconds: u64,
+}
+
 /// A test in the catalog.
 #[derive(Debug, Clone)]
 pub struct TestDefinition {
@@ -106,20 +138,36 @@ pub struct TestDefinition {
     pub requirement: Requirement,
     /// How long it measures for, by default.
     pub default_duration: Duration,
+    /// The longest an override may ask for. 600 s for every test that
+    /// characterises a failure the way the M2-08 acceptance run did; the
+    /// soak's is a human-and-bench-manager activity with no agent ever in
+    /// the loop while it runs, so it alone gets a much longer ceiling
+    /// (M4-04 brief) — an operator can watch a picture for an hour at no
+    /// cost to anyone; an agent waiting on one is the thing the 45 s rule
+    /// exists to prevent, and this tool starting a run does not put an
+    /// agent in that loop.
+    pub max_duration: Duration,
     /// Can the operator choose which channel? (False for tests that use
     /// every channel.)
     pub picks_channel: bool,
     /// Can the operator ask for a specific format? (Guided steps.)
     pub picks_format: bool,
+    /// Whether this test opens a viewer window while it measures.
+    pub watch: WatchPolicy,
     /// The settings a sweep walks, empty for every other shape.
     pub sweep: &'static [SweepStep],
+    /// Named duration choices offered instead of a free-typed number of
+    /// seconds. Empty for every test except the soak.
+    pub duration_presets: &'static [DurationPreset],
 }
 
 impl TestDefinition {
     /// How long a run of this test measures for, honouring an override.
     pub fn duration(&self, seconds: Option<u64>) -> Duration {
         match seconds {
-            Some(secs) if secs > 0 => Duration::from_secs(secs.clamp(1, 600)),
+            Some(secs) if secs > 0 => {
+                Duration::from_secs(secs.clamp(1, self.max_duration.as_secs()))
+            }
             _ => self.default_duration,
         }
     }
@@ -130,9 +178,13 @@ pub fn catalog() -> &'static [TestDefinition] {
     &CATALOG
 }
 
+/// The longest an override may ask for on every test except the soak —
+/// the M2-08 acceptance run's ceiling, unchanged by M4-04.
+const STANDARD_MAX_DURATION: Duration = Duration::from_secs(600);
+
 /// The table itself. A `static` rather than a value built on each call:
 /// the run engine holds a `&'static TestDefinition` for the life of a run.
-static CATALOG: [TestDefinition; 4] = [
+static CATALOG: [TestDefinition; 6] = [
     TestDefinition {
         id: "format-loss",
         name: "Format loss check",
@@ -144,9 +196,12 @@ static CATALOG: [TestDefinition; 4] = [
         // 45 s characterises every failure this bench has ever had, and
         // a longer run costs the operator's time for nothing.
         default_duration: Duration::from_secs(45),
+        max_duration: STANDARD_MAX_DURATION,
         picks_channel: true,
         picks_format: true,
+        watch: WatchPolicy::Never,
         sweep: &[],
+        duration_presets: &[],
     },
     TestDefinition {
         id: "multi-stream",
@@ -157,9 +212,12 @@ static CATALOG: [TestDefinition; 4] = [
         shape: Shape::MultiStream,
         requirement: Requirement::WhateverIsPresent,
         default_duration: Duration::from_secs(45),
+        max_duration: STANDARD_MAX_DURATION,
         picks_channel: false,
         picks_format: false,
+        watch: WatchPolicy::Never,
         sweep: &[],
+        duration_presets: &[],
     },
     TestDefinition {
         id: "latency",
@@ -170,9 +228,12 @@ static CATALOG: [TestDefinition; 4] = [
         shape: Shape::Latency,
         requirement: Requirement::WhateverIsPresent,
         default_duration: Duration::from_secs(15),
+        max_duration: STANDARD_MAX_DURATION,
         picks_channel: true,
         picks_format: false,
+        watch: WatchPolicy::Never,
         sweep: &[],
+        duration_presets: &[],
     },
     TestDefinition {
         id: "sysctl-sweep",
@@ -184,8 +245,10 @@ static CATALOG: [TestDefinition; 4] = [
         shape: Shape::SysctlSweep,
         requirement: Requirement::WhateverIsPresent,
         default_duration: Duration::from_secs(45),
+        max_duration: STANDARD_MAX_DURATION,
         picks_channel: true,
         picks_format: false,
+        watch: WatchPolicy::Never,
         // Round 1 in research/04: queue depth. Measured to have no
         // effect at 1080p60 (41.1 / 40.7 / 41.5 %), and kept here
         // because a sweep whose answer is known is how a new hypothesis
@@ -204,6 +267,57 @@ static CATALOG: [TestDefinition; 4] = [
                 value: "4096",
             },
         ],
+        duration_presets: &[],
+    },
+    TestDefinition {
+        id: "visual-check",
+        name: "Visual check",
+        question: "Does this look right while the numbers are being counted?",
+        detail: "Opens a window on this Mac showing the picture live, then runs the standard \
+                     45-second loss measurement while you watch — closes the window when it is \
+                     done and keeps what it looked like.",
+        shape: Shape::FormatLoss,
+        requirement: Requirement::WhateverIsPresent,
+        default_duration: Duration::from_secs(45),
+        max_duration: STANDARD_MAX_DURATION,
+        picks_channel: true,
+        picks_format: false,
+        watch: WatchPolicy::Always,
+        sweep: &[],
+        duration_presets: &[],
+    },
+    TestDefinition {
+        id: "soak",
+        name: "Soak",
+        question: "Does this format keep running clean over a long stretch?",
+        detail: "A long measurement you start and walk away from: pick how long, optionally \
+                     with a window open to watch, and come back to the result whenever it \
+                     finishes or you stop it yourself. Nobody has to sit and wait for this one.",
+        shape: Shape::FormatLoss,
+        requirement: Requirement::WhateverIsPresent,
+        default_duration: Duration::from_secs(600),
+        // The one test allowed past the standard ceiling (see the field's
+        // doc comment): a human starts this and walks away, so there is no
+        // agent burning tokens while it runs.
+        max_duration: Duration::from_secs(24 * 3600),
+        picks_channel: true,
+        picks_format: false,
+        watch: WatchPolicy::Optional,
+        sweep: &[],
+        duration_presets: &[
+            DurationPreset {
+                label: "10 minutes",
+                seconds: 600,
+            },
+            DurationPreset {
+                label: "1 hour",
+                seconds: 3600,
+            },
+            DurationPreset {
+                label: "Until stopped",
+                seconds: 24 * 3600,
+            },
+        ],
     },
 ];
 
@@ -217,11 +331,18 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_four_tests_the_brief_asks_for_are_all_here() {
+    fn every_test_the_briefs_ask_for_is_here() {
         let ids: Vec<&str> = catalog().iter().map(|t| t.id).collect();
         assert_eq!(
             ids,
-            ["format-loss", "multi-stream", "latency", "sysctl-sweep"]
+            [
+                "format-loss",
+                "multi-stream",
+                "latency",
+                "sysctl-sweep",
+                "visual-check",
+                "soak"
+            ]
         );
         assert!(find("format-loss").is_some());
         assert!(find("nothing-like-this").is_none());
@@ -287,6 +408,35 @@ mod tests {
                     .contains("never changes a system setting itself"));
             } else {
                 assert!(test.sweep.is_empty(), "{} carries sweep steps", test.id);
+            }
+        }
+    }
+
+    #[test]
+    fn only_the_visual_check_always_opens_a_window() {
+        for test in catalog() {
+            let expected = match test.id {
+                "visual-check" => WatchPolicy::Always,
+                "soak" => WatchPolicy::Optional,
+                _ => WatchPolicy::Never,
+            };
+            assert_eq!(test.watch, expected, "{}", test.id);
+        }
+    }
+
+    #[test]
+    fn only_the_soak_is_allowed_past_the_standard_ceiling() {
+        for test in catalog() {
+            if test.id == "soak" {
+                assert!(test.max_duration > STANDARD_MAX_DURATION);
+                assert_eq!(test.duration(Some(999_999)), test.max_duration);
+                assert!(!test.duration_presets.is_empty());
+                assert!(test.duration_presets.iter().any(
+                    |p| p.label == "Until stopped" && p.seconds == test.max_duration.as_secs()
+                ));
+            } else {
+                assert_eq!(test.max_duration, STANDARD_MAX_DURATION, "{}", test.id);
+                assert!(test.duration_presets.is_empty(), "{}", test.id);
             }
         }
     }

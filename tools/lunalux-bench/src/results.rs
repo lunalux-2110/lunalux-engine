@@ -123,6 +123,7 @@ impl ResultsStore {
                 .and_then(|v| v.get("loss_percent")?.as_f64())
                 .unwrap_or(f64::NAN),
             has_manifest: manifest.is_some(),
+            has_snapshot: self.has_snapshot(id),
         }
     }
 
@@ -147,6 +148,23 @@ impl ResultsStore {
             .filter(|line| !line.trim().is_empty())
             .filter_map(|line| serde_json::from_str(line).ok())
             .collect()
+    }
+
+    /// Did a run (or a watch — same folder shape) leave a `viewer-dev
+    /// --snapshot` picture behind? The single source of truth for whether
+    /// the browser has anything to show, checked fresh each time rather
+    /// than cached: a snapshot can land on disk well after the folder
+    /// itself was created.
+    pub fn has_snapshot(&self, id: &str) -> bool {
+        is_safe_id(id) && self.root.join(id).join("snapshot.png").is_file()
+    }
+
+    /// The snapshot's PNG bytes, for serving straight to a browser tab.
+    pub fn snapshot_bytes(&self, id: &str) -> Option<Vec<u8>> {
+        if !is_safe_id(id) {
+            return None;
+        }
+        fs::read(self.root.join(id).join("snapshot.png")).ok()
     }
 }
 
@@ -174,6 +192,7 @@ pub struct HistoryEntry {
     pub headline: String,
     pub loss_percent: f64,
     pub has_manifest: bool,
+    pub has_snapshot: bool,
 }
 
 impl HistoryEntry {

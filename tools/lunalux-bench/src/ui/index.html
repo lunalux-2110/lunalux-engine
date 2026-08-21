@@ -102,6 +102,9 @@
   .pill.lossy { color: var(--bad); border-color: var(--bad); }
   .pill.failed { color: var(--warn); border-color: var(--warn); }
   .spark { display: block; width: 100%; height: 60px; margin-top: 10px; }
+  .pill.watched { color: var(--accent); border-color: var(--accent); }
+  .snapshot { display: block; width: 100%; max-width: 480px; border-radius: 8px;
+              margin-top: 10px; border: 1px solid var(--edge); }
   .hidden { display: none; }
   .toast { position: fixed; bottom: 20px; left: 50%; transform: translateX(-50%);
            background: var(--panel); border: 1px solid var(--edge); border-radius: 10px;
@@ -138,6 +141,7 @@
         <div><span class="big" id="run-loss">—</span> <span class="advice">packets lost</span></div>
       </div>
       <svg class="spark hidden" id="run-spark" viewBox="0 0 300 60" preserveAspectRatio="none"></svg>
+      <img class="snapshot hidden" id="run-snapshot" alt="What the stream looked like">
       <div id="run-verdict"></div>
       <div class="log" id="run-log"></div>
     </div>
@@ -170,7 +174,15 @@ const PHASE_WORDS = {
   'failed': 'Could not run this test',
   'stopped': 'Stopped',
 };
-let STATUS = null, CATALOG = null, RUN = null;
+// A standalone Watch session's own small set of phases — separate from a
+// test run's, since a channel can be watched independently of any test.
+const WATCH_PHASE_WORDS = {
+  'starting': 'Getting ready',
+  'live': 'Live',
+  'stopped': 'Stopped watching',
+  'failed': 'The window closed on its own',
+};
+let STATUS = null, CATALOG = null, RUN = null, WATCH = {};
 
 async function getJSON(url) {
   const response = await fetch(url);
@@ -199,6 +211,15 @@ function copy(text, said) {
 }
 function number(value) {
   return value === null || value === undefined ? '—' : value.toLocaleString();
+}
+function formatElapsed(seconds) {
+  seconds = Math.max(0, Math.floor(seconds));
+  const h = Math.floor(seconds / 3600);
+  const m = Math.floor((seconds % 3600) / 60);
+  const s = seconds % 60;
+  const mm = String(m).padStart(h ? 2 : 1, '0');
+  const ss = String(s).padStart(2, '0');
+  return h ? `${h}:${mm}:${ss}` : `${mm}:${ss}`;
 }
 
 function renderStatus(status) {
@@ -237,7 +258,50 @@ function renderStatus(status) {
       refreshStatus();
     };
     row.appendChild(button);
-    card.appendChild(row);
+
+    // "A picture convinces everyone else" (M4-04): a Watch button on every
+    // transmitting sender, showing this Mac's own window state once one
+    // has been opened.
+    if (channel.transmitting) {
+      const watch = WATCH[channel.name];
+      if (watch && !watch.finished) {
+        const stop = document.createElement('button');
+        const elapsed = formatElapsed((Date.now() - watch.started_at) / 1000);
+        stop.textContent = watch.phase === 'live'
+          ? `Stop watching (${elapsed})` : (WATCH_PHASE_WORDS[watch.phase] || watch.phase) + '…';
+        stop.onclick = async () => {
+          stop.disabled = true;
+          await postJSON('/api/watch/stop', {channel: channel.name});
+          refreshWatch();
+        };
+        row.appendChild(stop);
+      } else {
+        const start = document.createElement('button');
+        start.textContent = 'Watch';
+        start.onclick = async () => {
+          start.disabled = true;
+          await postJSON('/api/watch/start', {channel: channel.name});
+          refreshWatch();
+        };
+        row.appendChild(start);
+      }
+      card.appendChild(row);
+      if (watch && watch.finished) {
+        const note = document.createElement('p');
+        note.className = 'facts';
+        note.textContent = watch.message + (watch.advice ? ' ' + watch.advice : '');
+        card.appendChild(note);
+        if (watch.snapshot_url) {
+          const img = document.createElement('img');
+          img.className = 'snapshot';
+          img.src = watch.snapshot_url;
+          img.alt = `What ${channel.name} looked like`;
+          card.appendChild(img);
+        }
+      }
+    } else {
+      card.appendChild(row);
+    }
     channels.appendChild(card);
   }
 }
@@ -283,11 +347,42 @@ function renderCatalog(catalog) {
       }
       row.appendChild(formatPicker);
     }
-    const seconds = document.createElement('input');
-    seconds.type = 'number'; seconds.min = '5'; seconds.max = '120';
-    seconds.value = test.default_seconds; seconds.style.width = '5.5em';
-    seconds.title = 'seconds to measure for';
-    row.appendChild(seconds);
+    // The soak offers named choices ("10 minutes" / "1 hour" / "Until
+    // stopped") instead of a free-typed number — nobody should have to
+    // know the number of seconds in a day to ask for "until stopped".
+    let seconds = null, presetPicker = null;
+    if (test.duration_presets && test.duration_presets.length) {
+      presetPicker = document.createElement('select');
+      for (const preset of test.duration_presets) {
+        const option = document.createElement('option');
+        option.value = preset.seconds; option.textContent = preset.label;
+        presetPicker.appendChild(option);
+      }
+      row.appendChild(presetPicker);
+    } else {
+      seconds = document.createElement('input');
+      seconds.type = 'number'; seconds.min = '5'; seconds.max = '120';
+      seconds.value = test.default_seconds; seconds.style.width = '5.5em';
+      seconds.title = 'seconds to measure for';
+      row.appendChild(seconds);
+    }
+
+    // A picture convinces everyone else: the visual check always shows
+    // one, the soak may be asked to.
+    let watchCheckbox = null;
+    if (test.watch === 'always') {
+      const note = document.createElement('span');
+      note.className = 'advice';
+      note.textContent = 'opens a viewer window on this Mac';
+      row.appendChild(note);
+    } else if (test.watch === 'optional') {
+      const label = document.createElement('label');
+      watchCheckbox = document.createElement('input');
+      watchCheckbox.type = 'checkbox';
+      label.appendChild(watchCheckbox);
+      label.appendChild(document.createTextNode(' open a viewer window too'));
+      row.appendChild(label);
+    }
 
     const start = document.createElement('button');
     start.className = 'primary';
@@ -298,7 +393,8 @@ function renderCatalog(catalog) {
         test: test.id,
         channel: channelPicker ? channelPicker.value : null,
         format: formatPicker ? formatPicker.value : null,
-        seconds: Number(seconds.value) || test.default_seconds,
+        seconds: Number(presetPicker ? presetPicker.value : seconds.value) || test.default_seconds,
+        watch: watchCheckbox ? watchCheckbox.checked : false,
       });
       start.disabled = false;
       refreshRun();
@@ -367,6 +463,14 @@ function renderRun(run) {
     bar.classList.add('hidden'); numbers.classList.add('hidden');
   }
   drawSpark(spark, (run.ticks || []).map((t) => t.loss_percent));
+
+  const snapshot = $('run-snapshot');
+  if (run.snapshot_url) {
+    if (snapshot.src !== location.origin + run.snapshot_url) snapshot.src = run.snapshot_url;
+    snapshot.classList.remove('hidden');
+  } else {
+    snapshot.classList.add('hidden');
+  }
 
   const verdict = $('run-verdict');
   verdict.innerHTML = '';
@@ -500,13 +604,23 @@ async function refreshRun() {
   renderRun(run);
   if (wasRunning && run && run.finished) renderHistory();
 }
+async function refreshWatch() {
+  const watch = await getJSON('/api/watch');
+  WATCH = {};
+  for (const channel of (watch && watch.channels) || []) WATCH[channel.channel] = channel;
+  // Watch state lives on the same channel cards `renderStatus` builds, so
+  // rebuilding them is how a phase change or a fresh snapshot shows up.
+  if (STATUS) renderStatus(STATUS);
+}
 
 (async function start() {
   await refreshStatus();
   renderCatalog(await getJSON('/api/catalog'));
   await refreshRun();
+  await refreshWatch();
   await renderHistory();
   setInterval(refreshStatus, 3000);
   setInterval(refreshRun, 1000);
+  setInterval(refreshWatch, 1500);
 })();
 </script>

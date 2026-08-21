@@ -26,11 +26,12 @@ use lunalux_nmos::{NmosClient, Sender, StreamFormat, TcpTransport};
 use serde_json::{json, Value};
 
 use crate::arrival;
-use crate::catalog::{Requirement, Shape, TestDefinition};
+use crate::catalog::{Requirement, Shape, TestDefinition, WatchPolicy};
 use crate::counters::{self, CounterDelta, SystemCounters};
 use crate::measure::{self, MeasurePlan, Measurement, StreamPlan, Tick};
 use crate::results::{ResultsStore, RunFolder};
 use crate::verdict::{self, Verdict};
+use crate::watch::{ProcessState, ViewerArgs, ViewerLauncher, ViewerProcess};
 
 /// How often a guided step re-checks whether the operator's change has
 /// landed. Fast enough to feel immediate, slow enough not to hammer the
@@ -51,6 +52,10 @@ pub struct RunRequest {
     /// "measure whatever is playing".
     pub format_label: Option<String>,
     pub seconds: Option<u64>,
+    /// The operator asked for a viewer window too — only meaningful for a
+    /// test whose [`WatchPolicy`] is `Optional`; `Always` and `Never` tests
+    /// ignore this.
+    pub watch: bool,
 }
 
 /// Where a run has got to.
@@ -220,6 +225,9 @@ pub struct RunContext {
     /// Raised while a measurement is in progress, so the status poller
     /// stops joining the same groups from a second socket.
     pub measuring: Arc<AtomicBool>,
+    /// Spawns the viewer window for a visual check or a soak that asked
+    /// for one — the same launcher a standalone Watch uses.
+    pub viewer: Arc<dyn ViewerLauncher>,
 }
 
 /// Starts a run on its own thread and hands back its handle.
@@ -303,6 +311,11 @@ fn execute(
     request: &RunRequest,
     requirement: &Requirement,
 ) -> Step<()> {
+    let open_viewer = match test.watch {
+        WatchPolicy::Never => false,
+        WatchPolicy::Always => true,
+        WatchPolicy::Optional => request.watch,
+    };
     match test.shape {
         Shape::FormatLoss | Shape::Latency => {
             let channel = request
@@ -318,6 +331,7 @@ fn execute(
                 std::slice::from_ref(&prepared),
                 duration,
                 &json!({}),
+                open_viewer,
             )?;
             if test.shape == Shape::Latency {
                 add_latency_highlights(handle, &measurement);
@@ -330,8 +344,15 @@ fn execute(
                 prepared.push(prepare(context, handle, &sender, requirement)?);
             }
             let duration = test.duration(request.seconds);
-            let measurement =
-                measure_and_record(context, handle, test, &prepared, duration, &json!({}))?;
+            let measurement = measure_and_record(
+                context,
+                handle,
+                test,
+                &prepared,
+                duration,
+                &json!({}),
+                open_viewer,
+            )?;
             add_per_stream_highlights(handle, &measurement);
             Ok(())
         }
@@ -552,6 +573,7 @@ fn await_arrival(
 }
 
 /// The measurement, its evidence folder, and its verdict.
+#[allow(clippy::too_many_arguments)]
 fn measure_and_record(
     context: &RunContext,
     handle: &Arc<RunHandle>,
@@ -559,6 +581,7 @@ fn measure_and_record(
     prepared: &[Prepared],
     duration: Duration,
     extra: &Value,
+    open_viewer: bool,
 ) -> Step<Measurement> {
     check_stop(handle)?;
     let folder = context.results.create_run().map_err(|e| Halt::Failed {
@@ -585,9 +608,19 @@ fn measure_and_record(
     });
 
     for stream in prepared {
-        let name = stream.sender.display_name().replace(['/', ' '], "-");
-        let _ = folder.write(&format!("stream-{name}.sdp"), &stream.format.sdp);
+        let _ = folder.write(&stream_sdp_filename(stream), &stream.format.sdp);
     }
+
+    // Kept alive for the rest of this function — including every early
+    // return below — so the window closes the moment the measurement stops
+    // being watched, whatever ends it: a clean finish, a failure, or the
+    // operator pressing Stop.
+    let mut viewer_guard = ViewerGuard(
+        open_viewer
+            .then(|| open_run_viewer(context, handle, &folder, prepared))
+            .flatten(),
+    );
+
     let sysctl = counters::sysctl_state();
     let before = SystemCounters::read(&context.interface);
     let _ = folder.write("before.interface.txt", &before.raw_interface);
@@ -636,6 +669,23 @@ fn measure_and_record(
         || handle.stopping(),
     );
     context.measuring.store(false, Ordering::Relaxed);
+
+    // Failure honesty for the viewer, same as everything else in this
+    // module: a window that died mid-run is worth one sentence, never a
+    // silent dead button — but it does not fail a measurement whose own
+    // numbers are unaffected by it.
+    if let Some(process) = viewer_guard.0.as_mut() {
+        if let ProcessState::Exited { code } = process.poll() {
+            handle.log(format!(
+                "The viewer window closed on its own during the measurement ({}) — the numbers \
+                 above are unaffected.",
+                match code {
+                    Some(code) => format!("exit code {code}"),
+                    None => "no exit code".to_string(),
+                }
+            ));
+        }
+    }
 
     let measurement = measurement.map_err(|e| Halt::Failed {
         message: capitalize(&e.to_string()),
@@ -688,6 +738,72 @@ fn measure_and_record(
         return Err(Halt::Stopped);
     }
     Ok(measurement)
+}
+
+/// The name a stream's SDP is saved under inside its run folder — one
+/// place this is spelled out, so the file [`measure_and_record`] writes and
+/// the file [`open_run_viewer`] points the viewer at can never drift apart.
+fn stream_sdp_filename(stream: &Prepared) -> String {
+    format!(
+        "stream-{}.sdp",
+        stream.sender.display_name().replace(['/', ' '], "-")
+    )
+}
+
+/// Opens a viewer window on the run's first stream, pointed at the SDP
+/// [`measure_and_record`] already wrote next to the run's other evidence —
+/// the same folder the measurement's own files land in, so the snapshot
+/// `viewer-dev --snapshot` writes there is what a browser later serves for
+/// this run (M4-04: "serve it inline in the run view and history").
+///
+/// A viewer that fails to open does not fail the run: the numeric
+/// measurement still answers the question the operator asked, so this logs
+/// one sentence and hands back `None` rather than a [`Halt`].
+fn open_run_viewer(
+    context: &RunContext,
+    handle: &Arc<RunHandle>,
+    folder: &RunFolder,
+    prepared: &[Prepared],
+) -> Option<Box<dyn ViewerProcess>> {
+    let stream = prepared.first()?;
+    let args = ViewerArgs {
+        sdp_path: folder.path.join(stream_sdp_filename(stream)),
+        iface: context.interface.clone(),
+        snapshot_path: folder.path.join("snapshot.png"),
+    };
+    let progress_handle = Arc::clone(handle);
+    match context.viewer.spawn(&args, &|line| {
+        progress_handle.log(format!("viewer: {line}"))
+    }) {
+        Ok(process) => {
+            handle.log(format!(
+                "Opened a viewer window for {}.",
+                stream.sender.display_name()
+            ));
+            Some(process)
+        }
+        Err(message) => {
+            handle.log(format!(
+                "Could not open a viewer window: {message} — measuring anyway."
+            ));
+            None
+        }
+    }
+}
+
+/// Keeps a run's viewer process alive for exactly as long as
+/// [`measure_and_record`]'s local scope, on every exit path — a clean
+/// finish, a `Halt::Failed`, or a stop the operator asked for. Plain RAII:
+/// nothing here needs a signal or a callback to know when to stop
+/// watching, only for the guard to go out of scope.
+struct ViewerGuard(Option<Box<dyn ViewerProcess>>);
+
+impl Drop for ViewerGuard {
+    fn drop(&mut self) {
+        if let Some(mut process) = self.0.take() {
+            process.kill();
+        }
+    }
 }
 
 /// The kernel-setting sweep: prepare, wait, verify, measure, repeat — and
@@ -799,6 +915,11 @@ fn sweep(
             std::slice::from_ref(&prepared),
             duration,
             &extra,
+            // The sweep never opens a viewer: `WatchPolicy` is not offered
+            // on a `SysctlSweep` test, and a window opening and closing on
+            // every one of the sweep's steps would be more distracting
+            // than useful for what this test is actually measuring.
+            false,
         )?;
         let verdict = handle.snapshot().verdict;
         if let Some(verdict) = verdict {
