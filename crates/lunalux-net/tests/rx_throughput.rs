@@ -855,7 +855,7 @@ fn run_multi_flow_bench(params: BenchParams, flows: usize) -> Vec<BenchReport> {
 // Tests
 // ---------------------------------------------------------------------
 
-/// Serializes the full-rate tests against each other.
+/// Serializes every test in this file that puts a flow on loopback.
 ///
 /// `cargo test` runs tests in parallel by default, and two full-rate
 /// harnesses on one machine do not measure throughput — they measure each
@@ -866,6 +866,12 @@ fn run_multi_flow_bench(params: BenchParams, flows: usize) -> Vec<BenchReport> {
 /// makes the documented command in the module docs correct as written,
 /// rather than correct only if the reader also knows to pass
 /// `--test-threads=1`.
+///
+/// The gentle tests take it too (M4-10). They are cheap individually, but
+/// each one is a sender at 20 000 pkt/s plus — on the BPF arms — a tap on
+/// `lo0`, and Darwin charges a loopback tap to the *thread that sends*
+/// (M4-08). Two at once therefore slow every other loopback sender on the
+/// machine, including other test binaries', for no benefit to either.
 static FULL_RATE: Mutex<()> = Mutex::new(());
 
 /// Poisoning is irrelevant here — the lock guards a machine, not data — so
@@ -930,6 +936,7 @@ fn sustains_1080p60_over_loopback_without_loss() {
 /// prerogative and not a regression in anything.
 #[test]
 fn the_harness_accounts_for_every_datagram_at_a_gentle_rate() {
+    let _serialized = full_rate_guard();
     let params = BenchParams {
         seconds: 1,
         target_pps: 20_000,
@@ -1017,6 +1024,7 @@ fn sustains_1080p60_over_loopback_bpf_without_loss() {
 /// runner can meet, asserting plumbing rather than loss.
 #[test]
 fn the_bpf_path_accounts_for_every_datagram_at_a_gentle_rate() {
+    let _serialized = full_rate_guard();
     let params = BenchParams {
         seconds: 1,
         target_pps: 20_000,
@@ -1061,6 +1069,7 @@ fn the_bpf_path_accounts_for_every_datagram_at_a_gentle_rate() {
 /// invariant, and it lives in the `#[ignore]`d comparison below.
 #[test]
 fn batched_reads_take_many_packets_at_a_gentle_rate() {
+    let _serialized = full_rate_guard();
     let params = BenchParams {
         seconds: 1,
         target_pps: 20_000,
