@@ -1,0 +1,17 @@
+{
+  "channels": [
+    "SDI 3"
+  ],
+  "id": "bench-20260825-052004",
+  "schema": "lunalux-bench/run/1",
+  "started": "2026-08-25T09:20:04Z",
+  "test": {
+    "id": "watch",
+    "name": "Watch — SDI 3",
+    "question": "What does this look like, live?"
+  },
+  "verdict": {
+    "headline": "Watched live from this Mac.",
+    "outcome": "watched"
+  }
+}
