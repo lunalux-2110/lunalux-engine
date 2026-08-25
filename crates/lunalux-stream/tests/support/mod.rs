@@ -9,7 +9,7 @@
 //! that third caller.
 
 // Compiled into several test binaries, each using a different part of it.
-#![allow(dead_code)]
+#![allow(dead_code, unused_imports)]
 
 use std::path::PathBuf;
 

@@ -38,6 +38,7 @@ pub struct SessionStats {
     packets_dropped_no_frame: AtomicU64,
     packets_reordered: AtomicU64,
     packets_lost: AtomicU64,
+    packets_lost_at_join: AtomicU64,
     loss_events: AtomicU64,
     /// `at_ext_seq << 32 | missing`, or 0 for "no loss yet" — packed so a
     /// reader never sees a position from one gap with a size from another.
@@ -48,6 +49,7 @@ pub struct SessionStats {
     frames_completed: AtomicU64,
     frames_damaged: AtomicU64,
     frames_damaged_at_teardown: AtomicU64,
+    frames_damaged_at_join: AtomicU64,
     frames_dropped_consumer: AtomicU64,
     frames_dropped_no_buffer: AtomicU64,
     frames_dropped_partial_start: AtomicU64,
@@ -99,6 +101,12 @@ impl SessionStats {
         "Count packets that arrived out of order but still in time."
     );
     counter!(packets_lost, "Count packets detected missing.");
+    counter!(
+        packets_lost_at_join,
+        "Count packets detected missing while the session was still joining (M4-15): the group \
+         join, the tap and the session do not all go live on the same instant, so the stream can \
+         look lossy for a few frames purely from that, not from anything wrong with it."
+    );
     counter!(loss_events, "Count distinct gaps detected.");
     counter!(
         parse_errors_rtp,
@@ -117,6 +125,12 @@ impl SessionStats {
     counter!(
         frames_damaged_at_teardown,
         "Count the one frame in flight, if any, flushed damaged at session end."
+    );
+    counter!(
+        frames_damaged_at_join,
+        "Count frames delivered damaged while the session was still joining (M4-15): the same \
+         lifecycle cost as frames_dropped_partial_start, extended past the single frame that \
+         policy covers to however many frames the join transient actually spans."
     );
     counter!(
         frames_dropped_consumer,
@@ -198,6 +212,7 @@ impl SessionStats {
             packets_dropped_no_frame: self.packets_dropped_no_frame.load(Ordering::Relaxed),
             packets_reordered: self.packets_reordered.load(Ordering::Relaxed),
             packets_lost: self.packets_lost.load(Ordering::Relaxed),
+            packets_lost_at_join: self.packets_lost_at_join.load(Ordering::Relaxed),
             loss_events: self.loss_events.load(Ordering::Relaxed),
             last_loss: (packed != 0).then_some(LossPosition {
                 at_ext_seq: (packed >> 32) as u32,
@@ -209,6 +224,7 @@ impl SessionStats {
             frames_completed: self.frames_completed.load(Ordering::Relaxed),
             frames_damaged: self.frames_damaged.load(Ordering::Relaxed),
             frames_damaged_at_teardown: self.frames_damaged_at_teardown.load(Ordering::Relaxed),
+            frames_damaged_at_join: self.frames_damaged_at_join.load(Ordering::Relaxed),
             frames_dropped_consumer: self.frames_dropped_consumer.load(Ordering::Relaxed),
             frames_dropped_no_buffer: self.frames_dropped_no_buffer.load(Ordering::Relaxed),
             frames_dropped_partial_start: self.frames_dropped_partial_start.load(Ordering::Relaxed),
@@ -247,7 +263,16 @@ pub struct SessionStatsSnapshot {
     pub packets_reordered: u64,
     /// Packets detected missing from frames (summed sequence gaps).
     pub packets_lost: u64,
-    /// Distinct gaps behind `packets_lost`.
+    /// Packets detected missing while the session was still joining
+    /// (M4-15): a lifecycle artifact, symmetric with
+    /// `frames_dropped_partial_start`, and excluded from `packets_lost` for
+    /// the same reason — the group join, the tap and the session becoming
+    /// live are not one instant, and a consumer asking "is this stream
+    /// healthy?" must not have to subtract that startup cost first. Bounded:
+    /// packets missing once the session has finished joining are always
+    /// `packets_lost`, however long that takes.
+    pub packets_lost_at_join: u64,
+    /// Distinct gaps behind `packets_lost` (and `packets_lost_at_join`).
     pub loss_events: u64,
     /// Where the most recent still-standing gap was, if any.
     pub last_loss: Option<LossPosition>,
@@ -272,6 +297,15 @@ pub struct SessionStatsSnapshot {
     /// 6). At most one frame is ever in flight at teardown, so this is 0 or
     /// 1 per session.
     pub frames_damaged_at_teardown: u64,
+    /// Frames delivered damaged while the session was still joining
+    /// (M4-15): the same lifecycle-artifact treatment as
+    /// `frames_damaged_at_teardown`, for the other end of a session's life.
+    /// Policy 6 already exempts the one frame in flight when a session
+    /// starts (`frames_dropped_partial_start`); this covers the frames
+    /// after it that the same join transient can still reach before the
+    /// stream stabilises, bounded so ongoing real damage cannot hide here
+    /// indefinitely.
+    pub frames_damaged_at_join: u64,
     /// Assembled frames the consumer never saw: the queue was full
     /// (newest-wins) or the consumer had gone.
     pub frames_dropped_consumer: u64,
@@ -294,10 +328,14 @@ pub struct SessionStatsSnapshot {
 }
 
 impl SessionStatsSnapshot {
-    /// Frames the session assembled: complete, damaged, and the one damaged
-    /// by teardown, if any — all of them were delivered to the consumer.
+    /// Frames the session assembled: complete, damaged, the one damaged by
+    /// teardown if any, and any damaged while still joining — all of them
+    /// were delivered to the consumer.
     pub fn frames_assembled(&self) -> u64 {
-        self.frames_completed + self.frames_damaged + self.frames_damaged_at_teardown
+        self.frames_completed
+            + self.frames_damaged
+            + self.frames_damaged_at_teardown
+            + self.frames_damaged_at_join
     }
 
     /// Frames that never reached the consumer, for any reason.

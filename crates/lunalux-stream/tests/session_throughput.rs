@@ -630,9 +630,12 @@ fn assert_nothing_was_lost(report: &SessionReport) {
         "only {} of {expected} frames completed:\n{report}",
         s.frames_completed
     );
-    assert!(
-        s.frames_damaged <= s.frames_damaged_at_teardown + 1,
-        "frames were damaged in flight, not just at teardown:\n{report}"
+    // The join transient's own cost lands in frames_damaged_at_join
+    // (M4-15), not here, so this no longer needs the tolerance the join
+    // used to require on top of the teardown frame.
+    assert_eq!(
+        s.frames_damaged, 0,
+        "frames were damaged in flight, not just at teardown or at join:\n{report}"
     );
 }
 

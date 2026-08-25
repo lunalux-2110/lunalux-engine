@@ -887,9 +887,12 @@ fn assert_nothing_was_lost(report: &MultiReport) {
             "stream {index}: only {} of {expected} frames completed:\n{report}",
             st.frames_completed
         );
-        assert!(
-            st.frames_damaged <= st.frames_damaged_at_teardown + 1,
-            "stream {index}: frames were damaged in flight, not just at teardown:\n{report}"
+        // The join transient's own cost lands in frames_damaged_at_join
+        // (M4-15), not here, so this no longer needs the tolerance the join
+        // used to require on top of the teardown frame.
+        assert_eq!(
+            st.frames_damaged, 0,
+            "stream {index}: frames were damaged in flight, not just at teardown or at join:\n{report}"
         );
     }
 }

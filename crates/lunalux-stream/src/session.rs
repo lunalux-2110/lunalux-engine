@@ -71,6 +71,21 @@ const RESERVATION_PERIOD: Duration = Duration::from_micros(500);
 /// with no slack would never close the gap.
 const RESERVATION_COMPUTATION: Duration = Duration::from_micros(100);
 
+/// Frames a session will absorb into the joining state (see
+/// [`Core::joining`]) before giving up on ever seeing one clean frame and
+/// letting ordinary health accounting take over.
+///
+/// Sized from the M4-15 live measurement this policy answers: joining a real
+/// 1080p60 flow on this project's bench hardware cost between 1 and 3 frame
+/// boundaries end to end (session spawn to first clean, complete frame), and
+/// the worst transient recorded before this policy existed (M4-13,
+/// `bench-20260825-044502`) needed 15 (14 damaged + the one already-dropped
+/// partial start) to resolve. 64 leaves generous headroom over that worst
+/// case while staying clearly finite — an unbounded "still joining" would
+/// hide real, ongoing loss behind the join forever, which is the failure
+/// mode this project cares about most.
+const MAX_JOINING_FRAMES: u32 = 64;
+
 /// Identifies a session within an [`Engine`](crate::Engine).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct SessionId(pub u64);
@@ -146,7 +161,8 @@ impl ReceiverSession {
             tx,
             stats: Arc::clone(&stats),
             current: Current::Idle,
-            joined_mid_stream: true,
+            joining: true,
+            frames_seen_while_joining: 0,
             resyncs_seen: 0,
         };
 
@@ -288,9 +304,18 @@ struct Core<S: PacketSource> {
     tx: FrameSender,
     stats: Arc<SessionStats>,
     current: Current,
-    /// True until the first frame boundary is behind us: the very first frame
-    /// a session sees may have started before the session did.
-    joined_mid_stream: bool,
+    /// True until a frame is delivered clean: the group join, the BPF tap
+    /// attach and the session thread starting are not one instant, so more
+    /// than the first frame a session sees can start before the session
+    /// (or the tap) was ready for it (M4-15). While this is true, loss and
+    /// damage are the join's cost (`packets_lost_at_join`,
+    /// `frames_damaged_at_join`), not the stream's health — bounded by
+    /// [`MAX_JOINING_FRAMES`] so a stream that never produces one clean
+    /// frame cannot hide real loss behind "still joining" indefinitely.
+    joining: bool,
+    /// Frames accounted for (closed) since `joining` last became true. Reset
+    /// implicitly by never needing to: a session only ever joins once.
+    frames_seen_while_joining: u32,
     resyncs_seen: u64,
 }
 
@@ -392,10 +417,12 @@ impl<S: PacketSource> Core<S> {
     fn start_frame(&mut self, segments: &[SrdSegment], arrival: MediaTime) {
         // A session that joined a stream mid-frame has no way to know what it
         // missed: sequence numbers only prove loss *between* two packets we
-        // saw. If the first frame does not begin at the top-left of the
-        // image, drop it rather than deliver a frame that looks complete and
-        // is not.
-        if self.joined_mid_stream && !starts_at_image_origin(segments) {
+        // saw. If a frame does not begin at the top-left of the image, drop
+        // it rather than deliver a frame that looks complete and is not.
+        // While still joining (see `Self::joining`), this can and does fire
+        // on more than the very first frame — the group join, the tap and
+        // the session becoming live are not one instant (M4-15).
+        if self.joining && !starts_at_image_origin(segments) {
             self.stats.frames_dropped_partial_start(1);
             self.current = Current::Abandoned;
             return;
@@ -435,9 +462,30 @@ impl<S: PacketSource> Core<S> {
     /// stream-health signal, so it is counted separately from ordinary
     /// damage.
     fn finish_frame(&mut self, report: FrameReport, at_teardown: bool) {
-        // Loss is loss whether or not the frame it belonged to survives.
+        // Captured before anything below can change it: this frame's own
+        // loss and damage are the join's cost if the session was still
+        // joining when the frame *closed* (which is also, by construction,
+        // true for every packet placed into it — `joining` only ever turns
+        // off between frames, never mid-frame).
+        let was_joining = self.joining;
+        if was_joining {
+            self.frames_seen_while_joining += 1;
+        }
+
+        // Loss is loss whether or not the frame it belonged to survives —
+        // except while still joining, where it is the cost of the join
+        // rather than evidence the stream is unhealthy (frame-model.md's
+        // lifecycle-artifact principle, M4-15: policy 6 already exempted the
+        // one frame in flight when a session starts; the group join, the tap
+        // and the session do not all go live on the same instant, so the
+        // exemption has to cover the frames after it too, not just that one).
         if report.missing_packets > 0 {
-            self.stats.packets_lost(report.missing_packets as u64);
+            if was_joining {
+                self.stats
+                    .packets_lost_at_join(report.missing_packets as u64);
+            } else {
+                self.stats.packets_lost(report.missing_packets as u64);
+            }
             self.stats.loss_events(report.loss_events as u64);
             if let Some(position) = report.last_loss {
                 self.stats.set_last_loss(position);
@@ -447,7 +495,19 @@ impl<S: PacketSource> Core<S> {
             self.stats
                 .packets_reordered(report.reordered_packets as u64);
         }
-        self.joined_mid_stream = false;
+
+        // A frame delivered (not abandoned at its start) whole is the signal
+        // that the join is over: its own head was proven — by
+        // `starts_at_image_origin` at `start_frame`, or this frame would
+        // never have been filled while still joining — and nothing about it
+        // is missing. Bounded per `MAX_JOINING_FRAMES`, so a stream that
+        // never produces one clean frame cannot hide real, ongoing loss
+        // behind "still joining" forever.
+        let delivered = matches!(self.current, Current::Filling { .. });
+        let clean = delivered && report.is_complete();
+        if was_joining && (clean || self.frames_seen_while_joining > MAX_JOINING_FRAMES) {
+            self.joining = false;
+        }
 
         let (buf, arrival) = match std::mem::replace(&mut self.current, Current::Idle) {
             Current::Filling { buf, arrival } => (buf, arrival),
@@ -461,6 +521,8 @@ impl<S: PacketSource> Core<S> {
         } else {
             if at_teardown {
                 self.stats.frames_damaged_at_teardown(1);
+            } else if was_joining {
+                self.stats.frames_damaged_at_join(1);
             } else {
                 self.stats.frames_damaged(1);
             }

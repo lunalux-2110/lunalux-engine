@@ -243,12 +243,17 @@ fn maybe_write_png(opts: &LiveOptions, frame: &VideoFrame) -> Result<(), String>
 ///   `try_recv_latest`, which is allowed by design to skip frames (a stats
 ///   tool or a PNG-every-N dump is never obligated to see every one).
 /// - `frames_dropped_partial_start` — frame-model.md's ratified policy 6:
-///   a live join always costs the one frame that was already in flight
-///   when the session started; that is not evidence of a broken stream.
+///   a live join always costs at least the one frame that was already in
+///   flight when the session started; that is not evidence of a broken
+///   stream.
 /// - `frames_damaged_at_teardown` — frame-model.md's ratified policy 7: the
 ///   one frame in flight when the session stops is flushed damaged rather
 ///   than dropped silently; that is `probe live` (or any receiver) ending,
 ///   not the stream misbehaving.
+/// - `packets_lost_at_join` / `frames_damaged_at_join` (M4-15) — the group
+///   join, the tap and the session becoming live are not one instant, so the
+///   transient can cost more than the single frame policy 6 already
+///   excludes; bounded, so this cannot hide loss that outlasts the join.
 ///
 /// Included on purpose: `rx.drops_bpf_kernel`. Those frames died in the
 /// tap's kernel buffer before the RX thread could read them, so they are
@@ -289,20 +294,23 @@ fn render_text(
     d: &DrainSnapshot,
 ) -> String {
     format!(
-        "[{:>8.2}s] {name}: frames {} ok / {} damaged / {} at_teardown / {} dropped (consumer {}, \
-         no_buffer {}, partial_start {}) | packets {} placed / {} lost ({} events) | rx {} pkts, \
+        "[{:>8.2}s] {name}: frames {} ok / {} damaged / {} at_teardown / {} at_join / {} dropped \
+         (consumer {}, no_buffer {}, partial_start {}) | packets {} placed / {} lost ({} at_join, \
+         {} events) | rx {} pkts, \
          {} drops, {} kernel-tap drops, {} fallbacks | resyncs {} | {} | latency p50 {} p99 {} | \
          session {} stalls (worst {}), rx queue peak {}\n",
         elapsed.as_secs_f64(),
         s.frames_completed,
         s.frames_damaged,
         s.frames_damaged_at_teardown,
+        s.frames_damaged_at_join,
         s.frames_dropped(),
         s.frames_dropped_consumer,
         s.frames_dropped_no_buffer,
         s.frames_dropped_partial_start,
         s.packets_placed,
         s.packets_lost,
+        s.packets_lost_at_join,
         s.loss_events,
         s.rx.packets,
         s.rx.drops(),
@@ -417,9 +425,10 @@ fn render_json(
         "{{\"elapsed_ms\":{},\"name\":{},\"packets_placed\":{},\"packets_ignored_flow\":{},\
          \"packets_wrong_payload_type\":{},\"packets_duplicate\":{},\"packets_too_late\":{},\
          \"packets_dropped_no_frame\":{},\"packets_reordered\":{},\"packets_lost\":{},\
+         \"packets_lost_at_join\":{},\
          \"loss_events\":{},\"last_loss\":{last_loss},\"parse_errors_rtp\":{},\
          \"parse_errors_srd\":{},\"placement_errors\":{},\"frames_completed\":{},\
-         \"frames_damaged\":{},\"frames_damaged_at_teardown\":{},\
+         \"frames_damaged\":{},\"frames_damaged_at_teardown\":{},\"frames_damaged_at_join\":{},\
          \"frames_dropped_consumer\":{},\"frames_dropped_no_buffer\":{},\
          \"frames_dropped_partial_start\":{},\"sequence_resyncs\":{},\
          \"rx\":{{\"packets\":{},\"bytes\":{},\"drops_pool_exhausted\":{},\
@@ -436,6 +445,7 @@ fn render_json(
         s.packets_dropped_no_frame,
         s.packets_reordered,
         s.packets_lost,
+        s.packets_lost_at_join,
         s.loss_events,
         s.parse_errors_rtp,
         s.parse_errors_srd,
@@ -443,6 +453,7 @@ fn render_json(
         s.frames_completed,
         s.frames_damaged,
         s.frames_damaged_at_teardown,
+        s.frames_damaged_at_join,
         s.frames_dropped_consumer,
         s.frames_dropped_no_buffer,
         s.frames_dropped_partial_start,
