@@ -16,6 +16,7 @@ name = "lunalux-bench"
 path = "src/main.rs"
 
 [dependencies]
+lunalux-config.workspace = true
 lunalux-net.workspace = true
 lunalux-nmos.workspace = true
 lunalux-sdp.workspace = true

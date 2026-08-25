@@ -536,33 +536,50 @@ fn data_dir() -> Option<PathBuf> {
 // --------------------------------------------------------------- load & save
 
 impl Config {
-    /// Reads the settings file, or returns discovered defaults when there
-    /// is none. Never writes.
+    /// Reads the settings file, or returns the built-in defaults when
+    /// there is none. Never writes, and **never discovers**.
     ///
     /// `explicit` is a `--config` flag, which outranks `$LUNALUX_CONFIG`
     /// and the platform location.
+    ///
+    /// The missing discovery step is deliberate, and was learned the hard
+    /// way. "No interface chosen" is a real answer — it means *let the
+    /// kernel route*, which is what every tool here did before this crate
+    /// existed and what a unicast loopback stream needs. If `open` filled
+    /// that gap by picking the first usable NIC, a `probe live` on
+    /// `127.0.0.1` would quietly bind the machine's Ethernet port and
+    /// receive nothing, with no flag able to say "no, the kernel's
+    /// choice". Discovery therefore happens exactly once, when the file is
+    /// created ([`Config::open_or_create`]), where its result is written
+    /// down for a person to see and correct.
     pub fn open(explicit: Option<&Path>) -> Result<Loaded, ConfigError> {
-        Self::open_inner(explicit, false)
+        Self::read(&Self::locate(explicit)?)
     }
 
-    /// [`Config::open`], but writes the file when it was missing — the
-    /// "created on first run with discovered values" behaviour, which the
-    /// operator-facing app does and the CLI tools deliberately do not.
+    /// [`Config::open`], plus the "created on first run with discovered
+    /// values" behaviour: gaps the file left are filled by enumerating
+    /// this machine, and a file that was not there at all is written.
+    ///
+    /// This is the operator-facing app's entry point (LunaLux Bench), not
+    /// the CLI tools' — a tool that leaves a settings file behind as a
+    /// side effect of analysing a capture would be a surprise, and a tool
+    /// that guesses at a NIC nobody chose would be a worse one.
     pub fn open_or_create(explicit: Option<&Path>) -> Result<Loaded, ConfigError> {
-        Self::open_inner(explicit, true)
-    }
-
-    fn open_inner(explicit: Option<&Path>, create: bool) -> Result<Loaded, ConfigError> {
-        let path = match explicit {
-            Some(path) => path.to_path_buf(),
-            None => default_path()?,
-        };
+        let path = Self::locate(explicit)?;
         let mut loaded = Self::read(&path)?;
         loaded.config.fill_gaps(&list_interfaces_or_empty());
-        if loaded.created && create {
+        if loaded.created {
             loaded.config.write(&path)?;
         }
         Ok(loaded)
+    }
+
+    /// `--config`, then `$LUNALUX_CONFIG`, then the platform location.
+    fn locate(explicit: Option<&Path>) -> Result<PathBuf, ConfigError> {
+        match explicit {
+            Some(path) => Ok(path.to_path_buf()),
+            None => default_path(),
+        }
     }
 
     /// Reads one file by path. A file that is not there is not an error:

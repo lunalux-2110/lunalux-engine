@@ -105,6 +105,20 @@
   .pill.watched { color: var(--accent); border-color: var(--accent); }
   .snapshot { display: block; width: 100%; max-width: 480px; border-radius: 8px;
               margin-top: 10px; border: 1px solid var(--edge); }
+  /* Settings: a two-column label/field grid that collapses on a narrow
+     window, and a row of small groups for the multicast ranges. */
+  .settings { display: grid; gap: 14px;
+              grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); }
+  .field { display: flex; flex-direction: column; gap: 4px; }
+  .field label { font-size: 12px; color: var(--dim); }
+  .field .hint { font-size: 11px; color: var(--dim); }
+  .field select, .field input { width: 100%; }
+  fieldset { border: 1px solid var(--edge); border-radius: 10px; padding: 12px 14px; margin: 0; }
+  fieldset legend { font-size: 12px; color: var(--dim); padding: 0 6px; }
+  .trio { display: grid; gap: 8px; grid-template-columns: 2fr 1fr 1fr; }
+  .problem { margin-top: 10px; padding: 8px 12px; border-radius: 8px;
+             border-left: 3px solid var(--warn); color: var(--dim); font-size: 13px; }
+  .problem.blocking { border-left-color: var(--bad); color: var(--ink); }
   .hidden { display: none; }
   .toast { position: fixed; bottom: 20px; left: 50%; transform: translateX(-50%);
            background: var(--panel); border: 1px solid var(--edge); border-radius: 10px;
@@ -177,6 +191,117 @@
   </section>
 
   <section>
+    <h2>Settings</h2>
+    <div class="panel">
+      <p class="advice">
+        What this machine is: which network it uses, which device it talks to, and where
+        things go. Saved to <code style="display:inline;padding:1px 6px;" id="settings-path"></code>,
+        which you can also copy to another machine.
+      </p>
+      <div id="settings-problems"></div>
+
+      <div class="settings" style="margin-top:16px;">
+        <div class="field">
+          <label for="set-interface">Network interface</label>
+          <select id="set-interface"></select>
+          <span class="hint" id="set-interface-hint"></span>
+        </div>
+        <div class="field">
+          <label for="set-results">Results folder</label>
+          <input id="set-results" type="text" placeholder="/path/to/results">
+          <span class="hint">Run evidence. Nothing here is ever deleted or overwritten.</span>
+        </div>
+      </div>
+
+      <div class="settings" style="margin-top:14px;">
+        <fieldset>
+          <legend>Video device</legend>
+          <div class="trio" style="grid-template-columns:2fr 1fr;">
+            <div class="field">
+              <label for="set-device-address">Address</label>
+              <input id="set-device-address" type="text" placeholder="10.0.0.2">
+            </div>
+            <div class="field">
+              <label for="set-device-port">Port</label>
+              <input id="set-device-port" type="number" min="1" max="65535">
+            </div>
+          </div>
+        </fieldset>
+        <fieldset>
+          <legend>NMOS registry (optional)</legend>
+          <div class="trio" style="grid-template-columns:2fr 1fr;">
+            <div class="field">
+              <label for="set-registry-address">Address</label>
+              <input id="set-registry-address" type="text" placeholder="none">
+            </div>
+            <div class="field">
+              <label for="set-registry-port">Port</label>
+              <input id="set-registry-port" type="number" min="1" max="65535">
+            </div>
+          </div>
+        </fieldset>
+      </div>
+
+      <div class="settings" style="margin-top:14px;">
+        <fieldset>
+          <legend>Multicast groups we send on</legend>
+          <div class="trio">
+            <div class="field">
+              <label for="set-send-group">First group</label>
+              <input id="set-send-group" type="text">
+            </div>
+            <div class="field">
+              <label for="set-send-count">How many</label>
+              <input id="set-send-count" type="number" min="1">
+            </div>
+            <div class="field">
+              <label for="set-send-port">Port</label>
+              <input id="set-send-port" type="number" min="1" max="65535">
+            </div>
+          </div>
+          <div class="field" style="margin-top:8px;">
+            <label for="set-send-ttl">TTL</label>
+            <input id="set-send-ttl" type="number" min="1" max="255" style="max-width:8em;">
+          </div>
+          <p class="hint" id="set-send-describes"></p>
+        </fieldset>
+        <fieldset>
+          <legend>Multicast groups we receive on</legend>
+          <div class="trio">
+            <div class="field">
+              <label for="set-receive-group">First group</label>
+              <input id="set-receive-group" type="text">
+            </div>
+            <div class="field">
+              <label for="set-receive-count">How many</label>
+              <input id="set-receive-count" type="number" min="1">
+            </div>
+            <div class="field">
+              <label for="set-receive-port">Port</label>
+              <input id="set-receive-port" type="number" min="1" max="65535">
+            </div>
+          </div>
+          <p class="hint" id="set-receive-describes"></p>
+        </fieldset>
+      </div>
+
+      <div class="settings" style="margin-top:14px;">
+        <div class="field">
+          <label for="set-bench-port">Port this page is served on</label>
+          <input id="set-bench-port" type="number" min="1" max="65535" style="max-width:10em;">
+          <span class="hint">Takes effect the next time LunaLux Bench starts.</span>
+        </div>
+      </div>
+
+      <div class="row">
+        <button class="primary" id="settings-save">Save settings</button>
+        <button id="settings-revert">Undo my changes</button>
+      </div>
+      <p class="result hidden" id="settings-result"></p>
+    </div>
+  </section>
+
+  <section>
     <h2>Earlier runs</h2>
     <div class="panel">
       <ul class="history" id="history"></ul>
@@ -206,7 +331,7 @@ const WATCH_PHASE_WORDS = {
   'stopped': 'Stopped watching',
   'failed': 'The window closed on its own',
 };
-let STATUS = null, CATALOG = null, RUN = null, WATCH = {};
+let STATUS = null, CATALOG = null, RUN = null, WATCH = {}, SETTINGS = null;
 
 async function getJSON(url) {
   const response = await fetch(url);
@@ -667,11 +792,144 @@ $('receiver-disconnect').onclick = async () => {
   refreshStatus();
 };
 
+// ---------------------------------------------------------------- settings
+// The panel is drawn from the server's answer every time rather than kept
+// in sync by hand: the interface list is the machine's real one, and the
+// problems are recomputed against it, so a NIC that was unplugged since
+// the page loaded says so on the next refresh.
+function renderSettings(data) {
+  SETTINGS = data;
+  $('settings-path').textContent = data.path;
+
+  const picker = $('set-interface');
+  picker.innerHTML = '';
+  const chosen = data.settings.interface || '';
+  const none = document.createElement('option');
+  none.value = '';
+  none.textContent = 'Let the kernel choose';
+  picker.appendChild(none);
+  let listed = false;
+  for (const nic of data.interfaces) {
+    const option = document.createElement('option');
+    option.value = nic.name;
+    option.textContent = `${nic.name} — ${nic.note}` + (nic.usable ? '' : '  (not usable)');
+    picker.appendChild(option);
+    if (nic.name === chosen) listed = true;
+  }
+  // A configured interface this machine does not have must still appear,
+  // or the picker would silently show something the tool is not using.
+  if (chosen && !listed) {
+    const option = document.createElement('option');
+    option.value = chosen;
+    option.textContent = `${chosen} — not on this machine`;
+    picker.appendChild(option);
+  }
+  picker.value = chosen;
+
+  $('set-results').value = data.settings.bench.results;
+  $('set-device-address').value = data.settings.device.address;
+  $('set-device-port').value = data.settings.device.port;
+  $('set-registry-address').value = data.settings.registry.address;
+  $('set-registry-port').value = data.settings.registry.port;
+  $('set-send-group').value = data.settings.send.first_group;
+  $('set-send-count').value = data.settings.send.group_count;
+  $('set-send-port').value = data.settings.send.port;
+  $('set-send-ttl').value = data.settings.send.ttl;
+  $('set-send-describes').textContent = data.settings.send.describes;
+  $('set-receive-group').value = data.settings.receive.first_group;
+  $('set-receive-count').value = data.settings.receive.group_count;
+  $('set-receive-port').value = data.settings.receive.port;
+  $('set-receive-describes').textContent = data.settings.receive.describes;
+  $('set-bench-port').value = data.settings.bench.port;
+  $('set-interface-hint').textContent =
+    'The network LunaLux sends and receives video on.';
+
+  const problems = $('settings-problems');
+  problems.innerHTML = '';
+  for (const warning of data.warnings || []) {
+    const el = document.createElement('div');
+    el.className = 'problem';
+    el.textContent = warning;
+    problems.appendChild(el);
+  }
+  for (const problem of data.problems || []) {
+    const el = document.createElement('div');
+    el.className = problem.blocking ? 'problem blocking' : 'problem';
+    el.textContent = problem.message;
+    problems.appendChild(el);
+  }
+}
+
+function settingsFromForm() {
+  return {
+    interface: $('set-interface').value,
+    device: {
+      address: $('set-device-address').value,
+      port: $('set-device-port').value,
+    },
+    registry: {
+      address: $('set-registry-address').value,
+      port: $('set-registry-port').value,
+    },
+    send: {
+      first_group: $('set-send-group').value,
+      group_count: $('set-send-count').value,
+      port: $('set-send-port').value,
+      ttl: $('set-send-ttl').value,
+    },
+    receive: {
+      first_group: $('set-receive-group').value,
+      group_count: $('set-receive-count').value,
+      port: $('set-receive-port').value,
+    },
+    bench: {
+      port: $('set-bench-port').value,
+      results: $('set-results').value,
+    },
+  };
+}
+
+// Like a patch result, a save result stays on the panel until the next
+// attempt: "an unreachable device is told to the operator in a sentence,
+// not discovered later as a mysterious failure" (R-01), and a toast that
+// fades in three seconds is not that.
+function showSettingsResult(answer) {
+  const el = $('settings-result');
+  el.classList.remove('hidden', 'ok', 'bad');
+  if (answer && answer.error) {
+    el.textContent = answer.error;
+    el.classList.add('bad');
+  } else {
+    el.textContent = (answer && answer.message) || 'Saved.';
+    el.classList.add('ok');
+  }
+}
+
+async function refreshSettings() { renderSettings(await getJSON('/api/settings')); }
+
+$('settings-save').onclick = async () => {
+  const button = $('settings-save');
+  button.disabled = true;
+  try {
+    const answer = await postJSON('/api/settings/save', settingsFromForm());
+    showSettingsResult(answer);
+    await refreshSettings();
+    refreshStatus();
+  } finally {
+    button.disabled = false;
+  }
+};
+$('settings-revert').onclick = () => {
+  if (SETTINGS) renderSettings(SETTINGS);
+  $('settings-result').classList.add('hidden');
+};
+
 (async function start() {
   await refreshStatus();
   renderCatalog(await getJSON('/api/catalog'));
   await refreshRun();
   await refreshWatch();
+  await refreshSettings();
   await renderHistory();
   setInterval(refreshStatus, 3000);
   setInterval(refreshRun, 1000);

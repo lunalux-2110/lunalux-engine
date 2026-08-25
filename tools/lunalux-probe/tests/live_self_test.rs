@@ -174,6 +174,7 @@ fn scratch_dir(name: &str) -> PathBuf {
 /// less likely, not impossible.
 fn run_probe_live_synced(args: &[&str], port: u16) -> (String, bool) {
     let mut child = Command::new(probe_bin())
+        .env("LUNALUX_CONFIG", no_settings_file())
         .args(args)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -324,6 +325,7 @@ fn probe_live_exits_clean_when_teardown_interrupts_a_continuously_sending_source
     let sdp = write_sdp(&dir, port);
 
     let mut child = Command::new(probe_bin())
+        .env("LUNALUX_CONFIG", no_settings_file())
         .args([
             "live",
             sdp.to_str().unwrap(),
@@ -391,4 +393,17 @@ fn probe_live_exits_clean_when_teardown_interrupts_a_continuously_sending_source
         status.success(),
         "probe live should exit clean against a healthy, still-sending source:\n{stdout}"
     );
+}
+
+/// A settings path that is deliberately not there, handed to every LunaLux
+/// tool this test starts.
+///
+/// `lunalux-config` reads `$LUNALUX_CONFIG` ahead of the platform
+/// location, and `Config::open` never creates a file — so pointing a child
+/// process at a path that does not exist gives it the built-in defaults
+/// and nothing else. Without it, a developer whose own `config.toml` names
+/// a network interface would be running a different test from CI's, which
+/// is exactly what the settings crate promises cannot happen.
+fn no_settings_file() -> std::path::PathBuf {
+    std::env::temp_dir().join("lunalux-tests-deliberately-absent-settings.toml")
 }

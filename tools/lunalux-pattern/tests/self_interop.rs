@@ -93,6 +93,7 @@ fn json_u64(line: &str, key: &str) -> u64 {
 /// stderr, so its socket is bound before the caller sends anything.
 fn spawn_probe_live(port: u16, duration_secs: f64, interval_secs: f64) -> Child {
     let mut child = Command::new(probe_bin())
+        .env("LUNALUX_CONFIG", no_settings_file())
         .args([
             "live",
             "--addr",
@@ -161,6 +162,7 @@ fn run(pattern_command: &str, duration_secs: f64) {
     // on its own — see the module docs on why that's the scenario worth
     // testing.
     let mut sender = Command::new(pattern_bin())
+        .env("LUNALUX_CONFIG", no_settings_file())
         .args([
             pattern_command,
             "--size",
@@ -257,6 +259,7 @@ fn multicast_bars_reaches_a_joined_receiver_on_loopback() {
     let duration_secs = 3.0;
 
     let mut probe = Command::new(probe_bin())
+        .env("LUNALUX_CONFIG", no_settings_file())
         .args([
             "live",
             "--addr",
@@ -292,6 +295,7 @@ fn multicast_bars_reaches_a_joined_receiver_on_loopback() {
     }
 
     let mut sender = Command::new(pattern_bin())
+        .env("LUNALUX_CONFIG", no_settings_file())
         .args([
             "bars",
             "--size",
@@ -370,4 +374,17 @@ fn gradient_with_counter_over_loopback_is_clean() {
 #[ignore = "45s self-interop acceptance run; invoke explicitly"]
 fn bars_over_loopback_is_clean_for_45_seconds() {
     run("bars", 45.0);
+}
+
+/// A settings path that is deliberately not there, handed to every LunaLux
+/// tool this test starts.
+///
+/// `lunalux-config` reads `$LUNALUX_CONFIG` ahead of the platform
+/// location, and `Config::open` never creates a file — so pointing a child
+/// process at a path that does not exist gives it the built-in defaults
+/// and nothing else. Without it, a developer whose own `config.toml` names
+/// a network interface would be running a different test from CI's, which
+/// is exactly what the settings crate promises cannot happen.
+fn no_settings_file() -> std::path::PathBuf {
+    std::env::temp_dir().join("lunalux-tests-deliberately-absent-settings.toml")
 }
