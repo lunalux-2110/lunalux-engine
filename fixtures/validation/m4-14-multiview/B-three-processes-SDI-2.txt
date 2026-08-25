@@ -1,0 +1,4 @@
+viewer-dev: SDI 2 — live 239.10.10.2:5005 1920x1080
+viewer-dev: rendering on Apple M2 (IntegratedGpu, metal backend, driver unreported)
+viewer-dev: 418 frames ok, 2286 damaged, 17 dropped (16 consumer, 0 no buffer, 1 partial start); 11486054 packets placed, 201397 lost in 18233 events; rx 11486597 packets, 0 drops, 0 resyncs
+viewer-dev: sender 60.0000 fps, drift +0.3 ppm, media +0.0 ppm vs the SDP (locked state, 2704 baseline frames, 0 estimator resets); display 2681 shown / 2 repeated / 6 skipped / 0 resyncs; latency p50 17.4ms p99 18.4ms max 18.6ms over 2705 frames

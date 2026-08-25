@@ -1,0 +1,204 @@
+{
+  "channels": [
+    "SDI 1",
+    "SDI 2",
+    "SDI 3"
+  ],
+  "duration_seconds": 45.01,
+  "environment": {
+    "git_commit": "c1a2102",
+    "interface": "en5",
+    "os": "macOS 26.6",
+    "sysctl": {
+      "net.link.generic.system.delaybased_queue": "1",
+      "net.link.generic.system.dlil_input_sanity_check": "0",
+      "net.link.generic.system.dlil_input_threads": "21",
+      "net.link.generic.system.dlil_verbose": "0",
+      "net.link.generic.system.enable_netagent": "1",
+      "net.link.generic.system.flow_advisory": "1",
+      "net.link.generic.system.hwcksum_dbg": "0",
+      "net.link.generic.system.hwcksum_dbg_adjusted": "0",
+      "net.link.generic.system.hwcksum_dbg_bad_cksum": "0",
+      "net.link.generic.system.hwcksum_dbg_bad_rxoff": "0",
+      "net.link.generic.system.hwcksum_dbg_finalized_data": "0",
+      "net.link.generic.system.hwcksum_dbg_finalized_hdr": "0",
+      "net.link.generic.system.hwcksum_dbg_mode": "0",
+      "net.link.generic.system.hwcksum_dbg_partial_forced": "0",
+      "net.link.generic.system.hwcksum_dbg_partial_forced_bytes": "0",
+      "net.link.generic.system.hwcksum_dbg_partial_rxoff_adj": "0",
+      "net.link.generic.system.hwcksum_dbg_partial_rxoff_forced": "0",
+      "net.link.generic.system.hwcksum_dbg_verified": "0",
+      "net.link.generic.system.hwcksum_in_invalidated": "0",
+      "net.link.generic.system.hwcksum_rx": "1",
+      "net.link.generic.system.hwcksum_tx": "1",
+      "net.link.generic.system.if_verbose": "0",
+      "net.link.generic.system.link_heuristics_delay": "30000",
+      "net.link.generic.system.link_heuristics_flags": "9",
+      "net.link.generic.system.link_heuristics_lqm_max": "0",
+      "net.link.generic.system.management.control_unrestricted": "0",
+      "net.link.generic.system.management.data_unrestricted": "0",
+      "net.link.generic.system.management.verbose": "0",
+      "net.link.generic.system.max_magic_search_len": "512",
+      "net.link.generic.system.port_used.verbose": "0",
+      "net.link.generic.system.port_used.wake_pkt_event_delay_if_families": "0 0",
+      "net.link.generic.system.port_used.wakeuuid_last_update_time": "{ sec = 1787275669, usec = 931962 } Thu Aug 20 21:27:49 2026",
+      "net.link.generic.system.port_used.wakeuuid_not_set_last_if": "awdl0",
+      "net.link.generic.system.port_used.wakeuuid_not_set_last_time": "{ sec = 1786839992, usec = 3412 } Sat Aug 15 20:26:32 2026",
+      "net.link.generic.system.rcvq_burst_limit": "8192",
+      "net.link.generic.system.rcvq_maxlen": "256",
+      "net.link.generic.system.rcvq_trim_pct": "8192",
+      "net.link.generic.system.rxpoll": "1",
+      "net.link.generic.system.rxpoll_decay": "2",
+      "net.link.generic.system.rxpoll_freeze_time": "1000000000",
+      "net.link.generic.system.rxpoll_interval_pkts": "0",
+      "net.link.generic.system.rxpoll_interval_time": "1000000",
+      "net.link.generic.system.rxpoll_max": "0",
+      "net.link.generic.system.rxpoll_sample_time": "10000000",
+      "net.link.generic.system.rxpoll_wakeups_hiwat": "100",
+      "net.link.generic.system.rxpoll_wakeups_lowat": "10",
+      "net.link.generic.system.sndq_maxlen": "128",
+      "net.link.generic.system.start_delay_disabled": "0",
+      "net.link.generic.system.start_delayed": "0",
+      "net.link.generic.system.threshold_interval": "2",
+      "net.link.generic.system.threshold_notify": "1",
+      "net.link.generic.system.tx_chain_len_count": "0",
+      "net.link.generic.system.ultra_constrained_default_allowed": "0",
+      "net.link.generic.system.wake_pkt_debug": "0"
+    },
+    "tool_version": "0.0.1"
+  },
+  "expected_packet_rate": 254950,
+  "format": "1920x1080p60",
+  "id": "bench-20260825-045345",
+  "receive_path": "BPF tap (/dev/bpf*, Darwin link-layer capture)",
+  "receive_path_note": "BPF receive path: /dev/bpf0 on en5 (Ethernet frames, 1536 KiB kernel buffer, snaplen 1628, batched reads, 1 ms poll cadence)",
+  "rx_thread": {
+    "batch_age_max_ns": 3917000,
+    "batch_age_mean_ns": 228578,
+    "busy_duty_cycle": 0.2448,
+    "busy_ns": 11018987630,
+    "cpu_duty_cycle": 0.2476,
+    "cpu_system_ns": 4283202000,
+    "cpu_user_ns": 6863288000,
+    "off_cpu_ns": 169209,
+    "packets_read": 34968052,
+    "polls": 30570,
+    "read_batch_max": 1150,
+    "read_batch_mean": 154.96,
+    "reads": 225655,
+    "syscalls_per_packet": 0.0073,
+    "system_share": 0.3843,
+    "wait_ns": 33995736203
+  },
+  "schema": "lunalux-bench/run/1",
+  "started": "2026-08-25T08:54:30Z",
+  "streams": [
+    {
+      "channel": "SDI 1",
+      "drops_bpf_kernel": 0,
+      "frames_completed": 2681,
+      "frames_damaged": 18,
+      "latency_max_ns": 18463625,
+      "latency_p50_ns": 17407000,
+      "latency_p99_ns": 17407000,
+      "loss_events": 144,
+      "loss_percent": 0.11,
+      "packets_lost": 12652,
+      "packets_placed": 11655560,
+      "rx_drops": 0,
+      "rx_received": 11656179
+    },
+    {
+      "channel": "SDI 2",
+      "drops_bpf_kernel": 0,
+      "frames_completed": 2681,
+      "frames_damaged": 18,
+      "latency_max_ns": 18483792,
+      "latency_p50_ns": 17407000,
+      "latency_p99_ns": 17407000,
+      "loss_events": 143,
+      "loss_percent": 0.09,
+      "packets_lost": 10174,
+      "packets_placed": 11655573,
+      "rx_drops": 0,
+      "rx_received": 11655658
+    },
+    {
+      "channel": "SDI 3",
+      "drops_bpf_kernel": 0,
+      "frames_completed": 2681,
+      "frames_damaged": 18,
+      "latency_max_ns": 18464875,
+      "latency_p50_ns": 17407000,
+      "latency_p99_ns": 17407000,
+      "loss_events": 144,
+      "loss_percent": 0.11,
+      "packets_lost": 12638,
+      "packets_placed": 11655576,
+      "rx_drops": 0,
+      "rx_received": 11656215
+    }
+  ],
+  "test": {
+    "id": "multi-stream",
+    "name": "Multi-stream check",
+    "question": "How many channels can this machine take in at once?"
+  },
+  "verdict": {
+    "explanation": "Every frame arrived whole, or near enough: 0.10% of packets went missing over the whole run. This format works end to end today.",
+    "frames_assembled": 8097,
+    "frames_completed": 8043,
+    "headline": "1920x1080p60 runs clean on this machine.",
+    "layers": [
+      {
+        "name": "arrived on the network card",
+        "note": "everything the cable delivered during the run",
+        "value": 34974503
+      },
+      {
+        "name": "network card errors",
+        "note": "anything but zero is a cable or hardware fault",
+        "value": 0
+      },
+      {
+        "name": "reached this machine's networking",
+        "note": "well below the line above means the machine could not take them in",
+        "value": 34842165
+      },
+      {
+        "name": "dropped by a full receive buffer",
+        "note": "everything on this machine, not only this test",
+        "value": 0
+      },
+      {
+        "name": "taken in by LunaLux",
+        "note": "datagrams our receive thread actually held",
+        "value": 34968052
+      },
+      {
+        "name": "dropped by the capture buffer",
+        "note": "loss on the capture tap, before our thread read it",
+        "value": 0
+      },
+      {
+        "name": "dropped inside LunaLux",
+        "note": "our own buffers overflowing — always our bug",
+        "value": 0
+      },
+      {
+        "name": "placed into frames",
+        "note": "packets that became picture",
+        "value": 34966709
+      },
+      {
+        "name": "missing from frames",
+        "note": "gaps in the sequence numbers — the loss this test reports",
+        "value": 35464
+      }
+    ],
+    "loss_percent": 0.1,
+    "outcome": "clean",
+    "packets_lost": 35464,
+    "packets_received": 34966709
+  }
+}
