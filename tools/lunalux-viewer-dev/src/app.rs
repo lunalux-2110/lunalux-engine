@@ -6,19 +6,20 @@
 //! is short on purpose. The per-frame sequence is the whole of it:
 //!
 //! ```text
-//!   redraw ─▶ DisplayPacer::tick ─▶ Unpacker::upload + dispatch (compute)
+//!   redraw ─▶ for each stream:
+//!              DisplayPacer::tick ─▶ Unpacker::upload + dispatch (compute)
 //!                 │                            │
 //!            (Repeat: show the                  ▼
-//!             last frame again)        RGBA8 texture ─▶ blit into the
-//!                                                       letterboxed
-//!                                                       viewport
+//!             last frame again)        RGBA8 texture ─▶ blit into that
+//!                                                       stream's cell of
+//!                                                       the grid
 //!                                                          │
 //!                                              egui overlay on top
 //!                                                          ▼
 //!                                                     present (vsync)
 //! ```
 //!
-//! Two decisions worth stating:
+//! Three decisions worth stating:
 //!
 //! - **The frame to show is chosen by [`DisplayPacer`], not by the
 //!   queue.** M3-01's viewer took the newest queued frame every redraw,
@@ -27,13 +28,23 @@
 //!   jitter, "whatever is queued" judders on a stream that is perfect. The
 //!   pacer instead keeps a schedule derived from the session's measured
 //!   sender rate and reports its repeats and skips as counts. What the
-//!   viewer adds is only the vsync tick and the picture.
+//!   viewer adds is only the vsync tick and the picture. There is one
+//!   pacer per stream, because two senders' clocks are two clocks.
 //! - **The redraw loop is driven by vsync, not by frame arrival.** With
 //!   `PresentMode::Fifo` the present call paces this thread at the
 //!   display's refresh rate, and the stream's rate is reported separately.
 //!   Making the window redraw on frame arrival instead would hide exactly
 //!   the mismatch (stream fps vs display fps) a person opens this tool to
 //!   see — and would leave the pacer nothing to pace against.
+//! - **Several streams share one window, as a grid** (M4-14). Not because
+//!   a grid is nicer than several windows, but because it keeps the two
+//!   sentences above true: one surface means one present per refresh, so
+//!   vsync still paces the loop and the pacers still schedule against a
+//!   cadence that exists. N windows on one thread would mean N presents
+//!   per pass, each blocking, and a display rate nobody could reason
+//!   about. Everything per-stream — pacer, counters, unpacker, texture —
+//!   is per-tile; everything per-window — device, surface, overlay — is
+//!   allocated once however many streams there are.
 
 use std::path::Path;
 use std::sync::Arc;
@@ -49,19 +60,27 @@ use lunalux_stream::{DisplayPacer, PacingStats, SessionStatsSnapshot, Tick};
 
 use crate::gpu::GpuContext;
 use crate::snapshot::Snapshot;
-use crate::source::RunningSource;
+use crate::source::{RunningSource, RunningSources};
 use crate::unpack::{Unpacker, OUTPUT_FORMAT};
-use crate::viewstats::ViewStats;
+use crate::viewstats::{UploadCost, ViewStats};
 
 /// This tool's half of the WGSL story: display plumbing, not shared pixel
 /// math (see the comment at the top of the file).
 const BLIT_WGSL: &str = include_str!("blit.wgsl");
 
-/// Window size the viewer opens at when the stream's geometry is not known
-/// yet. Deliberately not 1920x1080: the picture is letterboxed into
-/// whatever the window is, and starting at a size no stream has keeps that
-/// path honest from the first redraw.
-const INITIAL_SIZE: (u32, u32) = (960, 540);
+/// Size of one grid cell when the window opens. Deliberately not
+/// 1920x1080: the picture is letterboxed into whatever its cell is, and
+/// starting at a size no stream has keeps that path honest from the first
+/// redraw. A one-stream window is one cell, which is the size this viewer
+/// has always opened at.
+const INITIAL_CELL: (u32, u32) = (960, 540);
+
+/// The largest window the viewer opens on its own, in logical pixels. A
+/// four-cell grid at [`INITIAL_CELL`] would be 1920x1080 of window
+/// furniture on a laptop screen; the grid is scaled down to fit inside
+/// this instead, and the operator can resize to whatever they actually
+/// have.
+const MAX_INITIAL_WINDOW: (u32, u32) = (1440, 900);
 
 /// How often to redraw while the compositor is giving us no drawable.
 /// Slow enough to cost nothing, often enough that the frame queue keeps
@@ -69,35 +88,56 @@ const INITIAL_SIZE: (u32, u32) = (960, 540);
 /// count evictions for as long as it stayed hidden.
 const HIDDEN_REDRAW_INTERVAL: Duration = Duration::from_millis(100);
 
-/// What a completed run measured: the session's counters and the display
-/// pacer's.
+/// What one stream's completed run measured.
 #[derive(Debug, Default)]
-pub struct RunReport {
+pub struct StreamReport {
+    /// The short name of the stream these numbers are about.
+    pub label: String,
     pub session: SessionStatsSnapshot,
     pub pacing: PacingStats,
+    /// What this stream's frames cost to put on the GPU (research 06
+    /// item 3, measured at last).
+    pub upload: UploadCost,
+}
+
+/// What a completed run measured, one entry per stream, in the order the
+/// streams were given on the command line.
+#[derive(Debug, Default)]
+pub struct RunReport {
+    pub streams: Vec<StreamReport>,
 }
 
 /// Run the viewer until the window closes, or until `duration` elapses if
-/// one is given. Returns the session's final counters and the pacer's.
+/// one is given. Returns each stream's final counters and its pacer's.
 ///
 /// The deadline exists so a run can be scripted: `--duration 10` makes the
 /// viewer a repeatable measurement (open, show, report counters, exit)
 /// rather than something a person has to close by hand, which is how the
 /// M3 demo gets checked in CI or in a session log.
 pub fn run(
-    source: RunningSource,
+    sources: RunningSources,
     duration: Option<Duration>,
     snapshot: Option<Snapshot>,
 ) -> Result<RunReport, String> {
+    if sources.is_empty() {
+        return Err("nothing to show: no stream was started".to_string());
+    }
     let event_loop = EventLoop::new().map_err(|e| format!("creating the event loop: {e}"))?;
     // Redraw continuously: `PresentMode::Fifo` is what actually paces us,
     // and `Poll` keeps the loop from waiting for input that never comes.
     event_loop.set_control_flow(ControlFlow::Poll);
 
+    let views = sources
+        .streams()
+        .iter()
+        .map(|stream| StreamView {
+            pacer: DisplayPacer::new(stream.frame_rate()),
+            stats: ViewStats::new(),
+        })
+        .collect();
     let mut app = Viewer {
-        pacer: DisplayPacer::new(source.frame_rate()),
-        source: Some(source),
-        stats: ViewStats::new(),
+        views,
+        sources: Some(sources),
         window: None,
         show_overlay: true,
         startup_error: None,
@@ -116,25 +156,25 @@ pub fn run(
     // Every path that stops the loop (`Viewer::shutdown`) already built
     // this; the fallback is only for the startup-error exit above, which
     // returns before reaching here, and is otherwise dead but harmless.
-    Ok(app.final_report.take().unwrap_or_else(|| RunReport {
-        session: app
-            .source
-            .take()
-            .map(RunningSource::shutdown)
-            .unwrap_or_default(),
-        pacing: app.pacer.stats(),
-    }))
+    Ok(app.final_report.take().unwrap_or_default())
+}
+
+/// The per-stream state that outlives the window: what this display did
+/// with one stream's frames, and what it decided to show when.
+struct StreamView {
+    /// Decides, each refresh, whether a new frame goes up.
+    pacer: DisplayPacer,
+    stats: ViewStats,
 }
 
 struct Viewer {
     /// `Option` only so it can be moved out and shut down cleanly at the
     /// end; it is `Some` for the whole run.
-    source: Option<RunningSource>,
-    /// Decides, each refresh, whether a new frame goes up. Owned here
-    /// rather than in `WindowState` because it outlives the window: its
-    /// counts are part of the run's report.
-    pacer: DisplayPacer,
-    stats: ViewStats,
+    sources: Option<RunningSources>,
+    /// One per stream, parallel to `sources.streams()`. Owned here rather
+    /// than in `WindowState` because these counts outlive the window: they
+    /// are the run's report.
+    views: Vec<StreamView>,
     window: Option<WindowState>,
     show_overlay: bool,
     /// Set when GPU or surface setup failed, so `run` can report it as an
@@ -150,7 +190,7 @@ struct Viewer {
     next_redraw: Instant,
     /// Set by [`Viewer::shutdown`] once teardown has actually run. `run`
     /// returns this rather than computing it fresh, so the report always
-    /// reflects a session that was stopped before its window's egui/wgpu
+    /// reflects sessions that were stopped before the window's egui/wgpu
     /// state was dropped, never the other way around.
     final_report: Option<RunReport>,
 }
@@ -162,15 +202,12 @@ struct WindowState {
     gpu: GpuContext,
     surface: wgpu::Surface<'static>,
     surface_config: wgpu::SurfaceConfiguration,
-    /// `None` until the first frame says what geometry to allocate for.
-    unpacker: Option<Unpacker>,
+    /// One per stream, in the same order — the grid, cell by cell.
+    tiles: Vec<Tile>,
     blit: Blit,
     egui_context: egui::Context,
     egui_state: egui_winit::State,
     egui_renderer: egui_wgpu::Renderer,
-    /// Whether a frame has ever been unpacked, i.e. whether the texture
-    /// holds a picture worth blitting.
-    has_picture: bool,
     /// Set when the compositor hands out no drawable: the window is
     /// occluded by another, minimised, or the surface timed out. Cleared on
     /// the next successful acquire.
@@ -184,18 +221,42 @@ struct WindowState {
     no_drawable: bool,
 }
 
-/// The fullscreen pass that puts the unpacked texture on screen.
+/// One stream's cell of the grid: everything the picture it shows needs,
+/// allocated when that stream's first frame says what geometry to allocate
+/// for.
+struct Tile {
+    /// `None` until the first frame says what geometry to allocate for.
+    unpacker: Option<Unpacker>,
+    /// Rebuilt whenever this tile's texture is (re)allocated.
+    bind_group: Option<wgpu::BindGroup>,
+    /// Whether a frame has ever been unpacked into this tile, i.e. whether
+    /// its texture holds a picture worth blitting.
+    has_picture: bool,
+}
+
+impl Tile {
+    fn new() -> Self {
+        Self {
+            unpacker: None,
+            bind_group: None,
+            has_picture: false,
+        }
+    }
+}
+
+/// The fullscreen pass that puts an unpacked texture on screen. One of
+/// these however many streams there are: the pipeline, its layout and the
+/// sampler do not depend on which picture is being drawn, only the bind
+/// group does, and that lives on the [`Tile`].
 struct Blit {
     pipeline: wgpu::RenderPipeline,
     layout: wgpu::BindGroupLayout,
     sampler: wgpu::Sampler,
-    /// Rebuilt whenever the unpacker's texture is (re)allocated.
-    bind_group: Option<wgpu::BindGroup>,
 }
 
 impl Viewer {
-    /// Tear down in a defined order and stop the event loop: the session
-    /// first, so its receive thread winds down before anything it feeds
+    /// Tear down in a defined order and stop the event loop: the sessions
+    /// first, so the receive thread winds down before anything it feeds
     /// goes away, *then* the window's egui/wgpu state. Every path that
     /// ends the loop — the user closing the window or quitting, a
     /// non-looping source running out, a `--duration` deadline, or a
@@ -203,14 +264,34 @@ impl Viewer {
     /// directly, so teardown order never depends on whatever the active
     /// event loop happens to be doing when the decision to exit is made.
     fn shutdown(&mut self, event_loop: &ActiveEventLoop) {
-        let session = self
-            .source
+        let labels: Vec<String> = self
+            .sources
+            .as_ref()
+            .map(|sources| {
+                sources
+                    .streams()
+                    .iter()
+                    .map(|stream| stream.label().to_string())
+                    .collect()
+            })
+            .unwrap_or_default();
+        let sessions = self
+            .sources
             .take()
-            .map(RunningSource::shutdown)
+            .map(RunningSources::shutdown)
             .unwrap_or_default();
         self.final_report = Some(RunReport {
-            session,
-            pacing: self.pacer.stats(),
+            streams: labels
+                .into_iter()
+                .zip(sessions)
+                .zip(&self.views)
+                .map(|((label, session), view)| StreamReport {
+                    label,
+                    session,
+                    pacing: view.pacer.stats(),
+                    upload: view.stats.upload(),
+                })
+                .collect(),
         });
         self.window = None;
         event_loop.exit();
@@ -222,12 +303,12 @@ impl ApplicationHandler for Viewer {
         if self.window.is_some() {
             return;
         }
-        let title = self
-            .source
+        let (title, streams) = self
+            .sources
             .as_ref()
-            .map(|s| format!("LunaLux dev viewer — {}", s.description()))
-            .unwrap_or_else(|| "LunaLux dev viewer".to_string());
-        match WindowState::new(event_loop, &title) {
+            .map(|s| (format!("LunaLux dev viewer — {}", s.description()), s.len()))
+            .unwrap_or_else(|| ("LunaLux dev viewer".to_string(), 1));
+        match WindowState::new(event_loop, &title, streams) {
             Ok(state) => {
                 // Come to the front. A viewer that opens behind the
                 // terminal it was launched from is occluded, which on
@@ -289,7 +370,7 @@ impl ApplicationHandler for Viewer {
                 }
             }
             WindowEvent::RedrawRequested => {
-                if let Some(source) = self.source.as_ref() {
+                if let Some(sources) = self.sources.as_ref() {
                     // `draw_rect` is an Objective-C → Rust callback, a
                     // `nounwind` FFI boundary: a panic that reaches it
                     // becomes an immediate `abort()` — a crash dialog
@@ -297,14 +378,11 @@ impl ApplicationHandler for Viewer {
                     // here, before the stack unwinds anywhere near that
                     // boundary, turns any future redraw panic into a
                     // logged error and an orderly exit instead.
+                    let views = &mut self.views;
+                    let show_overlay = self.show_overlay;
+                    let snapshot = self.snapshot.as_mut();
                     let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        state.redraw(
-                            source,
-                            &mut self.pacer,
-                            &mut self.stats,
-                            self.show_overlay,
-                            self.snapshot.as_mut(),
-                        );
+                        state.redraw(sources, views, show_overlay, snapshot);
                     }))
                     .is_err();
                     if panicked {
@@ -315,12 +393,16 @@ impl ApplicationHandler for Viewer {
                 }
                 // Two things close the window without the user: a
                 // non-looping replay running out, and a `--duration`
-                // deadline.
-                let source_ended = self
-                    .source
-                    .as_ref()
-                    .is_some_and(|s| !s.receiver().frames().is_connected())
-                    && self.stats.frames_shown() > 0;
+                // deadline. With several streams it takes *every* one of
+                // them ending to close the window — one capture reaching
+                // its end is not a reason to stop showing the others.
+                let source_ended =
+                    self.sources.as_ref().is_some_and(|sources| {
+                        sources
+                            .streams()
+                            .iter()
+                            .all(|stream| !stream.receiver().frames().is_connected())
+                    }) && self.views.iter().any(|view| view.stats.frames_shown() > 0);
                 let time_up = self.deadline.is_some_and(|at| Instant::now() >= at);
                 if source_ended || time_up {
                     self.shutdown(event_loop);
@@ -347,10 +429,12 @@ impl ApplicationHandler for Viewer {
 }
 
 impl WindowState {
-    fn new(event_loop: &ActiveEventLoop, title: &str) -> Result<Self, String> {
+    fn new(event_loop: &ActiveEventLoop, title: &str, streams: usize) -> Result<Self, String> {
+        let (columns, rows) = grid(streams);
+        let (window_width, window_height) = initial_window_size(columns, rows);
         let attributes = Window::default_attributes()
             .with_title(title)
-            .with_inner_size(winit::dpi::LogicalSize::new(INITIAL_SIZE.0, INITIAL_SIZE.1));
+            .with_inner_size(winit::dpi::LogicalSize::new(window_width, window_height));
         let window = Arc::new(
             event_loop
                 .create_window(attributes)
@@ -413,12 +497,11 @@ impl WindowState {
             gpu,
             surface,
             surface_config,
-            unpacker: None,
+            tiles: (0..streams.max(1)).map(|_| Tile::new()).collect(),
             blit,
             egui_context,
             egui_state,
             egui_renderer,
-            has_picture: false,
             no_drawable: false,
         })
     }
@@ -435,26 +518,32 @@ impl WindowState {
             .configure(&self.gpu.device, &self.surface_config);
     }
 
+    /// Whether any tile holds a picture — what `--snapshot` waits for.
+    fn has_picture(&self) -> bool {
+        self.tiles.iter().any(|tile| tile.has_picture)
+    }
+
     fn redraw(
         &mut self,
-        source: &RunningSource,
-        pacer: &mut DisplayPacer,
-        stats: &mut ViewStats,
+        sources: &RunningSources,
+        views: &mut [StreamView],
         show_overlay: bool,
         mut snapshot: Option<&mut Snapshot>,
     ) {
         let now = Instant::now();
-        stats.record_redraw(now);
-        // One snapshot per redraw, shared by the pacer and the overlay:
-        // the estimate the display paces against and the estimate the
-        // overlay reports must be the same estimate, or the picture and
-        // the numbers explaining it drift apart.
-        let session = source.stats();
-        pacer.update(&session.rate);
-        self.advance_picture(source, pacer, stats, now);
+        // One snapshot of each session per redraw, shared by that stream's
+        // pacer and the overlay: the estimate the display paces against
+        // and the estimate the overlay reports must be the same estimate,
+        // or the picture and the numbers explaining it drift apart.
+        let sessions: Vec<SessionStatsSnapshot> =
+            sources.streams().iter().map(RunningSource::stats).collect();
+        for (index, (stream, view)) in sources.streams().iter().zip(views.iter_mut()).enumerate() {
+            view.stats.record_redraw(now);
+            view.pacer.update(&sessions[index].rate);
+            self.advance_picture(index, stream, view, now);
+        }
 
-        let mut overlay =
-            self.run_overlay(source, &session, pacer.stats(), stats, now, show_overlay);
+        let mut overlay = self.run_overlay(sources, &sessions, views, now, show_overlay);
         // Upload egui's textures *now*, not when a drawable is acquired.
         // A pass of the overlay hands over its texture changes exactly
         // once — the font atlas arrives with the very first one — so
@@ -472,7 +561,7 @@ impl WindowState {
         // behind another window, a minimised window, a machine with no
         // display attached. What is written is what the viewer draws,
         // which is the thing worth checking.
-        if snapshot.as_mut().is_some_and(|s| s.due(self.has_picture)) {
+        if snapshot.as_mut().is_some_and(|s| s.due(self.has_picture())) {
             let snapshot = snapshot.as_mut().expect("just checked");
             match self.render_snapshot(&overlay, snapshot.path()) {
                 Ok(()) => eprintln!("viewer-dev: wrote {}", snapshot.path().display()),
@@ -543,7 +632,7 @@ impl WindowState {
         overlay.textures.clear();
     }
 
-    /// Draw the picture and the overlay into `target`.
+    /// Draw every stream's picture into its cell, and the overlay on top.
     ///
     /// The whole visible output of this tool, in one place, so the
     /// swapchain and a snapshot cannot drift into showing different things.
@@ -561,8 +650,8 @@ impl WindowState {
                     depth_slice: None,
                     resolve_target: None,
                     ops: wgpu::Operations {
-                        // The letterbox bars, and the whole window before
-                        // the first frame arrives.
+                        // The letterbox bars, the gaps between cells, and
+                        // the whole window before the first frame arrives.
                         load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
                         store: wgpu::StoreOp::Store,
                     },
@@ -575,16 +664,30 @@ impl WindowState {
             .forget_lifetime();
 
         let (width, height) = (self.surface_config.width, self.surface_config.height);
-        if let (Some(bind_group), Some(unpacker), true) = (
-            self.blit.bind_group.as_ref(),
-            self.unpacker.as_ref(),
-            self.has_picture,
-        ) {
-            let (x, y, w, h) = letterbox(unpacker.width(), unpacker.height(), width, height);
+        let (columns, rows) = grid(self.tiles.len());
+        let mut drew = false;
+        for (index, tile) in self.tiles.iter().enumerate() {
+            let (Some(bind_group), Some(unpacker), true) = (
+                tile.bind_group.as_ref(),
+                tile.unpacker.as_ref(),
+                tile.has_picture,
+            ) else {
+                continue;
+            };
+            let cell = cell(index, columns, rows, width, height);
+            let (x, y, w, h) = letterbox(unpacker.width(), unpacker.height(), cell);
+            // A viewport of zero extent is a validation error, and a
+            // window dragged down to nothing produces one.
+            if w < 1.0 || h < 1.0 {
+                continue;
+            }
             pass.set_viewport(x, y, w, h, 0.0, 1.0);
             pass.set_pipeline(&self.blit.pipeline);
             pass.set_bind_group(0, bind_group, &[]);
             pass.draw(0..3, 0..1);
+            drew = true;
+        }
+        if drew {
             // egui draws in window coordinates, so hand the viewport back
             // before it runs.
             pass.set_viewport(0.0, 0.0, width as f32, height as f32, 0.0, 1.0);
@@ -631,68 +734,95 @@ impl WindowState {
         crate::snapshot::write_png(&self.gpu.device, &capture, path)
     }
 
-    /// Ask the pacer what to show this refresh, and unpack it on the GPU
-    /// if the answer is a new frame.
+    /// Ask one stream's pacer what to show this refresh, and unpack it on
+    /// the GPU if the answer is a new frame.
     ///
-    /// `Repeat` needs no work at all: the unpacked texture still holds the
-    /// last frame, so the blit below puts the same picture up again. That
-    /// is what a repeat *is*, and doing nothing is the honest
+    /// `Repeat` needs no work at all: the tile's unpacked texture still
+    /// holds the last frame, so the blit below puts the same picture up
+    /// again. That is what a repeat *is*, and doing nothing is the honest
     /// implementation of it.
     fn advance_picture(
         &mut self,
-        source: &RunningSource,
-        pacer: &mut DisplayPacer,
-        stats: &mut ViewStats,
+        index: usize,
+        stream: &RunningSource,
+        view: &mut StreamView,
         now: Instant,
     ) {
-        let media_now = source.timebase().now();
-        let Tick::Show(frame) = pacer.tick(source.receiver().frames(), media_now) else {
+        let media_now = stream.timebase().now();
+        let Tick::Show(frame) = view.pacer.tick(stream.receiver().frames(), media_now) else {
             return;
         };
-        stats.record_frame(&frame, now);
+        view.stats.record_frame(&frame, now);
+
+        // Split borrows: the tile is written while the device is read.
+        let Self {
+            gpu, tiles, blit, ..
+        } = self;
+        let tile = &mut tiles[index];
 
         // Geometry can only change when the session is reconfigured, but
         // the first frame is always a change from "nothing allocated yet".
-        let needs_bind_group = match self.unpacker.as_mut() {
+        let needs_bind_group = match tile.unpacker.as_mut() {
             Some(unpacker) => {
                 let changed = (unpacker.width(), unpacker.height()) != (frame.width, frame.height);
                 if changed {
-                    if let Err(e) = unpacker.resize(&self.gpu.device, frame.width, frame.height) {
+                    if let Err(e) = unpacker.resize(&gpu.device, frame.width, frame.height) {
                         eprintln!(
-                            "viewer-dev: cannot display {}x{}: {e}",
-                            frame.width, frame.height
+                            "viewer-dev: {}: cannot display {}x{}: {e}",
+                            stream.label(),
+                            frame.width,
+                            frame.height
                         );
                         return;
                     }
                 }
                 changed
             }
-            None => match Unpacker::new(&self.gpu.device, frame.width, frame.height) {
+            None => match Unpacker::new(&gpu.device, frame.width, frame.height) {
                 Ok(unpacker) => {
-                    self.unpacker = Some(unpacker);
+                    tile.unpacker = Some(unpacker);
                     true
                 }
                 Err(e) => {
                     eprintln!(
-                        "viewer-dev: cannot display {}x{}: {e}",
-                        frame.width, frame.height
+                        "viewer-dev: {}: cannot display {}x{}: {e}",
+                        stream.label(),
+                        frame.width,
+                        frame.height
                     );
                     return;
                 }
             },
         };
 
-        let unpacker = self.unpacker.as_mut().expect("just created or resized");
+        let unpacker = tile.unpacker.as_mut().expect("just created or resized");
         if needs_bind_group {
-            self.blit.rebind(&self.gpu.device, unpacker.texture_view());
+            tile.bind_group = Some(blit.bind_group(&gpu.device, unpacker.texture_view()));
         }
+        // Timed in two halves rather than through `Unpacker::run`, because
+        // the two halves answer different questions and research 06 item 3
+        // asked both: `write_buffer` is the CPU memcpy of a whole frame
+        // (~5 MB at 1080p, ~20 MB at 4K), and the rest is the driver work
+        // of recording and submitting the unpack pass.
+        let started = Instant::now();
         // Frame damage is a display fact, not an error: holes carry the
         // previous frame's pixels and frame-model.md says to show them.
-        if let Err(e) = unpacker.run(&self.gpu.device, &self.gpu.queue, &frame.data) {
-            eprintln!("viewer-dev: dropping a frame: {e}");
+        if let Err(e) = unpacker.upload(&gpu.queue, &frame.data) {
+            eprintln!("viewer-dev: {}: dropping a frame: {e}", stream.label());
             return;
         }
-        self.has_picture = true;
+        let uploaded = Instant::now();
+        let mut encoder = gpu
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("unpack_ycbcr422_10"),
+            });
+        unpacker.dispatch(&mut encoder);
+        gpu.queue.submit([encoder.finish()]);
+        let dispatched = Instant::now();
+        view.stats
+            .record_upload(uploaded - started, dispatched - uploaded);
+        tile.has_picture = true;
     }
 }
 
@@ -708,20 +838,18 @@ struct Overlay {
 }
 
 impl WindowState {
-    #[allow(clippy::too_many_arguments)]
     fn run_overlay(
         &mut self,
-        source: &RunningSource,
-        session: &SessionStatsSnapshot,
-        pacing: PacingStats,
-        stats: &ViewStats,
+        sources: &RunningSources,
+        sessions: &[SessionStatsSnapshot],
+        views: &[StreamView],
         now: Instant,
         show: bool,
     ) -> Overlay {
         let raw_input = self.egui_state.take_egui_input(&self.window);
         self.egui_context.begin_pass(raw_input);
         if show {
-            draw_overlay(&self.egui_context, source, session, pacing, stats, now);
+            draw_overlay(&self.egui_context, sources, sessions, views, now);
         }
         let output = self.egui_context.end_pass();
         self.egui_state
@@ -769,116 +897,37 @@ impl WindowState {
     }
 }
 
-/// The overlay itself: geometry, the three rates, what the clocks are
-/// doing to each other, this viewer's own drops, the damage indicator, and
-/// the session counters that say whether the stream is healthy.
+/// The overlay itself: one block per stream, giving geometry, the three
+/// rates, what the clocks are doing to each other, this viewer's own
+/// drops, the damage indicator, and the session counters that say whether
+/// the stream is healthy.
+///
+/// One stream gets the full block. Several get a compact one each — a
+/// three-stream grid has room for three short blocks and not for three
+/// long ones, and an overlay that runs off the bottom of the window is
+/// worse than one that says less.
 fn draw_overlay(
     ctx: &egui::Context,
-    source: &RunningSource,
-    session: &SessionStatsSnapshot,
-    pacing: PacingStats,
-    stats: &ViewStats,
+    sources: &RunningSources,
+    sessions: &[SessionStatsSnapshot],
+    views: &[StreamView],
     now: Instant,
 ) {
+    let detail = sources.len() == 1;
     egui::Window::new("stream")
         .title_bar(false)
         .resizable(false)
         .anchor(egui::Align2::LEFT_TOP, [8.0, 8.0])
         .show(ctx, |ui| {
-            ui.label(egui::RichText::new(source.description()).strong());
-            ui.separator();
-
-            let geometry = stats
-                .geometry()
-                .map(|(w, h)| format!("{w}x{h}"))
-                .unwrap_or_else(|| "waiting for the first frame".into());
-            ui.label(format!("geometry   {geometry}"));
-            ui.label(format!(
-                "stream     {} fps on the sender's clock (RTP timestamps)",
-                rate(stats.stream_fps())
-            ));
-            ui.label(format!("display    {} fps", rate(stats.display_fps())));
-            ui.label(format!(
-                "shown      {} frames, {} skipped by this viewer (largest gap {})",
-                stats.frames_shown(),
-                stats.index_gaps(),
-                stats.largest_gap()
-            ));
-
-            // ADR 0010 decision 1, on screen: what the sender's clock is
-            // doing relative to ours, and what this display did about it.
-            // Never assumed — the estimator says how much measurement is
-            // behind the numbers, and dashes mean "not yet", not "zero".
-            ui.separator();
-            // The same rate as the "stream" line above, measured against
-            // *our* clock instead of the sender's. The difference between
-            // the two lines is the drift, which is the whole point.
-            ui.label(format!(
-                "sender     {} fps on ours — {} ({})",
-                rate(session.rate.source_fps()),
-                ppm(session.rate.drift_ppm(), "drift"),
-                session.rate.state
-            ));
-            ui.label(format!(
-                "media      {} vs the SDP's {}",
-                ppm(session.rate.media_ppm(), "offset"),
-                declared_rate(source),
-            ));
-            ui.label(format!(
-                "pacing     {} repeated / {} skipped{}",
-                pacing.frames_repeated,
-                pacing.frames_skipped_pacing,
-                if pacing.schedule_resyncs > 0 {
-                    format!(" / {} resyncs", pacing.schedule_resyncs)
-                } else {
-                    String::new()
+            for (index, (stream, view)) in sources.streams().iter().zip(views).enumerate() {
+                if index > 0 {
+                    ui.separator();
                 }
-            ));
-            ui.label(format!(
-                "latency    p50 {} / p99 {} arrival to delivery",
-                millis(session.latency.p50_ns),
-                millis(session.latency.p99_ns),
-            ));
-
-            ui.separator();
-            // A damaged frame's holes hold the *previous* frame's pixels,
-            // so it can look perfectly plausible. This indicator is the
-            // only thing that says otherwise.
-            match stats.damage_flash(now) {
-                Some(missing) => {
-                    let text = if missing == 0 {
-                        "DAMAGED — marker packet lost, wholeness unproven".to_string()
-                    } else {
-                        format!("DAMAGED — {missing} packets missing")
-                    };
-                    ui.label(egui::RichText::new(text).color(egui::Color32::from_rgb(255, 80, 80)));
-                }
-                None => {
-                    ui.label(format!(
-                        "integrity  {} damaged so far",
-                        stats.damaged_frames()
-                    ));
-                }
+                let Some(session) = sessions.get(index) else {
+                    continue;
+                };
+                stream_block(ui, stream, session, view, now, detail);
             }
-
-            ui.separator();
-            ui.label(format!(
-                "session    {} ok / {} damaged / {} dropped",
-                session.frames_completed,
-                session.frames_damaged,
-                session.frames_dropped()
-            ));
-            ui.label(format!(
-                "packets    {} placed / {} lost ({} events)",
-                session.packets_placed, session.packets_lost, session.loss_events
-            ));
-            ui.label(format!(
-                "rx         {} packets, {} drops, {} resyncs",
-                session.rx.packets,
-                session.rx.drops(),
-                session.sequence_resyncs
-            ));
-
             ui.separator();
             ui.label(
                 egui::RichText::new("h hides this  ·  q or esc quits")
@@ -886,6 +935,124 @@ fn draw_overlay(
                     .weak(),
             );
         });
+}
+
+/// One stream's lines of the overlay.
+fn stream_block(
+    ui: &mut egui::Ui,
+    source: &RunningSource,
+    session: &SessionStatsSnapshot,
+    view: &StreamView,
+    now: Instant,
+    detail: bool,
+) {
+    let stats = &view.stats;
+    let pacing = view.pacer.stats();
+    ui.label(egui::RichText::new(source.description()).strong());
+
+    let geometry = stats
+        .geometry()
+        .map(|(w, h)| format!("{w}x{h}"))
+        .unwrap_or_else(|| "waiting for the first frame".into());
+    if detail {
+        ui.separator();
+        ui.label(format!("geometry   {geometry}"));
+        ui.label(format!(
+            "stream     {} fps on the sender's clock (RTP timestamps)",
+            rate(stats.stream_fps())
+        ));
+        ui.label(format!("display    {} fps", rate(stats.display_fps())));
+        ui.label(format!(
+            "shown      {} frames, {} skipped by this viewer (largest gap {})",
+            stats.frames_shown(),
+            stats.index_gaps(),
+            stats.largest_gap()
+        ));
+
+        // ADR 0010 decision 1, on screen: what the sender's clock is
+        // doing relative to ours, and what this display did about it.
+        // Never assumed — the estimator says how much measurement is
+        // behind the numbers, and dashes mean "not yet", not "zero".
+        ui.separator();
+        // The same rate as the "stream" line above, measured against
+        // *our* clock instead of the sender's. The difference between
+        // the two lines is the drift, which is the whole point.
+        ui.label(format!(
+            "sender     {} fps on ours — {} ({})",
+            rate(session.rate.source_fps()),
+            ppm(session.rate.drift_ppm(), "drift"),
+            session.rate.state
+        ));
+        ui.label(format!(
+            "media      {} vs the SDP's {}",
+            ppm(session.rate.media_ppm(), "offset"),
+            declared_rate(source),
+        ));
+        ui.label(format!(
+            "pacing     {} repeated / {} skipped{}",
+            pacing.frames_repeated,
+            pacing.frames_skipped_pacing,
+            if pacing.schedule_resyncs > 0 {
+                format!(" / {} resyncs", pacing.schedule_resyncs)
+            } else {
+                String::new()
+            }
+        ));
+        ui.label(format!(
+            "latency    p50 {} / p99 {} arrival to delivery",
+            millis(session.latency.p50_ns),
+            millis(session.latency.p99_ns),
+        ));
+        ui.label(format!("upload     {}", upload_line(stats.upload())));
+        ui.separator();
+    } else {
+        ui.label(format!(
+            "{geometry}  ·  {} fps stream / {} fps display  ·  upload {}",
+            rate(stats.stream_fps()),
+            rate(stats.display_fps()),
+            upload_line(stats.upload()),
+        ));
+    }
+
+    // A damaged frame's holes hold the *previous* frame's pixels, so it
+    // can look perfectly plausible. This indicator is the only thing that
+    // says otherwise.
+    match stats.damage_flash(now) {
+        Some(missing) => {
+            let text = if missing == 0 {
+                "DAMAGED — marker packet lost, wholeness unproven".to_string()
+            } else {
+                format!("DAMAGED — {missing} packets missing")
+            };
+            ui.label(egui::RichText::new(text).color(egui::Color32::from_rgb(255, 80, 80)));
+        }
+        None => {
+            ui.label(format!(
+                "integrity  {} damaged so far",
+                stats.damaged_frames()
+            ));
+        }
+    }
+
+    if detail {
+        ui.separator();
+    }
+    ui.label(format!(
+        "session    {} ok / {} damaged / {} dropped",
+        session.frames_completed,
+        session.frames_damaged,
+        session.frames_dropped()
+    ));
+    ui.label(format!(
+        "packets    {} placed / {} lost ({} events)",
+        session.packets_placed, session.packets_lost, session.loss_events
+    ));
+    ui.label(format!(
+        "rx         {} packets, {} drops, {} resyncs",
+        session.rx.packets,
+        session.rx.drops(),
+        session.sequence_resyncs
+    ));
 }
 
 fn rate(value: Option<f64>) -> String {
@@ -912,6 +1079,22 @@ fn millis(ns: Option<u64>) -> String {
     }
 }
 
+/// What this stream's frames are costing to put on the GPU, as the overlay
+/// says it: mean and worst, both in milliseconds, against the ~16.7 ms a
+/// 60 fps refresh has to spend.
+pub fn upload_line(cost: UploadCost) -> String {
+    match (cost.mean_upload_ns(), cost.mean_dispatch_ns()) {
+        (Some(upload), Some(dispatch)) => format!(
+            "{:.2} ms copy + {:.2} ms submit (worst {:.2} / {:.2})",
+            upload / 1e6,
+            dispatch / 1e6,
+            cost.upload_max_ns as f64 / 1e6,
+            cost.dispatch_max_ns as f64 / 1e6,
+        ),
+        _ => "-- (no frame has gone up yet)".to_string(),
+    }
+}
+
 /// What the stream's description claimed its rate was, for the line that
 /// reports how far the sender is from it.
 fn declared_rate(source: &RunningSource) -> String {
@@ -923,17 +1106,73 @@ fn declared_rate(source: &RunningSource) -> String {
     }
 }
 
+/// How many columns and rows `count` pictures are laid out in.
+///
+/// Squarish rather than a single row, because the rasters are wide: three
+/// 16:9 pictures across a 16:9 window are 320x180 each, and the same three
+/// in a 2x2 grid are 480x270. The fourth cell of a three-stream grid stays
+/// empty, which is the honest thing for it to be.
+fn grid(count: usize) -> (u32, u32) {
+    let count = count.max(1) as u32;
+    let columns = (count as f64).sqrt().ceil() as u32;
+    let rows = count.div_ceil(columns);
+    (columns.max(1), rows.max(1))
+}
+
+/// The window size a `columns` x `rows` grid opens at: one
+/// [`INITIAL_CELL`] per cell, scaled down to fit [`MAX_INITIAL_WINDOW`]
+/// when that would be bigger than a laptop screen.
+fn initial_window_size(columns: u32, rows: u32) -> (u32, u32) {
+    let (width, height) = (INITIAL_CELL.0 * columns, INITIAL_CELL.1 * rows);
+    let scale = (MAX_INITIAL_WINDOW.0 as f64 / width as f64)
+        .min(MAX_INITIAL_WINDOW.1 as f64 / height as f64)
+        .min(1.0);
+    (
+        ((width as f64 * scale) as u32).max(1),
+        ((height as f64 * scale) as u32).max(1),
+    )
+}
+
+/// The rectangle of the window that the `index`th picture of a
+/// `columns` x `rows` grid gets, in physical pixels.
+///
+/// Integer arithmetic that divides the window exactly: each cell's edges
+/// are computed from the window's own dimensions rather than from a cell
+/// width multiplied out, so rounding never leaves a seam of unpainted
+/// pixels or overruns the last column.
+fn cell(index: usize, columns: u32, rows: u32, width: u32, height: u32) -> (f32, f32, f32, f32) {
+    let (columns, rows) = (columns.max(1), rows.max(1));
+    let column = index as u32 % columns;
+    let row = (index as u32 / columns).min(rows - 1);
+    let left = width * column / columns;
+    let right = width * (column + 1) / columns;
+    let top = height * row / rows;
+    let bottom = height * (row + 1) / rows;
+    (
+        left as f32,
+        top as f32,
+        right.saturating_sub(left) as f32,
+        bottom.saturating_sub(top) as f32,
+    )
+}
+
 /// The viewport rectangle that shows a `frame_w` x `frame_h` picture inside
-/// a `window_w` x `window_h` window without distorting it.
+/// the `cell` rectangle without distorting it.
 ///
 /// Pixel aspect ratio is assumed square, which is true of every raster this
 /// project targets; anamorphic formats would need the SDP to say so.
-fn letterbox(frame_w: u32, frame_h: u32, window_w: u32, window_h: u32) -> (f32, f32, f32, f32) {
+fn letterbox(frame_w: u32, frame_h: u32, cell: (f32, f32, f32, f32)) -> (f32, f32, f32, f32) {
     let (fw, fh) = (frame_w.max(1) as f32, frame_h.max(1) as f32);
-    let (ww, wh) = (window_w.max(1) as f32, window_h.max(1) as f32);
-    let scale = (ww / fw).min(wh / fh);
+    let (cx, cy, cw, ch) = cell;
+    let (cw, ch) = (cw.max(0.0), ch.max(0.0));
+    let scale = (cw / fw).min(ch / fh);
     let (w, h) = (fw * scale, fh * scale);
-    (((ww - w) / 2.0).max(0.0), ((wh - h) / 2.0).max(0.0), w, h)
+    (
+        cx + ((cw - w) / 2.0).max(0.0),
+        cy + ((ch - h) / 2.0).max(0.0),
+        w,
+        h,
+    )
 }
 
 /// Prefer a non-sRGB surface format.
@@ -1026,13 +1265,12 @@ impl Blit {
             pipeline,
             layout,
             sampler,
-            bind_group: None,
         }
     }
 
-    /// Point the blit at a (new) unpacked texture.
-    fn rebind(&mut self, device: &wgpu::Device, view: &wgpu::TextureView) {
-        self.bind_group = Some(device.create_bind_group(&wgpu::BindGroupDescriptor {
+    /// A bind group pointing this blit at one tile's unpacked texture.
+    fn bind_group(&self, device: &wgpu::Device, view: &wgpu::TextureView) -> wgpu::BindGroup {
+        device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("viewer blit bindings"),
             layout: &self.layout,
             entries: &[
@@ -1045,7 +1283,7 @@ impl Blit {
                     resource: wgpu::BindingResource::Sampler(&self.sampler),
                 },
             ],
-        }));
+        })
     }
 }
 
@@ -1055,18 +1293,23 @@ const _: wgpu::TextureFormat = OUTPUT_FORMAT;
 
 #[cfg(test)]
 mod tests {
-    use super::letterbox;
+    use super::{cell, grid, initial_window_size, letterbox, MAX_INITIAL_WINDOW};
+
+    /// The whole window, as a single-stream grid gives it.
+    fn whole(width: u32, height: u32) -> (f32, f32, f32, f32) {
+        cell(0, 1, 1, width, height)
+    }
 
     #[test]
     fn a_matching_aspect_ratio_fills_the_window() {
-        let (x, y, w, h) = letterbox(1920, 1080, 960, 540);
+        let (x, y, w, h) = letterbox(1920, 1080, whole(960, 540));
         assert_eq!((x, y, w, h), (0.0, 0.0, 960.0, 540.0));
     }
 
     #[test]
     fn a_wider_picture_gets_bars_above_and_below() {
         // 16:9 into a square window.
-        let (x, y, w, h) = letterbox(1920, 1080, 800, 800);
+        let (x, y, w, h) = letterbox(1920, 1080, whole(800, 800));
         assert_eq!((x, w), (0.0, 800.0));
         assert_eq!(h, 450.0);
         assert_eq!(y, 175.0);
@@ -1074,7 +1317,7 @@ mod tests {
 
     #[test]
     fn a_taller_picture_gets_bars_left_and_right() {
-        let (x, y, w, h) = letterbox(1080, 1920, 800, 800);
+        let (x, y, w, h) = letterbox(1080, 1920, whole(800, 800));
         assert_eq!((y, h), (0.0, 800.0));
         assert_eq!(w, 450.0);
         assert_eq!(x, 175.0);
@@ -1084,18 +1327,90 @@ mod tests {
     fn the_odd_geometry_case_keeps_its_shape() {
         // 64x36 is 16:9 in miniature; blown up into a 4:3 window it must
         // still be 16:9, not stretched.
-        let (_, _, w, h) = letterbox(64, 36, 800, 600);
+        let (_, _, w, h) = letterbox(64, 36, whole(800, 600));
         assert!((w / h - 64.0 / 36.0).abs() < 1e-6, "{w}x{h}");
         // And a genuinely non-16:9 raster keeps its own ratio.
-        let (_, _, w, h) = letterbox(64, 64, 800, 600);
+        let (_, _, w, h) = letterbox(64, 64, whole(800, 600));
         assert!((w - h).abs() < 1e-6, "{w}x{h}");
     }
 
     #[test]
     fn a_degenerate_window_does_not_produce_a_nan_viewport() {
-        let (x, y, w, h) = letterbox(1920, 1080, 0, 0);
+        let (x, y, w, h) = letterbox(1920, 1080, whole(0, 0));
         for value in [x, y, w, h] {
             assert!(value.is_finite(), "{value}");
         }
+    }
+
+    #[test]
+    fn one_stream_is_one_cell_and_three_fit_in_a_two_by_two() {
+        assert_eq!(grid(0), (1, 1));
+        assert_eq!(grid(1), (1, 1));
+        assert_eq!(grid(2), (2, 1));
+        assert_eq!(grid(3), (2, 2));
+        assert_eq!(grid(4), (2, 2));
+        assert_eq!(grid(5), (3, 2));
+        assert_eq!(grid(9), (3, 3));
+    }
+
+    #[test]
+    fn the_cells_of_a_grid_tile_the_window_exactly() {
+        // No seam of unpainted pixels between cells, and nothing hanging
+        // over the right or bottom edge — including at a window width the
+        // column count does not divide.
+        let (columns, rows) = grid(3);
+        let (width, height) = (1001u32, 667u32);
+        let mut covered = 0.0f32;
+        for index in 0..4 {
+            let (x, y, w, h) = cell(index, columns, rows, width, height);
+            assert!(x + w <= width as f32, "cell {index} overruns the width");
+            assert!(y + h <= height as f32, "cell {index} overruns the height");
+            covered += w * h;
+        }
+        assert_eq!(covered, (width * height) as f32);
+    }
+
+    #[test]
+    fn cells_of_a_three_stream_grid_are_distinct_quadrants() {
+        let (columns, rows) = grid(3);
+        let cells: Vec<_> = (0..3)
+            .map(|index| cell(index, columns, rows, 960, 540))
+            .collect();
+        assert_eq!(cells[0], (0.0, 0.0, 480.0, 270.0));
+        assert_eq!(cells[1], (480.0, 0.0, 480.0, 270.0));
+        assert_eq!(cells[2], (0.0, 270.0, 480.0, 270.0));
+    }
+
+    #[test]
+    fn a_picture_is_letterboxed_inside_its_own_cell_not_the_window() {
+        let (columns, rows) = grid(3);
+        // The bottom-left cell of a 2x2 grid over a 16:9 window is itself
+        // 16:9, so a 16:9 picture fills it and sits at its origin — not at
+        // the window's.
+        let cell = cell(2, columns, rows, 960, 540);
+        let (x, y, w, h) = letterbox(1920, 1080, cell);
+        assert_eq!((x, y, w, h), (0.0, 270.0, 480.0, 270.0));
+    }
+
+    #[test]
+    fn an_index_past_the_last_cell_stays_inside_the_window() {
+        // `grid` never produces fewer cells than streams, but the
+        // arithmetic must not walk off the window if it ever did.
+        let (x, y, w, h) = cell(9, 2, 2, 960, 540);
+        assert!(x + w <= 960.0 && y + h <= 540.0, "{x},{y} {w}x{h}");
+    }
+
+    #[test]
+    fn a_grid_never_opens_a_window_bigger_than_the_cap() {
+        for count in 1..=9usize {
+            let (columns, rows) = grid(count);
+            let (width, height) = initial_window_size(columns, rows);
+            assert!(
+                width <= MAX_INITIAL_WINDOW.0 && height <= MAX_INITIAL_WINDOW.1,
+                "{count} streams opened {width}x{height}"
+            );
+        }
+        // One stream still opens at exactly the size it always has.
+        assert_eq!(initial_window_size(1, 1), (960, 540));
     }
 }

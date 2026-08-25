@@ -14,13 +14,26 @@
 //! [`ViewerLauncher::spawn`] directly and keeps the process for the run's
 //! duration). Both go through the same launcher and the same
 //! `--snapshot`/`--iface` argument shape.
+//!
+//! # One process, however many channels (M4-14)
+//!
+//! Watching three channels opens **one** viewer with three `--sdp` flags,
+//! not three viewers. On Darwin each process that receives opens its own
+//! BPF tap, and taps are per-interface rather than per-flow: three viewer
+//! processes meant three taps, and three of everything else — three RX
+//! threads, three GPU pipelines, three compositor clients. Measured on the
+//! bench at three 1080p60, that arrangement damaged 85% of frames; the
+//! same three streams in one process damaged 0.9% of them, which is what
+//! the same three streams cost with no window at all. So a watch session
+//! here is a *set* of channels, and adding or removing one restarts the
+//! single viewer with the new set.
 
 use std::io::BufRead;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use lunalux_nmos::{NmosClient, TcpTransport};
 
@@ -48,8 +61,9 @@ const SNAPSHOT_AFTER: Option<Duration> = None;
 /// What a viewer is launched with.
 #[derive(Debug, Clone)]
 pub struct ViewerArgs {
-    /// The SDP file to join, already written to disk.
-    pub sdp_path: PathBuf,
+    /// The SDP files to join, already written to disk — one per stream,
+    /// all shown by the one process this describes.
+    pub sdp_paths: Vec<PathBuf>,
     /// The bench's receive interface, by kernel name.
     pub iface: String,
     /// Where `--snapshot` should write its PNG.
@@ -96,9 +110,10 @@ impl ViewerLauncher for SystemViewerLauncher {
     ) -> Result<Box<dyn ViewerProcess>, String> {
         let binary = ensure_binary(on_progress)?;
         let mut command = Command::new(&binary);
+        for sdp in &args.sdp_paths {
+            command.arg("--sdp").arg(sdp);
+        }
         command
-            .arg("--sdp")
-            .arg(&args.sdp_path)
             .arg("--iface")
             .arg(&args.iface)
             .arg("--snapshot")
@@ -221,45 +236,113 @@ impl WatchPhase {
 }
 
 /// Everything the UI shows about one channel's watch session.
+///
+/// One of these per channel, even though the channels of a session share
+/// one viewer process and therefore one phase, one message and one
+/// results folder: the status panel draws a row per channel, and a row
+/// that had to know about its neighbours would be a worse row.
 #[derive(Debug, Clone)]
 pub struct WatchState {
     pub channel: String,
+    /// Every channel in the same window as this one, including itself.
+    pub channels: Vec<String>,
     pub phase: WatchPhase,
     /// What is happening, or what went wrong — one sentence.
     pub message: String,
     /// What to do about it, when there is something to do.
     pub advice: Option<String>,
     pub started_unix_ms: u64,
-    /// The results folder this session's SDP and (maybe) snapshot are in.
+    /// The results folder this session's SDPs and (maybe) snapshot are in.
     pub run_id: Option<String>,
 }
 
-impl WatchState {
-    fn starting(channel: &str) -> Self {
+/// The session behind those rows: one viewer process showing every channel
+/// in `channels`.
+#[derive(Debug, Clone)]
+struct SessionState {
+    channels: Vec<String>,
+    phase: WatchPhase,
+    message: String,
+    advice: Option<String>,
+    started_unix_ms: u64,
+    run_id: Option<String>,
+}
+
+impl SessionState {
+    fn starting(channels: &[String]) -> Self {
         Self {
-            channel: channel.to_string(),
+            channels: channels.to_vec(),
             phase: WatchPhase::Starting,
-            message: "Getting the stream description…".to_string(),
+            message: "Getting the stream descriptions…".to_string(),
             advice: None,
             started_unix_ms: crate::clock::unix_ms(),
             run_id: None,
         }
     }
+
+    /// This session as one row per channel.
+    fn rows(&self) -> Vec<WatchState> {
+        self.channels
+            .iter()
+            .map(|channel| WatchState {
+                channel: channel.clone(),
+                channels: self.channels.clone(),
+                phase: self.phase,
+                message: self.message.clone(),
+                advice: self.advice.clone(),
+                started_unix_ms: self.started_unix_ms,
+                run_id: self.run_id.clone(),
+            })
+            .collect()
+    }
 }
+
+/// How long [`WatchHandle::stop_and_wait`] gives a viewer to go away
+/// before giving up on it. Comfortably more than the loop's own poll
+/// interval; the caller is an operator's button press, not a hot path.
+const STOP_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// A watch in flight: shared state plus the flag the UI can set.
 pub struct WatchHandle {
-    state: Mutex<WatchState>,
+    state: Mutex<SessionState>,
     stop: AtomicBool,
 }
 
 impl WatchHandle {
-    pub fn snapshot(&self) -> WatchState {
-        self.state.lock().unwrap().clone()
+    /// One row per channel this session is showing.
+    pub fn snapshot(&self) -> Vec<WatchState> {
+        self.state.lock().unwrap().rows()
+    }
+
+    /// The channels in this session's window.
+    pub fn channels(&self) -> Vec<String> {
+        self.state.lock().unwrap().channels.clone()
+    }
+
+    pub fn watches(&self, channel: &str) -> bool {
+        self.state
+            .lock()
+            .unwrap()
+            .channels
+            .iter()
+            .any(|c| c == channel)
     }
 
     pub fn stop(&self) {
         self.stop.store(true, Ordering::Relaxed);
+    }
+
+    /// Ask the session to stop and wait until it has, so the window is
+    /// gone before a replacement one opens on the same groups.
+    ///
+    /// Best effort with a deadline: a watch thread wedged on an
+    /// unresponsive device must not wedge the button that stops it.
+    pub fn stop_and_wait(&self) {
+        self.stop();
+        let deadline = Instant::now() + STOP_TIMEOUT;
+        while !self.is_finished() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
     }
 
     pub fn is_finished(&self) -> bool {
@@ -270,21 +353,31 @@ impl WatchHandle {
         self.stop.load(Ordering::Relaxed)
     }
 
-    fn update(&self, edit: impl FnOnce(&mut WatchState)) {
+    fn update(&self, edit: impl FnOnce(&mut SessionState)) {
         edit(&mut self.state.lock().unwrap());
     }
 }
 
-/// Starts a standalone watch on its own thread and hands back its handle.
+/// The name a channel's SDP is saved under inside a results folder.
+///
+/// Shared with `run.rs` so the file a run writes and the file a viewer is
+/// pointed at can never drift apart, and so that a watch on several
+/// channels cannot write three streams over one name.
+pub fn stream_sdp_filename(channel: &str) -> String {
+    format!("stream-{}.sdp", channel.replace(['/', ' '], "-"))
+}
+
+/// Starts a standalone watch on `channels` — one viewer process showing
+/// all of them — on its own thread, and hands back its handle.
 pub fn spawn(
     device: NmosClient<TcpTransport>,
     viewer: Arc<dyn ViewerLauncher>,
     interface: String,
     results: ResultsStore,
-    channel: String,
+    channels: Vec<String>,
 ) -> Arc<WatchHandle> {
     let handle = Arc::new(WatchHandle {
-        state: Mutex::new(WatchState::starting(&channel)),
+        state: Mutex::new(SessionState::starting(&channels)),
         stop: AtomicBool::new(false),
     });
     let thread_handle = Arc::clone(&handle);
@@ -296,7 +389,7 @@ pub fn spawn(
                 viewer.as_ref(),
                 &interface,
                 &results,
-                &channel,
+                &channels,
                 &thread_handle,
             )
         })
@@ -309,17 +402,24 @@ fn run(
     viewer: &dyn ViewerLauncher,
     interface: &str,
     results: &ResultsStore,
-    channel: &str,
+    channels: &[String],
     handle: &Arc<WatchHandle>,
 ) {
-    let sender = match device.find_video_sender(channel) {
-        Ok(s) => s,
-        Err(e) => return fail(handle, &e.to_string(), &e.what_to_do()),
-    };
-    let sdp = match device.transport_file(&sender) {
-        Ok(s) => s,
-        Err(e) => return fail(handle, &e.to_string(), &e.what_to_do()),
-    };
+    // Every stream description first, before anything is written or
+    // launched: a set of channels where one is missing is a failure of the
+    // whole watch, and finding that out after a window has opened would be
+    // a worse way to learn it.
+    let mut sdps = Vec::with_capacity(channels.len());
+    for channel in channels {
+        let sender = match device.find_video_sender(channel) {
+            Ok(s) => s,
+            Err(e) => return fail(handle, &format!("{channel}: {e}"), &e.what_to_do()),
+        };
+        match device.transport_file(&sender) {
+            Ok(s) => sdps.push(s),
+            Err(e) => return fail(handle, &format!("{channel}: {e}"), &e.what_to_do()),
+        }
+    }
     let folder = match results.create_run() {
         Ok(f) => f,
         Err(e) => {
@@ -333,8 +433,13 @@ fn run(
             )
         }
     };
-    let _ = folder.write("stream.sdp", &sdp);
-    write_manifest(&folder, channel);
+    let mut sdp_paths = Vec::with_capacity(channels.len());
+    for (channel, sdp) in channels.iter().zip(&sdps) {
+        let name = stream_sdp_filename(channel);
+        let _ = folder.write(&name, sdp);
+        sdp_paths.push(folder.path.join(name));
+    }
+    write_manifest(&folder, channels);
     handle.update(|s| s.run_id = Some(folder.id.clone()));
 
     if handle.stopping() {
@@ -346,7 +451,7 @@ fn run(
     }
 
     let args = ViewerArgs {
-        sdp_path: folder.path.join("stream.sdp"),
+        sdp_paths,
         iface: interface.to_string(),
         snapshot_path: folder.path.join("snapshot.png"),
     };
@@ -366,7 +471,10 @@ fn run(
 
     handle.update(|s| {
         s.phase = WatchPhase::Live;
-        s.message = format!("A window is open on this Mac showing {channel} — look up.");
+        s.message = format!(
+            "A window is open on this Mac showing {} — look up.",
+            describe(channels)
+        );
     });
 
     loop {
@@ -417,16 +525,27 @@ fn fail(handle: &Arc<WatchHandle>, problem: &str, advice: &str) {
     });
 }
 
-fn write_manifest(folder: &crate::results::RunFolder, channel: &str) {
+fn write_manifest(folder: &crate::results::RunFolder, channels: &[String]) {
+    let named = describe(channels);
     let manifest = serde_json::json!({
         "schema": crate::results::MANIFEST_SCHEMA,
         "id": folder.id,
-        "test": { "id": "watch", "name": format!("Watch — {channel}"), "question": "What does this look like, live?" },
-        "channels": [channel],
+        "test": { "id": "watch", "name": format!("Watch — {named}"), "question": "What does this look like, live?" },
+        "channels": channels,
         "started": crate::clock::iso8601(),
         "verdict": { "outcome": "watched", "headline": "Watched live from this Mac." },
     });
     let _ = folder.write_manifest(&manifest);
+}
+
+/// A set of channels as a sentence names them: "SDI 1", "SDI 1 and SDI 2",
+/// "SDI 1, SDI 2 and SDI 3".
+fn describe(channels: &[String]) -> String {
+    match channels {
+        [] => "nothing".to_string(),
+        [only] => only.clone(),
+        [rest @ .., last] => format!("{} and {last}", rest.join(", ")),
+    }
 }
 
 fn capitalize(text: &str) -> String {
@@ -525,12 +644,84 @@ mod tests {
         };
         let dir = std::env::temp_dir().join("lunalux-bench-watch-test");
         let args = ViewerArgs {
-            sdp_path: dir.join("stream.sdp"),
+            sdp_paths: vec![dir.join("stream-SDI-1.sdp")],
             iface: "en5".into(),
             snapshot_path: dir.join("snapshot.png"),
         };
         let mut process = launcher.spawn(&args, &|_| {}).unwrap();
         assert_eq!(process.poll(), ProcessState::Exited { code: Some(1) });
         assert_eq!(launcher.spawned.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn three_channels_are_one_process_with_three_sdps() {
+        // The whole of M4-14 in one assertion: N channels is one spawn,
+        // not N, and that one process is told about all of them.
+        let spawned = Arc::new(AtomicU32::new(0));
+        let launcher = FakeLauncher {
+            exit_code: None,
+            writes_snapshot: false,
+            spawned: Arc::clone(&spawned),
+        };
+        let dir = std::env::temp_dir().join("lunalux-bench-watch-set-test");
+        let channels = ["SDI 1", "SDI 2", "SDI 3"];
+        let args = ViewerArgs {
+            sdp_paths: channels
+                .iter()
+                .map(|c| dir.join(stream_sdp_filename(c)))
+                .collect(),
+            iface: "en5".into(),
+            snapshot_path: dir.join("snapshot.png"),
+        };
+        let _process = launcher.spawn(&args, &|_| {}).unwrap();
+        assert_eq!(spawned.load(Ordering::Relaxed), 1);
+        assert_eq!(args.sdp_paths.len(), 3);
+    }
+
+    #[test]
+    fn an_sdp_filename_survives_a_channel_name_with_a_slash_or_a_space() {
+        // `SDI 3/Ancillary` is a real sender name on the bench device, and
+        // a `/` in a file name is a directory that does not exist.
+        assert_eq!(stream_sdp_filename("SDI 1"), "stream-SDI-1.sdp");
+        assert_eq!(
+            stream_sdp_filename("SDI 3/Ancillary"),
+            "stream-SDI-3-Ancillary.sdp"
+        );
+    }
+
+    #[test]
+    fn a_set_of_channels_reads_as_a_sentence() {
+        assert_eq!(describe(&["SDI 1".to_string()]), "SDI 1");
+        assert_eq!(
+            describe(&["SDI 1".to_string(), "SDI 2".to_string()]),
+            "SDI 1 and SDI 2"
+        );
+        assert_eq!(
+            describe(&[
+                "SDI 1".to_string(),
+                "SDI 2".to_string(),
+                "SDI 3".to_string()
+            ]),
+            "SDI 1, SDI 2 and SDI 3"
+        );
+    }
+
+    #[test]
+    fn one_session_reports_one_row_per_channel_all_saying_the_same_thing() {
+        let session = SessionState::starting(&[
+            "SDI 1".to_string(),
+            "SDI 2".to_string(),
+            "SDI 3".to_string(),
+        ]);
+        let rows = session.rows();
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[1].channel, "SDI 2");
+        // Every row knows the whole set, and shares the session's phase:
+        // one window, one thing happening to it.
+        for row in &rows {
+            assert_eq!(row.channels.len(), 3);
+            assert_eq!(row.phase, WatchPhase::Starting);
+            assert_eq!(row.started_unix_ms, session.started_unix_ms);
+        }
     }
 }

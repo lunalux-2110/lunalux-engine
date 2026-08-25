@@ -28,6 +28,7 @@
 
 pub mod app;
 pub mod gpu;
+pub mod profile;
 pub mod snapshot;
 pub mod source;
 pub mod synthetic;

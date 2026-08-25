@@ -78,6 +78,49 @@ impl RateMeter {
     }
 }
 
+/// What getting one frame onto the GPU cost this thread, in CPU time.
+///
+/// The display path's per-frame work is a memcpy into a staging ring
+/// (`Queue::write_buffer`) and then recording and submitting the compute
+/// pass that unpacks it. Research 06 item 3 called this path "unmeasured";
+/// it is measured here because it is the other half of what a multi-stream
+/// viewer costs, and N streams multiply it by N.
+///
+/// Totals and a high-water mark rather than a histogram: the question is
+/// "does this fit in a frame period, and how close does the worst one
+/// come", and two counters answer it.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct UploadCost {
+    /// Frames that went up the path — the divisor for the means below.
+    pub frames: u64,
+    /// Time inside `Queue::write_buffer`, summed.
+    pub upload_ns: u64,
+    /// The slowest single `write_buffer`.
+    pub upload_max_ns: u64,
+    /// Time recording and submitting the unpack pass, summed.
+    pub dispatch_ns: u64,
+    /// The slowest single record-and-submit.
+    pub dispatch_max_ns: u64,
+}
+
+impl UploadCost {
+    /// Mean nanoseconds in `write_buffer`, or `None` before a frame has
+    /// gone up — a mean of nothing is not zero.
+    pub fn mean_upload_ns(&self) -> Option<f64> {
+        (self.frames > 0).then(|| self.upload_ns as f64 / self.frames as f64)
+    }
+
+    /// Mean nanoseconds recording and submitting the unpack pass.
+    pub fn mean_dispatch_ns(&self) -> Option<f64> {
+        (self.frames > 0).then(|| self.dispatch_ns as f64 / self.frames as f64)
+    }
+
+    /// Mean nanoseconds for the whole per-frame trip to the GPU.
+    pub fn mean_total_ns(&self) -> Option<f64> {
+        (self.frames > 0).then(|| (self.upload_ns + self.dispatch_ns) as f64 / self.frames as f64)
+    }
+}
+
 /// Everything the overlay reports about what has been received and shown.
 #[derive(Debug)]
 pub struct ViewStats {
@@ -100,6 +143,7 @@ pub struct ViewStats {
     /// the number of frames that spanned it.
     recent_periods: Vec<f64>,
     display_rate: RateMeter,
+    upload: UploadCost,
     started: Instant,
 }
 
@@ -118,6 +162,7 @@ impl ViewStats {
             previous: None,
             recent_periods: Vec::with_capacity(RATE_WINDOW),
             display_rate: RateMeter::new(now),
+            upload: UploadCost::default(),
             started: now,
         }
     }
@@ -179,6 +224,22 @@ impl ViewStats {
     /// Record that the window redrew.
     pub fn record_redraw(&mut self, now: Instant) {
         self.display_rate.tick(now);
+    }
+
+    /// Record what one frame's trip to the GPU cost: the `write_buffer`
+    /// memcpy, then recording and submitting the unpack pass.
+    pub fn record_upload(&mut self, upload: Duration, dispatch: Duration) {
+        let (upload, dispatch) = (upload.as_nanos() as u64, dispatch.as_nanos() as u64);
+        self.upload.frames += 1;
+        self.upload.upload_ns += upload;
+        self.upload.upload_max_ns = self.upload.upload_max_ns.max(upload);
+        self.upload.dispatch_ns += dispatch;
+        self.upload.dispatch_max_ns = self.upload.dispatch_max_ns.max(dispatch);
+    }
+
+    /// What this stream's frames have cost to put on the GPU.
+    pub fn upload(&self) -> UploadCost {
+        self.upload
     }
 
     pub fn geometry(&self) -> Option<(u32, u32)> {

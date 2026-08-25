@@ -16,6 +16,24 @@
 //! reachable from [`app::App`] and [`server::serve`], which is what lets
 //! `tests/smoke.rs` drive a whole run — device, measurement, verdict,
 //! manifest — with no hardware attached.
+//!
+//! # One receiving process at a time
+//!
+//! Everything here that takes video in does so from **one** process with
+//! one capture tap: a measurement joins every channel of its plan through
+//! `Engine::add_receivers` ([`measure`]), and Watch opens a single
+//! `viewer-dev` showing every watched channel ([`watch`]). That is not
+//! tidiness — on Darwin a BPF tap is charged per interface rather than per
+//! stream, and three viewer processes damaged 85% of frames on this bench
+//! where the same three streams in one process damaged 0.9%
+//! (`fixtures/validation/m4-14-multiview/`).
+//!
+//! The consequence for an operator: running the bench alongside another
+//! LunaLux process that is also receiving — a `probe live`, a second
+//! viewer — puts a second tap on the interface and measures that as much
+//! as it measures the device. The status poller is the one exception this
+//! tool makes itself, and it stands down while a measurement runs
+//! ([`status::poll`]).
 
 pub mod app;
 pub mod arrival;
