@@ -1,0 +1,12 @@
+[package]
+name = "lunalux-config"
+description = "Per-machine LunaLux settings: which interface, which device, which groups, where things go."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[dependencies]
+lunalux-net.workspace = true
+thiserror.workspace = true

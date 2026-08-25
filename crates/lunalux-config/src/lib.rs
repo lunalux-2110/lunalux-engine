@@ -1,0 +1,1032 @@
+//! Per-machine LunaLux settings: which interface, which device, which
+//! multicast groups, where the registry is, where results go.
+//!
+//! Goal doc: `../lunalux-meta/goals/release-requirements.md` (R1). Before
+//! this crate every one of those answers was a default compiled into a
+//! tool — `10.0.0.2`, `8090`, `en5`, `239.10.10.x`, `fixtures/validation`
+//! — which is fine for one bench and fatal for a second machine. Here they
+//! are one typed document, written to the platform's normal location,
+//! editable as a file *or* from LunaLux Bench's Settings page.
+//!
+//! # Precedence
+//!
+//! Four sources, in this order, and it is the same order everywhere:
+//!
+//! 1. **An explicit command-line flag** — a tool stays scriptable, and a
+//!    flag always wins so a script never has to know what the file says.
+//! 2. **The configuration file** — this machine's answer.
+//! 3. **Discovery** — real interfaces are enumerated rather than assumed
+//!    ([`Config::filled_from`]), which is what a first run writes into the
+//!    file instead of inventing a value.
+//! 4. **A built-in default** — and where there is no honest default (the
+//!    address of a device we have never seen) there is none: the setting
+//!    is empty and the tool says what is missing.
+//!
+//! The rule lives in one place per setting — the resolver methods on
+//! [`Config`] ([`Config::interface`], [`Config::device_endpoint`], …) —
+//! rather than being re-derived in each tool's `main`.
+//!
+//! ```
+//! use lunalux_config::Config;
+//!
+//! let mut config = Config::default();
+//! config.network.interface = Some("en7".into());
+//!
+//! // The file's answer, when the caller passed no flag.
+//! assert_eq!(config.interface(None).as_deref(), Some("en7"));
+//! // An explicit flag wins.
+//! assert_eq!(config.interface(Some("en0")).as_deref(), Some("en0"));
+//! ```
+//!
+//! # Where the file lives
+//!
+//! | Platform | Path |
+//! |----------|------|
+//! | macOS | `~/Library/Application Support/LunaLux/config.toml` |
+//! | Linux and other Unix | `$XDG_CONFIG_HOME/lunalux/config.toml`, else `~/.config/lunalux/config.toml` |
+//!
+//! `$LUNALUX_CONFIG` overrides both, and `--config <PATH>` overrides that.
+//!
+//! # Tests must not read a developer's settings
+//!
+//! Nothing in this crate reads the platform path unless a caller asks for
+//! it by calling [`Config::open`] or [`Config::open_or_create`], and no
+//! test here calls either: tests build a [`Config`] in code, parse a TOML
+//! string, or pass a path inside a temporary directory. Tools take a
+//! `&Config` rather than fetching one, so a tool's tests do the same. That
+//! is the whole guarantee — a machine with an unusual `config.toml` cannot
+//! change what `cargo test` does.
+
+pub mod error;
+mod toml;
+
+use std::net::{Ipv4Addr, SocketAddrV4};
+use std::path::{Path, PathBuf};
+
+use lunalux_net::{Interface, InterfaceSelector};
+
+pub use error::ConfigError;
+pub use toml::TomlError;
+
+use toml::{Document, Value, Writer};
+
+/// The schema version written into the file, so a later LunaLux can tell
+/// which shape it is reading.
+pub const SCHEMA_VERSION: i64 = 1;
+
+/// The environment variable that moves the settings file, for a machine
+/// with several LunaLux configurations or a test that wants its own.
+pub const CONFIG_ENV: &str = "LUNALUX_CONFIG";
+
+/// The default port a LunaLux Bench server listens on.
+pub const DEFAULT_BENCH_PORT: u16 = 7810;
+
+/// The default RTP port for both the send and receive group ranges.
+///
+/// 5004 is the conventional first port of an RTP/AVP session and what
+/// every device this project has met uses out of the box.
+pub const DEFAULT_RTP_PORT: u16 = 5004;
+
+/// The first group of the default multicast ranges: `239.255.0.1`.
+///
+/// `239.255.0.0/16` is RFC 2365's **IPv4 Local Scope** — the block set
+/// aside for exactly this, traffic that must not leave the site. It is
+/// deliberately *not* the `239.10.10.x` this project's own bench uses:
+/// a default that happens to be one bench's addresses is how a second
+/// machine ends up quietly colliding with the first.
+pub const DEFAULT_FIRST_GROUP: Ipv4Addr = Ipv4Addr::new(239, 255, 0, 1);
+
+/// How many consecutive groups the default ranges cover.
+pub const DEFAULT_GROUP_COUNT: u32 = 16;
+
+/// A run of consecutive multicast groups on one port — the addresses this
+/// machine may send on, or expects to receive on.
+///
+/// A range rather than a single group because a machine with several
+/// channels needs several groups and picking them by hand for each one is
+/// the sort of bookkeeping an operator should not be doing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MulticastRange {
+    /// The lowest group in the range.
+    pub first_group: Ipv4Addr,
+    /// How many consecutive groups the range covers, counting the first.
+    pub group_count: u32,
+    /// The UDP port every group in the range uses.
+    pub port: u16,
+}
+
+impl MulticastRange {
+    /// The `index`-th group, or `None` past the end of the range.
+    pub fn nth(&self, index: u32) -> Option<Ipv4Addr> {
+        if index >= self.group_count {
+            return None;
+        }
+        let base = u32::from(self.first_group);
+        base.checked_add(index).map(Ipv4Addr::from)
+    }
+
+    /// The `index`-th group with the range's port, ready to send to or
+    /// join.
+    pub fn socket(&self, index: u32) -> Option<SocketAddrV4> {
+        self.nth(index).map(|ip| SocketAddrV4::new(ip, self.port))
+    }
+
+    /// The first group and port — what a tool uses when it was given no
+    /// destination of its own.
+    pub fn first(&self) -> SocketAddrV4 {
+        SocketAddrV4::new(self.first_group, self.port)
+    }
+
+    /// The highest group in the range, saturating rather than wrapping
+    /// past `255.255.255.255`.
+    pub fn last_group(&self) -> Ipv4Addr {
+        let base = u32::from(self.first_group);
+        Ipv4Addr::from(base.saturating_add(self.group_count.saturating_sub(1)))
+    }
+
+    /// Whether `group` falls inside the range.
+    pub fn contains(&self, group: Ipv4Addr) -> bool {
+        let value = u32::from(group);
+        let base = u32::from(self.first_group);
+        value >= base && u64::from(value) < u64::from(base) + u64::from(self.group_count)
+    }
+
+    /// `239.255.0.1–239.255.0.16 port 5004`, for the Settings page and for
+    /// a diagnostic.
+    pub fn describe(&self) -> String {
+        if self.group_count <= 1 {
+            format!("{} port {}", self.first_group, self.port)
+        } else {
+            format!(
+                "{}–{} port {}",
+                self.first_group,
+                self.last_group(),
+                self.port
+            )
+        }
+    }
+}
+
+impl Default for MulticastRange {
+    fn default() -> Self {
+        Self {
+            first_group: DEFAULT_FIRST_GROUP,
+            group_count: DEFAULT_GROUP_COUNT,
+            port: DEFAULT_RTP_PORT,
+        }
+    }
+}
+
+/// Which interface LunaLux's media traffic uses.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct NetworkSettings {
+    /// Kernel name (`en7`, `eth0`). `None` means nothing has chosen one
+    /// and nothing could be discovered, which leaves sockets on
+    /// [`InterfaceSelector::Default`] — the kernel's routing table, which
+    /// on a multi-homed 2110 machine is rarely what was meant.
+    pub interface: Option<String>,
+}
+
+/// The video device's control interface (NMOS IS-04/IS-05).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeviceSettings {
+    /// Hostname or IP. Empty when no device has been named — there is no
+    /// honest default for the address of a box we have never seen.
+    pub address: String,
+    pub port: u16,
+}
+
+impl Default for DeviceSettings {
+    fn default() -> Self {
+        Self {
+            address: String::new(),
+            // No port is registered for an NMOS node API; 8090 is what the
+            // converters this project has tested against serve it on, so
+            // it is the value most likely to be right before anyone edits
+            // it. It is a starting value in an editable file, not a
+            // compiled-in assumption.
+            port: 8090,
+        }
+    }
+}
+
+impl DeviceSettings {
+    /// `10.1.2.3:8090`, or `None` when no address has been set.
+    pub fn endpoint(&self) -> Option<String> {
+        (!self.address.trim().is_empty()).then(|| format!("{}:{}", self.address.trim(), self.port))
+    }
+}
+
+/// Where the NMOS registry is, for a plant that has one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RegistrySettings {
+    /// Hostname or IP, or `None` for "there is no registry here" — the
+    /// normal answer on a bench, where devices are talked to directly.
+    pub address: Option<String>,
+    pub port: u16,
+}
+
+impl Default for RegistrySettings {
+    fn default() -> Self {
+        Self {
+            address: None,
+            // The port the NMOS reference registry serves its
+            // registration API on, and the one most deployments keep.
+            port: 8235,
+        }
+    }
+}
+
+impl RegistrySettings {
+    /// `registry.local:8235`, or `None` when no registry has been named.
+    pub fn endpoint(&self) -> Option<String> {
+        self.address
+            .as_deref()
+            .map(str::trim)
+            .filter(|a| !a.is_empty())
+            .map(|address| format!("{address}:{}", self.port))
+    }
+}
+
+/// The groups and ports this machine sends on.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SendSettings {
+    pub groups: MulticastRange,
+    /// Multicast TTL for outgoing streams.
+    pub ttl: u32,
+}
+
+impl Default for SendSettings {
+    fn default() -> Self {
+        Self {
+            groups: MulticastRange::default(),
+            ttl: lunalux_net::DEFAULT_MULTICAST_TTL,
+        }
+    }
+}
+
+/// The groups and ports this machine expects to receive on.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ReceiveSettings {
+    pub groups: MulticastRange,
+}
+
+/// Settings that belong to LunaLux Bench specifically.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BenchSettings {
+    /// The loopback port the web UI is served on.
+    pub port: u16,
+    /// Where run evidence is written.
+    pub results: PathBuf,
+}
+
+impl Default for BenchSettings {
+    fn default() -> Self {
+        Self {
+            port: DEFAULT_BENCH_PORT,
+            results: PathBuf::new(),
+        }
+    }
+}
+
+/// Everything a LunaLux install knows about the machine it is on.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Config {
+    pub network: NetworkSettings,
+    pub device: DeviceSettings,
+    pub registry: RegistrySettings,
+    pub send: SendSettings,
+    pub receive: ReceiveSettings,
+    pub bench: BenchSettings,
+}
+
+/// A configuration and everything worth saying about where it came from.
+#[derive(Debug, Clone)]
+pub struct Loaded {
+    pub config: Config,
+    /// The file the settings came from, or would be written to.
+    pub path: PathBuf,
+    /// Settings in the file that this version of LunaLux does not know.
+    /// Not an error — a file written by a newer LunaLux must still open —
+    /// but worth showing rather than swallowing.
+    pub warnings: Vec<String>,
+    /// True when the file did not exist and defaults were used (and, for
+    /// [`Config::open_or_create`], written).
+    pub created: bool,
+}
+
+// ---------------------------------------------------------------- precedence
+
+impl Config {
+    /// The interface name to use: flag, then file. `None` leaves the
+    /// choice to the kernel.
+    pub fn interface(&self, flag: Option<&str>) -> Option<String> {
+        flag.map(str::trim)
+            .filter(|name| !name.is_empty())
+            .map(str::to_string)
+            .or_else(|| {
+                self.network
+                    .interface
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|name| !name.is_empty())
+                    .map(str::to_string)
+            })
+    }
+
+    /// [`Config::interface`] as the selector every socket in this project
+    /// takes, so no tool has to spell the `Option` → selector step itself.
+    pub fn interface_selector(&self, flag: Option<&str>) -> InterfaceSelector {
+        match self.interface(flag) {
+            Some(name) => InterfaceSelector::Name(name),
+            None => InterfaceSelector::Default,
+        }
+    }
+
+    /// The device's address and port: each half resolved on its own, so
+    /// `--device-port` can be given without repeating the address.
+    pub fn device_endpoint(&self, address: Option<&str>, port: Option<u16>) -> (String, u16) {
+        let address = address
+            .map(str::trim)
+            .filter(|a| !a.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| self.device.address.trim().to_string());
+        (address, port.unwrap_or(self.device.port))
+    }
+
+    /// The registry endpoint, or `None` when neither flag nor file names
+    /// one.
+    pub fn registry_endpoint(&self, address: Option<&str>, port: Option<u16>) -> Option<String> {
+        let port = port.unwrap_or(self.registry.port);
+        address
+            .map(str::trim)
+            .filter(|a| !a.is_empty())
+            .map(str::to_string)
+            .or_else(|| self.registry.address.clone())
+            .map(|a| a.trim().to_string())
+            .filter(|a| !a.is_empty())
+            .map(|address| format!("{address}:{port}"))
+    }
+
+    /// The port LunaLux Bench serves its page on.
+    pub fn bench_port(&self, flag: Option<u16>) -> u16 {
+        flag.unwrap_or(self.bench.port)
+    }
+
+    /// Where results go. Falls back to discovery if the file has nothing,
+    /// which is the case for a `Config::default()` built in a test.
+    pub fn results_dir(&self, flag: Option<&Path>) -> PathBuf {
+        if let Some(path) = flag {
+            return path.to_path_buf();
+        }
+        if !self.bench.results.as_os_str().is_empty() {
+            return self.bench.results.clone();
+        }
+        discover_results_dir()
+    }
+
+    /// Where to send when a sender was given no destination: the first
+    /// group of the send range.
+    pub fn send_destination(&self, flag: Option<SocketAddrV4>) -> SocketAddrV4 {
+        flag.unwrap_or_else(|| self.send.groups.first())
+    }
+
+    /// Multicast TTL for a sender.
+    pub fn send_ttl(&self, flag: Option<u32>) -> u32 {
+        flag.unwrap_or(self.send.ttl)
+    }
+
+    /// Where to listen when a receiver was given no address or no port:
+    /// the first group of the receive range, and its port.
+    pub fn receive_destination(
+        &self,
+        address: Option<Ipv4Addr>,
+        port: Option<u16>,
+    ) -> SocketAddrV4 {
+        SocketAddrV4::new(
+            address.unwrap_or(self.receive.groups.first_group),
+            port.unwrap_or(self.receive.groups.port),
+        )
+    }
+}
+
+// ----------------------------------------------------------------- discovery
+
+/// The interface a first run should choose, given the machine's real
+/// interfaces.
+///
+/// Up, running, multicast-capable, not loopback, and with an IPv4 address
+/// — the precondition for receiving a 2110 flow at all — and among those,
+/// kernel order. Deliberately not a guess at *intent*: on a machine with a
+/// management NIC and a media NIC there is no reliable way to tell them
+/// apart from `getifaddrs`, so this picks something that can work and the
+/// Settings page is how the operator says which one they meant. Predictable
+/// beats clever here: an operator who has to correct it should at least be
+/// able to see why it chose what it did.
+pub fn discover_interface(interfaces: &[Interface]) -> Option<String> {
+    interfaces
+        .iter()
+        .find(|i| i.is_usable_for_multicast() && !i.flags.is_loopback && i.primary_ipv4().is_some())
+        .map(|i| i.name.clone())
+}
+
+/// Where a first run should put results.
+///
+/// If this looks like a checkout of the engine repository — there is a
+/// `fixtures/validation` at or above the working directory — results go
+/// there, where every earlier bench run in this project already is.
+/// Otherwise they go to the platform's data directory. That is discovery
+/// rather than invention: a developer's runs keep landing where their
+/// analysis sessions look for them, and an installed copy with no
+/// repository around it still has somewhere sensible to write.
+pub fn discover_results_dir() -> PathBuf {
+    if let Ok(cwd) = std::env::current_dir() {
+        for base in cwd.ancestors().take(5) {
+            let candidate = base.join("fixtures").join("validation");
+            if candidate.is_dir() {
+                return candidate;
+            }
+        }
+    }
+    data_dir()
+        .map(|dir| dir.join("results"))
+        .unwrap_or_else(|| PathBuf::from("lunalux-results"))
+}
+
+impl Config {
+    /// Built-in defaults with the machine's own answers filled in — what a
+    /// first run writes.
+    ///
+    /// Takes the interface list rather than enumerating, so that this is
+    /// testable without a network stack and so a caller that already
+    /// listed the interfaces does not do it twice.
+    pub fn filled_from(interfaces: &[Interface]) -> Self {
+        let mut config = Config::default();
+        config.fill_gaps(interfaces);
+        config
+    }
+
+    /// Fills in anything the file left empty, from discovery. Never
+    /// overwrites a value that is already set: the file outranks discovery
+    /// (see the precedence rule in the crate docs).
+    pub fn fill_gaps(&mut self, interfaces: &[Interface]) {
+        if self.interface(None).is_none() {
+            self.network.interface = discover_interface(interfaces);
+        }
+        if self.bench.results.as_os_str().is_empty() {
+            self.bench.results = discover_results_dir();
+        }
+    }
+}
+
+// -------------------------------------------------------------- file location
+
+/// The settings file's path: `$LUNALUX_CONFIG` if set, otherwise the
+/// platform's normal location.
+pub fn default_path() -> Result<PathBuf, ConfigError> {
+    if let Some(explicit) = std::env::var_os(CONFIG_ENV) {
+        if !explicit.is_empty() {
+            return Ok(PathBuf::from(explicit));
+        }
+    }
+    Ok(config_dir().ok_or(ConfigError::NoHome)?.join("config.toml"))
+}
+
+/// The directory the settings file lives in.
+fn config_dir() -> Option<PathBuf> {
+    let home = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .filter(|h| !h.as_os_str().is_empty());
+    if cfg!(target_os = "macos") {
+        return home.map(|h| {
+            h.join("Library")
+                .join("Application Support")
+                .join("LunaLux")
+        });
+    }
+    if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from) {
+        if xdg.is_absolute() {
+            return Some(xdg.join("lunalux"));
+        }
+    }
+    home.map(|h| h.join(".config").join("lunalux"))
+}
+
+/// The directory data (results) goes in when there is no repository to
+/// write into.
+fn data_dir() -> Option<PathBuf> {
+    let home = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .filter(|h| !h.as_os_str().is_empty());
+    if cfg!(target_os = "macos") {
+        return home.map(|h| {
+            h.join("Library")
+                .join("Application Support")
+                .join("LunaLux")
+        });
+    }
+    if let Some(xdg) = std::env::var_os("XDG_DATA_HOME").map(PathBuf::from) {
+        if xdg.is_absolute() {
+            return Some(xdg.join("lunalux"));
+        }
+    }
+    home.map(|h| h.join(".local").join("share").join("lunalux"))
+}
+
+// --------------------------------------------------------------- load & save
+
+impl Config {
+    /// Reads the settings file, or returns discovered defaults when there
+    /// is none. Never writes.
+    ///
+    /// `explicit` is a `--config` flag, which outranks `$LUNALUX_CONFIG`
+    /// and the platform location.
+    pub fn open(explicit: Option<&Path>) -> Result<Loaded, ConfigError> {
+        Self::open_inner(explicit, false)
+    }
+
+    /// [`Config::open`], but writes the file when it was missing — the
+    /// "created on first run with discovered values" behaviour, which the
+    /// operator-facing app does and the CLI tools deliberately do not.
+    pub fn open_or_create(explicit: Option<&Path>) -> Result<Loaded, ConfigError> {
+        Self::open_inner(explicit, true)
+    }
+
+    fn open_inner(explicit: Option<&Path>, create: bool) -> Result<Loaded, ConfigError> {
+        let path = match explicit {
+            Some(path) => path.to_path_buf(),
+            None => default_path()?,
+        };
+        let mut loaded = Self::read(&path)?;
+        loaded.config.fill_gaps(&list_interfaces_or_empty());
+        if loaded.created && create {
+            loaded.config.write(&path)?;
+        }
+        Ok(loaded)
+    }
+
+    /// Reads one file by path. A file that is not there is not an error:
+    /// it means "this machine has not been configured yet", and the
+    /// defaults come back with `created: true`.
+    ///
+    /// Does *not* run discovery — [`Config::open`] does that — so this
+    /// stays a pure function of the file's bytes and is what tests use.
+    pub fn read(path: &Path) -> Result<Loaded, ConfigError> {
+        let text = match std::fs::read_to_string(path) {
+            Ok(text) => text,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(Loaded {
+                    config: Config::default(),
+                    path: path.to_path_buf(),
+                    warnings: Vec::new(),
+                    created: true,
+                })
+            }
+            Err(source) => {
+                return Err(ConfigError::Read {
+                    path: path.to_path_buf(),
+                    source,
+                })
+            }
+        };
+        let (config, warnings) = Self::from_toml(&text).map_err(|e| match e {
+            ConfigError::Syntax { source, .. } => ConfigError::Syntax {
+                path: path.to_path_buf(),
+                source,
+            },
+            other => other,
+        })?;
+        Ok(Loaded {
+            config,
+            path: path.to_path_buf(),
+            warnings,
+            created: false,
+        })
+    }
+
+    /// Writes the settings file, creating its directory if needed.
+    pub fn write(&self, path: &Path) -> Result<(), ConfigError> {
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent).map_err(|source| ConfigError::Write {
+                    path: path.to_path_buf(),
+                    source,
+                })?;
+            }
+        }
+        std::fs::write(path, self.to_toml()).map_err(|source| ConfigError::Write {
+            path: path.to_path_buf(),
+            source,
+        })
+    }
+}
+
+fn list_interfaces_or_empty() -> Vec<Interface> {
+    lunalux_net::list_interfaces().unwrap_or_default()
+}
+
+// ------------------------------------------------------------------ the file
+
+impl Config {
+    /// The file this configuration would be written as: the settings, with
+    /// the sentences that say what each one is for.
+    pub fn to_toml(&self) -> String {
+        let mut w = Writer::new();
+        w.comment(
+            "LunaLux settings for this machine.\n\
+             \n\
+             Written by LunaLux, and safe to edit by hand — or from the Settings\n\
+             panel in LunaLux Bench, which validates what you type. A command-line\n\
+             flag always overrides what is here.",
+        )
+        .blank()
+        .integer("version", SCHEMA_VERSION)
+        .blank();
+
+        w.comment("Which network interface carries LunaLux's video.")
+            .table("network")
+            .comment("Kernel name, e.g. \"en7\" on macOS or \"eth0\" on Linux. Leave\nempty to let the kernel choose, which on a machine with more than\none network is rarely what you meant.")
+            .string("interface", self.network.interface.as_deref().unwrap_or(""))
+            .blank();
+
+        w.comment("The video device's NMOS control interface.")
+            .table("device")
+            .comment("Hostname or IP address. Empty means no device has been named yet.")
+            .string("address", self.device.address.trim())
+            .integer("port", i64::from(self.device.port))
+            .blank();
+
+        w.comment("The NMOS registry, if this network has one.")
+            .table("registry")
+            .comment("Leave the address empty for a bench where devices are talked to\ndirectly.")
+            .string("address", self.registry.address.as_deref().unwrap_or(""))
+            .integer("port", i64::from(self.registry.port))
+            .blank();
+
+        w.comment("Multicast groups this machine sends on.")
+            .table("send")
+            .comment("The range runs from first_group upwards for group_count\naddresses, all on the same port.")
+            .string("first_group", &self.send.groups.first_group.to_string())
+            .integer("group_count", i64::from(self.send.groups.group_count))
+            .integer("port", i64::from(self.send.groups.port))
+            .comment("Multicast TTL for outgoing streams.")
+            .integer("ttl", i64::from(self.send.ttl))
+            .blank();
+
+        w.comment("Multicast groups this machine expects to receive on.")
+            .table("receive")
+            .string("first_group", &self.receive.groups.first_group.to_string())
+            .integer("group_count", i64::from(self.receive.groups.group_count))
+            .integer("port", i64::from(self.receive.groups.port))
+            .blank();
+
+        w.comment("LunaLux Bench.")
+            .table("bench")
+            .comment("Port the local web page is served on (loopback only).")
+            .integer("port", i64::from(self.bench.port))
+            .comment("Where run evidence is written. Nothing here is ever deleted or\noverwritten.")
+            .string("results", &self.bench.results.to_string_lossy());
+
+        w.finish()
+    }
+
+    /// Reads the file's text. Returns the settings and any keys this
+    /// version does not know about.
+    pub fn from_toml(text: &str) -> Result<(Config, Vec<String>), ConfigError> {
+        let doc = Document::parse(text).map_err(|source| ConfigError::Syntax {
+            path: PathBuf::new(),
+            source,
+        })?;
+        let mut config = Config::default();
+
+        if let Some(name) = string(&doc, "network", "interface")? {
+            config.network.interface = Some(name).filter(|n| !n.trim().is_empty());
+        }
+
+        if let Some(address) = string(&doc, "device", "address")? {
+            config.device.address = address.trim().to_string();
+        }
+        if let Some(port) = port(&doc, "device", "port")? {
+            config.device.port = port;
+        }
+
+        if let Some(address) = string(&doc, "registry", "address")? {
+            config.registry.address = Some(address).filter(|a| !a.trim().is_empty());
+        }
+        if let Some(port) = port(&doc, "registry", "port")? {
+            config.registry.port = port;
+        }
+
+        read_range(&doc, "send", &mut config.send.groups)?;
+        if let Some(ttl) = integer(&doc, "send", "ttl")? {
+            config.send.ttl = u32::try_from(ttl).map_err(|_| {
+                ConfigError::setting("send.ttl", format!("{ttl} is not a TTL between 0 and 255."))
+            })?;
+            if config.send.ttl > 255 {
+                return Err(ConfigError::setting(
+                    "send.ttl",
+                    format!("{ttl} is not a TTL between 0 and 255."),
+                ));
+            }
+        }
+        read_range(&doc, "receive", &mut config.receive.groups)?;
+
+        if let Some(port) = port(&doc, "bench", "port")? {
+            config.bench.port = port;
+        }
+        if let Some(results) = string(&doc, "bench", "results")? {
+            if !results.trim().is_empty() {
+                config.bench.results = PathBuf::from(results);
+            }
+        }
+
+        let known = KNOWN_KEYS;
+        let warnings = doc
+            .keys()
+            .into_iter()
+            .filter(|key| !known.contains(&key.as_str()))
+            .map(|key| {
+                format!(
+                    "`{key}` is not a setting this version of LunaLux knows about; it was ignored."
+                )
+            })
+            .collect();
+        Ok((config, warnings))
+    }
+}
+
+/// Every key [`Config::from_toml`] reads, so anything else can be reported
+/// rather than silently dropped.
+const KNOWN_KEYS: &[&str] = &[
+    "version",
+    "network.interface",
+    "device.address",
+    "device.port",
+    "registry.address",
+    "registry.port",
+    "send.first_group",
+    "send.group_count",
+    "send.port",
+    "send.ttl",
+    "receive.first_group",
+    "receive.group_count",
+    "receive.port",
+    "bench.port",
+    "bench.results",
+];
+
+fn read_range(doc: &Document, table: &str, range: &mut MulticastRange) -> Result<(), ConfigError> {
+    if let Some(group) = string(doc, table, "first_group")? {
+        let setting = format!("{table}.first_group");
+        let parsed: Ipv4Addr = group.trim().parse().map_err(|_| {
+            ConfigError::setting(&setting, format!("`{group}` is not an IPv4 address."))
+        })?;
+        if !parsed.is_multicast() {
+            return Err(ConfigError::setting(
+                &setting,
+                format!("{parsed} is not a multicast group (those run from 224.0.0.0 to 239.255.255.255)."),
+            ));
+        }
+        range.first_group = parsed;
+    }
+    if let Some(count) = integer(doc, table, "group_count")? {
+        let setting = format!("{table}.group_count");
+        if count < 1 {
+            return Err(ConfigError::setting(
+                &setting,
+                format!("a range has to hold at least one group, not {count}."),
+            ));
+        }
+        range.group_count = u32::try_from(count)
+            .map_err(|_| ConfigError::setting(&setting, format!("{count} is too many groups.")))?;
+    }
+    if let Some(port) = port(doc, table, "port")? {
+        range.port = port;
+    }
+    Ok(())
+}
+
+fn string(doc: &Document, table: &str, key: &str) -> Result<Option<String>, ConfigError> {
+    match doc.get(table, key) {
+        None => Ok(None),
+        Some(Value::String(text)) => Ok(Some(text.clone())),
+        Some(other) => Err(ConfigError::setting(
+            format!("{table}.{key}"),
+            format!("expected text in quotes, found {}.", other.type_name()),
+        )),
+    }
+}
+
+fn integer(doc: &Document, table: &str, key: &str) -> Result<Option<i64>, ConfigError> {
+    match doc.get(table, key) {
+        None => Ok(None),
+        Some(Value::Integer(value)) => Ok(Some(*value)),
+        Some(other) => Err(ConfigError::setting(
+            format!("{table}.{key}"),
+            format!("expected a whole number, found {}.", other.type_name()),
+        )),
+    }
+}
+
+fn port(doc: &Document, table: &str, key: &str) -> Result<Option<u16>, ConfigError> {
+    let Some(value) = integer(doc, table, key)? else {
+        return Ok(None);
+    };
+    let setting = format!("{table}.{key}");
+    if value == 0 {
+        return Err(ConfigError::setting(
+            &setting,
+            "port 0 means \"any port the kernel likes\", which is never what a stream wants.",
+        ));
+    }
+    u16::try_from(value)
+        .map(Some)
+        .map_err(|_| ConfigError::setting(&setting, format!("{value} is not a port number.")))
+}
+
+// ---------------------------------------------------------------- validation
+
+/// One thing wrong with the settings, named and explained in a sentence.
+///
+/// The point of the type is the Settings page: "an unreachable device or a
+/// nonexistent interface is told to the operator in a sentence, not
+/// discovered later as a mysterious failure" (R-01).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Problem {
+    /// The setting, spelled the way the file spells it (`network.interface`).
+    pub setting: String,
+    /// What is wrong, and what to do, for a person.
+    pub message: String,
+    /// Whether this stops LunaLux working (`true`) or is only worth
+    /// knowing (`false`). A missing device address is fatal to a bench
+    /// run but not to saving the file.
+    pub blocking: bool,
+}
+
+impl Problem {
+    fn blocking(setting: impl Into<String>, message: impl Into<String>) -> Self {
+        Self {
+            setting: setting.into(),
+            message: message.into(),
+            blocking: true,
+        }
+    }
+
+    fn advisory(setting: impl Into<String>, message: impl Into<String>) -> Self {
+        Self {
+            setting: setting.into(),
+            message: message.into(),
+            blocking: false,
+        }
+    }
+}
+
+impl Config {
+    /// Everything wrong with these settings, checked against the machine's
+    /// real interfaces.
+    ///
+    /// Takes the interface list rather than enumerating it, for the same
+    /// two reasons as [`Config::filled_from`]: a caller that has already
+    /// listed them should not list them twice, and a test must be able to
+    /// describe a machine it is not running on.
+    ///
+    /// Reachability is *not* checked here — that needs a socket and a
+    /// timeout, and belongs to the caller that can afford to wait (the
+    /// Settings page does it on save).
+    pub fn problems(&self, interfaces: &[Interface]) -> Vec<Problem> {
+        let mut problems = Vec::new();
+
+        match self.network.interface.as_deref().map(str::trim) {
+            None | Some("") => problems.push(Problem::advisory(
+                "network.interface",
+                "No interface is chosen, so the kernel will pick one. On a machine with both a \
+                 management network and a media network that is rarely the right one.",
+            )),
+            Some(name) => match interfaces.iter().find(|i| i.name == name) {
+                None => problems.push(Problem::blocking(
+                    "network.interface",
+                    format!(
+                        "There is no interface called {name} on this machine. It has: {}.",
+                        name_list(interfaces)
+                    ),
+                )),
+                Some(interface) if !interface.is_usable_for_multicast() => {
+                    problems.push(Problem::blocking(
+                        "network.interface",
+                        format!(
+                            "{name} cannot carry multicast video right now — it is {}. Plug it \
+                             in, bring it up, or choose another interface.",
+                            describe_interface_state(interface)
+                        ),
+                    ))
+                }
+                Some(interface) if interface.primary_ipv4().is_none() => {
+                    problems.push(Problem::blocking(
+                        "network.interface",
+                        format!(
+                            "{name} has no IPv4 address, so nothing can join a multicast group \
+                             on it. Give it an address, or choose another interface."
+                        ),
+                    ))
+                }
+                Some(_) => {}
+            },
+        }
+
+        if self.device.address.trim().is_empty() {
+            problems.push(Problem::advisory(
+                "device.address",
+                "No video device has been named, so anything that talks to one has nothing to \
+                 talk to.",
+            ));
+        }
+
+        check_range("send", &self.send.groups, &mut problems);
+        check_range("receive", &self.receive.groups, &mut problems);
+        if self.send.ttl == 0 {
+            problems.push(Problem::blocking(
+                "send.ttl",
+                "A TTL of 0 means the stream never leaves this machine.",
+            ));
+        }
+
+        if self.bench.results.as_os_str().is_empty() {
+            problems.push(Problem::blocking(
+                "bench.results",
+                "No results directory is set, so a run would have nowhere to write its evidence.",
+            ));
+        }
+
+        problems
+    }
+
+    /// [`Config::problems`] against this machine, for a caller that has no
+    /// interface list of its own.
+    pub fn problems_here(&self) -> Vec<Problem> {
+        self.problems(&list_interfaces_or_empty())
+    }
+}
+
+fn check_range(table: &str, range: &MulticastRange, problems: &mut Vec<Problem>) {
+    if !range.first_group.is_multicast() {
+        problems.push(Problem::blocking(
+            format!("{table}.first_group"),
+            format!(
+                "{} is not a multicast group — those run from 224.0.0.0 to 239.255.255.255.",
+                range.first_group
+            ),
+        ));
+    } else if !range.last_group().is_multicast() {
+        problems.push(Problem::blocking(
+            format!("{table}.group_count"),
+            format!(
+                "{} groups starting at {} runs past the end of the multicast range at \
+                 239.255.255.255.",
+                range.group_count, range.first_group
+            ),
+        ));
+    }
+    if range.group_count == 0 {
+        problems.push(Problem::blocking(
+            format!("{table}.group_count"),
+            "A range has to hold at least one group.",
+        ));
+    }
+    if range.port == 0 {
+        problems.push(Problem::blocking(
+            format!("{table}.port"),
+            "Port 0 means \"any port the kernel likes\", which is never what a stream wants.",
+        ));
+    }
+}
+
+fn name_list(interfaces: &[Interface]) -> String {
+    if interfaces.is_empty() {
+        return "nothing this program could enumerate".to_string();
+    }
+    interfaces
+        .iter()
+        .map(|i| i.name.as_str())
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn describe_interface_state(interface: &Interface) -> String {
+    let mut reasons = Vec::new();
+    if !interface.flags.is_up {
+        reasons.push("switched off");
+    }
+    if !interface.flags.is_running {
+        reasons.push("not connected");
+    }
+    if !interface.flags.supports_multicast {
+        reasons.push("unable to carry multicast");
+    }
+    if reasons.is_empty() {
+        return "unusable for a reason this program cannot name".to_string();
+    }
+    reasons.join(" and ")
+}
+
+#[cfg(test)]
+mod tests;
