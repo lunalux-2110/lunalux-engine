@@ -3,17 +3,39 @@
 //! ```text
 //!   viewer-dev fixtures/bmd_1080p60_colorbars.pcap   replay a capture
 //!   viewer-dev --sdp stream.sdp                      join a live stream
+//!   viewer-dev --sdp a.sdp --sdp b.sdp --sdp c.sdp   ...three at once
 //!   viewer-dev --addr 239.10.10.1 --port 5004 \
 //!              --width 1920 --height 1080            live, no SDP at hand
 //!   viewer-dev --synthetic                           loopback test picture
+//!   viewer-dev --synthetic --streams 3               ...three of them
 //!   viewer-dev --drift-test 500                      ...with a sender whose
 //!                                                    clock is 500 ppm fast
+//!   viewer-dev --profile-upload                      what a frame costs to
+//!                                                    put on the GPU
 //! ```
 //!
 //! What it is for is in the library crate's docs and in ADR 0004: proving
 //! the wgpu video path, from wire-native pgroups to a picture, with the
 //! conversion validated against the CPU reference. `main` is only argument
 //! handling.
+//!
+//! # Several streams, and the limit that remains
+//!
+//! Give several sources and they are received by **one** engine: one RX
+//! thread, one BPF tap, N flows demuxed in userspace, and one window with
+//! the pictures in a grid. That matters on Darwin, where a tap costs the
+//! kernel work on *every* packet the interface carries rather than only
+//! the ones that tap wants — M4-08 measured three separate taps on one
+//! interface at 37.6% loss where one shared tap lost nothing.
+//!
+//! **The sharing stops at the process boundary.** Three `viewer-dev`
+//! processes are three taps however they were started, and so are a
+//! `viewer-dev` and a `probe live` running side by side. Watching several
+//! streams therefore means *one* process with several `--sdp` flags, not
+//! several processes — which is what `lunalux-bench`'s Watch button now
+//! does. Whether a shared receive daemon should lift that limit for
+//! separate applications is an open question; see this task's
+//! SESSION-NOTES.
 
 use std::net::Ipv4Addr;
 use std::path::PathBuf;
@@ -21,7 +43,8 @@ use std::process::ExitCode;
 
 use clap::Parser;
 use lunalux_pcap as pcap;
-use lunalux_viewer_dev::app;
+use lunalux_viewer_dev::app::{self, upload_line};
+use lunalux_viewer_dev::profile;
 use lunalux_viewer_dev::snapshot::Snapshot;
 use lunalux_viewer_dev::source::{self, SourceSpec};
 
@@ -32,23 +55,33 @@ use lunalux_viewer_dev::source::{self, SourceSpec};
 const SYNTHETIC_SIZE: (u32, u32) = (64, 36);
 const SYNTHETIC_FPS: u32 = 30;
 
-/// LunaLux dev viewer: an ST 2110 stream in a window, with the pgroup → RGB
+/// LunaLux dev viewer: ST 2110 streams in a window, with the pgroup → RGB
 /// conversion running on the GPU.
 #[derive(Parser)]
 #[command(name = "viewer-dev", version)]
 struct Cli {
-    /// A pcap capture to replay, paced by its own timestamps. Its sidecar
-    /// `.sdp` is used for geometry when there is one.
-    pcap: Option<PathBuf>,
+    /// Capture files to replay, paced by their own timestamps. Each
+    /// sidecar `.sdp` is used for geometry when there is one. Give
+    /// several and they are shown side by side.
+    pcap: Vec<PathBuf>,
 
-    /// SDP file describing a live stream to join.
+    /// SDP files describing live streams to join. Repeat the flag to watch
+    /// several streams at once — they share one receive thread and one
+    /// capture tap, which is the whole reason to prefer one viewer with
+    /// three streams over three viewers.
     #[arg(long)]
-    sdp: Option<PathBuf>,
+    sdp: Vec<PathBuf>,
 
     /// Generate a test stream on loopback and receive it — the live path
     /// with no hardware.
     #[arg(long)]
     synthetic: bool,
+
+    /// How many synthetic streams to generate, for exercising the
+    /// multi-stream path with no hardware. Only meaningful with
+    /// `--synthetic` or `--drift-test`.
+    #[arg(long, value_name = "N", default_value_t = 1)]
+    streams: usize,
 
     /// Frame rate of the synthetic stream.
     #[arg(long, value_name = "FPS", default_value_t = SYNTHETIC_FPS)]
@@ -111,6 +144,12 @@ struct Cli {
     #[arg(long)]
     list: bool,
 
+    /// Measure what a frame costs to put on the GPU and exit, without a
+    /// window or a stream. Give geometries as `WIDTHxHEIGHT`; with none,
+    /// 1920x1080 and 3840x2160 are profiled.
+    #[arg(long, value_name = "WxH", num_args = 0..)]
+    profile_upload: Option<Vec<String>>,
+
     /// Close after this many seconds, printing the session counters. Makes
     /// a run repeatable instead of something to close by hand.
     #[arg(long, value_name = "SECONDS")]
@@ -147,16 +186,29 @@ fn main() -> ExitCode {
 }
 
 fn run(cli: Cli) -> Result<(), String> {
-    if let (true, Some(path)) = (cli.list, cli.pcap.as_ref()) {
-        return list_streams(path);
+    if let Some(geometries) = &cli.profile_upload {
+        let geometries = if geometries.is_empty() {
+            profile::DEFAULT_GEOMETRIES.to_vec()
+        } else {
+            geometries
+                .iter()
+                .map(|text| profile::parse_geometry(text))
+                .collect::<Result<Vec<_>, _>>()?
+        };
+        return profile::run(&geometries);
     }
     if cli.list {
-        return Err("--list needs a capture file to list the streams of".to_string());
+        let [path] = cli.pcap.as_slice() else {
+            return Err("--list needs exactly one capture file to list the streams of".to_string());
+        };
+        return list_streams(path);
     }
 
-    let spec = resolve(&cli)?;
-    let source = source::start(&spec)?;
-    eprintln!("viewer-dev: {}", source.description());
+    let specs = resolve(&cli)?;
+    let sources = source::start(&specs)?;
+    for stream in sources.streams() {
+        eprintln!("viewer-dev: {}", stream.description());
+    }
 
     let duration = cli
         .duration
@@ -166,47 +218,65 @@ fn run(cli: Cli) -> Result<(), String> {
         .map(|secs| std::time::Duration::from_secs_f64(secs.max(0.0)))
         .unwrap_or(SNAPSHOT_WARMUP);
     let snapshot = cli.snapshot.clone().map(|path| Snapshot::new(path, warmup));
-    let report = app::run(source, duration, snapshot)?;
-    let stats = report.session;
-    // The counters are the honest account of what was received; printing
-    // them on exit means a session that looked fine but was quietly losing
-    // packets does not get away with it.
-    eprintln!(
-        "viewer-dev: {} frames ok, {} damaged, {} dropped ({} consumer, {} no buffer, \
-         {} partial start); {} packets placed, {} lost in {} events; rx {} packets, {} drops, \
-         {} resyncs",
-        stats.frames_completed,
-        stats.frames_damaged,
-        stats.frames_dropped(),
-        stats.frames_dropped_consumer,
-        stats.frames_dropped_no_buffer,
-        stats.frames_dropped_partial_start,
-        stats.packets_placed,
-        stats.packets_lost,
-        stats.loss_events,
-        stats.rx.packets,
-        stats.rx.drops(),
-        stats.sequence_resyncs,
-    );
-    // And the clock account (ADR 0010): what the sender's rate turned out
-    // to be, and what this display had to do about it.
-    eprintln!(
-        "viewer-dev: sender {} ({} state, {} baseline frames, {} estimator resets); \
-         display {} shown / {} repeated / {} skipped / {} resyncs; \
-         latency p50 {} p99 {} max {} over {} frames",
-        describe_rate(&stats.rate),
-        stats.rate.state,
-        stats.rate.baseline_frames,
-        stats.rate.resets,
-        report.pacing.frames_shown,
-        report.pacing.frames_repeated,
-        report.pacing.frames_skipped_pacing,
-        report.pacing.schedule_resyncs,
-        describe_ms(stats.latency.p50_ns),
-        describe_ms(stats.latency.p99_ns),
-        describe_ms(stats.latency.max_ns),
-        stats.latency.samples,
-    );
+    let report = app::run(sources, duration, snapshot)?;
+    let several = report.streams.len() > 1;
+    for stream in &report.streams {
+        // With one stream the report reads as it always has; with several
+        // every line has to say which stream it is about, or three sets of
+        // counters are three anonymous paragraphs.
+        let prefix = if several {
+            format!("[{}] ", stream.label)
+        } else {
+            String::new()
+        };
+        let stats = &stream.session;
+        // The counters are the honest account of what was received; printing
+        // them on exit means a session that looked fine but was quietly losing
+        // packets does not get away with it.
+        eprintln!(
+            "viewer-dev: {prefix}{} frames ok, {} damaged, {} dropped ({} consumer, {} no buffer, \
+             {} partial start); {} packets placed, {} lost in {} events; rx {} packets, {} drops, \
+             {} resyncs",
+            stats.frames_completed,
+            stats.frames_damaged,
+            stats.frames_dropped(),
+            stats.frames_dropped_consumer,
+            stats.frames_dropped_no_buffer,
+            stats.frames_dropped_partial_start,
+            stats.packets_placed,
+            stats.packets_lost,
+            stats.loss_events,
+            stats.rx.packets,
+            stats.rx.drops(),
+            stats.sequence_resyncs,
+        );
+        // And the clock account (ADR 0010): what the sender's rate turned out
+        // to be, and what this display had to do about it.
+        eprintln!(
+            "viewer-dev: {prefix}sender {} ({} state, {} baseline frames, {} estimator resets); \
+             display {} shown / {} repeated / {} skipped / {} resyncs; \
+             latency p50 {} p99 {} max {} over {} frames",
+            describe_rate(&stats.rate),
+            stats.rate.state,
+            stats.rate.baseline_frames,
+            stats.rate.resets,
+            stream.pacing.frames_shown,
+            stream.pacing.frames_repeated,
+            stream.pacing.frames_skipped_pacing,
+            stream.pacing.schedule_resyncs,
+            describe_ms(stats.latency.p50_ns),
+            describe_ms(stats.latency.p99_ns),
+            describe_ms(stats.latency.max_ns),
+            stats.latency.samples,
+        );
+        // And what the display path itself cost, which is the other half
+        // of a multi-stream viewer's bill (research 06 item 3).
+        eprintln!(
+            "viewer-dev: {prefix}upload {} over {} frames",
+            upload_line(stream.upload),
+            stream.upload.frames,
+        );
+    }
     Ok(())
 }
 
@@ -231,52 +301,104 @@ fn describe_ms(ns: Option<u64>) -> String {
     }
 }
 
-/// Which source the flags describe. Ambiguity is an error rather than a
+/// Which sources the flags describe. Ambiguity is an error rather than a
 /// precedence rule nobody remembers.
-fn resolve(cli: &Cli) -> Result<SourceSpec, String> {
+fn resolve(cli: &Cli) -> Result<Vec<SourceSpec>, String> {
     // --drift-test is --synthetic with an offset clock, so it counts as
     // the same source rather than as a fourth one.
     let synthetic = cli.synthetic || cli.drift_test.is_some();
-    let named_sources = [cli.pcap.is_some(), cli.sdp.is_some(), synthetic]
+    let named_sources = [!cli.pcap.is_empty(), !cli.sdp.is_empty(), synthetic]
         .iter()
         .filter(|on| **on)
         .count();
     if named_sources > 1 {
         return Err(
-            "give one source: a capture file, --sdp, or --synthetic/--drift-test (not several)"
+            "give one kind of source: capture files, --sdp, or --synthetic/--drift-test (not \
+             several kinds)"
                 .to_string(),
         );
     }
 
     if synthetic {
-        return Ok(SourceSpec::Synthetic {
-            width: cli.width.unwrap_or(SYNTHETIC_SIZE.0),
-            height: cli.height.unwrap_or(SYNTHETIC_SIZE.1),
-            fps: cli.synthetic_fps,
-            drift_ppm: cli.drift_test.unwrap_or(0.0),
-        });
+        if cli.streams == 0 {
+            return Err("--streams 0 would show nothing".to_string());
+        }
+        return Ok((0..cli.streams)
+            .map(|_| SourceSpec::Synthetic {
+                width: cli.width.unwrap_or(SYNTHETIC_SIZE.0),
+                height: cli.height.unwrap_or(SYNTHETIC_SIZE.1),
+                fps: cli.synthetic_fps,
+                drift_ppm: cli.drift_test.unwrap_or(0.0),
+            })
+            .collect());
     }
-    if let Some(path) = &cli.pcap {
-        return Ok(SourceSpec::Pcap {
-            path: path.clone(),
-            sdp: cli.sdp.clone(),
-            addr: cli.addr,
-            port: cli.port,
-            width: cli.width,
-            height: cli.height,
-            looping: !cli.once,
-        });
+
+    // The per-stream overrides describe *one* stream, so they are refused
+    // rather than silently applied to all of them: `--width 1280` across
+    // three SDPs that each declare their own geometry is a mistake with no
+    // sensible reading.
+    let overrides = [
+        cli.addr.is_some().then_some("--addr"),
+        cli.port.is_some().then_some("--port"),
+        cli.width.is_some().then_some("--width"),
+        cli.height.is_some().then_some("--height"),
+        cli.payload_type.is_some().then_some("--payload-type"),
+    ];
+    let overrides: Vec<&str> = overrides.into_iter().flatten().collect();
+    let count = cli.pcap.len().max(cli.sdp.len());
+    if count > 1 && !overrides.is_empty() {
+        return Err(format!(
+            "{} describes one stream, so it cannot be given alongside {count} sources — put the \
+             geometry in each stream's SDP instead",
+            overrides.join("/")
+        ));
     }
-    if cli.sdp.is_some() || cli.addr.is_some() {
-        return Ok(SourceSpec::Live {
-            sdp: cli.sdp.clone(),
+
+    if !cli.pcap.is_empty() {
+        // One `--sdp` describing one capture is the sidecar override; more
+        // than one capture means each uses its own sidecar.
+        let sdp = (cli.pcap.len() == 1)
+            .then(|| cli.sdp.first().cloned())
+            .flatten();
+        return Ok(cli
+            .pcap
+            .iter()
+            .map(|path| SourceSpec::Pcap {
+                path: path.clone(),
+                sdp: sdp.clone(),
+                addr: cli.addr,
+                port: cli.port,
+                width: cli.width,
+                height: cli.height,
+                looping: !cli.once,
+            })
+            .collect());
+    }
+    if !cli.sdp.is_empty() {
+        return Ok(cli
+            .sdp
+            .iter()
+            .map(|path| SourceSpec::Live {
+                sdp: Some(path.clone()),
+                addr: None,
+                port: None,
+                width: cli.width,
+                height: cli.height,
+                payload_type: cli.payload_type,
+                iface: cli.iface.clone(),
+            })
+            .collect());
+    }
+    if cli.addr.is_some() {
+        return Ok(vec![SourceSpec::Live {
+            sdp: None,
             addr: cli.addr,
             port: cli.port,
             width: cli.width,
             height: cli.height,
             payload_type: cli.payload_type,
             iface: cli.iface.clone(),
-        });
+        }]);
     }
     Err(
         "nothing to show: give a capture file, --sdp <file>, --addr/--port/--width/--height, \

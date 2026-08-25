@@ -43,12 +43,23 @@ pub struct App {
     /// showing a finished run's verdict until another is started.
     run: Mutex<Option<Arc<RunHandle>>>,
     measuring: Arc<AtomicBool>,
-    /// One standalone Watch session per channel, keyed by the device's own
-    /// name for it (`SDI 1`) — "one viewer at a time per sender" (M4-04).
-    /// The entry for a channel stays after it stops, so the UI keeps
-    /// showing what happened until Watch is pressed again, the same way a
-    /// finished test run stays visible.
-    watches: Mutex<HashMap<String, Arc<WatchHandle>>>,
+    /// The one standalone Watch session, showing however many channels
+    /// have been asked for in a single viewer process (M4-14). Pressing
+    /// Watch on another channel restarts it with the larger set rather
+    /// than starting a second process, because on Darwin a second process
+    /// means a second capture tap and taps are charged per interface, not
+    /// per stream.
+    ///
+    /// `None` only before the first Watch of the session; a finished
+    /// session stays here so the UI keeps showing what happened, the same
+    /// way a finished test run stays visible.
+    watch: Mutex<Option<Arc<WatchHandle>>>,
+    /// The final state of channels that have left the live session — a
+    /// channel stopped out of a set of three, or every channel of a
+    /// session replaced by a later one. Keyed by channel, and kept for
+    /// exactly the reason above: a row that vanishes when the window
+    /// closes takes its snapshot link with it.
+    finished_watches: Mutex<HashMap<String, WatchState>>,
     /// Spawns `viewer-dev`, for both a standalone Watch and a run whose
     /// test opens one. Shared so both paths share one "has the binary been
     /// built yet" check.
@@ -90,7 +101,8 @@ impl App {
             status: Mutex::new(status),
             run: Mutex::new(None),
             measuring: Arc::new(AtomicBool::new(false)),
-            watches: Mutex::new(HashMap::new()),
+            watch: Mutex::new(None),
+            finished_watches: Mutex::new(HashMap::new()),
             viewer,
         })
     }
@@ -311,50 +323,110 @@ impl App {
         }
     }
 
-    /// Opens a viewer window on `channel`'s picture, on this machine.
-    /// Refused if that channel already has one open — one at a time per
-    /// sender (M4-04) — but a Test run's own viewer (a visual check, a
-    /// watched soak) lives in `run.rs` and is not tracked here, so the two
-    /// do not contend with each other.
+    /// Adds `channel` to the picture on this machine's screen.
+    ///
+    /// One window shows every watched channel, so this restarts the single
+    /// viewer with the larger set rather than opening a second one — see
+    /// the `watch` field. Refused if that channel is already in the window;
+    /// a Test run's own viewer (a visual check, a watched soak) lives in
+    /// `run.rs` and is not tracked here, so the two do not contend with
+    /// each other.
     pub fn start_watch(&self, channel: &str) -> Result<(), String> {
-        let mut watches = self.watches.lock().unwrap();
-        if let Some(existing) = watches.get(channel) {
-            if !existing.is_finished() {
-                return Err(format!("Already watching {channel} — stop it first."));
+        let mut slot = self.watch.lock().unwrap();
+        let live = slot.as_ref().filter(|handle| !handle.is_finished());
+        let mut channels = match live {
+            Some(handle) => {
+                if handle.watches(channel) {
+                    return Err(format!("Already watching {channel} — stop it first."));
+                }
+                handle.channels()
+            }
+            None => Vec::new(),
+        };
+        channels.push(channel.to_string());
+        self.replace_watch(&mut slot, Some(channels));
+        Ok(())
+    }
+
+    /// Takes `channel` out of the window, leaving the rest of the set
+    /// showing. The last channel out closes the window.
+    pub fn stop_watch(&self, channel: &str) -> Result<(), String> {
+        let mut slot = self.watch.lock().unwrap();
+        let Some(handle) = slot.as_ref() else {
+            return Err(format!("{channel} is not being watched."));
+        };
+        if !handle.watches(channel) {
+            return Err(format!("{channel} is not being watched."));
+        }
+        if handle.is_finished() {
+            // Nothing to stop: the window is already gone, and the row is
+            // only still there so the operator can read what happened.
+            return Ok(());
+        }
+        let remaining: Vec<String> = handle
+            .channels()
+            .into_iter()
+            .filter(|c| c != channel)
+            .collect();
+        self.replace_watch(&mut slot, (!remaining.is_empty()).then_some(remaining));
+        Ok(())
+    }
+
+    /// Stop whatever session is in `slot`, remember what its channels
+    /// ended up saying, and start `channels` in its place.
+    ///
+    /// The old window is waited for rather than merely asked to go: two
+    /// viewers joined to the same groups would briefly be the two-tap
+    /// arrangement this whole design exists to avoid.
+    fn replace_watch(&self, slot: &mut Option<Arc<WatchHandle>>, channels: Option<Vec<String>>) {
+        if let Some(old) = slot.take() {
+            old.stop_and_wait();
+            let mut finished = self.finished_watches.lock().unwrap();
+            for row in old.snapshot() {
+                finished.insert(row.channel.clone(), row);
             }
         }
-        let handle = watch::spawn(
+        let Some(channels) = channels else {
+            return;
+        };
+        // Whatever these channels did in an earlier session is no longer
+        // what the UI should show for them.
+        {
+            let mut finished = self.finished_watches.lock().unwrap();
+            for channel in &channels {
+                finished.remove(channel);
+            }
+        }
+        *slot = Some(watch::spawn(
             self.device.clone(),
             Arc::clone(&self.viewer),
             self.interface.clone(),
             self.results.clone(),
-            channel.to_string(),
-        );
-        watches.insert(channel.to_string(), handle);
-        Ok(())
-    }
-
-    pub fn stop_watch(&self, channel: &str) -> Result<(), String> {
-        let watches = self.watches.lock().unwrap();
-        match watches.get(channel) {
-            Some(handle) => {
-                handle.stop();
-                Ok(())
-            }
-            None => Err(format!("{channel} is not being watched.")),
-        }
+            channels,
+        ));
     }
 
     /// Every channel with a watch session — live, or the last one that
     /// stopped, the same "stays visible until pressed again" rule the Test
     /// run panel follows.
     pub fn watch_states(&self) -> Vec<WatchState> {
-        self.watches
+        let live: Vec<WatchState> = self
+            .watch
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|handle| handle.snapshot())
+            .unwrap_or_default();
+        let showing: Vec<&str> = live.iter().map(|row| row.channel.as_str()).collect();
+        let stale: Vec<WatchState> = self
+            .finished_watches
             .lock()
             .unwrap()
             .values()
-            .map(|handle| handle.snapshot())
-            .collect()
+            .filter(|row| !showing.contains(&row.channel.as_str()))
+            .cloned()
+            .collect();
+        live.into_iter().chain(stale).collect()
     }
 
     fn interface_address(&self) -> Option<Ipv4Addr> {

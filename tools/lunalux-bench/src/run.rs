@@ -743,18 +743,21 @@ fn measure_and_record(
 /// The name a stream's SDP is saved under inside its run folder — one
 /// place this is spelled out, so the file [`measure_and_record`] writes and
 /// the file [`open_run_viewer`] points the viewer at can never drift apart.
+/// The spelling itself lives in `watch.rs`, alongside the launcher, so a
+/// run and a standalone watch cannot disagree about it either.
 fn stream_sdp_filename(stream: &Prepared) -> String {
-    format!(
-        "stream-{}.sdp",
-        stream.sender.display_name().replace(['/', ' '], "-")
-    )
+    crate::watch::stream_sdp_filename(stream.sender.display_name())
 }
 
-/// Opens a viewer window on the run's first stream, pointed at the SDP
+/// Opens a viewer window on the run's streams, pointed at the SDPs
 /// [`measure_and_record`] already wrote next to the run's other evidence —
 /// the same folder the measurement's own files land in, so the snapshot
 /// `viewer-dev --snapshot` writes there is what a browser later serves for
 /// this run (M4-04: "serve it inline in the run view and history").
+///
+/// One process however many streams the run has (M4-14): a run that opened
+/// a viewer per stream would add a capture tap per stream to the very
+/// measurement it is illustrating.
 ///
 /// A viewer that fails to open does not fail the run: the numeric
 /// measurement still answers the question the operator asked, so this logs
@@ -765,9 +768,14 @@ fn open_run_viewer(
     folder: &RunFolder,
     prepared: &[Prepared],
 ) -> Option<Box<dyn ViewerProcess>> {
-    let stream = prepared.first()?;
+    if prepared.is_empty() {
+        return None;
+    }
     let args = ViewerArgs {
-        sdp_path: folder.path.join(stream_sdp_filename(stream)),
+        sdp_paths: prepared
+            .iter()
+            .map(|stream| folder.path.join(stream_sdp_filename(stream)))
+            .collect(),
         iface: context.interface.clone(),
         snapshot_path: folder.path.join("snapshot.png"),
     };
@@ -778,7 +786,11 @@ fn open_run_viewer(
         Ok(process) => {
             handle.log(format!(
                 "Opened a viewer window for {}.",
-                stream.sender.display_name()
+                prepared
+                    .iter()
+                    .map(|stream| stream.sender.display_name())
+                    .collect::<Vec<_>>()
+                    .join(", ")
             ));
             Some(process)
         }

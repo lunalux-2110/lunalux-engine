@@ -517,6 +517,7 @@ mod tests {
 
         let state = crate::watch::WatchState {
             channel: "SDI 1".into(),
+            channels: vec!["SDI 1".into()],
             phase: WatchPhase::Stopped,
             message: "Stopped watching.".into(),
             advice: None,

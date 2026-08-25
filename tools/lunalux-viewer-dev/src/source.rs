@@ -1,12 +1,21 @@
-//! Turning what the user asked for on the command line into a running
-//! receiver session.
+//! Turning what the user asked for on the command line into running
+//! receiver sessions.
 //!
 //! All three sources — a pcap fixture, a live stream, the built-in
 //! synthetic generator — end at the same place: an `Engine` with one
-//! session, delivering `VideoFrame`s. The viewer above this module cannot
-//! tell them apart, which is the point. A replayed fixture that displayed
-//! through a different path than a live stream would prove nothing about
-//! the live stream.
+//! session per stream, delivering `VideoFrame`s. The viewer above this
+//! module cannot tell them apart, which is the point. A replayed fixture
+//! that displayed through a different path than a live stream would prove
+//! nothing about the live stream.
+//!
+//! **One engine, however many streams.** [`start`] takes a *set* of specs
+//! and gives back one [`RunningSources`]: the live ones are joined in a
+//! single [`Engine::add_receivers`] call, so N streams ride one RX thread
+//! and one BPF tap rather than N of each. On Darwin a tap is a cost the
+//! kernel pays on every packet the interface carries, not only the ones
+//! that tap wants (M4-08), so a viewer wired one-tap-per-stream measures
+//! its own plumbing as much as the streams. Several *processes* still pay
+//! per tap — see this tool's README section in `main.rs`.
 //!
 //! The live-mode resolution rules here mirror `probe live`'s deliberately
 //! (SDP file, or `--addr/--port/--width/--height` for the field case with
@@ -33,7 +42,7 @@ use lunalux_pcap::{Pacing, PcapReplaySource};
 
 use crate::synthetic::{self, SyntheticSender};
 
-/// Where the viewer should get its frames.
+/// Where the viewer should get one stream's frames.
 #[derive(Debug, Clone)]
 pub enum SourceSpec {
     /// Replay a capture file.
@@ -74,20 +83,22 @@ pub enum SourceSpec {
     },
 }
 
-/// A session that is running, plus whatever has to stay alive for it to
-/// keep running.
+/// One stream that is running: the session delivering its frames, and what
+/// a window needs to label it.
 pub struct RunningSource {
-    engine: Engine,
     receiver: Receiver,
     /// The stream's declared frame rate, for the pacer's schedule until
     /// the estimator has measured a real one. `0/1` when nothing declared
     /// it (a manually-configured live stream or a capture with no SDP).
     frame_rate: Rational,
-    /// One line naming what is being watched, for the window title.
+    /// One line naming what is being watched.
     description: String,
-    /// Kept alive: dropping it stops the generator thread. Only `Some` for
-    /// [`SourceSpec::Synthetic`].
-    _generator: Option<SyntheticSender>,
+    /// The short form of the same thing, for a window title or a tile
+    /// caption where a whole line does not fit.
+    label: String,
+    /// The engine's clock, cloned per stream so a window can reach it
+    /// without reaching back through the set.
+    timebase: Arc<dyn TimeBase>,
 }
 
 impl RunningSource {
@@ -97,6 +108,12 @@ impl RunningSource {
 
     pub fn description(&self) -> &str {
         &self.description
+    }
+
+    /// A short name for this stream — the SDP's session name, the capture's
+    /// file name, or the address it is being received on.
+    pub fn label(&self) -> &str {
+        &self.label
     }
 
     pub fn stats(&self) -> SessionStatsSnapshot {
@@ -110,74 +127,241 @@ impl RunningSource {
 
     /// The engine's clock — the same one frame arrivals are stamped with,
     /// which is what makes it the only clock a display pacer may schedule
-    /// against.
+    /// against. Every stream in a set shares it, which is what makes
+    /// frames from different streams comparable.
     pub fn timebase(&self) -> &Arc<dyn TimeBase> {
-        self.engine.timebase()
-    }
-
-    /// Stop the session and wait for its thread, returning its final
-    /// counters — the numbers worth printing when the window closes.
-    pub fn shutdown(mut self) -> SessionStatsSnapshot {
-        let final_stats = self
-            .engine
-            .stop_session(self.receiver.id())
-            .unwrap_or_else(|| self.receiver.stats());
-        self.engine.shutdown();
-        final_stats
+        &self.timebase
     }
 }
 
-/// Start the session `spec` describes. Every failure a human can fix (no
-/// such file, unreadable capture, geometry nobody declared, a group the
-/// interface refuses) comes back here as a message naming what to do about
-/// it.
-pub fn start(spec: &SourceSpec) -> Result<RunningSource, String> {
-    match spec {
-        SourceSpec::Pcap {
-            path,
-            sdp,
-            addr,
-            port,
-            width,
-            height,
-            looping,
-        } => start_pcap(
-            path,
-            sdp.as_deref(),
-            *addr,
-            *port,
-            *width,
-            *height,
-            *looping,
-        ),
-        SourceSpec::Live {
-            sdp,
-            addr,
-            port,
-            width,
-            height,
-            payload_type,
-            iface,
-        } => start_live(
-            sdp.as_deref(),
-            *addr,
-            *port,
-            *width,
-            *height,
-            *payload_type,
-            iface.as_deref(),
-        ),
-        SourceSpec::Synthetic {
-            width,
-            height,
-            fps,
-            drift_ppm,
-        } => start_synthetic(*width, *height, *fps, *drift_ppm),
+/// Every stream the viewer is showing, and the one engine behind them.
+///
+/// The engine is owned here rather than per stream because that is the
+/// whole point: one engine, one shared RX thread, one tap. Dropping the
+/// set stops everything.
+pub struct RunningSources {
+    engine: Engine,
+    streams: Vec<RunningSource>,
+    /// Kept alive: dropping these stops the generator threads. Empty
+    /// unless [`SourceSpec::Synthetic`] was asked for.
+    _generators: Vec<SyntheticSender>,
+}
+
+impl RunningSources {
+    pub fn streams(&self) -> &[RunningSource] {
+        &self.streams
     }
+
+    pub fn len(&self) -> usize {
+        self.streams.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.streams.is_empty()
+    }
+
+    /// One line naming everything being watched, for a window title.
+    pub fn description(&self) -> String {
+        match self.streams.as_slice() {
+            [only] => only.description().to_string(),
+            many => format!(
+                "{} streams — {}",
+                many.len(),
+                many.iter()
+                    .map(RunningSource::label)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+        }
+    }
+
+    /// Stop every session and wait for their threads, returning each
+    /// stream's final counters in the order the streams were given.
+    pub fn shutdown(mut self) -> Vec<SessionStatsSnapshot> {
+        let finals: Vec<SessionStatsSnapshot> = self
+            .streams
+            .iter()
+            .map(|stream| {
+                self.engine
+                    .stop_session(stream.receiver.id())
+                    .unwrap_or_else(|| stream.receiver.stats())
+            })
+            .collect();
+        self.engine.shutdown();
+        finals
+    }
+}
+
+/// Everything one spec needs before any thread is started, so that every
+/// failure a human can fix is reported before the first socket is bound.
+enum Prepared {
+    /// A live or synthetic stream: a config wanting a socket, which is
+    /// what [`Engine::add_receivers`] takes a whole set of.
+    Socket { config: ReceiverConfig },
+    /// A replayed capture: no socket, so it cannot share a tap with
+    /// anything and is added on its own.
+    Replay {
+        config: ReceiverConfig,
+        packets: Vec<pcap::CapturedPacket>,
+        looping: bool,
+    },
+}
+
+/// Start every session `specs` describes, sharing one engine — and, for
+/// the live ones, one RX thread and one tap.
+///
+/// Every failure a human can fix (no such file, unreadable capture,
+/// geometry nobody declared, a group the interface refuses) comes back
+/// here as a message naming what to do about it, before any thread is
+/// spawned.
+pub fn start(specs: &[SourceSpec]) -> Result<RunningSources, String> {
+    if specs.is_empty() {
+        return Err("nothing to show: no source was given".to_string());
+    }
+
+    let clock: Arc<dyn TimeBase> = Arc::new(SystemTimeBase::new());
+    let mut engine = Engine::new(Arc::clone(&clock));
+    let mut generators = Vec::new();
+    let mut prepared = Vec::with_capacity(specs.len());
+    let mut labels = Vec::with_capacity(specs.len());
+    let mut descriptions = Vec::with_capacity(specs.len());
+
+    for spec in specs {
+        let (one, label, description) = match spec {
+            SourceSpec::Pcap {
+                path,
+                sdp,
+                addr,
+                port,
+                width,
+                height,
+                looping,
+            } => prepare_pcap(
+                path,
+                sdp.as_deref(),
+                *addr,
+                *port,
+                *width,
+                *height,
+                *looping,
+            )?,
+            SourceSpec::Live {
+                sdp,
+                addr,
+                port,
+                width,
+                height,
+                payload_type,
+                iface,
+            } => prepare_live(
+                sdp.as_deref(),
+                *addr,
+                *port,
+                *width,
+                *height,
+                *payload_type,
+                iface.as_deref(),
+            )?,
+            SourceSpec::Synthetic {
+                width,
+                height,
+                fps,
+                drift_ppm,
+            } => {
+                let (generator, one, label, description) =
+                    prepare_synthetic(*width, *height, *fps, *drift_ppm)?;
+                generators.push(generator);
+                (one, label, description)
+            }
+        };
+        prepared.push(one);
+        labels.push(label);
+        descriptions.push(description);
+    }
+
+    // Every socket-backed stream in one `add_receivers` call: one RX
+    // thread, one tap, N flows demuxed in userspace. Doing this in a loop
+    // instead would be the very shape M4-08 measured at 37.6% loss.
+    let socket_indices: Vec<usize> = prepared
+        .iter()
+        .enumerate()
+        .filter(|(_, one)| matches!(one, Prepared::Socket { .. }))
+        .map(|(index, _)| index)
+        .collect();
+
+    let mut streams: Vec<Option<RunningSource>> = (0..prepared.len()).map(|_| None).collect();
+
+    if !socket_indices.is_empty() {
+        let configs: Vec<ReceiverConfig> = socket_indices
+            .iter()
+            .map(|index| match &prepared[*index] {
+                Prepared::Socket { config } => config.clone(),
+                Prepared::Replay { .. } => unreachable!("filtered to socket-backed streams"),
+            })
+            .collect();
+        let frame_rates: Vec<Rational> = configs.iter().map(|c| c.frame_rate).collect();
+        let joined = engine.add_receivers(configs).map_err(|e| {
+            format!(
+                "joining {}: {e}",
+                socket_indices
+                    .iter()
+                    .map(|index| labels[*index].as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )
+        })?;
+        for ((index, receiver), frame_rate) in socket_indices.iter().zip(joined).zip(frame_rates) {
+            streams[*index] = Some(RunningSource {
+                receiver,
+                frame_rate,
+                description: descriptions[*index].clone(),
+                label: labels[*index].clone(),
+                timebase: Arc::clone(&clock),
+            });
+        }
+    }
+
+    for (index, one) in prepared.into_iter().enumerate() {
+        let Prepared::Replay {
+            config,
+            packets,
+            looping,
+        } = one
+        else {
+            continue;
+        };
+        let frame_rate = config.frame_rate;
+        let source = PcapReplaySource::new(
+            Arc::new(packets),
+            Arc::clone(&clock),
+            Pacing::Captured,
+            looping,
+            FlowId(0),
+        );
+        let receiver = engine
+            .add_receiver_with_source(config, source, FlowId(0))
+            .map_err(|e| format!("{}: {e}", labels[index]))?;
+        streams[index] = Some(RunningSource {
+            receiver,
+            frame_rate,
+            description: descriptions[index].clone(),
+            label: labels[index].clone(),
+            timebase: Arc::clone(&clock),
+        });
+    }
+
+    Ok(RunningSources {
+        engine,
+        streams: streams
+            .into_iter()
+            .map(|stream| stream.expect("every spec was either socket-backed or a replay"))
+            .collect(),
+        _generators: generators,
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
-fn start_pcap(
+fn prepare_pcap(
     path: &Path,
     sdp: Option<&Path>,
     addr: Option<Ipv4Addr>,
@@ -185,7 +369,7 @@ fn start_pcap(
     width: Option<u32>,
     height: Option<u32>,
     looping: bool,
-) -> Result<RunningSource, String> {
+) -> Result<(Prepared, String, String), String> {
     let data = std::fs::read(path).map_err(|e| format!("reading {}: {e}", path.display()))?;
 
     // A fixture's geometry and address are in its sidecar SDP; using it by
@@ -254,41 +438,30 @@ fn start_pcap(
         ));
     }
 
+    let label = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| path.display().to_string());
     let description = format!(
-        "{} — {} packets, {}x{}{}",
-        path.file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_else(|| path.display().to_string()),
+        "{label} — {} packets, {}x{}{}",
         packets.len(),
         config.width,
         config.height,
         if looping { ", looping" } else { "" }
     );
 
-    let frame_rate = config.frame_rate;
-    let clock: Arc<dyn TimeBase> = Arc::new(SystemTimeBase::new());
-    let mut engine = Engine::new(Arc::clone(&clock));
-    let source = PcapReplaySource::new(
-        Arc::new(packets),
-        clock,
-        Pacing::Captured,
-        looping,
-        FlowId(0),
-    );
-    let receiver = engine
-        .add_receiver_with_source(config, source, FlowId(0))
-        .map_err(|e| e.to_string())?;
-
-    Ok(RunningSource {
-        engine,
-        receiver,
-        frame_rate,
+    Ok((
+        Prepared::Replay {
+            config,
+            packets,
+            looping,
+        },
+        label,
         description,
-        _generator: None,
-    })
+    ))
 }
 
-fn start_live(
+fn prepare_live(
     sdp: Option<&Path>,
     addr: Option<Ipv4Addr>,
     port: Option<u16>,
@@ -296,7 +469,7 @@ fn start_live(
     height: Option<u32>,
     payload_type: Option<u8>,
     iface: Option<&str>,
-) -> Result<RunningSource, String> {
+) -> Result<(Prepared, String, String), String> {
     let mut config = match sdp {
         Some(path) => config_from_sdp(path)?,
         None => {
@@ -325,31 +498,20 @@ fn start_live(
         config.height = height;
     }
 
+    let label = config.name.clone();
     let description = format!(
-        "{} — live {} {}x{}",
-        config.name, config.bind, config.width, config.height
+        "{label} — live {} {}x{}",
+        config.bind, config.width, config.height
     );
-
-    let frame_rate = config.frame_rate;
-    let clock: Arc<dyn TimeBase> = Arc::new(SystemTimeBase::new());
-    let mut engine = Engine::new(clock);
-    let receiver = engine.add_receiver(config).map_err(|e| e.to_string())?;
-
-    Ok(RunningSource {
-        engine,
-        receiver,
-        frame_rate,
-        description,
-        _generator: None,
-    })
+    Ok((Prepared::Socket { config }, label, description))
 }
 
-fn start_synthetic(
+fn prepare_synthetic(
     width: u32,
     height: u32,
     fps: u32,
     drift_ppm: f64,
-) -> Result<RunningSource, String> {
+) -> Result<(SyntheticSender, Prepared, String, String), String> {
     // The receiving port has to be free *before* the generator starts
     // aiming at it, and the session is what binds it.
     let port = synthetic::free_port().map_err(|e| format!("finding a free UDP port: {e}"))?;
@@ -366,21 +528,11 @@ fn start_synthetic(
     } else {
         format!(" — sender clock {drift_ppm:+.0} ppm (drift test)")
     };
+    let label = format!("synthetic :{port}");
     let description =
         format!("synthetic {width}x{height}@{fps} — loopback 127.0.0.1:{port}{drift}");
 
-    let frame_rate = config.frame_rate;
-    let clock: Arc<dyn TimeBase> = Arc::new(SystemTimeBase::new());
-    let mut engine = Engine::new(clock);
-    let receiver = engine.add_receiver(config).map_err(|e| e.to_string())?;
-
-    Ok(RunningSource {
-        engine,
-        receiver,
-        frame_rate,
-        description,
-        _generator: Some(generator),
-    })
+    Ok((generator, Prepared::Socket { config }, label, description))
 }
 
 fn config_from_sdp(path: &Path) -> Result<ReceiverConfig, String> {

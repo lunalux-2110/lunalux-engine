@@ -27,7 +27,10 @@ const FAKE_SNAPSHOT: &[u8] = b"not a real png -- just a marker for the test";
 /// would have written a real one.
 struct FakeLauncher {
     spawned: Arc<AtomicUsize>,
-    sdp_paths: Arc<Mutex<Vec<PathBuf>>>,
+    /// The SDP set handed to each spawn, in order — so a test can assert
+    /// that three channels went to *one* process as three `--sdp` flags
+    /// rather than to three processes (M4-14).
+    sdp_paths: Arc<Mutex<Vec<Vec<PathBuf>>>>,
     writes_snapshot: bool,
     fails: bool,
 }
@@ -59,7 +62,7 @@ impl ViewerLauncher for FakeLauncher {
             return Err("no wgpu adapter on this fake".to_string());
         }
         self.spawned.fetch_add(1, Ordering::Relaxed);
-        self.sdp_paths.lock().unwrap().push(args.sdp_path.clone());
+        self.sdp_paths.lock().unwrap().push(args.sdp_paths.clone());
         if self.writes_snapshot {
             let _ = std::fs::write(&args.snapshot_path, FAKE_SNAPSHOT);
         }
@@ -120,8 +123,9 @@ fn a_standalone_watch_goes_live_writes_a_snapshot_and_stops_cleanly() {
         1,
         "the viewer was spawned exactly once"
     );
-    let sdp_path = sdp_paths.lock().unwrap()[0].clone();
-    let sdp_text = std::fs::read_to_string(&sdp_path).unwrap();
+    let spawn_args = sdp_paths.lock().unwrap()[0].clone();
+    assert_eq!(spawn_args.len(), 1, "one channel is one --sdp");
+    let sdp_text = std::fs::read_to_string(&spawn_args[0]).unwrap();
     assert!(
         sdp_text.contains("m=video"),
         "the SDP handed to the viewer has no video in it"
@@ -146,6 +150,127 @@ fn a_standalone_watch_goes_live_writes_a_snapshot_and_stops_cleanly() {
         "the browser did not get the bytes the viewer wrote"
     );
 
+    device.stop();
+    let _ = std::fs::remove_dir_all(results);
+}
+
+#[test]
+fn watching_three_channels_opens_one_window_with_three_streams_in_it() {
+    // M4-14's whole point, over the same HTTP API the page uses: pressing
+    // Watch on three channels must leave *one* viewer process running with
+    // three `--sdp` flags. Three processes would be three BPF taps, which
+    // is the arrangement that damaged 85% of frames on the bench.
+    let device = SenderOnlyDevice::start();
+    let results = temp_dir("watch-three-channels");
+    let spawned = Arc::new(AtomicUsize::new(0));
+    let sdp_paths = Arc::new(Mutex::new(Vec::new()));
+    let launcher = Arc::new(FakeLauncher {
+        spawned: Arc::clone(&spawned),
+        sdp_paths: Arc::clone(&sdp_paths),
+        writes_snapshot: true,
+        fails: false,
+    });
+    let app = lunalux_bench::app::App::new_with_viewer(
+        "127.0.0.1",
+        device.port,
+        "lo0",
+        results.clone(),
+        launcher,
+    );
+    let page = serve(&app);
+
+    for channel in ["SDI 1", "SDI 2", "SDI 3"] {
+        post(
+            &page,
+            "/api/watch/start",
+            &format!(r#"{{"channel":"{channel}"}}"#),
+        )
+        .unwrap();
+        // Wait for the set to actually be live before adding to it, so the
+        // test measures the steady state rather than a race.
+        wait_until(Duration::from_secs(5), || {
+            let watch = get(&page, "/api/watch")?;
+            let channels = watch["channels"].as_array()?.clone();
+            channels
+                .iter()
+                .all(|row| row["phase"] == "live")
+                .then_some(channels)
+        })
+        .unwrap_or_else(|| panic!("the watch never went live after adding {channel}"));
+    }
+
+    let watch = get(&page, "/api/watch").unwrap();
+    let rows = watch["channels"].as_array().unwrap();
+    assert_eq!(rows.len(), 3, "one row per channel: {rows:?}");
+    let mut named: Vec<&str> = rows
+        .iter()
+        .map(|row| row["channel"].as_str().unwrap())
+        .collect();
+    named.sort_unstable();
+    assert_eq!(named, ["SDI 1", "SDI 2", "SDI 3"]);
+
+    // The last spawn is the live one, and it carries every channel.
+    let spawns = sdp_paths.lock().unwrap().clone();
+    let live = spawns.last().expect("nothing was ever spawned");
+    assert_eq!(
+        live.len(),
+        3,
+        "three channels must be three --sdp flags on one process, got {live:?}"
+    );
+    for path in live {
+        let sdp = std::fs::read_to_string(path).unwrap();
+        assert!(sdp.contains("m=video"), "{path:?} is not an SDP");
+    }
+    // Three different streams, not the same one three times.
+    let mut groups: Vec<String> = live
+        .iter()
+        .map(|path| std::fs::read_to_string(path).unwrap())
+        .filter_map(|sdp| {
+            sdp.lines()
+                .find(|line| line.starts_with("c=IN IP4"))
+                .map(str::to_string)
+        })
+        .collect();
+    groups.sort();
+    groups.dedup();
+    assert_eq!(groups.len(), 3, "the three streams are not distinct");
+
+    // Stopping one leaves the other two showing, in a new single window.
+    post(&page, "/api/watch/stop", r#"{"channel":"SDI 2"}"#).unwrap();
+    let remaining = wait_until(Duration::from_secs(5), || {
+        let watch = get(&page, "/api/watch")?;
+        let rows = watch["channels"].as_array()?.clone();
+        let live: Vec<&Value> = rows.iter().filter(|row| row["phase"] == "live").collect();
+        (live.len() == 2).then(|| {
+            let mut names: Vec<String> = live
+                .iter()
+                .map(|row| row["channel"].as_str().unwrap().to_string())
+                .collect();
+            names.sort();
+            names
+        })
+    })
+    .expect("the remaining two channels never settled");
+    assert_eq!(remaining, ["SDI 1", "SDI 3"]);
+    let spawns = sdp_paths.lock().unwrap().clone();
+    assert_eq!(
+        spawns.last().unwrap().len(),
+        2,
+        "after stopping one, the window shows the other two"
+    );
+    // And SDI 2's row is still there, finished, so its evidence stays
+    // reachable rather than vanishing with the window.
+    let watch = get(&page, "/api/watch").unwrap();
+    let stopped = watch["channels"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["channel"] == "SDI 2")
+        .expect("SDI 2's row disappeared when it stopped");
+    assert_eq!(stopped["finished"], Value::Bool(true));
+
+    post(&page, "/api/watch/stop", r#"{"channel":"SDI 1"}"#).unwrap();
+    post(&page, "/api/watch/stop", r#"{"channel":"SDI 3"}"#).unwrap();
     device.stop();
     let _ = std::fs::remove_dir_all(results);
 }
@@ -375,24 +500,46 @@ impl SenderOnlyDevice {
     }
 }
 
+/// Three senders, so a watch on a *set* of channels has a set to watch.
+/// Their ids differ only in the last digit, which is what
+/// [`sender_only_answer`] keys the transport file off.
+const SENDERS: [(&str, &str, u16); 3] = [
+    ("11111111-2222-3333-4444-555555555551", "SDI 1", 5004),
+    ("11111111-2222-3333-4444-555555555552", "SDI 2", 5005),
+    ("11111111-2222-3333-4444-555555555553", "SDI 3", 5006),
+];
+
 fn sender_only_answer(path: &str) -> (&'static str, String) {
-    const SENDER: &str = "11111111-2222-3333-4444-555555555555";
     if path.ends_with("/senders") {
-        return (
-            "application/json",
-            format!(r#"[{{"id":"{SENDER}","description":"SDI 1","label":"SDI 1"}}]"#),
-        );
+        let list: Vec<String> = SENDERS
+            .iter()
+            .map(|(id, name, _)| {
+                format!(r#"{{"id":"{id}","description":"{name}","label":"{name}"}}"#)
+            })
+            .collect();
+        return ("application/json", format!("[{}]", list.join(",")));
     }
     if path.ends_with("/transportfile") {
+        // Which sender's file, by the id in the path — a watch on three
+        // channels must get three *different* streams, or the test would
+        // pass on a bug that handed the same SDP to all of them.
+        let (_, name, port) = SENDERS
+            .iter()
+            .find(|(id, _, _)| path.contains(id))
+            .copied()
+            .unwrap_or(SENDERS[0]);
+        // 5004 -> 239.10.10.1, 5005 -> .2, 5006 -> .3
+        let group = port - 5003;
         return (
             "application/sdp",
-            "v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\ns=SDI 1\r\nt=0 0\r\n\
-             m=video 5004 RTP/AVP 96\r\nc=IN IP4 239.10.10.1\r\n\
-             a=rtpmap:96 raw/90000\r\n\
-             a=fmtp:96 sampling=YCbCr-4:2:2; depth=10; width=320; height=64; \
-             exactframerate=60; colorimetry=BT709; PM=2110GPM; SSN=ST2110-20:2017; \
-             TP=2110TPN;\r\na=mediaclk:direct=0\r\n"
-                .to_string(),
+            format!(
+                "v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\ns={name}\r\nt=0 0\r\n\
+                 m=video {port} RTP/AVP 96\r\nc=IN IP4 239.10.10.{group}\r\n\
+                 a=rtpmap:96 raw/90000\r\n\
+                 a=fmtp:96 sampling=YCbCr-4:2:2; depth=10; width=320; height=64; \
+                 exactframerate=60; colorimetry=BT709; PM=2110GPM; SSN=ST2110-20:2017; \
+                 TP=2110TPN;\r\na=mediaclk:direct=0\r\n"
+            ),
         );
     }
     ("application/json", "{}".to_string())

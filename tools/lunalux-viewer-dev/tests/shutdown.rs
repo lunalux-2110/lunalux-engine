@@ -26,6 +26,16 @@ fn synthetic_duration_run_exits_cleanly() {
     run_and_check(&["--synthetic", "--duration", DURATION_SECS]);
 }
 
+/// M4-14: three streams in one process, one engine, one window with a
+/// grid. Runs the same clean-exit check over the multi-stream wiring,
+/// which has three of everything per-stream (session, pacer, unpacker,
+/// tile) and one of everything per-window — the arrangement most likely to
+/// tear down in the wrong order.
+#[test]
+fn a_three_stream_synthetic_run_exits_cleanly() {
+    run_and_check(&["--synthetic", "--streams", "3", "--duration", DURATION_SECS]);
+}
+
 #[test]
 fn synthetic_duration_run_with_snapshot_exits_cleanly() {
     let path = std::env::temp_dir().join(format!(
