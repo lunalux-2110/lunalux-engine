@@ -155,6 +155,69 @@ fn a_standalone_watch_goes_live_writes_a_snapshot_and_stops_cleanly() {
 }
 
 #[test]
+fn a_live_watch_pauses_the_status_pollers_arrival_sample_and_a_stopped_one_resumes_it() {
+    // The M4-16 regression, over the same App a real session runs on: the
+    // status poller's arrival sample must stand down for the whole of a
+    // Watch's lifetime, not just a Run's. `App::refresh_status`'s guard
+    // (`App::measuring`, before this fix) already worked for a Run; Watch
+    // simply never registered with it, so this same assertion made against
+    // watch.rs before M4-16 fails — and a future receiving feature that
+    // repeats that mistake fails it the same way.
+    let device = SenderOnlyDevice::start();
+    let results = temp_dir("watch-pauses-arrival-sample");
+    let launcher = Arc::new(FakeLauncher {
+        spawned: Arc::new(AtomicUsize::new(0)),
+        sdp_paths: Arc::new(Mutex::new(Vec::new())),
+        writes_snapshot: false,
+        fails: false,
+    });
+    let app = lunalux_bench::app::App::new_with_viewer(
+        "127.0.0.1",
+        device.port,
+        "lo0",
+        results.clone(),
+        launcher,
+    );
+
+    app.refresh_status();
+    assert!(
+        !app.status().arrival_paused,
+        "nothing is receiving yet — the panel should be sampling the wire"
+    );
+
+    app.start_watch("SDI 1").unwrap();
+    wait_until(Duration::from_secs(5), || {
+        app.watch_states()
+            .into_iter()
+            .find(|s| s.phase.as_str() == "live")
+    })
+    .expect("the watch never went live");
+
+    app.refresh_status();
+    assert!(
+        app.status().arrival_paused,
+        "a live watch must pause the status poller's own arrival sample"
+    );
+
+    app.stop_watch("SDI 1").unwrap();
+    wait_until(Duration::from_secs(5), || {
+        app.watch_states()
+            .into_iter()
+            .find(|s| s.phase.is_finished())
+    })
+    .expect("the watch never stopped");
+
+    app.refresh_status();
+    assert!(
+        !app.status().arrival_paused,
+        "nothing is receiving any more — the panel should resume sampling"
+    );
+
+    device.stop();
+    let _ = std::fs::remove_dir_all(results);
+}
+
+#[test]
 fn watching_three_channels_opens_one_window_with_three_streams_in_it() {
     // M4-14's whole point, over the same HTTP API the page uses: pressing
     // Watch on three channels must leave *one* viewer process running with

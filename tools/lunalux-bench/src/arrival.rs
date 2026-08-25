@@ -28,6 +28,24 @@ use socket2::{Domain, Protocol, Socket, Type};
 /// stray traffic. Same threshold the bench scripts settled on.
 pub const ARRIVING_THRESHOLD: u32 = 1000;
 
+/// Datagrams enough to answer "is it arriving" with confidence, so a live
+/// stream does not have to be read for the whole of `sample_for` (M4-16).
+///
+/// A live stream at the rates this bench cares about clears this in low
+/// single-digit milliseconds; the guard's own recurring poll (`crate::app`)
+/// stops sampling entirely while a Run or a Watch is receiving, but this
+/// cap is what keeps the *presence check itself* cheap the rest of the
+/// time — including the moment it matters most, a channel that actually is
+/// live. A silent group still waits out the full `sample_for`: there is no
+/// packet to stop early on, and that is the case this check exists to
+/// catch, so it keeps the time it was given. Chosen over a shorter fixed
+/// window (which would cost the same for a live stream as an idle one) and
+/// over reading the joined interface's counter without draining it (this
+/// tool has no portable way to read a *per-group* counter — only a
+/// per-interface one, which would count every other multicast stream on
+/// the wire as this channel's own arrival).
+const ENOUGH_PACKETS: u64 = 50;
+
 /// What a sample saw.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Arrival {
@@ -86,7 +104,7 @@ pub fn sample(
     let mut buf = [std::mem::MaybeUninit::<u8>::uninit(); 2048];
     let started = Instant::now();
     let mut seen: u64 = 0;
-    while started.elapsed() < sample_for {
+    while started.elapsed() < sample_for && seen < ENOUGH_PACKETS {
         match socket.recv(&mut buf) {
             Ok(_) => seen += 1,
             // Timed out with nothing there: keep waiting out the sample.

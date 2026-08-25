@@ -10,7 +10,6 @@
 
 use std::collections::HashMap;
 use std::net::Ipv4Addr;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -19,6 +18,7 @@ use lunalux_nmos::{Destination, NmosClient, Receiver, StreamFormat, StreamSource
 
 use crate::arrival;
 use crate::catalog;
+use crate::receiving::Receiving;
 use crate::results::ResultsStore;
 use crate::run::{self, RunContext, RunHandle, RunRequest, RunState};
 use crate::status::{self, BenchStatus};
@@ -42,7 +42,12 @@ pub struct App {
     /// The current run, or the last one that finished — the UI keeps
     /// showing a finished run's verdict until another is started.
     run: Mutex<Option<Arc<RunHandle>>>,
-    measuring: Arc<AtomicBool>,
+    /// Whether *anything* — a Run's measurement, a Watch's viewer, whatever
+    /// a later feature adds — is currently pulling packets off the wire.
+    /// The status poller's arrival sample stands down while this is true
+    /// (`refresh_status`); see `crate::receiving` for why this is a count
+    /// with a guard rather than a bool a caller has to remember to clear.
+    receiving: Receiving,
     /// The one standalone Watch session, showing however many channels
     /// have been asked for in a single viewer process (M4-14). Pressing
     /// Watch on another channel restarts it with the larger set rather
@@ -100,7 +105,7 @@ impl App {
             results: ResultsStore::new(results_root),
             status: Mutex::new(status),
             run: Mutex::new(None),
-            measuring: Arc::new(AtomicBool::new(false)),
+            receiving: Receiving::new(),
             watch: Mutex::new(None),
             finished_watches: Mutex::new(HashMap::new()),
             viewer,
@@ -121,11 +126,11 @@ impl App {
 
     /// Polls the device and the wire, then publishes the result.
     ///
-    /// While a measurement is running the wire is left alone: joining the
-    /// same group from a second socket adds work to the very kernel path
-    /// the bench is measuring.
+    /// While anything is receiving the wire is left alone: joining the same
+    /// group from a second socket adds work to the very kernel path the
+    /// bench is measuring or showing on screen.
     pub fn refresh_status(&self) {
-        let sample_arrival = !self.measuring.load(Ordering::Relaxed);
+        let sample_arrival = !self.receiving.is_active();
         let fresh = status::poll(&self.device, &self.interface, sample_arrival);
         *self.status.lock().unwrap() = fresh;
     }
@@ -162,7 +167,7 @@ impl App {
             interface: self.interface.clone(),
             interface_address: self.interface_address(),
             results: self.results.clone(),
-            measuring: Arc::clone(&self.measuring),
+            receiving: self.receiving.clone(),
             viewer: Arc::clone(&self.viewer),
         };
         *current = Some(run::spawn(context, test, request));
@@ -402,6 +407,7 @@ impl App {
             Arc::clone(&self.viewer),
             self.interface.clone(),
             self.results.clone(),
+            self.receiving.clone(),
             channels,
         ));
     }
