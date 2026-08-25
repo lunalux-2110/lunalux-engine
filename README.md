@@ -12,6 +12,7 @@ One Cargo workspace, layered bottom-up:
 | `crates/lunalux-sdp` | SDP parse/generate with 2110/IPMX attributes. |
 | `crates/lunalux-timebase` | The clock abstraction (system / software PTP / ptp4l) + RTP time mapping. |
 | `crates/lunalux-net` | Multicast UDP receive/send, pacing, platform fast paths. |
+| `crates/lunalux-config` | Per-machine settings: interface, device, multicast ranges, registry, results. Every tool reads it; nothing is hardcoded to one bench. |
 | `crates/lunalux-stream` | Sessions: streams in ⇄ frames out, multi-stream engine. |
 | `crates/lunalux-nmos` | NMOS IS-04/IS-05: the controller-side client today, the node half at M6. |
 | `crates/lunalux-pcap` | Classic pcap reading + fixture-replay `PacketSource`s. Dev/tool concern, not engine-core — apps must not need it. |
@@ -58,6 +59,41 @@ damaged 0.9%. Consolidating is what matters; see
 
 Whether a shared receive daemon should lift the cross-process limit for
 genuinely separate applications is open, and would need an ADR.
+
+## Settings: nothing is hardcoded to one bench
+
+Which network interface carries video, which device to talk to, which
+multicast groups to send and receive on, where the NMOS registry is and
+where results go are **this machine's settings**, not values compiled into
+a tool:
+
+| Platform | File |
+|----------|------|
+| macOS | `~/Library/Application Support/LunaLux/config.toml` |
+| Linux and other Unix | `$XDG_CONFIG_HOME/lunalux/config.toml`, else `~/.config/lunalux/config.toml` |
+
+It is commented TOML, so it can be read, edited, version-controlled and
+copied to another machine — but nobody has to: **LunaLux Bench has a
+Settings panel** with a picker of this machine's real interfaces, and it
+validates what you type (an interface that is not there refuses the save
+and says what is; a device that does not answer saves anyway and says so).
+LunaLux Bench creates the file on first run with *discovered* values.
+
+Four sources answer every setting, in this order:
+
+1. an explicit command-line flag — the tools stay scriptable, and a flag
+   always wins;
+2. the settings file;
+3. discovery (real interfaces enumerated, never a guess at `en5`);
+4. a built-in default — and where there is no honest default, such as the
+   address of a device nobody has named, there is none.
+
+`--config <PATH>` and `$LUNALUX_CONFIG` point a tool at a different file.
+`lunalux-bench --print-settings` prints what a run would actually use.
+
+Tests never read a developer's settings file: library code takes an
+explicit `Config`, and every test that starts a LunaLux binary points it
+at a settings path that does not exist.
 
 ## Building
 

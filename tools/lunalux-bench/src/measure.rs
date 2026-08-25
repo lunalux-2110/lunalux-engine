@@ -68,7 +68,8 @@ pub struct StreamPlan {
 #[derive(Debug, Clone)]
 pub struct MeasurePlan {
     pub streams: Vec<StreamPlan>,
-    /// Bench interface, by kernel name (`en5`). Never `None` in practice:
+    /// Bench interface, by kernel name (`en7`), as the settings file
+    /// names it. Never `None` in practice:
     /// a Mac with a default route over Wi-Fi joins the group on the wrong
     /// interface and receives nothing (research/04).
     pub interface: Option<String>,

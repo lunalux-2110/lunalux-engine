@@ -21,7 +21,7 @@
 //! use lunalux_nmos::NmosClient;
 //!
 //! # fn main() -> Result<(), Box<dyn std::error::Error>> {
-//! let device = NmosClient::connect("10.0.0.2", 8090);
+//! let device = NmosClient::connect("192.0.2.10", 8090);
 //! let sender = device.find_video_sender("SDI 1")?;
 //! if !device.active(&sender)?.transmitting {
 //!     device.set_transmitting(&sender, true)?;
@@ -38,7 +38,7 @@
 //! use lunalux_nmos::{NmosClient, StreamSource};
 //!
 //! # fn main() -> Result<(), Box<dyn std::error::Error>> {
-//! let device = NmosClient::connect("10.0.0.2", 8090);
+//! let device = NmosClient::connect("192.0.2.10", 8090);
 //! let receiver = device.find_video_receiver("SDI 1")?;
 //! let sdp = std::fs::read_to_string("pattern.sdp")?;
 //! device.patch_receiver(&receiver, StreamSource::Sdp(&sdp), true)?;
