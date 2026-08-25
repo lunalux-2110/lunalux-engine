@@ -1,0 +1,168 @@
+{
+  "channels": [
+    "SDI 1"
+  ],
+  "duration_seconds": 30.01,
+  "environment": {
+    "git_commit": "4c1ce6a",
+    "interface": "en5",
+    "os": "macOS 26.6",
+    "sysctl": {
+      "net.link.generic.system.delaybased_queue": "1",
+      "net.link.generic.system.dlil_input_sanity_check": "0",
+      "net.link.generic.system.dlil_input_threads": "21",
+      "net.link.generic.system.dlil_verbose": "0",
+      "net.link.generic.system.enable_netagent": "1",
+      "net.link.generic.system.flow_advisory": "1",
+      "net.link.generic.system.hwcksum_dbg": "0",
+      "net.link.generic.system.hwcksum_dbg_adjusted": "0",
+      "net.link.generic.system.hwcksum_dbg_bad_cksum": "0",
+      "net.link.generic.system.hwcksum_dbg_bad_rxoff": "0",
+      "net.link.generic.system.hwcksum_dbg_finalized_data": "0",
+      "net.link.generic.system.hwcksum_dbg_finalized_hdr": "0",
+      "net.link.generic.system.hwcksum_dbg_mode": "0",
+      "net.link.generic.system.hwcksum_dbg_partial_forced": "0",
+      "net.link.generic.system.hwcksum_dbg_partial_forced_bytes": "0",
+      "net.link.generic.system.hwcksum_dbg_partial_rxoff_adj": "0",
+      "net.link.generic.system.hwcksum_dbg_partial_rxoff_forced": "0",
+      "net.link.generic.system.hwcksum_dbg_verified": "0",
+      "net.link.generic.system.hwcksum_in_invalidated": "0",
+      "net.link.generic.system.hwcksum_rx": "1",
+      "net.link.generic.system.hwcksum_tx": "1",
+      "net.link.generic.system.if_verbose": "0",
+      "net.link.generic.system.link_heuristics_delay": "30000",
+      "net.link.generic.system.link_heuristics_flags": "9",
+      "net.link.generic.system.link_heuristics_lqm_max": "0",
+      "net.link.generic.system.management.control_unrestricted": "0",
+      "net.link.generic.system.management.data_unrestricted": "0",
+      "net.link.generic.system.management.verbose": "0",
+      "net.link.generic.system.max_magic_search_len": "512",
+      "net.link.generic.system.port_used.verbose": "0",
+      "net.link.generic.system.port_used.wake_pkt_event_delay_if_families": "0 0",
+      "net.link.generic.system.port_used.wakeuuid_last_update_time": "{ sec = 1787275669, usec = 931962 } Thu Aug 20 21:27:49 2026",
+      "net.link.generic.system.port_used.wakeuuid_not_set_last_if": "awdl0",
+      "net.link.generic.system.port_used.wakeuuid_not_set_last_time": "{ sec = 1786839992, usec = 3412 } Sat Aug 15 20:26:32 2026",
+      "net.link.generic.system.rcvq_burst_limit": "8192",
+      "net.link.generic.system.rcvq_maxlen": "256",
+      "net.link.generic.system.rcvq_trim_pct": "8192",
+      "net.link.generic.system.rxpoll": "1",
+      "net.link.generic.system.rxpoll_decay": "2",
+      "net.link.generic.system.rxpoll_freeze_time": "1000000000",
+      "net.link.generic.system.rxpoll_interval_pkts": "0",
+      "net.link.generic.system.rxpoll_interval_time": "1000000",
+      "net.link.generic.system.rxpoll_max": "0",
+      "net.link.generic.system.rxpoll_sample_time": "10000000",
+      "net.link.generic.system.rxpoll_wakeups_hiwat": "100",
+      "net.link.generic.system.rxpoll_wakeups_lowat": "10",
+      "net.link.generic.system.sndq_maxlen": "128",
+      "net.link.generic.system.start_delay_disabled": "0",
+      "net.link.generic.system.start_delayed": "0",
+      "net.link.generic.system.threshold_interval": "2",
+      "net.link.generic.system.threshold_notify": "1",
+      "net.link.generic.system.tx_chain_len_count": "0",
+      "net.link.generic.system.ultra_constrained_default_allowed": "0",
+      "net.link.generic.system.wake_pkt_debug": "0"
+    },
+    "tool_version": "0.0.1"
+  },
+  "expected_packet_rate": 254950,
+  "format": "1920x1080p60",
+  "id": "bench-20260824-205810",
+  "receive_path": "BPF tap (/dev/bpf*, Darwin link-layer capture)",
+  "receive_path_note": "BPF receive path: /dev/bpf0 on en5 (Ethernet frames, 512 KiB kernel buffer, snaplen 1628, immediate reads)",
+  "rx_thread": {
+    "batch_age_max_ns": 91000,
+    "batch_age_mean_ns": 2854,
+    "busy_ns": 2748051037,
+    "duty_cycle": 0.0916,
+    "off_cpu_ns": 90500,
+    "packets_read": 7779650,
+    "polls": 335236,
+    "read_batch_max": 37,
+    "read_batch_mean": 3.85,
+    "reads": 2020040,
+    "syscalls_per_packet": 0.3027,
+    "wait_ns": 27266168755
+  },
+  "schema": "lunalux-bench/run/1",
+  "started": "2026-08-25T00:58:40Z",
+  "streams": [
+    {
+      "channel": "SDI 1",
+      "drops_bpf_kernel": 0,
+      "frames_completed": 1800,
+      "frames_damaged": 0,
+      "latency_max_ns": 16332208,
+      "latency_p50_ns": 16332208,
+      "latency_p99_ns": 16332208,
+      "loss_events": 0,
+      "loss_percent": 0.0,
+      "packets_lost": 0,
+      "packets_placed": 7778298,
+      "rx_drops": 0,
+      "rx_received": 7779842
+    }
+  ],
+  "test": {
+    "id": "format-loss",
+    "name": "Format loss check",
+    "question": "Does this video format arrive here without losing packets?"
+  },
+  "verdict": {
+    "explanation": "Every frame arrived whole, or near enough: 0.00% of packets went missing over the whole run. This format works end to end today.",
+    "frames_assembled": 1800,
+    "frames_completed": 1800,
+    "headline": "1920x1080p60 runs clean on this machine.",
+    "layers": [
+      {
+        "name": "arrived on the network card",
+        "note": "everything the cable delivered during the run",
+        "value": 7783831
+      },
+      {
+        "name": "network card errors",
+        "note": "anything but zero is a cable or hardware fault",
+        "value": 0
+      },
+      {
+        "name": "reached this machine's networking",
+        "note": "well below the line above means the machine could not take them in",
+        "value": 7772904
+      },
+      {
+        "name": "dropped by a full receive buffer",
+        "note": "everything on this machine, not only this test",
+        "value": 1800
+      },
+      {
+        "name": "taken in by LunaLux",
+        "note": "datagrams our receive thread actually held",
+        "value": 7779842
+      },
+      {
+        "name": "dropped by the capture buffer",
+        "note": "loss on the capture tap, before our thread read it",
+        "value": 0
+      },
+      {
+        "name": "dropped inside LunaLux",
+        "note": "our own buffers overflowing — always our bug",
+        "value": 0
+      },
+      {
+        "name": "placed into frames",
+        "note": "packets that became picture",
+        "value": 7778298
+      },
+      {
+        "name": "missing from frames",
+        "note": "gaps in the sequence numbers — the loss this test reports",
+        "value": 0
+      }
+    ],
+    "loss_percent": 0.0,
+    "outcome": "clean",
+    "packets_lost": 0,
+    "packets_received": 7778298
+  }
+}
