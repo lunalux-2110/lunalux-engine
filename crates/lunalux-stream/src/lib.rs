@@ -169,6 +169,7 @@ pub use engine::{host_clock_identity, Engine, Receiver, Sender};
 pub use error::{ConfigError, StreamError};
 pub use frame::{FrameBuf, FrameIntegrity, FramePool, VideoFrame};
 pub use latency::LatencySnapshot;
+pub use lunalux_net::{RxLoopSnapshot, ThreadReservation};
 pub use pacing::{DisplayPacer, PacingStats, Tick};
 pub use queue::{channel, Delivery, FrameReceiver, FrameSender};
 pub use rate::{RateEstimate, RateEstimator, RateState};

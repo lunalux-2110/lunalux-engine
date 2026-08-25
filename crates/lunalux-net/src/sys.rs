@@ -220,6 +220,40 @@ mod darwin {
             task: libc::mach_port_t,
             name: libc::mach_port_t,
         ) -> libc::kern_return_t;
+
+        /// `thread_info(2)` — ask the kernel what one thread has done.
+        /// `libc` exposes neither this nor `thread_basic_info`.
+        pub(super) fn thread_info(
+            target: libc::mach_port_t,
+            flavor: libc::thread_flavor_t,
+            info: *mut libc::integer_t,
+            count: *mut libc::mach_msg_type_number_t,
+        ) -> libc::kern_return_t;
+    }
+
+    /// `THREAD_BASIC_INFO` — `<mach/thread_info.h>`.
+    pub(super) const THREAD_BASIC_INFO: libc::thread_flavor_t = 3;
+
+    /// `THREAD_BASIC_INFO_COUNT`: `struct thread_basic_info` is two
+    /// `time_value_t` (two `integer_t` each) followed by six `integer_t`.
+    pub(super) const THREAD_BASIC_INFO_COUNT: libc::mach_msg_type_number_t = 10;
+
+    /// `struct thread_basic_info` — `<mach/thread_info.h>`. Only the two
+    /// times are read; the rest is named so the layout is checkable
+    /// against the header rather than being a bare array of integers.
+    #[repr(C)]
+    #[derive(Debug, Clone, Copy, Default)]
+    pub(super) struct ThreadBasicInfo {
+        pub user_time_sec: libc::integer_t,
+        pub user_time_usec: libc::integer_t,
+        pub system_time_sec: libc::integer_t,
+        pub system_time_usec: libc::integer_t,
+        pub cpu_usage: libc::integer_t,
+        pub policy: libc::integer_t,
+        pub run_state: libc::integer_t,
+        pub flags: libc::integer_t,
+        pub suspend_count: libc::integer_t,
+        pub sleep_time: libc::integer_t,
     }
 
     fn timebase_info() -> MachTimebaseInfo {
@@ -779,9 +813,10 @@ pub struct ThreadReservation {
 /// `constraint = 2 x computation`, never `constraint = period`: research/02
 /// found the kernel silently raises `computation` to `constraint / 2`, so
 /// the natural-looking sizing quietly buys a much larger reservation than
-/// intended. The numbers come from this crate's own profile: the RX thread
-/// costs ~30% of a core at 1080p60 rate, so 150 µs of computation per
-/// 500 µs period is the real duty cycle with headroom, not a guess.
+/// intended.
+///
+/// The size itself scales with the flows the thread carries, and both
+/// terms are measured — see [`receive_computation_ns`].
 ///
 /// # The honesty rule, and where it bites
 ///
@@ -796,17 +831,86 @@ pub struct ThreadReservation {
 /// Best-effort: a refusal leaves the thread at its default priority, which
 /// is the M2-01 behaviour and still correct, just more easily starved.
 #[cfg(target_os = "macos")]
-pub(crate) fn elevate_receive_thread() -> Option<ThreadReservation> {
-    /// How often the reservation assumes the RX thread wants CPU. At
-    /// 1080p60 it is woken roughly every 27 µs by arriving bursts, so a
-    /// 500 µs period is many wakeups long — deliberately: the reservation
-    /// is a floor on CPU share, not a wakeup timer (research/01 finding 2:
-    /// per-packet waking is impossible on this platform).
-    const PERIOD_NS: u64 = 500_000;
-    /// The measured duty cycle at full rate, with headroom.
-    const COMPUTATION_NS: u64 = 150_000;
+pub(crate) fn elevate_receive_thread(flows: usize) -> Option<ThreadReservation> {
+    reserve_realtime(RX_PERIOD_NS, receive_computation_ns(flows))
+}
 
-    reserve_realtime(PERIOD_NS, COMPUTATION_NS)
+/// How often the reservation assumes the RX thread wants CPU.
+///
+/// At 1080p60 the thread is woken roughly every 27 µs by arriving bursts,
+/// so 500 µs is many wakeups long — deliberately: the reservation is a
+/// floor on CPU share, not a wakeup timer (research/01 finding 2:
+/// per-packet waking is impossible on this platform).
+#[cfg(target_os = "macos")]
+const RX_PERIOD_NS: u64 = 500_000;
+
+/// CPU to declare for an RX thread carrying `flows` flows.
+///
+/// # Measured, not guessed (M4-10)
+///
+/// ADR 0009 clause 2 requires `computation` to be sized from a measured
+/// duty cycle, because admission control reserves what is declared. Until
+/// M4-10 there was no instrument to measure it with — M4-08 had to read
+/// `ps` — and the declaration was a flat 150 µs per 500 µs (30%) for any
+/// number of flows.
+///
+/// [`RxLoopSnapshot::cpu_duty_cycle`](crate::RxLoopSnapshot::cpu_duty_cycle)
+/// now answers it directly. On the bench (en5, real 1080p60 at
+/// 259k pkt/s, batched reads, 45 s runs, `fixtures/validation/`):
+///
+/// | flows | RX thread CPU | of which system |
+/// |---|---|---|
+/// | 1 | 13.7% of a core | 53% |
+/// | 3 | 22.4% of a core | 37% |
+///
+/// A straight line through those two points is 9.4% fixed plus 4.4% per
+/// flow — so **yes, it has to scale**, but the fixed term dominates at the
+/// flow counts anyone runs, which is why a flat declaration was survivable
+/// until now.
+///
+/// # Headroom, and why this much
+///
+/// [`HEADROOM_NUMER`]/[`HEADROOM_DENOM`] over the measured figure. Not
+/// more: over-declaring is not free — admission control reserves it, and
+/// M4-08 noted per-session wiring already declaring 150% of a core at
+/// three streams. Not less: the measured figure is a mean over 45 s and
+/// the thread's real demand is bursty at the frame period.
+///
+/// # The two guards
+///
+/// The kernel validates `50 µs ≤ computation ≤ 50 ms`, so a request is
+/// clamped into that range rather than being refused outright and leaving
+/// the thread at ordinary priority. The upper clamp is far below the
+/// kernel's: a thread that wants more than half its period is not going
+/// to be rescued by asking for more, it is the bottleneck, and declaring
+/// most of a core makes it harder for every other real-time thread on the
+/// machine to be admitted.
+///
+/// # What this is calibrated on
+///
+/// The BPF path — Darwin's default since ADR 0012 — with batched reads.
+/// The socket path is a different profile and is not separately measured;
+/// it is cheaper per packet at the same rate, so the same declaration is
+/// conservative there rather than wrong.
+#[cfg(target_os = "macos")]
+fn receive_computation_ns(flows: usize) -> u64 {
+    /// The fixed cost: polling, waking, and the per-batch work that does
+    /// not depend on how many flows the batch holds. 9.4% of a 500 µs
+    /// period.
+    const BASE_NS: u64 = 47_000;
+    /// The marginal cost of one more flow, 4.4% of the period.
+    const PER_FLOW_NS: u64 = 22_000;
+    /// Headroom over the measured mean, as a fraction: 3/2.
+    const HEADROOM_NUMER: u64 = 3;
+    const HEADROOM_DENOM: u64 = 2;
+    /// The kernel's own floor on `computation` (research/02).
+    const KERNEL_MIN_NS: u64 = 50_000;
+    /// Half the period. See "the two guards" above.
+    const MAX_NS: u64 = RX_PERIOD_NS / 2;
+
+    let measured = BASE_NS + PER_FLOW_NS * (flows.max(1) as u64);
+    let with_headroom = measured * HEADROOM_NUMER / HEADROOM_DENOM;
+    with_headroom.clamp(KERNEL_MIN_NS, MAX_NS)
 }
 
 /// Ask for a real-time reservation for the **calling** thread: `computation`
@@ -912,10 +1016,73 @@ fn read_thread_reservation() -> Option<ThreadReservation> {
     })
 }
 
+/// CPU the calling thread has used, split into user and system
+/// nanoseconds, or `None` where the platform cannot say.
+///
+/// # Why the RX loop reads this about itself
+///
+/// A duty cycle taken as "wall time not spent in `poll`" undercounts, and
+/// the size of the undercount is exactly what M4-10 is about: the CPU a
+/// `poll` or a `read` burns is spent *inside* the syscall, which a wall
+/// clock either side of it charges to waiting. At the bench's ~11 000
+/// polls a second that is noise; at the ~2.5 million a second immediate
+/// mode reached on loopback it is most of the cost. So the loop asks the
+/// kernel what it actually used, and
+/// [`RxLoopSnapshot`](crate::RxLoopSnapshot) carries both — the wall-clock
+/// split for *where* the time went, and this for *how much of it was CPU*.
+///
+/// The system/user split is the second reason: it is the evidence that a
+/// receive thread's cost is syscalls rather than packet work (M4-08 read
+/// 86% system from `ps`), and `ps` cannot be put in a bench artifact.
+///
+/// Not a hot-path call — one Mach RPC, sampled every few dozen rounds of
+/// the receive loop, never per packet.
+#[cfg(target_os = "macos")]
+pub(crate) fn thread_cpu_time() -> Option<(u64, u64)> {
+    let mut info = darwin::ThreadBasicInfo::default();
+    let mut count = darwin::THREAD_BASIC_INFO_COUNT;
+
+    // SAFETY: `thread_info` writes `count` `integer_t`s through the
+    // pointer, and `THREAD_BASIC_INFO_COUNT` is exactly the number of
+    // `integer_t` fields in the struct passed, so it cannot write past it.
+    // The port right `mach_thread_self` returns is deallocated below, as
+    // that call requires.
+    let rc = unsafe {
+        let port = darwin::mach_thread_self();
+        let rc = darwin::thread_info(
+            port,
+            darwin::THREAD_BASIC_INFO,
+            &mut info as *mut _ as *mut libc::integer_t,
+            &mut count,
+        );
+        darwin::mach_port_deallocate(darwin::mach_task_self(), port);
+        rc
+    };
+    if rc != 0 {
+        return None;
+    }
+    let ns = |sec: libc::integer_t, usec: libc::integer_t| {
+        (sec.max(0) as u64) * 1_000_000_000 + (usec.max(0) as u64) * 1_000
+    };
+    Some((
+        ns(info.user_time_sec, info.user_time_usec),
+        ns(info.system_time_sec, info.system_time_usec),
+    ))
+}
+
+/// See the Darwin implementation. Linux would read
+/// `clock_gettime(CLOCK_THREAD_CPUTIME_ID)`, which does not separate user
+/// from system time — a seam to fill when a Linux receive path needs it,
+/// not a reason to report half an answer here.
+#[cfg(not(target_os = "macos"))]
+pub(crate) fn thread_cpu_time() -> Option<(u64, u64)> {
+    None
+}
+
 /// Nothing to ask for: no platform this crate targets besides Darwin has an
 /// unprivileged real-time band worth reaching for from a library.
 #[cfg(not(target_os = "macos"))]
-pub(crate) fn elevate_receive_thread() -> Option<ThreadReservation> {
+pub(crate) fn elevate_receive_thread(_flows: usize) -> Option<ThreadReservation> {
     None
 }
 
@@ -924,6 +1091,55 @@ pub(crate) fn elevate_receive_thread() -> Option<ThreadReservation> {
 #[cfg(not(target_os = "macos"))]
 pub fn reserve_realtime(_period_ns: u64, _computation_ns: u64) -> Option<ThreadReservation> {
     None
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod rx_reservation_tests {
+    use super::*;
+
+    /// The rule the M4-10 measurements imply, at the flow counts they were
+    /// taken at. Pinned so a future retune has to change the numbers here
+    /// and therefore has to say why.
+    #[test]
+    fn the_declaration_scales_with_the_flows_and_leaves_headroom() {
+        // 1 flow: measured 13.7% of a 500 us period = 69 us, x1.5.
+        assert_eq!(receive_computation_ns(1), 103_500);
+        // 3 flows: measured 22.4% = 113 us, x1.5.
+        assert_eq!(receive_computation_ns(3), 169_500);
+        assert!(
+            receive_computation_ns(3) > receive_computation_ns(1),
+            "more flows must declare more CPU, or a shared thread is under-declared \
+             exactly as M4-08 found"
+        );
+    }
+
+    /// Both guards, at the ends the kernel and the machine care about.
+    #[test]
+    fn the_declaration_stays_inside_what_the_kernel_and_the_machine_allow() {
+        // Zero flows is not a thing a caller should ask for, but a
+        // reservation of zero would be, so it is clamped like any other.
+        assert!(receive_computation_ns(0) >= 50_000, "the kernel's floor");
+        assert_eq!(
+            receive_computation_ns(64),
+            RX_PERIOD_NS / 2,
+            "a thread that wants more than half its period is the bottleneck; \
+             declaring most of a core only makes admission harder for everyone else"
+        );
+    }
+
+    /// ADR 0009's arithmetic rule, checked on what actually comes back
+    /// rather than on what was asked for. Skipped where the kernel refuses
+    /// the band, which is not a failure of this crate.
+    #[test]
+    fn a_granted_reservation_keeps_the_two_to_one_shape() {
+        let Some(policy) = reserve_realtime(RX_PERIOD_NS, receive_computation_ns(3)) else {
+            return;
+        };
+        assert!(
+            policy.constraint_ns >= policy.computation_ns,
+            "the kernel never grants a constraint below the computation: {policy:?}"
+        );
+    }
 }
 
 // =====================================================================

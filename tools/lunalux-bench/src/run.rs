@@ -1077,6 +1077,7 @@ fn write_manifest(
         "duration_seconds": round2(measurement.elapsed.as_secs_f64()),
         "receive_path": measurement.receive_path,
         "receive_path_note": measurement.receive_path_note,
+        "rx_thread": rx_thread_json(measurement),
         "environment": crate::results::environment(&context.interface, sysctl),
         "verdict": {
             "outcome": verdict.outcome.as_str(),
@@ -1115,8 +1116,48 @@ fn write_manifest(
     let _ = folder.write_manifest(&manifest);
 }
 
+/// What the RX thread did with its time, for the artifact.
+///
+/// M4-08 had to read this from `ps` and could not put it in a run folder;
+/// a reservation is sized from it (ADR 0009 clause 2), so a run that does
+/// not record it cannot be used as the evidence for one. `null` when the
+/// run had no single shared RX thread to describe.
+fn rx_thread_json(measurement: &Measurement) -> Value {
+    let Some(l) = measurement.rx_loop else {
+        return Value::Null;
+    };
+    let elapsed = measurement.elapsed;
+    json!({
+        "reservation": measurement.rx_thread_policy.map(|p| json!({
+            "period_ns": p.period_ns,
+            "computation_ns": p.computation_ns,
+            "constraint_ns": p.constraint_ns,
+        })),
+        "cpu_duty_cycle": l.cpu_duty_cycle(elapsed).map(round4),
+        "system_share": l.system_share().map(round4),
+        "cpu_user_ns": l.cpu_user_ns,
+        "cpu_system_ns": l.cpu_system_ns,
+        "busy_duty_cycle": l.duty_cycle(elapsed).map(round4),
+        "busy_ns": l.busy_ns,
+        "wait_ns": l.wait_ns,
+        "off_cpu_ns": l.off_cpu_ns(elapsed),
+        "polls": l.waits,
+        "reads": l.reads,
+        "packets_read": l.packets_read,
+        "syscalls_per_packet": l.syscalls_per_packet().map(round4),
+        "read_batch_mean": l.mean_batch().map(round2),
+        "read_batch_max": l.batch_max,
+        "batch_age_mean_ns": l.mean_batch_age_ns(),
+        "batch_age_max_ns": l.batch_age_ns_max,
+    })
+}
+
 fn round2(value: f64) -> f64 {
     (value * 100.0).round() / 100.0
+}
+
+fn round4(value: f64) -> f64 {
+    (value * 10_000.0).round() / 10_000.0
 }
 
 /// Sleeps, unless the run is being stopped.

@@ -124,6 +124,29 @@ fn spawn_probe_live(port: u16, duration_secs: f64, interval_secs: f64) -> Child 
             break;
         }
     }
+    // Keep reading to EOF on a thread, and do not let this reader drop
+    // here. `probe live` writes three more startup lines after "joined"
+    // (receive path, path note, thread policy), and dropping the pipe's
+    // read end makes the next `eprintln!` fail with EPIPE — which in Rust
+    // is a panic, so the child dies with exit code 101 having printed no
+    // statistics at all, and this test fails as "expected multiple
+    // periodic stats lines, got:" with nothing after it.
+    //
+    // It is a race, which is why it was not noticed sooner: the
+    // `BufReader`'s 8 KiB buffer usually swallows all four lines in the
+    // first `read`, and only when the child is slow enough between two of
+    // them does the parent get to close first. Anything that loads the
+    // machine — another test binary putting a flow on loopback, which
+    // `cargo test --workspace` does — makes it reachable. Forwarding the
+    // rest rather than discarding it means a future failure comes with the
+    // child's own explanation attached.
+    std::thread::spawn(move || {
+        let mut rest = String::new();
+        let _ = stderr.read_to_string(&mut rest);
+        for line in rest.lines().filter(|l| !l.trim().is_empty()) {
+            eprintln!("  [probe] {line}");
+        }
+    });
     child
 }
 

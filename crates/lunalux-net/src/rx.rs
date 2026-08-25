@@ -42,6 +42,7 @@ use std::time::{Duration, Instant};
 use lunalux_timebase::{MediaTime, TimeBase};
 use socket2::{Domain, Protocol, Socket, Type};
 
+use crate::duty::{RxLoopSnapshot, RxLoopStats};
 use crate::error::NetError;
 use crate::iface::{InterfaceSelector, ResolvedInterface};
 use crate::packet::{FlowId, RxPacket};
@@ -68,8 +69,10 @@ const MIN_RECV_BUFFER_BYTES: usize = 256 * 1024;
 /// before the next gets a turn.
 const RECV_BURST: usize = crate::sys::RECV_BATCH;
 
-/// `poll` timeout. The wake socket makes shutdown immediate, so this is
-/// only a backstop against a lost wakeup.
+/// `poll` timeout when the loop has nothing to come back for. The wake
+/// socket makes shutdown immediate, so on the socket path this is only a
+/// backstop against a lost wakeup; on the BPF path it is also what an idle
+/// tap costs (see [`bpf_poll_timeout_ms`]).
 const POLL_TIMEOUT_MS: libc::c_int = 200;
 
 /// Reads a BPF tap makes before returning to the poll loop.
@@ -79,6 +82,33 @@ const POLL_TIMEOUT_MS: libc::c_int = 200;
 /// tap is permanently busy, not to limit throughput.
 #[cfg(target_os = "macos")]
 const BPF_READS_PER_POLL: usize = 16;
+
+/// Paced rounds a BPF loop keeps polling at its batch cadence after the
+/// last one that found packets.
+///
+/// Without hysteresis the loop drops to [`POLL_TIMEOUT_MS`] the moment a
+/// single round comes back empty, and the next packet then waits for the
+/// kernel's own `BIOCSRTIMEOUT` timer — which is one 10 ms tick, minimum
+/// (see [`bpf_poll_timeout_ms`]). A real sender bursts (ADR 0008), so
+/// "empty round" is a normal thing to see *between* bursts of a perfectly
+/// healthy stream: measured on the loopback harness at 20 000 pkt/s, where
+/// the sender emits 128 datagrams every 6.4 ms, dropping back after one
+/// empty round put the mean batch age at 6.8 ms and the worst at 11.3 ms —
+/// the kernel timer, exactly as if nothing had been paced at all.
+///
+/// 100 rounds at a 1 ms cadence is ~100 ms of patience, which covers any
+/// gap a live stream can have without being idle, and costs an idle tap
+/// one hundred cheap polls once before it settles at [`POLL_TIMEOUT_MS`].
+#[cfg(target_os = "macos")]
+const BPF_PACED_ROUNDS_AFTER_TRAFFIC: u32 = 100;
+
+/// Receive-loop rounds between samples of this thread's own CPU time.
+///
+/// A Mach RPC, so not per batch; cumulative CPU is exact whenever it is
+/// read, so the only thing a low rate costs is how stale the last value is
+/// when a monitoring thread takes a snapshot. Both loops also sample once
+/// on the way out, so a finished run's figure is never short of its tail.
+const CPU_SAMPLE_EVERY: u32 = 64;
 
 /// Drain rounds between `BIOCGSTATS` samples.
 ///
@@ -210,6 +240,43 @@ pub struct RxConfig {
     /// are counted in [`RxStatsSnapshot::drops_bad_checksum`] — worth
     /// doing for a flow known to arrive from off-box with checksums.
     pub verify_udp_checksum: bool,
+    /// Wake the RX thread the instant a single frame lands on a BPF tap,
+    /// instead of letting a batch build up (`BIOCIMMEDIATE`).
+    ///
+    /// **Off by default, which is the setting a video receiver wants.**
+    /// The two modes, and which caller is which:
+    ///
+    /// | | `bpf_immediate = false` (default) | `bpf_immediate = true` |
+    /// |---|---|---|
+    /// | a `read` returns | a whole batch — hundreds of frames at 1080p60 | one frame, typically |
+    /// | syscalls per packet | ~0.02 measured (M4-10) | ~2 measured (M3-04, M4-08) |
+    /// | added latency | up to [`RxConfig::bpf_read_timeout`] | none |
+    /// | for | any real stream | a latency experiment, or a flow so slow a batch never forms |
+    ///
+    /// M4-08 measured the cost of the old default: ~60% of a core at *one*
+    /// 1080p60 flow with 86% of it system time, which is syscall overhead
+    /// and not packet work, and which left the thread with no margin when
+    /// a compositor competed for CPU (dragging a window cost packets).
+    /// Immediate mode is kept because the trade is real at low rates and
+    /// because the before/after has to stay reproducible on one binary.
+    ///
+    /// No effect on the socket path, which has been batched since M2-06
+    /// (ADR 0011) and has no equivalent knob.
+    pub bpf_immediate: bool,
+    /// The longest the kernel may hold a partial BPF buffer before waking
+    /// the RX thread with whatever it has (`BIOCSRTIMEOUT`).
+    ///
+    /// This is the whole latency cost of batching, and it is a bound, not
+    /// a typical figure: at 1080p60 a millisecond's worth of frames is
+    /// ~259 packets, so the buffer is normally handed over because enough
+    /// has arrived rather than because the timer expired. Default 1 ms,
+    /// which is ~6% of a 16.67 ms frame period.
+    ///
+    /// Ignored when [`RxConfig::bpf_immediate`] is set. Zero with
+    /// batching on is refused at open: the device would then only become
+    /// readable when the buffer filled, which for a flow that stops
+    /// mid-frame is an unbounded wait.
+    pub bpf_read_timeout: Duration,
 }
 
 impl RxConfig {
@@ -223,6 +290,11 @@ impl RxConfig {
             #[cfg(not(target_os = "macos"))]
             bpf_buffer_bytes: 0,
             verify_udp_checksum: false,
+            bpf_immediate: false,
+            #[cfg(target_os = "macos")]
+            bpf_read_timeout: crate::bpf::DEFAULT_BPF_READ_TIMEOUT,
+            #[cfg(not(target_os = "macos"))]
+            bpf_read_timeout: Duration::from_millis(1),
         }
     }
 
@@ -242,6 +314,60 @@ impl RxConfig {
     pub fn with_verify_udp_checksum(mut self, verify: bool) -> Self {
         self.verify_udp_checksum = verify;
         self
+    }
+
+    /// Choose between batched reads and per-frame wakeups on the BPF path.
+    /// See [`RxConfig::bpf_immediate`] for which caller wants which.
+    pub fn with_bpf_immediate(mut self, immediate: bool) -> Self {
+        self.bpf_immediate = immediate;
+        self
+    }
+
+    /// Bound how long a batch may take to build up before the kernel hands
+    /// it over anyway. See [`RxConfig::bpf_read_timeout`].
+    pub fn with_bpf_read_timeout(mut self, timeout: Duration) -> Self {
+        self.bpf_read_timeout = timeout;
+        self
+    }
+
+    /// The BPF read mode after the `LUNALUX_RX_BPF_IMMEDIATE` and
+    /// `LUNALUX_RX_BPF_TIMEOUT_US` environment overrides.
+    ///
+    /// The same escape hatch, on the same standing, as `LUNALUX_RX_PATH`
+    /// above: the acceptance runs go through `scripts/bench-run.sh` and
+    /// `lunalux-bench`, neither of which this crate gets to change, so the
+    /// before/after M4-10 owes its brief has to be measurable on one
+    /// binary against one piece of hardware. A diagnostic, not product
+    /// surface; nothing in any UI offers it.
+    ///
+    /// Unlike `LUNALUX_RX_PATH` this one overrides an explicit choice as
+    /// well as a default, because unlike the backend there is no caller in
+    /// the tree that depends on a particular read mode for correctness —
+    /// and the tests that pin the two modes construct taps directly rather
+    /// than through this. Anything unrecognised is ignored loudly.
+    #[cfg(target_os = "macos")]
+    fn effective_bpf_read(&self) -> (bool, Duration) {
+        let mut immediate = self.bpf_immediate;
+        if let Ok(raw) = std::env::var("LUNALUX_RX_BPF_IMMEDIATE") {
+            match raw.trim().to_ascii_lowercase().as_str() {
+                "1" | "on" | "true" | "yes" => immediate = true,
+                "0" | "off" | "false" | "no" => immediate = false,
+                other => eprintln!(
+                    "LUNALUX_RX_BPF_IMMEDIATE: {other:?} is not on/off — keeping {immediate}"
+                ),
+            }
+        }
+        let mut timeout = self.bpf_read_timeout;
+        if let Ok(raw) = std::env::var("LUNALUX_RX_BPF_TIMEOUT_US") {
+            match raw.trim().parse::<u64>() {
+                Ok(us) => timeout = Duration::from_micros(us),
+                Err(_) => eprintln!(
+                    "LUNALUX_RX_BPF_TIMEOUT_US: cannot parse {raw:?} as microseconds — \
+                     keeping {timeout:?}"
+                ),
+            }
+        }
+        (immediate, timeout)
     }
 
     /// The preference after the `LUNALUX_RX_PATH` environment override.
@@ -823,6 +949,7 @@ pub struct RxReceiver {
     waker: Arc<Waker>,
     thread: Option<JoinHandle<()>>,
     thread_policy: Option<ThreadReservation>,
+    loop_stats: Arc<RxLoopStats>,
     path: ReceivePath,
     path_note: Option<String>,
 }
@@ -898,6 +1025,18 @@ impl RxReceiver {
     /// starve, which is the M2-06 failure mode.
     pub fn thread_policy(&self) -> Option<ThreadReservation> {
         self.thread_policy
+    }
+
+    /// What the RX thread did with its time: duty cycle, syscalls per
+    /// packet, and how long a batch waited.
+    ///
+    /// A fact about **the machine**, deliberately not part of
+    /// [`RxStatsSnapshot`] — see [`RxLoopSnapshot`] for why that split is
+    /// the ratified one. Cumulative over the thread's life, so take two
+    /// and subtract for a window, and pair `busy_ns` with the wall-clock
+    /// time between them for the duty cycle.
+    pub fn loop_snapshot(&self) -> RxLoopSnapshot {
+        self.loop_stats.snapshot()
     }
 
     /// The live counters, shareable with a monitoring thread.
@@ -1002,6 +1141,7 @@ pub struct RxThread {
     waker: Arc<Waker>,
     thread: Option<JoinHandle<()>>,
     thread_policy: Option<ThreadReservation>,
+    loop_stats: Arc<RxLoopStats>,
     path: ReceivePath,
     path_note: Option<String>,
 }
@@ -1033,6 +1173,18 @@ impl RxThread {
     /// the kernel. See [`RxReceiver::thread_policy`].
     pub fn thread_policy(&self) -> Option<ThreadReservation> {
         self.thread_policy
+    }
+
+    /// What the RX thread did with its time: duty cycle, syscalls per
+    /// packet, and how long a batch waited.
+    ///
+    /// A fact about **the machine**, deliberately not part of
+    /// [`RxStatsSnapshot`] — see [`RxLoopSnapshot`] for why that split is
+    /// the ratified one. Cumulative over the thread's life, so take two
+    /// and subtract for a window, and pair `busy_ns` with the wall-clock
+    /// time between them for the duty cycle.
+    pub fn loop_snapshot(&self) -> RxLoopSnapshot {
+        self.loop_stats.snapshot()
     }
 
     /// The whole thread's counters: the tap-level ones plus every flow's,
@@ -1154,6 +1306,7 @@ pub fn spawn_rx_with(
         waker: started.waker,
         thread: Some(started.thread),
         thread_policy: started.thread_policy,
+        loop_stats: Arc::clone(&started.loop_stats),
         path,
         path_note,
     })
@@ -1233,6 +1386,7 @@ pub fn spawn_rx_flows(
             waker: started.waker,
             thread: Some(started.thread),
             thread_policy: started.thread_policy,
+            loop_stats: Arc::clone(&started.loop_stats),
             path,
             path_note,
         },
@@ -1266,6 +1420,7 @@ struct StartedThread {
     thread: JoinHandle<()>,
     waker: Arc<Waker>,
     thread_policy: Option<ThreadReservation>,
+    loop_stats: Arc<RxLoopStats>,
 }
 
 /// Start the RX thread on `backend`, delivering into `sink`.
@@ -1281,12 +1436,18 @@ fn start_rx_thread(
 ) -> Result<StartedThread, NetError> {
     let waker = Arc::new(Waker::new()?);
     let thread_waker = Arc::clone(&waker);
+    let loop_stats = Arc::new(RxLoopStats::default());
+    let thread_loop_stats = Arc::clone(&loop_stats);
     // The RX thread reports its own scheduling back before it starts
     // receiving, so `thread_policy` is exact from the moment the spawn
     // returns rather than eventually-correct. One rendezvous at startup,
     // never touched again — this is not the hot path.
     let (policy_tx, policy_rx) = mpsc::sync_channel::<Option<ThreadReservation>>(1);
     let verify_udp_checksum = config.verify_udp_checksum;
+    // The reservation scales with the flows this thread carries (M4-10,
+    // ADR 0009 clause 2), so the count has to reach the thread before it
+    // asks for one.
+    let flows = backend.flow_count();
     let thread = thread::Builder::new()
         .name("lunalux-rx".to_string())
         .spawn(move || {
@@ -1295,9 +1456,16 @@ fn start_rx_thread(
             // at default priority, which still receives correctly — it is
             // just easier for a busy machine to starve. What is actually
             // in force is read back and published for `thread_policy`.
-            let _ = policy_tx.send(crate::sys::elevate_receive_thread());
+            let _ = policy_tx.send(crate::sys::elevate_receive_thread(flows));
             match backend {
-                Backend::Sockets(sockets) => rx_loop(sockets, pool, timebase, sink, thread_waker),
+                Backend::Sockets(sockets) => rx_loop(
+                    sockets,
+                    pool,
+                    timebase,
+                    sink,
+                    thread_waker,
+                    &thread_loop_stats,
+                ),
                 #[cfg(target_os = "macos")]
                 Backend::Bpf(taps) => bpf_rx_loop(
                     taps,
@@ -1306,6 +1474,7 @@ fn start_rx_thread(
                     sink,
                     thread_waker,
                     verify_udp_checksum,
+                    &thread_loop_stats,
                 ),
             }
         })
@@ -1319,6 +1488,7 @@ fn start_rx_thread(
         thread,
         waker,
         thread_policy,
+        loop_stats,
     })
 }
 
@@ -1333,6 +1503,16 @@ enum Backend {
 }
 
 impl Backend {
+    /// How many flows this backend serves — what the RX thread's real-time
+    /// reservation is sized from (ADR 0009, and `receive_computation_ns`).
+    fn flow_count(&self) -> usize {
+        match self {
+            Backend::Sockets(sockets) => sockets.len(),
+            #[cfg(target_os = "macos")]
+            Backend::Bpf(backend) => backend.routes.len(),
+        }
+    }
+
     /// Hand the backend the sockets it must keep open to keep working,
     /// and drop the rest.
     ///
@@ -1452,6 +1632,7 @@ fn rx_loop(
     timebase: Arc<dyn TimeBase>,
     sink: Sink,
     waker: Arc<Waker>,
+    loop_stats: &RxLoopStats,
 ) {
     let mut poller = Poller::new(sockets.iter().map(|s| s.socket.as_raw_fd()), &waker);
 
@@ -1470,10 +1651,21 @@ fn rx_loop(
     let mut batch = crate::sys::RecvBatch::new(RECV_BURST);
     let mut bufs: Vec<PoolBuf> = Vec::with_capacity(RECV_BURST);
 
+    // One clock read per pass carried forward, so instrumenting the loop
+    // costs two `Instant::now()` calls per pass rather than three: the
+    // mark taken at the end of a pass is the start of the next wait.
+    let mut mark = Instant::now();
+    let mut rounds: u32 = 0;
     while !waker.is_signalled() && !sink.is_disconnected() {
-        match poller.wait(&waker, sink.shared()) {
+        let outcome = poller.wait(&waker, sink.shared(), POLL_TIMEOUT_MS);
+        let ready = Instant::now();
+        loop_stats.record_wait(ready.duration_since(mark));
+        match outcome {
             PollOutcome::Ready => {}
-            PollOutcome::Idle => continue,
+            PollOutcome::Idle => {
+                mark = ready;
+                continue;
+            }
             PollOutcome::Stop => break,
         }
 
@@ -1491,9 +1683,22 @@ fn rx_loop(
                 &mut cbuf,
                 &mut batch,
                 &mut bufs,
+                loop_stats,
             );
         }
+
+        mark = Instant::now();
+        loop_stats.record_pass(mark.duration_since(ready));
+
+        rounds = rounds.wrapping_add(1);
+        if rounds.is_multiple_of(CPU_SAMPLE_EVERY) {
+            loop_stats.sample_cpu();
+        }
     }
+    // The last word on what this thread cost: a run that ended between
+    // samples must not lose the tail of its own CPU figure, exactly as
+    // with the kernel drop counter below.
+    loop_stats.sample_cpu();
 }
 
 /// The `poll` skeleton both backends sit on: N sources plus the wake
@@ -1535,7 +1740,7 @@ impl Poller {
         }
     }
 
-    fn wait(&mut self, waker: &Waker, stats: &RxStats) -> PollOutcome {
+    fn wait(&mut self, waker: &Waker, stats: &RxStats, timeout_ms: libc::c_int) -> PollOutcome {
         for fd in self.fds.iter_mut() {
             fd.revents = 0;
         }
@@ -1546,7 +1751,7 @@ impl Poller {
             libc::poll(
                 self.fds.as_mut_ptr(),
                 self.fds.len() as libc::nfds_t,
-                POLL_TIMEOUT_MS,
+                timeout_ms,
             )
         };
         if ready < 0 {
@@ -1593,6 +1798,7 @@ fn drain_socket(
     cbuf: &mut [u8],
     batch: &mut crate::sys::RecvBatch,
     bufs: &mut Vec<PoolBuf>,
+    loop_stats: &RxLoopStats,
 ) {
     let fd = socket.as_raw_fd();
     // Every counter this function moves belongs to the flow whose socket
@@ -1607,6 +1813,7 @@ fn drain_socket(
     }
     if bufs.is_empty() {
         drain_to_discard(fd, stats, discard, cbuf);
+        loop_stats.record_read(1);
         return;
     }
 
@@ -1617,12 +1824,17 @@ fn drain_socket(
     let count = match batch.recv(fd, bufs.len()) {
         Ok(count) => count,
         Err(e) => {
-            // Nothing was written into any buffer; they all go home.
+            // Nothing was written into any buffer; they all go home. The
+            // syscall still happened, so it is still counted: an
+            // `EWOULDBLOCK` is the normal end of a burst and the honest
+            // denominator has to include the trip that found it.
             bufs.clear();
+            loop_stats.record_read(0);
             note_recv_error(&e, stats);
             return;
         }
     };
+    loop_stats.record_read(count);
 
     for (slot, mut buf) in bufs.drain(..count).enumerate() {
         let received = batch.message(slot);
@@ -1735,6 +1947,14 @@ struct BpfBackend {
     /// Human-readable summary of what was opened, for
     /// [`RxReceiver::receive_path_note`].
     note: String,
+    /// What [`RxConfig::bpf_read_timeout`] asked for, after the
+    /// environment override. The loop paces its own `poll` from this
+    /// rather than trusting the kernel's `BIOCSRTIMEOUT` timer, which is
+    /// tick-granular — see [`bpf_poll_timeout_ms`].
+    read_timeout: Duration,
+    /// Whether `BIOCIMMEDIATE` is set, which decides whether the loop
+    /// needs to pace itself at all.
+    immediate: bool,
 }
 
 #[cfg(target_os = "macos")]
@@ -1790,6 +2010,7 @@ impl BpfBackend {
         }
 
         let snaplen = pool.buffer_bytes() + BPF_HEADER_HEADROOM;
+        let (immediate, read_timeout) = config.effective_bpf_read();
         let mut taps = Vec::with_capacity(interfaces.len());
         for (interface, flows) in interfaces.iter().zip(&filters) {
             // `bpf_buffer_bytes` is per *flow*: this tap carries all of
@@ -1797,7 +2018,13 @@ impl BpfBackend {
             // and reports back, so over-asking costs nothing and the note
             // records what was granted.
             let want = config.bpf_buffer_bytes.saturating_mul(flows.len());
-            taps.push(BpfTap::open(interface, flows, want, snaplen)?);
+            let tap_config = crate::bpf::TapConfig {
+                buffer_bytes: want,
+                snaplen,
+                immediate,
+                read_timeout,
+            };
+            taps.push(BpfTap::open(interface, flows, &tap_config)?);
         }
 
         // Take over the memberships *before* the caller drops the bound
@@ -1809,8 +2036,25 @@ impl BpfBackend {
             if !note.is_empty() {
                 note.push_str("; ");
             }
+            // The read mode belongs in the note for the same reason the
+            // backend does (ADR 0012 clause 1): a bench artifact that does
+            // not say how the packets were read cannot be compared with
+            // one measured the other way.
+            let read_mode = if tap.config().immediate {
+                "immediate reads".to_string()
+            } else {
+                // What the loop will actually pace at, not what was
+                // asked for: `poll` cannot express less than a
+                // millisecond, and a note that reported the request would
+                // be reporting a wish (the same rule ADR 0009 applies to
+                // reservations and ADR 0012 to the backend).
+                format!(
+                    "batched reads, {} ms poll cadence",
+                    bpf_poll_timeout_ms(read_timeout)
+                )
+            };
             note.push_str(&format!(
-                "{} on {} ({:?} frames, {} KiB kernel buffer, snaplen {})",
+                "{} on {} ({:?} frames, {} KiB kernel buffer, snaplen {}, {read_mode})",
                 tap.device(),
                 tap.interface(),
                 tap.link(),
@@ -1824,6 +2068,8 @@ impl BpfBackend {
             _memberships: memberships,
             unicast: Vec::new(),
             note: format!("BPF receive path: {note}"),
+            read_timeout,
+            immediate,
         })
     }
 
@@ -1867,11 +2113,53 @@ fn open_membership_sockets(sockets: &[RxSocket]) -> io::Result<Vec<UdpSocket>> {
     Ok(memberships)
 }
 
+/// How long the BPF loop may block in `poll` while a batch builds up.
+///
+/// # Why the kernel's own read timeout is not enough
+///
+/// `BIOCSRTIMEOUT` looks like the right lever and is not, and this is the
+/// M4-10 finding the brief asked to be measured rather than assumed.
+/// Darwin stores that timeout in **scheduler ticks**, not microseconds:
+///
+/// ```text
+/// d->bd_rtout = tv.tv_sec * hz + tv.tv_usec / tick;
+/// if (d->bd_rtout == 0 && tv.tv_usec != 0)
+///         d->bd_rtout = 1;
+/// ```
+///
+/// and `kern.clockrate` on this platform is `hz = 100, tick = 10000`. So
+/// **every** sub-10 ms request becomes exactly one tick, and a tap asked
+/// for a 1 ms timeout hands its reader batches up to 10 ms old. Measured
+/// before this function existed: 7.1 ms mean and 12.1 ms worst batch age
+/// against a 1 ms request — which against a 16.67 ms frame period is a
+/// latency cost nobody would accept in exchange for syscalls.
+///
+/// # What is used instead
+///
+/// `poll`'s own timeout, which Darwin turns into an absolute deadline
+/// rather than a tick count and therefore honours at the millisecond the
+/// caller asked for. The loop wakes on whichever comes first: the tap
+/// becoming readable (its buffer filled), or this timeout — and then it
+/// reads regardless, because a non-blocking BPF `read` returns whatever is
+/// in the store buffer whether or not the kernel considers the device
+/// "ready". `BIOCSRTIMEOUT` is still set, as the 10 ms backstop that ends
+/// an *idle* poll when traffic resumes.
+///
+/// One millisecond is the floor `poll` can express, so a request below
+/// that is rounded up to it and the shortfall is stated in
+/// [`RxReceiver::receive_path_note`] rather than silently granted.
+#[cfg(target_os = "macos")]
+fn bpf_poll_timeout_ms(read_timeout: Duration) -> libc::c_int {
+    let ms = read_timeout.as_millis().max(1);
+    ms.min(POLL_TIMEOUT_MS as u128) as libc::c_int
+}
+
 /// The RX thread body for the BPF backend.
 ///
 /// Same contract as [`rx_loop`] — never allocate, never block on the
 /// consumer, count everything — over frames instead of datagrams.
 #[cfg(target_os = "macos")]
+#[allow(clippy::too_many_arguments)]
 fn bpf_rx_loop(
     backend: BpfBackend,
     pool: BufferPool,
@@ -1879,6 +2167,7 @@ fn bpf_rx_loop(
     sink: Sink,
     waker: Arc<Waker>,
     verify_udp_checksum: bool,
+    loop_stats: &RxLoopStats,
 ) {
     // `memberships` and `unicast` are never touched again: they are held
     // to the end of this function because closing either would change what
@@ -1890,23 +2179,60 @@ fn bpf_rx_loop(
         _memberships,
         unicast: _held_unicast,
         note: _,
+        read_timeout,
+        immediate,
     } = backend;
 
     let mut poller = Poller::new(taps.iter().map(|tap| tap.as_raw_fd()), &waker);
     let mut rounds: u32 = 0;
 
-    while !waker.is_signalled() && !sink.is_disconnected() {
-        match poller.wait(&waker, sink.shared()) {
-            PollOutcome::Ready => {}
-            PollOutcome::Idle => continue,
-            PollOutcome::Stop => break,
-        }
+    // Immediate mode wakes the poll on every frame, so a caller who asked
+    // for it has already said it wants no added latency and the loop has
+    // nothing to pace: it blocks until something arrives, exactly as it
+    // did before M4-10. Batched, the loop paces itself — see
+    // [`bpf_poll_timeout_ms`].
+    let batch_timeout_ms = bpf_poll_timeout_ms(read_timeout);
+    // What an *idle* tap costs. Waking every millisecond to read nothing
+    // would be a syscall rate of its own, so the loop paces itself only
+    // while packets are arriving or have arrived recently — see
+    // [`BPF_PACED_ROUNDS_AFTER_TRAFFIC`] for why "recently" and not "this
+    // round". A tap that has been quiet for longer falls back to
+    // [`POLL_TIMEOUT_MS`], and the first packet after that comes in on the
+    // kernel's 10 ms `BIOCSRTIMEOUT` backstop: once, at the start of a
+    // stream, not on every burst.
+    let mut idle_rounds = BPF_PACED_ROUNDS_AFTER_TRAFFIC;
 
-        for (index, tap) in taps.iter_mut().enumerate() {
-            if !poller.is_ready(index) {
+    let mut mark = Instant::now();
+    while !waker.is_signalled() && !sink.is_disconnected() {
+        let timeout_ms = if immediate || idle_rounds >= BPF_PACED_ROUNDS_AFTER_TRAFFIC {
+            POLL_TIMEOUT_MS
+        } else {
+            batch_timeout_ms
+        };
+        let outcome = poller.wait(&waker, sink.shared(), timeout_ms);
+        let ready = Instant::now();
+        loop_stats.record_wait(ready.duration_since(mark));
+        // A timed-out poll is not "nothing to do" on this path: with
+        // `BIOCIMMEDIATE` off the kernel does not call a partly-filled
+        // buffer readable, but a non-blocking `read` will still hand it
+        // over. That is the whole batching mechanism, so the timeout is a
+        // reason to read rather than a reason to go round again.
+        let timed_out = match outcome {
+            PollOutcome::Ready => false,
+            PollOutcome::Idle if immediate => {
+                mark = ready;
                 continue;
             }
-            drain_tap(
+            PollOutcome::Idle => true,
+            PollOutcome::Stop => break,
+        };
+
+        let mut drained = false;
+        for (index, tap) in taps.iter_mut().enumerate() {
+            if !timed_out && !poller.is_ready(index) {
+                continue;
+            }
+            drained |= drain_tap(
                 tap,
                 index,
                 &routes,
@@ -1914,18 +2240,32 @@ fn bpf_rx_loop(
                 timebase.as_ref(),
                 &sink,
                 verify_udp_checksum,
+                loop_stats,
             );
         }
+        idle_rounds = if drained {
+            0
+        } else {
+            idle_rounds.saturating_add(1)
+        };
+
+        mark = Instant::now();
+        loop_stats.record_pass(mark.duration_since(ready));
 
         rounds = rounds.wrapping_add(1);
         if rounds.is_multiple_of(BPF_STATS_EVERY) {
             sample_kernel_drops(&mut taps, sink.shared());
         }
+        if rounds.is_multiple_of(CPU_SAMPLE_EVERY) {
+            loop_stats.sample_cpu();
+        }
     }
 
-    // The last word on what the kernel dropped: a run that ended between
-    // samples must not lose the tail of its own loss figure.
+    // The last word on what the kernel dropped, and on what this thread
+    // cost: a run that ended between samples must not lose the tail of
+    // either figure.
     sample_kernel_drops(&mut taps, sink.shared());
+    loop_stats.sample_cpu();
 }
 
 /// Fold each tap's `BIOCGSTATS` delta into the counters.
@@ -1950,16 +2290,22 @@ fn drain_tap(
     timebase: &dyn TimeBase,
     sink: &Sink,
     verify_udp_checksum: bool,
-) {
+    loop_stats: &RxLoopStats,
+) -> bool {
     let link = tap.link();
+    let mut saw_frames = false;
     for _ in 0..BPF_READS_PER_POLL {
         match tap.read_chunk() {
-            Ok(0) => break,
+            Ok(0) => {
+                loop_stats.record_read(0);
+                break;
+            }
             Ok(_) => {}
             Err(e) => {
                 // "Would block" is the normal end of a burst, exactly as
                 // on a non-blocking socket. A read error belongs to the
                 // tap, not to any one flow on it.
+                loop_stats.record_read(0);
                 note_recv_error(&e, sink.shared());
                 break;
             }
@@ -1976,9 +2322,22 @@ fn drain_tap(
         // kernel's own relative spacing inside the batch without ever
         // trusting `bh_tstamp`'s wall-clock domain for the absolute value.
         let anchor = timebase.now();
+        // How long the oldest frame in this chunk had been waiting. The
+        // one number that prices the batching trade (M4-10), and it has to
+        // be taken in `bh_tstamp`'s own wall-clock domain — the frames
+        // carry no monotonic stamp, so a monotonic `anchor` cannot be
+        // subtracted from one. Never used for `rx_time`, which stays
+        // monotonic and batch-anchored exactly as M3-04 built it.
+        let oldest = tap.frames().next().map(|f| f.tstamp_us);
+        if let Some(oldest_us) = oldest {
+            loop_stats.record_batch_age(batch_age(oldest_us));
+        }
+        let mut placed = 0usize;
+        saw_frames = true;
         if let Some(last_tstamp_us) = tap.frames().last().map(|f| f.tstamp_us) {
             for frame in tap.frames() {
                 let rx_time = anchor_rx_time(anchor, frame.tstamp_us, last_tstamp_us);
+                placed += 1;
                 place_frame(
                     frame,
                     link,
@@ -1991,7 +2350,24 @@ fn drain_tap(
                 );
             }
         }
+        loop_stats.record_read(placed);
     }
+    saw_frames
+}
+
+/// How long ago the kernel captured a frame stamped `tstamp_us`.
+///
+/// Both sides are wall-clock: `bh_tstamp` comes from the kernel's
+/// `microtime()` and this reads the same clock. Zero rather than negative
+/// when the arithmetic comes out backwards — a clock stepped between the
+/// capture and the read is a fact about the host, not a negative latency.
+#[cfg(target_os = "macos")]
+fn batch_age(tstamp_us: i64) -> Duration {
+    let now_us = match std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) {
+        Ok(since_epoch) => since_epoch.as_micros() as i64,
+        Err(_) => return Duration::ZERO,
+    };
+    Duration::from_micros(now_us.saturating_sub(tstamp_us).max(0) as u64)
 }
 
 /// Map one frame's kernel `bh_tstamp` (microseconds, wall-clock, honest

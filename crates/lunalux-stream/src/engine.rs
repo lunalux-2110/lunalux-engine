@@ -13,7 +13,8 @@ use std::sync::Arc;
 
 use lunalux_net::{
     list_interfaces, spawn_rx, spawn_rx_flows, BufferPool, FlowId, InterfaceSelector, ReceivePath,
-    RxConfig, RxSocket, RxSocketConfig, RxThread, SendPath, ThreadReservation, TxPacerSnapshot,
+    RxConfig, RxLoopSnapshot, RxSocket, RxSocketConfig, RxThread, SendPath, ThreadReservation,
+    TxPacerSnapshot,
 };
 use lunalux_sdp::StreamDescription;
 use lunalux_timebase::{MediaTime, TimeBase};
@@ -612,6 +613,43 @@ impl Engine {
 
     /// Stop one session and wait for its thread, returning its final
     /// counters.
+    /// What each shared RX thread's receive loop has done: duty cycle,
+    /// syscalls per packet, and how long a read batch waited.
+    ///
+    /// One entry per thread [`Engine::add_receivers`] started, in the order
+    /// they were started. Empty for an engine whose sessions each got their
+    /// own thread ([`Engine::add_receiver`]) or whose packets come from
+    /// somewhere other than the network — the loop belongs to the thread,
+    /// and a thread the engine does not own has no answer to give here.
+    ///
+    /// The RX-thread counterpart of [`Receiver::drain`], and separate from
+    /// [`SessionStatsSnapshot`] for the same reason: it is a fact about the
+    /// machine, not about a stream, and several streams on one thread share
+    /// exactly one of them. Cumulative over the thread's life — subtract two
+    /// to describe a measurement window rather than a startup.
+    pub fn rx_loop_snapshots(&self) -> Vec<RxLoopSnapshot> {
+        self.rx_threads
+            .iter()
+            .map(|thread| thread.loop_snapshot())
+            .collect()
+    }
+
+    /// The real-time reservation actually in force on each shared RX
+    /// thread, read back from the kernel rather than assumed.
+    ///
+    /// ADR 0009: `KERN_SUCCESS` does not mean "what you asked for", so a
+    /// measurement that recorded the request has recorded a wish. One
+    /// entry per thread [`Engine::add_receivers`] started, `None` where
+    /// the kernel refused the band or the platform has none — which is not
+    /// an error, just a thread that is easier for a busy machine to
+    /// starve.
+    pub fn rx_thread_policies(&self) -> Vec<Option<ThreadReservation>> {
+        self.rx_threads
+            .iter()
+            .map(|thread| thread.thread_policy())
+            .collect()
+    }
+
     pub fn stop_session(&mut self, id: SessionId) -> Option<SessionStatsSnapshot> {
         let index = self.sessions.iter().position(|s| s.id() == id)?;
         Some(self.sessions.remove(index).stop())

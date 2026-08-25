@@ -12,7 +12,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use lunalux_net::InterfaceSelector;
-use lunalux_stream::{Engine, ReceiverConfig, SessionId, SessionStatsSnapshot};
+use lunalux_stream::{
+    Engine, ReceiverConfig, RxLoopSnapshot, SessionId, SessionStatsSnapshot, ThreadReservation,
+};
 use lunalux_timebase::{SystemTimeBase, TimeBase};
 
 /// Poll the frame queues at least this often. The delivery queue is
@@ -179,6 +181,25 @@ pub struct Measurement {
     /// this cannot be interpreted afterwards.
     pub receive_path: Option<String>,
     pub receive_path_note: Option<String>,
+    /// What the shared RX thread's receive loop did **during this run**:
+    /// duty cycle, syscalls per packet, batch sizes, and how long the
+    /// oldest packet in a read had waited.
+    ///
+    /// The instrument M4-08 wanted and did not have — that session had to
+    /// read the RX thread's CPU from `ps`, which cannot separate working
+    /// from waiting and cannot go in an artifact. A difference of two
+    /// snapshots, so it describes the measurement and not the startup.
+    ///
+    /// `None` when the run used per-session wiring
+    /// (`LUNALUX_BENCH_RX_WIRING=per-session`), where each session owns a
+    /// thread the engine does not.
+    pub rx_loop: Option<RxLoopSnapshot>,
+    /// The real-time reservation the shared RX thread is running under,
+    /// read back from the kernel (ADR 0009: a granted reservation is not
+    /// necessarily the one that was asked for, so a run that recorded the
+    /// request recorded a wish). `None` at ordinary priority, or with
+    /// per-session wiring.
+    pub rx_thread_policy: Option<ThreadReservation>,
 }
 
 impl Measurement {
@@ -334,6 +355,13 @@ pub fn run(
     }
 
     let started = Instant::now();
+    // Baseline before the clock starts: the RX thread has been up since
+    // `add_receivers` returned, and its counters are cumulative.
+    let rx_loop_before = engine.rx_loop_snapshots();
+    let rx_thread_policy = match engine.rx_thread_policies().as_slice() {
+        [policy] => *policy,
+        _ => None,
+    };
     let deadline = started + plan.duration;
     let mut next_tick = started + plan.tick_interval;
 
@@ -361,6 +389,9 @@ pub fn run(
     }
 
     let elapsed = started.elapsed();
+    // Read before anything is stopped: shutting a thread down is not a
+    // reason to lose the account of what it did.
+    let rx_loop = rx_loop_delta(&engine.rx_loop_snapshots(), &rx_loop_before);
     drop(receivers);
     let streams = joined
         .iter()
@@ -382,6 +413,40 @@ pub fn run(
         streams,
         receive_path,
         receive_path_note,
+        rx_loop,
+        rx_thread_policy,
+    })
+}
+
+/// The one shared RX thread's loop counters over the measurement window.
+///
+/// Only the shared wiring produces exactly one thread, which is the only
+/// case where a single figure is meaningful: with per-session wiring there
+/// are N threads and no honest way to add their duty cycles into one
+/// number, so this reports nothing rather than a fiction.
+fn rx_loop_delta(after: &[RxLoopSnapshot], before: &[RxLoopSnapshot]) -> Option<RxLoopSnapshot> {
+    let (after, before) = match (after, before) {
+        ([after], [before]) => (after, before),
+        _ => return None,
+    };
+    Some(RxLoopSnapshot {
+        passes: after.passes.saturating_sub(before.passes),
+        busy_ns: after.busy_ns.saturating_sub(before.busy_ns),
+        waits: after.waits.saturating_sub(before.waits),
+        wait_ns: after.wait_ns.saturating_sub(before.wait_ns),
+        reads: after.reads.saturating_sub(before.reads),
+        packets_read: after.packets_read.saturating_sub(before.packets_read),
+        // High-water marks cannot be differenced; the run's own is what
+        // the baseline would have been anyway, since nothing has been
+        // read before the clock starts.
+        batch_max: after.batch_max,
+        batch_age_ns_max: after.batch_age_ns_max,
+        batch_age_ns_total: after
+            .batch_age_ns_total
+            .saturating_sub(before.batch_age_ns_total),
+        batch_ages: after.batch_ages.saturating_sub(before.batch_ages),
+        cpu_user_ns: after.cpu_user_ns.saturating_sub(before.cpu_user_ns),
+        cpu_system_ns: after.cpu_system_ns.saturating_sub(before.cpu_system_ns),
     })
 }
 
@@ -420,6 +485,8 @@ mod tests {
             streams: vec![tally(0, 0)],
             receive_path: None,
             receive_path_note: None,
+            rx_loop: None,
+            rx_thread_policy: None,
         };
         assert!(measurement.received_nothing());
         assert_eq!(

@@ -240,6 +240,8 @@ mod tests {
             }],
             receive_path: Some("BPF tap".into()),
             receive_path_note: None,
+            rx_loop: None,
+            rx_thread_policy: None,
         }
     }
 
