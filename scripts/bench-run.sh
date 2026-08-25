@@ -9,16 +9,52 @@
 #
 # You only ever need to: turn the generator on, pick its format, run this.
 set -u
-BOX="${BOX:-10.0.0.2}"
-PORT="${PORT:-8090}"
-IFACE="${IFACE:-en5}"
-SECS="${SECS:-45}"
-CH="${CH:-SDI 1}"
-API="http://$BOX:$PORT"
 cd "$(dirname "$0")/.." || exit 1
 export PATH="$HOME/.cargo/bin:$PATH"
 
-OUT="fixtures/validation/bench-$(date +%Y%m%d-%H%M%S)"
+# --- this machine's settings ----------------------------------------------
+# R-01 moved the bench's addresses out of these scripts and into the
+# settings file every LunaLux tool now reads, so a second machine needs no
+# edits here. `lunalux-bench --print-settings` renders what the settings
+# file plus any flags resolve to — the same values the tools themselves run
+# on — and `setting <table> <key>` picks one out of it. Environment
+# variables still win, so `BOX=... bash scripts/...` works as it always did.
+#
+# These scripts are stopgaps that R-02 retires (release-requirements.md
+# R2). Until then they at least stop being wired to one bench.
+bench_binary() {
+    for candidate in target/release/lunalux-bench target/debug/lunalux-bench; do
+        if [ -x "$candidate" ]; then echo "$candidate"; return 0; fi
+    done
+    cargo build --release -q -p lunalux-bench >&2 || return 1
+    echo target/release/lunalux-bench
+}
+SETTINGS=$("$(bench_binary)" --print-settings 2>/dev/null || true)
+setting() {
+    printf '%s\n' "$SETTINGS" | awk -v table="[$1]" -v key="$2" '
+        /^\[/ { in_table = ($0 == table); next }
+        in_table && $1 == key {
+            sub(/^[^=]*= */, "")
+            gsub(/^"|"$/, "")
+            print
+            exit
+        }'
+}
+BOX="${BOX:-$(setting device address)}"
+PORT="${PORT:-$(setting device port)}"
+IFACE="${IFACE:-$(setting network interface)}"
+if [ -z "${BOX:-}" ] || [ -z "${IFACE:-}" ]; then
+    echo "✗ This machine has no video device address or no network interface set."
+    echo "  Start LunaLux Bench and fill them in on the Settings panel, or pass"
+    echo "  BOX=<address> IFACE=<interface> to this script."
+    exit 1
+fi
+API="http://$BOX:$PORT"
+SECS="${SECS:-45}"
+CH="${CH:-SDI 1}"
+
+RESULTS="${RESULTS:-$(setting bench results)}"
+OUT="${RESULTS:-fixtures/validation}/bench-$(date +%Y%m%d-%H%M%S)"
 mkdir -p "$OUT"
 
 echo "LunaLux bench run  ($CH, ${SECS}s)"

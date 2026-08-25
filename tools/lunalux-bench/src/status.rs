@@ -145,6 +145,20 @@ pub fn poll<T: HttpTransport>(
         arrival_paused: !sample_arrival,
     };
 
+    // Before anything is asked of a device, check there is one to ask.
+    // A fresh install has no device address in its settings, and polling
+    // that produces a connection error about an address that is only a
+    // port — which reads like a fault rather than like "you have not told
+    // me what to talk to yet" (R-01).
+    if !names_a_device(&status.endpoint) {
+        status.headline = "No video device has been set for this machine.".to_string();
+        status.advice = Some(
+            "Open Settings below and give LunaLux the address of the device it should talk to."
+                .to_string(),
+        );
+        return status;
+    }
+
     let senders = match device.video_senders() {
         Ok(senders) => senders,
         Err(error) => {
@@ -243,8 +257,32 @@ pub fn poll<T: HttpTransport>(
     status
 }
 
+/// Whether `endpoint` names a device at all.
+///
+/// An unconfigured install has no device address, so its client's endpoint
+/// renders as `:8090` — a port and nothing else. Checking the host half is
+/// how the panel tells "not set up yet" from "set up, and broken".
+fn names_a_device(endpoint: &str) -> bool {
+    !endpoint
+        .rsplit_once(':')
+        .map(|(host, _)| host)
+        .unwrap_or(endpoint)
+        .trim()
+        .is_empty()
+}
+
 /// The one line at the top, and the fix under it.
 fn summarize(status: &BenchStatus) -> (String, Option<String>) {
+    if status.interface_name.is_empty() {
+        return (
+            "No network interface has been chosen for this machine.".to_string(),
+            Some(
+                "Open Settings below and pick the interface the video arrives on — the list \
+                 there is this machine's own."
+                    .to_string(),
+            ),
+        );
+    }
     if status.interface_address.is_none() {
         return (
             format!(
@@ -252,8 +290,8 @@ fn summarize(status: &BenchStatus) -> (String, Option<String>) {
                 status.interface_name
             ),
             Some(format!(
-                "Plug the bench network cable into {}, or start the tool with the interface \
-                 the video is on.",
+                "Plug the bench network cable into {}, or choose the interface the video is \
+                 on in Settings.",
                 status.interface_name
             )),
         );
@@ -432,6 +470,25 @@ mod tests {
         let (headline, advice) = summarize(&status);
         assert_eq!(headline, "Nothing is transmitting.");
         assert!(advice.unwrap().contains("switch a channel on for you"));
+    }
+
+    #[test]
+    fn a_machine_that_has_not_been_set_up_is_told_so_not_shown_a_fault() {
+        // What an install with no settings yet looks like: a client whose
+        // endpoint is a port and nothing else.
+        assert!(!names_a_device(":8090"));
+        assert!(!names_a_device("   :8090"));
+        assert!(names_a_device("10.9.9.2:8090"));
+        assert!(names_a_device("box.local:8090"));
+
+        let mut status = status_with(vec![]);
+        status.interface_name = String::new();
+        let (headline, advice) = summarize(&status);
+        assert_eq!(
+            headline,
+            "No network interface has been chosen for this machine."
+        );
+        assert!(advice.unwrap().contains("Settings"));
     }
 
     #[test]

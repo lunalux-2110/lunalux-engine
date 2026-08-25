@@ -1498,6 +1498,7 @@ name = "lunalux-bench"
 version = "0.0.1"
 dependencies = [
  "clap",
+ "lunalux-config",
  "lunalux-net",
  "lunalux-nmos",
  "lunalux-sdp",
@@ -1508,6 +1509,14 @@ dependencies = [
  "st2110-core",
  "thiserror 2.0.20",
  "tiny_http",
+]
+
+[[package]]
+name = "lunalux-config"
+version = "0.0.1"
+dependencies = [
+ "lunalux-net",
+ "thiserror 2.0.20",
 ]
 
 [[package]]
@@ -1536,6 +1545,7 @@ version = "0.0.1"
 dependencies = [
  "clap",
  "libc",
+ "lunalux-config",
  "lunalux-net",
  "lunalux-sdp",
  "lunalux-stream",
@@ -1560,6 +1570,7 @@ name = "lunalux-probe"
 version = "0.0.1"
 dependencies = [
  "clap",
+ "lunalux-config",
  "lunalux-net",
  "lunalux-pcap",
  "lunalux-sdp",
@@ -1614,6 +1625,7 @@ dependencies = [
  "egui",
  "egui-wgpu",
  "egui-winit",
+ "lunalux-config",
  "lunalux-net",
  "lunalux-pcap",
  "lunalux-sdp",

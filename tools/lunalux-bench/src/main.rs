@@ -1,5 +1,13 @@
 //! LunaLux Bench — the binary. Everything it does lives in the library
-//! next door (`lib.rs`); this parses arguments and starts the server.
+//! next door (`lib.rs`); this reads the settings, applies whatever the
+//! command line overrode, and starts the server.
+//!
+//! Every flag here is optional, and that is the point of R-01: the tool
+//! starts on a machine it has never seen, writes down what it discovered,
+//! and lets the operator correct it from the Settings panel rather than
+//! from a command line. The flags remain because a tool must stay
+//! scriptable — and because a flag is how a one-off run says "not this
+//! machine's usual device" without editing anything.
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
@@ -8,64 +16,108 @@ use std::process::ExitCode;
 use clap::Parser;
 use lunalux_bench::app::App;
 use lunalux_bench::server::serve;
+use lunalux_config::Config;
 
 /// LunaLux Bench: run the hardware bench from a browser.
 #[derive(Parser)]
 #[command(name = "lunalux-bench", version)]
 struct Cli {
-    /// Address of the video device's control interface.
-    #[arg(long, default_value = "10.0.0.2")]
-    device: String,
+    /// Settings file to use instead of this machine's own
+    /// (`~/Library/Application Support/LunaLux/config.toml` on macOS).
+    #[arg(long, value_name = "PATH")]
+    config: Option<PathBuf>,
+
+    /// Address of the video device's control interface. Overrides the
+    /// settings file for this run.
+    #[arg(long)]
+    device: Option<String>,
 
     /// Port the video device serves its control interface on.
-    #[arg(long, default_value_t = 8090)]
-    device_port: u16,
+    #[arg(long)]
+    device_port: Option<u16>,
 
     /// Network interface the video arrives on, by kernel name.
-    #[arg(long, default_value = "en5")]
-    iface: String,
+    #[arg(long)]
+    iface: Option<String>,
 
     /// Port to serve the page on.
-    #[arg(long, default_value_t = 7810)]
-    port: u16,
+    #[arg(long)]
+    port: Option<u16>,
 
-    /// Where to write results. Defaults to the repository's evidence
-    /// directory, so runs land where every earlier bench run already is.
+    /// Where to write results.
     #[arg(long, value_name = "DIR")]
     results: Option<PathBuf>,
 
     /// Print the page's address and exit — for checking the tool starts.
     #[arg(long)]
     check: bool,
+
+    /// Print the settings this run would use, as the settings file spells
+    /// them, and exit.
+    #[arg(long)]
+    print_settings: bool,
 }
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
-    let results = cli
-        .results
-        .unwrap_or_else(|| PathBuf::from("fixtures/validation"));
-    if let Err(e) = std::fs::create_dir_all(&results) {
+
+    // The one tool that *creates* the settings file: it is the one an
+    // operator opens on a machine that has never been configured, and the
+    // Settings panel needs somewhere to save to.
+    let loaded = match Config::open_or_create(cli.config.as_deref()) {
+        Ok(loaded) => loaded,
+        Err(e) => {
+            eprintln!("lunalux-bench: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    for warning in &loaded.warnings {
+        eprintln!("lunalux-bench: {} — {warning}", loaded.path.display());
+    }
+    let config = apply_flags(loaded.config, &cli);
+
+    if cli.print_settings {
+        print!("{}", config.to_toml());
+        return ExitCode::SUCCESS;
+    }
+
+    if let Err(e) = std::fs::create_dir_all(&config.bench.results) {
         eprintln!(
             "lunalux-bench: cannot use {} for results: {e}",
-            results.display()
+            config.bench.results.display()
         );
         return ExitCode::FAILURE;
     }
 
     // Loopback only: no auth, no remote access (goal doc).
-    let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), cli.port);
+    let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), config.bench.port);
     if cli.check {
         println!("http://{addr}");
         return ExitCode::SUCCESS;
     }
 
-    let app = App::new(&cli.device, cli.device_port, &cli.iface, results.clone());
+    let path = loaded.path.clone();
+    let app = App::new(config.clone(), path.clone());
     app.spawn_status_poller();
 
     println!("LunaLux Bench");
-    println!("  device    {}:{}", cli.device, cli.device_port);
-    println!("  interface {}", cli.iface);
-    println!("  results   {}", results.display());
+    if loaded.created {
+        println!(
+            "  settings  {} (new — check them on the page)",
+            path.display()
+        );
+    } else {
+        println!("  settings  {}", path.display());
+    }
+    match config.device.endpoint() {
+        Some(endpoint) => println!("  device    {endpoint}"),
+        None => println!("  device    not set yet — name one in Settings"),
+    }
+    match config.interface(None) {
+        Some(name) => println!("  interface {name}"),
+        None => println!("  interface not set yet — choose one in Settings"),
+    }
+    println!("  results   {}", config.bench.results.display());
     println!();
     println!("  open http://{addr}");
     println!();
@@ -77,5 +129,76 @@ fn main() -> ExitCode {
             eprintln!("lunalux-bench: {message}");
             ExitCode::FAILURE
         }
+    }
+}
+
+/// Folds the command line into the settings, flag first.
+///
+/// The result is what the tool runs on *and* what the Settings panel
+/// shows, which is deliberate: a panel displaying the file while the
+/// process ran on something else would be the kind of quiet disagreement
+/// this whole task exists to remove. Pressing Save writes what is on
+/// screen, so a flag given for one run becomes permanent only if someone
+/// looks at it and saves it.
+fn apply_flags(mut config: Config, cli: &Cli) -> Config {
+    let (address, port) = config.device_endpoint(cli.device.as_deref(), cli.device_port);
+    config.device.address = address;
+    config.device.port = port;
+    config.network.interface = config.interface(cli.iface.as_deref());
+    config.bench.port = config.bench_port(cli.port);
+    config.bench.results = config.results_dir(cli.results.as_deref());
+    config
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn cli() -> Cli {
+        Cli {
+            config: None,
+            device: None,
+            device_port: None,
+            iface: None,
+            port: None,
+            results: None,
+            check: false,
+            print_settings: false,
+        }
+    }
+
+    #[test]
+    fn a_flag_wins_and_everything_it_does_not_name_stays_as_the_file_had_it() {
+        let mut file = Config::default();
+        file.network.interface = Some("en7".into());
+        file.device.address = "10.9.9.2".into();
+        file.device.port = 8090;
+        file.bench.port = 7810;
+        file.bench.results = PathBuf::from("/tmp/results");
+
+        let mut flags = cli();
+        flags.device = Some("box.local".into());
+        flags.port = Some(9000);
+
+        let resolved = apply_flags(file, &flags);
+        assert_eq!(resolved.device.address, "box.local");
+        assert_eq!(
+            resolved.device.port, 8090,
+            "an unnamed flag changes nothing"
+        );
+        assert_eq!(resolved.network.interface.as_deref(), Some("en7"));
+        assert_eq!(resolved.bench.port, 9000);
+        assert_eq!(resolved.bench.results, PathBuf::from("/tmp/results"));
+    }
+
+    #[test]
+    fn with_no_flags_and_no_file_nothing_is_invented() {
+        let resolved = apply_flags(Config::default(), &cli());
+        assert!(
+            resolved.device.address.is_empty(),
+            "there is no honest default for the address of a device nobody has named"
+        );
+        assert_eq!(resolved.network.interface, None);
+        assert_eq!(resolved.bench.port, lunalux_config::DEFAULT_BENCH_PORT);
     }
 }

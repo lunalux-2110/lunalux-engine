@@ -84,10 +84,8 @@ fn a_standalone_watch_goes_live_writes_a_snapshot_and_stops_cleanly() {
     });
 
     let app = lunalux_bench::app::App::new_with_viewer(
-        "127.0.0.1",
-        device.port,
-        "lo0",
-        results.clone(),
+        test_config(device.port, &results),
+        results.join("config.toml"),
         launcher,
     );
     let page = serve(&app);
@@ -172,10 +170,8 @@ fn a_live_watch_pauses_the_status_pollers_arrival_sample_and_a_stopped_one_resum
         fails: false,
     });
     let app = lunalux_bench::app::App::new_with_viewer(
-        "127.0.0.1",
-        device.port,
-        "lo0",
-        results.clone(),
+        test_config(device.port, &results),
+        results.join("config.toml"),
         launcher,
     );
 
@@ -234,10 +230,8 @@ fn watching_three_channels_opens_one_window_with_three_streams_in_it() {
         fails: false,
     });
     let app = lunalux_bench::app::App::new_with_viewer(
-        "127.0.0.1",
-        device.port,
-        "lo0",
-        results.clone(),
+        test_config(device.port, &results),
+        results.join("config.toml"),
         launcher,
     );
     let page = serve(&app);
@@ -349,10 +343,8 @@ fn watching_a_channel_that_does_not_exist_says_so_in_one_sentence() {
         fails: false,
     });
     let app = lunalux_bench::app::App::new_with_viewer(
-        "127.0.0.1",
-        device.port,
-        "lo0",
-        results.clone(),
+        test_config(device.port, &results),
+        results.join("config.toml"),
         launcher,
     );
 
@@ -386,10 +378,8 @@ fn a_viewer_that_fails_to_open_does_not_fail_the_run() {
         fails: true,
     });
     let app = lunalux_bench::app::App::new_with_viewer(
-        "127.0.0.1",
-        device.port,
-        "lo0",
-        results.clone(),
+        test_config(device.port, &results),
+        results.join("config.toml"),
         launcher,
     );
     let page = serve(&app);
@@ -447,10 +437,8 @@ fn a_visual_check_opens_a_viewer_and_the_snapshot_lands_in_the_run_and_history()
         fails: false,
     });
     let app = lunalux_bench::app::App::new_with_viewer(
-        "127.0.0.1",
-        device.port,
-        "lo0",
-        results.clone(),
+        test_config(device.port, &results),
+        results.join("config.toml"),
         launcher,
     );
     let page = serve(&app);
@@ -838,4 +826,22 @@ fn get_bytes(base: &str, path: &str) -> Vec<u8> {
         .position(|w| w == b"\r\n\r\n")
         .expect("no header/body boundary in the response");
     answer[boundary + 4..].to_vec()
+}
+
+/// The settings this test runs on, built here rather than read from the
+/// machine.
+///
+/// `lunalux-config`'s crate docs make this the rule for the whole project:
+/// no test may depend on a developer's own `config.toml`, so `App` is
+/// always handed an explicit configuration and the settings *file* it
+/// would save to points inside this test's own temporary directory.
+fn test_config(device_port: u16, results: &std::path::Path) -> lunalux_config::Config {
+    let mut config = lunalux_config::Config::default();
+    config.device.address = "127.0.0.1".into();
+    config.device.port = device_port;
+    // Loopback: the stream is unicast to 127.0.0.1, so this is the
+    // interface it arrives on.
+    config.network.interface = Some("lo0".into());
+    config.bench.results = results.to_path_buf();
+    config
 }

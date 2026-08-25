@@ -1,0 +1,382 @@
+//! Tests for the settings crate.
+//!
+//! **None of these read the machine's real settings file.** Every test
+//! either builds a [`Config`] in code, parses a TOML string, or writes into
+//! a directory it made under `std::env::temp_dir()`. That is deliberate and
+//! it is the crate's promise: `cargo test` on a machine whose
+//! `~/Library/Application Support/LunaLux/config.toml` says something
+//! unusual behaves exactly like `cargo test` on a machine with no settings
+//! file at all. The two entry points that *would* read it —
+//! [`Config::open`] and [`Config::open_or_create`] — are called from tools'
+//! `main`, never from a test.
+
+use std::net::{Ipv4Addr, SocketAddrV4};
+use std::path::PathBuf;
+
+use lunalux_net::{Interface, InterfaceFlags, InterfaceSelector};
+
+use super::*;
+
+/// A machine described from nothing, for the interface-dependent checks.
+fn iface(name: &str, addresses: &[Ipv4Addr], up: bool, multicast: bool) -> Interface {
+    Interface {
+        name: name.to_string(),
+        index: 1,
+        ipv4: addresses.to_vec(),
+        flags: InterfaceFlags {
+            is_up: up,
+            is_running: up,
+            is_loopback: name.starts_with("lo"),
+            supports_multicast: multicast,
+        },
+        mtu: Some(1500),
+        mac: None,
+    }
+}
+
+fn a_machine() -> Vec<Interface> {
+    vec![
+        iface("lo0", &[Ipv4Addr::LOCALHOST], true, true),
+        iface("en0", &[], false, true),
+        iface("en7", &[Ipv4Addr::new(10, 9, 9, 5)], true, true),
+    ]
+}
+
+fn temp_path(name: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!(
+        "lunalux-config-{name}-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    ));
+    std::fs::create_dir_all(&dir).expect("a temp directory");
+    dir.join("config.toml")
+}
+
+// ------------------------------------------------------------- precedence
+
+#[test]
+fn a_flag_beats_the_file_which_beats_discovery_which_beats_the_default() {
+    // 4. Built-in default: nothing chosen, so the kernel decides.
+    let plain = Config::default();
+    assert_eq!(plain.interface(None), None);
+    assert_eq!(
+        plain.interface_selector(None),
+        InterfaceSelector::Default,
+        "with nothing set, sockets fall back to the kernel's choice"
+    );
+
+    // 3. Discovery fills the gap, and skips the loopback and the
+    //    unplugged interface to do it.
+    let discovered = Config::filled_from(&a_machine());
+    assert_eq!(discovered.interface(None).as_deref(), Some("en7"));
+
+    // 2. The file outranks discovery: fill_gaps leaves a set value alone.
+    let mut from_file = Config::default();
+    from_file.network.interface = Some("en3".into());
+    from_file.fill_gaps(&a_machine());
+    assert_eq!(from_file.interface(None).as_deref(), Some("en3"));
+
+    // 1. An explicit flag outranks all of it.
+    assert_eq!(from_file.interface(Some("en9")).as_deref(), Some("en9"));
+    assert_eq!(
+        from_file.interface_selector(Some("en9")),
+        InterfaceSelector::Name("en9".into())
+    );
+}
+
+#[test]
+fn an_empty_flag_is_not_a_choice() {
+    let mut config = Config::default();
+    config.network.interface = Some("en7".into());
+    assert_eq!(config.interface(Some("   ")).as_deref(), Some("en7"));
+}
+
+#[test]
+fn each_half_of_the_device_endpoint_resolves_on_its_own() {
+    let mut config = Config::default();
+    config.device.address = "10.9.9.2".into();
+    config.device.port = 8090;
+
+    assert_eq!(
+        config.device_endpoint(None, None),
+        ("10.9.9.2".to_string(), 8090)
+    );
+    assert_eq!(
+        config.device_endpoint(None, Some(80)),
+        ("10.9.9.2".to_string(), 80),
+        "--device-port alone must not require repeating the address"
+    );
+    assert_eq!(
+        config.device_endpoint(Some("box.local"), None),
+        ("box.local".to_string(), 8090)
+    );
+}
+
+#[test]
+fn destinations_come_from_the_ranges_unless_a_flag_says_otherwise() {
+    let config = Config::default();
+    assert_eq!(
+        config.send_destination(None),
+        SocketAddrV4::new(Ipv4Addr::new(239, 255, 0, 1), 5004)
+    );
+    let explicit = SocketAddrV4::new(Ipv4Addr::new(239, 20, 20, 1), 6000);
+    assert_eq!(config.send_destination(Some(explicit)), explicit);
+
+    assert_eq!(
+        config.receive_destination(None, None),
+        SocketAddrV4::new(Ipv4Addr::new(239, 255, 0, 1), 5004)
+    );
+    assert_eq!(
+        config.receive_destination(Some(Ipv4Addr::new(239, 1, 1, 1)), None),
+        SocketAddrV4::new(Ipv4Addr::new(239, 1, 1, 1), 5004),
+        "an address given without a port still uses the configured port"
+    );
+}
+
+#[test]
+fn the_registry_is_absent_until_something_names_one() {
+    let mut config = Config::default();
+    assert_eq!(config.registry_endpoint(None, None), None);
+    config.registry.address = Some("registry.local".into());
+    assert_eq!(
+        config.registry_endpoint(None, None).as_deref(),
+        Some("registry.local:8235")
+    );
+    assert_eq!(
+        config.registry_endpoint(Some("other"), Some(80)).as_deref(),
+        Some("other:80")
+    );
+}
+
+// ------------------------------------------------------------------ ranges
+
+#[test]
+fn a_range_walks_upwards_and_stops_at_its_end() {
+    let range = MulticastRange {
+        first_group: Ipv4Addr::new(239, 255, 0, 250),
+        group_count: 8,
+        port: 5004,
+    };
+    assert_eq!(range.nth(0), Some(Ipv4Addr::new(239, 255, 0, 250)));
+    assert_eq!(
+        range.nth(7),
+        Some(Ipv4Addr::new(239, 255, 1, 1)),
+        "a range carries over into the next octet rather than stopping at .255"
+    );
+    assert_eq!(range.nth(8), None);
+    assert_eq!(range.last_group(), Ipv4Addr::new(239, 255, 1, 1));
+    assert!(range.contains(Ipv4Addr::new(239, 255, 1, 0)));
+    assert!(!range.contains(Ipv4Addr::new(239, 255, 1, 2)));
+    assert_eq!(
+        range.socket(1),
+        Some(SocketAddrV4::new(Ipv4Addr::new(239, 255, 0, 251), 5004))
+    );
+    assert_eq!(range.describe(), "239.255.0.250–239.255.1.1 port 5004");
+}
+
+// -------------------------------------------------------------- the file
+
+#[test]
+fn a_configuration_survives_a_trip_through_the_file() {
+    let mut config = Config::default();
+    config.network.interface = Some("eth2".into());
+    config.device.address = "box.local".into();
+    config.device.port = 80;
+    config.registry.address = Some("10.9.9.1".into());
+    config.registry.port = 8235;
+    config.send.groups = MulticastRange {
+        first_group: Ipv4Addr::new(239, 20, 20, 1),
+        group_count: 4,
+        port: 6000,
+    };
+    config.send.ttl = 8;
+    config.receive.groups = MulticastRange {
+        first_group: Ipv4Addr::new(239, 30, 30, 1),
+        group_count: 2,
+        port: 5006,
+    };
+    config.bench.port = 9000;
+    config.bench.results = PathBuf::from("/tmp/lunalux results/with spaces");
+
+    let (round_tripped, warnings) = Config::from_toml(&config.to_toml()).unwrap();
+    assert_eq!(round_tripped, config);
+    assert!(warnings.is_empty(), "{warnings:?}");
+}
+
+#[test]
+fn the_written_file_explains_itself() {
+    let text = Config::default().to_toml();
+    assert!(text.contains("# LunaLux settings for this machine."));
+    for table in [
+        "[network]",
+        "[device]",
+        "[registry]",
+        "[send]",
+        "[receive]",
+        "[bench]",
+    ] {
+        assert!(text.contains(table), "the file has no {table} table");
+    }
+    assert!(
+        text.contains("version = 1"),
+        "a reader needs to know which shape this is"
+    );
+}
+
+#[test]
+fn a_missing_file_is_not_an_error_it_is_an_unconfigured_machine() {
+    let path = temp_path("missing").with_file_name("not-there.toml");
+    let loaded = Config::read(&path).unwrap();
+    assert!(loaded.created);
+    assert_eq!(loaded.config, Config::default());
+    assert!(loaded.warnings.is_empty());
+}
+
+#[test]
+fn writing_then_reading_gives_the_same_settings_back() {
+    let path = temp_path("round-trip");
+    let mut config = Config::default();
+    config.network.interface = Some("en7".into());
+    config.device.address = "10.9.9.2".into();
+    config.bench.results = PathBuf::from("/var/lunalux");
+    config.write(&path).unwrap();
+
+    let loaded = Config::read(&path).unwrap();
+    assert!(!loaded.created);
+    assert_eq!(loaded.config, config);
+}
+
+#[test]
+fn settings_from_a_newer_lunalux_are_reported_not_fatal() {
+    let text = "\
+version = 1
+
+[network]
+interface = \"en7\"
+
+[telemetry]
+enabled = true
+";
+    let (config, warnings) = Config::from_toml(text).unwrap();
+    assert_eq!(config.network.interface.as_deref(), Some("en7"));
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert!(warnings[0].contains("telemetry.enabled"), "{warnings:?}");
+}
+
+#[test]
+fn an_unusable_setting_is_refused_by_name() {
+    for (text, needle) in [
+        ("[device]\nport = 0", "port 0 means"),
+        ("[device]\nport = \"8090\"", "expected a whole number"),
+        ("[network]\ninterface = 7", "expected text in quotes"),
+        ("[send]\nfirst_group = \"nope\"", "is not an IPv4 address"),
+        (
+            "[send]\nfirst_group = \"10.0.0.1\"",
+            "is not a multicast group",
+        ),
+        ("[receive]\ngroup_count = 0", "at least one group"),
+        ("[send]\nttl = 900", "not a TTL"),
+    ] {
+        let error = Config::from_toml(text).unwrap_err();
+        let message = error.to_string();
+        assert!(
+            message.contains(needle),
+            "{text:?} said {message:?}, expected it to mention {needle:?}"
+        );
+    }
+}
+
+#[test]
+fn a_broken_file_says_which_line() {
+    let path = temp_path("broken");
+    std::fs::write(&path, "[network]\ninterface = \n").unwrap();
+    let error = Config::read(&path).unwrap_err();
+    let message = error.to_string();
+    assert!(message.contains("line 2"), "{message}");
+    assert!(
+        message.contains(&path.display().to_string()),
+        "an error about a file must name the file: {message}"
+    );
+}
+
+// -------------------------------------------------------------- validation
+
+#[test]
+fn an_interface_that_is_not_there_is_said_in_a_sentence() {
+    let mut config = Config::filled_from(&a_machine());
+    config.network.interface = Some("en5".into());
+    let problems = config.problems(&a_machine());
+    let problem = problems
+        .iter()
+        .find(|p| p.setting == "network.interface")
+        .expect("the missing interface is reported");
+    assert!(problem.blocking);
+    assert!(problem.message.contains("no interface called en5"));
+    assert!(
+        problem.message.contains("en7"),
+        "it must say what the machine does have: {}",
+        problem.message
+    );
+}
+
+#[test]
+fn an_interface_that_is_unplugged_says_so_rather_than_failing_later() {
+    let mut config = Config::default();
+    config.network.interface = Some("en0".into());
+    let problems = config.problems(&a_machine());
+    let problem = problems
+        .iter()
+        .find(|p| p.setting == "network.interface")
+        .expect("the unusable interface is reported");
+    assert!(problem.blocking);
+    assert!(
+        problem.message.contains("switched off") || problem.message.contains("not connected"),
+        "{}",
+        problem.message
+    );
+}
+
+#[test]
+fn a_workable_machine_has_only_advice_left() {
+    let mut config = Config::filled_from(&a_machine());
+    config.device.address = "10.9.9.2".into();
+    let problems = config.problems(&a_machine());
+    assert!(
+        problems.iter().all(|p| !p.blocking),
+        "nothing should block on a machine that is set up: {problems:?}"
+    );
+}
+
+#[test]
+fn an_unnamed_device_is_advice_not_a_refusal() {
+    let config = Config::filled_from(&a_machine());
+    let problem = config
+        .problems(&a_machine())
+        .into_iter()
+        .find(|p| p.setting == "device.address")
+        .expect("an unnamed device is mentioned");
+    assert!(
+        !problem.blocking,
+        "a bench with no device named yet must still be able to save its settings"
+    );
+}
+
+#[test]
+fn a_range_that_runs_off_the_end_of_multicast_is_refused() {
+    let mut config = Config::default();
+    config.send.groups = MulticastRange {
+        first_group: Ipv4Addr::new(239, 255, 255, 250),
+        group_count: 32,
+        port: 5004,
+    };
+    let problems = config.problems(&a_machine());
+    assert!(
+        problems
+            .iter()
+            .any(|p| p.setting == "send.group_count" && p.blocking),
+        "{problems:?}"
+    );
+}

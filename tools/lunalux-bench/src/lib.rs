@@ -8,9 +8,14 @@
 //! measures, and keeps the evidence.
 //!
 //! ```text
-//! lunalux-bench --device 10.0.0.2 --iface en5
-//! → open http://127.0.0.1:7810
+//! lunalux-bench            → open http://127.0.0.1:7810
 //! ```
+//!
+//! Which device, which interface, which groups and where results go are
+//! this machine's saved settings (`lunalux-config`), edited from the
+//! Settings panel on the page itself — R-01, and the reason the tool no
+//! longer needs `--device`/`--iface` on the command line to start. The
+//! flags remain for a one-off and still win over the file.
 //!
 //! The binary is a thin shell over this library: everything it does is
 //! reachable from [`app::App`] and [`server::serve`], which is what lets
@@ -47,6 +52,7 @@ pub mod receiving;
 pub mod results;
 pub mod run;
 pub mod server;
+pub mod settings;
 pub mod status;
 pub mod ui;
 pub mod verdict;

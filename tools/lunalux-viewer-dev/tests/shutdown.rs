@@ -62,6 +62,7 @@ fn synthetic_duration_run_with_snapshot_exits_cleanly() {
 fn run_and_check(args: &[&str]) {
     let exe = env!("CARGO_BIN_EXE_viewer-dev");
     let output = Command::new(exe)
+        .env("LUNALUX_CONFIG", no_settings_file())
         .args(args)
         .output()
         .unwrap_or_else(|e| panic!("spawning {exe}: {e}"));
@@ -101,4 +102,17 @@ fn run_and_check(args: &[&str]) {
         "viewer-dev {args:?} exited with {:?} instead of success; stderr:\n{stderr}",
         output.status.code()
     );
+}
+
+/// A settings path that is deliberately not there, handed to every LunaLux
+/// tool this test starts.
+///
+/// `lunalux-config` reads `$LUNALUX_CONFIG` ahead of the platform
+/// location, and `Config::open` never creates a file — so pointing a child
+/// process at a path that does not exist gives it the built-in defaults
+/// and nothing else. Without it, a developer whose own `config.toml` names
+/// a network interface would be running a different test from CI's, which
+/// is exactly what the settings crate promises cannot happen.
+fn no_settings_file() -> std::path::PathBuf {
+    std::env::temp_dir().join("lunalux-tests-deliberately-absent-settings.toml")
 }

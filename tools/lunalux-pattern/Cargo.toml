@@ -8,6 +8,7 @@ repository.workspace = true
 authors.workspace = true
 
 [dependencies]
+lunalux-config.workspace = true
 st2110-core.workspace = true
 lunalux-sdp.workspace = true
 lunalux-net.workspace = true

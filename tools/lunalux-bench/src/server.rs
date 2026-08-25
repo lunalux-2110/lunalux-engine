@@ -18,6 +18,7 @@ use crate::app::App;
 use crate::catalog::{self, Requirement};
 use crate::results::ResultsStore;
 use crate::run::{RunRequest, RunState};
+use crate::settings;
 use crate::status::BenchStatus;
 use crate::ui;
 use crate::verdict::Verdict;
@@ -65,7 +66,7 @@ fn handle(app: &Arc<App>, mut request: Request) {
         "/api/status" => Ok(status_json(&app.status())),
         "/api/catalog" => Ok(catalog_json()),
         "/api/run" => Ok(match app.run_state() {
-            Some(state) => run_json(&state, app.results()),
+            Some(state) => run_json(&state, &app.results()),
             None => Value::Null,
         }),
         "/api/run/start" => start_run(app, &body),
@@ -79,7 +80,9 @@ fn handle(app: &Arc<App>, mut request: Request) {
         }
         "/api/channel" => set_channel(app, &body),
         "/api/receiver" => set_receiver(app, &body),
-        "/api/watch" => Ok(watch_json(&app.watch_states(), app.results())),
+        "/api/settings" => Ok(settings_json(app)),
+        "/api/settings/save" => save_settings(app, &body),
+        "/api/watch" => Ok(watch_json(&app.watch_states(), &app.results())),
         "/api/watch/start" => start_watch(app, &body),
         "/api/watch/stop" => stop_watch(app, &body),
         "/api/history" => Ok(history_json(app, &query)),
@@ -139,6 +142,34 @@ fn respond_snapshot(request: Request, app: &Arc<App>, query: &str) {
             let _ = request.respond(response);
         }
     }
+}
+
+/// What the Settings panel draws itself from: the settings in use, the
+/// machine's real interfaces, and everything wrong with the combination.
+///
+/// The file's own unknown-key warnings are re-read on every request rather
+/// than remembered from startup, so a file someone hand-edited while the
+/// tool was running shows up on the page instead of staying invisible
+/// until the next restart.
+fn settings_json(app: &Arc<App>) -> Value {
+    let path = app.config_path();
+    let warnings = match lunalux_config::Config::read(&path) {
+        Ok(loaded) => loaded.warnings,
+        Err(e) => vec![e.to_string()],
+    };
+    let interfaces = lunalux_net::list_interfaces().unwrap_or_default();
+    settings::describe(&app.config(), &path, &interfaces, &warnings)
+}
+
+/// Saves what the panel sent. A refusal comes back as a 400 with the
+/// sentence that says why, the same as every other operator-caused
+/// refusal here.
+fn save_settings(app: &Arc<App>, body: &str) -> Result<Value, String> {
+    let body: Value = serde_json::from_str(body)
+        .map_err(|_| "The Settings panel sent something unreadable.".to_string())?;
+    let requested = settings::parse(&body, &app.config())?;
+    let message = app.save_settings(requested)?;
+    Ok(json!({ "ok": true, "message": message }))
 }
 
 fn start_run(app: &Arc<App>, body: &str) -> Result<Value, String> {

@@ -7,12 +7,24 @@
 //! device and network work first and only then swaps the result in, so a
 //! browser polling the page never waits on a device that has been
 //! unplugged.
+//!
+//! # The settings can change while the tool runs
+//!
+//! Which device, which interface and which results directory used to be
+//! command-line arguments fixed for the life of the process. R-01 makes
+//! them a saved configuration an operator edits from the Settings panel,
+//! so they live behind one lock together ([`Settings`]) rather than as
+//! three separate fields: a save that changed the device without changing
+//! its client, or the interface without the status poll that reads it,
+//! would be a bench measuring one machine and reporting another.
 
 use std::collections::HashMap;
 use std::net::Ipv4Addr;
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use lunalux_config::Config;
 use lunalux_net::find_interface;
 use lunalux_nmos::{Destination, NmosClient, Receiver, StreamFormat, StreamSource, TcpTransport};
 
@@ -21,6 +33,7 @@ use crate::catalog;
 use crate::receiving::Receiving;
 use crate::results::ResultsStore;
 use crate::run::{self, RunContext, RunHandle, RunRequest, RunState};
+use crate::settings;
 use crate::status::{self, BenchStatus};
 use crate::watch::{self, SystemViewerLauncher, ViewerLauncher, WatchHandle, WatchState};
 
@@ -34,10 +47,33 @@ const POLL_INTERVAL: Duration = Duration::from_secs(3);
 /// per Patch press, so it can afford to be sure rather than brief.
 const PRE_PATCH_ARRIVAL_CHECK: Duration = Duration::from_millis(600);
 
-pub struct App {
+/// This machine's configuration and the two things built from it.
+///
+/// Kept together so [`App::save_settings`] swaps all three at once: the
+/// client points at the configured device, the store writes to the
+/// configured directory, and nothing can be half-changed.
+struct Settings {
+    config: Config,
     device: NmosClient<TcpTransport>,
-    interface: String,
     results: ResultsStore,
+}
+
+impl Settings {
+    fn from_config(config: Config) -> Self {
+        let (address, port) = config.device_endpoint(None, None);
+        Self {
+            device: NmosClient::connect(&address, port),
+            results: ResultsStore::new(config.results_dir(None)),
+            config,
+        }
+    }
+}
+
+pub struct App {
+    settings: Mutex<Settings>,
+    /// The file the Settings panel writes to. Fixed for the life of the
+    /// process: it is where this configuration came from.
+    config_path: PathBuf,
     status: Mutex<BenchStatus>,
     /// The current run, or the last one that finished — the UI keeps
     /// showing a finished run's verdict until another is started.
@@ -72,37 +108,30 @@ pub struct App {
 }
 
 impl App {
-    pub fn new(
-        host: &str,
-        port: u16,
-        interface: &str,
-        results_root: std::path::PathBuf,
-    ) -> Arc<Self> {
-        Self::new_with_viewer(
-            host,
-            port,
-            interface,
-            results_root,
-            Arc::new(SystemViewerLauncher),
-        )
+    /// Starts the tool with an explicit configuration.
+    ///
+    /// The configuration is always passed in, never fetched: `main` reads
+    /// the file (and applies whatever flags it was given), and every test
+    /// builds one in code. That is what keeps `cargo test` independent of
+    /// whatever `~/Library/Application Support/LunaLux/config.toml` says
+    /// on the machine running it.
+    pub fn new(config: Config, config_path: PathBuf) -> Arc<Self> {
+        Self::new_with_viewer(config, config_path, Arc::new(SystemViewerLauncher))
     }
 
     /// [`App::new`] with the viewer launcher named explicitly — the seam
     /// `tests/watch_smoke.rs` uses to drive a fake `viewer-dev` instead of
     /// opening a real GPU window in CI.
     pub fn new_with_viewer(
-        host: &str,
-        port: u16,
-        interface: &str,
-        results_root: std::path::PathBuf,
+        config: Config,
+        config_path: PathBuf,
         viewer: Arc<dyn ViewerLauncher>,
     ) -> Arc<Self> {
-        let device = NmosClient::connect(host, port);
-        let status = status::poll(&device, interface, false);
+        let settings = Settings::from_config(config);
+        let status = status::poll(&settings.device, &interface_of(&settings.config), false);
         Arc::new(Self {
-            device,
-            interface: interface.to_string(),
-            results: ResultsStore::new(results_root),
+            settings: Mutex::new(settings),
+            config_path,
             status: Mutex::new(status),
             run: Mutex::new(None),
             receiving: Receiving::new(),
@@ -110,6 +139,28 @@ impl App {
             finished_watches: Mutex::new(HashMap::new()),
             viewer,
         })
+    }
+
+    /// The device client, cloned out so nothing slow happens under the
+    /// settings lock.
+    fn device(&self) -> NmosClient<TcpTransport> {
+        self.settings.lock().unwrap().device.clone()
+    }
+
+    /// The configured interface's kernel name, or the empty string when
+    /// none is set — which the status panel already knows how to report.
+    fn interface(&self) -> String {
+        interface_of(&self.settings.lock().unwrap().config)
+    }
+
+    /// This machine's settings as they stand.
+    pub fn config(&self) -> Config {
+        self.settings.lock().unwrap().config.clone()
+    }
+
+    /// The file the Settings panel reads from and writes to.
+    pub fn config_path(&self) -> PathBuf {
+        self.config_path.clone()
     }
 
     /// Starts the background poll that keeps the status panel live.
@@ -131,7 +182,11 @@ impl App {
     /// bench is measuring or showing on screen.
     pub fn refresh_status(&self) {
         let sample_arrival = !self.receiving.is_active();
-        let fresh = status::poll(&self.device, &self.interface, sample_arrival);
+        let (device, interface) = {
+            let settings = self.settings.lock().unwrap();
+            (settings.device.clone(), interface_of(&settings.config))
+        };
+        let fresh = status::poll(&device, &interface, sample_arrival);
         *self.status.lock().unwrap() = fresh;
     }
 
@@ -139,8 +194,10 @@ impl App {
         self.status.lock().unwrap().clone()
     }
 
-    pub fn results(&self) -> &ResultsStore {
-        &self.results
+    /// Where evidence goes. Cloned rather than borrowed because the
+    /// directory is a setting now and can change under a caller.
+    pub fn results(&self) -> ResultsStore {
+        self.settings.lock().unwrap().results.clone()
     }
 
     /// The current or most recent run.
@@ -162,11 +219,19 @@ impl App {
         if current.as_ref().is_some_and(|run| !run.is_finished()) {
             return Err("A test is already running — stop it first.".to_string());
         }
+        let (device, interface, results) = {
+            let settings = self.settings.lock().unwrap();
+            (
+                settings.device.clone(),
+                interface_of(&settings.config),
+                settings.results.clone(),
+            )
+        };
         let context = RunContext {
-            device: self.device.clone(),
-            interface: self.interface.clone(),
+            device,
             interface_address: self.interface_address(),
-            results: self.results.clone(),
+            interface,
+            results,
             receiving: self.receiving.clone(),
             viewer: Arc::clone(&self.viewer),
         };
@@ -191,11 +256,11 @@ impl App {
     /// do this for themselves; this is for the operator who just wants the
     /// picture on.
     pub fn set_channel(&self, channel: &str, on: bool) -> Result<(), String> {
-        let sender = self
-            .device
+        let device = self.device();
+        let sender = device
             .find_video_sender(channel)
             .map_err(|e| format!("{} {}", e, e.what_to_do()))?;
-        self.device
+        device
             .set_transmitting(&sender, on)
             .map_err(|e| format!("{} {}", e, e.what_to_do()))?;
         // The panel should show the change without waiting for the next
@@ -225,8 +290,8 @@ impl App {
     /// destination is returned so the caller can say e.g. "SDI 1 is now
     /// receiving 239.20.20.1:6000" — never a silent success.
     pub fn patch_receiver(&self, channel: &str, sdp_path: &str) -> Result<String, String> {
-        let receiver = self
-            .device
+        let device = self.device();
+        let receiver = device
             .find_video_receiver(channel)
             .map_err(|e| format!("{} {}", e, e.what_to_do()))?;
 
@@ -241,27 +306,27 @@ impl App {
             .ok_or_else(|| format!("{sdp_path} names no destination to join."))?;
         self.check_arriving(&destination)?;
 
-        self.device
+        device
             .patch_receiver(&receiver, StreamSource::Sdp(&sdp), true)
             .map_err(|e| format!("{} {}", e, e.what_to_do()))?;
         std::thread::sleep(Duration::from_millis(400));
         self.refresh_status();
-        Ok(self.confirm_patch(channel, &receiver))
+        Ok(self.confirm_patch(channel, &device, &receiver))
     }
 
     /// Switches a receiver off by hand, from the panel. Re-reads `active`
     /// afterwards and says so, the same honesty a successful patch gets.
     pub fn disconnect_receiver(&self, channel: &str) -> Result<String, String> {
-        let receiver = self
-            .device
+        let device = self.device();
+        let receiver = device
             .find_video_receiver(channel)
             .map_err(|e| format!("{} {}", e, e.what_to_do()))?;
-        self.device
+        device
             .disconnect_receiver(&receiver)
             .map_err(|e| format!("{} {}", e, e.what_to_do()))?;
         std::thread::sleep(Duration::from_millis(400));
         self.refresh_status();
-        Ok(match self.device.receiver_active(&receiver) {
+        Ok(match device.receiver_active(&receiver) {
             Ok(state) if !state.enabled => format!("{channel} disconnected."),
             Ok(_) => format!(
                 "{channel} was told to disconnect, but the device still reports it as \
@@ -287,11 +352,13 @@ impl App {
                 destination.ip
             )
         })?;
+        let interface = self.interface();
         let local = self.interface_address().ok_or_else(|| {
-            format!(
-                "This machine has no address on {} to listen with.",
-                self.interface
-            )
+            if interface.is_empty() {
+                "No network interface is chosen — set one in Settings.".to_string()
+            } else {
+                format!("This machine has no address on {interface} to listen with.")
+            }
         })?;
         let arrival = arrival::sample(group, destination.port, local, PRE_PATCH_ARRIVAL_CHECK)
             .map_err(|e| format!("Could not check whether video is arriving: {e}"))?;
@@ -307,8 +374,13 @@ impl App {
     /// What to tell the operator once a patch has actually been sent: the
     /// box's own `active` document, read back — success or failure stated
     /// just as plainly (M4-06's "confirm and say so").
-    fn confirm_patch(&self, channel: &str, receiver: &Receiver) -> String {
-        match self.device.receiver_active(receiver) {
+    fn confirm_patch(
+        &self,
+        channel: &str,
+        device: &NmosClient<TcpTransport>,
+        receiver: &Receiver,
+    ) -> String {
+        match device.receiver_active(receiver) {
             Ok(state) if state.enabled => match state.listening_to {
                 Some(dest) => format!("{channel} is now receiving {dest}."),
                 None => format!(
@@ -402,11 +474,19 @@ impl App {
                 finished.remove(channel);
             }
         }
+        let (device, interface, results) = {
+            let settings = self.settings.lock().unwrap();
+            (
+                settings.device.clone(),
+                interface_of(&settings.config),
+                settings.results.clone(),
+            )
+        };
         *slot = Some(watch::spawn(
-            self.device.clone(),
+            device,
             Arc::clone(&self.viewer),
-            self.interface.clone(),
-            self.results.clone(),
+            interface,
+            results,
             self.receiving.clone(),
             channels,
         ));
@@ -435,10 +515,100 @@ impl App {
         live.into_iter().chain(stale).collect()
     }
 
+    /// Applies new settings, writes them to the settings file, and says
+    /// what happened in a sentence.
+    ///
+    /// Three rules, and each exists because the alternative is a
+    /// mysterious failure later:
+    ///
+    /// - **Not while a test is running.** Changing the interface or the
+    ///   device mid-run would leave a measurement of one machine filed as
+    ///   evidence about another.
+    /// - **A blocking problem refuses the save**, naming what is wrong: a
+    ///   NIC that is not on this machine is a typo, and writing it down
+    ///   only moves the failure somewhere less legible.
+    /// - **Everything else saves, and is said anyway.** A device that does
+    ///   not answer may simply be switched off, and an operator setting a
+    ///   bench up before plugging it in still needs somewhere to put its
+    ///   address.
+    pub fn save_settings(&self, requested: Config) -> Result<String, String> {
+        if self
+            .run
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|run| !run.is_finished())
+        {
+            return Err(
+                "A test is running — stop it before changing settings, or the run would be \
+                 measuring one machine and filed as evidence about another."
+                    .to_string(),
+            );
+        }
+
+        let interfaces = lunalux_net::list_interfaces().unwrap_or_default();
+        let problems = requested.problems(&interfaces);
+        let refusals: Vec<&str> = problems
+            .iter()
+            .filter(|p| p.blocking)
+            .map(|p| p.message.as_str())
+            .collect();
+        if !refusals.is_empty() {
+            return Err(refusals.join(" "));
+        }
+
+        // Resolve the results directory before writing it down, so the
+        // file records where evidence actually goes rather than an empty
+        // setting that run would rediscover.
+        let mut requested = requested;
+        requested.bench.results = requested.results_dir(None);
+        std::fs::create_dir_all(&requested.bench.results).map_err(|e| {
+            format!(
+                "Results cannot go in {}: {e}",
+                requested.bench.results.display()
+            )
+        })?;
+        requested
+            .write(&self.config_path)
+            .map_err(|e| e.to_string())?;
+
+        let port_changed = {
+            let mut settings = self.settings.lock().unwrap();
+            let changed = settings.config.bench.port != requested.bench.port;
+            *settings = Settings::from_config(requested.clone());
+            changed
+        };
+        self.refresh_status();
+
+        let mut message = format!("Saved to {}.", self.config_path.display());
+        if let Some(said) = settings::reachability(requested.device.endpoint().as_deref()) {
+            message.push(' ');
+            message.push_str(&said);
+        }
+        if port_changed {
+            message.push_str(&format!(
+                " The page's port is now {}, which takes effect the next time LunaLux Bench \
+                 starts.",
+                requested.bench.port
+            ));
+        }
+        for problem in problems.iter().filter(|p| !p.blocking) {
+            message.push(' ');
+            message.push_str(&problem.message);
+        }
+        Ok(message)
+    }
+
     fn interface_address(&self) -> Option<Ipv4Addr> {
-        find_interface(&self.interface)
+        find_interface(&self.interface())
             .ok()
             .flatten()
             .and_then(|i| i.primary_ipv4())
     }
+}
+
+/// The configured interface's kernel name, or `""` — the spelling the
+/// status panel and the socket code have always taken.
+fn interface_of(config: &Config) -> String {
+    config.interface(None).unwrap_or_default()
 }

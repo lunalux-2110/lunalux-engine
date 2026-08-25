@@ -1,0 +1,412 @@
+//! The Settings panel: this machine's configuration, as the browser sees
+//! it and as the browser sends it back.
+//!
+//! R-01's requirement is that a second machine needs no text editor —
+//! "LunaLux works after editing settings **in the browser only**" — so
+//! everything in `lunalux-config` has to survive a round trip through
+//! JSON, and everything wrong with what was typed has to come back as a
+//! sentence rather than as a mysterious failure an hour later.
+//!
+//! Two kinds of wrong are treated differently on purpose:
+//!
+//! - **A nonexistent interface refuses the save.** It is a typo, and
+//!   saving it would break the tool with no clue as to why.
+//! - **An unreachable device is saved, and said out loud.** The box may
+//!   simply be switched off, and an operator setting up a bench before
+//!   plugging it in must still be able to write down its address.
+
+use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use lunalux_config::{Config, MulticastRange, Problem};
+use lunalux_net::Interface;
+use serde_json::{json, Value};
+
+/// How long to wait for the device's control port before calling it
+/// unreachable. Long enough for a switch to forward on a quiet network,
+/// short enough that a Save with the box switched off still feels like a
+/// button press rather than a hang.
+pub const REACH_TIMEOUT: Duration = Duration::from_millis(1200);
+
+/// The whole panel: what is set, what this machine has, and what is wrong
+/// with the combination.
+pub fn describe(
+    config: &Config,
+    path: &Path,
+    interfaces: &[Interface],
+    warnings: &[String],
+) -> Value {
+    json!({
+        "path": path.display().to_string(),
+        "interfaces": interfaces.iter().map(describe_interface).collect::<Vec<_>>(),
+        "settings": settings_json(config),
+        "problems": config.problems(interfaces).iter().map(problem_json).collect::<Vec<_>>(),
+        "warnings": warnings,
+    })
+}
+
+/// One NIC as the picker shows it: never a bare name, because "which of
+/// these is the media network" is exactly the question an operator is
+/// trying to answer.
+fn describe_interface(interface: &Interface) -> Value {
+    let addresses: Vec<String> = interface.ipv4.iter().map(|a| a.to_string()).collect();
+    let mut notes = Vec::new();
+    if addresses.is_empty() {
+        notes.push("no IPv4 address".to_string());
+    } else {
+        notes.push(addresses.join(", "));
+    }
+    if let Some(mtu) = interface.mtu {
+        notes.push(format!("MTU {mtu}"));
+    }
+    if interface.flags.is_loopback {
+        notes.push("loopback".to_string());
+    }
+    if !interface.flags.is_up {
+        notes.push("switched off".to_string());
+    } else if !interface.flags.is_running {
+        notes.push("nothing plugged in".to_string());
+    }
+    if !interface.flags.supports_multicast {
+        notes.push("no multicast".to_string());
+    }
+    json!({
+        "name": interface.name,
+        "usable": interface.is_usable_for_multicast() && interface.primary_ipv4().is_some(),
+        "note": notes.join(" · "),
+    })
+}
+
+fn problem_json(problem: &Problem) -> Value {
+    json!({
+        "setting": problem.setting,
+        "message": problem.message,
+        "blocking": problem.blocking,
+    })
+}
+
+fn settings_json(config: &Config) -> Value {
+    json!({
+        "interface": config.network.interface.clone().unwrap_or_default(),
+        "device": {
+            "address": config.device.address,
+            "port": config.device.port,
+        },
+        "registry": {
+            "address": config.registry.address.clone().unwrap_or_default(),
+            "port": config.registry.port,
+        },
+        "send": range_json(&config.send.groups, Some(config.send.ttl)),
+        "receive": range_json(&config.receive.groups, None),
+        "bench": {
+            "port": config.bench.port,
+            "results": config.bench.results.display().to_string(),
+        },
+    })
+}
+
+fn range_json(range: &MulticastRange, ttl: Option<u32>) -> Value {
+    let mut value = json!({
+        "first_group": range.first_group.to_string(),
+        "group_count": range.group_count,
+        "port": range.port,
+        "describes": range.describe(),
+    });
+    if let Some(ttl) = ttl {
+        value["ttl"] = json!(ttl);
+    }
+    value
+}
+
+/// Reads back what the page sent.
+///
+/// Every field is optional and falls back to `current`, so the panel can
+/// send one changed setting without having to resend the rest, and so a
+/// page from an older LunaLux cannot blank a setting it did not know to
+/// send. Anything present but unusable comes back as one sentence naming
+/// the field.
+pub fn parse(body: &Value, current: &Config) -> Result<Config, String> {
+    let mut config = current.clone();
+
+    if let Some(name) = string_field(body, "interface")? {
+        config.network.interface = Some(name).filter(|n| !n.is_empty());
+    }
+    if let Some(device) = body.get("device") {
+        if let Some(address) = string_field(device, "address")? {
+            config.device.address = address;
+        }
+        if let Some(port) = port_field(device, "device port")? {
+            config.device.port = port;
+        }
+    }
+    if let Some(registry) = body.get("registry") {
+        if let Some(address) = string_field(registry, "address")? {
+            config.registry.address = Some(address).filter(|a| !a.is_empty());
+        }
+        if let Some(port) = port_field(registry, "registry port")? {
+            config.registry.port = port;
+        }
+    }
+    if let Some(send) = body.get("send") {
+        read_range(send, "send", &mut config.send.groups)?;
+        if let Some(ttl) = number_field(send, "ttl", "send TTL")? {
+            if !(1..=255).contains(&ttl) {
+                return Err("The send TTL has to be between 1 and 255.".to_string());
+            }
+            config.send.ttl = ttl as u32;
+        }
+    }
+    if let Some(receive) = body.get("receive") {
+        read_range(receive, "receive", &mut config.receive.groups)?;
+    }
+    if let Some(bench) = body.get("bench") {
+        if let Some(port) = port_field(bench, "page port")? {
+            config.bench.port = port;
+        }
+        if let Some(results) = string_field(bench, "results")? {
+            if results.is_empty() {
+                return Err("Results have to go somewhere — name a folder.".to_string());
+            }
+            config.bench.results = PathBuf::from(results);
+        }
+    }
+    Ok(config)
+}
+
+fn read_range(body: &Value, what: &str, range: &mut MulticastRange) -> Result<(), String> {
+    if let Some(group) = string_field(body, "first_group")? {
+        let parsed = group
+            .parse()
+            .map_err(|_| format!("The first {what} group, \"{group}\", is not an IPv4 address."))?;
+        range.first_group = parsed;
+    }
+    if let Some(count) = number_field(body, "group_count", &format!("{what} group count"))? {
+        if count < 1 {
+            return Err(format!("The {what} range has to hold at least one group."));
+        }
+        range.group_count =
+            u32::try_from(count).map_err(|_| format!("{count} is too many {what} groups."))?;
+    }
+    if let Some(port) = port_field(body, &format!("{what} port"))? {
+        range.port = port;
+    }
+    Ok(())
+}
+
+/// A string field, trimmed. `None` when the page did not send it at all;
+/// `Some("")` when it sent an empty box, which is how a setting is
+/// cleared.
+fn string_field(body: &Value, key: &str) -> Result<Option<String>, String> {
+    match body.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(text)) => Ok(Some(text.trim().to_string())),
+        Some(_) => Err(format!("The {key} field should be text.")),
+    }
+}
+
+/// A number field. The page's `<input type=number>` sends a JSON number,
+/// but an empty box sends `""` — treated as "not given" rather than as an
+/// error, so clearing a box and saving keeps the old value instead of
+/// refusing the whole form.
+fn number_field(body: &Value, key: &str, what: &str) -> Result<Option<i64>, String> {
+    match body.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(text)) if text.trim().is_empty() => Ok(None),
+        Some(Value::String(text)) => text
+            .trim()
+            .parse::<i64>()
+            .map(Some)
+            .map_err(|_| format!("The {what} should be a whole number, not \"{text}\".")),
+        Some(Value::Number(number)) => number
+            .as_i64()
+            .map(Some)
+            .ok_or_else(|| format!("The {what} should be a whole number.")),
+        Some(_) => Err(format!("The {what} should be a whole number.")),
+    }
+}
+
+fn port_field(body: &Value, what: &str) -> Result<Option<u16>, String> {
+    let Some(value) = number_field(body, "port", what)? else {
+        return Ok(None);
+    };
+    u16::try_from(value)
+        .ok()
+        .filter(|port| *port != 0)
+        .map(Some)
+        .ok_or_else(|| format!("The {what} has to be between 1 and 65535, not {value}."))
+}
+
+/// Whether the device answers on its control port, as a sentence or
+/// nothing at all.
+///
+/// Deliberately not fatal: an operator writing down a device's address
+/// before plugging it in is doing the right thing, and refusing the save
+/// would leave them with nowhere to put the answer.
+pub fn reachability(endpoint: Option<&str>) -> Option<String> {
+    let endpoint = endpoint?;
+    let resolved: Vec<SocketAddr> = match endpoint.to_socket_addrs() {
+        Ok(addrs) => addrs.collect(),
+        Err(_) => {
+            return Some(format!(
+                "{endpoint} could not be looked up — check the address for a typo."
+            ))
+        }
+    };
+    let Some(address) = resolved.first() else {
+        return Some(format!("{endpoint} resolved to no address at all."));
+    };
+    match TcpStream::connect_timeout(address, REACH_TIMEOUT) {
+        Ok(_) => None,
+        Err(e) => Some(format!(
+            "Nothing answered at {endpoint} ({e}). If the device is switched off that is \
+             expected; otherwise check the address and the cable."
+        )),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::Ipv4Addr;
+
+    fn a_config() -> Config {
+        let mut config = Config::default();
+        config.network.interface = Some("en7".into());
+        config.device.address = "10.9.9.2".into();
+        config.bench.results = PathBuf::from("/tmp/results");
+        config
+    }
+
+    #[test]
+    fn one_changed_field_leaves_the_rest_alone() {
+        let current = a_config();
+        let changed = parse(&json!({ "interface": "en3" }), &current).unwrap();
+        assert_eq!(changed.network.interface.as_deref(), Some("en3"));
+        assert_eq!(changed.device.address, "10.9.9.2");
+        assert_eq!(changed.bench.results, PathBuf::from("/tmp/results"));
+    }
+
+    #[test]
+    fn the_whole_panel_round_trips_through_the_browser() {
+        let current = a_config();
+        let sent = json!({
+            "interface": "en9",
+            "device": { "address": "box.local", "port": 80 },
+            "registry": { "address": "10.9.9.1", "port": 8235 },
+            "send": { "first_group": "239.20.20.1", "group_count": 4, "port": 6000, "ttl": 8 },
+            "receive": { "first_group": "239.30.30.1", "group_count": 2, "port": 5006 },
+            "bench": { "port": 9000, "results": "/tmp/elsewhere" },
+        });
+        let changed = parse(&sent, &current).unwrap();
+        assert_eq!(changed.network.interface.as_deref(), Some("en9"));
+        assert_eq!(changed.device.address, "box.local");
+        assert_eq!(changed.device.port, 80);
+        assert_eq!(
+            changed.registry.endpoint().as_deref(),
+            Some("10.9.9.1:8235")
+        );
+        assert_eq!(
+            changed.send.groups.first_group,
+            Ipv4Addr::new(239, 20, 20, 1)
+        );
+        assert_eq!(changed.send.groups.group_count, 4);
+        assert_eq!(changed.send.ttl, 8);
+        assert_eq!(changed.receive.groups.port, 5006);
+        assert_eq!(changed.bench.port, 9000);
+        assert_eq!(changed.bench.results, PathBuf::from("/tmp/elsewhere"));
+
+        // And what the page is handed next time says the same thing.
+        let shown = settings_json(&changed);
+        assert_eq!(shown["device"]["address"], json!("box.local"));
+        assert_eq!(shown["send"]["ttl"], json!(8));
+        assert_eq!(
+            shown["receive"]["describes"],
+            json!("239.30.30.1–239.30.30.2 port 5006")
+        );
+    }
+
+    #[test]
+    fn an_empty_number_box_keeps_the_old_value_rather_than_refusing_the_form() {
+        let current = a_config();
+        let changed = parse(&json!({ "device": { "port": "" } }), &current).unwrap();
+        assert_eq!(changed.device.port, current.device.port);
+    }
+
+    #[test]
+    fn clearing_a_text_box_clears_the_setting() {
+        let mut current = a_config();
+        current.registry.address = Some("10.9.9.1".into());
+        let changed = parse(&json!({ "registry": { "address": "" } }), &current).unwrap();
+        assert_eq!(changed.registry.address, None);
+    }
+
+    #[test]
+    fn what_was_typed_wrong_comes_back_as_a_sentence_naming_the_field() {
+        for (sent, needle) in [
+            (json!({ "device": { "port": 0 } }), "device port has to be"),
+            (
+                json!({ "device": { "port": 99999 } }),
+                "device port has to be",
+            ),
+            (
+                json!({ "send": { "first_group": "not-an-address" } }),
+                "is not an IPv4 address",
+            ),
+            (json!({ "send": { "ttl": 900 } }), "TTL has to be"),
+            (
+                json!({ "receive": { "group_count": 0 } }),
+                "at least one group",
+            ),
+            (json!({ "bench": { "results": "" } }), "name a folder"),
+            (json!({ "interface": 7 }), "should be text"),
+        ] {
+            let error = parse(&sent, &a_config()).unwrap_err();
+            assert!(
+                error.contains(needle),
+                "{sent} said {error:?}, expected it to mention {needle:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_picker_says_why_an_interface_is_not_usable() {
+        let interface = Interface {
+            name: "en0".into(),
+            index: 1,
+            ipv4: vec![],
+            flags: lunalux_net::InterfaceFlags {
+                is_up: true,
+                is_running: false,
+                is_loopback: false,
+                supports_multicast: true,
+            },
+            mtu: Some(1500),
+            mac: None,
+        };
+        let shown = describe_interface(&interface);
+        assert_eq!(shown["usable"], json!(false));
+        let note = shown["note"].as_str().unwrap();
+        assert!(note.contains("no IPv4 address"), "{note}");
+        assert!(note.contains("nothing plugged in"), "{note}");
+    }
+
+    #[test]
+    fn nothing_is_answering_on_a_port_nobody_is_listening_on() {
+        // Port 1 on loopback: reserved, and nothing in CI listens there.
+        let said = reachability(Some("127.0.0.1:1")).expect("an unreachable device is reported");
+        assert!(said.starts_with("Nothing answered at"), "{said}");
+        assert!(said.contains("127.0.0.1:1"), "{said}");
+    }
+
+    #[test]
+    fn a_device_that_cannot_be_looked_up_says_so() {
+        let said = reachability(Some("no-such-host.invalid:8090")).expect("a bad name is reported");
+        assert!(said.contains("typo"), "{said}");
+    }
+
+    #[test]
+    fn no_device_named_means_nothing_to_say() {
+        assert_eq!(reachability(None), None);
+    }
+}

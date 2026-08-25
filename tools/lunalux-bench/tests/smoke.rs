@@ -37,12 +37,8 @@ fn the_whole_tool_runs_a_test_and_writes_its_evidence() {
 
     let results = temp_dir();
     let app = lunalux_bench::app::App::new(
-        "127.0.0.1",
-        device.port,
-        // Loopback: the stream is unicast to 127.0.0.1, so this is the
-        // interface it arrives on.
-        "lo0",
-        results.clone(),
+        test_config(device.port, &results),
+        results.join("config.toml"),
     );
     let page_port = free_port();
     let page = format!("http://127.0.0.1:{page_port}");
@@ -350,4 +346,22 @@ fn get_text(base: &str, path: &str) -> Option<String> {
 
 fn post(base: &str, path: &str, body: &str) -> Option<Value> {
     serde_json::from_str(&request(base, path, Some(body))?).ok()
+}
+
+/// The settings this test runs on, built here rather than read from the
+/// machine.
+///
+/// `lunalux-config`'s crate docs make this the rule for the whole project:
+/// no test may depend on a developer's own `config.toml`, so `App` is
+/// always handed an explicit configuration and the settings *file* it
+/// would save to points inside this test's own temporary directory.
+fn test_config(device_port: u16, results: &std::path::Path) -> lunalux_config::Config {
+    let mut config = lunalux_config::Config::default();
+    config.device.address = "127.0.0.1".into();
+    config.device.port = device_port;
+    // Loopback: the stream is unicast to 127.0.0.1, so this is the
+    // interface it arrives on.
+    config.network.interface = Some("lo0".into());
+    config.bench.results = results.to_path_buf();
+    config
 }

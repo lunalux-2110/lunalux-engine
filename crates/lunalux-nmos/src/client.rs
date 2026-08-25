@@ -65,8 +65,9 @@ pub struct NmosClient<T: HttpTransport> {
 }
 
 impl NmosClient<TcpTransport> {
-    /// Talks to the device at `host:port` — for the bench converter,
-    /// `10.0.0.2:8090`.
+    /// Talks to the device at `host:port`. Where those come from is the
+    /// caller's business — for LunaLux's own tools it is this machine's
+    /// settings file (`lunalux-config`), never a compiled-in address.
     pub fn connect(host: impl Into<String>, port: u16) -> Self {
         Self::with_timeout(host, port, DEFAULT_TIMEOUT)
     }

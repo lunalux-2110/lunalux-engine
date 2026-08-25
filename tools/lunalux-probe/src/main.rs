@@ -14,7 +14,7 @@ mod png_writer;
 
 use clap::{Parser, Subcommand};
 use std::net::Ipv4Addr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 /// LunaLux Probe: CLI analyzer for ST 2110 streams — pcap or live, stats
@@ -22,6 +22,12 @@ use std::process::ExitCode;
 #[derive(Parser)]
 #[command(name = "probe", version)]
 struct Cli {
+    /// Settings file to read instead of this machine's own
+    /// (`~/Library/Application Support/LunaLux/config.toml` on macOS).
+    /// Every flag below still overrides what it says.
+    #[arg(long, value_name = "PATH", global = true)]
+    config: Option<PathBuf>,
+
     #[command(subcommand)]
     command: Command,
 }
@@ -68,10 +74,12 @@ enum Command {
         /// SDP file describing the stream to join.
         sdp: Option<PathBuf>,
         /// Manual mode (no SDP): multicast group or unicast address.
-        /// Needs --port and --width/--height.
+        /// Defaults to the first group of the settings file's receive
+        /// range. Manual mode still needs --width/--height.
         #[arg(long)]
         addr: Option<Ipv4Addr>,
-        /// Manual mode: UDP port.
+        /// Manual mode: UDP port. Defaults to the settings file's receive
+        /// port.
         #[arg(long)]
         port: Option<u16>,
         /// Manual mode: frame width in pixels.
@@ -84,7 +92,8 @@ enum Command {
         /// was given).
         #[arg(long)]
         payload_type: Option<u8>,
-        /// Join on this interface, by kernel name (e.g. `en7`).
+        /// Join on this interface, by kernel name (e.g. `en7`). Defaults
+        /// to the settings file's interface.
         #[arg(long)]
         iface: Option<String>,
         /// Seconds between stats lines.
@@ -111,7 +120,7 @@ enum Command {
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
-    match run(cli.command) {
+    match run(cli.command, cli.config.as_deref()) {
         Ok(code) => code,
         Err(msg) => {
             eprintln!("probe: {msg}");
@@ -120,7 +129,7 @@ fn main() -> ExitCode {
     }
 }
 
-fn run(command: Command) -> Result<ExitCode, String> {
+fn run(command: Command, config_path: Option<&Path>) -> Result<ExitCode, String> {
     match command {
         Command::Info { pcap, json } => {
             let data = read_file(&pcap)?;
@@ -182,21 +191,32 @@ fn run(command: Command) -> Result<ExitCode, String> {
             png_dir,
             duration,
         } => {
-            let healthy = cmd_live::run(cmd_live::LiveOptions {
-                sdp,
-                addr,
-                port,
-                width,
-                height,
-                payload_type,
-                iface,
-                interval_secs: interval,
-                json,
-                png_every,
-                png_on_damage,
-                png_dir,
-                duration_secs: duration,
-            })?;
+            // The settings file is read only for `live` — the pcap
+            // subcommands touch no network and have nothing to resolve.
+            // Read, never written: a CLI tool inventing a settings file as
+            // a side effect of analysing a capture would be a surprise.
+            let settings = lunalux_config::Config::open(config_path).map_err(|e| e.to_string())?;
+            for warning in &settings.warnings {
+                eprintln!("probe: {} — {warning}", settings.path.display());
+            }
+            let healthy = cmd_live::run(
+                cmd_live::LiveOptions {
+                    sdp,
+                    addr,
+                    port,
+                    width,
+                    height,
+                    payload_type,
+                    iface,
+                    interval_secs: interval,
+                    json,
+                    png_every,
+                    png_on_damage,
+                    png_dir,
+                    duration_secs: duration,
+                },
+                &settings.config,
+            )?;
             Ok(if healthy {
                 ExitCode::SUCCESS
             } else {
