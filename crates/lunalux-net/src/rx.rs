@@ -102,6 +102,14 @@ const BPF_READS_PER_POLL: usize = 16;
 #[cfg(target_os = "macos")]
 const BPF_PACED_ROUNDS_AFTER_TRAFFIC: u32 = 100;
 
+/// Receive-loop rounds between samples of this thread's own CPU time.
+///
+/// A Mach RPC, so not per batch; cumulative CPU is exact whenever it is
+/// read, so the only thing a low rate costs is how stale the last value is
+/// when a monitoring thread takes a snapshot. Both loops also sample once
+/// on the way out, so a finished run's figure is never short of its tail.
+const CPU_SAMPLE_EVERY: u32 = 64;
+
 /// Drain rounds between `BIOCGSTATS` samples.
 ///
 /// The kernel drop counter has to be read by syscall, and reading it per
@@ -1436,6 +1444,10 @@ fn start_rx_thread(
     // never touched again — this is not the hot path.
     let (policy_tx, policy_rx) = mpsc::sync_channel::<Option<ThreadReservation>>(1);
     let verify_udp_checksum = config.verify_udp_checksum;
+    // The reservation scales with the flows this thread carries (M4-10,
+    // ADR 0009 clause 2), so the count has to reach the thread before it
+    // asks for one.
+    let flows = backend.flow_count();
     let thread = thread::Builder::new()
         .name("lunalux-rx".to_string())
         .spawn(move || {
@@ -1444,7 +1456,7 @@ fn start_rx_thread(
             // at default priority, which still receives correctly — it is
             // just easier for a busy machine to starve. What is actually
             // in force is read back and published for `thread_policy`.
-            let _ = policy_tx.send(crate::sys::elevate_receive_thread());
+            let _ = policy_tx.send(crate::sys::elevate_receive_thread(flows));
             match backend {
                 Backend::Sockets(sockets) => rx_loop(
                     sockets,
@@ -1491,6 +1503,16 @@ enum Backend {
 }
 
 impl Backend {
+    /// How many flows this backend serves — what the RX thread's real-time
+    /// reservation is sized from (ADR 0009, and `receive_computation_ns`).
+    fn flow_count(&self) -> usize {
+        match self {
+            Backend::Sockets(sockets) => sockets.len(),
+            #[cfg(target_os = "macos")]
+            Backend::Bpf(backend) => backend.routes.len(),
+        }
+    }
+
     /// Hand the backend the sockets it must keep open to keep working,
     /// and drop the rest.
     ///
@@ -1633,6 +1655,7 @@ fn rx_loop(
     // costs two `Instant::now()` calls per pass rather than three: the
     // mark taken at the end of a pass is the start of the next wait.
     let mut mark = Instant::now();
+    let mut rounds: u32 = 0;
     while !waker.is_signalled() && !sink.is_disconnected() {
         let outcome = poller.wait(&waker, sink.shared(), POLL_TIMEOUT_MS);
         let ready = Instant::now();
@@ -1666,7 +1689,16 @@ fn rx_loop(
 
         mark = Instant::now();
         loop_stats.record_pass(mark.duration_since(ready));
+
+        rounds = rounds.wrapping_add(1);
+        if rounds.is_multiple_of(CPU_SAMPLE_EVERY) {
+            loop_stats.sample_cpu();
+        }
     }
+    // The last word on what this thread cost: a run that ended between
+    // samples must not lose the tail of its own CPU figure, exactly as
+    // with the kernel drop counter below.
+    loop_stats.sample_cpu();
 }
 
 /// The `poll` skeleton both backends sit on: N sources plus the wake
@@ -2224,11 +2256,16 @@ fn bpf_rx_loop(
         if rounds.is_multiple_of(BPF_STATS_EVERY) {
             sample_kernel_drops(&mut taps, sink.shared());
         }
+        if rounds.is_multiple_of(CPU_SAMPLE_EVERY) {
+            loop_stats.sample_cpu();
+        }
     }
 
-    // The last word on what the kernel dropped: a run that ended between
-    // samples must not lose the tail of its own loss figure.
+    // The last word on what the kernel dropped, and on what this thread
+    // cost: a run that ended between samples must not lose the tail of
+    // either figure.
     sample_kernel_drops(&mut taps, sink.shared());
+    loop_stats.sample_cpu();
 }
 
 /// Fold each tap's `BIOCGSTATS` delta into the counters.

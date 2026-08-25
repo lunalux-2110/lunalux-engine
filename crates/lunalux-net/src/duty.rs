@@ -27,10 +27,18 @@
 //! | reading and placing packets | `busy_ns` | the real cost of the load |
 //! | neither — runnable but not running | [`RxLoopSnapshot::off_cpu_ns`] | something else had the core |
 //!
-//! `busy_ns` over the run's wall-clock length is the duty cycle a
-//! reservation must be sized from. `off_cpu_ns` is what the owner saw as
-//! "moving a window drops packets": a thread with no margin loses it the
-//! moment a compositor competes.
+//! `off_cpu_ns` is what the owner saw as "moving a window drops packets":
+//! a thread with no margin loses it the moment a compositor competes.
+//!
+//! That split says *where the wall clock went*, which is not the same
+//! question as *how much CPU was used* — a syscall burns its CPU inside
+//! itself, where a wall clock either side of it sees only waiting. So the
+//! thread also asks the kernel directly, and
+//! [`RxLoopSnapshot::cpu_duty_cycle`] — user plus system time over the
+//! window — is the figure a reservation is sized from.
+//! [`RxLoopSnapshot::system_share`] is the other half of M4-08's
+//! diagnosis: a receive thread that is nearly all system time is paying
+//! for syscalls rather than for packets.
 //!
 //! # And what it cost per syscall
 //!
@@ -74,6 +82,8 @@ pub(crate) struct RxLoopStats {
     batch_age_ns_max: AtomicU64,
     batch_age_ns_total: AtomicU64,
     batch_ages: AtomicU64,
+    cpu_user_ns: AtomicU64,
+    cpu_system_ns: AtomicU64,
 }
 
 impl RxLoopStats {
@@ -120,6 +130,19 @@ impl RxLoopStats {
         self.batch_age_ns_max.fetch_max(ns, Ordering::Relaxed);
     }
 
+    /// Ask the kernel what CPU this thread has used and publish it.
+    ///
+    /// Called by the RX thread about itself, every few dozen rounds and
+    /// once on the way out — a Mach RPC is far too expensive to do per
+    /// batch, and cumulative CPU does not need to be sampled often to be
+    /// exact when it is read.
+    pub(crate) fn sample_cpu(&self) {
+        if let Some((user_ns, system_ns)) = crate::sys::thread_cpu_time() {
+            self.cpu_user_ns.store(user_ns, Ordering::Relaxed);
+            self.cpu_system_ns.store(system_ns, Ordering::Relaxed);
+        }
+    }
+
     pub(crate) fn snapshot(&self) -> RxLoopSnapshot {
         RxLoopSnapshot {
             passes: self.passes.load(Ordering::Relaxed),
@@ -132,6 +155,8 @@ impl RxLoopStats {
             batch_age_ns_max: self.batch_age_ns_max.load(Ordering::Relaxed),
             batch_age_ns_total: self.batch_age_ns_total.load(Ordering::Relaxed),
             batch_ages: self.batch_ages.load(Ordering::Relaxed),
+            cpu_user_ns: self.cpu_user_ns.load(Ordering::Relaxed),
+            cpu_system_ns: self.cpu_system_ns.load(Ordering::Relaxed),
         }
     }
 }
@@ -191,6 +216,25 @@ pub struct RxLoopSnapshot {
     pub batch_age_ns_total: u64,
     /// How many reads contributed one.
     pub batch_ages: u64,
+    /// CPU the RX thread has spent in **user** space, from the kernel's
+    /// own accounting, cumulative over the thread's life.
+    ///
+    /// Read this next to `busy_ns` rather than instead of it: `busy_ns`
+    /// says where the wall clock went and this says how much of it was
+    /// CPU at all. They differ by the CPU a syscall burns *inside* itself,
+    /// which the wall-clock split charges to `wait_ns` — negligible at a
+    /// batched read rate, and most of the cost at an unbatched one.
+    ///
+    /// Zero where the platform cannot say (everything but Darwin so far).
+    pub cpu_user_ns: u64,
+    /// CPU spent in the **kernel** on this thread's behalf: syscalls, and
+    /// on the BPF path the copy out of the tap's buffer.
+    ///
+    /// The ratio to `cpu_user_ns` is the diagnosis M4-08 reached from `ps`
+    /// — a receive thread whose time is overwhelmingly system time is
+    /// paying for syscalls, not for packet work — now available in-process
+    /// and therefore in a bench artifact.
+    pub cpu_system_ns: u64,
 }
 
 impl RxLoopSnapshot {
@@ -241,6 +285,29 @@ impl RxLoopSnapshot {
     /// [`RxLoopSnapshot::batch_age_ns_max`].
     pub fn mean_batch_age_ns(&self) -> Option<u64> {
         (self.batch_ages > 0).then(|| self.batch_age_ns_total / self.batch_ages)
+    }
+
+    /// CPU the thread actually used, as a share of `elapsed`, or `None`
+    /// where the platform does not account for it.
+    ///
+    /// **This is the figure a reservation is sized from** (ADR 0009: size
+    /// `computation` from a measured duty cycle), because admission
+    /// control reserves CPU and this is the CPU. Take the difference of
+    /// two snapshots over a window rather than dividing a lifetime total
+    /// by a window's length.
+    pub fn cpu_duty_cycle(&self, elapsed: Duration) -> Option<f64> {
+        let cpu = self.cpu_user_ns + self.cpu_system_ns;
+        if cpu == 0 || elapsed.is_zero() {
+            return None;
+        }
+        Some(cpu as f64 / elapsed.as_nanos() as f64)
+    }
+
+    /// Share of the thread's CPU that was system time, or `None` if it has
+    /// used none. Near 1.0 means the thread's cost is syscalls.
+    pub fn system_share(&self) -> Option<f64> {
+        let cpu = self.cpu_user_ns + self.cpu_system_ns;
+        (cpu > 0).then(|| self.cpu_system_ns as f64 / cpu as f64)
     }
 }
 
@@ -318,6 +385,30 @@ mod tests {
             (per_packet - 3.0).abs() < 1e-9,
             "a poll and two reads per packet, which is the cost M4-10 removed: {per_packet}"
         );
+    }
+
+    #[test]
+    fn cpu_time_is_reported_separately_from_wall_time() {
+        let snap = RxLoopSnapshot {
+            busy_ns: 250_000_000,
+            wait_ns: 750_000_000,
+            cpu_user_ns: 40_000_000,
+            cpu_system_ns: 360_000_000,
+            passes: 1,
+            ..RxLoopSnapshot::default()
+        };
+        // 400 ms of CPU in a second, of which 90% is system — and more
+        // than the 250 ms the wall-clock split calls "busy", because the
+        // rest was burnt inside syscalls the wall clock called waiting.
+        assert_eq!(snap.cpu_duty_cycle(Duration::from_secs(1)), Some(0.4));
+        assert_eq!(snap.system_share(), Some(0.9));
+        assert_eq!(snap.duty_cycle(Duration::from_secs(1)), Some(0.25));
+        assert_eq!(
+            RxLoopSnapshot::default().cpu_duty_cycle(Duration::from_secs(1)),
+            None,
+            "a platform that cannot account for thread CPU reports nothing, not zero"
+        );
+        assert_eq!(RxLoopSnapshot::default().system_share(), None);
     }
 
     #[test]

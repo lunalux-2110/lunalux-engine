@@ -182,6 +182,8 @@ fn loop_delta(after: RxLoopSnapshot, before: RxLoopSnapshot) -> RxLoopSnapshot {
         batch_age_ns_max: after.batch_age_ns_max,
         batch_age_ns_total: after.batch_age_ns_total - before.batch_age_ns_total,
         batch_ages: after.batch_ages - before.batch_ages,
+        cpu_user_ns: after.cpu_user_ns - before.cpu_user_ns,
+        cpu_system_ns: after.cpu_system_ns - before.cpu_system_ns,
     }
 }
 
@@ -455,6 +457,13 @@ impl fmt::Display for BenchReport {
             l.duty_cycle(self.elapsed).unwrap_or(0.0) * 100.0,
             l.wait_ns as f64 / self.elapsed.as_nanos() as f64 * 100.0,
             l.off_cpu_ns(self.elapsed) as f64 / self.elapsed.as_nanos() as f64 * 100.0
+        )?;
+        writeln!(
+            f,
+            "RX thread CPU:      {:.1}% of a core ({:.0}% system)   <- what a reservation \
+             must be sized from",
+            l.cpu_duty_cycle(self.elapsed).unwrap_or(0.0) * 100.0,
+            l.system_share().unwrap_or(0.0) * 100.0
         )?;
         if l.batch_ages > 0 {
             writeln!(
