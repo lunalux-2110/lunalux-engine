@@ -383,6 +383,65 @@ fn a_session_that_joins_mid_frame_drops_that_frame_rather_than_lie() {
     );
 }
 
+/// M4-15's finding: the join transient can cost more than the one frame
+/// policy 6 already drops. Losing frame 0's marker on top of the mid-frame
+/// join charges the boundary gap to frame 0's tail (M4-09's rule) and opens
+/// frame 1 with an unproven head — a second frame the *same* join transient
+/// reaches, which must land in the join counters rather than in
+/// `frames_damaged`/`packets_lost`.
+#[test]
+fn a_join_transient_that_reaches_a_second_frame_costs_neither_health_counter() {
+    let Some(capture) = capture() else { return };
+    let Some(config) = config(8, 6) else { return };
+
+    let markers = capture.marker_indices();
+    let payloads: Vec<Vec<u8>> = capture
+        .without(&[markers[0]]) // frame 0's marker, never seen
+        .into_iter()
+        .skip(3) // and the session itself joins three packets late
+        .collect();
+
+    let (facts, stats) = replay(payloads, config, |_| {});
+
+    assert_eq!(
+        facts.len(),
+        EXPECTED_FRAMES - 1,
+        "frame 0 is not delivered, same as ever"
+    );
+    assert_eq!(stats.frames_dropped_partial_start, 1, "frame 0's own count");
+    assert_eq!(facts[0].index, 1, "frame 1 is delivered, flagged");
+    assert_eq!(
+        facts[0].integrity,
+        FrameIntegrity::Damaged { missing_packets: 0 },
+        "frame 1's own packets all arrived; only its head is unproven"
+    );
+    for later in &facts[1..] {
+        assert_eq!(
+            later.integrity,
+            FrameIntegrity::Complete,
+            "the join is over by frame 2: {later:?}"
+        );
+    }
+
+    assert_eq!(
+        stats.frames_damaged, 0,
+        "frame 1's damage is the join's cost, not the stream's: {stats:#?}"
+    );
+    assert_eq!(
+        stats.packets_lost, 0,
+        "the missing marker is the join's cost too: {stats:#?}"
+    );
+    assert_eq!(
+        stats.frames_damaged_at_join, 1,
+        "frame 1, and only frame 1: {stats:#?}"
+    );
+    assert_eq!(
+        stats.packets_lost_at_join, 1,
+        "frame 0's missing marker packet: {stats:#?}"
+    );
+    assert_eq!(stats.frames_completed, EXPECTED_FRAMES as u64 - 2);
+}
+
 #[test]
 fn a_lagging_consumer_costs_only_its_own_session_frames() {
     let Some(capture) = capture() else { return };
