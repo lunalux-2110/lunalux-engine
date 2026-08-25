@@ -262,7 +262,7 @@ function renderStatus(status) {
     card.className = 'channel';
     const rate = channel.arriving_packet_rate;
     const arriving = status.arrival_paused
-      ? 'not checked while a test is running'
+      ? 'paused while receiving'
       : (rate === null || rate === undefined
           ? 'not checked'
           : `${number(rate)} packets/second arriving`);

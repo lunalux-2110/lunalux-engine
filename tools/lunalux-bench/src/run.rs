@@ -29,6 +29,7 @@ use crate::arrival;
 use crate::catalog::{Requirement, Shape, TestDefinition, WatchPolicy};
 use crate::counters::{self, CounterDelta, SystemCounters};
 use crate::measure::{self, MeasurePlan, Measurement, StreamPlan, Tick};
+use crate::receiving::Receiving;
 use crate::results::{ResultsStore, RunFolder};
 use crate::verdict::{self, Verdict};
 use crate::watch::{ProcessState, ViewerArgs, ViewerLauncher, ViewerProcess};
@@ -222,9 +223,10 @@ pub struct RunContext {
     pub interface: String,
     pub interface_address: Option<Ipv4Addr>,
     pub results: ResultsStore,
-    /// Raised while a measurement is in progress, so the status poller
-    /// stops joining the same groups from a second socket.
-    pub measuring: Arc<AtomicBool>,
+    /// Registers this run's measurement while it is actually receiving, so
+    /// the status poller stops joining the same groups from a second
+    /// socket (`crate::receiving`).
+    pub receiving: Receiving,
     /// Spawns the viewer window for a visual check or a soak that asked
     /// for one — the same launcher a standalone Watch uses.
     pub viewer: Arc<dyn ViewerLauncher>,
@@ -255,7 +257,6 @@ pub fn spawn(
         .name("bench-run".into())
         .spawn(move || {
             let outcome = execute(&context, &thread_handle, test, &request, &requirement);
-            context.measuring.store(false, Ordering::Relaxed);
             if let Err(halt) = outcome {
                 thread_handle.update(|state| match halt {
                     Halt::Stopped => {
@@ -642,33 +643,36 @@ fn measure_and_record(
         tick_interval: Duration::from_secs(5),
     };
 
-    context.measuring.store(true, Ordering::Relaxed);
     let mut log = folder.tick_log().ok();
     let total = duration.as_secs_f64();
-    let measurement = measure::run(
-        &plan,
-        |tick| {
-            if let Some(file) = log.as_mut() {
-                use std::io::Write;
-                let _ = writeln!(file, "{}", tick_json(tick));
-            }
-            handle.update(|state| {
-                state.progress = Some(Progress {
-                    seconds_done: tick.elapsed.as_secs_f64(),
-                    seconds_total: total,
-                    loss_percent: tick.loss_percent(),
-                    packets_received: tick.packets_placed(),
-                    packets_lost: tick.packets_lost(),
+    let measurement = {
+        // Held for exactly the receive: released the moment `measure::run`
+        // returns, by the guard's own `Drop`, whichever way it returns.
+        let _receiving = context.receiving.begin();
+        measure::run(
+            &plan,
+            |tick| {
+                if let Some(file) = log.as_mut() {
+                    use std::io::Write;
+                    let _ = writeln!(file, "{}", tick_json(tick));
+                }
+                handle.update(|state| {
+                    state.progress = Some(Progress {
+                        seconds_done: tick.elapsed.as_secs_f64(),
+                        seconds_total: total,
+                        loss_percent: tick.loss_percent(),
+                        packets_received: tick.packets_placed(),
+                        packets_lost: tick.packets_lost(),
+                    });
+                    state.ticks.push(TickPoint {
+                        seconds: tick.elapsed.as_secs_f64(),
+                        loss_percent: tick.loss_percent(),
+                    });
                 });
-                state.ticks.push(TickPoint {
-                    seconds: tick.elapsed.as_secs_f64(),
-                    loss_percent: tick.loss_percent(),
-                });
-            });
-        },
-        || handle.stopping(),
-    );
-    context.measuring.store(false, Ordering::Relaxed);
+            },
+            || handle.stopping(),
+        )
+    };
 
     // Failure honesty for the viewer, same as everything else in this
     // module: a window that died mid-run is worth one sentence, never a

@@ -37,6 +37,7 @@ use std::time::{Duration, Instant};
 
 use lunalux_nmos::{NmosClient, TcpTransport};
 
+use crate::receiving::Receiving;
 use crate::results::ResultsStore;
 
 /// Where `cargo build --release -p lunalux-viewer-dev` puts the binary,
@@ -369,11 +370,18 @@ pub fn stream_sdp_filename(channel: &str) -> String {
 
 /// Starts a standalone watch on `channels` — one viewer process showing
 /// all of them — on its own thread, and hands back its handle.
+///
+/// `receiving` is registered for exactly the span where the viewer is
+/// actually up and pulling packets — not for the SDP fetch or file writes
+/// beforehand — so the status poller's arrival sample stands down while
+/// this watch is live, the same guarantee a Run's own measurement gets
+/// (`crate::receiving`; M4-16, this call is what Watch used to be missing).
 pub fn spawn(
     device: NmosClient<TcpTransport>,
     viewer: Arc<dyn ViewerLauncher>,
     interface: String,
     results: ResultsStore,
+    receiving: Receiving,
     channels: Vec<String>,
 ) -> Arc<WatchHandle> {
     let handle = Arc::new(WatchHandle {
@@ -389,6 +397,7 @@ pub fn spawn(
                 viewer.as_ref(),
                 &interface,
                 &results,
+                &receiving,
                 &channels,
                 &thread_handle,
             )
@@ -402,6 +411,7 @@ fn run(
     viewer: &dyn ViewerLauncher,
     interface: &str,
     results: &ResultsStore,
+    receiving: &Receiving,
     channels: &[String],
     handle: &Arc<WatchHandle>,
 ) {
@@ -455,6 +465,11 @@ fn run(
         iface: interface.to_string(),
         snapshot_path: folder.path.join("snapshot.png"),
     };
+    // From here on the viewer is joining groups and pulling packets, so the
+    // status poller's own sample stands down until this function returns —
+    // whether that is a clean Stop, a crash, or the loop below noticing the
+    // window closed on its own.
+    let _receiving = receiving.begin();
     let progress_handle = Arc::clone(handle);
     let mut process = match viewer.spawn(&args, &|line| {
         progress_handle.update(|s| s.message = line);

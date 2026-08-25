@@ -28,9 +28,13 @@ use crate::arrival;
 /// needs. 150 ms still comfortably separates "nothing" from "something" at
 /// the rates this bench cares about (over the `ARRIVING_THRESHOLD` even a
 /// standard-definition stream clears it hundreds of times over in 150 ms),
-/// while cutting the recurring cost roughly to a quarter. A run's own
-/// measurement additionally pauses this poll outright (`App::measuring`);
-/// this is what keeps the idle cost down the rest of the time.
+/// and is now only the *ceiling*: `arrival::ENOUGH_PACKETS` stops a live
+/// channel's sample within a millisecond or two, so 150 ms is only ever
+/// spent on a channel that turns out to have nothing arriving (M4-16).
+/// A Run's own measurement, and a Watch's viewer, additionally pause this
+/// poll outright (`crate::receiving::Receiving`, taken by both — M4-16
+/// fixed Watch, which used to be missed); this is what keeps the idle cost
+/// down the rest of the time.
 const ARRIVAL_SAMPLE: Duration = Duration::from_millis(150);
 
 /// What one channel is doing.

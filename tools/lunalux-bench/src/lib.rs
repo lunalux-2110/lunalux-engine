@@ -32,8 +32,10 @@
 //! LunaLux process that is also receiving — a `probe live`, a second
 //! viewer — puts a second tap on the interface and measures that as much
 //! as it measures the device. The status poller is the one exception this
-//! tool makes itself, and it stands down while a measurement runs
-//! ([`status::poll`]).
+//! tool makes itself: it stands down its own recurring wire sample
+//! whenever [`receiving::Receiving`] says something is already receiving,
+//! whether that is a Run's measurement or a Watch's viewer (M4-16 —
+//! Watch used to be missed).
 
 pub mod app;
 pub mod arrival;
@@ -41,6 +43,7 @@ pub mod catalog;
 pub mod clock;
 pub mod counters;
 pub mod measure;
+pub mod receiving;
 pub mod results;
 pub mod run;
 pub mod server;
