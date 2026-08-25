@@ -19,13 +19,45 @@ One Cargo workspace, layered bottom-up:
 | `tools/lunalux-probe` | CLI analyzer: pcap/live → stats, PNG frame dumps. |
 | `tools/lunalux-pattern` | Test pattern / static image sender. |
 | `tools/lunalux-timelab` | Rerunnable measurements of macOS clock, timer and socket-timestamp behaviour. |
-| `tools/lunalux-viewer-dev` | Dev viewer: a stream in a window, pgroups → RGB on the GPU. |
+| `tools/lunalux-viewer-dev` | Dev viewer: one or more streams in a window, pgroups → RGB on the GPU. |
 
 Plus one directory that belongs to no crate:
 
 | Directory | What it is |
 |-----------|-----------|
 | `shaders/` | The shared WGSL library (ADR 0004): GPU pixel-format conversion, written once and reused by every consumer, validated against the CPU reference in `st2110-core`. |
+
+## Receiving several streams: one process, not several
+
+On macOS every process that receives packets opens its own BPF capture
+tap (ADR 0012), and a tap costs the kernel work on **every packet the
+interface carries**, not only the ones that tap asked for. Two taps is
+therefore not twice one stream's cost — it is twice the cost of *all*
+the traffic on the wire.
+
+So the rule for every tool here, and for anything built on
+`lunalux-stream`:
+
+- **Within a process, receive many streams with `Engine::add_receivers`.**
+  One RX thread, one tap, N flows demuxed in userspace by `FlowId`. Each
+  session still has its own frame pool, delivery queue and counters.
+  `Engine::add_receiver` is for a single stream, or for one that must be
+  isolated down to the RX thread.
+- **Across processes there is no sharing, and nothing in this repo can
+  add it.** Three `viewer-dev` processes are three taps; so are a
+  `viewer-dev` and a `probe live` side by side. Watching three streams
+  means one `viewer-dev` with three `--sdp` flags, and Bench's Watch
+  button opens one window for however many channels are being watched
+  (M4-14).
+
+Measured on the bench at three 1080p60 flows: one tap and three taps are
+indistinguishable today (0.10% and 0.09% loss) now that M4-10 batches BPF
+reads — but three *processes* damaged 85% of frames where one process
+damaged 0.9%. Consolidating is what matters; see
+`fixtures/validation/m4-14-multiview/`.
+
+Whether a shared receive daemon should lift the cross-process limit for
+genuinely separate applications is open, and would need an ADR.
 
 ## Building
 
