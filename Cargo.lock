@@ -1544,6 +1544,7 @@ version = "0.0.1"
 dependencies = [
  "clap",
  "libc",
+ "lunalux-config",
  "lunalux-net",
  "lunalux-sdp",
  "lunalux-stream",
@@ -1568,6 +1569,7 @@ name = "lunalux-probe"
 version = "0.0.1"
 dependencies = [
  "clap",
+ "lunalux-config",
  "lunalux-net",
  "lunalux-pcap",
  "lunalux-sdp",
@@ -1622,6 +1624,7 @@ dependencies = [
  "egui",
  "egui-wgpu",
  "egui-winit",
+ "lunalux-config",
  "lunalux-net",
  "lunalux-pcap",
  "lunalux-sdp",

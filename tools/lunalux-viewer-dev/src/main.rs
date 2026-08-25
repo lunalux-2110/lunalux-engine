@@ -4,8 +4,10 @@
 //!   viewer-dev fixtures/bmd_1080p60_colorbars.pcap   replay a capture
 //!   viewer-dev --sdp stream.sdp                      join a live stream
 //!   viewer-dev --sdp a.sdp --sdp b.sdp --sdp c.sdp   ...three at once
-//!   viewer-dev --addr 239.10.10.1 --port 5004 \
-//!              --width 1920 --height 1080            live, no SDP at hand
+//!   viewer-dev --width 1920 --height 1080            live on the group the
+//!                                                    settings file names
+//!   viewer-dev --addr 239.255.0.1 --port 5004 \
+//!              --width 1920 --height 1080            ...or a named group
 //!   viewer-dev --synthetic                           loopback test picture
 //!   viewer-dev --synthetic --streams 3               ...three of them
 //!   viewer-dev --drift-test 500                      ...with a sender whose
@@ -42,6 +44,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use clap::Parser;
+use lunalux_config::Config;
 use lunalux_pcap as pcap;
 use lunalux_viewer_dev::app::{self, upload_line};
 use lunalux_viewer_dev::profile;
@@ -60,6 +63,12 @@ const SYNTHETIC_FPS: u32 = 30;
 #[derive(Parser)]
 #[command(name = "viewer-dev", version)]
 struct Cli {
+    /// Settings file to read instead of this machine's own
+    /// (`~/Library/Application Support/LunaLux/config.toml` on macOS).
+    /// Every flag below still overrides what it says.
+    #[arg(long, value_name = "PATH")]
+    config: Option<PathBuf>,
+
     /// Capture files to replay, paced by their own timestamps. Each
     /// sidecar `.sdp` is used for geometry when there is one. Give
     /// several and they are shown side by side.
@@ -111,11 +120,13 @@ struct Cli {
     drift_test: Option<f64>,
 
     /// Multicast group or unicast address: live manual mode, or picking one
-    /// stream out of a capture that holds several.
+    /// stream out of a capture that holds several. In live manual mode it
+    /// defaults to the first group of the settings file's receive range.
     #[arg(long)]
     addr: Option<Ipv4Addr>,
 
-    /// UDP port, with `--addr`.
+    /// UDP port, with `--addr`. In live manual mode it defaults to the
+    /// settings file's receive port.
     #[arg(long)]
     port: Option<u16>,
 
@@ -131,7 +142,8 @@ struct Cli {
     #[arg(long)]
     payload_type: Option<u8>,
 
-    /// Join on this interface, by kernel name (e.g. `en7`).
+    /// Join on this interface, by kernel name (e.g. `en7`). Defaults to
+    /// the settings file's interface.
     #[arg(long)]
     iface: Option<String>,
 
@@ -204,7 +216,13 @@ fn run(cli: Cli) -> Result<(), String> {
         return list_streams(path);
     }
 
-    let specs = resolve(&cli)?;
+    // Read, never written: `viewer-dev` is a developer's tool and should
+    // not leave a settings file behind. LunaLux Bench creates it.
+    let settings = Config::open(cli.config.as_deref()).map_err(|e| e.to_string())?;
+    for warning in &settings.warnings {
+        eprintln!("viewer-dev: {} — {warning}", settings.path.display());
+    }
+    let specs = resolve(&cli, &settings.config)?;
     let sources = source::start(&specs)?;
     for stream in sources.streams() {
         eprintln!("viewer-dev: {}", stream.description());
@@ -303,7 +321,10 @@ fn describe_ms(ns: Option<u64>) -> String {
 
 /// Which sources the flags describe. Ambiguity is an error rather than a
 /// precedence rule nobody remembers.
-fn resolve(cli: &Cli) -> Result<Vec<SourceSpec>, String> {
+/// Turns the command line into the streams to show, taking anything it
+/// left unsaid from `settings` — the project's precedence rule (flag, then
+/// file, then discovery, then default).
+fn resolve(cli: &Cli, settings: &Config) -> Result<Vec<SourceSpec>, String> {
     // --drift-test is --synthetic with an offset clock, so it counts as
     // the same source rather than as a fourth one.
     let synthetic = cli.synthetic || cli.drift_test.is_some();
@@ -385,24 +406,31 @@ fn resolve(cli: &Cli) -> Result<Vec<SourceSpec>, String> {
                 width: cli.width,
                 height: cli.height,
                 payload_type: cli.payload_type,
-                iface: cli.iface.clone(),
+                iface: settings.interface(cli.iface.as_deref()),
             })
             .collect());
     }
-    if cli.addr.is_some() {
+    // Live manual mode. Geometry is what marks it — no settings file can
+    // know a stream's size — and *where* to listen then comes from the
+    // flags if they were given and from the receive range if they were
+    // not, so a configured machine needs only `--width`/`--height`.
+    let manual =
+        cli.addr.is_some() || cli.port.is_some() || (cli.width.is_some() && cli.height.is_some());
+    if manual {
+        let bind = settings.receive_destination(cli.addr, cli.port);
         return Ok(vec![SourceSpec::Live {
             sdp: None,
-            addr: cli.addr,
-            port: cli.port,
+            addr: Some(*bind.ip()),
+            port: Some(bind.port()),
             width: cli.width,
             height: cli.height,
             payload_type: cli.payload_type,
-            iface: cli.iface.clone(),
+            iface: settings.interface(cli.iface.as_deref()),
         }]);
     }
     Err(
-        "nothing to show: give a capture file, --sdp <file>, --addr/--port/--width/--height, \
-         or --synthetic"
+        "nothing to show: give a capture file, --sdp <file>, --width/--height (with --addr/--port \
+         or the settings file's receive group), or --synthetic"
             .to_string(),
     )
 }

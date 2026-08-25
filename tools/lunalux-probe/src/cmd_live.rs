@@ -11,6 +11,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use lunalux_config::Config;
 use lunalux_net::InterfaceSelector;
 use lunalux_stream::{
     DrainSnapshot, Engine, ReceiverConfig, SessionStatsSnapshot, VideoFrame,
@@ -28,6 +29,9 @@ use crate::png_writer;
 /// `--png-every`/`--png-on-damage` can see them at typical frame rates.
 const MIN_POLL_INTERVAL: Duration = Duration::from_millis(20);
 
+/// What the command line asked for. Every network field is an `Option`
+/// because the answer may come from the settings file instead — see
+/// [`resolve_config`], which is where the precedence rule is applied.
 pub struct LiveOptions {
     pub sdp: Option<PathBuf>,
     pub addr: Option<Ipv4Addr>,
@@ -48,8 +52,8 @@ pub struct LiveOptions {
 /// `Ok(true)` means the session's counters showed nothing M2-HW-01 should
 /// treat as a failed run; `Ok(false)` means they did. `Err` is a setup
 /// failure (bad SDP, unreceivable stream, can't bind).
-pub fn run(opts: LiveOptions) -> Result<bool, String> {
-    let config = resolve_config(&opts)?;
+pub fn run(opts: LiveOptions, settings: &Config) -> Result<bool, String> {
+    let config = resolve_config(&opts, settings)?;
 
     if (opts.png_every.is_some() || opts.png_on_damage) && opts.png_dir.is_none() {
         return Err("--png-every/--png-on-damage need --png-dir".to_string());
@@ -146,12 +150,15 @@ pub fn run(opts: LiveOptions) -> Result<bool, String> {
     Ok(!has_unexplained_drops(&final_stats))
 }
 
-fn resolve_config(opts: &LiveOptions) -> Result<ReceiverConfig, String> {
-    let interface = match &opts.iface {
-        Some(name) => InterfaceSelector::Name(name.clone()),
-        None => InterfaceSelector::Default,
-    };
-
+/// Applies the project's precedence rule (flag, then settings file, then
+/// discovery, then a built-in default) to everything `probe live` needs.
+///
+/// Manual mode is still chosen by the *absence of an SDP*, and it still
+/// needs `--width`/`--height` — geometry is the one thing no settings file
+/// can know. What the file does supply is where to listen, so
+/// `probe live --width 1920 --height 1080` works on a configured machine
+/// without repeating its own multicast group on every invocation.
+fn resolve_config(opts: &LiveOptions, settings: &Config) -> Result<ReceiverConfig, String> {
     let mut config = match &opts.sdp {
         Some(path) => {
             let text = std::fs::read_to_string(path)
@@ -162,25 +169,21 @@ fn resolve_config(opts: &LiveOptions) -> Result<ReceiverConfig, String> {
                 .map_err(|e| e.to_string())?
         }
         None => {
-            let addr = opts.addr.ok_or_else(|| {
-                "probe live: give an SDP file, or --addr/--port/--width/--height for manual mode"
-                    .to_string()
-            })?;
-            let port = opts
-                .port
-                .ok_or_else(|| "probe live: --addr needs --port".to_string())?;
             let width = opts
                 .width
                 .ok_or_else(|| "probe live: manual mode needs --width".to_string())?;
             let height = opts
                 .height
                 .ok_or_else(|| "probe live: manual mode needs --height".to_string())?;
-            manual_config(addr, port, width, height)
+            let bind = settings.receive_destination(opts.addr, opts.port);
+            manual_config(*bind.ip(), bind.port(), width, height)
         }
     };
 
-    if opts.iface.is_some() {
-        config = config.with_interface(interface);
+    // An SDP describes a stream, never which of this machine's interfaces
+    // to hear it on; that answer is the flag's, then the file's.
+    if let Some(name) = settings.interface(opts.iface.as_deref()) {
+        config = config.with_interface(InterfaceSelector::Name(name));
     }
     if opts.payload_type.is_some() {
         config = config.with_payload_type(opts.payload_type);

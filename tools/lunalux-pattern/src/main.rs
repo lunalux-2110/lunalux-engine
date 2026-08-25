@@ -13,12 +13,13 @@ mod overlay;
 mod patterns;
 
 use std::net::SocketAddrV4;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
+use lunalux_config::Config;
 use lunalux_net::InterfaceSelector;
 use lunalux_sdp::model::Rational;
 use lunalux_stream::{Engine, SenderConfig, SenderStatsSnapshot};
@@ -33,6 +34,12 @@ use patterns::{FrameContext, Pattern};
 #[derive(Parser)]
 #[command(name = "pattern", version)]
 struct Cli {
+    /// Settings file to read instead of this machine's own
+    /// (`~/Library/Application Support/LunaLux/config.toml` on macOS).
+    /// Every flag below still overrides what it says.
+    #[arg(long, value_name = "PATH", global = true)]
+    config: Option<PathBuf>,
+
     #[command(subcommand)]
     command: Command,
 }
@@ -82,8 +89,9 @@ struct SendOpts {
     #[arg(long)]
     rate: u32,
     /// Destination: a multicast group or a unicast address, with port.
+    /// Defaults to the first group of the settings file's send range.
     #[arg(long)]
-    dest: SocketAddrV4,
+    dest: Option<SocketAddrV4>,
     /// Where to write the generated SDP: a file path, or `-` for stdout.
     #[arg(long, value_name = "PATH")]
     sdp_out: Option<String>,
@@ -95,7 +103,8 @@ struct SendOpts {
     /// Stop after this many seconds (omit to run until interrupted).
     #[arg(long)]
     duration: Option<f64>,
-    /// Send on this interface, by kernel name (e.g. `en7`).
+    /// Send on this interface, by kernel name (e.g. `en7`). Defaults to
+    /// the settings file's interface.
     #[arg(long)]
     iface: Option<String>,
     /// Seconds between stats lines.
@@ -104,7 +113,8 @@ struct SendOpts {
     /// Emit stats lines as JSON (one object per line) instead of text.
     #[arg(long)]
     json: bool,
-    /// Multicast TTL (ignored for a unicast destination).
+    /// Multicast TTL (ignored for a unicast destination). Defaults to the
+    /// settings file's send TTL.
     #[arg(long)]
     ttl: Option<u32>,
     /// Enable multicast loopback (`IP_MULTICAST_LOOP`); off by default.
@@ -164,7 +174,7 @@ fn parse_size(s: &str) -> Result<(u32, u32), String> {
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
-    match run(cli.command) {
+    match run(cli.command, cli.config.as_deref()) {
         Ok(code) => code,
         Err(msg) => {
             eprintln!("pattern: {msg}");
@@ -173,7 +183,16 @@ fn main() -> ExitCode {
     }
 }
 
-fn run(command: Command) -> Result<ExitCode, String> {
+fn run(command: Command, config_path: Option<&Path>) -> Result<ExitCode, String> {
+    // Read, never written: a CLI tool should not leave a settings file
+    // behind as a side effect of sending one test pattern. LunaLux Bench,
+    // the operator-facing app, is what creates it on first run.
+    let settings = Config::open(config_path).map_err(|e| e.to_string())?;
+    for warning in &settings.warnings {
+        eprintln!("pattern: {} — {warning}", settings.path.display());
+    }
+    let settings = &settings.config;
+
     let (pattern, width, height, send) = match command {
         Command::Bars { level, send } => {
             let (width, height) = require_size(&send)?;
@@ -201,7 +220,7 @@ fn run(command: Command) -> Result<ExitCode, String> {
             (Pattern::image(pgroups), image_width, image_height, send)
         }
     };
-    run_send(pattern, width, height, send)
+    run_send(pattern, width, height, send, settings)
 }
 
 fn require_size(send: &SendOpts) -> Result<(u32, u32), String> {
@@ -209,22 +228,29 @@ fn require_size(send: &SendOpts) -> Result<(u32, u32), String> {
         .ok_or_else(|| "--size WIDTHxHEIGHT is required".to_string())
 }
 
-fn run_send(pattern: Pattern, width: u32, height: u32, send: SendOpts) -> Result<ExitCode, String> {
+/// Sends the pattern, with everything the command line left unsaid taken
+/// from `settings` — the project's precedence rule, applied in the one
+/// place this tool needs it.
+fn run_send(
+    pattern: Pattern,
+    width: u32,
+    height: u32,
+    send: SendOpts,
+    settings: &Config,
+) -> Result<ExitCode, String> {
     let format = VideoFormat::ycbcr422_10(Colorimetry::Bt709);
     let mut config = SenderConfig::new(
-        send.dest,
+        settings.send_destination(send.dest),
         format,
         width,
         height,
         Rational::new(send.rate, 1),
     )
     .map_err(|e| e.to_string())?
-    .with_name(&send.name);
-    if let Some(iface) = &send.iface {
-        config = config.with_interface(InterfaceSelector::Name(iface.clone()));
-    }
-    if let Some(ttl) = send.ttl {
-        config = config.with_ttl(ttl);
+    .with_name(&send.name)
+    .with_ttl(settings.send_ttl(send.ttl));
+    if let Some(iface) = settings.interface(send.iface.as_deref()) {
+        config = config.with_interface(InterfaceSelector::Name(iface));
     }
     if send.multicast_loop {
         config = config.with_multicast_loop(true);
