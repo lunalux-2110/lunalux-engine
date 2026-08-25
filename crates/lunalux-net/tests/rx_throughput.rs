@@ -40,17 +40,34 @@
 //! RX loop is a different machine entirely. Knobs, all optional:
 //! `LUNALUX_RX_BENCH_SECS`, `_PPS`, `_BYTES`, `_BURST`, `_POOL`, `_QUEUE`,
 //! `_RCVBUF`.
+//!
+//! # What M4-10 added
+//!
+//! Three figures the report could not previously give, all of them things
+//! the brief asked to be measured rather than assumed:
+//!
+//! - **syscalls per packet**, from `RxReceiver::loop_snapshot` — the
+//!   number that showed the BPF path was making one `read` per packet;
+//! - **RX-thread duty cycle**, from the same snapshot, split into working,
+//!   waiting for packets, and neither (descheduled);
+//! - **end-to-end latency**, `send()` to the consumer's `try_recv()`, from
+//!   a monotonic stamp the sender writes into each datagram. That is a
+//!   true wire-to-application figure and it is why it lives here rather
+//!   than being inferred: `RxPacket::rx_time` is stamped when the batch is
+//!   *read*, so a latency measured from it cannot see the time a packet
+//!   spent waiting in the kernel buffer, which is exactly the cost
+//!   batching trades for.
 
 use std::fmt;
 use std::net::{Ipv4Addr, SocketAddrV4, UdpSocket};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use lunalux_net::{
     spawn_rx_with, BufferPool, InterfaceSelector, NetError, ReceivePath, ReceivePathPreference,
-    RxConfig, RxSocket, RxSocketConfig, RxStatsSnapshot, ThreadReservation,
+    RxConfig, RxLoopSnapshot, RxSocket, RxSocketConfig, RxStatsSnapshot, ThreadReservation,
     DEFAULT_RECV_BUFFER_BYTES,
 };
 use lunalux_timebase::{SystemTimeBase, TimeBase};
@@ -101,6 +118,89 @@ const DRAIN_SETTLE: Duration = Duration::from_millis(500);
 /// The loopback interface, which a BPF tap has to be bound to by name.
 const LOOPBACK: &str = "lo0";
 
+/// One packet in every this many carries a latency sample.
+///
+/// A 45 s run at 1080p60 is 11.6 M packets; keeping every sample would
+/// cost ~93 MB and make the harness the thing under measurement. One in 64
+/// is still ~180 000 samples, far more than a p99 needs, and the sender
+/// picks them by sequence number so both modes sample the same packets.
+const LATENCY_SAMPLE_EVERY: u64 = 64;
+
+/// A monotonic origin every thread in this process shares.
+///
+/// `Instant` cannot be put in a datagram, so the sender writes
+/// nanoseconds-since-this and the consumer subtracts against the same
+/// origin. Same process, same clock, so the difference is a real one-way
+/// latency and not a clock comparison.
+fn epoch() -> Instant {
+    static EPOCH: OnceLock<Instant> = OnceLock::new();
+    *EPOCH.get_or_init(Instant::now)
+}
+
+/// Percentiles of a latency sample set, in nanoseconds.
+///
+/// Sorted exactly rather than bucketed: this is a test harness with the
+/// whole sample set in hand and no reason to approximate. Reported as the
+/// sample at the percentile's index, so a p99 of 900 µs means 99% of
+/// sampled packets arrived at the consumer within 900 µs of `send`.
+#[derive(Debug, Clone, Copy, Default)]
+struct LatencySummary {
+    samples: u64,
+    p50_ns: u64,
+    p99_ns: u64,
+    max_ns: u64,
+}
+
+/// The measurement window, as the consumer thread sees it.
+///
+/// The RX thread is started early — so it is inside `poll` before the
+/// first datagram lands — and drained for [`DRAIN_SETTLE`] after the
+/// sender stops, so in-flight datagrams are counted where they belong.
+/// Both are right for a loss measurement and wrong for a duty cycle: loop
+/// counters taken over the thread's whole life, divided by the sender's
+/// elapsed time, report over 100% of a core spent waiting. So the harness
+/// marks the two edges of the run and the consumer snapshots at each.
+#[derive(Debug, Default)]
+struct Window {
+    open: AtomicBool,
+    closed: AtomicBool,
+}
+
+/// What the RX thread did between those two marks.
+fn loop_delta(after: RxLoopSnapshot, before: RxLoopSnapshot) -> RxLoopSnapshot {
+    RxLoopSnapshot {
+        passes: after.passes - before.passes,
+        busy_ns: after.busy_ns - before.busy_ns,
+        waits: after.waits - before.waits,
+        wait_ns: after.wait_ns - before.wait_ns,
+        reads: after.reads - before.reads,
+        packets_read: after.packets_read - before.packets_read,
+        // Maxima cannot be differenced. Keeping the run's own is honest
+        // here: before the window opens the tap has seen no traffic, so
+        // there is nothing earlier for either high-water mark to be from.
+        batch_max: after.batch_max,
+        batch_age_ns_max: after.batch_age_ns_max,
+        batch_age_ns_total: after.batch_age_ns_total - before.batch_age_ns_total,
+        batch_ages: after.batch_ages - before.batch_ages,
+    }
+}
+
+impl LatencySummary {
+    fn of(mut samples: Vec<u64>) -> Option<Self> {
+        if samples.is_empty() {
+            return None;
+        }
+        samples.sort_unstable();
+        let at = |q: f64| samples[(((samples.len() - 1) as f64) * q) as usize];
+        Some(Self {
+            samples: samples.len() as u64,
+            p50_ns: at(0.50),
+            p99_ns: at(0.99),
+            max_ns: *samples.last().expect("non-empty"),
+        })
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 struct BenchParams {
     seconds: u64,
@@ -115,6 +215,10 @@ struct BenchParams {
     /// inferred: a throughput figure whose backend was left to chance
     /// cannot be compared with any other.
     path: ReceivePathPreference,
+    /// `BIOCIMMEDIATE` on the BPF path: one wakeup per frame instead of
+    /// per batch. Named for the same reason `path` is — M4-10's whole
+    /// result is the difference between these two runs.
+    bpf_immediate: bool,
 }
 
 impl BenchParams {
@@ -130,12 +234,20 @@ impl BenchParams {
             recv_buffer_bytes: DEFAULT_RECV_BUFFER_BYTES,
             senders: 1,
             path: ReceivePathPreference::Socket,
+            bpf_immediate: false,
         }
     }
 
     /// The same shape, measured over the BPF backend (ADR 0012).
     fn over_bpf(mut self) -> Self {
         self.path = ReceivePathPreference::Bpf;
+        self
+    }
+
+    /// The same shape again, over BPF with the pre-M4-10 read mode: wake
+    /// on every frame. The "before" column of the batching measurement.
+    fn with_immediate_reads(mut self) -> Self {
+        self.bpf_immediate = true;
         self
     }
 
@@ -202,6 +314,8 @@ struct BenchReport {
     kernel_sockbuf_drops: Option<u64>,
     thread_policy: Option<ThreadReservation>,
     receive_path: ReceivePath,
+    rx_loop: RxLoopSnapshot,
+    latency: Option<LatencySummary>,
 }
 
 impl BenchReport {
@@ -313,6 +427,55 @@ impl fmt::Display for BenchReport {
         }
         writeln!(f, "recv errors:        {}", self.rx.recv_errors)?;
         writeln!(f, "rx_time fallbacks:  {}", self.rx.rx_time_fallbacks)?;
+        let l = &self.rx_loop;
+        writeln!(
+            f,
+            "syscalls:           {} poll + {} read = {} for {} pkt ({})",
+            l.waits,
+            l.reads,
+            l.waits + l.reads,
+            l.packets_read,
+            match l.syscalls_per_packet() {
+                Some(per) => format!("{per:.4} per packet"),
+                None => "no packets".to_string(),
+            }
+        )?;
+        writeln!(
+            f,
+            "read batch:         {} mean, {} largest",
+            match l.mean_batch() {
+                Some(mean) => format!("{mean:.1}"),
+                None => "-".to_string(),
+            },
+            l.batch_max
+        )?;
+        writeln!(
+            f,
+            "RX thread time:     {:.1}% working, {:.1}% waiting for packets, {:.1}% off CPU",
+            l.duty_cycle(self.elapsed).unwrap_or(0.0) * 100.0,
+            l.wait_ns as f64 / self.elapsed.as_nanos() as f64 * 100.0,
+            l.off_cpu_ns(self.elapsed) as f64 / self.elapsed.as_nanos() as f64 * 100.0
+        )?;
+        if l.batch_ages > 0 {
+            writeln!(
+                f,
+                "batch age:          {} µs mean, {} µs worst   <- how long the oldest \
+                 packet in a read had waited",
+                l.mean_batch_age_ns().unwrap_or(0) / 1000,
+                l.batch_age_ns_max / 1000
+            )?;
+        }
+        match self.latency {
+            Some(lat) => writeln!(
+                f,
+                "latency send→app:   p50 {} µs, p99 {} µs, max {} µs ({} samples)",
+                lat.p50_ns / 1000,
+                lat.p99_ns / 1000,
+                lat.max_ns / 1000,
+                lat.samples
+            )?,
+            None => writeln!(f, "latency send→app:   no samples")?,
+        }
         if let Some(drops) = self.kernel_sockbuf_drops {
             writeln!(
                 f,
@@ -409,6 +572,17 @@ fn run_sender(target: SocketAddrV4, params: BenchParams, offered: &AtomicU64) {
         let burst = params.send_burst.min(total - sent);
         for _ in 0..burst {
             payload[..8].copy_from_slice(&sent.to_be_bytes());
+            // Sampled packets carry the moment they were handed to the
+            // kernel; everything else carries zero, which the consumer
+            // reads as "not a sample". Stamped inside the burst loop, as
+            // late as it can be, so the pacing wait is not counted as
+            // latency.
+            let stamp = if sent.is_multiple_of(LATENCY_SAMPLE_EVERY) {
+                epoch().elapsed().as_nanos() as u64
+            } else {
+                0
+            };
+            payload[8..16].copy_from_slice(&stamp.to_be_bytes());
             // A loopback send can fail with ENOBUFS when the receive side
             // is badly behind. That is the kernel telling us the same
             // thing the drop counters do; skip the datagram and keep the
@@ -421,6 +595,14 @@ fn run_sender(target: SocketAddrV4, params: BenchParams, offered: &AtomicU64) {
     }
 }
 
+/// The send stamp a sampled datagram carries, or `None` for the ones that
+/// carry none. Zero is the "not sampled" marker, so a packet that really
+/// did take zero nanoseconds — which no packet does — would be skipped.
+fn stamp_of(data: &[u8]) -> Option<u64> {
+    let raw = u64::from_be_bytes(data.get(8..16)?.try_into().ok()?);
+    (raw != 0).then_some(raw)
+}
+
 /// One receive flow under test: its own socket, RX thread and consumer —
 /// the shape `lunalux-stream` gives each session, and the shape M2-HW-01
 /// ran three of (as three `probe live` processes).
@@ -430,7 +612,16 @@ struct Flow {
     thread_policy: Option<ThreadReservation>,
     receive_path: ReceivePath,
     stop: Arc<AtomicBool>,
-    consumer: thread::JoinHandle<(u64, RxStatsSnapshot)>,
+    consumer: thread::JoinHandle<ConsumerResult>,
+    window: Arc<Window>,
+}
+
+/// Everything the consumer thread knows when it stops.
+struct ConsumerResult {
+    delivered: u64,
+    rx: RxStatsSnapshot,
+    rx_loop: RxLoopSnapshot,
+    latency_ns: Vec<u64>,
 }
 
 /// Bind, start the RX thread, and start a consumer draining it.
@@ -457,7 +648,9 @@ fn start_flow(params: BenchParams) -> Option<Flow> {
         vec![socket],
         pool,
         timebase,
-        &RxConfig::new(params.queue_capacity).with_path(params.path),
+        &RxConfig::new(params.queue_capacity)
+            .with_path(params.path)
+            .with_bpf_immediate(params.bpf_immediate),
     ) {
         Ok(rx) => rx,
         Err(NetError::BpfUnavailable { reason }) => {
@@ -477,6 +670,8 @@ fn start_flow(params: BenchParams) -> Option<Flow> {
     // us is the RX path's own cost and not the consumer's.
     let stop = Arc::new(AtomicBool::new(false));
     let consumer_stop = Arc::clone(&stop);
+    let window = Arc::new(Window::default());
+    let consumer_window = Arc::clone(&window);
     let consumer = thread::spawn(move || {
         // Spin briefly on an empty queue, then yield. A pure spin costs a
         // whole core per flow, which on an 8-core machine makes the
@@ -486,11 +681,30 @@ fn start_flow(params: BenchParams) -> Option<Flow> {
         const SPINS_BEFORE_YIELD: u32 = 256;
         let mut delivered: u64 = 0;
         let mut idle_spins: u32 = 0;
+        // Sized up front so a `push` on the hot side never allocates
+        // mid-run and turns an allocator stall into a latency sample.
+        let mut latency_ns: Vec<u64> = Vec::with_capacity(
+            (params.target_pps * params.seconds / LATENCY_SAMPLE_EVERY) as usize + 1024,
+        );
+        let mut at_open: Option<RxLoopSnapshot> = None;
+        let mut at_close: Option<RxLoopSnapshot> = None;
         while !consumer_stop.load(Ordering::Relaxed) {
+            // Two cheap atomic loads per pass of a loop that already
+            // spins; the snapshots themselves are taken once each.
+            if at_open.is_none() && consumer_window.open.load(Ordering::Relaxed) {
+                at_open = Some(rx.loop_snapshot());
+            }
+            if at_close.is_none() && consumer_window.closed.load(Ordering::Relaxed) {
+                at_close = Some(rx.loop_snapshot());
+            }
             let mut idle = true;
             while let Some(packet) = rx.try_recv() {
                 delivered += 1;
                 idle = false;
+                if let Some(sent_ns) = stamp_of(&packet.data) {
+                    let now_ns = epoch().elapsed().as_nanos() as u64;
+                    latency_ns.push(now_ns.saturating_sub(sent_ns));
+                }
                 drop(packet); // buffer straight back to the pool
             }
             if idle {
@@ -505,7 +719,16 @@ fn start_flow(params: BenchParams) -> Option<Flow> {
                 idle_spins = 0;
             }
         }
-        (delivered, rx.shutdown())
+        let rx_loop = loop_delta(
+            at_close.unwrap_or_else(|| rx.loop_snapshot()),
+            at_open.unwrap_or_default(),
+        );
+        ConsumerResult {
+            delivered,
+            rx: rx.shutdown(),
+            rx_loop,
+            latency_ns,
+        }
     });
 
     Some(Flow {
@@ -515,6 +738,7 @@ fn start_flow(params: BenchParams) -> Option<Flow> {
         receive_path,
         stop,
         consumer,
+        window,
     })
 }
 
@@ -522,17 +746,19 @@ impl Flow {
     /// Stop the consumer and fold everything measured into a report.
     fn finish(self, params: BenchParams, elapsed: Duration, offered: u64) -> BenchReport {
         self.stop.store(true, Ordering::Relaxed);
-        let (delivered_to_consumer, rx) = self.consumer.join().expect("consumer thread");
+        let result = self.consumer.join().expect("consumer thread");
         BenchReport {
             params,
             elapsed,
             offered,
-            delivered_to_consumer,
-            rx,
+            delivered_to_consumer: result.delivered,
+            rx: result.rx,
             granted_recv_buffer: self.granted_recv_buffer,
             kernel_sockbuf_drops: None,
             thread_policy: self.thread_policy,
             receive_path: self.receive_path,
+            rx_loop: result.rx_loop,
+            latency: LatencySummary::of(result.latency_ns),
         }
     }
 }
@@ -550,6 +776,7 @@ fn run_bench(params: BenchParams) -> Option<BenchReport> {
     let offered = Arc::new(AtomicU64::new(0));
     let before = udp_sockbuf_drops();
     let started = Instant::now();
+    flow.window.open.store(true, Ordering::Relaxed);
     let senders: Vec<_> = (0..params.senders)
         .map(|_| {
             let offered = Arc::clone(&offered);
@@ -560,6 +787,7 @@ fn run_bench(params: BenchParams) -> Option<BenchReport> {
         sender.join().expect("sender thread");
     }
     let elapsed = started.elapsed();
+    flow.window.closed.store(true, Ordering::Relaxed);
 
     thread::sleep(DRAIN_SETTLE);
     let after = udp_sockbuf_drops();
@@ -586,6 +814,9 @@ fn run_multi_flow_bench(params: BenchParams, flows: usize) -> Vec<BenchReport> {
 
     let offered: Vec<Arc<AtomicU64>> = (0..flows).map(|_| Arc::new(AtomicU64::new(0))).collect();
     let started = Instant::now();
+    for flow in &started_flows {
+        flow.window.open.store(true, Ordering::Relaxed);
+    }
     let senders: Vec<_> = started_flows
         .iter()
         .zip(offered.iter())
@@ -599,6 +830,9 @@ fn run_multi_flow_bench(params: BenchParams, flows: usize) -> Vec<BenchReport> {
         sender.join().expect("sender thread");
     }
     let elapsed = started.elapsed();
+    for flow in &started_flows {
+        flow.window.closed.store(true, Ordering::Relaxed);
+    }
     thread::sleep(DRAIN_SETTLE);
 
     started_flows
@@ -803,6 +1037,108 @@ fn the_bpf_path_accounts_for_every_datagram_at_a_gentle_rate() {
     assert_eq!(
         report.rx.packets_ignored_flow, 0,
         "somebody else's traffic reached the demux:\n{report}"
+    );
+}
+
+/// M4-10's acceptance, in the form `cargo test` can keep honest: with
+/// batching on, one `read` takes many packets off the tap and the receive
+/// path costs well under one syscall per packet.
+///
+/// Asserted only in the direction that cannot flake. A busy or debug-built
+/// host makes the RX thread *later* to each read, so batches get bigger
+/// and this bound gets easier; nothing about being loaded can make a
+/// batched read return one packet. The reverse claim — that immediate mode
+/// costs about one syscall per packet — is a measurement rather than an
+/// invariant, and it lives in the `#[ignore]`d comparison below.
+#[test]
+fn batched_reads_take_many_packets_at_a_gentle_rate() {
+    let params = BenchParams {
+        seconds: 1,
+        target_pps: 20_000,
+        ..BenchParams::acceptance().over_bpf()
+    };
+    let Some(report) = run_bench(params) else {
+        return;
+    };
+    println!("{report}");
+
+    assert_eq!(report.receive_path, ReceivePath::Bpf);
+    assert!(
+        report.rx_loop.packets_read > 0,
+        "nothing was read:\n{report}"
+    );
+    assert!(
+        report.rx_loop.batch_max > 1,
+        "no read ever returned more than one packet, so batching is not happening \
+         at all:\n{report}"
+    );
+    let per_packet = report
+        .rx_loop
+        .syscalls_per_packet()
+        .expect("packets were read");
+    assert!(
+        per_packet < 1.0,
+        "the receive path is still paying about a syscall per packet ({per_packet:.3}), \
+         which is the M4-10 finding rather than the M4-10 fix:\n{report}"
+    );
+    // The trade, bounded: nothing may wait longer than the read timeout
+    // plus the time one batch takes to process. Generous here because a
+    // debug build on a loaded CI runner processes a batch slowly; the
+    // point is that it is bounded at all, not the exact bound.
+    assert!(
+        report.rx_loop.batch_age_ns_max < 100_000_000,
+        "a packet waited more than 100 ms to be read, which is not a bounded \
+         wait:\n{report}"
+    );
+}
+
+/// The M4-10 measurement itself: the same full-rate flow received twice,
+/// once with `BIOCIMMEDIATE` (the pre-M4-10 default) and once batched,
+/// with everything else held fixed.
+///
+/// Prints a comparison rather than asserting a ratio. The acceptance
+/// criterion is an order of magnitude fewer syscalls per packet, which
+/// this does assert, but the duty cycle and the latency columns are
+/// evidence for a SESSION-NOTES table and a machine-dependent one — a
+/// threshold on them would be a threshold on the runner.
+///
+/// ```text
+/// cargo test --release -p lunalux-net --test rx_throughput -- --ignored --nocapture \
+///     batching_beats_immediate_reads
+/// ```
+#[test]
+#[ignore = "full-rate: two ACCEPTANCE_SECS runs back to back; run with --ignored"]
+fn batching_beats_immediate_reads() {
+    let _serialized = full_rate_guard();
+    let params = BenchParams::acceptance().over_bpf().with_env_overrides();
+
+    let Some(immediate) = run_bench(params.with_immediate_reads()) else {
+        return;
+    };
+    println!("--- BEFORE: BIOCIMMEDIATE, one wakeup per frame ---\n{immediate}\n");
+    let batched = run_bench(params).expect("BPF was available a moment ago");
+    println!("--- AFTER: batched reads ---\n{batched}\n");
+
+    let before = immediate
+        .rx_loop
+        .syscalls_per_packet()
+        .expect("packets were read");
+    let after = batched
+        .rx_loop
+        .syscalls_per_packet()
+        .expect("packets were read");
+    println!(
+        "syscalls per packet: {before:.4} -> {after:.4}  ({:.1}x fewer)",
+        before / after
+    );
+
+    if cfg!(debug_assertions) {
+        panic!("this measures nothing in a debug build — rerun with --release");
+    }
+    assert!(
+        after * 10.0 < before,
+        "batching did not buy an order of magnitude: {before:.4} -> {after:.4} \
+         syscalls per packet"
     );
 }
 

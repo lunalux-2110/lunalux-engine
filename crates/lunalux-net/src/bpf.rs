@@ -46,6 +46,7 @@ use std::ffi::CString;
 use std::io;
 use std::net::Ipv4Addr;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::time::Duration;
 
 use crate::link::LinkType;
 
@@ -64,6 +65,63 @@ const MAX_BPF_DEVICES: u32 = 256;
 /// `SO_RCVBUF` headroom and was enough for tcpdump to hold the full rate
 /// with zero drops on this bench.
 pub(crate) const DEFAULT_BPF_BUFFER_BYTES: usize = 512 * 1024;
+
+/// Default `BIOCSRTIMEOUT`: how long a reader may be kept waiting for a
+/// batch to build up before the kernel wakes it with whatever it has.
+///
+/// This is the entire latency cost of batched mode, and it is a *bound*
+/// rather than a typical figure: at 1080p60 the buffer collects ~259
+/// frames in a millisecond, so the wait is only ever paid in full when the
+/// stream is idle or very slow. Against a 16.67 ms frame period 1 ms is
+/// ~6%, and M3-04's batch-anchored `rx_time` already spreads a multi-frame
+/// batch back over the kernel's own relative spacing, so the batch does
+/// not distort *within* itself either. M4-10 measured the trade rather
+/// than assuming it; see that brief's SESSION-NOTES.
+pub(crate) const DEFAULT_BPF_READ_TIMEOUT: Duration = Duration::from_millis(1);
+
+/// How a tap should trade syscalls against wakeup latency, plus the two
+/// sizes the kernel needs at open time.
+///
+/// Grouped into a struct rather than four positional arguments because
+/// [`BpfTap::open`] is the one place all four are consumed and three of
+/// them are integers of the same type — the shape where a transposed
+/// argument compiles and then misbehaves on a bench.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct TapConfig {
+    /// Kernel buffer to ask for. Darwin clamps silently; see
+    /// [`DEFAULT_BPF_BUFFER_BYTES`].
+    pub buffer_bytes: usize,
+    /// Bytes to capture per frame.
+    pub snaplen: usize,
+    /// `BIOCIMMEDIATE`: wake a waiting reader the instant one frame lands.
+    ///
+    /// **Off is the default, and off is what a video receiver wants.**
+    /// With it on, `poll` reports the device readable as soon as a single
+    /// frame is in the store buffer, so a reader that polls gets one
+    /// `read` per *packet*: M3-04 measured the median batch at exactly one
+    /// frame, which at 1080p60 is ~259,000 `read` calls a second and cost
+    /// M4-08's RX thread ~60% of a core, 86% of it system time. Off, the
+    /// device becomes readable when the buffer fills or
+    /// [`TapConfig::read_timeout`] expires, and one `read` hands over
+    /// hundreds of frames.
+    ///
+    /// **On is for a caller that cannot afford the timeout**: a latency
+    /// experiment, or a very low-rate flow where a batch would never build
+    /// up and the timeout would be paid in full on every packet. Nothing
+    /// in the receive path needs it; it is kept because the trade is real
+    /// and the measurement that settled it should be repeatable on one
+    /// binary.
+    pub immediate: bool,
+    /// `BIOCSRTIMEOUT`: the longest the kernel may hold a partial buffer
+    /// before waking a waiting reader.
+    ///
+    /// Ignored when [`TapConfig::immediate`] is set — immediate mode wakes
+    /// on the first frame, so there is nothing left to time out. Zero
+    /// means "no timer", which with immediate mode off would let a slow
+    /// flow sit in the buffer until it filled; [`BpfTap::open`] refuses
+    /// that combination rather than shipping an unbounded wait.
+    pub read_timeout: Duration,
+}
 
 /// One flow the tap should deliver: everything else it sees is counted and
 /// dropped.
@@ -117,6 +175,9 @@ pub(crate) struct BpfTap {
     /// `u_int` in the kernel, so this wraps every few hours at full rate
     /// and the delta is taken with wrapping arithmetic.
     last_drop_count: u32,
+    /// What [`BpfTap::open`] was asked for, kept so the receive-path note
+    /// can say which trade this run was measured under.
+    config: TapConfig,
 }
 
 impl BpfTap {
@@ -126,12 +187,7 @@ impl BpfTap {
     /// Every failure here is a reason to fall back to the socket path, not
     /// a reason to stop: the caller turns it into a note on
     /// [`crate::RxReceiver::receive_path_note`].
-    pub fn open(
-        interface: &str,
-        flows: &[FlowFilter],
-        buffer_bytes: usize,
-        snaplen: usize,
-    ) -> io::Result<Self> {
+    pub fn open(interface: &str, flows: &[FlowFilter], config: &TapConfig) -> io::Result<Self> {
         if interface.is_empty() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -145,6 +201,18 @@ impl BpfTap {
                 "a BPF tap with no flows would capture nothing",
             ));
         }
+        // Batching with no timer is an unbounded wait: without immediate
+        // mode the device only becomes readable when the buffer fills, so
+        // a flow that stops mid-frame would strand whatever is in there
+        // until the next one arrives. Refuse it here rather than ship a
+        // configuration whose failure mode is silent latency.
+        if !config.immediate && config.read_timeout.is_zero() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "a batched BPF tap needs a read timeout: with BIOCIMMEDIATE off and \
+                 BIOCSRTIMEOUT zero the kernel never wakes a reader until the buffer fills",
+            ));
+        }
 
         let (fd, device) = open_device()?;
 
@@ -152,7 +220,7 @@ impl BpfTap {
         // buffer when the interface is attached, and refuses to resize it
         // afterwards. Darwin clamps rather than fails, and writes back
         // what it gave us.
-        let mut want = buffer_bytes.min(u32::MAX as usize) as libc::c_uint;
+        let mut want = config.buffer_bytes.min(u32::MAX as usize) as libc::c_uint;
         ioctl(
             fd.as_raw_fd(),
             BIOCSBLEN,
@@ -169,15 +237,31 @@ impl BpfTap {
         )
         .map_err(context("BIOCSETIF"))?;
 
-        // Immediate mode: hand us each batch as it lands rather than
-        // waiting for the buffer to fill. Without it a 512 KiB buffer at
-        // low rates would add hundreds of milliseconds of latency, and at
-        // high rates it makes no difference to throughput.
-        let mut on: libc::c_uint = 1;
+        // Immediate mode and the read timeout together decide how many
+        // frames one `read` hands over, which is the single biggest cost
+        // in this loop (M4-10). See [`TapConfig::immediate`] for the
+        // measurement; the short version is that immediate mode makes
+        // `poll` fire on the first frame and turns a batched receive path
+        // back into one syscall per packet.
+        //
+        // The timer is set first and unconditionally. Immediate mode
+        // overrides it in the kernel, so setting it in both modes costs
+        // nothing and means the device is never left with whatever
+        // timeout a previous owner of the node had installed.
+        let timeout = to_timeval(config.read_timeout);
+        let mut rtout = timeout;
+        ioctl(
+            fd.as_raw_fd(),
+            BIOCSRTIMEOUT,
+            &mut rtout as *mut _ as *mut libc::c_void,
+        )
+        .map_err(context("BIOCSRTIMEOUT"))?;
+
+        let mut immediate: libc::c_uint = u32::from(config.immediate);
         ioctl(
             fd.as_raw_fd(),
             BIOCIMMEDIATE,
-            &mut on as *mut _ as *mut libc::c_void,
+            &mut immediate as *mut _ as *mut libc::c_void,
         )
         .map_err(context("BIOCIMMEDIATE"))?;
 
@@ -215,7 +299,7 @@ impl BpfTap {
         // frames belonging to a configured flow, so a media network
         // carrying other people's 2110 does not cost us a single byte of
         // buffer.
-        let program = filter::build(link, flows, snaplen).ok_or_else(|| {
+        let program = filter::build(link, flows, config.snaplen).ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::InvalidInput,
                 format!("{} flows do not fit one BPF filter program", flows.len()),
@@ -249,7 +333,15 @@ impl BpfTap {
             buffer_bytes: granted,
             filled: 0,
             last_drop_count: 0,
+            config: *config,
         })
+    }
+
+    /// The batching trade this tap is running under, for the record in a
+    /// bench artifact: a throughput or latency figure whose read mode was
+    /// left to chance cannot be compared with any other.
+    pub fn config(&self) -> TapConfig {
+        self.config
     }
 
     /// The device node this tap holds, for the record in an artifact.
@@ -468,6 +560,18 @@ fn ioctl(fd: RawFd, request: libc::c_ulong, arg: *mut libc::c_void) -> io::Resul
     Ok(())
 }
 
+/// A `Duration` as the `struct timeval` `BIOCSRTIMEOUT` wants.
+///
+/// Saturating rather than wrapping: a timeout so long it overflows
+/// `time_t` is a caller error, and clamping it to "as long as this can
+/// express" is at least monotonic in the direction asked for.
+fn to_timeval(d: Duration) -> libc::timeval {
+    libc::timeval {
+        tv_sec: d.as_secs().min(libc::time_t::MAX as u64) as libc::time_t,
+        tv_usec: d.subsec_micros() as libc::suseconds_t,
+    }
+}
+
 /// Name the ioctl in the error, so a failure is actionable rather than a
 /// bare "Invalid argument" — the same rule [`crate::NetError`] follows.
 fn context(op: &'static str) -> impl FnOnce(io::Error) -> io::Error {
@@ -511,6 +615,14 @@ const BIOCFLUSH: libc::c_ulong = ioc(IOC_VOID, b'B', 104, 0);
 const BIOCGDLT: libc::c_ulong = ior(b'B', 106, std::mem::size_of::<libc::c_uint>());
 /// `BIOCSETIF` — `_IOW('B', 108, struct ifreq)`.
 const BIOCSETIF: libc::c_ulong = iow(b'B', 108, std::mem::size_of::<IfReq>());
+/// `BIOCSRTIMEOUT` — `_IOW('B', 109, struct timeval)`.
+///
+/// Darwin's kernel spells this `BIOCSRTIMEOUT64` for a 64-bit process and
+/// its `struct user64_timeval` is `{ int64_t; int32_t }` — 16 bytes with
+/// the trailing padding, the same as userland's `struct timeval` here. The
+/// layout test pins the encoded number so a mismatch is a failing test
+/// rather than an `EINVAL` on a bench.
+const BIOCSRTIMEOUT: libc::c_ulong = iow(b'B', 109, std::mem::size_of::<libc::timeval>());
 /// `BIOCGSTATS` — `_IOR('B', 111, struct bpf_stat)`.
 const BIOCGSTATS: libc::c_ulong = ior(b'B', 111, std::mem::size_of::<BpfStat>());
 /// `BIOCIMMEDIATE` — `_IOW('B', 112, u_int)`.
@@ -1053,6 +1165,68 @@ mod tests {
         assert!(frame.clipped());
     }
 
+    /// Batching with no timer is an unbounded wait, and the check for it
+    /// happens before any device is opened — so this test needs no BPF
+    /// permission and runs everywhere.
+    #[test]
+    fn a_batched_tap_with_no_read_timeout_is_refused() {
+        let flows = [FlowFilter {
+            dst_ip: Ipv4Addr::new(239, 0, 0, 1),
+            dst_port: 20000,
+        }];
+        let err = BpfTap::open(
+            "lo0",
+            &flows,
+            &TapConfig {
+                buffer_bytes: DEFAULT_BPF_BUFFER_BYTES,
+                snaplen: 2048,
+                immediate: false,
+                read_timeout: Duration::ZERO,
+            },
+        )
+        .expect_err("a batched tap with no timeout must not open");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        assert!(
+            err.to_string().contains("read timeout"),
+            "the error should say what to fix: {err}"
+        );
+    }
+
+    /// Immediate mode wakes on every frame, so it has nothing to time out
+    /// and a zero timeout is a legitimate way to say so.
+    #[test]
+    fn an_immediate_tap_needs_no_read_timeout() {
+        let flows = [FlowFilter {
+            dst_ip: Ipv4Addr::new(239, 0, 0, 1),
+            dst_port: 20000,
+        }];
+        let config = TapConfig {
+            buffer_bytes: DEFAULT_BPF_BUFFER_BYTES,
+            snaplen: 2048,
+            immediate: true,
+            read_timeout: Duration::ZERO,
+        };
+        // Opening may still fail on a host without the `access_bpf` grant;
+        // what must not happen is a rejection for the missing timeout.
+        if let Err(err) = BpfTap::open("lo0", &flows, &config) {
+            assert!(
+                !err.to_string().contains("read timeout"),
+                "immediate mode was refused for a timeout it does not use: {err}"
+            );
+        }
+    }
+
+    /// A `Duration` has to reach the kernel as seconds and microseconds,
+    /// not as one or the other.
+    #[test]
+    fn a_read_timeout_splits_into_seconds_and_microseconds() {
+        let tv = to_timeval(Duration::from_micros(1_500_000));
+        assert_eq!(tv.tv_sec, 1);
+        assert_eq!(tv.tv_usec, 500_000);
+        let tv = to_timeval(DEFAULT_BPF_READ_TIMEOUT);
+        assert_eq!((tv.tv_sec, tv.tv_usec), (0, 1_000));
+    }
+
     /// The `_IOC` arithmetic, checked against the numbers `<net/bpf.h>`
     /// encodes. Getting one of these wrong is a silently wrong ioctl on a
     /// device we do have permission for, which is far worse than a clean
@@ -1065,6 +1239,12 @@ mod tests {
         assert_eq!(BIOCIMMEDIATE, 0x8004_4270);
         assert_eq!(BIOCSSEESENT, 0x8004_4277);
         assert_eq!(BIOCGSTATS, 0x4008_426f);
+        assert_eq!(BIOCSRTIMEOUT, 0x8010_426d);
+        assert_eq!(
+            std::mem::size_of::<libc::timeval>(),
+            16,
+            "Darwin's LP64 timeval, which is what BIOCSRTIMEOUT64 expects"
+        );
         // Pointer-sized members, so these two are checked structurally.
         assert_eq!(BIOCSETF, iow(b'B', 103, std::mem::size_of::<BpfProgram>()));
         assert_eq!(BIOCSETIF, iow(b'B', 108, std::mem::size_of::<IfReq>()));
