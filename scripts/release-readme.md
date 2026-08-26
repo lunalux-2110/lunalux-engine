@@ -1,0 +1,100 @@
+# LunaLux 2110 — macOS (Apple Silicon) build
+
+This tarball is a self-contained build of the LunaLux 2110 CLI tools: no
+Rust toolchain, no repository checkout, no `cargo` required. It runs on any
+Apple Silicon Mac (see VERSION for exactly what was built and when).
+
+## Install
+
+```sh
+./install.sh
+```
+
+Copies the binaries below to `/usr/local/bin`, grants this Mac's one-time
+packet-capture permission, and checks both worked. Needs your password
+once, for the permission step. Add `--user` to install to `~/.local/bin`
+instead (no admin rights needed for the copy; the capture-permission step
+still asks for your password, since that part is a machine-wide setting no
+matter who installs).
+
+Safe to run again — re-running repairs or refreshes an install without
+asking anything twice.
+
+To remove everything this installed: `./uninstall.sh` (or
+`./install.sh --uninstall`; add `--user` if you installed with it).
+
+## What's here
+
+| Binary | What it does |
+|---|---|
+| `lunalux-bench` | The hardware bench: a local web app for testing a stream. Run it, then open the URL it prints. |
+| `lunalux-probe` | CLI analyzer: pcap or live ST 2110 streams → stats and PNG frame dumps. |
+| `lunalux-pattern` | Test-pattern / static-image ST 2110 sender. |
+| `lunalux-viewer-dev` | A stream in a window — pcap replay or live, one or several at once. |
+
+Things to try first:
+
+```sh
+lunalux-bench                                    # opens a local web page — follow the URL it prints
+lunalux-pattern bars --size 1920x1080 --rate 60   # sends on this machine's default multicast group
+lunalux-probe live --width 1920 --height 1080     # joins that same default group and reports stats
+```
+
+(Both default to the first group of this machine's settings file — no
+address needed until you want a different one; add `--dest`/`--addr` to
+override it.)
+
+`lunalux-pattern --help`, `lunalux-probe --help`, and `lunalux-viewer-dev
+--help` describe every subcommand and flag; each tool also reads a
+per-machine settings file (created on first run) so a real deployment
+rarely needs to type an address twice — see `lunalux-bench
+--print-settings`.
+
+## Why installing asks for your password
+
+LunaLux needs packet-capture permission on macOS to receive high-rate
+ST 2110 streams — the normal socket path drops packets under real load
+(measured, not assumed) on Apple's network stack, so LunaLux reads packets
+the way `tcpdump`/Wireshark do: through the kernel's BPF capture devices,
+which are root-only until granted otherwise.
+
+`install.sh` runs `setup-macos-bpf-capture.sh`, which:
+
+- adds your account to a new `access_bpf` group, and
+- installs a small LaunchDaemon (`org.lunalux.chmodbpf`) that keeps
+  `/dev/bpf*` readable by that group across reboots (macOS recreates those
+  device files at every boot with root-only permissions).
+
+This grants **packet capture only** — nothing that runs as root, and
+nothing beyond what Wireshark's own "ChmodBPF" installer grants. It is not
+a LunaLux-specific risk; it is the standard way any Mac packet-capture
+tool gets permission without needing `sudo` on every run.
+
+`./uninstall.sh` removes the LaunchDaemon.
+
+## About the quarantine warning you didn't see
+
+A binary downloaded from the internet or copied via AirDrop normally gets
+Gatekeeper-quarantined and macOS refuses to run it without a manual
+right-click-Open override. These binaries are ad-hoc signed at build time,
+and `install.sh` explicitly clears the quarantine flag on what it installs
+(and tells you when it does) — so a plain `./install.sh` is the only step
+needed; there's no separate "right-click to bypass Gatekeeper" dance.
+
+## Future work (not in this release)
+
+- **Real code signing / notarisation** — would need an Apple Developer
+  Program account ($99/yr) and a Developer ID certificate; ad-hoc signing
+  (what this build uses) is sufficient for two personal machines but does
+  not clear Gatekeeper for wider distribution.
+- **Windows / Linux packaging** — untested; Linux would differ mainly in
+  the capture path (`AF_PACKET`/`PACKET_MMAP` instead of BPF, per ADR
+  0012) and in not needing this permission step at all on some kernels.
+  Windows packaging is unstarted.
+- **A GUI installer / Homebrew formula / double-clickable .app bundles**
+  — out of scope for this release; see the project roadmap's R-series for
+  the double-clickable-app goal.
+
+## Building this yourself
+
+From a checkout of `lunalux-engine`: `bash scripts/release.sh`.
