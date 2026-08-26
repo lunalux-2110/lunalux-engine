@@ -15,6 +15,14 @@ path = "src/lib.rs"
 name = "lunalux-bench"
 path = "src/main.rs"
 
+# The .app bundle's executable (R-02): a menu-bar wrapper around this same
+# library, not a fork of it — see src/bin/app_macos.rs. Builds (as a
+# one-line stub) on every OS so `cargo build --workspace` stays green on
+# Linux CI; only macOS pulls in AppKit and does anything.
+[[bin]]
+name = "lunalux-bench-app"
+path = "src/bin/app_macos.rs"
+
 [dependencies]
 lunalux-config.workspace = true
 lunalux-net.workspace = true
@@ -27,6 +35,11 @@ serde_json.workspace = true
 socket2.workspace = true
 thiserror.workspace = true
 tiny_http.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2.workspace = true
+objc2-app-kit.workspace = true
+objc2-foundation.workspace = true
 
 # The smoke test builds a stream to measure, so it needs the packet
 # builders (st2110-core::rtp/srd::build_into) the engine parses.
