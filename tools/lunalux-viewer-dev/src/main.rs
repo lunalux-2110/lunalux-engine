@@ -3,10 +3,12 @@
 //! ```text
 //!   viewer-dev fixtures/bmd_1080p60_colorbars.pcap   replay a capture
 //!   viewer-dev --sdp stream.sdp                      join a live stream
+//!   pbpaste | viewer-dev --sdp -                     ...one from the clipboard
+//!   viewer-dev --stream "Camera 1"                   ...one this machine saved
 //!   viewer-dev --sdp a.sdp --sdp b.sdp --sdp c.sdp   ...three at once
 //!   viewer-dev --width 1920 --height 1080            live on the group the
 //!                                                    settings file names
-//!   viewer-dev --addr 239.255.0.1 --port 5004 \
+//!   viewer-dev --addr 239.21.10.1 --port 5004 \
 //!              --width 1920 --height 1080            ...or a named group
 //!   viewer-dev --synthetic                           loopback test picture
 //!   viewer-dev --synthetic --streams 3               ...three of them
@@ -40,7 +42,7 @@
 //! SESSION-NOTES.
 
 use std::net::Ipv4Addr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use clap::Parser;
@@ -49,7 +51,7 @@ use lunalux_pcap as pcap;
 use lunalux_viewer_dev::app::{self, upload_line};
 use lunalux_viewer_dev::profile;
 use lunalux_viewer_dev::snapshot::Snapshot;
-use lunalux_viewer_dev::source::{self, SourceSpec};
+use lunalux_viewer_dev::source::{self, SdpInput, SourceSpec};
 
 /// Default synthetic geometry: 64x36. Small and non-broadcast on purpose —
 /// resolution independence is a manifesto point, and the cheapest way to
@@ -74,12 +76,25 @@ struct Cli {
     /// several and they are shown side by side.
     pcap: Vec<PathBuf>,
 
-    /// SDP files describing live streams to join. Repeat the flag to watch
-    /// several streams at once — they share one receive thread and one
-    /// capture tap, which is the whole reason to prefer one viewer with
-    /// three streams over three viewers.
+    /// SDP files describing live streams to join, or `-` to read one SDP
+    /// from standard input — for the stream an operator was handed in an
+    /// email and has on the clipboard rather than on disk. Repeat the flag
+    /// to watch several streams at once: they share one receive thread and
+    /// one capture tap, which is the whole reason to prefer one viewer
+    /// with three streams over three viewers.
     #[arg(long)]
     sdp: Vec<PathBuf>,
+
+    /// Names of streams saved on this machine (LunaLux Bench's "Save this
+    /// stream", or a `.sdp` dropped into the streams folder by hand).
+    /// Repeat for several, and mix freely with `--sdp`. `--list-streams`
+    /// shows what there is.
+    #[arg(long, value_name = "NAME")]
+    stream: Vec<String>,
+
+    /// List the streams saved on this machine and exit.
+    #[arg(long)]
+    list_streams: bool,
 
     /// Generate a test stream on loopback and receive it — the live path
     /// with no hardware.
@@ -213,7 +228,7 @@ fn run(cli: Cli) -> Result<(), String> {
         let [path] = cli.pcap.as_slice() else {
             return Err("--list needs exactly one capture file to list the streams of".to_string());
         };
-        return list_streams(path);
+        return list_capture_streams(path);
     }
 
     // Read, never written: `viewer-dev` is a developer's tool and should
@@ -222,7 +237,12 @@ fn run(cli: Cli) -> Result<(), String> {
     for warning in &settings.warnings {
         eprintln!("viewer-dev: {} — {warning}", settings.path.display());
     }
-    let specs = resolve(&cli, &settings.config)?;
+    let library = settings.config.stream_library(None);
+    if cli.list_streams {
+        print!("{}", list_saved_streams(&library));
+        return Ok(());
+    }
+    let specs = resolve(&cli, &settings.config, &library)?;
     let sources = source::start(&specs)?;
     for stream in sources.streams() {
         eprintln!("viewer-dev: {}", stream.description());
@@ -324,18 +344,26 @@ fn describe_ms(ns: Option<u64>) -> String {
 /// Turns the command line into the streams to show, taking anything it
 /// left unsaid from `settings` — the project's precedence rule (flag, then
 /// file, then discovery, then default).
-fn resolve(cli: &Cli, settings: &Config) -> Result<Vec<SourceSpec>, String> {
+fn resolve(
+    cli: &Cli,
+    settings: &Config,
+    library: &lunalux_config::StreamLibrary,
+) -> Result<Vec<SourceSpec>, String> {
     // --drift-test is --synthetic with an offset clock, so it counts as
     // the same source rather than as a fourth one.
     let synthetic = cli.synthetic || cli.drift_test.is_some();
-    let named_sources = [!cli.pcap.is_empty(), !cli.sdp.is_empty(), synthetic]
+    // `--sdp` and `--stream` are the same kind of source said two ways —
+    // an SDP on disk and one this machine saved — so they count together
+    // and can be mixed in one window.
+    let live_sdps = !cli.sdp.is_empty() || !cli.stream.is_empty();
+    let named_sources = [!cli.pcap.is_empty(), live_sdps, synthetic]
         .iter()
         .filter(|on| **on)
         .count();
     if named_sources > 1 {
         return Err(
-            "give one kind of source: capture files, --sdp, or --synthetic/--drift-test (not \
-             several kinds)"
+            "give one kind of source: capture files, --sdp/--stream, or \
+             --synthetic/--drift-test (not several kinds)"
                 .to_string(),
         );
     }
@@ -366,7 +394,7 @@ fn resolve(cli: &Cli, settings: &Config) -> Result<Vec<SourceSpec>, String> {
         cli.payload_type.is_some().then_some("--payload-type"),
     ];
     let overrides: Vec<&str> = overrides.into_iter().flatten().collect();
-    let count = cli.pcap.len().max(cli.sdp.len());
+    let count = cli.pcap.len().max(cli.sdp.len() + cli.stream.len());
     if count > 1 && !overrides.is_empty() {
         return Err(format!(
             "{} describes one stream, so it cannot be given alongside {count} sources — put the \
@@ -395,12 +423,22 @@ fn resolve(cli: &Cli, settings: &Config) -> Result<Vec<SourceSpec>, String> {
             })
             .collect());
     }
-    if !cli.sdp.is_empty() {
-        return Ok(cli
-            .sdp
-            .iter()
-            .map(|path| SourceSpec::Live {
-                sdp: Some(path.clone()),
+    if live_sdps {
+        let mut inputs = Vec::with_capacity(cli.sdp.len() + cli.stream.len());
+        for path in &cli.sdp {
+            inputs.push(read_sdp_argument(path)?);
+        }
+        for name in &cli.stream {
+            let saved = library.load(name)?;
+            inputs.push(SdpInput {
+                what: format!("the saved stream \"{}\"", saved.name),
+                text: saved.sdp,
+            });
+        }
+        return Ok(inputs
+            .into_iter()
+            .map(|sdp| SourceSpec::Live {
+                sdp: Some(sdp),
                 addr: None,
                 port: None,
                 width: cli.width,
@@ -429,13 +467,54 @@ fn resolve(cli: &Cli, settings: &Config) -> Result<Vec<SourceSpec>, String> {
         }]);
     }
     Err(
-        "nothing to show: give a capture file, --sdp <file>, --width/--height (with --addr/--port \
-         or the settings file's receive group), or --synthetic"
+        "nothing to show: give a capture file, --sdp <file> (or `-` for standard input), \
+         --stream <name>, --width/--height (with --addr/--port or the settings file's receive \
+         group), or --synthetic"
             .to_string(),
     )
 }
 
-fn list_streams(path: &PathBuf) -> Result<(), String> {
+/// One `--sdp` argument: a file, or `-` for standard input.
+///
+/// Standard input is read once and only once, which is why `--sdp - --sdp
+/// -` is refused by the emptiness check rather than silently joining the
+/// same stream twice — the second read gets nothing.
+fn read_sdp_argument(path: &Path) -> Result<SdpInput, String> {
+    if path != Path::new("-") {
+        return SdpInput::from_file(path);
+    }
+    let mut text = String::new();
+    std::io::Read::read_to_string(&mut std::io::stdin(), &mut text)
+        .map_err(|e| format!("reading the SDP from standard input: {e}"))?;
+    if text.trim().is_empty() {
+        return Err(
+            "nothing arrived on standard input — pipe the SDP text in, or give a file".to_string(),
+        );
+    }
+    Ok(SdpInput {
+        what: "the SDP on standard input".to_string(),
+        text,
+    })
+}
+
+/// The saved streams, one per line with where they live — enough for a
+/// `--stream` argument and for finding the file to edit.
+fn list_saved_streams(library: &lunalux_config::StreamLibrary) -> String {
+    let streams = library.list();
+    if streams.is_empty() {
+        return format!(
+            "no streams saved on this machine (they would live in {})\n",
+            library.directory().display()
+        );
+    }
+    let mut out = format!("{}:\n", library.directory().display());
+    for stream in streams {
+        out.push_str(&format!("  {}\n", stream.name));
+    }
+    out
+}
+
+fn list_capture_streams(path: &PathBuf) -> Result<(), String> {
     let data = std::fs::read(path).map_err(|e| format!("reading {}: {e}", path.display()))?;
     let found =
         pcap::destinations(&data).map_err(|e| format!("reading {}: {e}", path.display()))?;

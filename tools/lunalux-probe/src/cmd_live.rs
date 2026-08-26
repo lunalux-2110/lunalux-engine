@@ -29,11 +29,25 @@ use crate::png_writer;
 /// `--png-every`/`--png-on-damage` can see them at typical frame rates.
 const MIN_POLL_INTERVAL: Duration = Duration::from_millis(20);
 
+/// An SDP `probe live` was given, and what to call it in a message.
+///
+/// The *text*, not a path: an SDP reaches an operator as a file a tool
+/// wrote, as a stream this machine has saved, or as something pasted out
+/// of an email, and none of those should be a different code path (R-03).
+/// `what` is how a refusal names it — `fixtures/x.sdp`, `the SDP on
+/// standard input`, `the saved stream "Camera 1"` — so one message works
+/// for all three.
+#[derive(Debug, Clone)]
+pub struct SdpInput {
+    pub what: String,
+    pub text: String,
+}
+
 /// What the command line asked for. Every network field is an `Option`
 /// because the answer may come from the settings file instead — see
 /// [`resolve_config`], which is where the precedence rule is applied.
 pub struct LiveOptions {
-    pub sdp: Option<PathBuf>,
+    pub sdp: Option<SdpInput>,
     pub addr: Option<Ipv4Addr>,
     pub port: Option<u16>,
     pub width: Option<u32>,
@@ -160,13 +174,18 @@ pub fn run(opts: LiveOptions, settings: &Config) -> Result<bool, String> {
 /// without repeating its own multicast group on every invocation.
 fn resolve_config(opts: &LiveOptions, settings: &Config) -> Result<ReceiverConfig, String> {
     let mut config = match &opts.sdp {
-        Some(path) => {
-            let text = std::fs::read_to_string(path)
-                .map_err(|e| format!("reading {}: {e}", path.display()))?;
-            let outcome = lunalux_sdp::parse(&text)
-                .map_err(|e| format!("parsing {}: {e}", path.display()))?;
+        Some(sdp) => {
+            let outcome =
+                lunalux_sdp::parse(&sdp.text).map_err(|e| format!("parsing {}: {e}", sdp.what))?;
+            // The parser has produced these since M1-03 and nothing has
+            // ever put one in front of a person (R-03). They are what
+            // explains a stream that "should work" and does not, so they
+            // are said before the join rather than dropped.
+            for warning in &outcome.warnings {
+                eprintln!("probe live: {}: {warning}", sdp.what);
+            }
             ReceiverConfig::from_stream_description(&outcome.description)
-                .map_err(|e| e.to_string())?
+                .map_err(|e| format!("{}: {e}", sdp.what))?
         }
         None => {
             let width = opts

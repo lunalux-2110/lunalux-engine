@@ -42,6 +42,31 @@ use lunalux_pcap::{Pacing, PcapReplaySource};
 
 use crate::synthetic::{self, SyntheticSender};
 
+/// An SDP the viewer was given, and what to call it in a message.
+///
+/// The *text*, not a path: an SDP reaches an operator as a file a tool
+/// wrote, as a stream this machine has saved, or as something pasted out
+/// of an email, and none of those should be a different code path (R-03).
+/// `what` is how a refusal names it — `stream.sdp`, `the SDP on standard
+/// input`, `the saved stream "Camera 1"`.
+#[derive(Debug, Clone)]
+pub struct SdpInput {
+    pub what: String,
+    pub text: String,
+}
+
+impl SdpInput {
+    /// An SDP read from a file, named by its path.
+    pub fn from_file(path: &Path) -> Result<Self, String> {
+        let text = std::fs::read_to_string(path)
+            .map_err(|e| format!("reading {}: {e}", path.display()))?;
+        Ok(Self {
+            what: path.display().to_string(),
+            text,
+        })
+    }
+}
+
 /// Where the viewer should get one stream's frames.
 #[derive(Debug, Clone)]
 pub enum SourceSpec {
@@ -62,7 +87,7 @@ pub enum SourceSpec {
     },
     /// Join a stream on the network.
     Live {
-        sdp: Option<PathBuf>,
+        sdp: Option<SdpInput>,
         addr: Option<Ipv4Addr>,
         port: Option<u16>,
         width: Option<u32>,
@@ -254,7 +279,7 @@ pub fn start(specs: &[SourceSpec]) -> Result<RunningSources, String> {
                 payload_type,
                 iface,
             } => prepare_live(
-                sdp.as_deref(),
+                sdp.as_ref(),
                 *addr,
                 *port,
                 *width,
@@ -379,7 +404,7 @@ fn prepare_pcap(
     let sdp_path = sdp.or_else(|| sidecar.exists().then_some(sidecar.as_path()));
 
     let mut config = match sdp_path {
-        Some(sdp_path) => config_from_sdp(sdp_path)?,
+        Some(sdp_path) => config_from_sdp(&SdpInput::from_file(sdp_path)?)?,
         None => {
             let (addr, port) = match (addr, port) {
                 (Some(addr), Some(port)) => (addr, port),
@@ -462,7 +487,7 @@ fn prepare_pcap(
 }
 
 fn prepare_live(
-    sdp: Option<&Path>,
+    sdp: Option<&SdpInput>,
     addr: Option<Ipv4Addr>,
     port: Option<u16>,
     width: Option<u32>,
@@ -471,7 +496,7 @@ fn prepare_live(
     iface: Option<&str>,
 ) -> Result<(Prepared, String, String), String> {
     let mut config = match sdp {
-        Some(path) => config_from_sdp(path)?,
+        Some(sdp) => config_from_sdp(sdp)?,
         None => {
             // These read as `viewer-dev: <message>` once `main` prefixes
             // them, so they carry no prefix of their own.
@@ -535,13 +560,17 @@ fn prepare_synthetic(
     Ok((generator, Prepared::Socket { config }, label, description))
 }
 
-fn config_from_sdp(path: &Path) -> Result<ReceiverConfig, String> {
-    let text =
-        std::fs::read_to_string(path).map_err(|e| format!("reading {}: {e}", path.display()))?;
+fn config_from_sdp(sdp: &SdpInput) -> Result<ReceiverConfig, String> {
     let outcome =
-        lunalux_sdp::parse(&text).map_err(|e| format!("parsing {}: {e}", path.display()))?;
+        lunalux_sdp::parse(&sdp.text).map_err(|e| format!("parsing {}: {e}", sdp.what))?;
+    // The parser has produced these since M1-03 and nothing has ever put
+    // one in front of a person (R-03): they are what explains a stream
+    // that "should work" and does not.
+    for warning in &outcome.warnings {
+        eprintln!("viewer-dev: {}: {warning}", sdp.what);
+    }
     ReceiverConfig::from_stream_description(&outcome.description)
-        .map_err(|e| format!("{}: {e}", path.display()))
+        .map_err(|e| format!("{}: {e}", sdp.what))
 }
 
 /// The stream that most of the capture's packets went to — the right guess
