@@ -108,11 +108,14 @@ discovered.
 
 So a stream can be given three ways, and they are equal citizens:
 
-| Where the SDP is | Bench | `probe live` / `viewer-dev` |
-|------------------|-------|------------------------------|
-| On your clipboard | paste it into the receiver panel | `--sdp -` (reads standard input) |
-| Saved on this machine | pick it from the list | `--stream <name>` |
-| A file on disk | name the path | `--sdp <path>` |
+| Where the SDP is | Bench | `probe live` | `viewer-dev` |
+|------------------|-------|--------------|--------------|
+| On your clipboard | paste it into the receiver panel | `probe live -` | `viewer-dev --sdp -` |
+| Saved on this machine | pick it from the list | `--stream <name>` | `--stream <name>` |
+| A file on disk | name the path | `probe live <path>` | `--sdp <path>` |
+
+(`-` means "read the SDP from standard input", so
+`pbpaste \| probe live -` joins whatever is on the clipboard.)
 
 Pasted text is parsed as you type and **what LunaLux understood is shown
 before anything is sent to a device**: the group and port a receiver would

@@ -3,6 +3,13 @@
 //! Goal doc: `../lunalux-meta/goals/lunalux-probe.md`. M1 scope was pcap
 //! input only; M2 (`probe live`) adds a real `lunalux-stream` receiver
 //! session, so Probe no longer needs a capture in hand to look at a stream.
+//!
+//! ```text
+//!   probe live stream.sdp          join the stream an SDP file describes
+//!   pbpaste | probe live -         ...one from the clipboard
+//!   probe live --stream "Cam 1"    ...one this machine has saved
+//!   probe live --list-streams      what this machine has saved
+//! ```
 
 mod analyze;
 mod cmd_dump;
