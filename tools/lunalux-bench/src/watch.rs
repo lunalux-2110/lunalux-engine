@@ -4,16 +4,18 @@
 //!
 //! The goal doc's whole reason for this feature is "a picture convinces
 //! everyone else" (M4-04 brief) — so the spawn/reap/snapshot plumbing sits
-//! behind [`ViewerLauncher`], the same seam `HttpTransport` gives the NMOS
-//! client (M2-08): the bench never touches `Command` directly, and the
-//! smoke test drives a fake launcher instead of opening a real GPU window.
+//! behind [`crate::launcher::ProcessLauncher`], the same seam
+//! `HttpTransport` gives the NMOS client (M2-08): the bench never touches
+//! `Command` directly, and the smoke test drives a fake launcher instead of
+//! opening a real GPU window. M4-11 generalised that launcher to run
+//! `lunalux-pattern` too, so this module now just builds `viewer-dev`'s own
+//! argument shape and hands it to the shared launcher.
 //!
 //! A **watch** here is one of two things: a standalone session started from
 //! the status panel's Watch button (this module owns the whole lifecycle),
-//! or a viewer opened *inside* a catalog run (`run.rs` calls
-//! [`ViewerLauncher::spawn`] directly and keeps the process for the run's
-//! duration). Both go through the same launcher and the same
-//! `--snapshot`/`--iface` argument shape.
+//! or a viewer opened *inside* a catalog run (`run.rs` spawns one directly
+//! and keeps the process for the run's duration). Both go through the same
+//! launcher and the same `--snapshot`/`--iface` argument shape.
 //!
 //! # One process, however many channels (M4-14)
 //!
@@ -28,27 +30,16 @@
 //! here is a *set* of channels, and adding or removing one restarts the
 //! single viewer with the new set.
 
-use std::io::BufRead;
 use std::path::PathBuf;
-use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use lunalux_nmos::{NmosClient, TcpTransport};
 
+use crate::launcher::{self, Binary, LaunchedProcess, ProcessLauncher, ProcessState};
 use crate::receiving::Receiving;
 use crate::results::ResultsStore;
-
-/// Where `cargo build --release -p lunalux-viewer-dev` puts the binary,
-/// relative to the workspace root the bench is started from — the same
-/// convention `scripts/bench-run.sh` uses for `lunalux-probe`.
-fn binary_path() -> PathBuf {
-    PathBuf::from(format!(
-        "target/release/viewer-dev{}",
-        std::env::consts::EXE_SUFFIX
-    ))
-}
 
 /// How long to let the viewer settle before it writes its one `--snapshot`.
 /// Left to `viewer-dev`'s own default (long enough for a picture and the
@@ -71,140 +62,41 @@ pub struct ViewerArgs {
     pub snapshot_path: PathBuf,
 }
 
-/// Whether a launched viewer is still up.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ProcessState {
-    Running,
-    Exited { code: Option<i32> },
-}
-
-/// A running (or just-exited) viewer process.
-pub trait ViewerProcess: Send {
-    /// Non-blocking: has it exited since the last call?
-    fn poll(&mut self) -> ProcessState;
-    /// Ask it to stop and wait for that to happen. Best effort — a viewer
-    /// that has already exited is not an error to kill again.
-    fn kill(&mut self);
-}
-
-/// Builds and spawns `viewer-dev`. Behind a trait so the smoke test can
-/// drive a fake one: this tool's tests run in CI, where there is neither a
-/// GPU adapter nor a display to open a window on.
-pub trait ViewerLauncher: Send + Sync {
-    /// Ensures the binary exists (building it on demand, reporting progress
-    /// through `on_progress`) and starts it against `args`.
-    fn spawn(
-        &self,
-        args: &ViewerArgs,
-        on_progress: &dyn Fn(String),
-    ) -> Result<Box<dyn ViewerProcess>, String>;
-}
-
-/// The real launcher: `cargo build` on demand, then a real child process.
-pub struct SystemViewerLauncher;
-
-impl ViewerLauncher for SystemViewerLauncher {
-    fn spawn(
-        &self,
-        args: &ViewerArgs,
-        on_progress: &dyn Fn(String),
-    ) -> Result<Box<dyn ViewerProcess>, String> {
-        let binary = ensure_binary(on_progress)?;
-        let mut command = Command::new(&binary);
-        for sdp in &args.sdp_paths {
-            command.arg("--sdp").arg(sdp);
+impl ViewerArgs {
+    /// `viewer-dev`'s command-line spelling of these args, for
+    /// [`crate::launcher::ProcessLauncher::spawn`].
+    fn to_args(&self) -> Vec<String> {
+        let mut args = Vec::with_capacity(self.sdp_paths.len() * 2 + 4);
+        for sdp in &self.sdp_paths {
+            args.push("--sdp".to_string());
+            args.push(sdp.display().to_string());
         }
-        command
-            .arg("--iface")
-            .arg(&args.iface)
-            .arg("--snapshot")
-            .arg(&args.snapshot_path);
+        args.push("--iface".to_string());
+        args.push(self.iface.clone());
+        args.push("--snapshot".to_string());
+        args.push(self.snapshot_path.display().to_string());
         if let Some(after) = SNAPSHOT_AFTER {
-            command
-                .arg("--snapshot-after")
-                .arg(after.as_secs_f64().to_string());
+            args.push("--snapshot-after".to_string());
+            args.push(after.as_secs_f64().to_string());
         }
-        let child = command
-            .spawn()
-            .map_err(|e| format!("could not start the viewer ({}): {e}", binary.display()))?;
-        Ok(Box::new(SystemViewerProcess { child }))
+        args
     }
 }
 
-/// Builds `viewer-dev` if the binary is not already there, streaming
-/// cargo's own progress lines through `on_progress` rather than leaving the
-/// operator looking at a dead button for however long the build takes
-/// (M4-04 brief: "with progress shown"). A concurrent build from another
-/// watch or run is not raced against here — cargo's own lock on `target/`
-/// serializes that.
-fn ensure_binary(on_progress: &dyn Fn(String)) -> Result<PathBuf, String> {
-    let path = binary_path();
-    if path.is_file() {
-        return Ok(path);
-    }
-    on_progress(
-        "The viewer has not been built yet — building it now \
-         (cargo build --release -p lunalux-viewer-dev). This can take a minute…"
-            .to_string(),
-    );
-    let mut child = Command::new("cargo")
-        .args(["build", "--release", "-p", "lunalux-viewer-dev"])
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| format!("could not run cargo to build the viewer: {e}"))?;
-
-    // cargo writes its own build progress to stderr; forwarding it is the
-    // whole of "with progress shown" — there is nothing more honest to say
-    // than what cargo itself is doing.
-    if let Some(stderr) = child.stderr.take() {
-        for line in std::io::BufReader::new(stderr)
-            .lines()
-            .map_while(Result::ok)
-        {
-            on_progress(line);
-        }
-    }
-    let status = child
-        .wait()
-        .map_err(|e| format!("cargo did not finish building the viewer: {e}"))?;
-    if !status.success() {
-        return Err(
-            "the viewer failed to build — run `cargo build --release -p lunalux-viewer-dev` \
-             by hand to see why."
-                .to_string(),
-        );
-    }
-    if !path.is_file() {
-        return Err(format!(
-            "the build finished, but {} still does not exist.",
-            path.display()
-        ));
-    }
-    Ok(path)
-}
-
-struct SystemViewerProcess {
-    child: Child,
-}
-
-impl ViewerProcess for SystemViewerProcess {
-    fn poll(&mut self) -> ProcessState {
-        match self.child.try_wait() {
-            Ok(Some(status)) => ProcessState::Exited {
-                code: status.code(),
-            },
-            Ok(None) => ProcessState::Running,
-            // Cannot even ask any more (e.g. already reaped) — treat it as
-            // gone rather than spin forever.
-            Err(_) => ProcessState::Exited { code: None },
-        }
-    }
-
-    fn kill(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-    }
+/// Builds and spawns `viewer-dev` through the shared [`ProcessLauncher`],
+/// streaming its build/run progress into `on_progress`. A viewer has
+/// nothing worth reading on stdout, so that side is quietly dropped.
+pub fn spawn_viewer(
+    procs: &dyn ProcessLauncher,
+    args: &ViewerArgs,
+    on_progress: impl Fn(String) + Send + Sync + 'static,
+) -> Result<Box<dyn LaunchedProcess>, String> {
+    procs.spawn(
+        Binary::Viewer,
+        &args.to_args(),
+        Arc::new(on_progress),
+        launcher::ignore(),
+    )
 }
 
 /// Where a standalone watch has got to.
@@ -378,7 +270,7 @@ pub fn stream_sdp_filename(channel: &str) -> String {
 /// (`crate::receiving`; M4-16, this call is what Watch used to be missing).
 pub fn spawn(
     device: NmosClient<TcpTransport>,
-    viewer: Arc<dyn ViewerLauncher>,
+    procs: Arc<dyn ProcessLauncher>,
     interface: String,
     results: ResultsStore,
     receiving: Receiving,
@@ -394,7 +286,7 @@ pub fn spawn(
         .spawn(move || {
             run(
                 &device,
-                viewer.as_ref(),
+                procs.as_ref(),
                 &interface,
                 &results,
                 &receiving,
@@ -408,7 +300,7 @@ pub fn spawn(
 
 fn run(
     device: &NmosClient<TcpTransport>,
-    viewer: &dyn ViewerLauncher,
+    procs: &dyn ProcessLauncher,
     interface: &str,
     results: &ResultsStore,
     receiving: &Receiving,
@@ -471,7 +363,7 @@ fn run(
     // window closed on its own.
     let _receiving = receiving.begin();
     let progress_handle = Arc::clone(handle);
-    let mut process = match viewer.spawn(&args, &|line| {
+    let mut process = match spawn_viewer(procs, &args, move |line| {
         progress_handle.update(|s| s.message = line);
     }) {
         Ok(p) => p,
@@ -599,7 +491,7 @@ mod tests {
         exit_code: Option<i32>,
     }
 
-    impl ViewerProcess for FakeProcess {
+    impl LaunchedProcess for FakeProcess {
         fn poll(&mut self) -> ProcessState {
             if self.exited {
                 ProcessState::Exited {
@@ -614,21 +506,35 @@ mod tests {
         }
     }
 
-    impl ViewerLauncher for FakeLauncher {
+    impl ProcessLauncher for FakeLauncher {
         fn spawn(
             &self,
-            args: &ViewerArgs,
-            _on_progress: &dyn Fn(String),
-        ) -> Result<Box<dyn ViewerProcess>, String> {
+            binary: Binary,
+            args: &[String],
+            _on_stderr: launcher::LineSink,
+            _on_stdout: launcher::LineSink,
+        ) -> Result<Box<dyn LaunchedProcess>, String> {
+            assert_eq!(binary, Binary::Viewer);
             self.spawned.fetch_add(1, Ordering::Relaxed);
             if self.writes_snapshot {
-                let _ = std::fs::write(&args.snapshot_path, b"not really a png, just a marker");
+                let snapshot = arg_value(args, "--snapshot").expect("no --snapshot in the args");
+                let _ = std::fs::write(snapshot, b"not really a png, just a marker");
             }
             Ok(Box::new(FakeProcess {
                 exited: self.exit_code.is_some(),
                 exit_code: self.exit_code,
             }))
         }
+    }
+
+    /// The value following `flag` in an argument list — how a fake launcher
+    /// reads back what it was actually told, the same shape a real one's
+    /// `Command` would have received.
+    fn arg_value<'a>(args: &'a [String], flag: &str) -> Option<&'a str> {
+        args.iter()
+            .position(|a| a == flag)
+            .and_then(|i| args.get(i + 1))
+            .map(String::as_str)
     }
 
     #[test]
@@ -663,7 +569,7 @@ mod tests {
             iface: "en5".into(),
             snapshot_path: dir.join("snapshot.png"),
         };
-        let mut process = launcher.spawn(&args, &|_| {}).unwrap();
+        let mut process = spawn_viewer(&launcher, &args, |_| {}).unwrap();
         assert_eq!(process.poll(), ProcessState::Exited { code: Some(1) });
         assert_eq!(launcher.spawned.load(Ordering::Relaxed), 1);
     }
@@ -688,7 +594,7 @@ mod tests {
             iface: "en5".into(),
             snapshot_path: dir.join("snapshot.png"),
         };
-        let _process = launcher.spawn(&args, &|_| {}).unwrap();
+        let _process = spawn_viewer(&launcher, &args, |_| {}).unwrap();
         assert_eq!(spawned.load(Ordering::Relaxed), 1);
         assert_eq!(args.sdp_paths.len(), 3);
     }

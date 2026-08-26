@@ -1,0 +1,741 @@
+//! Demo mode: a continuous `lunalux-pattern` sender, started from the
+//! browser, patched onto the box's receiver, and torn down the same way —
+//! the sending half of the loop the bench used to leave to a terminal.
+//!
+//! Two complaints drove this (owner, 2026-08-24): sending from this Mac
+//! to the Blackmagic never worked from the web page alone, and a pattern
+//! started with `--duration` (the flag every example command in this
+//! project's own docs shows) stopped on its own during a demo. Both come
+//! from the same gap — the bench could point the box at a stream but could
+//! not start one — so this does what an operator used to type by hand:
+//!
+//! 1. start `lunalux-pattern` **with no `--duration`** — continuous by
+//!    construction, never a time limit this module has to remember to
+//!    lift;
+//! 2. wait until the stream is actually on the wire ([`arrival::sample`],
+//!    the same check `run.rs` gates a measurement on);
+//! 3. patch the box's receiver onto it and say what the box resolved to.
+//!
+//! Stop reverses that order — disconnect the receiver, then stop the
+//! sender — and a sender that dies on its own gets the same disconnect, so
+//! the box is never left locked to a group nothing is feeding any more
+//! (the exact failure mode that prompted this brief).
+
+use std::net::{Ipv4Addr, SocketAddrV4};
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use lunalux_config::MulticastRange;
+use lunalux_nmos::{NmosClient, StreamSource, TcpTransport};
+
+use crate::arrival;
+use crate::launcher::{Binary, LaunchedProcess, ProcessLauncher, ProcessState};
+use crate::receiving::{Receiving, ReceivingGuard};
+use crate::results::ResultsStore;
+use crate::watch::{self, ViewerArgs};
+
+/// How long a single arrival sample listens for. Longer than the status
+/// panel's recurring one — this gates whether a patch is attempted at all,
+/// the same tradeoff `run.rs`'s own `ARRIVAL_SAMPLE` makes.
+const ARRIVAL_SAMPLE: Duration = Duration::from_secs(1);
+
+/// How many samples to try before giving up on the sender ever reaching
+/// the wire. `lunalux-pattern` starts sending within its first frame
+/// period once its socket and pacer are up, so this is patience for a
+/// fresh `cargo build`'s process startup, not for the stream itself.
+const ARRIVAL_ATTEMPTS: u32 = 8;
+
+/// How often the demo's own loop checks on the sender (and, if open, the
+/// viewer) once live.
+const POLL_INTERVAL: Duration = Duration::from_millis(400);
+
+/// The pattern an operator picked, and what it needs to be generated.
+#[derive(Debug, Clone)]
+pub enum PatternRequest {
+    Bars {
+        level: u8,
+    },
+    Solid {
+        color: String,
+    },
+    Gradient,
+    /// A static PNG this machine can read; `lunalux-pattern` takes its
+    /// geometry from the file itself, so a demo request for this pattern
+    /// carries no width/height of its own.
+    Image {
+        path: String,
+    },
+}
+
+impl PatternRequest {
+    /// One phrase naming the pattern, for the state a browser polls.
+    fn describe(&self, width: u32, height: u32, rate: u32) -> String {
+        match self {
+            PatternRequest::Bars { level } => {
+                format!("{level}% colour bars, {width}x{height}@{rate}")
+            }
+            PatternRequest::Solid { color } => format!("solid {color}, {width}x{height}@{rate}"),
+            PatternRequest::Gradient => format!("gradient, {width}x{height}@{rate}"),
+            PatternRequest::Image { path } => format!("{path}, at its own size, @{rate}"),
+        }
+    }
+}
+
+/// What the Demo panel asked for.
+#[derive(Debug, Clone)]
+pub struct DemoRequest {
+    pub pattern: PatternRequest,
+    pub width: u32,
+    pub height: u32,
+    pub rate: u32,
+    pub moving: bool,
+    /// Which of the settings file's configured send groups to use — an
+    /// index into `send.groups`, the same range the Settings panel shows
+    /// as "Multicast groups we send on".
+    pub group_index: u32,
+    /// The box's receiver to patch, e.g. `"SDI 1"` — freeform, the same
+    /// way "Point a receiver at a stream" already takes it, because the
+    /// bench has no list of the box's receivers to offer as a picker (only
+    /// its senders, which `status.channels` already shows).
+    pub channel: String,
+    /// Also open a viewer window on this Mac, on the same stream — the
+    /// full loop the brief calls "the demo worth showing someone".
+    pub watch: bool,
+}
+
+/// Where a demo session has got to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DemoPhase {
+    /// Starting the sender, waiting for the wire, or patching the box.
+    Starting,
+    /// Sending continuously, and the box is patched onto it.
+    Live,
+    /// The operator pressed Stop.
+    Stopped,
+    /// Could not start, or the sender stopped on its own.
+    Failed,
+}
+
+impl DemoPhase {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            DemoPhase::Starting => "starting",
+            DemoPhase::Live => "live",
+            DemoPhase::Stopped => "stopped",
+            DemoPhase::Failed => "failed",
+        }
+    }
+
+    pub fn is_finished(&self) -> bool {
+        matches!(self, DemoPhase::Stopped | DemoPhase::Failed)
+    }
+}
+
+/// The sender's own counters, read back from `lunalux-pattern --json`'s
+/// stats lines on its stdout — the numbers `SenderStatsSnapshot` already
+/// has, not re-measured here.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct DemoStats {
+    pub elapsed_s: f64,
+    pub frames_sent: u64,
+    pub frames_dropped: u64,
+    pub slots_skipped: u64,
+    pub packets_queued: u64,
+    pub payload_bytes: u64,
+    pub tx_packets: u64,
+    pub tx_drops: u64,
+    pub tx_packets_late: u64,
+    pub rtcp_reports: u64,
+    pub rtcp_dropped: u64,
+    pub unexplained_drops: bool,
+}
+
+/// Everything the UI shows about the one Demo session there can be.
+#[derive(Debug, Clone)]
+pub struct DemoState {
+    pub phase: DemoPhase,
+    /// What is happening, or what went wrong — one sentence.
+    pub message: String,
+    /// What to do about it, when there is something to do.
+    pub advice: Option<String>,
+    pub started_unix_ms: u64,
+    pub pattern: String,
+    pub channel: String,
+    /// `address:port` this session is sending to.
+    pub destination: String,
+    /// What the box's `active` document said once patched.
+    pub resolved: Option<String>,
+    pub watch: bool,
+    pub stats: Option<DemoStats>,
+    pub log: Vec<String>,
+}
+
+impl DemoState {
+    fn starting(request: &DemoRequest) -> Self {
+        Self {
+            phase: DemoPhase::Starting,
+            message: "Starting lunalux-pattern…".to_string(),
+            advice: None,
+            started_unix_ms: crate::clock::unix_ms(),
+            pattern: request
+                .pattern
+                .describe(request.width, request.height, request.rate),
+            channel: request.channel.clone(),
+            destination: String::new(),
+            resolved: None,
+            watch: request.watch,
+            stats: None,
+            log: Vec::new(),
+        }
+    }
+}
+
+/// A demo in flight: shared state plus the flag the UI can set.
+pub struct DemoHandle {
+    state: Mutex<DemoState>,
+    stop: AtomicBool,
+}
+
+impl DemoHandle {
+    pub fn snapshot(&self) -> DemoState {
+        self.state.lock().unwrap().clone()
+    }
+
+    pub fn stop(&self) {
+        self.stop.store(true, Ordering::Relaxed);
+    }
+
+    pub fn is_finished(&self) -> bool {
+        self.state.lock().unwrap().phase.is_finished()
+    }
+
+    fn stopping(&self) -> bool {
+        self.stop.load(Ordering::Relaxed)
+    }
+
+    fn update(&self, edit: impl FnOnce(&mut DemoState)) {
+        edit(&mut self.state.lock().unwrap());
+    }
+
+    fn log(&self, line: impl Into<String>) {
+        let line = line.into();
+        self.update(|s| s.log.push(line));
+    }
+}
+
+/// What a demo needs from the rest of the tool.
+pub struct DemoContext {
+    pub device: NmosClient<TcpTransport>,
+    pub interface: String,
+    pub interface_address: Option<Ipv4Addr>,
+    pub results: ResultsStore,
+    pub receiving: Receiving,
+    pub launcher: Arc<dyn ProcessLauncher>,
+    /// The groups this machine is configured to send on — the choices a
+    /// `group_index` picks from.
+    pub send_groups: MulticastRange,
+}
+
+/// Starts a demo on its own thread and hands back its handle.
+pub fn spawn(context: DemoContext, request: DemoRequest) -> Arc<DemoHandle> {
+    let handle = Arc::new(DemoHandle {
+        state: Mutex::new(DemoState::starting(&request)),
+        stop: AtomicBool::new(false),
+    });
+    let thread_handle = Arc::clone(&handle);
+    std::thread::Builder::new()
+        .name("bench-demo".into())
+        .spawn(move || run(&context, &request, &thread_handle))
+        .expect("a thread for the demo");
+    handle
+}
+
+fn run(context: &DemoContext, request: &DemoRequest, handle: &Arc<DemoHandle>) {
+    let Some(destination) = context.send_groups.socket(request.group_index) else {
+        return fail(
+            handle,
+            &format!(
+                "there is no group {} configured to send on",
+                request.group_index + 1
+            ),
+            "Pick a different destination group, or add more groups to \"Multicast groups we \
+             send on\" in Settings.",
+        );
+    };
+    handle.update(|s| s.destination = destination.to_string());
+
+    let folder = match context.results.create_run() {
+        Ok(f) => f,
+        Err(e) => {
+            return fail(
+                handle,
+                "this demo could not be saved",
+                &format!(
+                    "check that {} exists and can be written to: {e}",
+                    context.results.root().display()
+                ),
+            )
+        }
+    };
+    if handle.stopping() {
+        return stopped(handle);
+    }
+
+    let sdp_path = folder.path.join("pattern.sdp");
+    let args = pattern_args(request, destination, &sdp_path, &context.interface);
+
+    let stats_handle = Arc::clone(handle);
+    let on_stdout = Arc::new(move |line: String| {
+        if let Some(stats) = parse_stats(&line) {
+            stats_handle.update(|s| s.stats = Some(stats));
+        }
+    });
+    let stderr_handle = Arc::clone(handle);
+    let on_stderr = Arc::new(move |line: String| stderr_handle.log(format!("pattern: {line}")));
+
+    let mut process =
+        match context
+            .launcher
+            .spawn(Binary::Pattern, &args, on_stderr, on_stdout)
+        {
+            Ok(p) => p,
+            Err(message) => return fail(
+                handle,
+                &message,
+                "run `cargo build --release -p lunalux-pattern` by hand to see why, or check the \
+                 log below for what it already said.",
+            ),
+        };
+    handle.log("Started lunalux-pattern — sending continuously.".to_string());
+
+    if !wait_for_arrival(context, handle, destination, process.as_mut()) {
+        process.kill();
+        return;
+    }
+
+    let sdp_text = match std::fs::read_to_string(&sdp_path) {
+        Ok(text) => text,
+        Err(e) => {
+            process.kill();
+            return fail(
+                handle,
+                &format!("lunalux-pattern did not leave an SDP file behind: {e}"),
+                "Check the log below for what it said on its own.",
+            );
+        }
+    };
+
+    let receiver = match context.device.find_video_receiver(&request.channel) {
+        Ok(r) => r,
+        Err(e) => {
+            process.kill();
+            return fail(handle, &e.to_string(), &e.what_to_do());
+        }
+    };
+    if let Err(e) = context
+        .device
+        .patch_receiver(&receiver, StreamSource::Sdp(&sdp_text), true)
+    {
+        process.kill();
+        return fail(handle, &e.to_string(), &e.what_to_do());
+    }
+    std::thread::sleep(Duration::from_millis(400));
+    let resolved = confirm_patch(&context.device, &request.channel, &receiver);
+    handle.log(resolved.clone());
+    handle.update(|s| {
+        s.phase = DemoPhase::Live;
+        s.message = resolved.clone();
+        s.resolved = Some(resolved);
+    });
+
+    let mut viewer: Option<Box<dyn LaunchedProcess>> = None;
+    let mut receiving_guard: Option<ReceivingGuard> = None;
+    if request.watch {
+        receiving_guard = Some(context.receiving.begin());
+        let viewer_args = ViewerArgs {
+            sdp_paths: vec![sdp_path.clone()],
+            iface: context.interface.clone(),
+            snapshot_path: folder.path.join("snapshot.png"),
+        };
+        let progress_handle = Arc::clone(handle);
+        match watch::spawn_viewer(context.launcher.as_ref(), &viewer_args, move |line| {
+            progress_handle.log(format!("viewer: {line}"));
+        }) {
+            Ok(p) => {
+                handle.log("Opened a viewer window on the pattern stream.".to_string());
+                viewer = Some(p);
+            }
+            Err(message) => {
+                handle.log(format!(
+                    "Could not open a viewer window: {message} — sending anyway."
+                ));
+            }
+        }
+    }
+
+    loop {
+        if handle.stopping() {
+            handle.log(format!("Disconnecting {}…", request.channel));
+            let outcome = disconnect(&context.device, &request.channel);
+            handle.log(outcome);
+            handle.log("Stopping lunalux-pattern…".to_string());
+            process.kill();
+            if let Some(mut v) = viewer.take() {
+                v.kill();
+            }
+            drop(receiving_guard.take());
+            return stopped(handle);
+        }
+        if let ProcessState::Exited { code } = process.poll() {
+            // The sender is gone but the box may still be patched onto its
+            // now-dead group — exactly the silent gap this brief exists to
+            // close, so this disconnects it rather than leaving the box
+            // locked to nothing.
+            let outcome = disconnect(&context.device, &request.channel);
+            handle.log(outcome);
+            if let Some(mut v) = viewer.take() {
+                v.kill();
+            }
+            drop(receiving_guard.take());
+            return fail(
+                handle,
+                &format!(
+                    "lunalux-pattern stopped sending on its own ({})",
+                    exit_description(code)
+                ),
+                "Check the log below for why, and press Start again.",
+            );
+        }
+        if let Some(v) = viewer.as_mut() {
+            if let ProcessState::Exited { code } = v.poll() {
+                handle.log(format!(
+                    "The viewer window closed on its own ({}) — still sending.",
+                    exit_description(code)
+                ));
+                viewer = None;
+                drop(receiving_guard.take());
+            }
+        }
+        std::thread::sleep(POLL_INTERVAL);
+    }
+}
+
+/// Waits until `destination` is actually carrying video, polling the
+/// sender process meanwhile so a build that starts and immediately exits
+/// is reported as that rather than as a timeout.
+fn wait_for_arrival(
+    context: &DemoContext,
+    handle: &Arc<DemoHandle>,
+    destination: SocketAddrV4,
+    process: &mut dyn LaunchedProcess,
+) -> bool {
+    handle.update(|s| {
+        s.message = format!("Checking that video is arriving on {destination}…");
+    });
+    let Some(local) = context.interface_address else {
+        fail(
+            handle,
+            &format!(
+                "this machine has no network address on {}",
+                context.interface
+            ),
+            "Plug the bench network cable in, or choose the right interface in Settings.",
+        );
+        return false;
+    };
+
+    for _ in 0..ARRIVAL_ATTEMPTS {
+        if handle.stopping() {
+            stopped(handle);
+            return false;
+        }
+        if let ProcessState::Exited { code } = process.poll() {
+            fail(
+                handle,
+                &format!(
+                    "lunalux-pattern stopped on its own before any video arrived ({})",
+                    exit_description(code)
+                ),
+                "Check the log below for what it said.",
+            );
+            return false;
+        }
+        match arrival::sample(*destination.ip(), destination.port(), local, ARRIVAL_SAMPLE) {
+            Ok(sample) if sample.is_arriving() => {
+                handle.log(format!(
+                    "Video is arriving on {destination} ({} packets a second while sampling).",
+                    sample.packets_per_second
+                ));
+                return true;
+            }
+            Ok(_) => {}
+            Err(e) => {
+                fail(
+                    handle,
+                    &format!("could not check whether video is arriving: {e}"),
+                    "Check that nothing else is already using that port, and that the bench \
+                     interface is the right one.",
+                );
+                return false;
+            }
+        }
+    }
+    fail(
+        handle,
+        &format!("no video ever arrived on {destination}"),
+        "lunalux-pattern started but nothing showed up on the wire — check the log below for \
+         what it said, and that the destination group and interface are right.",
+    );
+    false
+}
+
+/// What to tell the operator once a patch has actually been sent — the box's
+/// own `active` document, read back, the same honesty
+/// `App::patch_receiver` gives the manual panel.
+fn confirm_patch(
+    device: &NmosClient<TcpTransport>,
+    channel: &str,
+    receiver: &lunalux_nmos::Receiver,
+) -> String {
+    match device.receiver_active(receiver) {
+        Ok(state) if state.enabled => match state.listening_to {
+            Some(dest) => format!("{channel} is now receiving {dest}."),
+            None => format!(
+                "{channel} was patched, but the device has not resolved a destination for it \
+                 yet — check the box directly."
+            ),
+        },
+        Ok(_) => format!(
+            "{channel} was patched, but the device reports it is not receiving — check the box \
+             directly."
+        ),
+        Err(e) => format!(
+            "{channel} was patched, but that could not be confirmed: {} {}",
+            e,
+            e.what_to_do()
+        ),
+    }
+}
+
+/// Switches a receiver off and says what the box now reports — the same
+/// shape `App::disconnect_receiver` gives the manual panel, as a free
+/// function here because a demo tears itself down from its own thread, not
+/// from an `App` method call.
+fn disconnect(device: &NmosClient<TcpTransport>, channel: &str) -> String {
+    let receiver = match device.find_video_receiver(channel) {
+        Ok(r) => r,
+        Err(e) => {
+            return format!(
+                "{channel} could not be found to disconnect: {} {}",
+                e,
+                e.what_to_do()
+            )
+        }
+    };
+    if let Err(e) = device.disconnect_receiver(&receiver) {
+        return format!(
+            "{channel} could not be disconnected: {} {}",
+            e,
+            e.what_to_do()
+        );
+    }
+    std::thread::sleep(Duration::from_millis(400));
+    match device.receiver_active(&receiver) {
+        Ok(state) if !state.enabled => format!("{channel} disconnected."),
+        Ok(_) => format!(
+            "{channel} was told to disconnect, but the device still reports it as receiving — \
+             check the box directly."
+        ),
+        Err(e) => format!(
+            "{channel} was told to disconnect, but that could not be confirmed: {} {}",
+            e,
+            e.what_to_do()
+        ),
+    }
+}
+
+/// `lunalux-pattern`'s command-line spelling of `request`, sending to
+/// `destination` with its SDP written to `sdp_path` — deliberately with no
+/// `--duration`, so the process this starts runs until it is killed.
+fn pattern_args(
+    request: &DemoRequest,
+    destination: SocketAddrV4,
+    sdp_path: &Path,
+    iface: &str,
+) -> Vec<String> {
+    let mut args = Vec::new();
+    match &request.pattern {
+        PatternRequest::Bars { level } => {
+            args.push("bars".to_string());
+            args.push("--level".to_string());
+            args.push(level.to_string());
+        }
+        PatternRequest::Solid { color } => {
+            args.push("solid".to_string());
+            args.push("--color".to_string());
+            args.push(color.clone());
+        }
+        PatternRequest::Gradient => args.push("gradient".to_string()),
+        PatternRequest::Image { path } => {
+            args.push("image".to_string());
+            args.push(path.clone());
+        }
+    }
+    if !matches!(request.pattern, PatternRequest::Image { .. }) {
+        args.push("--size".to_string());
+        args.push(format!("{}x{}", request.width, request.height));
+    }
+    args.push("--rate".to_string());
+    args.push(request.rate.to_string());
+    args.push("--dest".to_string());
+    args.push(destination.to_string());
+    args.push("--sdp-out".to_string());
+    args.push(sdp_path.display().to_string());
+    args.push("--iface".to_string());
+    args.push(iface.to_string());
+    args.push("--json".to_string());
+    if request.moving {
+        args.push("--moving".to_string());
+    }
+    args
+}
+
+/// One `--json` stats line from `lunalux-pattern`, or `None` for a line
+/// that is not one (its one startup line goes to stderr, never here, but a
+/// future warning on stdout should not be mistaken for stats and shown as
+/// zeroes).
+fn parse_stats(line: &str) -> Option<DemoStats> {
+    let value: serde_json::Value = serde_json::from_str(line).ok()?;
+    Some(DemoStats {
+        elapsed_s: value.get("elapsed_s")?.as_f64()?,
+        frames_sent: value.get("frames_sent")?.as_u64()?,
+        frames_dropped: value.get("frames_dropped")?.as_u64()?,
+        slots_skipped: value.get("slots_skipped")?.as_u64()?,
+        packets_queued: value.get("packets_queued")?.as_u64()?,
+        payload_bytes: value.get("payload_bytes")?.as_u64()?,
+        tx_packets: value.get("tx_packets")?.as_u64()?,
+        tx_drops: value.get("tx_drops")?.as_u64()?,
+        tx_packets_late: value.get("tx_packets_late")?.as_u64()?,
+        rtcp_reports: value.get("rtcp_reports")?.as_u64()?,
+        rtcp_dropped: value.get("rtcp_dropped")?.as_u64()?,
+        unexplained_drops: value
+            .get("unexplained_drops")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false),
+    })
+}
+
+fn exit_description(code: Option<i32>) -> String {
+    match code {
+        Some(code) => format!("exit code {code}"),
+        None => "no exit code".to_string(),
+    }
+}
+
+fn fail(handle: &Arc<DemoHandle>, problem: &str, advice: &str) {
+    handle.update(|s| {
+        s.phase = DemoPhase::Failed;
+        s.message = capitalize(problem);
+        s.advice = Some(advice.to_string());
+    });
+}
+
+fn stopped(handle: &Arc<DemoHandle>) {
+    handle.update(|s| {
+        s.phase = DemoPhase::Stopped;
+        s.message = "Stopped.".to_string();
+        s.advice = None;
+    });
+}
+
+fn capitalize(text: &str) -> String {
+    let mut chars = text.chars();
+    match chars.next() {
+        Some(first) => {
+            let rest: String = chars.collect();
+            let mut out = first.to_uppercase().to_string();
+            out.push_str(&rest);
+            if !out.ends_with('.') {
+                out.push('.');
+            }
+            out
+        }
+        None => String::new(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pattern_args_never_carry_a_duration_flag() {
+        let request = DemoRequest {
+            pattern: PatternRequest::Bars { level: 100 },
+            width: 1920,
+            height: 1080,
+            rate: 60,
+            moving: true,
+            group_index: 0,
+            channel: "SDI 1".into(),
+            watch: false,
+        };
+        let dest: SocketAddrV4 = "239.20.20.1:6000".parse().unwrap();
+        let args = pattern_args(&request, dest, Path::new("/tmp/pattern.sdp"), "en5");
+        assert!(
+            !args.iter().any(|a| a == "--duration"),
+            "a demo sender must run until killed: {args:?}"
+        );
+        assert_eq!(args[0], "bars");
+        assert!(args.contains(&"--moving".to_string()));
+        assert!(args.contains(&"1920x1080".to_string()));
+        assert!(args.contains(&"239.20.20.1:6000".to_string()));
+    }
+
+    #[test]
+    fn an_image_pattern_carries_no_size_flag() {
+        let request = DemoRequest {
+            pattern: PatternRequest::Image {
+                path: "/tmp/test.png".into(),
+            },
+            width: 0,
+            height: 0,
+            rate: 30,
+            moving: false,
+            group_index: 0,
+            channel: "SDI 1".into(),
+            watch: false,
+        };
+        let dest: SocketAddrV4 = "239.20.20.1:6000".parse().unwrap();
+        let args = pattern_args(&request, dest, Path::new("/tmp/pattern.sdp"), "en5");
+        assert_eq!(args[0], "image");
+        assert_eq!(args[1], "/tmp/test.png");
+        assert!(!args.contains(&"--size".to_string()));
+    }
+
+    #[test]
+    fn a_json_stats_line_reads_back_the_fields_lunalux_pattern_writes() {
+        let line = r#"{"elapsed_s":5.2,"name":"lunalux-pattern","frames_sent":300,
+            "frames_dropped":0,"slots_skipped":0,"packets_queued":90000,"payload_bytes":123456,
+            "tx_packets":90001,"tx_drops":0,"tx_packets_late":2,"rtcp_reports":5,
+            "rtcp_dropped":0,"unexplained_drops":false}"#;
+        let stats = parse_stats(line).expect("a well-formed stats line must parse");
+        assert_eq!(stats.frames_sent, 300);
+        assert_eq!(stats.tx_packets_late, 2);
+        assert!(!stats.unexplained_drops);
+    }
+
+    #[test]
+    fn a_line_that_is_not_stats_is_not_mistaken_for_zeroes() {
+        assert!(parse_stats("pattern: sending 1920x1080@60 to 239.20.20.1:6000").is_none());
+        assert!(parse_stats("").is_none());
+    }
+
+    #[test]
+    fn messages_from_errors_are_sentences() {
+        assert_eq!(capitalize("no such receiver"), "No such receiver.");
+        assert_eq!(capitalize("already a sentence."), "Already a sentence.");
+    }
+}

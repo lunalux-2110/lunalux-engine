@@ -1,0 +1,610 @@
+//! Demo mode end to end, headless (M4-11): a continuous `lunalux-pattern`
+//! sender started from the browser, patched onto the box's receiver, and
+//! torn down — over the same HTTP API the page uses, driven through a fake
+//! [`lunalux_bench::launcher::ProcessLauncher`] instead of a real sender
+//! process, the same seam `tests/watch_smoke.rs` drives for the viewer.
+//!
+//! The scenarios here are the failure-honesty list the brief asks for
+//! (pattern binary missing, nothing arriving, the box refusing the patch —
+//! covered already by `tests/receiver_patch.rs`'s device fixture — and the
+//! sender dying on its own) plus the happy path: start, go live with the
+//! sender's own counters showing, and stop cleanly.
+
+use std::io::{Read, Write};
+use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream, UdpSocket};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use serde_json::Value;
+
+use lunalux_bench::launcher::{Binary, LaunchedProcess, LineSink, ProcessLauncher, ProcessState};
+
+const RECEIVER_ID: &str = "77777777-6666-5555-4444-333333333333";
+
+fn free_port() -> u16 {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.local_addr().unwrap().port()
+}
+
+fn temp_dir(name: &str) -> std::path::PathBuf {
+    let dir = std::env::temp_dir().join(format!(
+        "lunalux-bench-demo-smoke-{name}-{}-{:?}",
+        std::process::id(),
+        std::thread::current().id()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+// --------------------------------------------------------------- the device
+// The same shape `tests/receiver_patch.rs` uses — kept as its own copy here
+// rather than shared, the convention this project's other smoke tests
+// already follow.
+
+#[derive(Default)]
+struct ReceiverState {
+    enabled: bool,
+    destination: Option<(String, u16)>,
+}
+
+struct ReceiverDevice {
+    port: u16,
+    listener: Arc<TcpListener>,
+    running: Arc<AtomicBool>,
+    state: Arc<Mutex<ReceiverState>>,
+}
+
+impl ReceiverDevice {
+    fn start() -> Self {
+        let listener = Arc::new(TcpListener::bind("127.0.0.1:0").unwrap());
+        let port = listener.local_addr().unwrap().port();
+        let running = Arc::new(AtomicBool::new(true));
+        let state = Arc::new(Mutex::new(ReceiverState::default()));
+        let thread_listener = Arc::clone(&listener);
+        let thread_running = Arc::clone(&running);
+        let thread_state = Arc::clone(&state);
+        std::thread::spawn(move || {
+            for stream in thread_listener.incoming() {
+                if !thread_running.load(Ordering::Relaxed) {
+                    return;
+                }
+                let Ok(mut stream) = stream else { continue };
+                let mut buf = [0u8; 8192];
+                let Ok(n) = stream.read(&mut buf) else {
+                    continue;
+                };
+                let request = String::from_utf8_lossy(&buf[..n]).into_owned();
+                let mut lines = request.split("\r\n");
+                let first_line = lines.next().unwrap_or_default().to_string();
+                let mut parts = first_line.split_whitespace();
+                let method = parts.next().unwrap_or_default().to_string();
+                let path = parts.next().unwrap_or("/").to_string();
+                let body = request.split("\r\n\r\n").nth(1).unwrap_or_default();
+                let (kind, response_body) = answer(&method, &path, body, &thread_state);
+                let _ = stream.write_all(
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: {kind}\r\nContent-Length: {}\r\n\
+                         Connection: close\r\n\r\n{response_body}",
+                        response_body.len()
+                    )
+                    .as_bytes(),
+                );
+            }
+        });
+        Self {
+            port,
+            listener,
+            running,
+            state,
+        }
+    }
+
+    fn stop(&self) {
+        self.running.store(false, Ordering::Relaxed);
+        let _ = TcpStream::connect(self.listener.local_addr().unwrap());
+    }
+}
+
+fn answer(
+    method: &str,
+    path: &str,
+    body: &str,
+    state: &Arc<Mutex<ReceiverState>>,
+) -> (&'static str, String) {
+    if path.ends_with("/receivers") {
+        return (
+            "application/json",
+            format!(r#"[{{"id":"{RECEIVER_ID}","description":"SDI 1","label":"SDI 1"}}]"#),
+        );
+    }
+    if method == "PATCH" && path.contains("/receivers/") && path.ends_with("/staged") {
+        let parsed: Value = serde_json::from_str(body).unwrap_or(Value::Null);
+        let mut guard = state.lock().unwrap();
+        if let Some(enable) = parsed.get("master_enable").and_then(Value::as_bool) {
+            guard.enabled = enable;
+        }
+        if let Some(sdp) = parsed
+            .get("transport_file")
+            .and_then(|t| t.get("data"))
+            .and_then(Value::as_str)
+        {
+            if let Ok(outcome) = lunalux_sdp::parse(sdp) {
+                if let Some(dest) = lunalux_nmos::StreamFormat::from_sdp(sdp, &outcome.description)
+                    .and_then(|f| f.destination)
+                {
+                    guard.destination = Some((dest.ip, dest.port));
+                }
+            }
+        }
+        return ("application/json", "{}".to_string());
+    }
+    if method == "PATCH" && path.contains("/receivers/") && path.ends_with("/active") {
+        // Only ever used here to disconnect (master_enable: false), the
+        // same route `App::disconnect_receiver` PATCHes directly.
+        let parsed: Value = serde_json::from_str(body).unwrap_or(Value::Null);
+        if let Some(enable) = parsed.get("master_enable").and_then(Value::as_bool) {
+            state.lock().unwrap().enabled = enable;
+        }
+        return ("application/json", "{}".to_string());
+    }
+    if path.contains("/receivers/") && (path.ends_with("/active") || path.ends_with("/staged")) {
+        let guard = state.lock().unwrap();
+        let (ip, port) = guard
+            .destination
+            .clone()
+            .map(|(ip, port)| (ip, port.to_string()))
+            .unwrap_or_else(|| ("null".to_string(), "\"auto\"".to_string()));
+        let ip_json = if ip == "null" {
+            "null".to_string()
+        } else {
+            format!("\"{ip}\"")
+        };
+        return (
+            "application/json",
+            format!(
+                r#"{{"master_enable":{},"transport_params":[
+                    {{"multicast_ip":{ip_json},"destination_port":{port}}}]}}"#,
+                guard.enabled
+            ),
+        );
+    }
+    ("application/json", "{}".to_string())
+}
+
+fn sdp_for(ip: &str, port: u16) -> String {
+    format!(
+        "v=0\r\no=- 1 1 IN IP4 {ip}\r\ns=lunalux-pattern\r\nt=0 0\r\n\
+         m=video {port} RTP/AVP 96\r\nc=IN IP4 {ip}\r\n\
+         a=rtpmap:96 raw/90000\r\n\
+         a=fmtp:96 sampling=YCbCr-4:2:2; depth=10; width=320; height=64; \
+         exactframerate=60; colorimetry=BT709; PM=2110GPM; SSN=ST2110-20:2017; \
+         TP=2110TPN;\r\na=mediaclk:direct=0\r\n"
+    )
+}
+
+// -------------------------------------------------------------- the launcher
+
+/// Stands in for `lunalux-pattern`: writes the SDP `--sdp-out` names,
+/// optionally sends real UDP datagrams to `--dest` (so `arrival::sample`
+/// finds something), optionally emits `--json`-shaped stats lines, and
+/// optionally "crashes" on its own after a delay — everything a fake needs
+/// to drive every path `demo.rs`'s `run()` takes without a real sender.
+struct FakeLauncher {
+    fails_to_build: Option<String>,
+    sends_packets: bool,
+    dies_after: Option<Duration>,
+    spawned: Arc<AtomicUsize>,
+}
+
+struct FakeProcess {
+    sending: Arc<AtomicBool>,
+    exited: Arc<AtomicBool>,
+    exit_code: Arc<Mutex<Option<i32>>>,
+}
+
+impl LaunchedProcess for FakeProcess {
+    fn poll(&mut self) -> ProcessState {
+        if self.exited.load(Ordering::Relaxed) {
+            ProcessState::Exited {
+                code: *self.exit_code.lock().unwrap(),
+            }
+        } else {
+            ProcessState::Running
+        }
+    }
+    fn kill(&mut self) {
+        self.sending.store(false, Ordering::Relaxed);
+        self.exited.store(true, Ordering::Relaxed);
+    }
+}
+
+impl ProcessLauncher for FakeLauncher {
+    fn spawn(
+        &self,
+        binary: Binary,
+        args: &[String],
+        _on_stderr: LineSink,
+        on_stdout: LineSink,
+    ) -> Result<Box<dyn LaunchedProcess>, String> {
+        assert_eq!(
+            binary,
+            Binary::Pattern,
+            "this fake only stands in for the pattern sender"
+        );
+        if let Some(message) = &self.fails_to_build {
+            return Err(message.clone());
+        }
+        self.spawned.fetch_add(1, Ordering::Relaxed);
+
+        let sdp_out = arg_value(args, "--sdp-out").expect("no --sdp-out in the args");
+        let dest = arg_value(args, "--dest").expect("no --dest in the args");
+        let addr: SocketAddr = dest.parse().expect("a real address:port");
+        std::fs::write(sdp_out, sdp_for(&addr.ip().to_string(), addr.port())).unwrap();
+
+        let sending = Arc::new(AtomicBool::new(true));
+        let exited = Arc::new(AtomicBool::new(false));
+        let exit_code = Arc::new(Mutex::new(None));
+
+        if self.sends_packets {
+            let sending = Arc::clone(&sending);
+            std::thread::spawn(move || {
+                let socket = UdpSocket::bind("127.0.0.1:0").expect("a sending socket");
+                while sending.load(Ordering::Relaxed) {
+                    let _ = socket.send_to(&[0u8; 256], addr);
+                    std::thread::sleep(Duration::from_micros(200));
+                }
+            });
+        }
+        {
+            let sending = Arc::clone(&sending);
+            std::thread::spawn(move || {
+                let mut frames: u64 = 0;
+                while sending.load(Ordering::Relaxed) {
+                    frames += 60;
+                    on_stdout(format!(
+                        r#"{{"elapsed_s":1.0,"name":"lunalux-pattern","frames_sent":{frames},
+                        "frames_dropped":0,"slots_skipped":0,"packets_queued":100,
+                        "payload_bytes":1000,"tx_packets":100,"tx_drops":0,
+                        "tx_packets_late":0,"rtcp_reports":1,"rtcp_dropped":0,
+                        "unexplained_drops":false}}"#
+                    ));
+                    std::thread::sleep(Duration::from_millis(150));
+                }
+            });
+        }
+        if let Some(delay) = self.dies_after {
+            let sending = Arc::clone(&sending);
+            let exited = Arc::clone(&exited);
+            let exit_code = Arc::clone(&exit_code);
+            std::thread::spawn(move || {
+                std::thread::sleep(delay);
+                sending.store(false, Ordering::Relaxed);
+                *exit_code.lock().unwrap() = Some(1);
+                exited.store(true, Ordering::Relaxed);
+            });
+        }
+
+        Ok(Box::new(FakeProcess {
+            sending,
+            exited,
+            exit_code,
+        }))
+    }
+}
+
+fn arg_value<'a>(args: &'a [String], flag: &str) -> Option<&'a str> {
+    args.iter()
+        .position(|a| a == flag)
+        .and_then(|i| args.get(i + 1))
+        .map(String::as_str)
+}
+
+// ------------------------------------------------------------------ harness
+
+fn serve(app: &Arc<lunalux_bench::app::App>) -> String {
+    let page_port = free_port();
+    let page = format!("http://127.0.0.1:{page_port}");
+    let app = Arc::clone(app);
+    std::thread::spawn(move || {
+        let addr: SocketAddr = format!("127.0.0.1:{page_port}").parse().unwrap();
+        let _ = lunalux_bench::server::serve(app, addr);
+    });
+    wait_until(Duration::from_secs(5), || {
+        get(&page, "/api/catalog").map(|_| ())
+    })
+    .expect("the server never came up");
+    page
+}
+
+fn wait_until<T>(patience: Duration, mut attempt: impl FnMut() -> Option<T>) -> Option<T> {
+    let deadline = Instant::now() + patience;
+    while Instant::now() < deadline {
+        if let Some(value) = attempt() {
+            return Some(value);
+        }
+        std::thread::sleep(Duration::from_millis(150));
+    }
+    None
+}
+
+fn request(base: &str, path: &str, body: Option<&str>) -> Option<String> {
+    let addr = base.trim_start_matches("http://");
+    let mut stream = TcpStream::connect(addr).ok()?;
+    stream
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .ok()?;
+    let request = match body {
+        Some(body) => format!(
+            "POST {path} HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\n\
+             Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        ),
+        None => format!("GET {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n"),
+    };
+    stream.write_all(request.as_bytes()).ok()?;
+    let mut answer = Vec::new();
+    stream.read_to_end(&mut answer).ok()?;
+    let text = String::from_utf8_lossy(&answer);
+    let (_, body) = text.split_once("\r\n\r\n")?;
+    Some(body.to_string())
+}
+
+fn get(base: &str, path: &str) -> Option<Value> {
+    serde_json::from_str(&request(base, path, None)?).ok()
+}
+
+fn post(base: &str, path: &str, body: &str) -> Option<Value> {
+    serde_json::from_str(&request(base, path, Some(body))?).ok()
+}
+
+fn start_app(device: &ReceiverDevice, launcher: Arc<FakeLauncher>) -> Arc<lunalux_bench::app::App> {
+    let results = temp_dir("results");
+    lunalux_bench::app::App::new_with_launcher(
+        test_config(device.port, &results),
+        results.join("config.toml"),
+        launcher,
+    )
+}
+
+/// This machine's send range is a single unicast "group" on loopback: a
+/// real multicast join is not what this test is proving, and unicast
+/// datagrams count in `arrival::sample` exactly the same way (its own
+/// tests already establish that).
+fn test_config(device_port: u16, results: &std::path::Path) -> lunalux_config::Config {
+    let mut config = lunalux_config::Config::default();
+    config.device.address = "127.0.0.1".into();
+    config.device.port = device_port;
+    config.network.interface = Some("lo0".into());
+    config.bench.results = results.to_path_buf();
+    config.send.groups = lunalux_config::MulticastRange {
+        first_group: Ipv4Addr::new(127, 0, 0, 1),
+        group_count: 2,
+        port: free_port(),
+    };
+    config
+}
+
+fn start_demo_body() -> &'static str {
+    r#"{"pattern":"bars","level":100,"width":320,"height":64,"rate":60,
+        "moving":false,"group_index":0,"channel":"SDI 1","watch":false}"#
+}
+
+#[test]
+fn a_demo_sends_continuously_gets_patched_and_shows_its_own_counters_then_stops_cleanly() {
+    let device = ReceiverDevice::start();
+    let launcher = Arc::new(FakeLauncher {
+        fails_to_build: None,
+        sends_packets: true,
+        dies_after: None,
+        spawned: Arc::new(AtomicUsize::new(0)),
+    });
+    let app = start_app(&device, Arc::clone(&launcher));
+    let page = serve(&app);
+
+    let started = post(&page, "/api/demo/start", start_demo_body()).unwrap();
+    assert_eq!(started["ok"], Value::Bool(true), "{started}");
+
+    let live = wait_until(Duration::from_secs(15), || {
+        let demo = get(&page, "/api/demo")?;
+        let state = demo["state"].clone();
+        (state["phase"] == "live").then_some(state)
+    })
+    .expect("the demo never went live");
+    assert_eq!(live["channel"], "SDI 1");
+    let resolved = live["resolved"].as_str().expect("no resolved destination");
+    assert!(
+        resolved.contains("SDI 1"),
+        "the confirmation should name what was patched: {resolved}"
+    );
+    assert!(
+        device.state.lock().unwrap().enabled,
+        "the box must actually have been patched"
+    );
+
+    // The sender's own counters — SenderStatsSnapshot's numbers, read back
+    // from lunalux-pattern's --json stdout — must reach the page.
+    let with_stats = wait_until(Duration::from_secs(5), || {
+        let demo = get(&page, "/api/demo")?;
+        let stats = demo["state"]["stats"].clone();
+        stats["frames_sent"]
+            .as_u64()
+            .filter(|&f| f > 0)
+            .map(|_| stats)
+    })
+    .expect("the sender's counters never showed up");
+    assert!(with_stats["frames_sent"].as_u64().unwrap() > 0);
+
+    assert_eq!(
+        launcher.spawned.load(Ordering::Relaxed),
+        1,
+        "one Start must be exactly one spawn"
+    );
+
+    // Stop tears down in reverse: the receiver first, then the sender.
+    let stopped_ok = post(&page, "/api/demo/stop", "{}").unwrap();
+    assert_eq!(stopped_ok["ok"], Value::Bool(true));
+    wait_until(Duration::from_secs(5), || {
+        let demo = get(&page, "/api/demo")?;
+        (demo["state"]["phase"] == "stopped").then_some(())
+    })
+    .expect("the demo never reported stopped");
+    assert!(
+        !device.state.lock().unwrap().enabled,
+        "stopping a demo must disconnect the receiver, not just kill the sender"
+    );
+
+    device.stop();
+    let _ = std::fs::remove_dir_all(app.results().root());
+}
+
+#[test]
+fn starting_a_second_demo_while_one_is_live_is_refused() {
+    let device = ReceiverDevice::start();
+    let launcher = Arc::new(FakeLauncher {
+        fails_to_build: None,
+        sends_packets: true,
+        dies_after: None,
+        spawned: Arc::new(AtomicUsize::new(0)),
+    });
+    let app = start_app(&device, launcher);
+    let page = serve(&app);
+
+    post(&page, "/api/demo/start", start_demo_body()).unwrap();
+    wait_until(Duration::from_secs(15), || {
+        let demo = get(&page, "/api/demo")?;
+        (demo["state"]["phase"] == "live").then_some(())
+    })
+    .expect("the first demo never went live");
+
+    let again = post(&page, "/api/demo/start", start_demo_body()).unwrap();
+    assert!(
+        again["error"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("already"),
+        "{again}"
+    );
+
+    post(&page, "/api/demo/stop", "{}").unwrap();
+    device.stop();
+    let _ = std::fs::remove_dir_all(app.results().root());
+}
+
+#[test]
+fn a_missing_pattern_binary_is_reported_in_one_sentence_and_nothing_is_patched() {
+    let device = ReceiverDevice::start();
+    let launcher = Arc::new(FakeLauncher {
+        fails_to_build: Some(
+            "could not start the pattern sender (target/release/lunalux-pattern): No such file \
+             or directory (os error 2)"
+                .to_string(),
+        ),
+        sends_packets: false,
+        dies_after: None,
+        spawned: Arc::new(AtomicUsize::new(0)),
+    });
+    let app = start_app(&device, launcher);
+    let page = serve(&app);
+
+    post(&page, "/api/demo/start", start_demo_body()).unwrap();
+    let failed = wait_until(Duration::from_secs(5), || {
+        let demo = get(&page, "/api/demo")?;
+        let state = demo["state"].clone();
+        (state["phase"] == "failed").then_some(state)
+    })
+    .expect("the demo never reported failed");
+    assert!(failed["message"]
+        .as_str()
+        .unwrap()
+        .contains("pattern sender"));
+    assert!(!device.state.lock().unwrap().enabled);
+
+    device.stop();
+    let _ = std::fs::remove_dir_all(app.results().root());
+}
+
+#[test]
+fn a_sender_with_nothing_arriving_is_reported_honestly_and_the_box_is_never_patched() {
+    let device = ReceiverDevice::start();
+    let launcher = Arc::new(FakeLauncher {
+        fails_to_build: None,
+        // Writes the SDP but never puts a single packet on the wire —
+        // the exact gap the owner reported (M4-11 brief).
+        sends_packets: false,
+        dies_after: None,
+        spawned: Arc::new(AtomicUsize::new(0)),
+    });
+    let app = start_app(&device, launcher);
+    let page = serve(&app);
+
+    post(&page, "/api/demo/start", start_demo_body()).unwrap();
+    let failed = wait_until(Duration::from_secs(20), || {
+        let demo = get(&page, "/api/demo")?;
+        let state = demo["state"].clone();
+        (state["phase"] == "failed").then_some(state)
+    })
+    .expect("the demo never reported failed");
+    assert!(
+        failed["message"]
+            .as_str()
+            .unwrap()
+            .to_lowercase()
+            .contains("no video ever arrived"),
+        "{failed}"
+    );
+    assert!(
+        !device.state.lock().unwrap().enabled,
+        "a stream that never arrived must never be patched onto the box"
+    );
+
+    device.stop();
+    let _ = std::fs::remove_dir_all(app.results().root());
+}
+
+#[test]
+fn a_sender_that_dies_on_its_own_is_disconnected_rather_than_left_locked_to_a_dead_group() {
+    let device = ReceiverDevice::start();
+    let launcher = Arc::new(FakeLauncher {
+        fails_to_build: None,
+        sends_packets: true,
+        // Comfortably after arrival + the patch's own settle time, so the
+        // demo is genuinely Live before this fires.
+        dies_after: Some(Duration::from_secs(3)),
+        spawned: Arc::new(AtomicUsize::new(0)),
+    });
+    let app = start_app(&device, launcher);
+    let page = serve(&app);
+
+    post(&page, "/api/demo/start", start_demo_body()).unwrap();
+    wait_until(Duration::from_secs(15), || {
+        let demo = get(&page, "/api/demo")?;
+        (demo["state"]["phase"] == "live").then_some(())
+    })
+    .expect("the demo never went live");
+    assert!(device.state.lock().unwrap().enabled);
+
+    let failed = wait_until(Duration::from_secs(10), || {
+        let demo = get(&page, "/api/demo")?;
+        let state = demo["state"].clone();
+        (state["phase"] == "failed").then_some(state)
+    })
+    .expect("the demo never noticed the sender died");
+    assert!(
+        failed["message"]
+            .as_str()
+            .unwrap()
+            .to_lowercase()
+            .contains("stopped sending on its own"),
+        "{failed}"
+    );
+    // The exact gap this brief exists to close: the box must not still
+    // think it is receiving a stream nothing is sending any more.
+    assert!(
+        !device.state.lock().unwrap().enabled,
+        "a sender that died on its own must not leave the box patched to a dead group"
+    );
+
+    device.stop();
+    let _ = std::fs::remove_dir_all(app.results().root());
+}
