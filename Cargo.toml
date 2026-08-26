@@ -119,6 +119,21 @@ pollster = "1"
 serde_json = "1"
 tiny_http = "0.12"
 
+# lunalux-bench-app (R-02): the macOS menu-bar wrapper that makes
+# `lunalux-bench` double-clickable — declared here but only ever pulled in
+# on macOS (`[target.'cfg(target_os = "macos")'.dependencies]` in
+# tools/lunalux-bench/Cargo.toml), so Linux CI never builds them. MIT OR
+# Apache-2.0, and not new to this tree: winit's own macOS backend already
+# resolves objc2/objc2-app-kit/objc2-foundation at these exact versions
+# (Cargo.lock) to run an NSApplication event loop for a window. This
+# promotes the same crates to a direct dependency for a menu bar item and
+# an alert instead, the smaller slice of AppKit a process needs when its
+# whole job is "sit in the menu bar, own the socket, and go away cleanly
+# on Quit."
+objc2 = "0.6"
+objc2-app-kit = "0.3"
+objc2-foundation = "0.3"
+
 [profile.release]
 lto = "thin"
 codegen-units = 1

@@ -18,6 +18,11 @@ lunalux-sdp.workspace = true
 lunalux-net.workspace = true
 lunalux-stream.workspace = true
 lunalux-timebase.workspace = true
+# R-02: launching with no arguments (LunaLux Viewer.app double-clicked)
+# picks the configured device's one live channel automatically, the same
+# NMOS control-plane calls `lunalux-bench` already makes. Already a
+# workspace dependency, not a new one.
+lunalux-nmos.workspace = true
 # M3-03: the pcap reader and PcapReplaySource (with the loop-seam RTP
 # rewrite) moved to a shared dev crate once this tool became a third
 # caller for classic-pcap reading (M2-02's rule).

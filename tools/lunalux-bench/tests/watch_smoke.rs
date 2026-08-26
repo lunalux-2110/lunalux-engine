@@ -1,6 +1,6 @@
 //! Watch and the visual check, with no GPU and no window — the plumbing
 //! `run.rs` and `watch.rs` share with a real `viewer-dev`, driven through a
-//! fake [`lunalux_bench::watch::ViewerLauncher`] instead.
+//! fake [`lunalux_bench::launcher::ProcessLauncher`] instead.
 //!
 //! This is the "headless CI coverage" M4-04 asks for: the spawn/reap/
 //! snapshot lifecycle proven end to end — over the same HTTP API the page
@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 use serde_json::Value;
 use st2110_core::{rtp, srd};
 
-use lunalux_bench::watch::{ProcessState, ViewerArgs, ViewerLauncher, ViewerProcess};
+use lunalux_bench::launcher::{Binary, LaunchedProcess, LineSink, ProcessLauncher, ProcessState};
 
 /// Stands in for a real PNG: small, ASCII, and enough to prove the bytes
 /// that were written are the bytes that come back over `/api/history/snapshot`.
@@ -39,7 +39,7 @@ struct FakeProcess {
     killed: bool,
 }
 
-impl ViewerProcess for FakeProcess {
+impl LaunchedProcess for FakeProcess {
     fn poll(&mut self) -> ProcessState {
         if self.killed {
             ProcessState::Exited { code: Some(0) }
@@ -52,22 +52,53 @@ impl ViewerProcess for FakeProcess {
     }
 }
 
-impl ViewerLauncher for FakeLauncher {
+impl ProcessLauncher for FakeLauncher {
     fn spawn(
         &self,
-        args: &ViewerArgs,
-        _on_progress: &dyn Fn(String),
-    ) -> Result<Box<dyn ViewerProcess>, String> {
+        binary: Binary,
+        args: &[String],
+        _on_stderr: LineSink,
+        _on_stdout: LineSink,
+    ) -> Result<Box<dyn LaunchedProcess>, String> {
+        assert_eq!(
+            binary,
+            Binary::Viewer,
+            "this fake only stands in for the viewer"
+        );
         if self.fails {
             return Err("no wgpu adapter on this fake".to_string());
         }
         self.spawned.fetch_add(1, Ordering::Relaxed);
-        self.sdp_paths.lock().unwrap().push(args.sdp_paths.clone());
+        self.sdp_paths
+            .lock()
+            .unwrap()
+            .push(arg_values(args, "--sdp"));
         if self.writes_snapshot {
-            let _ = std::fs::write(&args.snapshot_path, FAKE_SNAPSHOT);
+            let snapshot = arg_value(args, "--snapshot").expect("no --snapshot in the args");
+            let _ = std::fs::write(snapshot, FAKE_SNAPSHOT);
         }
         Ok(Box::new(FakeProcess { killed: false }))
     }
+}
+
+/// The value following `flag` in an argument list — how a fake launcher
+/// reads back what it was actually told, the same shape a real one's
+/// `Command` would have received.
+fn arg_value<'a>(args: &'a [String], flag: &str) -> Option<&'a str> {
+    args.iter()
+        .position(|a| a == flag)
+        .and_then(|i| args.get(i + 1))
+        .map(String::as_str)
+}
+
+/// Every value that follows one of several occurrences of `flag` — how a
+/// fake launcher reads back a repeated flag like `--sdp`.
+fn arg_values(args: &[String], flag: &str) -> Vec<PathBuf> {
+    args.iter()
+        .zip(args.iter().skip(1))
+        .filter(|(a, _)| *a == flag)
+        .map(|(_, value)| PathBuf::from(value))
+        .collect()
 }
 
 #[test]
@@ -83,7 +114,7 @@ fn a_standalone_watch_goes_live_writes_a_snapshot_and_stops_cleanly() {
         fails: false,
     });
 
-    let app = lunalux_bench::app::App::new_with_viewer(
+    let app = lunalux_bench::app::App::new_with_launcher(
         test_config(device.port, &results),
         results.join("config.toml"),
         launcher,
@@ -169,7 +200,7 @@ fn a_live_watch_pauses_the_status_pollers_arrival_sample_and_a_stopped_one_resum
         writes_snapshot: false,
         fails: false,
     });
-    let app = lunalux_bench::app::App::new_with_viewer(
+    let app = lunalux_bench::app::App::new_with_launcher(
         test_config(device.port, &results),
         results.join("config.toml"),
         launcher,
@@ -229,7 +260,7 @@ fn watching_three_channels_opens_one_window_with_three_streams_in_it() {
         writes_snapshot: true,
         fails: false,
     });
-    let app = lunalux_bench::app::App::new_with_viewer(
+    let app = lunalux_bench::app::App::new_with_launcher(
         test_config(device.port, &results),
         results.join("config.toml"),
         launcher,
@@ -342,7 +373,7 @@ fn watching_a_channel_that_does_not_exist_says_so_in_one_sentence() {
         writes_snapshot: false,
         fails: false,
     });
-    let app = lunalux_bench::app::App::new_with_viewer(
+    let app = lunalux_bench::app::App::new_with_launcher(
         test_config(device.port, &results),
         results.join("config.toml"),
         launcher,
@@ -377,7 +408,7 @@ fn a_viewer_that_fails_to_open_does_not_fail_the_run() {
         writes_snapshot: false,
         fails: true,
     });
-    let app = lunalux_bench::app::App::new_with_viewer(
+    let app = lunalux_bench::app::App::new_with_launcher(
         test_config(device.port, &results),
         results.join("config.toml"),
         launcher,
@@ -436,7 +467,7 @@ fn a_visual_check_opens_a_viewer_and_the_snapshot_lands_in_the_run_and_history()
         writes_snapshot: true,
         fails: false,
     });
-    let app = lunalux_bench::app::App::new_with_viewer(
+    let app = lunalux_bench::app::App::new_with_launcher(
         test_config(device.port, &results),
         results.join("config.toml"),
         launcher,

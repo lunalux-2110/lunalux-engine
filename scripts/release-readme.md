@@ -1,8 +1,8 @@
 # LunaLux 2110 — macOS (Apple Silicon) build
 
-This tarball is a self-contained build of the LunaLux 2110 CLI tools: no
-Rust toolchain, no repository checkout, no `cargo` required. It runs on any
-Apple Silicon Mac (see VERSION for exactly what was built and when).
+This tarball is a self-contained build of LunaLux 2110: no Rust toolchain,
+no repository checkout, no `cargo` required. It runs on any Apple Silicon
+Mac (see VERSION for exactly what was built and when).
 
 ## Install
 
@@ -10,18 +10,47 @@ Apple Silicon Mac (see VERSION for exactly what was built and when).
 ./install.sh
 ```
 
-Copies the binaries below to `/usr/local/bin`, grants this Mac's one-time
-packet-capture permission, and checks both worked. Needs your password
-once, for the permission step. Add `--user` to install to `~/.local/bin`
-instead (no admin rights needed for the copy; the capture-permission step
-still asks for your password, since that part is a machine-wide setting no
-matter who installs).
+Copies the CLI binaries below to `/usr/local/bin`, copies **LunaLux
+Bench.app** and **LunaLux Viewer.app** to `/Applications`, grants this
+Mac's one-time packet-capture permission, and checks it all worked. Needs
+your password once, for the permission step. Add `--user` to install the
+CLI to `~/.local/bin` and the apps to `~/Applications` instead (no admin
+rights needed for either copy; the capture-permission step still asks for
+your password, since that part is a machine-wide setting no matter who
+installs).
+
+Prefer to skip the script? Drag **LunaLux Bench.app** and
+**LunaLux Viewer.app** straight into `/Applications` yourself — they are
+ad-hoc signed and quarantine-cleared the same way either path ends up, and
+double-clicking a freshly-downloaded one still needs the one-time
+right-click-Open Gatekeeper override `install.sh` otherwise handles for
+you. Either way, the packet-capture permission below is a separate,
+one-time step only `install.sh` (or `setup-macos-bpf-capture.sh` by hand)
+can grant — an app you only dragged into place will explain that itself
+the first time it needs it and cannot get it.
 
 Safe to run again — re-running repairs or refreshes an install without
 asking anything twice.
 
 To remove everything this installed: `./uninstall.sh` (or
 `./install.sh --uninstall`; add `--user` if you installed with it).
+
+## Using it
+
+**LunaLux Bench** — double-click it in Applications. It picks a free port,
+starts the bench server, and opens your browser on it; a menu-bar item
+says it's running and stops it cleanly on Quit (no orphaned process left
+holding the port). If a different build of Bench is already running, it
+asks rather than silently sharing the port with it.
+
+**LunaLux Viewer** — double-click it in Applications. It opens on
+whichever video channel this machine's configured device is currently
+sending, or asks which one if more than one is live, or explains what's
+missing (no device configured, nothing transmitting) if it can't tell.
+
+Both remain full command-line tools too — `lunalux-bench` and
+`lunalux-viewer-dev` in the table below are the exact same binaries the
+apps wrap, for scripting or development.
 
 ## What's here
 
@@ -90,10 +119,11 @@ needed; there's no separate "right-click to bypass Gatekeeper" dance.
 - **Windows / Linux packaging** — untested; Linux would differ mainly in
   the capture path (`AF_PACKET`/`PACKET_MMAP` instead of BPF, per ADR
   0012) and in not needing this permission step at all on some kernels.
-  Windows packaging is unstarted.
-- **A GUI installer / Homebrew formula / double-clickable .app bundles**
-  — out of scope for this release; see the project roadmap's R-series for
-  the double-clickable-app goal.
+  Windows packaging is unstarted. Neither has an app-bundle equivalent yet
+  — a `.desktop` file and a menu-bar affordance (`libappindicator` or
+  similar) would be Linux's; Windows would need a tray icon and an
+  installer of its own kind entirely.
+- **A GUI installer / Homebrew formula** — out of scope for this release.
 
 ## Building this yourself
 

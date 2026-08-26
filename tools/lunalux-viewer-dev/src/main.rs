@@ -47,8 +47,10 @@ use std::process::ExitCode;
 
 use clap::Parser;
 use lunalux_config::Config;
+use lunalux_nmos::{NmosClient, TcpTransport};
 use lunalux_pcap as pcap;
 use lunalux_viewer_dev::app::{self, upload_line};
+use lunalux_viewer_dev::autopick::{self, AutoSource};
 use lunalux_viewer_dev::profile;
 use lunalux_viewer_dev::snapshot::Snapshot;
 use lunalux_viewer_dev::source::{self, SdpInput, SourceSpec};
@@ -242,7 +244,11 @@ fn run(cli: Cli) -> Result<(), String> {
         print!("{}", list_saved_streams(&library));
         return Ok(());
     }
-    let specs = resolve(&cli, &settings.config, &library)?;
+    // A double-clicked `LunaLux Viewer.app` produces exactly this argument
+    // shape — nothing beyond the binary's own name — which is the one case
+    // with no terminal to read an error, or ask a question, from (R-02).
+    let bundle_launch = std::env::args().count() <= 1;
+    let specs = resolve(&cli, &settings.config, &library, bundle_launch)?;
     let sources = source::start(&specs)?;
     for stream in sources.streams() {
         eprintln!("viewer-dev: {}", stream.description());
@@ -341,13 +347,24 @@ fn describe_ms(ns: Option<u64>) -> String {
 
 /// Which sources the flags describe. Ambiguity is an error rather than a
 /// precedence rule nobody remembers.
+///
 /// Turns the command line into the streams to show, taking anything it
-/// left unsaid from `settings` — the project's precedence rule (flag, then
-/// file, then discovery, then default).
+/// left unsaid from `settings` — the project's precedence rule, now
+/// assembled from two briefs into one order: an **explicit source** named
+/// on the command line wins outright (a capture file; `--sdp`/`--stream
+/// <name>` off `library`; or the manual `--addr`/`--port`/`--width`/
+/// `--height` flags). With none of those given, control passes to
+/// [`resolve_from_device`] for **configured device auto-pick** — it asks
+/// the settings file's device what is live and opens it directly when
+/// exactly one channel is. Only when that is still ambiguous, or there is
+/// nothing live, or no device is configured at all, does it fall to the
+/// **R-02 dialog path**: a native dialog when `bundle_launch` says there is
+/// no terminal to read text from, plain stderr otherwise.
 fn resolve(
     cli: &Cli,
     settings: &Config,
     library: &lunalux_config::StreamLibrary,
+    bundle_launch: bool,
 ) -> Result<Vec<SourceSpec>, String> {
     // --drift-test is --synthetic with an offset clock, so it counts as
     // the same source rather than as a fourth one.
@@ -466,12 +483,170 @@ fn resolve(
             iface: settings.interface(cli.iface.as_deref()),
         }]);
     }
-    Err(
-        "nothing to show: give a capture file, --sdp <file> (or `-` for standard input), \
-         --stream <name>, --width/--height (with --addr/--port or the settings file's receive \
-         group), or --synthetic"
-            .to_string(),
-    )
+    resolve_from_device(settings, bundle_launch)
+}
+
+/// No source was named at all — R-02's "opens on the configured source, or
+/// a picker if there is none," the whole reason a double-clicked
+/// `LunaLux Viewer.app` with zero arguments can show anything.
+fn resolve_from_device(settings: &Config, bundle_launch: bool) -> Result<Vec<SourceSpec>, String> {
+    if settings.device.address.trim().is_empty() {
+        let message = "No video device is configured on this machine yet. Open LunaLux Bench \
+                        and set one in Settings, then try again."
+            .to_string();
+        if bundle_launch {
+            dialog::explain("LunaLux Viewer needs a device", &message);
+        }
+        return Err(message);
+    }
+
+    let device: NmosClient<TcpTransport> =
+        NmosClient::connect(settings.device.address.trim(), settings.device.port);
+    match autopick::discover(&device) {
+        AutoSource::Found { sdp, label } => {
+            eprintln!("viewer-dev: opening the configured source — {label}");
+            live_spec_from_sdp(&sdp, &label, settings)
+        }
+        AutoSource::NothingLive => {
+            let message = format!(
+                "{} answers, but nothing is transmitting right now. Start a source and try \
+                 again, or open LunaLux Bench to check the device.",
+                device.endpoint()
+            );
+            if bundle_launch {
+                dialog::explain("Nothing to show", &message);
+            }
+            Err(message)
+        }
+        AutoSource::Ambiguous(candidates) => {
+            let names: Vec<String> = candidates
+                .iter()
+                .map(|s| s.display_name().to_string())
+                .collect();
+            if !bundle_launch {
+                return Err(format!(
+                    "several channels are live ({}) — pass --sdp for the one to show",
+                    names.join(", ")
+                ));
+            }
+            let Some(chosen) = dialog::choose(
+                "LunaLux Viewer",
+                "Several channels are live — which one?",
+                &names,
+            ) else {
+                return Err("no source was chosen".to_string());
+            };
+            let sender = candidates
+                .iter()
+                .find(|s| s.display_name() == chosen)
+                .ok_or_else(|| format!("{chosen} is not one of the channels offered"))?;
+            let sdp = device
+                .transport_file(sender)
+                .map_err(|e| format!("{e} {}", e.what_to_do()))?;
+            live_spec_from_sdp(&sdp, sender.display_name(), settings)
+        }
+        AutoSource::Unreachable(reason) => {
+            let message = format!("Could not reach the configured device: {reason}");
+            if bundle_launch {
+                dialog::explain("LunaLux Viewer could not start", &message);
+            }
+            Err(message)
+        }
+    }
+}
+
+/// Wraps a fetched transport file as the one live source `app::run` needs —
+/// the last step shared by the "exactly one channel live" and "operator
+/// picked one" paths above. The text travels directly, the same as every
+/// other way an SDP reaches this tool (R-03's `SdpInput` — a file, standard
+/// input, or a saved stream are not a different code path from this one).
+fn live_spec_from_sdp(
+    sdp: &str,
+    label: &str,
+    settings: &Config,
+) -> Result<Vec<SourceSpec>, String> {
+    Ok(vec![SourceSpec::Live {
+        sdp: Some(SdpInput {
+            what: format!("the configured source \"{label}\""),
+            text: sdp.to_string(),
+        }),
+        addr: None,
+        port: None,
+        width: None,
+        height: None,
+        payload_type: None,
+        iface: settings.interface(None),
+    }])
+}
+
+/// A native "ask" or "tell" for the one moment a double-clicked app has no
+/// terminal to do either in (R-02's first-run requirement: explain what is
+/// needed and offer to fix it, never just fail with an error nobody sees).
+#[cfg(target_os = "macos")]
+mod dialog {
+    use std::process::Command;
+
+    /// AppleScript's `choose from list`. `None` on Cancel, on an empty
+    /// option list, or if AppleScript itself could not be run.
+    pub fn choose(title: &str, prompt: &str, options: &[String]) -> Option<String> {
+        if options.is_empty() {
+            return None;
+        }
+        let list = options
+            .iter()
+            .map(|o| format!("\"{}\"", escape(o)))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let script = format!(
+            "choose from list {{{list}}} with title \"{}\" with prompt \"{}\"",
+            escape(title),
+            escape(prompt)
+        );
+        let output = Command::new("/usr/bin/osascript")
+            .arg("-e")
+            .arg(script)
+            .output()
+            .ok()?;
+        if !output.status.success() {
+            return None;
+        }
+        let answer = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        // A cancelled `choose from list` prints the literal word "false".
+        (!answer.is_empty() && answer != "false").then_some(answer)
+    }
+
+    /// A one-button explanation, for the errors that must never be silent.
+    pub fn explain(title: &str, message: &str) {
+        let script = format!(
+            "display dialog \"{}\" with title \"{}\" buttons {{\"OK\"}} default button \"OK\"",
+            escape(message),
+            escape(title)
+        );
+        let _ = Command::new("/usr/bin/osascript")
+            .arg("-e")
+            .arg(script)
+            .output();
+    }
+
+    /// AppleScript string literals only need their own quote escaped;
+    /// there is no other special character in what this module ever
+    /// passes it (device names, and sentences this crate wrote itself).
+    fn escape(text: &str) -> String {
+        text.replace('"', "'")
+    }
+}
+
+/// Off macOS there is no AppleScript to ask or tell anything with, so this
+/// falls back to stderr — the CLI path every other platform already uses.
+#[cfg(not(target_os = "macos"))]
+mod dialog {
+    pub fn choose(_title: &str, _prompt: &str, _options: &[String]) -> Option<String> {
+        None
+    }
+
+    pub fn explain(title: &str, message: &str) {
+        eprintln!("viewer-dev: {title}: {message}");
+    }
 }
 
 /// One `--sdp` argument: a file, or `-` for standard input.

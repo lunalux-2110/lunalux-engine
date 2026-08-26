@@ -47,6 +47,8 @@ pub mod arrival;
 pub mod catalog;
 pub mod clock;
 pub mod counters;
+pub mod demo;
+pub mod launcher;
 pub mod measure;
 pub mod receiving;
 pub mod results;
@@ -58,3 +60,14 @@ pub mod status;
 pub mod ui;
 pub mod verdict;
 pub mod watch;
+
+/// The exact build this binary came from (`build.rs`: `git describe --tags
+/// --always --dirty`, falling back to the crate version with no `.git`).
+///
+/// Shown on the page and in `/api/status` so an operator can tell a stale
+/// process apart from the one they meant to start — the gap M4-10 fell
+/// into, where a four-day-old bench silently answered for a build nobody
+/// running it knew was old. `lunalux-bench-app` also compares this against
+/// whatever a process already on the port reports, to decide whether to
+/// adopt it or refuse to start silently behind it.
+pub const VERSION: &str = env!("LUNALUX_GIT_VERSION");

@@ -23,11 +23,26 @@ mod tests {
             // R-01: the operator changes what this machine is from here,
             // not from a text editor.
             "Settings",
+            // M4-11: the sender half of the demo loop, not just the
+            // receiver-patching panel that already existed.
+            "Demo mode",
         ] {
             assert!(PAGE.contains(panel), "the page has no {panel:?} section");
         }
         // The button Stage C names, by its label.
         assert!(PAGE.contains("Copy for analysis"));
+        // The Demo panel's controls, by the ids its script drives — a demo
+        // that cannot be started or stopped from the page is not this
+        // brief's acceptance criterion.
+        for control in [
+            "demo-pattern",
+            "demo-group",
+            "demo-channel",
+            "demo-start",
+            "demo-stop",
+        ] {
+            assert!(PAGE.contains(control), "the page has no {control} control");
+        }
         // The Settings panel's controls, by the ids its script drives.
         // A picker of real NICs, not a text field (R-01).
         assert!(PAGE.contains("<select id=\"set-interface\">"));
@@ -85,5 +100,15 @@ mod tests {
         assert!(PAGE.contains("mode-badge"));
         assert!(PAGE.contains("settings-mode"));
         assert!(PAGE.contains("data.mode.explanation"));
+    }
+
+    /// R-02: a stale tab must say so, unmistakably — the bug was an
+    /// operator pressing Watch three times against a page whose server was
+    /// long gone and seeing nothing at all.
+    #[test]
+    fn a_dead_server_gets_an_overlay_no_reader_could_mistake_for_a_live_page() {
+        assert!(PAGE.contains("id=\"dead-overlay\""));
+        assert!(PAGE.contains("LunaLux Bench is not running"));
+        assert!(PAGE.contains("function heartbeat()"));
     }
 }
