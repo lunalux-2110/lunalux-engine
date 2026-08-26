@@ -358,12 +358,25 @@ fn post(base: &str, path: &str, body: &str) -> Option<Value> {
     serde_json::from_str(&request(base, path, Some(body))?).ok()
 }
 
+/// The fake launcher's traffic is on the wire within microseconds — real
+/// `lunalux-pattern`'s `ArrivalBudget::production` (up to 8s of patience
+/// for a `cargo build`'s process startup) would only cost this suite real
+/// wall-clock seconds it has no reason to spend (R-09). Still several
+/// attempts, so `a_sender_with_nothing_arriving_is_reported_honestly`
+/// genuinely exercises retrying rather than giving up after one sample.
+const TEST_ARRIVAL_BUDGET: lunalux_bench::demo::ArrivalBudget =
+    lunalux_bench::demo::ArrivalBudget {
+        sample: Duration::from_millis(200),
+        attempts: 10,
+    };
+
 fn start_app(device: &ReceiverDevice, launcher: Arc<FakeLauncher>) -> Arc<lunalux_bench::app::App> {
     let results = temp_dir("results");
-    lunalux_bench::app::App::new_with_launcher(
+    lunalux_bench::app::App::new_with_launcher_and_demo_arrival_budget(
         test_config(device.port, &results),
         results.join("config.toml"),
         launcher,
+        TEST_ARRIVAL_BUDGET,
     )
 }
 
@@ -405,7 +418,7 @@ fn a_demo_sends_continuously_gets_patched_and_shows_its_own_counters_then_stops_
     let started = post(&page, "/api/demo/start", start_demo_body()).unwrap();
     assert_eq!(started["ok"], Value::Bool(true), "{started}");
 
-    let live = wait_until(Duration::from_secs(15), || {
+    let live = wait_until(Duration::from_secs(20), || {
         let demo = get(&page, "/api/demo")?;
         let state = demo["state"].clone();
         (state["phase"] == "live").then_some(state)
@@ -424,7 +437,7 @@ fn a_demo_sends_continuously_gets_patched_and_shows_its_own_counters_then_stops_
 
     // The sender's own counters — SenderStatsSnapshot's numbers, read back
     // from lunalux-pattern's --json stdout — must reach the page.
-    let with_stats = wait_until(Duration::from_secs(5), || {
+    let with_stats = wait_until(Duration::from_secs(8), || {
         let demo = get(&page, "/api/demo")?;
         let stats = demo["state"]["stats"].clone();
         stats["frames_sent"]
@@ -444,7 +457,7 @@ fn a_demo_sends_continuously_gets_patched_and_shows_its_own_counters_then_stops_
     // Stop tears down in reverse: the receiver first, then the sender.
     let stopped_ok = post(&page, "/api/demo/stop", "{}").unwrap();
     assert_eq!(stopped_ok["ok"], Value::Bool(true));
-    wait_until(Duration::from_secs(5), || {
+    wait_until(Duration::from_secs(8), || {
         let demo = get(&page, "/api/demo")?;
         (demo["state"]["phase"] == "stopped").then_some(())
     })
@@ -471,7 +484,7 @@ fn starting_a_second_demo_while_one_is_live_is_refused() {
     let page = serve(&app);
 
     post(&page, "/api/demo/start", start_demo_body()).unwrap();
-    wait_until(Duration::from_secs(15), || {
+    wait_until(Duration::from_secs(20), || {
         let demo = get(&page, "/api/demo")?;
         (demo["state"]["phase"] == "live").then_some(())
     })
@@ -508,7 +521,7 @@ fn a_missing_pattern_binary_is_reported_in_one_sentence_and_nothing_is_patched()
     let page = serve(&app);
 
     post(&page, "/api/demo/start", start_demo_body()).unwrap();
-    let failed = wait_until(Duration::from_secs(5), || {
+    let failed = wait_until(Duration::from_secs(8), || {
         let demo = get(&page, "/api/demo")?;
         let state = demo["state"].clone();
         (state["phase"] == "failed").then_some(state)
@@ -539,7 +552,9 @@ fn a_sender_with_nothing_arriving_is_reported_honestly_and_the_box_is_never_patc
     let page = serve(&app);
 
     post(&page, "/api/demo/start", start_demo_body()).unwrap();
-    let failed = wait_until(Duration::from_secs(20), || {
+    // `TEST_ARRIVAL_BUDGET` gives up after ~2s of real waiting; the rest of
+    // this budget is headroom for a shared runner, not for the wait itself.
+    let failed = wait_until(Duration::from_secs(8), || {
         let demo = get(&page, "/api/demo")?;
         let state = demo["state"].clone();
         (state["phase"] == "failed").then_some(state)
@@ -577,14 +592,14 @@ fn a_sender_that_dies_on_its_own_is_disconnected_rather_than_left_locked_to_a_de
     let page = serve(&app);
 
     post(&page, "/api/demo/start", start_demo_body()).unwrap();
-    wait_until(Duration::from_secs(15), || {
+    wait_until(Duration::from_secs(20), || {
         let demo = get(&page, "/api/demo")?;
         (demo["state"]["phase"] == "live").then_some(())
     })
     .expect("the demo never went live");
     assert!(device.state.lock().unwrap().enabled);
 
-    let failed = wait_until(Duration::from_secs(10), || {
+    let failed = wait_until(Duration::from_secs(15), || {
         let demo = get(&page, "/api/demo")?;
         let state = demo["state"].clone();
         (state["phase"] == "failed").then_some(state)

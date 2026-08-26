@@ -36,16 +36,41 @@ use crate::receiving::{Receiving, ReceivingGuard};
 use crate::results::ResultsStore;
 use crate::watch::{self, ViewerArgs};
 
-/// How long a single arrival sample listens for. Longer than the status
+/// How patient the demo's wait for the sender to reach the wire is: how
+/// long a single arrival sample listens for (longer than the status
 /// panel's recurring one — this gates whether a patch is attempted at all,
-/// the same tradeoff `run.rs`'s own `ARRIVAL_SAMPLE` makes.
-const ARRIVAL_SAMPLE: Duration = Duration::from_secs(1);
+/// the same tradeoff `run.rs`'s own `ARRIVAL_SAMPLE` makes) and how many
+/// samples to try before giving up on the sender ever reaching the wire.
+///
+/// A field on [`DemoContext`] rather than a `const` (R-09): a test driving
+/// a [`crate::launcher::ProcessLauncher`] fake has its "sender" on the wire
+/// within microseconds, so it should not have to sit out
+/// [`ArrivalBudget::production`]'s multi-second patience for a `cargo
+/// build`'s process startup that, in a test, never happens.
+#[derive(Debug, Clone, Copy)]
+pub struct ArrivalBudget {
+    pub sample: Duration,
+    pub attempts: u32,
+}
 
-/// How many samples to try before giving up on the sender ever reaching
-/// the wire. `lunalux-pattern` starts sending within its first frame
-/// period once its socket and pacer are up, so this is patience for a
-/// fresh `cargo build`'s process startup, not for the stream itself.
-const ARRIVAL_ATTEMPTS: u32 = 8;
+impl ArrivalBudget {
+    /// What production waits: `lunalux-pattern` starts sending within its
+    /// first frame period once its socket and pacer are up, so this is
+    /// patience for a fresh `cargo build`'s process startup, not for the
+    /// stream itself.
+    pub const fn production() -> Self {
+        Self {
+            sample: Duration::from_secs(1),
+            attempts: 8,
+        }
+    }
+}
+
+impl Default for ArrivalBudget {
+    fn default() -> Self {
+        Self::production()
+    }
+}
 
 /// How often the demo's own loop checks on the sender (and, if open, the
 /// viewer) once live.
@@ -236,6 +261,8 @@ pub struct DemoContext {
     /// The groups this machine is configured to send on — the choices a
     /// `group_index` picks from.
     pub send_groups: MulticastRange,
+    /// How long to wait for the sender to reach the wire before giving up.
+    pub arrival_budget: ArrivalBudget,
 }
 
 /// Starts a demo on its own thread and hands back its handle.
@@ -446,7 +473,7 @@ fn wait_for_arrival(
         return false;
     };
 
-    for _ in 0..ARRIVAL_ATTEMPTS {
+    for _ in 0..context.arrival_budget.attempts {
         if handle.stopping() {
             stopped(handle);
             return false;
@@ -462,7 +489,12 @@ fn wait_for_arrival(
             );
             return false;
         }
-        match arrival::sample(*destination.ip(), destination.port(), local, ARRIVAL_SAMPLE) {
+        match arrival::sample(
+            *destination.ip(),
+            destination.port(),
+            local,
+            context.arrival_budget.sample,
+        ) {
             Ok(sample) if sample.is_arriving() => {
                 handle.log(format!(
                     "Video is arriving on {destination} ({} packets a second while sampling).",

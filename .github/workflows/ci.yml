@@ -12,6 +12,10 @@ env:
 jobs:
   test:
     strategy:
+      # Both legs should always report, even when one fails first (R-09:
+      # the default cancelled a still-running Linux leg the moment macOS
+      # failed, costing a round trip to learn Linux was actually fine).
+      fail-fast: false
       matrix:
         # macOS is the primary target; Linux keeps us honest on portability.
         # macOS runners bill Actions minutes at 10x Linux's rate (R-08) —
