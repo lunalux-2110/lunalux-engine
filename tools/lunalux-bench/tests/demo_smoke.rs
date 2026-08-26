@@ -370,15 +370,24 @@ fn post(base: &str, path: &str, body: &str) -> Option<Value> {
     serde_json::from_str(&request(base, path, Some(body))?).ok()
 }
 
-/// The fake launcher's traffic is on the wire within microseconds — real
-/// `lunalux-pattern`'s `ArrivalBudget::production` (up to 8s of patience
-/// for a `cargo build`'s process startup) would only cost this suite real
-/// wall-clock seconds it has no reason to spend (R-09). Still several
-/// attempts, so `a_sender_with_nothing_arriving_is_reported_honestly`
-/// genuinely exercises retrying rather than giving up after one sample.
+/// The fake launcher's traffic is on the wire within microseconds on an
+/// idle machine — real `lunalux-pattern`'s `ArrivalBudget::production` (up
+/// to 8s of patience for a `cargo build`'s process startup) would only cost
+/// this suite real wall-clock seconds it has no reason to spend (R-09).
+///
+/// `sample` is 500ms rather than something tighter: a first attempt at
+/// 200ms (`10 * 200ms` = 2s worst case) reproducibly failed on a real
+/// GitHub macOS runner with the fake sender's own packets never
+/// accumulating past `arrival::ARRIVING_THRESHOLD` inside the window — this
+/// suite runs all five of its tests concurrently, and up to three of them
+/// are sending real loopback UDP at once, which a shared, contended runner
+/// evidently cannot always schedule through in 200ms. 500ms held up; still
+/// a fraction of production's patience, and still several attempts, so
+/// `a_sender_with_nothing_arriving_is_reported_honestly` genuinely
+/// exercises retrying rather than giving up after one sample.
 const TEST_ARRIVAL_BUDGET: lunalux_bench::demo::ArrivalBudget =
     lunalux_bench::demo::ArrivalBudget {
-        sample: Duration::from_millis(200),
+        sample: Duration::from_millis(500),
         attempts: 10,
     };
 
@@ -570,9 +579,9 @@ fn a_sender_with_nothing_arriving_is_reported_honestly_and_the_box_is_never_patc
     let page = serve(&app);
 
     post(&page, "/api/demo/start", start_demo_body()).unwrap();
-    // `TEST_ARRIVAL_BUDGET` gives up after ~2s of real waiting; the rest of
+    // `TEST_ARRIVAL_BUDGET` gives up after ~5s of real waiting; the rest of
     // this budget is headroom for a shared runner, not for the wait itself.
-    let failed = wait_until(Duration::from_secs(8), || {
+    let failed = wait_until(Duration::from_secs(12), || {
         let demo = get(&page, "/api/demo")?;
         let state = demo["state"].clone();
         (state["phase"] == "failed").then_some(state)
