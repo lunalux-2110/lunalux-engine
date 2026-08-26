@@ -3,6 +3,13 @@
 //! Goal doc: `../lunalux-meta/goals/lunalux-probe.md`. M1 scope was pcap
 //! input only; M2 (`probe live`) adds a real `lunalux-stream` receiver
 //! session, so Probe no longer needs a capture in hand to look at a stream.
+//!
+//! ```text
+//!   probe live stream.sdp          join the stream an SDP file describes
+//!   pbpaste | probe live -         ...one from the clipboard
+//!   probe live --stream "Cam 1"    ...one this machine has saved
+//!   probe live --list-streams      what this machine has saved
+//! ```
 
 mod analyze;
 mod cmd_dump;
@@ -71,8 +78,18 @@ enum Command {
     /// periodic stats lines, optional PNG snapshots, and an exit code that
     /// reflects whether anything unexplained was dropped.
     Live {
-        /// SDP file describing the stream to join.
+        /// SDP file describing the stream to join, or `-` to read the SDP
+        /// from standard input — for the one an operator was handed in an
+        /// email and has on the clipboard rather than on disk.
         sdp: Option<PathBuf>,
+        /// Name of a stream saved on this machine (LunaLux Bench's "Save
+        /// this stream", or a `.sdp` dropped into the streams folder by
+        /// hand). `--list-streams` shows what there is.
+        #[arg(long, value_name = "NAME", conflicts_with = "sdp")]
+        stream: Option<String>,
+        /// List the streams saved on this machine and exit.
+        #[arg(long)]
+        list_streams: bool,
         /// Manual mode (no SDP): multicast group or unicast address.
         /// Defaults to the first group of the settings file's receive
         /// range. Manual mode still needs --width/--height.
@@ -178,6 +195,8 @@ fn run(command: Command, config_path: Option<&Path>) -> Result<ExitCode, String>
         }
         Command::Live {
             sdp,
+            stream,
+            list_streams,
             addr,
             port,
             width,
@@ -199,6 +218,12 @@ fn run(command: Command, config_path: Option<&Path>) -> Result<ExitCode, String>
             for warning in &settings.warnings {
                 eprintln!("probe: {} — {warning}", settings.path.display());
             }
+            let library = settings.config.stream_library(None);
+            if list_streams {
+                print!("{}", list_saved_streams(&library));
+                return Ok(ExitCode::SUCCESS);
+            }
+            let sdp = read_sdp_input(sdp.as_deref(), stream.as_deref(), &library)?;
             let healthy = cmd_live::run(
                 cmd_live::LiveOptions {
                     sdp,
@@ -224,6 +249,68 @@ fn run(command: Command, config_path: Option<&Path>) -> Result<ExitCode, String>
             })
         }
     }
+}
+
+/// Which SDP `probe live` was pointed at: a file, standard input, a stream
+/// saved on this machine, or none of them (manual mode).
+///
+/// All three named forms are equal citizens (R-03) — an SDP reaches an
+/// operator as a file, as a saved stream or as text on a clipboard, and
+/// which of those it was should not change what Probe can do with it.
+fn read_sdp_input(
+    sdp: Option<&Path>,
+    stream: Option<&str>,
+    library: &lunalux_config::StreamLibrary,
+) -> Result<Option<cmd_live::SdpInput>, String> {
+    if let Some(name) = stream {
+        let saved = library.load(name)?;
+        return Ok(Some(cmd_live::SdpInput {
+            what: format!("the saved stream \"{}\"", saved.name),
+            text: saved.sdp,
+        }));
+    }
+    let Some(path) = sdp else {
+        return Ok(None);
+    };
+    if path == Path::new("-") {
+        let mut text = String::new();
+        std::io::Read::read_to_string(&mut std::io::stdin(), &mut text)
+            .map_err(|e| format!("reading the SDP from standard input: {e}"))?;
+        if text.trim().is_empty() {
+            return Err(
+                "nothing arrived on standard input — pipe the SDP text in, or give \
+                        a file"
+                    .to_string(),
+            );
+        }
+        return Ok(Some(cmd_live::SdpInput {
+            what: "the SDP on standard input".to_string(),
+            text,
+        }));
+    }
+    let text =
+        std::fs::read_to_string(path).map_err(|e| format!("reading {}: {e}", path.display()))?;
+    Ok(Some(cmd_live::SdpInput {
+        what: path.display().to_string(),
+        text,
+    }))
+}
+
+/// The saved streams, one per line with where they live — enough for a
+/// `--stream` argument and for finding the file to edit.
+fn list_saved_streams(library: &lunalux_config::StreamLibrary) -> String {
+    let streams = library.list();
+    if streams.is_empty() {
+        return format!(
+            "no streams saved on this machine (they would live in {})\n",
+            library.directory().display()
+        );
+    }
+    let mut out = format!("{}:\n", library.directory().display());
+    for stream in streams {
+        out.push_str(&format!("  {}\n", stream.name));
+    }
+    out
 }
 
 fn read_file(path: &PathBuf) -> Result<Vec<u8>, String> {

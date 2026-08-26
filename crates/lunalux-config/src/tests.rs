@@ -120,14 +120,14 @@ fn destinations_come_from_the_ranges_unless_a_flag_says_otherwise() {
     let config = Config::default();
     assert_eq!(
         config.send_destination(None),
-        SocketAddrV4::new(Ipv4Addr::new(239, 255, 0, 1), 5004)
+        SocketAddrV4::new(DEFAULT_FIRST_GROUP, DEFAULT_RTP_PORT)
     );
     let explicit = SocketAddrV4::new(Ipv4Addr::new(239, 20, 20, 1), 6000);
     assert_eq!(config.send_destination(Some(explicit)), explicit);
 
     assert_eq!(
         config.receive_destination(None, None),
-        SocketAddrV4::new(Ipv4Addr::new(239, 255, 0, 1), 5004)
+        SocketAddrV4::new(DEFAULT_FIRST_GROUP, DEFAULT_RTP_PORT)
     );
     assert_eq!(
         config.receive_destination(Some(Ipv4Addr::new(239, 1, 1, 1)), None),
@@ -151,30 +151,61 @@ fn the_registry_is_absent_until_something_names_one() {
     );
 }
 
+/// The default group is a decision, not an accident, so it is pinned here:
+/// administratively scoped, mnemonic for ST 2110, and free of the `255`
+/// octet that reads as broadcast at a glance (the owner's call, 2026-08-25
+/// — see `DEFAULT_FIRST_GROUP`'s own docs for the reasoning).
+#[test]
+fn the_default_group_is_administratively_scoped_and_reads_as_multicast() {
+    let config = Config::default();
+    assert_eq!(
+        config.send.groups.first_group,
+        Ipv4Addr::new(239, 21, 10, 1)
+    );
+    assert_eq!(
+        config.receive.groups.first_group,
+        Ipv4Addr::new(239, 21, 10, 1)
+    );
+    assert!(DEFAULT_FIRST_GROUP.is_multicast());
+    assert_eq!(
+        DEFAULT_FIRST_GROUP.octets()[0],
+        239,
+        "the default has to stay inside 239/8, which does not route off-site"
+    );
+    assert!(
+        !DEFAULT_FIRST_GROUP.octets().contains(&255),
+        "an octet of 255 reads as broadcast to whoever glances at it"
+    );
+    assert_eq!(
+        config.receive.groups.describe(),
+        "239.21.10.1–239.21.10.16 port 5004"
+    );
+}
+
 // ------------------------------------------------------------------ ranges
 
 #[test]
 fn a_range_walks_upwards_and_stops_at_its_end() {
     let range = MulticastRange {
-        first_group: Ipv4Addr::new(239, 255, 0, 250),
+        first_group: Ipv4Addr::new(239, 21, 0, 250),
         group_count: 8,
         port: 5004,
     };
-    assert_eq!(range.nth(0), Some(Ipv4Addr::new(239, 255, 0, 250)));
+    assert_eq!(range.nth(0), Some(Ipv4Addr::new(239, 21, 0, 250)));
     assert_eq!(
         range.nth(7),
-        Some(Ipv4Addr::new(239, 255, 1, 1)),
+        Some(Ipv4Addr::new(239, 21, 1, 1)),
         "a range carries over into the next octet rather than stopping at .255"
     );
     assert_eq!(range.nth(8), None);
-    assert_eq!(range.last_group(), Ipv4Addr::new(239, 255, 1, 1));
-    assert!(range.contains(Ipv4Addr::new(239, 255, 1, 0)));
-    assert!(!range.contains(Ipv4Addr::new(239, 255, 1, 2)));
+    assert_eq!(range.last_group(), Ipv4Addr::new(239, 21, 1, 1));
+    assert!(range.contains(Ipv4Addr::new(239, 21, 1, 0)));
+    assert!(!range.contains(Ipv4Addr::new(239, 21, 1, 2)));
     assert_eq!(
         range.socket(1),
-        Some(SocketAddrV4::new(Ipv4Addr::new(239, 255, 0, 251), 5004))
+        Some(SocketAddrV4::new(Ipv4Addr::new(239, 21, 0, 251), 5004))
     );
-    assert_eq!(range.describe(), "239.255.0.250–239.255.1.1 port 5004");
+    assert_eq!(range.describe(), "239.21.0.250–239.21.1.1 port 5004");
 }
 
 // -------------------------------------------------------------- the file

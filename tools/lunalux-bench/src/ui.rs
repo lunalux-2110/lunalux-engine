@@ -34,11 +34,56 @@ mod tests {
         for control in [
             "set-device-address",
             "set-results",
+            "set-streams",
             "set-send-group",
             "set-receive-group",
             "settings-save",
         ] {
             assert!(PAGE.contains(control), "the page has no {control} control");
         }
+    }
+
+    /// R-03: a stream is chosen by *pasting the SDP*, not only by naming a
+    /// file on disk, and what LunaLux understood is shown before anything
+    /// is sent to a device.
+    #[test]
+    fn a_stream_can_be_pasted_and_is_described_before_it_is_patched() {
+        // The box itself, and the readout it fills in.
+        assert!(PAGE.contains("<textarea id=\"receiver-sdp\""));
+        assert!(PAGE.contains("sdp-understood"));
+        assert!(PAGE.contains("/api/sdp/describe"));
+        // Every field the readout is required to show.
+        for field in ["Group", "Port", "Format", "Rate", "Clock"] {
+            assert!(
+                PAGE.contains(&format!("['{field}'")),
+                "the readout does not show {field}"
+            );
+        }
+        // Warnings are shown as warnings rather than swallowed.
+        assert!(PAGE.contains("'Warning: '"));
+        // The file path stays available: it is how a run patched onto
+        // `lunalux-pattern --sdp-out` still works.
+        assert!(PAGE.contains("receiver-sdp-path"));
+    }
+
+    /// R-03: once understood, a stream can be kept by name, so the second
+    /// use is a click.
+    #[test]
+    fn a_stream_can_be_kept_by_name_and_used_again_with_one_click() {
+        for control in ["stream-saved", "stream-use", "stream-forget", "stream-save"] {
+            assert!(PAGE.contains(control), "the page has no {control} control");
+        }
+        for route in ["/api/streams", "/api/streams/save", "/api/streams/forget"] {
+            assert!(PAGE.contains(route), "the page never calls {route}");
+        }
+    }
+
+    /// R-03: the operator is never guessing which source a value came
+    /// from.
+    #[test]
+    fn the_page_says_which_mode_it_is_working_in() {
+        assert!(PAGE.contains("mode-badge"));
+        assert!(PAGE.contains("settings-mode"));
+        assert!(PAGE.contains("data.mode.explanation"));
     }
 }

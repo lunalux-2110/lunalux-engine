@@ -173,13 +173,41 @@ fn scratch_dir(name: &str) -> PathBuf {
 /// and finish before the socket exists, which a fixed `sleep` only makes
 /// less likely, not impossible.
 fn run_probe_live_synced(args: &[&str], port: u16) -> (String, bool) {
+    run_probe_live_with(args, port, no_settings_file(), None)
+}
+
+/// [`run_probe_live_synced`] with the two things R-03's ways in need: a
+/// settings file (so `--stream <name>` has a library to look in) and text
+/// on standard input (so `probe live -` has an SDP to read).
+fn run_probe_live_with(
+    args: &[&str],
+    port: u16,
+    config: PathBuf,
+    stdin_text: Option<&str>,
+) -> (String, bool) {
     let mut child = Command::new(probe_bin())
-        .env("LUNALUX_CONFIG", no_settings_file())
+        .env("LUNALUX_CONFIG", config)
         .args(args)
+        .stdin(if stdin_text.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
         .expect("spawn probe live");
+
+    if let Some(text) = stdin_text {
+        // Written and closed before the handshake below: `probe live`
+        // reads standard input to EOF before it binds anything, so an
+        // open pipe here would deadlock the test against the child.
+        use std::io::Write as _;
+        let mut stdin = child.stdin.take().expect("stdin piped");
+        stdin
+            .write_all(text.as_bytes())
+            .expect("write SDP to stdin");
+    }
 
     let mut stderr = BufReader::new(child.stderr.take().expect("stderr piped"));
     let mut line = String::new();
@@ -406,4 +434,132 @@ fn probe_live_exits_clean_when_teardown_interrupts_a_continuously_sending_source
 /// is exactly what the settings crate promises cannot happen.
 fn no_settings_file() -> std::path::PathBuf {
     std::env::temp_dir().join("lunalux-tests-deliberately-absent-settings.toml")
+}
+
+// -------------------------------------------- R-03: the three ways in
+
+/// The last `--json` stats line, which is the one printed after the
+/// session was stopped and so holds the run's final counters.
+fn last_stats_line(stdout: &str) -> &str {
+    stdout
+        .lines()
+        .rfind(|line| !line.trim().is_empty())
+        .unwrap_or_else(|| panic!("probe live printed no stats lines at all:\n{stdout}"))
+}
+
+/// An SDP an operator has on their clipboard rather than on disk. The
+/// stream, the session and the counters are identical to the file case —
+/// that is the point of R-03: which form the SDP arrived in must not
+/// change what Probe can do with it.
+#[test]
+fn an_sdp_piped_in_joins_the_same_stream_a_file_would() {
+    let dir = scratch_dir("live_stdin");
+    let port = free_port();
+    let sdp = std::fs::read_to_string(write_sdp(&dir, port)).expect("read the synthetic SDP");
+
+    let (stdout, success) = run_probe_live_with(
+        &[
+            "live",
+            "-",
+            "--json",
+            "--interval",
+            "0.2",
+            "--duration",
+            "1.0",
+        ],
+        port,
+        no_settings_file(),
+        Some(&sdp),
+    );
+
+    let last = last_stats_line(&stdout);
+    assert_eq!(
+        json_u64(last, "frames_completed"),
+        FRAME_COUNT as u64,
+        "{stdout}"
+    );
+    assert!(
+        success,
+        "a piped SDP should join as cleanly as a file:\n{stdout}"
+    );
+}
+
+/// A stream this machine has saved, joined by the name it was saved under
+/// — the manual-mode stand-in for asking a registry.
+#[test]
+fn a_stream_saved_on_this_machine_joins_by_name() {
+    let dir = scratch_dir("live_saved_stream");
+    let port = free_port();
+    let sdp = std::fs::read_to_string(write_sdp(&dir, port)).expect("read the synthetic SDP");
+
+    // A settings file of this test's own, pointing at a streams folder of
+    // this test's own: nothing here may read the developer's real one.
+    let streams = dir.join("streams");
+    std::fs::create_dir_all(&streams).expect("a streams folder");
+    std::fs::write(streams.join("Bench camera.sdp"), &sdp).expect("save the stream");
+    let config = dir.join("config.toml");
+    std::fs::write(
+        &config,
+        format!(
+            "version = 1\n[streams]\ndirectory = \"{}\"\n",
+            streams.display()
+        ),
+    )
+    .expect("write the settings file");
+
+    let (stdout, success) = run_probe_live_with(
+        &[
+            "live",
+            "--stream",
+            "Bench camera",
+            "--json",
+            "--interval",
+            "0.2",
+            "--duration",
+            "1.0",
+        ],
+        port,
+        config,
+        None,
+    );
+
+    let last = last_stats_line(&stdout);
+    assert_eq!(
+        json_u64(last, "frames_completed"),
+        FRAME_COUNT as u64,
+        "{stdout}"
+    );
+    assert!(success, "a saved stream should join by name:\n{stdout}");
+}
+
+/// A name nobody saved is refused by saying what this machine does have —
+/// the house style, and the difference between a dead end and a next step.
+#[test]
+fn a_stream_name_nobody_saved_is_refused_by_saying_what_is_there() {
+    let dir = scratch_dir("live_missing_stream");
+    let streams = dir.join("streams");
+    std::fs::create_dir_all(&streams).expect("a streams folder");
+    std::fs::write(streams.join("Bench camera.sdp"), "v=0\r\n").expect("save a stream");
+    let config = dir.join("config.toml");
+    std::fs::write(
+        &config,
+        format!(
+            "version = 1\n[streams]\ndirectory = \"{}\"\n",
+            streams.display()
+        ),
+    )
+    .expect("write the settings file");
+
+    let output = Command::new(probe_bin())
+        .env("LUNALUX_CONFIG", &config)
+        .args(["live", "--stream", "Nothing like it"])
+        .output()
+        .expect("run probe live");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "{stderr}");
+    assert!(stderr.contains("Nothing like it"), "{stderr}");
+    assert!(
+        stderr.contains("Bench camera"),
+        "the refusal should say what is saved: {stderr}"
+    );
 }

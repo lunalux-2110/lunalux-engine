@@ -51,6 +51,7 @@ pub mod measure;
 pub mod receiving;
 pub mod results;
 pub mod run;
+pub mod sdp_paste;
 pub mod server;
 pub mod settings;
 pub mod status;

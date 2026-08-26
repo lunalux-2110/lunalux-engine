@@ -58,6 +58,7 @@
 //! change what `cargo test` does.
 
 pub mod error;
+pub mod streams;
 mod toml;
 
 use std::net::{Ipv4Addr, SocketAddrV4};
@@ -66,6 +67,7 @@ use std::path::{Path, PathBuf};
 use lunalux_net::{Interface, InterfaceSelector};
 
 pub use error::ConfigError;
+pub use streams::{SavedStream, StreamLibrary};
 pub use toml::TomlError;
 
 use toml::{Document, Value, Writer};
@@ -87,14 +89,32 @@ pub const DEFAULT_BENCH_PORT: u16 = 7810;
 /// every device this project has met uses out of the box.
 pub const DEFAULT_RTP_PORT: u16 = 5004;
 
-/// The first group of the default multicast ranges: `239.255.0.1`.
+/// The first group of the default multicast ranges: `239.21.10.1`.
 ///
-/// `239.255.0.0/16` is RFC 2365's **IPv4 Local Scope** — the block set
-/// aside for exactly this, traffic that must not leave the site. It is
-/// deliberately *not* the `239.10.10.x` this project's own bench uses:
-/// a default that happens to be one bench's addresses is how a second
-/// machine ends up quietly colliding with the first.
-pub const DEFAULT_FIRST_GROUP: Ipv4Addr = Ipv4Addr::new(239, 255, 0, 1);
+/// Three things had to be true at once, and the order they are weighed in
+/// is the point.
+///
+/// **It must be correct multicast citizenship.** `239.0.0.0/8` is RFC
+/// 2365's administratively scoped block: private, defined by the site that
+/// uses it, and not routed off-site by a correctly configured network. A
+/// default that leaks a video stream onto somebody else's link is not a
+/// default this project ships.
+///
+/// **It must *read* as a multicast group to whoever glances at it.** R-01
+/// first chose `239.255.0.1` — RFC 2365 IPv4 Local Scope, the smallest and
+/// technically politest scope of all. The owner overruled it (2026-08-25)
+/// on legibility, and was right to: an octet of `255` reads as *broadcast*
+/// to anyone scanning a config or a switch table, and the Local Scope
+/// range is not what a broadcast engineer recognises as "a multicast group
+/// for video". Being unmistakable to a person beat being minimal in scope,
+/// because the person is who has to trust it. `239.21.10.1` is mnemonic
+/// for ST 2110 and shaped like every group address an operator has met.
+///
+/// **It must not be one bench's addresses.** Deliberately not the
+/// `239.10.10.x` this project's own converter is configured for: a default
+/// that happens to be the first machine's groups is how a second machine
+/// ends up quietly colliding with it.
+pub const DEFAULT_FIRST_GROUP: Ipv4Addr = Ipv4Addr::new(239, 21, 10, 1);
 
 /// How many consecutive groups the default ranges cover.
 pub const DEFAULT_GROUP_COUNT: u32 = 16;
@@ -151,7 +171,7 @@ impl MulticastRange {
         value >= base && u64::from(value) < u64::from(base) + u64::from(self.group_count)
     }
 
-    /// `239.255.0.1–239.255.0.16 port 5004`, for the Settings page and for
+    /// `239.21.10.1–239.21.10.16 port 5004`, for the Settings page and for
     /// a diagnostic.
     pub fn describe(&self) -> String {
         if self.group_count <= 1 {
@@ -289,6 +309,20 @@ impl Default for BenchSettings {
     }
 }
 
+/// Where this machine keeps the streams it has been told about by hand.
+///
+/// The manual-mode stand-in for what an NMOS registry answers for free:
+/// until M6 there is nothing to *ask* what streams exist, so the ones an
+/// operator has pasted in are written down here instead. See
+/// [`streams`] for why they are a directory of `.sdp` files rather than a
+/// table in this file.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct StreamSettings {
+    /// The directory saved streams live in. Empty until discovery fills
+    /// it, exactly like [`BenchSettings::results`].
+    pub directory: PathBuf,
+}
+
 /// Everything a LunaLux install knows about the machine it is on.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Config {
@@ -298,6 +332,7 @@ pub struct Config {
     pub send: SendSettings,
     pub receive: ReceiveSettings,
     pub bench: BenchSettings,
+    pub streams: StreamSettings,
 }
 
 /// A configuration and everything worth saying about where it came from.
@@ -385,6 +420,26 @@ impl Config {
         discover_results_dir()
     }
 
+    /// Where saved streams live. Falls back to discovery for the same
+    /// reason [`Config::results_dir`] does: a `Config::default()` built in
+    /// a test has nothing written down.
+    pub fn streams_dir(&self, flag: Option<&Path>) -> PathBuf {
+        if let Some(path) = flag {
+            return path.to_path_buf();
+        }
+        if !self.streams.directory.as_os_str().is_empty() {
+            return self.streams.directory.clone();
+        }
+        discover_streams_dir()
+    }
+
+    /// The saved-stream library this machine's settings point at — what
+    /// every tool that offers a stream by name uses, so none of them has
+    /// to know how streams are stored.
+    pub fn stream_library(&self, flag: Option<&Path>) -> StreamLibrary {
+        StreamLibrary::new(self.streams_dir(flag))
+    }
+
     /// Where to send when a sender was given no destination: the first
     /// group of the send range.
     pub fn send_destination(&self, flag: Option<SocketAddrV4>) -> SocketAddrV4 {
@@ -453,6 +508,20 @@ pub fn discover_results_dir() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("lunalux-results"))
 }
 
+/// Where a first run should keep saved streams: beside the settings file
+/// that names them.
+///
+/// Deliberately *not* next to results. Results are evidence about one run
+/// and grow without bound; saved streams are part of this machine's
+/// configuration, and an operator copying their setup to a second machine
+/// should get the streams by copying the settings folder — which is what
+/// `configuration.md` already tells them to do with `config.toml`.
+pub fn discover_streams_dir() -> PathBuf {
+    config_dir()
+        .map(|dir| dir.join("streams"))
+        .unwrap_or_else(|| PathBuf::from("lunalux-streams"))
+}
+
 impl Config {
     /// Built-in defaults with the machine's own answers filled in — what a
     /// first run writes.
@@ -475,6 +544,9 @@ impl Config {
         }
         if self.bench.results.as_os_str().is_empty() {
             self.bench.results = discover_results_dir();
+        }
+        if self.streams.directory.as_os_str().is_empty() {
+            self.streams.directory = discover_streams_dir();
         }
     }
 }
@@ -697,6 +769,18 @@ impl Config {
             .integer("port", i64::from(self.receive.groups.port))
             .blank();
 
+        w.comment(
+            "Streams this machine has been told about by hand.\n\
+             \n\
+             Each one is a `<name>.sdp` file in this folder, so a stream can be\n\
+             copied in or out with the file manager and read with any editor.\n\
+             This is manual mode's stand-in for an NMOS registry; when one is\n\
+             configured it will answer the same question without the pasting.",
+        )
+        .table("streams")
+        .string("directory", &self.streams.directory.to_string_lossy())
+        .blank();
+
         w.comment("LunaLux Bench.")
             .table("bench")
             .comment("Port the local web page is served on (loopback only).")
@@ -748,6 +832,12 @@ impl Config {
         }
         read_range(&doc, "receive", &mut config.receive.groups)?;
 
+        if let Some(directory) = string(&doc, "streams", "directory")? {
+            if !directory.trim().is_empty() {
+                config.streams.directory = PathBuf::from(directory);
+            }
+        }
+
         if let Some(port) = port(&doc, "bench", "port")? {
             config.bench.port = port;
         }
@@ -788,6 +878,7 @@ const KNOWN_KEYS: &[&str] = &[
     "receive.first_group",
     "receive.group_count",
     "receive.port",
+    "streams.directory",
     "bench.port",
     "bench.results",
 ];

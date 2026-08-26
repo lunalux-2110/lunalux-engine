@@ -95,6 +95,41 @@ Tests never read a developer's settings file: library code takes an
 explicit `Config`, and every test that starts a LunaLux binary points it
 at a settings path that does not exist.
 
+## Choosing a stream, before there is a registry
+
+An ST 2110 plant answers "what streams are there?" from an NMOS IS-04
+registry. LunaLux has no registry client yet (M6), so until then the
+answer comes from whoever hands you an SDP — a device's own web page, an
+email, a vendor's chat message. **Manual mode is the interim**, and the
+suite says so out loud rather than leaving you to guess: LunaLux Bench
+carries a *Manual mode* badge, and the Settings panel spells out that
+every address on the page came from the settings file and nothing was
+discovered.
+
+So a stream can be given three ways, and they are equal citizens:
+
+| Where the SDP is | Bench | `probe live` | `viewer-dev` |
+|------------------|-------|--------------|--------------|
+| On your clipboard | paste it into the receiver panel | `probe live -` | `viewer-dev --sdp -` |
+| Saved on this machine | pick it from the list | `--stream <name>` | `--stream <name>` |
+| A file on disk | name the path | `probe live <path>` | `--sdp <path>` |
+
+(`-` means "read the SDP from standard input", so
+`pbpaste \| probe live -` joins whatever is on the clipboard.)
+
+Pasted text is parsed as you type and **what LunaLux understood is shown
+before anything is sent to a device**: the group and port a receiver would
+join, the format, the rate, the reference clock, the source filter — plus
+any parse warnings, which are shown rather than swallowed. Text that is
+not usable is refused in one sentence naming the problem, including the
+common near-miss of an audio-only transport file, which parses perfectly
+well and is simply not video.
+
+A stream that is understood can be kept by name. Saved streams are
+ordinary `.sdp` files in a folder the settings file names — one per stream
+— so one can be copied in or out with a file manager and read with any
+editor. `--list-streams` shows what this machine has.
+
 ## Building
 
 Stable Rust (via [rustup](https://rustup.rs)). Then:

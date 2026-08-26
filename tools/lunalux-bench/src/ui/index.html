@@ -131,10 +131,37 @@
             font-weight: 600; }
   .result.ok { border-color: var(--good); color: var(--good); }
   .result.bad { border-color: var(--bad); color: var(--bad); }
+  /* Pasted SDP, and what LunaLux made of it. The readout is the whole
+     point of the panel: nothing is sent to a device until the operator has
+     seen the stream described in their own terms. */
+  textarea {
+    font-family: ui-monospace, monospace; font-size: 12px; line-height: 1.45;
+    color: var(--ink); background: var(--bg); border: 1px solid var(--edge);
+    border-radius: 8px; padding: 10px 12px; width: 100%; min-height: 9em;
+    resize: vertical;
+  }
+  .understood { margin-top: 12px; border: 1px solid var(--edge); border-radius: 10px;
+                padding: 12px 14px; }
+  .understood.good { border-color: var(--good); }
+  .understood.bad { border-color: var(--bad); }
+  .understood h3 { margin: 0 0 8px; font-size: 13px; text-transform: uppercase;
+                   letter-spacing: .08em; color: var(--dim); font-weight: 600; }
+  .understood dl { margin: 0; display: grid; gap: 4px 14px;
+                   grid-template-columns: max-content 1fr; }
+  .understood dt { color: var(--dim); font-size: 12px; }
+  .understood dd { margin: 0; font-family: ui-monospace, monospace; font-size: 13px;
+                   word-break: break-all; }
+  .understood .refusal { margin: 0; color: var(--bad); font-weight: 600; }
+  .understood .warning { margin: 8px 0 0; color: var(--warn); font-size: 12px; }
+  /* The mode badge: which source every value on this page came from. */
+  .mode { display: inline-flex; align-items: center; gap: 6px; font-size: 11px;
+          padding: 2px 9px; border-radius: 999px; border: 1px solid var(--accent);
+          color: var(--accent); }
 </style>
 
 <header>
   <h1>LunaLux Bench</h1>
+  <span class="mode hidden" id="mode-badge"></span>
   <div class="where" id="where"></div>
 </header>
 
@@ -153,15 +180,45 @@
     <h2>Point a receiver at a stream</h2>
     <div class="panel">
       <p class="advice">
-        Patches the box's receiver onto a stream from a non-NMOS sender —
-        e.g. an SDP file <code style="display:inline;padding:1px 6px;">lunalux-pattern --sdp-out &lt;path&gt;</code> wrote.
+        Patches the box's receiver onto a stream from a non-NMOS sender. Paste the SDP
+        you were handed — from the device's own web page, an email, a chat message — and
+        LunaLux says what it understood before anything is sent to the box.
       </p>
+
+      <div class="row" id="saved-streams-row">
+        <label for="stream-saved" class="advice" style="font-size:13px;">Saved streams</label>
+        <select id="stream-saved" style="flex:1; min-width:14em;"></select>
+        <button id="stream-use">Use this one</button>
+        <button id="stream-forget">Forget</button>
+      </div>
+
+      <div class="field" style="margin-top:12px;">
+        <label for="receiver-sdp">SDP</label>
+        <textarea id="receiver-sdp" spellcheck="false" placeholder="v=0&#10;o=- 888783702 2 IN IP4 10.0.0.2&#10;s=SDI 1&#10;t=0 0&#10;m=video 5004 RTP/AVP 96&#10;c=IN IP4 239.21.10.1/64&#10;…"></textarea>
+      </div>
+
+      <div class="understood hidden" id="sdp-understood"></div>
+
       <div class="row">
+        <input id="stream-name" type="text" placeholder="Name it to keep it" style="flex:1; min-width:12em;">
+        <button id="stream-save">Save this stream</button>
+      </div>
+
+      <div class="row" style="margin-top:14px;">
         <input id="receiver-channel" type="text" placeholder="SDI 1" style="width:7em;">
-        <input id="receiver-sdp-path" type="text" placeholder="/path/to/pattern.sdp" style="flex:1; min-width:16em;">
         <button class="primary" id="receiver-patch">Patch</button>
         <button id="receiver-disconnect">Disconnect</button>
       </div>
+
+      <p class="advice" style="margin-top:14px; font-size:12px;">
+        Or name an SDP file on this machine — what
+        <code style="display:inline;padding:1px 6px;">lunalux-pattern --sdp-out &lt;path&gt;</code>
+        writes. Used only when the box above is empty.
+      </p>
+      <div class="row">
+        <input id="receiver-sdp-path" type="text" placeholder="/path/to/pattern.sdp" style="flex:1; min-width:16em;">
+      </div>
+
       <p class="result hidden" id="receiver-result"></p>
     </div>
   </section>
@@ -198,6 +255,7 @@
         things go. Saved to <code style="display:inline;padding:1px 6px;" id="settings-path"></code>,
         which you can also copy to another machine.
       </p>
+      <p class="advice" id="settings-mode"></p>
       <div id="settings-problems"></div>
 
       <div class="settings" style="margin-top:16px;">
@@ -210,6 +268,12 @@
           <label for="set-results">Results folder</label>
           <input id="set-results" type="text" placeholder="/path/to/results">
           <span class="hint">Run evidence. Nothing here is ever deleted or overwritten.</span>
+        </div>
+        <div class="field">
+          <label for="set-streams">Saved streams folder</label>
+          <input id="set-streams" type="text" placeholder="/path/to/streams">
+          <span class="hint">One <code style="display:inline;padding:1px 5px;">.sdp</code> file
+            per saved stream. Copy one in by hand and it appears in the list.</span>
         </div>
       </div>
 
@@ -331,7 +395,10 @@ const WATCH_PHASE_WORDS = {
   'stopped': 'Stopped watching',
   'failed': 'The window closed on its own',
 };
-let STATUS = null, CATALOG = null, RUN = null, WATCH = {}, SETTINGS = null;
+let STATUS = null, CATALOG = null, RUN = null, WATCH = {}, SETTINGS = null, STREAMS = null;
+// What the last parse of the pasted SDP said, so Patch and Save can act on
+// the same understanding the operator is looking at.
+let UNDERSTOOD = null;
 
 async function getJSON(url) {
   const response = await fetch(url);
@@ -776,11 +843,167 @@ function showReceiverResult(answer) {
     el.classList.add('ok');
   }
 }
+
+// ------------------------------------------------------------ pasted SDP
+// The text is parsed as it is typed and the result is drawn under the box,
+// because an operator pastes an SDP precisely *because* they do not know
+// what is in it. Nothing here touches a device: /api/sdp/describe parses
+// and nothing else, so it is safe to call on every keystroke.
+let describeTimer = null;
+
+function renderUnderstood(understood, refusal) {
+  const el = $('sdp-understood');
+  el.classList.remove('hidden', 'good', 'bad');
+  el.innerHTML = '';
+  if (refusal) {
+    UNDERSTOOD = null;
+    el.classList.add('bad');
+    const p = document.createElement('p');
+    p.className = 'refusal';
+    p.textContent = refusal;
+    el.appendChild(p);
+    return;
+  }
+  UNDERSTOOD = understood;
+  el.classList.add('good');
+  const title = document.createElement('h3');
+  title.textContent = 'What this SDP says';
+  el.appendChild(title);
+
+  const rows = [
+    ['Stream', understood.session_name],
+    ['Group', understood.group],
+    ['Port', understood.port],
+    ['Format', understood.label],
+    ['Pixels', understood.sampling],
+    ['Rate', understood.frame_rate + ' fps'],
+    ['Clock', understood.clock],
+    ['Source', understood.source],
+    ['Direction', understood.direction],
+  ];
+  const dl = document.createElement('dl');
+  for (const [name, value] of rows) {
+    if (value === null || value === undefined || value === '') continue;
+    const dt = document.createElement('dt');
+    dt.textContent = name;
+    const dd = document.createElement('dd');
+    dd.textContent = value;
+    dl.appendChild(dt);
+    dl.appendChild(dd);
+  }
+  el.appendChild(dl);
+
+  // The parser has produced these since M1-03 and nothing has ever shown
+  // one to a person. They are what explains a stream that "should work".
+  for (const warning of understood.warnings || []) {
+    const p = document.createElement('p');
+    p.className = 'warning';
+    p.textContent = 'Warning: ' + warning;
+    el.appendChild(p);
+  }
+}
+
+async function describeSdp() {
+  const text = $('receiver-sdp').value;
+  if (!text.trim()) {
+    UNDERSTOOD = null;
+    $('sdp-understood').classList.add('hidden');
+    return;
+  }
+  const response = await fetch('/api/sdp/describe', {
+    method: 'POST',
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({sdp: text}),
+  });
+  const answer = await response.json();
+  // Deliberately not postJSON: a refusal here is expected while someone is
+  // still pasting, so it belongs under the box, not in a toast.
+  if (answer && answer.error) renderUnderstood(null, answer.error);
+  else renderUnderstood(answer, null);
+}
+
+$('receiver-sdp').oninput = () => {
+  clearTimeout(describeTimer);
+  describeTimer = setTimeout(describeSdp, 300);
+};
+
+// --------------------------------------------------------- saved streams
+function renderStreams(data) {
+  STREAMS = data;
+  const picker = $('stream-saved');
+  const chosen = picker.value;
+  picker.innerHTML = '';
+  const streams = (data && data.streams) || [];
+  if (!streams.length) {
+    const none = document.createElement('option');
+    none.value = '';
+    none.textContent = 'Nothing saved yet — paste one below and name it';
+    picker.appendChild(none);
+    picker.disabled = true;
+    $('stream-use').disabled = true;
+    $('stream-forget').disabled = true;
+    return;
+  }
+  picker.disabled = false;
+  $('stream-use').disabled = false;
+  $('stream-forget').disabled = false;
+  for (const stream of streams) {
+    const option = document.createElement('option');
+    option.value = stream.name;
+    // The name alone is not enough to pick from a list with confidence,
+    // so each row carries what LunaLux understands it to be.
+    option.textContent = stream.understood
+      ? `${stream.name} — ${stream.understood.summary}`
+      : `${stream.name} — cannot be read: ${stream.problem}`;
+    picker.appendChild(option);
+  }
+  if (streams.some((s) => s.name === chosen)) picker.value = chosen;
+}
+
+function chosenStream() {
+  const name = $('stream-saved').value;
+  return ((STREAMS && STREAMS.streams) || []).find((s) => s.name === name) || null;
+}
+
+$('stream-use').onclick = () => {
+  const stream = chosenStream();
+  if (!stream) { toast('Pick a saved stream first.'); return; }
+  $('receiver-sdp').value = stream.sdp;
+  $('stream-name').value = stream.name;
+  describeSdp();
+};
+
+$('stream-forget').onclick = async () => {
+  const stream = chosenStream();
+  if (!stream) { toast('Pick a saved stream first.'); return; }
+  const answer = await postJSON('/api/streams/forget', {name: stream.name});
+  showReceiverResult(answer);
+  refreshStreams();
+};
+
+$('stream-save').onclick = async () => {
+  const name = $('stream-name').value.trim();
+  const sdp = $('receiver-sdp').value;
+  if (!sdp.trim()) { toast('Paste an SDP before saving it.'); return; }
+  if (!name) { toast('Give the stream a name to save it under.'); return; }
+  const answer = await postJSON('/api/streams/save', {name, sdp});
+  showReceiverResult(answer);
+  await refreshStreams();
+  await refreshSettings();
+};
+
 $('receiver-patch').onclick = async () => {
   const channel = $('receiver-channel').value.trim();
+  const sdp = $('receiver-sdp').value;
   const sdpPath = $('receiver-sdp-path').value.trim();
-  if (!channel || !sdpPath) { toast('Name a channel and an SDP file first.'); return; }
-  const answer = await postJSON('/api/receiver', {channel, sdp_path: sdpPath, on: true});
+  if (!channel) { toast('Name a channel first.'); return; }
+  if (!sdp.trim() && !sdpPath) {
+    toast('Paste an SDP, pick a saved stream, or name an SDP file.');
+    return;
+  }
+  const request = sdp.trim() ? {channel, sdp, on: true}
+                             : {channel, sdp_path: sdpPath, on: true};
+  const answer = await postJSON('/api/receiver', request);
   showReceiverResult(answer);
   refreshStatus();
 };
@@ -792,6 +1015,8 @@ $('receiver-disconnect').onclick = async () => {
   refreshStatus();
 };
 
+async function refreshStreams() { renderStreams(await getJSON('/api/streams')); }
+
 // ---------------------------------------------------------------- settings
 // The panel is drawn from the server's answer every time rather than kept
 // in sync by hand: the interface list is the machine's real one, and the
@@ -800,6 +1025,17 @@ $('receiver-disconnect').onclick = async () => {
 function renderSettings(data) {
   SETTINGS = data;
   $('settings-path').textContent = data.path;
+
+  // Which source every value on this page came from. There is one honest
+  // answer today, and saying it is the point: an operator who cannot see
+  // the answer will assume the one that suits them (R-03).
+  if (data.mode) {
+    const badge = $('mode-badge');
+    badge.textContent = data.mode.name + ' mode';
+    badge.classList.remove('hidden');
+    badge.title = data.mode.explanation;
+    $('settings-mode').textContent = data.mode.name + ' mode. ' + data.mode.explanation;
+  }
 
   const picker = $('set-interface');
   picker.innerHTML = '';
@@ -827,6 +1063,7 @@ function renderSettings(data) {
   picker.value = chosen;
 
   $('set-results').value = data.settings.bench.results;
+  $('set-streams').value = data.settings.streams.directory;
   $('set-device-address').value = data.settings.device.address;
   $('set-device-port').value = data.settings.device.port;
   $('set-registry-address').value = data.settings.registry.address;
@@ -882,6 +1119,9 @@ function settingsFromForm() {
       group_count: $('set-receive-count').value,
       port: $('set-receive-port').value,
     },
+    streams: {
+      directory: $('set-streams').value,
+    },
     bench: {
       port: $('set-bench-port').value,
       results: $('set-results').value,
@@ -929,6 +1169,7 @@ $('settings-revert').onclick = () => {
   renderCatalog(await getJSON('/api/catalog'));
   await refreshRun();
   await refreshWatch();
+  await refreshStreams();
   await refreshSettings();
   await renderHistory();
   setInterval(refreshStatus, 3000);

@@ -9,6 +9,13 @@
 //! in one sentence: a missing SDP file, an SDP that does not parse, a
 //! destination nothing is sending to, and — the happy path — a patch that
 //! succeeds and says exactly what the box resolved to.
+//!
+//! R-03 adds the same surface for a *pasted* SDP, which is how an operator
+//! who was handed one in an email gets it into the bench at all: the text
+//! is described before anything is sent to the box, a malformed or
+//! audio-only paste is refused with a sentence naming the problem, and a
+//! stream that is understood can be kept by name so its second use is a
+//! click.
 
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream, UdpSocket};
@@ -263,6 +270,10 @@ fn test_config(device_port: u16, results: &std::path::Path) -> lunalux_config::C
     // interface it arrives on.
     config.network.interface = Some("lo0".into());
     config.bench.results = results.to_path_buf();
+    // Saved streams go inside this test's own directory for the same
+    // reason the settings file does: nothing here may read or write the
+    // developer's real LunaLux folder.
+    config.streams.directory = results.join("streams");
     config
 }
 
@@ -435,5 +446,278 @@ fn disconnecting_confirms_the_device_stopped_receiving() {
 
     sending.store(false, Ordering::Relaxed);
     let _ = sender.join();
+    device.stop();
+}
+
+// ---------------------------------------------------- R-03: pasted SDP
+
+/// The bench converter's own transport file, byte for byte from
+/// `fixtures/bmd_1080p60_colorbars.sdp`. This is the acceptance criterion:
+/// "paste a real SDP from the Blackmagic box into the bench, see it
+/// correctly described before anything is patched".
+const BLACKMAGIC_SDP: &str = "v=0\r\n    o=- 888783702 2 IN IP4 10.0.0.2\r\n    s=SDI 1\r\n    t=0 0\r\n    m=video 5004 RTP/AVP 96\r\n    c=IN IP4 239.10.10.1/255\r\n    a=source-filter:incl IN IP4 239.10.10.1 10.0.0.2\r\n    a=rtpmap:96 raw/90000\r\n    a=fmtp:96 sampling=YCbCr-4:2:2; depth=10; width=1920; height=1080;     exactframerate=60; colorimetry=BT709; PM=2110GPM; SSN=ST2110-20:2017; TP=2110TPN;\r\n    a=ts-refclk:ptp=IEEE1588-2008:7C-2E-0D-FF-FE-1B-A4-74:127\r\n    a=mediaclk:direct=0\r\n    a=ssrc:3968947689 cname:12B61A0962BB4C8D840F78197602A378\r\n";
+
+/// One SDI channel's audio, which is what a device publishes alongside the
+/// video and exactly the wrong transport file to patch a video receiver
+/// onto.
+const AUDIO_ONLY_SDP: &str = "v=0\r\n    o=- 888783702 2 IN IP4 10.0.0.2\r\n    s=SDI 1/Audio\r\n    t=0 0\r\n    m=audio 5004 RTP/AVP 97\r\n    c=IN IP4 239.10.10.5/255\r\n    a=rtpmap:97 L24/48000/8\r\n    a=ptime:1\r\n";
+
+/// Turns an SDP into a JSON string body, so a `\r\n`-carrying transport
+/// file survives the trip to the server the way the browser sends it.
+fn json_body(fields: &[(&str, &str)]) -> String {
+    let mut object = serde_json::Map::new();
+    for (key, value) in fields {
+        object.insert((*key).to_string(), Value::String((*value).to_string()));
+    }
+    Value::Object(object).to_string()
+}
+
+#[test]
+fn a_pasted_blackmagic_sdp_is_described_before_anything_is_patched() {
+    let device = ReceiverDevice::start();
+    let app = start_app(&device);
+    let page = serve(&app);
+
+    let answer = post(
+        &page,
+        "/api/sdp/describe",
+        &json_body(&[("sdp", BLACKMAGIC_SDP)]),
+    )
+    .unwrap();
+    assert!(answer.get("error").is_none(), "{answer}");
+    assert_eq!(answer["group"], "239.10.10.1");
+    assert_eq!(answer["port"], 5004);
+    assert_eq!(answer["label"], "1920x1080p60");
+    assert_eq!(answer["frame_rate"], "60");
+    assert_eq!(answer["session_name"], "SDI 1");
+    let clock = answer["clock"].as_str().expect("a clock line");
+    assert!(clock.contains("7C-2E-0D-FF-FE-1B-A4-74"), "{clock}");
+    // And nothing was sent to the box to find any of that out.
+    assert!(
+        !device.state.lock().unwrap().enabled,
+        "describing an SDP must never touch the device"
+    );
+
+    device.stop();
+}
+
+/// The acceptance criterion, first half: "a malformed SDP … refuses with a
+/// sentence naming the problem".
+#[test]
+fn a_malformed_paste_is_refused_with_a_sentence_naming_the_problem() {
+    let device = ReceiverDevice::start();
+    let app = start_app(&device);
+    let page = serve(&app);
+
+    let answer = post(
+        &page,
+        "/api/sdp/describe",
+        &json_body(&[("sdp", "Hi — here's the stream you asked for. Cheers, Sam")]),
+    )
+    .unwrap();
+    let error = answer["error"].as_str().expect("no refusal");
+    assert!(
+        error.contains("does not read as an SDP file"),
+        "the refusal has to name the problem: {error}"
+    );
+
+    device.stop();
+}
+
+/// The acceptance criterion, second half: "a valid-but-audio-only SDP …
+/// refuses with a sentence naming the problem". It parses perfectly well —
+/// which is exactly why "does not parse" would be the wrong answer.
+#[test]
+fn a_valid_but_audio_only_paste_is_refused_by_saying_it_is_audio() {
+    let device = ReceiverDevice::start();
+    let app = start_app(&device);
+    let page = serve(&app);
+
+    let answer = post(
+        &page,
+        "/api/sdp/describe",
+        &json_body(&[("sdp", AUDIO_ONLY_SDP)]),
+    )
+    .unwrap();
+    let error = answer["error"].as_str().expect("no refusal");
+    assert!(
+        error.contains("audio"),
+        "the refusal has to say what it actually is: {error}"
+    );
+
+    // And patching onto it is refused the same way, before the device is
+    // told anything.
+    let patched = post(
+        &page,
+        "/api/receiver",
+        &json_body(&[("channel", "SDI 1"), ("sdp", AUDIO_ONLY_SDP)]),
+    )
+    .unwrap();
+    assert!(
+        patched["error"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("audio"),
+        "{patched}"
+    );
+    assert!(
+        !device.state.lock().unwrap().enabled,
+        "the box should never have been patched onto an audio transport file"
+    );
+
+    device.stop();
+}
+
+/// The whole point of the panel: paste, be told what it is, and receive it
+/// — with no file on disk anywhere in the story.
+#[test]
+fn a_pasted_sdp_can_be_patched_without_ever_writing_a_file() {
+    let device = ReceiverDevice::start();
+    let app = start_app(&device);
+    let page = serve(&app);
+    let port = free_port();
+    let sdp = sdp_for("127.0.0.1", port);
+
+    let sending = Arc::new(AtomicBool::new(true));
+    let dest: SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
+    let sender = spawn_udp_blast(dest, Arc::clone(&sending));
+    std::thread::sleep(Duration::from_millis(100));
+
+    let answer = post(
+        &page,
+        "/api/receiver",
+        &json_body(&[("channel", "SDI 1"), ("sdp", &sdp)]),
+    )
+    .unwrap();
+    assert_eq!(answer["ok"], Value::Bool(true), "{answer}");
+    let message = answer["message"].as_str().expect("no confirmation message");
+    assert!(
+        message.contains("SDI 1") && message.contains(&format!("127.0.0.1:{port}")),
+        "the confirmation should say what it resolved to: {message}"
+    );
+
+    sending.store(false, Ordering::Relaxed);
+    let _ = sender.join();
+    device.stop();
+}
+
+/// Saved streams: the manual-mode stand-in for a registry. Once understood,
+/// a stream is kept by name, comes back described, and can be patched by
+/// name alone.
+#[test]
+fn a_stream_saved_by_name_comes_back_described_and_can_be_patched_by_name() {
+    let device = ReceiverDevice::start();
+    let app = start_app(&device);
+    let page = serve(&app);
+    let port = free_port();
+    let sdp = sdp_for("127.0.0.1", port);
+
+    // Nothing saved yet, and the panel says where they would go.
+    let listed = get(&page, "/api/streams").unwrap();
+    assert_eq!(listed["streams"].as_array().unwrap().len(), 0);
+    assert!(!listed["directory"].as_str().unwrap_or_default().is_empty());
+
+    let saved = post(
+        &page,
+        "/api/streams/save",
+        &json_body(&[("name", "Camera 1"), ("sdp", &sdp)]),
+    )
+    .unwrap();
+    assert_eq!(saved["ok"], Value::Bool(true), "{saved}");
+    assert!(
+        saved["message"].as_str().unwrap().contains("Camera 1"),
+        "{saved}"
+    );
+
+    // It comes back with what LunaLux understands it to be, not just a
+    // name — a name alone is not enough to pick from a list.
+    let listed = get(&page, "/api/streams").unwrap();
+    let streams = listed["streams"].as_array().unwrap();
+    assert_eq!(streams.len(), 1);
+    assert_eq!(streams[0]["name"], "Camera 1");
+    assert_eq!(streams[0]["understood"]["group"], "127.0.0.1");
+    assert_eq!(streams[0]["understood"]["port"], port);
+
+    // And the second use is one call naming the stream, no SDP in hand.
+    let sending = Arc::new(AtomicBool::new(true));
+    let dest: SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
+    let sender = spawn_udp_blast(dest, Arc::clone(&sending));
+    std::thread::sleep(Duration::from_millis(100));
+
+    let patched = post(
+        &page,
+        "/api/receiver",
+        &json_body(&[("channel", "SDI 1"), ("stream", "Camera 1")]),
+    )
+    .unwrap();
+    assert_eq!(patched["ok"], Value::Bool(true), "{patched}");
+
+    // Forgetting it takes it out of the list.
+    let forgotten = post(
+        &page,
+        "/api/streams/forget",
+        &json_body(&[("name", "Camera 1")]),
+    )
+    .unwrap();
+    assert_eq!(forgotten["ok"], Value::Bool(true), "{forgotten}");
+    let listed = get(&page, "/api/streams").unwrap();
+    assert_eq!(listed["streams"].as_array().unwrap().len(), 0);
+
+    sending.store(false, Ordering::Relaxed);
+    let _ = sender.join();
+    device.stop();
+}
+
+/// A name is only ever saved for text that is a stream — otherwise a name
+/// in the list would stand for something that cannot be received, and the
+/// operator would find out at the rack.
+#[test]
+fn text_that_is_not_a_stream_is_never_saved_under_a_name() {
+    let device = ReceiverDevice::start();
+    let app = start_app(&device);
+    let page = serve(&app);
+
+    let refused = post(
+        &page,
+        "/api/streams/save",
+        &json_body(&[("name", "Camera 1"), ("sdp", "not an SDP")]),
+    )
+    .unwrap();
+    assert!(refused["error"].is_string(), "{refused}");
+    assert_eq!(
+        get(&page, "/api/streams").unwrap()["streams"]
+            .as_array()
+            .unwrap()
+            .len(),
+        0,
+        "a name must not survive text that is not a stream"
+    );
+
+    device.stop();
+}
+
+/// R-03's fourth task: the bench says which source its values came from,
+/// rather than leaving an operator to assume the registry that is not
+/// there.
+#[test]
+fn the_bench_says_it_is_working_from_manual_settings() {
+    let device = ReceiverDevice::start();
+    let app = start_app(&device);
+    let page = serve(&app);
+
+    let settings = get(&page, "/api/settings").unwrap();
+    assert_eq!(settings["mode"]["name"], "Manual");
+    let explanation = settings["mode"]["explanation"]
+        .as_str()
+        .expect("a sentence");
+    assert!(
+        explanation.contains("settings file"),
+        "it has to say where the values came from: {explanation}"
+    );
+    assert!(
+        explanation.contains("registry"),
+        "and what would change that: {explanation}"
+    );
+
     device.stop();
 }
