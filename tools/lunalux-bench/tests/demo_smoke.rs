@@ -22,6 +22,24 @@ use lunalux_bench::launcher::{Binary, LaunchedProcess, LineSink, ProcessLauncher
 
 const RECEIVER_ID: &str = "77777777-6666-5555-4444-333333333333";
 
+/// Runs this file's tests one at a time (each `#[test]` fn takes this lock
+/// for its body). None of them is testing this file's own inter-test
+/// concurrency — `cargo test`'s default parallelism just happened to run
+/// up to three of them at once, each with a real UDP sender and receiver
+/// over loopback. Diagnostic only, for R-09: a real GitHub-hosted macOS
+/// runner failed every "went live" wait with the arrival check never
+/// observing the sender's own traffic, even at generously widened budgets
+/// — never reproduced locally, including under heavy synthetic CPU load —
+/// so this checks whether removing this file's own concurrency changes
+/// that, without guessing at the mechanism any further.
+static SEQUENTIAL: Mutex<()> = Mutex::new(());
+
+fn serialize() -> std::sync::MutexGuard<'static, ()> {
+    SEQUENTIAL
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
 fn free_port() -> u16 {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     listener.local_addr().unwrap().port()
@@ -426,6 +444,7 @@ fn start_demo_body() -> &'static str {
 
 #[test]
 fn a_demo_sends_continuously_gets_patched_and_shows_its_own_counters_then_stops_cleanly() {
+    let _serialize = serialize();
     let device = ReceiverDevice::start();
     let launcher = Arc::new(FakeLauncher {
         fails_to_build: None,
@@ -497,6 +516,7 @@ fn a_demo_sends_continuously_gets_patched_and_shows_its_own_counters_then_stops_
 
 #[test]
 fn starting_a_second_demo_while_one_is_live_is_refused() {
+    let _serialize = serialize();
     let device = ReceiverDevice::start();
     let launcher = Arc::new(FakeLauncher {
         fails_to_build: None,
@@ -533,6 +553,7 @@ fn starting_a_second_demo_while_one_is_live_is_refused() {
 
 #[test]
 fn a_missing_pattern_binary_is_reported_in_one_sentence_and_nothing_is_patched() {
+    let _serialize = serialize();
     let device = ReceiverDevice::start();
     let launcher = Arc::new(FakeLauncher {
         fails_to_build: Some(
@@ -566,6 +587,7 @@ fn a_missing_pattern_binary_is_reported_in_one_sentence_and_nothing_is_patched()
 
 #[test]
 fn a_sender_with_nothing_arriving_is_reported_honestly_and_the_box_is_never_patched() {
+    let _serialize = serialize();
     let device = ReceiverDevice::start();
     let launcher = Arc::new(FakeLauncher {
         fails_to_build: None,
@@ -606,6 +628,7 @@ fn a_sender_with_nothing_arriving_is_reported_honestly_and_the_box_is_never_patc
 
 #[test]
 fn a_sender_that_dies_on_its_own_is_disconnected_rather_than_left_locked_to_a_dead_group() {
+    let _serialize = serialize();
     let device = ReceiverDevice::start();
     let launcher = Arc::new(FakeLauncher {
         fails_to_build: None,
