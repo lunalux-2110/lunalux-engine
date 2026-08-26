@@ -1,3 +1,8 @@
 /target
 /dist
 .DS_Store
+
+# Bench runs are evidence only when a brief or README cites them. Routine
+# runs pile up fast (26 folders in a week); commit the ones that prove
+# something, with a README saying what, and let the rest stay local.
+fixtures/validation/bench-*/
