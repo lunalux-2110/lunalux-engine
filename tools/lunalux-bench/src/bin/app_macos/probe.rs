@@ -6,6 +6,15 @@
 //! be unit tested without a display — the same split `server.rs`'s route
 //! handlers keep from `serve()`'s socket loop.
 
+// The module (and its tests) compile on every platform for exactly the
+// reason above, but the only *caller* of its public surface is
+// `app_macos.rs`'s `mod macos`, which is `#[cfg(target_os = "macos")]`.
+// Off Darwin that leaves this module's pub items genuinely unreferenced
+// within the binary — not a bug, so don't let `-D warnings` treat it as
+// one there (R-08: this broke the Linux CI leg with no code change of
+// its own behind it, the same shape as the toolchain/lint issue).
+#![cfg_attr(not(target_os = "macos"), allow(dead_code))]
+
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::time::Duration;

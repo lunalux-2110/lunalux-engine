@@ -39,7 +39,9 @@ use std::sync::{mpsc, Arc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use lunalux_timebase::{MediaTime, TimeBase};
+#[cfg(target_os = "macos")]
+use lunalux_timebase::MediaTime;
+use lunalux_timebase::TimeBase;
 use socket2::{Domain, Protocol, Socket, Type};
 
 use crate::duty::{RxLoopSnapshot, RxLoopStats};
@@ -1442,6 +1444,9 @@ fn start_rx_thread(
     // returns rather than eventually-correct. One rendezvous at startup,
     // never touched again — this is not the hot path.
     let (policy_tx, policy_rx) = mpsc::sync_channel::<Option<ThreadReservation>>(1);
+    // Only the BPF backend (macOS) reads this back out of the closure below;
+    // off Darwin, `Backend` has no `Bpf` variant to pass it to.
+    #[cfg_attr(not(target_os = "macos"), allow(unused_variables))]
     let verify_udp_checksum = config.verify_udp_checksum;
     // The reservation scales with the flows this thread carries (M4-10,
     // ADR 0009 clause 2), so the count has to reach the thread before it
