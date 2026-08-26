@@ -244,6 +244,96 @@
     </div>
   </section>
 
+  <section>
+    <h2>Demo mode</h2>
+    <div class="panel">
+      <p class="advice">
+        Sends a test pattern from this Mac and patches the box's receiver onto it —
+        the whole loop, with nothing typed in a terminal. Runs until you press Stop.
+      </p>
+      <div class="settings">
+        <div class="field">
+          <label for="demo-pattern">Pattern</label>
+          <select id="demo-pattern">
+            <option value="bars">Colour bars</option>
+            <option value="gradient">Gradient</option>
+            <option value="solid">Solid colour</option>
+            <option value="image">Image file</option>
+          </select>
+        </div>
+        <div class="field" id="demo-level-field">
+          <label for="demo-level">Bar amplitude</label>
+          <select id="demo-level">
+            <option value="100">100% (full)</option>
+            <option value="75">75% (EBU/SMPTE)</option>
+          </select>
+        </div>
+        <div class="field hidden" id="demo-color-field">
+          <label for="demo-color">Colour</label>
+          <input id="demo-color" type="text" placeholder="white, or #RRGGBB" value="white">
+        </div>
+        <div class="field hidden" id="demo-image-field">
+          <label for="demo-image-path">Image file on this Mac</label>
+          <input id="demo-image-path" type="text" placeholder="/path/to/image.png">
+        </div>
+      </div>
+      <div class="settings" style="margin-top:14px;" id="demo-geometry-fields">
+        <div class="field">
+          <label for="demo-width">Width</label>
+          <input id="demo-width" type="number" min="2" value="1920">
+        </div>
+        <div class="field">
+          <label for="demo-height">Height</label>
+          <input id="demo-height" type="number" min="2" value="1080">
+        </div>
+        <div class="field">
+          <label for="demo-rate">Rate (fps)</label>
+          <input id="demo-rate" type="number" min="1" value="60">
+        </div>
+      </div>
+      <div class="settings" style="margin-top:14px;">
+        <div class="field">
+          <label for="demo-group">Destination group</label>
+          <select id="demo-group"></select>
+        </div>
+        <div class="field">
+          <label for="demo-channel">Patch onto this receiver</label>
+          <input id="demo-channel" type="text" placeholder="SDI 1" value="SDI 1">
+        </div>
+      </div>
+      <div class="row">
+        <label><input id="demo-moving" type="checkbox"> moving band (reassembly stress content)</label>
+        <label><input id="demo-watch" type="checkbox"> also open a viewer window on this Mac</label>
+      </div>
+      <div class="row">
+        <button class="primary" id="demo-start">Start</button>
+        <button id="demo-stop" class="hidden">Stop</button>
+      </div>
+      <div id="demo-running" class="hidden">
+        <p class="headline" id="demo-message"></p>
+        <p class="advice hidden" id="demo-advice"></p>
+        <p class="facts" id="demo-facts"></p>
+        <table id="demo-stats-table" class="hidden">
+          <tr><th>frames</th><th class="num">sent</th><th class="num">dropped</th><th class="num">skipped</th></tr>
+          <tr>
+            <td></td>
+            <td class="num" id="demo-frames-sent">—</td>
+            <td class="num" id="demo-frames-dropped">—</td>
+            <td class="num" id="demo-slots-skipped">—</td>
+          </tr>
+          <tr><th>packets</th><th class="num">sent</th><th class="num">late</th><th class="num">dropped</th></tr>
+          <tr>
+            <td></td>
+            <td class="num" id="demo-tx-packets">—</td>
+            <td class="num" id="demo-tx-late">—</td>
+            <td class="num" id="demo-tx-drops">—</td>
+          </tr>
+        </table>
+        <div class="log" id="demo-log"></div>
+      </div>
+    </div>
+  </section>
+
   <section id="run-section" class="hidden">
     <h2>Test in progress</h2>
     <div class="panel">
@@ -416,7 +506,15 @@ const WATCH_PHASE_WORDS = {
   'stopped': 'Stopped watching',
   'failed': 'The window closed on its own',
 };
-let STATUS = null, CATALOG = null, RUN = null, WATCH = {}, SETTINGS = null, STREAMS = null;
+// A Demo sender's phases — the same shape as a Watch's, since both are one
+// long-running process this page starts, watches and stops.
+const DEMO_PHASE_WORDS = {
+  'starting': 'Getting ready',
+  'live': 'Sending',
+  'stopped': 'Stopped',
+  'failed': 'Could not keep sending',
+};
+let STATUS = null, CATALOG = null, RUN = null, WATCH = {}, DEMO = null, SETTINGS = null, STREAMS = null;
 // What the last parse of the pasted SDP said, so Patch and Save can act on
 // the same understanding the operator is looking at.
 let UNDERSTOOD = null;
@@ -1065,6 +1163,115 @@ $('receiver-disconnect').onclick = async () => {
 
 async function refreshStreams() { renderStreams(await getJSON('/api/streams')); }
 
+// -------------------------------------------------------------- demo mode
+// Which fields matter changes with the chosen pattern: bars wants an
+// amplitude, solid wants a colour, image wants a path and takes its own
+// geometry from the file rather than the width/height boxes.
+function updateDemoFields() {
+  const pattern = $('demo-pattern').value;
+  $('demo-level-field').classList.toggle('hidden', pattern !== 'bars');
+  $('demo-color-field').classList.toggle('hidden', pattern !== 'solid');
+  $('demo-image-field').classList.toggle('hidden', pattern !== 'image');
+  $('demo-geometry-fields').classList.toggle('hidden', pattern === 'image');
+}
+$('demo-pattern').onchange = updateDemoFields;
+updateDemoFields();
+
+function renderDemoGroups(groups) {
+  const picker = $('demo-group');
+  const chosen = picker.value;
+  picker.innerHTML = '';
+  for (const group of groups || []) {
+    const option = document.createElement('option');
+    option.value = group.index;
+    option.textContent = group.address;
+    picker.appendChild(option);
+  }
+  if (chosen && [...picker.options].some((o) => o.value === chosen)) picker.value = chosen;
+}
+
+function renderDemo(data) {
+  DEMO = data.state;
+  renderDemoGroups(data.groups);
+
+  const running = $('demo-running');
+  $('demo-start').classList.toggle('hidden', !!(DEMO && !DEMO.finished));
+  $('demo-stop').classList.toggle('hidden', !(DEMO && !DEMO.finished));
+  if (!DEMO) { running.classList.add('hidden'); return; }
+  running.classList.remove('hidden');
+
+  $('demo-message').textContent =
+    (DEMO_PHASE_WORDS[DEMO.phase] || DEMO.phase) + ' — ' + DEMO.message;
+  show($('demo-advice'), DEMO.advice);
+  $('demo-facts').textContent = [
+    DEMO.pattern, DEMO.destination ? `to ${DEMO.destination}` : null,
+    DEMO.channel ? `patched onto ${DEMO.channel}` : null,
+    DEMO.watch ? 'watching on this Mac too' : null,
+  ].filter(Boolean).join(' · ');
+
+  const table = $('demo-stats-table');
+  if (DEMO.stats) {
+    table.classList.remove('hidden');
+    $('demo-frames-sent').textContent = number(DEMO.stats.frames_sent);
+    $('demo-frames-dropped').textContent = number(DEMO.stats.frames_dropped);
+    $('demo-slots-skipped').textContent = number(DEMO.stats.slots_skipped);
+    $('demo-tx-packets').textContent = number(DEMO.stats.tx_packets);
+    $('demo-tx-late').textContent = number(DEMO.stats.tx_packets_late);
+    $('demo-tx-drops').textContent = number(DEMO.stats.tx_drops);
+  } else {
+    table.classList.add('hidden');
+  }
+
+  const log = $('demo-log');
+  log.innerHTML = '';
+  for (const line of DEMO.log || []) {
+    const div = document.createElement('div');
+    div.textContent = line;
+    log.appendChild(div);
+  }
+  log.scrollTop = log.scrollHeight;
+}
+
+async function refreshDemo() { renderDemo(await getJSON('/api/demo')); }
+
+$('demo-start').onclick = async () => {
+  const pattern = $('demo-pattern').value;
+  const channel = $('demo-channel').value.trim();
+  if (!channel) { toast('Name the receiver to patch, e.g. "SDI 1".'); return; }
+  if (pattern === 'solid' && !$('demo-color').value.trim()) {
+    toast('Solid needs a colour.'); return;
+  }
+  if (pattern === 'image' && !$('demo-image-path').value.trim()) {
+    toast('Image needs a file path on this machine.'); return;
+  }
+  const button = $('demo-start');
+  button.disabled = true;
+  try {
+    const answer = await postJSON('/api/demo/start', {
+      pattern,
+      level: Number($('demo-level').value) || 100,
+      color: $('demo-color').value.trim(),
+      image_path: $('demo-image-path').value.trim(),
+      width: Number($('demo-width').value) || 1920,
+      height: Number($('demo-height').value) || 1080,
+      rate: Number($('demo-rate').value) || 60,
+      moving: $('demo-moving').checked,
+      group_index: Number($('demo-group').value) || 0,
+      channel,
+      watch: $('demo-watch').checked,
+    });
+    if (!answer || !answer.error) refreshDemo();
+  } finally {
+    button.disabled = false;
+  }
+};
+$('demo-stop').onclick = async () => {
+  $('demo-stop').disabled = true;
+  await postJSON('/api/demo/stop');
+  await refreshDemo();
+  $('demo-stop').disabled = false;
+};
+
 // ---------------------------------------------------------------- settings
 // The panel is drawn from the server's answer every time rather than kept
 // in sync by hand: the interface list is the machine's real one, and the
@@ -1226,10 +1433,12 @@ $('settings-revert').onclick = () => {
   await refreshRun();
   await refreshWatch();
   await refreshStreams();
+  await refreshDemo();
   await refreshSettings();
   await renderHistory();
   setInterval(refreshStatus, 3000);
   setInterval(refreshRun, 1000);
   setInterval(refreshWatch, 1500);
+  setInterval(refreshDemo, 1000);
 })();
 </script>

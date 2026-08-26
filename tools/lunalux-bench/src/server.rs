@@ -16,6 +16,7 @@ use tiny_http::{Header, Request, Response, Server};
 
 use crate::app::App;
 use crate::catalog::{self, Requirement};
+use crate::demo::{DemoRequest, DemoState, PatternRequest};
 use crate::results::ResultsStore;
 use crate::run::{RunRequest, RunState};
 use crate::settings;
@@ -23,6 +24,12 @@ use crate::status::BenchStatus;
 use crate::ui;
 use crate::verdict::Verdict;
 use crate::watch::WatchState;
+
+/// How many of a configured send range's groups the Demo panel offers —
+/// plenty for a bench with a handful of channels, and a hard ceiling so a
+/// mistyped `group_count` in Settings cannot hand the page an enormous
+/// dropdown.
+const MAX_DEMO_GROUPS: u32 = 32;
 
 /// Browser requests are handled on a few threads so one slow client cannot
 /// stall the page. Four is plenty for a single operator with one tab.
@@ -98,6 +105,12 @@ fn handle(app: &Arc<App>, mut request: Request) {
         "/api/watch" => Ok(watch_json(&app.watch_states(), &app.results())),
         "/api/watch/start" => start_watch(app, &body),
         "/api/watch/stop" => stop_watch(app, &body),
+        "/api/demo" => Ok(demo_json(app)),
+        "/api/demo/start" => start_demo(app, &body),
+        "/api/demo/stop" => {
+            app.stop_demo();
+            Ok(json!({ "ok": true }))
+        }
         "/api/history" => Ok(history_json(app, &query)),
         "/api/history/detail" => Ok(history_detail_json(app, &query)),
         "/api/history/snapshot" => return respond_snapshot(request, app, &query),
@@ -374,6 +387,62 @@ fn stop_watch(app: &Arc<App>, body: &str) -> Result<Value, String> {
     Ok(json!({ "ok": true }))
 }
 
+/// Reads the Demo panel's request out of the posted body: which pattern
+/// (with the one extra field that pattern needs), geometry, rate, whether
+/// to move, which configured send group, and which of the box's receivers
+/// to patch onto it.
+fn start_demo(app: &Arc<App>, body: &str) -> Result<Value, String> {
+    let body: Value = serde_json::from_str(body)
+        .map_err(|_| "The Demo panel sent something unreadable.".to_string())?;
+    let channel = body
+        .get("channel")
+        .and_then(Value::as_str)
+        .filter(|c| !c.trim().is_empty())
+        .ok_or("Name the box's receiver to patch, e.g. \"SDI 1\".")?
+        .to_string();
+    let pattern = match body.get("pattern").and_then(Value::as_str) {
+        Some("bars") => PatternRequest::Bars {
+            level: body
+                .get("level")
+                .and_then(Value::as_u64)
+                .map(|v| v as u8)
+                .unwrap_or(100),
+        },
+        Some("solid") => {
+            let color = body
+                .get("color")
+                .and_then(Value::as_str)
+                .filter(|c| !c.trim().is_empty())
+                .ok_or("Solid needs a colour.")?
+                .to_string();
+            PatternRequest::Solid { color }
+        }
+        Some("gradient") => PatternRequest::Gradient,
+        Some("image") => {
+            let path = body
+                .get("image_path")
+                .and_then(Value::as_str)
+                .filter(|p| !p.trim().is_empty())
+                .ok_or("Image needs a file path on this machine.")?
+                .to_string();
+            PatternRequest::Image { path }
+        }
+        _ => return Err("No such pattern.".to_string()),
+    };
+    let request = DemoRequest {
+        pattern,
+        width: body.get("width").and_then(Value::as_u64).unwrap_or(1920) as u32,
+        height: body.get("height").and_then(Value::as_u64).unwrap_or(1080) as u32,
+        rate: body.get("rate").and_then(Value::as_u64).unwrap_or(60) as u32,
+        moving: body.get("moving").and_then(Value::as_bool).unwrap_or(false),
+        group_index: body.get("group_index").and_then(Value::as_u64).unwrap_or(0) as u32,
+        channel,
+        watch: body.get("watch").and_then(Value::as_bool).unwrap_or(false),
+    };
+    app.start_demo(request)?;
+    Ok(json!({ "ok": true }))
+}
+
 fn status_json(status: &BenchStatus) -> Value {
     json!({
         "checked_at": status.checked_at_unix_ms,
@@ -502,6 +571,58 @@ fn watch_json(states: &[WatchState], results: &ResultsStore) -> Value {
                 "snapshot_url": snapshot_url,
             })
         }).collect::<Vec<_>>(),
+    })
+}
+
+/// The Demo panel's state, plus the destination groups it can offer —
+/// computed fresh from the settings file on every request, the same "the
+/// panel draws itself from the server's own answer" rule the Settings
+/// panel follows, so a `Save` that changes the send range shows up here
+/// without the page having to know it changed.
+fn demo_json(app: &Arc<App>) -> Value {
+    let config = app.config();
+    let groups: Vec<Value> = (0..config.send.groups.group_count.min(MAX_DEMO_GROUPS))
+        .filter_map(|index| {
+            config
+                .send
+                .groups
+                .socket(index)
+                .map(|addr| json!({ "index": index, "address": addr.to_string() }))
+        })
+        .collect();
+    json!({
+        "state": app.demo_state().as_ref().map(demo_state_json),
+        "groups": groups,
+    })
+}
+
+fn demo_state_json(state: &DemoState) -> Value {
+    json!({
+        "phase": state.phase.as_str(),
+        "finished": state.phase.is_finished(),
+        "message": state.message,
+        "advice": state.advice,
+        "started_at": state.started_unix_ms,
+        "pattern": state.pattern,
+        "channel": state.channel,
+        "destination": state.destination,
+        "resolved": state.resolved,
+        "watch": state.watch,
+        "stats": state.stats.map(|s| json!({
+            "elapsed_s": s.elapsed_s,
+            "frames_sent": s.frames_sent,
+            "frames_dropped": s.frames_dropped,
+            "slots_skipped": s.slots_skipped,
+            "packets_queued": s.packets_queued,
+            "payload_bytes": s.payload_bytes,
+            "tx_packets": s.tx_packets,
+            "tx_drops": s.tx_drops,
+            "tx_packets_late": s.tx_packets_late,
+            "rtcp_reports": s.rtcp_reports,
+            "rtcp_dropped": s.rtcp_dropped,
+            "unexplained_drops": s.unexplained_drops,
+        })),
+        "log": state.log,
     })
 }
 
@@ -660,6 +781,29 @@ mod tests {
             assert!(
                 page.contains(phase),
                 "the page has no rendering for the watch {phase:?} phase"
+            );
+        }
+    }
+
+    /// A Demo sender's own phases (M4-11) — listed for the same reason
+    /// `watch_phase_names` is: a new one added here must be added to the
+    /// page.
+    fn demo_phase_names() -> [&'static str; 4] {
+        [
+            crate::demo::DemoPhase::Starting.as_str(),
+            crate::demo::DemoPhase::Live.as_str(),
+            crate::demo::DemoPhase::Stopped.as_str(),
+            crate::demo::DemoPhase::Failed.as_str(),
+        ]
+    }
+
+    #[test]
+    fn every_demo_phase_the_page_can_be_shown_is_one_it_knows_the_word_for() {
+        let page = ui::PAGE;
+        for phase in demo_phase_names() {
+            assert!(
+                page.contains(phase),
+                "the page has no rendering for the demo {phase:?} phase"
             );
         }
     }

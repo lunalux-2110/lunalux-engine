@@ -47,6 +47,8 @@ pub mod arrival;
 pub mod catalog;
 pub mod clock;
 pub mod counters;
+pub mod demo;
+pub mod launcher;
 pub mod measure;
 pub mod receiving;
 pub mod results;

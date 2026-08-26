@@ -28,11 +28,12 @@ use serde_json::{json, Value};
 use crate::arrival;
 use crate::catalog::{Requirement, Shape, TestDefinition, WatchPolicy};
 use crate::counters::{self, CounterDelta, SystemCounters};
+use crate::launcher::{LaunchedProcess, ProcessLauncher, ProcessState};
 use crate::measure::{self, MeasurePlan, Measurement, StreamPlan, Tick};
 use crate::receiving::Receiving;
 use crate::results::{ResultsStore, RunFolder};
 use crate::verdict::{self, Verdict};
-use crate::watch::{ProcessState, ViewerArgs, ViewerLauncher, ViewerProcess};
+use crate::watch::{self, ViewerArgs};
 
 /// How often a guided step re-checks whether the operator's change has
 /// landed. Fast enough to feel immediate, slow enough not to hammer the
@@ -228,8 +229,9 @@ pub struct RunContext {
     /// socket (`crate::receiving`).
     pub receiving: Receiving,
     /// Spawns the viewer window for a visual check or a soak that asked
-    /// for one — the same launcher a standalone Watch uses.
-    pub viewer: Arc<dyn ViewerLauncher>,
+    /// for one — the same launcher a standalone Watch (and a Demo sender)
+    /// uses.
+    pub launcher: Arc<dyn ProcessLauncher>,
 }
 
 /// Starts a run on its own thread and hands back its handle.
@@ -771,7 +773,7 @@ fn open_run_viewer(
     handle: &Arc<RunHandle>,
     folder: &RunFolder,
     prepared: &[Prepared],
-) -> Option<Box<dyn ViewerProcess>> {
+) -> Option<Box<dyn LaunchedProcess>> {
     if prepared.is_empty() {
         return None;
     }
@@ -784,7 +786,7 @@ fn open_run_viewer(
         snapshot_path: folder.path.join("snapshot.png"),
     };
     let progress_handle = Arc::clone(handle);
-    match context.viewer.spawn(&args, &|line| {
+    match watch::spawn_viewer(context.launcher.as_ref(), &args, move |line| {
         progress_handle.log(format!("viewer: {line}"))
     }) {
         Ok(process) => {
@@ -812,7 +814,7 @@ fn open_run_viewer(
 /// finish, a `Halt::Failed`, or a stop the operator asked for. Plain RAII:
 /// nothing here needs a signal or a callback to know when to stop
 /// watching, only for the guard to go out of scope.
-struct ViewerGuard(Option<Box<dyn ViewerProcess>>);
+struct ViewerGuard(Option<Box<dyn LaunchedProcess>>);
 
 impl Drop for ViewerGuard {
     fn drop(&mut self) {

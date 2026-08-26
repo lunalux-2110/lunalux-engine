@@ -30,13 +30,15 @@ use lunalux_nmos::{Destination, NmosClient, Receiver, StreamSource, TcpTransport
 
 use crate::arrival;
 use crate::catalog;
+use crate::demo::{self, DemoHandle, DemoRequest, DemoState};
+use crate::launcher::{ProcessLauncher, SystemProcessLauncher};
 use crate::receiving::Receiving;
 use crate::results::ResultsStore;
 use crate::run::{self, RunContext, RunHandle, RunRequest, RunState};
 use crate::sdp_paste::{self, Understood};
 use crate::settings;
 use crate::status::{self, BenchStatus};
-use crate::watch::{self, SystemViewerLauncher, ViewerLauncher, WatchHandle, WatchState};
+use crate::watch::{self, WatchHandle, WatchState};
 
 /// How often the bench status refreshes when nobody is running a test.
 const POLL_INTERVAL: Duration = Duration::from_secs(3);
@@ -104,10 +106,15 @@ pub struct App {
     /// exactly the reason above: a row that vanishes when the window
     /// closes takes its snapshot link with it.
     finished_watches: Mutex<HashMap<String, WatchState>>,
-    /// Spawns `viewer-dev`, for both a standalone Watch and a run whose
-    /// test opens one. Shared so both paths share one "has the binary been
-    /// built yet" check.
-    viewer: Arc<dyn ViewerLauncher>,
+    /// The one standalone Demo session — a continuous `lunalux-pattern`
+    /// sender, patched onto the box's receiver (M4-11). `None` only before
+    /// the first Demo of the session; a finished one stays here for the
+    /// same "keep showing what happened" reason `watch` does.
+    demo: Mutex<Option<Arc<DemoHandle>>>,
+    /// Spawns `viewer-dev` or `lunalux-pattern`, for a standalone Watch, a
+    /// run whose test opens one, and a Demo sender. Shared so every path
+    /// shares one "has the binary been built yet" check per binary.
+    launcher: Arc<dyn ProcessLauncher>,
 }
 
 impl App {
@@ -119,16 +126,17 @@ impl App {
     /// whatever `~/Library/Application Support/LunaLux/config.toml` says
     /// on the machine running it.
     pub fn new(config: Config, config_path: PathBuf) -> Arc<Self> {
-        Self::new_with_viewer(config, config_path, Arc::new(SystemViewerLauncher))
+        Self::new_with_launcher(config, config_path, Arc::new(SystemProcessLauncher))
     }
 
-    /// [`App::new`] with the viewer launcher named explicitly — the seam
-    /// `tests/watch_smoke.rs` uses to drive a fake `viewer-dev` instead of
-    /// opening a real GPU window in CI.
-    pub fn new_with_viewer(
+    /// [`App::new`] with the process launcher named explicitly — the seam
+    /// `tests/watch_smoke.rs` and `tests/demo_smoke.rs` use to drive a fake
+    /// `viewer-dev`/`lunalux-pattern` instead of opening a real GPU window
+    /// or sending real packets in CI.
+    pub fn new_with_launcher(
         config: Config,
         config_path: PathBuf,
-        viewer: Arc<dyn ViewerLauncher>,
+        launcher: Arc<dyn ProcessLauncher>,
     ) -> Arc<Self> {
         let settings = Settings::from_config(config);
         let status = status::poll(&settings.device, &interface_of(&settings.config), false);
@@ -140,7 +148,8 @@ impl App {
             receiving: Receiving::new(),
             watch: Mutex::new(None),
             finished_watches: Mutex::new(HashMap::new()),
-            viewer,
+            demo: Mutex::new(None),
+            launcher,
         })
     }
 
@@ -302,7 +311,7 @@ impl App {
             interface,
             results,
             receiving: self.receiving.clone(),
-            viewer: Arc::clone(&self.viewer),
+            launcher: Arc::clone(&self.launcher),
         };
         *current = Some(run::spawn(context, test, request));
         Ok(())
@@ -571,7 +580,7 @@ impl App {
         };
         *slot = Some(watch::spawn(
             device,
-            Arc::clone(&self.viewer),
+            Arc::clone(&self.launcher),
             interface,
             results,
             self.receiving.clone(),
@@ -602,6 +611,52 @@ impl App {
         live.into_iter().chain(stale).collect()
     }
 
+    /// Starts a Demo sender. Refused while one is already going — a second
+    /// `lunalux-pattern` would share the interface and each would be
+    /// sending into the other's measurement, and there is only one Demo
+    /// row for the page to show.
+    pub fn start_demo(&self, request: DemoRequest) -> Result<(), String> {
+        let mut current = self.demo.lock().unwrap();
+        if current.as_ref().is_some_and(|demo| !demo.is_finished()) {
+            return Err("A demo is already sending — stop it first.".to_string());
+        }
+        let (device, interface, results, send_groups) = {
+            let settings = self.settings.lock().unwrap();
+            (
+                settings.device.clone(),
+                interface_of(&settings.config),
+                settings.results.clone(),
+                settings.config.send.groups.clone(),
+            )
+        };
+        let context = demo::DemoContext {
+            device,
+            interface,
+            interface_address: self.interface_address(),
+            results,
+            receiving: self.receiving.clone(),
+            launcher: Arc::clone(&self.launcher),
+            send_groups,
+        };
+        *current = Some(demo::spawn(context, request));
+        Ok(())
+    }
+
+    pub fn stop_demo(&self) {
+        if let Some(demo) = self.demo.lock().unwrap().as_ref() {
+            demo.stop();
+        }
+    }
+
+    /// The current or most recent Demo session.
+    pub fn demo_state(&self) -> Option<DemoState> {
+        self.demo
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|handle| handle.snapshot())
+    }
+
     /// Applies new settings, writes them to the settings file, and says
     /// what happened in a sentence.
     ///
@@ -629,6 +684,19 @@ impl App {
             return Err(
                 "A test is running — stop it before changing settings, or the run would be \
                  measuring one machine and filed as evidence about another."
+                    .to_string(),
+            );
+        }
+        if self
+            .demo
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|demo| !demo.is_finished())
+        {
+            return Err(
+                "A demo is sending — stop it before changing settings, or it would keep sending \
+                 to a group or device this machine no longer agrees with."
                     .to_string(),
             );
         }
