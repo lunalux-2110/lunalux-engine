@@ -328,6 +328,18 @@ fn wait_until<T>(patience: Duration, mut attempt: impl FnMut() -> Option<T>) -> 
     None
 }
 
+/// `wait_until(...).expect(context)`, but with the demo's own last-known
+/// state in the panic — R-09's diagnostic for "where did the time actually
+/// go" on a run whose failure this test harness cannot otherwise show:
+/// `DemoState::message`/`log` say which step the demo was on when the
+/// budget ran out, rather than leaving a bare timeout to guess from.
+fn expect_phase<T>(page: &str, result: Option<T>, context: &str) -> T {
+    result.unwrap_or_else(|| {
+        let last = get(page, "/api/demo");
+        panic!("{context}; last /api/demo was {last:?}");
+    })
+}
+
 fn request(base: &str, path: &str, body: Option<&str>) -> Option<String> {
     let addr = base.trim_start_matches("http://");
     let mut stream = TcpStream::connect(addr).ok()?;
@@ -418,12 +430,15 @@ fn a_demo_sends_continuously_gets_patched_and_shows_its_own_counters_then_stops_
     let started = post(&page, "/api/demo/start", start_demo_body()).unwrap();
     assert_eq!(started["ok"], Value::Bool(true), "{started}");
 
-    let live = wait_until(Duration::from_secs(20), || {
-        let demo = get(&page, "/api/demo")?;
-        let state = demo["state"].clone();
-        (state["phase"] == "live").then_some(state)
-    })
-    .expect("the demo never went live");
+    let live = expect_phase(
+        &page,
+        wait_until(Duration::from_secs(20), || {
+            let demo = get(&page, "/api/demo")?;
+            let state = demo["state"].clone();
+            (state["phase"] == "live").then_some(state)
+        }),
+        "the demo never went live",
+    );
     assert_eq!(live["channel"], "SDI 1");
     let resolved = live["resolved"].as_str().expect("no resolved destination");
     assert!(
@@ -484,11 +499,14 @@ fn starting_a_second_demo_while_one_is_live_is_refused() {
     let page = serve(&app);
 
     post(&page, "/api/demo/start", start_demo_body()).unwrap();
-    wait_until(Duration::from_secs(20), || {
-        let demo = get(&page, "/api/demo")?;
-        (demo["state"]["phase"] == "live").then_some(())
-    })
-    .expect("the first demo never went live");
+    expect_phase(
+        &page,
+        wait_until(Duration::from_secs(20), || {
+            let demo = get(&page, "/api/demo")?;
+            (demo["state"]["phase"] == "live").then_some(())
+        }),
+        "the first demo never went live",
+    );
 
     let again = post(&page, "/api/demo/start", start_demo_body()).unwrap();
     assert!(
@@ -592,11 +610,14 @@ fn a_sender_that_dies_on_its_own_is_disconnected_rather_than_left_locked_to_a_de
     let page = serve(&app);
 
     post(&page, "/api/demo/start", start_demo_body()).unwrap();
-    wait_until(Duration::from_secs(20), || {
-        let demo = get(&page, "/api/demo")?;
-        (demo["state"]["phase"] == "live").then_some(())
-    })
-    .expect("the demo never went live");
+    expect_phase(
+        &page,
+        wait_until(Duration::from_secs(20), || {
+            let demo = get(&page, "/api/demo")?;
+            (demo["state"]["phase"] == "live").then_some(())
+        }),
+        "the demo never went live",
+    );
     assert!(device.state.lock().unwrap().enabled);
 
     let failed = wait_until(Duration::from_secs(15), || {
