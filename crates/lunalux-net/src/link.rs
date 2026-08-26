@@ -155,20 +155,19 @@ impl UdpPacket<'_> {
 /// accumulator cannot overflow — 2^61 words would be needed.
 fn ones_complement_sum(bytes: &[u8]) -> u64 {
     let mut sum: u64 = 0;
-    let mut chunks = bytes.chunks_exact(8);
-    for chunk in chunks.by_ref() {
-        let word = u64::from_be_bytes(chunk.try_into().expect("chunks_exact(8)"));
+    let (chunks, tail) = bytes.as_chunks::<8>();
+    for chunk in chunks {
+        let word = u64::from_be_bytes(*chunk);
         sum += (word >> 48) & 0xFFFF;
         sum += (word >> 32) & 0xFFFF;
         sum += (word >> 16) & 0xFFFF;
         sum += word & 0xFFFF;
     }
-    let tail = chunks.remainder();
-    let mut pairs = tail.chunks_exact(2);
-    for pair in pairs.by_ref() {
-        sum += u16::from_be_bytes([pair[0], pair[1]]) as u64;
+    let (pairs, last) = tail.as_chunks::<2>();
+    for pair in pairs {
+        sum += u16::from_be_bytes(*pair) as u64;
     }
-    if let [last] = pairs.remainder() {
+    if let [last] = last {
         sum += u16::from_be_bytes([*last, 0]) as u64;
     }
     sum

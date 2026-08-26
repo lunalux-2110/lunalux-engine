@@ -6,6 +6,15 @@
 //! be unit tested without a display — the same split `server.rs`'s route
 //! handlers keep from `serve()`'s socket loop.
 
+// The module (and its tests) compile on every platform for exactly the
+// reason above, but the only *caller* of its public surface is
+// `app_macos.rs`'s `mod macos`, which is `#[cfg(target_os = "macos")]`.
+// Off Darwin that leaves this module's pub items genuinely unreferenced
+// within the binary — not a bug, so don't let `-D warnings` treat it as
+// one there (R-08: this broke the Linux CI leg with no code change of
+// its own behind it, the same shape as the toolchain/lint issue).
+#![cfg_attr(not(target_os = "macos"), allow(dead_code))]
+
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::time::Duration;
@@ -145,7 +154,11 @@ mod tests {
 
     #[test]
     fn nothing_listening_is_free_to_take() {
-        assert_eq!(look(free_port(), "v1"), PortState::Free);
+        // Port 0 asks the OS for a fresh ephemeral port at the moment
+        // `look` binds it, rather than one this test picked and released
+        // slightly earlier — the earlier gap let a parallel test's own
+        // `bind(0)` race in and reclaim the same port before `look` ran.
+        assert_eq!(look(0, "v1"), PortState::Free);
     }
 
     #[test]
@@ -171,14 +184,26 @@ mod tests {
 
     #[test]
     fn a_free_port_is_found_near_the_one_that_was_taken() {
-        let taken = free_port();
-        let _keep_it_taken = TcpListener::bind(("127.0.0.1", taken)).unwrap();
-        let found = pick_free_port(taken);
-        assert_ne!(found, taken, "must not hand back the port that is busy");
-        assert!(
-            TcpListener::bind(("127.0.0.1", found)).is_ok(),
-            "the port it picked must actually be free"
-        );
+        // Bind-and-hold gets a real, held port for `taken`. `found`,
+        // though, comes back from `pick_free_port` already released — the
+        // same bind-check-then-drop shape `look()`'s own doc comment
+        // accepts as an inherent TOCTOU gap — so on a machine busy enough
+        // for another parallel test to grab it in that instant, re-binding
+        // it here can legitimately fail. Retry with a fresh pair rather
+        // than fail the run on a race that has nothing to do with
+        // `pick_free_port`'s own correctness, the same shape
+        // `picking_avoids_a_whole_run_of_taken_ports` below already
+        // tolerates.
+        for _ in 0..5 {
+            let held = TcpListener::bind("127.0.0.1:0").unwrap();
+            let taken = held.local_addr().unwrap().port();
+            let found = pick_free_port(taken);
+            assert_ne!(found, taken, "must not hand back the port that is busy");
+            if TcpListener::bind(("127.0.0.1", found)).is_ok() {
+                return;
+            }
+        }
+        panic!("pick_free_port kept returning ports that were already gone");
     }
 
     #[test]

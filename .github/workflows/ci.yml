@@ -13,14 +13,19 @@ jobs:
   test:
     strategy:
       matrix:
-        # macOS ARM is the primary target; Linux keeps us honest on portability.
+        # macOS is the primary target; Linux keeps us honest on portability.
+        # macOS runners bill Actions minutes at 10x Linux's rate (R-08) —
+        # think twice before adding a third macOS job to this matrix.
         os: [macos-latest, ubuntu-latest]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
         with:
           lfs: true
-      - uses: dtolnay/rust-toolchain@stable
+      # Pinned to match rust-toolchain.toml at the workspace root (R-08: a
+      # floating `stable` broke CI on a clippy lint that postdated the code,
+      # with no fault of the change under test). Bump both together.
+      - uses: dtolnay/rust-toolchain@1.97.1
         with:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
@@ -37,7 +42,8 @@ jobs:
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      # Kept in sync with the test job above and rust-toolchain.toml.
+      - uses: dtolnay/rust-toolchain@1.97.1
       - uses: Swatinem/rust-cache@v2
       - run: bash scripts/release.sh
       - uses: actions/upload-artifact@v4
