@@ -530,8 +530,9 @@ fn open_device() -> io::Result<(OwnedFd, String)> {
         }
     }
     Err(io::Error::other(format!(
-        "no usable /dev/bpf* device ({}). On macOS, packet capture needs the access_bpf \
-         group grant — see lunalux-meta/workflow/setup-macos-bpf-capture.sh",
+        "no usable /dev/bpf* device ({}). On macOS, packet capture needs the access_bpf group \
+         grant (ADR 0012) — run setup-macos-bpf-capture.sh once with sudo (this install's \
+         install.sh already does, unless it was skipped), then try again.",
         last.map_or_else(|| "none exist".to_string(), |e| e.to_string())
     )))
 }

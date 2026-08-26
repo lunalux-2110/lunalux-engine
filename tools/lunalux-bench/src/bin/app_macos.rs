@@ -1,0 +1,355 @@
+//! `LunaLux Bench.app`'s executable (R-02).
+//!
+//! A menu-bar wrapper around the same `lunalux_bench` library the CLI
+//! (`lunalux-bench`, `src/main.rs`) runs — not a fork of it. Its whole job:
+//!
+//! 1. Look at whatever is already on the configured port before touching
+//!    anything (`probe`). Nothing there → serve. This exact build already
+//!    there → adopt it rather than start a silent duplicate. A *different*
+//!    build already there → say so and ask, never share the port quietly
+//!    (M4-10: a four-day-old bench held a port and answered for tests
+//!    nobody knew were running the old binary). Something else on the port
+//!    entirely → pick another one and say so.
+//! 2. Start the server **in this same process**, on a background thread —
+//!    never a spawned child. That is what makes "quit the app" and "the
+//!    server is gone, no orphan process holding the port" the same fact:
+//!    there is nothing left to leak once this process exits.
+//! 3. Open the default browser on the page, and put a menu-bar item up
+//!    that says it is running and can stop it.
+//!
+//! macOS only: on every other OS this binary is a one-line stub so
+//! `cargo build --workspace` stays green on Linux CI (`Cargo.toml` gates
+//! the AppKit dependencies the same way).
+
+// Not `mod probe;` (which, for this file as a bin *root*, would resolve to
+// a sibling `src/bin/probe.rs` — and Cargo's autobins discovery would then
+// treat that sibling as a *second* binary target of its own, with no
+// `main`, and fail the build). The explicit path keeps this helper module
+// out of `src/bin/`'s top level entirely.
+#[path = "app_macos/probe.rs"]
+mod probe;
+
+#[cfg(not(target_os = "macos"))]
+fn main() {
+    eprintln!(
+        "lunalux-bench-app is the LunaLux Bench.app bundle's executable and only runs on \
+         macOS — use `lunalux-bench` directly on this platform."
+    );
+    std::process::exit(1);
+}
+
+#[cfg(target_os = "macos")]
+fn main() {
+    macos::run();
+}
+
+#[cfg(target_os = "macos")]
+mod macos {
+    use std::io::Write;
+    use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream};
+    use std::time::Duration;
+
+    use objc2::rc::Retained;
+    use objc2::runtime::AnyObject;
+    use objc2::{
+        define_class, msg_send, sel, AnyThread, DefinedClass, MainThreadMarker, MainThreadOnly,
+    };
+    use objc2_app_kit::{
+        NSAlert, NSAlertFirstButtonReturn, NSAlertSecondButtonReturn, NSAlertStyle, NSApplication,
+        NSApplicationActivationPolicy, NSMenu, NSMenuItem, NSStatusBar, NSVariableStatusItemLength,
+    };
+    use objc2_foundation::{NSObject, NSObjectProtocol, NSString};
+
+    use lunalux_bench::app::App;
+    use lunalux_config::Config;
+
+    use super::probe::{self, PortState};
+
+    /// What this launch is going to do about the bench's port.
+    enum Action {
+        /// Nothing usable was there: start the server ourselves.
+        Serve(u16),
+        /// This exact build is already serving here — open the browser on
+        /// it and put up a menu bar item with no server of our own to own
+        /// or stop.
+        Adopt(u16),
+    }
+
+    pub fn run() {
+        let Some(mtm) = MainThreadMarker::new() else {
+            eprintln!("lunalux-bench-app: not on the main thread — cannot start AppKit.");
+            std::process::exit(1);
+        };
+
+        // The one tool allowed to *create* the settings file (main.rs's
+        // own doc comment explains why: this is the one an operator opens
+        // on a machine that has never been configured).
+        let loaded = match Config::open_or_create(None) {
+            Ok(loaded) => loaded,
+            Err(e) => {
+                alert(
+                    mtm,
+                    "LunaLux Bench could not start",
+                    &e.to_string(),
+                    &["Quit"],
+                );
+                std::process::exit(1);
+            }
+        };
+        for warning in &loaded.warnings {
+            eprintln!("lunalux-bench-app: {} — {warning}", loaded.path.display());
+        }
+        let config = loaded.config;
+        let config_path = loaded.path;
+
+        let Some(action) = decide(mtm, config.bench.port) else {
+            // The operator chose Quit from the stale-build dialog.
+            std::process::exit(0);
+        };
+
+        let owns_server = matches!(action, Action::Serve(_));
+        let port = match action {
+            Action::Serve(port) => {
+                let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port);
+                let app = App::new(config, config_path);
+                app.spawn_status_poller();
+                std::thread::Builder::new()
+                    .name("bench-app-server".into())
+                    .spawn(move || {
+                        // The whole reason this runs in-process rather than
+                        // as a spawned child: when the operator quits, the
+                        // process exits, this thread dies with it, and the
+                        // socket is released by the kernel — there is no
+                        // separate process left to leak.
+                        if let Err(message) = lunalux_bench::server::serve(app, addr) {
+                            eprintln!("lunalux-bench-app: {message}");
+                        }
+                    })
+                    .expect("a thread for the server");
+                port
+            }
+            Action::Adopt(port) => port,
+        };
+
+        let url = format!("http://127.0.0.1:{port}");
+        open_url(&url);
+        run_menu_bar(mtm, url, owns_server)
+    }
+
+    /// Looks at the configured port and decides what to do, asking the
+    /// operator when the answer is not obvious. `None` means "quit
+    /// entirely, do nothing" — the operator's own choice from the
+    /// stale-build dialog.
+    fn decide(mtm: MainThreadMarker, preferred: u16) -> Option<Action> {
+        match probe::look(preferred, lunalux_bench::VERSION) {
+            PortState::Free => Some(Action::Serve(preferred)),
+            PortState::RunningSameBuild => Some(Action::Adopt(preferred)),
+            PortState::OccupiedByOther => {
+                let alternative = probe::pick_free_port(preferred);
+                alert(
+                    mtm,
+                    "LunaLux Bench is using a different port this time",
+                    &format!(
+                        "Port {preferred} is already in use by something else on this Mac — \
+                         LunaLux Bench will run on {alternative} instead."
+                    ),
+                    &["OK"],
+                );
+                Some(Action::Serve(alternative))
+            }
+            PortState::RunningOtherBuild(other_version) => {
+                match ask_about_stale_instance(mtm, preferred, &other_version) {
+                    StaleChoice::OpenRunning => Some(Action::Adopt(preferred)),
+                    StaleChoice::Replace => {
+                        request_shutdown(preferred);
+                        wait_for_port_to_free(preferred);
+                        Some(Action::Serve(preferred))
+                    }
+                    StaleChoice::Quit => None,
+                }
+            }
+        }
+    }
+
+    /// Gives a just-asked-to-stop instance up to two seconds to actually
+    /// let go of the port before this process tries to bind it — a bind
+    /// racing the old process's own socket teardown is the one way
+    /// "replace it" could still fail right after the operator agreed to it.
+    fn wait_for_port_to_free(port: u16) {
+        for _ in 0..20 {
+            if probe::look(port, lunalux_bench::VERSION) == PortState::Free {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+
+    /// A raw `GET /api/shutdown` — the graceful stop `server.rs` answers
+    /// before exiting, used instead of anything more forceful because the
+    /// process being replaced is asked to let go on its own terms rather
+    /// than killed from outside.
+    fn request_shutdown(port: u16) {
+        if let Ok(mut stream) = TcpStream::connect(("127.0.0.1", port)) {
+            let _ = stream.set_write_timeout(Some(Duration::from_millis(500)));
+            let _ = stream.write_all(b"GET /api/shutdown HTTP/1.0\r\nConnection: close\r\n\r\n");
+        }
+    }
+
+    enum StaleChoice {
+        OpenRunning,
+        Replace,
+        Quit,
+    }
+
+    /// The M4-10 case, put to the operator directly instead of guessed at:
+    /// a different build is already answering on the bench's port.
+    fn ask_about_stale_instance(
+        mtm: MainThreadMarker,
+        port: u16,
+        other_version: &str,
+    ) -> StaleChoice {
+        let alert = NSAlert::new(mtm);
+        alert.setMessageText(&NSString::from_str(
+            "LunaLux Bench is already running a different build",
+        ));
+        alert.setInformativeText(&NSString::from_str(&format!(
+            "Port {port} is already answering as build {other_version}. This app is build {}. \
+             Starting a second one on the same port would leave one of them silently answering \
+             for whatever the operator does next.",
+            lunalux_bench::VERSION
+        )));
+        alert.setAlertStyle(NSAlertStyle::Warning);
+        alert.addButtonWithTitle(&NSString::from_str("Open the Running One"));
+        alert.addButtonWithTitle(&NSString::from_str("Replace It"));
+        alert.addButtonWithTitle(&NSString::from_str("Quit"));
+        let response = alert.runModal();
+        if response == NSAlertFirstButtonReturn {
+            StaleChoice::OpenRunning
+        } else if response == NSAlertSecondButtonReturn {
+            StaleChoice::Replace
+        } else {
+            StaleChoice::Quit
+        }
+    }
+
+    /// A one-button (or few-button) informational alert — used for the
+    /// errors that are not "which build should own this port" but still
+    /// must never be a silent failure nobody launched from a terminal can
+    /// see (R-02's first-run requirement).
+    fn alert(mtm: MainThreadMarker, title: &str, message: &str, buttons: &[&str]) {
+        let alert = NSAlert::new(mtm);
+        alert.setMessageText(&NSString::from_str(title));
+        alert.setInformativeText(&NSString::from_str(message));
+        for button in buttons {
+            alert.addButtonWithTitle(&NSString::from_str(button));
+        }
+        alert.runModal();
+    }
+
+    fn open_url(url: &str) {
+        let _ = std::process::Command::new("/usr/bin/open").arg(url).spawn();
+    }
+
+    /// The instance variables the menu's action target needs: just enough
+    /// to answer its own three menu items.
+    struct Ivars {
+        url: String,
+        /// Whether quitting should stop a server this process owns, or
+        /// merely close this menu-bar wrapper around one it does not.
+        owns_server: bool,
+    }
+
+    define_class!(
+        // SAFETY: NSObject has no subclassing requirements, and this type
+        // implements no `Drop` that would need to run before dealloc.
+        #[unsafe(super(NSObject))]
+        #[ivars = Ivars]
+        struct MenuActions;
+
+        impl MenuActions {
+            #[unsafe(method(openBrowser:))]
+            fn open_browser(&self, _sender: Option<&AnyObject>) {
+                open_url(&self.ivars().url);
+            }
+
+            #[unsafe(method(quit:))]
+            fn quit(&self, _sender: Option<&AnyObject>) {
+                // Whether or not this process owns the server, exiting is
+                // the whole of "stop it cleanly": if it owns the server,
+                // exiting closes the socket with nothing left running; if
+                // it merely adopted one, exiting touches nothing that was
+                // never this process's to own.
+                let _ = self.ivars().owns_server;
+                std::process::exit(0);
+            }
+        }
+
+        unsafe impl NSObjectProtocol for MenuActions {}
+    );
+
+    impl MenuActions {
+        fn new(url: String, owns_server: bool) -> Retained<Self> {
+            let this = Self::alloc().set_ivars(Ivars { url, owns_server });
+            unsafe { msg_send![super(this), init] }
+        }
+    }
+
+    fn menu_item(
+        mtm: MainThreadMarker,
+        title: &str,
+        selector: objc2::runtime::Sel,
+        target: &MenuActions,
+    ) -> Retained<NSMenuItem> {
+        let item = unsafe {
+            NSMenuItem::initWithTitle_action_keyEquivalent(
+                NSMenuItem::alloc(mtm),
+                &NSString::from_str(title),
+                Some(selector),
+                &NSString::from_str(""),
+            )
+        };
+        unsafe { item.setTarget(Some(target)) };
+        item
+    }
+
+    /// Puts the menu bar item up and runs the AppKit event loop until the
+    /// operator quits — the "menu-bar item... says it is running and can
+    /// stop it" half of the brief.
+    fn run_menu_bar(mtm: MainThreadMarker, url: String, owns_server: bool) {
+        let app = NSApplication::sharedApplication(mtm);
+        // No Dock icon, no main window, no application menu bar of its
+        // own: this app's entire visible presence is the status item.
+        app.setActivationPolicy(NSApplicationActivationPolicy::Accessory);
+
+        let actions = MenuActions::new(url.clone(), owns_server);
+
+        let status_bar = NSStatusBar::systemStatusBar();
+        let item = status_bar.statusItemWithLength(NSVariableStatusItemLength);
+        if let Some(button) = item.button(mtm) {
+            let label = if owns_server {
+                "LunaLux Bench"
+            } else {
+                "LunaLux Bench (already running)"
+            };
+            button.setTitle(&NSString::from_str(label));
+        }
+
+        let menu = NSMenu::new(mtm);
+        menu.addItem(&menu_item(
+            mtm,
+            "Open in Browser",
+            sel!(openBrowser:),
+            &actions,
+        ));
+        menu.addItem(&NSMenuItem::separatorItem(mtm));
+        let quit_label = if owns_server {
+            "Quit (stops the server)"
+        } else {
+            "Quit"
+        };
+        menu.addItem(&menu_item(mtm, quit_label, sel!(quit:), &actions));
+        item.setMenu(Some(&menu));
+
+        app.run();
+    }
+}

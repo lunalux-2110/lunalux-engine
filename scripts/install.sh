@@ -36,6 +36,18 @@ for arg in "$@"; do
 done
 
 BINARIES=(lunalux-probe lunalux-pattern lunalux-viewer-dev lunalux-bench)
+# R-02: the double-clickable apps. ~/Applications with --user (created if
+# it does not exist — Finder and Launchpad both already look there), or
+# the usual /Applications otherwise. Either way this is optional: an
+# operator who would rather just drag "LunaLux Bench.app" and
+# "LunaLux Viewer.app" out of this folder into Applications by hand can
+# do that instead of running this script at all for this part.
+APPS=("LunaLux Bench.app" "LunaLux Viewer.app")
+if [ "$PREFIX" = "$HOME/.local/bin" ]; then
+    APP_PREFIX="$HOME/Applications"
+else
+    APP_PREFIX="/Applications"
+fi
 LAUNCH_DAEMON="/Library/LaunchDaemons/org.lunalux.chmodbpf.plist"
 
 # Runs a command with sudo only if it fails without — so a writable
@@ -57,6 +69,16 @@ if [ "$UNINSTALL" -eq 1 ]; then
         fi
     done
     echo "Removed $removed of ${#BINARIES[@]} binaries."
+
+    echo "==> Removing LunaLux apps from $APP_PREFIX"
+    apps_removed=0
+    for app in "${APPS[@]}"; do
+        if [ -e "$APP_PREFIX/$app" ]; then
+            priv rm -rf "$APP_PREFIX/$app"
+            apps_removed=$((apps_removed + 1))
+        fi
+    done
+    echo "Removed $apps_removed of ${#APPS[@]} apps."
 
     if [ -f "$LAUNCH_DAEMON" ]; then
         echo "==> Removing the BPF-permission LaunchDaemon (needs your password)"
@@ -115,6 +137,34 @@ case ":$PATH:" in
         ;;
 esac
 
+echo "==> Installing the double-clickable apps to $APP_PREFIX"
+mkdir -p "$APP_PREFIX" 2>/dev/null || sudo mkdir -p "$APP_PREFIX"
+if [ -w "$APP_PREFIX" ]; then
+    APP_SUDO=""
+else
+    APP_SUDO="sudo"
+fi
+apps_installed=0
+for app in "${APPS[@]}"; do
+    if [ ! -d "$app" ]; then
+        echo "$app missing from this tarball — skipping (build with scripts/release.sh)." >&2
+        continue
+    fi
+    # Replaced whole, not merged: `cp -R "$app" "$APP_PREFIX/"` onto an
+    # existing bundle of the same name nests a copy inside it instead of
+    # overwriting it, since `$APP_PREFIX/$app` already exists as a
+    # directory.
+    $APP_SUDO rm -rf "${APP_PREFIX:?}/$app"
+    $APP_SUDO cp -R "$app" "$APP_PREFIX/"
+    if $APP_SUDO xattr -dr com.apple.quarantine "$APP_PREFIX/$app" 2>/dev/null; then
+        echo "Cleared the macOS quarantine flag on $app."
+    else
+        echo "$app had no quarantine flag to clear."
+    fi
+    apps_installed=$((apps_installed + 1))
+done
+echo "Installed $apps_installed of ${#APPS[@]} apps to $APP_PREFIX."
+
 echo "==> Granting packet-capture permission"
 echo "ADR 0012: LunaLux needs packet-capture permission on macOS to receive"
 echo "high-rate ST 2110 streams. This step needs your password."
@@ -152,4 +202,6 @@ fi
 rm -f "$version_out"
 
 echo
-echo "Done. Try: lunalux-bench   (opens the hardware bench in a browser)"
+echo "Done. Double-click \"LunaLux Bench\" in $APP_PREFIX to start the hardware"
+echo "bench — no terminal needed from here on. (The lunalux-bench CLI installed"
+echo "above still works the same way for scripting.)"

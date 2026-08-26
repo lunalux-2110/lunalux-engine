@@ -334,11 +334,10 @@ impl RxConfig {
     /// `LUNALUX_RX_BPF_TIMEOUT_US` environment overrides.
     ///
     /// The same escape hatch, on the same standing, as `LUNALUX_RX_PATH`
-    /// above: the acceptance runs go through `scripts/bench-run.sh` and
-    /// `lunalux-bench`, neither of which this crate gets to change, so the
-    /// before/after M4-10 owes its brief has to be measurable on one
-    /// binary against one piece of hardware. A diagnostic, not product
-    /// surface; nothing in any UI offers it.
+    /// above: the acceptance runs go through `lunalux-bench`, which this
+    /// crate gets no say over, so the before/after M4-10 owes its brief
+    /// has to be measurable on one binary against one piece of hardware.
+    /// A diagnostic, not product surface; nothing in any UI offers it.
     ///
     /// Unlike `LUNALUX_RX_PATH` this one overrides an explicit choice as
     /// well as a default, because unlike the backend there is no caller in

@@ -157,13 +157,34 @@
   .mode { display: inline-flex; align-items: center; gap: 6px; font-size: 11px;
           padding: 2px 9px; border-radius: 999px; border: 1px solid var(--accent);
           color: var(--accent); }
+  .dead-overlay { position: fixed; inset: 0; z-index: 9999; background: rgba(10, 11, 14, .92);
+                  color: #f4f6fa; display: flex; align-items: center; justify-content: center;
+                  text-align: center; padding: 24px; }
+  .dead-overlay.hidden { display: none; }
+  .dead-box h1 { font-size: 22px; margin: 0 0 10px; color: var(--bad); }
+  .dead-box p { margin: 4px 0; color: #c8ced9; max-width: 440px; }
+  .dead-detail { font-size: 12px; color: #8b93a3; }
 </style>
 
 <header>
   <h1>LunaLux Bench</h1>
   <span class="mode hidden" id="mode-badge"></span>
   <div class="where" id="where"></div>
+  <div class="where" id="build"></div>
 </header>
+
+<!-- A stale tab must be unmistakable, not merely quiet (R-02): the owner
+     once pressed Watch three times against a page whose server was long
+     gone and saw nothing at all. `heartbeat()` below shows this the moment
+     the server stops answering, and hides it again if the app comes back
+     up — no reload needed either way. -->
+<div class="dead-overlay hidden" id="dead-overlay" role="alert">
+  <div class="dead-box">
+    <h1>LunaLux Bench is not running</h1>
+    <p>This page cannot reach its server — start the app to bring it back.</p>
+    <p class="dead-detail" id="dead-detail"></p>
+  </div>
+</div>
 
 <main>
   <section>
@@ -414,6 +435,29 @@ async function postJSON(url, body) {
   if (answer && answer.error) toast(answer.error);
   return answer;
 }
+// How many misses in a row before the overlay shows — one dropped request
+// on an otherwise-fine connection must not flash it, but the server being
+// truly gone must not go unnoticed for more than a couple of polls either.
+const HEARTBEAT_MISSES_BEFORE_DEAD = 2;
+let heartbeatMisses = 0;
+async function heartbeat() {
+  try {
+    // no-store: this must reach the server, never a cache — the same
+    // reason the server itself sends Cache-Control on the page shell.
+    const response = await fetch('/api/status', { cache: 'no-store' });
+    if (!response.ok) throw new Error(`status ${response.status}`);
+    heartbeatMisses = 0;
+    $('dead-overlay').classList.add('hidden');
+  } catch (e) {
+    heartbeatMisses += 1;
+    if (heartbeatMisses >= HEARTBEAT_MISSES_BEFORE_DEAD) {
+      $('dead-detail').textContent =
+        `Last reachable ${new Date().toLocaleTimeString()} — checking every 2 seconds; ` +
+        'this page will come back on its own once the app is running again.';
+      $('dead-overlay').classList.remove('hidden');
+    }
+  }
+}
 function toast(text) {
   const el = $('toast');
   el.textContent = text;
@@ -443,6 +487,10 @@ function renderStatus(status) {
   $('where').textContent =
     `device ${status.endpoint} · interface ${status.interface.name}` +
     (status.interface.address ? ` (${status.interface.address})` : ' (no address)');
+  // The running build, not just a version number that a whole week of
+  // commits shares (R-02: this is what tells a stale bench apart from the
+  // one an operator just started).
+  $('build').textContent = `build ${status.version}`;
   $('status-headline').textContent = status.headline;
   show($('status-advice'), status.advice);
   show($('status-detail'), status.detail);
@@ -1165,6 +1213,14 @@ $('settings-revert').onclick = () => {
 };
 
 (async function start() {
+  // The heartbeat is set up first and on its own interval, independent of
+  // everything below: even a page loaded while the server was briefly
+  // unreachable (or one whose first fetch fails for any other reason)
+  // still has a working "is it dead?" indicator, and still recovers on its
+  // own once the server answers again.
+  await heartbeat();
+  setInterval(heartbeat, 2000);
+
   await refreshStatus();
   renderCatalog(await getJSON('/api/catalog'));
   await refreshRun();

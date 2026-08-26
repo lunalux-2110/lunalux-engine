@@ -78,6 +78,15 @@ fn handle(app: &Arc<App>, mut request: Request) {
             app.confirm_step();
             Ok(json!({ "ok": true }))
         }
+        // A graceful stop for whatever is holding this port, used by
+        // `lunalux-bench-app` before it starts a newer build in the same
+        // place (R-02: "adopts it or says so" — this is the "or" a
+        // Replace choice takes). Answered before the process exits, since a
+        // response written after would race the socket closing.
+        "/api/shutdown" => {
+            respond_json(request, 200, &json!({ "ok": true }));
+            std::process::exit(0);
+        }
         "/api/channel" => set_channel(app, &body),
         "/api/receiver" => set_receiver(app, &body),
         "/api/settings" => Ok(settings_json(app)),
@@ -114,9 +123,22 @@ fn read_body(request: &mut Request) -> String {
 }
 
 fn respond_html(request: Request, page: &str) {
-    let header = Header::from_bytes(&b"Content-Type"[..], &b"text/html; charset=utf-8"[..])
+    let content_type = Header::from_bytes(&b"Content-Type"[..], &b"text/html; charset=utf-8"[..])
         .expect("a valid header");
-    let _ = request.respond(Response::from_string(page).with_header(header));
+    // A stale tab must never be able to render this shell from cache with
+    // the server gone (R-02): a cached "it looks fine" page next to a
+    // heartbeat that never fires would look identical to a live one. The
+    // page itself is cheap to regenerate, so there is no cost to asking
+    // for a fresh copy every time.
+    let no_cache = Header::from_bytes(
+        &b"Cache-Control"[..],
+        &b"no-store, no-cache, must-revalidate"[..],
+    )
+    .expect("a valid header");
+    let response = Response::from_string(page)
+        .with_header(content_type)
+        .with_header(no_cache);
+    let _ = request.respond(response);
 }
 
 fn respond_json(request: Request, status: u16, value: &Value) {
@@ -355,6 +377,10 @@ fn stop_watch(app: &Arc<App>, body: &str) -> Result<Value, String> {
 fn status_json(status: &BenchStatus) -> Value {
     json!({
         "checked_at": status.checked_at_unix_ms,
+        // The running build, not the crate version: two builds a week
+        // apart share a Cargo.toml version, and telling them apart is the
+        // whole point (R-02, M4-10's stale-bench bug).
+        "version": crate::VERSION,
         "endpoint": status.endpoint,
         "interface": {
             "name": status.interface_name,
