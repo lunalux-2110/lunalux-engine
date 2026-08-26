@@ -27,6 +27,7 @@
 //! meant to depend on it.
 
 pub mod app;
+pub mod autopick;
 pub mod gpu;
 pub mod profile;
 pub mod snapshot;

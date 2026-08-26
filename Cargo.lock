@@ -1630,6 +1630,7 @@ dependencies = [
  "egui-winit",
  "lunalux-config",
  "lunalux-net",
+ "lunalux-nmos",
  "lunalux-pcap",
  "lunalux-sdp",
  "lunalux-stream",
