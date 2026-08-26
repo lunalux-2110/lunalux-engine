@@ -24,15 +24,16 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use lunalux_config::Config;
+use lunalux_config::{Config, SavedStream, StreamLibrary};
 use lunalux_net::find_interface;
-use lunalux_nmos::{Destination, NmosClient, Receiver, StreamFormat, StreamSource, TcpTransport};
+use lunalux_nmos::{Destination, NmosClient, Receiver, StreamSource, TcpTransport};
 
 use crate::arrival;
 use crate::catalog;
 use crate::receiving::Receiving;
 use crate::results::ResultsStore;
 use crate::run::{self, RunContext, RunHandle, RunRequest, RunState};
+use crate::sdp_paste::{self, Understood};
 use crate::settings;
 use crate::status::{self, BenchStatus};
 use crate::watch::{self, SystemViewerLauncher, ViewerLauncher, WatchHandle, WatchState};
@@ -56,6 +57,7 @@ struct Settings {
     config: Config,
     device: NmosClient<TcpTransport>,
     results: ResultsStore,
+    streams: StreamLibrary,
 }
 
 impl Settings {
@@ -64,6 +66,7 @@ impl Settings {
         Self {
             device: NmosClient::connect(&address, port),
             results: ResultsStore::new(config.results_dir(None)),
+            streams: config.stream_library(None),
             config,
         }
     }
@@ -200,6 +203,72 @@ impl App {
         self.settings.lock().unwrap().results.clone()
     }
 
+    /// The streams this machine has saved. Cloned for the same reason
+    /// [`App::results`] is: the directory is a setting and Save can move
+    /// it while the tool is running.
+    pub fn streams(&self) -> StreamLibrary {
+        self.settings.lock().unwrap().streams.clone()
+    }
+
+    /// Every saved stream, each with what LunaLux understands it to be —
+    /// so the list an operator picks from says `1920x1080p60 on
+    /// 239.10.10.1:5004` next to the name they gave it, not the name
+    /// alone.
+    ///
+    /// A saved file that no longer parses is *listed*, with the refusal
+    /// where its description would be. Dropping it silently would leave an
+    /// operator staring at a name they saved and cannot find.
+    pub fn saved_streams(&self) -> Vec<(SavedStream, Result<Understood, String>)> {
+        self.streams()
+            .list()
+            .into_iter()
+            .map(|saved| {
+                let understood = sdp_paste::understand(&quoted(&saved.name), &saved.sdp);
+                (saved, understood)
+            })
+            .collect()
+    }
+
+    /// Keeps a pasted stream by name, once it is understood — the
+    /// manual-mode equivalent of what a registry lists for free.
+    ///
+    /// The SDP is understood *before* it is written, so a name can never
+    /// come to stand for text that turns out not to be a stream: the
+    /// refusal arrives while the operator is still looking at what they
+    /// pasted.
+    pub fn save_stream(&self, name: &str, sdp: &str) -> Result<String, String> {
+        let understood = sdp_paste::understand("the pasted SDP", sdp)?;
+        let saved = self.streams().save(name, sdp)?;
+        Ok(format!(
+            "Saved \"{}\" — {}. It is a click away from now on, and it is a file at {}.",
+            saved.name,
+            understood.summary(),
+            saved.path.display()
+        ))
+    }
+
+    /// Forgets a saved stream.
+    pub fn forget_stream(&self, name: &str) -> Result<String, String> {
+        self.streams().remove(name)?;
+        Ok(format!("Forgot \"{}\".", name.trim()))
+    }
+
+    /// Which source the values on the page came from.
+    ///
+    /// Today there is one honest answer — this machine's settings file —
+    /// and saying it plainly is the point: an operator should never have
+    /// to guess whether an address in front of them was typed by a person
+    /// or answered by a registry. When M6 lands this becomes a real
+    /// switch; today it is a label that tells the truth, including about
+    /// the registry setting that exists and is not yet consulted.
+    pub fn mode(&self) -> Mode {
+        let config = self.config();
+        Mode {
+            registry_configured: config.registry.endpoint(),
+            saved_streams: self.streams().list().len(),
+        }
+    }
+
     /// The current or most recent run.
     pub fn run_state(&self) -> Option<RunState> {
         self.run
@@ -271,43 +340,61 @@ impl App {
     }
 
     /// Points the box's receiver for `channel` (e.g. `"SDI 1"`) at the
-    /// stream described by the SDP file at `sdp_path` and switches it on —
-    /// the M4 demo's "patch the box onto lunalux-pattern" step, driven from
-    /// the panel instead of curl. `sdp_path` is what `lunalux-pattern
-    /// --sdp-out <path>` writes.
+    /// stream the SDP file at `sdp_path` describes.
+    ///
+    /// Kept for the callers that have a *file* — what `lunalux-pattern
+    /// --sdp-out <path>` writes, and what a test run produces — and reads
+    /// as the same operation as [`App::patch_receiver`], which is where
+    /// all the reasoning lives.
+    pub fn patch_receiver_from_file(
+        &self,
+        channel: &str,
+        sdp_path: &str,
+    ) -> Result<String, String> {
+        let sdp = std::fs::read_to_string(sdp_path)
+            .map_err(|e| format!("Could not read {sdp_path}: {e}"))?;
+        self.patch_receiver(channel, &quoted(sdp_path), &sdp)
+    }
+
+    /// Points the box's receiver for `channel` (e.g. `"SDI 1"`) at the
+    /// stream `sdp` describes and switches it on — the M4 demo's "patch
+    /// the box onto lunalux-pattern" step, driven from the panel instead
+    /// of curl.
+    ///
+    /// `sdp` is the transport file's *text*, not a path: it may have come
+    /// from a file `lunalux-pattern` wrote, from a stream this machine has
+    /// saved, or straight out of an operator's clipboard, and none of
+    /// those should be a different code path (R-03).
     ///
     /// Three things are checked *before* anything is sent to the box, and
     /// each refuses with one sentence naming what is missing rather than
-    /// letting the device accept a patch that points it at nothing: the SDP
-    /// file exists and parses, it names a video destination, and something
-    /// is actually arriving there. That last check is the fix for the
-    /// owner's reported gap — patching before `lunalux-pattern` has started,
-    /// or after its `--duration` has expired, used to succeed silently and
-    /// leave the box locked to a dead group with nothing in the UI saying
-    /// so (M4-06).
+    /// letting the device accept a patch that points it at nothing: the
+    /// SDP parses and describes video LunaLux can size, it names a
+    /// destination, and something is actually arriving there. That last
+    /// check is the fix for the owner's reported gap — patching before
+    /// `lunalux-pattern` has started, or after its `--duration` has
+    /// expired, used to succeed silently and leave the box locked to a
+    /// dead group with nothing in the UI saying so (M4-06).
     ///
     /// On success the box's `active` document is re-read and the resolved
     /// destination is returned so the caller can say e.g. "SDI 1 is now
     /// receiving 239.20.20.1:6000" — never a silent success.
-    pub fn patch_receiver(&self, channel: &str, sdp_path: &str) -> Result<String, String> {
+    pub fn patch_receiver(&self, channel: &str, what: &str, sdp: &str) -> Result<String, String> {
         let device = self.device();
         let receiver = device
             .find_video_receiver(channel)
             .map_err(|e| format!("{} {}", e, e.what_to_do()))?;
 
-        let sdp = std::fs::read_to_string(sdp_path)
-            .map_err(|e| format!("Could not read {sdp_path}: {e}"))?;
-        let parsed = lunalux_sdp::parse(&sdp)
-            .map_err(|e| format!("{sdp_path} does not look like a valid SDP file: {e}"))?;
-        let format = StreamFormat::from_sdp(&sdp, &parsed.description)
-            .ok_or_else(|| format!("{sdp_path} describes no video."))?;
-        let destination = format
+        let understood = sdp_paste::understand(what, sdp)?;
+        let destination = understood
+            .format
             .destination
-            .ok_or_else(|| format!("{sdp_path} names no destination to join."))?;
+            .clone()
+            .expect("understand() only succeeds with a destination");
         self.check_arriving(&destination)?;
 
         device
-            .patch_receiver(&receiver, StreamSource::Sdp(&sdp), true)
+            .patch_receiver(&receiver, StreamSource::Sdp(sdp), true)
             .map_err(|e| format!("{} {}", e, e.what_to_do()))?;
         std::thread::sleep(Duration::from_millis(400));
         self.refresh_status();
@@ -611,4 +698,67 @@ impl App {
 /// status panel and the socket code have always taken.
 fn interface_of(config: &Config) -> String {
     config.interface(None).unwrap_or_default()
+}
+
+/// A path or a name, quoted, for use in a refusal — so a message reads
+/// `"Camera 1" does not read as an SDP file` rather than running the name
+/// into the sentence around it.
+fn quoted(what: &str) -> String {
+    format!("\"{what}\"")
+}
+
+/// Where the values LunaLux is working from came from.
+///
+/// R-03: *"the bench should state plainly whether it is working from
+/// manual settings or (later) a registry, so an operator is never guessing
+/// which source a value came from."* There is exactly one answer today,
+/// and that is precisely why it has to be said — an operator who cannot
+/// see the answer will assume the one that suits them, and half the time
+/// that will be the registry that is not there.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Mode {
+    /// The registry this machine's settings name, if any. Stored since
+    /// R-01 and **not yet consulted by anything** (M6-01 is the client),
+    /// which is a fact the label has to state rather than imply.
+    pub registry_configured: Option<String>,
+    /// How many streams have been saved by hand.
+    pub saved_streams: usize,
+}
+
+impl Mode {
+    /// The short word for the mode, for a badge.
+    pub fn name(&self) -> &'static str {
+        "Manual"
+    }
+
+    /// The sentence under the badge: what that means, and what would
+    /// change it.
+    pub fn explanation(&self) -> String {
+        let mut said = String::from(
+            "Every address on this page comes from this machine's settings file and the streams \
+             you have pasted in — nothing is discovered.",
+        );
+        match &self.registry_configured {
+            Some(endpoint) => said.push_str(&format!(
+                " An NMOS registry is written down ({endpoint}), but no version of LunaLux asks \
+                 it anything yet, so it is not where any of this came from."
+            )),
+            None => said.push_str(
+                " An NMOS registry would answer most of it instead; none is configured, and the \
+                 client that would ask one is still to come.",
+            ),
+        }
+        if self.saved_streams > 0 {
+            said.push_str(&format!(
+                " {} stream{} saved on this machine.",
+                self.saved_streams,
+                if self.saved_streams == 1 {
+                    " is"
+                } else {
+                    "s are"
+                }
+            ));
+        }
+        said
+    }
 }

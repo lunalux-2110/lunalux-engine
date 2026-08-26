@@ -99,6 +99,9 @@ fn settings_json(config: &Config) -> Value {
         },
         "send": range_json(&config.send.groups, Some(config.send.ttl)),
         "receive": range_json(&config.receive.groups, None),
+        "streams": {
+            "directory": config.streams.directory.display().to_string(),
+        },
         "bench": {
             "port": config.bench.port,
             "results": config.bench.results.display().to_string(),
@@ -159,6 +162,14 @@ pub fn parse(body: &Value, current: &Config) -> Result<Config, String> {
     }
     if let Some(receive) = body.get("receive") {
         read_range(receive, "receive", &mut config.receive.groups)?;
+    }
+    if let Some(streams) = body.get("streams") {
+        if let Some(directory) = string_field(streams, "directory")? {
+            if directory.is_empty() {
+                return Err("Saved streams have to go somewhere — name a folder.".to_string());
+            }
+            config.streams.directory = PathBuf::from(directory);
+        }
     }
     if let Some(bench) = body.get("bench") {
         if let Some(port) = port_field(bench, "page port")? {
@@ -296,6 +307,7 @@ mod tests {
             "registry": { "address": "10.9.9.1", "port": 8235 },
             "send": { "first_group": "239.20.20.1", "group_count": 4, "port": 6000, "ttl": 8 },
             "receive": { "first_group": "239.30.30.1", "group_count": 2, "port": 5006 },
+            "streams": { "directory": "/tmp/streams" },
             "bench": { "port": 9000, "results": "/tmp/elsewhere" },
         });
         let changed = parse(&sent, &current).unwrap();
@@ -315,6 +327,7 @@ mod tests {
         assert_eq!(changed.receive.groups.port, 5006);
         assert_eq!(changed.bench.port, 9000);
         assert_eq!(changed.bench.results, PathBuf::from("/tmp/elsewhere"));
+        assert_eq!(changed.streams.directory, PathBuf::from("/tmp/streams"));
 
         // And what the page is handed next time says the same thing.
         let shown = settings_json(&changed);
@@ -359,6 +372,7 @@ mod tests {
                 "at least one group",
             ),
             (json!({ "bench": { "results": "" } }), "name a folder"),
+            (json!({ "streams": { "directory": "" } }), "name a folder"),
             (json!({ "interface": 7 }), "should be text"),
         ] {
             let error = parse(&sent, &a_config()).unwrap_err();

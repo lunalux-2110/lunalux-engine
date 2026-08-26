@@ -82,6 +82,10 @@ fn handle(app: &Arc<App>, mut request: Request) {
         "/api/receiver" => set_receiver(app, &body),
         "/api/settings" => Ok(settings_json(app)),
         "/api/settings/save" => save_settings(app, &body),
+        "/api/sdp/describe" => describe_sdp(&body),
+        "/api/streams" => Ok(streams_json(app)),
+        "/api/streams/save" => save_stream(app, &body),
+        "/api/streams/forget" => forget_stream(app, &body),
         "/api/watch" => Ok(watch_json(&app.watch_states(), &app.results())),
         "/api/watch/start" => start_watch(app, &body),
         "/api/watch/stop" => stop_watch(app, &body),
@@ -158,7 +162,18 @@ fn settings_json(app: &Arc<App>) -> Value {
         Err(e) => vec![e.to_string()],
     };
     let interfaces = lunalux_net::list_interfaces().unwrap_or_default();
-    settings::describe(&app.config(), &path, &interfaces, &warnings)
+    let mut described = settings::describe(&app.config(), &path, &interfaces, &warnings);
+    // Which source these values came from, said rather than left to be
+    // assumed (R-03). It rides on the settings answer because that is the
+    // panel it labels, and because it is derived from the same settings.
+    let mode = app.mode();
+    described["mode"] = json!({
+        "name": mode.name(),
+        "explanation": mode.explanation(),
+        "registry_configured": mode.registry_configured,
+        "saved_streams": mode.saved_streams,
+    });
+    described
 }
 
 /// Saves what the panel sent. A refusal comes back as a 400 with the
@@ -209,10 +224,15 @@ fn set_channel(app: &Arc<App>, body: &str) -> Result<Value, String> {
     Ok(json!({ "ok": true }))
 }
 
-/// Points a receiver at an SDP file, or switches it off — the M4 demo's
-/// "patch the box" step, without curl. `on: false` disconnects; otherwise
-/// `sdp_path` names the transport file to patch onto (what
-/// `lunalux-pattern --sdp-out <path>` writes).
+/// Points a receiver at a stream, or switches it off — the M4 demo's
+/// "patch the box" step, without curl. `on: false` disconnects.
+///
+/// Three ways to say which stream, and they are equal citizens (R-03):
+/// `sdp` is the transport file's text, pasted from wherever the operator
+/// was handed it; `stream` is the name of one this machine has saved;
+/// `sdp_path` is a file on disk (what `lunalux-pattern --sdp-out <path>`
+/// writes). Naming none of them is the only refusal, and it names all
+/// three.
 fn set_receiver(app: &Arc<App>, body: &str) -> Result<Value, String> {
     let body: Value = serde_json::from_str(body).unwrap_or(Value::Null);
     let channel = body
@@ -223,12 +243,93 @@ fn set_receiver(app: &Arc<App>, body: &str) -> Result<Value, String> {
         let message = app.disconnect_receiver(channel)?;
         return Ok(json!({ "ok": true, "message": message }));
     }
+    if let Some(sdp) = text_field(&body, "sdp") {
+        let message = app.patch_receiver(channel, "The pasted SDP", &sdp)?;
+        return Ok(json!({ "ok": true, "message": message }));
+    }
+    if let Some(name) = text_field(&body, "stream") {
+        let saved = app.streams().load(&name)?;
+        let message = app.patch_receiver(channel, &format!("\"{}\"", saved.name), &saved.sdp)?;
+        return Ok(json!({ "ok": true, "message": message }));
+    }
     let sdp_path = body
         .get("sdp_path")
         .and_then(Value::as_str)
-        .ok_or("No SDP file was given.")?;
-    let message = app.patch_receiver(channel, sdp_path)?;
+        .filter(|path| !path.trim().is_empty())
+        .ok_or("No stream was given — paste an SDP, pick a saved stream, or name an SDP file.")?;
+    let message = app.patch_receiver_from_file(channel, sdp_path)?;
     Ok(json!({ "ok": true, "message": message }))
+}
+
+/// What LunaLux makes of some pasted SDP, without touching a device.
+///
+/// The panel calls this as the operator types, so it is deliberately the
+/// cheapest route here: a parse and nothing else — no socket, no device,
+/// no file written. A refusal comes back as the same 400-with-a-sentence
+/// every other operator-caused refusal does, which is what puts it in the
+/// panel's error line.
+fn describe_sdp(body: &str) -> Result<Value, String> {
+    let body: Value = serde_json::from_str(body)
+        .map_err(|_| "The page sent something unreadable.".to_string())?;
+    let text = body
+        .get("sdp")
+        .and_then(Value::as_str)
+        .ok_or("No SDP text was sent.")?;
+    Ok(crate::sdp_paste::understand("The pasted SDP", text)?.to_json())
+}
+
+/// The streams this machine has saved, each described the same way a
+/// freshly pasted one is — a name alone is not enough to pick from a list
+/// with confidence.
+fn streams_json(app: &Arc<App>) -> Value {
+    let streams = app.saved_streams();
+    json!({
+        "directory": app.streams().directory().display().to_string(),
+        "streams": streams.iter().map(|(saved, understood)| {
+            let mut row = json!({
+                "name": saved.name,
+                "path": saved.path.display().to_string(),
+                "sdp": saved.sdp,
+            });
+            match understood {
+                Ok(understood) => row["understood"] = understood.to_json(),
+                // A saved file that no longer parses stays in the list
+                // with the reason in place of its description: a name the
+                // operator saved and cannot find would be worse.
+                Err(problem) => row["problem"] = json!(problem),
+            }
+            row
+        }).collect::<Vec<_>>(),
+    })
+}
+
+fn save_stream(app: &Arc<App>, body: &str) -> Result<Value, String> {
+    let body: Value = serde_json::from_str(body)
+        .map_err(|_| "The page sent something unreadable.".to_string())?;
+    let name = text_field(&body, "name").ok_or("Give the stream a name to save it under.")?;
+    let sdp = text_field(&body, "sdp").ok_or("There is no SDP to save.")?;
+    let message = app.save_stream(&name, &sdp)?;
+    Ok(json!({ "ok": true, "message": message }))
+}
+
+fn forget_stream(app: &Arc<App>, body: &str) -> Result<Value, String> {
+    let body: Value = serde_json::from_str(body)
+        .map_err(|_| "The page sent something unreadable.".to_string())?;
+    let name = text_field(&body, "name").ok_or("No stream was named.")?;
+    let message = app.forget_stream(&name)?;
+    Ok(json!({ "ok": true, "message": message }))
+}
+
+/// A string field the page sent, trimmed, treating an empty box as "not
+/// given" — the same rule `settings::string_field` follows, so an operator
+/// who clears a box does not get a refusal about a field they are not
+/// using.
+fn text_field(body: &Value, key: &str) -> Option<String> {
+    body.get(key)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .map(str::to_string)
 }
 
 fn start_watch(app: &Arc<App>, body: &str) -> Result<Value, String> {
