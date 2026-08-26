@@ -62,10 +62,20 @@ fn the_whole_tool_runs_a_test_and_writes_its_evidence() {
 
     let index = get_text(&page, "/").unwrap();
     assert!(index.contains("LunaLux Bench"), "the page is served");
+    let headers = get_headers(&page, "/").unwrap();
+    assert!(
+        headers
+            .to_ascii_lowercase()
+            .contains("cache-control: no-store"),
+        "the shell must never be served from a browser cache once the \
+         server behind it is gone (R-02): {headers}"
+    );
 
     app.refresh_status();
     let status = get(&page, "/api/status").unwrap();
     assert_eq!(status["device_reachable"], Value::Bool(true));
+    // The running build, not the crate version — see lunalux_bench::VERSION.
+    assert_eq!(status["version"], lunalux_bench::VERSION);
     let channel = &status["channels"][0];
     assert_eq!(channel["name"], "SDI 1");
     assert_eq!(channel["format"], "320x64p60");
@@ -332,20 +342,31 @@ fn request(base: &str, path: &str, body: Option<&str>) -> Option<String> {
     stream.write_all(request.as_bytes()).ok()?;
     let mut answer = String::new();
     stream.read_to_string(&mut answer).ok()?;
+    Some(answer)
+}
+
+fn get(base: &str, path: &str) -> Option<Value> {
+    serde_json::from_str(&get_text(base, path)?).ok()
+}
+
+fn get_text(base: &str, path: &str) -> Option<String> {
+    let answer = request(base, path, None)?;
     let (_, body) = answer.split_once("\r\n\r\n")?;
     Some(body.to_string())
 }
 
-fn get(base: &str, path: &str) -> Option<Value> {
-    serde_json::from_str(&request(base, path, None)?).ok()
-}
-
-fn get_text(base: &str, path: &str) -> Option<String> {
-    request(base, path, None)
+/// The response headers only — what the cache-header test needs and
+/// `get`/`get_text` throw away.
+fn get_headers(base: &str, path: &str) -> Option<String> {
+    let answer = request(base, path, None)?;
+    let (headers, _) = answer.split_once("\r\n\r\n")?;
+    Some(headers.to_string())
 }
 
 fn post(base: &str, path: &str, body: &str) -> Option<Value> {
-    serde_json::from_str(&request(base, path, Some(body))?).ok()
+    let answer = request(base, path, Some(body))?;
+    let (_, body) = answer.split_once("\r\n\r\n")?;
+    serde_json::from_str(body).ok()
 }
 
 /// The settings this test runs on, built here rather than read from the

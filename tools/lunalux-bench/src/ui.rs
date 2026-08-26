@@ -41,4 +41,14 @@ mod tests {
             assert!(PAGE.contains(control), "the page has no {control} control");
         }
     }
+
+    /// R-02: a stale tab must say so, unmistakably — the bug was an
+    /// operator pressing Watch three times against a page whose server was
+    /// long gone and seeing nothing at all.
+    #[test]
+    fn a_dead_server_gets_an_overlay_no_reader_could_mistake_for_a_live_page() {
+        assert!(PAGE.contains("id=\"dead-overlay\""));
+        assert!(PAGE.contains("LunaLux Bench is not running"));
+        assert!(PAGE.contains("function heartbeat()"));
+    }
 }
