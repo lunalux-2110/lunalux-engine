@@ -371,6 +371,51 @@ fn an_interface_that_is_unplugged_says_so_rather_than_failing_later() {
 }
 
 #[test]
+fn an_interface_up_but_incapable_of_multicast_is_saved_and_said_out_loud() {
+    let machine = vec![iface("lo", &[Ipv4Addr::LOCALHOST], true, false)];
+    let mut config = Config::filled_from(&machine);
+    config.network.interface = Some("lo".into());
+    let problems = config.problems(&machine);
+    let problem = problems
+        .iter()
+        .find(|p| p.setting == "network.interface")
+        .expect("the incapable interface is reported");
+    assert!(
+        !problem.blocking,
+        "an interface that exists is a device-shaped problem, not a typo: {problem:?}"
+    );
+    assert!(
+        problem.message.contains("cannot carry multicast"),
+        "{}",
+        problem.message
+    );
+    assert!(
+        !problem.message.contains("Plug it in"),
+        "a loopback that structurally cannot do multicast is not fixed by plugging anything in: {}",
+        problem.message
+    );
+}
+
+#[test]
+fn no_multicast_does_not_excuse_an_interface_that_is_also_unaddressed() {
+    // The advisory arm must sit behind the blocking ones: an interface can
+    // fail more than one way at once, and the mildest verdict must not win
+    // just because it matched first.
+    let machine = vec![iface("lo", &[], true, false)];
+    let mut config = Config::filled_from(&machine);
+    config.network.interface = Some("lo".into());
+    let problems = config.problems(&machine);
+    let problem = problems
+        .iter()
+        .find(|p| p.setting == "network.interface")
+        .expect("the unaddressed interface is reported");
+    assert!(
+        problem.blocking,
+        "no IPv4 address is blocking whether or not multicast is also missing: {problem:?}"
+    );
+}
+
+#[test]
 fn a_workable_machine_has_only_advice_left() {
     let mut config = Config::filled_from(&a_machine());
     config.device.address = "10.9.9.2".into();
