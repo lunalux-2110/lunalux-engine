@@ -28,6 +28,18 @@ use serde_json::{json, Value};
 /// is exercised the same way on every developer's laptop and in CI.
 const NOT_A_NIC: &str = "lunalux-not-a-nic";
 
+/// This machine's loopback interface name — `lo0` on Darwin, `lo` on Linux
+/// (R-10): discovered at runtime instead of assumed, so this suite passes
+/// on every OS `lunalux_net::list_interfaces` supports.
+fn loopback_interface_name() -> String {
+    lunalux_net::list_interfaces()
+        .expect("enumerate interfaces")
+        .into_iter()
+        .find(|i| i.flags.is_loopback)
+        .expect("this machine has a loopback interface")
+        .name
+}
+
 fn temp_dir(name: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!(
         "lunalux-bench-settings-{name}-{}-{:?}",
@@ -142,6 +154,7 @@ fn a_machine_is_reconfigured_from_the_browser_alone() {
     let device_port = a_listening_device();
     let app = App::new(a_misconfigured_machine(&results), config_path.clone());
     let page = serve_app(&app);
+    let loopback = loopback_interface_name();
 
     // What the panel sees first: the interface it was told to use is not
     // on this machine, said in a sentence, and listed as blocking.
@@ -165,7 +178,7 @@ fn a_machine_is_reconfigured_from_the_browser_alone() {
     // list of real NICs, not a text field".
     let interfaces = before["interfaces"].as_array().unwrap();
     assert!(
-        interfaces.iter().any(|i| i["name"] == json!("lo0")),
+        interfaces.iter().any(|i| i["name"] == json!(loopback)),
         "the machine's own interfaces are offered: {interfaces:?}"
     );
 
@@ -177,7 +190,7 @@ fn a_machine_is_reconfigured_from_the_browser_alone() {
         &page,
         "/api/settings/save",
         &json!({
-            "interface": "lo0",
+            "interface": loopback,
             "device": { "address": "127.0.0.1", "port": device_port },
             "send": { "first_group": "239.20.20.1", "group_count": 4, "port": 6000, "ttl": 8 },
             "receive": { "first_group": "239.30.30.1", "group_count": 2, "port": 5006 },
@@ -194,7 +207,7 @@ fn a_machine_is_reconfigured_from_the_browser_alone() {
 
     // The running tool is now the new machine — no restart involved.
     let after = get(&page, "/api/settings");
-    assert_eq!(after["settings"]["interface"], json!("lo0"));
+    assert_eq!(after["settings"]["interface"], json!(loopback));
     assert_eq!(after["settings"]["device"]["port"], json!(device_port));
     assert_eq!(
         after["settings"]["send"]["first_group"],
@@ -215,7 +228,10 @@ fn a_machine_is_reconfigured_from_the_browser_alone() {
     // And it is written down, in the form a person can read and copy to
     // another machine.
     let written = std::fs::read_to_string(&config_path).expect("the settings file");
-    assert!(written.contains("interface = \"lo0\""), "{written}");
+    assert!(
+        written.contains(&format!("interface = \"{loopback}\"")),
+        "{written}"
+    );
     assert!(
         written.contains("first_group = \"239.20.20.1\""),
         "{written}"
@@ -237,8 +253,9 @@ fn a_machine_is_reconfigured_from_the_browser_alone() {
 fn a_nic_this_machine_does_not_have_is_refused_with_what_it_does_have() {
     let results = temp_dir("refusal");
     let config_path = results.join("config.toml");
+    let loopback = loopback_interface_name();
     let mut config = Config::default();
-    config.network.interface = Some("lo0".into());
+    config.network.interface = Some(loopback.clone());
     config.bench.results = results.clone();
     let app = App::new(config, config_path.clone());
     let page = serve_app(&app);
@@ -252,12 +269,15 @@ fn a_nic_this_machine_does_not_have_is_refused_with_what_it_does_have() {
     let error = answer["error"].as_str().unwrap();
     assert!(error.contains(NOT_A_NIC), "{error}");
     assert!(
-        error.contains("lo0"),
+        error.contains(&loopback),
         "it must say what is available: {error}"
     );
 
     // Refused means refused: the running tool and the file are untouched.
-    assert_eq!(app.config().network.interface.as_deref(), Some("lo0"));
+    assert_eq!(
+        app.config().network.interface.as_deref(),
+        Some(loopback.as_str())
+    );
     assert!(
         !config_path.exists(),
         "a refused save must not write the settings file"
@@ -268,7 +288,7 @@ fn a_nic_this_machine_does_not_have_is_refused_with_what_it_does_have() {
 fn a_device_nothing_answers_at_is_saved_and_said_out_loud() {
     let results = temp_dir("unreachable");
     let mut config = Config::default();
-    config.network.interface = Some("lo0".into());
+    config.network.interface = Some(loopback_interface_name());
     config.bench.results = results.clone();
     let app = App::new(config, results.join("config.toml"));
     let page = serve_app(&app);
@@ -292,8 +312,9 @@ fn a_device_nothing_answers_at_is_saved_and_said_out_loud() {
 #[test]
 fn one_field_at_a_time_leaves_the_rest_of_the_machine_alone() {
     let results = temp_dir("one-field");
+    let loopback = loopback_interface_name();
     let mut config = Config::default();
-    config.network.interface = Some("lo0".into());
+    config.network.interface = Some(loopback.clone());
     config.device.address = "127.0.0.1".into();
     config.bench.results = results.clone();
     let app = App::new(config, results.join("config.toml"));
@@ -307,6 +328,6 @@ fn one_field_at_a_time_leaves_the_rest_of_the_machine_alone() {
     assert_eq!(status, 200);
     let now = app.config();
     assert_eq!(now.send.ttl, 12);
-    assert_eq!(now.network.interface.as_deref(), Some("lo0"));
+    assert_eq!(now.network.interface.as_deref(), Some(loopback.as_str()));
     assert_eq!(now.device.address, "127.0.0.1");
 }

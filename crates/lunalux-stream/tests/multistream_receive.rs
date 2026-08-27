@@ -84,7 +84,16 @@ const PACKETS_PER_FRAME: usize = 4320;
 const PPS_1080P60: u64 = PACKETS_PER_FRAME as u64 * FPS as u64;
 
 /// The interface a BPF tap has to be named, and the one the senders pin to.
-const LOOPBACK: &str = "lo0";
+/// `lo0` on Darwin, `lo` on Linux (R-10): looked up at runtime rather than
+/// assumed.
+fn loopback_interface_name() -> String {
+    list_interfaces()
+        .expect("enumerate interfaces")
+        .into_iter()
+        .find(|i| i.flags.is_loopback)
+        .expect("this host has a loopback interface")
+        .name
+}
 
 /// Base of the group range: 239.77.x.1, .2, .3 — administratively scoped,
 /// and nothing else on a developer's machine is using it.
@@ -420,7 +429,8 @@ impl fmt::Display for MultiReport {
         writeln!(f, "elapsed:            {:.2} s", self.elapsed.as_secs_f64())?;
         writeln!(
             f,
-            "taps on {LOOPBACK}:      {} receiving + {} idle",
+            "taps on {}:      {} receiving + {} idle",
+            loopback_interface_name(),
             match self.wiring {
                 Wiring::PerSession => self.streams.len(),
                 Wiring::Shared => 1,
@@ -539,7 +549,7 @@ fn configs(streams: usize) -> Vec<ReceiverConfig> {
             // Named, not defaulted: a BPF tap must be bound to one
             // interface, and `InterfaceSelector::Default` would send the
             // whole run silently down the socket path.
-            config.interface = InterfaceSelector::Name(LOOPBACK.into());
+            config.interface = InterfaceSelector::Name(loopback_interface_name());
             config
         })
         .collect()
@@ -575,7 +585,7 @@ fn idle_taps(count: usize) -> Option<Vec<RxReceiver>> {
     for _ in 0..count {
         let socket = RxSocket::bind(
             &RxSocketConfig::unicast(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0))
-                .with_interface(InterfaceSelector::Name(LOOPBACK.into())),
+                .with_interface(InterfaceSelector::Name(loopback_interface_name())),
         )
         .expect("bind an idle tap's socket");
         let pool = BufferPool::new(64, 1500).expect("idle tap pool");

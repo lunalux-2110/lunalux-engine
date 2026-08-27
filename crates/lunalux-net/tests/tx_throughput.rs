@@ -46,9 +46,9 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use lunalux_net::{
-    spawn_rx_with, spawn_tx, BufferPool, FlowId, InterfaceSelector, NetError, ReceivePath,
-    ReceivePathPreference, RxConfig, RxSocket, RxSocketConfig, RxStatsSnapshot, SendPath,
-    ThreadReservation, TxConfig, TxPacerSnapshot, TxPacket, TxSocket, TxSocketConfig,
+    list_interfaces, spawn_rx_with, spawn_tx, BufferPool, FlowId, InterfaceSelector, NetError,
+    ReceivePath, ReceivePathPreference, RxConfig, RxSocket, RxSocketConfig, RxStatsSnapshot,
+    SendPath, ThreadReservation, TxConfig, TxPacerSnapshot, TxPacket, TxSocket, TxSocketConfig,
     TxStatsSnapshot,
 };
 use lunalux_timebase::{MediaTime, SystemTimeBase, TimeBase};
@@ -82,7 +82,16 @@ const POOL_BUFFERS: usize = 16_384;
 const DRAIN_SETTLE: Duration = Duration::from_millis(500);
 
 /// The loopback interface, which a BPF tap has to be bound to by name.
-const LOOPBACK: &str = "lo0";
+/// `lo0` on Darwin, `lo` on Linux (R-10): looked up at runtime rather than
+/// assumed.
+fn loopback_interface_name() -> String {
+    list_interfaces()
+        .expect("enumerate interfaces")
+        .into_iter()
+        .find(|i| i.flags.is_loopback)
+        .expect("this host has a loopback interface")
+        .name
+}
 
 /// Arrival gaps below this count as "inside a burst" for the shape
 /// assertion. At 1080p60 a burst is ~259 back-to-back sends, so the
@@ -481,7 +490,7 @@ fn run_bench(params: BenchParams) -> Option<BenchReport> {
     // --- receive side -------------------------------------------------
     let rx_socket = RxSocket::bind(
         &RxSocketConfig::unicast(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0))
-            .with_interface(InterfaceSelector::Name(LOOPBACK.into())),
+            .with_interface(InterfaceSelector::Name(loopback_interface_name())),
     )
     .expect("bind loopback receive socket");
     let target = rx_socket.local_addr();
