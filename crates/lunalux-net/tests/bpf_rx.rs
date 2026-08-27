@@ -372,6 +372,13 @@ fn multicast_membership_survives_the_swap_to_a_tap() {
 /// A socket set that does not name an interface cannot be tapped (a BPF
 /// device binds to exactly one). Under `Auto` that is not an error: the
 /// socket path takes over and says why, in words a human can act on.
+///
+/// Darwin-only (matching the file's own no-op-off-Darwin invariant above):
+/// off Darwin `try_open_bpf` always fails with the platform-unavailable
+/// reason before it ever gets to ask whether an interface was named, so
+/// the "point at the fixable thing" wording this test checks for is a
+/// macOS-specific fallback message, not a cross-platform one.
+#[cfg(target_os = "macos")]
 #[test]
 fn an_untappable_socket_set_falls_back_and_explains_itself() {
     let pool = BufferPool::new(64, 1500).unwrap();

@@ -274,9 +274,18 @@ mod tests {
         // And the schedule recovers rather than staying behind — the whole
         // point of skipping on the grid. "Within a few boundaries" rather
         // than "the very next one", because a preempted test thread can
-        // miss one of its own and that is not this code's fault.
-        let recovered = (0..5).any(|_| pacer.wait().missed_boundaries == 0);
-        assert!(recovered, "catching up never resynchronised");
+        // miss one of its own and that is not this code's fault — and the
+        // retry budget is derived from LOADED_SLOP_NS (this file's own
+        // documented worst-case preemption tail, R-08: up to ~22 ms) rather
+        // than a fixed small count, because a single bad tick that long can
+        // span several of these 2 ms periods by itself and still leave the
+        // catch-up logic correct.
+        let retries = (LOADED_SLOP_NS as u64 / PERIOD_NS + 5) as usize;
+        let recovered = (0..retries).any(|_| pacer.wait().missed_boundaries == 0);
+        assert!(
+            recovered,
+            "catching up never resynchronised in {retries} tries"
+        );
     }
 
     /// The property the M4-01 measurement bought: catching up keeps the

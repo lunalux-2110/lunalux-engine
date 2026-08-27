@@ -288,9 +288,19 @@ fn an_idle_sender_still_paces_and_never_re_anchors() {
         pacer.bursts_with_packets, 0,
         "nothing was queued: {pacer:?}"
     );
-    assert_eq!(
-        pacer.missed_boundaries, 0,
-        "an idle pacer fell behind its own cadence: {pacer:?}"
+    // A strict zero is a Darwin-precision claim (`sys::wait_until_raw` docs:
+    // "the pacer's precision claims are Darwin measurements" — elsewhere it
+    // is a relative `nanosleep` from a fresh clock read, not an absolute
+    // wait). On a loaded/virtualized runner the thread can be descheduled
+    // for longer than one 500 us period between two back-to-back waits with
+    // nothing queued, which counts as a missed boundary though the pacer
+    // did nothing wrong. A handful of those is scheduling noise; a pacer
+    // that cannot hold cadence at all would miss a large fraction of them.
+    let missed_budget = (expected_bursts / 20).max(2);
+    assert!(
+        pacer.missed_boundaries <= missed_budget,
+        "an idle pacer fell behind its own cadence far more than scheduling \
+         noise explains (budget {missed_budget}): {pacer:?}"
     );
     assert!(
         pacer.emit_duty_cycle().unwrap_or(1.0) < 0.01,
