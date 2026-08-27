@@ -1028,29 +1028,31 @@ impl Config {
                         ),
                     ))
                 }
-                // A device that is up and running but was never built with
-                // multicast support (Linux's `lo`, most notably) is not a
-                // typo and not something plugging in a cable fixes — but it
-                // is exactly the shape of the unreachable-device case: the
-                // machine may carry real traffic on this name tomorrow, so
-                // the setting is worth writing down and saying so, not
-                // refusing outright.
-                Some(interface) if !interface.flags.supports_multicast => {
-                    problems.push(Problem::advisory(
-                        "network.interface",
-                        format!(
-                            "{name} cannot carry multicast video right now — it is {}. Plug it \
-                             in, bring it up, or choose another interface.",
-                            describe_interface_state(interface)
-                        ),
-                    ))
-                }
                 Some(interface) if interface.primary_ipv4().is_none() => {
                     problems.push(Problem::blocking(
                         "network.interface",
                         format!(
                             "{name} has no IPv4 address, so nothing can join a multicast group \
                              on it. Give it an address, or choose another interface."
+                        ),
+                    ))
+                }
+                // A device that is up, addressed and running but was never
+                // built with multicast support (Linux's `lo`, most notably)
+                // is not a typo and not something plugging in a cable fixes
+                // — but it is exactly the shape of the unreachable-device
+                // case: the machine may carry real traffic on this name
+                // tomorrow, so the setting is worth writing down and saying
+                // so, not refusing outright. Note this arm sits *after* the
+                // checks above: being unable to carry multicast does not
+                // make being switched off or unaddressed any less blocking.
+                Some(interface) if !interface.flags.supports_multicast => {
+                    problems.push(Problem::advisory(
+                        "network.interface",
+                        format!(
+                            "{name} is up, but this kind of interface cannot carry multicast at \
+                             all, so no video will flow over it. Saved anyway — choose another \
+                             interface when you want to move video."
                         ),
                     ))
                 }
