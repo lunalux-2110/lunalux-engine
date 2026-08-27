@@ -171,12 +171,22 @@ fn answer(
 /// A bare UDP source blasting datagrams at `dest` — enough to exercise the
 /// "is anything on the wire" check, deliberately not a real RTP stream: the
 /// check this test proves only ever counts datagrams.
+///
+/// No sleep between sends, deliberately (R-09): `arrival::sample`'s own
+/// `unicast_traffic_is_counted_without_a_join` test uses this same
+/// tight-loop shape and is reliable on every runner this project uses,
+/// including GitHub's shared macOS ones. This loop used to
+/// `sleep(200µs)` between sends, a duration far below what a virtualized
+/// scheduler's timer resolution can reliably honor — on a real
+/// GitHub-hosted macOS runner that rounded up to something coarse enough
+/// to push the achieved rate under `arrival::ARRIVING_THRESHOLD`, the
+/// exact bug R-09 found and fixed in `tests/demo_smoke.rs`'s identical
+/// pattern.
 fn spawn_udp_blast(dest: SocketAddr, sending: Arc<AtomicBool>) -> std::thread::JoinHandle<()> {
     std::thread::spawn(move || {
         let socket = UdpSocket::bind("127.0.0.1:0").expect("a sending socket");
         while sending.load(Ordering::Relaxed) {
             let _ = socket.send_to(&[0u8; 256], dest);
-            std::thread::sleep(Duration::from_micros(200));
         }
     })
 }
