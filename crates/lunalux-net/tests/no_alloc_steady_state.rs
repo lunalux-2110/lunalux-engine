@@ -1,12 +1,47 @@
 //! Proof, not assertion, for the hot-path rule "no per-packet heap
 //! allocation in steady state" (conventions.md).
 //!
-//! This test binary installs a global allocator that counts every
-//! allocation the *whole process* makes — the RX thread included, since it
-//! has no allocator of its own. After a warm-up that lets every lazy
-//! initialisation happen, the counter is read, several hundred datagrams
-//! are pushed through the full path (socket → pool → queue → consumer →
-//! buffer recycled), and the counter is read again. The delta must be zero.
+//! This test binary installs a global allocator that counts allocations,
+//! attributes each one to the thread that made it, and holds **the
+//! threads the rule is about** to a delta of exactly zero: the RX/TX
+//! worker thread, which has no allocator of its own, and the thread
+//! running the measurement, which is the consumer. After a warm-up that
+//! lets every lazy initialisation happen, the counter is armed, several
+//! hundred datagrams are pushed through the full path (socket → pool →
+//! queue → consumer → buffer recycled), and the counter is read. The
+//! delta must be zero.
+//!
+//! ## Why the counter is attributed by thread (R-11)
+//!
+//! It used to count the whole process, which is a different claim than
+//! the one being made and a strictly weaker test: this binary has other
+//! threads in it, and they are libtest's. A sibling test finishing while
+//! a measurement is in flight allocates — five times on the test's own
+//! thread as it prints and unwinds, five more on libtest's `main` thread
+//! as it records the completion — and those ten allocations were charged
+//! to the receive path.
+//!
+//! That is exactly what CI hit. On a host with capture permission the BPF
+//! test below holds [`MEASUREMENT`] for a whole measurement and finishes
+//! long before the next one starts counting. On a GitHub runner it has no
+//! BPF device, returns in microseconds, prints its SKIP line and finishes
+//! — right as the socket measurement is running. Hence "5 allocations on
+//! SocketBatch" on CI and never locally, with nothing wrong on the
+//! receive path at all.
+//!
+//! So: an allocation is **counted** when it is made by the thread that
+//! armed the measurement, or by a thread this crate spawned — every one
+//! of those is named `lunalux-<role>` (`lunalux-rx` in `rx.rs`,
+//! `lunalux-tx` in `tx.rs`). Everything else in this process is the test
+//! harness. Those allocations are still counted, separately, and printed
+//! with every result so nothing is hidden — they are simply not evidence
+//! about the hot path.
+//!
+//! This narrows *what is measured*, never the assertion: the threads
+//! under test are still held to zero, not to a tolerance.
+//! [`the_counter_watches_worker_threads_and_not_the_harness`] is the
+//! standing proof that the attribution covers a worker thread, so a
+//! genuine per-packet allocation cannot slip through it.
 //!
 //! It lives in its own test binary because `#[global_allocator]` is
 //! process-wide; the other tests should not pay for the counting.
@@ -23,8 +58,9 @@
 //! [`steady_state_transmit_allocates_nothing`].
 
 use std::alloc::{GlobalAlloc, Layout, System};
+use std::cell::Cell;
 use std::net::{Ipv4Addr, SocketAddrV4, UdpSocket};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -35,26 +71,139 @@ use lunalux_net::{
 };
 use lunalux_timebase::{MediaTime, SystemTimeBase, TimeBase};
 
-static ALLOCATIONS: AtomicU64 = AtomicU64::new(0);
+/// Whether a measurement is in flight. Nothing is counted otherwise, so
+/// the counting costs one relaxed load per allocation for the rest of the
+/// binary's life.
+static ARMED: AtomicBool = AtomicBool::new(false);
+
+/// The thread that armed it, as a `pthread_t`. Its allocations are the
+/// consumer's, which the rule covers.
+static MEASURING: AtomicUsize = AtomicUsize::new(0);
+
+/// Allocations by the threads the hot-path rule is about. The number the
+/// assertions are made on.
+static ON_PATH: AtomicU64 = AtomicU64::new(0);
+
+/// Allocations by every other thread in this process while armed — all of
+/// them libtest's. Reported, never asserted on; see the module docs.
+static OFF_PATH: AtomicU64 = AtomicU64::new(0);
+
+/// Packets completed so far in the measured window, stamped on each
+/// [`ON_PATH`] allocation so a failure says *where* in the run they
+/// happened. Five allocations at packets 0..5 is a warm-up that was not
+/// long enough; five spread across 500 is a per-packet regression. That
+/// distinction is the whole diagnosis, so the test makes it itself.
+static PROGRESS: AtomicU64 = AtomicU64::new(0);
+
+/// How many of those positions are kept. Fixed-size and static: the
+/// bookkeeping inside the allocator must not allocate.
+const WITNESSES: usize = 8;
+static WITNESS_AT: [AtomicU64; WITNESSES] = [const { AtomicU64::new(0) }; WITNESSES];
+static WITNESS_COUNT: AtomicUsize = AtomicUsize::new(0);
+
+thread_local! {
+    /// Cached answer to "is this thread one of the crate's workers",
+    /// which cannot change for the life of a thread. `const`-initialised
+    /// and `Copy`, so touching it from inside the allocator neither
+    /// allocates nor registers a destructor.
+    static IS_WORKER: Cell<Worker> = const { Cell::new(Worker::Unknown) };
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Worker {
+    Unknown,
+    Yes,
+    No,
+}
+
+/// This thread's `pthread_t`, as a plain integer. Cheap and, unlike
+/// [`std::thread::current`], guaranteed not to allocate — which matters
+/// when it is called from inside the global allocator.
+fn this_thread() -> usize {
+    // SAFETY: `pthread_self` takes no arguments, cannot fail, and returns
+    // an opaque handle to the calling thread.
+    unsafe { libc::pthread_self() as usize }
+}
+
+/// Whether this thread is one the crate spawned.
+///
+/// Every thread `lunalux-net` creates is named `lunalux-<role>` —
+/// `lunalux-rx` (`rx.rs`) and `lunalux-tx` (`tx.rs`) — and the hot path
+/// runs on those and nowhere else. libtest's threads are `main` and one
+/// named after each running test, so the prefix separates the two sets
+/// exactly. `pthread_getname_np` is used rather than
+/// `std::thread::current().name()` because it writes into a stack buffer
+/// and cannot allocate.
+fn thread_is_a_crate_worker() -> bool {
+    let mut name = [0 as libc::c_char; 64];
+    // SAFETY: `name` is a live buffer of exactly the length passed, and
+    // `pthread_getname_np` writes a NUL-terminated string no longer than
+    // that into it.
+    let rc =
+        unsafe { libc::pthread_getname_np(libc::pthread_self(), name.as_mut_ptr(), name.len()) };
+    if rc != 0 {
+        // No name to go on. Count it: an unattributable allocation is a
+        // reason to fail loudly, not to look away.
+        return true;
+    }
+    let len = name.iter().position(|c| *c == 0).unwrap_or(name.len());
+    // SAFETY: `pthread_getname_np` returned success, so `name[..len]` is
+    // initialised, and `libc::c_char` and `u8` have the same layout.
+    let bytes = unsafe { std::slice::from_raw_parts(name.as_ptr() as *const u8, len) };
+    bytes.starts_with(WORKER_THREAD_PREFIX)
+}
+
+/// How this crate names every thread it spawns. Hard-coded here because
+/// the names are not public API; the standing check that the two still
+/// agree is
+/// [`the_counter_watches_worker_threads_and_not_the_harness`].
+const WORKER_THREAD_PREFIX: &[u8] = b"lunalux-";
+
+/// Charge one allocation to whichever side of the line made it.
+fn note_allocation() {
+    if !ARMED.load(Ordering::Relaxed) {
+        return;
+    }
+    let on_path = MEASURING.load(Ordering::Relaxed) == this_thread() || {
+        IS_WORKER.with(|cached| match cached.get() {
+            Worker::Yes => true,
+            Worker::No => false,
+            Worker::Unknown => {
+                let answer = thread_is_a_crate_worker();
+                cached.set(if answer { Worker::Yes } else { Worker::No });
+                answer
+            }
+        })
+    };
+    if !on_path {
+        OFF_PATH.fetch_add(1, Ordering::Relaxed);
+        return;
+    }
+    ON_PATH.fetch_add(1, Ordering::Relaxed);
+    let slot = WITNESS_COUNT.fetch_add(1, Ordering::Relaxed);
+    if slot < WITNESSES {
+        WITNESS_AT[slot].store(PROGRESS.load(Ordering::Relaxed), Ordering::Relaxed);
+    }
+}
 
 struct CountingAllocator;
 
 // SAFETY: every method forwards to the system allocator with the same
-// arguments and returns its result unchanged; the only addition is a
-// relaxed counter bump, which allocates nothing itself.
+// arguments and returns its result unchanged; the only addition is
+// [`note_allocation`], which allocates nothing itself.
 unsafe impl GlobalAlloc for CountingAllocator {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        ALLOCATIONS.fetch_add(1, Ordering::Relaxed);
+        note_allocation();
         System.alloc(layout)
     }
 
     unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
-        ALLOCATIONS.fetch_add(1, Ordering::Relaxed);
+        note_allocation();
         System.alloc_zeroed(layout)
     }
 
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
-        ALLOCATIONS.fetch_add(1, Ordering::Relaxed);
+        note_allocation();
         System.realloc(ptr, layout, new_size)
     }
 
@@ -65,6 +214,55 @@ unsafe impl GlobalAlloc for CountingAllocator {
 
 #[global_allocator]
 static ALLOCATOR: CountingAllocator = CountingAllocator;
+
+/// Start counting, charging this thread's allocations to the path under
+/// test. Called with [`MEASUREMENT`] held, which is what makes the
+/// process-wide statics safe to reuse across the tests.
+fn arm() {
+    ON_PATH.store(0, Ordering::Relaxed);
+    OFF_PATH.store(0, Ordering::Relaxed);
+    WITNESS_COUNT.store(0, Ordering::Relaxed);
+    PROGRESS.store(0, Ordering::Relaxed);
+    MEASURING.store(this_thread(), Ordering::Relaxed);
+    ARMED.store(true, Ordering::SeqCst);
+}
+
+/// Stop counting and report what the window saw.
+fn disarm() -> Measured {
+    ARMED.store(false, Ordering::SeqCst);
+    let on_path = ON_PATH.load(Ordering::Relaxed);
+    let seen = WITNESS_COUNT.load(Ordering::Relaxed).min(WITNESSES);
+    Measured {
+        on_path,
+        off_path: OFF_PATH.load(Ordering::Relaxed),
+        witnesses: (0..seen)
+            .map(|i| WITNESS_AT[i].load(Ordering::Relaxed))
+            .collect(),
+    }
+}
+
+/// One measured window.
+struct Measured {
+    /// Allocations by the RX/TX thread and by the consumer. Must be zero.
+    on_path: u64,
+    /// Allocations by libtest's threads during the same window. Context,
+    /// not a verdict.
+    off_path: u64,
+    /// Where in the run the first [`WITNESSES`] on-path allocations
+    /// landed, as a count of packets already completed.
+    witnesses: Vec<u64>,
+}
+
+impl std::fmt::Display for Measured {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{} on-path allocations (at packets {:?}), {} elsewhere in the process \
+             (libtest's own threads, not evidence about the hot path)",
+            self.on_path, self.witnesses, self.off_path
+        )
+    }
+}
 
 /// The loopback interface, which a BPF tap has to be bound to by name.
 /// `lo0` on Darwin, `lo` on Linux (R-10): looked up at runtime rather than
@@ -185,14 +383,15 @@ fn steady_state_transmit_allocates_nothing() {
         std::hint::spin_loop();
     }
 
-    let before = ALLOCATIONS.load(Ordering::Relaxed);
-    for _ in 0..MEASURED {
+    arm();
+    for index in 0..MEASURED {
+        PROGRESS.store(index as u64, Ordering::Relaxed);
         send_one(&mut tx, &mut sent);
     }
     while tx.stats_snapshot().accepted() < sent {
         std::hint::spin_loop();
     }
-    let allocations = ALLOCATIONS.load(Ordering::Relaxed) - before;
+    let measured = disarm();
 
     // Shut down first: with the TX thread joined, the pool accounting is
     // final and the counters cannot still be moving.
@@ -205,9 +404,84 @@ fn steady_state_transmit_allocates_nothing() {
     assert_eq!(snapshot.drops(), 0, "{snapshot:?}");
     assert_eq!(pool.in_use(), 0, "every buffer went back to the pool");
     assert_eq!(
-        allocations, 0,
-        "{allocations} heap allocations across {MEASURED} transmitted packets —          something on the TX path is allocating per packet"
+        measured.on_path, 0,
+        "{measured} across {MEASURED} transmitted packets — something on the TX \
+         path is allocating"
     );
+}
+
+/// The attribution the three measurements above rest on, checked rather
+/// than assumed (R-11).
+///
+/// Narrowing the counter from "the whole process" to "the threads the
+/// rule is about" is only safe while the RX and TX threads land on the
+/// counted side of that line. They are matched by name, and the names are
+/// not public API, so nothing but this test stands between a rename in
+/// `rx.rs` and a proof that quietly stops proving anything: an allocation
+/// on the receive thread would be filed under [`OFF_PATH`] and ignored.
+///
+/// So: allocate on a thread named the way this crate names its threads
+/// and confirm it is counted; allocate on a thread named the way libtest
+/// names its own and confirm it is not.
+#[test]
+fn the_counter_watches_worker_threads_and_not_the_harness() {
+    let _serialized = measurement_guard();
+
+    let worker = allocate_on_a_thread_named("lunalux-probe");
+    assert!(
+        worker.on_path >= 1,
+        "an allocation on a thread named like this crate's workers was not \
+         charged to the path under test — the measurements above are proving \
+         nothing: {worker}"
+    );
+
+    let harness = allocate_on_a_thread_named("probe_not_a_worker");
+    assert_eq!(
+        harness.on_path, 0,
+        "a thread that is not one of this crate's was charged to the path \
+         under test: {harness}"
+    );
+    assert!(
+        harness.off_path >= 1,
+        "the allocation this test made on purpose was not counted at all, so \
+         this check would pass with the counter switched off entirely: {harness}"
+    );
+}
+
+/// Arm the counter, have a thread with the given name make exactly one
+/// heap allocation, and report what the window saw.
+///
+/// The thread is spawned and parked *before* arming, and this thread only
+/// spins inside the window, so the only allocation either of them makes
+/// while armed is the deliberate one.
+fn allocate_on_a_thread_named(name: &str) -> Measured {
+    static GO: AtomicBool = AtomicBool::new(false);
+    static DONE: AtomicBool = AtomicBool::new(false);
+    GO.store(false, Ordering::SeqCst);
+    DONE.store(false, Ordering::SeqCst);
+
+    let thread = std::thread::Builder::new()
+        .name(name.to_string())
+        .spawn(|| {
+            while !GO.load(Ordering::SeqCst) {
+                std::hint::spin_loop();
+            }
+            // One allocation, and nothing the optimiser may remove.
+            let buffer: Vec<u8> = Vec::with_capacity(4096);
+            std::hint::black_box(&buffer);
+            DONE.store(true, Ordering::SeqCst);
+        })
+        .expect("spawn the probe thread");
+
+    arm();
+    GO.store(true, Ordering::SeqCst);
+    while !DONE.load(Ordering::SeqCst) {
+        std::hint::spin_loop();
+    }
+    let measured = disarm();
+
+    thread.join().expect("the probe thread panicked");
+    measured
 }
 
 /// Run the measurement over one backend. `None` means this host cannot
@@ -254,12 +528,13 @@ fn measure(preference: ReceivePathPreference) -> Option<()> {
         recv_one(&rx);
     }
 
-    let before = ALLOCATIONS.load(Ordering::Relaxed);
-    for _ in 0..MEASURED {
+    arm();
+    for index in 0..MEASURED {
+        PROGRESS.store(index as u64, Ordering::Relaxed);
         sender.send_to(&payload, target).expect("send");
         recv_one(&rx);
     }
-    let allocations = ALLOCATIONS.load(Ordering::Relaxed) - before;
+    let measured = disarm();
 
     // Shut down first: with the RX thread joined, the pool accounting is
     // final (a running thread briefly holds a buffer across each recv).
@@ -273,10 +548,9 @@ fn measure(preference: ReceivePathPreference) -> Option<()> {
     assert_eq!(snapshot.drops(), 0, "{snapshot:?}");
     assert_eq!(pool.in_use(), 0, "every buffer went back to the pool");
     assert_eq!(
-        allocations, 0,
-        "{allocations} heap allocations across {MEASURED} received packets on \
-         {:?} — something on the RX path is allocating per packet",
-        rx_path
+        measured.on_path, 0,
+        "{measured} across {MEASURED} received packets on {rx_path:?} — something \
+         on the RX path is allocating"
     );
     Some(())
 }
