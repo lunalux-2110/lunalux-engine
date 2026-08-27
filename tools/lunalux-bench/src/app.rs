@@ -115,6 +115,11 @@ pub struct App {
     /// run whose test opens one, and a Demo sender. Shared so every path
     /// shares one "has the binary been built yet" check per binary.
     launcher: Arc<dyn ProcessLauncher>,
+    /// How patient a Demo's wait for its sender to reach the wire is.
+    /// Production's own budget unless overridden — the seam
+    /// `tests/demo_smoke.rs` uses so a fake launcher's already-there
+    /// traffic doesn't cost real seconds of waiting (R-09).
+    demo_arrival_budget: demo::ArrivalBudget,
 }
 
 impl App {
@@ -132,11 +137,32 @@ impl App {
     /// [`App::new`] with the process launcher named explicitly — the seam
     /// `tests/watch_smoke.rs` and `tests/demo_smoke.rs` use to drive a fake
     /// `viewer-dev`/`lunalux-pattern` instead of opening a real GPU window
-    /// or sending real packets in CI.
+    /// or sending real packets in CI. Demo's arrival wait keeps production's
+    /// own budget; see [`App::new_with_launcher_and_demo_arrival_budget`]
+    /// for the seam that overrides it too.
     pub fn new_with_launcher(
         config: Config,
         config_path: PathBuf,
         launcher: Arc<dyn ProcessLauncher>,
+    ) -> Arc<Self> {
+        Self::new_with_launcher_and_demo_arrival_budget(
+            config,
+            config_path,
+            launcher,
+            demo::ArrivalBudget::default(),
+        )
+    }
+
+    /// [`App::new_with_launcher`] with a Demo sender's arrival wait named
+    /// explicitly too — the seam `tests/demo_smoke.rs` uses so a fake
+    /// launcher's simulated traffic doesn't cost the real
+    /// `ArrivalBudget::production` seconds a `cargo build`'s process
+    /// startup needs (R-09).
+    pub fn new_with_launcher_and_demo_arrival_budget(
+        config: Config,
+        config_path: PathBuf,
+        launcher: Arc<dyn ProcessLauncher>,
+        demo_arrival_budget: demo::ArrivalBudget,
     ) -> Arc<Self> {
         let settings = Settings::from_config(config);
         let status = status::poll(&settings.device, &interface_of(&settings.config), false);
@@ -150,6 +176,7 @@ impl App {
             finished_watches: Mutex::new(HashMap::new()),
             demo: Mutex::new(None),
             launcher,
+            demo_arrival_budget,
         })
     }
 
@@ -637,6 +664,7 @@ impl App {
             receiving: self.receiving.clone(),
             launcher: Arc::clone(&self.launcher),
             send_groups,
+            arrival_budget: self.demo_arrival_budget,
         };
         *current = Some(demo::spawn(context, request));
         Ok(())
