@@ -264,15 +264,24 @@ fn an_idle_sender_still_paces_and_never_re_anchors() {
     let config = TxConfig::new(64).with_burst_period_ns(BURST_NS);
     let (_rx, tx) = loopback_pair(64, &config);
 
+    let start = Instant::now();
     std::thread::sleep(Duration::from_millis(100));
     let pacer = tx.pacer_snapshot();
+    let elapsed_ns = start.elapsed().as_nanos() as u64;
 
-    // ~200 boundaries in 100 ms. A wide band: this asserts the pacer is
-    // running at roughly the right rate, not that a shared CI core gave it
-    // every slice on time.
+    // A wide band around the boundary count the *actual* elapsed time
+    // implies, not the 100 ms the sleep was asked for: a loaded/virtualized
+    // runner can overshoot a requested sleep by several times, and a fixed
+    // window would then blame the pacer for running exactly as long as it
+    // was scheduled to. Scaling the expectation by elapsed real time makes
+    // the assertion about the pacer's rate, true regardless of how long the
+    // thread actually got to sleep.
+    let expected_bursts = elapsed_ns / BURST_NS;
+    let band = (expected_bursts / 4)..(expected_bursts * 2);
     assert!(
-        (50..400).contains(&pacer.bursts),
-        "{} boundaries in ~100 ms of {BURST_NS} ns pacing: {pacer:?}",
+        band.contains(&pacer.bursts),
+        "{} boundaries in {elapsed_ns} ns (expected ~{expected_bursts}) of \
+         {BURST_NS} ns pacing: {pacer:?}",
         pacer.bursts
     );
     assert_eq!(

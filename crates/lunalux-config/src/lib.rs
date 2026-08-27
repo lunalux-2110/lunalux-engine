@@ -1018,8 +1018,25 @@ impl Config {
                         name_list(interfaces)
                     ),
                 )),
-                Some(interface) if !interface.is_usable_for_multicast() => {
+                Some(interface) if !interface.flags.is_up || !interface.flags.is_running => {
                     problems.push(Problem::blocking(
+                        "network.interface",
+                        format!(
+                            "{name} cannot carry multicast video right now — it is {}. Plug it \
+                             in, bring it up, or choose another interface.",
+                            describe_interface_state(interface)
+                        ),
+                    ))
+                }
+                // A device that is up and running but was never built with
+                // multicast support (Linux's `lo`, most notably) is not a
+                // typo and not something plugging in a cable fixes — but it
+                // is exactly the shape of the unreachable-device case: the
+                // machine may carry real traffic on this name tomorrow, so
+                // the setting is worth writing down and saying so, not
+                // refusing outright.
+                Some(interface) if !interface.flags.supports_multicast => {
+                    problems.push(Problem::advisory(
                         "network.interface",
                         format!(
                             "{name} cannot carry multicast video right now — it is {}. Plug it \
