@@ -32,8 +32,17 @@ const SETTLE: Duration = Duration::from_secs(5);
 
 /// The loopback interface by name — a BPF tap must be bound to one, so
 /// `InterfaceSelector::Default` is not usable here (which is itself one of
-/// the fallback cases tested below).
-const LOOPBACK: &str = "lo0";
+/// the fallback cases tested below). `lo0` on Darwin, `lo` on Linux (R-10):
+/// looked up at runtime rather than assumed, so resolving it never fails
+/// ahead of the BPF-availability check this file means to test.
+fn loopback_interface_name() -> String {
+    list_interfaces()
+        .expect("enumerate interfaces")
+        .into_iter()
+        .find(|i| i.flags.is_loopback)
+        .expect("this host has a loopback interface")
+        .name
+}
 
 fn timebase() -> Arc<dyn TimeBase> {
     Arc::new(SystemTimeBase::new())
@@ -145,7 +154,7 @@ fn delivers_every_datagram_over_the_tap() {
     let pool = BufferPool::new(512, 1500).unwrap();
     let Some((rx, addr)) = bpf_rx(
         RxSocketConfig::unicast(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0))
-            .with_interface(InterfaceSelector::Name(LOOPBACK.into())),
+            .with_interface(InterfaceSelector::Name(loopback_interface_name())),
         &pool,
         512,
     ) else {
@@ -193,7 +202,7 @@ fn traffic_that_is_not_ours_never_reaches_the_consumer() {
     let pool = BufferPool::new(256, 1500).unwrap();
     let Some((rx, addr)) = bpf_rx(
         RxSocketConfig::unicast(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0))
-            .with_interface(InterfaceSelector::Name(LOOPBACK.into())),
+            .with_interface(InterfaceSelector::Name(loopback_interface_name())),
         &pool,
         256,
     ) else {
@@ -239,7 +248,7 @@ fn labels_packets_with_their_flow() {
         .map(|_| {
             RxSocket::bind(
                 &RxSocketConfig::unicast(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0))
-                    .with_interface(InterfaceSelector::Name(LOOPBACK.into())),
+                    .with_interface(InterfaceSelector::Name(loopback_interface_name())),
             )
             .expect("bind")
         })
@@ -278,7 +287,7 @@ fn oversize_datagrams_are_counted_not_delivered_short() {
     let pool = BufferPool::new(64, BUFFER).unwrap();
     let Some((rx, addr)) = bpf_rx(
         RxSocketConfig::unicast(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0))
-            .with_interface(InterfaceSelector::Name(LOOPBACK.into())),
+            .with_interface(InterfaceSelector::Name(loopback_interface_name())),
         &pool,
         64,
     ) else {
@@ -418,7 +427,7 @@ fn the_socket_path_can_be_demanded() {
     let pool = BufferPool::new(64, 1500).unwrap();
     let socket = RxSocket::bind(
         &RxSocketConfig::unicast(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0))
-            .with_interface(InterfaceSelector::Name(LOOPBACK.into())),
+            .with_interface(InterfaceSelector::Name(loopback_interface_name())),
     )
     .expect("bind");
     let addr = socket.local_addr();
@@ -453,7 +462,7 @@ fn both_backends_deliver_identical_results() {
             let pool = BufferPool::new(512, 1500).unwrap();
             let socket = RxSocket::bind(
                 &RxSocketConfig::unicast(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0))
-                    .with_interface(InterfaceSelector::Name(LOOPBACK.into())),
+                    .with_interface(InterfaceSelector::Name(loopback_interface_name())),
             )
             .expect("bind");
             let addr = socket.local_addr();
@@ -507,7 +516,7 @@ fn flow_ids_still_index_the_socket_set() {
     let pool = BufferPool::new(64, 1500).unwrap();
     let Some((rx, addr)) = bpf_rx(
         RxSocketConfig::unicast(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0))
-            .with_interface(InterfaceSelector::Name(LOOPBACK.into())),
+            .with_interface(InterfaceSelector::Name(loopback_interface_name())),
         &pool,
         64,
     ) else {
@@ -545,7 +554,7 @@ fn three_flows_on_one_interface_share_one_tap() {
         .map(|_| {
             RxSocket::bind(
                 &RxSocketConfig::unicast(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0))
-                    .with_interface(InterfaceSelector::Name(LOOPBACK.into())),
+                    .with_interface(InterfaceSelector::Name(loopback_interface_name())),
             )
             .expect("bind")
         })

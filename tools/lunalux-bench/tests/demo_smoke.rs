@@ -422,7 +422,7 @@ fn test_config(device_port: u16, results: &std::path::Path) -> lunalux_config::C
     let mut config = lunalux_config::Config::default();
     config.device.address = "127.0.0.1".into();
     config.device.port = device_port;
-    config.network.interface = Some("lo0".into());
+    config.network.interface = Some(loopback_interface_name());
     config.bench.results = results.to_path_buf();
     config.send.groups = lunalux_config::MulticastRange {
         first_group: Ipv4Addr::new(127, 0, 0, 1),
@@ -430,6 +430,18 @@ fn test_config(device_port: u16, results: &std::path::Path) -> lunalux_config::C
         port: free_port(),
     };
     config
+}
+
+/// This machine's loopback interface name — `lo0` on Darwin, `lo` on Linux
+/// (R-10): discovered at runtime instead of assumed, so this suite passes
+/// on every OS `lunalux_net::list_interfaces` supports.
+fn loopback_interface_name() -> String {
+    lunalux_net::list_interfaces()
+        .expect("enumerate interfaces")
+        .into_iter()
+        .find(|i| i.flags.is_loopback)
+        .expect("this machine has a loopback interface")
+        .name
 }
 
 fn start_demo_body() -> &'static str {

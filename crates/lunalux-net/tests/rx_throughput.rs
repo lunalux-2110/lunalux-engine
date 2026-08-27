@@ -66,9 +66,9 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use lunalux_net::{
-    spawn_rx_with, BufferPool, InterfaceSelector, NetError, ReceivePath, ReceivePathPreference,
-    RxConfig, RxLoopSnapshot, RxSocket, RxSocketConfig, RxStatsSnapshot, ThreadReservation,
-    DEFAULT_RECV_BUFFER_BYTES,
+    list_interfaces, spawn_rx_with, BufferPool, InterfaceSelector, NetError, ReceivePath,
+    ReceivePathPreference, RxConfig, RxLoopSnapshot, RxSocket, RxSocketConfig, RxStatsSnapshot,
+    ThreadReservation, DEFAULT_RECV_BUFFER_BYTES,
 };
 use lunalux_timebase::{SystemTimeBase, TimeBase};
 
@@ -116,7 +116,16 @@ const DRAIN_SETTLE: Duration = Duration::from_millis(500);
 // ---------------------------------------------------------------------
 
 /// The loopback interface, which a BPF tap has to be bound to by name.
-const LOOPBACK: &str = "lo0";
+/// `lo0` on Darwin, `lo` on Linux (R-10): looked up at runtime rather than
+/// assumed.
+fn loopback_interface_name() -> String {
+    list_interfaces()
+        .expect("enumerate interfaces")
+        .into_iter()
+        .find(|i| i.flags.is_loopback)
+        .expect("this host has a loopback interface")
+        .name
+}
 
 /// One packet in every this many carries a latency sample.
 ///
@@ -645,7 +654,7 @@ fn start_flow(params: BenchParams) -> Option<Flow> {
     let socket = RxSocket::bind(
         &RxSocketConfig::unicast(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0))
             .with_recv_buffer_bytes(params.recv_buffer_bytes)
-            .with_interface(InterfaceSelector::Name(LOOPBACK.into())),
+            .with_interface(InterfaceSelector::Name(loopback_interface_name())),
     )
     .expect("bind loopback receive socket");
     let addr = socket.local_addr();

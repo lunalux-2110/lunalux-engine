@@ -29,9 +29,9 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use lunalux_net::{
-    spawn_rx_with, spawn_tx, BufferPool, FlowId, InterfaceSelector, NetError, ReceivePath,
-    ReceivePathPreference, RxConfig, RxSocket, RxSocketConfig, TxConfig, TxPacket, TxSocket,
-    TxSocketConfig,
+    list_interfaces, spawn_rx_with, spawn_tx, BufferPool, FlowId, InterfaceSelector, NetError,
+    ReceivePath, ReceivePathPreference, RxConfig, RxSocket, RxSocketConfig, TxConfig, TxPacket,
+    TxSocket, TxSocketConfig,
 };
 use lunalux_timebase::{MediaTime, SystemTimeBase, TimeBase};
 
@@ -67,7 +67,16 @@ unsafe impl GlobalAlloc for CountingAllocator {
 static ALLOCATOR: CountingAllocator = CountingAllocator;
 
 /// The loopback interface, which a BPF tap has to be bound to by name.
-const LOOPBACK: &str = "lo0";
+/// `lo0` on Darwin, `lo` on Linux (R-10): looked up at runtime rather than
+/// assumed. Called during setup, before allocation counting starts.
+fn loopback_interface_name() -> String {
+    list_interfaces()
+        .expect("enumerate interfaces")
+        .into_iter()
+        .find(|i| i.flags.is_loopback)
+        .expect("this host has a loopback interface")
+        .name
+}
 
 /// Serializes the measurements against each other.
 ///
@@ -215,7 +224,7 @@ fn measure(preference: ReceivePathPreference) -> Option<()> {
     let timebase: Arc<dyn TimeBase> = Arc::new(SystemTimeBase::new());
     let socket = RxSocket::bind(
         &RxSocketConfig::unicast(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0))
-            .with_interface(InterfaceSelector::Name(LOOPBACK.into())),
+            .with_interface(InterfaceSelector::Name(loopback_interface_name())),
     )
     .expect("bind");
     let target = socket.local_addr();
