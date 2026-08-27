@@ -136,21 +136,54 @@ fn this_thread() -> usize {
 /// and cannot allocate.
 fn thread_is_a_crate_worker() -> bool {
     let mut name = [0 as libc::c_char; 64];
-    // SAFETY: `name` is a live buffer of exactly the length passed, and
-    // `pthread_getname_np` writes a NUL-terminated string no longer than
-    // that into it.
-    let rc =
-        unsafe { libc::pthread_getname_np(libc::pthread_self(), name.as_mut_ptr(), name.len()) };
-    if rc != 0 {
+    if !read_thread_name(&mut name) {
         // No name to go on. Count it: an unattributable allocation is a
-        // reason to fail loudly, not to look away.
+        // reason to fail loudly, not to look away. On a platform with no
+        // way to ask, this is every thread, which is exactly the
+        // process-wide counter this test started life with.
         return true;
     }
     let len = name.iter().position(|c| *c == 0).unwrap_or(name.len());
-    // SAFETY: `pthread_getname_np` returned success, so `name[..len]` is
+    if len == 0 {
+        // A host where naming did not take is no more attributable than
+        // one with no way to ask, and falls back the same conservative
+        // way: count it.
+        return true;
+    }
+    // SAFETY: `read_thread_name` succeeded, so `name[..len]` is
     // initialised, and `libc::c_char` and `u8` have the same layout.
     let bytes = unsafe { std::slice::from_raw_parts(name.as_ptr() as *const u8, len) };
     bytes.starts_with(WORKER_THREAD_PREFIX)
+}
+
+/// Write the calling thread's name into `buf` as a NUL-terminated string,
+/// reporting whether it could be read. Never allocates — it is called
+/// from inside the global allocator, where [`std::thread::current`] is not
+/// safe to reach for.
+///
+/// Linux has no `pthread_getname_np` in the `libc` crate, and its names
+/// are the 16-byte `comm` field either way, which is what `PR_GET_NAME`
+/// returns; `buf` must therefore be at least 16 bytes. That truncation
+/// does not matter here: the prefix being matched is eight characters and
+/// the longest worker name is ten.
+#[cfg(target_os = "macos")]
+fn read_thread_name(buf: &mut [libc::c_char; 64]) -> bool {
+    // SAFETY: `buf` is a live buffer of exactly the length passed, and
+    // `pthread_getname_np` writes a NUL-terminated string no longer than
+    // that into it.
+    unsafe { libc::pthread_getname_np(libc::pthread_self(), buf.as_mut_ptr(), buf.len()) == 0 }
+}
+
+#[cfg(target_os = "linux")]
+fn read_thread_name(buf: &mut [libc::c_char; 64]) -> bool {
+    // SAFETY: `PR_GET_NAME` writes at most 16 bytes, NUL included, into
+    // the buffer the second argument points at; `buf` is four times that.
+    unsafe { libc::prctl(libc::PR_GET_NAME, buf.as_mut_ptr()) == 0 }
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+fn read_thread_name(_buf: &mut [libc::c_char; 64]) -> bool {
+    false
 }
 
 /// How this crate names every thread it spawns. Hard-coded here because
