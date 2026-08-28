@@ -291,17 +291,31 @@ fn an_idle_sender_still_paces_and_never_re_anchors() {
     // A strict zero is a Darwin-precision claim (`sys::wait_until_raw` docs:
     // "the pacer's precision claims are Darwin measurements" — elsewhere it
     // is a relative `nanosleep` from a fresh clock read, not an absolute
-    // wait). On a loaded/virtualized runner the thread can be descheduled
-    // for longer than one 500 us period between two back-to-back waits with
-    // nothing queued, which counts as a missed boundary though the pacer
-    // did nothing wrong. A handful of those is scheduling noise; a pacer
-    // that cannot hold cadence at all would miss a large fraction of them.
-    let missed_budget = (expected_bursts / 20).max(2);
-    assert!(
-        pacer.missed_boundaries <= missed_budget,
-        "an idle pacer fell behind its own cadence far more than scheduling \
-         noise explains (budget {missed_budget}): {pacer:?}"
+    // wait), so the platforms are held to different standards *because the
+    // implementations are different*, not to make a red test go away. This
+    // is the one case R-12's "no cfg fork in an assertion" rule does not
+    // cover: there the product behaviour was meant to be identical and the
+    // fork would have described the platform; here the absolute wait and
+    // the relative sleep are two different mechanisms making two different
+    // promises, and flattening them would quietly retire the stronger one.
+    #[cfg(target_os = "macos")]
+    assert_eq!(
+        pacer.missed_boundaries, 0,
+        "an idle pacer fell behind its own cadence: {pacer:?}"
     );
+    // Off Darwin, a relative sleep from a fresh clock read can be
+    // descheduled past a 500 us boundary through no fault of the pacer.
+    // A handful of those is scheduling noise; a pacer that cannot hold
+    // cadence at all would miss a large fraction of them.
+    #[cfg(not(target_os = "macos"))]
+    {
+        let missed_budget = (expected_bursts / 20).max(2);
+        assert!(
+            pacer.missed_boundaries <= missed_budget,
+            "an idle pacer fell behind its own cadence far more than scheduling \
+             noise explains (budget {missed_budget}): {pacer:?}"
+        );
+    }
     assert!(
         pacer.emit_duty_cycle().unwrap_or(1.0) < 0.01,
         "an idle pacer spent real time emitting: {pacer:?}"
