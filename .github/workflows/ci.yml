@@ -71,10 +71,13 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           TAG="${GITHUB_REF#refs/tags/}"
-          # --notes-file prepends the Gatekeeper/uninstall instructions
-          # (R-05: stated plainly in the download instructions, not
-          # discovered) above the auto-generated changelog from
-          # --generate-notes.
+          # Prepend the Gatekeeper/uninstall instructions (R-05: stated in
+          # the download instructions, not discovered) above the
+          # auto-generated changelog. `gh release create --help` documents
+          # `--notes` as the flag that prepends to `--generate-notes`; it
+          # does not name `--notes-file` for that, so read the file
+          # ourselves rather than rely on the two pairing.
           gh release view "$TAG" >/dev/null 2>&1 || \
-              gh release create "$TAG" --title "$TAG" --notes-file scripts/release-notes.md --generate-notes
+              gh release create "$TAG" --title "$TAG" \
+                  --notes "$(cat scripts/release-notes.md)" --generate-notes
           gh release upload "$TAG" dist/*.pkg dist/*.tar.gz --clobber
