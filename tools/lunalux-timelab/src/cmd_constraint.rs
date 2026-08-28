@@ -51,6 +51,16 @@ pub const TR01_PERIOD_FLOOR_NS: u64 = 100_000;
 /// kernel cannot turn phase 3 into an unbounded run.
 const MAX_SUB_FLOOR_PACED: usize = 4;
 
+/// Above this fraction of a paced run's periods spoiled (more than half),
+/// there are not enough honest samples left to trust a budget-use
+/// aggregate — the mean or median of the survivors would describe how
+/// contended the machine was, not how the thread paces. Past this line
+/// [`pace_one`] reports no measurement at all rather than a number that
+/// looks precise and is not; R-14's own trigger case (0.125 read back
+/// against a nominal 0.5, later traced to roughly three-quarters of
+/// periods spoiled) sat well past it.
+const MAX_SPOILED_FRACTION: f64 = 0.5;
+
 /// What to put in `constraint` for a grid cell.
 ///
 /// `constraint` is the deadline by which the declared computation must be
@@ -262,16 +272,37 @@ pub struct PaceRun {
     /// request's, since it may have raised it.
     pub effective_computation_ns: u64,
     pub outcome: Outcome,
-    /// CPU actually consumed per elapsed period.
-    pub cpu_ns_per_period: f64,
+    /// CPU consumed per *honest* elapsed period — spoiled periods (see
+    /// [`Outcome::spoiled_periods`]) are excluded rather than averaged in
+    /// as zeros. `None` when [`Outcome::spoiled_fraction`] exceeds
+    /// [`MAX_SPOILED_FRACTION`], i.e. there is nothing honest to average.
+    pub cpu_ns_per_period: Option<f64>,
     /// That figure over the budget in force: ≤ 1.0 is an honest thread.
-    pub budget_used_fraction: f64,
+    /// `None` under the same condition as `cpu_ns_per_period`.
+    pub budget_used_fraction: Option<f64>,
 }
 
 impl PaceRun {
-    /// Whether the thread stayed inside the budget it declared.
+    /// Fraction of this run's periods that were spoiled — see
+    /// [`Outcome::spoiled_fraction`].
+    pub fn spoiled_fraction(&self) -> f64 {
+        self.outcome.spoiled_fraction()
+    }
+
+    /// True when too many periods were spoiled to trust a budget-use
+    /// aggregate at all — the run has no honest measurement to report,
+    /// which is distinct from (and must not be confused with) having
+    /// measured an over-budget thread.
+    pub fn unmeasurable(&self) -> bool {
+        self.budget_used_fraction.is_none()
+    }
+
+    /// Whether the thread stayed inside the budget it declared. `false`
+    /// both when it measurably went over budget and when the run could
+    /// not be measured at all — callers that need to tell those apart
+    /// should check [`PaceRun::unmeasurable`] first.
     pub fn honored(&self) -> bool {
-        self.budget_used_fraction <= 1.0
+        self.budget_used_fraction.is_some_and(|f| f <= 1.0)
     }
 
     fn to_json(&self) -> Json {
@@ -290,9 +321,19 @@ impl PaceRun {
             ("late_fraction", Json::num(o.late_fraction)),
             ("cpu_fraction", Json::num(o.cpu_fraction)),
             ("wall_ns", Json::num(o.wall_ns)),
-            ("cpu_ns_per_period", Json::num(self.cpu_ns_per_period)),
-            ("budget_used_fraction", Json::num(self.budget_used_fraction)),
+            ("period_count", Json::Int(o.periods() as i64)),
+            ("spoiled_periods", Json::Int(o.spoiled_periods as i64)),
+            ("spoiled_fraction", Json::num(self.spoiled_fraction())),
+            (
+                "cpu_ns_per_period",
+                Json::num(self.cpu_ns_per_period.unwrap_or(f64::NAN)),
+            ),
+            (
+                "budget_used_fraction",
+                Json::num(self.budget_used_fraction.unwrap_or(f64::NAN)),
+            ),
             ("honored_budget", Json::Bool(self.honored())),
+            ("unmeasurable", Json::Bool(self.unmeasurable())),
             ("sustained", Json::Bool(o.sustained())),
         ])
     }
@@ -956,16 +997,35 @@ fn pace_one(
     .join()
     .expect("pacing thread does not panic");
 
-    let cpu_ns_per_period = outcome.cpu_ns_per_period(period_ns);
+    let (cpu_ns_per_period, budget_used_fraction) =
+        budget_from_outcome(&outcome, effective_computation_ns);
     PaceRun {
         budget_use: spin_margin_ns as f64 / effective_computation_ns.max(1) as f64,
         spin_margin_ns,
         pure_spin: spin_margin_ns >= period_ns,
         effective_computation_ns,
         cpu_ns_per_period,
-        budget_used_fraction: cpu_ns_per_period / effective_computation_ns.max(1) as f64,
+        budget_used_fraction,
         outcome,
     }
+}
+
+/// The budget-use aggregate a paced run reports, or the refusal to report
+/// one. Pure function of the outcome so the spoiled-period exclusion and
+/// the [`MAX_SPOILED_FRACTION`] refusal can be tested without spinning a
+/// real thread.
+fn budget_from_outcome(
+    outcome: &Outcome,
+    effective_computation_ns: u64,
+) -> (Option<f64>, Option<f64>) {
+    if outcome.spoiled_fraction() > MAX_SPOILED_FRACTION {
+        return (None, None);
+    }
+    let Some(cpu_ns_per_period) = outcome.honest_cpu_ns_per_period() else {
+        return (None, None);
+    };
+    let budget_used_fraction = cpu_ns_per_period / effective_computation_ns.max(1) as f64;
+    (Some(cpu_ns_per_period), Some(budget_used_fraction))
 }
 
 // ---------------------------------------------------------------- rendering
@@ -1185,16 +1245,33 @@ fn render_pacing(report: &Report, out: &mut String) {
                 },
             ));
             out.push_str(&format!(
-                "     {:<31} achieved={} reanchors={} cpu={:.3} used={:.2} ({})\n",
+                "     {:<31} achieved={} reanchors={} cpu={:.3} spoiled={}/{} ({:.0}%)\n",
                 "",
                 fmt_ns(o.achieved_interval_ns.p50),
                 o.reanchors,
                 o.cpu_fraction,
-                run.budget_used_fraction,
-                if run.honored() {
-                    "honored"
-                } else {
-                    "over budget"
+                o.spoiled_periods,
+                o.periods(),
+                run.spoiled_fraction() * 100.0,
+            ));
+            out.push_str(&format!(
+                "     {:<31} {}\n",
+                "",
+                match run.budget_used_fraction {
+                    Some(used) => format!(
+                        "used={used:.2} ({})",
+                        if run.honored() {
+                            "honored"
+                        } else {
+                            "over budget"
+                        }
+                    ),
+                    None => format!(
+                        "used=n/a — {:.0}% of periods spoiled, over the {:.0}% \
+                         refuse-to-report line: no trustworthy measurement",
+                        run.spoiled_fraction() * 100.0,
+                        MAX_SPOILED_FRACTION * 100.0,
+                    ),
                 },
             ));
         }
@@ -1454,15 +1531,90 @@ mod tests {
         let run = pace_one(&cfg, tc, tc.computation_ns, 50_000);
         assert_eq!(run.budget_use, 0.5);
         assert!(!run.pure_spin);
-        // Spinning half the declared budget must read back as roughly
-        // half — the honesty check the whole phase turns on. Asserted
-        // loosely: `cargo test` runs this on a loaded machine.
-        assert!(
-            (0.2..0.9).contains(&run.budget_used_fraction),
-            "used {}",
-            run.budget_used_fraction
-        );
-        assert!(run.honored());
+        // `cargo test` runs this on a loaded machine, where some wakeups
+        // can overshoot their deadline and spoil that period's spin phase
+        // (R-14). Excluding spoiled periods from the aggregate (rather
+        // than R-13's fix of widening this band) is what makes the honest
+        // case below reliable; on a machine loaded enough to spoil most of
+        // the run there is nothing honest to average, and refusing to
+        // report is the other correct outcome — never a diluted, quietly
+        // wrong number.
+        match run.budget_used_fraction {
+            Some(used) => {
+                // Spinning half the declared budget must read back as
+                // roughly half — the honesty check the whole phase turns
+                // on.
+                assert!((0.2..0.9).contains(&used), "used {used}");
+                assert!(run.honored());
+            }
+            None => {
+                assert!(
+                    run.spoiled_fraction() > MAX_SPOILED_FRACTION,
+                    "refused to report at spoiled_fraction {} without exceeding the {} line",
+                    run.spoiled_fraction(),
+                    MAX_SPOILED_FRACTION,
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn spoiled_periods_are_excluded_not_averaged_in_as_zeros() {
+        // 10 periods, 3 spoiled (their wakeup already overshot the
+        // deadline, so their spin phase never ran and they burned ~0
+        // CPU). The 7 honest periods spent 50_000 ns each: cpu_ns totals
+        // 350_000. The old shape of this bug — dividing by every period,
+        // spoiled or not — would report 350_000 / 10 = 35_000 ns/period,
+        // a confident, wrong, low number of exactly the kind R-13's
+        // 0.125-against-0.5 CI failure turned out to be. Dividing by the
+        // 7 honest periods instead recovers the true 50_000.
+        let outcome = synthetic_outcome(10, 3, 350_000.0);
+        assert_eq!(outcome.spoiled_periods, 3);
+        assert_eq!(outcome.honest_periods(), 7);
+
+        let (cpu_ns_per_period, budget_used_fraction) = budget_from_outcome(&outcome, 100_000);
+        assert_eq!(cpu_ns_per_period, Some(50_000.0));
+        assert_eq!(budget_used_fraction, Some(0.5));
+    }
+
+    #[test]
+    fn heavy_spoilage_refuses_to_report_rather_than_lie() {
+        // 10 periods, 6 spoiled: over MAX_SPOILED_FRACTION. There is no
+        // honest measurement to report, so the aggregate must come back
+        // `None` rather than a plausible-looking number averaged over the
+        // 4 survivors.
+        let outcome = synthetic_outcome(10, 6, 200_000.0);
+        assert!(outcome.spoiled_fraction() > MAX_SPOILED_FRACTION);
+
+        let (cpu_ns_per_period, budget_used_fraction) = budget_from_outcome(&outcome, 100_000);
+        assert_eq!(cpu_ns_per_period, None);
+        assert_eq!(budget_used_fraction, None);
+    }
+
+    /// Builds an `Outcome` by hand rather than by pacing a real thread, so
+    /// the spoiled-period exclusion and refusal threshold can be tested
+    /// deterministically instead of waiting for a real overshoot.
+    fn synthetic_outcome(periods: usize, spoiled: usize, cpu_ns: f64) -> Outcome {
+        let dummy = crate::stats::Summary {
+            n: periods,
+            min: 0.0,
+            p50: 0.0,
+            p90: 0.0,
+            p99: 0.0,
+            max: 0.0,
+            mean: 0.0,
+            stddev: 0.0,
+        };
+        Outcome {
+            error_ns: dummy.clone(),
+            achieved_interval_ns: dummy,
+            reanchors: 0,
+            late_fraction: 0.0,
+            cpu_fraction: 0.0,
+            cpu_ns,
+            wall_ns: periods as f64 * 100_000.0,
+            spoiled_periods: spoiled,
+        }
     }
 
     #[test]

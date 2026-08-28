@@ -21,16 +21,14 @@ use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use serde_json::Value;
 
-const RECEIVER_ID: &str = "99999999-8888-7777-6666-555555555555";
+mod support;
+use support::{free_port, serve_for_test};
 
-fn free_port() -> u16 {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    listener.local_addr().unwrap().port()
-}
+const RECEIVER_ID: &str = "99999999-8888-7777-6666-555555555555";
 
 fn temp_dir(name: &str) -> std::path::PathBuf {
     let dir = std::env::temp_dir().join(format!(
@@ -202,36 +200,6 @@ fn sdp_for(ip: &str, port: u16) -> String {
     )
 }
 
-fn serve(app: &Arc<lunalux_bench::app::App>) -> String {
-    let page_port = free_port();
-    let page = format!("http://127.0.0.1:{page_port}");
-    let app = Arc::clone(app);
-    std::thread::spawn(move || {
-        let addr: SocketAddr = format!("127.0.0.1:{page_port}").parse().unwrap();
-        let _ = lunalux_bench::server::serve(app, addr);
-    });
-    // A readiness wait, not a timing claim: the server normally answers in
-    // milliseconds, so a generous ceiling costs nothing in the common case
-    // and only matters on a runner loaded enough to starve a fresh thread
-    // (R-15: CI hit the old 5 s once the whole suite began running).
-    wait_until(Duration::from_secs(30), || {
-        get(&page, "/api/catalog").map(|_| ())
-    })
-    .expect("the server never came up");
-    page
-}
-
-fn wait_until<T>(patience: Duration, mut attempt: impl FnMut() -> Option<T>) -> Option<T> {
-    let deadline = Instant::now() + patience;
-    while Instant::now() < deadline {
-        if let Some(value) = attempt() {
-            return Some(value);
-        }
-        std::thread::sleep(Duration::from_millis(100));
-    }
-    None
-}
-
 fn request(base: &str, path: &str, body: Option<&str>) -> Option<String> {
     let addr = base.trim_start_matches("http://");
     let mut stream = TcpStream::connect(addr).ok()?;
@@ -307,7 +275,7 @@ fn loopback_interface_name() -> String {
 fn patching_a_missing_sdp_file_is_refused_in_one_sentence() {
     let device = ReceiverDevice::start();
     let app = start_app(&device);
-    let page = serve(&app);
+    let page = serve_for_test(&app);
 
     let answer = post(
         &page,
@@ -328,7 +296,7 @@ fn patching_a_missing_sdp_file_is_refused_in_one_sentence() {
 fn patching_an_sdp_file_that_does_not_parse_is_refused_in_one_sentence() {
     let device = ReceiverDevice::start();
     let app = start_app(&device);
-    let page = serve(&app);
+    let page = serve_for_test(&app);
     let dir = temp_dir("garbage-sdp");
     let sdp_path = dir.join("garbage.sdp");
     std::fs::write(&sdp_path, "this is not an SDP file at all").unwrap();
@@ -359,7 +327,7 @@ fn patching_an_sdp_file_that_does_not_parse_is_refused_in_one_sentence() {
 fn patching_a_destination_nothing_is_sending_to_is_refused_by_name() {
     let device = ReceiverDevice::start();
     let app = start_app(&device);
-    let page = serve(&app);
+    let page = serve_for_test(&app);
     let dir = temp_dir("dead-group");
     let port = free_port();
     let sdp_path = dir.join("pattern.sdp");
@@ -402,7 +370,7 @@ fn patching_a_destination_nothing_is_sending_to_is_refused_by_name() {
 fn a_successful_patch_says_what_the_receiver_resolved_to() {
     let device = ReceiverDevice::start();
     let app = start_app(&device);
-    let page = serve(&app);
+    let page = serve_for_test(&app);
     let dir = temp_dir("live-group");
     let port = free_port();
     let sdp_path = dir.join("pattern.sdp");
@@ -440,7 +408,7 @@ fn a_successful_patch_says_what_the_receiver_resolved_to() {
 fn disconnecting_confirms_the_device_stopped_receiving() {
     let device = ReceiverDevice::start();
     let app = start_app(&device);
-    let page = serve(&app);
+    let page = serve_for_test(&app);
     let dir = temp_dir("disconnect");
     let port = free_port();
     let sdp_path = dir.join("pattern.sdp");
@@ -502,7 +470,7 @@ fn json_body(fields: &[(&str, &str)]) -> String {
 fn a_pasted_blackmagic_sdp_is_described_before_anything_is_patched() {
     let device = ReceiverDevice::start();
     let app = start_app(&device);
-    let page = serve(&app);
+    let page = serve_for_test(&app);
 
     let answer = post(
         &page,
@@ -533,7 +501,7 @@ fn a_pasted_blackmagic_sdp_is_described_before_anything_is_patched() {
 fn a_malformed_paste_is_refused_with_a_sentence_naming_the_problem() {
     let device = ReceiverDevice::start();
     let app = start_app(&device);
-    let page = serve(&app);
+    let page = serve_for_test(&app);
 
     let answer = post(
         &page,
@@ -557,7 +525,7 @@ fn a_malformed_paste_is_refused_with_a_sentence_naming_the_problem() {
 fn a_valid_but_audio_only_paste_is_refused_by_saying_it_is_audio() {
     let device = ReceiverDevice::start();
     let app = start_app(&device);
-    let page = serve(&app);
+    let page = serve_for_test(&app);
 
     let answer = post(
         &page,
@@ -600,7 +568,7 @@ fn a_valid_but_audio_only_paste_is_refused_by_saying_it_is_audio() {
 fn a_pasted_sdp_can_be_patched_without_ever_writing_a_file() {
     let device = ReceiverDevice::start();
     let app = start_app(&device);
-    let page = serve(&app);
+    let page = serve_for_test(&app);
     let port = free_port();
     let sdp = sdp_for("127.0.0.1", port);
 
@@ -634,7 +602,7 @@ fn a_pasted_sdp_can_be_patched_without_ever_writing_a_file() {
 fn a_stream_saved_by_name_comes_back_described_and_can_be_patched_by_name() {
     let device = ReceiverDevice::start();
     let app = start_app(&device);
-    let page = serve(&app);
+    let page = serve_for_test(&app);
     let port = free_port();
     let sdp = sdp_for("127.0.0.1", port);
 
@@ -701,7 +669,7 @@ fn a_stream_saved_by_name_comes_back_described_and_can_be_patched_by_name() {
 fn text_that_is_not_a_stream_is_never_saved_under_a_name() {
     let device = ReceiverDevice::start();
     let app = start_app(&device);
-    let page = serve(&app);
+    let page = serve_for_test(&app);
 
     let refused = post(
         &page,
@@ -729,7 +697,7 @@ fn text_that_is_not_a_stream_is_never_saved_under_a_name() {
 fn the_bench_says_it_is_working_from_manual_settings() {
     let device = ReceiverDevice::start();
     let app = start_app(&device);
-    let page = serve(&app);
+    let page = serve_for_test(&app);
 
     let settings = get(&page, "/api/settings").unwrap();
     assert_eq!(settings["mode"]["name"], "Manual");

@@ -11,13 +11,16 @@
 //! it is also the only test that exercises the whole tool as one thing.
 
 use std::io::{Read, Write};
-use std::net::{SocketAddr, TcpListener, TcpStream, UdpSocket};
+use std::net::{TcpListener, TcpStream, UdpSocket};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use serde_json::Value;
 use st2110_core::{rtp, srd};
+
+mod support;
+use support::{free_port, serve_for_test, wait_until};
 
 /// A small frame: 320x64 4:2:2 10-bit is 800 bytes a row, one row per
 /// packet, 64 packets a frame. At 60 frames a second that is ~3,800
@@ -45,23 +48,7 @@ fn the_whole_tool_runs_a_test_and_writes_its_evidence() {
         test_config(device.port, &results),
         results.join("config.toml"),
     );
-    let page_port = free_port();
-    let page = format!("http://127.0.0.1:{page_port}");
-    {
-        let app = Arc::clone(&app);
-        std::thread::spawn(move || {
-            let addr: SocketAddr = format!("127.0.0.1:{page_port}").parse().unwrap();
-            let _ = lunalux_bench::server::serve(app, addr);
-        });
-    }
-    // A readiness wait, not a timing claim: the server normally answers in
-    // milliseconds, so a generous ceiling costs nothing in the common case
-    // and only matters on a runner loaded enough to starve a fresh thread
-    // (R-15: CI hit the old 5 s once the whole suite began running).
-    wait_until(Duration::from_secs(30), || {
-        get(&page, "/api/catalog").is_some().then_some(())
-    })
-    .expect("the server never came up");
+    let page = serve_for_test(&app);
 
     // The page's own first three requests.
     let catalog = get(&page, "/api/catalog").unwrap();
@@ -305,11 +292,6 @@ fn spawn_sender(port: u16, sending: Arc<AtomicBool>) -> std::thread::JoinHandle<
     })
 }
 
-fn free_port() -> u16 {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    listener.local_addr().unwrap().port()
-}
-
 fn temp_dir() -> std::path::PathBuf {
     let dir = std::env::temp_dir().join(format!(
         "lunalux-bench-smoke-{}-{:?}",
@@ -318,17 +300,6 @@ fn temp_dir() -> std::path::PathBuf {
     ));
     std::fs::create_dir_all(&dir).unwrap();
     dir
-}
-
-fn wait_until<T>(patience: Duration, mut attempt: impl FnMut() -> Option<T>) -> Option<T> {
-    let deadline = Instant::now() + patience;
-    while Instant::now() < deadline {
-        if let Some(value) = attempt() {
-            return Some(value);
-        }
-        std::thread::sleep(Duration::from_millis(200));
-    }
-    None
 }
 
 /// A tiny HTTP client for the test — the tool's own transport is under

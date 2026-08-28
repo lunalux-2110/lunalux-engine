@@ -7,7 +7,7 @@
 //! uses — without a wgpu adapter or a display, which CI has neither of.
 
 use std::io::{Read, Write};
-use std::net::{SocketAddr, TcpListener, TcpStream, UdpSocket};
+use std::net::{TcpListener, TcpStream, UdpSocket};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -17,6 +17,9 @@ use serde_json::Value;
 use st2110_core::{rtp, srd};
 
 use lunalux_bench::launcher::{Binary, LaunchedProcess, LineSink, ProcessLauncher, ProcessState};
+
+mod support;
+use support::{free_port, serve_for_test, wait_until};
 
 /// Stands in for a real PNG: small, ASCII, and enough to prove the bytes
 /// that were written are the bytes that come back over `/api/history/snapshot`.
@@ -119,7 +122,7 @@ fn a_standalone_watch_goes_live_writes_a_snapshot_and_stops_cleanly() {
         results.join("config.toml"),
         launcher,
     );
-    let page = serve(&app);
+    let page = serve_for_test(&app);
 
     // Not being watched yet: stopping it is a refusal, not a silent no-op.
     let stopped_early = post(&page, "/api/watch/stop", r#"{"channel":"SDI 1"}"#).unwrap();
@@ -265,7 +268,7 @@ fn watching_three_channels_opens_one_window_with_three_streams_in_it() {
         results.join("config.toml"),
         launcher,
     );
-    let page = serve(&app);
+    let page = serve_for_test(&app);
 
     for channel in ["SDI 1", "SDI 2", "SDI 3"] {
         post(
@@ -417,7 +420,7 @@ fn a_viewer_that_fails_to_open_does_not_fail_the_run() {
         results.join("config.toml"),
         launcher,
     );
-    let page = serve(&app);
+    let page = serve_for_test(&app);
 
     let started = post(
         &page,
@@ -480,7 +483,7 @@ fn a_visual_check_opens_a_viewer_and_the_snapshot_lands_in_the_run_and_history()
         results.join("config.toml"),
         launcher,
     );
-    let page = serve(&app);
+    let page = serve_for_test(&app);
 
     // "watch": false in the request — the visual check opens one anyway,
     // because its policy is Always, not Optional.
@@ -775,11 +778,6 @@ fn spawn_sender(port: u16, sending: Arc<AtomicBool>) -> std::thread::JoinHandle<
     })
 }
 
-fn free_port() -> u16 {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    listener.local_addr().unwrap().port()
-}
-
 fn temp_dir(name: &str) -> std::path::PathBuf {
     let dir = std::env::temp_dir().join(format!(
         "lunalux-bench-watch-smoke-{name}-{}-{:?}",
@@ -788,38 +786,6 @@ fn temp_dir(name: &str) -> std::path::PathBuf {
     ));
     std::fs::create_dir_all(&dir).unwrap();
     dir
-}
-
-/// Starts the page on its own thread and waits for it to answer, the same
-/// way `tests/smoke.rs` does.
-fn serve(app: &Arc<lunalux_bench::app::App>) -> String {
-    let page_port = free_port();
-    let page = format!("http://127.0.0.1:{page_port}");
-    let app = Arc::clone(app);
-    std::thread::spawn(move || {
-        let addr: SocketAddr = format!("127.0.0.1:{page_port}").parse().unwrap();
-        let _ = lunalux_bench::server::serve(app, addr);
-    });
-    // A readiness wait, not a timing claim: the server normally answers in
-    // milliseconds, so a generous ceiling costs nothing in the common case
-    // and only matters on a runner loaded enough to starve a fresh thread
-    // (R-15: CI hit the old 5 s once the whole suite began running).
-    wait_until(Duration::from_secs(30), || {
-        get(&page, "/api/catalog").map(|_| ())
-    })
-    .expect("the server never came up");
-    page
-}
-
-fn wait_until<T>(patience: Duration, mut attempt: impl FnMut() -> Option<T>) -> Option<T> {
-    let deadline = Instant::now() + patience;
-    while Instant::now() < deadline {
-        if let Some(value) = attempt() {
-            return Some(value);
-        }
-        std::thread::sleep(Duration::from_millis(150));
-    }
-    None
 }
 
 fn request(base: &str, path: &str, body: Option<&str>) -> Option<String> {
