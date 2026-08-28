@@ -34,8 +34,14 @@ jobs:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
       - run: cargo fmt --all --check
-      - run: cargo clippy --all-targets -- -D warnings
-      - run: cargo test --workspace
+      # --all-features matches CLAUDE.md's definition of done (R-13: CI was
+      # quietly testing a narrower build than every session verifies
+      # against). No feature in this workspace is runner-unsafe, so nothing
+      # is excluded.
+      - run: cargo clippy --all-targets --all-features -- -D warnings
+      # --no-fail-fast: a test binary failing must not hide every binary
+      # that links after it (R-13) — one push, one full inventory.
+      - run: cargo test --workspace --all-features --no-fail-fast
 
   # M4-12: a tag build never depends on a contributor's machine to produce
   # a correct release — CI runs the exact script anyone can run locally

@@ -390,19 +390,28 @@ fn missing_a_raw_clock_forces_the_fallback_and_it_is_counted() {
 /// macOS delivers `SCM_TIMESTAMP_MONOTONIC` on every UDP datagram
 /// (TR-01 finding 4, loopback-verified there too) — so with a real
 /// `SystemTimeBase`, which does expose a raw clock, the fallback counter
-/// must stay at zero and every `rx_time` must be monotonically
-/// non-decreasing, matching kernel delivery order.
+/// must stay at zero and every `rx_time` must fall inside this test's own
+/// wall-clock window.
+///
+/// Per-packet ordering is *not* asserted: `rx_time` is a per-packet kernel
+/// stamp, not a monotonic sequence (packet-model.md) — on a multi-core
+/// host two loopback datagrams can be stamped on different CPUs and queue
+/// in the other order, microseconds apart. A small inversion is allowed;
+/// anything past `MAX_BACKWARD_STEP_NS` is a scrambled clock, not jitter.
 #[cfg(target_os = "macos")]
 #[test]
 fn kernel_receive_timestamps_are_taken_on_macos() {
     const COUNT: usize = 64;
+    const MAX_BACKWARD_STEP_NS: i64 = 50_000;
 
     let pool = BufferPool::new(128, 1500).unwrap();
     let timebase: Arc<dyn TimeBase> = Arc::new(SystemTimeBase::new());
-    let (rx, addr) = unicast_rx(&pool, timebase, 128);
+    let window_start = timebase.now();
+    let (rx, addr) = unicast_rx(&pool, timebase.clone(), 128);
 
     send_datagrams(addr, COUNT, 200);
     let snap = wait_for_received(&rx, COUNT as u64);
+    let window_end = timebase.now();
 
     assert_eq!(snap.packets, COUNT as u64, "{snap:?}");
     assert_eq!(snap.drops(), 0, "{snap:?}");
@@ -411,15 +420,23 @@ fn kernel_receive_timestamps_are_taken_on_macos() {
         "kernel stamp was not taken on macOS loopback: {snap:?}"
     );
 
-    let mut previous = MediaTime(i64::MIN);
+    let mut previous: Option<MediaTime> = None;
     for i in 0..COUNT {
         let packet = rx.recv_timeout(SETTLE).expect("queued packet");
         assert!(
-            packet.rx_time >= previous,
-            "packet {i}: rx_time went backwards: {previous:?} then {:?}",
+            packet.rx_time >= window_start && packet.rx_time <= window_end,
+            "packet {i}: rx_time {:?} outside wall-clock window [{window_start:?}, {window_end:?}]",
             packet.rx_time
         );
-        previous = packet.rx_time;
+        if let Some(previous) = previous {
+            let backward_step_ns = previous.0 - packet.rx_time.0;
+            assert!(
+                backward_step_ns <= MAX_BACKWARD_STEP_NS,
+                "packet {i}: rx_time went backwards by {backward_step_ns} ns (max {MAX_BACKWARD_STEP_NS}): {previous:?} then {:?}",
+                packet.rx_time
+            );
+        }
+        previous = Some(packet.rx_time);
     }
 }
 

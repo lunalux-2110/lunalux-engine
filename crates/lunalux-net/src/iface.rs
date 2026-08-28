@@ -211,7 +211,14 @@ pub fn list_interfaces() -> Result<Vec<Interface>, NetError> {
                 ipv4,
                 flags: decode_flags(flags),
                 mtu,
-                mac,
+                // An all-zero hardware address is not a hardware address:
+                // Linux's `lo` reports six zero bytes where macOS's `lo0`
+                // reports no link-layer address at all. Normalising here
+                // means `Some` always means "this interface told us who it
+                // is" on every platform, and keeps a half-decoded
+                // `sockaddr` reading as zero from sailing through as a
+                // plausible-looking MAC.
+                mac: mac.filter(|m| *m != [0u8; 6]),
                 name,
             }
         })
