@@ -78,14 +78,20 @@ impl Method {
         }
     }
 
-    /// Blocks until `deadline` (mach ticks), by this method.
+    /// Blocks until `deadline` (mach ticks), by this method. Returns
+    /// whether this wakeup was *spoiled*: for [`Method::SpinHybrid`], the
+    /// wait phase alone already reached or passed `deadline`, so the spin
+    /// phase that was supposed to burn `spin_margin_ticks` of measurable
+    /// CPU never ran at all. Every other method has no spin phase to lose
+    /// and is never spoiled.
     #[inline]
-    fn wait_until(self, deadline: u64, spin_margin_ticks: u64, tb: &MachTimebase) {
+    fn wait_until(self, deadline: u64, spin_margin_ticks: u64, tb: &MachTimebase) -> bool {
         match self {
             Method::ThreadSleep => {
                 if let Some(rem) = remaining_ns(deadline, tb) {
                     thread::sleep(Duration::from_nanos(rem));
                 }
+                false
             }
             Method::Nanosleep => {
                 if let Some(rem) = remaining_ns(deadline, tb) {
@@ -97,6 +103,7 @@ impl Method {
                     // pointer and writes nothing (null remainder pointer).
                     unsafe { libc::nanosleep(&req, std::ptr::null_mut()) };
                 }
+                false
             }
             Method::MachWaitUntil => {
                 if mach_now() < deadline {
@@ -104,6 +111,7 @@ impl Method {
                     // the past returns immediately.
                     unsafe { ffi::mach_wait_until(deadline) };
                 }
+                false
             }
             Method::SpinHybrid => {
                 let wake = deadline.saturating_sub(spin_margin_ticks);
@@ -111,9 +119,18 @@ impl Method {
                     // SAFETY: as above.
                     unsafe { ffi::mach_wait_until(wake) };
                 }
+                // If the wait alone already reached `deadline`, the spin
+                // loop below executes zero iterations: this period never
+                // had a spin phase to measure, and its ~0 CPU is not an
+                // honest budget-use sample.
+                let spoiled = mach_now() >= deadline;
                 spin_until(deadline);
+                spoiled
             }
-            Method::Spin => spin_until(deadline),
+            Method::Spin => {
+                spin_until(deadline);
+                false
+            }
         }
     }
 }
@@ -153,6 +170,13 @@ pub struct Outcome {
     /// Thread CPU time consumed over the recorded window.
     pub cpu_ns: f64,
     pub wall_ns: f64,
+    /// Recorded periods whose wakeup already reached or passed its own
+    /// deadline before a spin phase could run — see [`Method::wait_until`].
+    /// These periods contributed ~0 CPU by construction, not an honest
+    /// zero of budget use, so an aggregate over "CPU per period" must
+    /// exclude them rather than average them in; see
+    /// [`Outcome::honest_cpu_ns_per_period`].
+    pub spoiled_periods: usize,
 }
 
 impl Outcome {
@@ -162,14 +186,41 @@ impl Outcome {
         self.reanchors == 0
     }
 
-    /// Mean CPU time consumed per elapsed period — the quantity a Mach
-    /// time-constraint reservation's `computation` field is a promise
-    /// about.
-    pub fn cpu_ns_per_period(&self, interval_ns: u64) -> f64 {
-        if self.wall_ns <= 0.0 {
-            return f64::NAN;
+    /// Total recorded periods (warmup excluded), spoiled or not.
+    pub fn periods(&self) -> usize {
+        self.error_ns.n
+    }
+
+    /// Recorded periods that were *not* spoiled — the ones with an actual
+    /// spin phase to measure.
+    pub fn honest_periods(&self) -> usize {
+        self.periods().saturating_sub(self.spoiled_periods)
+    }
+
+    /// Fraction of recorded periods that were spoiled. `NaN` when the run
+    /// recorded no periods at all.
+    pub fn spoiled_fraction(&self) -> f64 {
+        if self.periods() == 0 {
+            f64::NAN
+        } else {
+            self.spoiled_periods as f64 / self.periods() as f64
         }
-        self.cpu_ns * interval_ns as f64 / self.wall_ns
+    }
+
+    /// Mean CPU time consumed per period, counting only periods that had a
+    /// spin phase to measure. Spoiled periods contribute ~0 CPU by
+    /// construction (their spin never ran), so excluding them from the
+    /// denominator — rather than averaging them in as honest zeros —
+    /// recovers what the honest periods actually spent. `None` when every
+    /// recorded period was spoiled, i.e. there is nothing honest to
+    /// average.
+    pub fn honest_cpu_ns_per_period(&self) -> Option<f64> {
+        let honest = self.honest_periods();
+        if honest == 0 {
+            None
+        } else {
+            Some(self.cpu_ns / honest as f64)
+        }
     }
 }
 
@@ -193,6 +244,7 @@ pub fn pace(
     let mut errors: Vec<f64> = Vec::with_capacity(samples);
     let mut achieved: Vec<f64> = Vec::with_capacity(samples);
     let mut reanchors = 0usize;
+    let mut spoiled_periods = 0usize;
 
     let mut deadline = mach_now() + interval_ticks;
     let mut prev_wake: Option<u64> = None;
@@ -204,13 +256,16 @@ pub fn pace(
             cpu_start = ffi::thread_cpu_time_ns();
             wall_start = mach_now();
         }
-        method.wait_until(deadline, spin_margin_ticks, &tb);
+        let spoiled = method.wait_until(deadline, spin_margin_ticks, &tb);
         let actual = mach_now();
 
         if i >= warmup {
             errors.push(signed_ticks_to_ns(actual, deadline, &tb));
             if let Some(prev) = prev_wake {
                 achieved.push(tb.ticks_to_ns(actual.saturating_sub(prev)) as f64);
+            }
+            if spoiled {
+                spoiled_periods += 1;
             }
         }
         prev_wake = Some(actual);
@@ -241,6 +296,7 @@ pub fn pace(
         },
         cpu_ns,
         wall_ns,
+        spoiled_periods,
     }
 }
 
@@ -292,8 +348,13 @@ mod tests {
                 ratio outside it"]
     fn cpu_per_period_scales_the_duty_cycle() {
         let outcome = pace(Method::Spin, 100_000, 0, 10, 200);
-        // A pure spin burns the whole period, whatever the period is.
-        let per_period = outcome.cpu_ns_per_period(100_000);
+        // A pure spin burns the whole period, whatever the period is, and
+        // `Method::Spin` never spoils a period (it has no wait phase to
+        // overshoot), so every recorded period is honest.
+        assert_eq!(outcome.spoiled_periods, 0);
+        let per_period = outcome
+            .honest_cpu_ns_per_period()
+            .expect("a pure spin never spoils every period");
         assert!(
             (50_000.0..150_000.0).contains(&per_period),
             "cpu per period {per_period}"
