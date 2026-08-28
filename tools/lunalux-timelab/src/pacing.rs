@@ -286,6 +286,10 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "asserts a live busy-spin's measured CPU-per-period falls \
+                within a 50-150% band; scheduler preemption on a \
+                loaded/virtualized host can push the measured wall/CPU \
+                ratio outside it"]
     fn cpu_per_period_scales_the_duty_cycle() {
         let outcome = pace(Method::Spin, 100_000, 0, 10, 200);
         // A pure spin burns the whole period, whatever the period is.

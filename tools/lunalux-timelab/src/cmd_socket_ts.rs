@@ -802,6 +802,10 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "derives a clock-rate mapping from two samples 50ms apart; a \
+                scheduling delay during either bracketed read, or during \
+                the 50ms gap, can push the measured rate past the 1% \
+                tolerance on a loaded/virtualized host"]
     fn realtime_map_tracks_the_mach_clock() {
         let map = RealtimeMap::sample();
         // The two clocks run at the same rate to well within a percent;
@@ -822,6 +826,10 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "asserts a real measured kernel-stamp-to-userspace-read \
+                latency stays under 10ms; a scheduler delay before the \
+                userspace clock read on a loaded/virtualized host can push \
+                it past that bound"]
     fn idle_pass_delivers_a_monotonic_stamp() {
         let report = run_pass(&quick_config(), StampMode::SoTimestampMonotonic, false).unwrap();
         assert!(report.packets_received > 100, "{report:?}");

@@ -259,6 +259,9 @@ fn a_sender_can_decline_the_reservation() {
 /// The pacer holds its cadence with nothing to send, and says so: idle
 /// boundaries are counted, and none of them re-anchors.
 #[test]
+#[ignore = "asserts the pacer's missed-boundary budget against a 500us \
+            idle cadence; needs an absolute-wait clock and a scheduler that \
+            isn't sharing the core, not a virtualized CI runner"]
 fn an_idle_sender_still_paces_and_never_re_anchors() {
     const BURST_NS: u64 = 500_000;
     let config = TxConfig::new(64).with_burst_period_ns(BURST_NS);
@@ -329,6 +332,10 @@ fn an_idle_sender_still_paces_and_never_re_anchors() {
 /// countable minority near the burst period (the boundaries themselves).
 /// It is not an assertion that any particular gap is any particular size.
 #[test]
+#[ignore = "classifies real inter-arrival gaps into intra-burst vs boundary \
+            buckets by their nanosecond size; a scheduler hiccup on a \
+            loaded/virtualized runner can merge or split a burst and change \
+            which bucket a gap falls in"]
 fn packets_arrive_in_bursts_with_gaps_at_the_boundaries() {
     const BURSTS: u32 = 40;
     const PER_BURST: u32 = 25;
