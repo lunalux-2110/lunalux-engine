@@ -127,7 +127,9 @@ fn serve_app(app: &Arc<App>) -> String {
         let _ = serve(app, format!("127.0.0.1:{port}").parse().unwrap());
     });
     let base = format!("http://127.0.0.1:{port}");
-    for _ in 0..100 {
+    // Generous on purpose: see the readiness-wait note in the sibling
+    // smoke tests. 30 s of 20 ms polls, not 2 s.
+    for _ in 0..1_500 {
         if TcpStream::connect(format!("127.0.0.1:{port}")).is_ok() {
             return base;
         }

@@ -800,7 +800,11 @@ fn serve(app: &Arc<lunalux_bench::app::App>) -> String {
         let addr: SocketAddr = format!("127.0.0.1:{page_port}").parse().unwrap();
         let _ = lunalux_bench::server::serve(app, addr);
     });
-    wait_until(Duration::from_secs(5), || {
+    // A readiness wait, not a timing claim: the server normally answers in
+    // milliseconds, so a generous ceiling costs nothing in the common case
+    // and only matters on a runner loaded enough to starve a fresh thread
+    // (R-15: CI hit the old 5 s once the whole suite began running).
+    wait_until(Duration::from_secs(30), || {
         get(&page, "/api/catalog").map(|_| ())
     })
     .expect("the server never came up");
