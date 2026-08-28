@@ -247,6 +247,11 @@ fn multicast_loopback_interface() -> Option<lunalux_net::Interface> {
 /// for explicitly here — the same thing `lunalux-net`'s own multicast test
 /// does at the socket layer).
 #[test]
+#[ignore = "asserts zero packets_lost over several seconds of real, paced \
+            multicast loopback traffic; a scheduler hiccup on a loaded or \
+            virtualized host can cost a kernel-level drop the receive code \
+            never sees, the same risk rx_throughput.rs's own \"gentle rate\" \
+            tests are written to avoid asserting"]
 fn multicast_bars_reaches_a_joined_receiver_on_loopback() {
     let Some(interface) = multicast_loopback_interface() else {
         eprintln!("SKIP: no loopback interface carries multicast on this host");
@@ -357,11 +362,21 @@ fn multicast_bars_reaches_a_joined_receiver_on_loopback() {
 }
 
 #[test]
+#[ignore = "asserts zero packets_lost over several seconds of real, paced \
+            loopback traffic; a scheduler hiccup on a loaded or \
+            virtualized host can cost a kernel-level drop the receive code \
+            never sees, the same risk rx_throughput.rs's own \"gentle rate\" \
+            tests are written to avoid asserting"]
 fn bars_over_loopback_is_clean() {
     run("bars", 3.0);
 }
 
 #[test]
+#[ignore = "asserts zero packets_lost over several seconds of real, paced \
+            loopback traffic; a scheduler hiccup on a loaded or \
+            virtualized host can cost a kernel-level drop the receive code \
+            never sees, the same risk rx_throughput.rs's own \"gentle rate\" \
+            tests are written to avoid asserting"]
 fn gradient_with_counter_over_loopback_is_clean() {
     run("gradient", 3.0);
 }

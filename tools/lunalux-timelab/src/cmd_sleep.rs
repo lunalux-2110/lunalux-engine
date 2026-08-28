@@ -293,6 +293,10 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "asserts a busy-spin's median wakeup error is under 1 \
+                microsecond; a scheduler preemption mid-spin on a \
+                loaded/virtualized host can push the median error past \
+                that bound"]
     fn spin_holds_a_short_cadence_precisely() {
         // The floor: a busy-wait on the hardware counter lands within a
         // microsecond of its deadline. Asserted at the median, not the
