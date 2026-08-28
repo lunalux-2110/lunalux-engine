@@ -16,13 +16,14 @@
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::time::Duration;
 
 use lunalux_bench::app::App;
-use lunalux_bench::server::serve;
 use lunalux_config::Config;
 use serde_json::{json, Value};
+
+mod support;
+use support::{free_port, serve_for_test};
 
 /// A NIC name no machine has, so the "there is no interface called X" path
 /// is exercised the same way on every developer's laptop and in CI.
@@ -48,14 +49,6 @@ fn temp_dir(name: &str) -> PathBuf {
     ));
     std::fs::create_dir_all(&dir).unwrap();
     dir
-}
-
-fn free_port() -> u16 {
-    TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
 }
 
 /// Something that answers on a TCP port but is not an NMOS device: enough
@@ -120,24 +113,6 @@ fn post(base: &str, path: &str, body: &Value) -> (u16, Value) {
     (status, serde_json::from_str(body).expect("JSON"))
 }
 
-fn serve_app(app: &Arc<App>) -> String {
-    let port = free_port();
-    let app = Arc::clone(app);
-    std::thread::spawn(move || {
-        let _ = serve(app, format!("127.0.0.1:{port}").parse().unwrap());
-    });
-    let base = format!("http://127.0.0.1:{port}");
-    // Generous on purpose: see the readiness-wait note in the sibling
-    // smoke tests. 30 s of 20 ms polls, not 2 s.
-    for _ in 0..1_500 {
-        if TcpStream::connect(format!("127.0.0.1:{port}")).is_ok() {
-            return base;
-        }
-        std::thread::sleep(Duration::from_millis(20));
-    }
-    panic!("the page never came up");
-}
-
 /// A machine LunaLux has not been told about correctly: the wrong NIC, and
 /// a device address nobody is serving.
 fn a_misconfigured_machine(results: &std::path::Path) -> Config {
@@ -155,7 +130,7 @@ fn a_machine_is_reconfigured_from_the_browser_alone() {
     let config_path = results.join("config.toml");
     let device_port = a_listening_device();
     let app = App::new(a_misconfigured_machine(&results), config_path.clone());
-    let page = serve_app(&app);
+    let page = serve_for_test(&app);
     let loopback = loopback_interface_name();
 
     // What the panel sees first: the interface it was told to use is not
@@ -260,7 +235,7 @@ fn a_nic_this_machine_does_not_have_is_refused_with_what_it_does_have() {
     config.network.interface = Some(loopback.clone());
     config.bench.results = results.clone();
     let app = App::new(config, config_path.clone());
-    let page = serve_app(&app);
+    let page = serve_for_test(&app);
 
     let (status, answer) = post(
         &page,
@@ -293,7 +268,7 @@ fn a_device_nothing_answers_at_is_saved_and_said_out_loud() {
     config.network.interface = Some(loopback_interface_name());
     config.bench.results = results.clone();
     let app = App::new(config, results.join("config.toml"));
-    let page = serve_app(&app);
+    let page = serve_for_test(&app);
 
     // A port nobody is listening on. Saving still has to work: an operator
     // writing down a device's address before plugging it in is doing the
@@ -320,7 +295,7 @@ fn one_field_at_a_time_leaves_the_rest_of_the_machine_alone() {
     config.device.address = "127.0.0.1".into();
     config.bench.results = results.clone();
     let app = App::new(config, results.join("config.toml"));
-    let page = serve_app(&app);
+    let page = serve_for_test(&app);
 
     let (status, _) = post(
         &page,

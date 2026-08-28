@@ -14,18 +14,16 @@ use std::io::{Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use serde_json::Value;
 
 use lunalux_bench::launcher::{Binary, LaunchedProcess, LineSink, ProcessLauncher, ProcessState};
 
-const RECEIVER_ID: &str = "77777777-6666-5555-4444-333333333333";
+mod support;
+use support::{free_port, serve_for_test, wait_until};
 
-fn free_port() -> u16 {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    listener.local_addr().unwrap().port()
-}
+const RECEIVER_ID: &str = "77777777-6666-5555-4444-333333333333";
 
 fn temp_dir(name: &str) -> std::path::PathBuf {
     let dir = std::env::temp_dir().join(format!(
@@ -315,36 +313,6 @@ fn arg_value<'a>(args: &'a [String], flag: &str) -> Option<&'a str> {
 
 // ------------------------------------------------------------------ harness
 
-fn serve(app: &Arc<lunalux_bench::app::App>) -> String {
-    let page_port = free_port();
-    let page = format!("http://127.0.0.1:{page_port}");
-    let app = Arc::clone(app);
-    std::thread::spawn(move || {
-        let addr: SocketAddr = format!("127.0.0.1:{page_port}").parse().unwrap();
-        let _ = lunalux_bench::server::serve(app, addr);
-    });
-    // A readiness wait, not a timing claim: the server normally answers in
-    // milliseconds, so a generous ceiling costs nothing in the common case
-    // and only matters on a runner loaded enough to starve a fresh thread
-    // (R-15: CI hit the old 5 s once the whole suite began running).
-    wait_until(Duration::from_secs(30), || {
-        get(&page, "/api/catalog").map(|_| ())
-    })
-    .expect("the server never came up");
-    page
-}
-
-fn wait_until<T>(patience: Duration, mut attempt: impl FnMut() -> Option<T>) -> Option<T> {
-    let deadline = Instant::now() + patience;
-    while Instant::now() < deadline {
-        if let Some(value) = attempt() {
-            return Some(value);
-        }
-        std::thread::sleep(Duration::from_millis(150));
-    }
-    None
-}
-
 /// `wait_until(...).expect(context)`, but with the demo's own last-known
 /// state in the panic — R-09's diagnostic for "where did the time actually
 /// go" on a run whose failure this test harness cannot otherwise show:
@@ -463,7 +431,7 @@ fn a_demo_sends_continuously_gets_patched_and_shows_its_own_counters_then_stops_
         spawned: Arc::new(AtomicUsize::new(0)),
     });
     let app = start_app(&device, Arc::clone(&launcher));
-    let page = serve(&app);
+    let page = serve_for_test(&app);
 
     let started = post(&page, "/api/demo/start", start_demo_body()).unwrap();
     assert_eq!(started["ok"], Value::Bool(true), "{started}");
@@ -534,7 +502,7 @@ fn starting_a_second_demo_while_one_is_live_is_refused() {
         spawned: Arc::new(AtomicUsize::new(0)),
     });
     let app = start_app(&device, launcher);
-    let page = serve(&app);
+    let page = serve_for_test(&app);
 
     post(&page, "/api/demo/start", start_demo_body()).unwrap();
     expect_phase(
@@ -574,7 +542,7 @@ fn a_missing_pattern_binary_is_reported_in_one_sentence_and_nothing_is_patched()
         spawned: Arc::new(AtomicUsize::new(0)),
     });
     let app = start_app(&device, launcher);
-    let page = serve(&app);
+    let page = serve_for_test(&app);
 
     post(&page, "/api/demo/start", start_demo_body()).unwrap();
     let failed = wait_until(Duration::from_secs(8), || {
@@ -605,7 +573,7 @@ fn a_sender_with_nothing_arriving_is_reported_honestly_and_the_box_is_never_patc
         spawned: Arc::new(AtomicUsize::new(0)),
     });
     let app = start_app(&device, launcher);
-    let page = serve(&app);
+    let page = serve_for_test(&app);
 
     post(&page, "/api/demo/start", start_demo_body()).unwrap();
     // `TEST_ARRIVAL_BUDGET` gives up after ~5s of real waiting; the rest of
@@ -645,7 +613,7 @@ fn a_sender_that_dies_on_its_own_is_disconnected_rather_than_left_locked_to_a_de
         spawned: Arc::new(AtomicUsize::new(0)),
     });
     let app = start_app(&device, launcher);
-    let page = serve(&app);
+    let page = serve_for_test(&app);
 
     post(&page, "/api/demo/start", start_demo_body()).unwrap();
     expect_phase(
