@@ -4,6 +4,13 @@ This tarball is a self-contained build of LunaLux 2110: no Rust toolchain,
 no repository checkout, no `cargo` required. It runs on any Apple Silicon
 Mac (see VERSION for exactly what was built and when).
 
+**Not a developer? Get `LunaLux-<version>.pkg` from the same release
+instead.** It's a double-clickable installer — no terminal, nothing to
+extract — that does everything below in one step (see that release's
+notes for the one-time Gatekeeper workaround an unsigned `.pkg` needs).
+This tarball and its `install.sh` are the terminal-based equivalent,
+kept for developers and scripted setups.
+
 ## Install
 
 ```sh

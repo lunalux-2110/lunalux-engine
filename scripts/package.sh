@@ -1,0 +1,245 @@
+#!/bin/bash
+# Builds dist/LunaLux-<version>.pkg: a double-clickable macOS installer.
+# It installs LunaLux Bench.app / LunaLux Viewer.app to /Applications,
+# lunalux-probe / lunalux-pattern to /usr/local/bin, an uninstaller app,
+# and grants BPF packet-capture permission (ADR 0012) via a postinstall
+# script — which runs as root because a .pkg's postinstall always does,
+# so the permission step happens inside the single password prompt macOS
+# itself asks for, instead of a second `sudo` run after install.sh (R-05).
+#
+#   bash scripts/package.sh
+#
+# Unsigned: Gatekeeper refuses this on double-click until the operator
+# right-click -> Opens it once (documented in scripts/release-notes.md,
+# which is what accompanies the download — not discovered by the
+# operator). Real signing needs an Apple Developer Program account and a
+# Developer ID Installer certificate; see this task's SESSION-NOTES in
+# lunalux-meta for the costed decision. Out of scope here.
+#
+# Apple Silicon only; see scripts/lib-build.sh's header for why.
+set -euo pipefail
+cd "$(dirname "$0")/.." || exit 1
+source scripts/lib-build.sh
+
+PKG_NAME="lunalux-${VERSION}-macos-arm64"
+STAGE="dist/${PKG_NAME}"
+PAYLOAD="dist/pkg-payload"
+SCRIPTS_DIR="dist/pkg-scripts"
+RESOURCES_DIR="dist/pkg-resources"
+COMPONENT_PKG="dist/component.pkg"
+DIST_XML="dist/distribution.xml"
+PKG_ID="org.lunalux.pkg"
+OUT_PKG="dist/LunaLux-${VERSION}.pkg"
+
+rm -rf "$PAYLOAD" "$SCRIPTS_DIR" "$RESOURCES_DIR" "$COMPONENT_PKG" "$DIST_XML"
+
+lunalux_build_stage "$STAGE"
+
+echo "==> Staging the .pkg payload"
+mkdir -p "$PAYLOAD/Applications" "$PAYLOAD/usr/local/bin"
+cp -R "$STAGE/LunaLux Bench.app" "$PAYLOAD/Applications/"
+cp -R "$STAGE/LunaLux Viewer.app" "$PAYLOAD/Applications/"
+# lunalux-probe / lunalux-pattern only: developer convenience per the
+# brief, not required for the operator path (which is the two .apps
+# above). lunalux-bench / lunalux-viewer-dev CLIs stay tarball-only.
+cp "$STAGE/bin/lunalux-probe" "$PAYLOAD/usr/local/bin/"
+cp "$STAGE/bin/lunalux-pattern" "$PAYLOAD/usr/local/bin/"
+chmod +x "$PAYLOAD/usr/local/bin/lunalux-probe" "$PAYLOAD/usr/local/bin/lunalux-pattern"
+
+# The developer tarball, built from the same staged binaries the .pkg
+# payload above just copied out of — this costs a few seconds of tar, not
+# a second compile, so "keep it if it's free" (R-05) holds. Consumes and
+# removes $STAGE; nothing below this line may read from it again.
+lunalux_assemble_tarball "$STAGE" "dist/${PKG_NAME}.tar.gz"
+
+echo "==> Building LunaLux Uninstall.app"
+build_uninstall_app() {
+    local app_dir="$1"
+    local contents="$app_dir/Contents"
+    mkdir -p "$contents/MacOS" "$contents/Resources"
+
+    cat >"$contents/Info.plist" <<PLIST
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleName</key>
+    <string>LunaLux Uninstall</string>
+    <key>CFBundleDisplayName</key>
+    <string>LunaLux Uninstall</string>
+    <key>CFBundleIdentifier</key>
+    <string>org.lunalux.uninstall</string>
+    <key>CFBundleExecutable</key>
+    <string>LunaLux Uninstall</string>
+    <key>CFBundlePackageType</key>
+    <string>APPL</string>
+    <key>CFBundleInfoDictionaryVersion</key>
+    <string>6.0</string>
+    <key>CFBundleShortVersionString</key>
+    <string>${VERSION}</string>
+    <key>CFBundleVersion</key>
+    <string>${VERSION}</string>
+    <key>LSMinimumSystemVersion</key>
+    <string>${MACOSX_DEPLOYMENT_TARGET}</string>
+    <key>NSHighResolutionCapable</key>
+    <true/>
+</dict>
+</plist>
+PLIST
+
+    # The actual removal logic lives in this plain shell script (easy to
+    # read and test on its own), kept separate from the tiny launcher
+    # below so the launcher's AppleScript quoting never has to embed a
+    # multi-line command.
+    cat >"$contents/Resources/do-uninstall.sh" <<'HELPER'
+#!/bin/bash
+# Removes exactly what LunaLux-<version>.pkg's payload and postinstall
+# put in place (scripts/package.sh). Run as root, via the launcher below.
+set -u
+rm -rf "/Applications/LunaLux Bench.app" "/Applications/LunaLux Viewer.app" "/Applications/LunaLux Uninstall.app"
+rm -f /usr/local/bin/lunalux-probe /usr/local/bin/lunalux-pattern
+launchctl bootout system /Library/LaunchDaemons/org.lunalux.chmodbpf.plist 2>/dev/null
+rm -f /Library/LaunchDaemons/org.lunalux.chmodbpf.plist
+dscl . -delete /Groups/access_bpf 2>/dev/null
+pkgutil --forget org.lunalux.pkg 2>/dev/null
+exit 0
+HELPER
+    chmod +x "$contents/Resources/do-uninstall.sh"
+
+    # Double-clicked from Applications, so it must ask for the password
+    # itself rather than assume a Terminal: `do shell script … with
+    # administrator privileges` pops the native macOS auth dialog — no
+    # Terminal, no sudo typed by hand, matching R-05's "no terminal at
+    # any point" all the way through to removal.
+    cat >"$contents/MacOS/LunaLux Uninstall" <<'LAUNCHER'
+#!/bin/bash
+set -u
+HELPER="$(cd "$(dirname "$0")/../Resources" && pwd)/do-uninstall.sh"
+
+if osascript -e "do shell script \"/bin/bash '$HELPER'\" with administrator privileges with prompt \"LunaLux Uninstall needs your password to remove the apps, tools, capture-permission group, and LaunchDaemon it installed.\""; then
+    osascript -e 'display dialog "LunaLux has been fully removed." with title "LunaLux Uninstall" buttons {"OK"} default button 1'
+else
+    osascript -e 'display dialog "Uninstall was cancelled." with title "LunaLux Uninstall" buttons {"OK"} default button 1'
+fi
+LAUNCHER
+    chmod +x "$contents/MacOS/LunaLux Uninstall"
+
+    codesign -s - --force --timestamp=none "$app_dir"
+}
+build_uninstall_app "$PAYLOAD/Applications/LunaLux Uninstall.app"
+
+echo "==> Writing postinstall (BPF capture permission)"
+mkdir -p "$SCRIPTS_DIR"
+# setup-macos-bpf-capture.sh's logic moved in rather than shelled out to
+# (R-05: a postinstall script running the standalone script would still
+# be "a script the operator has to trust ran", when the point of a .pkg
+# postinstall is that it's just part of the install already authorised).
+# The one difference from that script: no SUDO_USER exists inside a pkg
+# install, so the target account is read from the console session instead
+# — the same technique Wireshark's own ChmodBPF installer uses.
+cat >"$SCRIPTS_DIR/postinstall" <<'POSTINSTALL'
+#!/bin/bash
+set -euo pipefail
+
+TARGET_USER="$(stat -f "%Su" /dev/console)"
+
+echo "Creating access_bpf group (if missing) and adding ${TARGET_USER}..."
+dseditgroup -o create access_bpf 2>/dev/null || true
+dseditgroup -o edit -a "${TARGET_USER}" -t user access_bpf
+
+echo "Installing LaunchDaemon to set BPF device permissions at boot..."
+cat >/Library/LaunchDaemons/org.lunalux.chmodbpf.plist <<'PLIST'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>org.lunalux.chmodbpf</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>/bin/sh</string>
+        <string>-c</string>
+        <string>chgrp access_bpf /dev/bpf* &amp;&amp; chmod g+rw /dev/bpf*</string>
+    </array>
+    <key>RunAtLoad</key>
+    <true/>
+</dict>
+</plist>
+PLIST
+chown root:wheel /Library/LaunchDaemons/org.lunalux.chmodbpf.plist
+chmod 644 /Library/LaunchDaemons/org.lunalux.chmodbpf.plist
+
+echo "Applying now (and loading the daemon for future boots)..."
+launchctl bootstrap system /Library/LaunchDaemons/org.lunalux.chmodbpf.plist 2>/dev/null || \
+    launchctl load -w /Library/LaunchDaemons/org.lunalux.chmodbpf.plist 2>/dev/null || true
+chgrp access_bpf /dev/bpf* && chmod g+rw /dev/bpf*
+
+echo "Done. ${TARGET_USER} is in access_bpf and /dev/bpf* is group-accessible."
+exit 0
+POSTINSTALL
+chmod +x "$SCRIPTS_DIR/postinstall"
+
+echo "==> Writing welcome/readme panes"
+mkdir -p "$RESOURCES_DIR"
+cat >"$RESOURCES_DIR/welcome.html" <<HTML
+<html><body style="font-family: -apple-system, Helvetica, sans-serif; font-size: 13px;">
+<p><b>LunaLux 2110</b> is an open SMPTE ST 2110 toolkit for sending, receiving
+and inspecting broadcast video streams on this Mac. This installer places
+<b>LunaLux Bench</b> and <b>LunaLux Viewer</b> in Applications, two
+command-line tools in /usr/local/bin, and — because receiving full-rate
+video streams needs it — a one-time, packet-capture-only permission grant
+(the same mechanism Wireshark's own "ChmodBPF" installer uses). You will
+be asked for your password once, covering that permission step too.</p>
+</body></html>
+HTML
+cat >"$RESOURCES_DIR/readme.html" <<HTML
+<html><body style="font-family: -apple-system, Helvetica, sans-serif; font-size: 13px;">
+<p>After installing, open <b>LunaLux Bench</b> from Applications to start
+testing a stream, or <b>LunaLux Viewer</b> to watch one — no Terminal
+needed. To remove everything this installer put in place (the apps, the
+command-line tools, the capture-permission group, and the background
+helper that maintains it), open <b>LunaLux Uninstall</b>, also in
+Applications.</p>
+</body></html>
+HTML
+
+echo "==> pkgbuild"
+pkgbuild --root "$PAYLOAD" \
+    --identifier "$PKG_ID" \
+    --version "$VERSION" \
+    --install-location / \
+    --scripts "$SCRIPTS_DIR" \
+    "$COMPONENT_PKG"
+
+echo "==> productbuild"
+cat >"$DIST_XML" <<XML
+<?xml version="1.0" encoding="utf-8"?>
+<installer-gui-script minSpecVersion="1">
+    <title>LunaLux 2110</title>
+    <organization>org.lunalux</organization>
+    <domains enable_localSystem="true"/>
+    <options customize="never" require-scripts="true" rootVolumeOnly="true"/>
+    <welcome file="welcome.html" mime-type="text/html"/>
+    <readme file="readme.html" mime-type="text/html"/>
+    <choices-outline>
+        <line choice="default">
+            <line choice="${PKG_ID}"/>
+        </line>
+    </choices-outline>
+    <choice id="default"/>
+    <choice id="${PKG_ID}" visible="false">
+        <pkg-ref id="${PKG_ID}"/>
+    </choice>
+    <pkg-ref id="${PKG_ID}" version="${VERSION}" onConclusion="none">component.pkg</pkg-ref>
+</installer-gui-script>
+XML
+
+productbuild --distribution "$DIST_XML" \
+    --package-path dist \
+    --resources "$RESOURCES_DIR" \
+    "$OUT_PKG"
+
+rm -rf "$PAYLOAD" "$SCRIPTS_DIR" "$RESOURCES_DIR" "$COMPONENT_PKG" "$DIST_XML"
+
+echo "==> Built $OUT_PKG"
+shasum -a 256 "$OUT_PKG"

@@ -45,7 +45,11 @@ jobs:
 
   # M4-12: a tag build never depends on a contributor's machine to produce
   # a correct release — CI runs the exact script anyone can run locally
-  # (scripts/release.sh) and attaches its output to the tag's GitHub Release.
+  # and attaches its output to the tag's GitHub Release. R-05 retargeted
+  # this from scripts/release.sh (tarball only) to scripts/package.sh,
+  # which builds the .pkg an operator actually downloads *and* the
+  # tarball as a by-product of the same staged build (see that script's
+  # comments) — so both artifacts still ship from one job.
   release:
     if: startsWith(github.ref, 'refs/tags/v')
     needs: test
@@ -55,15 +59,22 @@ jobs:
       # Kept in sync with the test job above and rust-toolchain.toml.
       - uses: dtolnay/rust-toolchain@1.97.1
       - uses: Swatinem/rust-cache@v2
-      - run: bash scripts/release.sh
+      - run: bash scripts/package.sh
       - uses: actions/upload-artifact@v4
         with:
           name: lunalux-macos-arm64
-          path: dist/*.tar.gz
+          path: |
+            dist/*.pkg
+            dist/*.tar.gz
       - name: Publish to the tag's GitHub Release
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           TAG="${GITHUB_REF#refs/tags/}"
-          gh release view "$TAG" >/dev/null 2>&1 || gh release create "$TAG" --title "$TAG" --generate-notes
-          gh release upload "$TAG" dist/*.tar.gz --clobber
+          # --notes-file prepends the Gatekeeper/uninstall instructions
+          # (R-05: stated plainly in the download instructions, not
+          # discovered) above the auto-generated changelog from
+          # --generate-notes.
+          gh release view "$TAG" >/dev/null 2>&1 || \
+              gh release create "$TAG" --title "$TAG" --notes-file scripts/release-notes.md --generate-notes
+          gh release upload "$TAG" dist/*.pkg dist/*.tar.gz --clobber
