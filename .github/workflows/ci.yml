@@ -54,6 +54,13 @@ jobs:
     if: startsWith(github.ref, 'refs/tags/v')
     needs: test
     runs-on: macos-latest
+    # Creating a Release and attaching assets are writes to repo contents.
+    # GITHUB_TOKEN defaults to read-only here, so the first real tag build
+    # got `HTTP 403: Resource not accessible by integration` *after* a
+    # successful .pkg build. Declared per-job rather than workflow-wide so
+    # the test job keeps the read-only token it should have.
+    permissions:
+      contents: write
     steps:
       - uses: actions/checkout@v4
       # Kept in sync with the test job above and rust-toolchain.toml.
