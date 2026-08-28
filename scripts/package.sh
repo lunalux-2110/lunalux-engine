@@ -139,13 +139,38 @@ mkdir -p "$SCRIPTS_DIR"
 # — the same technique Wireshark's own ChmodBPF installer uses.
 cat >"$SCRIPTS_DIR/postinstall" <<'POSTINSTALL'
 #!/bin/bash
-set -euo pipefail
+# Deliberately NOT `set -e`. By the time a postinstall runs, the payload is
+# already on disk: Bench and Viewer are in /Applications and work right now
+# for ordinary rates, because ADR 0012 needs BPF only above ~127k pkt/s.
+# Exiting non-zero here would make macOS report "The installation failed"
+# to someone whose installation in fact succeeded and is usable — the worst
+# possible outcome for the one requirement this whole task exists to meet.
+# So: attempt every permission step, say plainly what did not work, and
+# always exit 0. A degraded install is not a failed install.
+set -u
 
-TARGET_USER="$(stat -f "%Su" /dev/console)"
+TARGET_USER="$(stat -f "%Su" /dev/console 2>/dev/null || echo "")"
 
-echo "Creating access_bpf group (if missing) and adding ${TARGET_USER}..."
-dseditgroup -o create access_bpf 2>/dev/null || true
-dseditgroup -o edit -a "${TARGET_USER}" -t user access_bpf
+# /dev/console belongs to root when nobody is logged in graphically — at
+# the login window, or during an `installer`-over-SSH or MDM push. Adding
+# root to access_bpf would "succeed" and grant the operator nothing, so
+# say so instead of installing a silent placebo.
+if [ -z "$TARGET_USER" ] || [ "$TARGET_USER" = "root" ]; then
+    echo "No console user is logged in, so there is no account to grant capture"
+    echo "permission to. The LaunchDaemon below is still installed and will do"
+    echo "its half at every boot. To finish the grant, run this once as the"
+    echo "account that will use LunaLux:"
+    echo "    sudo dseditgroup -o edit -a \"\$USER\" -t user access_bpf"
+    TARGET_USER=""
+else
+    echo "Creating access_bpf group (if missing) and adding ${TARGET_USER}..."
+    dseditgroup -o create access_bpf 2>/dev/null
+    if ! dseditgroup -o edit -a "${TARGET_USER}" -t user access_bpf; then
+        echo "Could not add ${TARGET_USER} to access_bpf (a managed Mac may"
+        echo "forbid this). LunaLux is installed and works at ordinary rates;"
+        echo "high-rate capture will fall back to the socket path."
+    fi
+fi
 
 echo "Installing LaunchDaemon to set BPF device permissions at boot..."
 cat >/Library/LaunchDaemons/org.lunalux.chmodbpf.plist <<'PLIST'
@@ -172,9 +197,15 @@ chmod 644 /Library/LaunchDaemons/org.lunalux.chmodbpf.plist
 echo "Applying now (and loading the daemon for future boots)..."
 launchctl bootstrap system /Library/LaunchDaemons/org.lunalux.chmodbpf.plist 2>/dev/null || \
     launchctl load -w /Library/LaunchDaemons/org.lunalux.chmodbpf.plist 2>/dev/null || true
-chgrp access_bpf /dev/bpf* && chmod g+rw /dev/bpf*
+chgrp access_bpf /dev/bpf* 2>/dev/null && chmod g+rw /dev/bpf* 2>/dev/null
 
-echo "Done. ${TARGET_USER} is in access_bpf and /dev/bpf* is group-accessible."
+if [ -n "$TARGET_USER" ]; then
+    echo "Done. ${TARGET_USER} is in access_bpf and /dev/bpf* is group-accessible."
+    echo "Log out and back in for the new group membership to take effect."
+else
+    echo "Done, except for the per-account grant noted above."
+fi
+# Always succeed: see the note at the top of this script.
 exit 0
 POSTINSTALL
 chmod +x "$SCRIPTS_DIR/postinstall"
