@@ -738,12 +738,16 @@ impl Config {
             .string("interface", self.network.interface.as_deref().unwrap_or(""))
             .blank();
 
-        w.comment("The video device's NMOS control interface.")
-            .table("device")
-            .comment("Hostname or IP address. Empty means no device has been named yet.")
-            .string("address", self.device.address.trim())
-            .integer("port", i64::from(self.device.port))
-            .blank();
+        w.comment(
+            "The control address for a video device on this network (NMOS IS-04/IS-05).\n\
+             Optional — sending, receiving, and looping a stream back to yourself need\n\
+             none of this. Only set it to drive a third-party converter directly.",
+        )
+        .table("device")
+        .comment("Hostname or IP address. Empty is the normal, unconfigured state.")
+        .string("address", self.device.address.trim())
+        .integer("port", i64::from(self.device.port))
+        .blank();
 
         w.comment("The NMOS registry, if this network has one.")
             .table("registry")
@@ -966,8 +970,12 @@ pub struct Problem {
     /// What is wrong, and what to do, for a person.
     pub message: String,
     /// Whether this stops LunaLux working (`true`) or is only worth
-    /// knowing (`false`). A missing device address is fatal to a bench
-    /// run but not to saving the file.
+    /// knowing (`false`). A missing device control address is never
+    /// blocking: sending, receiving, and looping a stream back to yourself
+    /// need no device at all (R-17) — it is only IS-05-driven runs, the
+    /// ones that ask a third-party box to switch a channel or change
+    /// format, that cannot proceed without one, and *that* run reports it
+    /// as its own failure when it happens, not this settings check.
     pub blocking: bool,
 }
 
@@ -1063,8 +1071,9 @@ impl Config {
         if self.device.address.trim().is_empty() {
             problems.push(Problem::advisory(
                 "device.address",
-                "No video device has been named, so anything that talks to one has nothing to \
-                 talk to.",
+                "No control address is set for a video device. Not needed to send, receive, \
+                 or loop a stream back to yourself — only to drive a third-party converter \
+                 over its NMOS control API.",
             ));
         }
 

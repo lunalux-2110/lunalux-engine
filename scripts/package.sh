@@ -80,9 +80,9 @@ build_uninstall_app() {
     <key>CFBundleInfoDictionaryVersion</key>
     <string>6.0</string>
     <key>CFBundleShortVersionString</key>
-    <string>${VERSION}</string>
+    <string>${BUNDLE_VERSION}</string>
     <key>CFBundleVersion</key>
-    <string>${VERSION}</string>
+    <string>${BUNDLE_VERSION}</string>
     <key>LSMinimumSystemVersion</key>
     <string>${MACOSX_DEPLOYMENT_TARGET}</string>
     <key>NSHighResolutionCapable</key>
@@ -251,7 +251,7 @@ HTML
 echo "==> pkgbuild"
 pkgbuild --root "$PAYLOAD" \
     --identifier "$PKG_ID" \
-    --version "$VERSION" \
+    --version "$BUNDLE_VERSION" \
     --install-location / \
     --scripts "$SCRIPTS_DIR" \
     "$COMPONENT_PKG"
@@ -275,7 +275,7 @@ cat >"$DIST_XML" <<XML
     <choice id="${PKG_ID}" visible="false">
         <pkg-ref id="${PKG_ID}"/>
     </choice>
-    <pkg-ref id="${PKG_ID}" version="${VERSION}" onConclusion="none">component.pkg</pkg-ref>
+    <pkg-ref id="${PKG_ID}" version="${BUNDLE_VERSION}" onConclusion="none">component.pkg</pkg-ref>
 </installer-gui-script>
 XML
 

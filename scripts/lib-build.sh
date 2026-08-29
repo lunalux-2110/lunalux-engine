@@ -2,8 +2,8 @@
 # builds every shipping LunaLux binary --release, ad-hoc signs it, and
 # assembles the .app bundles into a staging directory. Sourced, not run
 # directly — the caller does `source scripts/lib-build.sh`, gets back
-# $VERSION and $MACOSX_DEPLOYMENT_TARGET, then calls lunalux_build_stage
-# and (for a tarball) lunalux_assemble_tarball.
+# $VERSION, $BUNDLE_VERSION and $MACOSX_DEPLOYMENT_TARGET, then calls
+# lunalux_build_stage and (for a tarball) lunalux_assemble_tarball.
 #
 # Apple Silicon only (M4-12: "the binaries are essentially drop-in
 # portable across Apple Silicon Macs" — this is bundling and permissions,
@@ -16,7 +16,24 @@ if [ "$(uname -m)" != "arm64" ]; then
 fi
 
 # --- version stamp -----------------------------------------------------------
-VERSION=$(git describe --tags --always --dirty 2>/dev/null || echo "0.0.0")
+# Two of them, because they answer to different rules.
+#
+# VERSION is for humans and filenames: the full `git describe`, minus the
+# tag's leading `v` so artifacts read `LunaLux-0.1.1.pkg` rather than
+# `LunaLux-v0.1.1.pkg`. On an untagged commit it carries the distance and
+# hash, which is exactly what you want on a dev build.
+#
+# BUNDLE_VERSION is for Info.plist and pkgbuild, which do *not* accept that.
+# `CFBundleShortVersionString` and `CFBundleVersion` must be one to three
+# period-separated integers; a value like `v0.1.0-3-gff2f898` (what this
+# used to produce) is malformed. It shows as garbage in Get Info, defeats
+# version comparison, feeds `pkgbuild --version` where it drives upgrade
+# detection, and is the sort of thing notarisation refuses.
+VERSION_RAW=$(git describe --tags --always --dirty 2>/dev/null || echo "0.0.0")
+VERSION="${VERSION_RAW#v}"
+BUNDLE_VERSION=$(printf '%s' "$VERSION" | grep -oE '^[0-9]+(\.[0-9]+){0,2}' || true)
+# No tag to read a number from (a bare hash, or a repo with no tags yet).
+[ -n "$BUNDLE_VERSION" ] || BUNDLE_VERSION="0.0.0"
 
 # --- deployment target --------------------------------------------------------
 # Floor picked at 11.0 (Big Sur) because there is no Apple Silicon Mac older
@@ -166,9 +183,9 @@ _lunalux_build_app_bundle() {
     <key>CFBundleInfoDictionaryVersion</key>
     <string>6.0</string>
     <key>CFBundleShortVersionString</key>
-    <string>${VERSION}</string>
+    <string>${BUNDLE_VERSION}</string>
     <key>CFBundleVersion</key>
-    <string>${VERSION}</string>
+    <string>${BUNDLE_VERSION}</string>
     <key>LSMinimumSystemVersion</key>
     <string>${MACOSX_DEPLOYMENT_TARGET}</string>
     <key>NSHighResolutionCapable</key>

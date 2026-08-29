@@ -9,7 +9,7 @@
 //! a state of its own here rather than something a reader infers from two
 //! numbers.
 
-use std::net::Ipv4Addr;
+use std::net::{Ipv4Addr, SocketAddrV4};
 use std::time::Duration;
 
 use lunalux_net::find_interface;
@@ -124,10 +124,18 @@ impl BenchStatus {
 /// Arrival sampling is skipped while a measurement is running: joining the
 /// same groups from a second socket is extra work for a kernel that is,
 /// at the rates this bench cares about, the thing under test.
+///
+/// `send_destination` and `receive_source` are this machine's configured
+/// groups — the addresses that actually carry video, independent of
+/// whether a device control address is set (R-17). They are only used to
+/// name what a no-device first run can still do; the rest of a poll never
+/// touches them.
 pub fn poll<T: HttpTransport>(
     device: &NmosClient<T>,
     interface_name: &str,
     sample_arrival: bool,
+    send_destination: SocketAddrV4,
+    receive_source: SocketAddrV4,
 ) -> BenchStatus {
     let interface = find_interface(interface_name).ok().flatten();
     let interface_address = interface.as_ref().and_then(|i| i.primary_ipv4());
@@ -146,16 +154,33 @@ pub fn poll<T: HttpTransport>(
     };
 
     // Before anything is asked of a device, check there is one to ask.
-    // A fresh install has no device address in its settings, and polling
-    // that produces a connection error about an address that is only a
-    // port — which reads like a fault rather than like "you have not told
-    // me what to talk to yet" (R-01).
+    // A fresh install has no device control address in its settings, and
+    // polling that produces a connection error about an address that is
+    // only a port — which used to read like a fault rather than like "you
+    // have not told me what to talk to yet" (R-01). The device control
+    // address only drives a third-party converter; it is not needed to
+    // send, receive, or loop a stream back to yourself, so a machine with
+    // none set is told what it can do right now rather than what is
+    // missing (R-17).
     if !names_a_device(&status.endpoint) {
-        status.headline = "No video device has been set for this machine.".to_string();
-        status.advice = Some(
-            "Open Settings below and give LunaLux the address of the device it should talk to."
-                .to_string(),
-        );
+        status.headline =
+            "No device control address is set — sending, receiving, and loopback all still \
+             work."
+                .to_string();
+        // Deliberately does not lead with a command to type. R2 says the
+        // operator path is double-clickable, and the Bench page is the
+        // operator surface — printing terminal invocations here would
+        // teach the habit the requirement exists to remove. The tools are
+        // named as the interim they are, not as the way to use LunaLux.
+        status.advice = Some(format!(
+            "This machine sends on {send_destination} and listens on {}:{}. \
+             A control address is only for driving a converter's channels for you. \
+             Running a test from this page still needs one — until that changes, the \
+             lunalux-pattern and lunalux-viewer-dev command-line tools can send and \
+             view a stream without any hardware.",
+            receive_source.ip(),
+            receive_source.port()
+        ));
         return status;
     }
 
@@ -489,6 +514,43 @@ mod tests {
             "No network interface has been chosen for this machine."
         );
         assert!(advice.unwrap().contains("Settings"));
+    }
+
+    #[test]
+    fn no_device_control_address_says_what_still_works_rather_than_whats_missing() {
+        // R-17: an unconfigured control address is a normal state, not a
+        // fault, and the operator is told what already works without one.
+        use lunalux_nmos::TcpTransport;
+        let device: NmosClient<TcpTransport> = NmosClient::connect("", 8090);
+        let send = SocketAddrV4::new(Ipv4Addr::new(239, 21, 10, 1), 5004);
+        let receive = SocketAddrV4::new(Ipv4Addr::new(239, 21, 10, 2), 5004);
+        let status = poll(&device, "en5", false, send, receive);
+
+        assert!(
+            !status.headline.to_lowercase().contains("video device"),
+            "{}",
+            status.headline
+        );
+        assert!(
+            status.headline.contains("still work"),
+            "{}",
+            status.headline
+        );
+        let advice = status.advice.expect("a no-device poll explains itself");
+        // Names both configured groups — the addresses that actually carry
+        // video — so the operator learns what this machine is set up to do
+        // rather than what it lacks.
+        assert!(advice.contains(&send.to_string()), "{advice}");
+        assert!(advice.contains(&receive.ip().to_string()), "{advice}");
+        assert!(!advice.to_lowercase().contains("video device"), "{advice}");
+        // Deliberately *not* asserting a command line. An earlier version
+        // of this test required the string "--synthetic", which pinned the
+        // page to teaching terminal flags — the habit R2 exists to remove.
+        // Naming the tools is allowed; requiring an invocation is not.
+        assert!(
+            !advice.contains("--addr") && !advice.contains("--port"),
+            "the operator surface should not be handing out command lines: {advice}"
+        );
     }
 
     #[test]

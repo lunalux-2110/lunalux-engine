@@ -491,11 +491,14 @@ fn resolve(
 /// `LunaLux Viewer.app` with zero arguments can show anything.
 fn resolve_from_device(settings: &Config, bundle_launch: bool) -> Result<Vec<SourceSpec>, String> {
     if settings.device.address.trim().is_empty() {
-        let message = "No video device is configured on this machine yet. Open LunaLux Bench \
-                        and set one in Settings, then try again."
+        let message = "No device control address is set, so there is nothing to auto-pick a \
+                        source from. Pass --synthetic for a loopback test picture, or --sdp/\
+                        --addr to join a stream directly — neither needs a device. To have \
+                        LunaLux Viewer find a device's stream on its own, open LunaLux Bench \
+                        and set its control address in Settings."
             .to_string();
         if bundle_launch {
-            dialog::explain("LunaLux Viewer needs a device", &message);
+            dialog::explain("LunaLux Viewer has no source yet", &message);
         }
         return Err(message);
     }

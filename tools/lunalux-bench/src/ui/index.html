@@ -362,9 +362,10 @@
     <h2>Settings</h2>
     <div class="panel">
       <p class="advice">
-        What this machine is: which network it uses, which device it talks to, and where
-        things go. Saved to <code style="display:inline;padding:1px 6px;" id="settings-path"></code>,
-        which you can also copy to another machine.
+        What this machine is: which network it uses, which groups it sends and receives on,
+        and — if you have one — the control address of a device it drives. Saved to
+        <code style="display:inline;padding:1px 6px;" id="settings-path"></code>, which you
+        can also copy to another machine.
       </p>
       <p class="advice" id="settings-mode"></p>
       <div id="settings-problems"></div>
@@ -390,7 +391,7 @@
 
       <div class="settings" style="margin-top:14px;">
         <fieldset>
-          <legend>Video device</legend>
+          <legend>Device control (optional)</legend>
           <div class="trio" style="grid-template-columns:2fr 1fr;">
             <div class="field">
               <label for="set-device-address">Address</label>
@@ -401,6 +402,10 @@
               <input id="set-device-port" type="number" min="1" max="65535">
             </div>
           </div>
+          <p class="hint">
+            The NMOS control API of a third-party converter — only needed to switch its
+            channels or read its formats. Sending, receiving, and loopback don't use this.
+          </p>
         </fieldset>
         <fieldset>
           <legend>NMOS registry (optional)</legend>
