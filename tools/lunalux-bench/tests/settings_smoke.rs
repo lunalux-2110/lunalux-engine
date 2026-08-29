@@ -287,6 +287,69 @@ fn a_device_nothing_answers_at_is_saved_and_said_out_loud() {
 }
 
 #[test]
+fn a_stale_interface_carried_over_from_another_mac_does_not_block_fixing_something_else() {
+    // The exact deadlock R-19 found: a config copied from another machine
+    // has a NIC name this one does not have. The browser always resends
+    // the whole form, so every save keeps re-sending that same stale
+    // value even when the operator is trying to fix something unrelated —
+    // and a blocking problem on it must not also refuse the field they
+    // actually came to change.
+    let results = temp_dir("stale-interface-unrelated-fix");
+    let config_path = results.join("config.toml");
+    let mut config = Config::default();
+    config.network.interface = Some(NOT_A_NIC.into());
+    config.bench.results = results.clone();
+    let app = App::new(config, config_path.clone());
+    let page = serve_for_test(&app);
+
+    let (status, answer) = post(
+        &page,
+        "/api/settings/save",
+        &json!({ "interface": NOT_A_NIC, "send": { "ttl": 12 } }),
+    );
+    assert_eq!(status, 200, "{answer}");
+    let message = answer["message"].as_str().unwrap();
+    assert!(message.contains("Saved to"), "{message}");
+    assert!(
+        message.contains("no interface called"),
+        "the still-broken interface must still be named, not silently dropped: {message}"
+    );
+    assert_eq!(app.config().send.ttl, 12, "the fixable field was saved");
+    assert_eq!(
+        app.config().network.interface.as_deref(),
+        Some(NOT_A_NIC),
+        "the untouched, still-broken field is left as it was"
+    );
+    assert!(
+        config_path.exists(),
+        "the fixable fields must actually reach disk"
+    );
+}
+
+#[test]
+fn actually_changing_a_setting_to_a_new_broken_value_still_refuses_the_whole_save() {
+    // The complement of the test above: if the operator *does* type a new,
+    // bad value into the field itself, that is a real mistake and the old
+    // all-or-nothing refusal must still apply — R-01's "a typo refuses the
+    // save" rule is unchanged.
+    let results = temp_dir("genuinely-new-bad-value");
+    let loopback = loopback_interface_name();
+    let mut config = Config::default();
+    config.network.interface = Some(loopback);
+    config.bench.results = results.clone();
+    let app = App::new(config, results.join("config.toml"));
+    let page = serve_for_test(&app);
+
+    let (status, answer) = post(
+        &page,
+        "/api/settings/save",
+        &json!({ "interface": NOT_A_NIC, "send": { "ttl": 12 } }),
+    );
+    assert_eq!(status, 400, "{answer}");
+    assert_ne!(app.config().send.ttl, 12, "a refused save changes nothing");
+}
+
+#[test]
 fn one_field_at_a_time_leaves_the_rest_of_the_machine_alone() {
     let results = temp_dir("one-field");
     let loopback = loopback_interface_name();

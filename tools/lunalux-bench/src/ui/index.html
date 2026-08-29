@@ -198,6 +198,18 @@
   </section>
 
   <section>
+    <h2>Watch</h2>
+    <div class="panel">
+      <p class="advice">
+        Open a picture of any channel on this screen, on this machine. Works whether or not
+        it is sending right now — a channel with nothing arriving just shows an empty window
+        until something starts.
+      </p>
+      <div id="watch-list"></div>
+    </div>
+  </section>
+
+  <section>
     <h2>Point a receiver at a stream</h2>
     <div class="panel">
       <p class="advice">
@@ -358,7 +370,7 @@
     <div class="tests" id="tests"></div>
   </section>
 
-  <section>
+  <section id="settings-section">
     <h2>Settings</h2>
     <div class="panel">
       <p class="advice">
@@ -395,7 +407,7 @@
           <div class="trio" style="grid-template-columns:2fr 1fr;">
             <div class="field">
               <label for="set-device-address">Address</label>
-              <input id="set-device-address" type="text" placeholder="10.0.0.2">
+              <input id="set-device-address" type="text" placeholder="e.g. 10.0.0.2">
             </div>
             <div class="field">
               <label for="set-device-port">Port</label>
@@ -412,7 +424,7 @@
           <div class="trio" style="grid-template-columns:2fr 1fr;">
             <div class="field">
               <label for="set-registry-address">Address</label>
-              <input id="set-registry-address" type="text" placeholder="none">
+              <input id="set-registry-address" type="text" placeholder="e.g. 10.0.0.1 (optional)">
             </div>
             <div class="field">
               <label for="set-registry-port">Port</label>
@@ -476,6 +488,7 @@
       <div class="row">
         <button class="primary" id="settings-save">Save settings</button>
         <button id="settings-revert">Undo my changes</button>
+        <span class="hint hidden" id="settings-dirty" style="color:var(--warn);">Unsaved changes — not written down yet.</span>
       </div>
       <p class="result hidden" id="settings-result"></p>
     </div>
@@ -625,51 +638,77 @@ function renderStatus(status) {
       refreshStatus();
     };
     row.appendChild(button);
-
-    // "A picture convinces everyone else" (M4-04): a Watch button on every
-    // transmitting sender, showing this Mac's own window state once one
-    // has been opened.
-    if (channel.transmitting) {
-      const watch = WATCH[channel.name];
-      if (watch && !watch.finished) {
-        const stop = document.createElement('button');
-        const elapsed = formatElapsed((Date.now() - watch.started_at) / 1000);
-        stop.textContent = watch.phase === 'live'
-          ? `Stop watching (${elapsed})` : (WATCH_PHASE_WORDS[watch.phase] || watch.phase) + '…';
-        stop.onclick = async () => {
-          stop.disabled = true;
-          await postJSON('/api/watch/stop', {channel: channel.name});
-          refreshWatch();
-        };
-        row.appendChild(stop);
-      } else {
-        const start = document.createElement('button');
-        start.textContent = 'Watch';
-        start.onclick = async () => {
-          start.disabled = true;
-          await postJSON('/api/watch/start', {channel: channel.name});
-          refreshWatch();
-        };
-        row.appendChild(start);
-      }
-      card.appendChild(row);
-      if (watch && watch.finished) {
-        const note = document.createElement('p');
-        note.className = 'facts';
-        note.textContent = watch.message + (watch.advice ? ' ' + watch.advice : '');
-        card.appendChild(note);
-        if (watch.snapshot_url) {
-          const img = document.createElement('img');
-          img.className = 'snapshot';
-          img.src = watch.snapshot_url;
-          img.alt = `What ${channel.name} looked like`;
-          card.appendChild(img);
-        }
-      }
-    } else {
-      card.appendChild(row);
-    }
+    card.appendChild(row);
     channels.appendChild(card);
+  }
+
+  // The channel list just changed (a channel could have appeared or
+  // vanished), so the Watch section — which lists every channel on its
+  // own, not only ones this card loop happened to draw — needs the same
+  // refresh.
+  renderWatchSection();
+}
+
+// Watch used to live only as a button on a transmitting channel's card —
+// invisible otherwise, and gone entirely once nothing was sending (R-19).
+// This is its own home instead: every channel LunaLux knows about, watched
+// or not, sending or not — opening a picture needs no device and no
+// traffic already in flight, only a channel to point a window at.
+function renderWatchSection() {
+  const container = $('watch-list');
+  container.innerHTML = '';
+  const channels = (STATUS ? STATUS.channels : []) || [];
+  if (!channels.length) {
+    const p = document.createElement('p');
+    p.className = 'advice';
+    p.textContent = 'No channels configured yet.';
+    container.appendChild(p);
+    return;
+  }
+  for (const channel of channels) {
+    const row = document.createElement('div');
+    row.className = 'row';
+    const label = document.createElement('strong');
+    label.textContent = channel.name;
+    label.style.minWidth = '6em';
+    row.appendChild(label);
+
+    const watch = WATCH[channel.name];
+    if (watch && !watch.finished) {
+      const stop = document.createElement('button');
+      const elapsed = formatElapsed((Date.now() - watch.started_at) / 1000);
+      stop.textContent = watch.phase === 'live'
+        ? `Stop watching (${elapsed})` : (WATCH_PHASE_WORDS[watch.phase] || watch.phase) + '…';
+      stop.onclick = async () => {
+        stop.disabled = true;
+        await postJSON('/api/watch/stop', {channel: channel.name});
+        refreshWatch();
+      };
+      row.appendChild(stop);
+    } else {
+      const start = document.createElement('button');
+      start.textContent = 'Watch';
+      start.onclick = async () => {
+        start.disabled = true;
+        await postJSON('/api/watch/start', {channel: channel.name});
+        refreshWatch();
+      };
+      row.appendChild(start);
+    }
+    container.appendChild(row);
+    if (watch && watch.finished) {
+      const note = document.createElement('p');
+      note.className = 'facts';
+      note.textContent = watch.message + (watch.advice ? ' ' + watch.advice : '');
+      container.appendChild(note);
+      if (watch.snapshot_url) {
+        const img = document.createElement('img');
+        img.className = 'snapshot';
+        img.src = watch.snapshot_url;
+        img.alt = `What ${channel.name} looked like`;
+        container.appendChild(img);
+      }
+    }
   }
 }
 
@@ -975,9 +1014,9 @@ async function refreshWatch() {
   const watch = await getJSON('/api/watch');
   WATCH = {};
   for (const channel of (watch && watch.channels) || []) WATCH[channel.channel] = channel;
-  // Watch state lives on the same channel cards `renderStatus` builds, so
-  // rebuilding them is how a phase change or a fresh snapshot shows up.
-  if (STATUS) renderStatus(STATUS);
+  // A phase change or a fresh snapshot shows up in the Watch section,
+  // which is the only place watch state is drawn now.
+  renderWatchSection();
 }
 
 // A patch or disconnect result stays here — colored, labeled ok/bad — until
@@ -1355,6 +1394,22 @@ function renderSettings(data) {
     el.textContent = problem.message;
     problems.appendChild(el);
   }
+
+  // The form now shows exactly what the server has, so nothing on it is
+  // unsaved any more — whether this render came from a fresh load, a
+  // completed save, or "Undo my changes".
+  markSettingsClean();
+}
+
+// A green "Saved to …" banner sitting above a form the operator has since
+// typed over is exactly R-19's second bug: the banner is true about the
+// past, not about what is currently in the boxes. This says so directly,
+// rather than leaving a stale save result as the only visible state.
+function markSettingsDirty() {
+  $('settings-dirty').classList.remove('hidden');
+}
+function markSettingsClean() {
+  $('settings-dirty').classList.add('hidden');
 }
 
 function settingsFromForm() {
@@ -1423,6 +1478,11 @@ $('settings-revert').onclick = () => {
   if (SETTINGS) renderSettings(SETTINGS);
   $('settings-result').classList.add('hidden');
 };
+// 'input' and 'change' together cover every field type here: text/number
+// boxes fire 'input' as they're typed, and older browsers only fire
+// 'change' on a <select>.
+$('settings-section').addEventListener('input', markSettingsDirty);
+$('settings-section').addEventListener('change', markSettingsDirty);
 
 (async function start() {
   // The heartbeat is set up first and on its own interval, independent of
