@@ -5,33 +5,43 @@
 app's `.icns` at build time via `sips` + `iconutil`, no extra tooling.
 
 **These are generated, not hand-drawn.** The source of truth is the owner's
-Icon Composer bundle in the sibling meta repo:
+Icon Composer artwork in the sibling meta repo — one bundle per app:
 
-    lunalux-meta/icon/LunaLuxIcon.icon/
+| App | Bundle |
+|---|---|
+| Bench | `lunalux-meta/icon/LunaLuxIcon.icon` (a television) |
+| Viewer | `lunalux-meta/icon/LunaLuxViewIcon.icon` (a cat watching it) |
+| Uninstall | `lunalux-meta/icon/LunaLuxUninstall.icon` (it, in a recycling bin) |
 
 A `.icon` bundle is an Xcode input, and this project builds with shell
-scripts, so `make-masters.swift` reproduces the composition `icon.json`
-describes — a vertical gradient behind the artwork, centred, with a soft
-drop shadow — and flattens it to the flat PNGs this directory needs.
+scripts, so `make-masters.swift` reproduces the composition each
+`icon.json` describes — a vertical gradient behind the artwork, centred,
+with a soft drop shadow — and flattens it to the flat PNGs this directory
+needs.
 
-To regenerate after editing the artwork:
+To regenerate after editing any of the artwork:
 
     swiftc -O scripts/assets/icons/make-masters.swift -o /tmp/mkicon
-    ART="../lunalux-meta/icon/LunaLuxIcon.icon/Assets/2110 tv 2.png"
-    /tmp/mkicon "$ART" scripts/assets/icons/bench.png     0.02585 0.00909 0.08783 0.66
-    /tmp/mkicon "$ART" scripts/assets/icons/viewer.png    0.00600 0.04200 0.09500 0.66
-    /tmp/mkicon "$ART" scripts/assets/icons/uninstall.png 0.09500 0.01100 0.02200 0.66
+    ICON=../lunalux-meta/icon
+    /tmp/mkicon "$ICON/LunaLuxIcon.icon/Assets/2110 tv 2.png" \
+        scripts/assets/icons/bench.png     0.02585 0.00909 0.08783 0.66
+    /tmp/mkicon "$ICON/LunaLuxViewIcon.icon/Assets/2110 view.png" \
+        scripts/assets/icons/viewer.png    0.02585 0.00909 0.08783 0.69
+    /tmp/mkicon "$ICON/LunaLuxUninstall.icon/Assets/2110 Trash 2.png" \
+        scripts/assets/icons/uninstall.png 0.02585 0.00909 0.08783 0.72
 
-The three share one piece of artwork and differ only in **background
-hue** — indigo for Bench (the colour `icon.json` specifies), deep blue for
-Viewer, dark red for Uninstall. The red is deliberate: Uninstall is the one
-that deletes things, and three identical icons in Applications is a hazard
-rather than a style. Changing a colour is editing those numbers.
+The colour is the shared `fill` from all three `icon.json` files: the three
+are a family, distinguished by their artwork rather than by tinting. (An
+earlier version of this file varied the background hue per app, because
+there was only one piece of artwork to go around. That is no longer true
+and the tinting is gone.)
 
-The trailing `0.66` is the artwork's scale within the tile. `icon.json`
-says `0.44`, which is relative to Icon Composer's own bleed canvas; against
-the inset rounded square used here that reads as a small mark floating in
-dead space, so it was raised to fill the tile the way a Dock icon should.
+The trailing number is the artwork's scale within the tile. Each
+`icon.json` states its own (0.44, 0.46, 0.48), relative to Icon Composer's
+bleed canvas; against the inset rounded square used here those read as a
+small mark floating in dead space, so each is multiplied by 1.5 to fill
+the tile the way a Dock icon should. Keep that ratio if the artwork
+changes.
 
 Hand-drawn replacements are fine too: drop in a square 1024x1024 PNG and
 rebuild. Nothing else needs to change.
