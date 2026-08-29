@@ -30,8 +30,11 @@ Prefer to skip the script? Drag **LunaLux Bench.app** and
 **LunaLux Viewer.app** straight into `/Applications` yourself — they are
 ad-hoc signed and quarantine-cleared the same way either path ends up, and
 double-clicking a freshly-downloaded one still needs the one-time
-right-click-Open Gatekeeper override `install.sh` otherwise handles for
-you. Either way, the packet-capture permission below is a separate,
+Gatekeeper override `install.sh` otherwise handles for you: macOS blocks
+the first launch and calls it malware, and the only way through is
+System Settings → Privacy & Security → Open Anyway (see the `.pkg`
+release notes for the full sequence; right-click → Open no longer works
+on current macOS). Either way, the packet-capture permission below is a separate,
 one-time step only `install.sh` (or `setup-macos-bpf-capture.sh` by hand)
 can grant — an app you only dragged into place will explain that itself
 the first time it needs it and cannot get it.
@@ -111,18 +114,19 @@ tool gets permission without needing `sudo` on every run.
 ## About the quarantine warning you didn't see
 
 A binary downloaded from the internet or copied via AirDrop normally gets
-Gatekeeper-quarantined and macOS refuses to run it without a manual
-right-click-Open override. These binaries are ad-hoc signed at build time,
-and `install.sh` explicitly clears the quarantine flag on what it installs
-(and tells you when it does) — so a plain `./install.sh` is the only step
-needed; there's no separate "right-click to bypass Gatekeeper" dance.
+Gatekeeper-quarantined, and macOS blocks it — calling it malware — until
+you clear it via System Settings → Privacy & Security → Open Anyway.
+These binaries are ad-hoc signed at build time, and `install.sh`
+explicitly clears the quarantine flag on what it installs (and tells you
+when it does) — so a plain `./install.sh` is the only step needed;
+there's no separate Gatekeeper dance to do by hand.
 
 ## Future work (not in this release)
 
-- **Real code signing / notarisation** — would need an Apple Developer
-  Program account ($99/yr) and a Developer ID certificate; ad-hoc signing
-  (what this build uses) is sufficient for two personal machines but does
-  not clear Gatekeeper for wider distribution.
+- **Real code signing / notarisation** — would need a Developer ID
+  certificate and a notarisation step in CI; ad-hoc signing (what this
+  build uses) is sufficient for two personal machines but does not clear
+  Gatekeeper for wider distribution. Costed in R-16's SESSION-NOTES.
 - **Windows / Linux packaging** — untested; Linux would differ mainly in
   the capture path (`AF_PACKET`/`PACKET_MMAP` instead of BPF, per ADR
   0012) and in not needing this permission step at all on some kernels.

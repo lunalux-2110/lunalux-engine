@@ -9,12 +9,14 @@
 #
 #   bash scripts/package.sh
 #
-# Unsigned: Gatekeeper refuses this on double-click until the operator
-# right-click -> Opens it once (documented in scripts/release-notes.md,
-# which is what accompanies the download — not discovered by the
-# operator). Real signing needs an Apple Developer Program account and a
-# Developer ID Installer certificate; see this task's SESSION-NOTES in
-# lunalux-meta for the costed decision. Out of scope here.
+# Unsigned: Gatekeeper blocks this on double-click and calls it malware.
+# The only way through on current macOS is System Settings -> Privacy &
+# Security -> Open Anyway, after the first blocked attempt (documented
+# in scripts/release-notes.md, which is what accompanies the download —
+# not discovered by the operator; right-click -> Open no longer bypasses
+# this). Real signing needs a Developer ID Installer certificate plus a
+# notarisation step in CI; see R-16's SESSION-NOTES in lunalux-meta for
+# the costed decision. Out of scope here.
 #
 # Apple Silicon only; see scripts/lib-build.sh's header for why.
 set -euo pipefail
@@ -58,6 +60,8 @@ build_uninstall_app() {
     local contents="$app_dir/Contents"
     mkdir -p "$contents/MacOS" "$contents/Resources"
 
+    lunalux_build_icns "scripts/assets/icons/uninstall.png" "$contents/Resources/AppIcon.icns"
+
     cat >"$contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -83,6 +87,8 @@ build_uninstall_app() {
     <string>${MACOSX_DEPLOYMENT_TARGET}</string>
     <key>NSHighResolutionCapable</key>
     <true/>
+    <key>CFBundleIconFile</key>
+    <string>AppIcon</string>
 </dict>
 </plist>
 PLIST
@@ -213,23 +219,31 @@ chmod +x "$SCRIPTS_DIR/postinstall"
 echo "==> Writing welcome/readme panes"
 mkdir -p "$RESOURCES_DIR"
 cat >"$RESOURCES_DIR/welcome.html" <<HTML
-<html><body style="font-family: -apple-system, Helvetica, sans-serif; font-size: 13px;">
-<p><b>LunaLux 2110</b> is an open SMPTE ST 2110 toolkit for sending, receiving
-and inspecting broadcast video streams on this Mac. This installer places
-<b>LunaLux Bench</b> and <b>LunaLux Viewer</b> in Applications, two
-command-line tools in /usr/local/bin, and — because receiving full-rate
-video streams needs it — a one-time, packet-capture-only permission grant
-(the same mechanism Wireshark's own "ChmodBPF" installer uses). You will
-be asked for your password once, covering that permission step too.</p>
+<html><head><meta charset="utf-8"></head>
+<body style="font-family: -apple-system, Helvetica, sans-serif; font-size: 13px;">
+<p><b>LunaLux 2110</b> sends, receives, and inspects broadcast video
+streams on this Mac.</p>
+<p>This installer adds:</p>
+<ul>
+<li><b>LunaLux Bench</b> and <b>LunaLux Viewer</b>, in Applications</li>
+<li>Two command-line tools, in /usr/local/bin</li>
+<li>One-time permission to capture packets &mdash; needed for full-rate video</li>
+</ul>
+<p>You'll be asked for your password once. It covers all of the above,
+including the permission step.</p>
 </body></html>
 HTML
 cat >"$RESOURCES_DIR/readme.html" <<HTML
-<html><body style="font-family: -apple-system, Helvetica, sans-serif; font-size: 13px;">
-<p>After installing, open <b>LunaLux Bench</b> from Applications to start
-testing a stream, or <b>LunaLux Viewer</b> to watch one — no Terminal
-needed. To remove everything this installer put in place (the apps, the
-command-line tools, the capture-permission group, and the background
-helper that maintains it), open <b>LunaLux Uninstall</b>, also in
+<html><head><meta charset="utf-8"></head>
+<body style="font-family: -apple-system, Helvetica, sans-serif; font-size: 13px;">
+<p>After installing:</p>
+<ul>
+<li>Open <b>LunaLux Bench</b> from Applications to test a stream.</li>
+<li>Open <b>LunaLux Viewer</b> to watch one.</li>
+</ul>
+<p>No Terminal needed for either.</p>
+<p>To remove everything &mdash; both apps, the command-line tools, and the
+capture permission &mdash; open <b>LunaLux Uninstall</b>, also in
 Applications.</p>
 </body></html>
 HTML

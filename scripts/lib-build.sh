@@ -89,8 +89,8 @@ lunalux_build_stage() {
     # icon or window of its own (app_macos.rs sets the same policy at
     # runtime; declaring it here too means Finder never shows a flash of a
     # Dock icon before that call runs). The viewer is a normal windowed app.
-    _lunalux_build_app_bundle "$STAGE" "lunalux-bench-app" "lunalux-bench-app" "LunaLux Bench" "org.lunalux.bench" "true"
-    _lunalux_build_app_bundle "$STAGE" "viewer-dev" "lunalux-viewer-dev" "LunaLux Viewer" "org.lunalux.viewer" "false"
+    _lunalux_build_app_bundle "$STAGE" "lunalux-bench-app" "lunalux-bench-app" "LunaLux Bench" "org.lunalux.bench" "true" "scripts/assets/icons/bench.png"
+    _lunalux_build_app_bundle "$STAGE" "viewer-dev" "lunalux-viewer-dev" "LunaLux Viewer" "org.lunalux.viewer" "false" "scripts/assets/icons/viewer.png"
 
     # So LunaLux Bench.app can point at a real, runnable path when it explains
     # the packet-capture permission an operator who only dragged the .app
@@ -102,8 +102,33 @@ lunalux_build_stage() {
     codesign -s - --force --timestamp=none "$STAGE/LunaLux Bench.app"
 }
 
+# lunalux_build_icns <master-1024px.png> <out.icns>
+#
+# Builds a .icns from a single 1024x1024 source PNG using sips (to render
+# every size Apple's iconset wants) and iconutil (to compile them). This
+# is the whole "drop in a file" story for replacing a placeholder icon
+# later: overwrite the PNG under scripts/assets/icons/, nothing else
+# changes.
+lunalux_build_icns() {
+    local master="$1" out_icns="$2"
+    local iconset
+    iconset="$(mktemp -d)/AppIcon.iconset"
+    mkdir -p "$iconset"
+
+    local size name
+    for size in 16 32 128 256 512; do
+        name="icon_${size}x${size}.png"
+        sips -z "$size" "$size" "$master" --out "$iconset/$name" >/dev/null
+        name="icon_${size}x${size}@2x.png"
+        sips -z "$((size * 2))" "$((size * 2))" "$master" --out "$iconset/$name" >/dev/null
+    done
+
+    iconutil -c icns "$iconset" -o "$out_icns"
+    rm -rf "$(dirname "$iconset")"
+}
+
 _lunalux_build_app_bundle() {
-    local STAGE="$1" built_bin="$2" ship_exe="$3" product_name="$4" bundle_id="$5" agent="$6"
+    local STAGE="$1" built_bin="$2" ship_exe="$3" product_name="$4" bundle_id="$5" agent="$6" icon_png="$7"
     local app_dir="$STAGE/${product_name}.app"
     local contents="$app_dir/Contents"
     mkdir -p "$contents/MacOS" "$contents/Resources"
@@ -114,6 +139,14 @@ _lunalux_build_app_bundle() {
         exit 1
     fi
     cp "$src" "$contents/MacOS/${ship_exe}"
+
+    local icon_key=""
+    if [ -n "$icon_png" ]; then
+        lunalux_build_icns "$icon_png" "$contents/Resources/AppIcon.icns"
+        icon_key="    <key>CFBundleIconFile</key>
+    <string>AppIcon</string>
+"
+    fi
 
     cat >"$contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
@@ -142,7 +175,7 @@ _lunalux_build_app_bundle() {
     <true/>
     <key>LSUIElement</key>
     <${agent}/>
-</dict>
+${icon_key}</dict>
 </plist>
 PLIST
 
