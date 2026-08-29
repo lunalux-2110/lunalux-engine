@@ -671,6 +671,7 @@ function renderStatus(status) {
     }
     channels.appendChild(card);
   }
+  updateDeviceNotes();
 }
 
 function renderCatalog(catalog) {
@@ -683,6 +684,16 @@ function renderCatalog(catalog) {
     card.innerHTML = `<h3>${escapeHtml(test.name)}</h3>
       <p class="q">${escapeHtml(test.question)}</p>
       <p>${escapeHtml(test.detail)}</p>`;
+    if (test.requires_device) {
+      // R-18: said up front, so an unconfigured operator learns this from
+      // the list rather than by pressing Run and watching it fail. Kept
+      // updated live by updateDeviceNotes(), since STATUS can change (a
+      // Settings save) after the catalog is drawn once.
+      const note = document.createElement('p');
+      note.className = 'facts advice device-note';
+      note.textContent = 'Needs a device control address, set in Settings.';
+      card.appendChild(note);
+    }
     if (test.steps && test.steps.length) {
       const steps = document.createElement('p');
       steps.className = 'facts advice';
@@ -769,6 +780,17 @@ function renderCatalog(catalog) {
     row.appendChild(start);
     card.appendChild(row);
     tests.appendChild(card);
+  }
+  updateDeviceNotes();
+}
+
+// Whether a device address is configured can change after the catalog is
+// drawn (a Settings save) without the list needing to be rebuilt — only the
+// device-requirement note on each card needs to reflect it, live.
+function updateDeviceNotes() {
+  const configured = !!(STATUS && STATUS.device_configured);
+  for (const note of document.querySelectorAll('.test .device-note')) {
+    note.style.display = configured ? 'none' : '';
   }
 }
 

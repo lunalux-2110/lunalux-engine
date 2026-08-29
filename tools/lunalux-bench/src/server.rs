@@ -456,6 +456,7 @@ fn status_json(status: &BenchStatus) -> Value {
             "address": status.interface_address,
         },
         "device_reachable": status.device_reachable,
+        "device_configured": status.device_configured,
         "ready_to_test": status.ready_to_test(),
         "headline": status.headline,
         "advice": status.advice,
@@ -486,6 +487,7 @@ fn catalog_json() -> Value {
             "max_seconds": test.max_duration.as_secs(),
             "picks_channel": test.picks_channel,
             "picks_format": test.picks_format,
+            "requires_device": test.requires_device,
             "watch": test.watch.as_str(),
             "formats": if test.picks_format {
                 let mut formats = vec![Requirement::WhateverIsPresent.label().to_string()];
@@ -704,12 +706,18 @@ mod tests {
     fn the_catalog_the_page_receives_lists_every_test_with_its_choices() {
         let catalog = catalog_json();
         let tests = catalog["tests"].as_array().unwrap();
-        assert_eq!(tests.len(), 6);
-        assert_eq!(tests[0]["id"], "format-loss");
-        assert_eq!(tests[0]["default_seconds"], 45);
-        assert_eq!(tests[0]["watch"], "never");
+        assert_eq!(tests.len(), 7);
+        // The loopback check leads the list (R-18): the one entry a fresh
+        // machine with no device configured can actually run.
+        assert_eq!(tests[0]["id"], "loopback");
+        assert_eq!(tests[0]["requires_device"], false);
+
+        let format_loss = tests.iter().find(|t| t["id"] == "format-loss").unwrap();
+        assert_eq!(format_loss["default_seconds"], 45);
+        assert_eq!(format_loss["watch"], "never");
+        assert_eq!(format_loss["requires_device"], true);
         // The guided-format choices, with "whatever is playing" first.
-        let formats = tests[0]["formats"].as_array().unwrap();
+        let formats = format_loss["formats"].as_array().unwrap();
         assert_eq!(formats[0], "whatever is playing");
         assert!(formats.iter().any(|f| f == "720p60"));
         // The sweep's steps are visible before it is started.
