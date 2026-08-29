@@ -122,6 +122,37 @@ pub struct App {
     demo_arrival_budget: demo::ArrivalBudget,
 }
 
+/// Whether `requested` actually asks to change `setting` from what
+/// `current` already has, as opposed to merely carrying forward a value the
+/// browser's always-resend-the-whole-form design included untouched. Used
+/// by [`App::save_settings`] so a blocking problem that was already true
+/// before this save started does not also refuse whatever the operator
+/// *did* change.
+///
+/// Every setting [`Config::problems`] can mark blocking is matched here
+/// explicitly; a setting name this does not recognise is treated as
+/// changed, so an unrecognised blocking problem still gets the old,
+/// unconditionally-safe all-or-nothing refusal rather than silently
+/// slipping through.
+fn setting_changed(setting: &str, requested: &Config, current: &Config) -> bool {
+    match setting {
+        "network.interface" => requested.network.interface != current.network.interface,
+        "send.first_group" => requested.send.groups.first_group != current.send.groups.first_group,
+        "send.group_count" => requested.send.groups.group_count != current.send.groups.group_count,
+        "send.port" => requested.send.groups.port != current.send.groups.port,
+        "send.ttl" => requested.send.ttl != current.send.ttl,
+        "receive.first_group" => {
+            requested.receive.groups.first_group != current.receive.groups.first_group
+        }
+        "receive.group_count" => {
+            requested.receive.groups.group_count != current.receive.groups.group_count
+        }
+        "receive.port" => requested.receive.groups.port != current.receive.groups.port,
+        "bench.results" => requested.bench.results != current.bench.results,
+        _ => true,
+    }
+}
+
 impl App {
     /// Starts the tool with an explicit configuration.
     ///
@@ -705,15 +736,23 @@ impl App {
     /// Applies new settings, writes them to the settings file, and says
     /// what happened in a sentence.
     ///
-    /// Three rules, and each exists because the alternative is a
-    /// mysterious failure later:
+    /// Four rules, and each exists because the alternative is a mysterious
+    /// failure later:
     ///
     /// - **Not while a test is running.** Changing the interface or the
     ///   device mid-run would leave a measurement of one machine filed as
     ///   evidence about another.
-    /// - **A blocking problem refuses the save**, naming what is wrong: a
-    ///   NIC that is not on this machine is a typo, and writing it down
-    ///   only moves the failure somewhere less legible.
+    /// - **A newly-requested blocking value refuses the save**, naming what
+    ///   is wrong: a NIC that is not on this machine is a typo, and writing
+    ///   it down only moves the failure somewhere less legible.
+    /// - **An already-broken value the operator did not touch does not
+    ///   refuse the rest of the save.** The page always resends the whole
+    ///   form, so a config carried over from another Mac (a stale interface
+    ///   name, say) would otherwise refuse every field on the page forever
+    ///   — including the interface field itself, the one place there is to
+    ///   fix it. Untouched-but-broken settings are left as they are, saved
+    ///   or not, and named again in the result so the problem stays
+    ///   visible rather than silently persisting.
     /// - **Everything else saves, and is said anyway.** A device that does
     ///   not answer may simply be switched off, and an operator setting a
     ///   bench up before plugging it in still needs somewhere to put its
@@ -748,11 +787,16 @@ impl App {
 
         let interfaces = lunalux_net::list_interfaces().unwrap_or_default();
         let problems = requested.problems(&interfaces);
-        let refusals: Vec<&str> = problems
-            .iter()
-            .filter(|p| p.blocking)
-            .map(|p| p.message.as_str())
-            .collect();
+        let current = self.settings.lock().unwrap().config.clone();
+        let mut refusals: Vec<&str> = Vec::new();
+        let mut carried_over: Vec<&str> = Vec::new();
+        for problem in problems.iter().filter(|p| p.blocking) {
+            if setting_changed(&problem.setting, &requested, &current) {
+                refusals.push(problem.message.as_str());
+            } else {
+                carried_over.push(problem.message.as_str());
+            }
+        }
         if !refusals.is_empty() {
             return Err(refusals.join(" "));
         }
@@ -792,9 +836,14 @@ impl App {
                 requested.bench.port
             ));
         }
-        for problem in problems.iter().filter(|p| !p.blocking) {
+        for said in carried_over.into_iter().chain(
+            problems
+                .iter()
+                .filter(|p| !p.blocking)
+                .map(|p| p.message.as_str()),
+        ) {
             message.push(' ');
-            message.push_str(&problem.message);
+            message.push_str(said);
         }
         Ok(message)
     }

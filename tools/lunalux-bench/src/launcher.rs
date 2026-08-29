@@ -19,17 +19,34 @@
 //! for it.
 
 use std::io::BufRead;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
 
 /// Which of this project's own binaries a launch is for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Binary {
-    /// `viewer-dev`, built from the `lunalux-viewer-dev` package.
+    /// `viewer-dev`, built from the `lunalux-viewer-dev` package. The
+    /// `.pkg` ships this as `LunaLux Viewer.app` in `/Applications`
+    /// (`scripts/package.sh`).
     Viewer,
-    /// `lunalux-pattern`, built from the package of the same name.
+    /// `lunalux-pattern`, built from the package of the same name. The
+    /// `.pkg` ships this as a plain executable in `/usr/local/bin`.
     Pattern,
+}
+
+/// Where the `.pkg` actually puts a binary, so [`ensure_binary`] knows what
+/// to look for and what to name in an error rather than assuming every
+/// shipped binary looks like `viewer-dev`'s app bundle.
+enum InstallShape {
+    /// A macOS `.app` bundle in `/Applications`, whose executable lives at
+    /// `<app_name>/Contents/MacOS/<exe_name>`.
+    AppBundle {
+        app_name: &'static str,
+        exe_name: &'static str,
+    },
+    /// A plain executable the `.pkg` drops in `/usr/local/bin`.
+    CliTool { exe_name: &'static str },
 }
 
 impl Binary {
@@ -40,7 +57,9 @@ impl Binary {
         }
     }
 
-    fn exe_name(self) -> &'static str {
+    /// The name `cargo build` gives it under `target/release` — a
+    /// developer's workspace layout, never an installed one.
+    fn dev_exe_name(self) -> &'static str {
         match self {
             Binary::Viewer => "viewer-dev",
             Binary::Pattern => "lunalux-pattern",
@@ -55,16 +74,122 @@ impl Binary {
         }
     }
 
+    fn install_shape(self) -> InstallShape {
+        match self {
+            Binary::Viewer => InstallShape::AppBundle {
+                app_name: "LunaLux Viewer.app",
+                exe_name: "lunalux-viewer-dev",
+            },
+            Binary::Pattern => InstallShape::CliTool {
+                exe_name: "lunalux-pattern",
+            },
+        }
+    }
+
     /// Where `cargo build --release -p <package>` puts it, relative to the
     /// workspace root the bench is started from — the same convention
-    /// `scripts/bench-run.sh` uses for `lunalux-probe`.
-    fn path(self) -> PathBuf {
+    /// `scripts/bench-run.sh` uses for `lunalux-probe`. Only meaningful
+    /// when a workspace is actually present; see [`is_workspace_root`].
+    fn dev_path(self) -> PathBuf {
         PathBuf::from(format!(
             "target/release/{}{}",
-            self.exe_name(),
+            self.dev_exe_name(),
             std::env::consts::EXE_SUFFIX
         ))
     }
+
+    /// Every place an *installed* copy could be, in the order to try them:
+    /// the standard `.pkg` destination first, then — for an app bundle
+    /// only — wherever Bench's own bundle actually is, derived from
+    /// `current_exe` rather than assumed, so a pair of apps moved together
+    /// out of `/Applications` still find each other.
+    fn install_candidates(self, current_exe: Option<&Path>) -> Vec<PathBuf> {
+        match self.install_shape() {
+            InstallShape::AppBundle { app_name, exe_name } => {
+                let mut candidates = vec![PathBuf::from("/Applications")
+                    .join(app_name)
+                    .join("Contents/MacOS")
+                    .join(exe_name)];
+                if let Some(dir) = current_exe.and_then(bundle_container_dir) {
+                    let beside = dir.join(app_name).join("Contents/MacOS").join(exe_name);
+                    if !candidates.contains(&beside) {
+                        candidates.push(beside);
+                    }
+                }
+                candidates
+            }
+            InstallShape::CliTool { exe_name } => {
+                vec![PathBuf::from("/usr/local/bin").join(exe_name)]
+            }
+        }
+    }
+
+    /// A sentence naming what should exist, for when nothing does — the
+    /// app or tool an operator can go install, never a `cargo` command
+    /// (R-19: "never invoke cargo from an installed app").
+    fn missing_message(self) -> String {
+        match self.install_shape() {
+            InstallShape::AppBundle { app_name, .. } => format!(
+                "Could not find {}: {app_name} is not installed in /Applications. Install \
+                 LunaLux from its .pkg, then try again.",
+                self.what()
+            ),
+            InstallShape::CliTool { exe_name } => format!(
+                "Could not find {}: {exe_name} is not installed in /usr/local/bin. Install \
+                 LunaLux from its .pkg, then try again.",
+                self.what()
+            ),
+        }
+    }
+}
+
+/// If `exe` looks like it sits inside a macOS `.app` bundle —
+/// `.../Something.app/Contents/MacOS/exe` — the directory that bundle
+/// itself lives in (`/Applications` for a normal install, or wherever an
+/// operator dragged the whole pair of apps). `None` for anything else, so
+/// a plain `cargo build` binary (no such structure around it) never gets a
+/// false hit here.
+fn bundle_container_dir(exe: &Path) -> Option<PathBuf> {
+    let macos_dir = exe.parent()?;
+    if macos_dir.file_name()? != "MacOS" {
+        return None;
+    }
+    let contents_dir = macos_dir.parent()?;
+    if contents_dir.file_name()? != "Contents" {
+        return None;
+    }
+    let app_dir = contents_dir.parent()?;
+    if app_dir.extension().and_then(|e| e.to_str()) != Some("app") {
+        return None;
+    }
+    Some(app_dir.parent()?.to_path_buf())
+}
+
+/// Whether `cargo_toml` (the contents of a `Cargo.toml`, if one was found
+/// where a binary would be built from) actually describes a workspace —
+/// the one condition under which shelling out to `cargo build` is ever
+/// appropriate. An installed app's working directory has no such file at
+/// all, which is exactly the case this must refuse.
+fn is_workspace_root(cargo_toml: Option<&str>) -> bool {
+    cargo_toml.is_some_and(|text| text.contains("[workspace]"))
+}
+
+/// Tries every place `binary` could already be — installed, then a
+/// developer's own build — without touching `cargo`. Pulled out of
+/// [`ensure_binary`] so a test can drive it against a fake bundle layout
+/// instead of the real filesystem.
+fn locate(
+    binary: Binary,
+    current_exe: Option<&Path>,
+    exists: &dyn Fn(&Path) -> bool,
+) -> Option<PathBuf> {
+    for candidate in binary.install_candidates(current_exe) {
+        if exists(&candidate) {
+            return Some(candidate);
+        }
+    }
+    let dev = binary.dev_path();
+    exists(&dev).then_some(dev)
 }
 
 /// Whether a launched process is still up.
@@ -163,19 +288,25 @@ fn stream_lines(reader: impl std::io::Read + Send + 'static, sink: LineSink) {
     });
 }
 
-/// Builds `binary` if it is not already there, streaming cargo's own build
-/// progress through `on_stderr` rather than leaving the operator looking at
-/// a dead button for however long the build takes (M4-04 brief: "with
-/// progress shown"). A concurrent build from another launch is not raced
-/// against here — cargo's own lock on `target/` serializes that.
+/// Finds `binary` — the installed app or tool the `.pkg` put down, or a
+/// developer's own build — and only builds it if neither exists *and* a
+/// real Cargo workspace is actually present. An installed app has no
+/// workspace, no source and no `cargo`, so trying to build there is not a
+/// fallback, it is the R-19 bug: this must find the real thing or say so
+/// in a sentence, never shell out to a tool that cannot exist.
 fn ensure_binary(
     binary: Binary,
     on_stderr: &(dyn Fn(String) + Send + Sync),
 ) -> Result<PathBuf, String> {
-    let path = binary.path();
-    if path.is_file() {
+    let current_exe = std::env::current_exe().ok();
+    if let Some(path) = locate(binary, current_exe.as_deref(), &|p| p.is_file()) {
         return Ok(path);
     }
+    if !is_workspace_root(std::fs::read_to_string("Cargo.toml").ok().as_deref()) {
+        return Err(binary.missing_message());
+    }
+
+    let path = binary.dev_path();
     on_stderr(format!(
         "{} has not been built yet — building it now (cargo build --release -p {}). This can \
          take a minute…",
@@ -249,15 +380,105 @@ mod tests {
     #[test]
     fn each_binary_names_its_own_package_and_executable() {
         assert_eq!(Binary::Viewer.package(), "lunalux-viewer-dev");
-        assert_eq!(Binary::Viewer.exe_name(), "viewer-dev");
+        assert_eq!(Binary::Viewer.dev_exe_name(), "viewer-dev");
         assert_eq!(Binary::Pattern.package(), "lunalux-pattern");
-        assert_eq!(Binary::Pattern.exe_name(), "lunalux-pattern");
+        assert_eq!(Binary::Pattern.dev_exe_name(), "lunalux-pattern");
     }
 
     #[test]
-    fn a_binarys_path_is_under_the_release_target_directory() {
-        let path = Binary::Pattern.path();
+    fn a_binarys_dev_path_is_under_the_release_target_directory() {
+        let path = Binary::Pattern.dev_path();
         assert!(path.starts_with("target/release"));
         assert!(path.ends_with(format!("lunalux-pattern{}", std::env::consts::EXE_SUFFIX)));
+    }
+
+    // --- resolution order (R-19: an installed app has no workspace, no
+    // source and no cargo — this must find the real thing without ever
+    // shelling out) -----------------------------------------------------
+
+    #[test]
+    fn the_viewer_is_found_at_its_standard_applications_location() {
+        let expected =
+            PathBuf::from("/Applications/LunaLux Viewer.app/Contents/MacOS/lunalux-viewer-dev");
+        let exists = |p: &Path| p == expected;
+        assert_eq!(locate(Binary::Viewer, None, &exists), Some(expected));
+    }
+
+    #[test]
+    fn the_pattern_sender_is_found_in_usr_local_bin() {
+        let expected = PathBuf::from("/usr/local/bin/lunalux-pattern");
+        let exists = |p: &Path| p == expected;
+        assert_eq!(locate(Binary::Pattern, None, &exists), Some(expected));
+    }
+
+    #[test]
+    fn the_viewer_is_found_beside_a_relocated_bench_bundle() {
+        // Bench.app was dragged, together with Viewer.app, out of
+        // /Applications to somewhere else — current_exe() is the only way
+        // to discover that, never a hardcoded absolute path.
+        let bench_exe =
+            PathBuf::from("/Volumes/External/LunaLux Bench.app/Contents/MacOS/lunalux-bench-app");
+        let expected =
+            PathBuf::from("/Volumes/External/LunaLux Viewer.app/Contents/MacOS/lunalux-viewer-dev");
+        let exists = |p: &Path| p == expected;
+        assert_eq!(
+            locate(Binary::Viewer, Some(&bench_exe), &exists),
+            Some(expected)
+        );
+    }
+
+    #[test]
+    fn a_bare_dev_binary_is_never_mistaken_for_a_bundle() {
+        // `cargo run`'s own output path has no Contents/MacOS around it —
+        // current_exe() must not invent a sibling app from it.
+        let exe = PathBuf::from("/Users/dev/lunalux-engine/target/release/lunalux-bench-app");
+        assert_eq!(bundle_container_dir(&exe), None);
+    }
+
+    #[test]
+    fn falls_back_to_a_developers_own_build_under_target_release() {
+        let exists = |p: &Path| p == Path::new("target/release/lunalux-pattern");
+        assert_eq!(
+            locate(Binary::Pattern, None, &exists),
+            Some(PathBuf::from("target/release/lunalux-pattern"))
+        );
+    }
+
+    #[test]
+    fn nothing_installed_and_no_dev_build_finds_nothing() {
+        assert_eq!(locate(Binary::Viewer, None, &|_| false), None);
+    }
+
+    #[test]
+    fn a_real_workspace_root_is_recognised() {
+        assert!(is_workspace_root(Some(
+            "[workspace]\nmembers = [\"crates/*\", \"tools/*\"]\n"
+        )));
+    }
+
+    #[test]
+    fn no_cargo_toml_at_all_is_not_a_workspace() {
+        // Exactly an installed app's working directory: no Cargo.toml to
+        // even read.
+        assert!(!is_workspace_root(None));
+    }
+
+    #[test]
+    fn a_lone_package_manifest_is_not_a_workspace() {
+        assert!(!is_workspace_root(Some(
+            "[package]\nname = \"lunalux-viewer-dev\"\n"
+        )));
+    }
+
+    #[test]
+    fn the_missing_message_names_the_app_to_install_not_a_cargo_command() {
+        let viewer = Binary::Viewer.missing_message();
+        assert!(viewer.contains("LunaLux Viewer.app"), "{viewer}");
+        assert!(!viewer.contains("cargo"), "{viewer}");
+
+        let pattern = Binary::Pattern.missing_message();
+        assert!(pattern.contains("lunalux-pattern"), "{pattern}");
+        assert!(pattern.contains("/usr/local/bin"), "{pattern}");
+        assert!(!pattern.contains("cargo"), "{pattern}");
     }
 }
