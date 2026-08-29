@@ -126,12 +126,21 @@ if [ -n "$was_running" ]; then
     sleep 1
 fi
 
-rm -rf "/Applications/LunaLux Bench.app" "/Applications/LunaLux Viewer.app" "/Applications/LunaLux Uninstall.app"
-rm -f /usr/local/bin/lunalux-probe /usr/local/bin/lunalux-pattern
-launchctl bootout system /Library/LaunchDaemons/org.lunalux.chmodbpf.plist 2>/dev/null
-rm -f /Library/LaunchDaemons/org.lunalux.chmodbpf.plist
-dscl . -delete /Groups/access_bpf 2>/dev/null
-pkgutil --forget org.lunalux.pkg 2>/dev/null
+# Silenced as a block, not command by command. This script's stdout IS the
+# operator's dialog, so anything a tool in here prints ends up quoted at
+# them: `pkgutil --forget` announces "Forgot package 'org.lunalux.pkg' on
+# '/'." on success, which duly appeared above the real result. Redirecting
+# the whole block means a command added here later cannot reintroduce that,
+# rather than relying on whoever adds it to remember.
+{
+    rm -rf "/Applications/LunaLux Bench.app" "/Applications/LunaLux Viewer.app" \
+        "/Applications/LunaLux Uninstall.app"
+    rm -f /usr/local/bin/lunalux-probe /usr/local/bin/lunalux-pattern
+    launchctl bootout system /Library/LaunchDaemons/org.lunalux.chmodbpf.plist
+    rm -f /Library/LaunchDaemons/org.lunalux.chmodbpf.plist
+    dscl . -delete /Groups/access_bpf
+    pkgutil --forget org.lunalux.pkg
+} >/dev/null 2>&1
 
 # Report what is actually true rather than asserting success. Anything
 # listed here is a bug in this script, and the operator should see it
