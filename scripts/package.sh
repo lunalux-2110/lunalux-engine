@@ -101,13 +101,64 @@ PLIST
 #!/bin/bash
 # Removes exactly what LunaLux-<version>.pkg's payload and postinstall
 # put in place (scripts/package.sh). Run as root, via the launcher below.
+# Prints a human-readable result on stdout, which the launcher shows in a
+# dialog — so what it reports is what it actually managed to do.
 set -u
+
+# Stop anything still running FIRST. Deleting a running binary on macOS
+# does not stop it: the process holds the inode and keeps going. Bench is
+# a menu-bar agent serving a local web page, so without this an uninstall
+# leaves 127.0.0.1 still answering, the port still held, and capture
+# possibly still live — while the dialog claims everything is gone.
+LUNALUX_EXES=(lunalux-bench-app lunalux-viewer-dev lunalux-bench lunalux-probe lunalux-pattern)
+was_running=""
+for exe in "${LUNALUX_EXES[@]}"; do
+    if pkill -x "$exe" 2>/dev/null; then
+        was_running="yes"
+    fi
+done
+if [ -n "$was_running" ]; then
+    # Give them a moment to exit on their own before insisting.
+    sleep 2
+    for exe in "${LUNALUX_EXES[@]}"; do
+        pkill -9 -x "$exe" 2>/dev/null || true
+    done
+    sleep 1
+fi
+
 rm -rf "/Applications/LunaLux Bench.app" "/Applications/LunaLux Viewer.app" "/Applications/LunaLux Uninstall.app"
 rm -f /usr/local/bin/lunalux-probe /usr/local/bin/lunalux-pattern
 launchctl bootout system /Library/LaunchDaemons/org.lunalux.chmodbpf.plist 2>/dev/null
 rm -f /Library/LaunchDaemons/org.lunalux.chmodbpf.plist
 dscl . -delete /Groups/access_bpf 2>/dev/null
 pkgutil --forget org.lunalux.pkg 2>/dev/null
+
+# Report what is actually true rather than asserting success. Anything
+# listed here is a bug in this script, and the operator should see it
+# instead of a dialog that says "fully removed" over the top of it.
+#
+# Kept to ONE line with no double quotes: the launcher interpolates this
+# into an `osascript -e "display dialog \"...\""`, and an AppleScript
+# string literal can hold neither a raw newline nor an unescaped quote.
+add_leftover() { leftovers="${leftovers:+$leftovers; }$1"; }
+leftovers=""
+for path in "/Applications/LunaLux Bench.app" "/Applications/LunaLux Viewer.app" \
+            /usr/local/bin/lunalux-probe /usr/local/bin/lunalux-pattern \
+            /Library/LaunchDaemons/org.lunalux.chmodbpf.plist; do
+    [ -e "$path" ] && add_leftover "$path"
+done
+for exe in "${LUNALUX_EXES[@]}"; do
+    pgrep -x "$exe" >/dev/null 2>&1 && add_leftover "$exe (still running)"
+done
+if dscl . -read /Groups/access_bpf >/dev/null 2>&1; then
+    add_leftover "the access_bpf group"
+fi
+
+if [ -n "$leftovers" ]; then
+    printf 'LunaLux was mostly removed, but this is still here: %s' "$leftovers"
+else
+    printf 'LunaLux has been fully removed.'
+fi
 exit 0
 HELPER
     chmod +x "$contents/Resources/do-uninstall.sh"
@@ -122,8 +173,13 @@ HELPER
 set -u
 HELPER="$(cd "$(dirname "$0")/../Resources" && pwd)/do-uninstall.sh"
 
-if osascript -e "do shell script \"/bin/bash '$HELPER'\" with administrator privileges with prompt \"LunaLux Uninstall needs your password to remove the apps, tools, capture-permission group, and LaunchDaemon it installed.\""; then
-    osascript -e 'display dialog "LunaLux has been fully removed." with title "LunaLux Uninstall" buttons {"OK"} default button 1'
+# `do shell script` hands back the helper's stdout, and the helper reports
+# what it actually achieved rather than assuming. Show that, so a partial
+# uninstall never hides behind a dialog claiming success.
+PROMPT="LunaLux Uninstall needs your password. It will quit LunaLux if it is running, then remove the apps, tools, capture-permission group, and LaunchDaemon it installed."
+if RESULT="$(osascript -e "do shell script \"/bin/bash '$HELPER'\" with administrator privileges with prompt \"$PROMPT\"")"; then
+    [ -n "$RESULT" ] || RESULT="LunaLux has been removed."
+    osascript -e "display dialog \"$RESULT\" with title \"LunaLux Uninstall\" buttons {\"OK\"} default button 1"
 else
     osascript -e 'display dialog "Uninstall was cancelled." with title "LunaLux Uninstall" buttons {"OK"} default button 1'
 fi
