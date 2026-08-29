@@ -165,7 +165,13 @@ impl App {
         demo_arrival_budget: demo::ArrivalBudget,
     ) -> Arc<Self> {
         let settings = Settings::from_config(config);
-        let status = status::poll(&settings.device, &interface_of(&settings.config), false);
+        let status = status::poll(
+            &settings.device,
+            &interface_of(&settings.config),
+            false,
+            settings.config.send_destination(None),
+            settings.config.receive_destination(None, None),
+        );
         Arc::new(Self {
             settings: Mutex::new(settings),
             config_path,
@@ -221,11 +227,22 @@ impl App {
     /// bench is measuring or showing on screen.
     pub fn refresh_status(&self) {
         let sample_arrival = !self.receiving.is_active();
-        let (device, interface) = {
+        let (device, interface, send_destination, receive_source) = {
             let settings = self.settings.lock().unwrap();
-            (settings.device.clone(), interface_of(&settings.config))
+            (
+                settings.device.clone(),
+                interface_of(&settings.config),
+                settings.config.send_destination(None),
+                settings.config.receive_destination(None, None),
+            )
         };
-        let fresh = status::poll(&device, &interface, sample_arrival);
+        let fresh = status::poll(
+            &device,
+            &interface,
+            sample_arrival,
+            send_destination,
+            receive_source,
+        );
         *self.status.lock().unwrap() = fresh;
     }
 

@@ -27,12 +27,12 @@ struct Cli {
     #[arg(long, value_name = "PATH")]
     config: Option<PathBuf>,
 
-    /// Address of the video device's control interface. Overrides the
-    /// settings file for this run.
+    /// Control address (NMOS IS-04/IS-05) of a video device to drive.
+    /// Optional — overrides the settings file for this run.
     #[arg(long)]
     device: Option<String>,
 
-    /// Port the video device serves its control interface on.
+    /// Port the device's control address answers on.
     #[arg(long)]
     device_port: Option<u16>,
 
