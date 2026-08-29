@@ -167,12 +167,17 @@ pub fn poll<T: HttpTransport>(
             "No device control address is set — sending, receiving, and loopback all still \
              work."
                 .to_string();
+        // Deliberately does not lead with a command to type. R2 says the
+        // operator path is double-clickable, and the Bench page is the
+        // operator surface — printing terminal invocations here would
+        // teach the habit the requirement exists to remove. The tools are
+        // named as the interim they are, not as the way to use LunaLux.
         status.advice = Some(format!(
-            "Send a pattern with lunalux-pattern to {send_destination} (your configured send \
-             group), and receive it with lunalux-viewer-dev --addr {} --port {} — or \
-             lunalux-viewer-dev --synthetic for a loopback picture with nothing on the wire at \
-             all. Set a control address below only to have LunaLux drive a converter's \
-             channels for you.",
+            "This machine sends on {send_destination} and listens on {}:{}. \
+             A control address is only for driving a converter's channels for you. \
+             Running a test from this page still needs one — until that changes, the \
+             lunalux-pattern and lunalux-viewer-dev command-line tools can send and \
+             view a stream without any hardware.",
             receive_source.ip(),
             receive_source.port()
         ));
@@ -532,10 +537,20 @@ mod tests {
             status.headline
         );
         let advice = status.advice.expect("a no-device poll explains itself");
-        assert!(advice.contains("lunalux-pattern"), "{advice}");
-        assert!(advice.contains("--synthetic"), "{advice}");
+        // Names both configured groups — the addresses that actually carry
+        // video — so the operator learns what this machine is set up to do
+        // rather than what it lacks.
         assert!(advice.contains(&send.to_string()), "{advice}");
+        assert!(advice.contains(&receive.ip().to_string()), "{advice}");
         assert!(!advice.to_lowercase().contains("video device"), "{advice}");
+        // Deliberately *not* asserting a command line. An earlier version
+        // of this test required the string "--synthetic", which pinned the
+        // page to teaching terminal flags — the habit R2 exists to remove.
+        // Naming the tools is allowed; requiring an invocation is not.
+        assert!(
+            !advice.contains("--addr") && !advice.contains("--port"),
+            "the operator surface should not be handing out command lines: {advice}"
+        );
     }
 
     #[test]
