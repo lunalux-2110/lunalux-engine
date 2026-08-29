@@ -16,6 +16,7 @@ use lunalux_net::find_interface;
 use lunalux_nmos::{HttpTransport, NmosClient};
 
 use crate::arrival;
+use crate::catalog;
 
 /// How long to listen when checking a channel for arriving video.
 ///
@@ -97,6 +98,11 @@ pub struct BenchStatus {
     /// cable is out or the interface does not exist.
     pub interface_address: Option<String>,
     pub device_reachable: bool,
+    /// Is a device control address set at all? False on a fresh install:
+    /// the Tests list uses this to say, up front, which entries a device-
+    /// free machine can actually run (R-18), rather than letting the
+    /// operator find out by pressing Run.
+    pub device_configured: bool,
     pub channels: Vec<ChannelStatus>,
     /// The one line at the top of the page.
     pub headline: String,
@@ -139,13 +145,16 @@ pub fn poll<T: HttpTransport>(
 ) -> BenchStatus {
     let interface = find_interface(interface_name).ok().flatten();
     let interface_address = interface.as_ref().and_then(|i| i.primary_ipv4());
+    let endpoint = device.endpoint();
+    let device_configured = names_a_device(&endpoint);
 
     let mut status = BenchStatus {
         checked_at_unix_ms: crate::clock::unix_ms(),
-        endpoint: device.endpoint(),
+        endpoint,
         interface_name: interface_name.to_string(),
         interface_address: interface_address.map(|a| a.to_string()),
         device_reachable: false,
+        device_configured,
         channels: Vec::new(),
         headline: String::new(),
         advice: None,
@@ -162,22 +171,23 @@ pub fn poll<T: HttpTransport>(
     // send, receive, or loop a stream back to yourself, so a machine with
     // none set is told what it can do right now rather than what is
     // missing (R-17).
-    if !names_a_device(&status.endpoint) {
+    if !status.device_configured {
         status.headline =
             "No device control address is set — sending, receiving, and loopback all still \
              work."
                 .to_string();
-        // Deliberately does not lead with a command to type. R2 says the
-        // operator path is double-clickable, and the Bench page is the
-        // operator surface — printing terminal invocations here would
-        // teach the habit the requirement exists to remove. The tools are
-        // named as the interim they are, not as the way to use LunaLux.
+        // R-18: this used to name lunalux-pattern/lunalux-viewer-dev as the
+        // interim way to prove that — the honest answer at the time, since
+        // the Bench page itself had no device-free path through its own
+        // Test list. Now it does, so the advice points at the click instead
+        // of the command line: R2 says the operator path is double-
+        // clickable, and printing terminal invocations here would teach the
+        // habit that requirement exists to remove.
+        let test_name = catalog::find("loopback").map_or("the loopback test", |t| t.name);
         status.advice = Some(format!(
-            "This machine sends on {send_destination} and listens on {}:{}. \
-             A control address is only for driving a converter's channels for you. \
-             Running a test from this page still needs one — until that changes, the \
-             lunalux-pattern and lunalux-viewer-dev command-line tools can send and \
-             view a stream without any hardware.",
+            "This machine sends on {send_destination} and listens on {}:{}. A control address \
+             is only for driving a converter's channels for you — click \"{test_name}\" in the \
+             Tests list below to send and receive a stream on this Mac alone.",
             receive_source.ip(),
             receive_source.port()
         ));
@@ -424,6 +434,7 @@ mod tests {
             interface_name: "en5".into(),
             interface_address: Some("10.0.0.100".into()),
             device_reachable: true,
+            device_configured: true,
             channels,
             headline: String::new(),
             advice: None,
@@ -526,6 +537,7 @@ mod tests {
         let receive = SocketAddrV4::new(Ipv4Addr::new(239, 21, 10, 2), 5004);
         let status = poll(&device, "en5", false, send, receive);
 
+        assert!(!status.device_configured);
         assert!(
             !status.headline.to_lowercase().contains("video device"),
             "{}",
@@ -551,6 +563,12 @@ mod tests {
             !advice.contains("--addr") && !advice.contains("--port"),
             "the operator surface should not be handing out command lines: {advice}"
         );
+        // R-18: the interim "use the CLI tools" wording is gone. The advice
+        // now points at the catalog entry that needs no device instead.
+        assert!(!advice.contains("lunalux-pattern"), "{advice}");
+        assert!(!advice.contains("lunalux-viewer-dev"), "{advice}");
+        assert!(advice.contains("Loopback check"), "{advice}");
+        assert!(advice.to_lowercase().contains("click"), "{advice}");
     }
 
     #[test]

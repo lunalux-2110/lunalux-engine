@@ -20,6 +20,10 @@ pub enum Shape {
     /// Prepare kernel-setting changes for the operator to apply, measuring
     /// between each. Never applies anything itself.
     SysctlSweep,
+    /// Sends its own test pattern and receives it back on this machine —
+    /// the R-18 test that needs no converter: the run engine starts
+    /// `lunalux-pattern` itself instead of asking a device for a channel.
+    Loopback,
 }
 
 /// A geometry a test insists on before it will measure.
@@ -159,6 +163,11 @@ pub struct TestDefinition {
     /// Named duration choices offered instead of a free-typed number of
     /// seconds. Empty for every test except the soak.
     pub duration_presets: &'static [DurationPreset],
+    /// Does this test need a video device at all? R-18: everything except
+    /// the loopback check asks a device for a channel, so the list can say
+    /// so up front rather than letting an unconfigured operator find out by
+    /// pressing Run and watching it fail.
+    pub requires_device: bool,
 }
 
 impl TestDefinition {
@@ -184,7 +193,26 @@ const STANDARD_MAX_DURATION: Duration = Duration::from_secs(600);
 
 /// The table itself. A `static` rather than a value built on each call:
 /// the run engine holds a `&'static TestDefinition` for the life of a run.
-static CATALOG: [TestDefinition; 6] = [
+static CATALOG: [TestDefinition; 7] = [
+    TestDefinition {
+        id: "loopback",
+        name: "Loopback check",
+        question: "Can this Mac send and receive its own video, with nothing else plugged in?",
+        detail: "Generates a test pattern on this Mac, sends it out over the network this \
+                     machine is configured to use, opens a window showing it, and counts every \
+                     packet for 45 seconds — the same measurement every other test makes, with \
+                     no converter and no cables involved.",
+        shape: Shape::Loopback,
+        requirement: Requirement::WhateverIsPresent,
+        default_duration: Duration::from_secs(45),
+        max_duration: STANDARD_MAX_DURATION,
+        picks_channel: false,
+        picks_format: false,
+        watch: WatchPolicy::Always,
+        sweep: &[],
+        duration_presets: &[],
+        requires_device: false,
+    },
     TestDefinition {
         id: "format-loss",
         name: "Format loss check",
@@ -202,6 +230,7 @@ static CATALOG: [TestDefinition; 6] = [
         watch: WatchPolicy::Never,
         sweep: &[],
         duration_presets: &[],
+        requires_device: true,
     },
     TestDefinition {
         id: "multi-stream",
@@ -218,6 +247,7 @@ static CATALOG: [TestDefinition; 6] = [
         watch: WatchPolicy::Never,
         sweep: &[],
         duration_presets: &[],
+        requires_device: true,
     },
     TestDefinition {
         id: "latency",
@@ -234,6 +264,7 @@ static CATALOG: [TestDefinition; 6] = [
         watch: WatchPolicy::Never,
         sweep: &[],
         duration_presets: &[],
+        requires_device: true,
     },
     TestDefinition {
         id: "sysctl-sweep",
@@ -268,6 +299,7 @@ static CATALOG: [TestDefinition; 6] = [
             },
         ],
         duration_presets: &[],
+        requires_device: true,
     },
     TestDefinition {
         id: "visual-check",
@@ -285,6 +317,7 @@ static CATALOG: [TestDefinition; 6] = [
         watch: WatchPolicy::Always,
         sweep: &[],
         duration_presets: &[],
+        requires_device: true,
     },
     TestDefinition {
         id: "soak",
@@ -318,6 +351,7 @@ static CATALOG: [TestDefinition; 6] = [
                 seconds: 24 * 3600,
             },
         ],
+        requires_device: true,
     },
 ];
 
@@ -336,6 +370,7 @@ mod tests {
         assert_eq!(
             ids,
             [
+                "loopback",
                 "format-loss",
                 "multi-stream",
                 "latency",
@@ -413,14 +448,25 @@ mod tests {
     }
 
     #[test]
-    fn only_the_visual_check_always_opens_a_window() {
+    fn only_the_visual_check_and_loopback_always_open_a_window() {
         for test in catalog() {
             let expected = match test.id {
-                "visual-check" => WatchPolicy::Always,
+                "visual-check" | "loopback" => WatchPolicy::Always,
                 "soak" => WatchPolicy::Optional,
                 _ => WatchPolicy::Never,
             };
             assert_eq!(test.watch, expected, "{}", test.id);
+        }
+    }
+
+    #[test]
+    fn only_the_loopback_check_needs_no_device() {
+        // R-18: every other test asks a device for a channel; the loopback
+        // check is the one entry a fresh machine with no `device.address`
+        // can actually run.
+        for test in catalog() {
+            let expected = test.id != "loopback";
+            assert_eq!(test.requires_device, expected, "{}", test.id);
         }
     }
 

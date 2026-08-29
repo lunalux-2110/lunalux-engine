@@ -17,7 +17,8 @@
 //! 4. **Explain and record** — verdict in words, layered counters, and a
 //!    folder of evidence that outlives the browser tab.
 
-use std::net::Ipv4Addr;
+use std::net::{Ipv4Addr, SocketAddrV4};
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -28,7 +29,8 @@ use serde_json::{json, Value};
 use crate::arrival;
 use crate::catalog::{Requirement, Shape, TestDefinition, WatchPolicy};
 use crate::counters::{self, CounterDelta, SystemCounters};
-use crate::launcher::{LaunchedProcess, ProcessLauncher, ProcessState};
+use crate::demo::ArrivalBudget;
+use crate::launcher::{self, Binary, LaunchedProcess, ProcessLauncher, ProcessState};
 use crate::measure::{self, MeasurePlan, Measurement, StreamPlan, Tick};
 use crate::receiving::Receiving;
 use crate::results::{ResultsStore, RunFolder};
@@ -232,6 +234,18 @@ pub struct RunContext {
     /// for one — the same launcher a standalone Watch (and a Demo sender)
     /// uses.
     pub launcher: Arc<dyn ProcessLauncher>,
+    /// Where the loopback check sends its own generated signal: this
+    /// machine's first configured send group, the same address the
+    /// no-device status advice names (`status::poll`). Every other shape
+    /// ignores this — it exists so `Shape::Loopback` has somewhere to send
+    /// to without asking a device for one.
+    pub send_destination: SocketAddrV4,
+    /// How patient the loopback check's wait for its own sender to reach
+    /// the wire is. Production's own budget unless overridden — the seam a
+    /// smoke test uses so a fake launcher's already-there traffic does not
+    /// cost real seconds of waiting (R-09, the same reason `DemoContext`
+    /// carries one).
+    pub loopback_arrival_budget: ArrivalBudget,
 }
 
 /// Starts a run on its own thread and hands back its handle.
@@ -360,14 +374,35 @@ fn execute(
             Ok(())
         }
         Shape::SysctlSweep => sweep(context, handle, test, request, requirement),
+        Shape::Loopback => {
+            let (prepared, sender) = prepare_loopback(context, handle)?;
+            // Kept alive for the whole measurement, on every exit path:
+            // this shape is the only one that owns the sender it measures,
+            // so nothing else stops it once the run is done, fails, or is
+            // stopped by the operator.
+            let _sender_guard = SenderGuard(Some(sender));
+            let duration = test.duration(request.seconds);
+            measure_and_record(
+                context,
+                handle,
+                test,
+                std::slice::from_ref(&prepared),
+                duration,
+                &json!({}),
+                open_viewer,
+            )?;
+            Ok(())
+        }
     }
 }
 
-/// A channel, ready to measure: the device is sending it, the format has
-/// been verified, and video is arriving here.
+/// A channel, ready to measure: something is sending it, the format has
+/// been verified, and video is arriving here. `channel` is the device's
+/// name for a device-backed test, or [`LOOPBACK_CHANNEL`] for the one shape
+/// that has no device.
 #[derive(Clone)]
 struct Prepared {
-    sender: Sender,
+    channel: String,
     format: StreamFormat,
 }
 
@@ -422,7 +457,10 @@ fn prepare(
     handle.log(format!("{channel} is sending {}.", format.label()));
 
     await_arrival(context, handle, channel, &format)?;
-    Ok(Prepared { sender, format })
+    Ok(Prepared {
+        channel: channel.to_string(),
+        format,
+    })
 }
 
 /// Reads the channel's format, and — when the test needs a particular one —
@@ -575,6 +613,234 @@ fn await_arrival(
     }
 }
 
+/// The name a loopback run's own generated stream is shown under — there is
+/// no device channel to name, so this stands in the same slot
+/// [`Prepared::channel`] fills for every other shape.
+const LOOPBACK_CHANNEL: &str = "This Mac";
+
+/// Starts this machine's own `lunalux-pattern` sender and waits until its
+/// signal is really on the wire — the loopback check's `prepare`, with a
+/// process to start instead of a device to ask.
+///
+/// Hands back the running sender alongside the `Prepared` stream: unlike
+/// every other shape, this one owns the thing it measures, so the caller
+/// must keep it alive (a [`SenderGuard`]) for exactly as long as the
+/// measurement that follows.
+fn prepare_loopback(
+    context: &RunContext,
+    handle: &Arc<RunHandle>,
+) -> Step<(Prepared, Box<dyn LaunchedProcess>)> {
+    check_stop(handle)?;
+    handle.update(|state| {
+        state.phase = Phase::Preparing;
+        state.channels = vec![LOOPBACK_CHANNEL.to_string()];
+        state.message = "Starting a test signal on this Mac…".to_string();
+    });
+
+    let destination = context.send_destination;
+    let sdp_path = std::env::temp_dir().join(format!(
+        "lunalux-bench-loopback-{}-{}.sdp",
+        std::process::id(),
+        crate::clock::unix_ms()
+    ));
+    let mut process = context
+        .launcher
+        .spawn(
+            Binary::Pattern,
+            &loopback_pattern_args(destination, &sdp_path, &context.interface),
+            launcher::ignore(),
+            launcher::ignore(),
+        )
+        .map_err(|message| {
+            Halt::failed(
+                message,
+                "Install LunaLux from its .pkg, then try again, or run `cargo build --release -p \
+                 lunalux-pattern` by hand to see why.",
+            )
+        })?;
+    handle.log("Started a test signal on this Mac — no device needed.".to_string());
+
+    if let Err(halt) = await_test_signal(context, handle, destination, process.as_mut()) {
+        process.kill();
+        return Err(halt);
+    }
+
+    let sdp_text = match std::fs::read_to_string(&sdp_path) {
+        Ok(text) => text,
+        Err(e) => {
+            process.kill();
+            return Err(Halt::Failed {
+                message: "The test signal did not leave a stream description behind.".to_string(),
+                advice: Some(
+                    "Try the test again; if it keeps happening, run `lunalux-pattern` by hand to \
+                     see what it writes."
+                        .to_string(),
+                ),
+                detail: Some(e.to_string()),
+            });
+        }
+    };
+    let _ = std::fs::remove_file(&sdp_path);
+
+    let parsed = match lunalux_sdp::parse(&sdp_text) {
+        Ok(parsed) => parsed,
+        Err(e) => {
+            process.kill();
+            return Err(Halt::Failed {
+                message: "The test signal's own stream description could not be read.".to_string(),
+                advice: Some(
+                    "Report this — it is a fault in what lunalux-pattern wrote, not something \
+                     you did."
+                        .to_string(),
+                ),
+                detail: Some(e.to_string()),
+            });
+        }
+    };
+    let Some(format) = StreamFormat::from_sdp(&sdp_text, &parsed.description) else {
+        process.kill();
+        return Err(Halt::failed(
+            "The test signal's stream description has no video in it.",
+            "Report this — it is a fault in what lunalux-pattern wrote, not something you did.",
+        ));
+    };
+    handle.update(|state| state.format = Some(format.label()));
+    handle.log(format!(
+        "Sending and receiving {} on this Mac.",
+        format.label()
+    ));
+
+    Ok((
+        Prepared {
+            channel: LOOPBACK_CHANNEL.to_string(),
+            format,
+        },
+        process,
+    ))
+}
+
+/// Waits until the loopback check's own sender is actually arriving here.
+///
+/// `arrival::sample` is a plain joined socket, not the BPF tap the
+/// measurement itself may end up using — so this depends on
+/// `loopback_pattern_args`'s `--multicast-loop` the same way `status.rs`'s
+/// poll depends on a real, separate sender: without it, a socket on this
+/// host never sees a multicast datagram this same host sent (off by default
+/// in `lunalux-net`, deliberately, for every other sender this project has).
+fn await_test_signal(
+    context: &RunContext,
+    handle: &Arc<RunHandle>,
+    destination: SocketAddrV4,
+    process: &mut dyn LaunchedProcess,
+) -> Step<()> {
+    handle.update(|state| {
+        state.message = format!("Checking that the test signal is arriving on {destination}…");
+    });
+    let Some(local) = context.interface_address else {
+        return Err(Halt::failed(
+            format!(
+                "This machine has no network address on {}.",
+                context.interface
+            ),
+            "Plug the bench network cable in, or choose the interface the video is on in \
+             Settings.",
+        ));
+    };
+
+    for _ in 0..context.loopback_arrival_budget.attempts {
+        check_stop(handle)?;
+        if let ProcessState::Exited { code } = process.poll() {
+            return Err(Halt::failed(
+                format!(
+                    "The test signal stopped on its own before it arrived ({}).",
+                    exit_description(code)
+                ),
+                "Try the test again; if it keeps happening, run `lunalux-pattern` by hand to see \
+                 what it says.",
+            ));
+        }
+        match arrival::sample(
+            *destination.ip(),
+            destination.port(),
+            local,
+            context.loopback_arrival_budget.sample,
+        ) {
+            Ok(sample) if sample.is_arriving() => {
+                handle.log(format!(
+                    "The test signal is arriving ({} packets a second while sampling).",
+                    sample.packets_per_second
+                ));
+                return Ok(());
+            }
+            Ok(_) => {}
+            Err(detail) => {
+                return Err(Halt::Failed {
+                    message: "This machine could not listen for its own test signal.".to_string(),
+                    advice: Some(
+                        "Check that nothing else is already using that port, and that the bench \
+                         interface is the right one."
+                            .to_string(),
+                    ),
+                    detail: Some(detail),
+                });
+            }
+        }
+    }
+    Err(Halt::failed(
+        format!("No test signal ever arrived on {destination}."),
+        "This usually means the configured network interface and multicast groups do not \
+         actually agree with each other — check them in Settings.",
+    ))
+}
+
+/// `lunalux-pattern`'s command-line spelling for the loopback check: a
+/// moving pattern (so the window this test opens is obviously live), at a
+/// size this bench has always run clean at (research/04), and
+/// `--multicast-loop` so this host can see its own transmission — off by
+/// default for every other sender this project runs, because a receiver
+/// that quietly picked up its own sender's packets used to be a source of
+/// confusing measurements (`lunalux-net`'s `TxSocketConfig::multicast_loop`
+/// docs). No `--duration`: [`SenderGuard`] stops this sender once the
+/// measurement it exists for is done, not a timer of its own.
+fn loopback_pattern_args(destination: SocketAddrV4, sdp_path: &Path, iface: &str) -> Vec<String> {
+    vec![
+        "bars".to_string(),
+        "--size".to_string(),
+        "1280x720".to_string(),
+        "--rate".to_string(),
+        "60".to_string(),
+        "--dest".to_string(),
+        destination.to_string(),
+        "--sdp-out".to_string(),
+        sdp_path.display().to_string(),
+        "--iface".to_string(),
+        iface.to_string(),
+        "--moving".to_string(),
+        "--multicast-loop".to_string(),
+    ]
+}
+
+/// Kills the loopback check's own sender on every exit path — a clean
+/// finish, a failure, or the operator pressing Stop. The same RAII shape
+/// [`ViewerGuard`] uses, for the process this shape spawns instead of the
+/// device it does not have.
+struct SenderGuard(Option<Box<dyn LaunchedProcess>>);
+
+impl Drop for SenderGuard {
+    fn drop(&mut self) {
+        if let Some(mut process) = self.0.take() {
+            process.kill();
+        }
+    }
+}
+
+fn exit_description(code: Option<i32>) -> String {
+    match code {
+        Some(code) => format!("exit code {code}"),
+        None => "no exit code".to_string(),
+    }
+}
+
 /// The measurement, its evidence folder, and its verdict.
 #[allow(clippy::too_many_arguments)]
 fn measure_and_record(
@@ -634,7 +900,7 @@ fn measure_and_record(
         streams: prepared
             .iter()
             .map(|p| StreamPlan {
-                channel: p.sender.display_name().to_string(),
+                channel: p.channel.clone(),
                 sdp: p.format.sdp.clone(),
             })
             .collect(),
@@ -752,7 +1018,7 @@ fn measure_and_record(
 /// The spelling itself lives in `watch.rs`, alongside the launcher, so a
 /// run and a standalone watch cannot disagree about it either.
 fn stream_sdp_filename(stream: &Prepared) -> String {
-    crate::watch::stream_sdp_filename(stream.sender.display_name())
+    crate::watch::stream_sdp_filename(&stream.channel)
 }
 
 /// Opens a viewer window on the run's streams, pointed at the SDPs
@@ -794,7 +1060,7 @@ fn open_run_viewer(
                 "Opened a viewer window for {}.",
                 prepared
                     .iter()
-                    .map(|stream| stream.sender.display_name())
+                    .map(|stream| stream.channel.as_str())
                     .collect::<Vec<_>>()
                     .join(", ")
             ));
@@ -1088,7 +1354,7 @@ fn write_manifest(
         "schema": crate::results::MANIFEST_SCHEMA,
         "id": folder.id,
         "test": { "id": test.id, "name": test.name, "question": test.question },
-        "channels": prepared.iter().map(|p| p.sender.display_name().to_string()).collect::<Vec<_>>(),
+        "channels": prepared.iter().map(|p| p.channel.clone()).collect::<Vec<_>>(),
         "format": prepared.first().map(|p| p.format.label()),
         "expected_packet_rate": prepared.first().map(|p| p.format.expected_packet_rate()),
         "started": crate::clock::iso8601(),

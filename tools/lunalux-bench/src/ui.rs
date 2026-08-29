@@ -111,4 +111,15 @@ mod tests {
         assert!(PAGE.contains("LunaLux Bench is not running"));
         assert!(PAGE.contains("function heartbeat()"));
     }
+
+    /// R-18: a test that asks a device for a channel says so in the list,
+    /// rather than only failing when it is clicked — and that note tracks
+    /// live status rather than being drawn once and left stale.
+    #[test]
+    fn a_test_that_needs_a_device_says_so_in_the_list() {
+        assert!(PAGE.contains("device-note"));
+        assert!(PAGE.contains("test.requires_device"));
+        assert!(PAGE.contains("function updateDeviceNotes()"));
+        assert!(PAGE.contains("device_configured"));
+    }
 }

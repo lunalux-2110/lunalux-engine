@@ -120,6 +120,10 @@ pub struct App {
     /// `tests/demo_smoke.rs` uses so a fake launcher's already-there
     /// traffic doesn't cost real seconds of waiting (R-09).
     demo_arrival_budget: demo::ArrivalBudget,
+    /// How patient the loopback check's wait for its own sender to reach
+    /// the wire is. The same seam as `demo_arrival_budget`, for the same
+    /// reason (R-09), for the one catalog test that starts its own sender.
+    loopback_arrival_budget: demo::ArrivalBudget,
 }
 
 /// Whether `requested` actually asks to change `setting` from what
@@ -188,12 +192,37 @@ impl App {
     /// explicitly too — the seam `tests/demo_smoke.rs` uses so a fake
     /// launcher's simulated traffic doesn't cost the real
     /// `ArrivalBudget::production` seconds a `cargo build`'s process
-    /// startup needs (R-09).
+    /// startup needs (R-09). The loopback check's own wait keeps
+    /// production's budget; see
+    /// [`App::new_with_launcher_and_arrival_budgets`] for the seam that
+    /// overrides it too.
     pub fn new_with_launcher_and_demo_arrival_budget(
         config: Config,
         config_path: PathBuf,
         launcher: Arc<dyn ProcessLauncher>,
         demo_arrival_budget: demo::ArrivalBudget,
+    ) -> Arc<Self> {
+        Self::new_with_launcher_and_arrival_budgets(
+            config,
+            config_path,
+            launcher,
+            demo_arrival_budget,
+            demo::ArrivalBudget::default(),
+        )
+    }
+
+    /// [`App::new_with_launcher`] with both a Demo sender's and the
+    /// loopback check's arrival waits named explicitly — the most general
+    /// constructor, for a smoke test that drives the loopback check through
+    /// a fake launcher and needs its sender to count as "arrived" without
+    /// `ArrivalBudget::production`'s real seconds of patience (R-09, the
+    /// same reason `demo_arrival_budget` exists).
+    pub fn new_with_launcher_and_arrival_budgets(
+        config: Config,
+        config_path: PathBuf,
+        launcher: Arc<dyn ProcessLauncher>,
+        demo_arrival_budget: demo::ArrivalBudget,
+        loopback_arrival_budget: demo::ArrivalBudget,
     ) -> Arc<Self> {
         let settings = Settings::from_config(config);
         let status = status::poll(
@@ -214,6 +243,7 @@ impl App {
             demo: Mutex::new(None),
             launcher,
             demo_arrival_budget,
+            loopback_arrival_budget,
         })
     }
 
@@ -372,12 +402,13 @@ impl App {
         if current.as_ref().is_some_and(|run| !run.is_finished()) {
             return Err("A test is already running — stop it first.".to_string());
         }
-        let (device, interface, results) = {
+        let (device, interface, results, send_destination) = {
             let settings = self.settings.lock().unwrap();
             (
                 settings.device.clone(),
                 interface_of(&settings.config),
                 settings.results.clone(),
+                settings.config.send_destination(None),
             )
         };
         let context = RunContext {
@@ -387,6 +418,8 @@ impl App {
             results,
             receiving: self.receiving.clone(),
             launcher: Arc::clone(&self.launcher),
+            send_destination,
+            loopback_arrival_budget: self.loopback_arrival_budget,
         };
         *current = Some(run::spawn(context, test, request));
         Ok(())
