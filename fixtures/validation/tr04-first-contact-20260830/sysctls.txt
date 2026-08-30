@@ -1,0 +1,3 @@
+kern.ipc.maxsockbuf: 8388608
+net.inet.udp.recvspace: 786896
+net.link.generic.system.rcvq_maxlen: 256
