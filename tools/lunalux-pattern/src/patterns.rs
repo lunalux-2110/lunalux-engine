@@ -6,10 +6,29 @@
 //!
 //! Per-column content (bars, solid, gradient) is computed once, at
 //! [`Pattern`] construction; [`render_frame`] then only copies that row
-//! template and applies the two overlays that *do* change every frame —
-//! the gradient's burnt-in counter and the optional moving element — so
-//! nothing here allocates once a run is under way.
+//! template and applies the overlays that *do* change every frame — the
+//! gradient's burnt-in counter, the optional moving element and the
+//! identity plate — so nothing here allocates once a run is under way.
+//!
+//! # A static pattern is packed once, not sixty times a second (P-01)
+//!
+//! Packing 4:2:2 10-bit pgroups is five bytes of bit-shuffling per two
+//! pixels, and a 1080p frame is ~1M pgroups. Doing that for every frame
+//! cost ~11% of a core on an M2 Air while sending nothing but colour
+//! bars, and the frame that came out was byte-identical to the last one
+//! everywhere the overlays did not reach.
+//!
+//! So [`FrameCache`] packs the bare pattern **once**, at construction.
+//! Each frame starts as a copy of that, and only the rows the per-frame
+//! content actually touches are rebuilt and repacked — and within those
+//! rows, only the pgroups it covers. Every drawn element names its own
+//! span ([`Overlay::plate_span`], [`counter_span`], [`moving_span`]) and
+//! the renderer repacks the union of them, so "what changed" has exactly
+//! one definition and a cached frame cannot disagree with a freshly
+//! rendered one. `render_frame_uncached` is kept as the reference the
+//! tests hold the cache against.
 
+use std::ops::Range;
 use std::time::Duration;
 
 use st2110_core::pgroup::{self, PixelGroup};
@@ -115,10 +134,166 @@ pub struct FrameContext<'a> {
     pub overlay: Option<&'a Overlay>,
 }
 
+/// The bare pattern, packed once, plus the scratch a frame needs.
+///
+/// Built from a [`Pattern`] and its geometry and then reused for every
+/// frame of a run: nothing here allocates after [`FrameCache::new`].
+pub struct FrameCache {
+    /// The pattern with no per-frame content on it, packed to wire bytes.
+    /// Every frame starts life as a copy of this, which is what makes the
+    /// per-frame work proportional to what actually moves.
+    base: Vec<u8>,
+    /// One row of pgroups, the working area for the spans being redrawn.
+    groups: Vec<PixelGroup>,
+    per_row: usize,
+    row_bytes: usize,
+    width: u32,
+    height: u32,
+}
+
+impl FrameCache {
+    /// Pack `pattern` at `width`x`height` once.
+    pub fn new(pattern: &Pattern, width: u32, height: u32) -> Self {
+        let per_row = (width / 2) as usize;
+        let row_bytes = per_row * pgroup::PGROUP_BYTES;
+        let mut cache = Self {
+            base: vec![0u8; row_bytes * height as usize],
+            groups: vec![PixelGroup::default(); per_row],
+            per_row,
+            row_bytes,
+            width,
+            height,
+        };
+        for row in 0..height {
+            copy_template(pattern, &mut cache.groups, row, per_row, 0..per_row);
+            let at = row as usize * row_bytes;
+            pgroup::pack(&cache.groups, &mut cache.base[at..at + row_bytes])
+                .expect("codes are in legal 10-bit range");
+        }
+        cache
+    }
+}
+
 /// Renders one frame into `frame` (already the right length: `height *
-/// row_bytes(width)`), reusing `groups` as row-sized scratch space so
-/// nothing here allocates after the first call.
+/// row_bytes(width)`), reusing `cache` so that only what moved is redrawn.
+///
+/// The copy from the cached base is what makes this correct regardless of
+/// which pooled buffer the caller happens to hand over: the buffer's
+/// previous contents are some earlier frame's, not the last one's, so the
+/// clean pattern has to be restored under the moving parts rather than
+/// assumed to still be there.
 pub fn render_frame(
+    pattern: &Pattern,
+    frame: &mut [u8],
+    ctx: &FrameContext,
+    cache: &mut FrameCache,
+) {
+    frame.copy_from_slice(&cache.base);
+
+    for row in 0..cache.height {
+        let Some(span) = dirty_span(pattern, ctx, row, cache) else {
+            continue;
+        };
+        copy_template(pattern, &mut cache.groups, row, cache.per_row, span.clone());
+        draw_dynamic(
+            pattern,
+            &mut cache.groups,
+            row,
+            cache.width,
+            cache.height,
+            ctx,
+        );
+        let at = row as usize * cache.row_bytes;
+        let bytes = at + span.start * pgroup::PGROUP_BYTES..at + span.end * pgroup::PGROUP_BYTES;
+        pgroup::pack(&cache.groups[span], &mut frame[bytes])
+            .expect("codes are in legal 10-bit range");
+    }
+}
+
+/// The pgroups of `row` that this frame's per-frame content writes, or
+/// `None` when it writes none — the union of every active element's own
+/// span, so the renderer repacks each row at most once.
+fn dirty_span(
+    pattern: &Pattern,
+    ctx: &FrameContext,
+    row: u32,
+    cache: &FrameCache,
+) -> Option<Range<usize>> {
+    let mut span: Option<Range<usize>> = None;
+    let mut add = |other: Option<Range<usize>>| {
+        if let Some(other) = other.filter(|r| r.start < r.end) {
+            span = Some(match span.take() {
+                Some(have) => have.start.min(other.start)..have.end.max(other.end),
+                None => other,
+            });
+        }
+    };
+
+    if matches!(pattern, Pattern::Gradient { .. }) {
+        add(counter_span(row, cache.width, cache.height, cache.per_row));
+    }
+    if ctx.moving {
+        add(moving_span(cache.per_row, row, ctx.tick));
+    }
+    if let Some(overlay) = ctx.overlay {
+        add(overlay
+            .plate_span(row, cache.width, cache.height)
+            .map(|pixels| {
+                let start = (pixels.start / 2) as usize;
+                let end = (pixels.end.div_ceil(2) as usize).min(cache.per_row);
+                start..end
+            }));
+    }
+    span
+}
+
+/// Restore `span` of `groups` to the pattern's own content for `row`,
+/// wiping whatever the previous frame drew there.
+fn copy_template(
+    pattern: &Pattern,
+    groups: &mut [PixelGroup],
+    row: u32,
+    per_row: usize,
+    span: Range<usize>,
+) {
+    match pattern {
+        Pattern::Bars { row: template }
+        | Pattern::Solid { row: template }
+        | Pattern::Gradient { row: template } => {
+            groups[span.clone()].copy_from_slice(&template[span]);
+        }
+        Pattern::Image { pgroups } => {
+            let start = row as usize * per_row;
+            groups[span.clone()].copy_from_slice(&pgroups[start + span.start..start + span.end]);
+        }
+    }
+}
+
+/// Draw everything that changes from frame to frame onto one row.
+fn draw_dynamic(
+    pattern: &Pattern,
+    groups: &mut [PixelGroup],
+    row: u32,
+    width: u32,
+    height: u32,
+    ctx: &FrameContext,
+) {
+    if matches!(pattern, Pattern::Gradient { .. }) {
+        draw_counter(groups, row, width, height, ctx.tick);
+    }
+    if ctx.moving {
+        apply_moving_overlay(groups, row, ctx.tick);
+    }
+    if let Some(overlay) = ctx.overlay {
+        overlay.draw(groups, row, width, height, ctx.tick, ctx.elapsed);
+    }
+}
+
+/// Render a frame the way M4-03 did: every row rebuilt and repacked, no
+/// cache. The reference [`render_frame`] is held against in the tests —
+/// a cached renderer is only worth having if it is byte-identical.
+#[cfg(test)]
+pub fn render_frame_uncached(
     pattern: &Pattern,
     frame: &mut [u8],
     width: u32,
@@ -131,27 +306,9 @@ pub fn render_frame(
     groups.clear();
     groups.resize(per_row, PixelGroup::default());
 
-    let is_gradient = matches!(pattern, Pattern::Gradient { .. });
     for row in 0..height {
-        match pattern {
-            Pattern::Bars { row: template } | Pattern::Solid { row: template } => {
-                groups.copy_from_slice(template);
-            }
-            Pattern::Gradient { row: template } => groups.copy_from_slice(template),
-            Pattern::Image { pgroups } => {
-                let start = row as usize * per_row;
-                groups.copy_from_slice(&pgroups[start..start + per_row]);
-            }
-        }
-        if is_gradient {
-            draw_counter(groups, row, width, height, ctx.tick);
-        }
-        if ctx.moving {
-            apply_moving_overlay(groups, row, ctx.tick);
-        }
-        if let Some(overlay) = ctx.overlay {
-            overlay.draw(groups, row, width, height, ctx.tick, ctx.elapsed);
-        }
+        copy_template(pattern, groups, row, per_row, 0..per_row);
+        draw_dynamic(pattern, groups, row, width, height, ctx);
         let at = row as usize * row_bytes;
         pgroup::pack(groups, &mut frame[at..at + row_bytes])
             .expect("codes are in legal 10-bit range");
@@ -183,21 +340,34 @@ const COUNTER_OFFSET: u32 = 2 * COUNTER_SCALE;
 const COUNTER_BOX_W: u32 = COUNTER_DIGITS * COUNTER_CHAR_W + (COUNTER_DIGITS - 1) * COUNTER_SPACING;
 const COUNTER_BOX_H: u32 = COUNTER_CHAR_H;
 
+/// The pgroups of `row` the frame counter writes, or `None` when it
+/// writes none — the frame is too small for the digits, or this row falls
+/// outside the box. The counter's half of the "what changed" contract
+/// [`render_frame`] relies on.
+fn counter_span(row: u32, width: u32, height: u32, per_row: usize) -> Option<Range<usize>> {
+    if width < COUNTER_OFFSET + COUNTER_BOX_W || height < COUNTER_OFFSET + COUNTER_BOX_H {
+        return None;
+    }
+    if !(COUNTER_OFFSET..COUNTER_OFFSET + COUNTER_BOX_H).contains(&row) {
+        return None;
+    }
+    let first_px = COUNTER_OFFSET as usize;
+    let last_px = ((COUNTER_OFFSET + COUNTER_BOX_W) as usize).min(per_row * 2);
+    Some(first_px / 2..last_px.div_ceil(2))
+}
+
 /// Burns the frame's tick number into its top-left corner as white digits
 /// on a black background, both channels fully overwritten so it reads
 /// correctly regardless of what pattern sits under it. Silently does
 /// nothing on a frame too small to hold the digits.
 fn draw_counter(groups: &mut [PixelGroup], row: u32, width: u32, height: u32, tick: u64) {
-    if width < COUNTER_OFFSET + COUNTER_BOX_W || height < COUNTER_OFFSET + COUNTER_BOX_H {
-        return;
-    }
-    if !(COUNTER_OFFSET..COUNTER_OFFSET + COUNTER_BOX_H).contains(&row) {
+    let per_row = groups.len();
+    if counter_span(row, width, height, per_row).is_none() {
         return;
     }
     let font_row = ((row - COUNTER_OFFSET) / COUNTER_SCALE) as usize;
     let digits = tick % 10u64.pow(COUNTER_DIGITS);
 
-    let per_row = groups.len();
     let first_px = COUNTER_OFFSET as usize;
     let last_px = ((COUNTER_OFFSET + COUNTER_BOX_W) as usize).min(per_row * 2);
     for pixel_x in first_px..last_px {
@@ -229,20 +399,34 @@ fn draw_counter(groups: &mut [PixelGroup], row: u32, width: u32, height: u32, ti
     }
 }
 
-/// A bright band sweeping diagonally down-and-right one pgroup per row,
-/// two per tick, wrapping around — the reassembly stress content: every
-/// packet's payload differs from the last frame's, and the band itself
-/// crosses SRD/packet boundaries as it moves.
-fn apply_moving_overlay(groups: &mut [PixelGroup], row: u32, tick: u64) {
-    let per_row = groups.len();
+/// The pgroups of `row` the moving band covers this tick, or `None` when
+/// it covers none — the band is off the right-hand end of this row for a
+/// few rows of every cycle, by construction.
+///
+/// Where the band's cost stops being a whole frame: a 1080p row is 960
+/// pgroups and the band is 60 of them, so a moving pattern still only
+/// repacks a sixteenth of each row.
+fn moving_span(per_row: usize, row: u32, tick: u64) -> Option<Range<usize>> {
     if per_row == 0 {
-        return;
+        return None;
     }
     let band = (per_row / 16).max(1);
     let cycle = per_row + band;
     let phase = ((row as u64 + tick * 2) % cycle as u64) as usize;
     let end = (phase + band).min(cycle).min(per_row);
-    for group in &mut groups[phase.min(per_row)..end] {
+    let start = phase.min(per_row);
+    (start < end).then_some(start..end)
+}
+
+/// A bright band sweeping diagonally down-and-right one pgroup per row,
+/// two per tick, wrapping around — the reassembly stress content: every
+/// packet's payload differs from the last frame's, and the band itself
+/// crosses SRD/packet boundaries as it moves.
+fn apply_moving_overlay(groups: &mut [PixelGroup], row: u32, tick: u64) {
+    let Some(span) = moving_span(groups.len(), row, tick) else {
+        return;
+    };
+    for group in &mut groups[span] {
         *group = PixelGroup {
             cb: 512,
             y0: st2110_core::convert::LUMA_WHITE,
@@ -260,6 +444,24 @@ mod tests {
         render_with(pattern, width, height, tick, moving, None)
     }
 
+    fn context(tick: u64, moving: bool, overlay: Option<&Overlay>) -> FrameContext<'_> {
+        FrameContext {
+            tick,
+            elapsed: Duration::from_millis(tick * 16),
+            moving,
+            overlay,
+        }
+    }
+
+    fn frame_buffer(width: u32, height: u32) -> Vec<u8> {
+        let row_bytes = st2110_core::format::PixelFormat::YCbCr422_10
+            .row_bytes(width)
+            .unwrap();
+        vec![0u8; row_bytes * height as usize]
+    }
+
+    /// Renders through the cache, from a cache built fresh for this frame
+    /// — every test below reads the same path the sender does.
     fn render_with(
         pattern: &Pattern,
         width: u32,
@@ -268,19 +470,107 @@ mod tests {
         moving: bool,
         overlay: Option<&Overlay>,
     ) -> Vec<u8> {
-        let row_bytes = st2110_core::format::PixelFormat::YCbCr422_10
-            .row_bytes(width)
-            .unwrap();
-        let mut frame = vec![0u8; row_bytes * height as usize];
-        let mut groups = Vec::new();
-        let ctx = FrameContext {
-            tick,
-            elapsed: Duration::from_millis(tick * 16),
-            moving,
-            overlay,
-        };
-        render_frame(pattern, &mut frame, width, height, &ctx, &mut groups);
+        let mut frame = frame_buffer(width, height);
+        let mut cache = FrameCache::new(pattern, width, height);
+        render_frame(
+            pattern,
+            &mut frame,
+            &context(tick, moving, overlay),
+            &mut cache,
+        );
         frame
+    }
+
+    fn render_uncached(
+        pattern: &Pattern,
+        width: u32,
+        height: u32,
+        tick: u64,
+        moving: bool,
+        overlay: Option<&Overlay>,
+    ) -> Vec<u8> {
+        let mut frame = frame_buffer(width, height);
+        let mut groups = Vec::new();
+        render_frame_uncached(
+            pattern,
+            &mut frame,
+            width,
+            height,
+            &context(tick, moving, overlay),
+            &mut groups,
+        );
+        frame
+    }
+
+    /// The cache's entire contract: a cached frame is the frame the
+    /// uncached renderer would have produced, byte for byte, for every
+    /// pattern and every combination of per-frame content — and for a
+    /// *reused* cache, which is where a stale-pixel bug would actually
+    /// live.
+    #[test]
+    fn a_cached_frame_is_byte_identical_to_an_uncached_one() {
+        let overlay = test_overlay();
+        let patterns = [
+            ("bars", Pattern::bars(100, 640)),
+            ("solid", Pattern::solid(512, 512, 512, 640)),
+            ("gradient", Pattern::gradient(640)),
+            ("image", Pattern::image(image_pgroups(640, 360))),
+        ];
+        for (name, pattern) in &patterns {
+            let mut cache = FrameCache::new(pattern, 640, 360);
+            let mut frame = frame_buffer(640, 360);
+            for moving in [false, true] {
+                for overlay in [None, Some(&overlay)] {
+                    // Consecutive ticks through one cache: frame N must
+                    // not inherit anything frame N-1 drew.
+                    for tick in 0..6u64 {
+                        let ctx = context(tick, moving, overlay);
+                        render_frame(pattern, &mut frame, &ctx, &mut cache);
+                        let reference = render_uncached(pattern, 640, 360, tick, moving, overlay);
+                        assert_eq!(
+                            frame,
+                            reference,
+                            "{name}: cached frame differs at tick {tick} \
+                             (moving={moving}, overlay={})",
+                            overlay.is_some()
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// The same, at the geometry the sender actually runs and with the
+    /// overlay in the corner the default puts it in.
+    #[test]
+    fn the_cache_is_exact_at_1080p_too() {
+        let overlay = test_overlay();
+        let pattern = Pattern::bars(100, 1920);
+        let mut cache = FrameCache::new(&pattern, 1920, 1080);
+        let mut frame = frame_buffer(1920, 1080);
+        for tick in 0..3u64 {
+            let ctx = context(tick, true, Some(&overlay));
+            render_frame(&pattern, &mut frame, &ctx, &mut cache);
+            assert_eq!(
+                frame,
+                render_uncached(&pattern, 1920, 1080, tick, true, Some(&overlay)),
+                "tick {tick}"
+            );
+        }
+    }
+
+    /// A synthetic image whose every row differs, so the `Image` arm's
+    /// per-row indexing is actually exercised.
+    fn image_pgroups(width: u32, height: u32) -> Vec<PixelGroup> {
+        let per_row = (width / 2) as usize;
+        (0..height as usize * per_row)
+            .map(|index| PixelGroup {
+                cb: 512,
+                y0: (64 + index % 800) as u16,
+                cr: 512,
+                y1: (64 + (index * 7) % 800) as u16,
+            })
+            .collect()
     }
 
     #[test]

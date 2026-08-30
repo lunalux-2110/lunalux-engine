@@ -25,7 +25,6 @@ use lunalux_sdp::model::Rational;
 use lunalux_stream::{Engine, SenderConfig, SenderStatsSnapshot, TxPacerSnapshot};
 use lunalux_timebase::{SystemTimeBase, TimeBase};
 use st2110_core::format::{Colorimetry, VideoFormat};
-use st2110_core::pgroup::PixelGroup;
 
 use overlay::{Overlay, OverlayPosition};
 use patterns::{FrameContext, Pattern};
@@ -290,7 +289,9 @@ fn run_send(
     let start = Instant::now();
     let mut last_print = start;
     let mut tick: u64 = 0;
-    let mut groups: Vec<PixelGroup> = Vec::new();
+    // The bare pattern, packed once for the whole run. Everything a frame
+    // costs after this is the part of it that moves (P-01).
+    let mut cache = patterns::FrameCache::new(&pattern, width, height);
 
     loop {
         let Some(mut buf) = sender.acquire() else {
@@ -303,7 +304,7 @@ fn run_send(
             moving: send.moving,
             overlay: overlay.as_ref(),
         };
-        patterns::render_frame(&pattern, buf.fill_mut(), width, height, &ctx, &mut groups);
+        patterns::render_frame(&pattern, buf.fill_mut(), &ctx, &mut cache);
         while sender.queued() >= queue_capacity {
             std::thread::sleep(Duration::from_micros(200));
         }

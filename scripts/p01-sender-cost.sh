@@ -24,7 +24,9 @@ if [ "$SECS" -gt 45 ]; then
     exit 1
 fi
 
-BIN=target/release/lunalux-pattern
+# Overridable so a before/after pair can be measured with two binaries
+# built from two commits, rather than by rebuilding between runs.
+BIN="${BIN:-target/release/lunalux-pattern}"
 [ -x "$BIN" ] || { echo "p01: build first (cargo build --release)" >&2; exit 1; }
 
 OUT="fixtures/validation/2026-08-30-p-01-sender-cost/$LABEL"
@@ -36,8 +38,19 @@ mkdir -p "$OUT"
     sw_vers
     echo "commit: $(git rev-parse --short HEAD) $(git symbolic-ref --short HEAD 2>/dev/null)"
     echo "case: $LABEL  iface=$IFACE dest=$DEST secs=$SECS"
+    echo "binary: $BIN"
     sysctl -n hw.model machdep.cpu.brand_string hw.ncpu
     ifconfig "$IFACE"
+    # What else the machine was doing. Recorded because it turned out to
+    # matter: P-01 found twelve orphaned busy-loops from an abandoned
+    # session eating 634% CPU, which had been silently taxing every
+    # measurement on this Mac — TR-04's included — for three days.
+    echo "--- load before the run"
+    uptime
+    # Two samples, and read the second: `top`'s first sample reports every
+    # process at 0.0%, which looks exactly like an idle machine and is not
+    # one.
+    top -l 2 -n 8 -o cpu -stats pid,cpu,command 2>/dev/null | tail -10
 } > "$OUT/env.txt" 2>&1
 
 "$BIN" bars --size 1920x1080 --rate 60 --iface "$IFACE" --dest "$DEST" \
