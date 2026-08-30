@@ -328,7 +328,22 @@ cat >"$DIST_XML" <<XML
     <title>LunaLux 2110</title>
     <organization>org.lunalux</organization>
     <domains enable_localSystem="true"/>
-    <options customize="never" require-scripts="true" rootVolumeOnly="true"/>
+    <!--
+      hostArchitectures is not optional on Apple Silicon. Without it the
+      Installer assumes a distribution package might host x86_64 scripts or
+      plugins, and prompts a clean arm64 Mac to install Rosetta before it
+      will open the .pkg at all — for a payload that contains no Intel code
+      whatsoever (lib-build.sh refuses to run anywhere but arm64, and
+      verifies minos on every binary it stages). A Mac that already had
+      Rosetta installed never showed the prompt, which is what made this
+      look machine-specific rather than like something we emit.
+
+      Declaring arm64 alone is the honest answer while this project is
+      Apple-Silicon-only. If an Intel or universal build ever ships, this
+      becomes "arm64,x86_64" and not before.
+    -->
+    <options customize="never" require-scripts="true" rootVolumeOnly="true"
+             hostArchitectures="arm64"/>
     <welcome file="welcome.html" mime-type="text/html"/>
     <readme file="readme.html" mime-type="text/html"/>
     <choices-outline>
