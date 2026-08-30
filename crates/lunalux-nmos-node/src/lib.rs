@@ -208,6 +208,23 @@ impl Node {
         self.lock().register_receiver(registration)
     }
 
+    /// Stops advertising the receiver registered under `key`. `false` if
+    /// there was none.
+    ///
+    /// This is a **reshape of what the machine offers**, not a window
+    /// closing: use [`Node::receiver_closed`] for the latter, which leaves
+    /// the destination standing. A host calls this when the operator has
+    /// said this machine no longer has that destination at all — LunaLux
+    /// Bench does it when a viewer slot is renamed or deleted in Settings
+    /// — and the resource goes away rather than lingering as something a
+    /// controller could still route to and get nothing from.
+    ///
+    /// The receiver's identity is kept, so the same key declared again
+    /// later is the same resource, with the UUID a controller already has.
+    pub fn remove_receiver(&self, key: &str) -> bool {
+        self.lock().remove_receiver(key)
+    }
+
     /// Records that a receiver has stopped receiving without a controller
     /// having asked — the viewer window was closed by hand, or the host
     /// could not open one at all.

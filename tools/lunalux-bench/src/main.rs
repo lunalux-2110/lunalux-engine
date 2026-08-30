@@ -128,7 +128,7 @@ fn main() -> ExitCode {
     // (M6-03). Held for the life of the process: dropping it withdraws the
     // service. Not being able to advertise is not fatal — the node is
     // still there for anything that knows where to look.
-    let host = host_of(&config);
+    let host = lunalux_bench::node::host(&config);
     let advertisable = lunalux_bench::advertise::is_reachable_from_the_network(&host);
     if node_serving && !advertisable {
         // Not an error, and said as such: loopback is how every
@@ -224,19 +224,6 @@ fn apply_flags(mut config: Config, cli: &Cli) -> Config {
     config.node.port = config.node_port(cli.node_port);
     config.bench.results = config.results_dir(cli.results.as_deref());
     config
-}
-
-/// The address this machine's node advertises itself at, which is also
-/// what its generated name carries. The same answer `node::build` reaches
-/// for the node's own `href`, asked for here because the name is settled
-/// before the node exists.
-fn host_of(config: &Config) -> String {
-    config
-        .interface(None)
-        .and_then(|name| lunalux_net::find_interface(&name).ok().flatten())
-        .and_then(|interface| interface.primary_ipv4())
-        .map(|address| address.to_string())
-        .unwrap_or_else(|| "localhost".to_string())
 }
 
 #[cfg(test)]

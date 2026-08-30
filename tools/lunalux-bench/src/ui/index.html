@@ -136,6 +136,12 @@
   .pill.failed { color: var(--warn); border-color: var(--warn); }
   .spark { display: block; width: 100%; height: 60px; margin-top: 10px; }
   .pill.watched { color: var(--accent); border-color: var(--accent); }
+  /* A viewer slot (M6-08). Deliberately the same card shape as a device
+     channel: from the operator's side they are the same kind of thing —
+     somewhere video is or is not — and only one of them is on this
+     machine. */
+  .slot .qualified { font-family: ui-monospace, monospace; font-size: 11px;
+                     color: var(--dim); word-break: break-all; }
   .snapshot { display: block; width: 100%; max-width: 480px; border-radius: 8px;
               margin-top: 10px; border: 1px solid var(--edge); }
   /* Settings: a two-column label/field grid that collapses on a narrow
@@ -321,8 +327,25 @@
   </section>
 
   <section id="section-viewer" class="page">
+  <!-- M6-08. The slots this machine advertises, which is a different list
+       from "channels somebody could watch": a slot exists before anything
+       is routed to it (ADR 0018), so an empty one is drawn rather than
+       omitted — it is what a controller elsewhere is pointing at. -->
   <section>
-    <h2>Watch</h2>
+    <h2>Viewer slots</h2>
+    <div class="panel">
+      <p class="advice">
+        The destinations this machine offers. Each one is a tile in one viewer window, and
+        takes a stream either way: routed here by any controller on the network, or fed
+        from the panel below. Change how many there are, and what they are called, in
+        <a href="#settings">Settings</a>.
+      </p>
+      <div id="slot-list"></div>
+    </div>
+  </section>
+
+  <section>
+    <h2>Watch a device channel</h2>
     <div class="panel">
       <p class="advice">
         Open a picture of any channel on this screen, on this machine. Works whether or not
@@ -374,6 +397,15 @@
         <button class="primary" id="receiver-patch">Patch</button>
         <button id="receiver-watch-here">Watch on this Mac</button>
         <button id="receiver-disconnect">Disconnect</button>
+      </div>
+
+      <!-- The manual door into a slot (M6-08). The same SDP, put in a
+           named tile instead of an anonymous one, so the window, the Watch
+           list and the slot card all call it the same thing. -->
+      <div class="row">
+        <label for="slot-target" class="advice" style="font-size:13px;">Or show it in a slot</label>
+        <select id="slot-target" style="min-width:10em;"></select>
+        <button id="slot-show">Show in this slot</button>
       </div>
 
       <p class="advice" style="margin-top:14px; font-size:12px;">
@@ -560,6 +592,13 @@
           <label for="set-results">Results folder</label>
           <input id="set-results" type="text" placeholder="/path/to/results">
           <span class="hint">Run evidence. Nothing here is ever deleted or overwritten.</span>
+        </div>
+        <div class="field">
+          <label for="set-slots">Viewer slots</label>
+          <input id="set-slots" type="text" placeholder="Viewer 1, Viewer 2">
+          <span class="hint" id="set-slots-hint">Comma-separated. This machine advertises
+            one destination per name, and nothing else on the network can send video here
+            without one.</span>
         </div>
         <div class="field">
           <label for="set-streams">Saved streams folder</label>
@@ -1095,6 +1134,111 @@ function renderStatus(status) {
   renderWatchSection();
   updateDeviceNotes();
 }
+
+// This machine's viewer slots (M6-08), and the one place the two doors
+// into a slot are shown as one thing: `source` says which of them filled
+// it, and the card reads the same either way, because from the tile's side
+// they are the same picture.
+//
+// An empty slot is drawn, not hidden. That is the whole of ADR 0018's rule
+// on this page: the destination stands whether or not a window is open, so
+// a controller elsewhere has somewhere to send video *before* anyone here
+// presses anything.
+let SLOTS = [];
+const SLOT_SOURCE_WORDS = {
+  'empty': 'Empty',
+  'manual': 'Showing a stream set here',
+  'nmos': 'Showing a stream routed here',
+};
+
+function renderSlots(data) {
+  SLOTS = (data && data.slots) || [];
+  const container = $('slot-list');
+  container.innerHTML = '';
+  if (!SLOTS.length) {
+    const p = document.createElement('p');
+    p.className = 'advice';
+    p.innerHTML = 'This machine offers no viewer slots, so nothing on the network can send ' +
+      'video to it. Name one in <a href="#settings">Settings</a>.';
+    container.appendChild(p);
+    fillSlotPicker();
+    return;
+  }
+  const grid = document.createElement('div');
+  grid.className = 'channels';
+  for (const slot of SLOTS) {
+    const card = document.createElement('div');
+    card.className = 'channel slot';
+    const filled = slot.source !== 'empty';
+    card.innerHTML = `
+      <h3><span class="dot${filled ? ' live' : ''}"></span>${escapeHtml(slot.name)}</h3>
+      <p>${escapeHtml(SLOT_SOURCE_WORDS[slot.source] || slot.source)}</p>
+      <p class="qualified" title="What a controller on another machine calls this slot">${
+        escapeHtml(slot.label)}</p>`;
+    if (slot.message) {
+      const note = document.createElement('p');
+      note.className = 'facts';
+      note.textContent = slot.message + (slot.advice ? ' ' + slot.advice : '');
+      card.appendChild(note);
+    }
+    // The one thing NMOS has no way to say: a route arrived here and this
+    // machine could not show it (M6-04).
+    if (slot.note) {
+      const note = document.createElement('p');
+      note.className = 'facts';
+      note.textContent = slot.note;
+      card.appendChild(note);
+    }
+    if (filled) {
+      const row = document.createElement('div');
+      row.className = 'row';
+      const stop = document.createElement('button');
+      stop.textContent = 'Empty this slot';
+      stop.onclick = async () => {
+        stop.disabled = true;
+        await postJSON('/api/slots/clear', {slot: slot.name});
+        refreshSlots();
+        refreshWatch();
+      };
+      row.appendChild(stop);
+      card.appendChild(row);
+    }
+    if (slot.snapshot_url) {
+      const img = document.createElement('img');
+      img.className = 'snapshot';
+      img.src = slot.snapshot_url;
+      img.alt = `What ${slot.name} looked like`;
+      card.appendChild(img);
+    }
+    grid.appendChild(card);
+  }
+  container.appendChild(grid);
+  fillSlotPicker();
+}
+
+// The picker beside the pasted-SDP panel. Rebuilt only when the slot names
+// actually change, so an open dropdown is not yanked out from under the
+// operator by the refresh below.
+let slotsShown = '';
+function fillSlotPicker() {
+  const names = SLOTS.map(s => s.name);
+  const signature = JSON.stringify(names);
+  if (signature === slotsShown) return;
+  slotsShown = signature;
+  const picker = $('slot-target');
+  const chosen = picker.value;
+  picker.innerHTML = '';
+  for (const name of names) {
+    const option = document.createElement('option');
+    option.value = name;
+    option.textContent = name;
+    picker.appendChild(option);
+  }
+  if (names.includes(chosen)) picker.value = chosen;
+  $('slot-show').disabled = !names.length;
+}
+
+async function refreshSlots() { renderSlots(await getJSON('/api/slots')); }
 
 // Watch used to live only as a button on a transmitting channel's card —
 // invisible otherwise, and gone entirely once nothing was sending (R-19).
@@ -1722,6 +1866,28 @@ $('receiver-watch-here').onclick = async () => {
   }
 };
 
+// The manual door into a named slot (M6-08): the same SDP as the button
+// above, put in a tile that has a name — so it shows up on the slot card,
+// in the Watch list, and (if a controller later routes over it) in exactly
+// the place that route lands.
+$('slot-show').onclick = async () => {
+  const button = $('slot-show');
+  button.disabled = true;
+  try {
+    const sdp = $('receiver-sdp').value.trim();
+    if (!sdp) { toast('Paste an SDP first.'); return; }
+    const slot = $('slot-target').value;
+    if (!slot) { toast('This machine has no viewer slots — name one in Settings.'); return; }
+    const answer = await postJSON('/api/slots/show', {slot, sdp});
+    showReceiverResult(answer);
+    if (answer.error) return;
+    refreshSlots();
+    refreshWatch();
+  } finally {
+    button.disabled = false;
+  }
+};
+
 $('receiver-patch').onclick = async () => {
   const channel = $('receiver-channel').value.trim();
   const sdp = $('receiver-sdp').value;
@@ -1874,6 +2040,14 @@ function renderSettings(data) {
   fillInterfacePicker(data.interfaces, data.settings.interface || '');
 
   $('set-results').value = data.settings.bench.results;
+  $('set-slots').value = data.settings.viewer.slots;
+  // What the rest of the network will read. The operator who named the
+  // slots is the only person who can tell whether that reads right from
+  // another machine, so the panel shows it rather than describing it.
+  const labels = data.settings.viewer.labels || [];
+  $('set-slots-hint').textContent = labels.length
+    ? 'Comma-separated. Other machines see these as: ' + labels.join(', ') + '.'
+    : 'Comma-separated. With none named, nothing on the network can send video here.';
   $('set-streams').value = data.settings.streams.directory;
   $('set-device-address').value = data.settings.device.address;
   $('set-device-port').value = data.settings.device.port;
@@ -1997,6 +2171,9 @@ function settingsFromForm() {
       group_count: $('set-receive-count').value,
       port: $('set-receive-port').value,
     },
+    viewer: {
+      slots: $('set-slots').value,
+    },
     streams: {
       directory: $('set-streams').value,
     },
@@ -2033,6 +2210,9 @@ $('settings-save').onclick = async () => {
     showSettingsResult(answer);
     await refreshSettings();
     refreshStatus();
+    // A save can have reshaped this machine's destinations (M6-08), and
+    // the Viewer tab is where that is visible.
+    refreshSlots();
   } finally {
     button.disabled = false;
   }
@@ -2063,6 +2243,7 @@ $('settings-section').addEventListener('change', markSettingsDirty);
   renderCatalog(await getJSON('/api/catalog'));
   await refreshRun();
   await refreshWatch();
+  await refreshSlots();
   await refreshStreams();
   await refreshDemo();
   await refreshSettings();
@@ -2070,6 +2251,9 @@ $('settings-section').addEventListener('change', markSettingsDirty);
   setInterval(refreshStatus, 3000);
   setInterval(refreshRun, 1000);
   setInterval(refreshWatch, 1500);
+  // Same cadence as the Watch list: a slot changes when a window opens or
+  // closes, and both lists are looking at the same windows.
+  setInterval(refreshSlots, 1500);
   setInterval(refreshDemo, 1000);
   // Slower than the status poll: routing changes when somebody changes
   // it, and every tick asks each node on the network a dozen questions.

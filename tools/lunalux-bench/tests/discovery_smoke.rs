@@ -151,8 +151,8 @@ fn a_second_lunalux_node_shows_up_beside_the_first_with_nothing_configured() {
     assert_eq!(node.senders, Some(1), "the sender registered above");
     assert_eq!(
         node.receivers,
-        Some(4),
-        "this machine offers a fixed set of viewer destinations (M6-04)"
+        Some(2),
+        "an unconfigured machine offers the two viewer slots it ships with (M6-08)"
     );
     assert!(node.is_self, "this is the node this process is advertising");
     assert!(node.publishes_counters, "a LunaLux node advertises ver_*");

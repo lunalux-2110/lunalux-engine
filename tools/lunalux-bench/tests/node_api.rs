@@ -153,15 +153,25 @@ fn the_client_reads_this_machines_viewer_destinations() {
     let hosted = Hosted::start("receivers");
     let client = hosted.client();
 
-    // ADR 0018's standing destinations: four of them, present whether or
-    // not a window is open, because routing is what opens one.
+    // ADR 0018's standing destinations, present whether or not a window is
+    // open because routing is what opens one — and since M6-08 the ones
+    // the *operator* declared, which for an unconfigured machine is the
+    // two it ships with.
     let receivers = client.receivers().expect("receivers must list");
     // Named by IS-04's `label`, which is what a controller lists them by
-    // and what an operator on another machine reads. The description says
-    // what routing to one *does*, which is worth having the first time
-    // somebody sees this machine in a list.
+    // and what an operator on another machine reads — so it says whose
+    // machine and which slot, in the owner's `hostname.viewer.slotname`
+    // shape (`lunalux_bench::slots`). The description says what routing to
+    // one *does*, which is worth having the first time somebody sees this
+    // machine in a list.
     let names: Vec<&str> = receivers.iter().map(|r| r.label.as_str()).collect();
-    assert_eq!(names, ["Viewer 1", "Viewer 2", "Viewer 3", "Viewer 4"]);
+    assert_eq!(
+        names,
+        [
+            "LunaLux (localhost).viewer.Viewer 1",
+            "LunaLux (localhost).viewer.Viewer 2"
+        ]
+    );
     assert!(receivers[0].description.contains("opens it"));
 
     // Every one of them belongs to the device that publishes the
@@ -197,7 +207,7 @@ fn our_own_client_routes_a_stream_to_our_own_node_and_reads_it_back() {
         .receivers()
         .unwrap()
         .into_iter()
-        .find(|r| r.label == "Viewer 2")
+        .find(|r| r.label.ends_with(".viewer.Viewer 2"))
         .expect("Viewer 2 is one of this machine's destinations");
 
     // Nothing is routed here yet, and that reads as "off" rather than as a
@@ -225,7 +235,7 @@ fn our_own_client_routes_a_stream_to_our_own_node_and_reads_it_back() {
         .into_iter()
         .find(|r| r.id == receiver.id)
         .unwrap();
-    assert_eq!(listed.label, "Viewer 2");
+    assert_eq!(listed.label, "LunaLux (localhost).viewer.Viewer 2");
 
     // And unpatching puts it back, confirmed the same way.
     client.disconnect_receiver(&receiver).unwrap();

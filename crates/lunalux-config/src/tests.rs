@@ -497,3 +497,106 @@ fn a_range_that_runs_off_the_end_of_multicast_is_refused() {
         "{problems:?}"
     );
 }
+
+// ------------------------------------------------------------ viewer slots
+
+/// A machine nobody has configured is still somewhere video can be sent:
+/// two destinations, named plainly, out of the box (M6-08).
+#[test]
+fn a_fresh_install_offers_two_named_slots() {
+    let config = Config::default();
+    assert_eq!(config.viewer_slots(), ["Viewer 1", "Viewer 2"]);
+    assert!(
+        !config
+            .problems(&[])
+            .iter()
+            .any(|p| p.setting == "viewer.slots"),
+        "the default shape of this machine is not something to complain about"
+    );
+}
+
+/// The owner's own example, read back from the file the way an operator
+/// would have typed it: four slots for a quad split, named for where they
+/// are on screen.
+#[test]
+fn the_slots_are_whatever_the_operator_named_in_whatever_order() {
+    let (config, warnings) = Config::from_toml(
+        "[viewer]\n\
+         slots = \"MultiviewTopLeft, MultiviewTopRight, MultiviewBottomLeft, \
+         MultiviewBottomRight\"\n",
+    )
+    .unwrap();
+    assert!(warnings.is_empty(), "{warnings:?}");
+    assert_eq!(
+        config.viewer_slots(),
+        [
+            "MultiviewTopLeft",
+            "MultiviewTopRight",
+            "MultiviewBottomLeft",
+            "MultiviewBottomRight"
+        ],
+        "the order written is the order shown"
+    );
+}
+
+/// A send-only machine offering nothing is a real answer, not a syntax
+/// error — but it is worth telling the operator, because "nothing can
+/// route to me" is otherwise discovered from the other end.
+#[test]
+fn a_machine_may_declare_no_slots_at_all_and_is_told_what_that_means() {
+    let (config, _) = Config::from_toml("[viewer]\nslots = \"\"\n").unwrap();
+    assert!(config.viewer_slots().is_empty());
+    let problem = config
+        .problems(&[])
+        .into_iter()
+        .find(|p| p.setting == "viewer.slots")
+        .expect("a machine nothing can route to should say so");
+    assert!(!problem.blocking, "it is a choice, not a fault");
+    assert!(problem.message.contains("route video to it"), "{problem:?}");
+}
+
+#[test]
+fn a_slot_list_that_could_not_work_is_refused_by_sentence() {
+    for (typed, needle) in [
+        ("Left,,Right", "has no name"),
+        ("Left, Left", "more than one slot called"),
+        ("a = b", "identity across restarts"),
+        ("no#hash", "identity across restarts"),
+    ] {
+        let error = parse_slot_list(typed).unwrap_err();
+        assert!(
+            error.contains(needle),
+            "{typed:?} said {error:?}, expected it to mention {needle:?}"
+        );
+    }
+    let too_many: Vec<String> = (0..=MAX_VIEWER_SLOTS)
+        .map(|n| format!("Slot {n}"))
+        .collect();
+    let error = parse_slot_list(&too_many.join(",")).unwrap_err();
+    assert!(error.contains("the most is 16"), "{error}");
+
+    // And the file refuses it the same way, naming the setting.
+    let error = Config::from_toml("[viewer]\nslots = \"Left, Left\"\n").unwrap_err();
+    assert!(error.to_string().contains("viewer.slots"), "{error}");
+}
+
+/// Slot names are half a line in the node's identity file, so whatever
+/// survives this parser has to survive that file — the two checks are one
+/// rule stated in two crates, and this is the one an operator meets first.
+#[test]
+fn slot_names_are_trimmed_so_a_stray_space_is_not_a_different_slot() {
+    assert_eq!(
+        parse_slot_list("  Left ,Right  ").unwrap(),
+        ["Left", "Right"]
+    );
+    assert!(parse_slot_list("   ").unwrap().is_empty());
+}
+
+#[test]
+fn the_slot_list_survives_being_written_and_read_back() {
+    let mut config = Config::default();
+    config.viewer.slots = vec!["Confidence".into(), "Program".into()];
+    let (again, warnings) = Config::from_toml(&config.to_toml()).unwrap();
+    assert!(warnings.is_empty(), "{warnings:?}");
+    assert_eq!(again.viewer_slots(), ["Confidence", "Program"]);
+}

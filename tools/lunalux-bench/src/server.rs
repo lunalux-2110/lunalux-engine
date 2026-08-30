@@ -14,7 +14,7 @@ use std::sync::Arc;
 use serde_json::{json, Value};
 use tiny_http::{Header, Request, Response, Server};
 
-use crate::app::App;
+use crate::app::{App, SlotState};
 use crate::catalog::{self, Requirement};
 use crate::connections::Routing;
 use crate::demo::{DemoRequest, DemoState, PatternRequest};
@@ -104,6 +104,12 @@ fn handle(app: &Arc<App>, mut request: Request) {
         "/api/streams" => Ok(streams_json(app)),
         "/api/streams/save" => save_stream(app, &body),
         "/api/streams/forget" => forget_stream(app, &body),
+        // This machine's viewer slots (M6-08). One list for both doors:
+        // a slot filled by a controller and one filled from the panel
+        // below it are the same tile, and read the same here.
+        "/api/slots" => Ok(slots_json(&app.slots(), &app.results())),
+        "/api/slots/show" => show_in_slot(app, &body),
+        "/api/slots/clear" => clear_slot(app, &body),
         "/api/watch" => Ok(watch_json(&app.watch_states(), &app.results())),
         "/api/watch/start" => start_watch(app, &body),
         "/api/watch/stop" => stop_watch(app, &body),
@@ -390,6 +396,31 @@ fn start_watch(app: &Arc<App>, body: &str) -> Result<Value, String> {
         .ok_or("No channel was named, and no SDP was sent.")?;
     app.start_watch(channel)?;
     Ok(json!({ "ok": true }))
+}
+
+/// Puts a stream the operator has in hand into a named slot — the manual
+/// door of M6-08's "one slot, two doors".
+fn show_in_slot(app: &Arc<App>, body: &str) -> Result<Value, String> {
+    let body: Value = serde_json::from_str(body).unwrap_or(Value::Null);
+    let slot = body
+        .get("slot")
+        .and_then(Value::as_str)
+        .ok_or("No slot was named.")?;
+    let sdp = body
+        .get("sdp")
+        .and_then(Value::as_str)
+        .filter(|sdp| !sdp.trim().is_empty())
+        .ok_or("There is no SDP to show — paste one, or pick a saved stream.")?;
+    Ok(json!({ "ok": true, "message": app.show_in_slot(slot, sdp)? }))
+}
+
+fn clear_slot(app: &Arc<App>, body: &str) -> Result<Value, String> {
+    let body: Value = serde_json::from_str(body).unwrap_or(Value::Null);
+    let slot = body
+        .get("slot")
+        .and_then(Value::as_str)
+        .ok_or("No slot was named.")?;
+    Ok(json!({ "ok": true, "message": app.clear_slot(slot)? }))
 }
 
 fn stop_watch(app: &Arc<App>, body: &str) -> Result<Value, String> {
@@ -705,6 +736,30 @@ fn watch_json(states: &[WatchState], results: &ResultsStore) -> Value {
                 "snapshot_url": snapshot_url,
             })
         }).collect::<Vec<_>>(),
+    })
+}
+
+/// This machine's slots, as the Viewer tab draws them.
+///
+/// The advertised label travels with every one of them: it is what a
+/// controller on another machine will be looking at, and the operator who
+/// named the slot is the only person who can tell whether that reads
+/// right (M6-08).
+fn slots_json(slots: &[SlotState], results: &ResultsStore) -> Value {
+    json!({
+        "slots": slots.iter().map(|slot| json!({
+            "name": slot.name,
+            "label": slot.label,
+            "source": slot.source.as_str(),
+            "phase": slot.phase.map(|phase| phase.as_str()),
+            "live": slot.phase.is_some_and(|phase| !phase.is_finished()),
+            "message": slot.message,
+            "advice": slot.advice,
+            "note": slot.note,
+            "snapshot_url": slot.run_id.as_ref().and_then(|id| {
+                results.has_snapshot(id).then(|| format!("/api/history/snapshot?id={id}"))
+            }),
+        })).collect::<Vec<_>>(),
     })
 }
 

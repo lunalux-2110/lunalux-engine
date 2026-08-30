@@ -150,8 +150,65 @@ pub struct App {
     connections: Mutex<Option<Arc<Connections>>>,
     /// What this machine's own receivers are doing, in words, for the one
     /// case NMOS cannot express: a stream was routed here that this
-    /// machine could not open a window for (M6-04).
+    /// machine could not open a window for (M6-04). Keyed by slot name.
     receiver_notes: Mutex<Vec<(String, String)>>,
+    /// The name this machine goes by on the network, fixed at startup for
+    /// the same reason the node's own label is (`interfaces/
+    /// configuration.md`): a node that renames itself mid-session is a
+    /// different node to everything watching it.
+    ///
+    /// Every slot's advertised label is built from this, so it is settled
+    /// once here rather than recomputed per slot against settings that
+    /// may have been saved since (M6-08, `crate::slots`).
+    machine_label: String,
+}
+
+/// Which door filled a slot — or that nothing has.
+///
+/// The distinction is worth drawing because the two are undone
+/// differently from the operator's side: a stream a controller routed
+/// here goes when that controller unroutes it (or when this machine
+/// closes the window and says so), while one pasted in here is this
+/// machine's own to stop.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SlotSource {
+    /// Nothing is in it. Still a destination — that is the whole point of
+    /// declaring slots up front (ADR 0018).
+    Empty,
+    /// Fed here, from a pasted or saved SDP.
+    Manual,
+    /// Routed here by a controller over IS-05.
+    Nmos,
+}
+
+impl SlotSource {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            SlotSource::Empty => "empty",
+            SlotSource::Manual => "manual",
+            SlotSource::Nmos => "nmos",
+        }
+    }
+}
+
+/// One slot as the Viewer tab draws it.
+#[derive(Debug, Clone)]
+pub struct SlotState {
+    /// What the operator called it.
+    pub name: String,
+    /// What a controller on another machine sees (`crate::slots`).
+    pub label: String,
+    pub source: SlotSource,
+    /// The window's own state, when there is a window. `None` means this
+    /// slot has never been used this session.
+    pub phase: Option<watch::WatchPhase>,
+    pub message: Option<String>,
+    pub advice: Option<String>,
+    /// The results folder this slot's session wrote, for its snapshot.
+    pub run_id: Option<String>,
+    /// The one thing NMOS cannot express: a sentence about a route that
+    /// arrived and could not be shown (M6-04).
+    pub note: Option<String>,
 }
 
 /// Whether `requested` actually asks to change `setting` from what
@@ -260,6 +317,9 @@ impl App {
             settings.config.send_destination(None),
             settings.config.receive_destination(None, None),
         );
+        let machine_label = settings
+            .config
+            .node_label(&crate::node::host(&settings.config));
         let node = crate::node::build(
             &settings.config,
             &config_path,
@@ -267,6 +327,7 @@ impl App {
         );
         Arc::new(Self {
             node,
+            machine_label,
             discovery: Mutex::new(None),
             connections: Mutex::new(None),
             receiver_notes: Mutex::new(Vec::new()),
@@ -372,6 +433,158 @@ impl App {
             })
     }
 
+    /// This machine's viewer slots, as the Viewer tab draws them: what
+    /// each one is called here, what it is called to everybody else, and
+    /// what — if anything — it is showing.
+    ///
+    /// Built from the settings rather than from the node, so a slot the
+    /// operator has just named appears immediately and in the order they
+    /// listed it; the node is then asked what each one is *doing*. A slot
+    /// with no answer from either is empty, which is a state worth drawing
+    /// rather than an absence (ADR 0018: the destination stands whether or
+    /// not a window is open).
+    pub fn slots(&self) -> Vec<SlotState> {
+        let declared = crate::slots::declared(&self.config(), &self.machine_label);
+        let routed: HashMap<String, ReceiverChange> = self
+            .node()
+            .receiver_states()
+            .into_iter()
+            .map(|state| (state.key.clone(), state))
+            .collect();
+        let watches: HashMap<String, WatchState> = self
+            .watch_states()
+            .into_iter()
+            .map(|state| (state.channel.clone(), state))
+            .collect();
+        let notes = self.receiver_notes();
+
+        declared
+            .into_iter()
+            .map(|slot| {
+                let watch = watches.get(&slot.name);
+                let live = watch.is_some_and(|w| !w.phase.is_finished());
+                // Which door this arrived through. NMOS is the authority
+                // on itself: if a controller has this receiver enabled,
+                // that is what the tile is showing, whatever else was
+                // pointed at it earlier.
+                let filled_by_nmos = routed.get(&slot.key).is_some_and(|r| r.receiving);
+                let source = match (filled_by_nmos, live) {
+                    (true, _) => SlotSource::Nmos,
+                    (false, true) => SlotSource::Manual,
+                    (false, false) => SlotSource::Empty,
+                };
+                SlotState {
+                    label: slot.label,
+                    source,
+                    phase: watch.map(|w| w.phase),
+                    message: watch.map(|w| w.message.clone()),
+                    advice: watch.and_then(|w| w.advice.clone()),
+                    run_id: watch.and_then(|w| w.run_id.clone()),
+                    note: notes
+                        .iter()
+                        .find(|(who, _)| *who == slot.name)
+                        .map(|(_, note)| note.clone()),
+                    name: slot.name,
+                }
+            })
+            .collect()
+    }
+
+    /// Puts a stream the operator already has in hand into a named slot —
+    /// the manual door, and the reason a slot is not merely an NMOS
+    /// receiver.
+    ///
+    /// The brief's *"one slot, two doors, same window tile"*: this and an
+    /// IS-05 activation both end up in [`App::start_watch_sdp`] under the
+    /// slot's name, so the tile, the Watch list and the slot card are one
+    /// thing seen from three places. Whatever the slot was showing stops
+    /// first, because pointing a tile somewhere else is a stop and a
+    /// start.
+    ///
+    /// No device is consulted, which is the whole point of the manual
+    /// path (`goals/app-family.md`: manual paths are permanent
+    /// first-class features): the receiving half of a two-machine test has
+    /// no box in the chain at all.
+    pub fn show_in_slot(&self, slot: &str, sdp: &str) -> Result<String, String> {
+        let slot = self.find_slot(slot)?;
+        let _ = self.stop_watch(&slot.name);
+        self.start_watch_sdp(Some(&slot.name), sdp)?;
+        self.note_receiver(&slot.name, None);
+        Ok(format!("{} is showing the stream you gave it.", slot.name))
+    }
+
+    /// Empties a slot, whichever door filled it.
+    ///
+    /// Closing the window is ADR 0018's "the receiver goes inactive rather
+    /// than being deleted": the slot is still a destination a controller
+    /// can route to a second later, which is exactly what makes it worth
+    /// having.
+    pub fn clear_slot(&self, slot: &str) -> Result<String, String> {
+        let slot = self.find_slot(slot)?;
+        let stopped = self.stop_watch(&slot.name).is_ok();
+        let deactivated = self.node().receiver_closed(&slot.key);
+        self.note_receiver(&slot.name, None);
+        if !stopped && !deactivated {
+            return Err(format!("{} is not showing anything.", slot.name));
+        }
+        Ok(format!("{} is empty again.", slot.name))
+    }
+
+    /// The declared slot of this name, or a sentence saying it is not one
+    /// of this machine's.
+    ///
+    /// Every slot action goes through here so that nothing can open a
+    /// window for a destination this machine does not advertise — the
+    /// local half of ADR 0018's rule that slots are configured, not
+    /// conjured.
+    fn find_slot(&self, name: &str) -> Result<crate::slots::Slot, String> {
+        let name = name.trim();
+        crate::slots::declared(&self.config(), &self.machine_label)
+            .into_iter()
+            .find(|slot| slot.name == name)
+            .ok_or_else(|| {
+                format!(
+                    "There is no viewer slot called \"{name}\" on this machine. Name one in \
+                     Settings first."
+                )
+            })
+    }
+
+    /// Re-declares this machine's destinations after a Save.
+    ///
+    /// The acceptance criterion M6-08 exists for: reshape from two slots
+    /// to four and the node advertises four, without a restart and without
+    /// the two kept names changing identity. Unlike the node's own label
+    /// and address — which are frozen for the session, because a node that
+    /// moves mid-session is a different node to everything watching — the
+    /// slots *are* resources on that node, and `ver_rcv` is the counter
+    /// that exists to announce them changing.
+    ///
+    /// A slot that has gone stops showing whatever it had first: a window
+    /// belonging to a destination this machine no longer offers is a
+    /// window nothing can close.
+    fn reshape_slots(&self, config: &Config) {
+        let kept: Vec<String> = config.viewer_slots();
+        // What this machine was offering a moment ago is read off the
+        // *node*, not off the settings: by the time a save gets here the
+        // new configuration is already in place, so the settings can no
+        // longer say what is being replaced. The node still can — it is
+        // what the network has been looking at.
+        let gone: Vec<String> = self
+            .node()
+            .receiver_states()
+            .iter()
+            .filter_map(|state| crate::slots::name_of_key(&state.key))
+            .filter(|name| !kept.iter().any(|k| k == name))
+            .map(str::to_string)
+            .collect();
+        for name in gone {
+            let _ = self.stop_watch(&name);
+            self.note_receiver(&name, None);
+        }
+        crate::node::declare_slots(&self.node(), config, &self.machine_label);
+    }
+
     /// Carries out one change to one of this machine's own receivers: opens
     /// a viewer window, retargets it, or closes it.
     ///
@@ -388,22 +601,28 @@ impl App {
     /// sentence is kept for the page as well, because "master_enable went
     /// false again" is not something an operator can act on.
     pub fn apply_receiver_change(&self, change: &ReceiverChange) {
-        let outcome = self.show_receiver(change);
-        match outcome {
-            Ok(note) => self.note_receiver(&change.label, note),
+        // Everything this machine says to its own operator about a slot
+        // uses the name they gave it, not the qualified label a controller
+        // elsewhere reads (`crate::slots`). A receiver that is not one of
+        // our slots is not ours to open a window for.
+        let Some(slot) = crate::slots::name_of_key(&change.key).map(str::to_string) else {
+            return;
+        };
+        match self.show_receiver(&slot, change) {
+            Ok(note) => self.note_receiver(&slot, note),
             Err(problem) => {
                 // The window did not open, so this machine is not
                 // receiving, whatever the activation said.
                 self.node().receiver_closed(&change.key);
-                self.note_receiver(&change.label, Some(problem));
+                self.note_receiver(&slot, Some(problem));
             }
         }
     }
 
-    fn show_receiver(&self, change: &ReceiverChange) -> Result<Option<String>, String> {
+    fn show_receiver(&self, slot: &str, change: &ReceiverChange) -> Result<Option<String>, String> {
         // Whether it is going away or being pointed somewhere else, any
         // window this receiver already has stops first.
-        let _ = self.stop_watch(&change.label);
+        let _ = self.stop_watch(slot);
         if !change.receiving {
             return Ok(None);
         }
@@ -418,7 +637,7 @@ impl App {
                     "does not know what shape the picture is. Route it from a controller that ",
                     "sends the stream description.",
                 ),
-                change.label,
+                slot,
                 change
                     .destination
                     .as_ref()
@@ -426,10 +645,10 @@ impl App {
                     .unwrap_or_else(|| "nowhere in particular".to_string()),
             ));
         };
-        self.start_watch_sdp(Some(&change.label), sdp)?;
+        self.start_watch_sdp(Some(slot), sdp)?;
         Ok(Some(format!(
             "{} is showing {}.",
-            change.label,
+            slot,
             change
                 .destination
                 .as_ref()
@@ -438,15 +657,15 @@ impl App {
         )))
     }
 
-    fn note_receiver(&self, label: &str, note: Option<String>) {
+    fn note_receiver(&self, slot: &str, note: Option<String>) {
         let mut notes = self.receiver_notes.lock().unwrap();
-        notes.retain(|(who, _)| who != label);
+        notes.retain(|(who, _)| who != slot);
         if let Some(note) = note {
-            notes.push((label.to_string(), note));
+            notes.push((slot.to_string(), note));
         }
     }
 
-    /// What this machine's receivers are doing, in words — label and
+    /// What this machine's receivers are doing, in words — slot name and
     /// sentence, for the page.
     pub fn receiver_notes(&self) -> Vec<(String, String)> {
         self.receiver_notes.lock().unwrap().clone()
@@ -471,13 +690,15 @@ impl App {
             .map(|state| state.channel.clone())
             .collect();
         for receiver in self.node().receiver_states() {
-            if receiver.receiving && !watching.contains(&receiver.label) {
+            let Some(slot) = crate::slots::name_of_key(&receiver.key) else {
+                continue;
+            };
+            if receiver.receiving && !watching.contains(&slot.to_string()) {
                 self.node().receiver_closed(&receiver.key);
                 self.note_receiver(
-                    &receiver.label,
+                    slot,
                     Some(format!(
-                        "{}'s window was closed, so nothing is being received there now.",
-                        receiver.label
+                        "{slot}'s window was closed, so nothing is being received there now."
                     )),
                 );
             }
@@ -1131,6 +1352,11 @@ impl App {
             *settings = Settings::from_config(requested.clone());
             changed
         };
+        // The slots are the one part of this machine's advertised identity
+        // an operator reshapes without restarting (M6-08): the node's own
+        // name and address are frozen for the session, but its receivers
+        // are resources on it, and `ver_rcv` is how a reshape is announced.
+        self.reshape_slots(&requested);
         self.refresh_status();
 
         let mut message = format!("Saved to {}.", self.config_path.display());
