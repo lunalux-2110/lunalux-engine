@@ -1501,6 +1501,7 @@ dependencies = [
  "lunalux-config",
  "lunalux-net",
  "lunalux-nmos",
+ "lunalux-nmos-node",
  "lunalux-sdp",
  "lunalux-stream",
  "lunalux-timebase",

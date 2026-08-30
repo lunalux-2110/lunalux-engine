@@ -100,6 +100,29 @@ fn main() -> ExitCode {
     let app = App::new(config.clone(), path.clone());
     app.spawn_status_poller();
 
+    // This machine's NMOS node (ADR 0018). Unlike the page it listens on
+    // every interface, because a node nothing else on the network can reach
+    // is not a node. A port that is already taken is *not* fatal: the bench
+    // is a measurement tool first, and refusing to start it because
+    // something else holds 7811 would be the tail wagging the dog.
+    let node_addr = SocketAddr::new(
+        IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+        lunalux_bench::node::DEFAULT_NODE_PORT,
+    );
+    let node_serving = match lunalux_bench::node::serve(app.node(), node_addr) {
+        Ok(()) => true,
+        Err(message) => {
+            eprintln!("lunalux-bench: {message}");
+            false
+        }
+    };
+    // Every one of these means "this node's resources may come back with
+    // different ids next time", which is exactly the sort of thing that is
+    // invisible until a controller's routing mysteriously stops working.
+    for warning in app.node().identity_warnings() {
+        eprintln!("lunalux-bench: {warning}");
+    }
+
     println!("LunaLux Bench");
     if loaded.created {
         println!(
@@ -118,6 +141,14 @@ fn main() -> ExitCode {
         None => println!("  interface not set yet — choose one in Settings"),
     }
     println!("  results   {}", config.bench.results.display());
+    if node_serving {
+        println!(
+            "  nmos node port {} (this machine, as an IS-04 node)",
+            node_addr.port()
+        );
+    } else {
+        println!("  nmos node not serving — see the message above");
+    }
     println!();
     println!("  open http://{addr}");
     println!();

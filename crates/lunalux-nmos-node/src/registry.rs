@@ -51,8 +51,7 @@ impl NodeRegistry {
     /// Builds the node and its device, giving each the id it had last time.
     pub(crate) fn new(config: NodeConfig, mut identity: Identity) -> Self {
         let mut clock = VersionClock::new();
-        let node_id = identity.id_for("node");
-        let device_id = identity.id_for("device");
+        let [node_id, device_id] = identity.ids_for(["node", "device"]);
         let node = NodeResource {
             core: Core {
                 id: node_id,
@@ -121,9 +120,13 @@ impl NodeRegistry {
             })?;
         let format = VideoFlowFormat::from_description(&registration.label, &parsed.description)?;
 
-        let sender_id = self.identity.id_for(&format!("sender:{key}"));
-        let source_id = self.identity.id_for(&format!("source:{key}"));
-        let flow_id = self.identity.id_for(&format!("flow:{key}"));
+        // One write of the identity file for the three resources a sender
+        // brings with it, not three.
+        let [sender_id, source_id, flow_id] = self.identity.ids_for([
+            &format!("sender:{key}"),
+            &format!("source:{key}"),
+            &format!("flow:{key}"),
+        ]);
         let device_id = self.device.core.id;
         let manifest_href = format!("{}/x-manifest/{sender_id}.sdp", self.config.base_url());
 

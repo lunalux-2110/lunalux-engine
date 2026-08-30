@@ -102,13 +102,33 @@ impl Identity {
     /// The id for `key`, minting and persisting one if this is the first
     /// time the key has been asked for.
     pub fn id_for(&mut self, key: &str) -> Uuid {
-        if let Some(id) = self.ids.get(key) {
-            return *id;
+        self.ids_for([key])[0]
+    }
+
+    /// [`Identity::id_for`] for several keys at once, written to the file
+    /// **once** rather than once per key.
+    ///
+    /// Registering a sender needs three ids (the sender, its flow and its
+    /// source), and it happens on the path between a pattern generator
+    /// reaching the wire and the bench reporting it live. Three rewrites of
+    /// the state file there is three times the file system work for one
+    /// logical event, and it can leave the file briefly describing a sender
+    /// whose flow is not written down yet.
+    pub fn ids_for<const N: usize>(&mut self, keys: [&str; N]) -> [Uuid; N] {
+        let mut minted_any = false;
+        let ids = keys.map(|key| match self.ids.get(key) {
+            Some(id) => *id,
+            None => {
+                let id = Uuid::new_v4();
+                self.ids.insert(key.to_string(), id);
+                minted_any = true;
+                id
+            }
+        });
+        if minted_any {
+            self.save();
         }
-        let id = Uuid::new_v4();
-        self.ids.insert(key.to_string(), id);
-        self.save();
-        id
+        ids
     }
 
     /// How many identities are on file — including keys nothing is
@@ -242,6 +262,33 @@ mod tests {
         assert!(reopened.warnings().is_empty(), "{:?}", reopened.warnings());
         assert_eq!(reopened.id_for("node"), node);
         assert_eq!(reopened.id_for("sender:demo"), sender);
+        std::fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    fn several_ids_are_minted_together_and_land_in_the_file_together() {
+        let path = scratch("together").join(STATE_FILE_NAME);
+        let _ = std::fs::remove_file(&path);
+        let mut identity = Identity::open(&path);
+
+        let [sender, source, flow] = identity.ids_for(["sender:demo", "source:demo", "flow:demo"]);
+
+        // The file must never describe a sender whose flow is not written
+        // down yet, which is what one write per id would allow.
+        let written = std::fs::read_to_string(&path).unwrap();
+        for (key, id) in [
+            ("sender:demo", sender),
+            ("source:demo", source),
+            ("flow:demo", flow),
+        ] {
+            assert!(written.contains(&format!("{key} = {id}")), "{written}");
+        }
+        // Asking again mints nothing, so it answers the same and rewrites
+        // nothing.
+        assert_eq!(
+            identity.ids_for(["sender:demo", "source:demo", "flow:demo"]),
+            [sender, source, flow]
+        );
         std::fs::remove_file(&path).ok();
     }
 

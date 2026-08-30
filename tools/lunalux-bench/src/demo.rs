@@ -29,6 +29,7 @@ use std::time::Duration;
 
 use lunalux_config::MulticastRange;
 use lunalux_nmos::{NmosClient, StreamSource, TcpTransport};
+use lunalux_nmos_node::{Node, SenderRegistration};
 
 use crate::arrival;
 use crate::launcher::{Binary, LaunchedProcess, ProcessLauncher, ProcessState};
@@ -269,6 +270,38 @@ pub struct DemoContext {
     pub send_groups: MulticastRange,
     /// How long to wait for the sender to reach the wire before giving up.
     pub arrival_budget: ArrivalBudget,
+    /// This machine's NMOS node (ADR 0018): while this demo is sending, its
+    /// stream is one of the node's senders.
+    pub node: Arc<Node>,
+    /// The node interfaces this machine's senders leave by, for the
+    /// registration's `interface_bindings`.
+    pub interface_bindings: Vec<String>,
+}
+
+/// The key this machine's node knows the Demo sender by.
+///
+/// Fixed rather than per-run: it is what makes the demo sender keep one
+/// UUID across restarts and across being stopped and started, so a
+/// controller that has routed something to it does not have to be told
+/// about a new sender every time (ADR 0018).
+const NODE_KEY: &str = "demo";
+
+/// Takes the Demo sender back off this machine's NMOS node, however the
+/// demo ends.
+///
+/// A guard rather than a call on each exit path, for the same reason
+/// [`crate::receiving::ReceivingGuard`] is one: `run` returns from five
+/// places and a stop that forgot this would leave the node advertising a
+/// sender that is not sending — which is precisely the silent lie M4-06
+/// spent a session chasing on the box's receivers.
+struct NodeRegistration {
+    node: Arc<Node>,
+}
+
+impl Drop for NodeRegistration {
+    fn drop(&mut self) {
+        self.node.remove_sender(NODE_KEY);
+    }
 }
 
 /// Starts a demo on its own thread and hands back its handle.
@@ -361,6 +394,47 @@ fn run(context: &DemoContext, request: &DemoRequest, handle: &Arc<DemoHandle>) {
         }
     };
     handle.update(|s| s.sdp = Some(sdp_text.clone()));
+
+    // The stream is on the wire and its transport file exists, so from here
+    // until this demo ends it is one of this machine's NMOS senders — and a
+    // controller can find it without anybody typing an address. Registered
+    // before the arrival check for the same reason the SDP is published
+    // before it: a stream sent to another machine is not expected to come
+    // back to this one, and that is exactly the case where being findable
+    // matters most.
+    let _registration = match context.node.register_sender(&SenderRegistration {
+        key: NODE_KEY.to_string(),
+        label: format!(
+            "LunaLux Demo — {}",
+            request
+                .pattern
+                .describe(request.width, request.height, request.rate,)
+        ),
+        description: format!("LunaLux Bench pattern sender on {destination}"),
+        sdp: sdp_text.clone(),
+        interface_bindings: context.interface_bindings.clone(),
+    }) {
+        Ok(id) => {
+            handle.log(format!(
+                "Advertised as NMOS sender {id} on this machine's node — a controller can find \
+                 it without being told an address."
+            ));
+            Some(NodeRegistration {
+                node: Arc::clone(&context.node),
+            })
+        }
+        // Not fatal, and deliberately so: the sender is sending, the SDP is
+        // on screen, and everything an operator can do by hand still works.
+        // Only the finding-it-automatically part is missing, so that is
+        // what the message says.
+        Err(e) => {
+            handle.log(format!(
+                "Sending, but not advertised over NMOS — {e} {}",
+                e.what_to_do()
+            ));
+            None
+        }
+    };
 
     match wait_for_arrival(context, handle, destination, process.as_mut()) {
         Arrival::Fatal => {
