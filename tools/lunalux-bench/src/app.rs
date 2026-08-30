@@ -27,7 +27,7 @@ use std::time::Duration;
 use lunalux_config::{Config, SavedStream, StreamLibrary};
 use lunalux_net::find_interface;
 use lunalux_nmos::{Destination, NmosClient, Receiver, StreamSource, TcpTransport};
-use lunalux_nmos_node::{Node, ReceiverChange};
+use lunalux_nmos_node::{Node, ReceiverChange, SenderChange};
 
 use crate::advertise::Advertisement;
 use crate::arrival;
@@ -583,6 +583,10 @@ impl App {
             self.note_receiver(&name, None);
         }
         crate::node::declare_slots(&self.node(), config, &self.machine_label);
+        // The group this machine sends on may have moved, and the sender's
+        // declared transport file has to move with it or a controller
+        // routes from an address nothing will ever arrive at.
+        crate::pattern_sender::declare(&self.node(), config);
     }
 
     /// Carries out one change to one of this machine's own receivers: opens
@@ -671,17 +675,79 @@ impl App {
         self.receiver_notes.lock().unwrap().clone()
     }
 
+    /// Carries out one change to this machine's own pattern sender: starts
+    /// the generator, or stops it.
+    ///
+    /// M6-07, and the answer to *"shouldn't a patch event start a source
+    /// sending as soon as it's needed?"* from the other side of the wire —
+    /// a controller enabling this machine's sender makes real packets
+    /// appear, with nobody having pressed Start here.
+    ///
+    /// A start that fails is reported back into NMOS the way a receiver's
+    /// is: the sender is marked as not sending, so a controller reading
+    /// `active` a moment later sees the truth rather than an activation
+    /// that claimed to work.
+    pub fn apply_sender_change(&self, change: &SenderChange) {
+        if change.key != crate::pattern_sender::KEY {
+            return;
+        }
+        if !change.transmitting {
+            self.stop_demo();
+            return;
+        }
+        // Already sending — an operator started it from the page a moment
+        // ago, and a controller has now said the same thing. One sender,
+        // one stream; there is nothing to do but agree.
+        if self
+            .demo
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|demo| !demo.is_finished())
+        {
+            return;
+        }
+        if let Err(problem) = self.start_demo(crate::pattern_sender::request()) {
+            self.node()
+                .sender_transmitting(crate::pattern_sender::KEY, false);
+            eprintln!("lunalux-bench: a controller asked for the test pattern: {problem}");
+        }
+    }
+
     /// Catches up with anything that happened without a request: a
-    /// scheduled activation coming due, and a viewer window an operator
-    /// closed by hand.
+    /// scheduled activation coming due, a viewer window an operator closed
+    /// by hand, and a pattern sender that started or stopped from the page
+    /// rather than from a controller.
     ///
     /// ADR 0018 again: *"closing the window sets the receiver inactive
     /// rather than deleting it — the receiver is a standing destination,
     /// not the window"*. Nothing tells us the window closed, so this is
-    /// where it is noticed.
+    /// where it is noticed. The sender is the same shape of problem: the
+    /// generator can die on its own, and a node still advertising it as
+    /// sending would be lying to every controller watching.
     pub fn reconcile_receivers(&self) {
         for change in self.node().due_activations() {
             self.apply_receiver_change(&change);
+        }
+        for change in self.node().due_sender_activations() {
+            self.apply_sender_change(&change);
+        }
+        // Only ever corrected *downwards*. Saying "it is sending" belongs
+        // to the thing that started it (`crate::demo` says so the moment
+        // the stream has a transport file), and a poll that also said it
+        // could undo an activation recorded a moment ago whose generator
+        // has not been spawned yet. What a poll is for is the opposite
+        // case: a generator that died leaves the node claiming to send
+        // something that is not on the wire.
+        let sending = self
+            .demo
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|demo| !demo.is_finished());
+        if !sending {
+            self.node()
+                .sender_transmitting(crate::pattern_sender::KEY, false);
         }
         let watching: Vec<String> = self
             .watch_states()
@@ -1220,7 +1286,7 @@ impl App {
     pub fn start_demo(&self, request: DemoRequest) -> Result<(), String> {
         let mut current = self.demo.lock().unwrap();
         if current.as_ref().is_some_and(|demo| !demo.is_finished()) {
-            return Err("A demo is already sending — stop it first.".to_string());
+            return Err("The test pattern is already sending — stop it first.".to_string());
         }
         let (device, interface, results, send_groups, interface_bindings) = {
             let settings = self.settings.lock().unwrap();
@@ -1309,8 +1375,8 @@ impl App {
             .is_some_and(|demo| !demo.is_finished())
         {
             return Err(
-                "A demo is sending — stop it before changing settings, or it would keep sending \
-                 to a group or device this machine no longer agrees with."
+                "The test pattern is sending — stop it before changing settings, or it would \
+                 keep sending to a group or device this machine no longer agrees with."
                     .to_string(),
             );
         }

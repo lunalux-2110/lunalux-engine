@@ -276,7 +276,7 @@
   <nav class="sidenav" id="sidenav">
     <a href="#nmos" data-section="nmos">NMOS</a>
     <a href="#viewer" data-section="viewer">Viewer</a>
-    <a href="#sender" data-section="sender">Sender</a>
+    <a href="#sender" data-section="sender">Test Pattern Sender</a>
     <a href="#tests" data-section="tests">Tests</a>
     <a href="#settings" data-section="settings">Settings</a>
   </nav>
@@ -304,7 +304,9 @@
       <div class="panel">
         <p class="advice">
           Everything LunaLux found on this network. Pick something to send, pick where to send
-          it, then press Patch. Nothing here needs an address.
+          it, then press Patch. Nothing here needs an address, and nothing needs starting
+          first — patching switches the source on, and unpatching switches it off again if
+          this was the only thing routed from it.
         </p>
         <p class="advice hidden" id="connections-message"></p>
         <div class="patchbay">
@@ -381,7 +383,7 @@
         <label for="receiver-sdp">SDP</label>
         <textarea id="receiver-sdp" spellcheck="false"></textarea>
         <span class="hint">Paste the SDP text itself. Sending from this Mac? The
-          <a href="#sender">Demo</a> panel and the <a href="#tests">Loopback check</a>
+          <a href="#sender">Test Pattern Sender</a> panel and the <a href="#tests">Loopback check</a>
           each show the SDP of the stream they send.</span>
       </div>
 
@@ -424,11 +426,13 @@
 
   <section id="section-sender" class="page">
   <section>
-    <h2>Demo mode</h2>
+    <h2>Test Pattern Sender</h2>
     <div class="panel">
       <p class="advice">
-        Sends a test pattern from this Mac and patches the box's receiver onto it —
-        the whole loop, with nothing typed in a terminal. Runs until you press Stop.
+        Sends a test pattern from this Mac, and — if you name one — patches a box's
+        receiver onto it: the whole loop, with nothing typed in a terminal. Runs until
+        you press Stop. This machine offers the same sender to every controller on the
+        network as <strong>Pattern</strong>, so anyone can start it from there instead.
       </p>
       <div class="settings">
         <div class="field">
@@ -476,8 +480,8 @@
           <select id="demo-group"></select>
         </div>
         <div class="field">
-          <label for="demo-channel">Patch onto this receiver</label>
-          <input id="demo-channel" type="text" placeholder="SDI 1" value="SDI 1">
+          <label for="demo-channel">Patch onto this receiver (optional)</label>
+          <input id="demo-channel" type="text" placeholder="leave blank to patch nothing" value="SDI 1">
         </div>
       </div>
       <div class="row">
@@ -513,7 +517,7 @@
           <textarea id="demo-sdp" readonly spellcheck="false"></textarea>
           <div class="row">
             <button id="demo-sdp-copy">Copy SDP</button>
-            <input id="demo-sdp-name" type="text" value="Demo pattern" style="flex:1; min-width:10em;">
+            <input id="demo-sdp-name" type="text" value="Test pattern" style="flex:1; min-width:10em;">
             <button id="demo-sdp-save">Save to saved streams</button>
           </div>
         </div>

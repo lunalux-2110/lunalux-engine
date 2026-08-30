@@ -27,7 +27,7 @@ use crate::ui;
 use crate::verdict::Verdict;
 use crate::watch::WatchState;
 
-/// How many of a configured send range's groups the Demo panel offers —
+/// How many of a configured send range's groups the Test Pattern Sender panel offers —
 /// plenty for a bench with a handful of channels, and a hard ceiling so a
 /// mistyped `group_count` in Settings cannot hand the page an enormous
 /// dropdown.
@@ -433,18 +433,21 @@ fn stop_watch(app: &Arc<App>, body: &str) -> Result<Value, String> {
     Ok(json!({ "ok": true }))
 }
 
-/// Reads the Demo panel's request out of the posted body: which pattern
+/// Reads the Test Pattern Sender panel's request out of the posted body: which pattern
 /// (with the one extra field that pattern needs), geometry, rate, whether
 /// to move, which configured send group, and which of the box's receivers
 /// to patch onto it.
 fn start_demo(app: &Arc<App>, body: &str) -> Result<Value, String> {
     let body: Value = serde_json::from_str(body)
-        .map_err(|_| "The Demo panel sent something unreadable.".to_string())?;
+        .map_err(|_| "The Test Pattern Sender panel sent something unreadable.".to_string())?;
+    // Blank is a real answer, not a missing one: it means patch nothing,
+    // which is how this is started when the stream's destination is
+    // somebody else's to decide (M6-07).
     let channel = body
         .get("channel")
         .and_then(Value::as_str)
-        .filter(|c| !c.trim().is_empty())
-        .ok_or("Name the box's receiver to patch, e.g. \"SDI 1\".")?
+        .unwrap_or_default()
+        .trim()
         .to_string();
     let pattern = match body.get("pattern").and_then(Value::as_str) {
         Some("bars") => PatternRequest::Bars {
@@ -763,7 +766,7 @@ fn slots_json(slots: &[SlotState], results: &ResultsStore) -> Value {
     })
 }
 
-/// The Demo panel's state, plus the destination groups it can offer —
+/// The Test Pattern Sender panel's state, plus the destination groups it can offer —
 /// computed fresh from the settings file on every request, the same "the
 /// panel draws itself from the server's own answer" rule the Settings
 /// panel follows, so a `Save` that changes the send range shows up here

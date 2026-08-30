@@ -31,6 +31,7 @@ lunalux-nmos-node.workspace = true
 lunalux-sdp.workspace = true
 lunalux-stream.workspace = true
 lunalux-timebase.workspace = true
+st2110-core.workspace = true
 clap.workspace = true
 serde_json.workspace = true
 socket2.workspace = true
@@ -41,11 +42,6 @@ tiny_http.workspace = true
 objc2.workspace = true
 objc2-app-kit.workspace = true
 objc2-foundation.workspace = true
-
-# The smoke test builds a stream to measure, so it needs the packet
-# builders (st2110-core::rtp/srd::build_into) the engine parses.
-[dev-dependencies]
-st2110-core.workspace = true
 
 [[test]]
 name = "smoke"

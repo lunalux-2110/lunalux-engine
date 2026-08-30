@@ -189,6 +189,22 @@ pub struct SenderRegistration {
     /// Which of the node's interfaces this sender leaves by. Names must be
     /// ones the node advertises, or a controller cannot line them up.
     pub interface_bindings: Vec<String>,
+    /// Whether a controller may start and stop this sender over IS-05.
+    ///
+    /// `false` is a sender that exists only while something else is
+    /// already generating its pictures — the shape every sender this crate
+    /// hosted before M6-07 had, and still the right one for a stream a
+    /// person started by hand. It is advertised in IS-04 and answers no
+    /// connection management, because a PATCH a controller could send and
+    /// watch do nothing is worse than an honest refusal.
+    ///
+    /// `true` is a **standing** sender: declared before it sends anything,
+    /// listed under the connection API, and started by the activation
+    /// itself. That is what M6-07 asks for — *"shouldn't a patch event
+    /// start a source sending as soon as it's needed?"* — and what makes
+    /// routing one gesture instead of two. A host that registers one must
+    /// carry out every [`crate::SenderChange`] the node hands it.
+    pub controllable: bool,
 }
 
 /// The picture a sender is carrying, as IS-04 describes it.
@@ -544,6 +560,11 @@ pub struct SenderResource {
     pub manifest_href: String,
     pub interface_bindings: Vec<String>,
     pub active: bool,
+    /// The receiver a controller named when it connected this sender, when
+    /// one did. Null for every multicast route this project has ever made,
+    /// which is what IS-04 expects — a sender cannot know who is listening
+    /// to a group.
+    pub subscription_receiver_id: Option<Uuid>,
 }
 
 impl SenderResource {
@@ -567,8 +588,12 @@ impl SenderResource {
             "subscription".into(),
             json!({
                 // Multicast: nothing is subscribed *to* this sender in a way
-                // it could know about, so IS-04 says this stays null.
-                "receiver_id": Value::Null,
+                // it could know about, so this is null unless a controller
+                // named a receiver when it connected the sender.
+                "receiver_id": self
+                    .subscription_receiver_id
+                    .map(|id| json!(id.to_string()))
+                    .unwrap_or(Value::Null),
                 "active": self.active,
             }),
         );

@@ -1,5 +1,6 @@
-//! The IS-05 Connection API's data model: what a receiver is staged to do,
-//! what it is actually doing, and the rules for moving one to the other.
+//! The IS-05 Connection API's data model: what a receiver or a sender is
+//! staged to do, what it is actually doing, and the rules for moving one to
+//! the other.
 //!
 //! [`crate::is05`] is the HTTP surface over this, the way [`crate::api`] is
 //! the HTTP surface over [`crate::registry`]. Nothing here knows that HTTP
@@ -290,6 +291,366 @@ impl ConnectionState {
     }
 }
 
+/// One leg's RTP **sender** transport parameters.
+///
+/// One leg, for the same reason a receiver has one: this node advertises a
+/// single interface, and a second leg would be a claim about a second one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SenderParams {
+    /// The address on this machine the stream leaves from.
+    pub(crate) source_ip: String,
+    /// The multicast group it is sent to.
+    pub(crate) destination_ip: Option<String>,
+    pub(crate) source_port: Port,
+    pub(crate) destination_port: Port,
+    pub(crate) rtp_enabled: bool,
+}
+
+impl Default for SenderParams {
+    fn default() -> Self {
+        Self {
+            source_ip: AUTO.to_string(),
+            destination_ip: None,
+            source_port: Port::Auto,
+            destination_port: Port::Auto,
+            rtp_enabled: true,
+        }
+    }
+}
+
+impl SenderParams {
+    fn to_json(&self) -> Value {
+        json!({
+            "source_ip": self.source_ip,
+            "destination_ip": self
+                .destination_ip
+                .as_ref()
+                .map(|ip| json!(ip))
+                .unwrap_or(Value::Null),
+            "source_port": self.source_port.to_json(),
+            "destination_port": self.destination_port.to_json(),
+            "rtp_enabled": self.rtp_enabled,
+        })
+    }
+
+    /// Applies one leg of a PATCH, merging the way a receiver's does.
+    ///
+    /// **Where this sender sends is not a controller's to choose.** It is a
+    /// LunaLux setting — the multicast group this machine is configured to
+    /// send on — and the stream is generated to match it, so a value that
+    /// disagrees with `wire` is refused by name rather than accepted and
+    /// then quietly not done. `"auto"` always means "whatever you already
+    /// send on", which is the answer every controller wants here.
+    fn merge(&mut self, patch: &Map<String, Value>, wire: &SenderWire) -> Result<(), String> {
+        for (key, value) in patch {
+            match (key.as_str(), value) {
+                ("source_ip", Value::String(ip)) if ip == AUTO => self.source_ip = AUTO.to_string(),
+                ("source_ip", Value::String(ip)) => {
+                    check_fixed("source_ip", ip, wire.source_ip.as_deref())?;
+                    self.source_ip = ip.clone();
+                }
+                ("destination_ip", Value::String(ip)) if ip == AUTO => self.destination_ip = None,
+                ("destination_ip", Value::String(ip)) => {
+                    check_fixed("destination_ip", ip, wire.destination_ip.as_deref())?;
+                    self.destination_ip = Some(ip.clone());
+                }
+                ("source_port", Value::String(text)) if text == AUTO => {
+                    self.source_port = Port::Auto
+                }
+                ("source_port", Value::Number(number)) => {
+                    self.source_port = Port::Fixed(read_port(number)?)
+                }
+                ("destination_port", Value::String(text)) if text == AUTO => {
+                    self.destination_port = Port::Auto
+                }
+                ("destination_port", Value::Number(number)) => {
+                    let port = read_port(number)?;
+                    check_fixed(
+                        "destination_port",
+                        &port.to_string(),
+                        wire.destination_port.map(|p| p.to_string()).as_deref(),
+                    )?;
+                    self.destination_port = Port::Fixed(port);
+                }
+                ("rtp_enabled", Value::Bool(on)) => self.rtp_enabled = *on,
+                (name, value) => {
+                    return Err(format!(
+                        "{name} is not a transport parameter this sender has, or {value} is not \
+                         a value it can take"
+                    ))
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Resolves every `"auto"` from what this sender actually puts on the
+    /// wire — an active document may contain none (IS-05).
+    fn resolve(&mut self, wire: &SenderWire) {
+        if self.source_ip == AUTO {
+            self.source_ip = wire
+                .source_ip
+                .clone()
+                .unwrap_or_else(|| "0.0.0.0".to_string());
+        }
+        if self.destination_ip.is_none() {
+            self.destination_ip.clone_from(&wire.destination_ip);
+        }
+        if self.destination_port == Port::Auto {
+            self.destination_port = Port::Fixed(wire.destination_port.unwrap_or(DEFAULT_RTP_PORT));
+        }
+        if self.source_port == Port::Auto {
+            self.source_port = Port::Fixed(wire.source_port.unwrap_or(DEFAULT_RTP_PORT));
+        }
+    }
+}
+
+/// A parameter this sender cannot be talked out of, and what a controller
+/// asked for instead.
+fn check_fixed(name: &str, asked: &str, actual: Option<&str>) -> Result<(), String> {
+    match actual {
+        Some(actual) if actual == asked => Ok(()),
+        Some(actual) => Err(format!(
+            "This sender sends to {actual}; {name} is a LunaLux setting on the machine \
+             generating the stream, not something a controller can move it to. Send \
+             {name}: \"auto\" to take it as it is."
+        )),
+        None => Err(format!(
+            "This sender has not said what its {name} is yet, so it cannot be held to \
+             {asked}. Send {name}: \"auto\" to take it as it is."
+        )),
+    }
+}
+
+fn read_port(number: &serde_json::Number) -> Result<u16, String> {
+    number
+        .as_u64()
+        .and_then(|port| u16::try_from(port).ok())
+        .ok_or_else(|| format!("{number} is not a port number"))
+}
+
+/// What a sender's own transport file says it is putting on the wire.
+///
+/// A sender here does not *take* a transport file, it publishes one — so
+/// this is read out of the SDP the host registered rather than out of
+/// anything a controller sent, and it is the answer to every `"auto"` in a
+/// staged document.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub(crate) struct SenderWire {
+    pub(crate) source_ip: Option<String>,
+    pub(crate) destination_ip: Option<String>,
+    pub(crate) source_port: Option<u16>,
+    pub(crate) destination_port: Option<u16>,
+}
+
+/// Reads what a sender is sending out of its own transport file.
+pub(crate) fn sender_wire(sdp: &str) -> SenderWire {
+    let Ok(parsed) = lunalux_sdp::parse(sdp) else {
+        return SenderWire::default();
+    };
+    let description = &parsed.description;
+    let Some(video) = description
+        .media
+        .iter()
+        .find(|media| media.media_type == lunalux_sdp::model::MediaType::Video)
+    else {
+        return SenderWire::default();
+    };
+    SenderWire {
+        // The `o=` line is where a sender says which of its own addresses
+        // the stream leaves by, and an `incl` source filter repeats it.
+        source_ip: video
+            .source_filter
+            .as_ref()
+            .filter(|filter| filter.mode == lunalux_sdp::model::FilterMode::Incl)
+            .and_then(|filter| filter.src_addresses.first())
+            .cloned()
+            .or_else(|| Some(description.origin.unicast_address.clone()))
+            .filter(|address| !address.is_empty()),
+        destination_ip: video
+            .connection
+            .as_ref()
+            .or(description.connection.as_ref())
+            .map(|connection| connection.address.clone()),
+        // ST 2110 senders send from the port they send to, which is what
+        // every SDP this project generates describes.
+        source_port: Some(video.port),
+        destination_port: Some(video.port),
+    }
+}
+
+/// One sender's staged or active document.
+///
+/// The mirror of [`ConnectionState`], and deliberately a separate type:
+/// IS-05 gives a sender a `receiver_id` where a receiver has a `sender_id`,
+/// gives it no `transport_file` to accept (it publishes one instead), and
+/// gives its transport parameters different names. Sharing one struct
+/// between the two would mean a document that answers questions it has no
+/// business answering.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub(crate) struct SenderConnectionState {
+    pub(crate) receiver_id: Option<Uuid>,
+    pub(crate) master_enable: bool,
+    pub(crate) activation: Activation,
+    pub(crate) params: SenderParams,
+}
+
+impl SenderConnectionState {
+    pub(crate) fn to_json(&self) -> Value {
+        json!({
+            "receiver_id": self
+                .receiver_id
+                .map(|id| json!(id.to_string()))
+                .unwrap_or(Value::Null),
+            "master_enable": self.master_enable,
+            "activation": self.activation.to_json(),
+            "transport_params": [self.params.to_json()],
+        })
+    }
+
+    /// Where this sender is sending, when it has settled on somewhere.
+    pub(crate) fn destination(&self) -> Option<(String, u16)> {
+        let group = self
+            .params
+            .destination_ip
+            .as_ref()
+            .filter(|group| *group != AUTO && !group.is_empty())?;
+        let port = match self.params.destination_port {
+            Port::Fixed(port) => port,
+            Port::Auto => DEFAULT_RTP_PORT,
+        };
+        Some((group.clone(), port))
+    }
+}
+
+/// What a PATCH onto a sender asked for, once it has been understood.
+#[derive(Debug)]
+pub(crate) struct StagedSenderPatch {
+    pub(crate) state: SenderConnectionState,
+    pub(crate) requested: Option<ActivationMode>,
+}
+
+/// Reads a PATCH body onto a copy of a sender's staged document.
+///
+/// Validated whole before anything is stored, exactly as a receiver's is.
+pub(crate) fn apply_sender_patch(
+    current: &SenderConnectionState,
+    body: &Value,
+    wire: &SenderWire,
+) -> Result<StagedSenderPatch, String> {
+    let object = body
+        .as_object()
+        .ok_or_else(|| "A staged document has to be a JSON object.".to_string())?;
+    let mut state = current.clone();
+    let mut requested = None;
+
+    for (key, value) in object {
+        match (key.as_str(), value) {
+            ("receiver_id", Value::Null) => state.receiver_id = None,
+            ("receiver_id", Value::String(id)) => {
+                state.receiver_id = Some(Uuid::parse(id).ok_or_else(|| {
+                    format!("{id:?} is not the id of a receiver — ids are UUIDs.")
+                })?)
+            }
+            ("master_enable", Value::Bool(on)) => state.master_enable = *on,
+            ("transport_params", Value::Array(legs)) => {
+                if legs.len() != 1 {
+                    return Err(format!(
+                        "This sender has one leg, and {} were sent. It is not a redundant \
+                         (ST 2022-7) sender.",
+                        legs.len()
+                    ));
+                }
+                let leg = legs[0]
+                    .as_object()
+                    .ok_or_else(|| "A transport parameter leg has to be an object.".to_string())?;
+                state.params.merge(leg, wire)?;
+            }
+            ("activation", Value::Null) => state.activation = Activation::default(),
+            ("activation", Value::Object(activation)) => {
+                requested = read_sender_activation(&mut state, activation)?;
+            }
+            (name, _) => {
+                return Err(format!(
+                    "{name} is not something a sender's staged document has."
+                ))
+            }
+        }
+    }
+    Ok(StagedSenderPatch { state, requested })
+}
+
+/// Moves a sender's staged document onto its active one.
+pub(crate) fn activate_sender(
+    staged: &SenderConnectionState,
+    wire: &SenderWire,
+    at: ResourceVersion,
+) -> SenderConnectionState {
+    let mut active = staged.clone();
+    active.params.resolve(wire);
+    active.activation.activation_time = Some(at);
+    active
+}
+
+/// An `active` document for a sender no controller has ever touched: not
+/// transmitting, and perfectly clear about where it would send if it were.
+pub(crate) fn sender_idle(wire: &SenderWire) -> SenderConnectionState {
+    let mut state = SenderConnectionState::default();
+    state.params.resolve(wire);
+    state
+}
+
+/// The same document, describing a stream that has moved.
+///
+/// A standing sender is declared with the transport file it *will* produce
+/// and re-registered with the one it actually did, so its active document
+/// has to follow the wire rather than keep repeating what was predicted.
+/// Everything a controller decided — whether it is on, and which receiver
+/// it named — is kept; only the addresses, which were never a controller's
+/// to choose, are read again.
+pub(crate) fn retarget_sender(
+    state: &SenderConnectionState,
+    wire: &SenderWire,
+) -> SenderConnectionState {
+    let mut moved = SenderConnectionState {
+        params: SenderParams {
+            rtp_enabled: state.params.rtp_enabled,
+            ..SenderParams::default()
+        },
+        ..state.clone()
+    };
+    moved.params.resolve(wire);
+    moved
+}
+
+/// A sender's staged document immediately after an activation.
+pub(crate) fn clear_sender_activation(staged: &SenderConnectionState) -> SenderConnectionState {
+    SenderConnectionState {
+        activation: Activation::default(),
+        ..staged.clone()
+    }
+}
+
+/// Everything a sender has to say about what it will accept.
+///
+/// The two addresses are pinned to what it actually sends: a constraint
+/// with one value in it is IS-05's own way of saying "this is not yours to
+/// move", and it is what stops a controller staging a destination this
+/// machine would never send to and then wondering why nothing arrives.
+pub(crate) fn sender_constraints(wire: &SenderWire) -> Value {
+    let fixed = |value: Option<String>| match value {
+        Some(value) => json!({ "enum": [value] }),
+        None => json!({}),
+    };
+    json!([{
+        "source_ip": fixed(wire.source_ip.clone()),
+        "destination_ip": fixed(wire.destination_ip.clone()),
+        "source_port": { "minimum": 1, "maximum": 65535 },
+        "destination_port": fixed(wire.destination_port.map(|port| port.to_string())),
+        "rtp_enabled": {},
+    }])
+}
+
 /// What a PATCH asked for, once it has been understood.
 #[derive(Debug)]
 pub(crate) struct StagedPatch {
@@ -370,7 +731,7 @@ fn read_activation(
     let mode = match activation.get("mode") {
         None | Some(Value::Null) => None,
         Some(Value::String(mode)) => Some(ActivationMode::parse(mode).ok_or_else(|| {
-            format!("{mode:?} is not a way this receiver knows how to be switched over.")
+            format!("{mode:?} is not a way this node knows how to switch a resource over.")
         })?),
         Some(other) => return Err(format!("{other} is not an activation mode.")),
     };
@@ -409,6 +770,19 @@ fn read_activation(
         requested_time,
         activation_time: None,
     };
+    Ok(mode)
+}
+
+/// The same activation rules a receiver's PATCH is held to, applied to a
+/// sender's document. The rules are IS-05's, not the resource's, so they
+/// are written once and read onto whichever document is being staged.
+fn read_sender_activation(
+    state: &mut SenderConnectionState,
+    activation: &Map<String, Value>,
+) -> Result<Option<ActivationMode>, String> {
+    let mut carrier = ConnectionState::default();
+    let mode = read_activation(&mut carrier, activation)?;
+    state.activation = carrier.activation;
     Ok(mode)
 }
 
@@ -657,7 +1031,7 @@ mod tests {
             (json!({"activation": {"requested_time": "1:0"}}), "no mode"),
             (
                 json!({"activation": {"mode": "activate_whenever"}}),
-                "not a way this receiver knows",
+                "not a way this node knows how to switch",
             ),
             (
                 json!({"activation": {"mode": "activate_scheduled_absolute",

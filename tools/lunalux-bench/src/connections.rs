@@ -18,6 +18,23 @@
 //! (`goals/app-family.md`: manual paths are permanent first-class
 //! features).
 //!
+//! # Routing is one gesture, not two
+//!
+//! The operator, at the bench (2026-08-30): *"why do i have to click start
+//! sending? shouldnt a patch event start a source sending as soon as its
+//! needed?"* So a patch **enables the sender** over IS-05 before it points
+//! the receiver at it, and an unpatch switches that sender off again —
+//! but only if this controller was the one that started it and nothing
+//! else is routed from it. That second half is the whole care in this
+//! file: switching off a sender somebody else is watching, to tidy up
+//! after a route this controller made, would be a controller doing harm
+//! while being helpful. **Leave as found**, and say what was left on and
+//! why (M6-07).
+//!
+//! The routes this controller made are remembered ([`Route`]) precisely
+//! because that is the one fact no device can be asked for: a box can say
+//! whether it is sending, never whether *we* are the reason.
+//!
 //! # Why this polls on its own thread
 //!
 //! Reading a node's routing is one request per receiver plus one transport
@@ -33,7 +50,7 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 
 use lunalux_nmos::discovery::DiscoveredNode;
-use lunalux_nmos::{Destination, Explained, NmosClient, StreamSource, TcpTransport};
+use lunalux_nmos::{Destination, Explained, NmosClient, NmosError, StreamSource, TcpTransport};
 
 use crate::discovery::NodeDirectory;
 
@@ -140,6 +157,30 @@ pub struct Routing {
     pub nodes: Vec<NodeView>,
 }
 
+/// One route this controller made, and what making it cost.
+///
+/// Kept because a device cannot be asked the one question an unpatch has
+/// to answer: *was this sender already sending before we got here?* A box
+/// reports `master_enable`, never who set it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Route {
+    /// The receiver end, as the panel names a node and a resource.
+    to_node: String,
+    receiver_id: String,
+    /// The sender end.
+    from_node: String,
+    sender_id: String,
+    /// What to call that sender in a sentence.
+    sender_name: String,
+    /// Whether this controller switched that sender on to make this route.
+    /// **Only a sender we started may ever be stopped** — everything else
+    /// was somebody's deliberate act and is left exactly as found.
+    started_sender: bool,
+    /// Where the sender was sending when the route was made, which is how
+    /// "is anything else listening to it" gets asked of the routing view.
+    destination: Option<String>,
+}
+
 #[derive(Debug, Default)]
 struct Shared {
     routing: Mutex<Routing>,
@@ -147,6 +188,8 @@ struct Shared {
     /// Bumped by an action so the next tick rebuilds immediately instead of
     /// waiting out [`POLL`] with a stale answer on screen.
     wanted: AtomicBool,
+    /// Every route this controller has made and not yet undone.
+    routes: Mutex<Vec<Route>>,
 }
 
 /// The live picture of what is routed where.
@@ -207,22 +250,144 @@ impl Connections {
     ) -> Result<String, String> {
         let (source_node, source) = self.node(from_node)?;
         let (target_node, target) = self.node(to_node)?;
-        let message = patch_between(
+        let patched = patch_between(
             (&source_node, &source),
             sender_id,
             (&target_node, &target),
             receiver_id,
         )?;
+        self.remember(Route {
+            to_node: to_node.to_string(),
+            receiver_id: receiver_id.to_string(),
+            from_node: from_node.to_string(),
+            sender_id: sender_id.to_string(),
+            sender_name: patched.sender_name,
+            started_sender: patched.started_sender,
+            destination: patched.destination,
+        });
+        self.refresh_now();
+        Ok(patched.message)
+    }
+
+    /// Switches a receiver off, and the sender that was feeding it when
+    /// this controller is the reason that sender is on and nothing else is
+    /// routed from it. Every step confirmed the same way a patch is.
+    pub fn unpatch(&self, node_key: &str, receiver_id: &str) -> Result<String, String> {
+        let (node, client) = self.node(node_key)?;
+        // Read before the receiver is switched off, and only *forgotten*
+        // once it has been: afterwards the box no longer says what it was
+        // listening to, but an unpatch that failed has changed nothing and
+        // must leave the operator able to try again.
+        let route = self.route_to(node_key, receiver_id);
+        let mut message = unpatch_on((&node, &client), receiver_id)?;
+        if let Some(route) = route {
+            self.forget(node_key, receiver_id);
+            message.push(' ');
+            message.push_str(&self.settle_sender(&route));
+        }
         self.refresh_now();
         Ok(message)
     }
 
-    /// Switches a receiver off. Confirmed the same way a patch is.
-    pub fn unpatch(&self, node_key: &str, receiver_id: &str) -> Result<String, String> {
-        let (node, client) = self.node(node_key)?;
-        let message = unpatch_on((&node, &client), receiver_id)?;
-        self.refresh_now();
-        Ok(message)
+    /// What to do about the sender an unpatched route was coming from, and
+    /// the sentence saying what was done.
+    ///
+    /// The three answers, in the order they are ruled out: a sender this
+    /// controller did not start is never touched; a sender something else
+    /// is still routed from is never touched; only what is left gets
+    /// switched off. Each says which of the three it was, because "your
+    /// stream is still running" and "your stream has been stopped" are
+    /// facts an operator has to be able to read off the screen rather than
+    /// off the box.
+    fn settle_sender(&self, route: &Route) -> String {
+        if !route.started_sender {
+            let name = self.label_of(&route.from_node);
+            return left_as_found(route, &name);
+        }
+        let Ok((source_node, source)) = self.node(&route.from_node) else {
+            return format!(
+                "{} on {} is left sending: {} is no longer on the network to be told otherwise.",
+                route.sender_name, route.from_node, route.from_node
+            );
+        };
+        let still = self.still_routed_from(route, &source);
+        settle_sender_with((&source_node, &source), route, &still)
+    }
+
+    /// Everything still listening to what this route's sender is sending,
+    /// by name, ignoring the receiver this unpatch has just switched off.
+    ///
+    /// Two independent readings, because neither is sufficient on its own:
+    /// the routing view knows about every receiver on the network but is
+    /// as old as the last poll, and the sender's own `receiver_id` is
+    /// current but is null for every multicast route ever made — a group
+    /// is not a subscription. A sender is only switched off when both say
+    /// nothing is there.
+    fn still_routed_from(&self, route: &Route, source: &NmosClient<TcpTransport>) -> Vec<String> {
+        let mut still = match &route.destination {
+            Some(destination) => other_routes_to(
+                &self.routing(),
+                destination,
+                (&route.to_node, &route.receiver_id),
+            ),
+            None => Vec::new(),
+        };
+        let named = source
+            .senders()
+            .ok()
+            .and_then(|senders| senders.into_iter().find(|s| s.id == route.sender_id))
+            .and_then(|sender| source.active(&sender).ok())
+            .and_then(|state| state.receiver_id)
+            .filter(|id| *id != route.receiver_id);
+        if let Some(id) = named {
+            let name = name_of_receiver(&self.routing(), &id)
+                .unwrap_or_else(|| "a receiver this controller cannot see".to_string());
+            if !still.contains(&name) {
+                still.push(name);
+            }
+        }
+        still
+    }
+
+    /// Records a route this controller made, replacing whatever it had
+    /// recorded about that receiver.
+    fn remember(&self, route: Route) {
+        let mut routes = self.routes();
+        routes
+            .retain(|held| held.to_node != route.to_node || held.receiver_id != route.receiver_id);
+        routes.push(route);
+    }
+
+    /// What this controller recorded about a receiver, if it made the
+    /// route that filled it.
+    fn route_to(&self, node_key: &str, receiver_id: &str) -> Option<Route> {
+        self.routes()
+            .iter()
+            .find(|held| held.to_node == node_key && held.receiver_id == receiver_id)
+            .cloned()
+    }
+
+    /// Takes that record back.
+    fn forget(&self, node_key: &str, receiver_id: &str) {
+        self.routes()
+            .retain(|held| held.to_node != node_key || held.receiver_id != receiver_id);
+    }
+
+    fn routes(&self) -> std::sync::MutexGuard<'_, Vec<Route>> {
+        self.shared
+            .routes
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// What the panel calls a node, for a sentence that needs no client.
+    fn label_of(&self, key: &str) -> String {
+        self.routing()
+            .nodes
+            .iter()
+            .find(|node| node.key == key)
+            .map(|node| node.label.clone())
+            .unwrap_or_else(|| key.to_string())
     }
 
     /// The client for a node the panel named, and the label to blame in a
@@ -264,8 +429,21 @@ impl Drop for Connections {
 /// how to reach it.
 type Talking<'a> = (&'a str, &'a NmosClient<TcpTransport>);
 
+/// A patch that went through, and everything undoing it will need to know.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Patched {
+    message: String,
+    /// What to call the sender in a sentence.
+    sender_name: String,
+    /// Whether this controller switched the sender on to make the route.
+    started_sender: bool,
+    /// Where the sender is sending, as its transport file says.
+    destination: Option<String>,
+}
+
 /// Points `receiver_id` on one node at what `sender_id` on another is
-/// sending, and switches it on.
+/// sending, starting that sender if it is not already sending, and
+/// switches the receiver on.
 ///
 /// Split out from [`Connections::patch`] so it can be driven by two
 /// clients directly: the cross-node case is the one the sprint exists for
@@ -278,7 +456,7 @@ fn patch_between(
     sender_id: &str,
     target: Talking<'_>,
     receiver_id: &str,
-) -> Result<String, String> {
+) -> Result<Patched, String> {
     let (source_node, source_client) = source;
     let (target_node, target_client) = target;
 
@@ -299,52 +477,221 @@ fn patch_between(
             format!("{target_node} no longer has that input — the list has moved on.")
         })?;
 
-    // A sender that is switched off would be patched onto happily and
-    // leave the receiver locked to a group with nothing in it — the M4-06
-    // failure in its NMOS-native form. Asking the sender costs one request
-    // and, unlike joining the group, does not need this machine to be on
-    // the video network at all. A node with no connection API cannot
-    // answer and is not held to it: it has a transport file or it has
-    // nothing, and the next step finds out which.
+    let sender_name = listing_name(&sender.label, &sender.description).0;
+
+    // **Routing starts the source** (M6-07). A sender that is switched off
+    // used to be refused here — "start it, then patch it" — which is the
+    // second click the owner asked why they had to make. It is switched on
+    // instead, over IS-05, on the box's own connection API. A node with no
+    // connection API cannot be asked or told and is not held to this: it
+    // has a transport file or it has nothing, and the next step finds out
+    // which.
+    let mut started_sender = false;
     if let Ok(state) = source_client.active(&sender) {
         if !state.transmitting {
-            return Err(format!(
-                "{} on {source_node} is not sending anything. Start it, then patch it.",
-                listing_name(&sender.label, &sender.description).0
-            ));
+            source_client.set_transmitting(&sender, true).map_err(|e| {
+                format!(
+                    "{sender_name} on {source_node} could not be started: {}",
+                    Explained(&e)
+                )
+            })?;
+            // The device needs a moment before its own answer — and its
+            // transport file — is true.
+            std::thread::sleep(SETTLE);
+            started_sender = true;
         }
     }
 
-    let sdp = source_client
-        .transport_file(&sender)
-        .map_err(|e| explain(source_node, &e))?;
-    target_client
-        .patch_receiver(&receiver, StreamSource::Sdp(&sdp), true)
-        .map_err(|e| explain(target_node, &e))?;
+    // Leave as found: everything from here can fail, and a sender this
+    // controller switched on for a route that never happened is a change
+    // nobody asked for.
+    let undo = |message: String| {
+        if started_sender {
+            let _ = source_client.set_transmitting(&sender, false);
+            return format!("{message} {sender_name} on {source_node} was left as it was found.");
+        }
+        message
+    };
+
+    let sdp = match source_client.transport_file(&sender) {
+        Ok(sdp) => sdp,
+        // With this hardware a sender that will not describe its stream is
+        // an input with nothing plugged into it. Say *that* — an operator
+        // can act on a cable, not on "is not describing a video stream".
+        Err(e @ NmosError::NoTransportFile { .. }) => {
+            return Err(undo(format!(
+                "{sender_name} on {source_node} has no video on its input, so there is nothing \
+                 to route from it. {}",
+                e.what_to_do()
+            )))
+        }
+        Err(e) => return Err(undo(explain(source_node, &e))),
+    };
+    let destination = lunalux_sdp::parse(&sdp)
+        .ok()
+        .and_then(|parsed| lunalux_nmos::StreamFormat::from_sdp(&sdp, &parsed.description))
+        .and_then(|format| format.destination)
+        .map(|destination| destination.to_string());
+
+    if let Err(e) = target_client.patch_receiver(&receiver, StreamSource::Sdp(&sdp), true) {
+        return Err(undo(explain(target_node, &e)));
+    }
 
     // The device needs a moment before its own answer is true.
     std::thread::sleep(SETTLE);
-    let what = format!(
-        "{} on {source_node} to {} on {target_node}",
-        listing_name(&sender.label, &sender.description).0,
-        listing_name(&receiver.label, &receiver.description).0
-    );
-    Ok(match target_client.receiver_active(&receiver) {
+    let receiver_name = listing_name(&receiver.label, &receiver.description).0;
+    let what = format!("{sender_name} on {source_node} to {receiver_name} on {target_node}");
+    let started = if started_sender {
+        format!("Started {sender_name} on {source_node}. ")
+    } else {
+        String::new()
+    };
+    let message = match target_client.receiver_active(&receiver) {
         Ok(state) if state.enabled => match state.listening_to {
-            Some(destination) => format!("Patched {what}. It is receiving {destination}."),
+            Some(destination) => format!("{started}Patched {what}. It is receiving {destination}."),
             None => format!(
-                "Patched {what}, but {target_node} has not settled on a stream for it yet — \
-                 look at the box itself."
+                "{started}Patched {what}, but {target_node} has not settled on a stream for it \
+                 yet — look at the box itself."
             ),
         },
         Ok(_) => format!(
-            "Patched {what}, but {target_node} says it is not receiving — look at the box itself."
+            "{started}Patched {what}, but {target_node} says it is not receiving — look at the \
+             box itself."
         ),
         Err(e) => format!(
-            "Patched {what}, but that could not be confirmed: {}",
+            "{started}Patched {what}, but that could not be confirmed: {}",
             Explained(&e)
         ),
+    };
+    Ok(Patched {
+        message,
+        sender_name,
+        started_sender,
+        destination,
     })
+}
+
+/// The sentence for a sender this controller did not start.
+///
+/// Leave-as-found's first and widest rule: whoever switched that sender on
+/// meant to, and an unpatch is not a mandate to undo somebody else's
+/// decision. Said out loud rather than silently, because "my stream is
+/// still running" is exactly what an operator needs to know (M6-07).
+fn left_as_found(route: &Route, node: &str) -> String {
+    format!(
+        "{} on {node} is left sending — it was already sending before this route was made.",
+        route.sender_name
+    )
+}
+
+/// Switches the sender off, or says why it was left alone.
+///
+/// Free rather than a method so the decision can be driven against a node
+/// directly: "does an unpatch cut somebody else's stream" is the one
+/// question in this file worth being sure about, and it must be answerable
+/// in a test without a network to browse.
+fn settle_sender_with(source: Talking<'_>, route: &Route, still: &[String]) -> String {
+    let (node, _) = source;
+    if !still.is_empty() {
+        return format!(
+            "{} on {node} is left sending: {} still routed from it.",
+            route.sender_name,
+            and_list(still)
+        );
+    }
+    stop_sender(source, &route.sender_id, &route.sender_name)
+}
+
+/// Switches a sender off, and says what the device then reported — the
+/// same honesty every other action here gets.
+fn stop_sender(source: Talking<'_>, sender_id: &str, sender_name: &str) -> String {
+    let (node, client) = source;
+    let sender = match client
+        .senders()
+        .map_err(|e| explain(node, &e))
+        .and_then(|senders| {
+            senders
+                .into_iter()
+                .find(|sender| sender.id == sender_id)
+                .ok_or_else(|| format!("{node} no longer lists {sender_name}"))
+        }) {
+        Ok(sender) => sender,
+        Err(problem) => {
+            return format!("{sender_name} on {node} is left sending: {problem}.");
+        }
+    };
+    if let Err(e) = client.set_transmitting(&sender, false) {
+        return format!("{sender_name} on {node} is left sending: {}", Explained(&e));
+    }
+    std::thread::sleep(SETTLE);
+    match client.active(&sender) {
+        Ok(state) if !state.transmitting => format!(
+            "{sender_name} on {node} was switched off again — this controller had started it, \
+             and nothing else is routed from it."
+        ),
+        Ok(_) => format!(
+            "{sender_name} on {node} was told to stop, but it says it is still sending — look \
+             at the box itself."
+        ),
+        Err(e) => format!(
+            "{sender_name} on {node} was switched off, but that could not be confirmed: {}",
+            Explained(&e)
+        ),
+    }
+}
+
+/// Everything the routing view says is still listening to `destination`,
+/// by name, other than the receiver named in `except`.
+///
+/// The routing view is as old as the last poll, which is the right kind of
+/// wrong here: a route made in the last five seconds and not yet seen
+/// makes this answer *shorter*, and the caller only ever uses a short
+/// answer to leave a sender alone — never to switch one off. Combined with
+/// the sender's own `receiver_id` at the call site.
+fn other_routes_to(routing: &Routing, destination: &str, except: (&str, &str)) -> Vec<String> {
+    let (except_node, except_receiver) = except;
+    let mut names = Vec::new();
+    for node in &routing.nodes {
+        for device in &node.devices {
+            for listener in &device.destinations {
+                if node.key == except_node && listener.id == except_receiver {
+                    continue;
+                }
+                if listener.receiving && listener.listening_to.as_deref() == Some(destination) {
+                    names.push(format!("{} on {}", listener.name, node.label));
+                }
+            }
+        }
+    }
+    names
+}
+
+/// A receiver id as the panel names it, for a sentence about a route this
+/// controller did not make.
+fn name_of_receiver(routing: &Routing, receiver_id: &str) -> Option<String> {
+    routing.nodes.iter().find_map(|node| {
+        node.devices.iter().find_map(|device| {
+            device
+                .destinations
+                .iter()
+                .find(|listener| listener.id == receiver_id)
+                .map(|listener| format!("{} on {}", listener.name, node.label))
+        })
+    })
+}
+
+/// `a`, `a and b`, `a, b and c` — a list of names in a sentence, with the
+/// verb that follows agreeing with it.
+fn and_list(names: &[String]) -> String {
+    let joined = match names {
+        [] => String::new(),
+        [one] => one.clone(),
+        [rest @ .., last] => format!("{} and {last}", rest.join(", ")),
+    };
+    match names.len() {
+        1 => format!("{joined} is"),
+        _ => format!("{joined} are"),
+    }
 }
 
 /// Switches a receiver off. Confirmed from the device's own answer, the
@@ -738,6 +1085,16 @@ mod tests {
                 .called(label)
         }
 
+        /// Whether this node's sender is switched on, as the box itself
+        /// would answer.
+        fn sending(&self, sender: &str) -> bool {
+            let state = self.state.lock().unwrap();
+            state
+                .senders
+                .iter()
+                .any(|(id, _, on, _, _)| id == sender && *on)
+        }
+
         fn routed(&self, receiver: &str) -> (bool, Option<String>) {
             let state = self.state.lock().unwrap();
             state
@@ -839,22 +1196,54 @@ mod tests {
                 .iter()
                 .find(|(sender, _, sending, _, _)| sender == id && *sending)
             {
-                Some((_, _, _, group, port)) => (200, "application/sdp", sdp_for(group, *port)),
-                None => (404, json, r#"{"code":404}"#.to_string()),
+                // An empty group is this fake's spelling of "switched on,
+                // but there is nothing on its input" — the converter's own
+                // answer for an SDI socket with no cable in it.
+                Some((_, _, _, group, port)) if !group.is_empty() => {
+                    (200, "application/sdp", sdp_for(group, *port))
+                }
+                _ => (404, json, r#"{"code":404}"#.to_string()),
             };
         }
         if let Some(rest) = path.strip_prefix("/x-nmos/connection/v1.1/single/senders/") {
-            let id = rest.split('/').next().unwrap_or_default();
+            let id = rest.split('/').next().unwrap_or_default().to_string();
+            if method == "PATCH" {
+                // The box accepts exactly this — `master_enable` with a
+                // paired immediate activation — which is what M6-07's
+                // "the architect drove it by hand" refers to.
+                let parsed: serde_json::Value =
+                    serde_json::from_str(body).unwrap_or(serde_json::Value::Null);
+                if let Some(enable) = parsed
+                    .get("master_enable")
+                    .and_then(serde_json::Value::as_bool)
+                {
+                    let mut state = state.lock().unwrap();
+                    for (sender, _, on, _, _) in state.senders.iter_mut() {
+                        if *sender == id {
+                            *on = enable;
+                        }
+                    }
+                }
+                return (200, json, "{}".to_string());
+            }
+            let state = state.lock().unwrap();
             let sending = state
-                .lock()
-                .unwrap()
                 .senders
                 .iter()
-                .any(|(sender, _, on, _, _)| sender == id && *on);
+                .any(|(sender, _, on, _, _)| *sender == id && *on);
+            let routed = state
+                .routed
+                .iter()
+                .find(|(_, on, _)| *on)
+                .map(|(receiver, _, _)| format!("\"{receiver}\""))
+                .unwrap_or_else(|| "null".to_string());
             return (
                 200,
                 json,
-                format!(r#"{{"master_enable":{sending},"transport_params":[{{}}]}}"#),
+                format!(
+                    r#"{{"master_enable":{sending},"receiver_id":{routed},
+                        "transport_params":[{{}}]}}"#
+                ),
             );
         }
         if let Some(rest) = path.strip_prefix("/x-nmos/connection/v1.1/single/receivers/") {
@@ -938,7 +1327,7 @@ mod tests {
             },
         );
 
-        let message = patch_between(
+        let patched = patch_between(
             ("Pattern Mac", &a.client("Pattern Mac")),
             "s1",
             ("Converter", &b.client("Converter")),
@@ -947,10 +1336,21 @@ mod tests {
         .expect("the patch must go through");
 
         assert!(
-            message.starts_with("Patched Demo on Pattern Mac to SDI 1 on Converter."),
-            "{message}"
+            patched
+                .message
+                .starts_with("Patched Demo on Pattern Mac to SDI 1 on Converter."),
+            "{}",
+            patched.message
         );
-        assert!(message.contains("239.20.20.1:6000"), "{message}");
+        assert!(
+            patched.message.contains("239.20.20.1:6000"),
+            "{}",
+            patched.message
+        );
+        assert!(
+            !patched.started_sender,
+            "a sender that was already sending was not started by this controller"
+        );
         assert_eq!(b.routed("r1"), (true, Some("239.20.20.1:6000".into())));
 
         // And back off again, confirmed from the device rather than assumed.
@@ -959,35 +1359,259 @@ mod tests {
         assert!(!b.routed("r1").0);
     }
 
-    /// M4-06's failure in its NMOS-native form: patching onto a sender that
-    /// is switched off leaves a receiver locked to an empty group. The
-    /// sender is asked first, and nothing is sent when the answer is no.
+    /// M6-07's headline, in the owner's words: *"shouldnt a patch event
+    /// start a source sending as soon as its needed?"* A sender that is
+    /// switched off used to be refused here — "start it, then patch it",
+    /// the second click they asked about. It is switched on instead.
     #[test]
-    fn a_sender_that_is_not_sending_is_refused_before_anything_is_patched() {
+    fn patching_a_sender_that_is_switched_off_starts_it() {
         let a = FakeNode::start(
-            "Pattern Mac",
-            a_sender("s1", "Demo", false, "239.20.20.1", 6000),
+            "Converter",
+            a_sender("s1", "SDI 1", false, "239.10.10.1", 5004),
         );
         let b = FakeNode::start(
-            "Converter",
+            "Bench Mac",
             FakeState {
-                receivers: vec![("r1".into(), "SDI 1".into())],
+                receivers: vec![("r1".into(), "Viewer 1".into())],
                 routable: true,
                 ..Default::default()
             },
         );
-        let error = patch_between(
-            ("Pattern Mac", &a.client("Pattern Mac")),
+
+        let patched = patch_between(
+            ("Converter", &a.client("Converter")),
             "s1",
-            ("Converter", &b.client("Converter")),
+            ("Bench Mac", &b.client("Bench Mac")),
+            "r1",
+        )
+        .expect("the sender is started rather than the patch refused");
+
+        assert!(
+            patched.started_sender,
+            "this controller is the reason that sender is on"
+        );
+        assert!(
+            patched.message.starts_with("Started SDI 1 on Converter."),
+            "the sentence says so: {}",
+            patched.message
+        );
+        assert!(a.sending("s1"), "and the box really is sending");
+        assert_eq!(b.routed("r1"), (true, Some("239.10.10.1:5004".into())));
+        assert_eq!(patched.destination.as_deref(), Some("239.10.10.1:5004"));
+    }
+
+    /// A started sender that then publishes no transport file is an input
+    /// with nothing plugged into it. The sentence says *that*, and the
+    /// sender goes back to being switched off — a route that never happened
+    /// must not leave the box changed.
+    #[test]
+    fn a_sender_with_nothing_plugged_in_names_the_input_and_is_left_as_found() {
+        let a = FakeNode::start(
+            "Converter",
+            FakeState {
+                // No manifest is served for a sender that is not sending,
+                // and this one never starts: the fake's `sending` flag is
+                // flipped by the PATCH, but its stream stays unusable
+                // because its group is empty.
+                senders: vec![("s1".into(), "SDI 1".into(), false, String::new(), 0)],
+                routable: true,
+                ..Default::default()
+            },
+        );
+        let b = FakeNode::start(
+            "Bench Mac",
+            FakeState {
+                receivers: vec![("r1".into(), "Viewer 1".into())],
+                routable: true,
+                ..Default::default()
+            },
+        );
+
+        let error = patch_between(
+            ("Converter", &a.client("Converter")),
+            "s1",
+            ("Bench Mac", &b.client("Bench Mac")),
             "r1",
         )
         .unwrap_err();
-        assert_eq!(
-            error,
-            "Demo on Pattern Mac is not sending anything. Start it, then patch it."
+
+        assert!(
+            error.starts_with("SDI 1 on Converter has no video on its input"),
+            "an operator can act on a cable, not on \"is not describing a video stream\": {error}"
+        );
+        assert!(error.contains("left as it was found"), "{error}");
+        assert!(
+            !a.sending("s1"),
+            "the sender this controller started is switched off again"
         );
         assert_eq!(b.routed("r1"), (false, None));
+    }
+
+    /// Leave as found, the other way round: a sender this controller
+    /// started, with nothing else listening, is switched off when its one
+    /// route is unpatched.
+    #[test]
+    fn unpatching_switches_off_a_sender_this_controller_started() {
+        let a = FakeNode::start(
+            "Converter",
+            a_sender("s1", "SDI 1", false, "239.10.10.1", 5004),
+        );
+        let b = FakeNode::start(
+            "Bench Mac",
+            FakeState {
+                receivers: vec![("r1".into(), "Viewer 1".into())],
+                routable: true,
+                ..Default::default()
+            },
+        );
+        let patched = patch_between(
+            ("Converter", &a.client("Converter")),
+            "s1",
+            ("Bench Mac", &b.client("Bench Mac")),
+            "r1",
+        )
+        .unwrap();
+        assert!(a.sending("s1"));
+
+        let route = Route {
+            to_node: "bench".into(),
+            receiver_id: "r1".into(),
+            from_node: "converter".into(),
+            sender_id: "s1".into(),
+            sender_name: patched.sender_name,
+            started_sender: patched.started_sender,
+            destination: patched.destination,
+        };
+        unpatch_on(("Converter", &b.client("Bench Mac")), "r1").ok();
+        let said = settle_sender_with(("Converter", &a.client("Converter")), &route, &[]);
+
+        assert!(said.contains("was switched off again"), "{said}");
+        assert!(said.contains("nothing else is routed from it"), "{said}");
+        assert!(!a.sending("s1"));
+    }
+
+    /// …and never when somebody else is watching it. Switching off a
+    /// sender to tidy up after one route, while another is live, is a
+    /// controller doing harm while being helpful.
+    #[test]
+    fn unpatching_leaves_a_sender_alone_when_something_else_is_routed_from_it() {
+        let a = FakeNode::start(
+            "Converter",
+            a_sender("s1", "SDI 1", true, "239.10.10.1", 5004),
+        );
+        let route = Route {
+            to_node: "bench".into(),
+            receiver_id: "r1".into(),
+            from_node: "converter".into(),
+            sender_id: "s1".into(),
+            sender_name: "SDI 1".into(),
+            started_sender: true,
+            destination: Some("239.10.10.1:5004".into()),
+        };
+        let said = settle_sender_with(
+            ("Converter", &a.client("Converter")),
+            &route,
+            &["Viewer 2 on Studio Mac".to_string()],
+        );
+        assert_eq!(
+            said,
+            "SDI 1 on Converter is left sending: Viewer 2 on Studio Mac is still routed from it."
+        );
+        assert!(a.sending("s1"), "and it really was left alone");
+    }
+
+    /// The other half of leave-as-found: a sender that was already sending
+    /// before this controller ever touched it is never switched off, and
+    /// the sentence says why it is still on.
+    #[test]
+    fn a_sender_this_controller_did_not_start_is_never_switched_off() {
+        let said = left_as_found(
+            &Route {
+                to_node: "bench".into(),
+                receiver_id: "r1".into(),
+                from_node: "converter".into(),
+                sender_id: "s1".into(),
+                sender_name: "SDI 1".into(),
+                started_sender: false,
+                destination: Some("239.10.10.1:5004".into()),
+            },
+            "Converter",
+        );
+        assert_eq!(
+            said,
+            "SDI 1 on Converter is left sending — it was already sending before this route was \
+             made."
+        );
+    }
+
+    /// The routing view's own reading of "is anything else listening to
+    /// this", which is what stands between an unpatch and somebody else's
+    /// stream.
+    #[test]
+    fn other_routes_are_counted_across_every_node_but_the_one_being_unpatched() {
+        let listener = |id: &str, name: &str, receiving: bool, to: &str| DestinationView {
+            id: id.into(),
+            name: name.into(),
+            also_called: None,
+            essence: "video".into(),
+            receiving,
+            listening_to: Some(to.into()),
+            source: None,
+            note: None,
+        };
+        let node = |key: &str, label: &str, destinations: Vec<DestinationView>| NodeView {
+            key: key.into(),
+            label: label.into(),
+            endpoint: format!("{key}:7811"),
+            is_self: false,
+            reachable: true,
+            can_be_routed: true,
+            note: None,
+            detail: None,
+            devices: vec![DeviceView {
+                id: "d".into(),
+                name: "Device".into(),
+                sources: Vec::new(),
+                destinations,
+            }],
+        };
+        let routing = Routing {
+            supported: true,
+            message: None,
+            nodes: vec![
+                node(
+                    "bench",
+                    "Bench Mac",
+                    vec![listener("r1", "Viewer 1", true, "239.10.10.1:5004")],
+                ),
+                node(
+                    "studio",
+                    "Studio Mac",
+                    vec![
+                        listener("r9", "Viewer 2", true, "239.10.10.1:5004"),
+                        // Pointed there but switched off, and one pointed
+                        // somewhere else entirely. Neither is a reason to
+                        // leave a sender running.
+                        listener("r8", "Viewer 3", false, "239.10.10.1:5004"),
+                        listener("r7", "Viewer 4", true, "239.20.20.2:6000"),
+                    ],
+                ),
+            ],
+        };
+
+        assert_eq!(
+            other_routes_to(&routing, "239.10.10.1:5004", ("bench", "r1")),
+            ["Viewer 2 on Studio Mac"]
+        );
+        assert_eq!(
+            name_of_receiver(&routing, "r7").as_deref(),
+            Some("Viewer 4 on Studio Mac")
+        );
+        assert_eq!(and_list(&["one".into()]), "one is");
+        assert_eq!(
+            and_list(&["one".into(), "two".into(), "three".into()]),
+            "one, two and three are"
+        );
     }
 
     /// A node that publishes no connection API — LunaLux's own, until

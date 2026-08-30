@@ -59,7 +59,9 @@ fn scratch(name: &str) -> PathBuf {
 }
 
 /// Bench's own node, hosted the way `main` hosts it, with one sender
-/// registered — the state the machine is in while a Demo is sending.
+/// registered beside the standing Pattern sender every LunaLux machine
+/// offers (M6-07) — the state the machine is in while something started by
+/// hand is on the wire.
 struct Hosted {
     port: u16,
     node: Arc<Node>,
@@ -77,6 +79,7 @@ impl Hosted {
             description: "LunaLux Bench pattern sender on 239.21.10.1:5004".into(),
             sdp: SDP.to_string(),
             interface_bindings: Vec::new(),
+            controllable: false,
         })
         .expect("our own sender must be describable to our own node");
 
@@ -95,6 +98,17 @@ impl Hosted {
 
     fn client(&self) -> NmosClient<TcpTransport> {
         NmosClient::with_timeout("127.0.0.1", self.port, Duration::from_secs(5))
+    }
+
+    /// The sender this test registered, told apart from the standing one
+    /// the node declares for itself.
+    fn started_by_hand(&self, client: &NmosClient<TcpTransport>) -> lunalux_nmos::Sender {
+        client
+            .senders()
+            .expect("senders must list")
+            .into_iter()
+            .find(|sender| sender.label.starts_with("LunaLux Demo"))
+            .expect("the sender registered above")
     }
 }
 
@@ -115,8 +129,15 @@ fn the_client_finds_our_node_answering_and_lists_the_sender_it_advertises() {
     );
 
     let senders = client.senders().expect("senders must list");
-    assert_eq!(senders.len(), 1, "{senders:?}");
-    let sender = &senders[0];
+    assert_eq!(senders.len(), 2, "{senders:?}");
+    // The one this machine always offers, declared before it is sending so
+    // a controller can route from it in one gesture (M6-07).
+    assert!(
+        senders.iter().any(|sender| sender.label == "Pattern"),
+        "{senders:?}"
+    );
+    let sender = hosted.started_by_hand(&client);
+    let sender = &sender;
     assert_eq!(
         sender.label,
         "LunaLux Demo — 100% colour bars, 1920x1080@60"
@@ -136,15 +157,21 @@ fn the_client_finds_our_node_answering_and_lists_the_sender_it_advertises() {
 fn a_sender_that_stops_stops_being_listed() {
     let hosted = Hosted::start("stops");
     let client = hosted.client();
-    assert_eq!(client.senders().unwrap().len(), 1);
+    assert_eq!(client.senders().unwrap().len(), 2);
 
     assert!(hosted.node.remove_sender("demo"));
 
-    assert!(
-        client.senders().unwrap().is_empty(),
-        "the node kept advertising a sender that had stopped"
-    );
-    // Still a node, still answering — it simply has nothing to offer.
+    // The one that existed only while it was on the wire is gone; the
+    // standing Pattern sender stays, because taking it off the network
+    // between runs would take away the thing a controller would use to
+    // start it (M6-07).
+    let left: Vec<String> = client
+        .senders()
+        .unwrap()
+        .into_iter()
+        .map(|sender| sender.label)
+        .collect();
+    assert_eq!(left, ["Pattern"]);
     assert!(client.is_reachable());
 }
 
@@ -269,14 +296,22 @@ fn our_own_client_routes_a_stream_to_our_own_node_and_reads_it_back() {
 fn the_client_reads_our_own_senders_transport_file_from_the_address_is04_publishes() {
     let hosted = Hosted::start("manifest");
     let client = hosted.client();
-    let sender = &client.senders().unwrap()[0];
+    let sender = hosted.started_by_hand(&client);
+    let sender = &sender;
 
     // What IS-04 says, read straight off the wire.
     let listing = TcpTransport::new("127.0.0.1", hosted.port, Duration::from_secs(5))
         .request(Method::Get, "/x-nmos/node/v1.3/senders", None)
         .expect("the node must answer");
     let listed: serde_json::Value = serde_json::from_str(&listing.body).unwrap();
-    let manifest_href = listed[0]["manifest_href"].as_str().unwrap();
+    let manifest_href = listed
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|listed| listed["id"] == serde_json::json!(sender.id))
+        .expect("the node lists the sender the client found")["manifest_href"]
+        .as_str()
+        .unwrap();
     assert_eq!(
         manifest_href,
         format!(

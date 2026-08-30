@@ -27,8 +27,8 @@ use std::path::Path;
 use std::sync::Arc;
 
 use lunalux_config::Config;
-use lunalux_nmos_node::ReceiverChange;
 use lunalux_nmos_node::{Identity, Node, NodeConfig, NodeInterface, STATE_FILE_NAME};
+use lunalux_nmos_node::{ReceiverChange, SenderChange};
 use tiny_http::{Header, Response, Server};
 
 /// One worker is plenty: a controller polls a node a few times a second,
@@ -163,6 +163,9 @@ pub fn build(config: &Config, config_path: &Path, port: u16) -> Arc<Node> {
     // briefly a node with nothing to route to.
     let machine_label = config.node_label(&host_for_label);
     declare_slots(&node, config, &machine_label);
+    // …and the one source it offers, declared before it is sending
+    // anything so a controller can route from it in one gesture (M6-07).
+    crate::pattern_sender::declare(&node, config);
     node
 }
 
@@ -175,21 +178,58 @@ pub fn build(config: &Config, config_path: &Path, port: u16) -> Arc<Node> {
 /// shows streams some other way would want.
 pub type ReceiverAction = Arc<dyn Fn(&ReceiverChange) + Send + Sync>;
 
-/// A host that has nothing to do about its receivers — for tests, and for
-/// serving a node that has none.
-pub fn ignore_changes() -> ReceiverAction {
-    Arc::new(|_| {})
+/// What a host does when a controller starts or stops one of its senders
+/// (M6-07). The sender-side twin of [`ReceiverAction`], and handed in for
+/// exactly the same reason: starting a pattern generator is the App's job,
+/// not this file's and not the crate's.
+pub type SenderAction = Arc<dyn Fn(&SenderChange) + Send + Sync>;
+
+/// Everything a host does about its own resources changing.
+///
+/// One value rather than two arguments so that adding the sender half did
+/// not have to be visible at every call site that has nothing to say about
+/// senders — and so the next resource that grows an activation does not
+/// either.
+#[derive(Clone)]
+pub struct Actions {
+    pub on_receiver: ReceiverAction,
+    pub on_sender: SenderAction,
+}
+
+impl Actions {
+    /// A host that opens windows and does nothing about its senders.
+    pub fn receivers(on_receiver: ReceiverAction) -> Actions {
+        Actions {
+            on_receiver,
+            ..ignore_changes()
+        }
+    }
+
+    /// …and starts its senders too.
+    pub fn with_senders(mut self, on_sender: SenderAction) -> Actions {
+        self.on_sender = on_sender;
+        self
+    }
+}
+
+/// A host that has nothing to do about its own resources — for tests, and
+/// for serving a node that has none.
+pub fn ignore_changes() -> Actions {
+    Actions {
+        on_receiver: Arc::new(|_| {}),
+        on_sender: Arc::new(|_| {}),
+    }
 }
 
 /// Serves the Node API and the Connection API until the process stops.
-pub fn serve(node: Arc<Node>, addr: SocketAddr, on_change: ReceiverAction) -> Result<(), String> {
+pub fn serve(node: Arc<Node>, addr: SocketAddr, on_change: Actions) -> Result<(), String> {
     let server = Arc::new(
         Server::http(addr).map_err(|e| format!("cannot serve the NMOS node on {addr}: {e}"))?,
     );
     for _ in 0..WORKERS {
         let server = Arc::clone(&server);
         let node = Arc::clone(&node);
-        let on_change = Arc::clone(&on_change);
+        let on_change = on_change.clone();
         std::thread::Builder::new()
             .name("bench-nmos-node".into())
             .spawn(move || {
@@ -207,7 +247,7 @@ pub fn serve(node: Arc<Node>, addr: SocketAddr, on_change: ReceiverAction) -> Re
 /// Every header comes from the node — including the cross-origin header a
 /// browser-based controller needs — so that a second host of the same crate
 /// cannot accidentally serve a different-looking API.
-fn answer(node: &Arc<Node>, on_change: &ReceiverAction, mut request: tiny_http::Request) {
+fn answer(node: &Arc<Node>, on_change: &Actions, mut request: tiny_http::Request) {
     // Read the body before answering: an IS-05 PATCH carries the whole
     // point of the request in it, and tiny_http will not hand it over once
     // the response has gone out.
@@ -215,11 +255,15 @@ fn answer(node: &Arc<Node>, on_change: &ReceiverAction, mut request: tiny_http::
     let _ = request.as_reader().read_to_string(&mut body);
     let answer = node.respond(request.method().as_str(), request.url(), Some(&body));
 
-    // The window opens (or closes) before the controller is told the
-    // activation landed, so a controller that immediately reads `active`
-    // and looks at the screen sees the same story from both.
+    // The window opens (or closes) — and the sender starts (or stops) —
+    // before the controller is told the activation landed, so a controller
+    // that immediately reads `active` and looks at the screen sees the
+    // same story from both.
     for change in &answer.changes {
-        on_change(change);
+        (on_change.on_receiver)(change);
+    }
+    for change in &answer.sender_changes {
+        (on_change.on_sender)(change);
     }
 
     let answer = answer.response;
@@ -288,6 +332,7 @@ mod tests {
             description: String::new(),
             sdp: SDP.to_string(),
             interface_bindings: Vec::new(),
+            controllable: false,
         })
         .unwrap();
 
@@ -335,6 +380,7 @@ mod tests {
             description: String::new(),
             sdp: SDP.to_string(),
             interface_bindings: Vec::new(),
+            controllable: false,
         };
 
         let first = build(&Config::default(), &config_path, 7811)
@@ -369,6 +415,7 @@ mod tests {
             description: String::new(),
             sdp: SDP.to_string(),
             interface_bindings: node.interface_names(),
+            controllable: false,
         })
         .unwrap();
 

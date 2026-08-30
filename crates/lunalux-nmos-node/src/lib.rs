@@ -80,6 +80,8 @@
 //!     description: "1920x1080@60".to_string(),
 //!     sdp: std::fs::read_to_string("pattern.sdp")?,
 //!     interface_bindings: vec!["en7".to_string()],
+//!     // Started by whatever generates its pictures, not by a controller.
+//!     controllable: false,
 //! })?;
 //!
 //! // …and when it stops, it is not.
@@ -120,7 +122,7 @@ use std::sync::{Mutex, PoisonError};
 pub use api::ApiResponse;
 pub use error::NodeError;
 pub use identity::{Identity, STATE_FILE_NAME};
-pub use is05::ReceiverChange;
+pub use is05::{ReceiverChange, SenderChange};
 pub use resource::{
     Component, NodeConfig, NodeInterface, ReceiverRegistration, SenderRegistration,
     VideoFlowFormat, API_VERSION, CONNECTION_API_VERSION,
@@ -140,6 +142,10 @@ pub struct NodeAnswer {
     pub response: ApiResponse,
     /// Receivers whose state just changed, in the order they changed.
     pub changes: Vec<ReceiverChange>,
+    /// Senders a controller just started or stopped, in the order it did.
+    /// A host must carry each one out — that is what makes routing start a
+    /// source (M6-07).
+    pub sender_changes: Vec<SenderChange>,
 }
 
 /// One NMOS node: this machine, and everything on it worth advertising.
@@ -184,15 +190,22 @@ impl Node {
         // The host's timer ([`Node::due_activations`]) is the backstop for
         // when nobody is asking.
         let mut changes = self.due_activations();
+        let mut sender_changes = self.due_sender_activations();
         if is05::owns(path) {
-            let (response, produced) =
+            let (response, produced, senders) =
                 is05::respond(&mut self.lock(), method, path, body).changes();
             changes.extend(produced);
-            return NodeAnswer { response, changes };
+            sender_changes.extend(senders);
+            return NodeAnswer {
+                response,
+                changes,
+                sender_changes,
+            };
         }
         NodeAnswer {
             response: api::respond(&self.lock(), method, path),
             changes,
+            sender_changes,
         }
     }
 
@@ -287,8 +300,65 @@ impl Node {
     /// Stops advertising the sender registered under `key`. `false` if
     /// there was none. Its identity is kept, so registering the same key
     /// again brings back the same sender rather than a new one.
+    ///
+    /// For a **standing** sender ([`SenderRegistration::controllable`])
+    /// this is the wrong call for "it stopped sending" — that is
+    /// [`Node::sender_transmitting`], the sender-side twin of
+    /// [`Node::receiver_closed`]. Removing one takes a destination a
+    /// controller may have routed off the network entirely, which is a
+    /// reshape of what this machine offers rather than a stream ending.
     pub fn remove_sender(&self, key: &str) -> bool {
         self.lock().remove_sender(key)
+    }
+
+    /// Records that a controllable sender started or stopped without a
+    /// controller having asked.
+    ///
+    /// Two things need this and neither goes through IS-05: the operator
+    /// pressing Start on this machine's own panel, and the process
+    /// generating the pictures dying. Both are facts about the wire, and a
+    /// node that did not follow them would tell a controller a sender is
+    /// sending when nothing is on the wire — the exact silent lie M4-06
+    /// spent a session chasing from the other end.
+    ///
+    /// `false` if there is no such controllable sender, or if it already
+    /// said this — so a host may call it whenever it notices.
+    pub fn sender_transmitting(&self, key: &str, on: bool) -> bool {
+        self.lock().set_sender_transmitting(key, on)
+    }
+
+    /// What every sender a controller can start is doing, for a host that
+    /// wants to show it.
+    pub fn sender_states(&self) -> Vec<SenderChange> {
+        let registry = self.lock();
+        (0..registry.senders.len())
+            .filter(|index| registry.senders[*index].controllable)
+            .map(|index| {
+                let active = registry.senders[index].active.clone();
+                is05::sender_change_for(&registry, index, &active)
+            })
+            .collect()
+    }
+
+    /// Carries out any scheduled sender activation whose moment has come —
+    /// the sender half of [`Node::due_activations`], called on the same
+    /// timer.
+    pub fn due_sender_activations(&self) -> Vec<SenderChange> {
+        let mut registry = self.lock();
+        let now = version::ResourceVersion::now();
+        let due: Vec<usize> = registry
+            .senders
+            .iter()
+            .enumerate()
+            .filter(|(_, entry)| entry.controllable && entry.staged.activation.is_due(now))
+            .map(|(index, _)| index)
+            .collect();
+        due.into_iter()
+            .map(|index| {
+                let active = registry.activate_sender(index, now);
+                is05::sender_change_for(&registry, index, &active)
+            })
+            .collect()
     }
 
     /// The `ver_*` change counters, for whatever advertises this node

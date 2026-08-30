@@ -1,6 +1,7 @@
-//! Demo mode end to end, headless (M4-11): a continuous `lunalux-pattern`
-//! sender started from the browser, patched onto the box's receiver, and
-//! torn down — over the same HTTP API the page uses, driven through a fake
+//! The Test Pattern Sender end to end, headless (M4-11, renamed at M6-07):
+//! a continuous `lunalux-pattern` sender started from the browser or by a
+//! controller over IS-05, patched onto the box's receiver, and torn down —
+//! over the same HTTP API the page uses, driven through a fake
 //! [`lunalux_bench::launcher::ProcessLauncher`] instead of a real sender
 //! process, the same seam `tests/watch_smoke.rs` drives for the viewer.
 //!
@@ -775,4 +776,159 @@ fn a_sender_that_dies_on_its_own_is_disconnected_rather_than_left_locked_to_a_de
 
     device.stop();
     let _ = std::fs::remove_dir_all(app.results().root());
+}
+
+/// M6-07's second acceptance criterion, in full: *"a controller (ours or
+/// third-party) enabling our 'Pattern' sender starts real packets;
+/// disabling stops them."*
+///
+/// Driven the way a third-party controller would drive it — an IS-05 PATCH
+/// onto this machine's own connection API, with no page and no Start
+/// button anywhere in the test — and checked at the wire, because
+/// `master_enable: true` that produced no packets would be exactly the
+/// silent lie this project keeps finding in other people's boxes.
+#[test]
+fn a_controller_enabling_our_pattern_sender_starts_and_stops_real_packets() {
+    let device = ReceiverDevice::start();
+    let launcher = Arc::new(FakeLauncher {
+        fails_to_build: None,
+        sends_packets: true,
+        dies_after: None,
+        spawned: Arc::new(AtomicUsize::new(0)),
+    });
+    let app = start_app(&device, Arc::clone(&launcher));
+    let node_port = free_port();
+    lunalux_bench::node::serve(
+        app.node(),
+        SocketAddr::new(Ipv4Addr::LOCALHOST.into(), node_port),
+        {
+            let receiving = Arc::clone(&app);
+            let sending = Arc::clone(&app);
+            lunalux_bench::node::Actions::receivers(Arc::new(move |change| {
+                receiving.apply_receiver_change(change)
+            }))
+            .with_senders(Arc::new(move |change| sending.apply_sender_change(change)))
+        },
+    )
+    .expect("this machine's node must serve");
+
+    // Found the way a controller finds it: the sender is listed under the
+    // connection API *before* anything is sending, which is what makes
+    // routing from it one gesture rather than two.
+    let listed = node_get(node_port, "/x-nmos/connection/v1.1/single/senders");
+    let listed = listed.as_array().expect("a list of senders");
+    assert_eq!(listed.len(), 1, "{listed:?}");
+    let id = listed[0]
+        .as_str()
+        .unwrap()
+        .trim_end_matches('/')
+        .to_string();
+
+    // Where it says it will send, read from its own transport file before
+    // it has ever sent anything.
+    let declared = node_get(
+        node_port,
+        &format!("/x-nmos/connection/v1.1/single/senders/{id}/active"),
+    );
+    assert_eq!(declared["master_enable"], Value::Bool(false));
+    let group = declared["transport_params"][0]["destination_ip"]
+        .as_str()
+        .expect("it says where it will send")
+        .to_string();
+    let port = declared["transport_params"][0]["destination_port"]
+        .as_u64()
+        .expect("and on which port") as u16;
+
+    let listening = UdpSocket::bind(("127.0.0.1", port)).expect("a socket to hear the pattern on");
+    listening
+        .set_read_timeout(Some(Duration::from_millis(200)))
+        .unwrap();
+
+    node_patch(
+        node_port,
+        &format!("/x-nmos/connection/v1.1/single/senders/{id}/staged"),
+        r#"{"master_enable":true,"activation":{"mode":"activate_immediate"}}"#,
+    );
+
+    let mut buf = [0u8; 2048];
+    assert!(
+        wait_until(Duration::from_secs(20), || listening.recv(&mut buf).ok()).is_some(),
+        "enabling the sender over IS-05 put no packets on {group}:{port}"
+    );
+    assert_eq!(
+        launcher.spawned.load(Ordering::Relaxed),
+        1,
+        "one activation must be exactly one pattern process"
+    );
+    // And the node says the same thing as the wire.
+    assert_eq!(
+        node_get(
+            node_port,
+            &format!("/x-nmos/connection/v1.1/single/senders/{id}/active")
+        )["master_enable"],
+        Value::Bool(true)
+    );
+
+    node_patch(
+        node_port,
+        &format!("/x-nmos/connection/v1.1/single/senders/{id}/staged"),
+        r#"{"master_enable":false,"activation":{"mode":"activate_immediate"}}"#,
+    );
+    assert!(
+        wait_until(Duration::from_secs(10), || {
+            // Drain whatever was already in flight, then insist on silence
+            // for a whole read timeout.
+            while listening.recv(&mut buf).is_ok() {}
+            listening.recv(&mut buf).is_err().then_some(())
+        })
+        .is_some(),
+        "disabling the sender left packets on the wire"
+    );
+    assert_eq!(
+        node_get(
+            node_port,
+            &format!("/x-nmos/connection/v1.1/single/senders/{id}/active")
+        )["master_enable"],
+        Value::Bool(false)
+    );
+
+    device.stop();
+    let _ = std::fs::remove_dir_all(app.results().root());
+}
+
+/// One request against this machine's own node, over HTTP, the way
+/// anything else on the network would make it.
+fn node_request(port: u16, method: &str, path: &str, body: &str) -> String {
+    let mut stream = TcpStream::connect(("127.0.0.1", port)).expect("this machine's node");
+    stream
+        .write_all(
+            format!(
+                "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: \
+                 application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .as_bytes(),
+        )
+        .unwrap();
+    let mut answer = String::new();
+    stream.read_to_string(&mut answer).unwrap();
+    answer
+        .split_once("\r\n\r\n")
+        .map(|(_, body)| body.to_string())
+        .unwrap_or_default()
+}
+
+fn node_get(port: u16, path: &str) -> Value {
+    let body = node_request(port, "GET", path, "");
+    serde_json::from_str(&body).unwrap_or_else(|e| panic!("{path}: {e} in {body}"))
+}
+
+fn node_patch(port: u16, path: &str, body: &str) {
+    let answered = node_request(port, "PATCH", path, body);
+    let parsed: Value =
+        serde_json::from_str(&answered).unwrap_or_else(|e| panic!("{path}: {e} in {answered}"));
+    assert!(
+        parsed.get("error").is_none(),
+        "{path} refused the change: {answered}"
+    );
 }

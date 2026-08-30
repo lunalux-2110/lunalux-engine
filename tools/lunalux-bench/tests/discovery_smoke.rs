@@ -121,6 +121,7 @@ fn a_second_lunalux_node_shows_up_beside_the_first_with_nothing_configured() {
             description: "1920x1080@60".into(),
             sdp: SDP.to_string(),
             interface_bindings: first_node.interface_names(),
+            controllable: false,
         })
         .expect("a sender the node can describe");
 
@@ -148,7 +149,12 @@ fn a_second_lunalux_node_shows_up_beside_the_first_with_nothing_configured() {
     let node = find(&found, &first_name);
     assert_eq!(node.port, FIRST_PORT);
     assert_eq!(node.api_version.as_deref(), Some("v1.3"));
-    assert_eq!(node.senders, Some(1), "the sender registered above");
+    assert_eq!(
+        node.senders,
+        Some(2),
+        "the sender registered above, beside the standing Pattern sender every LunaLux \
+         machine offers (M6-07)"
+    );
     assert_eq!(
         node.receivers,
         Some(2),
@@ -173,7 +179,11 @@ fn a_second_lunalux_node_shows_up_beside_the_first_with_nothing_configured() {
     });
     let other = find(&both, &second_name);
     assert_eq!(other.port, SECOND_PORT);
-    assert_eq!(other.senders, Some(0), "nothing registered on that one");
+    assert_eq!(
+        other.senders,
+        Some(1),
+        "nothing registered on that one beyond the Pattern sender it ships with"
+    );
     assert!(!other.is_self, "the other node is not this one");
     assert_ne!(
         find(&both, &first_name).endpoint,

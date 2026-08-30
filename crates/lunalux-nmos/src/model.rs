@@ -136,6 +136,13 @@ pub struct ConnectionState {
     /// `staged` may answer `"auto"` for the ports it has not resolved yet,
     /// which is why this is optional rather than assumed.
     pub destination: Option<Destination>,
+    /// The receiver a controller named when it connected this sender, if
+    /// one did. IS-05 keeps it on the sender's own document so that a
+    /// unicast sender knows who it is feeding; for the multicast senders
+    /// this project routes it is usually `null` even while something *is*
+    /// listening, which is why a controller deciding whether to switch a
+    /// sender off must also look at what is routed from it (M6-07).
+    pub receiver_id: Option<String>,
 }
 
 /// One receiver as IS-04 lists it.

@@ -7,26 +7,35 @@
 //!
 //! # What is here
 //!
-//! v1.1's single-resource surface for **receivers** —
-//! `constraints`, `staged`, `active` — plus the bulk endpoint, the base
-//! paths, and immediate and scheduled activations.
+//! v1.1's single-resource surface for **receivers and senders** —
+//! `constraints`, `staged`, `active`, plus `transportfile` on a sender —
+//! the two bulk endpoints, the base paths, and immediate and scheduled
+//! activations.
 //!
-//! # Why `single/senders/` is empty, and why that is not a hole
+//! # Which senders are listed, and why that changed
 //!
-//! LunaLux's senders are started and stopped by the thing that generates
-//! their pictures — the Demo panel, a pattern process — not by a controller
-//! staging transport parameters. A sender listed here would be one a
-//! controller could PATCH and see nothing happen, which is a worse answer
-//! than an honest empty list: IS-05 says a device advertises the resources
-//! it will actually manage connections for, and today that is its
-//! receivers. Our senders remain fully usable from IS-04, where a
-//! controller reads `manifest_href` and gets the transport file — which is
-//! exactly how M6-05's cross-node patch works today.
+//! Only the ones a controller can actually start
+//! ([`crate::SenderRegistration::controllable`]). M6-04 listed none at all
+//! and argued that LunaLux's senders are started by the thing generating
+//! their pictures, so a sender here would be one a controller could PATCH
+//! and watch do nothing.
+//!
+//! M6-07 keeps the *reason* and changes the fact: the owner asked why
+//! routing does not start a source — *"shouldn't a patch event start a
+//! source sending as soon as its needed?"* — and a host may now declare a
+//! **standing** sender whose activation starts the generator. Such a PATCH
+//! is not one a controller watches do nothing; it is the one that makes
+//! the picture exist. A sender that is not controllable is still absent
+//! from this API rather than present and refusing, because "not mine to
+//! start" and "not there" are different answers and a controller has to be
+//! able to tell them apart. Every sender, controllable or not, stays fully
+//! usable from IS-04, where a controller reads `manifest_href` and gets the
+//! transport file.
 
 use serde_json::{json, Value};
 
 use crate::api::ApiResponse;
-use crate::connection::{self, ActivationMode, ConnectionState};
+use crate::connection::{self, ActivationMode, ConnectionState, SenderConnectionState};
 use crate::registry::NodeRegistry;
 use crate::resource::CONNECTION_API_VERSION;
 use crate::resource::TRANSPORT_BASE;
@@ -55,19 +64,43 @@ pub struct ReceiverChange {
     pub destination: Option<(String, u16)>,
 }
 
+/// What a sender's activation asks of the host: start sending this, or
+/// stop.
+///
+/// The sender half of [`ReceiverChange`], and the whole of M6-07's *"our
+/// own senders start on demand"*: a host that registers a controllable
+/// sender ([`crate::SenderRegistration::controllable`]) starts or stops
+/// whatever generates the pictures when one of these arrives. The node has
+/// already recorded the change by the time the host sees it; a host that
+/// cannot carry it out says so with [`crate::Node::sender_transmitting`],
+/// and the sender goes back to not sending rather than claiming to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SenderChange {
+    /// The key the host registered this sender under.
+    pub key: String,
+    /// Its label, for anything the host says to a person about it.
+    pub label: String,
+    /// Whether it should now be transmitting.
+    pub transmitting: bool,
+    /// The group and port it sends to, from its own transport file.
+    pub destination: Option<(String, u16)>,
+}
+
 /// Whether `path` belongs to this API at all.
 pub(crate) fn owns(path: &str) -> bool {
     let path = path.split(['?', '#']).next().unwrap_or("");
     path == "/x-nmos/connection" || path.starts_with("/x-nmos/connection/")
 }
 
-/// One answer, and the change a host has to carry out because of it.
+/// One answer, and the changes a host has to carry out because of it.
 pub(crate) struct Answer {
     pub(crate) response: ApiResponse,
     pub(crate) change: Option<ReceiverChange>,
-    /// Any further changes one request produced. Only a bulk change ever
-    /// makes more than one, and none of them may be dropped.
+    /// Any further receiver changes one request produced. Only a bulk
+    /// change ever makes more than one, and none of them may be dropped.
     pub(crate) queued: Vec<ReceiverChange>,
+    /// The senders one request started or stopped, in the order it did.
+    pub(crate) senders: Vec<SenderChange>,
 }
 
 impl Answer {
@@ -76,14 +109,15 @@ impl Answer {
             response,
             change: None,
             queued: Vec::new(),
+            senders: Vec::new(),
         }
     }
 
     /// Every change this answer produced, in order.
-    pub(crate) fn changes(self) -> (ApiResponse, Vec<ReceiverChange>) {
+    pub(crate) fn changes(self) -> (ApiResponse, Vec<ReceiverChange>, Vec<SenderChange>) {
         let mut changes: Vec<ReceiverChange> = self.change.into_iter().collect();
         changes.extend(self.queued);
-        (self.response, changes)
+        (self.response, changes, self.senders)
     }
 }
 
@@ -132,20 +166,80 @@ pub(crate) fn respond(
 fn route(registry: &mut NodeRegistry, method: &str, rest: &[&str], body: Option<&str>) -> Answer {
     match rest {
         ["bulk"] => Answer::plain(read_only(method, json!(["senders/", "receivers/"]))),
-        ["bulk", "senders"] => Answer::plain(bulk_senders(method)),
+        ["bulk", "senders"] => bulk_senders(registry, method, body),
         ["bulk", "receivers"] => bulk_receivers(registry, method, body),
         ["single"] => Answer::plain(read_only(method, json!(["senders/", "receivers/"]))),
-        // Honest and empty — see this module's own docs.
-        ["single", "senders"] => Answer::plain(read_only(method, json!([]))),
-        ["single", "senders", _, ..] => Answer::plain(ApiResponse::error(
-            404,
-            "This node does not manage connections for its senders.",
-            Some(
-                "Its senders publish a manifest_href in IS-04, which is where a controller \
-                 reads what they are sending."
-                    .into(),
+        // Only the senders a controller can start — see this module's
+        // own docs for why the others are absent rather than refusing.
+        ["single", "senders"] => Answer::plain(read_only(
+            method,
+            Value::Array(
+                registry
+                    .controllable_senders()
+                    .map(|s| json!(format!("{}/", s.sender.core.id)))
+                    .collect(),
             ),
         )),
+        ["single", "senders", id] => match registry.sender_index(id) {
+            Some(_) => Answer::plain(read_only(
+                method,
+                json!([
+                    "constraints/",
+                    "staged/",
+                    "active/",
+                    "transportfile/",
+                    "transporttype/"
+                ]),
+            )),
+            None => Answer::plain(no_such_sender()),
+        },
+        ["single", "senders", id, "transporttype"] => match registry.sender_index(id) {
+            Some(_) => Answer::plain(read_only(method, json!(TRANSPORT_BASE))),
+            None => Answer::plain(no_such_sender()),
+        },
+        // IS-05's own copy of what IS-04 serves at `manifest_href`. Both
+        // are the same bytes; a controller that found this node through
+        // its connection API should not have to go back to IS-04 for the
+        // one document that says what the stream is.
+        ["single", "senders", id, "transportfile"] => match registry.sender_index(id) {
+            Some(index) => {
+                Answer::plain(read_only_sdp(method, registry.senders[index].sdp.clone()))
+            }
+            None => Answer::plain(no_such_sender()),
+        },
+        ["single", "senders", id, "constraints"] => match registry.sender_index(id) {
+            Some(index) => {
+                let wire = registry.senders[index].wire();
+                Answer::plain(read_only(method, connection::sender_constraints(&wire)))
+            }
+            None => Answer::plain(no_such_sender()),
+        },
+        ["single", "senders", id, "active"] => match registry.sender_index(id) {
+            Some(index) => {
+                Answer::plain(read_only(method, registry.senders[index].active.to_json()))
+            }
+            None => Answer::plain(no_such_sender()),
+        },
+        ["single", "senders", id, "staged"] => {
+            let Some(index) = registry.sender_index(id) else {
+                return Answer::plain(no_such_sender());
+            };
+            match method {
+                "GET" | "HEAD" => {
+                    Answer::plain(read_only(method, registry.senders[index].staged.to_json()))
+                }
+                "OPTIONS" => Answer::plain(preflight("GET, HEAD, OPTIONS, PATCH")),
+                "PATCH" => patch_sender_staged(registry, index, body),
+                _ => Answer::plain(
+                    ApiResponse::error(
+                        405,
+                        "A sender is read, or PATCHed to start and stop it.",
+                        None,
+                    )
+                    .with_header("Allow", "GET, HEAD, OPTIONS, PATCH"),
+                ),
+            }
+        }
         ["single", "receivers"] => Answer::plain(read_only(
             method,
             Value::Array(
@@ -264,6 +358,7 @@ fn patch_staged(registry: &mut NodeRegistry, index: usize, body: Option<&str>) -
                 response: ApiResponse::json(&active.to_json()),
                 change: Some(change_for(registry, index, &active)),
                 queued: Vec::new(),
+                senders: Vec::new(),
             }
         }
         Some(mode) => {
@@ -282,6 +377,162 @@ fn patch_staged(registry: &mut NodeRegistry, index: usize, body: Option<&str>) -
                 &registry.receivers[index].staged.to_json(),
             ))
         }
+    }
+}
+
+/// A PATCH onto one sender's staged document, and the activation it may
+/// carry.
+///
+/// The shape is the receiver's, and deliberately so — the difference is
+/// entirely in what the activation *means*: a receiver's opens a window,
+/// a sender's starts the thing generating the pictures.
+fn patch_sender_staged(registry: &mut NodeRegistry, index: usize, body: Option<&str>) -> Answer {
+    let body = body.unwrap_or_default();
+    let parsed: Value = match serde_json::from_str(body) {
+        Ok(value) => value,
+        Err(e) => {
+            return Answer::plain(ApiResponse::error(
+                400,
+                "That was not a document this sender could read.",
+                Some(e.to_string()),
+            ))
+        }
+    };
+
+    let wire = registry.senders[index].wire();
+    let staged =
+        match connection::apply_sender_patch(&registry.senders[index].staged, &parsed, &wire) {
+            Ok(staged) => staged,
+            Err(detail) => {
+                return Answer::plain(ApiResponse::error(
+                    400,
+                    "This sender cannot be set up that way.",
+                    Some(detail),
+                ))
+            }
+        };
+
+    match staged.requested {
+        None => {
+            registry.stage_sender(index, staged.state);
+            Answer::plain(ApiResponse::json(&registry.senders[index].staged.to_json()))
+        }
+        Some(ActivationMode::Immediate) => {
+            registry.stage_sender(index, staged.state);
+            let now = ResourceVersion::now();
+            let active = registry.activate_sender(index, now);
+            Answer {
+                response: ApiResponse::json(&active.to_json()),
+                change: None,
+                queued: Vec::new(),
+                senders: vec![sender_change_for(registry, index, &active)],
+            }
+        }
+        Some(mode) => {
+            let Some(at) = sender_scheduled_time(mode, &staged.state) else {
+                return Answer::plain(ApiResponse::error(
+                    400,
+                    "That switch-over time could not be read.",
+                    Some("Times are written <seconds>:<nanoseconds> in TAI.".into()),
+                ));
+            };
+            let mut state = staged.state;
+            state.activation.activation_time = Some(at);
+            registry.stage_sender(index, state);
+            Answer::plain(ApiResponse::accepted(
+                &registry.senders[index].staged.to_json(),
+            ))
+        }
+    }
+}
+
+/// What the host has to do about a sender that just changed.
+pub(crate) fn sender_change_for(
+    registry: &NodeRegistry,
+    index: usize,
+    active: &SenderConnectionState,
+) -> SenderChange {
+    let entry = &registry.senders[index];
+    SenderChange {
+        key: entry.key.clone(),
+        label: entry.sender.core.label.clone(),
+        transmitting: active.master_enable,
+        destination: active.destination(),
+    }
+}
+
+/// `POST /bulk/senders` — several senders started or stopped at once.
+fn bulk_senders(registry: &mut NodeRegistry, method: &str, body: Option<&str>) -> Answer {
+    if method == "OPTIONS" {
+        return Answer::plain(preflight("OPTIONS, POST"));
+    }
+    if method != "POST" {
+        return Answer::plain(
+            ApiResponse::error(405, "Several senders are changed by POSTing to this.", None)
+                .with_header("Allow", "OPTIONS, POST"),
+        );
+    }
+    let parsed: Value = match serde_json::from_str(body.unwrap_or_default()) {
+        Ok(value) => value,
+        Err(e) => {
+            return Answer::plain(ApiResponse::error(
+                400,
+                "That was not a document these senders could read.",
+                Some(e.to_string()),
+            ))
+        }
+    };
+    let Some(entries) = parsed.as_array() else {
+        return Answer::plain(ApiResponse::error(
+            400,
+            "A bulk change is a list of senders to change.",
+            None,
+        ));
+    };
+
+    let mut results = Vec::with_capacity(entries.len());
+    let mut senders = Vec::new();
+    for entry in entries {
+        let id = entry.get("id").and_then(Value::as_str).unwrap_or_default();
+        let params = entry.get("params").cloned().unwrap_or(Value::Null);
+        let Some(index) = registry.sender_index(id) else {
+            results.push(json!({ "id": id, "code": 404 }));
+            continue;
+        };
+        let (response, _, produced) =
+            patch_sender_staged(registry, index, Some(&params.to_string())).changes();
+        results.push(json!({ "id": id, "code": response.status }));
+        senders.extend(produced);
+    }
+    Answer {
+        response: ApiResponse::json(&Value::Array(results)),
+        change: None,
+        queued: Vec::new(),
+        senders,
+    }
+}
+
+/// When a sender's scheduled activation is due.
+fn sender_scheduled_time(
+    mode: ActivationMode,
+    state: &SenderConnectionState,
+) -> Option<ResourceVersion> {
+    let requested = ResourceVersion::parse(state.activation.requested_time.as_deref()?)?;
+    Some(match mode {
+        ActivationMode::ScheduledAbsolute => requested,
+        ActivationMode::ScheduledRelative => ResourceVersion::now().plus(requested),
+        ActivationMode::Immediate => ResourceVersion::now(),
+    })
+}
+
+/// A transport file, served with its own content type rather than as JSON.
+fn read_only_sdp(method: &str, sdp: String) -> ApiResponse {
+    match method {
+        "GET" => ApiResponse::new(200, "application/sdp", sdp),
+        "HEAD" => ApiResponse::new(200, "application/sdp", String::new()),
+        "OPTIONS" => preflight("GET, HEAD, OPTIONS"),
+        _ => ApiResponse::error(405, "There is nothing to change at that path.", None)
+            .with_header("Allow", "GET, HEAD, OPTIONS"),
     }
 }
 
@@ -356,7 +607,7 @@ fn bulk_receivers(registry: &mut NodeRegistry, method: &str, body: Option<&str>)
             results.push(json!({ "id": id, "code": 404 }));
             continue;
         };
-        let (response, produced) =
+        let (response, produced, _) =
             patch_staged(registry, index, Some(&params.to_string())).changes();
         results.push(json!({ "id": id, "code": response.status }));
         changes.extend(produced);
@@ -369,19 +620,8 @@ fn bulk_receivers(registry: &mut NodeRegistry, method: &str, body: Option<&str>)
         response: ApiResponse::json(&Value::Array(results)),
         change: changes.next(),
         queued: changes.collect(),
+        senders: Vec::new(),
     }
-}
-
-fn bulk_senders(method: &str) -> ApiResponse {
-    if method == "OPTIONS" {
-        return preflight("OPTIONS, POST");
-    }
-    ApiResponse::error(
-        405,
-        "This node does not manage connections for its senders.",
-        Some("Its receivers are at ../bulk/receivers.".into()),
-    )
-    .with_header("Allow", "OPTIONS, POST")
 }
 
 fn read_only(method: &str, value: Value) -> ApiResponse {
@@ -412,11 +652,26 @@ fn no_such_receiver() -> ApiResponse {
     ApiResponse::error(404, "This node has no receiver with that id.", None)
 }
 
+/// Absent, rather than present and refusing — a sender this node will not
+/// start is not one this API has, and a controller has to be able to tell
+/// that from a sender it simply cannot manage.
+fn no_such_sender() -> ApiResponse {
+    ApiResponse::error(
+        404,
+        "This node has no sender it manages connections for with that id.",
+        Some(
+            "Every sender on this node publishes a manifest_href in IS-04, which is where a \
+             controller reads what it is sending."
+                .into(),
+        ),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::identity::Identity;
-    use crate::resource::{NodeConfig, NodeInterface, ReceiverRegistration};
+    use crate::resource::{NodeConfig, NodeInterface, ReceiverRegistration, SenderRegistration};
 
     const SDP: &str = "v=0\r\n\
         o=- 1 1 IN IP4 10.0.0.2\r\n\
@@ -455,6 +710,24 @@ mod tests {
 
     fn first_receiver(registry: &NodeRegistry) -> String {
         registry.receivers[0].receiver.core.id.to_string()
+    }
+
+    /// A node with M6-07's standing Pattern sender on it: declared before
+    /// it is sending anything, which is the whole point of one.
+    fn node_with_a_standing_sender() -> (NodeRegistry, String) {
+        let mut registry = node();
+        registry
+            .register_sender(&SenderRegistration {
+                key: "pattern".into(),
+                label: "Pattern".into(),
+                description: "Test pattern from this machine".into(),
+                sdp: SDP.to_string(),
+                interface_bindings: vec!["en7".into()],
+                controllable: true,
+            })
+            .unwrap();
+        let id = registry.senders[0].sender.core.id.to_string();
+        (registry, id)
     }
 
     fn get(registry: &mut NodeRegistry, path: &str) -> Value {
@@ -719,29 +992,226 @@ mod tests {
         assert_eq!(results[2]["code"], 404, "an id nobody has is said so");
 
         // Both changes reach the host — neither may be dropped.
-        let (_, changes) = answer.changes();
+        let (_, changes, _) = answer.changes();
         assert_eq!(changes.len(), 2);
         assert_eq!(changes[0].key, "viewer-1");
         assert_eq!(changes[1].key, "viewer-2");
     }
 
+    /// A sender the host did not declare as controllable is absent from
+    /// this API rather than present and refusing — "not mine to start" and
+    /// "not there" are different answers.
     #[test]
-    fn this_nodes_senders_are_an_honest_empty_list_rather_than_a_pretence() {
+    fn a_sender_this_node_will_not_start_is_absent_rather_than_refusing() {
         let mut registry = node();
+        registry
+            .register_sender(&SenderRegistration {
+                key: "demo".into(),
+                label: "Demo".into(),
+                description: "Started by hand".into(),
+                sdp: SDP.to_string(),
+                interface_bindings: vec!["en7".into()],
+                controllable: false,
+            })
+            .unwrap();
+        let id = registry.senders[0].sender.core.id.to_string();
+
         assert_eq!(
             get(&mut registry, "/x-nmos/connection/v1.1/single/senders"),
             json!([])
         );
-        // And asking for one by id says why rather than only 404-ing.
         let answer = respond(
             &mut registry,
             "GET",
-            "/x-nmos/connection/v1.1/single/senders/anything/staged",
+            &format!("/x-nmos/connection/v1.1/single/senders/{id}/staged"),
             None,
         );
         assert_eq!(answer.response.status, 404);
         let error: Value = serde_json::from_str(&answer.response.body).unwrap();
         assert!(error["debug"].as_str().unwrap().contains("manifest_href"));
+    }
+
+    /// M6-07's acceptance, from the node's side: a controller enabling our
+    /// standing sender produces the change that starts the generator, and
+    /// disabling it produces the one that stops it. Nothing else clicked.
+    #[test]
+    fn enabling_a_standing_sender_is_what_asks_the_host_to_start_sending() {
+        let (mut registry, id) = node_with_a_standing_sender();
+        assert_eq!(
+            get(&mut registry, "/x-nmos/connection/v1.1/single/senders"),
+            json!([format!("{id}/")]),
+            "a sender a controller can start is listed"
+        );
+
+        let (response, _, senders) = respond(
+            &mut registry,
+            "PATCH",
+            &format!("/x-nmos/connection/v1.1/single/senders/{id}/staged"),
+            Some(
+                &json!({
+                    "master_enable": true,
+                    "activation": { "mode": "activate_immediate" },
+                })
+                .to_string(),
+            ),
+        )
+        .changes();
+        assert_eq!(response.status, 200);
+        assert_eq!(senders.len(), 1);
+        assert_eq!(senders[0].key, "pattern");
+        assert_eq!(senders[0].label, "Pattern");
+        assert!(senders[0].transmitting);
+        assert_eq!(
+            senders[0].destination,
+            Some(("239.10.10.1".to_string(), 5004)),
+            "where it will send comes from its own transport file"
+        );
+
+        // And the device now says so from both APIs.
+        let active = get(
+            &mut registry,
+            &format!("/x-nmos/connection/v1.1/single/senders/{id}/active"),
+        );
+        assert_eq!(active["master_enable"], json!(true));
+        assert_eq!(
+            active["transport_params"][0]["destination_ip"],
+            json!("239.10.10.1"),
+            "an active document carries no \"auto\" anywhere"
+        );
+        assert_eq!(
+            active["transport_params"][0]["destination_port"],
+            json!(5004)
+        );
+        assert!(registry.senders[0].sender.active);
+
+        let (_, _, senders) = respond(
+            &mut registry,
+            "PATCH",
+            &format!("/x-nmos/connection/v1.1/single/senders/{id}/staged"),
+            Some(
+                &json!({
+                    "master_enable": false,
+                    "activation": { "mode": "activate_immediate" },
+                })
+                .to_string(),
+            ),
+        )
+        .changes();
+        assert_eq!(senders.len(), 1);
+        assert!(!senders[0].transmitting);
+        assert!(!registry.senders[0].sender.active);
+    }
+
+    /// Where this sender sends is a setting on the machine generating the
+    /// pictures. A controller that stages somewhere else is told so, rather
+    /// than having its change accepted and then not done.
+    #[test]
+    fn a_controller_cannot_move_a_pattern_sender_to_another_group() {
+        let (mut registry, id) = node_with_a_standing_sender();
+        let answer = respond(
+            &mut registry,
+            "PATCH",
+            &format!("/x-nmos/connection/v1.1/single/senders/{id}/staged"),
+            Some(
+                &json!({
+                    "transport_params": [{ "destination_ip": "239.99.99.9" }],
+                    "activation": { "mode": "activate_immediate" },
+                })
+                .to_string(),
+            ),
+        );
+        assert_eq!(answer.response.status, 400);
+        let error: Value = serde_json::from_str(&answer.response.body).unwrap();
+        let detail = error["debug"].as_str().unwrap();
+        assert!(detail.contains("239.10.10.1"), "{detail}");
+        assert!(detail.contains("LunaLux setting"), "{detail}");
+        assert!(
+            !registry.senders[0].active.master_enable,
+            "a refused patch changes nothing"
+        );
+
+        // The constraints said as much before it tried.
+        let constraints = get(
+            &mut registry,
+            &format!("/x-nmos/connection/v1.1/single/senders/{id}/constraints"),
+        );
+        assert_eq!(
+            constraints[0]["destination_ip"]["enum"],
+            json!(["239.10.10.1"])
+        );
+    }
+
+    /// The transport file, served from the connection API as well as from
+    /// IS-04's `manifest_href` — same bytes, and with its own content type.
+    #[test]
+    fn a_standing_senders_transport_file_is_served_from_its_connection_api() {
+        let (mut registry, id) = node_with_a_standing_sender();
+        let answer = respond(
+            &mut registry,
+            "GET",
+            &format!("/x-nmos/connection/v1.1/single/senders/{id}/transportfile"),
+            None,
+        );
+        assert_eq!(answer.response.status, 200);
+        assert_eq!(answer.response.body, SDP);
+        assert!(answer
+            .response
+            .headers
+            .iter()
+            .any(|(name, value)| *name == "Content-Type" && value == "application/sdp"));
+    }
+
+    /// The stream a standing sender actually produced is not always the one
+    /// it was declared with — the host re-registers it with the real
+    /// transport file once the generator is up. What a controller decided
+    /// survives that; where it sends follows the wire.
+    #[test]
+    fn re_registering_a_running_sender_keeps_it_on_and_follows_its_new_stream() {
+        let (mut registry, id) = node_with_a_standing_sender();
+        respond(
+            &mut registry,
+            "PATCH",
+            &format!("/x-nmos/connection/v1.1/single/senders/{id}/staged"),
+            Some(
+                &json!({
+                    "master_enable": true,
+                    "activation": { "mode": "activate_immediate" },
+                })
+                .to_string(),
+            ),
+        );
+
+        let moved = SDP
+            .replace("239.10.10.1", "239.21.10.4")
+            .replace("m=video 5004", "m=video 6000");
+        registry
+            .register_sender(&SenderRegistration {
+                key: "pattern".into(),
+                label: "Pattern".into(),
+                description: "Test pattern from this machine".into(),
+                sdp: moved,
+                interface_bindings: vec!["en7".into()],
+                controllable: true,
+            })
+            .unwrap();
+
+        let active = get(
+            &mut registry,
+            &format!("/x-nmos/connection/v1.1/single/senders/{id}/active"),
+        );
+        assert_eq!(
+            active["master_enable"],
+            json!(true),
+            "a stream starting must not undo the activation that asked for it"
+        );
+        assert_eq!(
+            active["transport_params"][0]["destination_ip"],
+            json!("239.21.10.4")
+        );
+        assert_eq!(
+            active["transport_params"][0]["destination_port"],
+            json!(6000)
+        );
     }
 
     #[test]

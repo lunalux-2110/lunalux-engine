@@ -354,6 +354,7 @@ mod tests {
                 description: "100% colour bars".into(),
                 sdp: SDP_TEXT.to_string(),
                 interface_bindings: vec!["en7".into()],
+                controllable: false,
             })
             .unwrap();
         registry
