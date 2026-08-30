@@ -1,72 +1,80 @@
-//! The window: winit for the event loop and surface, wgpu for the frame
-//! path, egui for the overlay.
+//! The window: winit for the event loop and input, wgpu for the frame
+//! path, egui for the overlay — on two threads, which is the whole of
+//! P-02.
 //!
 //! ADR 0004 is explicit that this tool is throwaway-adjacent and that its
 //! value is proving the wgpu video path, not its chrome — so this module
-//! is short on purpose. The per-frame sequence is the whole of it:
+//! is short on purpose. What it keeps is the *window thread*: winit
+//! events, egui's input and layout, and the lifecycle. The GPU is next
+//! door, in [`crate::render`].
 //!
 //! ```text
-//!   redraw ─▶ for each stream:
-//!              DisplayPacer::tick ─▶ Unpacker::upload + dispatch (compute)
-//!                 │                            │
-//!            (Repeat: show the                  ▼
-//!             last frame again)        RGBA8 texture ─▶ blit into that
-//!                                                       stream's cell of
-//!                                                       the grid
-//!                                                          │
-//!                                              egui overlay on top
-//!                                                          ▼
-//!                                                     present (vsync)
+//!   window thread                       render thread
+//!   ─────────────                       ─────────────
+//!   winit event ─▶ egui input           for each stream:
+//!   overlay pass ─▶ tessellate           DisplayPacer::tick ─▶ upload +
+//!        │                                        │            dispatch
+//!        └──────── ToRender::Overlay ──▶ ┌────────┘
+//!                                        ▼
+//!                             RGBA8 texture ─▶ blit into that stream's
+//!                                              cell of the grid
+//!                                                   │
+//!                                       egui overlay on top
+//!                                                   ▼
+//!                                              present (vsync)
 //! ```
 //!
-//! Three decisions worth stating:
+//! Four decisions worth stating:
 //!
-//! - **The frame to show is chosen by [`DisplayPacer`], not by the
-//!   queue.** M3-01's viewer took the newest queued frame every redraw,
-//!   which is right about the long run and wrong about every individual
-//!   refresh: with two free-running clocks (ADR 0010) and ordinary arrival
-//!   jitter, "whatever is queued" judders on a stream that is perfect. The
-//!   pacer instead keeps a schedule derived from the session's measured
-//!   sender rate and reports its repeats and skips as counts. What the
-//!   viewer adds is only the vsync tick and the picture. There is one
-//!   pacer per stream, because two senders' clocks are two clocks.
-//! - **The redraw loop is driven by vsync, not by frame arrival.** With
-//!   `PresentMode::Fifo` the present call paces this thread at the
-//!   display's refresh rate, and the stream's rate is reported separately.
-//!   Making the window redraw on frame arrival instead would hide exactly
-//!   the mismatch (stream fps vs display fps) a person opens this tool to
-//!   see — and would leave the pacer nothing to pace against.
+//! - **Nothing on this thread waits for the GPU** (P-02). macOS begins a
+//!   window drag only once AppKit has the mouse-down, and it gets that by
+//!   running the main thread's run loop; a viewer that presents inline is
+//!   a viewer whose main thread is inside `get_current_texture` when the
+//!   click lands. Measured with three 1080p60 streams before the split:
+//!   p50 8.4 ms, p99 43.8 ms, worst 270 ms before the loop could answer.
+//!   The event loop now sends and returns, and `--input-latency` is how
+//!   that claim is checked rather than felt.
+//! - **The frame to show is chosen by `DisplayPacer`, not by the queue.**
+//!   M3-01's viewer took the newest queued frame every redraw, which is
+//!   right about the long run and wrong about every individual refresh:
+//!   with two free-running clocks (ADR 0010) and ordinary arrival jitter,
+//!   "whatever is queued" judders on a stream that is perfect. The pacer
+//!   instead keeps a schedule derived from the session's measured sender
+//!   rate and reports its repeats and skips as counts. What the viewer
+//!   adds is only the vsync tick and the picture. There is one pacer per
+//!   stream, because two senders' clocks are two clocks.
+//! - **The render loop is still driven by vsync, not by frame arrival** —
+//!   `PresentMode::Fifo` paces the render thread now instead of this one,
+//!   and the stream's rate is reported separately. Making the window
+//!   redraw on frame arrival instead would hide exactly the mismatch
+//!   (stream fps vs display fps) a person opens this tool to see, and
+//!   would leave the pacer nothing to pace against.
 //! - **Several streams share one window, as a grid** (M4-14). Not because
-//!   a grid is nicer than several windows, but because it keeps the two
-//!   sentences above true: one surface means one present per refresh, so
-//!   vsync still paces the loop and the pacers still schedule against a
-//!   cadence that exists. N windows on one thread would mean N presents
-//!   per pass, each blocking, and a display rate nobody could reason
-//!   about. Everything per-stream — pacer, counters, unpacker, texture —
-//!   is per-tile; everything per-window — device, surface, overlay — is
-//!   allocated once however many streams there are.
+//!   a grid is nicer than several windows, but because it keeps the
+//!   sentence above true: one surface means one present per refresh, so
+//!   vsync still paces the render loop and the pacers still schedule
+//!   against a cadence that exists. Everything per-stream — pacer,
+//!   counters, unpacker, texture — is per-tile; everything per-window —
+//!   device, surface, overlay — is allocated once however many streams
+//!   there are.
 
-use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use winit::application::ApplicationHandler;
 use winit::event::WindowEvent;
-use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
+use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
 use winit::keyboard::{Key, NamedKey};
 use winit::window::{Window, WindowId};
 
-use lunalux_stream::{DisplayPacer, PacingStats, SessionStatsSnapshot, Tick};
+use lunalux_stream::{DisplayPacer, PacingStats, SessionStatsSnapshot};
 
 use crate::gpu::GpuContext;
+use crate::render::{FromRender, RenderSetup, RenderThread, Textures, ToRender};
+use crate::responsiveness::{self, InputLatency, LatencyReport, Probe};
 use crate::snapshot::Snapshot;
 use crate::source::{RunningSource, RunningSources};
-use crate::unpack::{Unpacker, OUTPUT_FORMAT};
 use crate::viewstats::{UploadCost, ViewStats};
-
-/// This tool's half of the WGSL story: display plumbing, not shared pixel
-/// math (see the comment at the top of the file).
-const BLIT_WGSL: &str = include_str!("blit.wgsl");
 
 /// Size of one grid cell when the window opens. Deliberately not
 /// 1920x1080: the picture is letterboxed into whatever its cell is, and
@@ -82,11 +90,16 @@ const INITIAL_CELL: (u32, u32) = (960, 540);
 /// have.
 const MAX_INITIAL_WINDOW: (u32, u32) = (1440, 900);
 
-/// How often to redraw while the compositor is giving us no drawable.
-/// Slow enough to cost nothing, often enough that the frame queue keeps
-/// being drained — a viewer that stopped listening would make the session
-/// count evictions for as long as it stayed hidden.
-const HIDDEN_REDRAW_INTERVAL: Duration = Duration::from_millis(100);
+/// How long this thread will go without laying the overlay out again when
+/// the render thread has stopped asking it to.
+///
+/// In the ordinary case the cadence comes from the render thread: it asks
+/// for an overlay once per pass, so the numbers are laid out exactly as
+/// often as they are painted. This is the floor under that — an occluded
+/// window renders ten times a second, and a window whose render thread is
+/// wedged should still have a clock ticking on its no-signal card rather
+/// than a frozen one.
+const OVERLAY_FALLBACK_INTERVAL: Duration = Duration::from_millis(100);
 
 /// What one stream's completed run measured.
 #[derive(Debug, Default)]
@@ -105,15 +118,26 @@ pub struct StreamReport {
 #[derive(Debug, Default)]
 pub struct RunReport {
     pub streams: Vec<StreamReport>,
+    /// How long the window took to answer a wake-up posted at its event
+    /// loop, when [`RunOptions::measure_input_latency`] asked. This is the
+    /// P-02 number: the wait before a mousedown can start a drag.
+    pub input_latency: Option<InputLatencyReport>,
 }
 
-/// Run the viewer until the window closes, or until `duration` elapses if
-/// one is given. Returns each stream's final counters and its pacer's.
+/// What the input-latency measurement found, split at the point the
+/// window had finished opening.
 ///
-/// The deadline exists so a run can be scripted: `--duration 10` makes the
-/// viewer a repeatable measurement (open, show, report counters, exit)
-/// rather than something a person has to close by hand, which is how the
-/// M3 demo gets checked in CI or in a session log.
+/// Both halves are reported. Opening a window costs the main thread real
+/// time on any platform — a device, a surface, the first pipelines — and
+/// that time is in `whole_run` rather than quietly dropped; `settled` is
+/// the same measurement over the part of the run where there was a picture
+/// to drag, which is what P-02's acceptance is about.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct InputLatencyReport {
+    pub whole_run: LatencyReport,
+    pub settled: LatencyReport,
+}
+
 /// Facts about this window's role that the overlay shows but the render
 /// path never uses: whose destination this is, and which interface joins
 /// happen on. Both optional — a bare `viewer-dev --addr …` has neither.
@@ -123,21 +147,60 @@ pub struct WindowIdentity {
     pub iface: Option<String>,
 }
 
-pub fn run(
-    sources: RunningSources,
-    duration: Option<Duration>,
-    snapshot: Option<Snapshot>,
-    who: WindowIdentity,
-) -> Result<RunReport, String> {
+/// Everything a run is other than its streams: how long to run for, what
+/// to write out, whose window this is, and whether to measure the window's
+/// own responsiveness while it runs.
+#[derive(Default)]
+pub struct RunOptions {
+    /// Close on our own after this long, printing the counters. Makes a
+    /// run a repeatable measurement (open, show, report, exit) rather than
+    /// something a person has to close by hand, which is how the M3 demo
+    /// gets checked in CI or in a session log.
+    pub duration: Option<Duration>,
+    pub snapshot: Option<Snapshot>,
+    pub who: WindowIdentity,
+    /// Measure input latency and report it (P-02's `--input-latency`).
+    pub measure_input_latency: bool,
+}
+
+/// What reaches the event loop from a thread that is not it.
+#[derive(Debug, Clone, Copy)]
+enum UserEvent {
+    /// A wake-up posted by the input-latency probe at this instant.
+    Probe(Instant),
+    /// Something the render thread wants this thread to know.
+    Render(FromRender),
+}
+
+/// Run the viewer until the window closes, or until `options.duration`
+/// elapses if one is given. Returns each stream's final counters and its
+/// pacer's.
+pub fn run(sources: RunningSources, options: RunOptions) -> Result<RunReport, String> {
+    let RunOptions {
+        duration,
+        snapshot,
+        who,
+        measure_input_latency,
+    } = options;
     if sources.is_empty() {
         return Err("nothing to show: no stream was started".to_string());
     }
-    let event_loop = EventLoop::new().map_err(|e| format!("creating the event loop: {e}"))?;
-    // Redraw continuously: `PresentMode::Fifo` is what actually paces us,
-    // and `Poll` keeps the loop from waiting for input that never comes.
-    event_loop.set_control_flow(ControlFlow::Poll);
+    let event_loop = EventLoop::<UserEvent>::with_user_event()
+        .build()
+        .map_err(|e| format!("creating the event loop: {e}"))?;
+    // Wait, not Poll: this thread has nothing to do between events now
+    // that it does not render, and a thread asleep in the run loop is a
+    // thread that answers a mouse-down immediately. `about_to_wait` sets
+    // the deadline that keeps the overlay ticking.
+    event_loop.set_control_flow(ControlFlow::Wait);
 
-    let views = sources
+    // Held behind an `Arc` because both threads read it: this one for the
+    // labels and descriptions the overlay writes, the render thread for
+    // the frames themselves. Unwrapped again at shutdown, once the render
+    // thread has been joined, so the sessions are still stopped exactly
+    // once and in order.
+    let sources = Arc::new(sources);
+    let views: Vec<StreamView> = sources
         .streams()
         .iter()
         .map(|stream| StreamView {
@@ -145,16 +208,41 @@ pub fn run(
             stats: ViewStats::new(),
         })
         .collect();
+    let display = Arc::new(Mutex::new(
+        sources
+            .streams()
+            .iter()
+            .map(|_| StreamDisplay::default())
+            .collect(),
+    ));
+
+    // Started before the loop runs so the very first passes — the most
+    // expensive ones, with pipelines still being built — are in the
+    // measurement rather than excluded from it.
+    // One proxy, made before the loop runs and cloned by everything that
+    // has to reach this thread from outside it: the render thread, and the
+    // input-latency probe.
+    let proxy = event_loop.create_proxy();
+    let probe = measure_input_latency.then(|| {
+        let proxy = proxy.clone();
+        Probe::start(move |at| proxy.send_event(UserEvent::Probe(at)).is_ok())
+    });
     let mut app = Viewer {
         views,
+        proxy,
         who,
         sources: Some(sources),
+        display,
         window: None,
+        render: None,
         show_overlay: true,
         startup_error: None,
         deadline: duration.map(|d| Instant::now() + d),
         snapshot,
-        next_redraw: Instant::now(),
+        overlay_due: false,
+        next_overlay: Instant::now(),
+        input_latency: measure_input_latency.then(InputLatency::new),
+        probe,
         final_report: None,
     };
     event_loop
@@ -172,35 +260,82 @@ pub fn run(
 
 /// The per-stream state that outlives the window: what this display did
 /// with one stream's frames, and what it decided to show when.
-struct StreamView {
-    /// Decides, each refresh, whether a new frame goes up.
-    pacer: DisplayPacer,
-    stats: ViewStats,
+///
+/// Kept by the render thread while there is one — it is the thread that
+/// decides and records — and handed back when it stops, because these
+/// counts are the run's report.
+pub(crate) struct StreamView {
+    /// Decides, each pass, whether a new frame goes up.
+    pub pacer: DisplayPacer,
+    pub stats: ViewStats,
+}
+
+/// One stream's numbers as the overlay is about to say them: published by
+/// the render thread at the end of each pass, read by the window thread
+/// when it lays the overlay out.
+///
+/// The session snapshot travels with the rest rather than being read again
+/// here, so that the estimate the display paced against and the estimate
+/// the overlay reports are the same estimate — otherwise the picture and
+/// the numbers explaining it drift apart by however far the two threads
+/// happen to be from each other.
+#[derive(Debug, Default, Clone)]
+pub(crate) struct StreamDisplay {
+    pub session: SessionStatsSnapshot,
+    pub stats: ViewStats,
+    pub pacing: PacingStats,
+}
+
+/// The window and everything that reads input for it — all of it on the
+/// thread winit runs on, and none of it shared with the render thread.
+///
+/// `egui_winit::State` in particular stays here: it owns the clipboard and
+/// the IME, both of which are the main thread's business on macOS.
+struct WindowUi {
+    window: Arc<Window>,
+    egui_context: egui::Context,
+    egui_state: egui_winit::State,
 }
 
 struct Viewer {
-    /// `Option` only so it can be moved out and shut down cleanly at the
-    /// end; it is `Some` for the whole run.
-    sources: Option<RunningSources>,
+    /// How the render thread and the input-latency probe reach this
+    /// thread. Made before the loop runs, because an `ActiveEventLoop`
+    /// cannot hand one out.
+    proxy: EventLoopProxy<UserEvent>,
+    /// `Option` only so it can be taken and shut down cleanly at the end;
+    /// it is `Some` for the whole run.
+    sources: Option<Arc<RunningSources>>,
     /// V-01: whose destination this window is, for the no-signal card.
     who: WindowIdentity,
-    /// One per stream, parallel to `sources.streams()`. Owned here rather
-    /// than in `WindowState` because these counts outlive the window: they
-    /// are the run's report.
+    /// One per stream, parallel to `sources.streams()`. Empty while the
+    /// render thread has them; taken back by [`Viewer::shutdown`].
     views: Vec<StreamView>,
-    window: Option<WindowState>,
+    /// What the render thread last published for the overlay to say.
+    display: Arc<Mutex<Vec<StreamDisplay>>>,
+    window: Option<WindowUi>,
+    render: Option<RenderThread>,
     show_overlay: bool,
     /// Set when GPU or surface setup failed, so `run` can report it as an
     /// error rather than as a window that silently never appeared.
     startup_error: Option<String>,
-    /// When to close on our own, for a scripted run.
+    /// When to close on our own, for a scripted run. Handed to the render
+    /// thread, which is the one running a clock every pass.
     deadline: Option<Instant>,
-    /// A pending `--snapshot` request, if one was asked for.
+    /// A pending `--snapshot` request, if one was asked for. Handed over
+    /// with everything else the render thread needs.
     snapshot: Option<Snapshot>,
-    /// When the next redraw is due. Vsync paces a visible window (the
-    /// interval is zero, so redraws are requested back to back and the
-    /// present call blocks); a hidden one is paced by this.
-    next_redraw: Instant,
+    /// Whether the render thread has asked for an overlay since the last
+    /// one was sent. Coalesced rather than acted on immediately: a thread
+    /// that fell behind should catch up with one overlay, not with the
+    /// backlog of every wake-up it missed.
+    overlay_due: bool,
+    /// The fallback deadline of [`OVERLAY_FALLBACK_INTERVAL`].
+    next_overlay: Instant,
+    /// P-02: what the window's own responsiveness measured, when asked.
+    input_latency: Option<InputLatency>,
+    /// The thread posting the wake-ups that measurement is made of. Held
+    /// so it stops when the run does.
+    probe: Option<Probe>,
     /// Set by [`Viewer::shutdown`] once teardown has actually run. `run`
     /// returns this rather than computing it fresh, so the report always
     /// reflects sessions that were stopped before the window's egui/wgpu
@@ -208,249 +343,20 @@ struct Viewer {
     final_report: Option<RunReport>,
 }
 
-/// Everything that exists only once there is a window: `winit` creates
-/// windows in `resumed`, not before.
-struct WindowState {
-    /// V-01: shown on the no-signal card; never touches the render path.
-    identity: Option<String>,
-    iface: Option<String>,
-    window: Arc<Window>,
-    gpu: GpuContext,
-    surface: wgpu::Surface<'static>,
-    surface_config: wgpu::SurfaceConfiguration,
-    /// One per stream, in the same order — the grid, cell by cell.
-    tiles: Vec<Tile>,
-    blit: Blit,
-    egui_context: egui::Context,
-    egui_state: egui_winit::State,
-    egui_renderer: egui_wgpu::Renderer,
-    /// Set when the compositor hands out no drawable: the window is
-    /// occluded by another, minimised, or the surface timed out. Cleared on
-    /// the next successful acquire.
-    ///
-    /// Worth a flag rather than an early `return` alone. `PresentMode::Fifo`
-    /// is what paces a *visible* window — the present call blocks on vsync
-    /// — so a redraw that never reaches a present is not paced by anything,
-    /// and the loop spins as fast as the CPU allows. Measured before this
-    /// existed: half a million redraws in three seconds behind a terminal
-    /// window, and an overlay cheerfully reporting 49,318 fps.
-    no_drawable: bool,
-}
-
-/// One stream's cell of the grid: everything the picture it shows needs,
-/// allocated when that stream's first frame says what geometry to allocate
-/// for.
-struct Tile {
-    /// `None` until the first frame says what geometry to allocate for.
-    unpacker: Option<Unpacker>,
-    /// Rebuilt whenever this tile's texture is (re)allocated.
-    bind_group: Option<wgpu::BindGroup>,
-    /// Whether a frame has ever been unpacked into this tile, i.e. whether
-    /// its texture holds a picture worth blitting.
-    has_picture: bool,
-}
-
-impl Tile {
-    fn new() -> Self {
-        Self {
-            unpacker: None,
-            bind_group: None,
-            has_picture: false,
-        }
-    }
-}
-
-/// The fullscreen pass that puts an unpacked texture on screen. One of
-/// these however many streams there are: the pipeline, its layout and the
-/// sampler do not depend on which picture is being drawn, only the bind
-/// group does, and that lives on the [`Tile`].
-struct Blit {
-    pipeline: wgpu::RenderPipeline,
-    layout: wgpu::BindGroupLayout,
-    sampler: wgpu::Sampler,
-}
-
 impl Viewer {
-    /// Tear down in a defined order and stop the event loop: the sessions
-    /// first, so the receive thread winds down before anything it feeds
-    /// goes away, *then* the window's egui/wgpu state. Every path that
-    /// ends the loop — the user closing the window or quitting, a
-    /// non-looping source running out, a `--duration` deadline, or a
-    /// caught redraw panic — calls this rather than `event_loop.exit()`
-    /// directly, so teardown order never depends on whatever the active
-    /// event loop happens to be doing when the decision to exit is made.
-    fn shutdown(&mut self, event_loop: &ActiveEventLoop) {
-        let labels: Vec<String> = self
-            .sources
-            .as_ref()
-            .map(|sources| {
-                sources
-                    .streams()
-                    .iter()
-                    .map(|stream| stream.label().to_string())
-                    .collect()
-            })
-            .unwrap_or_default();
-        let sessions = self
-            .sources
-            .take()
-            .map(RunningSources::shutdown)
-            .unwrap_or_default();
-        self.final_report = Some(RunReport {
-            streams: labels
-                .into_iter()
-                .zip(sessions)
-                .zip(&self.views)
-                .map(|((label, session), view)| StreamReport {
-                    label,
-                    session,
-                    pacing: view.pacer.stats(),
-                    upload: view.stats.upload(),
-                })
-                .collect(),
-        });
-        self.window = None;
-        event_loop.exit();
-    }
-}
-
-impl ApplicationHandler for Viewer {
-    fn resumed(&mut self, event_loop: &ActiveEventLoop) {
-        if self.window.is_some() {
-            return;
-        }
-        let (title, streams) = self
-            .sources
-            .as_ref()
-            .map(|s| (format!("LunaLux dev viewer — {}", s.description()), s.len()))
-            .unwrap_or_else(|| ("LunaLux dev viewer".to_string(), 1));
-        match WindowState::new(event_loop, &title, streams, &self.who) {
-            Ok(state) => {
-                // Come to the front. A viewer that opens behind the
-                // terminal it was launched from is occluded, which on
-                // macOS means the compositor hands out no drawable at all
-                // and the window stays blank until someone clicks it.
-                state.window.focus_window();
-                self.window = Some(state);
-            }
-            Err(error) => {
-                self.startup_error = Some(error);
-                event_loop.exit();
-            }
-        }
-    }
-
-    /// Where the redraw cadence is actually decided: ask for the next
-    /// redraw when it is due, and otherwise tell the event loop how long it
-    /// may sleep.
-    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
-        let Some(state) = self.window.as_ref() else {
-            return;
-        };
-        if Instant::now() >= self.next_redraw {
-            event_loop.set_control_flow(ControlFlow::Poll);
-            state.window.request_redraw();
-        } else {
-            event_loop.set_control_flow(ControlFlow::WaitUntil(self.next_redraw));
-        }
-    }
-
-    fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
-        let Some(state) = self.window.as_mut() else {
-            return;
-        };
-        // egui gets first refusal on input. Its `repaint` hint is
-        // deliberately ignored: this viewer already redraws continuously,
-        // and acting on the hint here means requesting a redraw *from
-        // inside the redraw event* — egui asks for a repaint after every
-        // event, `RedrawRequested` included — which preempts
-        // `ControlFlow::WaitUntil` and turns the loop into a spin. That is
-        // what `about_to_wait` is for; there is exactly one thing deciding
-        // the cadence, and it is not this.
-        let _ = state.egui_state.on_window_event(&state.window, &event);
-
-        match event {
-            WindowEvent::CloseRequested => self.shutdown(event_loop),
-            WindowEvent::Resized(size) => state.resize(size.width, size.height),
-            WindowEvent::KeyboardInput { event, .. } if event.state.is_pressed() => {
-                match event.logical_key.as_ref() {
-                    Key::Named(NamedKey::Escape) => self.shutdown(event_loop),
-                    Key::Character("q") => self.shutdown(event_loop),
-                    Key::Character("h") => self.show_overlay = !self.show_overlay,
-                    Key::Character("s") => {
-                        if let Some(snapshot) = self.snapshot.as_mut() {
-                            snapshot.retrigger();
-                        }
-                    }
-                    _ => {}
-                }
-            }
-            WindowEvent::RedrawRequested => {
-                if let Some(sources) = self.sources.as_ref() {
-                    // `draw_rect` is an Objective-C → Rust callback, a
-                    // `nounwind` FFI boundary: a panic that reaches it
-                    // becomes an immediate `abort()` — a crash dialog
-                    // rather than a diagnosable failure (M3-05). Catching
-                    // here, before the stack unwinds anywhere near that
-                    // boundary, turns any future redraw panic into a
-                    // logged error and an orderly exit instead.
-                    let views = &mut self.views;
-                    let show_overlay = self.show_overlay;
-                    let snapshot = self.snapshot.as_mut();
-                    let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        state.redraw(sources, views, show_overlay, snapshot);
-                    }))
-                    .is_err();
-                    if panicked {
-                        eprintln!("viewer-dev: the redraw pass panicked; shutting down");
-                        self.shutdown(event_loop);
-                        return;
-                    }
-                }
-                // Two things close the window without the user: a
-                // non-looping replay running out, and a `--duration`
-                // deadline. With several streams it takes *every* one of
-                // them ending to close the window — one capture reaching
-                // its end is not a reason to stop showing the others.
-                let source_ended =
-                    self.sources.as_ref().is_some_and(|sources| {
-                        sources
-                            .streams()
-                            .iter()
-                            .all(|stream| !stream.receiver().frames().is_connected())
-                    }) && self.views.iter().any(|view| view.stats.frames_shown() > 0);
-                let time_up = self.deadline.is_some_and(|at| Instant::now() >= at);
-                if source_ended || time_up {
-                    self.shutdown(event_loop);
-                    return;
-                }
-                // An occluded window is redrawn slowly rather than not at
-                // all: frames still have to be taken off the queue (the
-                // session must not stall behind a consumer that stopped
-                // listening), but there is no reason to do it at vsync
-                // when nothing is visible. The next redraw is *scheduled*
-                // rather than requested here — `request_redraw` preempts
-                // `ControlFlow::WaitUntil`, so asking for one immediately
-                // would spin however long the wait said.
-                self.next_redraw = Instant::now()
-                    + if state.no_drawable {
-                        HIDDEN_REDRAW_INTERVAL
-                    } else {
-                        Duration::ZERO
-                    };
-            }
-            _ => {}
-        }
-    }
-}
-
-impl WindowState {
-    fn new(
+    /// Open the window, get a device and a surface for it, and start the
+    /// render thread.
+    ///
+    /// Everything that must happen on the main thread happens here — a
+    /// `winit` window, and the `wgpu` surface that wraps its layer — so
+    /// that a failure a person can act on is still reported synchronously,
+    /// as the message `run` returns.
+    fn open(
+        &mut self,
         event_loop: &ActiveEventLoop,
         title: &str,
         streams: usize,
-        who: &WindowIdentity,
-    ) -> Result<Self, String> {
+    ) -> Result<(), String> {
         let (columns, rows) = grid(streams);
         let (window_width, window_height) = initial_window_size(columns, rows);
         let attributes = Window::default_attributes()
@@ -486,8 +392,10 @@ impl WindowState {
             width: size.width.max(1),
             height: size.height.max(1),
             // Vsync, as the brief asks: the present call is what paces the
-            // redraw loop, and `Fifo` is the one present mode every backend
-            // is required to support.
+            // render loop, and `Fifo` is the one present mode every
+            // backend is required to support. It blocks the thread that
+            // calls it, which is precisely why that thread is no longer
+            // this one.
             present_mode: wgpu::PresentMode::Fifo,
             // `Auto` resolves to sRGB for an 8-bit format, which is the
             // right *container* description; what matters for correctness
@@ -500,7 +408,6 @@ impl WindowState {
         };
         surface.configure(&gpu.device, &surface_config);
 
-        let blit = Blit::new(&gpu.device, format);
         let egui_context = egui::Context::default();
         let egui_state = egui_winit::State::new(
             egui_context.clone(),
@@ -510,425 +417,268 @@ impl WindowState {
             None,
             None,
         );
-        let egui_renderer =
-            egui_wgpu::Renderer::new(&gpu.device, format, egui_wgpu::RendererOptions::default());
 
-        Ok(Self {
-            identity: who.identity.clone(),
-            iface: who.iface.clone(),
-            window,
+        let proxy = self.proxy.clone();
+        let render = RenderThread::spawn(RenderSetup {
+            window: Arc::clone(&window),
             gpu,
             surface,
             surface_config,
-            tiles: (0..streams.max(1)).map(|_| Tile::new()).collect(),
-            blit,
+            sources: Arc::clone(
+                self.sources
+                    .as_ref()
+                    .ok_or("the streams were shut down before the window opened")?,
+            ),
+            views: std::mem::take(&mut self.views),
+            snapshot: self.snapshot.take(),
+            deadline: self.deadline,
+            display: Arc::clone(&self.display),
+            notify: Box::new(move |event| proxy.send_event(UserEvent::Render(event)).is_ok()),
+        });
+
+        // Come to the front. A viewer that opens behind the terminal it
+        // was launched from is occluded, which on macOS means the
+        // compositor hands out no drawable at all and the window stays
+        // blank until someone clicks it.
+        window.focus_window();
+        self.window = Some(WindowUi {
+            window,
             egui_context,
             egui_state,
-            egui_renderer,
-            no_drawable: false,
-        })
-    }
-
-    fn resize(&mut self, width: u32, height: u32) {
-        if width == 0 || height == 0 {
-            // Minimised: a zero-sized surface is not configurable, and
-            // there is nothing to draw anyway.
-            return;
-        }
-        self.surface_config.width = width;
-        self.surface_config.height = height;
-        self.surface
-            .configure(&self.gpu.device, &self.surface_config);
-    }
-
-    /// Whether any tile holds a picture — what `--snapshot` waits for.
-    fn has_picture(&self) -> bool {
-        self.tiles.iter().any(|tile| tile.has_picture)
-    }
-
-    fn redraw(
-        &mut self,
-        sources: &RunningSources,
-        views: &mut [StreamView],
-        show_overlay: bool,
-        mut snapshot: Option<&mut Snapshot>,
-    ) {
-        let now = Instant::now();
-        // One snapshot of each session per redraw, shared by that stream's
-        // pacer and the overlay: the estimate the display paces against
-        // and the estimate the overlay reports must be the same estimate,
-        // or the picture and the numbers explaining it drift apart.
-        let sessions: Vec<SessionStatsSnapshot> =
-            sources.streams().iter().map(RunningSource::stats).collect();
-        for (index, (stream, view)) in sources.streams().iter().zip(views.iter_mut()).enumerate() {
-            view.stats.record_redraw(now);
-            view.pacer.update(&sessions[index].rate);
-            self.advance_picture(index, stream, view, now);
-        }
-
-        let mut overlay = self.run_overlay(sources, &sessions, views, now, show_overlay);
-        // Upload egui's textures *now*, not when a drawable is acquired.
-        // A pass of the overlay hands over its texture changes exactly
-        // once — the font atlas arrives with the very first one — so
-        // skipping the upload on a redraw that turns out to have nothing
-        // to draw into (an occluded window) loses the atlas permanently
-        // and every later overlay renders from a texture that was never
-        // filled in. This needs no encoder, so there is no reason to make
-        // it wait for one.
-        self.upload_overlay_textures(&overlay);
-
-        // The snapshot renders the same scene into a texture of its own
-        // rather than copying the swapchain. That costs one extra pass on
-        // the rare frames it happens, and buys a `--snapshot` that works
-        // when the compositor is handing out no drawable at all — a window
-        // behind another window, a minimised window, a machine with no
-        // display attached. What is written is what the viewer draws,
-        // which is the thing worth checking.
-        if snapshot.as_mut().is_some_and(|s| s.due(self.has_picture())) {
-            let snapshot = snapshot.as_mut().expect("just checked");
-            match self.render_snapshot(&overlay, snapshot.path()) {
-                Ok(()) => eprintln!("viewer-dev: wrote {}", snapshot.path().display()),
-                Err(e) => eprintln!("viewer-dev: {e}"),
-            }
-            snapshot.mark_taken();
-        }
-
-        // No early `return` past this point: every branch below falls
-        // through to the texture-delta cleanup that follows the match, so
-        // a `TexturesDelta` is applied and released on every redraw
-        // outcome — including the ones with nothing to paint into. Egui's
-        // own `Drop` panics if any entry survives unconsumed (M3-05: that
-        // used to run only after a successful present, which aborted the
-        // process — via the `nounwind` `draw_rect` boundary — on any pass
-        // that returned early instead).
-        use wgpu::CurrentSurfaceTexture as Acquired;
-        match self.surface.get_current_texture() {
-            Acquired::Success(frame) | Acquired::Suboptimal(frame) => {
-                self.no_drawable = false;
-                let view = frame
-                    .texture
-                    .create_view(&wgpu::TextureViewDescriptor::default());
-
-                let mut encoder =
-                    self.gpu
-                        .device
-                        .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                            label: Some("viewer redraw"),
-                        });
-                let egui_jobs = self.prepare_overlay(&mut encoder, &overlay);
-                self.draw_scene(&mut encoder, &view, &overlay);
-
-                self.gpu
-                    .queue
-                    .submit(egui_jobs.into_iter().chain([encoder.finish()]));
-                self.window.pre_present_notify();
-                self.gpu.queue.present(frame);
-            }
-            // Lost and outdated surfaces happen on resize and on display
-            // changes; reconfiguring and skipping this redraw is the whole
-            // recovery.
-            Acquired::Lost | Acquired::Outdated => {
-                self.surface
-                    .configure(&self.gpu.device, &self.surface_config);
-            }
-            // No drawable: another window is over this one, it is
-            // minimised, or the compositor simply did not produce one in
-            // time. Either way there is nothing to render into and nothing
-            // to pace against, so the redraw loop is told to back off.
-            Acquired::Occluded | Acquired::Timeout => {
-                self.no_drawable = true;
-            }
-            Acquired::Validation => {
-                eprintln!("viewer-dev: the surface raised a validation error; skipping a redraw");
-            }
-        };
-
-        // egui's freed textures must be released *after* the paint that
-        // may still reference them — which this always is, whether or not
-        // a paint actually happened above: nothing painted this pass can
-        // reference a delta taken this same pass. Then the delta itself is
-        // cleared so it is empty, not just acted on, when it drops below.
-        #[allow(clippy::iter_over_hash_type)]
-        for id in &overlay.textures.free {
-            self.egui_renderer.free_texture(id);
-        }
-        overlay.textures.clear();
-    }
-
-    /// Draw every stream's picture into its cell, and the overlay on top.
-    ///
-    /// The whole visible output of this tool, in one place, so the
-    /// swapchain and a snapshot cannot drift into showing different things.
-    fn draw_scene(
-        &self,
-        encoder: &mut wgpu::CommandEncoder,
-        target: &wgpu::TextureView,
-        overlay: &Overlay,
-    ) {
-        let mut pass = encoder
-            .begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("viewer blit + overlay"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: target,
-                    depth_slice: None,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        // The letterbox bars, the gaps between cells, and
-                        // the whole window before the first frame arrives.
-                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
-                depth_stencil_attachment: None,
-                timestamp_writes: None,
-                occlusion_query_set: None,
-                multiview_mask: None,
-            })
-            .forget_lifetime();
-
-        let (width, height) = (self.surface_config.width, self.surface_config.height);
-        let (columns, rows) = grid(self.tiles.len());
-        let mut drew = false;
-        for (index, tile) in self.tiles.iter().enumerate() {
-            let (Some(bind_group), Some(unpacker), true) = (
-                tile.bind_group.as_ref(),
-                tile.unpacker.as_ref(),
-                tile.has_picture,
-            ) else {
-                continue;
-            };
-            let cell = cell(index, columns, rows, width, height);
-            let (x, y, w, h) = letterbox(unpacker.width(), unpacker.height(), cell);
-            // A viewport of zero extent is a validation error, and a
-            // window dragged down to nothing produces one.
-            if w < 1.0 || h < 1.0 {
-                continue;
-            }
-            pass.set_viewport(x, y, w, h, 0.0, 1.0);
-            pass.set_pipeline(&self.blit.pipeline);
-            pass.set_bind_group(0, bind_group, &[]);
-            pass.draw(0..3, 0..1);
-            drew = true;
-        }
-        if drew {
-            // egui draws in window coordinates, so hand the viewport back
-            // before it runs.
-            pass.set_viewport(0.0, 0.0, width as f32, height as f32, 0.0, 1.0);
-        }
-
-        self.egui_renderer
-            .render(&mut pass, &overlay.primitives, &overlay.screen);
-    }
-
-    /// Draw the scene into a texture of its own and write it out as a PNG.
-    fn render_snapshot(&mut self, overlay: &Overlay, path: &Path) -> Result<(), String> {
-        let (width, height) = (self.surface_config.width, self.surface_config.height);
-        let texture = self.gpu.device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("viewer snapshot target"),
-            size: wgpu::Extent3d {
-                width,
-                height,
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            // Same format as the window, so the snapshot goes through the
-            // same pipeline and the same colour handling.
-            format: self.surface_config.format,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
-            view_formats: &[],
         });
-        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
-
-        let mut encoder = self
-            .gpu
-            .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("viewer snapshot"),
-            });
-        let egui_jobs = self.prepare_overlay(&mut encoder, overlay);
-        self.draw_scene(&mut encoder, &view, overlay);
-        let capture = crate::snapshot::record(&self.gpu.device, &mut encoder, &texture);
-        self.gpu
-            .queue
-            .submit(egui_jobs.into_iter().chain([encoder.finish()]));
-
-        crate::snapshot::write_png(&self.gpu.device, &capture, path)
+        self.render = Some(render);
+        Ok(())
     }
 
-    /// Ask one stream's pacer what to show this refresh, and unpack it on
-    /// the GPU if the answer is a new frame.
+    /// Lay the overlay out and hand it to the render thread.
     ///
-    /// `Repeat` needs no work at all: the tile's unpacked texture still
-    /// holds the last frame, so the blit below puts the same picture up
-    /// again. That is what a repeat *is*, and doing nothing is the honest
-    /// implementation of it.
-    fn advance_picture(
-        &mut self,
-        index: usize,
-        stream: &RunningSource,
-        view: &mut StreamView,
-        now: Instant,
-    ) {
-        let media_now = stream.timebase().now();
-        let Tick::Show(frame) = view.pacer.tick(stream.receiver().frames(), media_now) else {
-            return;
-        };
-        view.stats.record_frame(&frame, now);
-
-        // Split borrows: the tile is written while the device is read.
-        let Self {
-            gpu, tiles, blit, ..
+    /// Pure CPU work — a few hundred microseconds of text — and no call in
+    /// it can block on the GPU or on the other thread, which is what makes
+    /// it safe to do on the thread that owes the mouse an answer.
+    fn send_overlay(&mut self) {
+        let Viewer {
+            window,
+            render,
+            display,
+            sources,
+            who,
+            show_overlay,
+            ..
         } = self;
-        let tile = &mut tiles[index];
-
-        // Geometry can only change when the session is reconfigured, but
-        // the first frame is always a change from "nothing allocated yet".
-        let needs_bind_group = match tile.unpacker.as_mut() {
-            Some(unpacker) => {
-                let changed = (unpacker.width(), unpacker.height()) != (frame.width, frame.height);
-                if changed {
-                    if let Err(e) = unpacker.resize(&gpu.device, frame.width, frame.height) {
-                        eprintln!(
-                            "viewer-dev: {}: cannot display {}x{}: {e}",
-                            stream.label(),
-                            frame.width,
-                            frame.height
-                        );
-                        return;
-                    }
-                }
-                changed
-            }
-            None => match Unpacker::new(&gpu.device, frame.width, frame.height) {
-                Ok(unpacker) => {
-                    tile.unpacker = Some(unpacker);
-                    true
-                }
-                Err(e) => {
-                    eprintln!(
-                        "viewer-dev: {}: cannot display {}x{}: {e}",
-                        stream.label(),
-                        frame.width,
-                        frame.height
-                    );
-                    return;
-                }
-            },
-        };
-
-        let unpacker = tile.unpacker.as_mut().expect("just created or resized");
-        if needs_bind_group {
-            tile.bind_group = Some(blit.bind_group(&gpu.device, unpacker.texture_view()));
-        }
-        // Timed in two halves rather than through `Unpacker::run`, because
-        // the two halves answer different questions and research 06 item 3
-        // asked both: `write_buffer` is the CPU memcpy of a whole frame
-        // (~5 MB at 1080p, ~20 MB at 4K), and the rest is the driver work
-        // of recording and submitting the unpack pass.
-        let started = Instant::now();
-        // Frame damage is a display fact, not an error: holes carry the
-        // previous frame's pixels and frame-model.md says to show them.
-        if let Err(e) = unpacker.upload(&gpu.queue, &frame.data) {
-            eprintln!("viewer-dev: {}: dropping a frame: {e}", stream.label());
+        let (Some(ui), Some(render), Some(sources)) =
+            (window.as_mut(), render.as_ref(), sources.as_deref())
+        else {
             return;
-        }
-        let uploaded = Instant::now();
-        let mut encoder = gpu
-            .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("unpack_ycbcr422_10"),
-            });
-        unpacker.dispatch(&mut encoder);
-        gpu.queue.submit([encoder.finish()]);
-        let dispatched = Instant::now();
-        view.stats
-            .record_upload(uploaded - started, dispatched - uploaded);
-        tile.has_picture = true;
-    }
-}
-
-/// What one pass of the overlay produced.
-struct Overlay {
-    primitives: Vec<egui::ClippedPrimitive>,
-    screen: egui_wgpu::ScreenDescriptor,
-    /// Textures egui wants uploaded before this paint, and released after.
-    /// The caller (`WindowState::redraw`) is responsible for consuming
-    /// both `set` and `free` and then calling `clear()` on every path out
-    /// — epaint's `Drop` panics if either is non-empty when this drops.
-    textures: egui::epaint::textures::TexturesDelta,
-}
-
-impl WindowState {
-    fn run_overlay(
-        &mut self,
-        sources: &RunningSources,
-        sessions: &[SessionStatsSnapshot],
-        views: &[StreamView],
-        now: Instant,
-        show: bool,
-    ) -> Overlay {
-        let raw_input = self.egui_state.take_egui_input(&self.window);
-        self.egui_context.begin_pass(raw_input);
-        if show {
-            draw_overlay(&self.egui_context, sources, sessions, views, now);
+        };
+        let raw_input = ui.egui_state.take_egui_input(&ui.window);
+        ui.egui_context.begin_pass(raw_input);
+        // Cloned out from under the lock rather than held across the
+        // layout: the render thread publishes into it once a pass, and
+        // nothing here is worth making it wait for.
+        let shown: Vec<StreamDisplay> = match display.lock() {
+            Ok(published) => published.clone(),
+            Err(poisoned) => poisoned.into_inner().clone(),
+        };
+        let now = Instant::now();
+        if *show_overlay {
+            draw_overlay(&ui.egui_context, sources, &shown, now);
         }
         // The no-signal card is state, not statistics: it draws whether or
         // not the overlay is hidden, because a silent black window is the
         // exact thing V-01 exists to remove. (Live streams draw nothing.)
         draw_no_signal(
-            &self.egui_context,
+            &ui.egui_context,
             sources,
-            sessions,
-            views,
-            self.identity.as_deref(),
-            self.iface.as_deref(),
+            &shown,
+            who.identity.as_deref(),
+            who.iface.as_deref(),
             now,
         );
-        let output = self.egui_context.end_pass();
-        self.egui_state
-            .handle_platform_output(&self.window, output.platform_output);
+        let output = ui.egui_context.end_pass();
+        ui.egui_state
+            .handle_platform_output(&ui.window, output.platform_output);
+        let pixels_per_point = ui.egui_context.pixels_per_point();
+        let primitives = ui.egui_context.tessellate(output.shapes, pixels_per_point);
+        render.send(ToRender::Overlay {
+            primitives,
+            pixels_per_point,
+            // `Textures` is what makes this send safe to fail: if the
+            // render thread has already stopped, the delta is dropped
+            // here, and dropping one unapplied is exactly the M3-05 abort.
+            textures: Textures(output.textures_delta),
+        });
+    }
 
-        let pixels_per_point = self.egui_context.pixels_per_point();
-        Overlay {
-            primitives: self
-                .egui_context
-                .tessellate(output.shapes, pixels_per_point),
-            screen: egui_wgpu::ScreenDescriptor {
-                size_in_pixels: [self.surface_config.width, self.surface_config.height],
-                pixels_per_point,
+    /// Tear down in a defined order and stop the event loop: the render
+    /// thread first, so nothing is still reading frames or holding the
+    /// device; then the sessions, so the receive threads wind down; then
+    /// the window. Every path that ends the loop — the user closing the
+    /// window or quitting, a non-looping source running out, a
+    /// `--duration` deadline — calls this rather than `event_loop.exit()`
+    /// directly, so teardown order never depends on whatever the active
+    /// event loop happens to be doing when the decision to exit is made.
+    fn shutdown(&mut self, event_loop: &ActiveEventLoop) {
+        if self.final_report.is_some() {
+            // Two things can decide to stop at once — the user closing the
+            // window as the deadline passes. Whichever got here first did
+            // the work; this one only has to leave.
+            event_loop.exit();
+            return;
+        }
+        if let Some(render) = self.render.take() {
+            self.views = render.stop();
+        }
+        // Stopped before its numbers are read, so the report is of a
+        // measurement that has finished rather than one still running.
+        self.probe = None;
+
+        let labels: Vec<String> = self
+            .sources
+            .as_ref()
+            .map(|sources| {
+                sources
+                    .streams()
+                    .iter()
+                    .map(|stream| stream.label().to_string())
+                    .collect()
+            })
+            .unwrap_or_default();
+        let sessions = match self.sources.take() {
+            // The render thread has been joined above, so this is the last
+            // reference and the sessions can be stopped for good.
+            Some(sources) => match Arc::into_inner(sources) {
+                Some(sources) => sources.shutdown(),
+                None => {
+                    eprintln!(
+                        "viewer-dev: something still holds the streams at shutdown; \
+                         their sessions were left to stop on their own"
+                    );
+                    Vec::new()
+                }
             },
-            textures: output.textures_delta,
-        }
+            None => Vec::new(),
+        };
+        self.final_report = Some(RunReport {
+            input_latency: self
+                .input_latency
+                .as_ref()
+                .map(|latency| InputLatencyReport {
+                    whole_run: latency.report(),
+                    settled: latency.report_from(responsiveness::SETTLED_AFTER),
+                }),
+            streams: labels
+                .into_iter()
+                .zip(sessions)
+                .zip(&self.views)
+                .map(|((label, session), view)| StreamReport {
+                    label,
+                    session,
+                    pacing: view.pacer.stats(),
+                    upload: view.stats.upload(),
+                })
+                .collect(),
+        });
+        self.window = None;
+        event_loop.exit();
     }
+}
 
-    /// Apply the texture changes one overlay pass produced.
-    fn upload_overlay_textures(&mut self, overlay: &Overlay) {
-        // Iteration order does not matter: each entry is an independent
-        // upload to its own texture.
-        #[allow(clippy::iter_over_hash_type)]
-        for (id, deltas) in &overlay.textures.set {
-            for delta in deltas {
-                self.egui_renderer
-                    .update_texture(&self.gpu.device, &self.gpu.queue, *id, delta);
+impl ApplicationHandler<UserEvent> for Viewer {
+    /// The two things that reach this loop from off-thread: a probe
+    /// wake-up, whose whole content is how long it waited to get here, and
+    /// the render thread asking for work or saying it has stopped.
+    fn user_event(&mut self, event_loop: &ActiveEventLoop, event: UserEvent) {
+        match event {
+            UserEvent::Probe(posted) => {
+                if let Some(latency) = self.input_latency.as_mut() {
+                    latency.record(posted);
+                }
             }
+            UserEvent::Render(FromRender::WantOverlay) => self.overlay_due = true,
+            UserEvent::Render(FromRender::Stopped) => self.shutdown(event_loop),
         }
     }
 
-    /// Upload the overlay's geometry for a paint into one target.
-    fn prepare_overlay(
-        &mut self,
-        encoder: &mut wgpu::CommandEncoder,
-        overlay: &Overlay,
-    ) -> Vec<wgpu::CommandBuffer> {
-        self.egui_renderer.update_buffers(
-            &self.gpu.device,
-            &self.gpu.queue,
-            encoder,
-            &overlay.primitives,
-            &overlay.screen,
-        )
+    fn resumed(&mut self, event_loop: &ActiveEventLoop) {
+        if self.window.is_some() {
+            return;
+        }
+        let (title, streams) = self
+            .sources
+            .as_ref()
+            .map(|s| (format!("LunaLux dev viewer — {}", s.description()), s.len()))
+            .unwrap_or_else(|| ("LunaLux dev viewer".to_string(), 1));
+        if let Err(error) = self.open(event_loop, &title, streams) {
+            self.startup_error = Some(error);
+            event_loop.exit();
+        }
+    }
+
+    /// Where the overlay cadence is decided — and the only thing this
+    /// thread does when it is not answering an event.
+    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        if self.render.is_none() {
+            return;
+        }
+        let now = Instant::now();
+        if self.overlay_due || now >= self.next_overlay {
+            self.overlay_due = false;
+            self.next_overlay = now + OVERLAY_FALLBACK_INTERVAL;
+            self.send_overlay();
+        }
+        event_loop.set_control_flow(ControlFlow::WaitUntil(self.next_overlay));
+    }
+
+    fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
+        let Some(ui) = self.window.as_mut() else {
+            return;
+        };
+        // egui gets first refusal on input. Its `repaint` hint is
+        // deliberately ignored: the render thread asks for an overlay once
+        // per pass, and there is exactly one thing deciding that cadence.
+        // Acting on the hint here would mean laying the overlay out again
+        // after every event egui sees, which is work this thread owes the
+        // mouse instead.
+        let _ = ui.egui_state.on_window_event(&ui.window, &event);
+
+        match event {
+            WindowEvent::CloseRequested => self.shutdown(event_loop),
+            WindowEvent::Resized(size) => {
+                if let Some(render) = self.render.as_ref() {
+                    render.send(ToRender::Resized {
+                        width: size.width,
+                        height: size.height,
+                    });
+                }
+                // The overlay is laid out against the window's size, so a
+                // resize is a reason to lay it out again now rather than
+                // at the next tick.
+                self.overlay_due = true;
+            }
+            // macOS asks for these while a window is being live-resized,
+            // when its own tracking loop is running and `about_to_wait`
+            // may not come round for a while. Nothing is drawn here — the
+            // render thread has been painting throughout — but it is the
+            // one chance to keep the overlay's geometry up to date.
+            WindowEvent::RedrawRequested => self.overlay_due = true,
+            WindowEvent::KeyboardInput { event, .. } if event.state.is_pressed() => {
+                match event.logical_key.as_ref() {
+                    Key::Named(NamedKey::Escape) => self.shutdown(event_loop),
+                    Key::Character("q") => self.shutdown(event_loop),
+                    Key::Character("h") => {
+                        self.show_overlay = !self.show_overlay;
+                        self.overlay_due = true;
+                    }
+                    Key::Character("s") => {
+                        if let Some(render) = self.render.as_ref() {
+                            render.send(ToRender::Snapshot);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
     }
 }
 
@@ -944,8 +694,7 @@ impl WindowState {
 fn draw_overlay(
     ctx: &egui::Context,
     sources: &RunningSources,
-    sessions: &[SessionStatsSnapshot],
-    views: &[StreamView],
+    display: &[StreamDisplay],
     now: Instant,
 ) {
     let detail = sources.len() == 1;
@@ -954,14 +703,11 @@ fn draw_overlay(
         .resizable(false)
         .anchor(egui::Align2::LEFT_TOP, [8.0, 8.0])
         .show(ctx, |ui| {
-            for (index, (stream, view)) in sources.streams().iter().zip(views).enumerate() {
+            for (index, (stream, shown)) in sources.streams().iter().zip(display).enumerate() {
                 if index > 0 {
                     ui.separator();
                 }
-                let Some(session) = sessions.get(index) else {
-                    continue;
-                };
-                stream_block(ui, stream, session, view, now, detail);
+                stream_block(ui, stream, shown, now, detail);
             }
             ui.separator();
             ui.label(
@@ -977,28 +723,29 @@ fn draw_overlay(
 fn draw_no_signal(
     ctx: &egui::Context,
     sources: &RunningSources,
-    sessions: &[SessionStatsSnapshot],
-    views: &[StreamView],
+    display: &[StreamDisplay],
     identity: Option<&str>,
     iface: Option<&str>,
     now: Instant,
 ) {
     use crate::viewstats::SignalState;
     let mut cards: Vec<Vec<String>> = Vec::new();
-    for (index, (stream, view)) in sources.streams().iter().zip(views).enumerate() {
-        let state = view.stats.signal(now);
+    for (stream, shown) in sources.streams().iter().zip(display) {
+        let state = shown.stats.signal(now);
         if state == SignalState::Live {
             continue;
         }
-        let packets = sessions.get(index).map(|s| s.packets_placed).unwrap_or(0);
         cards.push(no_signal_lines(
             stream.label(),
             stream.description(),
             iface,
             state,
-            now.duration_since(view.stats.started()),
-            view.stats.last_frame_at().map(|at| now.duration_since(at)),
-            packets,
+            now.saturating_duration_since(shown.stats.started()),
+            shown
+                .stats
+                .last_frame_at()
+                .map(|at| now.saturating_duration_since(at)),
+            shown.session.packets_placed,
         ));
     }
     if cards.is_empty() {
@@ -1068,13 +815,13 @@ fn no_signal_lines(
 fn stream_block(
     ui: &mut egui::Ui,
     source: &RunningSource,
-    session: &SessionStatsSnapshot,
-    view: &StreamView,
+    shown: &StreamDisplay,
     now: Instant,
     detail: bool,
 ) {
-    let stats = &view.stats;
-    let pacing = view.pacer.stats();
+    let stats = &shown.stats;
+    let session = &shown.session;
+    let pacing = shown.pacing;
     ui.label(egui::RichText::new(source.description()).strong());
 
     let geometry = stats
@@ -1239,7 +986,7 @@ fn declared_rate(source: &RunningSource) -> String {
 /// 16:9 pictures across a 16:9 window are 320x180 each, and the same three
 /// in a 2x2 grid are 480x270. The fourth cell of a three-stream grid stays
 /// empty, which is the honest thing for it to be.
-fn grid(count: usize) -> (u32, u32) {
+pub(crate) fn grid(count: usize) -> (u32, u32) {
     let count = count.max(1) as u32;
     let columns = (count as f64).sqrt().ceil() as u32;
     let rows = count.div_ceil(columns);
@@ -1249,7 +996,7 @@ fn grid(count: usize) -> (u32, u32) {
 /// The window size a `columns` x `rows` grid opens at: one
 /// [`INITIAL_CELL`] per cell, scaled down to fit [`MAX_INITIAL_WINDOW`]
 /// when that would be bigger than a laptop screen.
-fn initial_window_size(columns: u32, rows: u32) -> (u32, u32) {
+pub(crate) fn initial_window_size(columns: u32, rows: u32) -> (u32, u32) {
     let (width, height) = (INITIAL_CELL.0 * columns, INITIAL_CELL.1 * rows);
     let scale = (MAX_INITIAL_WINDOW.0 as f64 / width as f64)
         .min(MAX_INITIAL_WINDOW.1 as f64 / height as f64)
@@ -1267,7 +1014,13 @@ fn initial_window_size(columns: u32, rows: u32) -> (u32, u32) {
 /// are computed from the window's own dimensions rather than from a cell
 /// width multiplied out, so rounding never leaves a seam of unpainted
 /// pixels or overruns the last column.
-fn cell(index: usize, columns: u32, rows: u32, width: u32, height: u32) -> (f32, f32, f32, f32) {
+pub(crate) fn cell(
+    index: usize,
+    columns: u32,
+    rows: u32,
+    width: u32,
+    height: u32,
+) -> (f32, f32, f32, f32) {
     let (columns, rows) = (columns.max(1), rows.max(1));
     let column = index as u32 % columns;
     let row = (index as u32 / columns).min(rows - 1);
@@ -1288,7 +1041,11 @@ fn cell(index: usize, columns: u32, rows: u32, width: u32, height: u32) -> (f32,
 ///
 /// Pixel aspect ratio is assumed square, which is true of every raster this
 /// project targets; anamorphic formats would need the SDP to say so.
-fn letterbox(frame_w: u32, frame_h: u32, cell: (f32, f32, f32, f32)) -> (f32, f32, f32, f32) {
+pub(crate) fn letterbox(
+    frame_w: u32,
+    frame_h: u32,
+    cell: (f32, f32, f32, f32),
+) -> (f32, f32, f32, f32) {
     let (fw, fh) = (frame_w.max(1) as f32, frame_h.max(1) as f32);
     let (cx, cy, cw, ch) = cell;
     let (cw, ch) = (cw.max(0.0), ch.max(0.0));
@@ -1323,100 +1080,6 @@ fn choose_surface_format(capabilities: &wgpu::SurfaceCapabilities) -> wgpu::Text
             capabilities.formats[0]
         })
 }
-
-impl Blit {
-    fn new(device: &wgpu::Device, target: wgpu::TextureFormat) -> Self {
-        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("viewer blit"),
-            source: wgpu::ShaderSource::Wgsl(BLIT_WGSL.into()),
-        });
-        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("viewer blit bindings"),
-            entries: &[
-                wgpu::BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        multisampled: false,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 1,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
-                    count: None,
-                },
-            ],
-        });
-        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("viewer blit layout"),
-            bind_group_layouts: &[Some(&layout)],
-            immediate_size: 0,
-        });
-        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("viewer blit"),
-            layout: Some(&pipeline_layout),
-            vertex: wgpu::VertexState {
-                module: &module,
-                entry_point: Some("vs"),
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-                buffers: &[],
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &module,
-                entry_point: Some("fs"),
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-                targets: &[Some(target.into())],
-            }),
-            primitive: wgpu::PrimitiveState::default(),
-            depth_stencil: None,
-            multisample: wgpu::MultisampleState::default(),
-            multiview_mask: None,
-            cache: None,
-        });
-        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
-            label: Some("viewer blit sampler"),
-            // Linear both ways: a 64x36 test picture blown up to a window
-            // is the common case here, and nearest-neighbour on it reads as
-            // a rendering bug rather than as magnification.
-            mag_filter: wgpu::FilterMode::Linear,
-            min_filter: wgpu::FilterMode::Linear,
-            address_mode_u: wgpu::AddressMode::ClampToEdge,
-            address_mode_v: wgpu::AddressMode::ClampToEdge,
-            ..Default::default()
-        });
-        Self {
-            pipeline,
-            layout,
-            sampler,
-        }
-    }
-
-    /// A bind group pointing this blit at one tile's unpacked texture.
-    fn bind_group(&self, device: &wgpu::Device, view: &wgpu::TextureView) -> wgpu::BindGroup {
-        device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("viewer blit bindings"),
-            layout: &self.layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: wgpu::BindingResource::TextureView(view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::Sampler(&self.sampler),
-                },
-            ],
-        })
-    }
-}
-
-/// Silence the unused-import warning when the constant is only used to
-/// document intent; the unpack output format is what `Blit` samples.
-const _: wgpu::TextureFormat = OUTPUT_FORMAT;
 
 #[cfg(test)]
 mod tests {

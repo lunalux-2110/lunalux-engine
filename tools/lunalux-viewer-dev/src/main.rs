@@ -196,6 +196,17 @@ struct Cli {
     #[arg(long, value_name = "FILE")]
     snapshot: Option<PathBuf>,
 
+    /// Measure how long this window takes to answer input while it runs,
+    /// and print it on exit (P-02).
+    ///
+    /// The number is the wait before a mousedown could start a window
+    /// drag: how long the event loop is unavailable to its own run loop.
+    /// Pair it with `--duration` for a repeatable measurement, and with
+    /// `--synthetic --streams 3 --width 1920 --height 1080
+    /// --synthetic-fps 60` for the load P-02 sets its bar at.
+    #[arg(long)]
+    input_latency: bool,
+
     /// How long to let the run settle before `--snapshot` fires. The
     /// default is enough for a picture and the once-a-second rate meters;
     /// the rate estimator needs twenty seconds or so before it calls
@@ -271,11 +282,14 @@ fn run(cli: Cli) -> Result<(), String> {
     let snapshot = cli.snapshot.clone().map(|path| Snapshot::new(path, warmup));
     let report = app::run(
         sources,
-        duration,
-        snapshot,
-        app::WindowIdentity {
-            identity: cli.identity.clone(),
-            iface: settings.config.interface(cli.iface.as_deref()),
+        app::RunOptions {
+            duration,
+            snapshot,
+            who: app::WindowIdentity {
+                identity: cli.identity.clone(),
+                iface: settings.config.interface(cli.iface.as_deref()),
+            },
+            measure_input_latency: cli.input_latency,
         },
     )?;
     let several = report.streams.len() > 1;
@@ -334,6 +348,18 @@ fn run(cli: Cli) -> Result<(), String> {
             "viewer-dev: {prefix}upload {} over {} frames",
             upload_line(stream.upload),
             stream.upload.frames,
+        );
+    }
+    // Not per stream: this is what the *window* did, and it is the one
+    // number a person feels directly (P-02).
+    if let Some(latency) = report.input_latency {
+        eprintln!(
+            "viewer-dev: input latency once running — {}",
+            latency.settled
+        );
+        eprintln!(
+            "viewer-dev: input latency including startup — {}",
+            latency.whole_run
         );
     }
     Ok(())

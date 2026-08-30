@@ -30,6 +30,10 @@ pub mod app;
 pub mod autopick;
 pub mod gpu;
 pub mod profile;
+// The GPU thread P-02 moved the frame path onto. Internal: nothing
+// outside this package should be reaching for it.
+pub(crate) mod render;
+pub mod responsiveness;
 pub mod snapshot;
 pub mod source;
 pub mod synthetic;
