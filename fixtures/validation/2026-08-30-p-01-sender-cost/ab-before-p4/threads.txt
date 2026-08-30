@@ -1,0 +1,204 @@
+1788133220
+USER       PID   TT   %CPU STAT PRI     STIME     UTIME COMMAND
+engineer 53198   ??   19.5 R    31T   0:00.16   0:00.85 /private/tmp/claude-501/-Users-engineer-Desktop-Project-2110-lunalux-engine/6e6d5708-8a49-42ca-854b-6bd1728194dc/scratchpad/bin/pattern-before bars --size 1920x1080 --rate 60 --iface en5 --dest 239.21.10.1:5004 --duration 40 --interval 1 --json --sdp-out fixtures/validation/2026-08-30-p-01-sender-cost/ab-before-p4/stream.sdp
+         53198        78.4 R    97R   0:04.31   0:00.44 
+         53198         6.6 S    97R   0:00.02   0:00.31 
+
+1788133221
+USER       PID   TT   %CPU STAT PRI     STIME     UTIME COMMAND
+engineer 53198   ??   17.8 R    31T   0:00.18   0:01.02 /private/tmp/claude-501/-Users-engineer-Desktop-Project-2110-lunalux-engine/6e6d5708-8a49-42ca-854b-6bd1728194dc/scratchpad/bin/pattern-before bars --size 1920x1080 --rate 60 --iface en5 --dest 239.21.10.1:5004 --duration 40 --interval 1 --json --sdp-out fixtures/validation/2026-08-30-p-01-sender-cost/ab-before-p4/stream.sdp
+         53198        77.4 R    97R   0:05.06   0:00.50 
+         53198         6.7 S    97R   0:00.03   0:00.37 
+
+1788133222
+USER       PID   TT   %CPU STAT PRI     STIME     UTIME COMMAND
+engineer 53198   ??   14.8 S    31T   0:00.20   0:01.16 /private/tmp/claude-501/-Users-engineer-Desktop-Project-2110-lunalux-engine/6e6d5708-8a49-42ca-854b-6bd1728194dc/scratchpad/bin/pattern-before bars --size 1920x1080 --rate 60 --iface en5 --dest 239.21.10.1:5004 --duration 40 --interval 1 --json --sdp-out fixtures/validation/2026-08-30-p-01-sender-cost/ab-before-p4/stream.sdp
+         53198        76.9 R    97R   0:05.80   0:00.56 
+         53198         5.8 S    97R   0:00.03   0:00.43 
+
+1788133223
+USER       PID   TT   %CPU STAT PRI     STIME     UTIME COMMAND
+engineer 53198   ??   18.5 S    31T   0:00.23   0:01.32 /private/tmp/claude-501/-Users-engineer-Desktop-Project-2110-lunalux-engine/6e6d5708-8a49-42ca-854b-6bd1728194dc/scratchpad/bin/pattern-before bars --size 1920x1080 --rate 60 --iface en5 --dest 239.21.10.1:5004 --duration 40 --interval 1 --json --sdp-out fixtures/validation/2026-08-30-p-01-sender-cost/ab-before-p4/stream.sdp
+         53198        75.4 R    97R   0:06.50   0:00.63 
+         53198         6.6 S    97R   0:00.04   0:00.49 
+
+1788133224
+USER       PID   TT   %CPU STAT PRI     STIME     UTIME COMMAND
+engineer 53198   ??   19.5 S    28T   0:00.25   0:01.48 /private/tmp/claude-501/-Users-engineer-Desktop-Project-2110-lunalux-engine/6e6d5708-8a49-42ca-854b-6bd1728194dc/scratchpad/bin/pattern-before bars --size 1920x1080 --rate 60 --iface en5 --dest 239.21.10.1:5004 --duration 40 --interval 1 --json --sdp-out fixtures/validation/2026-08-30-p-01-sender-cost/ab-before-p4/stream.sdp
+         53198        73.8 R    97R   0:07.18   0:00.68 
+         53198         6.4 S    97R   0:00.04   0:00.56 
+
+1788133225
+USER       PID   TT   %CPU STAT PRI     STIME     UTIME COMMAND
+engineer 53198   ??   14.8 S    31T   0:00.27   0:01.61 /private/tmp/claude-501/-Users-engineer-Desktop-Project-2110-lunalux-engine/6e6d5708-8a49-42ca-854b-6bd1728194dc/scratchpad/bin/pattern-before bars --size 1920x1080 --rate 60 --iface en5 --dest 239.21.10.1:5004 --duration 40 --interval 1 --json --sdp-out fixtures/validation/2026-08-30-p-01-sender-cost/ab-before-p4/stream.sdp
+         53198        58.8 S    97R   0:07.73   0:00.74 
+         53198         5.1 S    97R   0:00.04   0:00.61 
+
+1788133226
+USER       PID   TT   %CPU STAT PRI     STIME     UTIME COMMAND
+engineer 53198   ??   18.4 R    31T   0:00.28   0:01.77 /private/tmp/claude-501/-Users-engineer-Desktop-Project-2110-lunalux-engine/6e6d5708-8a49-42ca-854b-6bd1728194dc/scratchpad/bin/pattern-before bars --size 1920x1080 --rate 60 --iface en5 --dest 239.21.10.1:5004 --duration 40 --interval 1 --json --sdp-out fixtures/validation/2026-08-30-p-01-sender-cost/ab-before-p4/stream.sdp
+         53198        67.6 S    97R   0:08.37   0:00.79 
+         53198         5.8 S    97R   0:00.05   0:00.66 
+
+1788133227
+USER       PID   TT   %CPU STAT PRI     STIME     UTIME COMMAND
+engineer 53198   ??   20.3 S    31T   0:00.33   0:01.93 /private/tmp/claude-501/-Users-engineer-Desktop-Project-2110-lunalux-engine/6e6d5708-8a49-42ca-854b-6bd1728194dc/scratchpad/bin/pattern-before bars --size 1920x1080 --rate 60 --iface en5 --dest 239.21.10.1:5004 --duration 40 --interval 1 --json --sdp-out fixtures/validation/2026-08-30-p-01-sender-cost/ab-before-p4/stream.sdp
+         53198        82.1 R    97R   0:09.20   0:00.84 
+         53198         5.8 S    97R   0:00.06   0:00.72 
+
+1788133228
+USER       PID   TT   %CPU STAT PRI     STIME     UTIME COMMAND
+engineer 53198   ??   15.9 S    31T   0:00.36   0:02.07 /private/tmp/claude-501/-Users-engineer-Desktop-Project-2110-lunalux-engine/6e6d5708-8a49-42ca-854b-6bd1728194dc/scratchpad/bin/pattern-before bars --size 1920x1080 --rate 60 --iface en5 --dest 239.21.10.1:5004 --duration 40 --interval 1 --json --sdp-out fixtures/validation/2026-08-30-p-01-sender-cost/ab-before-p4/stream.sdp
+         53198        79.8 R    97R   0:09.96   0:00.89 
+         53198         5.8 S    97R   0:00.07   0:00.77 
+
+1788133229
+USER       PID   TT   %CPU STAT PRI     STIME     UTIME COMMAND
+engineer 53198   ??   16.3 R    31T   0:00.38   0:02.21 /private/tmp/claude-501/-Users-engineer-Desktop-Project-2110-lunalux-engine/6e6d5708-8a49-42ca-854b-6bd1728194dc/scratchpad/bin/pattern-before bars --size 1920x1080 --rate 60 --iface en5 --dest 239.21.10.1:5004 --duration 40 --interval 1 --json --sdp-out fixtures/validation/2026-08-30-p-01-sender-cost/ab-before-p4/stream.sdp
+         53198        81.3 S    97R   0:10.73   0:00.94 
+         53198         5.8 S    97R   0:00.07   0:00.82 
+
+1788133230
+USER       PID   TT   %CPU STAT PRI     STIME     UTIME COMMAND
+engineer 53198   ??   21.1 S    31T   0:00.43   0:02.37 /private/tmp/claude-501/-Users-engineer-Desktop-Project-2110-lunalux-engine/6e6d5708-8a49-42ca-854b-6bd1728194dc/scratchpad/bin/pattern-before bars --size 1920x1080 --rate 60 --iface en5 --dest 239.21.10.1:5004 --duration 40 --interval 1 --json --sdp-out fixtures/validation/2026-08-30-p-01-sender-cost/ab-before-p4/stream.sdp
+         53198        85.0 R    97R   0:11.53   0:00.98 
+         53198         5.7 S    97R   0:00.08   0:00.87 
+
+1788133231
+USER       PID   TT   %CPU STAT PRI     STIME     UTIME COMMAND
+engineer 53198   ??   24.8 S    31T   0:00.47   0:02.59 /private/tmp/claude-501/-Users-engineer-Desktop-Project-2110-lunalux-engine/6e6d5708-8a49-42ca-854b-6bd1728194dc/scratchpad/bin/pattern-before bars --size 1920x1080 --rate 60 --iface en5 --dest 239.21.10.1:5004 --duration 40 --interval 1 --json --sdp-out fixtures/validation/2026-08-30-p-01-sender-cost/ab-before-p4/stream.sdp
+         53198        90.4 R    97R   0:12.43   0:01.02 
+         53198         5.6 R    97R   0:00.11   0:00.90 
+
+1788133232
+USER       PID   TT   %CPU STAT PRI     STIME     UTIME COMMAND
+engineer 53198   ??   19.3 S    31T   0:00.52   0:02.74 /private/tmp/claude-501/-Users-engineer-Desktop-Project-2110-lunalux-engine/6e6d5708-8a49-42ca-854b-6bd1728194dc/scratchpad/bin/pattern-before bars --size 1920x1080 --rate 60 --iface en5 --dest 239.21.10.1:5004 --duration 40 --interval 1 --json --sdp-out fixtures/validation/2026-08-30-p-01-sender-cost/ab-before-p4/stream.sdp
+         53198        79.3 R    97R   0:13.21   0:01.06 
+         53198         5.6 S    97R   0:00.12   0:00.95 
+
+1788133233
+USER       PID   TT   %CPU STAT PRI     STIME     UTIME COMMAND
+engineer 53198   ??   15.9 S    31T   0:00.56   0:02.88 /private/tmp/claude-501/-Users-engineer-Desktop-Project-2110-lunalux-engine/6e6d5708-8a49-42ca-854b-6bd1728194dc/scratchpad/bin/pattern-before bars --size 1920x1080 --rate 60 --iface en5 --dest 239.21.10.1:5004 --duration 40 --interval 1 --json --sdp-out fixtures/validation/2026-08-30-p-01-sender-cost/ab-before-p4/stream.sdp
+         53198        79.9 R    97R   0:13.98   0:01.11 
+         53198         5.5 S    97R   0:00.13   0:01.00 
+
+1788133234
+USER       PID   TT   %CPU STAT PRI     STIME     UTIME COMMAND
+engineer 53198   ??   14.8 S    31T   0:00.58   0:03.01 /private/tmp/claude-501/-Users-engineer-Desktop-Project-2110-lunalux-engine/6e6d5708-8a49-42ca-854b-6bd1728194dc/scratchpad/bin/pattern-before bars --size 1920x1080 --rate 60 --iface en5 --dest 239.21.10.1:5004 --duration 40 --interval 1 --json --sdp-out fixtures/validation/2026-08-30-p-01-sender-cost/ab-before-p4/stream.sdp
+         53198        80.4 R    97R   0:14.74   0:01.16 
+         53198         5.6 S    97R   0:00.13   0:01.06 
+
+1788133235
+USER       PID   TT   %CPU STAT PRI     STIME     UTIME COMMAND
+engineer 53198   ??   15.3 S    31T   0:00.61   0:03.14 /private/tmp/claude-501/-Users-engineer-Desktop-Project-2110-lunalux-engine/6e6d5708-8a49-42ca-854b-6bd1728194dc/scratchpad/bin/pattern-before bars --size 1920x1080 --rate 60 --iface en5 --dest 239.21.10.1:5004 --duration 40 --interval 1 --json --sdp-out fixtures/validation/2026-08-30-p-01-sender-cost/ab-before-p4/stream.sdp
+         53198        78.0 R    97R   0:15.49   0:01.21 
+         53198         5.5 S    97R   0:00.13   0:01.11 
+
+1788133236
+USER       PID   TT   %CPU STAT PRI     STIME     UTIME COMMAND
+engineer 53198   ??   14.7 S    31T   0:00.63   0:03.27 /private/tmp/claude-501/-Users-engineer-Desktop-Project-2110-lunalux-engine/6e6d5708-8a49-42ca-854b-6bd1728194dc/scratchpad/bin/pattern-before bars --size 1920x1080 --rate 60 --iface en5 --dest 239.21.10.1:5004 --duration 40 --interval 1 --json --sdp-out fixtures/validation/2026-08-30-p-01-sender-cost/ab-before-p4/stream.sdp
+         53198        79.9 R    97R   0:16.24   0:01.26 
+         53198         5.4 S    97R   0:00.14   0:01.16 
+
+1788133237
+USER       PID   TT   %CPU STAT PRI     STIME     UTIME COMMAND
+engineer 53198   ??   14.4 S    31T   0:00.65   0:03.40 /private/tmp/claude-501/-Users-engineer-Desktop-Project-2110-lunalux-engine/6e6d5708-8a49-42ca-854b-6bd1728194dc/scratchpad/bin/pattern-before bars --size 1920x1080 --rate 60 --iface en5 --dest 239.21.10.1:5004 --duration 40 --interval 1 --json --sdp-out fixtures/validation/2026-08-30-p-01-sender-cost/ab-before-p4/stream.sdp
+         53198        80.1 R    97R   0:17.01   0:01.31 
+         53198         5.5 S    97R   0:00.14   0:01.21 
+
+1788133238
+USER       PID   TT   %CPU STAT PRI     STIME     UTIME COMMAND
+engineer 53198   ??   14.7 S    31T   0:00.66   0:03.53 /private/tmp/claude-501/-Users-engineer-Desktop-Project-2110-lunalux-engine/6e6d5708-8a49-42ca-854b-6bd1728194dc/scratchpad/bin/pattern-before bars --size 1920x1080 --rate 60 --iface en5 --dest 239.21.10.1:5004 --duration 40 --interval 1 --json --sdp-out fixtures/validation/2026-08-30-p-01-sender-cost/ab-before-p4/stream.sdp
+         53198        78.7 R    97R   0:17.75   0:01.37 
+         53198         5.5 S    97R   0:00.15   0:01.26 
+
+1788133239
+USER       PID   TT   %CPU STAT PRI     STIME     UTIME COMMAND
+engineer 53198   ??   14.6 S    31T   0:00.69   0:03.66 /private/tmp/claude-501/-Users-engineer-Desktop-Project-2110-lunalux-engine/6e6d5708-8a49-42ca-854b-6bd1728194dc/scratchpad/bin/pattern-before bars --size 1920x1080 --rate 60 --iface en5 --dest 239.21.10.1:5004 --duration 40 --interval 1 --json --sdp-out fixtures/validation/2026-08-30-p-01-sender-cost/ab-before-p4/stream.sdp
+         53198        80.7 R    97R   0:18.52   0:01.42 
+         53198         5.6 S    97R   0:00.15   0:01.32 
+
+1788133240
+USER       PID   TT   %CPU STAT PRI     STIME     UTIME COMMAND
+engineer 53198   ??   15.0 S    31T   0:00.71   0:03.80 /private/tmp/claude-501/-Users-engineer-Desktop-Project-2110-lunalux-engine/6e6d5708-8a49-42ca-854b-6bd1728194dc/scratchpad/bin/pattern-before bars --size 1920x1080 --rate 60 --iface en5 --dest 239.21.10.1:5004 --duration 40 --interval 1 --json --sdp-out fixtures/validation/2026-08-30-p-01-sender-cost/ab-before-p4/stream.sdp
+         53198        78.9 R    97R   0:19.27   0:01.47 
+         53198         5.5 S    97R   0:00.16   0:01.37 
+
+1788133241
+USER       PID   TT   %CPU STAT PRI     STIME     UTIME COMMAND
+engineer 53198   ??   19.6 S    31T   0:00.75   0:03.94 /private/tmp/claude-501/-Users-engineer-Desktop-Project-2110-lunalux-engine/6e6d5708-8a49-42ca-854b-6bd1728194dc/scratchpad/bin/pattern-before bars --size 1920x1080 --rate 60 --iface en5 --dest 239.21.10.1:5004 --duration 40 --interval 1 --json --sdp-out fixtures/validation/2026-08-30-p-01-sender-cost/ab-before-p4/stream.sdp
+         53198        79.6 R    97R   0:19.99   0:01.54 
+         53198         5.1 S    97R   0:00.16   0:01.42 
+
+1788133242
+USER       PID   TT   %CPU STAT PRI     STIME     UTIME COMMAND
+engineer 53198   ??   19.0 S    31T   0:00.80   0:04.09 /private/tmp/claude-501/-Users-engineer-Desktop-Project-2110-lunalux-engine/6e6d5708-8a49-42ca-854b-6bd1728194dc/scratchpad/bin/pattern-before bars --size 1920x1080 --rate 60 --iface en5 --dest 239.21.10.1:5004 --duration 40 --interval 1 --json --sdp-out fixtures/validation/2026-08-30-p-01-sender-cost/ab-before-p4/stream.sdp
+         53198        80.7 R    97R   0:20.76   0:01.60 
+         53198         5.4 S    97R   0:00.17   0:01.47 
+
+1788133243
+USER       PID   TT   %CPU STAT PRI     STIME     UTIME COMMAND
+engineer 53198   ??   19.4 S    31T   0:00.85   0:04.23 /private/tmp/claude-501/-Users-engineer-Desktop-Project-2110-lunalux-engine/6e6d5708-8a49-42ca-854b-6bd1728194dc/scratchpad/bin/pattern-before bars --size 1920x1080 --rate 60 --iface en5 --dest 239.21.10.1:5004 --duration 40 --interval 1 --json --sdp-out fixtures/validation/2026-08-30-p-01-sender-cost/ab-before-p4/stream.sdp
+         53198        78.3 S    97R   0:21.49   0:01.67 
+         53198         5.3 S    97R   0:00.17   0:01.52 
+
+1788133244
+USER       PID   TT   %CPU STAT PRI     STIME     UTIME COMMAND
+engineer 53198   ??   19.3 R    31T   0:00.89   0:04.39 /private/tmp/claude-501/-Users-engineer-Desktop-Project-2110-lunalux-engine/6e6d5708-8a49-42ca-854b-6bd1728194dc/scratchpad/bin/pattern-before bars --size 1920x1080 --rate 60 --iface en5 --dest 239.21.10.1:5004 --duration 40 --interval 1 --json --sdp-out fixtures/validation/2026-08-30-p-01-sender-cost/ab-before-p4/stream.sdp
+         53198        83.8 R    97R   0:22.27   0:01.73 
+         53198         5.8 S    97R   0:00.18   0:01.58 
+
+1788133245
+USER       PID   TT   %CPU STAT PRI     STIME     UTIME COMMAND
+engineer 53198   ??   19.5 S    31T   0:00.93   0:04.55 /private/tmp/claude-501/-Users-engineer-Desktop-Project-2110-lunalux-engine/6e6d5708-8a49-42ca-854b-6bd1728194dc/scratchpad/bin/pattern-before bars --size 1920x1080 --rate 60 --iface en5 --dest 239.21.10.1:5004 --duration 40 --interval 1 --json --sdp-out fixtures/validation/2026-08-30-p-01-sender-cost/ab-before-p4/stream.sdp
+         53198        87.3 R    97R   0:23.17   0:01.77 
+         53198         5.6 S    97R   0:00.19   0:01.62 
+
+1788133246
+USER       PID   TT   %CPU STAT PRI     STIME     UTIME COMMAND
+engineer 53198   ??   15.1 S    31T   0:00.96   0:04.69 /private/tmp/claude-501/-Users-engineer-Desktop-Project-2110-lunalux-engine/6e6d5708-8a49-42ca-854b-6bd1728194dc/scratchpad/bin/pattern-before bars --size 1920x1080 --rate 60 --iface en5 --dest 239.21.10.1:5004 --duration 40 --interval 1 --json --sdp-out fixtures/validation/2026-08-30-p-01-sender-cost/ab-before-p4/stream.sdp
+         53198        80.2 R    97R   0:23.93   0:01.83 
+         53198         5.5 S    97R   0:00.20   0:01.67 
+
+1788133247
+USER       PID   TT   %CPU STAT PRI     STIME     UTIME COMMAND
+engineer 53198   ??   17.7 S    31T   0:00.98   0:04.82 /private/tmp/claude-501/-Users-engineer-Desktop-Project-2110-lunalux-engine/6e6d5708-8a49-42ca-854b-6bd1728194dc/scratchpad/bin/pattern-before bars --size 1920x1080 --rate 60 --iface en5 --dest 239.21.10.1:5004 --duration 40 --interval 1 --json --sdp-out fixtures/validation/2026-08-30-p-01-sender-cost/ab-before-p4/stream.sdp
+         53198        80.2 R    97R   0:24.68   0:01.89 
+         53198         5.7 S    97R   0:00.20   0:01.72 
+
+1788133248
+USER       PID   TT   %CPU STAT PRI     STIME     UTIME COMMAND
+engineer 53198   ??   16.2 S    31T   0:01.01   0:04.96 /private/tmp/claude-501/-Users-engineer-Desktop-Project-2110-lunalux-engine/6e6d5708-8a49-42ca-854b-6bd1728194dc/scratchpad/bin/pattern-before bars --size 1920x1080 --rate 60 --iface en5 --dest 239.21.10.1:5004 --duration 40 --interval 1 --json --sdp-out fixtures/validation/2026-08-30-p-01-sender-cost/ab-before-p4/stream.sdp
+         53198        83.2 R    97R   0:25.46   0:01.94 
+         53198         5.5 S    97R   0:00.21   0:01.78 
+
+1788133249
+USER       PID   TT   %CPU STAT PRI     STIME     UTIME COMMAND
+engineer 53198   ??   15.1 S    31T   0:01.03   0:05.10 /private/tmp/claude-501/-Users-engineer-Desktop-Project-2110-lunalux-engine/6e6d5708-8a49-42ca-854b-6bd1728194dc/scratchpad/bin/pattern-before bars --size 1920x1080 --rate 60 --iface en5 --dest 239.21.10.1:5004 --duration 40 --interval 1 --json --sdp-out fixtures/validation/2026-08-30-p-01-sender-cost/ab-before-p4/stream.sdp
+         53198        80.8 R    97R   0:26.23   0:02.00 
+         53198         5.7 S    97R   0:00.21   0:01.83 
+
+1788133250
+USER       PID   TT   %CPU STAT PRI     STIME     UTIME COMMAND
+engineer 53198   ??   16.1 S    31T   0:01.06   0:05.24 /private/tmp/claude-501/-Users-engineer-Desktop-Project-2110-lunalux-engine/6e6d5708-8a49-42ca-854b-6bd1728194dc/scratchpad/bin/pattern-before bars --size 1920x1080 --rate 60 --iface en5 --dest 239.21.10.1:5004 --duration 40 --interval 1 --json --sdp-out fixtures/validation/2026-08-30-p-01-sender-cost/ab-before-p4/stream.sdp
+         53198        80.5 S    97R   0:26.98   0:02.06 
+         53198         5.5 S    97R   0:00.22   0:01.89 
+
+1788133251
+USER       PID   TT   %CPU STAT PRI     STIME     UTIME COMMAND
+engineer 53198   ??   15.4 S    31T   0:01.09   0:05.38 /private/tmp/claude-501/-Users-engineer-Desktop-Project-2110-lunalux-engine/6e6d5708-8a49-42ca-854b-6bd1728194dc/scratchpad/bin/pattern-before bars --size 1920x1080 --rate 60 --iface en5 --dest 239.21.10.1:5004 --duration 40 --interval 1 --json --sdp-out fixtures/validation/2026-08-30-p-01-sender-cost/ab-before-p4/stream.sdp
+         53198        80.1 R    97R   0:27.71   0:02.13 
+         53198         5.4 S    97R   0:00.22   0:01.94 
+
+1788133252
+USER       PID   TT   %CPU STAT PRI     STIME     UTIME COMMAND
+engineer 53198   ??   15.0 R    31T   0:01.11   0:05.51 /private/tmp/claude-501/-Users-engineer-Desktop-Project-2110-lunalux-engine/6e6d5708-8a49-42ca-854b-6bd1728194dc/scratchpad/bin/pattern-before bars --size 1920x1080 --rate 60 --iface en5 --dest 239.21.10.1:5004 --duration 40 --interval 1 --json --sdp-out fixtures/validation/2026-08-30-p-01-sender-cost/ab-before-p4/stream.sdp
+         53198        80.2 R    97R   0:28.45   0:02.21 
+         53198         5.3 S    97R   0:00.22   0:01.99 
+
+1788133253
+USER       PID   TT   %CPU STAT PRI     STIME     UTIME COMMAND
+engineer 53198   ??   15.5 S    31T   0:01.14   0:05.65 /private/tmp/claude-501/-Users-engineer-Desktop-Project-2110-lunalux-engine/6e6d5708-8a49-42ca-854b-6bd1728194dc/scratchpad/bin/pattern-before bars --size 1920x1080 --rate 60 --iface en5 --dest 239.21.10.1:5004 --duration 40 --interval 1 --json --sdp-out fixtures/validation/2026-08-30-p-01-sender-cost/ab-before-p4/stream.sdp
+         53198        79.3 R    97R   0:29.19   0:02.28 
+         53198         5.4 S    97R   0:00.22   0:02.05 
+

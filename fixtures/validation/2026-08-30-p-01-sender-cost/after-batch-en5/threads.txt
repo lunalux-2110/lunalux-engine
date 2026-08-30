@@ -1,0 +1,204 @@
+1788131612
+USER       PID   TT   %CPU STAT PRI     STIME     UTIME COMMAND
+engineer 47136   ??   13.3 S    31T   0:00.08   0:00.72 target/release/lunalux-pattern bars --size 1920x1080 --rate 60 --iface en5 --dest 239.21.10.1:5004 --duration 40 --interval 1 --json --sdp-out fixtures/validation/2026-08-30-p-01-sender-cost/after-batch-en5/stream.sdp
+         47136        59.7 R    97R   0:03.10   0:00.31 
+         47136         4.6 S    97R   0:00.02   0:00.22 
+
+1788131613
+USER       PID   TT   %CPU STAT PRI     STIME     UTIME COMMAND
+engineer 47136   ??   13.6 S    31T   0:00.09   0:00.85 target/release/lunalux-pattern bars --size 1920x1080 --rate 60 --iface en5 --dest 239.21.10.1:5004 --duration 40 --interval 1 --json --sdp-out fixtures/validation/2026-08-30-p-01-sender-cost/after-batch-en5/stream.sdp
+         47136        57.6 R    97R   0:03.63   0:00.36 
+         47136         5.1 S    97R   0:00.02   0:00.27 
+
+1788131614
+USER       PID   TT   %CPU STAT PRI     STIME     UTIME COMMAND
+engineer 47136   ??   13.3 R    31T   0:00.11   0:00.97 target/release/lunalux-pattern bars --size 1920x1080 --rate 60 --iface en5 --dest 239.21.10.1:5004 --duration 40 --interval 1 --json --sdp-out fixtures/validation/2026-08-30-p-01-sender-cost/after-batch-en5/stream.sdp
+         47136        55.0 R    97R   0:04.15   0:00.41 
+         47136         5.2 S    97R   0:00.02   0:00.32 
+
+1788131615
+USER       PID   TT   %CPU STAT PRI     STIME     UTIME COMMAND
+engineer 47136   ??   13.5 S    31T   0:00.12   0:01.09 target/release/lunalux-pattern bars --size 1920x1080 --rate 60 --iface en5 --dest 239.21.10.1:5004 --duration 40 --interval 1 --json --sdp-out fixtures/validation/2026-08-30-p-01-sender-cost/after-batch-en5/stream.sdp
+         47136        55.2 R    97R   0:04.66   0:00.45 
+         47136         5.3 S    97R   0:00.02   0:00.37 
+
+1788131616
+USER       PID   TT   %CPU STAT PRI     STIME     UTIME COMMAND
+engineer 47136   ??   13.6 R    31T   0:00.13   0:01.22 target/release/lunalux-pattern bars --size 1920x1080 --rate 60 --iface en5 --dest 239.21.10.1:5004 --duration 40 --interval 1 --json --sdp-out fixtures/validation/2026-08-30-p-01-sender-cost/after-batch-en5/stream.sdp
+         47136        55.6 S    97R   0:05.18   0:00.50 
+         47136         5.5 S    97R   0:00.03   0:00.43 
+
+1788131617
+USER       PID   TT   %CPU STAT PRI     STIME     UTIME COMMAND
+engineer 47136   ??   14.1 S    31T   0:00.15   0:01.34 target/release/lunalux-pattern bars --size 1920x1080 --rate 60 --iface en5 --dest 239.21.10.1:5004 --duration 40 --interval 1 --json --sdp-out fixtures/validation/2026-08-30-p-01-sender-cost/after-batch-en5/stream.sdp
+         47136        56.9 R    97R   0:05.70   0:00.55 
+         47136         5.7 S    97R   0:00.03   0:00.48 
+
+1788131618
+USER       PID   TT   %CPU STAT PRI     STIME     UTIME COMMAND
+engineer 47136   ??   14.8 S    31T   0:00.16   0:01.47 target/release/lunalux-pattern bars --size 1920x1080 --rate 60 --iface en5 --dest 239.21.10.1:5004 --duration 40 --interval 1 --json --sdp-out fixtures/validation/2026-08-30-p-01-sender-cost/after-batch-en5/stream.sdp
+         47136        60.7 S    97R   0:06.25   0:00.60 
+         47136         6.0 S    97R   0:00.03   0:00.54 
+
+1788131619
+USER       PID   TT   %CPU STAT PRI     STIME     UTIME COMMAND
+engineer 47136   ??   15.0 R    31T   0:00.18   0:01.61 target/release/lunalux-pattern bars --size 1920x1080 --rate 60 --iface en5 --dest 239.21.10.1:5004 --duration 40 --interval 1 --json --sdp-out fixtures/validation/2026-08-30-p-01-sender-cost/after-batch-en5/stream.sdp
+         47136        60.4 R    97R   0:06.83   0:00.65 
+         47136         6.0 S    97R   0:00.04   0:00.60 
+
+1788131620
+USER       PID   TT   %CPU STAT PRI     STIME     UTIME COMMAND
+engineer 47136   ??   14.0 S    31T   0:00.20   0:01.73 target/release/lunalux-pattern bars --size 1920x1080 --rate 60 --iface en5 --dest 239.21.10.1:5004 --duration 40 --interval 1 --json --sdp-out fixtures/validation/2026-08-30-p-01-sender-cost/after-batch-en5/stream.sdp
+         47136        56.8 S    97R   0:07.35   0:00.70 
+         47136         5.7 S    97R   0:00.04   0:00.65 
+
+1788131621
+USER       PID   TT   %CPU STAT PRI     STIME     UTIME COMMAND
+engineer 47136   ??   13.8 S    31T   0:00.21   0:01.86 target/release/lunalux-pattern bars --size 1920x1080 --rate 60 --iface en5 --dest 239.21.10.1:5004 --duration 40 --interval 1 --json --sdp-out fixtures/validation/2026-08-30-p-01-sender-cost/after-batch-en5/stream.sdp
+         47136        56.2 S    97R   0:07.88   0:00.75 
+         47136         5.6 S    97R   0:00.04   0:00.71 
+
+1788131622
+USER       PID   TT   %CPU STAT PRI     STIME     UTIME COMMAND
+engineer 47136   ??   13.6 R    31T   0:00.22   0:01.98 target/release/lunalux-pattern bars --size 1920x1080 --rate 60 --iface en5 --dest 239.21.10.1:5004 --duration 40 --interval 1 --json --sdp-out fixtures/validation/2026-08-30-p-01-sender-cost/after-batch-en5/stream.sdp
+         47136        55.8 R    97R   0:08.40   0:00.80 
+         47136         5.6 R    97R   0:00.04   0:00.76 
+
+1788131623
+USER       PID   TT   %CPU STAT PRI     STIME     UTIME COMMAND
+engineer 47136   ??   14.0 R    31T   0:00.24   0:02.11 target/release/lunalux-pattern bars --size 1920x1080 --rate 60 --iface en5 --dest 239.21.10.1:5004 --duration 40 --interval 1 --json --sdp-out fixtures/validation/2026-08-30-p-01-sender-cost/after-batch-en5/stream.sdp
+         47136        56.8 R    97R   0:08.93   0:00.84 
+         47136         5.8 S    97R   0:00.05   0:00.82 
+
+1788131624
+USER       PID   TT   %CPU STAT PRI     STIME     UTIME COMMAND
+engineer 47136   ??   13.6 S    31T   0:00.25   0:02.24 target/release/lunalux-pattern bars --size 1920x1080 --rate 60 --iface en5 --dest 239.21.10.1:5004 --duration 40 --interval 1 --json --sdp-out fixtures/validation/2026-08-30-p-01-sender-cost/after-batch-en5/stream.sdp
+         47136        55.9 R    97R   0:09.45   0:00.89 
+         47136         5.6 S    97R   0:00.05   0:00.87 
+
+1788131625
+USER       PID   TT   %CPU STAT PRI     STIME     UTIME COMMAND
+engineer 47136   ??   13.6 S    31T   0:00.27   0:02.36 target/release/lunalux-pattern bars --size 1920x1080 --rate 60 --iface en5 --dest 239.21.10.1:5004 --duration 40 --interval 1 --json --sdp-out fixtures/validation/2026-08-30-p-01-sender-cost/after-batch-en5/stream.sdp
+         47136        57.0 S    97R   0:09.98   0:00.94 
+         47136         5.7 S    97R   0:00.05   0:00.93 
+
+1788131626
+USER       PID   TT   %CPU STAT PRI     STIME     UTIME COMMAND
+engineer 47136   ??   13.8 S    31T   0:00.28   0:02.49 target/release/lunalux-pattern bars --size 1920x1080 --rate 60 --iface en5 --dest 239.21.10.1:5004 --duration 40 --interval 1 --json --sdp-out fixtures/validation/2026-08-30-p-01-sender-cost/after-batch-en5/stream.sdp
+         47136        57.7 R    97R   0:10.52   0:00.99 
+         47136         5.7 S    97R   0:00.06   0:00.99 
+
+1788131627
+USER       PID   TT   %CPU STAT PRI     STIME     UTIME COMMAND
+engineer 47136   ??   14.8 S    31T   0:00.30   0:02.62 target/release/lunalux-pattern bars --size 1920x1080 --rate 60 --iface en5 --dest 239.21.10.1:5004 --duration 40 --interval 1 --json --sdp-out fixtures/validation/2026-08-30-p-01-sender-cost/after-batch-en5/stream.sdp
+         47136        62.7 S    97R   0:11.09   0:01.04 
+         47136         6.1 S    97R   0:00.06   0:01.05 
+
+1788131628
+USER       PID   TT   %CPU STAT PRI     STIME     UTIME COMMAND
+engineer 47136   ??   13.8 S    31T   0:00.31   0:02.75 target/release/lunalux-pattern bars --size 1920x1080 --rate 60 --iface en5 --dest 239.21.10.1:5004 --duration 40 --interval 1 --json --sdp-out fixtures/validation/2026-08-30-p-01-sender-cost/after-batch-en5/stream.sdp
+         47136        55.8 R    97R   0:11.63   0:01.09 
+         47136         5.8 S    97R   0:00.06   0:01.10 
+
+1788131629
+USER       PID   TT   %CPU STAT PRI     STIME     UTIME COMMAND
+engineer 47136   ??   13.2 S    31T   0:00.32   0:02.87 target/release/lunalux-pattern bars --size 1920x1080 --rate 60 --iface en5 --dest 239.21.10.1:5004 --duration 40 --interval 1 --json --sdp-out fixtures/validation/2026-08-30-p-01-sender-cost/after-batch-en5/stream.sdp
+         47136        72.1 S    97R   0:12.26   0:01.13 
+         47136         5.7 S    97R   0:00.06   0:01.16 
+
+1788131630
+USER       PID   TT   %CPU STAT PRI     STIME     UTIME COMMAND
+engineer 47136   ??   14.5 S    31T   0:00.34   0:03.00 target/release/lunalux-pattern bars --size 1920x1080 --rate 60 --iface en5 --dest 239.21.10.1:5004 --duration 40 --interval 1 --json --sdp-out fixtures/validation/2026-08-30-p-01-sender-cost/after-batch-en5/stream.sdp
+         47136        60.6 R    97R   0:12.89   0:01.17 
+         47136         6.3 S    97R   0:00.07   0:01.22 
+
+1788131631
+USER       PID   TT   %CPU STAT PRI     STIME     UTIME COMMAND
+engineer 47136   ??   14.1 S    31T   0:00.36   0:03.13 target/release/lunalux-pattern bars --size 1920x1080 --rate 60 --iface en5 --dest 239.21.10.1:5004 --duration 40 --interval 1 --json --sdp-out fixtures/validation/2026-08-30-p-01-sender-cost/after-batch-en5/stream.sdp
+         47136        59.1 R    97R   0:13.44   0:01.22 
+         47136         5.9 S    97R   0:00.07   0:01.27 
+
+1788131632
+USER       PID   TT   %CPU STAT PRI     STIME     UTIME COMMAND
+engineer 47136   ??   14.4 R    31T   0:00.37   0:03.26 target/release/lunalux-pattern bars --size 1920x1080 --rate 60 --iface en5 --dest 239.21.10.1:5004 --duration 40 --interval 1 --json --sdp-out fixtures/validation/2026-08-30-p-01-sender-cost/after-batch-en5/stream.sdp
+         47136        59.1 R    97R   0:13.99   0:01.27 
+         47136         6.0 R    97R   0:00.07   0:01.33 
+
+1788131633
+USER       PID   TT   %CPU STAT PRI     STIME     UTIME COMMAND
+engineer 47136   ??   13.4 S    31T   0:00.38   0:03.38 target/release/lunalux-pattern bars --size 1920x1080 --rate 60 --iface en5 --dest 239.21.10.1:5004 --duration 40 --interval 1 --json --sdp-out fixtures/validation/2026-08-30-p-01-sender-cost/after-batch-en5/stream.sdp
+         47136        57.6 R    97R   0:14.52   0:01.33 
+         47136         5.8 S    97R   0:00.08   0:01.39 
+
+1788131634
+USER       PID   TT   %CPU STAT PRI     STIME     UTIME COMMAND
+engineer 47136   ??   13.5 S    31T   0:00.40   0:03.51 target/release/lunalux-pattern bars --size 1920x1080 --rate 60 --iface en5 --dest 239.21.10.1:5004 --duration 40 --interval 1 --json --sdp-out fixtures/validation/2026-08-30-p-01-sender-cost/after-batch-en5/stream.sdp
+         47136        57.4 R    97R   0:15.05   0:01.38 
+         47136         5.7 S    97R   0:00.08   0:01.44 
+
+1788131635
+USER       PID   TT   %CPU STAT PRI     STIME     UTIME COMMAND
+engineer 47136   ??   13.6 S    31T   0:00.41   0:03.63 target/release/lunalux-pattern bars --size 1920x1080 --rate 60 --iface en5 --dest 239.21.10.1:5004 --duration 40 --interval 1 --json --sdp-out fixtures/validation/2026-08-30-p-01-sender-cost/after-batch-en5/stream.sdp
+         47136        58.4 S    97R   0:15.59   0:01.43 
+         47136         5.8 S    97R   0:00.08   0:01.50 
+
+1788131636
+USER       PID   TT   %CPU STAT PRI     STIME     UTIME COMMAND
+engineer 47136   ??   13.9 S    31T   0:00.42   0:03.77 target/release/lunalux-pattern bars --size 1920x1080 --rate 60 --iface en5 --dest 239.21.10.1:5004 --duration 40 --interval 1 --json --sdp-out fixtures/validation/2026-08-30-p-01-sender-cost/after-batch-en5/stream.sdp
+         47136        59.7 R    97R   0:16.14   0:01.49 
+         47136         5.7 S    97R   0:00.08   0:01.56 
+
+1788131637
+USER       PID   TT   %CPU STAT PRI     STIME     UTIME COMMAND
+engineer 47136   ??   13.2 S    31T   0:00.43   0:03.89 target/release/lunalux-pattern bars --size 1920x1080 --rate 60 --iface en5 --dest 239.21.10.1:5004 --duration 40 --interval 1 --json --sdp-out fixtures/validation/2026-08-30-p-01-sender-cost/after-batch-en5/stream.sdp
+         47136        57.1 R    97R   0:16.67   0:01.54 
+         47136         5.5 S    97R   0:00.09   0:01.61 
+
+1788131638
+USER       PID   TT   %CPU STAT PRI     STIME     UTIME COMMAND
+engineer 47136   ??   12.4 S    31T   0:00.44   0:04.01 target/release/lunalux-pattern bars --size 1920x1080 --rate 60 --iface en5 --dest 239.21.10.1:5004 --duration 40 --interval 1 --json --sdp-out fixtures/validation/2026-08-30-p-01-sender-cost/after-batch-en5/stream.sdp
+         47136        65.4 R    97R   0:17.22   0:01.60 
+         47136         5.6 S    97R   0:00.09   0:01.67 
+
+1788131639
+USER       PID   TT   %CPU STAT PRI     STIME     UTIME COMMAND
+engineer 47136   ??   13.3 S    31T   0:00.46   0:04.13 target/release/lunalux-pattern bars --size 1920x1080 --rate 60 --iface en5 --dest 239.21.10.1:5004 --duration 40 --interval 1 --json --sdp-out fixtures/validation/2026-08-30-p-01-sender-cost/after-batch-en5/stream.sdp
+         47136        62.2 R    97R   0:17.85   0:01.65 
+         47136         5.7 S    97R   0:00.09   0:01.72 
+
+1788131640
+USER       PID   TT   %CPU STAT PRI     STIME     UTIME COMMAND
+engineer 47136   ??   13.5 S    31T   0:00.47   0:04.26 target/release/lunalux-pattern bars --size 1920x1080 --rate 60 --iface en5 --dest 239.21.10.1:5004 --duration 40 --interval 1 --json --sdp-out fixtures/validation/2026-08-30-p-01-sender-cost/after-batch-en5/stream.sdp
+         47136        60.0 S    97R   0:18.41   0:01.70 
+         47136         5.6 S    97R   0:00.09   0:01.78 
+
+1788131641
+USER       PID   TT   %CPU STAT PRI     STIME     UTIME COMMAND
+engineer 47136   ??   13.5 R    31T   0:00.48   0:04.38 target/release/lunalux-pattern bars --size 1920x1080 --rate 60 --iface en5 --dest 239.21.10.1:5004 --duration 40 --interval 1 --json --sdp-out fixtures/validation/2026-08-30-p-01-sender-cost/after-batch-en5/stream.sdp
+         47136        60.0 R    97R   0:18.96   0:01.76 
+         47136         5.6 R    97R   0:00.10   0:01.84 
+
+1788131642
+USER       PID   TT   %CPU STAT PRI     STIME     UTIME COMMAND
+engineer 47136   ??   13.3 S    31T   0:00.50   0:04.51 target/release/lunalux-pattern bars --size 1920x1080 --rate 60 --iface en5 --dest 239.21.10.1:5004 --duration 40 --interval 1 --json --sdp-out fixtures/validation/2026-08-30-p-01-sender-cost/after-batch-en5/stream.sdp
+         47136        59.5 S    97R   0:19.51   0:01.81 
+         47136         5.7 S    97R   0:00.10   0:01.89 
+
+1788131643
+USER       PID   TT   %CPU STAT PRI     STIME     UTIME COMMAND
+engineer 47136   ??   13.8 S    31T   0:00.51   0:04.64 target/release/lunalux-pattern bars --size 1920x1080 --rate 60 --iface en5 --dest 239.21.10.1:5004 --duration 40 --interval 1 --json --sdp-out fixtures/validation/2026-08-30-p-01-sender-cost/after-batch-en5/stream.sdp
+         47136        60.8 R    97R   0:20.07   0:01.87 
+         47136         5.7 S    97R   0:00.10   0:01.95 
+
+1788131644
+USER       PID   TT   %CPU STAT PRI     STIME     UTIME COMMAND
+engineer 47136   ??   12.9 S    31T   0:00.53   0:04.76 target/release/lunalux-pattern bars --size 1920x1080 --rate 60 --iface en5 --dest 239.21.10.1:5004 --duration 40 --interval 1 --json --sdp-out fixtures/validation/2026-08-30-p-01-sender-cost/after-batch-en5/stream.sdp
+         47136        56.9 R    97R   0:20.60   0:01.92 
+         47136         5.4 S    97R   0:00.10   0:02.01 
+
+1788131645
+USER       PID   TT   %CPU STAT PRI     STIME     UTIME COMMAND
+engineer 47136   ??   13.4 S    31T   0:00.54   0:04.88 target/release/lunalux-pattern bars --size 1920x1080 --rate 60 --iface en5 --dest 239.21.10.1:5004 --duration 40 --interval 1 --json --sdp-out fixtures/validation/2026-08-30-p-01-sender-cost/after-batch-en5/stream.sdp
+         47136        57.8 R    97R   0:21.12   0:01.97 
+         47136         5.5 S    97R   0:00.11   0:02.06 
+

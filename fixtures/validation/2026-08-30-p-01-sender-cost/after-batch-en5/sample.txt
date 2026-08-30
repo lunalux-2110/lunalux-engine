@@ -1,0 +1,246 @@
+Analysis of sampling lunalux-pattern (pid 47136) every 1 millisecond
+Process:         lunalux-pattern [47136]
+Path:            /Users/USER/Desktop/*/lunalux-pattern
+Load Address:    0x104434000
+Identifier:      lunalux-pattern
+Version:         0
+Code Type:       ARM64
+Platform:        macOS
+Parent Process:  bash [47116]
+Target Type:     live task
+
+Date/Time:       2026-08-30 19:13:32.288 -0400
+Launch Time:     2026-08-30 19:13:26.249 -0400
+OS Version:      macOS 26.6 (25G72)
+Report Version:  7
+Analysis Tool:   /usr/bin/sample
+
+Physical footprint:         47.6M
+Physical footprint (peak):  47.6M
+Idle exit:                  untracked
+----
+
+Call graph:
+    16475 Thread_15761820   DispatchQueue_1: com.apple.main-thread  (serial)
+    + 16475 start  (in dyld) + 6992  [0x18c4e44e4]
+    +   16475 main  (in lunalux-pattern) + 52  [0x1044a013c]
+    +     16475 _RNvNtCsa9BKTri5B3M_3std2rt19lang_start_internal  (in lunalux-pattern) + 932  [0x1044d8d1c]
+    +       16475 _RNCINvNtCsa9BKTri5B3M_3std2rt10lang_startNtNtB6_7process8ExitCodeE0CsE332kwLbti_15lunalux_pattern  (in lunalux-pattern) + 16  [0x10448a07c]
+    +         16475 _RINvNtNtCsa9BKTri5B3M_3std3sys9backtrace28___rust_begin_short_backtraceFENtNtB6_7process8ExitCodeB19_ECsE332kwLbti_15lunalux_pattern  (in lunalux-pattern) + 12  [0x104489e24]
+    +           16475 _RNvCsE332kwLbti_15lunalux_pattern4main  (in lunalux-pattern) + 4624  [0x104490908]
+    +             13973 _RNvCsE332kwLbti_15lunalux_pattern3run  (in lunalux-pattern) + 15480  [0x10448e210]
+    +             ! 13352 nanosleep  (in libsystem_c.dylib) + 220  [0x18c74acc0]
+    +             ! : 13334 __semwait_signal  (in libsystem_kernel.dylib) + 8,0  [0x18c86f308,0x18c86f300]
+    +             ! : 15 __semwait_signal  (in libsystem_kernel.dylib) + 28  [0x18c86f31c]
+    +             ! : | 6 cerror  (in libsystem_kernel.dylib) + 44  [0x18c86d600]
+    +             ! : | + 6 _pthread_exit_if_canceled  (in libsystem_pthread.dylib) + 0,8,...  [0x18c8a9908,0x18c8a9910,...]
+    +             ! : | 5 _pthread_exit_if_canceled  (in libsystem_pthread.dylib) + 48  [0x18c8a9938]
+    +             ! : | 3 cerror  (in libsystem_kernel.dylib) + 0,52  [0x18c86d5d4,0x18c86d608]
+    +             ! : | 1 cerror  (in libsystem_kernel.dylib) + 52  [0x18c86d608]
+    +             ! : |   1 cerror_nocancel  (in libsystem_kernel.dylib) + 12  [0x18c86c600]
+    +             ! : 2 DYLD-STUB$$__semwait_signal  (in libsystem_c.dylib) + 0  [0x18c7b6430]
+    +             ! : 1 cerror  (in libsystem_kernel.dylib) + 64  [0x18c86d614]
+    +             ! 587 nanosleep  (in libsystem_c.dylib) + 116  [0x18c74ac58]
+    +             ! : 572 clock_get_time  (in libsystem_kernel.dylib) + 116  [0x18c871580]
+    +             ! : | 568 mach_msg2_internal  (in libsystem_kernel.dylib) + 76  [0x18c87e5a4]
+    +             ! : | + 568 mach_msg2_trap  (in libsystem_kernel.dylib) + 8,0  [0x18c86bc34,0x18c86bc2c]
+    +             ! : | 4 mach_msg2_internal  (in libsystem_kernel.dylib) + 52,0,...  [0x18c87e58c,0x18c87e558,...]
+    +             ! : 12 clock_get_time  (in libsystem_kernel.dylib) + 268,0,...  [0x18c871618,0x18c87150c,...]
+    +             ! : 2 clock_get_time  (in libsystem_kernel.dylib) + 44  [0x18c871538]
+    +             ! : | 2 mig_get_reply_port  (in libsystem_kernel.dylib) + 0  [0x18c86bf14]
+    +             ! : 1 mach_msg2_internal  (in libsystem_kernel.dylib) + 248  [0x18c87e650]
+    +             ! 16 _RNvCsE332kwLbti_15lunalux_pattern3run  (in lunalux-pattern) + 15480,15420,...  [0x10448e210,0x10448e1d4,...]
+    +             ! 6 nanosleep  (in libsystem_c.dylib) + 228  [0x18c74acc8]
+    +             ! : 5 DYLD-STUB$$__error  (in libsystem_c.dylib) + 0  [0x18c7b62c0]
+    +             ! : 1 __error  (in libsystem_kernel.dylib) + 0  [0x18c86c618]
+    +             ! 6 nanosleep  (in libsystem_c.dylib) + 220,12,...  [0x18c74acc0,0x18c74abf0,...]
+    +             ! 3 DYLD-STUB$$nanosleep  (in lunalux-pattern) + 0,4  [0x1044f08fc,0x1044f0900]
+    +             ! 3 nanosleep  (in libsystem_c.dylib) + 60  [0x18c74ac20]
+    +             !   3 pthread_testcancel  (in libsystem_pthread.dylib) + 0,12  [0x18c8ac9d0,0x18c8ac9dc]
+    +             1756 _RNvCsE332kwLbti_15lunalux_pattern3run  (in lunalux-pattern) + 14456  [0x10448de10]
+    +             ! 1753 _RNvNtCscbhMR8WNCEk_11st2110_core6pgroup4pack  (in lunalux-pattern) + 184,96,...  [0x1044bdd80,0x1044bdd28,...]
+    +             ! 3 _RNvCsE332kwLbti_15lunalux_pattern3run  (in lunalux-pattern) + 13556,13572,...  [0x10448da8c,0x10448da9c,...]
+    +             725 _RNvCsE332kwLbti_15lunalux_pattern3run  (in lunalux-pattern) + 13596  [0x10448dab4]
+    +             ! 557 _RNvCsE332kwLbti_15lunalux_pattern3run  (in lunalux-pattern) + 15304,15236,...  [0x10448e160,0x10448e11c,...]
+    +             ! 168 _platform_memmove  (in libsystem_platform.dylib) + 180,192,...  [0x18c8b9414,0x18c8b9420,...]
+    +             9 _RNvCsE332kwLbti_15lunalux_pattern3run  (in lunalux-pattern) + 15428  [0x10448e1dc]
+    +             ! 4 _RNvMs_NtCsjtrX6ojcqn3_14lunalux_stream6engineNtB4_6Sender6queued  (in lunalux-pattern) + 32  [0x1044abc4c]
+    +             ! : 2 DYLD-STUB$$pthread_mutex_lock  (in lunalux-pattern) + 0  [0x1044f09e0]
+    +             ! : 2 pthread_mutex_lock  (in libsystem_pthread.dylib) + 0  [0x18c8aa3fc]
+    +             ! 3 _RNvMs_NtCsjtrX6ojcqn3_14lunalux_stream6engineNtB4_6Sender6queued  (in lunalux-pattern) + 88  [0x1044abc84]
+    +             ! : 2 pthread_mutex_unlock  (in libsystem_pthread.dylib) + 104,120  [0x18c8aa9ac,0x18c8aa9bc]
+    +             ! : 1 DYLD-STUB$$pthread_mutex_unlock  (in lunalux-pattern) + 4  [0x1044f09fc]
+    +             ! 1 _RNvCsE332kwLbti_15lunalux_pattern3run  (in lunalux-pattern) + 15428  [0x10448e1dc]
+    +             ! 1 _RNvMs_NtCsjtrX6ojcqn3_14lunalux_stream6engineNtB4_6Sender6queued  (in lunalux-pattern) + 20  [0x1044abc40]
+    +             7 _RNvCsE332kwLbti_15lunalux_pattern3run  (in lunalux-pattern) + 12780  [0x10448d784]
+    +             ! 3 _platform_memset  (in libsystem_platform.dylib) + 140  [0x18c8b911c]
+    +             ! 2 _RNvCsE332kwLbti_15lunalux_pattern3run  (in lunalux-pattern) + 13280,13412  [0x10448d978,0x10448d9fc]
+    +             ! 1 DYLD-STUB$$bzero  (in lunalux-pattern) + 4  [0x1044f0714]
+    +             ! 1 __bzero  (in libsystem_platform.dylib) + 0  [0x18c8b9030]
+    +             2 _RNvCsE332kwLbti_15lunalux_pattern3run  (in lunalux-pattern) + 16708  [0x10448e6dc]
+    +             ! 2 _RNvNtNtCsa9BKTri5B3M_3std2io5stdio6__print  (in lunalux-pattern) + 100  [0x1044da124]
+    +             !   1 _RNvXse_NtNtCsa9BKTri5B3M_3std2io5stdioRNtB5_6StdoutNtB7_5Write9write_fmt  (in lunalux-pattern) + 76  [0x1044e2408]
+    +             !   : 1 _RNvNtCsgtPOCBgevO_4core3fmt5write  (in lunalux-pattern) + 144  [0x10446933c]
+    +             !   :   1 _RNvXNvNtCsa9BKTri5B3M_3std2io17default_write_fmtINtB2_7AdapterNtNtB4_5stdio10StdoutLockENtNtCsgtPOCBgevO_4core3fmt5Write9write_strB6_  (in lunalux-pattern) + 32  [0x1044e0020]
+    +             !   :     1 _RNvXsh_NtNtCsa9BKTri5B3M_3std2io5stdioNtB5_10StdoutLockNtB7_5Write9write_all  (in lunalux-pattern) + 196  [0x1044e2db4]
+    +             !   :       1 write  (in libsystem_kernel.dylib) + 8  [0x18c86f834]
+    +             !   1 _RNvXse_NtNtCsa9BKTri5B3M_3std2io5stdioRNtB5_6StdoutNtB7_5Write9write_fmt  (in lunalux-pattern) + 0  [0x1044e23bc]
+    +             1 _RNvCsE332kwLbti_15lunalux_pattern3run  (in lunalux-pattern) + 12596  [0x10448d6cc]
+    +             ! 1 _RNvMNtNtNtNtCsa9BKTri5B3M_3std3sys3pal4unix4timeNtB2_8Timespec3now  (in lunalux-pattern) + 24  [0x1044cdc10]
+    +             !   1 clock_gettime  (in libsystem_c.dylib) + 60  [0x18c74bd60]
+    +             !     1 clock_gettime_nsec_np  (in libsystem_c.dylib) + 384  [0x18c73e15c]
+    +             !       1 mach_absolute_time  (in libsystem_kernel.dylib) + 108  [0x18c86c10c]
+    +             1 _RNvCsE332kwLbti_15lunalux_pattern3run  (in lunalux-pattern) + 15640  [0x10448e2b0]
+    +             ! 1 _RNvMs1_NtCsjtrX6ojcqn3_14lunalux_stream5queueNtB5_11FrameSender4send  (in lunalux-pattern) + 84  [0x1044a9980]
+    +             1 _RNvCsE332kwLbti_15lunalux_pattern3run  (in lunalux-pattern) + 15764  [0x10448e32c]
+    +               1 _RNvCsE332kwLbti_15lunalux_pattern3run  (in lunalux-pattern) + 12504  [0x10448d670]
+    16475 Thread_15761833: lunalux-tx
+    + 16475 thread_start  (in libsystem_pthread.dylib) + 8  [0x18c8aac1c]
+    +   16475 _pthread_start  (in libsystem_pthread.dylib) + 136  [0x18c8afc58]
+    +     16475 _RNvNvMs0_NtNtNtCsa9BKTri5B3M_3std3sys6thread4unixNtB7_6Thread3new12thread_start  (in lunalux-pattern) + 400  [0x1044def64]
+    +       16475 _RNSNvYNCINvNtNtCsa9BKTri5B3M_3std6thread9lifecycle15spawn_uncheckedNCNvNtCs4FfttqYmPOU_11lunalux_net2tx8spawn_tx0uEs_0INtNtNtCsgtPOCBgevO_4core3ops8function6FnOnceuE9call_once6vtableB19_  (in lunalux-pattern) + 132  [0x10447fe74]
+    +         7384 _RINvNtNtCsa9BKTri5B3M_3std3sys9backtrace28___rust_begin_short_backtraceNCNvNtCs4FfttqYmPOU_11lunalux_net2tx8spawn_tx0uEB1d_  (in lunalux-pattern) + 4292  [0x10447e5f0]
+    +         ! 7331 _RNvMs9_NtCs4FfttqYmPOU_11lunalux_net2txNtB5_10BurstBatch5flush  (in lunalux-pattern) + 372  [0x104481eb8]
+    +         ! : 7331 sendmsg_x  (in libsystem_kernel.dylib) + 8  [0x18c87ae64]
+    +         ! 39 _RINvNtCsgtPOCBgevO_4core3ptr9drop_glueSNtNtCs4FfttqYmPOU_11lunalux_net6packet8TxPacketEBF_  (in lunalux-pattern) + 144,168,...  [0x10447d41c,0x10447d434,...]
+    +         ! 14 _RNvMs9_NtCs4FfttqYmPOU_11lunalux_net2txNtB5_10BurstBatch5flush  (in lunalux-pattern) + 672,604,...  [0x104481fe4,0x104481fa0,...]
+    +         7107 _RINvNtNtCsa9BKTri5B3M_3std3sys9backtrace28___rust_begin_short_backtraceNCNvNtCs4FfttqYmPOU_11lunalux_net2tx8spawn_tx0uEB1d_  (in lunalux-pattern) + 3816  [0x10447e414]
+    +         ! 7107 mach_wait_until  (in libsystem_kernel.dylib) + 8  [0x18c86bd0c]
+    +         783 _RINvNtNtCsa9BKTri5B3M_3std3sys9backtrace28___rust_begin_short_backtraceNCNvNtCs4FfttqYmPOU_11lunalux_net2tx8spawn_tx0uEB1d_  (in lunalux-pattern) + 3828  [0x10447e420]
+    +         ! 678 mach_absolute_time  (in libsystem_kernel.dylib) + 108,112,...  [0x18c86c10c,0x18c86c110,...]
+    +         ! 105 DYLD-STUB$$mach_absolute_time  (in lunalux-pattern) + 4,0  [0x1044f0858,0x1044f0854]
+    +         769 _RINvNtNtCsa9BKTri5B3M_3std3sys9backtrace28___rust_begin_short_backtraceNCNvNtCs4FfttqYmPOU_11lunalux_net2tx8spawn_tx0uEB1d_  (in lunalux-pattern) + 3824,4052,...  [0x10447e41c,0x10447e500,...]
+    +         429 _RINvNtNtCsa9BKTri5B3M_3std3sys9backtrace28___rust_begin_short_backtraceNCNvNtCs4FfttqYmPOU_11lunalux_net2tx8spawn_tx0uEB1d_  (in lunalux-pattern) + 4656  [0x10447e75c]
+    +         ! 428 _RNvMs9_NtCs4FfttqYmPOU_11lunalux_net2txNtB5_10BurstBatch5flush  (in lunalux-pattern) + 372  [0x104481eb8]
+    +         ! : 428 sendmsg_x  (in libsystem_kernel.dylib) + 8  [0x18c87ae64]
+    +         ! 1 _RINvNtCsgtPOCBgevO_4core3ptr9drop_glueSNtNtCs4FfttqYmPOU_11lunalux_net6packet8TxPacketEBF_  (in lunalux-pattern) + 168  [0x10447d434]
+    +         2 _RINvNtNtCsa9BKTri5B3M_3std3sys9backtrace28___rust_begin_short_backtraceNCNvNtCs4FfttqYmPOU_11lunalux_net2tx8spawn_tx0uEB1d_  (in lunalux-pattern) + 4660  [0x10447e760]
+    +         ! 1 DYLD-STUB$$mach_absolute_time  (in lunalux-pattern) + 4  [0x1044f0858]
+    +         ! 1 mach_absolute_time  (in libsystem_kernel.dylib) + 108  [0x18c86c10c]
+    +         1 _RINvNtNtCsa9BKTri5B3M_3std3sys9backtrace28___rust_begin_short_backtraceNCNvNtCs4FfttqYmPOU_11lunalux_net2tx8spawn_tx0uEB1d_  (in lunalux-pattern) + 3956  [0x10447e4a0]
+    +           1 _RNvXs0_Cs9idoIyq2Pgq_16lunalux_timebaseNtB5_14SystemTimeBaseNtB5_8TimeBase3now  (in lunalux-pattern) + 20  [0x1044ae164]
+    +             1 mach_absolute_time  (in libsystem_kernel.dylib) + 112  [0x18c86c110]
+    16475 Thread_15761834: lunalux-sender-0
+      16475 thread_start  (in libsystem_pthread.dylib) + 8  [0x18c8aac1c]
+        16475 _pthread_start  (in libsystem_pthread.dylib) + 136  [0x18c8afc58]
+          16475 _RNvNvMs0_NtNtNtCsa9BKTri5B3M_3std3sys6thread4unixNtB7_6Thread3new12thread_start  (in lunalux-pattern) + 400  [0x1044def64]
+            16475 _RNSNvYNCINvNtNtCsa9BKTri5B3M_3std6thread9lifecycle15spawn_uncheckedNCNvMNtCsjtrX6ojcqn3_14lunalux_stream6senderNtB18_13SenderSession5spawn0uEs_0INtNtNtCsgtPOCBgevO_4core3ops8function6FnOnceuE9call_once6vtableB1a_  (in lunalux-pattern) + 136  [0x1044a77a4]
+              14985 _RINvNtNtCsa9BKTri5B3M_3std3sys9backtrace28___rust_begin_short_backtraceNCNvMNtCsjtrX6ojcqn3_14lunalux_stream6senderNtB1c_13SenderSession5spawn0uEB1e_  (in lunalux-pattern) + 3840  [0x1044a4f18]
+              ! 14967 nanosleep  (in libsystem_c.dylib) + 220  [0x18c74acc0]
+              ! : 14967 __semwait_signal  (in libsystem_kernel.dylib) + 8  [0x18c86f308]
+              ! 18 nanosleep  (in libsystem_c.dylib) + 116  [0x18c74ac58]
+              !   18 clock_get_time  (in libsystem_kernel.dylib) + 116  [0x18c871580]
+              !     18 mach_msg2_internal  (in libsystem_kernel.dylib) + 76  [0x18c87e5a4]
+              !       18 mach_msg2_trap  (in libsystem_kernel.dylib) + 8  [0x18c86bc34]
+              679 _RINvNtNtCsa9BKTri5B3M_3std3sys9backtrace28___rust_begin_short_backtraceNCNvMNtCsjtrX6ojcqn3_14lunalux_stream6senderNtB1c_13SenderSession5spawn0uEB1e_  (in lunalux-pattern) + 6188  [0x1044a5844]
+              ! 574 _RNvMs1_NtCsjtrX6ojcqn3_14lunalux_stream6senderNtB5_4Core5queue  (in lunalux-pattern) + 224  [0x1044ab274]
+              ! : 568 nanosleep  (in libsystem_c.dylib) + 220  [0x18c74acc0]
+              ! : | 567 __semwait_signal  (in libsystem_kernel.dylib) + 8  [0x18c86f308]
+              ! : | 1 __semwait_signal  (in libsystem_kernel.dylib) + 28  [0x18c86f31c]
+              ! : |   1 _pthread_exit_if_canceled  (in libsystem_pthread.dylib) + 48  [0x18c8a9938]
+              ! : 6 nanosleep  (in libsystem_c.dylib) + 116  [0x18c74ac58]
+              ! :   6 clock_get_time  (in libsystem_kernel.dylib) + 116  [0x18c871580]
+              ! :     6 mach_msg2_internal  (in libsystem_kernel.dylib) + 76  [0x18c87e5a4]
+              ! :       6 mach_msg2_trap  (in libsystem_kernel.dylib) + 8  [0x18c86bc34]
+              ! 105 _RNvMs1_NtCsjtrX6ojcqn3_14lunalux_stream6senderNtB5_4Core5queue  (in lunalux-pattern) + 72,88,...  [0x1044ab1dc,0x1044ab1ec,...]
+              274 _RINvNtNtCsa9BKTri5B3M_3std3sys9backtrace28___rust_begin_short_backtraceNCNvMNtCsjtrX6ojcqn3_14lunalux_stream6senderNtB1c_13SenderSession5spawn0uEB1e_  (in lunalux-pattern) + 5892  [0x1044a571c]
+              ! 224 _RNvMNtCscbhMR8WNCEk_11st2110_core8scanlineNtB2_10Packetizer9next_into  (in lunalux-pattern) + 368  [0x1044bd3e4]
+              ! : 144 _RNvNtCscbhMR8WNCEk_11st2110_core3srd10build_into  (in lunalux-pattern) + 580  [0x1044bdb98]
+              ! : | 141 _platform_memmove  (in libsystem_platform.dylib) + 180,220,...  [0x18c8b9414,0x18c8b943c,...]
+              ! : | 3 DYLD-STUB$$memcpy  (in lunalux-pattern) + 4  [0x1044f08b8]
+              ! : 80 _RNvNtCscbhMR8WNCEk_11st2110_core3srd10build_into  (in lunalux-pattern) + 524,12,...  [0x1044bdb60,0x1044bd960,...]
+              ! 43 _RNvMNtCscbhMR8WNCEk_11st2110_core8scanlineNtB2_10Packetizer9next_into  (in lunalux-pattern) + 256,72,...  [0x1044bd374,0x1044bd2bc,...]
+              ! 7 _RNvNtCscbhMR8WNCEk_11st2110_core3srd10build_into  (in lunalux-pattern) + 152,160  [0x1044bd9ec,0x1044bd9f4]
+              216 _RINvNtNtCsa9BKTri5B3M_3std3sys9backtrace28___rust_begin_short_backtraceNCNvMNtCsjtrX6ojcqn3_14lunalux_stream6senderNtB1c_13SenderSession5spawn0uEB1e_  (in lunalux-pattern) + 6016  [0x1044a5798]
+              ! 208 _RNvNtCscbhMR8WNCEk_11st2110_core3rtp10build_into  (in lunalux-pattern) + 360,364,...  [0x1044bd6e0,0x1044bd6e4,...]
+              ! 8 _RNvNtCscbhMR8WNCEk_11st2110_core3rtp10build_into  (in lunalux-pattern) + 724  [0x1044bd84c]
+              !   5 _platform_memmove  (in libsystem_platform.dylib) + 12,0,...  [0x18c8b936c,0x18c8b9360,...]
+              !   3 DYLD-STUB$$memcpy  (in lunalux-pattern) + 4  [0x1044f08b8]
+              178 _RINvNtNtCsa9BKTri5B3M_3std3sys9backtrace28___rust_begin_short_backtraceNCNvMNtCsjtrX6ojcqn3_14lunalux_stream6senderNtB1c_13SenderSession5spawn0uEB1e_  (in lunalux-pattern) + 6140,5596,...  [0x1044a5814,0x1044a55f4,...]
+              121 _RINvNtNtCsa9BKTri5B3M_3std3sys9backtrace28___rust_begin_short_backtraceNCNvMNtCsjtrX6ojcqn3_14lunalux_stream6senderNtB1c_13SenderSession5spawn0uEB1e_  (in lunalux-pattern) + 6092  [0x1044a57e4]
+              ! 97 __udivti3  (in lunalux-pattern) + 20  [0x1044e68b0]
+              ! : 97 _RNvNtNtCsda765CpNbS3_17compiler_builtins3int19specialized_div_rem12u128_div_rem  (in lunalux-pattern) + 0,76,...  [0x1044e6590,0x1044e65dc,...]
+              ! 24 __udivti3  (in lunalux-pattern) + 4,24,...  [0x1044e68a0,0x1044e68b4,...]
+              11 _RNvNtCscbhMR8WNCEk_11st2110_core3rtp10build_into  (in lunalux-pattern) + 220,216  [0x1044bd654,0x1044bd650]
+              10 _RNvMs1_NtCsjtrX6ojcqn3_14lunalux_stream6senderNtB5_4Core5queue  (in lunalux-pattern) + 596,592  [0x1044ab3e8,0x1044ab3e4]
+              1 _RNvMNtCscbhMR8WNCEk_11st2110_core8scanlineNtB2_10Packetizer9next_into  (in lunalux-pattern) + 464  [0x1044bd444]
+
+Total number in stack (recursive counted multiple, when >=5):
+        6       _RNvCsE332kwLbti_15lunalux_pattern3run  (in lunalux-pattern) + 0  [0x10448a598]
+
+Sort by top of stack, same collapsed (when >= 5):
+        __semwait_signal  (in libsystem_kernel.dylib)        28868
+        sendmsg_x  (in libsystem_kernel.dylib)        7759
+        mach_wait_until  (in libsystem_kernel.dylib)        7107
+        _RNvNtCscbhMR8WNCEk_11st2110_core6pgroup4pack  (in lunalux-pattern)        1753
+        _RINvNtNtCsa9BKTri5B3M_3std3sys9backtrace28___rust_begin_short_backtraceNCNvNtCs4FfttqYmPOU_11lunalux_net2tx8spawn_tx0uEB1d_  (in lunalux-pattern)        769
+        mach_absolute_time  (in libsystem_kernel.dylib)        681
+        mach_msg2_trap  (in libsystem_kernel.dylib)        592
+        _RNvCsE332kwLbti_15lunalux_pattern3run  (in lunalux-pattern)        580
+        _platform_memmove  (in libsystem_platform.dylib)        314
+        _RNvNtCscbhMR8WNCEk_11st2110_core3rtp10build_into  (in lunalux-pattern)        219
+        _RINvNtNtCsa9BKTri5B3M_3std3sys9backtrace28___rust_begin_short_backtraceNCNvMNtCsjtrX6ojcqn3_14lunalux_stream6senderNtB1c_13SenderSession5spawn0uEB1e_  (in lunalux-pattern)        178
+        _RNvMs1_NtCsjtrX6ojcqn3_14lunalux_stream6senderNtB5_4Core5queue  (in lunalux-pattern)        115
+        DYLD-STUB$$mach_absolute_time  (in lunalux-pattern)        106
+        _RNvNtNtCsda765CpNbS3_17compiler_builtins3int19specialized_div_rem12u128_div_rem  (in lunalux-pattern)        97
+        _RNvNtCscbhMR8WNCEk_11st2110_core3srd10build_into  (in lunalux-pattern)        87
+        _RNvMNtCscbhMR8WNCEk_11st2110_core8scanlineNtB2_10Packetizer9next_into  (in lunalux-pattern)        44
+        _RINvNtCsgtPOCBgevO_4core3ptr9drop_glueSNtNtCs4FfttqYmPOU_11lunalux_net6packet8TxPacketEBF_  (in lunalux-pattern)        40
+        __udivti3  (in lunalux-pattern)        24
+        _RNvMs9_NtCs4FfttqYmPOU_11lunalux_net2txNtB5_10BurstBatch5flush  (in lunalux-pattern)        14
+        _pthread_exit_if_canceled  (in libsystem_pthread.dylib)        12
+        clock_get_time  (in libsystem_kernel.dylib)        12
+        DYLD-STUB$$memcpy  (in lunalux-pattern)        6
+        nanosleep  (in libsystem_c.dylib)        6
+        DYLD-STUB$$__error  (in libsystem_c.dylib)        5
+        mach_msg2_internal  (in libsystem_kernel.dylib)        5
+
+Binary Images:
+       0x104434000 -        0x1045277fb +lunalux-pattern (0) <F989BBED-D344-3343-A079-45BC254C5286> /Users/*/Desktop/*/lunalux-pattern
+       0x18c43c000 -        0x18c48eb4b  libobjc.A.dylib (951.7) <40277974-D20C-3EC8-B25C-43AE30D8CC60> /usr/lib/libobjc.A.dylib
+       0x18c48f000 -        0x18c4c3d58  libdyld.dylib (1387) <634959D0-592E-349C-B549-B91F2FF09858> /usr/lib/system/libdyld.dylib
+       0x18c4c4000 -        0x18c5774ff  dyld (1.0.0 - 1387) <DF42DD9D-AD11-33A7-8849-9AD5DF30A274> /usr/lib/dyld
+       0x18c578000 -        0x18c57b228  libsystem_blocks.dylib (96) <A712B95E-BCEE-3F12-9F9B-58E6C2060E53> /usr/lib/system/libsystem_blocks.dylib
+       0x18c57c000 -        0x18c5d055f  libxpc.dylib (3102.160.5) <40BBE226-77D4-332E-9DA8-F0B5BACFB86D> /usr/lib/system/libxpc.dylib
+       0x18c5d1000 -        0x18c5f19ff  libsystem_trace.dylib (1861.160.4) <E043667E-AD01-3228-837F-A381F32F2B30> /usr/lib/system/libsystem_trace.dylib
+       0x18c5f2000 -        0x18c6a05f7  libcorecrypto.dylib (1922.160.10) <D54389FC-4078-370D-A863-9FEF16E00DFD> /usr/lib/system/libcorecrypto.dylib
+       0x18c6a1000 -        0x18c6f1257  libsystem_malloc.dylib (812.160.5) <971CDCFE-4D20-300E-A1D6-EC8672FDD258> /usr/lib/system/libsystem_malloc.dylib
+       0x18c6f2000 -        0x18c73923f  libdispatch.dylib (1542.160.2) <243E06A0-7BFF-3C3F-8A9B-D7732729B361> /usr/lib/system/libdispatch.dylib
+       0x18c73a000 -        0x18c73cffb  libsystem_featureflags.dylib (103) <5E7CDBD5-44AB-34C0-A0F5-FC72F6116CDC> /usr/lib/system/libsystem_featureflags.dylib
+       0x18c73d000 -        0x18c7be1e7  libsystem_c.dylib (1752.160.4) <FDC4E366-5C14-3A1E-BC35-D933D28CDCF3> /usr/lib/system/libsystem_c.dylib
+       0x18c7bf000 -        0x18c84fae7  libc++.1.dylib (2100.43) <C6DC2145-7B94-3E01-ADE5-96A6C2D078BC> /usr/lib/libc++.1.dylib
+       0x18c850000 -        0x18c86a75f  libc++abi.dylib (2100.43) <DDE77B06-5E25-380B-85B7-BA1A27D09021> /usr/lib/libc++abi.dylib
+       0x18c86b000 -        0x18c8a82e7  libsystem_kernel.dylib (12377.161.13) <7CFB3A10-ADB2-32C4-99B5-922A111B3224> /usr/lib/system/libsystem_kernel.dylib
+       0x18c8a9000 -        0x18c8b5b3b  libsystem_pthread.dylib (539.100.4) <12342372-0084-37A5-9EA6-2E4DC940C685> /usr/lib/system/libsystem_pthread.dylib
+       0x18c8b6000 -        0x18c8be963  libsystem_platform.dylib (375.120.2) <4C6BD0FE-25F2-38D8-BE5C-24DAC1DEDCFB> /usr/lib/system/libsystem_platform.dylib
+       0x18c8bf000 -        0x18c8ee6eb  libsystem_info.dylib (600) <7402662E-F235-3F48-BB65-F64C8CF0F2BB> /usr/lib/system/libsystem_info.dylib
+       0x19088c000 -        0x190895e5f  libsystem_darwin.dylib (1752.160.4) <A095E4FE-0EE1-34DF-B00A-7D349FBC55E0> /usr/lib/system/libsystem_darwin.dylib
+       0x190cf7000 -        0x190d091b6  libsystem_notify.dylib (348.160.3) <F9B1BAFF-4D09-3A1F-839B-189C21EB5FBB> /usr/lib/system/libsystem_notify.dylib
+       0x192fc8000 -        0x192fe2f7b  libsystem_networkextension.dylib (2226.160.6) <01D14A9E-16DC-372C-8AA8-CC7AD39E797F> /usr/lib/system/libsystem_networkextension.dylib
+       0x193065000 -        0x19307cfdf  libsystem_asl.dylib (406) <FF57F6FA-F3A1-343D-815D-57B769D31445> /usr/lib/system/libsystem_asl.dylib
+       0x194c1e000 -        0x194c26387  libsystem_symptoms.dylib (2169.160.3) <CE07A0DF-31B6-3528-B7CE-91CAD89AA519> /usr/lib/system/libsystem_symptoms.dylib
+       0x198ec3000 -        0x198efb5b7  libsystem_containermanager.dylib (725.160.3) <2E14025A-52C2-361D-8A8F-5DD45825A2C9> /usr/lib/system/libsystem_containermanager.dylib
+       0x19a2d5000 -        0x19a2d95d7  libsystem_configuration.dylib (1405.160.3) <A14ED142-2F56-33A6-A23C-EEB8417DC90E> /usr/lib/system/libsystem_configuration.dylib
+       0x19a2da000 -        0x19a2e099f  libsystem_sandbox.dylib (2680.160.6) <6592D3CE-38C6-3C08-9EA5-75D64F37993F> /usr/lib/system/libsystem_sandbox.dylib
+       0x19b935000 -        0x19b9381fb  libquarantine.dylib (196.160.2) <78C5B827-8152-358D-90E9-B02F02A68B17> /usr/lib/system/libquarantine.dylib
+       0x19c0d4000 -        0x19c0dad03  libsystem_coreservices.dylib (191.5.1) <F335DA14-69E8-336E-85A3-11EE239255F0> /usr/lib/system/libsystem_coreservices.dylib
+       0x19c663000 -        0x19c6a0a77  libsystem_m.dylib (3312.100.1) <3739A40F-2C17-3503-92D6-098141E56E89> /usr/lib/system/libsystem_m.dylib
+       0x19c6a1000 -        0x19c6a1c9b  libcharset.1.dylib (115.120.2) <7704B548-DB2D-3468-B301-82E8F026DDCE> /usr/lib/libcharset.1.dylib
+       0x19c6a2000 -        0x19c6a5527  libmacho.dylib (1387) <3E43AF47-AD89-3BB4-82B9-A9533F4334DF> /usr/lib/system/libmacho.dylib
+       0x19c6bf000 -        0x19c6cc3a7  libcommonCrypto.dylib (600035) <72D94140-1281-3886-971B-37C810403C03> /usr/lib/system/libcommonCrypto.dylib
+       0x19c6cd000 -        0x19c6d6ca3  libunwind.dylib (2100.2) <B21A1015-83D4-31D8-BA41-88688962D9A6> /usr/lib/system/libunwind.dylib
+       0x19c6df000 -        0x19c6e9bef  libcopyfile.dylib (240.160.2.0.1) <58F425CF-7D4F-34FD-9620-706A2A7F8BDC> /usr/lib/system/libcopyfile.dylib
+       0x19c6ea000 -        0x19c6ed987  libcompiler_rt.dylib (103.3) <D60A9B54-A909-3FD5-93B9-3F38BE0A2BE8> /usr/lib/system/libcompiler_rt.dylib
+       0x19c6ee000 -        0x19c6f278b  libsystem_collections.dylib (1752.160.4) <BDA28F78-F479-3C22-B9C7-4ABCB6801592> /usr/lib/system/libsystem_collections.dylib
+       0x19c6f3000 -        0x19c6f64cf  libsystem_secinit.dylib (168.100.7) <C85AF062-AA9B-35BB-904C-C055B2C21602> /usr/lib/system/libsystem_secinit.dylib
+       0x19c6f7000 -        0x19c6f9bf7  libremovefile.dylib (85.100.6) <DA9C2B48-7A9C-32EA-888D-6C7AEB5250E6> /usr/lib/system/libremovefile.dylib
+       0x19c6fa000 -        0x19c6faf27  libkeymgr.dylib (31) <18EFA1CE-C535-3EAC-BC2C-7955593B7382> /usr/lib/system/libkeymgr.dylib
+       0x19c6fb000 -        0x19c703e37  libsystem_dnssd.dylib (2881.160.4) <2C4C3043-008E-3BD8-BC29-AB9AD235DBA9> /usr/lib/system/libsystem_dnssd.dylib
+       0x19c704000 -        0x19c70909b  libcache.dylib (95) <EA7C2E0B-52BF-3D45-9A33-38F54A535452> /usr/lib/system/libcache.dylib
+       0x19c70a000 -        0x19c70bce3  libSystem.B.dylib (1356) <4CC4CAD6-45A6-361E-9343-DE636A0B5C02> /usr/lib/libSystem.B.dylib
+       0x19c744000 -        0x19c74b2bb  libiconv.2.dylib (115.120.2) <2D429111-B58B-365E-8D8D-68DA82D20589> /usr/lib/libiconv.2.dylib
+       0x2906b3000 -        0x2906ba349  libRosetta.dylib (367.9) <F41D814B-FE1F-311A-A778-5F0699628188> /usr/lib/libRosetta.dylib
+       0x2922c6000 -        0x2922c9a4b  libsystem_darwindirectory.dylib (122) <6C03D78B-BFAB-3C7A-B713-50881791EE08> /usr/lib/system/libsystem_darwindirectory.dylib
+       0x2922ca000 -        0x2922d439b  libsystem_eligibility.dylib (319.160.17) <A279E124-8499-3FFC-A788-655070028F97> /usr/lib/system/libsystem_eligibility.dylib
+       0x2922d5000 -        0x2922dc88b  libsystem_sanitizers.dylib (26.1) <C92FAEE5-DAED-3340-96B3-0C42B005ADF9> /usr/lib/system/libsystem_sanitizers.dylib
+       0x2922dd000 -        0x2922ddbb7  libsystem_trial.dylib (474.2.18.2) <2FF186A6-F448-38CD-9A30-8B5B1AEFCA10> /usr/lib/system/libsystem_trial.dylib
