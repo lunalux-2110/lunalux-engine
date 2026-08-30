@@ -8,6 +8,7 @@ members = [
     "crates/lunalux-config",
     "crates/lunalux-stream",
     "crates/lunalux-nmos",
+    "crates/lunalux-nmos-node",
     "crates/lunalux-pcap",
     "tools/lunalux-bench",
     "tools/lunalux-probe",
@@ -32,6 +33,7 @@ lunalux-net = { path = "crates/lunalux-net" }
 lunalux-config = { path = "crates/lunalux-config" }
 lunalux-stream = { path = "crates/lunalux-stream" }
 lunalux-nmos = { path = "crates/lunalux-nmos" }
+lunalux-nmos-node = { path = "crates/lunalux-nmos-node" }
 lunalux-pcap = { path = "crates/lunalux-pcap" }
 
 # External deps are added here as task briefs justify them (see
