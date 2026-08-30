@@ -42,12 +42,14 @@
 //! whether that is a Run's measurement or a Watch's viewer (M4-16 —
 //! Watch used to be missed).
 
+pub mod advertise;
 pub mod app;
 pub mod arrival;
 pub mod catalog;
 pub mod clock;
 pub mod counters;
 pub mod demo;
+pub mod discovery;
 pub mod launcher;
 pub mod measure;
 pub mod node;

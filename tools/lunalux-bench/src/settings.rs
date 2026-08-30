@@ -97,6 +97,14 @@ fn settings_json(config: &Config) -> Value {
             "address": config.registry.address.clone().unwrap_or_default(),
             "port": config.registry.port,
         },
+        // What this machine looks like to everything else on the network
+        // (M6-03). The label is shown as the page's placeholder when it is
+        // empty, which is why the generated name is sent alongside it.
+        "node": {
+            "port": config.node.port,
+            "label": config.node.label,
+            "default_label": config.node_label(&node_address(config)),
+        },
         "send": range_json(&config.send.groups, Some(config.send.ttl)),
         "receive": range_json(&config.receive.groups, None),
         "streams": {
@@ -107,6 +115,21 @@ fn settings_json(config: &Config) -> Value {
             "results": config.bench.results.display().to_string(),
         },
     })
+}
+
+/// The address the generated node name carries: the configured media
+/// interface's, exactly as `crate::node::build` resolves it, and
+/// `localhost` when no interface has been chosen. Kept to one sentence
+/// here because the panel only needs it to show a placeholder — the node
+/// itself takes its name at startup and does not follow a later save
+/// (`interfaces/configuration.md`).
+fn node_address(config: &Config) -> String {
+    config
+        .interface(None)
+        .and_then(|name| lunalux_net::find_interface(&name).ok().flatten())
+        .and_then(|interface| interface.primary_ipv4())
+        .map(|address| address.to_string())
+        .unwrap_or_else(|| "localhost".to_string())
 }
 
 fn range_json(range: &MulticastRange, ttl: Option<u32>) -> Value {
@@ -149,6 +172,14 @@ pub fn parse(body: &Value, current: &Config) -> Result<Config, String> {
         }
         if let Some(port) = port_field(registry, "registry port")? {
             config.registry.port = port;
+        }
+    }
+    if let Some(node) = body.get("node") {
+        if let Some(port) = port_field(node, "node port")? {
+            config.node.port = port;
+        }
+        if let Some(label) = string_field(node, "label")? {
+            config.node.label = label;
         }
     }
     if let Some(send) = body.get("send") {

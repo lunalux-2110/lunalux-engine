@@ -151,6 +151,44 @@ fn the_registry_is_absent_until_something_names_one() {
     );
 }
 
+#[test]
+fn this_machines_node_is_a_setting_rather_than_a_constant() {
+    let (config, warnings) = Config::from_toml(
+        "[node]\n\
+         port = 7900\n\
+         label = \"Rack 3 sender\"\n",
+    )
+    .unwrap();
+    assert!(warnings.is_empty(), "{warnings:?}");
+    assert_eq!(config.node_port(None), 7900);
+    assert_eq!(config.node_port(Some(8000)), 8000, "a flag still wins");
+    assert_eq!(config.node_label("10.9.9.5"), "Rack 3 sender");
+}
+
+/// Two Macs on one bench must never both read "LunaLux" in a controller's
+/// list — that is the confusion M6 exists to remove — so the default name
+/// carries the address that tells them apart
+/// (`interfaces/configuration.md`).
+#[test]
+fn an_unnamed_node_is_lunalux_and_this_machines_address() {
+    let config = Config::default();
+    assert_eq!(config.node.port, DEFAULT_NODE_PORT);
+    assert!(config.node.label.is_empty());
+    assert_eq!(config.node_label("10.9.9.5"), "LunaLux (10.9.9.5)");
+    assert_eq!(
+        config.node_label("localhost"),
+        "LunaLux (localhost)",
+        "a machine with no interface chosen still gets a name of its own"
+    );
+}
+
+#[test]
+fn a_node_label_of_only_spaces_is_no_label_at_all() {
+    let mut config = Config::default();
+    config.node.label = "   ".into();
+    assert_eq!(config.node_label("10.9.9.5"), "LunaLux (10.9.9.5)");
+}
+
 /// The default group is a decision, not an accident, so it is pinned here:
 /// administratively scoped, mnemonic for ST 2110, and free of the `255`
 /// octet that reads as broadcast at a glance (the owner's call, 2026-08-25
@@ -229,6 +267,8 @@ fn a_configuration_survives_a_trip_through_the_file() {
         group_count: 2,
         port: 5006,
     };
+    config.node.port = 7999;
+    config.node.label = "Rack 3 sender".into();
     config.bench.port = 9000;
     config.bench.results = PathBuf::from("/tmp/lunalux results/with spaces");
 
@@ -245,6 +285,7 @@ fn the_written_file_explains_itself() {
         "[network]",
         "[device]",
         "[registry]",
+        "[node]",
         "[send]",
         "[receive]",
         "[bench]",

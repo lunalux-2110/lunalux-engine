@@ -12,6 +12,7 @@
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::sync::Arc;
 
 use clap::Parser;
 use lunalux_bench::app::App;
@@ -43,6 +44,10 @@ struct Cli {
     /// Port to serve the page on.
     #[arg(long)]
     port: Option<u16>,
+
+    /// Port to serve this machine's NMOS node on.
+    #[arg(long)]
+    node_port: Option<u16>,
 
     /// Where to write results.
     #[arg(long, value_name = "DIR")]
@@ -105,10 +110,7 @@ fn main() -> ExitCode {
     // is not a node. A port that is already taken is *not* fatal: the bench
     // is a measurement tool first, and refusing to start it because
     // something else holds 7811 would be the tail wagging the dog.
-    let node_addr = SocketAddr::new(
-        IpAddr::V4(Ipv4Addr::UNSPECIFIED),
-        lunalux_bench::node::DEFAULT_NODE_PORT,
-    );
+    let node_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), config.node.port);
     let node_serving = match lunalux_bench::node::serve(app.node(), node_addr) {
         Ok(()) => true,
         Err(message) => {
@@ -116,6 +118,29 @@ fn main() -> ExitCode {
             false
         }
     };
+
+    // Announcing it, so nobody has to type this machine's address either
+    // (M6-03). Held for the life of the process: dropping it withdraws the
+    // service. Not being able to advertise is not fatal — the node is
+    // still there for anything that knows where to look.
+    let advertisement = node_serving
+        .then(|| {
+            lunalux_bench::advertise::Advertisement::start(
+                app.node(),
+                &config.node_label(&host_of(&config)),
+            )
+            .map(Arc::new)
+            .map_err(|error| {
+                eprintln!(
+                    "lunalux-bench: this machine's node is not being advertised: {error} — {}",
+                    error.what_to_do()
+                );
+            })
+            .ok()
+        })
+        .flatten();
+    // …and looking for everyone else's.
+    app.spawn_discovery(advertisement.clone());
     // Every one of these means "this node's resources may come back with
     // different ids next time", which is exactly the sort of thing that is
     // invisible until a controller's routing mysteriously stops working.
@@ -142,10 +167,17 @@ fn main() -> ExitCode {
     }
     println!("  results   {}", config.bench.results.display());
     if node_serving {
-        println!(
-            "  nmos node port {} (this machine, as an IS-04 node)",
-            node_addr.port()
-        );
+        match &advertisement {
+            Some(advertisement) => println!(
+                "  nmos node port {} — advertised as \"{}\"",
+                node_addr.port(),
+                advertisement.advertised_name()
+            ),
+            None => println!(
+                "  nmos node port {} (this machine, as an IS-04 node)",
+                node_addr.port()
+            ),
+        }
     } else {
         println!("  nmos node not serving — see the message above");
     }
@@ -177,8 +209,22 @@ fn apply_flags(mut config: Config, cli: &Cli) -> Config {
     config.device.port = port;
     config.network.interface = config.interface(cli.iface.as_deref());
     config.bench.port = config.bench_port(cli.port);
+    config.node.port = config.node_port(cli.node_port);
     config.bench.results = config.results_dir(cli.results.as_deref());
     config
+}
+
+/// The address this machine's node advertises itself at, which is also
+/// what its generated name carries. The same answer `node::build` reaches
+/// for the node's own `href`, asked for here because the name is settled
+/// before the node exists.
+fn host_of(config: &Config) -> String {
+    config
+        .interface(None)
+        .and_then(|name| lunalux_net::find_interface(&name).ok().flatten())
+        .and_then(|interface| interface.primary_ipv4())
+        .map(|address| address.to_string())
+        .unwrap_or_else(|| "localhost".to_string())
 }
 
 #[cfg(test)]
@@ -192,6 +238,7 @@ mod tests {
             device_port: None,
             iface: None,
             port: None,
+            node_port: None,
             results: None,
             check: false,
             print_settings: false,

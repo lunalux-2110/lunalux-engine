@@ -29,9 +29,11 @@ use lunalux_net::find_interface;
 use lunalux_nmos::{Destination, NmosClient, Receiver, StreamSource, TcpTransport};
 use lunalux_nmos_node::Node;
 
+use crate::advertise::Advertisement;
 use crate::arrival;
 use crate::catalog;
 use crate::demo::{self, DemoHandle, DemoRequest, DemoState};
+use crate::discovery::{Directory, NodeDirectory};
 use crate::launcher::{ProcessLauncher, SystemProcessLauncher};
 use crate::receiving::Receiving;
 use crate::results::ResultsStore;
@@ -135,6 +137,12 @@ pub struct App {
     /// would be a different node to everything watching — see
     /// [`App::save_settings`], which says so to the operator instead.
     node: Arc<Node>,
+    /// The NMOS nodes discovered on this network, once something has
+    /// asked for them. `None` until [`App::spawn_discovery`] is called —
+    /// which only the binary does, so a test that builds an `App` does not
+    /// start browsing the developer's network (the same reason
+    /// [`App::spawn_status_poller`] is separate from construction).
+    discovery: Mutex<Option<NodeDirectory>>,
 }
 
 /// Whether `requested` actually asks to change `setting` from what
@@ -246,10 +254,11 @@ impl App {
         let node = crate::node::build(
             &settings.config,
             &config_path,
-            crate::node::DEFAULT_NODE_PORT,
+            settings.config.node_port(None),
         );
         Arc::new(Self {
             node,
+            discovery: Mutex::new(None),
             settings: Mutex::new(settings),
             config_path,
             status: Mutex::new(status),
@@ -285,6 +294,24 @@ impl App {
     /// for anything that has a sender to advertise.
     pub fn node(&self) -> Arc<Node> {
         Arc::clone(&self.node)
+    }
+
+    /// Starts looking for other NMOS nodes on this network, marking
+    /// `advertisement`'s own node as this machine when there is one.
+    ///
+    /// Separate from construction on purpose: browsing is a thing the
+    /// running tool does, not a thing every `App` in a test does.
+    pub fn spawn_discovery(self: &Arc<Self>, advertisement: Option<Arc<Advertisement>>) {
+        *self.discovery.lock().unwrap() = Some(NodeDirectory::start(advertisement));
+    }
+
+    /// The NMOS nodes on this network, as the page shows them. Empty and
+    /// unsupported-looking until [`App::spawn_discovery`] has been called.
+    pub fn discovered(&self) -> Directory {
+        match self.discovery.lock().unwrap().as_ref() {
+            Some(directory) => directory.directory(),
+            None => Directory::default(),
+        }
     }
 
     /// The file the Settings panel reads from and writes to.
