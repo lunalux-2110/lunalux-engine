@@ -22,7 +22,7 @@ use clap::{Args, Parser, Subcommand, ValueEnum};
 use lunalux_config::Config;
 use lunalux_net::InterfaceSelector;
 use lunalux_sdp::model::Rational;
-use lunalux_stream::{Engine, SenderConfig, SenderStatsSnapshot};
+use lunalux_stream::{Engine, SenderConfig, SenderStatsSnapshot, TxPacerSnapshot};
 use lunalux_timebase::{SystemTimeBase, TimeBase};
 use st2110_core::format::{Colorimetry, VideoFormat};
 use st2110_core::pgroup::PixelGroup;
@@ -317,6 +317,7 @@ fn run_send(
                 now.duration_since(start),
                 sender.name(),
                 &sender.stats(),
+                &sender.pacer(),
             );
             last_print = now;
         }
@@ -347,12 +348,26 @@ fn hostname() -> String {
     String::from_utf8_lossy(&buf[..len]).into_owned()
 }
 
-fn print_stats(json: bool, elapsed: Duration, name: &str, stats: &SenderStatsSnapshot) {
+/// One stats line. `pacer` is reported alongside the stream counters
+/// because P-01 made the sender's *cost* part of what a run has to show:
+/// `tx_send_calls` is what proves the datagrams are leaving in batches
+/// rather than one syscall at a time, and it is a fact about this machine
+/// rather than about the stream — hence a separate argument, not a field
+/// of the snapshot.
+fn print_stats(
+    json: bool,
+    elapsed: Duration,
+    name: &str,
+    stats: &SenderStatsSnapshot,
+    pacer: &TxPacerSnapshot,
+) {
+    let per_syscall = pacer.datagrams_per_syscall(&stats.tx).unwrap_or(0.0);
     if json {
         println!(
             "{{\"elapsed_s\":{:.3},\"name\":\"{name}\",\"frames_sent\":{},\"frames_dropped\":{},\
              \"slots_skipped\":{},\"packets_queued\":{},\"payload_bytes\":{},\"tx_packets\":{},\
-             \"tx_drops\":{},\"tx_packets_late\":{},\"rtcp_reports\":{},\"rtcp_dropped\":{},\
+             \"tx_drops\":{},\"tx_packets_late\":{},\"tx_send_calls\":{},\
+             \"tx_datagrams_per_syscall\":{:.2},\"rtcp_reports\":{},\"rtcp_dropped\":{},\
              \"unexplained_drops\":{}}}",
             elapsed.as_secs_f64(),
             stats.frames_sent,
@@ -363,6 +378,8 @@ fn print_stats(json: bool, elapsed: Duration, name: &str, stats: &SenderStatsSna
             stats.tx.packets,
             stats.tx.drops(),
             stats.tx.packets_late,
+            pacer.send_calls,
+            per_syscall,
             stats.rtcp_reports,
             stats.rtcp_dropped,
             stats.has_unexplained_drops(),
@@ -370,7 +387,8 @@ fn print_stats(json: bool, elapsed: Duration, name: &str, stats: &SenderStatsSna
     } else {
         println!(
             "[{:>8.2}s] {name}: frames {} sent / {} dropped / {} skipped | packets {} queued, \
-             {} bytes | tx {} sent, {} late, {} drops | rtcp {} sent, {} dropped{}",
+             {} bytes | tx {} sent, {} late, {} drops, {:.1}/syscall | rtcp {} sent, \
+             {} dropped{}",
             elapsed.as_secs_f64(),
             stats.frames_sent,
             stats.frames_dropped(),
@@ -380,6 +398,7 @@ fn print_stats(json: bool, elapsed: Duration, name: &str, stats: &SenderStatsSna
             stats.tx.packets,
             stats.tx.packets_late,
             stats.tx.drops(),
+            per_syscall,
             stats.rtcp_reports,
             stats.rtcp_dropped,
             if stats.has_unexplained_drops() {

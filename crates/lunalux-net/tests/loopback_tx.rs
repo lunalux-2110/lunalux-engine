@@ -189,6 +189,51 @@ fn sends_every_packet_in_order_with_zero_drops() {
     assert_eq!(rx_stats.drops(), 0, "{rx_stats:?}");
 }
 
+/// A burst leaves in batches, not one syscall per datagram (P-01).
+///
+/// The point of the whole exercise, asserted as a ratio rather than an
+/// exact count: how a burst's packets divide across batches depends on
+/// how many happened to be due together, which is a scheduling fact. What
+/// must not happen is one syscall per packet, and that is what regresses
+/// silently — on loopback the old path kept up, so only a real NIC ever
+/// complained.
+#[test]
+fn a_burst_of_packets_leaves_in_batches() {
+    const COUNT: u32 = 2_000;
+    const BURST_NS: u64 = 1_000_000;
+
+    let config = TxConfig::new(4096).with_burst_period_ns(BURST_NS);
+    let (rx, mut tx) = loopback_pair(4096, &config);
+
+    // Everything due at once, so the pacer has a full burst to emit
+    // rather than a trickle: this measures batching, not pacing.
+    let depart = SystemTimeBase::new().now();
+    for index in 0..COUNT {
+        send_at(&mut tx, index, depart, DATAGRAM_BYTES);
+    }
+
+    let sent = wait_for_accounted(&tx, COUNT as u64);
+    let pacer = tx.pacer_snapshot();
+    assert_eq!(sent.packets, COUNT as u64, "{sent:?}");
+
+    let per_syscall = pacer
+        .datagrams_per_syscall(&sent)
+        .expect("the thread made at least one send syscall");
+    if tx.send_path() == SendPath::SendmsgX {
+        assert!(
+            per_syscall >= 8.0,
+            "batching is not happening: {per_syscall:.1} datagrams per \
+             syscall ({pacer:?}, {sent:?})"
+        );
+    } else {
+        // The portable path is one syscall per datagram by construction;
+        // there is nothing to assert but that the counter is honest.
+        assert!(per_syscall <= 1.0, "{pacer:?} {sent:?}");
+    }
+
+    let _ = rx.shutdown();
+}
+
 /// The sender reports the syscall it is actually using, and the pacing
 /// parameters actually in force — never the request.
 #[test]
@@ -196,7 +241,18 @@ fn the_send_path_and_pacing_in_force_are_reported() {
     let config = TxConfig::new(64).with_burst_period_ns(250_000);
     let (_rx, tx) = loopback_pair(64, &config);
 
-    assert_eq!(tx.send_path(), SendPath::SocketSend);
+    // The batched path must be the one in force on Darwin. This is the
+    // regression guard M4-10's `RecvBatch` keeps on the receive side, for
+    // the same reason: dropping back to one syscall per datagram still
+    // passes every throughput test on an idle machine, and only the
+    // hardware bench notices (P-01 measured 91% of packets late without
+    // it, out of a real NIC).
+    let expected = if cfg!(target_os = "macos") {
+        SendPath::SendmsgX
+    } else {
+        SendPath::SocketSend
+    };
+    assert_eq!(tx.send_path(), expected);
     assert!(!tx.send_path().describe().is_empty());
     assert_eq!(tx.late_threshold_ns(), 250_000, "defaults to one burst");
 

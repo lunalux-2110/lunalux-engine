@@ -578,6 +578,39 @@ mod darwin_batch {
         msg_datalen: usize,
     }
 
+    impl MsghdrX {
+        /// A message that names nothing, carries no control data and
+        /// points at no buffer yet: what a send batch's slots start as
+        /// before [`Batch::set_buffer`] fills them.
+        pub(super) fn empty() -> Self {
+            Self {
+                msg_name: std::ptr::null_mut(),
+                msg_namelen: 0,
+                msg_iov: std::ptr::null_mut(),
+                msg_iovlen: 0,
+                msg_control: std::ptr::null_mut(),
+                msg_controllen: 0,
+                msg_flags: 0,
+                msg_datalen: 0,
+            }
+        }
+
+        /// Point this message at `count` iovecs starting at `iov`.
+        ///
+        /// The pointer must outlive every syscall this message is passed
+        /// to; both batch types satisfy that by keeping their iovecs in a
+        /// box the message lives beside.
+        pub(super) fn set_iov(&mut self, iov: *mut libc::iovec, count: libc::c_int) {
+            self.msg_iov = iov;
+            self.msg_iovlen = count;
+        }
+
+        /// Clear (or set) the byte count the kernel writes back.
+        pub(super) fn set_datalen(&mut self, bytes: usize) {
+            self.msg_datalen = bytes;
+        }
+    }
+
     extern "C" {
         /// `recvmsg_x(2)` — receive `cnt` datagrams into `msgp`, returning
         /// how many arrived. Datagram sockets only.
@@ -767,6 +800,360 @@ mod darwin_batch {
             // path — see this module's docs on API stability.
             assert_eq!(std::mem::size_of::<MsghdrX>(), 56);
             assert_eq!(std::mem::align_of::<MsghdrX>(), 8);
+        }
+    }
+}
+
+// =====================================================================
+// Batched send
+// =====================================================================
+
+/// Datagrams one [`SendBatch`] offers the kernel per syscall.
+///
+/// The same 64 as [`RECV_BATCH`], and for the symmetric reason: a 1 ms
+/// burst at 1080p60 is ~259 packets, so this turns one burst's worth of
+/// `send` calls into five `sendmsg_x` calls rather than 259. Larger
+/// batches buy less and less — the syscall's fixed cost is amortised
+/// away by 64 — while costing a longer stretch of the burst in which the
+/// TX thread holds pool buffers it has not yet handed over.
+pub(crate) const SEND_BATCH: usize = 64;
+
+/// Preallocated scratch for sending many datagrams per syscall.
+///
+/// The mirror of [`RecvBatch`], with the same three-call shape and the
+/// same promise: one of these lives on the TX thread for its whole life
+/// and nothing here allocates after [`SendBatch::new`].
+///
+/// 1. [`SendBatch::set_buffer`] for each slot that has a datagram,
+/// 2. [`SendBatch::send`] once,
+/// 3. read how many the kernel took from its return value.
+///
+/// On Darwin step 2 is a single `sendmsg_x`; everywhere else it is a loop
+/// of `send` that stops at the first refusal, so callers see identical
+/// behaviour and only the syscall count changes.
+pub(crate) struct SendBatch {
+    #[cfg(not(target_os = "macos"))]
+    iovs: Box<[libc::iovec]>,
+
+    #[cfg(target_os = "macos")]
+    inner: darwin_send_batch::Batch,
+}
+
+impl SendBatch {
+    /// Scratch for up to `capacity` datagrams, allocated once on the TX
+    /// thread before the pacing loop starts.
+    pub(crate) fn new(capacity: usize) -> Self {
+        #[cfg(target_os = "macos")]
+        {
+            Self {
+                inner: darwin_send_batch::Batch::new(capacity),
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            Self {
+                iovs: (0..capacity)
+                    .map(|_| libc::iovec {
+                        iov_base: std::ptr::null_mut(),
+                        iov_len: 0,
+                    })
+                    .collect::<Vec<_>>()
+                    .into_boxed_slice(),
+            }
+        }
+    }
+
+    /// Point slot `index` at the datagram `buf`.
+    ///
+    /// `buf` must stay alive and unmodified until the [`SendBatch::send`]
+    /// that follows has returned — the TX thread holds the pool buffers
+    /// for exactly that long.
+    pub(crate) fn set_buffer(&mut self, index: usize, buf: &[u8]) {
+        #[cfg(target_os = "macos")]
+        {
+            self.inner.set_buffer(index, buf);
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            self.iovs[index] = libc::iovec {
+                // Cast away const: the kernel only reads through this
+                // pointer on a send, and `iovec` has no const spelling.
+                iov_base: buf.as_ptr() as *mut libc::c_void,
+                iov_len: buf.len(),
+            };
+        }
+    }
+
+    /// Offer the first `count` slots to the kernel on the connected
+    /// socket `fd`.
+    ///
+    /// Returns **how many datagrams the kernel took**, which may be fewer
+    /// than `count`: a full send buffer or interface queue stops the batch
+    /// where it is. A short return is not an error and carries no errno —
+    /// see [`crate::tx`] for what the sender does with the remainder.
+    /// `Err` means the kernel took none, and the error is the one the
+    /// first datagram earned.
+    pub(crate) fn send(&mut self, fd: RawFd, count: usize) -> io::Result<usize> {
+        if count == 0 {
+            return Ok(0);
+        }
+        #[cfg(target_os = "macos")]
+        {
+            self.inner.send(fd, count)
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            for index in 0..count {
+                // SAFETY: `set_buffer` filled this slot with a pointer to
+                // a live buffer of `iov_len` bytes, which the caller holds
+                // for the duration of this call.
+                let buf = unsafe {
+                    std::slice::from_raw_parts(
+                        self.iovs[index].iov_base as *const u8,
+                        self.iovs[index].iov_len,
+                    )
+                };
+                match send_one(fd, buf) {
+                    Ok(_) => {}
+                    // Anything after the first datagram makes this a short
+                    // batch, which is how the caller hears "the kernel
+                    // stopped here" on both paths.
+                    Err(_) if index > 0 => return Ok(index),
+                    Err(e) => return Err(e),
+                }
+            }
+            Ok(count)
+        }
+    }
+
+    /// Whether datagrams are still leaving in batches, or the platform
+    /// fell back to one syscall each.
+    ///
+    /// Deliberately a runtime answer, exactly as [`RecvBatch::is_batched`]
+    /// is: what is *in force* is what a throughput number has to be read
+    /// against.
+    pub(crate) fn is_batched() -> bool {
+        #[cfg(target_os = "macos")]
+        {
+            darwin_send_batch::Batch::is_batched()
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            false
+        }
+    }
+}
+
+/// One `send(2)` on a connected socket. The always-available path, and
+/// what the fallback is made of.
+fn send_one(fd: RawFd, buf: &[u8]) -> io::Result<usize> {
+    // SAFETY: `buf` is a live slice of `buf.len()` bytes for the duration
+    // of the call; `send` only reads from it.
+    let n = unsafe {
+        libc::send(
+            fd,
+            buf.as_ptr() as *const libc::c_void,
+            buf.len(),
+            SEND_FLAGS,
+        )
+    };
+    if n < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(n as usize)
+}
+
+/// Flags every send in this crate uses.
+///
+/// `MSG_DONTWAIT` is not among them: the TX socket is opened
+/// `O_NONBLOCK` (see [`crate::TxSocket::open`]), which is the property the
+/// pacer actually depends on, and Darwin's `sendmsg_x` does not take
+/// per-call flags the way `send` does.
+const SEND_FLAGS: libc::c_int = 0;
+
+#[cfg(test)]
+mod send_batch_tests {
+    use super::*;
+
+    /// The fast path must be the one compiled in on Darwin — the same
+    /// regression guard `batch_tests` keeps for the receive side, and for
+    /// the same reason: dropping back to one syscall per datagram is
+    /// invisible on an idle machine and obvious only on the bench.
+    #[test]
+    fn the_platform_send_batch_path_is_the_one_in_use() {
+        assert_eq!(
+            SendBatch::is_batched(),
+            cfg!(target_os = "macos"),
+            "the platform's send batch path is not the one in use"
+        );
+    }
+
+    /// Scratch for a burst is allocated once, up front — the hot-path rule.
+    #[test]
+    fn a_send_batch_can_be_built_and_pointed_at_buffers() {
+        let mut batch = SendBatch::new(SEND_BATCH);
+        let buf = [0u8; 1500];
+        batch.set_buffer(0, &buf);
+        assert_eq!(
+            batch.send(-1, 0).unwrap(),
+            0,
+            "a zero-count batch is a no-op"
+        );
+    }
+}
+
+/// Darwin's batched send: `sendmsg_x(2)`.
+///
+/// # Why a semi-private syscall
+///
+/// The transmit half of the argument [`darwin_batch`] makes for
+/// `recvmsg_x`: macOS has no `sendmmsg`, `sendmsg_x` is its equivalent,
+/// declared in `<sys/socket.h>` and outside POSIX, and the same
+/// well-known networking stacks lean on it. P-01 measured why it is worth
+/// the risk on this side too — one 1080p60 flow out of a real NIC put
+/// **98% of the TX thread's samples inside `__sendto`**, at ~290k
+/// syscalls a second, and 91% of its packets left late.
+///
+/// # The risk, contained the same way
+///
+/// It is not a stable, documented API. The portable `send` loop in
+/// [`SendBatch`] is a complete implementation of the same behaviour, and
+/// [`Batch::send`] falls back to it permanently the first time
+/// `sendmsg_x` fails in a way that suggests it is not there
+/// (`ENOSYS`/`EINVAL`/`EOPNOTSUPP`), so a future macOS that withdraws it
+/// costs throughput rather than correctness.
+///
+/// # The behavioural difference that matters
+///
+/// `sendmsg_x` reports **how many messages it took**, not why it stopped.
+/// A short batch therefore carries no errno, and the sender cannot
+/// distinguish "the send buffer filled" from an error on the next
+/// datagram. It counts the remainder as blocked, which is what a short
+/// batch means in practice — see [`crate::TxStatsSnapshot::drops_send_blocked`].
+#[cfg(target_os = "macos")]
+mod darwin_send_batch {
+    use std::io;
+    use std::os::fd::RawFd;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use super::darwin_batch::MsghdrX;
+
+    extern "C" {
+        /// `sendmsg_x(2)` — send `cnt` datagrams from `msgp`, returning how
+        /// many were taken. Datagram sockets only; `msg_name` may be null
+        /// on a connected socket, which is the only shape this crate uses.
+        fn sendmsg_x(
+            s: libc::c_int,
+            msgp: *const MsghdrX,
+            cnt: libc::c_uint,
+            flags: libc::c_int,
+        ) -> isize;
+    }
+
+    /// Set once `sendmsg_x` has proved absent, so the fallback costs one
+    /// relaxed load per batch rather than a failing syscall per batch.
+    static UNAVAILABLE: AtomicBool = AtomicBool::new(false);
+
+    pub(super) struct Batch {
+        msgs: Box<[MsghdrX]>,
+        /// One per slot. Boxed so the pointers `msgs` holds into it stay
+        /// valid when the `Batch` itself moves.
+        iovs: Box<[libc::iovec]>,
+    }
+
+    impl Batch {
+        pub(super) fn new(capacity: usize) -> Self {
+            let mut batch = Self {
+                msgs: vec![MsghdrX::empty(); capacity].into_boxed_slice(),
+                iovs: vec![
+                    libc::iovec {
+                        iov_base: std::ptr::null_mut(),
+                        iov_len: 0,
+                    };
+                    capacity
+                ]
+                .into_boxed_slice(),
+            };
+            // Wire each message to its own iovec. Done after boxing:
+            // these are pointers into a heap allocation, which does not
+            // move when `batch` is returned by value.
+            for index in 0..capacity {
+                batch.msgs[index].set_iov(&mut batch.iovs[index], 1);
+            }
+            batch
+        }
+
+        pub(super) fn set_buffer(&mut self, index: usize, buf: &[u8]) {
+            self.iovs[index] = libc::iovec {
+                // Cast away const: the kernel only reads through this
+                // pointer on a send.
+                iov_base: buf.as_ptr() as *mut libc::c_void,
+                iov_len: buf.len(),
+            };
+        }
+
+        pub(super) fn send(&mut self, fd: RawFd, count: usize) -> io::Result<usize> {
+            if UNAVAILABLE.load(Ordering::Relaxed) {
+                return self.send_one_at_a_time(fd, count);
+            }
+
+            // The kernel writes `msg_datalen` back with what it sent;
+            // clear it so a short batch cannot be read as the previous
+            // batch's leftovers.
+            for msg in self.msgs[..count].iter_mut() {
+                msg.set_datalen(0);
+            }
+
+            // SAFETY: `msgs[..count]` are fully initialized `msghdr_x`
+            // values with a null name and no control data, whose
+            // `msg_iov` points at this struct's own boxed iovec array.
+            // Slot `i`'s iovec was pointed at a live caller buffer of
+            // `iov_len` bytes by `set_buffer`, and the caller holds those
+            // buffers across this call. The kernel only reads them.
+            let n = unsafe { sendmsg_x(fd, self.msgs.as_ptr(), count as libc::c_uint, 0) };
+            if n >= 0 {
+                return Ok(n as usize);
+            }
+
+            let err = io::Error::last_os_error();
+            // As on the receive side: these three mean "this kernel does
+            // not have the call", not "no room right now".
+            let missing = matches!(
+                err.raw_os_error(),
+                Some(libc::ENOSYS) | Some(libc::EINVAL) | Some(libc::EOPNOTSUPP)
+            );
+            if missing {
+                UNAVAILABLE.store(true, Ordering::Relaxed);
+                return self.send_one_at_a_time(fd, count);
+            }
+            Err(err)
+        }
+
+        /// The always-available path: one `send` per datagram, stopping at
+        /// the first refusal. Used when `sendmsg_x` is not there.
+        fn send_one_at_a_time(&mut self, fd: RawFd, count: usize) -> io::Result<usize> {
+            for index in 0..count {
+                // SAFETY: as in `send` — slot `index`'s iovec points at a
+                // live caller buffer of `iov_len` bytes.
+                let buf = unsafe {
+                    std::slice::from_raw_parts(
+                        self.iovs[index].iov_base as *const u8,
+                        self.iovs[index].iov_len,
+                    )
+                };
+                match super::send_one(fd, buf) {
+                    Ok(_) => {}
+                    Err(_) if index > 0 => return Ok(index),
+                    Err(e) => return Err(e),
+                }
+            }
+            Ok(count)
+        }
+
+        /// Whether `sendmsg_x` is still in use, or the fallback has taken
+        /// over for the life of the process.
+        pub(super) fn is_batched() -> bool {
+            !UNAVAILABLE.load(Ordering::Relaxed)
         }
     }
 }

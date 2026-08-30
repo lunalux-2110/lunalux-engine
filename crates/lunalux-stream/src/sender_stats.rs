@@ -313,6 +313,7 @@ struct PacerMirror {
     boundary_error_ns_max: AtomicU64,
     emit_ns_total: AtomicU64,
     emit_ns_max: AtomicU64,
+    send_calls: AtomicU64,
 }
 
 impl PacerMirror {
@@ -334,6 +335,7 @@ impl PacerMirror {
             .store(s.boundary_error_ns_max, Ordering::Relaxed);
         self.emit_ns_total.store(s.emit_ns_total, Ordering::Relaxed);
         self.emit_ns_max.store(s.emit_ns_max, Ordering::Relaxed);
+        self.send_calls.store(s.send_calls, Ordering::Relaxed);
     }
 
     fn load(&self) -> TxPacerSnapshot {
@@ -348,6 +350,7 @@ impl PacerMirror {
             boundary_error_ns_max: self.boundary_error_ns_max.load(Ordering::Relaxed),
             emit_ns_total: self.emit_ns_total.load(Ordering::Relaxed),
             emit_ns_max: self.emit_ns_max.load(Ordering::Relaxed),
+            send_calls: self.send_calls.load(Ordering::Relaxed),
         }
     }
 }
@@ -421,6 +424,7 @@ mod tests {
             boundary_error_ns_max: 2_375,
             emit_ns_total: 26_000_000_000,
             emit_ns_max: 904_000,
+            send_calls: 210_000,
         };
         stats.set_pacer(pacer);
         assert_eq!(stats.pacer(), pacer);
