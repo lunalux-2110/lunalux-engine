@@ -252,6 +252,26 @@ impl<T: HttpTransport> NmosClient<T> {
             })
     }
 
+    /// What the node calls itself — IS-04's `self` resource, `label`
+    /// first and its longer `description` when there is no label.
+    ///
+    /// This is the name to put in a controller's list. The alternative is
+    /// the name mDNS advertises it under, which for the bench converter is
+    /// `bmd_nmos_10-0-0-2` where its own answer is
+    /// `2110 IP Video Converter 3x3G` — one of those is a name an operator
+    /// picks a box out by and the other is an address with punctuation.
+    pub fn node_label(&self) -> Result<String, NmosError> {
+        let path = format!("{}/self", self.node_api);
+        let value = self.get_json(&path)?;
+        for field in ["label", "description"] {
+            let name = text(&value, field);
+            if !name.trim().is_empty() {
+                return Ok(name);
+            }
+        }
+        Ok(self.endpoint())
+    }
+
     /// Every device the node lists, with the APIs each says it serves.
     ///
     /// A node is not a device: the bench converter is one node with three

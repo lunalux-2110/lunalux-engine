@@ -32,6 +32,7 @@ use lunalux_nmos_node::Node;
 use crate::advertise::Advertisement;
 use crate::arrival;
 use crate::catalog;
+use crate::connections::{Connections, Routing};
 use crate::demo::{self, DemoHandle, DemoRequest, DemoState};
 use crate::discovery::{Directory, NodeDirectory};
 use crate::launcher::{ProcessLauncher, SystemProcessLauncher};
@@ -142,7 +143,11 @@ pub struct App {
     /// which only the binary does, so a test that builds an `App` does not
     /// start browsing the developer's network (the same reason
     /// [`App::spawn_status_poller`] is separate from construction).
-    discovery: Mutex<Option<NodeDirectory>>,
+    discovery: Mutex<Option<Arc<NodeDirectory>>>,
+    /// The controller's view of what is routed where, and the two actions
+    /// that change it (M6-05). Starts with discovery, since a controller
+    /// with nothing to control is not worth a thread.
+    connections: Mutex<Option<Arc<Connections>>>,
 }
 
 /// Whether `requested` actually asks to change `setting` from what
@@ -259,6 +264,7 @@ impl App {
         Arc::new(Self {
             node,
             discovery: Mutex::new(None),
+            connections: Mutex::new(None),
             settings: Mutex::new(settings),
             config_path,
             status: Mutex::new(status),
@@ -302,7 +308,10 @@ impl App {
     /// Separate from construction on purpose: browsing is a thing the
     /// running tool does, not a thing every `App` in a test does.
     pub fn spawn_discovery(self: &Arc<Self>, advertisement: Option<Arc<Advertisement>>) {
-        *self.discovery.lock().unwrap() = Some(NodeDirectory::start(advertisement));
+        let directory = Arc::new(NodeDirectory::start(advertisement));
+        *self.connections.lock().unwrap() =
+            Some(Arc::new(Connections::start(Arc::clone(&directory))));
+        *self.discovery.lock().unwrap() = Some(directory);
     }
 
     /// The NMOS nodes on this network, as the page shows them. Empty and
@@ -312,6 +321,50 @@ impl App {
             Some(directory) => directory.directory(),
             None => Directory::default(),
         }
+    }
+
+    /// What is routed where, as the Connections panel shows it. Empty
+    /// until [`App::spawn_discovery`] has been called.
+    pub fn routing(&self) -> Routing {
+        match self.connections.lock().unwrap().as_ref() {
+            Some(connections) => connections.routing(),
+            None => Routing::default(),
+        }
+    }
+
+    /// Points a receiver on one node at a sender on another — the whole
+    /// point of the controller, and the one operation in LunaLux where
+    /// neither end was typed by anybody.
+    pub fn patch_connection(
+        &self,
+        from_node: &str,
+        sender_id: &str,
+        to_node: &str,
+        receiver_id: &str,
+    ) -> Result<String, String> {
+        self.connections()?
+            .patch(from_node, sender_id, to_node, receiver_id)
+    }
+
+    /// Switches a receiver off, from the Connections panel.
+    pub fn unpatch_connection(&self, node: &str, receiver_id: &str) -> Result<String, String> {
+        self.connections()?.unpatch(node, receiver_id)
+    }
+
+    /// The controller, or a sentence saying why there is not one. Not
+    /// having looked for devices yet is a state a page can reach by being
+    /// quick, so it gets an answer rather than a panic.
+    fn connections(&self) -> Result<Arc<Connections>, String> {
+        self.connections
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(Arc::clone)
+            .ok_or_else(|| {
+                "LunaLux is not looking for devices on this network, so there is nothing to \
+                 route yet."
+                    .to_string()
+            })
     }
 
     /// The file the Settings panel reads from and writes to.

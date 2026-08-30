@@ -16,6 +16,7 @@ use tiny_http::{Header, Request, Response, Server};
 
 use crate::app::App;
 use crate::catalog::{self, Requirement};
+use crate::connections::Routing;
 use crate::demo::{DemoRequest, DemoState, PatternRequest};
 use crate::discovery::Directory;
 use crate::results::ResultsStore;
@@ -112,6 +113,11 @@ fn handle(app: &Arc<App>, mut request: Request) {
             app.stop_demo();
             Ok(json!({ "ok": true }))
         }
+        // The controller (M6-05). Read from a view a worker keeps up to
+        // date, so a browser request never waits on a device.
+        "/api/connections" => Ok(connections_json(&app.routing())),
+        "/api/connections/patch" => patch_connection(app, &body),
+        "/api/connections/unpatch" => unpatch_connection(app, &body),
         "/api/history" => Ok(history_json(app, &query)),
         "/api/history/detail" => Ok(history_detail_json(app, &query)),
         "/api/history/snapshot" => return respond_snapshot(request, app, &query),
@@ -507,6 +513,86 @@ fn status_json(status: &BenchStatus, discovered: &Directory) -> Value {
             })).collect::<Vec<_>>(),
         },
     })
+}
+
+/// What is routed where, for the Connections panel.
+///
+/// Nested the way the panel reads it — node, then device, then the things
+/// on it — because that is how the devices themselves are organised and
+/// flattening it would lose which box a name like `SDI 1` belongs to.
+/// Three boxes on one bench all have an `SDI 1`.
+fn connections_json(routing: &Routing) -> Value {
+    json!({
+        "supported": routing.supported,
+        "message": routing.message,
+        "nodes": routing.nodes.iter().map(|node| json!({
+            "key": node.key,
+            "label": node.label,
+            "endpoint": node.endpoint,
+            "is_self": node.is_self,
+            "reachable": node.reachable,
+            "can_be_routed": node.can_be_routed,
+            "note": node.note,
+            "detail": node.detail,
+            "devices": node.devices.iter().map(|device| json!({
+                "id": device.id,
+                "name": device.name,
+                "sources": device.sources.iter().map(|source| json!({
+                    "id": source.id,
+                    "name": source.name,
+                    "essence": source.essence,
+                    "format": source.format,
+                    "destination": source.destination,
+                    "note": source.note,
+                })).collect::<Vec<_>>(),
+                "destinations": device.destinations.iter().map(|destination| json!({
+                    "id": destination.id,
+                    "name": destination.name,
+                    "essence": destination.essence,
+                    "receiving": destination.receiving,
+                    "listening_to": destination.listening_to,
+                    "source": destination.source,
+                    "note": destination.note,
+                })).collect::<Vec<_>>(),
+            })).collect::<Vec<_>>(),
+        })).collect::<Vec<_>>(),
+    })
+}
+
+/// Patches one node's receiver onto another node's sender. Every field is
+/// an id the page read out of `/api/connections`; nothing here is typed.
+fn patch_connection(app: &Arc<App>, body: &str) -> Result<Value, String> {
+    let body: Value = serde_json::from_str(body)
+        .map_err(|_| "The Connections panel sent something unreadable.".to_string())?;
+    let field = |name: &str, missing: &str| -> Result<String, String> {
+        body.get(name)
+            .and_then(Value::as_str)
+            .filter(|value| !value.trim().is_empty())
+            .map(str::to_string)
+            .ok_or_else(|| missing.to_string())
+    };
+    let from_node = field("from_node", "Pick something to send.")?;
+    let sender = field("sender", "Pick something to send.")?;
+    let to_node = field("to_node", "Pick where to send it.")?;
+    let receiver = field("receiver", "Pick where to send it.")?;
+    let message = app.patch_connection(&from_node, &sender, &to_node, &receiver)?;
+    Ok(json!({ "ok": true, "message": message }))
+}
+
+/// Switches a receiver off.
+fn unpatch_connection(app: &Arc<App>, body: &str) -> Result<Value, String> {
+    let body: Value = serde_json::from_str(body)
+        .map_err(|_| "The Connections panel sent something unreadable.".to_string())?;
+    let node = body
+        .get("node")
+        .and_then(Value::as_str)
+        .ok_or("No device was named.")?;
+    let receiver = body
+        .get("receiver")
+        .and_then(Value::as_str)
+        .ok_or("No input was named.")?;
+    let message = app.unpatch_connection(node, receiver)?;
+    Ok(json!({ "ok": true, "message": message }))
 }
 
 fn catalog_json() -> Value {
