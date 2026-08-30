@@ -343,12 +343,13 @@ fn run(context: &DemoContext, request: &DemoRequest, handle: &Arc<DemoHandle>) {
         };
     handle.log("Started lunalux-pattern — sending continuously.".to_string());
 
-    if !wait_for_arrival(context, handle, destination, process.as_mut()) {
-        process.kill();
-        return;
-    }
-
-    let sdp_text = match std::fs::read_to_string(&sdp_path) {
+    // The SDP is published before anything can go wrong with *receiving*,
+    // because the case where nothing arrives here is exactly the case an
+    // operator needs it for: sending to another machine, or to a box this
+    // Mac cannot see its own multicast on. R-20 put this after the arrival
+    // check, so the two-machine workflow it was written to enable was the
+    // one workflow that never showed an SDP.
+    let sdp_text = match read_sdp_when_written(&sdp_path) {
         Ok(text) => text,
         Err(e) => {
             process.kill();
@@ -359,10 +360,25 @@ fn run(context: &DemoContext, request: &DemoRequest, handle: &Arc<DemoHandle>) {
             );
         }
     };
-    // Shown on the page from here on (R-20): this is the file an operator
-    // needs to hand to a third-party receiver, and it exists whether or not
-    // the patch below succeeds.
     handle.update(|s| s.sdp = Some(sdp_text.clone()));
+
+    match wait_for_arrival(context, handle, destination, process.as_mut()) {
+        Arrival::Fatal => {
+            process.kill();
+            return;
+        }
+        Arrival::Seen => {}
+        // Not an error. A stream sent to another machine is not expected to
+        // come back to this one — multicast loopback is off by default
+        // project-wide — so this is a note, and the sender keeps sending.
+        Arrival::NotSeen => {
+            handle.log(format!(
+                "Nothing arrived back on {destination} via {} — expected when the receiver is \
+                 another machine. Still sending; the SDP above is what to give it.",
+                context.interface
+            ));
+        }
+    }
 
     let receiver = match context.device.find_video_receiver(&request.channel) {
         Ok(r) => r,
@@ -462,12 +478,23 @@ fn run(context: &DemoContext, request: &DemoRequest, handle: &Arc<DemoHandle>) {
 /// Waits until `destination` is actually carrying video, polling the
 /// sender process meanwhile so a build that starts and immediately exits
 /// is reported as that rather than as a timeout.
+/// Whether this machine could see the stream it is sending.
+enum Arrival {
+    /// Seen locally — the sender is definitely on the wire.
+    Seen,
+    /// Nothing arrived where this machine listened. **Not a failure**: a
+    /// stream aimed at another machine or at a box does not come back here.
+    NotSeen,
+    /// The sender died, or the check could not run at all.
+    Fatal,
+}
+
 fn wait_for_arrival(
     context: &DemoContext,
     handle: &Arc<DemoHandle>,
     destination: SocketAddrV4,
     process: &mut dyn LaunchedProcess,
-) -> bool {
+) -> Arrival {
     handle.update(|s| {
         s.message = format!("Checking that video is arriving on {destination}…");
     });
@@ -480,13 +507,13 @@ fn wait_for_arrival(
             ),
             "Plug the bench network cable in, or choose the right interface in Settings.",
         );
-        return false;
+        return Arrival::Fatal;
     };
 
     for _ in 0..context.arrival_budget.attempts {
         if handle.stopping() {
             stopped(handle);
-            return false;
+            return Arrival::Fatal;
         }
         if let ProcessState::Exited { code } = process.poll() {
             fail(
@@ -497,7 +524,7 @@ fn wait_for_arrival(
                 ),
                 "Check the log below for what it said.",
             );
-            return false;
+            return Arrival::Fatal;
         }
         match arrival::sample(
             *destination.ip(),
@@ -510,7 +537,7 @@ fn wait_for_arrival(
                     "Video is arriving on {destination} ({} packets a second while sampling).",
                     sample.packets_per_second
                 ));
-                return true;
+                return Arrival::Seen;
             }
             Ok(_) => {}
             Err(e) => {
@@ -520,27 +547,31 @@ fn wait_for_arrival(
                     "Check that nothing else is already using that port, and that the bench \
                      interface is the right one.",
                 );
-                return false;
+                return Arrival::Fatal;
             }
         }
     }
-    // The measurement was fine the time this failed for real (R-20): the
-    // sender was pointed at the wrong wire. Naming the interface this
-    // machine listened on is what turns "true and useless" into a lead.
-    fail(
-        handle,
-        &format!(
-            "no video ever arrived on {destination} via {}",
-            context.interface
-        ),
-        &format!(
-            "lunalux-pattern started but nothing showed up where this machine was listening — \
-             is {} the interface the video is on? Check the log below for what the sender said, \
-             and the destination group and interface in Settings.",
-            context.interface
-        ),
-    );
-    false
+    // Timing out here is information, not a verdict. It was a real fault
+    // once (a sender pointed at the wrong wire), but it is also the normal
+    // result of sending to anything other than this machine — so it is
+    // reported by the caller and the stream stays up.
+    Arrival::NotSeen
+}
+
+/// Read the SDP `lunalux-pattern` writes at startup, giving it a moment to
+/// appear: the file lands a beat after the process does, and this is now on
+/// the path before any other wait.
+fn read_sdp_when_written(path: &Path) -> std::io::Result<String> {
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        match std::fs::read_to_string(path) {
+            Ok(text) if !text.trim().is_empty() => return Ok(text),
+            Ok(_) | Err(_) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            other => return other,
+        }
+    }
 }
 
 /// What to tell the operator once a patch has actually been sent — the box's

@@ -566,12 +566,28 @@ fn a_missing_pattern_binary_is_reported_in_one_sentence_and_nothing_is_patched()
 }
 
 #[test]
-fn a_sender_with_nothing_arriving_is_reported_honestly_and_the_box_is_never_patched() {
+fn a_sender_nothing_arrives_from_still_publishes_its_sdp_and_keeps_sending() {
+    // Rewritten 2026-08-30. This test used to require that a demo whose
+    // video never arrived *locally* be failed outright and the box never
+    // patched, on the reasoning that a silent sender (M4-11's gap) must not
+    // be presented as working.
+    //
+    // That rule was safe on a one-machine bench and wrong the moment there
+    // is a second one. "Nothing arrived here" is the *normal* result of
+    // sending anywhere else: multicast loopback is off project-wide, so a
+    // stream aimed at another Mac or at a converter over a direct cable
+    // never comes back to the sender. Failing the run then killed the
+    // sender and, because the SDP was only read afterwards, hid the very
+    // file the operator needed to set up the far end — so the two-machine
+    // workflow R-20 existed to enable was the one case that could not work.
+    //
+    // The check is still run and still reported. It is a note now, not a
+    // verdict: the SDP is published, the sender keeps sending, and the
+    // operator is told plainly that this machine could not see it.
     let device = ReceiverDevice::start();
     let launcher = Arc::new(FakeLauncher {
         fails_to_build: None,
-        // Writes the SDP but never puts a single packet on the wire —
-        // the exact gap the owner reported (M4-11 brief).
+        // Writes the SDP but never puts a packet on the wire.
         sends_packets: false,
         dies_after: None,
         spawned: Arc::new(AtomicUsize::new(0)),
@@ -580,25 +596,48 @@ fn a_sender_with_nothing_arriving_is_reported_honestly_and_the_box_is_never_patc
     let page = serve_for_test(&app);
 
     post(&page, "/api/demo/start", start_demo_body()).unwrap();
-    // `TEST_ARRIVAL_BUDGET` gives up after ~5s of real waiting; the rest of
-    // this budget is headroom for a shared runner, not for the wait itself.
-    let failed = wait_until(Duration::from_secs(12), || {
+
+    // The SDP is the point, and it must not wait on the arrival check —
+    // this passes while that check is still running, which is the whole
+    // ordering fix.
+    let early = wait_until(Duration::from_secs(20), || {
         let demo = get(&page, "/api/demo")?;
         let state = demo["state"].clone();
-        (state["phase"] == "failed").then_some(state)
-    })
-    .expect("the demo never reported failed");
-    assert!(
-        failed["message"]
+        state["sdp"]
             .as_str()
-            .unwrap()
-            .to_lowercase()
-            .contains("no video ever arrived"),
-        "{failed}"
+            .is_some_and(|s| s.contains("v=0"))
+            .then_some(state)
+    })
+    .expect("the demo never published an SDP");
+    assert_ne!(
+        early["phase"], "failed",
+        "the SDP must be published before anything can fail: {early}"
+    );
+
+    // Then the arrival check gives up (TEST_ARRIVAL_BUDGET, ~5 s) and says
+    // so — without failing the run or taking the SDP away again.
+    let state = wait_until(Duration::from_secs(25), || {
+        let demo = get(&page, "/api/demo")?;
+        let state = demo["state"].clone();
+        let log = state["log"]
+            .as_array()?
+            .iter()
+            .filter_map(|l| l.as_str())
+            .collect::<Vec<_>>()
+            .join(" ");
+        log.to_lowercase()
+            .contains("nothing arrived")
+            .then_some(state)
+    })
+    .expect("the operator was never told this machine could not see the stream");
+
+    assert_ne!(
+        state["phase"], "failed",
+        "not seeing our own multicast is not a failure: {state}"
     );
     assert!(
-        !device.state.lock().unwrap().enabled,
-        "a stream that never arrived must never be patched onto the box"
+        state["sdp"].as_str().is_some_and(|s| s.contains("v=0")),
+        "the SDP must survive the arrival check: {state}"
     );
 
     device.stop();
