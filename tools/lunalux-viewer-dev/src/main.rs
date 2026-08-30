@@ -164,6 +164,13 @@ struct Cli {
     #[arg(long)]
     iface: Option<String>,
 
+    /// Whose destination this window is — shown on the no-signal card so a
+    /// black window can introduce itself ("Viewer 1 · LunaLux (10.0.0.100)").
+    /// Set by LunaLux Bench when a controller routes to one of this
+    /// machine's receivers; a hand-started viewer has no need of it.
+    #[arg(long)]
+    identity: Option<String>,
+
     /// Play a capture once instead of looping it.
     #[arg(long)]
     once: bool,
@@ -262,7 +269,15 @@ fn run(cli: Cli) -> Result<(), String> {
         .map(|secs| std::time::Duration::from_secs_f64(secs.max(0.0)))
         .unwrap_or(SNAPSHOT_WARMUP);
     let snapshot = cli.snapshot.clone().map(|path| Snapshot::new(path, warmup));
-    let report = app::run(sources, duration, snapshot)?;
+    let report = app::run(
+        sources,
+        duration,
+        snapshot,
+        app::WindowIdentity {
+            identity: cli.identity.clone(),
+            iface: settings.config.interface(cli.iface.as_deref()),
+        },
+    )?;
     let several = report.streams.len() > 1;
     for stream in &report.streams {
         // With one stream the report reads as it always has; with several

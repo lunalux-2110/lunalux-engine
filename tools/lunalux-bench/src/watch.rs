@@ -60,6 +60,11 @@ pub struct ViewerArgs {
     pub iface: String,
     /// Where `--snapshot` should write its PNG.
     pub snapshot_path: PathBuf,
+    /// Whose destination this window is (V-01): shown on the viewer's
+    /// no-signal card so a black window can introduce itself. The node's
+    /// label is the natural value — it is what a controller elsewhere
+    /// calls this machine.
+    pub identity: Option<String>,
 }
 
 impl ViewerArgs {
@@ -75,6 +80,10 @@ impl ViewerArgs {
         args.push(self.iface.clone());
         args.push("--snapshot".to_string());
         args.push(self.snapshot_path.display().to_string());
+        if let Some(identity) = &self.identity {
+            args.push("--identity".to_string());
+            args.push(identity.clone());
+        }
         if let Some(after) = SNAPSHOT_AFTER {
             args.push("--snapshot-after".to_string());
             args.push(after.as_secs_f64().to_string());
@@ -302,6 +311,7 @@ pub fn spawn(
     device: NmosClient<TcpTransport>,
     procs: Arc<dyn ProcessLauncher>,
     interface: String,
+    identity: Option<String>,
     results: ResultsStore,
     receiving: Receiving,
     sources: Vec<WatchSource>,
@@ -320,6 +330,7 @@ pub fn spawn(
                 &device,
                 procs.as_ref(),
                 &interface,
+                identity.as_deref(),
                 &results,
                 &receiving,
                 &sources,
@@ -330,10 +341,14 @@ pub fn spawn(
     handle
 }
 
+// Eight arguments: this is the watch session's entire world handed over at
+// spawn, and a struct wrapping them would be named WatchWorld and used once.
+#[allow(clippy::too_many_arguments)]
 fn run(
     device: &NmosClient<TcpTransport>,
     procs: &dyn ProcessLauncher,
     interface: &str,
+    identity: Option<&str>,
     results: &ResultsStore,
     receiving: &Receiving,
     sources: &[WatchSource],
@@ -396,6 +411,7 @@ fn run(
         sdp_paths,
         iface: interface.to_string(),
         snapshot_path: folder.path.join("snapshot.png"),
+        identity: identity.map(str::to_string),
     };
     // From here on the viewer is joining groups and pulling packets, so the
     // status poller's own sample stands down until this function returns —
@@ -608,6 +624,7 @@ mod tests {
             sdp_paths: vec![dir.join("stream-SDI-1.sdp")],
             iface: "en5".into(),
             snapshot_path: dir.join("snapshot.png"),
+            identity: None,
         };
         let mut process = spawn_viewer(&launcher, &args, |_| {}).unwrap();
         assert_eq!(process.poll(), ProcessState::Exited { code: Some(1) });
@@ -633,6 +650,7 @@ mod tests {
                 .collect(),
             iface: "en5".into(),
             snapshot_path: dir.join("snapshot.png"),
+            identity: None,
         };
         let _process = spawn_viewer(&launcher, &args, |_| {}).unwrap();
         assert_eq!(spawned.load(Ordering::Relaxed), 1);

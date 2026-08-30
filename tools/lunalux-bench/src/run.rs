@@ -1108,6 +1108,7 @@ fn open_run_viewer(
             .collect(),
         iface: context.interface.clone(),
         snapshot_path: folder.path.join("snapshot.png"),
+        identity: None,
     };
     let progress_handle = Arc::clone(handle);
     match watch::spawn_viewer(context.launcher.as_ref(), &args, move |line| {

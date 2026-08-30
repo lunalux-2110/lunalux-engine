@@ -114,10 +114,20 @@ pub struct RunReport {
 /// viewer a repeatable measurement (open, show, report counters, exit)
 /// rather than something a person has to close by hand, which is how the
 /// M3 demo gets checked in CI or in a session log.
+/// Facts about this window's role that the overlay shows but the render
+/// path never uses: whose destination this is, and which interface joins
+/// happen on. Both optional — a bare `viewer-dev --addr …` has neither.
+#[derive(Default, Clone)]
+pub struct WindowIdentity {
+    pub identity: Option<String>,
+    pub iface: Option<String>,
+}
+
 pub fn run(
     sources: RunningSources,
     duration: Option<Duration>,
     snapshot: Option<Snapshot>,
+    who: WindowIdentity,
 ) -> Result<RunReport, String> {
     if sources.is_empty() {
         return Err("nothing to show: no stream was started".to_string());
@@ -137,6 +147,7 @@ pub fn run(
         .collect();
     let mut app = Viewer {
         views,
+        who,
         sources: Some(sources),
         window: None,
         show_overlay: true,
@@ -171,6 +182,8 @@ struct Viewer {
     /// `Option` only so it can be moved out and shut down cleanly at the
     /// end; it is `Some` for the whole run.
     sources: Option<RunningSources>,
+    /// V-01: whose destination this window is, for the no-signal card.
+    who: WindowIdentity,
     /// One per stream, parallel to `sources.streams()`. Owned here rather
     /// than in `WindowState` because these counts outlive the window: they
     /// are the run's report.
@@ -198,6 +211,9 @@ struct Viewer {
 /// Everything that exists only once there is a window: `winit` creates
 /// windows in `resumed`, not before.
 struct WindowState {
+    /// V-01: shown on the no-signal card; never touches the render path.
+    identity: Option<String>,
+    iface: Option<String>,
     window: Arc<Window>,
     gpu: GpuContext,
     surface: wgpu::Surface<'static>,
@@ -308,7 +324,7 @@ impl ApplicationHandler for Viewer {
             .as_ref()
             .map(|s| (format!("LunaLux dev viewer — {}", s.description()), s.len()))
             .unwrap_or_else(|| ("LunaLux dev viewer".to_string(), 1));
-        match WindowState::new(event_loop, &title, streams) {
+        match WindowState::new(event_loop, &title, streams, &self.who) {
             Ok(state) => {
                 // Come to the front. A viewer that opens behind the
                 // terminal it was launched from is occluded, which on
@@ -429,7 +445,12 @@ impl ApplicationHandler for Viewer {
 }
 
 impl WindowState {
-    fn new(event_loop: &ActiveEventLoop, title: &str, streams: usize) -> Result<Self, String> {
+    fn new(
+        event_loop: &ActiveEventLoop,
+        title: &str,
+        streams: usize,
+        who: &WindowIdentity,
+    ) -> Result<Self, String> {
         let (columns, rows) = grid(streams);
         let (window_width, window_height) = initial_window_size(columns, rows);
         let attributes = Window::default_attributes()
@@ -493,6 +514,8 @@ impl WindowState {
             egui_wgpu::Renderer::new(&gpu.device, format, egui_wgpu::RendererOptions::default());
 
         Ok(Self {
+            identity: who.identity.clone(),
+            iface: who.iface.clone(),
             window,
             gpu,
             surface,
@@ -851,6 +874,18 @@ impl WindowState {
         if show {
             draw_overlay(&self.egui_context, sources, sessions, views, now);
         }
+        // The no-signal card is state, not statistics: it draws whether or
+        // not the overlay is hidden, because a silent black window is the
+        // exact thing V-01 exists to remove. (Live streams draw nothing.)
+        draw_no_signal(
+            &self.egui_context,
+            sources,
+            sessions,
+            views,
+            self.identity.as_deref(),
+            self.iface.as_deref(),
+            now,
+        );
         let output = self.egui_context.end_pass();
         self.egui_state
             .handle_platform_output(&self.window, output.platform_output);
@@ -935,6 +970,98 @@ fn draw_overlay(
                     .weak(),
             );
         });
+}
+
+/// A centered card for every stream with no signal, over whatever is (or
+/// is not) on screen. Independent of the stats overlay's visibility.
+fn draw_no_signal(
+    ctx: &egui::Context,
+    sources: &RunningSources,
+    sessions: &[SessionStatsSnapshot],
+    views: &[StreamView],
+    identity: Option<&str>,
+    iface: Option<&str>,
+    now: Instant,
+) {
+    use crate::viewstats::SignalState;
+    let mut cards: Vec<Vec<String>> = Vec::new();
+    for (index, (stream, view)) in sources.streams().iter().zip(views).enumerate() {
+        let state = view.stats.signal(now);
+        if state == SignalState::Live {
+            continue;
+        }
+        let packets = sessions.get(index).map(|s| s.packets_placed).unwrap_or(0);
+        cards.push(no_signal_lines(
+            stream.label(),
+            stream.description(),
+            iface,
+            state,
+            now.duration_since(view.stats.started()),
+            view.stats.last_frame_at().map(|at| now.duration_since(at)),
+            packets,
+        ));
+    }
+    if cards.is_empty() {
+        return;
+    }
+    egui::Area::new(egui::Id::new("no-signal"))
+        .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+        .show(ctx, |ui| {
+            egui::Frame::window(ui.style()).show(ui, |ui| {
+                for (i, lines) in cards.iter().enumerate() {
+                    if i > 0 {
+                        ui.separator();
+                    }
+                    let mut lines = lines.iter();
+                    if let Some(head) = lines.next() {
+                        ui.label(egui::RichText::new(head).strong().size(18.0));
+                    }
+                    for line in lines {
+                        ui.label(line.as_str());
+                    }
+                }
+                if let Some(identity) = identity {
+                    ui.separator();
+                    ui.label(egui::RichText::new(identity).small().weak());
+                }
+            });
+        });
+}
+
+/// The no-signal card's lines for one stream — pure, so the wording is
+/// testable without a GPU (V-01).
+fn no_signal_lines(
+    label: &str,
+    description: &str,
+    iface: Option<&str>,
+    state: crate::viewstats::SignalState,
+    waited: std::time::Duration,
+    last_seen: Option<std::time::Duration>,
+    packets: u64,
+) -> Vec<String> {
+    use crate::viewstats::SignalState;
+    let mut lines = Vec::new();
+    match state {
+        SignalState::NeverSeen => {
+            lines.push(format!("{label} — no signal yet"));
+            lines.push(format!("waiting {}s", waited.as_secs()));
+        }
+        SignalState::Lost => {
+            lines.push(format!("{label} — signal lost"));
+            if let Some(ago) = last_seen {
+                lines.push(format!("last seen {:.1}s ago", ago.as_secs_f32()));
+            }
+        }
+        SignalState::Live => return lines,
+    }
+    match iface {
+        Some(iface) => lines.push(format!("listening on {description} via {iface}")),
+        None => lines.push(format!("listening on {description}")),
+    }
+    // Live counter: "0" and "counting but not decodable" are different
+    // problems, and this line is what tells them apart at a glance.
+    lines.push(format!("packets received {packets}"));
+    lines
 }
 
 /// One stream's lines of the overlay.
@@ -1412,5 +1539,67 @@ mod tests {
         }
         // One stream still opens at exactly the size it always has.
         assert_eq!(initial_window_size(1, 1), (960, 540));
+    }
+}
+
+#[cfg(test)]
+mod no_signal_tests {
+    use super::*;
+    use crate::viewstats::SignalState;
+    use std::time::Duration;
+
+    #[test]
+    fn the_card_says_what_it_joined_how_long_and_how_many_packets() {
+        let lines = no_signal_lines(
+            "SDI 1",
+            "live 239.10.10.1:5004",
+            Some("bridge0"),
+            SignalState::NeverSeen,
+            Duration::from_secs(12),
+            None,
+            0,
+        );
+        let text = lines.join("\n");
+        assert!(text.contains("no signal yet"), "{text}");
+        assert!(text.contains("waiting 12s"), "{text}");
+        assert!(
+            text.contains("listening on live 239.10.10.1:5004 via bridge0"),
+            "{text}"
+        );
+        assert!(text.contains("packets received 0"), "{text}");
+    }
+
+    #[test]
+    fn lost_is_told_apart_from_never_seen() {
+        let lines = no_signal_lines(
+            "SDI 1",
+            "live 239.10.10.1:5004",
+            None,
+            SignalState::Lost,
+            Duration::from_secs(60),
+            Some(Duration::from_millis(4200)),
+            15_727_868,
+        );
+        let text = lines.join("\n");
+        assert!(text.contains("signal lost"), "{text}");
+        assert!(text.contains("last seen 4.2s ago"), "{text}");
+        assert!(
+            text.contains("packets received 15727868"),
+            "a live counter distinguishes 'nothing arriving' from 'arriving but undecodable': {text}"
+        );
+    }
+
+    #[test]
+    fn a_live_stream_gets_no_card_at_all() {
+        let lines = no_signal_lines(
+            "SDI 1",
+            "live",
+            None,
+            SignalState::Live,
+            Duration::ZERO,
+            None,
+            1,
+        );
+        assert!(lines.is_empty());
     }
 }

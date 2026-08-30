@@ -940,18 +940,29 @@ impl App {
                 finished.remove(source.label());
             }
         }
-        let (device, interface, results) = {
+        // The node's label is what a controller elsewhere calls this
+        // machine, so it is what a window here introduces itself as (V-01).
+        // Resolved BEFORE the settings lock below: interface_address() takes
+        // that same lock, and taking it twice on one thread is a deadlock —
+        // which is exactly how it shipped for ten minutes.
+        let address = self
+            .interface_address()
+            .map(|a| a.to_string())
+            .unwrap_or_else(|| "127.0.0.1".to_string());
+        let (device, interface, results, identity) = {
             let settings = self.settings.lock().unwrap();
             (
                 settings.device.clone(),
                 interface_of(&settings.config),
                 settings.results.clone(),
+                settings.config.node_label(&address),
             )
         };
         *slot = Some(watch::spawn(
             device,
             Arc::clone(&self.launcher),
             interface,
+            Some(identity),
             results,
             self.receiving.clone(),
             sources,
