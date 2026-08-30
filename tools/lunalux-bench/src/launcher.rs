@@ -183,6 +183,19 @@ fn locate(
     current_exe: Option<&Path>,
     exists: &dyn Fn(&Path) -> bool,
 ) -> Option<PathBuf> {
+    // A bench running out of a workspace prefers the workspace's own
+    // binaries: dev pairs with dev, installed with installed. Without
+    // this, a dev bench that has grown a new viewer flag launches the
+    // *installed* viewer, which refuses the flag — the two halves of one
+    // build have to move together (V-01 found this the hard way).
+    let dev_first =
+        current_exe.is_some_and(|exe| exe.components().any(|c| c.as_os_str() == "target"));
+    if dev_first {
+        let dev = binary.dev_path();
+        if exists(&dev) {
+            return Some(dev);
+        }
+    }
     for candidate in binary.install_candidates(current_exe) {
         if exists(&candidate) {
             return Some(candidate);
@@ -480,5 +493,31 @@ mod tests {
         assert!(pattern.contains("lunalux-pattern"), "{pattern}");
         assert!(pattern.contains("/usr/local/bin"), "{pattern}");
         assert!(!pattern.contains("cargo"), "{pattern}");
+    }
+}
+
+#[cfg(test)]
+mod dev_pairing_tests {
+    use super::*;
+    use std::path::{Path, PathBuf};
+
+    #[test]
+    fn a_bench_run_from_a_workspace_prefers_its_own_viewer_over_the_installed_one() {
+        // Both exist; the dev bench must take the dev viewer, or a flag the
+        // workspace pair share is refused by an older installed binary.
+        let dev_bench = PathBuf::from("/w/target/release/lunalux-bench");
+        let found = locate(Binary::Viewer, Some(&dev_bench), &|_p: &Path| true);
+        assert!(
+            found.is_some_and(|p| p.starts_with("target")),
+            "dev pairs with dev"
+        );
+        // And an installed bench still takes the installed viewer first.
+        let installed =
+            PathBuf::from("/Applications/LunaLux Bench.app/Contents/MacOS/lunalux-bench-app");
+        let found = locate(Binary::Viewer, Some(&installed), &|_p: &Path| true);
+        assert!(
+            found.is_some_and(|p| p.starts_with("/Applications")),
+            "installed pairs with installed"
+        );
     }
 }
