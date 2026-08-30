@@ -23,7 +23,7 @@ use std::time::Duration;
 
 use lunalux_bench::node;
 use lunalux_config::Config;
-use lunalux_nmos::{HttpTransport, Method, NmosClient, NmosError, TcpTransport};
+use lunalux_nmos::{HttpTransport, Method, NmosClient, StreamSource, TcpTransport};
 use lunalux_nmos_node::{Node, SenderRegistration};
 
 /// A transport file of the shape `lunalux-pattern` writes.
@@ -83,6 +83,7 @@ impl Hosted {
         node::serve(
             Arc::clone(&node),
             SocketAddr::new(Ipv4Addr::LOCALHOST.into(), port),
+            node::ignore_changes(),
         )
         .expect("the node must serve");
         Self {
@@ -148,18 +149,87 @@ fn a_sender_that_stops_stops_being_listed() {
 }
 
 #[test]
-fn the_client_reads_an_empty_receiver_list_rather_than_an_error() {
+fn the_client_reads_this_machines_viewer_destinations() {
     let hosted = Hosted::start("receivers");
     let client = hosted.client();
 
-    // Receivers are M6-04. Until then the honest answer to "what can I send
-    // to this machine" is "nothing", and the client must be able to read
-    // that as an answer rather than a fault.
-    assert!(client.receivers().expect("receivers must list").is_empty());
+    // ADR 0018's standing destinations: four of them, present whether or
+    // not a window is open, because routing is what opens one.
+    let receivers = client.receivers().expect("receivers must list");
+    // Named by IS-04's `label`, which is what a controller lists them by
+    // and what an operator on another machine reads. The description says
+    // what routing to one *does*, which is worth having the first time
+    // somebody sees this machine in a list.
+    let names: Vec<&str> = receivers.iter().map(|r| r.label.as_str()).collect();
+    assert_eq!(names, ["Viewer 1", "Viewer 2", "Viewer 3", "Viewer 4"]);
+    assert!(receivers[0].description.contains("opens it"));
 
-    // The convenience wrapper does refuse, which is right: it exists for an
-    // operator asking "which input do I patch", and there is none.
-    assert!(client.video_receivers().is_err());
+    // Every one of them belongs to the device that publishes the
+    // connection API — which is what tells a controller where to PATCH.
+    let device = &client.devices().unwrap()[0];
+    for receiver in &receivers {
+        assert_eq!(receiver.device_id, device.id);
+    }
+    let api = device
+        .connection_api("this machine")
+        .expect("this node offers connection management now");
+    assert_eq!(api.version.to_string(), "v1.1");
+    assert!(
+        api.base_url.ends_with("/x-nmos/connection/v1.1"),
+        "{}",
+        api.base_url
+    );
+}
+
+/// The end-to-end this whole sprint was for: **our own controller routing a
+/// stream to our own machine**, with the client and the node still never
+/// having been written for each other.
+///
+/// `lunalux-nmos` was written against the Blackmagic converter; this node
+/// was written against the specification. M6-02 found one disagreement
+/// between them and M6-05 settled it. This is the other direction — the
+/// same client, the same PATCH it sends real hardware, arriving here.
+#[test]
+fn our_own_client_routes_a_stream_to_our_own_node_and_reads_it_back() {
+    let hosted = Hosted::start("patch-ourselves");
+    let client = hosted.client();
+    let receiver = client
+        .receivers()
+        .unwrap()
+        .into_iter()
+        .find(|r| r.label == "Viewer 2")
+        .expect("Viewer 2 is one of this machine's destinations");
+
+    // Nothing is routed here yet, and that reads as "off" rather than as a
+    // fault.
+    let before = client.receiver_active(&receiver).unwrap();
+    assert!(!before.enabled);
+    assert_eq!(before.listening_to, None);
+
+    client
+        .patch_receiver(&receiver, StreamSource::Sdp(SDP), true)
+        .expect("our own client must be able to route to our own node");
+
+    let after = client.receiver_active(&receiver).unwrap();
+    assert!(after.enabled, "the activation did not stick");
+    assert_eq!(
+        after.listening_to.map(|d| d.to_string()).as_deref(),
+        Some("239.21.10.1:5004"),
+        "the node worked its transport parameters out of the SDP it was given"
+    );
+
+    // IS-04 says the same thing, for a controller reading only the Node API.
+    let listed = client
+        .receivers()
+        .unwrap()
+        .into_iter()
+        .find(|r| r.id == receiver.id)
+        .unwrap();
+    assert_eq!(listed.label, "Viewer 2");
+
+    // And unpatching puts it back, confirmed the same way.
+    client.disconnect_receiver(&receiver).unwrap();
+    assert!(!client.receiver_active(&receiver).unwrap().enabled);
 }
 
 /// The one place the two halves used to disagree — now settled.
@@ -218,18 +288,13 @@ fn the_client_reads_our_own_senders_transport_file_from_the_address_is04_publish
         "a controller following IS-04 gets the stream description verbatim"
     );
 
-    // The node still serves no connection API, and still says so plainly
-    // rather than being PATCHed at a guessed URL (M6-04 changes this).
+    // M6-04 gave this node a connection API, and the sender's transport
+    // file still does not come from it: a manifest is IS-04's answer and
+    // stays IS-04's answer whether or not IS-05 exists beside it.
     let device = &client.devices().unwrap()[0];
-    let refusal = device.connection_api("this machine").unwrap_err();
     assert!(
-        matches!(refusal, NmosError::NoConnectionApi { .. }),
-        "{refusal:?}"
-    );
-    assert!(
-        refusal.detail().contains("nothing at all"),
-        "the refusal names what the device did list: {}",
-        refusal.detail()
+        device.connection_api("this machine").is_ok(),
+        "this node manages connections for its receivers now"
     );
 }
 

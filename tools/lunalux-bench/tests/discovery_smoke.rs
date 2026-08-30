@@ -57,7 +57,7 @@ fn scratch(name: &str) -> PathBuf {
 fn host(name: &str, port: u16) -> Option<Arc<Node>> {
     let node = node::build(&Config::default(), &scratch(name), port);
     let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), port);
-    match node::serve(Arc::clone(&node), addr) {
+    match node::serve(Arc::clone(&node), addr, node::ignore_changes()) {
         Ok(()) => Some(node),
         Err(message) => {
             eprintln!("skipped: cannot serve a node on {addr} ({message})");
@@ -149,7 +149,11 @@ fn a_second_lunalux_node_shows_up_beside_the_first_with_nothing_configured() {
     assert_eq!(node.port, FIRST_PORT);
     assert_eq!(node.api_version.as_deref(), Some("v1.3"));
     assert_eq!(node.senders, Some(1), "the sender registered above");
-    assert_eq!(node.receivers, Some(0), "receivers are M6-04");
+    assert_eq!(
+        node.receivers,
+        Some(4),
+        "this machine offers a fixed set of viewer destinations (M6-04)"
+    );
     assert!(node.is_self, "this is the node this process is advertising");
     assert!(node.publishes_counters, "a LunaLux node advertises ver_*");
     assert_eq!(

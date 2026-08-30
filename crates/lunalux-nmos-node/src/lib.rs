@@ -39,15 +39,27 @@
 //! - **Advertising this node over mDNS** — M6-03, which owns the dependency
 //!   decision for DNS-SD. Everything an advertiser needs is exposed:
 //!   [`Node::port`], [`Node::api_versions`] and [`Node::counters`].
-//! - **Receivers and IS-05** — M6-04. `receivers/` answers with an empty
-//!   list, which is true.
 //! - **Registering with a registry** — M6-06. This node can be found and
 //!   read; it does not yet go and tell anyone it exists.
+//!
+//! # Receivers, and the one thing a host has to do
+//!
+//! A receiver here is a **standing destination** — ADR 0018's viewer
+//! window, which may not be open yet. A host declares its receivers with
+//! [`Node::register_receiver`] and then does exactly one thing: whenever
+//! [`Node::respond`] or [`Node::due_activations`] hands back a
+//! [`ReceiverChange`], it opens, retargets or closes whatever shows the
+//! stream. If it cannot — a controller staged transport parameters with no
+//! stream description, say, which is enough to join a group and not enough
+//! to decode a picture — it says so with [`Node::receiver_closed`], and the
+//! receiver goes back to not receiving rather than claiming to.
 //!
 //! # Hosting one
 //!
 //! ```no_run
-//! use lunalux_nmos_node::{Identity, Node, NodeConfig, NodeInterface, SenderRegistration};
+//! use lunalux_nmos_node::{
+//!     Identity, Node, NodeConfig, NodeInterface, ReceiverRegistration, SenderRegistration,
+//! };
 //!
 //! # fn main() -> Result<(), Box<dyn std::error::Error>> {
 //! let node = Node::new(
@@ -73,16 +85,31 @@
 //! // …and when it stops, it is not.
 //! node.remove_sender("demo");
 //!
-//! // Every HTTP request the host receives comes here.
-//! let answer = node.respond("GET", "/x-nmos/node/v1.3/senders");
-//! assert_eq!(answer.status, 200);
+//! // Somewhere on this machine a stream can be routed *to*. Unlike a
+//! // sender, this stays whether or not anything is using it.
+//! node.register_receiver(&ReceiverRegistration {
+//!     key: "viewer-1".to_string(),
+//!     label: "Viewer 1".to_string(),
+//!     description: "A window on this machine".to_string(),
+//!     interface_bindings: vec!["en7".to_string()],
+//! })?;
+//!
+//! // Every HTTP request the host receives comes here. A read produces no
+//! // changes; an IS-05 activation produces one, and the host carries it out.
+//! let answer = node.respond("GET", "/x-nmos/node/v1.3/senders", None);
+//! assert_eq!(answer.response.status, 200);
+//! for change in &answer.changes {
+//!     println!("{} is {}", change.label, if change.receiving { "on" } else { "off" });
+//! }
 //! # Ok(())
 //! # }
 //! ```
 
 mod api;
+mod connection;
 mod error;
 mod identity;
+mod is05;
 mod registry;
 mod resource;
 mod uuid;
@@ -93,13 +120,27 @@ use std::sync::{Mutex, PoisonError};
 pub use api::ApiResponse;
 pub use error::NodeError;
 pub use identity::{Identity, STATE_FILE_NAME};
+pub use is05::ReceiverChange;
 pub use resource::{
-    Component, NodeConfig, NodeInterface, SenderRegistration, VideoFlowFormat, API_VERSION,
+    Component, NodeConfig, NodeInterface, ReceiverRegistration, SenderRegistration,
+    VideoFlowFormat, API_VERSION, CONNECTION_API_VERSION,
 };
 pub use uuid::Uuid;
 pub use version::{Counters, ResourceVersion};
 
 use registry::NodeRegistry;
+
+/// One answer, and whatever the host has to do because of it.
+///
+/// Almost every request produces no changes at all — the two APIs are
+/// overwhelmingly read — so a host's loop is "write the response, then walk
+/// a list that is usually empty".
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NodeAnswer {
+    pub response: ApiResponse,
+    /// Receivers whose state just changed, in the order they changed.
+    pub changes: Vec<ReceiverChange>,
+}
 
 /// One NMOS node: this machine, and everything on it worth advertising.
 ///
@@ -125,11 +166,95 @@ impl Node {
         }
     }
 
-    /// Answers one Node API request. `method` and `path` come straight off
-    /// the host's HTTP server; every header the answer needs is in the
-    /// [`ApiResponse`].
-    pub fn respond(&self, method: &str, path: &str) -> ApiResponse {
-        api::respond(&self.lock(), method, path)
+    /// Answers one request against either API this node serves.
+    ///
+    /// `method`, `path` and `body` come straight off the host's HTTP
+    /// server; every header the answer needs is in the [`ApiResponse`].
+    /// `body` may be `None` for the reads that make up almost all of this —
+    /// it is only ever read by an IS-05 PATCH or POST.
+    ///
+    /// **A host must carry out every [`ReceiverChange`] in the answer.**
+    /// The node has already recorded the change by the time this returns,
+    /// because a controller's next read has to see it; a host that cannot
+    /// do its half says so with [`Node::receiver_closed`].
+    pub fn respond(&self, method: &str, path: &str, body: Option<&str>) -> NodeAnswer {
+        // A scheduled activation whose moment has passed happens *before*
+        // this request is answered, so a controller that asks what a
+        // receiver is doing never reads a stale answer it caused itself.
+        // The host's timer ([`Node::due_activations`]) is the backstop for
+        // when nobody is asking.
+        let mut changes = self.due_activations();
+        if is05::owns(path) {
+            let (response, produced) =
+                is05::respond(&mut self.lock(), method, path, body).changes();
+            changes.extend(produced);
+            return NodeAnswer { response, changes };
+        }
+        NodeAnswer {
+            response: api::respond(&self.lock(), method, path),
+            changes,
+        }
+    }
+
+    /// Declares a receiver, or updates the one already under this key.
+    ///
+    /// Safe to call on every launch: a receiver that has not changed keeps
+    /// its version and its counter, and one that is currently carrying a
+    /// stream keeps carrying it.
+    pub fn register_receiver(
+        &self,
+        registration: &ReceiverRegistration,
+    ) -> Result<Uuid, NodeError> {
+        self.lock().register_receiver(registration)
+    }
+
+    /// Records that a receiver has stopped receiving without a controller
+    /// having asked — the viewer window was closed by hand, or the host
+    /// could not open one at all.
+    ///
+    /// The receiver stays; only its `master_enable` goes false (ADR 0018:
+    /// "closing the window sets the receiver inactive rather than deleting
+    /// it"). `false` if that receiver was not receiving anyway, so a host
+    /// may call this whenever it notices a window has gone.
+    pub fn receiver_closed(&self, key: &str) -> bool {
+        self.lock().deactivate(key)
+    }
+
+    /// Carries out any scheduled activation whose moment has come.
+    ///
+    /// A host calls this on whatever timer it already has. It is here
+    /// rather than on a thread inside the crate for the same reason there
+    /// is no HTTP server in here (ADR 0018): a library that spawns threads
+    /// makes every future host inherit its threading model.
+    pub fn due_activations(&self) -> Vec<ReceiverChange> {
+        let mut registry = self.lock();
+        let now = version::ResourceVersion::now();
+        let due: Vec<usize> = registry
+            .receivers
+            .iter()
+            .enumerate()
+            .filter(|(_, entry)| entry.staged.activation.is_due(now))
+            .map(|(index, _)| index)
+            .collect();
+        due.into_iter()
+            .map(|index| {
+                let active = registry.activate(index, now);
+                is05::change_for(&registry, index, &active)
+            })
+            .collect()
+    }
+
+    /// What every receiver on this node is doing, for a host that wants to
+    /// show it — Bench's own panel lists its receivers beside everyone
+    /// else's.
+    pub fn receiver_states(&self) -> Vec<ReceiverChange> {
+        let registry = self.lock();
+        (0..registry.receivers.len())
+            .map(|index| {
+                let active = registry.receivers[index].active.clone();
+                is05::change_for(&registry, index, &active)
+            })
+            .collect()
     }
 
     /// Advertises a sender, or updates the one already registered under

@@ -27,7 +27,7 @@ use std::time::Duration;
 use lunalux_config::{Config, SavedStream, StreamLibrary};
 use lunalux_net::find_interface;
 use lunalux_nmos::{Destination, NmosClient, Receiver, StreamSource, TcpTransport};
-use lunalux_nmos_node::Node;
+use lunalux_nmos_node::{Node, ReceiverChange};
 
 use crate::advertise::Advertisement;
 use crate::arrival;
@@ -148,6 +148,10 @@ pub struct App {
     /// that change it (M6-05). Starts with discovery, since a controller
     /// with nothing to control is not worth a thread.
     connections: Mutex<Option<Arc<Connections>>>,
+    /// What this machine's own receivers are doing, in words, for the one
+    /// case NMOS cannot express: a stream was routed here that this
+    /// machine could not open a window for (M6-04).
+    receiver_notes: Mutex<Vec<(String, String)>>,
 }
 
 /// Whether `requested` actually asks to change `setting` from what
@@ -265,6 +269,7 @@ impl App {
             node,
             discovery: Mutex::new(None),
             connections: Mutex::new(None),
+            receiver_notes: Mutex::new(Vec::new()),
             settings: Mutex::new(settings),
             config_path,
             status: Mutex::new(status),
@@ -367,6 +372,118 @@ impl App {
             })
     }
 
+    /// Carries out one change to one of this machine's own receivers: opens
+    /// a viewer window, retargets it, or closes it.
+    ///
+    /// ADR 0018's whole point — *"an IS-05 PATCH on such a receiver causes
+    /// Bench to open (or retarget) a viewer window with the patched
+    /// transport parameters"* — and it goes through the same launcher path
+    /// R-19 fixed and the Watch panel already uses. A retarget is a stop
+    /// and a start, because that is what pointing a window somewhere else
+    /// is.
+    ///
+    /// Failure is reported *back into NMOS*: the receiver is marked as no
+    /// longer receiving, so a controller reading `active` a moment later
+    /// sees the truth rather than an activation that claimed to work. The
+    /// sentence is kept for the page as well, because "master_enable went
+    /// false again" is not something an operator can act on.
+    pub fn apply_receiver_change(&self, change: &ReceiverChange) {
+        let outcome = self.show_receiver(change);
+        match outcome {
+            Ok(note) => self.note_receiver(&change.label, note),
+            Err(problem) => {
+                // The window did not open, so this machine is not
+                // receiving, whatever the activation said.
+                self.node().receiver_closed(&change.key);
+                self.note_receiver(&change.label, Some(problem));
+            }
+        }
+    }
+
+    fn show_receiver(&self, change: &ReceiverChange) -> Result<Option<String>, String> {
+        // Whether it is going away or being pointed somewhere else, any
+        // window this receiver already has stops first.
+        let _ = self.stop_watch(&change.label);
+        if !change.receiving {
+            return Ok(None);
+        }
+        let Some(sdp) = &change.sdp else {
+            // Transport parameters alone say which group to join and
+            // nothing about what is in it, and a 2110 receiver cannot size
+            // a picture it has not been told the shape of. This is a real
+            // limitation, said plainly rather than shown as an empty window.
+            return Err(format!(
+                concat!(
+                    "{} was routed to {}, but no stream description came with it, so LunaLux ",
+                    "does not know what shape the picture is. Route it from a controller that ",
+                    "sends the stream description.",
+                ),
+                change.label,
+                change
+                    .destination
+                    .as_ref()
+                    .map(|(group, port)| format!("{group}:{port}"))
+                    .unwrap_or_else(|| "nowhere in particular".to_string()),
+            ));
+        };
+        self.start_watch_sdp(Some(&change.label), sdp)?;
+        Ok(Some(format!(
+            "{} is showing {}.",
+            change.label,
+            change
+                .destination
+                .as_ref()
+                .map(|(group, port)| format!("{group}:{port}"))
+                .unwrap_or_else(|| "the stream it was given".to_string())
+        )))
+    }
+
+    fn note_receiver(&self, label: &str, note: Option<String>) {
+        let mut notes = self.receiver_notes.lock().unwrap();
+        notes.retain(|(who, _)| who != label);
+        if let Some(note) = note {
+            notes.push((label.to_string(), note));
+        }
+    }
+
+    /// What this machine's receivers are doing, in words — label and
+    /// sentence, for the page.
+    pub fn receiver_notes(&self) -> Vec<(String, String)> {
+        self.receiver_notes.lock().unwrap().clone()
+    }
+
+    /// Catches up with anything that happened without a request: a
+    /// scheduled activation coming due, and a viewer window an operator
+    /// closed by hand.
+    ///
+    /// ADR 0018 again: *"closing the window sets the receiver inactive
+    /// rather than deleting it — the receiver is a standing destination,
+    /// not the window"*. Nothing tells us the window closed, so this is
+    /// where it is noticed.
+    pub fn reconcile_receivers(&self) {
+        for change in self.node().due_activations() {
+            self.apply_receiver_change(&change);
+        }
+        let watching: Vec<String> = self
+            .watch_states()
+            .iter()
+            .filter(|state| !state.phase.is_finished())
+            .map(|state| state.channel.clone())
+            .collect();
+        for receiver in self.node().receiver_states() {
+            if receiver.receiving && !watching.contains(&receiver.label) {
+                self.node().receiver_closed(&receiver.key);
+                self.note_receiver(
+                    &receiver.label,
+                    Some(format!(
+                        "{}'s window was closed, so nothing is being received there now.",
+                        receiver.label
+                    )),
+                );
+            }
+        }
+    }
+
     /// The file the Settings panel reads from and writes to.
     pub fn config_path(&self) -> PathBuf {
         self.config_path.clone()
@@ -379,6 +496,11 @@ impl App {
             .name("bench-status".into())
             .spawn(move || loop {
                 app.refresh_status();
+                // The same loop notices a scheduled activation coming due
+                // and a viewer window an operator closed by hand (M6-04):
+                // both are things that happen to this machine's receivers
+                // with no request to hang them off.
+                app.reconcile_receivers();
                 std::thread::sleep(POLL_INTERVAL);
             })
             .expect("a thread for the status poll");

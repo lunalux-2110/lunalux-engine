@@ -15,14 +15,16 @@
 //! generate a stream of false alarms for everything on the network watching
 //! it.
 
+use crate::connection::{self, ConnectionState};
 use crate::error::NodeError;
 use crate::identity::Identity;
 use crate::resource::{
-    Core, DeviceResource, FlowResource, NodeConfig, NodeResource, SenderRegistration,
-    SenderResource, SourceResource, VideoFlowFormat,
+    Core, DeviceResource, FlowResource, NodeConfig, NodeResource, ReceiverRegistration,
+    ReceiverResource, SenderRegistration, SenderResource, SourceResource, VideoFlowFormat,
+    CONNECTION_API_VERSION,
 };
 use crate::uuid::Uuid;
-use crate::version::{Counters, VersionClock};
+use crate::version::{Counters, ResourceVersion, VersionClock};
 
 /// One registered sender and everything IS-04 needs to describe it.
 #[derive(Debug, Clone)]
@@ -35,6 +37,16 @@ pub(crate) struct RegisteredSender {
     pub(crate) sdp: String,
 }
 
+/// One registered receiver: the IS-04 resource, and the two IS-05
+/// documents that say what it is being asked to do and what it is doing.
+#[derive(Debug, Clone)]
+pub(crate) struct RegisteredReceiver {
+    pub(crate) key: String,
+    pub(crate) receiver: ReceiverResource,
+    pub(crate) staged: ConnectionState,
+    pub(crate) active: ConnectionState,
+}
+
 /// The node's resources as they stand.
 #[derive(Debug)]
 pub(crate) struct NodeRegistry {
@@ -44,6 +56,7 @@ pub(crate) struct NodeRegistry {
     pub(crate) node: NodeResource,
     pub(crate) device: DeviceResource,
     pub(crate) senders: Vec<RegisteredSender>,
+    pub(crate) receivers: Vec<RegisteredReceiver>,
     counters: Counters,
 }
 
@@ -71,6 +84,10 @@ impl NodeRegistry {
             node_id,
             senders: Vec::new(),
             receivers: Vec::new(),
+            connection_href: format!(
+                "{}/x-nmos/connection/{CONNECTION_API_VERSION}",
+                config.base_url()
+            ),
         };
         Self {
             identity,
@@ -79,8 +96,30 @@ impl NodeRegistry {
             node,
             device,
             senders: Vec::new(),
+            receivers: Vec::new(),
             counters: Counters::default(),
         }
+    }
+
+    /// The address this node reaches the network by, for resolving an
+    /// `"auto"` `interface_ip` into something an active document may say.
+    ///
+    /// The node advertises one interface, so there is exactly one answer.
+    /// A host that gave a name rather than an address — `localhost`, the
+    /// unconfigured default — resolves to the loopback address it means,
+    /// because that is where such a node genuinely is.
+    pub(crate) fn interface_address(&self) -> String {
+        let host = self.config.host.trim();
+        if host.parse::<std::net::IpAddr>().is_ok() {
+            return host.to_string();
+        }
+        if host.eq_ignore_ascii_case("localhost") {
+            return "127.0.0.1".to_string();
+        }
+        // A hostname this crate cannot resolve without doing DNS, which a
+        // library crate has no business doing. 0.0.0.0 is IS-05's own way
+        // of saying "whichever interface the receiver picks".
+        "0.0.0.0".to_string()
     }
 
     /// The `ver_*` counters as they stand, for an advertiser (M6-03).
@@ -112,15 +151,7 @@ impl NodeRegistry {
         registration: &SenderRegistration,
     ) -> Result<Uuid, NodeError> {
         let key = registration.key.trim();
-        if key.is_empty() || key.contains(['=', '\n', '\r', '#']) {
-            return Err(NodeError::BadKey {
-                detail: format!(
-                    "{:?} cannot be a sender key: keys must be non-empty and free of `=`, `#` and \
-                     line breaks, because they name a line in this node's identity file.",
-                    registration.key
-                ),
-            });
-        }
+        check_key(&registration.key, key)?;
 
         let parsed =
             lunalux_sdp::parse(&registration.sdp).map_err(|e| NodeError::BadTransportFile {
@@ -262,8 +293,143 @@ impl NodeRegistry {
     /// The device's sender list has changed: rewrite it and say so.
     fn restamp_device(&mut self) {
         self.device.senders = self.senders.iter().map(|s| s.sender.core.id).collect();
+        self.device.receivers = self.receivers.iter().map(|r| r.receiver.core.id).collect();
         self.device.core.version = self.clock.stamp();
         self.counters.device = self.counters.device.wrapping_add(1);
+    }
+
+    /// Declares a receiver, or updates the one already under this key.
+    ///
+    /// Unlike a sender, a receiver is **not** removed when nothing is using
+    /// it: it is a standing destination (ADR 0018), and a controller that
+    /// could only route to this machine while a window was already open
+    /// would have nothing to open one with. Its connection state is left
+    /// alone on re-registration, so a host may declare its receivers on
+    /// every launch without cutting whatever they are carrying.
+    pub(crate) fn register_receiver(
+        &mut self,
+        registration: &ReceiverRegistration,
+    ) -> Result<Uuid, NodeError> {
+        let key = registration.key.trim();
+        check_key(&registration.key, key)?;
+        let interface = self.interface_address();
+        let [receiver_id] = self.identity.ids_for([&format!("receiver:{key}")]);
+        let existing = self.receivers.iter().position(|r| r.key == key);
+
+        let changed = match existing {
+            None => true,
+            Some(index) => {
+                let current = &self.receivers[index].receiver;
+                current.core.label != registration.label
+                    || current.core.description != registration.description
+                    || current.interface_bindings != registration.interface_bindings
+            }
+        };
+        let version = match (existing, changed) {
+            (Some(index), false) => self.receivers[index].receiver.core.version,
+            _ => self.clock.stamp(),
+        };
+        let (staged, active, subscription, is_active) = match existing {
+            Some(index) => {
+                let current = &self.receivers[index];
+                (
+                    current.staged.clone(),
+                    current.active.clone(),
+                    current.receiver.subscription_sender_id,
+                    current.receiver.active,
+                )
+            }
+            None => (
+                ConnectionState::default(),
+                connection::idle(&interface),
+                None,
+                false,
+            ),
+        };
+        let entry = RegisteredReceiver {
+            key: key.to_string(),
+            receiver: ReceiverResource {
+                core: Core {
+                    id: receiver_id,
+                    version,
+                    label: registration.label.clone(),
+                    description: registration.description.clone(),
+                },
+                device_id: self.device.core.id,
+                interface_bindings: registration.interface_bindings.clone(),
+                subscription_sender_id: subscription,
+                active: is_active,
+            },
+            staged,
+            active,
+        };
+        match existing {
+            Some(index) => self.receivers[index] = entry,
+            None => self.receivers.push(entry),
+        }
+        if changed {
+            self.counters.receiver = self.counters.receiver.wrapping_add(1);
+        }
+        if existing.is_none() {
+            self.restamp_device();
+        }
+        Ok(receiver_id)
+    }
+
+    /// The receiver with this IS-04 id, if there is one.
+    pub(crate) fn receiver_index(&self, id: &str) -> Option<usize> {
+        self.receivers
+            .iter()
+            .position(|r| r.receiver.core.id.to_string() == id)
+    }
+
+    /// Replaces a receiver's staged document.
+    pub(crate) fn stage(&mut self, index: usize, staged: ConnectionState) {
+        self.receivers[index].staged = staged;
+    }
+
+    /// Commits a receiver's staged document onto its active one.
+    ///
+    /// Returns what the activation looks like from outside — the document a
+    /// controller reads back, and enough for a host to open or close a
+    /// window with. The IS-04 receiver's `subscription` follows, because a
+    /// controller reading only the Node API has no other way to see that
+    /// something is being received here.
+    pub(crate) fn activate(&mut self, index: usize, at: ResourceVersion) -> ConnectionState {
+        let interface = self.interface_address();
+        let staged = self.receivers[index].staged.clone();
+        let active = connection::activate(&staged, &interface, at);
+        let entry = &mut self.receivers[index];
+        entry.active = active.clone();
+        entry.staged = connection::clear_activation(&staged);
+        entry.receiver.subscription_sender_id = active.sender_id;
+        entry.receiver.active = active.master_enable;
+        entry.receiver.core.version = self.clock.stamp();
+        self.counters.receiver = self.counters.receiver.wrapping_add(1);
+        active
+    }
+
+    /// Marks a receiver as no longer receiving without a controller having
+    /// asked — what a viewer window being closed by hand means (ADR 0018:
+    /// the receiver is the destination, the window is not).
+    ///
+    /// The transport parameters are left exactly as they were: they are
+    /// still a true record of where this receiver was pointed, and IS-05
+    /// only requires `master_enable` to say whether it is being used.
+    pub(crate) fn deactivate(&mut self, key: &str) -> bool {
+        let Some(index) = self.receivers.iter().position(|r| r.key == key) else {
+            return false;
+        };
+        if !self.receivers[index].active.master_enable {
+            return false;
+        }
+        let entry = &mut self.receivers[index];
+        entry.active.master_enable = false;
+        entry.staged.master_enable = false;
+        entry.receiver.active = false;
+        entry.receiver.core.version = self.clock.stamp();
+        self.counters.receiver = self.counters.receiver.wrapping_add(1);
+        true
     }
 
     /// The transport file for a sender id, as served at its
@@ -274,6 +440,20 @@ impl NodeRegistry {
             .find(|s| s.sender.core.id.to_string() == sender_id)
             .map(|s| s.sdp.as_str())
     }
+}
+
+/// A key has to survive a round trip through the identity file, which is
+/// a text file of `key = uuid` lines.
+fn check_key(given: &str, trimmed: &str) -> Result<(), NodeError> {
+    if trimmed.is_empty() || trimmed.contains(['=', '\n', '\r', '#']) {
+        return Err(NodeError::BadKey {
+            detail: format!(
+                "{given:?} cannot be a resource key: keys must be non-empty and free of `=`, `#` \
+                 and line breaks, because they name a line in this node's identity file."
+            ),
+        });
+    }
+    Ok(())
 }
 
 #[cfg(test)]

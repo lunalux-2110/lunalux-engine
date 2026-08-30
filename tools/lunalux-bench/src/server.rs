@@ -72,7 +72,7 @@ fn handle(app: &Arc<App>, mut request: Request) {
 
     let response = match path.as_str() {
         "/" | "/index.html" => return respond_html(request, ui::PAGE),
-        "/api/status" => Ok(status_json(&app.status(), &app.discovered())),
+        "/api/status" => Ok(status_json(&app.status(), &app.discovered(), app)),
         "/api/catalog" => Ok(catalog_json()),
         "/api/run" => Ok(match app.run_state() {
             Some(state) => run_json(&state, &app.results()),
@@ -458,7 +458,7 @@ fn start_demo(app: &Arc<App>, body: &str) -> Result<Value, String> {
     Ok(json!({ "ok": true }))
 }
 
-fn status_json(status: &BenchStatus, discovered: &Directory) -> Value {
+fn status_json(status: &BenchStatus, discovered: &Directory, app: &Arc<App>) -> Value {
     json!({
         "checked_at": status.checked_at_unix_ms,
         // The running build, not the crate version: two builds a week
@@ -487,6 +487,14 @@ fn status_json(status: &BenchStatus, discovered: &Directory) -> Value {
             "expected_packet_rate": c.expected_packet_rate,
             "arriving_packet_rate": c.arriving_packet_rate,
             "note": c.note,
+        })).collect::<Vec<_>>(),
+        // What has been routed *to* this machine, when there is something
+        // to say about it (M6-04). Almost always empty: it carries the one
+        // thing NMOS itself cannot express, which is why a stream that was
+        // routed here could not be shown.
+        "receivers": app.receiver_notes().iter().map(|(label, note)| json!({
+            "label": label,
+            "note": note,
         })).collect::<Vec<_>>(),
         // Everything on this network that answers to NMOS, found rather
         // than configured (M6-03). `supported` is the difference between

@@ -25,19 +25,25 @@
 //! `manifest_href`, and it is deliberately outside `/x-nmos/` so that
 //! nothing mistakes it for part of the specified API surface.
 //!
-//! **`receivers/` is always empty**, and that is honest rather than
-//! incomplete: LunaLux has no NMOS receivers until M6-04 makes viewer
-//! windows into them.
+//! `receivers/` lists this machine's viewer destinations (M6-04). They are
+//! standing resources whose *activation* opens a window, not resources that
+//! appear when one does — ADR 0018's reason being that a controller cannot
+//! route to a destination that does not exist yet.
 //!
-//! What is not implemented: the `PUT .../receivers/{id}/target` legacy
-//! connection route (superseded by IS-05, and there are no receivers to
-//! point at yet), and any form of authorization (a v1 non-goal —
+//! The one route here that is not a read is `PUT
+//! .../receivers/{id}/target`, IS-04's own pre-IS-05 way of pointing a
+//! receiver at a stream. It answers **501**, which the specification allows
+//! and which is the honest answer: this node does connection management,
+//! and does it in [`crate::is05`] where a controller can stage a change and
+//! read back what happened.
+//!
+//! Not implemented at all: any form of authorization (a v1 non-goal,
 //! `goals/lunalux-nmos.md`).
 
 use serde_json::{json, Value};
 
 use crate::registry::NodeRegistry;
-use crate::resource::API_VERSION;
+use crate::resource::{API_VERSION, CONNECTION_API_VERSION, SR_CTRL_URN};
 
 /// The `Content-Type` of every IS-04 answer.
 ///
@@ -59,7 +65,7 @@ pub struct ApiResponse {
 }
 
 impl ApiResponse {
-    fn new(status: u16, content_type: &'static str, body: String) -> Self {
+    pub(crate) fn new(status: u16, content_type: &'static str, body: String) -> Self {
         Self {
             status,
             // NMOS APIs are read by browser-based controllers served from
@@ -75,13 +81,18 @@ impl ApiResponse {
         }
     }
 
-    fn json(value: &Value) -> Self {
+    pub(crate) fn json(value: &Value) -> Self {
         Self::new(200, JSON, value.to_string())
+    }
+
+    /// 202: a scheduled activation has been taken, and has not happened.
+    pub(crate) fn accepted(value: &Value) -> Self {
+        Self::new(202, JSON, value.to_string())
     }
 
     /// The error body IS-04 defines for every 4xx and 5xx: a code, a
     /// sentence for a person, and a debug field for a programmer.
-    fn error(status: u16, message: impl Into<String>, debug: Option<String>) -> Self {
+    pub(crate) fn error(status: u16, message: impl Into<String>, debug: Option<String>) -> Self {
         Self::new(
             status,
             JSON,
@@ -94,7 +105,7 @@ impl ApiResponse {
         )
     }
 
-    fn with_header(mut self, name: &'static str, value: impl Into<String>) -> Self {
+    pub(crate) fn with_header(mut self, name: &'static str, value: impl Into<String>) -> Self {
         self.headers.push((name, value.into()));
         self
     }
@@ -111,10 +122,9 @@ pub(crate) fn respond(registry: &NodeRegistry, method: &str, path: &str) -> ApiR
     let method = method.to_ascii_uppercase();
 
     match method.as_str() {
-        // A pre-flight: the browser is asking what it may do, and the
-        // answer is "read".
+        // A pre-flight: the browser is asking what it may do here.
         "OPTIONS" => ApiResponse::new(200, JSON, String::new())
-            .with_header("Access-Control-Allow-Methods", "GET, HEAD, OPTIONS")
+            .with_header("Access-Control-Allow-Methods", allowed_methods(path))
             .with_header(
                 "Access-Control-Allow-Headers",
                 "Content-Type, Authorization",
@@ -128,13 +138,60 @@ pub(crate) fn respond(registry: &NodeRegistry, method: &str, path: &str) -> ApiR
             response.body.clear();
             response
         }
+        // The one write IS-04 defines: the legacy way of pointing a
+        // receiver at a stream, from before IS-05 existed.
+        "PUT" if is_receiver_target(path) => legacy_target(),
         other => ApiResponse::error(
             405,
             "This is a read-only NMOS Node API.",
             Some(format!("{other} is not supported; use GET.")),
         )
-        .with_header("Allow", "GET, HEAD, OPTIONS"),
+        .with_header("Allow", allowed_methods(path)),
     }
+}
+
+/// `…/receivers/<id>/target` — IS-04's own connection route, superseded by
+/// IS-05.
+fn is_receiver_target(path: &str) -> bool {
+    let trimmed = path.trim_end_matches('/');
+    let segments: Vec<&str> = trimmed.split('/').filter(|s| !s.is_empty()).collect();
+    matches!(
+        segments.as_slice(),
+        ["x-nmos", "node", _, "receivers", _, "target"]
+    )
+}
+
+/// What may be done at `path`. Everything here is read except the one
+/// legacy route below, and a browser has to be told which is which.
+fn allowed_methods(path: &str) -> &'static str {
+    if is_receiver_target(path) {
+        "GET, HEAD, OPTIONS, PUT"
+    } else {
+        "GET, HEAD, OPTIONS"
+    }
+}
+
+/// The answer to IS-04's legacy `PUT .../receivers/<id>/target`.
+///
+/// **501, deliberately, and the specification allows exactly this**: the
+/// route is the pre-IS-05 way of pointing a receiver at a stream, and this
+/// node serves IS-05 ([`crate::is05`]), which the device's `controls` list
+/// advertises. Implementing it as well would be a second door onto the same
+/// machinery with none of IS-05's staging — a controller could not stage a
+/// change, could not schedule one, and could not read back what happened.
+///
+/// The debug line says where to go instead, because a controller old enough
+/// to try this route is exactly the one that needs telling.
+fn legacy_target() -> ApiResponse {
+    ApiResponse::error(
+        501,
+        "This node points its receivers with connection management, not with this.",
+        Some(format!(
+            "Use the {SR_CTRL_URN}/{CONNECTION_API_VERSION} control this node's device \
+             advertises."
+        )),
+    )
+    .with_header("Allow", "GET, HEAD, OPTIONS, PUT")
 }
 
 fn get(registry: &NodeRegistry, path: &str) -> ApiResponse {
@@ -146,7 +203,10 @@ fn get(registry: &NodeRegistry, path: &str) -> ApiResponse {
 
     match segments.as_slice() {
         [] => ApiResponse::json(&json!(["x-nmos/"])),
-        ["x-nmos"] => ApiResponse::json(&json!(["node/"])),
+        // Both APIs this node serves. A controller walks down from here,
+        // and one that only found `node/` would conclude this machine does
+        // no connection management (AMWA IS-05-01 `auto_connection_1`).
+        ["x-nmos"] => ApiResponse::json(&json!(["connection/", "node/",])),
         ["x-nmos", "node"] => ApiResponse::json(&json!([format!("{API_VERSION}/")])),
         ["x-nmos", "node", version] => {
             if *version != API_VERSION {
@@ -214,11 +274,21 @@ fn resource(registry: &NodeRegistry, rest: &[&str]) -> ApiResponse {
                 .map(|s| s.sender.to_json()),
             "sender",
         ),
-        // Empty until M6-04 makes viewer windows into receivers. An empty
-        // list is the correct answer to "what can I send to this machine",
-        // and is not the same answer as a 404.
-        ["receivers"] => ApiResponse::json(&json!([])),
-        ["receivers", _] => one(None, "receiver"),
+        ["receivers"] => ApiResponse::json(&Value::Array(
+            registry
+                .receivers
+                .iter()
+                .map(|r| r.receiver.to_json())
+                .collect(),
+        )),
+        ["receivers", id] => one(
+            registry
+                .receivers
+                .iter()
+                .find(|r| r.receiver.core.id.to_string() == *id)
+                .map(|r| r.receiver.to_json()),
+            "receiver",
+        ),
         _ => not_found("There is nothing at that path on this NMOS node."),
     }
 }
@@ -304,8 +374,15 @@ mod tests {
     fn the_base_paths_walk_a_controller_down_to_the_api() {
         let registry = node();
         assert_eq!(get_json(&registry, "/"), json!(["x-nmos/"]));
-        assert_eq!(get_json(&registry, "/x-nmos"), json!(["node/"]));
-        assert_eq!(get_json(&registry, "/x-nmos/"), json!(["node/"]));
+        assert_eq!(
+            get_json(&registry, "/x-nmos"),
+            json!(["connection/", "node/"]),
+            "a controller finds both of this node's APIs from here"
+        );
+        assert_eq!(
+            get_json(&registry, "/x-nmos/"),
+            json!(["connection/", "node/"])
+        );
         assert_eq!(get_json(&registry, "/x-nmos/node/"), json!(["v1.3/"]));
         let base = get_json(&registry, "/x-nmos/node/v1.3/");
         assert_eq!(base.as_array().unwrap().len(), 6);
@@ -451,6 +528,42 @@ mod tests {
                 .iter()
                 .any(|(name, value)| *name == "Allow" && value.contains("GET")));
         }
+    }
+
+    /// IS-04's legacy connection route. A controller old enough to try it
+    /// gets told where this node actually does connection management,
+    /// rather than a bare refusal — and 501 is what the specification asks
+    /// of a node that does not implement it.
+    #[test]
+    fn the_legacy_target_route_says_where_connection_management_really_is() {
+        let registry = node();
+        let path = "/x-nmos/node/v1.3/receivers/abc/target";
+        let response = respond(&registry, "PUT", path);
+        assert_eq!(response.status, 501);
+        let body: Value = serde_json::from_str(&response.body).unwrap();
+        assert_eq!(body["code"], 501);
+        assert!(
+            body["debug"].as_str().unwrap().contains("sr-ctrl/v1.1"),
+            "{body}"
+        );
+
+        // And a browser is told it is a route that takes a write at all,
+        // which is what the AMWA suite's `auto_node_10` checks.
+        let preflight = respond(&registry, "OPTIONS", path);
+        let methods = preflight
+            .headers
+            .iter()
+            .find(|(name, _)| *name == "Access-Control-Allow-Methods")
+            .map(|(_, value)| value.clone())
+            .expect("a pre-flight names the methods");
+        assert!(methods.contains("PUT"), "{methods}");
+
+        // Everywhere else stays read-only.
+        let elsewhere = respond(&registry, "OPTIONS", "/x-nmos/node/v1.3/senders");
+        assert!(!elsewhere
+            .headers
+            .iter()
+            .any(|(_, value)| value.contains("PUT")));
     }
 
     #[test]
