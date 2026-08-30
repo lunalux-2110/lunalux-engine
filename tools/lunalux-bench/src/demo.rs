@@ -1,6 +1,10 @@
-//! Demo mode: a continuous `lunalux-pattern` sender, started from the
-//! browser, patched onto the box's receiver, and torn down the same way —
-//! the sending half of the loop the bench used to leave to a terminal.
+//! The Test Pattern Sender: a continuous `lunalux-pattern` sender, started
+//! from the browser or by a controller over IS-05, optionally patched onto
+//! a box's receiver, and torn down the same way — the sending half of the
+//! loop the bench used to leave to a terminal.
+//!
+//! (Called "Demo mode" until M6-07. The owner renamed it: *"Demo" was a
+//! working name that stuck; the panel sends test patterns.*)
 //!
 //! Two complaints drove this (owner, 2026-08-24): sending from this Mac
 //! to the Blackmagic never worked from the web page alone, and a pattern
@@ -20,6 +24,21 @@
 //! sender — and a sender that dies on its own gets the same disconnect, so
 //! the box is never left locked to a group nothing is feeding any more
 //! (the exact failure mode that prompted this brief).
+//!
+//! Step 3 is skipped entirely when nothing was named to patch, which is
+//! how a controller starts this: it has already decided where the stream
+//! is going, and patching a box on top of that would be this machine
+//! routing on its own account (M6-07).
+//!
+//! # One sender, whichever door it came through
+//!
+//! While this is sending, it *is* this machine's standing NMOS sender
+//! ([`crate::pattern_sender`]) — the same key, the same UUID, the same row
+//! in everybody's controller — rather than a second sender that appears
+//! beside it. So starting from the page tells the node it is transmitting,
+//! and stopping tells it that too; the sender resource itself stands
+//! either way, because a destination nobody can route from between runs is
+//! not a source.
 
 use std::net::{Ipv4Addr, SocketAddrV4};
 use std::path::Path;
@@ -125,6 +144,11 @@ pub struct DemoRequest {
     /// way "Point a receiver at a stream" already takes it, because the
     /// bench has no list of the box's receivers to offer as a picker (only
     /// its senders, which `status.channels` already shows).
+    ///
+    /// **Empty means patch nothing.** A stream started by a controller
+    /// (M6-07) is already going where the controller said, and the
+    /// Connections panel routes it without this machine typing a channel
+    /// name anywhere.
     pub channel: String,
     /// Also open a viewer window on this Mac, on the same stream — the
     /// full loop the brief calls "the demo worth showing someone".
@@ -278,29 +302,28 @@ pub struct DemoContext {
     pub interface_bindings: Vec<String>,
 }
 
-/// The key this machine's node knows the Demo sender by.
-///
-/// Fixed rather than per-run: it is what makes the demo sender keep one
-/// UUID across restarts and across being stopped and started, so a
-/// controller that has routed something to it does not have to be told
-/// about a new sender every time (ADR 0018).
-const NODE_KEY: &str = "demo";
-
-/// Takes the Demo sender back off this machine's NMOS node, however the
-/// demo ends.
+/// Marks this machine's standing pattern sender as no longer sending,
+/// however this session ends.
 ///
 /// A guard rather than a call on each exit path, for the same reason
 /// [`crate::receiving::ReceivingGuard`] is one: `run` returns from five
-/// places and a stop that forgot this would leave the node advertising a
-/// sender that is not sending — which is precisely the silent lie M4-06
-/// spent a session chasing on the box's receivers.
+/// places and a stop that forgot this would leave the node claiming to
+/// send something that is not on the wire — precisely the silent lie
+/// M4-06 spent a session chasing on the box's receivers.
+///
+/// The sender resource itself **stays**. Until M6-07 this removed it,
+/// because a sender that existed only while it ran was the honest shape
+/// for one nobody could start remotely. Now that a controller can start
+/// it, taking it off the network between runs would take away the very
+/// thing they would use to do so.
 struct NodeRegistration {
     node: Arc<Node>,
 }
 
 impl Drop for NodeRegistration {
     fn drop(&mut self) {
-        self.node.remove_sender(NODE_KEY);
+        self.node
+            .sender_transmitting(crate::pattern_sender::KEY, false);
     }
 }
 
@@ -403,18 +426,30 @@ fn run(context: &DemoContext, request: &DemoRequest, handle: &Arc<DemoHandle>) {
     // back to this one, and that is exactly the case where being findable
     // matters most.
     let _registration = match context.node.register_sender(&SenderRegistration {
-        key: NODE_KEY.to_string(),
-        label: format!(
-            "LunaLux Demo — {}",
+        key: crate::pattern_sender::KEY.to_string(),
+        // The label a controller reads stays put across every pattern this
+        // ever sends: it is the name of the *source on this machine*, and
+        // a source that renamed itself whenever its picture changed would
+        // break every saved route pointing at it. What it is sending goes
+        // in the description, where a change is information rather than a
+        // new identity.
+        label: crate::pattern_sender::LABEL.to_string(),
+        description: format!(
+            "LunaLux test pattern on {destination} — {}",
             request
                 .pattern
-                .describe(request.width, request.height, request.rate,)
+                .describe(request.width, request.height, request.rate)
         ),
-        description: format!("LunaLux Bench pattern sender on {destination}"),
         sdp: sdp_text.clone(),
         interface_bindings: context.interface_bindings.clone(),
+        controllable: true,
     }) {
         Ok(id) => {
+            // Whichever door started this, the node now says the same
+            // thing as the wire.
+            context
+                .node
+                .sender_transmitting(crate::pattern_sender::KEY, true);
             handle.log(format!(
                 "Advertised as NMOS sender {id} on this machine's node — a controller can find \
                  it without being told an address."
@@ -464,7 +499,18 @@ fn run(context: &DemoContext, request: &DemoRequest, handle: &Arc<DemoHandle>) {
     // attempting it produced "cannot reach the video device at :8090", an
     // empty address rendering as a bare port, which sends an operator
     // looking for a network fault that does not exist (2026-08-30).
-    let resolved = if !crate::status::names_a_device(&context.device.endpoint()) {
+    let resolved = if request.channel.trim().is_empty() {
+        // Nothing was named to patch. A controller started this and has
+        // already decided where the stream goes (M6-07), or the operator
+        // left the field blank because this Mac is the source and
+        // somewhere else is the destination.
+        handle.log(
+            "No receiver was named to patch, so no box was patched. Sending — route this \
+             sender from Connections, or use the SDP above."
+                .to_string(),
+        );
+        None
+    } else if !crate::status::names_a_device(&context.device.endpoint()) {
         handle.log(
             "No device control address is set, so no box was patched. Still sending — \
              use the SDP above to point a receiver here yourself."
@@ -535,9 +581,10 @@ fn run(context: &DemoContext, request: &DemoRequest, handle: &Arc<DemoHandle>) {
 
     loop {
         if handle.stopping() {
-            handle.log(format!("Disconnecting {}…", request.channel));
-            let outcome = disconnect(&context.device, &request.channel);
-            handle.log(outcome);
+            if let Some(outcome) = disconnect(&context.device, &request.channel) {
+                handle.log(format!("Disconnecting {}…", request.channel));
+                handle.log(outcome);
+            }
             handle.log("Stopping lunalux-pattern…".to_string());
             process.kill();
             if let Some(mut v) = viewer.take() {
@@ -551,8 +598,9 @@ fn run(context: &DemoContext, request: &DemoRequest, handle: &Arc<DemoHandle>) {
             // now-dead group — exactly the silent gap this brief exists to
             // close, so this disconnects it rather than leaving the box
             // locked to nothing.
-            let outcome = disconnect(&context.device, &request.channel);
-            handle.log(outcome);
+            if let Some(outcome) = disconnect(&context.device, &request.channel) {
+                handle.log(outcome);
+            }
             if let Some(mut v) = viewer.take() {
                 v.kill();
             }
@@ -711,26 +759,34 @@ fn confirm_patch(
 /// shape `App::disconnect_receiver` gives the manual panel, as a free
 /// function here because a demo tears itself down from its own thread, not
 /// from an `App` method call.
-fn disconnect(device: &NmosClient<TcpTransport>, channel: &str) -> String {
+/// `None` when nothing was patched in the first place — a session started
+/// by a controller, or one the operator left the channel blank for. There
+/// is a real difference between "put back as it was" and "there was
+/// nothing to put back", and a log line claiming the first when the second
+/// is true sends an operator looking at the wrong box.
+fn disconnect(device: &NmosClient<TcpTransport>, channel: &str) -> Option<String> {
+    if channel.trim().is_empty() {
+        return None;
+    }
     let receiver = match device.find_video_receiver(channel) {
         Ok(r) => r,
         Err(e) => {
-            return format!(
+            return Some(format!(
                 "{channel} could not be found to disconnect: {} {}",
                 e,
                 e.what_to_do()
-            )
+            ))
         }
     };
     if let Err(e) = device.disconnect_receiver(&receiver) {
-        return format!(
+        return Some(format!(
             "{channel} could not be disconnected: {} {}",
             e,
             e.what_to_do()
-        );
+        ));
     }
     std::thread::sleep(Duration::from_millis(400));
-    match device.receiver_active(&receiver) {
+    Some(match device.receiver_active(&receiver) {
         Ok(state) if !state.enabled => format!("{channel} disconnected."),
         Ok(_) => format!(
             "{channel} was told to disconnect, but the device still reports it as receiving — \
@@ -741,7 +797,7 @@ fn disconnect(device: &NmosClient<TcpTransport>, channel: &str) -> String {
             e,
             e.what_to_do()
         ),
-    }
+    })
 }
 
 /// `lunalux-pattern`'s command-line spelling of `request`, sending to

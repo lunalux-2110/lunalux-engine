@@ -113,9 +113,14 @@ fn main() -> ExitCode {
     let node_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), config.node.port);
     let node_serving = match lunalux_bench::node::serve(app.node(), node_addr, {
         // ADR 0018: routing a stream to one of this machine's receivers is
-        // what opens a viewer window for it.
-        let app = Arc::clone(&app);
-        Arc::new(move |change| app.apply_receiver_change(change))
+        // what opens a viewer window for it. M6-07: switching on one of
+        // its senders is what starts the pattern generator.
+        let receiving = Arc::clone(&app);
+        let sending = Arc::clone(&app);
+        lunalux_bench::node::Actions::receivers(Arc::new(move |change| {
+            receiving.apply_receiver_change(change)
+        }))
+        .with_senders(Arc::new(move |change| sending.apply_sender_change(change)))
     }) {
         Ok(()) => true,
         Err(message) => {

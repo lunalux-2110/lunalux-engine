@@ -150,7 +150,9 @@ impl Machine {
             SocketAddr::new(Ipv4Addr::LOCALHOST.into(), node_port),
             {
                 let app = Arc::clone(&app);
-                Arc::new(move |change| app.apply_receiver_change(change))
+                lunalux_bench::node::Actions::receivers(Arc::new(move |change| {
+                    app.apply_receiver_change(change)
+                }))
             },
         )
         .expect("the node must serve");
