@@ -161,6 +161,46 @@ pub struct RunOptions {
     pub who: WindowIdentity,
     /// Measure input latency and report it (P-02's `--input-latency`).
     pub measure_input_latency: bool,
+    /// Resize the window on a timer, this often, for as long as the run
+    /// lasts (P-02's `--resize-stress`).
+    pub resize_stress: Option<Duration>,
+}
+
+/// A window that resizes itself, so that "resizing does not disturb the
+/// stream" is something a scripted run can demonstrate rather than
+/// something a person has to sit and do.
+///
+/// It is not a mouse: dragging a window's corner puts AppKit into its own
+/// tracking loop, and this does not. What it does exercise is the part
+/// that was actually at risk — a surface being reconfigured on the render
+/// thread while frames keep arriving, with the window thread laying out an
+/// overlay against a size the surface has not caught up with yet.
+struct ResizeStress {
+    period: Duration,
+    next: Instant,
+    /// The size the window opened at; the small size is a fraction of it.
+    base: (u32, u32),
+    small: bool,
+}
+
+impl ResizeStress {
+    /// How much smaller the small size is. Enough of a change to
+    /// reconfigure and to relayout, not so much that the window vanishes
+    /// off its own screen.
+    const SHRINK: f64 = 0.6;
+
+    fn due(&mut self, now: Instant) -> Option<winit::dpi::LogicalSize<u32>> {
+        if now < self.next {
+            return None;
+        }
+        self.next = now + self.period;
+        self.small = !self.small;
+        let scale = if self.small { Self::SHRINK } else { 1.0 };
+        Some(winit::dpi::LogicalSize::new(
+            ((self.base.0 as f64 * scale) as u32).max(160),
+            ((self.base.1 as f64 * scale) as u32).max(90),
+        ))
+    }
 }
 
 /// What reaches the event loop from a thread that is not it.
@@ -181,6 +221,7 @@ pub fn run(sources: RunningSources, options: RunOptions) -> Result<RunReport, St
         snapshot,
         who,
         measure_input_latency,
+        resize_stress,
     } = options;
     if sources.is_empty() {
         return Err("nothing to show: no stream was started".to_string());
@@ -241,6 +282,8 @@ pub fn run(sources: RunningSources, options: RunOptions) -> Result<RunReport, St
         snapshot,
         overlay_due: false,
         next_overlay: Instant::now(),
+        resize_stress_period: resize_stress,
+        resize_stress: None,
         input_latency: measure_input_latency.then(InputLatency::new),
         probe,
         final_report: None,
@@ -331,6 +374,10 @@ struct Viewer {
     overlay_due: bool,
     /// The fallback deadline of [`OVERLAY_FALLBACK_INTERVAL`].
     next_overlay: Instant,
+    /// How often `--resize-stress` should resize the window, if it was
+    /// asked for. Kept until there is a window to know the size of.
+    resize_stress_period: Option<Duration>,
+    resize_stress: Option<ResizeStress>,
     /// P-02: what the window's own responsiveness measured, when asked.
     input_latency: Option<InputLatency>,
     /// The thread posting the wake-ups that measurement is made of. Held
@@ -434,6 +481,13 @@ impl Viewer {
             deadline: self.deadline,
             display: Arc::clone(&self.display),
             notify: Box::new(move |event| proxy.send_event(UserEvent::Render(event)).is_ok()),
+        });
+
+        self.resize_stress = self.resize_stress_period.map(|period| ResizeStress {
+            period,
+            next: Instant::now() + period,
+            base: (window_width, window_height),
+            small: false,
         });
 
         // Come to the front. A viewer that opens behind the terminal it
@@ -626,7 +680,17 @@ impl ApplicationHandler<UserEvent> for Viewer {
             self.next_overlay = now + OVERLAY_FALLBACK_INTERVAL;
             self.send_overlay();
         }
-        event_loop.set_control_flow(ControlFlow::WaitUntil(self.next_overlay));
+        let mut wake_at = self.next_overlay;
+        if let (Some(stress), Some(ui)) = (self.resize_stress.as_mut(), self.window.as_ref()) {
+            if let Some(size) = stress.due(now) {
+                // The `Resized` this produces travels the ordinary path —
+                // the render thread hears about it on the same channel a
+                // person dragging the corner would use.
+                let _ = ui.window.request_inner_size(size);
+            }
+            wake_at = wake_at.min(stress.next);
+        }
+        event_loop.set_control_flow(ControlFlow::WaitUntil(wake_at));
     }
 
     fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {

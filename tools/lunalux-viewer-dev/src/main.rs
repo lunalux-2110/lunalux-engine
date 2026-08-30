@@ -207,6 +207,17 @@ struct Cli {
     #[arg(long)]
     input_latency: bool,
 
+    /// Resize the window every SECONDS while the run lasts, to show that
+    /// resizing does not disturb the streams (P-02).
+    ///
+    /// Not a substitute for a person dragging a corner — that puts AppKit
+    /// into its own tracking loop and this does not — but it does drive
+    /// the part that was at risk: the surface being reconfigured while
+    /// frames keep arriving. Read the session counters afterwards, which
+    /// is what it is for.
+    #[arg(long, value_name = "SECONDS", num_args = 0..=1, default_missing_value = "0.25")]
+    resize_stress: Option<f64>,
+
     /// How long to let the run settle before `--snapshot` fires. The
     /// default is enough for a picture and the once-a-second rate meters;
     /// the rate estimator needs twenty seconds or so before it calls
@@ -290,6 +301,9 @@ fn run(cli: Cli) -> Result<(), String> {
                 iface: settings.config.interface(cli.iface.as_deref()),
             },
             measure_input_latency: cli.input_latency,
+            resize_stress: cli
+                .resize_stress
+                .map(|secs| std::time::Duration::from_secs_f64(secs.max(0.05))),
         },
     )?;
     let several = report.streams.len() > 1;
