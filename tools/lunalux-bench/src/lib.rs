@@ -50,6 +50,7 @@ pub mod counters;
 pub mod demo;
 pub mod launcher;
 pub mod measure;
+pub mod node;
 pub mod receiving;
 pub mod results;
 pub mod run;

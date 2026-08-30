@@ -1,0 +1,13 @@
+[package]
+name = "lunalux-nmos-node"
+description = "LunaLux as an NMOS node: the IS-04 Node API over a registry of this machine's senders and receivers."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[dependencies]
+lunalux-sdp.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true

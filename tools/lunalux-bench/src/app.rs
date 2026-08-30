@@ -27,6 +27,7 @@ use std::time::Duration;
 use lunalux_config::{Config, SavedStream, StreamLibrary};
 use lunalux_net::find_interface;
 use lunalux_nmos::{Destination, NmosClient, Receiver, StreamSource, TcpTransport};
+use lunalux_nmos_node::Node;
 
 use crate::arrival;
 use crate::catalog;
@@ -124,6 +125,16 @@ pub struct App {
     /// the wire is. The same seam as `demo_arrival_budget`, for the same
     /// reason (R-09), for the one catalog test that starts its own sender.
     loopback_arrival_budget: demo::ArrivalBudget,
+    /// This machine's NMOS node (ADR 0018) — one per machine, hosted here.
+    ///
+    /// Bench *hosts* it and nothing more: the node is
+    /// `lunalux-nmos-node`, which knows nothing about this tool, so the
+    /// same node moves to a standalone daemon later without its resources
+    /// changing identity. Built once at startup rather than rebuilt on a
+    /// settings save, because a node that changed its address mid-session
+    /// would be a different node to everything watching — see
+    /// [`App::save_settings`], which says so to the operator instead.
+    node: Arc<Node>,
 }
 
 /// Whether `requested` actually asks to change `setting` from what
@@ -232,7 +243,13 @@ impl App {
             settings.config.send_destination(None),
             settings.config.receive_destination(None, None),
         );
+        let node = crate::node::build(
+            &settings.config,
+            &config_path,
+            crate::node::DEFAULT_NODE_PORT,
+        );
         Arc::new(Self {
+            node,
             settings: Mutex::new(settings),
             config_path,
             status: Mutex::new(status),
@@ -262,6 +279,12 @@ impl App {
     /// This machine's settings as they stand.
     pub fn config(&self) -> Config {
         self.settings.lock().unwrap().config.clone()
+    }
+
+    /// This machine's NMOS node, for whatever is serving it (`main`) and
+    /// for anything that has a sender to advertise.
+    pub fn node(&self) -> Arc<Node> {
+        Arc::clone(&self.node)
     }
 
     /// The file the Settings panel reads from and writes to.
@@ -765,13 +788,14 @@ impl App {
         if current.as_ref().is_some_and(|demo| !demo.is_finished()) {
             return Err("A demo is already sending — stop it first.".to_string());
         }
-        let (device, interface, results, send_groups) = {
+        let (device, interface, results, send_groups, interface_bindings) = {
             let settings = self.settings.lock().unwrap();
             (
                 settings.device.clone(),
                 interface_of(&settings.config),
                 settings.results.clone(),
                 settings.config.send.groups.clone(),
+                self.node.interface_names(),
             )
         };
         let context = demo::DemoContext {
@@ -783,6 +807,8 @@ impl App {
             launcher: Arc::clone(&self.launcher),
             send_groups,
             arrival_budget: self.demo_arrival_budget,
+            node: Arc::clone(&self.node),
+            interface_bindings,
         };
         *current = Some(demo::spawn(context, request));
         Ok(())
