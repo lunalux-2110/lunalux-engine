@@ -20,7 +20,14 @@ fn main() {
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_string());
     println!("cargo:rustc-env=LUNALUX_GIT_VERSION={version}");
-    // Best-effort: re-run when HEAD moves, so a rebuild after a commit picks
-    // up the new describe output instead of caching yesterday's.
+    // Best-effort: re-run when the repo moves. `.git/HEAD` alone is not
+    // enough — it only names the branch ("ref: refs/heads/main") and does
+    // not change on commit, so the baked version silently stuck at
+    // whatever describe said the last time this script happened to run
+    // (caught 2026-08-30: a fresh build reporting v0.1.3-dirty from a
+    // v0.1.5 tree). `.git/logs/HEAD` is appended on every commit,
+    // checkout and pull, which is exactly the set of events that change
+    // what describe would say.
     println!("cargo:rerun-if-changed=../../.git/HEAD");
+    println!("cargo:rerun-if-changed=../../.git/logs/HEAD");
 }
