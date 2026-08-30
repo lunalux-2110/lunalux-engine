@@ -540,6 +540,7 @@ fn connections_json(routing: &Routing) -> Value {
                 "sources": device.sources.iter().map(|source| json!({
                     "id": source.id,
                     "name": source.name,
+                    "also_called": source.also_called,
                     "essence": source.essence,
                     "format": source.format,
                     "destination": source.destination,
@@ -548,6 +549,7 @@ fn connections_json(routing: &Routing) -> Value {
                 "destinations": device.destinations.iter().map(|destination| json!({
                     "id": destination.id,
                     "name": destination.name,
+                    "also_called": destination.also_called,
                     "essence": destination.essence,
                     "receiving": destination.receiving,
                     "listening_to": destination.listening_to,

@@ -61,8 +61,10 @@ const SETTLE: Duration = Duration::from_millis(400);
 pub struct SourceView {
     /// IS-04 sender id — the page sends this back, never shows it.
     pub id: String,
-    /// What the device calls it, e.g. `SDI 1`.
+    /// What the device labels it, e.g. `SDI 1`.
     pub name: String,
+    /// The device's longer name for it, when it differs — `SDI 1/Audio`.
+    pub also_called: Option<String>,
     /// `video`, `audio`, `ancillary`.
     pub essence: String,
     /// `1920x1080p60`, when the sender described its stream. `None` for a
@@ -80,6 +82,8 @@ pub struct SourceView {
 pub struct DestinationView {
     pub id: String,
     pub name: String,
+    /// The device's longer name for it, when it differs.
+    pub also_called: Option<String>,
     pub essence: String,
     /// Is it receiving right now?
     pub receiving: bool,
@@ -306,7 +310,7 @@ fn patch_between(
         if !state.transmitting {
             return Err(format!(
                 "{} on {source_node} is not sending anything. Start it, then patch it.",
-                sender.display_name()
+                listing_name(&sender.label, &sender.description).0
             ));
         }
     }
@@ -322,8 +326,8 @@ fn patch_between(
     std::thread::sleep(SETTLE);
     let what = format!(
         "{} on {source_node} to {} on {target_node}",
-        sender.display_name(),
-        receiver.display_name()
+        listing_name(&sender.label, &sender.description).0,
+        listing_name(&receiver.label, &receiver.description).0
     );
     Ok(match target_client.receiver_active(&receiver) {
         Ok(state) if state.enabled => match state.listening_to {
@@ -357,7 +361,10 @@ fn unpatch_on(target: Talking<'_>, receiver_id: &str) -> Result<String, String> 
         .disconnect_receiver(&receiver)
         .map_err(|e| explain(node, &e))?;
     std::thread::sleep(SETTLE);
-    let what = format!("{} on {node}", receiver.display_name());
+    let what = format!(
+        "{} on {node}",
+        listing_name(&receiver.label, &receiver.description).0
+    );
     Ok(match client.receiver_active(&receiver) {
         Ok(state) if !state.enabled => format!("Unpatched {what}."),
         Ok(_) => format!("{what} was told to stop, but it says it is still receiving."),
@@ -366,6 +373,44 @@ fn unpatch_on(target: Talking<'_>, receiver_id: &str) -> Result<String, String> 
             Explained(&e)
         ),
     })
+}
+
+/// The name to put in a list, and the other one the device also gave.
+///
+/// IS-04 gives every resource a `label` and a `description` and says only
+/// that both are human-readable, so devices split them differently — and
+/// the two on this bench split them *three* ways:
+///
+/// - The converter's **senders** label all three of a channel `SDI 1` and
+///   describe them `SDI 1`, `SDI 1/Audio`, `SDI 1/Ancillary`. Listing
+///   those by label gives three identical rows.
+/// - Its **receivers** put the same distinction in the label instead, and
+///   repeat it in the description.
+/// - LunaLux's own node labels its demo sender by what it is sending and
+///   describes it by where — two different facts, neither containing the
+///   other.
+///
+/// So the rule is not "label" or "description" but **whichever says more,
+/// and never one repeated inside the other**: when the description is the
+/// label plus something (`SDI 1` → `SDI 1/Audio`) it is the whole name and
+/// there is no second line; otherwise the label leads and the description
+/// follows underneath. That is what the brief's "listed by label" needs to
+/// mean for a panel where three rows would otherwise read the same.
+///
+/// The sentence a patch produces uses the same first half, so it names
+/// what the operator actually clicked.
+fn listing_name(label: &str, description: &str) -> (String, Option<String>) {
+    let label = label.trim();
+    let description = description.trim();
+    match (label.is_empty(), description.is_empty()) {
+        (true, true) => ("unnamed".to_string(), None),
+        (true, false) => (description.to_string(), None),
+        (false, true) => (label.to_string(), None),
+        // The description is the label and then some — including the case
+        // where they are the same — so it is the only name worth showing.
+        (false, false) if description.starts_with(label) => (description.to_string(), None),
+        (false, false) => (label.to_string(), Some(description.to_string())),
+    }
 }
 
 /// One sentence and its small print, joined the way the panel shows a
@@ -480,9 +525,11 @@ fn read_node(node: &DiscoveredNode, is_self: bool) -> NodeView {
             .filter(|sender| sender.device_id == device.id)
             .map(|sender| {
                 let format = client.stream_format(sender);
+                let (name, also_called) = listing_name(&sender.label, &sender.description);
                 SourceView {
                     id: sender.id.clone(),
-                    name: sender.display_name().to_string(),
+                    name,
+                    also_called,
                     essence: sender.essence.to_string(),
                     format: format.as_ref().ok().map(|f| f.label()),
                     destination: format
@@ -504,9 +551,11 @@ fn read_node(node: &DiscoveredNode, is_self: bool) -> NodeView {
             .map(|receiver| {
                 let state = listening.iter().find(|(id, _, _)| id == &receiver.id);
                 let listening_to = state.and_then(|(_, destination, _)| destination.clone());
+                let (name, also_called) = listing_name(&receiver.label, &receiver.description);
                 DestinationView {
                     id: receiver.id.clone(),
-                    name: receiver.display_name().to_string(),
+                    name,
+                    also_called,
                     essence: receiver.essence.to_string(),
                     receiving: state.is_some_and(|(_, _, enabled)| *enabled),
                     listening_to: listening_to.as_ref().map(ToString::to_string),
@@ -524,6 +573,20 @@ fn read_node(node: &DiscoveredNode, is_self: bool) -> NodeView {
             sources,
             destinations,
         });
+    }
+
+    // In the order a person reads them, not the order the box happened to
+    // list them in — the bench converter answers SDI 3, SDI 1, SDI 2, and
+    // an operator scanning a column for "SDI 2" should not have to. The
+    // same rule `video_senders` has followed since M2-08.
+    view.devices.sort_by(|a, b| a.name.cmp(&b.name));
+    for device in &mut view.devices {
+        device
+            .sources
+            .sort_by(|a, b| (&a.name, &a.also_called).cmp(&(&b.name, &b.also_called)));
+        device
+            .destinations
+            .sort_by(|a, b| (&a.name, &a.also_called).cmp(&(&b.name, &b.also_called)));
     }
 
     if view.devices.is_empty() {
@@ -994,6 +1057,87 @@ mod tests {
         assert!(!view.devices[0].destinations[0].receiving);
     }
 
+    /// The bench converter answers its devices in the order SDI 3, SDI 1,
+    /// SDI 2, and its senders in no order at all. An operator scanning a
+    /// column for "SDI 2" should not have to hunt for it.
+    #[test]
+    fn a_nodes_resources_are_listed_in_the_order_a_person_reads_them() {
+        let node = FakeNode::start(
+            "Converter",
+            FakeState {
+                senders: vec![
+                    (
+                        "s3".into(),
+                        "SDI 3".into(),
+                        true,
+                        "239.10.10.3".into(),
+                        5006,
+                    ),
+                    (
+                        "s1".into(),
+                        "SDI 1".into(),
+                        true,
+                        "239.10.10.1".into(),
+                        5004,
+                    ),
+                    (
+                        "s2".into(),
+                        "SDI 2".into(),
+                        true,
+                        "239.10.10.2".into(),
+                        5005,
+                    ),
+                ],
+                receivers: vec![("r2".into(), "SDI 2".into()), ("r1".into(), "SDI 1".into())],
+                routable: true,
+                ..Default::default()
+            },
+        );
+        let view = read_node(&node.discovered("box"), false);
+        let names: Vec<&str> = view.devices[0]
+            .sources
+            .iter()
+            .map(|source| source.name.as_str())
+            .collect();
+        assert_eq!(names, ["SDI 1", "SDI 2", "SDI 3"]);
+        let names: Vec<&str> = view.devices[0]
+            .destinations
+            .iter()
+            .map(|destination| destination.name.as_str())
+            .collect();
+        assert_eq!(names, ["SDI 1", "SDI 2"]);
+    }
+
+    /// Every naming split the two devices on this bench actually use.
+    #[test]
+    fn a_resource_is_listed_by_whichever_name_says_more() {
+        // The converter's senders: the description is the label plus the
+        // essence, so it is the whole name and there is no second line.
+        assert_eq!(
+            listing_name("SDI 1", "SDI 1/Audio"),
+            ("SDI 1/Audio".to_string(), None)
+        );
+        assert_eq!(listing_name("SDI 1", "SDI 1"), ("SDI 1".to_string(), None));
+        // Our own node: two different facts, neither inside the other.
+        assert_eq!(
+            listing_name(
+                "LunaLux Demo — colour bars",
+                "LunaLux pattern sender on 239.21.10.1"
+            ),
+            (
+                "LunaLux Demo — colour bars".to_string(),
+                Some("LunaLux pattern sender on 239.21.10.1".to_string())
+            )
+        );
+        // A device that gives only one name is listed by the one it gave.
+        assert_eq!(
+            listing_name("", "SDI 1/Audio"),
+            ("SDI 1/Audio".to_string(), None)
+        );
+        assert_eq!(listing_name("SDI 1", ""), ("SDI 1".to_string(), None));
+        assert_eq!(listing_name("  ", ""), ("unnamed".to_string(), None));
+    }
+
     /// A node with an empty list is shown, not hidden. Ours has no
     /// receivers until M6-04 and an operator who cannot see their own
     /// machine in a controller has no way to tell that from a fault.
@@ -1065,6 +1209,7 @@ mod tests {
                         sources: vec![SourceView {
                             id: "s1".into(),
                             name: "Demo".into(),
+                            also_called: None,
                             essence: "video".into(),
                             format: Some("1920x1080p60".into()),
                             destination: Some("239.20.20.1:6000".into()),
@@ -1089,6 +1234,7 @@ mod tests {
                         destinations: vec![DestinationView {
                             id: "r1".into(),
                             name: "SDI 1".into(),
+                            also_called: None,
                             essence: "video".into(),
                             receiving: true,
                             listening_to: Some("239.20.20.1:6000".into()),

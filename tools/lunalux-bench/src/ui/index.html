@@ -819,7 +819,8 @@ function drawSource(node, source) {
     : (source.note || 'not sending a picture');
   button.innerHTML =
     `<b>${escapeHtml(source.name)}</b>` +
-    `<span>${escapeHtml(source.essence)} · ${escapeHtml(facts)}</span>`;
+    `<span>${escapeHtml(source.essence)} · ${escapeHtml(facts)}</span>` +
+    (source.also_called ? `<span>${escapeHtml(source.also_called)}</span>` : '');
   button.disabled = !sendable;
   button.onclick = () => {
     PATCH_FROM = chosen
@@ -846,6 +847,7 @@ function drawDestination(node, destination) {
     `<b>${escapeHtml(destination.name)}</b>` +
     `<span class="${destination.receiving ? 'routed' : ''}">` +
     `${escapeHtml(destination.essence)} · ${escapeHtml(routed)}</span>` +
+    (destination.also_called ? `<span>${escapeHtml(destination.also_called)}</span>` : '') +
     (destination.note ? `<span>${escapeHtml(destination.note)}</span>` : '');
   button.disabled = !node.can_be_routed;
   button.onclick = () => {
