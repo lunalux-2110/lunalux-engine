@@ -29,7 +29,40 @@
   }
   header h1 { font-size: 18px; margin: 0; letter-spacing: .3px; }
   header .where { color: var(--dim); font-size: 13px; }
-  main { max-width: 1000px; margin: 0 auto; padding: 24px; }
+  /* R-22: a left-hand nav, one section visible at a time — the owner's own
+     fix for a page that had accreted panel by panel until it was "too
+     chaotic" and showed too much at once. Everything that used to be a
+     top-level <section> is now a `.page`, shown or hidden by the nav; the
+     page-contract tests read the document source, so nothing here is ever
+     removed from the DOM, only hidden. */
+  .shell { display: flex; align-items: flex-start; }
+  .sidenav { flex: none; width: 190px; padding: 20px 14px;
+             border-right: 1px solid var(--edge); position: sticky; top: 0;
+             align-self: flex-start; display: flex; flex-direction: column; gap: 2px; }
+  .sidenav a { display: block; padding: 9px 12px; border-radius: 8px;
+               color: var(--dim); text-decoration: none; font-size: 14px;
+               font-weight: 600; }
+  .sidenav a:hover { background: var(--panel); color: var(--ink); }
+  .sidenav a.active { background: var(--accent); color: #08121b; }
+  .page { display: none; }
+  .page.active { display: block; }
+  /* The compact "what is this bench doing" line: global, so it stays
+     visible no matter which section is open — a patch made from NMOS must
+     read as a status change even while looking at Settings. */
+  .statusbar { padding: 14px 24px; border-bottom: 1px solid var(--edge); }
+  .statusbar .headline { font-size: 16px; margin: 0; }
+  .run-indicator { display: inline-flex; align-items: center; gap: 6px;
+                    font-size: 11px; padding: 2px 9px; border-radius: 999px;
+                    border: 1px solid var(--warn); color: var(--warn);
+                    text-decoration: none; }
+  .run-indicator.hidden { display: none; }
+  @media (max-width: 760px) {
+    .shell { flex-direction: column; }
+    .sidenav { width: auto; flex-direction: row; flex-wrap: wrap;
+               border-right: none; border-bottom: 1px solid var(--edge);
+               position: static; }
+  }
+  main { flex: 1; min-width: 0; max-width: 900px; padding: 24px; }
   section { margin-bottom: 28px; }
   h2 { font-size: 13px; text-transform: uppercase; letter-spacing: .08em;
        color: var(--dim); margin: 0 0 10px; font-weight: 600; }
@@ -205,6 +238,9 @@
   <span class="mode hidden" id="mode-badge"></span>
   <div class="where" id="where"></div>
   <div class="where" id="build"></div>
+  <!-- R-22: a test keeps measuring even while another tab is open, so
+       leaving Tests must never hide that it is still running. -->
+  <a href="#tests" class="run-indicator hidden" id="run-indicator">Test running…</a>
 </header>
 
 <!-- A stale tab must be unmistakable, not merely quiet (R-02): the owner
@@ -220,48 +256,71 @@
   </div>
 </div>
 
+<!-- Stays global, above the nav: this is "the headline/status line" the
+     brief keeps out of any one section (a patch made from NMOS must still
+     read as a status change while looking at Settings). -->
+<div class="statusbar">
+  <h2>The bench right now</h2>
+  <p class="headline" id="status-headline">Looking…</p>
+  <p class="advice hidden" id="status-advice"></p>
+  <p class="detail hidden" id="status-detail"></p>
+</div>
+
+<div class="shell">
+  <nav class="sidenav" id="sidenav">
+    <a href="#nmos" data-section="nmos">NMOS</a>
+    <a href="#viewer" data-section="viewer">Viewer</a>
+    <a href="#sender" data-section="sender">Sender</a>
+    <a href="#tests" data-section="tests">Tests</a>
+    <a href="#settings" data-section="settings">Settings</a>
+  </nav>
 <main>
-  <section>
-    <h2>The bench right now</h2>
-    <div class="panel">
-      <p class="headline" id="status-headline">Looking…</p>
-      <p class="advice hidden" id="status-advice"></p>
-      <p class="detail hidden" id="status-detail"></p>
-      <div class="channels" id="channels"></div>
-    </div>
+  <section id="section-nmos" class="page">
+    <section>
+      <h2>Device channels</h2>
+      <div class="panel">
+        <p class="advice">
+          This box's own channels: turn its built-in sending on or off, and see whether
+          anything is actually arriving on each — a device can report a channel as
+          transmitting while nothing is on the wire.
+        </p>
+        <div class="channels" id="channels"></div>
+      </div>
+    </section>
+
+    <!-- The controller (M6-05). Built from what discovery found, never from
+         the one device named in Settings: a bench with two converters and
+         two Macs on it is the case this exists for. The manual receiver
+         panel (Viewer) is untouched and stays that way — typed addresses
+         and pasted SDPs are how debugging works (goals/app-family.md). -->
+    <section id="connections-section">
+      <h2>Connections</h2>
+      <div class="panel">
+        <p class="advice">
+          Everything LunaLux found on this network. Pick something to send, pick where to send
+          it, then press Patch. Nothing here needs an address.
+        </p>
+        <p class="advice hidden" id="connections-message"></p>
+        <div class="patchbay">
+          <div class="pick">
+            <h3>Send this</h3>
+            <div id="connections-sources"></div>
+          </div>
+          <div class="pick">
+            <h3>To here</h3>
+            <div id="connections-destinations"></div>
+          </div>
+        </div>
+        <div class="row">
+          <button class="primary" id="connections-patch" disabled>Patch</button>
+          <button id="connections-clear" class="hidden">Start again</button>
+        </div>
+        <p class="result hidden" id="connections-result"></p>
+      </div>
+    </section>
   </section>
 
-  <!-- The controller (M6-05). Built from what discovery found, never from
-       the one device named in Settings: a bench with two converters and
-       two Macs on it is the case this exists for. The manual panel below
-       is untouched and stays that way — typed addresses and pasted SDPs
-       are how debugging works (goals/app-family.md). -->
-  <section id="connections-section">
-    <h2>Connections</h2>
-    <div class="panel">
-      <p class="advice">
-        Everything LunaLux found on this network. Pick something to send, pick where to send
-        it, then press Patch. Nothing here needs an address.
-      </p>
-      <p class="advice hidden" id="connections-message"></p>
-      <div class="patchbay">
-        <div class="pick">
-          <h3>Send this</h3>
-          <div id="connections-sources"></div>
-        </div>
-        <div class="pick">
-          <h3>To here</h3>
-          <div id="connections-destinations"></div>
-        </div>
-      </div>
-      <div class="row">
-        <button class="primary" id="connections-patch" disabled>Patch</button>
-        <button id="connections-clear" class="hidden">Start again</button>
-      </div>
-      <p class="result hidden" id="connections-result"></p>
-    </div>
-  </section>
-
+  <section id="section-viewer" class="page">
   <section>
     <h2>Watch</h2>
     <div class="panel">
@@ -298,8 +357,9 @@
       <div class="field" style="margin-top:12px;">
         <label for="receiver-sdp">SDP</label>
         <textarea id="receiver-sdp" spellcheck="false"></textarea>
-        <span class="hint">Paste the SDP text itself. Sending from this Mac? The Demo panel
-          and the Loopback check each show the SDP of the stream they send.</span>
+        <span class="hint">Paste the SDP text itself. Sending from this Mac? The
+          <a href="#sender">Demo</a> panel and the <a href="#tests">Loopback check</a>
+          each show the SDP of the stream they send.</span>
       </div>
 
       <div class="understood hidden" id="sdp-understood"></div>
@@ -328,7 +388,9 @@
       <p class="result hidden" id="receiver-result"></p>
     </div>
   </section>
+  </section>
 
+  <section id="section-sender" class="page">
   <section>
     <h2>Demo mode</h2>
     <div class="panel">
@@ -427,7 +489,9 @@
       </div>
     </div>
   </section>
+  </section>
 
+  <section id="section-tests" class="page">
   <section id="run-section" class="hidden">
     <h2>Test in progress</h2>
     <div class="panel">
@@ -461,6 +525,16 @@
     <div class="tests" id="tests"></div>
   </section>
 
+  <section>
+    <h2>Earlier runs</h2>
+    <div class="panel">
+      <ul class="history" id="history"></ul>
+      <p class="advice" id="history-root"></p>
+    </div>
+  </section>
+  </section>
+
+  <section id="section-settings" class="page">
   <section id="settings-section">
     <h2>Settings</h2>
     <div class="panel">
@@ -587,20 +661,46 @@
       <p class="result hidden" id="settings-result"></p>
     </div>
   </section>
-
-  <section>
-    <h2>Earlier runs</h2>
-    <div class="panel">
-      <ul class="history" id="history"></ul>
-      <p class="advice" id="history-root"></p>
-    </div>
   </section>
 </main>
+</div>
 
 <div class="toast" id="toast"></div>
 
 <script>
 const $ = (id) => document.getElementById(id);
+
+// R-22: one section visible at a time, chosen by `#hash` so every section
+// is linkable — the advice strings that say "set in Settings" point at
+// `#settings` rather than describing where it used to sit on the page.
+// Nothing about switching sections stops the background refreshes below:
+// `updateDeviceNotes`, `renderWatchSection` and the rest keep running
+// against the whole document regardless of which `.page` is showing, or a
+// patch made from NMOS would not show up on Viewer until that tab was
+// reopened.
+const SECTIONS = ['nmos', 'viewer', 'sender', 'tests', 'settings'];
+const DEFAULT_SECTION = 'nmos';
+function currentSection() {
+  const name = location.hash.replace(/^#/, '');
+  return SECTIONS.includes(name) ? name : DEFAULT_SECTION;
+}
+function showSection() {
+  const name = currentSection();
+  for (const section of SECTIONS) {
+    $('section-' + section).classList.toggle('active', section === name);
+  }
+  for (const link of document.querySelectorAll('#sidenav a')) {
+    link.classList.toggle('active', link.dataset.section === name);
+  }
+}
+window.addEventListener('hashchange', showSection);
+
+// Whether the run engine has anything going, updated on every run poll —
+// so leaving the Tests tab never hides that a test is still measuring.
+function updateRunIndicator(run) {
+  $('run-indicator').classList.toggle('hidden', !run || run.finished);
+}
+
 // Every phase the run engine can report, in the operator's words.
 const PHASE_WORDS = {
   'preparing': 'Getting ready',
@@ -1015,8 +1115,8 @@ function renderWatchSection() {
   if (!channels.length) {
     const p = document.createElement('p');
     p.className = 'advice';
-    p.textContent = 'No channels yet. Paste an SDP in the receiver panel and press ' +
-      '"Watch on this Mac", or set a device control address in Settings.';
+    p.innerHTML = 'No channels yet. Paste an SDP in the receiver panel and press ' +
+      '"Watch on this Mac", or set a device control address in <a href="#settings">Settings</a>.';
     container.appendChild(p);
     return;
   }
@@ -1084,7 +1184,7 @@ function renderCatalog(catalog) {
       // Settings save) after the catalog is drawn once.
       const note = document.createElement('p');
       note.className = 'facts advice device-note';
-      note.textContent = 'Needs a device control address, set in Settings.';
+      note.innerHTML = 'Needs a device control address, set in <a href="#settings">Settings</a>.';
       card.appendChild(note);
     }
     if (test.steps && test.steps.length) {
@@ -1189,6 +1289,7 @@ function updateDeviceNotes() {
 
 function renderRun(run) {
   RUN = run;
+  updateRunIndicator(run);
   const section = $('run-section');
   if (!run) { section.classList.add('hidden'); return; }
   section.classList.remove('hidden');
@@ -1947,6 +2048,8 @@ $('settings-section').addEventListener('input', markSettingsDirty);
 $('settings-section').addEventListener('change', markSettingsDirty);
 
 (async function start() {
+  showSection();
+
   // The heartbeat is set up first and on its own interval, independent of
   // everything below: even a page loaded while the server was briefly
   // unreachable (or one whose first fetch fails for any other reason)

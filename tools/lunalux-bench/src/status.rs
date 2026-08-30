@@ -187,7 +187,7 @@ pub fn poll<T: HttpTransport>(
         status.advice = Some(format!(
             "This machine sends on {send_destination} and listens on {}:{}. A control address \
              is only for driving a converter's channels for you — click \"{test_name}\" in the \
-             Tests list below to send and receive a stream on this Mac alone.",
+             Tests tab to send and receive a stream on this Mac alone.",
             receive_source.ip(),
             receive_source.port()
         ));
@@ -312,7 +312,7 @@ fn summarize(status: &BenchStatus) -> (String, Option<String>) {
         return (
             "No network interface has been chosen for this machine.".to_string(),
             Some(
-                "Open Settings below and pick the interface the video arrives on — the list \
+                "Open the Settings tab and pick the interface the video arrives on — the list \
                  there is this machine's own."
                     .to_string(),
             ),
