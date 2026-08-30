@@ -156,6 +156,19 @@ impl Node {
         self.lock().counters()
     }
 
+    /// The interfaces this node advertises, by name.
+    ///
+    /// This is what a sender's `interface_bindings` must be drawn from, and
+    /// the reason it is asked of the node rather than worked out again by
+    /// the host: IS-04 requires a sender to bind to interfaces the node
+    /// lists, and a host that filters its own interface list a second time
+    /// can filter it differently. It did — a loopback interface has no
+    /// hardware address, so the node cannot advertise it, and a sender
+    /// bound to `lo0` by name pointed at an interface that was not there.
+    pub fn interface_names(&self) -> Vec<String> {
+        self.lock().interface_names()
+    }
+
     /// The IS-04 versions this node actually serves — what an
     /// advertisement's `api_ver` should say.
     pub fn api_versions(&self) -> &'static [&'static str] {

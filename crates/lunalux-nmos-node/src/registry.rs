@@ -88,6 +88,15 @@ impl NodeRegistry {
         self.counters
     }
 
+    /// The names of the interfaces this node advertises.
+    pub(crate) fn interface_names(&self) -> Vec<String> {
+        self.config
+            .interfaces
+            .iter()
+            .map(|interface| interface.name.clone())
+            .collect()
+    }
+
     /// Anything that went wrong loading or saving this node's identity —
     /// every one of which means "these ids may not be the same next time".
     pub(crate) fn identity_warnings(&self) -> Vec<String> {

@@ -795,7 +795,7 @@ impl App {
                 interface_of(&settings.config),
                 settings.results.clone(),
                 settings.config.send.groups.clone(),
-                crate::node::interface_bindings(&settings.config),
+                self.node.interface_names(),
             )
         };
         let context = demo::DemoContext {

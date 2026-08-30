@@ -103,16 +103,6 @@ pub fn build(config: &Config, config_path: &Path, port: u16) -> Arc<Node> {
     ))
 }
 
-/// The interface name a sender on this machine binds to, for a
-/// registration's `interface_bindings`. Empty when none is configured, in
-/// which case a sender advertises no bindings rather than an invented one.
-pub fn interface_bindings(config: &Config) -> Vec<String> {
-    match config.interface(None) {
-        Some(name) if !name.is_empty() => vec![name],
-        _ => Vec::new(),
-    }
-}
-
 /// Serves the Node API until the process stops.
 pub fn serve(node: Arc<Node>, addr: SocketAddr) -> Result<(), String> {
     let server = Arc::new(
@@ -258,13 +248,34 @@ mod tests {
         std::fs::remove_dir_all(dir).ok();
     }
 
+    /// An interface with no hardware address cannot be advertised (IS-04
+    /// identifies one by its MAC), so a sender must not claim to be bound
+    /// to it. Loopback is the standing example, and it is the one this
+    /// bench's own self-contained checks run on.
     #[test]
-    fn a_sender_binds_to_the_interface_the_settings_name() {
+    fn a_sender_never_binds_to_an_interface_the_node_does_not_advertise() {
+        let dir = scratch("bindings");
         let mut config = Config::default();
-        assert!(interface_bindings(&config).is_empty());
-        config.network.interface = Some("en7".into());
-        assert_eq!(interface_bindings(&config), vec!["en7".to_string()]);
-        config.network.interface = Some(String::new());
-        assert!(interface_bindings(&config).is_empty());
+        config.network.interface = Some("lo0".into());
+        let node = build(&config, &dir.join("config.toml"), 7811);
+
+        assert!(
+            node.interface_names().is_empty(),
+            "loopback has no MAC, so there is nothing honest to advertise"
+        );
+
+        node.register_sender(&SenderRegistration {
+            key: "demo".into(),
+            label: "Demo".into(),
+            description: String::new(),
+            sdp: SDP.to_string(),
+            interface_bindings: node.interface_names(),
+        })
+        .unwrap();
+
+        let body = node.respond("GET", "/x-nmos/node/v1.3/senders").body;
+        let senders: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(senders[0]["interface_bindings"], serde_json::json!([]));
+        std::fs::remove_dir_all(dir).ok();
     }
 }

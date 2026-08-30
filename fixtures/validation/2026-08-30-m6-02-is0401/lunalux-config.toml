@@ -1,0 +1,20 @@
+[network]
+interface = "lo0"
+
+[send]
+first_group = "239.21.10.1"
+group_count = 1
+port = 5004
+ttl = 1
+
+[receive]
+first_group = "239.21.10.1"
+group_count = 1
+port = 5004
+
+[bench]
+port = 7899
+results = "/private/tmp/claude-501/-Users-engineer-Desktop-Project-2110-lunalux-engine/055c2f10-9f9e-4f06-992b-14c759eeb274/scratchpad/conformance/results"
+
+[streams]
+directory = "/private/tmp/claude-501/-Users-engineer-Desktop-Project-2110-lunalux-engine/055c2f10-9f9e-4f06-992b-14c759eeb274/scratchpad/conformance/streams"
