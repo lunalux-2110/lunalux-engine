@@ -206,6 +206,9 @@ mod unsupported {
 
     /// # Safety
     /// See [`DNSServiceBrowse`].
+    /// The argument count is `dns_sd.h`'s, transcribed; a stub that
+    /// disagreed with the real symbol's shape would defeat its purpose.
+    #[allow(clippy::too_many_arguments)]
     pub unsafe fn DNSServiceResolve(
         _sdRef: *mut DNSServiceRef,
         _flags: DNSServiceFlags,
@@ -221,6 +224,9 @@ mod unsupported {
 
     /// # Safety
     /// See [`DNSServiceBrowse`].
+    /// The argument count is `dns_sd.h`'s, transcribed; a stub that
+    /// disagreed with the real symbol's shape would defeat its purpose.
+    #[allow(clippy::too_many_arguments)]
     pub unsafe fn DNSServiceQueryRecord(
         _sdRef: *mut DNSServiceRef,
         _flags: DNSServiceFlags,
