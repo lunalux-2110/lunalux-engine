@@ -13,14 +13,23 @@ use std::time::Duration;
 use lunalux_sdp::model::StreamDescription;
 use serde_json::Value;
 
+use crate::discovery::ApiVersion;
 use crate::error::NmosError;
 use crate::http::{HttpTransport, Method, TcpTransport, TransportError};
 use crate::model::{
     self, ConnectionState, Destination, Essence, Receiver, ReceiverState, Sender, StreamFormat,
 };
 
-/// IS-04 node API version this client speaks. The bench device serves 1.3.
-const NODE_API: &str = "/x-nmos/node/v1.3";
+/// The IS-04 Node API version this client speaks when nobody has said
+/// otherwise. The bench device serves 1.3, and so does LunaLux's own node.
+///
+/// It is a *default* rather than a constant since M6-03: a node discovered
+/// on the network advertises the versions it serves in its TXT record, and
+/// [`NmosClient::speaking_node_api`] points this client at the highest one
+/// both sides know ([`crate::discovery::DiscoveredNode::client`]). A
+/// client built from a typed-in address has nothing to read, so it starts
+/// here.
+pub const DEFAULT_NODE_API: ApiVersion = ApiVersion::new(1, 3);
 /// IS-05 connection API version this client speaks.
 const CONNECTION_API: &str = "/x-nmos/connection/v1.1";
 
@@ -55,6 +64,11 @@ pub enum StreamSource<'a> {
     Sdp(&'a str),
 }
 
+/// `/x-nmos/node/v1.3` — the versioned root every IS-04 read hangs off.
+fn node_api_root(version: ApiVersion) -> String {
+    format!("/x-nmos/node/{version}")
+}
+
 /// An NMOS device, seen from the controller side.
 ///
 /// Generic over its transport so tests drive it from recorded device
@@ -62,6 +76,10 @@ pub enum StreamSource<'a> {
 #[derive(Debug, Clone)]
 pub struct NmosClient<T: HttpTransport> {
     transport: T,
+    /// The versioned Node API root, `/x-nmos/node/v1.3`. Per client
+    /// rather than per crate, because two devices on one bench may serve
+    /// different versions and each has already said which.
+    node_api: String,
 }
 
 impl NmosClient<TcpTransport> {
@@ -74,16 +92,34 @@ impl NmosClient<TcpTransport> {
 
     /// [`NmosClient::connect`] with a different patience.
     pub fn with_timeout(host: impl Into<String>, port: u16, timeout: Duration) -> Self {
-        Self {
-            transport: TcpTransport::new(host, port, timeout),
-        }
+        Self::with_transport(TcpTransport::new(host, port, timeout))
     }
 }
 
 impl<T: HttpTransport> NmosClient<T> {
     /// Wraps any transport — the seam tests use.
     pub fn with_transport(transport: T) -> Self {
-        Self { transport }
+        Self {
+            transport,
+            node_api: node_api_root(DEFAULT_NODE_API),
+        }
+    }
+
+    /// The same client, speaking `version` of the Node API.
+    ///
+    /// What a discovered node's TXT record decides. Only the IS-04 half
+    /// moves: IS-05's version is advertised nowhere in that record — a
+    /// node's `controls` list is where it is stated — so the connection
+    /// API stays where M2-08's hardware work left it, and reading it per
+    /// node is a later brief's job.
+    pub fn speaking_node_api(mut self, version: ApiVersion) -> Self {
+        self.node_api = node_api_root(version);
+        self
+    }
+
+    /// The Node API version this client is speaking.
+    pub fn node_api_version(&self) -> &str {
+        self.node_api.rsplit('/').next().unwrap_or(&self.node_api)
     }
 
     /// `host:port` of the device, for messages that name an address.
@@ -99,7 +135,7 @@ impl<T: HttpTransport> NmosClient<T> {
 
     /// Every sender the device advertises, essence and all.
     pub fn senders(&self) -> Result<Vec<Sender>, NmosError> {
-        let path = format!("{NODE_API}/senders");
+        let path = format!("{}/senders", self.node_api);
         let value = self.get_json(&path)?;
         let array = value.as_array().ok_or_else(|| NmosError::NotAnNmosDevice {
             endpoint: self.endpoint(),
@@ -262,7 +298,7 @@ impl<T: HttpTransport> NmosClient<T> {
 
     /// Every receiver the device advertises.
     pub fn receivers(&self) -> Result<Vec<Receiver>, NmosError> {
-        let path = format!("{NODE_API}/receivers");
+        let path = format!("{}/receivers", self.node_api);
         let value = self.get_json(&path)?;
         let array = value.as_array().ok_or_else(|| NmosError::NotAnNmosDevice {
             endpoint: self.endpoint(),

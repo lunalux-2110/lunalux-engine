@@ -1,0 +1,898 @@
+//! DNS-SD through the machine's own mDNS daemon: browse, resolve, watch a
+//! TXT record, and advertise.
+//!
+//! This is the transport under [`crate::discovery`]. It knows nothing about
+//! NMOS — it browses a service type, hands back instances with their host,
+//! port and TXT, and registers one of ours — and everything NMOS-shaped
+//! (which service type, what `api_ver` means, which node is which) lives
+//! one layer up.
+//!
+//! # Why the system daemon rather than an mDNS crate (ADR 0003, M6-03)
+//!
+//! Multicast DNS is a *singleton service on a machine*, not a library
+//! function. macOS runs `mDNSResponder`; a Linux box with any zeroconf at
+//! all runs Avahi. Both own UDP port 5353, both already hold the answers
+//! for every service on the link, and both expose the same C API —
+//! `dns_sd.h` on macOS, `avahi-compat-libdns_sd` on Linux. A pure-Rust
+//! responder would parse the same packets a second time in our process,
+//! keep a second cache, and — the part that decides it — bring up a
+//! *second responder* beside the system one, which is precisely the
+//! configuration mDNS conflict detection is designed to complain about.
+//! It would also have to be right about the whole protocol, whereas this
+//! has to be right about seven function signatures.
+//!
+//! Against: the calls are `unsafe` FFI, and today only macOS links them
+//! (`sys::SUPPORTED`). Both are accepted deliberately — this project
+//! already reaches for the OS this way in `lunalux-net` (BPF, `getifaddrs`,
+//! `recvmsg_x`) and in `lunalux-timebase` (mach), and the unsupported path
+//! degrades to "discovery is unavailable" rather than to a broken build.
+//! The full argument, licence and maintenance included, is in M6-03's
+//! SESSION-NOTES.
+//!
+//! # Blocking, and who owns a handle
+//!
+//! Every type here wraps a `DNSServiceRef`, which is a connection to the
+//! daemon and is **not** thread-safe: none of them is `Send`, on purpose,
+//! so a handle stays on the thread that made it. Nothing blocks except
+//! where it says so ([`resolve`]); a caller waits on [`wait_readable`] and
+//! then reads whatever is ready, which is what lets one thread drive a
+//! browse and a dozen TXT watches at once ([`crate::discovery`]).
+
+mod sys;
+
+use std::ffi::{CStr, CString};
+use std::os::raw::{c_char, c_void};
+use std::os::unix::io::RawFd;
+use std::time::{Duration, Instant};
+
+/// Whether this build of LunaLux can use DNS-SD at all — false anywhere
+/// but macOS today, and the thing to check before reporting "no nodes
+/// found" as if it were an answer rather than an absence.
+pub const SUPPORTED: bool = sys::SUPPORTED;
+
+/// Why a DNS-SD operation did not happen.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum DnsSdError {
+    /// This build has no DNS-SD to call: LunaLux was not built for a
+    /// platform where the daemon's API is linked.
+    #[error("this build of LunaLux cannot browse the network for devices — {0}")]
+    Unsupported(String),
+    /// The daemon refused, or is not there.
+    #[error("{call} failed: {detail}")]
+    Failed {
+        call: &'static str,
+        code: i32,
+        detail: String,
+    },
+    /// A string we were asked to pass to the daemon cannot be a C string
+    /// (it contains a zero byte), or a name is longer than DNS allows.
+    #[error("{0}")]
+    BadName(String),
+}
+
+impl DnsSdError {
+    /// What an operator should do about it, in a sentence — the same
+    /// contract [`crate::NmosError::what_to_do`] keeps.
+    pub fn what_to_do(&self) -> &'static str {
+        match self {
+            DnsSdError::Unsupported(_) => {
+                "Name devices by address in Settings; automatic discovery needs macOS today."
+            }
+            DnsSdError::Failed { code, .. } if *code == sys::kDNSServiceErr_ServiceNotRunning => {
+                "The machine's mDNS daemon is not running. On macOS it is mDNSResponder, and a \
+                 restart brings it back."
+            }
+            DnsSdError::Failed { code, .. } if *code == sys::kDNSServiceErr_NameConflict => {
+                "Another device on this network is already using that name. Give this machine a \
+                 different one in Settings."
+            }
+            DnsSdError::Failed { .. } => {
+                "Check that this machine is on the network you expect, then try again."
+            }
+            DnsSdError::BadName(_) => "Choose a name without unusual characters.",
+        }
+    }
+
+    fn from_code(call: &'static str, code: i32) -> Self {
+        if code == sys::kDNSServiceErr_Unsupported {
+            return DnsSdError::Unsupported(
+                "the system's DNS-SD API is not available on this platform".to_string(),
+            );
+        }
+        DnsSdError::Failed {
+            call,
+            code,
+            detail: describe(code),
+        }
+    }
+}
+
+/// The daemon's error codes, in words. Only the ones a bench can actually
+/// produce are named; the rest carry their number, which is what
+/// `dns_sd.h` calls them.
+fn describe(code: i32) -> String {
+    match code {
+        -65537 => "the mDNS daemon reported an unknown error".to_string(),
+        -65538 => "no such name".to_string(),
+        -65540 => "the mDNS daemon rejected the request as malformed".to_string(),
+        -65548 => "that service name is already taken on this network".to_string(),
+        -65553 => "the mDNS daemon refused the request".to_string(),
+        -65563 => "the mDNS daemon is not running".to_string(),
+        other => format!("the mDNS daemon returned error {other}"),
+    }
+}
+
+fn check(call: &'static str, code: i32) -> Result<(), DnsSdError> {
+    if code == sys::kDNSServiceErr_NoError {
+        Ok(())
+    } else {
+        Err(DnsSdError::from_code(call, code))
+    }
+}
+
+fn c_string(what: &str, value: &str) -> Result<CString, DnsSdError> {
+    CString::new(value)
+        .map_err(|_| DnsSdError::BadName(format!("{what} cannot contain a zero byte")))
+}
+
+/// Reads a C string the daemon owns. Empty for null, which the API only
+/// produces on an error callback.
+///
+/// # Safety
+/// `ptr` is null or points at a NUL-terminated string valid for this call.
+unsafe fn owned(ptr: *const c_char) -> String {
+    if ptr.is_null() {
+        return String::new();
+    }
+    CStr::from_ptr(ptr).to_string_lossy().into_owned()
+}
+
+// ------------------------------------------------------------------- the TXT
+
+/// A DNS-SD TXT record: the key/value pairs a service advertises about
+/// itself, in the order they arrived.
+///
+/// For an NMOS node these are `api_ver`, `api_proto`, `api_auth` and the
+/// `ver_*` change counters. Keys are matched case-insensitively, as
+/// RFC 6763 §6.4 requires.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Txt {
+    entries: Vec<(String, String)>,
+}
+
+impl Txt {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Adds or replaces one pair.
+    pub fn set(&mut self, key: &str, value: &str) -> &mut Self {
+        match self
+            .entries
+            .iter_mut()
+            .find(|(k, _)| k.eq_ignore_ascii_case(key))
+        {
+            Some(entry) => entry.1 = value.to_string(),
+            None => self.entries.push((key.to_string(), value.to_string())),
+        }
+        self
+    }
+
+    /// The value for `key`, or `None` when the service did not advertise
+    /// it. A key present with no `=` reads as an empty value, per
+    /// RFC 6763 §6.4.
+    pub fn get(&self, key: &str) -> Option<&str> {
+        self.entries
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(key))
+            .map(|(_, v)| v.as_str())
+    }
+
+    /// Every pair, in the order the record carried them.
+    pub fn entries(&self) -> impl Iterator<Item = (&str, &str)> {
+        self.entries.iter().map(|(k, v)| (k.as_str(), v.as_str()))
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// Reads the wire form: a run of length-prefixed strings, each
+    /// `key=value` or a bare `key` (RFC 6763 §6.1).
+    ///
+    /// Never fails. A TXT record is something a *device* sends us, and a
+    /// malformed one is a device being odd rather than a reason to lose
+    /// the node it belongs to — so a truncated final string ends the
+    /// record and anything unreadable is dropped, in the spirit of
+    /// `conventions.md`'s rule that malformed network data is expected
+    /// input.
+    pub fn parse(bytes: &[u8]) -> Txt {
+        let mut entries = Vec::new();
+        let mut at = 0usize;
+        while at < bytes.len() {
+            let len = usize::from(bytes[at]);
+            at += 1;
+            if len == 0 {
+                // The empty string an otherwise-empty TXT record carries.
+                continue;
+            }
+            let end = match at.checked_add(len) {
+                Some(end) if end <= bytes.len() => end,
+                // Truncated: the daemon told us more than it gave us.
+                _ => break,
+            };
+            let text = String::from_utf8_lossy(&bytes[at..end]);
+            at = end;
+            match text.split_once('=') {
+                Some((key, value)) if !key.is_empty() => {
+                    entries.push((key.to_string(), value.to_string()))
+                }
+                // A bare key is legal and means "present, no value".
+                None if !text.is_empty() => entries.push((text.to_string(), String::new())),
+                _ => continue,
+            }
+        }
+        Txt { entries }
+    }
+
+    /// The wire form, for a registration of our own.
+    ///
+    /// A pair whose `key=value` would exceed the 255 bytes one TXT string
+    /// holds is dropped rather than truncated: half a `ver_snd` counter is
+    /// worse than none, and nothing this project advertises comes close to
+    /// the limit.
+    pub fn encode(&self) -> Vec<u8> {
+        let mut out = Vec::new();
+        for (key, value) in &self.entries {
+            let pair = format!("{key}={value}");
+            if pair.len() > 255 {
+                continue;
+            }
+            out.push(pair.len() as u8);
+            out.extend_from_slice(pair.as_bytes());
+        }
+        out
+    }
+}
+
+// -------------------------------------------------------------- the raw handle
+
+/// One live DNS-SD operation. Deallocating it ends the operation: a browse
+/// stops reporting, a registration withdraws the service from the network.
+struct Handle {
+    raw: sys::DNSServiceRef,
+}
+
+impl Handle {
+    /// The daemon socket, for [`wait_readable`].
+    fn fd(&self) -> RawFd {
+        // SAFETY: `raw` is a ref the daemon handed us and has not been
+        // deallocated — `Handle` owns it for its whole life.
+        unsafe { sys::DNSServiceRefSockFD(self.raw) }
+    }
+
+    /// Dispatches one message from the daemon to this operation's
+    /// callback. **Blocks** if none is waiting, so every caller polls
+    /// [`Handle::fd`] first.
+    fn process(&self, call: &'static str) -> Result<(), DnsSdError> {
+        // SAFETY: as `fd`. The callback the daemon invokes is the one
+        // registered with this ref, and its context pointer outlives the
+        // handle by construction (see each wrapper's field order).
+        check(call, unsafe { sys::DNSServiceProcessResult(self.raw) })
+    }
+}
+
+impl Drop for Handle {
+    fn drop(&mut self) {
+        if self.raw.is_null() {
+            return;
+        }
+        // SAFETY: called exactly once, from the thread that owns the
+        // handle, and nothing uses `raw` afterwards.
+        unsafe { sys::DNSServiceRefDeallocate(self.raw) };
+    }
+}
+
+impl std::fmt::Debug for Handle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("DNSServiceRef")
+    }
+}
+
+/// Waits until at least one of `fds` has something to read, or `timeout`
+/// passes. Returns one flag per fd, in the order given.
+///
+/// This is what makes a single thread enough for a browse plus a TXT watch
+/// per node: `DNSServiceProcessResult` blocks, so nothing calls it until
+/// this says that handle has a message waiting.
+pub fn wait_readable(fds: &[RawFd], timeout: Duration) -> std::io::Result<Vec<bool>> {
+    let mut poll_fds: Vec<libc::pollfd> = fds
+        .iter()
+        .map(|&fd| libc::pollfd {
+            fd,
+            events: libc::POLLIN,
+            revents: 0,
+        })
+        .collect();
+    if poll_fds.is_empty() {
+        std::thread::sleep(timeout);
+        return Ok(Vec::new());
+    }
+    let millis = i32::try_from(timeout.as_millis()).unwrap_or(i32::MAX);
+    // SAFETY: `poll` reads and writes exactly `poll_fds.len()` entries
+    // through the pointer, and the vector is live for the call.
+    let result = unsafe {
+        libc::poll(
+            poll_fds.as_mut_ptr(),
+            poll_fds.len() as libc::nfds_t,
+            millis,
+        )
+    };
+    if result < 0 {
+        let error = std::io::Error::last_os_error();
+        // A signal during the wait is not a failure; it is a shorter wait.
+        if error.kind() == std::io::ErrorKind::Interrupted {
+            return Ok(vec![false; fds.len()]);
+        }
+        return Err(error);
+    }
+    Ok(poll_fds
+        .iter()
+        .map(|entry| entry.revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0)
+        .collect())
+}
+
+// ---------------------------------------------------------------- browsing
+
+/// One instance appearing on, or disappearing from, the network.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BrowseEvent {
+    /// True when the instance appeared, false when it went away.
+    pub added: bool,
+    /// Which of this machine's interfaces saw it. The same service on a
+    /// machine with several networks arrives once per interface, which is
+    /// what [`crate::discovery`] de-duplicates.
+    pub interface_index: u32,
+    /// The instance name, e.g. `bmd_nmos_10-0-0-2:8090`.
+    pub name: String,
+    /// The service type it was found under, e.g. `_nmos-node._tcp.`.
+    pub service_type: String,
+    /// The domain, `local.` on a bench.
+    pub domain: String,
+}
+
+#[derive(Debug, Default)]
+struct BrowseSink {
+    events: Vec<BrowseEvent>,
+    error: Option<i32>,
+}
+
+/// A running browse for one service type.
+///
+/// Field order matters: `handle` is declared first so it is deallocated
+/// before `sink`, which the daemon's callback writes through.
+#[derive(Debug)]
+pub struct Browse {
+    handle: Handle,
+    sink: Box<BrowseSink>,
+}
+
+impl Browse {
+    /// Starts browsing `service_type` (e.g. `_nmos-node._tcp`) in `local.`
+    /// on every interface.
+    pub fn start(service_type: &str) -> Result<Browse, DnsSdError> {
+        let regtype = c_string("a service type", service_type)?;
+        let mut sink = Box::new(BrowseSink::default());
+        let mut raw: sys::DNSServiceRef = std::ptr::null_mut();
+        // SAFETY: `regtype` outlives the call (the daemon copies it), and
+        // the context pointer is the heap address of `sink`, which lives
+        // in the returned struct alongside — and is dropped after — the
+        // handle whose callback uses it.
+        let code = unsafe {
+            sys::DNSServiceBrowse(
+                &mut raw,
+                0,
+                sys::kDNSServiceInterfaceIndexAny,
+                regtype.as_ptr(),
+                std::ptr::null(),
+                browse_reply,
+                &mut *sink as *mut BrowseSink as *mut c_void,
+            )
+        };
+        check("DNSServiceBrowse", code)?;
+        Ok(Browse {
+            handle: Handle { raw },
+            sink,
+        })
+    }
+
+    /// The daemon socket to wait on.
+    pub fn fd(&self) -> RawFd {
+        self.handle.fd()
+    }
+
+    /// Reads whatever the daemon has ready. Call only when
+    /// [`wait_readable`] says this fd has something.
+    pub fn read(&mut self) -> Result<Vec<BrowseEvent>, DnsSdError> {
+        self.handle.process("DNSServiceProcessResult")?;
+        if let Some(code) = self.sink.error.take() {
+            return Err(DnsSdError::from_code("DNSServiceBrowse", code));
+        }
+        Ok(std::mem::take(&mut self.sink.events))
+    }
+}
+
+unsafe extern "C" fn browse_reply(
+    _sd: sys::DNSServiceRef,
+    flags: sys::DNSServiceFlags,
+    interface_index: u32,
+    error: sys::DNSServiceErrorType,
+    name: *const c_char,
+    regtype: *const c_char,
+    domain: *const c_char,
+    context: *mut c_void,
+) {
+    // SAFETY: `context` is the pointer given to `DNSServiceBrowse`, which
+    // is the heap address of a `BrowseSink` that outlives the operation.
+    // The daemon calls back only from inside `DNSServiceProcessResult`, on
+    // the one thread that owns both, so this reference is exclusive.
+    let sink = unsafe { &mut *(context as *mut BrowseSink) };
+    if error != sys::kDNSServiceErr_NoError {
+        sink.error = Some(error);
+        return;
+    }
+    sink.events.push(BrowseEvent {
+        added: flags & sys::kDNSServiceFlagsAdd != 0,
+        interface_index,
+        // SAFETY: the daemon passes NUL-terminated strings it owns for the
+        // duration of the callback; `owned` copies them.
+        name: unsafe { owned(name) },
+        service_type: unsafe { owned(regtype) },
+        domain: unsafe { owned(domain) },
+    });
+}
+
+// ---------------------------------------------------------------- resolving
+
+/// Where a browsed instance actually is.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Resolved {
+    /// The instance's full DNS name, e.g.
+    /// `fake-node._nmos-node._tcp.local.` — the name a TXT watch takes.
+    pub fullname: String,
+    /// The host it is reachable at. Usually a `.local.` name rather than
+    /// an address, even when the instance name has an address in it: the
+    /// bench converter advertises `bmd_nmos_10-0-0-2:8090` and resolves to
+    /// `IP-Video-Converter-3x3G.local.`, and the resolution is the
+    /// authoritative half.
+    pub host: String,
+    pub port: u16,
+    pub txt: Txt,
+}
+
+#[derive(Debug, Default)]
+struct ResolveSink {
+    resolved: Option<Resolved>,
+    error: Option<i32>,
+}
+
+/// Resolves one browsed instance, waiting up to `timeout`.
+///
+/// **Blocks**, unlike everything else here, because a caller has nothing
+/// to do until it answers and the answer comes off the local link in
+/// milliseconds. `Ok(None)` means the timeout passed with no reply —
+/// normal for a service that went away between the browse and the resolve.
+pub fn resolve(
+    name: &str,
+    service_type: &str,
+    domain: &str,
+    interface_index: u32,
+    timeout: Duration,
+) -> Result<Option<Resolved>, DnsSdError> {
+    let c_name = c_string("a service name", name)?;
+    let c_type = c_string("a service type", service_type)?;
+    let c_domain = c_string("a domain", domain)?;
+    let mut sink = Box::new(ResolveSink::default());
+    let mut raw: sys::DNSServiceRef = std::ptr::null_mut();
+    // SAFETY: as `Browse::start` — the strings outlive the call and the
+    // context is a heap pointer that outlives `handle` below.
+    let code = unsafe {
+        sys::DNSServiceResolve(
+            &mut raw,
+            0,
+            interface_index,
+            c_name.as_ptr(),
+            c_type.as_ptr(),
+            c_domain.as_ptr(),
+            resolve_reply,
+            &mut *sink as *mut ResolveSink as *mut c_void,
+        )
+    };
+    check("DNSServiceResolve", code)?;
+    let handle = Handle { raw };
+
+    let deadline = Instant::now() + timeout;
+    loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Ok(None);
+        }
+        let ready = wait_readable(&[handle.fd()], left).map_err(|e| DnsSdError::Failed {
+            call: "poll",
+            code: e.raw_os_error().unwrap_or(0),
+            detail: e.to_string(),
+        })?;
+        if ready.first() != Some(&true) {
+            continue;
+        }
+        handle.process("DNSServiceProcessResult")?;
+        if let Some(code) = sink.error.take() {
+            return Err(DnsSdError::from_code("DNSServiceResolve", code));
+        }
+        if let Some(resolved) = sink.resolved.take() {
+            return Ok(Some(resolved));
+        }
+    }
+}
+
+unsafe extern "C" fn resolve_reply(
+    _sd: sys::DNSServiceRef,
+    _flags: sys::DNSServiceFlags,
+    _interface_index: u32,
+    error: sys::DNSServiceErrorType,
+    fullname: *const c_char,
+    hosttarget: *const c_char,
+    port: u16,
+    txt_len: u16,
+    txt: *const u8,
+    context: *mut c_void,
+) {
+    // SAFETY: as `browse_reply`.
+    let sink = unsafe { &mut *(context as *mut ResolveSink) };
+    if error != sys::kDNSServiceErr_NoError {
+        sink.error = Some(error);
+        return;
+    }
+    // SAFETY: the daemon guarantees `txt` points at `txt_len` readable
+    // bytes for the duration of the callback.
+    let record = unsafe { txt_bytes(txt, txt_len) };
+    sink.resolved = Some(Resolved {
+        // SAFETY: as `browse_reply`.
+        fullname: unsafe { owned(fullname) },
+        host: unsafe { owned(hosttarget) },
+        // The API documents this as network byte order.
+        port: u16::from_be(port),
+        txt: Txt::parse(&record),
+    });
+}
+
+/// Copies a TXT record out of daemon-owned memory.
+///
+/// # Safety
+/// `ptr` points at `len` readable bytes, or `len` is zero.
+unsafe fn txt_bytes(ptr: *const u8, len: u16) -> Vec<u8> {
+    if ptr.is_null() || len == 0 {
+        return Vec::new();
+    }
+    unsafe { std::slice::from_raw_parts(ptr, usize::from(len)) }.to_vec()
+}
+
+// ------------------------------------------------------------- watching TXT
+
+#[derive(Debug, Default)]
+struct TxtSink {
+    updates: Vec<Txt>,
+    error: Option<i32>,
+}
+
+/// A standing query for one instance's TXT record.
+///
+/// This is the cheap change detection IS-04 peer-to-peer mode is built
+/// around: a node bumps `ver_snd` when its sender list changes, the daemon
+/// pushes the new TXT record here, and a controller re-reads that one
+/// node's API instead of polling every node on the network. Apple's
+/// guidance is exactly this — resolve once, then watch the record — rather
+/// than holding a resolve open forever.
+#[derive(Debug)]
+pub struct TxtWatch {
+    handle: Handle,
+    sink: Box<TxtSink>,
+}
+
+impl TxtWatch {
+    /// Starts watching the TXT record of `fullname`, as
+    /// [`Resolved::fullname`] spells it.
+    pub fn start(fullname: &str) -> Result<TxtWatch, DnsSdError> {
+        let name = c_string("a service name", fullname)?;
+        let mut sink = Box::new(TxtSink::default());
+        let mut raw: sys::DNSServiceRef = std::ptr::null_mut();
+        // SAFETY: as `Browse::start`.
+        let code = unsafe {
+            sys::DNSServiceQueryRecord(
+                &mut raw,
+                0,
+                sys::kDNSServiceInterfaceIndexAny,
+                name.as_ptr(),
+                sys::kDNSServiceType_TXT,
+                sys::kDNSServiceClass_IN,
+                query_reply,
+                &mut *sink as *mut TxtSink as *mut c_void,
+            )
+        };
+        check("DNSServiceQueryRecord", code)?;
+        Ok(TxtWatch {
+            handle: Handle { raw },
+            sink,
+        })
+    }
+
+    pub fn fd(&self) -> RawFd {
+        self.handle.fd()
+    }
+
+    /// Every TXT record the daemon has delivered since the last read, in
+    /// order. The last one is the current state.
+    pub fn read(&mut self) -> Result<Vec<Txt>, DnsSdError> {
+        self.handle.process("DNSServiceProcessResult")?;
+        if let Some(code) = self.sink.error.take() {
+            return Err(DnsSdError::from_code("DNSServiceQueryRecord", code));
+        }
+        Ok(std::mem::take(&mut self.sink.updates))
+    }
+}
+
+unsafe extern "C" fn query_reply(
+    _sd: sys::DNSServiceRef,
+    flags: sys::DNSServiceFlags,
+    _interface_index: u32,
+    error: sys::DNSServiceErrorType,
+    _fullname: *const c_char,
+    _rrtype: u16,
+    _rrclass: u16,
+    rdlen: u16,
+    rdata: *const c_void,
+    _ttl: u32,
+    context: *mut c_void,
+) {
+    // SAFETY: as `browse_reply`.
+    let sink = unsafe { &mut *(context as *mut TxtSink) };
+    if error != sys::kDNSServiceErr_NoError {
+        sink.error = Some(error);
+        return;
+    }
+    // A record going away arrives without the add flag. The node itself
+    // disappearing is the browse's news to deliver, not this query's, so a
+    // removal is simply not an update.
+    if flags & sys::kDNSServiceFlagsAdd == 0 {
+        return;
+    }
+    // SAFETY: the daemon guarantees `rdlen` readable bytes at `rdata`.
+    let bytes = unsafe { txt_bytes(rdata as *const u8, rdlen) };
+    sink.updates.push(Txt::parse(&bytes));
+}
+
+// ------------------------------------------------------------- advertising
+
+#[derive(Debug, Default)]
+struct RegisterSink {
+    name: Option<String>,
+    error: Option<i32>,
+}
+
+/// Our own service, advertised for as long as this value lives.
+///
+/// Dropping it withdraws the service, and the daemon sends the goodbye
+/// packet that makes every controller on the link drop the node
+/// immediately rather than waiting for a TTL.
+#[derive(Debug)]
+pub struct Registration {
+    handle: Handle,
+    sink: Box<RegisterSink>,
+    requested_name: String,
+}
+
+impl Registration {
+    /// Advertises `name` as an instance of `service_type` on `port`, on
+    /// every interface, with `txt` as its TXT record.
+    ///
+    /// The daemon renames on a conflict — `LunaLux (10.0.0.5) (2)` — and
+    /// [`Registration::advertised_name`] reports what it settled on once
+    /// the confirmation arrives. That is deliberately *not* refused: two
+    /// LunaLux machines on one bench should both be visible, which is the
+    /// case this whole sprint exists for.
+    pub fn start(
+        name: &str,
+        service_type: &str,
+        port: u16,
+        txt: &Txt,
+    ) -> Result<Registration, DnsSdError> {
+        let c_name = c_string("a service name", name)?;
+        let c_type = c_string("a service type", service_type)?;
+        let record = txt.encode();
+        let txt_len = u16::try_from(record.len())
+            .map_err(|_| DnsSdError::BadName("that TXT record is too long".to_string()))?;
+        let mut sink = Box::new(RegisterSink::default());
+        let mut raw: sys::DNSServiceRef = std::ptr::null_mut();
+        // SAFETY: every pointer is either null or valid for the call — the
+        // daemon copies the name, type and TXT bytes before returning —
+        // and the context is the heap address of `sink`, dropped after
+        // `handle`.
+        let code = unsafe {
+            sys::DNSServiceRegister(
+                &mut raw,
+                0,
+                sys::kDNSServiceInterfaceIndexAny,
+                c_name.as_ptr(),
+                c_type.as_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                port.to_be(),
+                txt_len,
+                if record.is_empty() {
+                    std::ptr::null()
+                } else {
+                    record.as_ptr() as *const c_void
+                },
+                Some(register_reply),
+                &mut *sink as *mut RegisterSink as *mut c_void,
+            )
+        };
+        check("DNSServiceRegister", code)?;
+        Ok(Registration {
+            handle: Handle { raw },
+            sink,
+            requested_name: name.to_string(),
+        })
+    }
+
+    pub fn fd(&self) -> RawFd {
+        self.handle.fd()
+    }
+
+    /// Reads the daemon's confirmation (or its rename). Call when
+    /// [`wait_readable`] says the fd has something.
+    pub fn read(&mut self) -> Result<(), DnsSdError> {
+        self.handle.process("DNSServiceProcessResult")?;
+        if let Some(code) = self.sink.error.take() {
+            return Err(DnsSdError::from_code("DNSServiceRegister", code));
+        }
+        Ok(())
+    }
+
+    /// The name the network actually knows this service by: what was
+    /// asked for until the daemon confirms, and whatever it renamed to
+    /// after that.
+    pub fn advertised_name(&self) -> &str {
+        self.sink.name.as_deref().unwrap_or(&self.requested_name)
+    }
+
+    /// Replaces the TXT record in place — how a `ver_*` counter moves.
+    ///
+    /// Deliberately not a withdraw-and-re-announce: to everything watching,
+    /// that would be this node going away and a new one arriving, which is
+    /// the noise the counters exist to avoid.
+    pub fn update_txt(&self, txt: &Txt) -> Result<(), DnsSdError> {
+        let record = txt.encode();
+        let len = u16::try_from(record.len())
+            .map_err(|_| DnsSdError::BadName("that TXT record is too long".to_string()))?;
+        // SAFETY: the handle is live, and the daemon copies `record`
+        // before returning. A null `recordRef` means "the service's own
+        // TXT record", which is the one we registered with.
+        let code = unsafe {
+            sys::DNSServiceUpdateRecord(
+                self.handle.raw,
+                std::ptr::null_mut(),
+                0,
+                len,
+                if record.is_empty() {
+                    std::ptr::null()
+                } else {
+                    record.as_ptr() as *const c_void
+                },
+                0,
+            )
+        };
+        check("DNSServiceUpdateRecord", code)
+    }
+}
+
+unsafe extern "C" fn register_reply(
+    _sd: sys::DNSServiceRef,
+    _flags: sys::DNSServiceFlags,
+    error: sys::DNSServiceErrorType,
+    name: *const c_char,
+    _regtype: *const c_char,
+    _domain: *const c_char,
+    context: *mut c_void,
+) {
+    // SAFETY: as `browse_reply`.
+    let sink = unsafe { &mut *(context as *mut RegisterSink) };
+    if error != sys::kDNSServiceErr_NoError {
+        sink.error = Some(error);
+        return;
+    }
+    // SAFETY: as `browse_reply`.
+    sink.name = Some(unsafe { owned(name) });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_txt_record_reads_back_the_pairs_the_bench_converter_advertises() {
+        // The record `dns-sd -L` printed for the Blackmagic converter.
+        let mut record = Vec::new();
+        for pair in [
+            "txtvers=1",
+            "api_auth=false",
+            "api_proto=http",
+            "api_ver=v1.0,v1.1,v1.2,v1.3",
+            "ver_snd=0",
+        ] {
+            record.push(pair.len() as u8);
+            record.extend_from_slice(pair.as_bytes());
+        }
+
+        let txt = Txt::parse(&record);
+        assert_eq!(txt.get("api_ver"), Some("v1.0,v1.1,v1.2,v1.3"));
+        assert_eq!(txt.get("api_proto"), Some("http"));
+        assert_eq!(txt.get("ver_snd"), Some("0"));
+        assert_eq!(txt.get("nothing_like_this"), None);
+    }
+
+    #[test]
+    fn keys_are_matched_without_regard_to_case() {
+        let txt = Txt::parse(b"\x0cAPI_VER=v1.3");
+        assert_eq!(txt.get("api_ver"), Some("v1.3"));
+    }
+
+    #[test]
+    fn a_bare_key_is_present_with_an_empty_value() {
+        let txt = Txt::parse(b"\x08api_auth");
+        assert_eq!(txt.get("api_auth"), Some(""));
+    }
+
+    #[test]
+    fn a_truncated_record_keeps_what_it_could_read_rather_than_losing_the_node() {
+        // Second string claims 40 bytes and delivers 4.
+        let mut record = vec![9];
+        record.extend_from_slice(b"txtvers=1");
+        record.push(40);
+        record.extend_from_slice(b"ver_");
+
+        let txt = Txt::parse(&record);
+        assert_eq!(txt.get("txtvers"), Some("1"));
+        assert_eq!(txt.entries().count(), 1);
+    }
+
+    #[test]
+    fn an_empty_record_is_one_empty_string_and_no_pairs() {
+        assert!(Txt::parse(&[0]).is_empty());
+        assert!(Txt::parse(&[]).is_empty());
+    }
+
+    #[test]
+    fn what_is_encoded_parses_back_to_the_same_pairs() {
+        let mut txt = Txt::new();
+        txt.set("txtvers", "1")
+            .set("api_ver", "v1.3")
+            .set("ver_snd", "7");
+        assert_eq!(Txt::parse(&txt.encode()), txt);
+    }
+
+    #[test]
+    fn setting_a_key_twice_replaces_it_rather_than_advertising_it_twice() {
+        let mut txt = Txt::new();
+        txt.set("ver_snd", "1").set("VER_SND", "2");
+        assert_eq!(txt.entries().count(), 1);
+        assert_eq!(txt.get("ver_snd"), Some("2"));
+    }
+
+    #[test]
+    fn a_name_with_a_zero_byte_is_refused_before_it_reaches_the_daemon() {
+        let error = Registration::start("bad\0name", "_nmos-node._tcp", 7811, &Txt::new())
+            .expect_err("a name with a zero byte cannot be a C string");
+        assert!(matches!(error, DnsSdError::BadName(_)));
+    }
+}
