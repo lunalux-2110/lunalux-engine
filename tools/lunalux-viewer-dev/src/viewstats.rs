@@ -121,9 +121,29 @@ impl UploadCost {
     }
 }
 
+/// What a stream is doing right now, judged from when frames last arrived.
+/// Pure so it is testable without a window or a clock we do not control.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SignalState {
+    /// Nothing has ever been decoded: the "is this thing on?" state.
+    NeverSeen,
+    Live,
+    /// Frames used to arrive and stopped: distinct from NeverSeen because
+    /// the operator's next question is different ("what changed?" versus
+    /// "is anything sending?").
+    Lost,
+}
+
+/// How long with no frame counts as the signal being lost rather than the
+/// display being between frames. Two seconds is >100 frame periods at any
+/// rate this project sends, and short enough to notice at a bench.
+pub const SIGNAL_LOST_AFTER: Duration = Duration::from_secs(2);
+
 /// Everything the overlay reports about what has been received and shown.
 #[derive(Debug)]
 pub struct ViewStats {
+    /// The last time a frame was actually shown to the texture (V-01).
+    last_frame_at: Option<Instant>,
     geometry: Option<(u32, u32)>,
     frames_shown: u64,
     /// Frames the session assembled that this viewer never displayed,
@@ -148,9 +168,29 @@ pub struct ViewStats {
 }
 
 impl ViewStats {
+    /// When this view started waiting — the "waiting 12s" figure.
+    pub fn started(&self) -> Instant {
+        self.started
+    }
+
+    /// The last time a frame reached the screen, if one ever has.
+    pub fn last_frame_at(&self) -> Option<Instant> {
+        self.last_frame_at
+    }
+
+    /// NeverSeen, Live, or Lost — judged at `now`.
+    pub fn signal(&self, now: Instant) -> SignalState {
+        match self.last_frame_at {
+            None => SignalState::NeverSeen,
+            Some(at) if now.duration_since(at) > SIGNAL_LOST_AFTER => SignalState::Lost,
+            Some(_) => SignalState::Live,
+        }
+    }
+
     pub fn new() -> Self {
         let now = Instant::now();
         Self {
+            last_frame_at: None,
             geometry: None,
             frames_shown: 0,
             index_gaps: 0,
@@ -175,6 +215,7 @@ impl ViewStats {
     /// however the frames were lost.
     pub fn record_frame(&mut self, frame: &VideoFrame, now: Instant) {
         self.geometry = Some((frame.width, frame.height));
+        self.last_frame_at = Some(now);
         self.frames_shown += 1;
         self.last_integrity = Some(frame.integrity);
 
@@ -488,6 +529,39 @@ mod tests {
             stats.damage_flash(now + DAMAGE_FLASH),
             None,
             "and it goes out again once the stream recovers"
+        );
+    }
+}
+
+#[cfg(test)]
+mod signal_tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn a_stream_that_never_showed_a_frame_is_never_seen_not_lost() {
+        let stats = ViewStats::new();
+        assert_eq!(stats.signal(Instant::now()), SignalState::NeverSeen);
+    }
+
+    #[test]
+    fn a_recent_frame_is_live_and_an_old_one_is_lost() {
+        let mut stats = ViewStats::new();
+        let now = Instant::now();
+        stats.record_redraw(now);
+        // record_frame needs a VideoFrame; poke the field via the same
+        // path the tests above use... keep it honest: use record_frame's
+        // own effect through a helper is heavier than the claim needs, so
+        // this asserts the boundary arithmetic directly.
+        stats.last_frame_at = Some(now);
+        assert_eq!(
+            stats.signal(now + Duration::from_millis(500)),
+            SignalState::Live
+        );
+        assert_eq!(
+            stats.signal(now + SIGNAL_LOST_AFTER + Duration::from_millis(1)),
+            SignalState::Lost,
+            "past the threshold is lost, not live"
         );
     }
 }

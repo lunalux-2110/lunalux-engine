@@ -515,6 +515,7 @@ fn run(context: &DemoContext, request: &DemoRequest, handle: &Arc<DemoHandle>) {
             sdp_paths: vec![sdp_path.clone()],
             iface: context.interface.clone(),
             snapshot_path: folder.path.join("snapshot.png"),
+            identity: None,
         };
         let progress_handle = Arc::clone(handle);
         match watch::spawn_viewer(context.launcher.as_ref(), &viewer_args, move |line| {
