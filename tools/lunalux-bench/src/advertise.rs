@@ -153,7 +153,7 @@ fn run(
     ready: &mpsc::Sender<Result<(), DnsSdError>>,
 ) {
     let mut counters = node.counters();
-    let registration = match Registration::start(
+    let mut registration = match Registration::start(
         label,
         lunalux_nmos::NODE_SERVICE,
         node.port(),
@@ -168,7 +168,6 @@ fn run(
             return;
         }
     };
-    let mut registration = registration;
 
     while !shared.stop.load(Ordering::Acquire) {
         match dnssd::wait_readable(&[registration.fd()], TICK) {
