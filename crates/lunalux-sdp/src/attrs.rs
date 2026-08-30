@@ -3,8 +3,8 @@
 //! (RFC 4570), and `a=group:DUP` (ST 2022-7).
 
 use crate::model::{
-    AddrType, FilterMode, MediaClk, MediaClkKind, Rtcp, RtpMap, SourceFilter, TsRefClk,
-    TsRefClkSource,
+    AddrType, FilterMode, MediaClk, MediaClkKind, Rtcp, RtpMap, SourceFilter, SsrcAttribute,
+    TsRefClk, TsRefClkSource,
 };
 
 /// `a=rtpmap:<pt> <encoding-name>/<clock-rate>[/<encoding-params>]`.
@@ -95,6 +95,29 @@ pub(crate) fn format_ts_refclk(t: &TsRefClk) -> String {
         TsRefClkSource::PtpTraceable => "ptp=traceable".to_string(),
         TsRefClkSource::LocalMac { mac } => format!("localmac={mac}"),
         TsRefClkSource::Other(raw) => raw.clone(),
+    }
+}
+
+/// `a=ssrc:<ssrc-id> <attribute>[:<value>]` (RFC 5576). The id is a 32-bit
+/// decimal; whatever follows it is kept verbatim (see [`SsrcAttribute`]).
+/// A line with no attribute at all is technically malformed under the RFC
+/// but harmless to type, so a bare id is accepted.
+pub(crate) fn parse_ssrc(value: &str) -> Option<SsrcAttribute> {
+    let value = value.trim();
+    let mut it = value.splitn(2, char::is_whitespace);
+    let ssrc = it.next()?.parse().ok()?;
+    let attribute = it
+        .next()
+        .map(str::trim)
+        .filter(|rest| !rest.is_empty())
+        .map(str::to_string);
+    Some(SsrcAttribute { ssrc, attribute })
+}
+
+pub(crate) fn format_ssrc(s: &SsrcAttribute) -> String {
+    match &s.attribute {
+        Some(attribute) => format!("{} {attribute}", s.ssrc),
+        None => s.ssrc.to_string(),
     }
 }
 

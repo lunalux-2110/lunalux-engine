@@ -247,6 +247,64 @@ fn valid_1080p_stream_round_trips_to_sdp_and_back_losslessly() {
     assert_eq!(first.description, second.description);
 }
 
+/// R-20: every Blackmagic transport file carries `a=ssrc:… cname:…`
+/// (RFC 5576), and until it was typed the parser warned about it on every
+/// paste — a meaningless warning line operators were learning to ignore,
+/// which is how real warnings die.
+#[test]
+fn a_blackmagic_ssrc_line_is_typed_with_no_warning_and_round_trips() {
+    let text = fixture("valid_bmd_1080p60_colorbars.sdp");
+    let outcome = lunalux_sdp::parse(&text).unwrap();
+    assert!(
+        outcome.warnings.is_empty(),
+        "a conformant Blackmagic file must not warn: {:?}",
+        outcome.warnings
+    );
+
+    let media = &outcome.description.media[0];
+    assert_eq!(media.ssrc.len(), 1);
+    assert_eq!(media.ssrc[0].ssrc, 3_968_947_689);
+    assert_eq!(
+        media.ssrc[0].attribute.as_deref(),
+        Some("cname:12B61A0962BB4C8D840F78197602A378")
+    );
+    assert!(
+        media
+            .unknown_attributes
+            .iter()
+            .all(|attr| attr.name != "ssrc"),
+        "a typed ssrc must not also linger as an unknown attribute"
+    );
+
+    let regenerated = outcome.description.to_sdp_string();
+    let second = lunalux_sdp::parse(&regenerated).unwrap();
+    assert_eq!(outcome.description, second.description);
+}
+
+/// An `a=ssrc` line whose id is not a number is not typed — it is kept
+/// verbatim with the same warning any unknown attribute gets, so nothing
+/// is silently dropped.
+#[test]
+fn a_malformed_ssrc_line_is_preserved_verbatim_with_a_warning() {
+    let text = fixture("valid_bmd_1080p60_colorbars.sdp")
+        .replace("a=ssrc:3968947689 cname:", "a=ssrc:not-a-number cname:");
+    let outcome = lunalux_sdp::parse(&text).unwrap();
+    assert!(
+        outcome
+            .warnings
+            .iter()
+            .any(|w| w.to_string().contains("ssrc")),
+        "{:?}",
+        outcome.warnings
+    );
+    let media = &outcome.description.media[0];
+    assert!(media.ssrc.is_empty());
+    assert!(media
+        .unknown_attributes
+        .iter()
+        .any(|attr| attr.name == "ssrc"));
+}
+
 #[test]
 fn valid_2022_7_dup_parses_group_and_both_media_sections() {
     let text = fixture("valid_2022_7_dup.sdp");

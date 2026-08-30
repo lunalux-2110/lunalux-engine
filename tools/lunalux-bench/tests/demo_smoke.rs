@@ -446,6 +446,10 @@ fn a_demo_sends_continuously_gets_patched_and_shows_its_own_counters_then_stops_
         "the demo never went live",
     );
     assert_eq!(live["channel"], "SDI 1");
+    // R-20: the SDP the sender wrote is on the page, not only in a run
+    // folder the operator has never heard of.
+    let sdp = live["sdp"].as_str().expect("the demo carries its own SDP");
+    assert!(sdp.starts_with("v=0"), "{sdp}");
     let resolved = live["resolved"].as_str().expect("no resolved destination");
     assert!(
         resolved.contains("SDI 1"),

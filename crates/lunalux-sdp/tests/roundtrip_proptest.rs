@@ -164,6 +164,15 @@ fn ts_refclk() -> impl Strategy<Value = TsRefClk> {
         })
 }
 
+fn ssrc_attribute() -> impl Strategy<Value = SsrcAttribute> {
+    (any::<u32>(), prop::option::of(alnum_token(1, 12))).prop_map(|(ssrc, attribute)| {
+        SsrcAttribute {
+            ssrc,
+            attribute: attribute.map(|name| format!("cname:{name}")),
+        }
+    })
+}
+
 fn origin() -> impl Strategy<Value = Origin> {
     (
         alnum_token(1, 10),
@@ -218,9 +227,20 @@ fn media_description() -> impl Strategy<Value = MediaDescription> {
         prop::option::of(ts_refclk()),
         prop::option::of(any::<u32>()),
         prop::option::of(1024u16..=65535),
+        prop::collection::vec(ssrc_attribute(), 0..=2),
     )
         .prop_map(
-            |(essence, pt, port, mid, direction, ts_refclk_entry, mediaclk_offset, rtcp_port)| {
+            |(
+                essence,
+                pt,
+                port,
+                mid,
+                direction,
+                ts_refclk_entry,
+                mediaclk_offset,
+                rtcp_port,
+                ssrc_lines,
+            )| {
                 let (media_type, rtpmap, video_format, audio_format) = match essence {
                     Essence::Video(v) => (
                         MediaType::Video,
@@ -267,6 +287,7 @@ fn media_description() -> impl Strategy<Value = MediaDescription> {
                     mediaclk: mediaclk_offset.map(|offset| MediaClk {
                         kind: MediaClkKind::Direct { offset },
                     }),
+                    ssrc: ssrc_lines,
                     direction,
                     unknown_attributes: Vec::new(),
                     other_lines: Vec::new(),

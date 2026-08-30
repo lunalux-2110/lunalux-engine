@@ -138,6 +138,21 @@ pub struct GroupDup {
     pub mids: Vec<String>,
 }
 
+/// `a=ssrc:<ssrc-id> <attribute>[:<value>]` (RFC 5576): a property of one
+/// RTP source within the media stream. Every Blackmagic transport file
+/// carries one (`a=ssrc:… cname:…`), so it is typed here rather than left
+/// to fall through as an "unrecognized attribute" warning an operator
+/// learns to ignore. The attribute after the id is kept verbatim: this
+/// crate has no use for a cname, and preserving the text round-trips a
+/// device that sends one without pretending to interpret it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SsrcAttribute {
+    /// The 32-bit synchronization source identifier.
+    pub ssrc: u32,
+    /// Everything after the id, if anything (e.g. `"cname:12B6…"`).
+    pub attribute: Option<String>,
+}
+
 /// An attribute this crate doesn't parse into a typed field, kept verbatim
 /// so round-tripping never silently drops information.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -187,6 +202,9 @@ pub struct MediaDescription {
     pub audio_format: Option<AudioFmtp>,
     pub ts_refclk: Vec<TsRefClk>,
     pub mediaclk: Option<MediaClk>,
+    /// `a=ssrc:` lines (RFC 5576), in original order. May repeat: the RFC
+    /// allows one line per attribute per source.
+    pub ssrc: Vec<SsrcAttribute>,
     pub direction: Option<Direction>,
     /// Attributes this crate doesn't parse into a typed field (including
     /// an `a=fmtp:` line this crate couldn't type — see

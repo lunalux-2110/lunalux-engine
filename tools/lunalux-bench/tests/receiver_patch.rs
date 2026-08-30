@@ -349,8 +349,15 @@ fn patching_a_destination_nothing_is_sending_to_is_refused_by_name() {
         "the refusal should name the destination checked: {error}"
     );
     assert!(
-        error.contains("lunalux-pattern"),
+        error.contains("still running"),
         "the house style names the likely culprit: {error}"
+    );
+    // R-20: the refusal also says what this machine listened *on* — the one
+    // real failure of this check was a sender pointed at a different
+    // interface, which "nothing is arriving" alone cannot distinguish.
+    assert!(
+        error.contains("the interface the video is on"),
+        "the refusal should question the interface, not only the sender: {error}"
     );
 
     // The device must never have been told to enable the receiver: the
