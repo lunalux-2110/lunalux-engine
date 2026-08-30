@@ -85,6 +85,9 @@ fn write_media(out: &mut String, m: &MediaDescription) {
     if let Some(mc) = &m.mediaclk {
         push_line(out, &format!("a=mediaclk:{}", attrs::format_mediaclk(mc)));
     }
+    for s in &m.ssrc {
+        push_line(out, &format!("a=ssrc:{}", attrs::format_ssrc(s)));
+    }
     if let Some(d) = &m.direction {
         push_line(out, &format!("a={d}"));
     }

@@ -12,8 +12,8 @@ use crate::error::{ParseOutcome, SdpError, SdpWarning};
 use crate::fmtp;
 use crate::model::{
     AddrType, ConnectionData, Direction, GroupDup, MediaClk, MediaClkKind, MediaDescription,
-    MediaType, Origin, RawAttribute, RawLine, Rtcp, RtpMap, SourceFilter, StreamDescription,
-    Timing, TsRefClk, TsRefClkSource, VideoFmtp,
+    MediaType, Origin, RawAttribute, RawLine, Rtcp, RtpMap, SourceFilter, SsrcAttribute,
+    StreamDescription, Timing, TsRefClk, TsRefClkSource, VideoFmtp,
 };
 
 struct SourceLine<'a> {
@@ -286,6 +286,7 @@ struct MediaBuilder {
     ptime: Option<f64>,
     ts_refclk_raw: Vec<(usize, String)>,
     mediaclk_raw: Option<(usize, String)>,
+    ssrc: Vec<SsrcAttribute>,
     direction: Option<Direction>,
     unknown_attributes: Vec<RawAttribute>,
     other_lines: Vec<RawLine>,
@@ -338,6 +339,25 @@ fn handle_media_attribute(
         }
         "ts-refclk" => b.ts_refclk_raw.push((line, val.unwrap_or_default())),
         "mediaclk" => b.mediaclk_raw = Some((line, val.unwrap_or_default())),
+        // RFC 5576. Typed so a conformant device's `a=ssrc:… cname:…` —
+        // which every Blackmagic transport file carries — stops emitting a
+        // warning an operator would learn to ignore.
+        "ssrc" => {
+            let raw = val.unwrap_or_default();
+            match attrs::parse_ssrc(&raw) {
+                Some(s) => b.ssrc.push(s),
+                None => {
+                    warnings.push(SdpWarning::UnknownAttribute {
+                        line,
+                        name: name.clone(),
+                    });
+                    b.unknown_attributes.push(RawAttribute {
+                        name,
+                        value: Some(raw),
+                    });
+                }
+            }
+        }
         "ptime" => match val.as_deref().map(str::parse::<f64>) {
             Some(Ok(p)) => b.ptime = Some(p),
             _ => {
@@ -407,6 +427,7 @@ fn finish_media(b: MediaBuilder, warnings: &mut Vec<SdpWarning>) -> MediaDescrip
         ptime,
         ts_refclk_raw,
         mediaclk_raw,
+        ssrc,
         direction,
         mut unknown_attributes,
         other_lines,
@@ -519,6 +540,7 @@ fn finish_media(b: MediaBuilder, warnings: &mut Vec<SdpWarning>) -> MediaDescrip
         audio_format,
         ts_refclk,
         mediaclk,
+        ssrc,
         direction,
         unknown_attributes,
         other_lines,
@@ -651,6 +673,7 @@ pub fn parse(text: &str) -> Result<ParseOutcome, SdpError> {
             ptime: None,
             ts_refclk_raw: Vec::new(),
             mediaclk_raw: None,
+            ssrc: Vec::new(),
             direction: None,
             unknown_attributes: Vec::new(),
             other_lines: Vec::new(),

@@ -473,6 +473,10 @@ impl SenderConfig {
                     offset: self.rtp_offset,
                 },
             }),
+            // No `a=ssrc` line: the receivers this project cares about
+            // key on the transport address, and RFC 5576 lines exist in
+            // the model for *reading* other devices' files.
+            ssrc: Vec::new(),
             direction: Some(Direction::SendOnly),
             unknown_attributes: Vec::new(),
             other_lines: Vec::new(),
