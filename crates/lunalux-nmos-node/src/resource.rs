@@ -32,6 +32,18 @@ use crate::error::NodeError;
 use crate::uuid::Uuid;
 use crate::version::ResourceVersion;
 
+/// The IS-05 Connection API version this crate implements.
+///
+/// One entry, same reasoning as [`API_VERSION`]: v1.1 is what the code
+/// builds, so v1.1 is what the device's `controls` advertises. It is also
+/// the version this project's own client has driven against hardware since
+/// M2-08, and the one M6-05 taught it to *read* from a `controls` list
+/// rather than assume.
+pub const CONNECTION_API_VERSION: &str = "v1.1";
+
+/// The control type that says where a device's Connection API is.
+pub const SR_CTRL_URN: &str = "urn:x-nmos:control:sr-ctrl";
+
 /// The IS-04 API version this crate implements.
 ///
 /// One entry, and it is the truth: v1.3 is what the code below builds, so
@@ -405,6 +417,14 @@ pub struct DeviceResource {
     pub node_id: Uuid,
     pub senders: Vec<Uuid>,
     pub receivers: Vec<Uuid>,
+    /// Where this device's Connection API is, as an absolute URL on the
+    /// address the node actually reaches the network by.
+    ///
+    /// Absolute rather than a path, because that is what IS-04 asks for and
+    /// because M6-05 proved a controller *follows* it: our own client reads
+    /// `controls` and refuses a device that lists nothing usable, rather
+    /// than guessing at a URL. Ours has to be here to be read.
+    pub connection_href: String,
 }
 
 impl DeviceResource {
@@ -415,9 +435,17 @@ impl DeviceResource {
         object.insert("node_id".into(), json!(self.node_id.to_string()));
         object.insert("senders".into(), ids(&self.senders));
         object.insert("receivers".into(), ids(&self.receivers));
-        // The IS-05 Connection API is M6-04. When it lands it is advertised
-        // here, and that is the only change a controller needs to see.
-        object.insert("controls".into(), json!([]));
+        object.insert(
+            "controls".into(),
+            json!([{
+                "type": format!("{SR_CTRL_URN}/{CONNECTION_API_VERSION}"),
+                "href": self.connection_href,
+                // No IS-10 authorization on this node (a stated v1
+                // non-goal), and saying so is what lets a controller
+                // decide whether it can use this without trying.
+                "authorization": false,
+            }]),
+        );
         Value::Object(object)
     }
 }
@@ -522,6 +550,82 @@ impl SenderResource {
                 // Multicast: nothing is subscribed *to* this sender in a way
                 // it could know about, so IS-04 says this stays null.
                 "receiver_id": Value::Null,
+                "active": self.active,
+            }),
+        );
+        Value::Object(object)
+    }
+}
+
+/// What a host asks this crate to advertise as a receiver.
+///
+/// Same identity contract as [`SenderRegistration`]: the `key` is what the
+/// state file remembers, so it must name what the receiver *is* — ADR
+/// 0018's receivers are standing destinations that outlive any window, and
+/// a controller that routed to one yesterday must find the same one today.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReceiverRegistration {
+    pub key: String,
+    /// What an operator picking a destination on another machine reads.
+    pub label: String,
+    pub description: String,
+    /// Which of the node's interfaces this receiver listens on. Names must
+    /// be ones the node advertises, exactly as for a sender.
+    pub interface_bindings: Vec<String>,
+}
+
+/// Somewhere on this machine a stream can be routed to.
+///
+/// ADR 0018: a LunaLux receiver is a **viewer window that may or may not be
+/// open yet**. The resource is the standing destination; activating it is
+/// what opens the window, and closing the window deactivates the receiver
+/// rather than deleting it. That is why these are declared by the host up
+/// front instead of appearing when a window does — a controller cannot
+/// route to a destination that does not exist, which would invert the whole
+/// point of routing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReceiverResource {
+    pub core: Core,
+    pub device_id: Uuid,
+    pub interface_bindings: Vec<String>,
+    /// The sender this receiver is currently subscribed to, when a
+    /// controller named one. `None` covers both "nothing routed here" and
+    /// "routed from a transport file with no sender id", which is what
+    /// every non-NMOS sender produces.
+    pub subscription_sender_id: Option<Uuid>,
+    /// Whether the receiver is currently receiving — IS-05's
+    /// `master_enable`, mirrored into IS-04 where a controller reading only
+    /// the Node API can see it.
+    pub active: bool,
+}
+
+impl ReceiverResource {
+    pub fn to_json(&self) -> Value {
+        let mut object = Map::new();
+        self.core.write_into(&mut object);
+        object.insert("device_id".into(), json!(self.device_id.to_string()));
+        object.insert("transport".into(), json!("urn:x-nmos:transport:rtp.mcast"));
+        object.insert("format".into(), json!("urn:x-nmos:format:video"));
+        // What this receiver can actually be given. Uncompressed video is
+        // what LunaLux's viewer renders; claiming anything else would be a
+        // capability a controller could route to and get nothing from.
+        object.insert("caps".into(), json!({ "media_types": ["video/raw"] }));
+        object.insert(
+            "interface_bindings".into(),
+            Value::Array(
+                self.interface_bindings
+                    .iter()
+                    .map(|name| json!(name))
+                    .collect(),
+            ),
+        );
+        object.insert(
+            "subscription".into(),
+            json!({
+                "sender_id": self
+                    .subscription_sender_id
+                    .map(|id| json!(id.to_string()))
+                    .unwrap_or(Value::Null),
                 "active": self.active,
             }),
         );

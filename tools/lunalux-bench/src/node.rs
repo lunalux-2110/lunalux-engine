@@ -27,12 +27,49 @@ use std::path::Path;
 use std::sync::Arc;
 
 use lunalux_config::Config;
-use lunalux_nmos_node::{Identity, Node, NodeConfig, NodeInterface, STATE_FILE_NAME};
+use lunalux_nmos_node::ReceiverChange;
+use lunalux_nmos_node::{
+    Identity, Node, NodeConfig, NodeInterface, ReceiverRegistration, STATE_FILE_NAME,
+};
 use tiny_http::{Header, Response, Server};
 
 /// One worker is plenty: a controller polls a node a few times a second,
 /// and the answers come out of a lock held for microseconds.
 const WORKERS: usize = 2;
+
+/// How many destinations this machine offers a controller.
+///
+/// **A fixed set, declared at startup, rather than one per open window.**
+/// ADR 0018 rejected the alternative in as many words: receivers that exist
+/// only while a viewer is open mean "a controller cannot route *to* this
+/// machine unless a window already exists, which inverts the point —
+/// routing is what opens the window". A fixed set also gets stable UUIDs
+/// out of the identity file for free, and generates no resource churn for
+/// everything on the network watching this node.
+///
+/// Four because that is what this bench can use and see: the converter has
+/// three channels, so four covers a full box with one to spare, and M4-14
+/// already proved three streams render in one window. It is a constant
+/// rather than a setting because the number is not an operator's decision
+/// to make yet — nothing breaks by having a spare destination, and a
+/// setting that changes how many resources a node advertises is a setting
+/// that changes this machine's identity to every controller watching.
+const VIEWER_RECEIVERS: usize = 4;
+
+/// The key a receiver's identity is remembered under, and the label an
+/// operator reads on another machine.
+///
+/// "Viewer 1" reads as a destination in a controller's list — which is what
+/// the brief asks of it — where "Receiver 1" reads as a protocol noun and
+/// "LunaLux 1" says nothing about what routing there does.
+fn viewer(slot: usize) -> ReceiverRegistration {
+    ReceiverRegistration {
+        key: format!("viewer-{slot}"),
+        label: format!("Viewer {slot}"),
+        description: "A viewer window on this machine. Routing a stream here opens it.".to_string(),
+        interface_bindings: Vec::new(),
+    }
+}
 
 /// Builds this machine's node from its settings.
 ///
@@ -74,7 +111,7 @@ pub fn build(config: &Config, config_path: &Path, port: u16) -> Arc<Node> {
         .collect();
 
     let identity = Identity::open(config_path.with_file_name(STATE_FILE_NAME));
-    Arc::new(Node::new(
+    let node = Arc::new(Node::new(
         NodeConfig {
             // Two Macs on one bench must not both be called "LunaLux",
             // which is the entire problem M6 exists to solve. `node.label`
@@ -91,22 +128,53 @@ pub fn build(config: &Config, config_path: &Path, port: u16) -> Arc<Node> {
             device_description: "LunaLux senders and receivers on this machine".to_string(),
         },
         identity,
-    ))
+    ));
+
+    // This machine's standing destinations. Declared every launch, which is
+    // free: a receiver that has not changed keeps its version, its id and
+    // whatever it is carrying.
+    let bindings = node.interface_names();
+    for slot in 1..=VIEWER_RECEIVERS {
+        let mut registration = viewer(slot);
+        registration.interface_bindings = bindings.clone();
+        // The only way this fails is a key this file wrote, so a failure
+        // here is a bug in this file rather than anything an operator did.
+        if let Err(e) = node.register_receiver(&registration) {
+            eprintln!("lunalux-bench: cannot offer {}: {e}", registration.label);
+        }
+    }
+    node
 }
 
-/// Serves the Node API until the process stops.
-pub fn serve(node: Arc<Node>, addr: SocketAddr) -> Result<(), String> {
+/// What a host does when one of its receivers changes.
+///
+/// An IS-05 activation is a request to *open a viewer window* (ADR 0018),
+/// which only the App can do — so the doing is handed in rather than
+/// reached for. It keeps this file able to serve a node with nothing behind
+/// it, which is what the node's own tests need and what a future host that
+/// shows streams some other way would want.
+pub type ReceiverAction = Arc<dyn Fn(&ReceiverChange) + Send + Sync>;
+
+/// A host that has nothing to do about its receivers — for tests, and for
+/// serving a node that has none.
+pub fn ignore_changes() -> ReceiverAction {
+    Arc::new(|_| {})
+}
+
+/// Serves the Node API and the Connection API until the process stops.
+pub fn serve(node: Arc<Node>, addr: SocketAddr, on_change: ReceiverAction) -> Result<(), String> {
     let server = Arc::new(
         Server::http(addr).map_err(|e| format!("cannot serve the NMOS node on {addr}: {e}"))?,
     );
     for _ in 0..WORKERS {
         let server = Arc::clone(&server);
         let node = Arc::clone(&node);
+        let on_change = Arc::clone(&on_change);
         std::thread::Builder::new()
             .name("bench-nmos-node".into())
             .spawn(move || {
                 for request in server.incoming_requests() {
-                    answer(&node, request);
+                    answer(&node, &on_change, request);
                 }
             })
             .map_err(|e| format!("cannot start a thread for the NMOS node: {e}"))?;
@@ -119,8 +187,22 @@ pub fn serve(node: Arc<Node>, addr: SocketAddr) -> Result<(), String> {
 /// Every header comes from the node — including the cross-origin header a
 /// browser-based controller needs — so that a second host of the same crate
 /// cannot accidentally serve a different-looking API.
-fn answer(node: &Arc<Node>, request: tiny_http::Request) {
-    let answer = node.respond(request.method().as_str(), request.url());
+fn answer(node: &Arc<Node>, on_change: &ReceiverAction, mut request: tiny_http::Request) {
+    // Read the body before answering: an IS-05 PATCH carries the whole
+    // point of the request in it, and tiny_http will not hand it over once
+    // the response has gone out.
+    let mut body = String::new();
+    let _ = request.as_reader().read_to_string(&mut body);
+    let answer = node.respond(request.method().as_str(), request.url(), Some(&body));
+
+    // The window opens (or closes) before the controller is told the
+    // activation landed, so a controller that immediately reads `active`
+    // and looks at the screen sees the same story from both.
+    for change in &answer.changes {
+        on_change(change);
+    }
+
+    let answer = answer.response;
     let mut response = Response::from_string(answer.body).with_status_code(answer.status);
     for (name, value) in &answer.headers {
         match Header::from_bytes(name.as_bytes(), value.as_bytes()) {
@@ -161,7 +243,10 @@ mod tests {
     fn a_machine_with_no_interface_chosen_says_localhost_rather_than_guessing() {
         let dir = scratch("no-interface");
         let node = build(&Config::default(), &dir.join("config.toml"), 7811);
-        let body = node.respond("GET", "/x-nmos/node/v1.3/self").body;
+        let body = node
+            .respond("GET", "/x-nmos/node/v1.3/self", None)
+            .response
+            .body;
         let self_resource: serde_json::Value = serde_json::from_str(&body).unwrap();
         assert_eq!(self_resource["api"]["endpoints"][0]["host"], "localhost");
         assert_eq!(self_resource["href"], "http://localhost:7811/");
@@ -199,7 +284,10 @@ mod tests {
         let dir = scratch("restart");
         let config_path = dir.join("config.toml");
         let id_of = |node: &Arc<Node>| {
-            let body = node.respond("GET", "/x-nmos/node/v1.3/self").body;
+            let body = node
+                .respond("GET", "/x-nmos/node/v1.3/self", None)
+                .response
+                .body;
             let value: serde_json::Value = serde_json::from_str(&body).unwrap();
             value["id"].as_str().unwrap().to_string()
         };
@@ -264,7 +352,10 @@ mod tests {
         })
         .unwrap();
 
-        let body = node.respond("GET", "/x-nmos/node/v1.3/senders").body;
+        let body = node
+            .respond("GET", "/x-nmos/node/v1.3/senders", None)
+            .response
+            .body;
         let senders: serde_json::Value = serde_json::from_str(&body).unwrap();
         assert_eq!(senders[0]["interface_bindings"], serde_json::json!([]));
         std::fs::remove_dir_all(dir).ok();

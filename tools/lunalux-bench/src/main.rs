@@ -111,7 +111,12 @@ fn main() -> ExitCode {
     // is a measurement tool first, and refusing to start it because
     // something else holds 7811 would be the tail wagging the dog.
     let node_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), config.node.port);
-    let node_serving = match lunalux_bench::node::serve(app.node(), node_addr) {
+    let node_serving = match lunalux_bench::node::serve(app.node(), node_addr, {
+        // ADR 0018: routing a stream to one of this machine's receivers is
+        // what opens a viewer window for it.
+        let app = Arc::clone(&app);
+        Arc::new(move |change| app.apply_receiver_change(change))
+    }) {
         Ok(()) => true,
         Err(message) => {
             eprintln!("lunalux-bench: {message}");
@@ -123,20 +128,27 @@ fn main() -> ExitCode {
     // (M6-03). Held for the life of the process: dropping it withdraws the
     // service. Not being able to advertise is not fatal — the node is
     // still there for anything that knows where to look.
-    let advertisement = node_serving
+    let host = host_of(&config);
+    let advertisable = lunalux_bench::advertise::is_reachable_from_the_network(&host);
+    if node_serving && !advertisable {
+        // Not an error, and said as such: loopback is how every
+        // self-contained check on this bench runs (M6-04).
+        eprintln!(
+            "lunalux-bench: {}",
+            lunalux_bench::advertise::LOOPBACK_NOT_ADVERTISED
+        );
+    }
+    let advertisement = (node_serving && advertisable)
         .then(|| {
-            lunalux_bench::advertise::Advertisement::start(
-                app.node(),
-                &config.node_label(&host_of(&config)),
-            )
-            .map(Arc::new)
-            .map_err(|error| {
-                eprintln!(
-                    "lunalux-bench: this machine's node is not being advertised: {error} — {}",
-                    error.what_to_do()
-                );
-            })
-            .ok()
+            lunalux_bench::advertise::Advertisement::start(app.node(), &config.node_label(&host))
+                .map(Arc::new)
+                .map_err(|error| {
+                    eprintln!(
+                        "lunalux-bench: this machine's node is not being advertised: {error} — {}",
+                        error.what_to_do()
+                    );
+                })
+                .ok()
         })
         .flatten();
     // …and looking for everyone else's.

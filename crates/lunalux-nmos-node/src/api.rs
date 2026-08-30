@@ -25,13 +25,14 @@
 //! `manifest_href`, and it is deliberately outside `/x-nmos/` so that
 //! nothing mistakes it for part of the specified API surface.
 //!
-//! **`receivers/` is always empty**, and that is honest rather than
-//! incomplete: LunaLux has no NMOS receivers until M6-04 makes viewer
-//! windows into them.
+//! `receivers/` lists this machine's viewer destinations (M6-04). They are
+//! standing resources whose *activation* opens a window, not resources that
+//! appear when one does — ADR 0018's reason being that a controller cannot
+//! route to a destination that does not exist yet.
 //!
 //! What is not implemented: the `PUT .../receivers/{id}/target` legacy
-//! connection route (superseded by IS-05, and there are no receivers to
-//! point at yet), and any form of authorization (a v1 non-goal —
+//! connection route, superseded by IS-05 — which this node now serves, in
+//! [`crate::is05`] — and any form of authorization (a v1 non-goal,
 //! `goals/lunalux-nmos.md`).
 
 use serde_json::{json, Value};
@@ -59,7 +60,7 @@ pub struct ApiResponse {
 }
 
 impl ApiResponse {
-    fn new(status: u16, content_type: &'static str, body: String) -> Self {
+    pub(crate) fn new(status: u16, content_type: &'static str, body: String) -> Self {
         Self {
             status,
             // NMOS APIs are read by browser-based controllers served from
@@ -75,13 +76,18 @@ impl ApiResponse {
         }
     }
 
-    fn json(value: &Value) -> Self {
+    pub(crate) fn json(value: &Value) -> Self {
         Self::new(200, JSON, value.to_string())
+    }
+
+    /// 202: a scheduled activation has been taken, and has not happened.
+    pub(crate) fn accepted(value: &Value) -> Self {
+        Self::new(202, JSON, value.to_string())
     }
 
     /// The error body IS-04 defines for every 4xx and 5xx: a code, a
     /// sentence for a person, and a debug field for a programmer.
-    fn error(status: u16, message: impl Into<String>, debug: Option<String>) -> Self {
+    pub(crate) fn error(status: u16, message: impl Into<String>, debug: Option<String>) -> Self {
         Self::new(
             status,
             JSON,
@@ -94,7 +100,7 @@ impl ApiResponse {
         )
     }
 
-    fn with_header(mut self, name: &'static str, value: impl Into<String>) -> Self {
+    pub(crate) fn with_header(mut self, name: &'static str, value: impl Into<String>) -> Self {
         self.headers.push((name, value.into()));
         self
     }
@@ -214,11 +220,21 @@ fn resource(registry: &NodeRegistry, rest: &[&str]) -> ApiResponse {
                 .map(|s| s.sender.to_json()),
             "sender",
         ),
-        // Empty until M6-04 makes viewer windows into receivers. An empty
-        // list is the correct answer to "what can I send to this machine",
-        // and is not the same answer as a 404.
-        ["receivers"] => ApiResponse::json(&json!([])),
-        ["receivers", _] => one(None, "receiver"),
+        ["receivers"] => ApiResponse::json(&Value::Array(
+            registry
+                .receivers
+                .iter()
+                .map(|r| r.receiver.to_json())
+                .collect(),
+        )),
+        ["receivers", id] => one(
+            registry
+                .receivers
+                .iter()
+                .find(|r| r.receiver.core.id.to_string() == *id)
+                .map(|r| r.receiver.to_json()),
+            "receiver",
+        ),
         _ => not_found("There is nothing at that path on this NMOS node."),
     }
 }

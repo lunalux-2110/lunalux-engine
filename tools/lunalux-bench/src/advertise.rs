@@ -41,6 +41,42 @@ use lunalux_nmos_node::{Counters, Node};
 /// integers out of a mutex costs nothing.
 const TICK: Duration = Duration::from_millis(250);
 
+/// Whether a node reachable only at `host` may be announced to the network.
+///
+/// **A loopback-addressed node must not be advertised**, and this is the
+/// architect's ruling on M6-05's finding rather than a preference. A
+/// controller on another machine that finds an advertisement pointing at
+/// `127.0.0.1` is handed an address that can only mean *its own machine*:
+/// it will list this node, fail to read it, and — worse — a controller that
+/// did reach something there would be reading a different node entirely.
+/// One misleading entry in everybody's discovery is a higher price than
+/// this machine going unlisted while it is set up for loopback testing.
+///
+/// The node itself keeps running and keeps answering on this machine.
+/// Nothing about local work changes; only the announcement stops.
+pub fn is_reachable_from_the_network(host: &str) -> bool {
+    let host = host.trim();
+    if host.is_empty() || host.eq_ignore_ascii_case("localhost") {
+        return false;
+    }
+    match host.parse::<std::net::IpAddr>() {
+        Ok(address) => !address.is_loopback() && !address.is_unspecified(),
+        // A name this process cannot resolve without doing DNS. Names are
+        // how the rest of the world addresses machines, so it is advertised
+        // — the loopback trap is specifically about addresses that mean
+        // "wherever you happen to be standing".
+        Err(_) => true,
+    }
+}
+
+/// Why this machine is not on the network, for a person reading Settings.
+///
+/// It is a normal state — every self-contained check this bench runs uses
+/// loopback — so it is a note rather than an error, and it names the
+/// setting that would change it.
+pub const LOOPBACK_NOT_ADVERTISED: &str =
+    "This machine is set up for loopback, so it is not announcing itself to the network.      Other machines cannot route video here until a real network interface is chosen above.      Everything on this machine still works.";
+
 /// This machine's node, on the network, for as long as this value lives.
 #[derive(Debug)]
 pub struct Advertisement {

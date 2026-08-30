@@ -37,13 +37,44 @@ pub fn describe(
     interfaces: &[Interface],
     warnings: &[String],
 ) -> Value {
+    let mut problems: Vec<Value> = config
+        .problems(interfaces)
+        .iter()
+        .map(problem_json)
+        .collect();
+    // M6-04: a node whose address is loopback is deliberately not announced
+    // to the network, and an operator has to be told that here rather than
+    // discovering it as "the other Mac cannot see me".
+    if !crate::advertise::is_reachable_from_the_network(&node_host(config, interfaces)) {
+        problems.push(json!({
+            "setting": "network.interface",
+            "message": crate::advertise::LOOPBACK_NOT_ADVERTISED,
+            "blocking": false,
+        }));
+    }
     json!({
         "path": path.display().to_string(),
         "interfaces": interfaces.iter().map(describe_interface).collect::<Vec<_>>(),
         "settings": settings_json(config),
-        "problems": config.problems(interfaces).iter().map(problem_json).collect::<Vec<_>>(),
+        "problems": problems,
         "warnings": warnings,
     })
+}
+
+/// The address this machine's node would reach the network by — the same
+/// answer `main` gives the node itself, worked out from the interface list
+/// already in hand rather than by asking the kernel a second time.
+fn node_host(config: &Config, interfaces: &[Interface]) -> String {
+    config
+        .interface(None)
+        .and_then(|name| {
+            interfaces
+                .iter()
+                .find(|interface| interface.name == name)
+                .and_then(|interface| interface.primary_ipv4())
+        })
+        .map(|address| address.to_string())
+        .unwrap_or_default()
 }
 
 /// One NIC as the picker shows it: never a bare name, because "which of

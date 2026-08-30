@@ -37,6 +37,45 @@ pub struct ResourceVersion {
     nanoseconds: u32,
 }
 
+impl ResourceVersion {
+    /// This moment, in TAI.
+    ///
+    /// Unlike [`VersionClock::stamp`] this makes no promise of being
+    /// distinct from the last one handed out — it is used for IS-05
+    /// activation times, where the honest answer is "when it happened" and
+    /// two activations in the same nanosecond are not a problem anyone has.
+    pub fn now() -> Self {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default();
+        Self {
+            seconds: now.as_secs() + TAI_MINUS_UTC_SECONDS,
+            nanoseconds: now.subsec_nanos(),
+        }
+    }
+
+    /// Reads the `<seconds>:<nanoseconds>` spelling IS-04 and IS-05 both
+    /// use. `None` for anything else — a controller's scheduled activation
+    /// time arrives as text off the wire and is not to be trusted.
+    pub fn parse(text: &str) -> Option<Self> {
+        let (seconds, nanoseconds) = text.split_once(':')?;
+        let nanoseconds: u32 = nanoseconds.parse().ok()?;
+        (nanoseconds < 1_000_000_000).then_some(Self {
+            seconds: seconds.parse().ok()?,
+            nanoseconds,
+        })
+    }
+
+    /// This moment plus `offset`, for a relative scheduled activation.
+    pub fn plus(self, offset: ResourceVersion) -> Self {
+        let nanoseconds = self.nanoseconds as u64 + offset.nanoseconds as u64;
+        Self {
+            seconds: self.seconds + offset.seconds + nanoseconds / 1_000_000_000,
+            nanoseconds: (nanoseconds % 1_000_000_000) as u32,
+        }
+    }
+}
+
 impl fmt::Display for ResourceVersion {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{}:{}", self.seconds, self.nanoseconds)
