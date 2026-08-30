@@ -428,7 +428,19 @@ fn nothing_departs_more_than_one_burst_period_early() {
     let received = drain(&rx, COUNT as usize);
     let stats = feeder.join().expect("feeder thread");
     assert_eq!(stats.packets, COUNT as u64, "{stats:?}");
-    assert_eq!(stats.packets_late, 0, "nothing was queued late: {stats:?}");
+    // A late *queue* is the feeder thread being descheduled, not the pacer
+    // doing anything: CI measured 6 late with late_ns_max 4.28 ms, a
+    // classic runner stall (2026-08-30). The subject here is that nothing
+    // departs EARLY, and a stall can only make things later — so lateness
+    // is tolerated in the harness while the earliness check below still
+    // covers every packet. The bound keeps the test honest: if *most*
+    // packets were late the schedule was never really exercised and a
+    // vacuous pass would be worse than a red one.
+    assert!(
+        stats.packets_late < COUNT as u64 / 10,
+        "so many packets queued late that the pacing schedule was never \
+         exercised: {stats:?}"
+    );
 
     assert!(!received.is_empty(), "nothing arrived");
     for (index, arrival) in &received {
