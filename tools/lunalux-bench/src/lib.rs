@@ -47,6 +47,7 @@ pub mod app;
 pub mod arrival;
 pub mod catalog;
 pub mod clock;
+pub mod connections;
 pub mod counters;
 pub mod demo;
 pub mod discovery;

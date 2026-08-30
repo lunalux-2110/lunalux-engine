@@ -107,6 +107,12 @@ pub struct Directory {
 #[derive(Debug, Default)]
 struct Shared {
     directory: Mutex<Directory>,
+    /// The browser's own view of the same nodes, kept beside the summaries
+    /// so a caller that needs to *talk* to one — the controller (M6-05) —
+    /// can build a client for it without a second browse. A
+    /// [`NodeSummary`] is written for a page to render; this is what
+    /// `lunalux_nmos` needs to open a connection.
+    found: Mutex<Vec<DiscoveredNode>>,
     stop: AtomicBool,
 }
 
@@ -166,6 +172,19 @@ impl NodeDirectory {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clone()
+    }
+
+    /// The node advertised under `name`, for a caller that needs to talk to
+    /// it. `None` once it has gone off the network — which is the ordinary
+    /// case between a page rendering a button and somebody pressing it.
+    pub fn node(&self, name: &str) -> Option<DiscoveredNode> {
+        self.shared
+            .found
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .find(|node| node.name == name)
+            .cloned()
     }
 }
 
@@ -319,6 +338,7 @@ fn publish(
         .iter()
         .map(|node| summarise(node, peeks.get(&node.name), ours.as_deref()))
         .collect();
+    *shared.found.lock().unwrap_or_else(PoisonError::into_inner) = nodes.to_vec();
     let mut directory = shared
         .directory
         .lock()

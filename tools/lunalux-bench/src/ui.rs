@@ -26,6 +26,8 @@ mod tests {
             // M4-11: the sender half of the demo loop, not just the
             // receiver-patching panel that already existed.
             "Demo mode",
+            // M6-05: the controller.
+            "Connections",
         ] {
             assert!(PAGE.contains(panel), "the page has no {panel:?} section");
         }
@@ -197,6 +199,78 @@ mod tests {
         }
         assert!(PAGE.contains("function updateSdpBox"));
         assert!(PAGE.contains("function refreshInterfaceList"));
+    }
+
+    /// M6-05: the controller is built from what discovery found, and the
+    /// manual receiver panel is still there beside it. Both halves matter:
+    /// a controller that reads the single configured device is a device
+    /// panel, and removing the manual path is the one thing the owner
+    /// asked outright not to do ("i dont want to strip out the manual
+    /// stuff from the testing tool").
+    #[test]
+    fn the_controller_routes_between_discovered_nodes_and_the_manual_panel_survives() {
+        for control in [
+            "connections-sources",
+            "connections-destinations",
+            "connections-patch",
+            "connections-result",
+        ] {
+            assert!(PAGE.contains(control), "the page has no {control} control");
+        }
+        for route in [
+            "/api/connections",
+            "/api/connections/patch",
+            "/api/connections/unpatch",
+        ] {
+            assert!(PAGE.contains(route), "the page never calls {route}");
+        }
+        // Built from every node, not from one: the panel walks the list.
+        assert!(PAGE.contains("CONNECTIONS.nodes"));
+        assert!(PAGE.contains("function renderConnections"));
+        // Both ends carry the node they are on, which is what makes a
+        // sender on node A patchable onto a receiver on node B.
+        assert!(PAGE.contains("from_node") && PAGE.contains("to_node"));
+        // And the manual panel is untouched.
+        assert!(PAGE.contains("Point a receiver at a stream"));
+        assert!(PAGE.contains("<textarea id=\"receiver-sdp\""));
+    }
+
+    /// M6-05's operator rule: the action, then the thing it acts on — and
+    /// no protocol vocabulary anywhere a person reads. The button says
+    /// "Patch SDI 1 to Viewer"; what it sends is nobody's business.
+    #[test]
+    fn the_controller_speaks_to_a_person_rather_than_to_a_protocol() {
+        let start = PAGE
+            .find("function renderConnections")
+            .expect("the controller's script");
+        let end = PAGE[start..]
+            .find("function renderStatus")
+            .expect("the controller's script ends");
+        // Comment lines are skipped: this rule is about what reaches the
+        // operator, and the comments explaining it necessarily quote the
+        // very words it forbids.
+        let script: String = PAGE[start..start + end]
+            .lines()
+            .filter(|line| !line.trim_start().starts_with("//"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        for jargon in [
+            "IS-04",
+            "IS-05",
+            "master_enable",
+            "transport_params",
+            "staged",
+            "manifest_href",
+            "sr-ctrl",
+            "NMOS",
+        ] {
+            assert!(
+                !script.contains(jargon),
+                "the controller's own text leaks {jargon:?}"
+            );
+        }
+        // The button names both ends of what it is about to do.
+        assert!(PAGE.contains("`Patch ${PATCH_FROM.name} to ${PATCH_TO.name}`"));
     }
 
     /// R-18: a test that asks a device for a channel says so in the list,

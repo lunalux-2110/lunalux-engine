@@ -29,6 +29,10 @@ mod support;
 use support::{free_port, serve_for_test};
 
 const RECEIVER_ID: &str = "99999999-8888-7777-6666-555555555555";
+/// The device that receiver belongs to. Since M6-05 a controller reads a
+/// device's `controls` to learn where its connection API is, so a fake
+/// device that publishes none is one nothing can be patched onto.
+const DEVICE_ID: &str = "11111111-2222-3333-4444-555555555555";
 
 fn temp_dir(name: &str) -> std::path::PathBuf {
     let dir = std::env::temp_dir().join(format!(
@@ -84,7 +88,7 @@ impl ReceiverDevice {
                 let method = parts.next().unwrap_or_default().to_string();
                 let path = parts.next().unwrap_or("/").to_string();
                 let body = request.split("\r\n\r\n").nth(1).unwrap_or_default();
-                let (kind, response_body) = answer(&method, &path, body, &thread_state);
+                let (kind, response_body) = answer(&method, &path, body, port, &thread_state);
                 let _ = stream.write_all(
                     format!(
                         "HTTP/1.1 200 OK\r\nContent-Type: {kind}\r\nContent-Length: {}\r\n\
@@ -113,12 +117,27 @@ fn answer(
     method: &str,
     path: &str,
     body: &str,
+    port: u16,
     state: &Arc<Mutex<ReceiverState>>,
 ) -> (&'static str, String) {
+    if path.ends_with("/devices") {
+        return (
+            "application/json",
+            format!(
+                r#"[{{"id":"{DEVICE_ID}","label":"SDI","controls":[
+                    {{"type":"urn:x-nmos:control:sr-ctrl/v1.1",
+                      "href":"http://127.0.0.1:{port}/x-nmos/connection/v1.1",
+                      "authorization":false}}]}}]"#
+            ),
+        );
+    }
     if path.ends_with("/receivers") {
         return (
             "application/json",
-            format!(r#"[{{"id":"{RECEIVER_ID}","description":"SDI 1","label":"SDI 1"}}]"#),
+            format!(
+                r#"[{{"id":"{RECEIVER_ID}","description":"SDI 1","label":"SDI 1",
+                     "device_id":"{DEVICE_ID}"}}]"#
+            ),
         );
     }
     if method == "PATCH" && path.contains("/receivers/") && path.ends_with("/staged") {

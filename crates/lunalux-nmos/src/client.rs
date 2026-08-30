@@ -8,6 +8,7 @@
 //! change, the transport-file fetch. Where the device and the specs
 //! disagree, the device wins and the reason is in a comment.
 
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use lunalux_sdp::model::StreamDescription;
@@ -17,7 +18,8 @@ use crate::discovery::ApiVersion;
 use crate::error::NmosError;
 use crate::http::{HttpTransport, Method, TcpTransport, TransportError};
 use crate::model::{
-    self, ConnectionState, Destination, Essence, Receiver, ReceiverState, Sender, StreamFormat,
+    self, ConnectionApi, ConnectionState, Control, Destination, Device, Essence, Receiver,
+    ReceiverState, Sender, StreamFormat,
 };
 
 /// The IS-04 Node API version this client speaks when nobody has said
@@ -30,8 +32,18 @@ use crate::model::{
 /// client built from a typed-in address has nothing to read, so it starts
 /// here.
 pub const DEFAULT_NODE_API: ApiVersion = ApiVersion::new(1, 3);
-/// IS-05 connection API version this client speaks.
-const CONNECTION_API: &str = "/x-nmos/connection/v1.1";
+
+/// Where this client looks for IS-05 when a device publishes no `controls`
+/// entry for it — the location M2-08 assumed and every hardware run since
+/// has used, kept only as the last thing tried.
+///
+/// It is not a fallback for *patching*: a device that lists no connection
+/// API is refused ([`NmosError::NoConnectionApi`]), because guessing there
+/// is what turned "this device does not do routing" into an unexplained
+/// 404. It is the fallback for a *sender's transport file* alone, where
+/// there is a second published answer (`manifest_href`) and this is what
+/// happens when a node publishes neither.
+const ASSUMED_CONNECTION_API: &str = "/x-nmos/connection/v1.1";
 
 /// How many times a *read* is attempted before the device is called
 /// unreachable, and how long to pause between attempts.
@@ -80,6 +92,20 @@ pub struct NmosClient<T: HttpTransport> {
     /// rather than per crate, because two devices on one bench may serve
     /// different versions and each has already said which.
     node_api: String,
+    /// The node's device list, read at most once per client.
+    ///
+    /// Every IS-05 call needs it — a device's `controls` are what say where
+    /// its connection API is (M6-03's SESSION-NOTES, note 4) — and a
+    /// controller reading nine receivers off a node should not fetch the
+    /// same small document nine times. Shared across clones because clones
+    /// are the same node; only a *successful* read is kept, so a node that
+    /// was starting up when first asked is asked again rather than being
+    /// written off for the life of the client.
+    devices: Arc<Mutex<Option<Vec<Device>>>>,
+    /// The label to name this node by when something goes wrong, e.g.
+    /// `IP-Video-Converter-3x3G`. Falls back to the endpoint, which is
+    /// true but is not what the operator picked from a list.
+    label: Option<String>,
 }
 
 impl NmosClient<TcpTransport> {
@@ -102,7 +128,25 @@ impl<T: HttpTransport> NmosClient<T> {
         Self {
             transport,
             node_api: node_api_root(DEFAULT_NODE_API),
+            devices: Arc::new(Mutex::new(None)),
+            label: None,
         }
+    }
+
+    /// The same client, naming this node the way the operator's list does.
+    ///
+    /// Failures have to name the node by *label*, not by address (M6-05):
+    /// "SDI 1 on IP-Video-Converter-3x3G cannot be patched from here" is a
+    /// sentence an operator can act on, and `10.0.0.2:8090` is not.
+    pub fn called(mut self, label: impl Into<String>) -> Self {
+        let label = label.into();
+        self.label = (!label.trim().is_empty()).then_some(label);
+        self
+    }
+
+    /// What to call this node in a sentence.
+    pub fn node_name(&self) -> String {
+        self.label.clone().unwrap_or_else(|| self.endpoint())
     }
 
     /// The same client, speaking `version` of the Node API.
@@ -165,6 +209,8 @@ impl<T: HttpTransport> NmosClient<T> {
                     .unwrap_or_default()
                     .to_string(),
                 essence: Essence::from_description(description),
+                device_id: text(entry, "device_id"),
+                manifest_href: text(entry, "manifest_href"),
             });
         }
         Ok(senders)
@@ -206,6 +252,123 @@ impl<T: HttpTransport> NmosClient<T> {
             })
     }
 
+    /// What the node calls itself — IS-04's `self` resource, `label`
+    /// first and its longer `description` when there is no label.
+    ///
+    /// This is the name to put in a controller's list. The alternative is
+    /// the name mDNS advertises it under, which for the bench converter is
+    /// `bmd_nmos_10-0-0-2` where its own answer is
+    /// `2110 IP Video Converter 3x3G` — one of those is a name an operator
+    /// picks a box out by and the other is an address with punctuation.
+    pub fn node_label(&self) -> Result<String, NmosError> {
+        let path = format!("{}/self", self.node_api);
+        let value = self.get_json(&path)?;
+        for field in ["label", "description"] {
+            let name = text(&value, field);
+            if !name.trim().is_empty() {
+                return Ok(name);
+            }
+        }
+        Ok(self.endpoint())
+    }
+
+    /// Every device the node lists, with the APIs each says it serves.
+    ///
+    /// A node is not a device: the bench converter is one node with three
+    /// devices, one per SDI channel, and each publishes its own `controls`.
+    /// A controller needs this to group a node's senders and receivers the
+    /// way the box itself groups them, and to know where to send a routing
+    /// change.
+    ///
+    /// Read once per client and kept ([`NmosClient::devices`]'s cache), so
+    /// reading nine receivers off a node does not fetch it nine times.
+    pub fn devices(&self) -> Result<Vec<Device>, NmosError> {
+        if let Some(devices) = self
+            .devices
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+        {
+            return Ok(devices);
+        }
+        let path = format!("{}/devices", self.node_api);
+        let value = self.get_json(&path)?;
+        let array = value.as_array().ok_or_else(|| NmosError::NotAnNmosDevice {
+            endpoint: self.endpoint(),
+            detail: format!("{path} did not answer with a list of devices"),
+        })?;
+        let devices: Vec<Device> = array
+            .iter()
+            .filter_map(|entry| {
+                let id = entry.get("id").and_then(Value::as_str)?;
+                Some(Device {
+                    id: id.to_string(),
+                    label: text(entry, "label"),
+                    description: text(entry, "description"),
+                    controls: entry
+                        .get("controls")
+                        .and_then(Value::as_array)
+                        .map(|controls| {
+                            controls
+                                .iter()
+                                .filter_map(|control| {
+                                    Some(Control {
+                                        urn: control.get("type").and_then(Value::as_str)?.into(),
+                                        href: control.get("href").and_then(Value::as_str)?.into(),
+                                        authorization: control
+                                            .get("authorization")
+                                            .and_then(Value::as_bool)
+                                            .unwrap_or(false),
+                                    })
+                                })
+                                .collect()
+                        })
+                        .unwrap_or_default(),
+                })
+            })
+            .collect();
+        *self.devices.lock().unwrap_or_else(PoisonError::into_inner) = Some(devices.clone());
+        Ok(devices)
+    }
+
+    /// Where to send a routing change for the device a resource belongs
+    /// to, and which version of the connection API to speak there.
+    ///
+    /// Both facts come from the device's own `controls` list. Until M6-05
+    /// they were a compiled-in guess that happened to be right about the
+    /// one box this project owns; M6-03's SESSION-NOTES asked for exactly
+    /// this and this is it.
+    ///
+    /// A resource that names no device, or names one the node does not
+    /// list, is still routed if *some* device on the node does connection
+    /// management — a node serving one IS-05 for everything is a common
+    /// and legal shape, and refusing it over a missing cross-reference
+    /// would be pedantry an operator pays for.
+    fn connection_api_for(&self, device_id: &str) -> Result<ConnectionApi, NmosError> {
+        let devices = self.devices()?;
+        let node = self.node_name();
+        if let Some(device) = devices.iter().find(|device| device.id == device_id) {
+            return device.connection_api(&node);
+        }
+        let mut refusal = None;
+        for device in &devices {
+            match device.connection_api(&node) {
+                Ok(api) => return Ok(api),
+                Err(error) => {
+                    refusal.get_or_insert(error);
+                }
+            }
+        }
+        // No devices at all is not "this device does not do routing" — it
+        // is a node that has not described itself, and saying so as a bad
+        // answer is truer than naming a device that does not exist.
+        Err(refusal.unwrap_or_else(|| NmosError::BadResponse {
+            path: format!("{}/devices", self.node_api),
+            detail: "the node lists no devices, so nothing on it says where routing changes go"
+                .into(),
+        }))
+    }
+
     /// What a sender is doing right now (IS-05 `active`).
     pub fn active(&self, sender: &Sender) -> Result<ConnectionState, NmosError> {
         self.connection_state(sender, "active")
@@ -224,7 +387,9 @@ impl<T: HttpTransport> NmosClient<T> {
     /// how a bench session once spent an hour measuring a stream that had
     /// never started.
     pub fn set_transmitting(&self, sender: &Sender, on: bool) -> Result<(), NmosError> {
-        let path = format!("{CONNECTION_API}/single/senders/{}/staged", sender.id);
+        let url = self
+            .connection_api_for(&sender.device_id)?
+            .single("senders", &sender.id, "staged");
         let body = serde_json::json!({
             "master_enable": on,
             "activation": { "mode": "activate_immediate" },
@@ -232,7 +397,7 @@ impl<T: HttpTransport> NmosClient<T> {
         .to_string();
         let response = self
             .transport
-            .request(Method::Patch, &path, Some(&body))
+            .request_url(Method::Patch, &url, Some(&body))
             .map_err(|e| self.transport_error(e))?;
         if response.status == 404 {
             return Err(self.no_such_sender(sender));
@@ -240,7 +405,7 @@ impl<T: HttpTransport> NmosClient<T> {
         if !response.is_success() {
             return Err(NmosError::Refused {
                 status: response.status,
-                path,
+                path: url,
                 detail: first_line(&response.body),
             });
         }
@@ -268,19 +433,37 @@ impl<T: HttpTransport> NmosClient<T> {
     }
 
     /// The transport file verbatim, for saving next to a run's results.
+    ///
+    /// **Fetched from the sender's own `manifest_href`** since M6-05.
+    /// IS-04 publishes that URL precisely so a controller need not guess
+    /// where a stream is described, and it is the only answer for a node
+    /// that serves no IS-05 at all — which is exactly what LunaLux's own
+    /// node is until M6-04, and what makes our senders patchable onto
+    /// other people's receivers today. The IS-05 `transportfile` location
+    /// this client used to build is tried only for a sender that publishes
+    /// no manifest, and the sentence a failure produces says which of the
+    /// two was asked (M6-02's SESSION-NOTES).
     pub fn transport_file(&self, sender: &Sender) -> Result<String, NmosError> {
-        let path = format!(
-            "{CONNECTION_API}/single/senders/{}/transportfile",
-            sender.id
-        );
-        let response = self.read(&path)?;
+        let (url, published) = self.manifest_url(sender)?;
+        let response = self.read_url(&url)?;
         if response.status == 404 {
-            return Err(self.no_such_sender(sender));
+            // A sender the node no longer has, or a manifest the node
+            // will not serve. Which one it is decides the sentence, so
+            // ask the node whether it still lists the sender at all.
+            return Err(match self.senders() {
+                Ok(senders) if senders.iter().any(|listed| listed.id == sender.id) => {
+                    NmosError::NoTransportFile {
+                        name: sender.display_name().to_string(),
+                        detail: format!("{url} answered 404 ({})", where_from(published)),
+                    }
+                }
+                _ => self.no_such_sender(sender),
+            });
         }
         if !response.is_success() {
             return Err(NmosError::Refused {
                 status: response.status,
-                path,
+                path: url,
                 detail: first_line(&response.body),
             });
         }
@@ -288,12 +471,35 @@ impl<T: HttpTransport> NmosClient<T> {
             return Err(NmosError::NoTransportFile {
                 name: sender.display_name().to_string(),
                 detail: format!(
-                    "the device sent {} bytes with no video in them",
+                    "{url} ({}) sent {} bytes with no video in them",
+                    where_from(published),
                     response.body.len()
                 ),
             });
         }
         Ok(response.body)
+    }
+
+    /// Where to ask for a sender's transport file: what it published, or
+    /// the connection API's own location when it published nothing.
+    ///
+    /// The second half is a fallback twice over. The device's `controls`
+    /// still decide where its connection API is; only when *that* cannot
+    /// be resolved either does this land on the address M2-08 assumed —
+    /// which is the path every hardware run before M6-05 took, so it stays
+    /// reachable rather than being removed on a spec argument.
+    fn manifest_url(&self, sender: &Sender) -> Result<(String, bool), NmosError> {
+        if !sender.manifest_href.trim().is_empty() {
+            return Ok((sender.manifest_href.trim().to_string(), true));
+        }
+        let base = match self.connection_api_for(&sender.device_id) {
+            Ok(api) => api.base_url,
+            Err(_) => format!("http://{}{ASSUMED_CONNECTION_API}", self.endpoint()),
+        };
+        Ok((
+            format!("{base}/single/senders/{}/transportfile", sender.id),
+            false,
+        ))
     }
 
     /// Every receiver the device advertises.
@@ -328,6 +534,7 @@ impl<T: HttpTransport> NmosClient<T> {
                     .unwrap_or_default()
                     .to_string(),
                 essence: Essence::from_description(description),
+                device_id: text(entry, "device_id"),
             });
         }
         Ok(receivers)
@@ -435,7 +642,11 @@ impl<T: HttpTransport> NmosClient<T> {
         sdp_text: &str,
         enable: bool,
     ) -> Result<(), NmosError> {
-        let path = format!("{CONNECTION_API}/single/receivers/{}/staged", receiver.id);
+        let url = self.connection_api_for(&receiver.device_id)?.single(
+            "receivers",
+            &receiver.id,
+            "staged",
+        );
         let body = serde_json::json!({
             "sender_id": Value::Null,
             "master_enable": enable,
@@ -448,7 +659,7 @@ impl<T: HttpTransport> NmosClient<T> {
         .to_string();
         let response = self
             .transport
-            .request(Method::Patch, &path, Some(&body))
+            .request_url(Method::Patch, &url, Some(&body))
             .map_err(|e| self.transport_error(e))?;
         if response.status == 404 {
             return Err(self.no_such_receiver(receiver));
@@ -456,7 +667,7 @@ impl<T: HttpTransport> NmosClient<T> {
         if !response.is_success() {
             return Err(NmosError::Refused {
                 status: response.status,
-                path,
+                path: url,
                 detail: first_line(&response.body),
             });
         }
@@ -469,7 +680,11 @@ impl<T: HttpTransport> NmosClient<T> {
     /// left as they are — nothing is listening, so what they say does not
     /// matter until the next [`NmosClient::patch_receiver`] sets them.
     pub fn disconnect_receiver(&self, receiver: &Receiver) -> Result<(), NmosError> {
-        let path = format!("{CONNECTION_API}/single/receivers/{}/staged", receiver.id);
+        let url = self.connection_api_for(&receiver.device_id)?.single(
+            "receivers",
+            &receiver.id,
+            "staged",
+        );
         let body = serde_json::json!({
             "master_enable": false,
             "activation": { "mode": "activate_immediate" },
@@ -477,7 +692,7 @@ impl<T: HttpTransport> NmosClient<T> {
         .to_string();
         let response = self
             .transport
-            .request(Method::Patch, &path, Some(&body))
+            .request_url(Method::Patch, &url, Some(&body))
             .map_err(|e| self.transport_error(e))?;
         if response.status == 404 {
             return Err(self.no_such_receiver(receiver));
@@ -485,7 +700,7 @@ impl<T: HttpTransport> NmosClient<T> {
         if !response.is_success() {
             return Err(NmosError::Refused {
                 status: response.status,
-                path,
+                path: url,
                 detail: first_line(&response.body),
             });
         }
@@ -497,22 +712,24 @@ impl<T: HttpTransport> NmosClient<T> {
         receiver: &Receiver,
         which: &str,
     ) -> Result<ReceiverState, NmosError> {
-        let path = format!("{CONNECTION_API}/single/receivers/{}/{which}", receiver.id);
-        let response = self.read(&path)?;
+        let url =
+            self.connection_api_for(&receiver.device_id)?
+                .single("receivers", &receiver.id, which);
+        let response = self.read_url(&url)?;
         if response.status == 404 {
             return Err(self.no_such_receiver(receiver));
         }
         if !response.is_success() {
             return Err(NmosError::Refused {
                 status: response.status,
-                path,
+                path: url,
                 detail: first_line(&response.body),
             });
         }
         let value: Value =
             serde_json::from_str(&response.body).map_err(|e| NmosError::NotAnNmosDevice {
                 endpoint: self.endpoint(),
-                detail: format!("{path} did not answer with JSON: {e}"),
+                detail: format!("{url} did not answer with JSON: {e}"),
             })?;
         Ok(ReceiverState {
             enabled: value
@@ -537,22 +754,24 @@ impl<T: HttpTransport> NmosClient<T> {
     }
 
     fn connection_state(&self, sender: &Sender, which: &str) -> Result<ConnectionState, NmosError> {
-        let path = format!("{CONNECTION_API}/single/senders/{}/{which}", sender.id);
-        let response = self.read(&path)?;
+        let url = self
+            .connection_api_for(&sender.device_id)?
+            .single("senders", &sender.id, which);
+        let response = self.read_url(&url)?;
         if response.status == 404 {
             return Err(self.no_such_sender(sender));
         }
         if !response.is_success() {
             return Err(NmosError::Refused {
                 status: response.status,
-                path,
+                path: url,
                 detail: first_line(&response.body),
             });
         }
         let value: Value =
             serde_json::from_str(&response.body).map_err(|e| NmosError::NotAnNmosDevice {
                 endpoint: self.endpoint(),
-                detail: format!("{path} did not answer with JSON: {e}"),
+                detail: format!("{url} did not answer with JSON: {e}"),
             })?;
         Ok(ConnectionState {
             transmitting: value
@@ -572,6 +791,25 @@ impl<T: HttpTransport> NmosClient<T> {
                 Err(TransportError::Unreachable(detail)) if attempt < READ_ATTEMPTS => {
                     attempt += 1;
                     let _ = detail;
+                    std::thread::sleep(RETRY_PAUSE);
+                }
+                Err(error) => return Err(self.transport_error(error)),
+            }
+        }
+    }
+
+    /// A GET of a URL a device published, retried the same way [`read`]
+    /// retries a path — the busy-device blip M2-08 saw does not care which
+    /// of the two the request came from.
+    ///
+    /// [`read`]: NmosClient::read
+    fn read_url(&self, url: &str) -> Result<crate::http::HttpResponse, NmosError> {
+        let mut attempt = 1;
+        loop {
+            match self.transport.request_url(Method::Get, url, None) {
+                Ok(response) => return Ok(response),
+                Err(TransportError::Unreachable(_)) if attempt < READ_ATTEMPTS => {
+                    attempt += 1;
                     std::thread::sleep(RETRY_PAUSE);
                 }
                 Err(error) => return Err(self.transport_error(error)),
@@ -669,6 +907,26 @@ fn first_receiver_destination(value: &Value) -> Option<Destination> {
         ip: ip.to_string(),
         port,
     })
+}
+
+/// A string field of a JSON object, empty when the device left it out.
+fn text(entry: &Value, field: &str) -> String {
+    entry
+        .get(field)
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string()
+}
+
+/// Which of the two transport-file locations was asked, for the detail a
+/// failure carries — the difference between "the node said the stream is
+/// here and it is not" and "LunaLux had to guess".
+fn where_from(published: bool) -> &'static str {
+    if published {
+        "the address the sender published"
+    } else {
+        "no address published, so the connection API was asked"
+    }
 }
 
 /// The first line of a device's error body, trimmed for a log message.

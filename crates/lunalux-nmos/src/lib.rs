@@ -64,5 +64,6 @@ pub use dnssd::{DnsSdError, Txt};
 pub use error::{Explained, NmosError};
 pub use http::{HttpResponse, HttpTransport, Method, TcpTransport, TransportError};
 pub use model::{
-    ConnectionState, Destination, Essence, Receiver, ReceiverState, Sender, StreamFormat,
+    ConnectionApi, ConnectionState, Control, Destination, Device, Essence, Receiver, ReceiverState,
+    Sender, StreamFormat, SUPPORTED_CONNECTION_VERSIONS,
 };

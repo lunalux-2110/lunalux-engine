@@ -23,7 +23,7 @@ use std::time::Duration;
 
 use lunalux_bench::node;
 use lunalux_config::Config;
-use lunalux_nmos::{HttpTransport, Method, NmosClient, TcpTransport};
+use lunalux_nmos::{HttpTransport, Method, NmosClient, NmosError, TcpTransport};
 use lunalux_nmos_node::{Node, SenderRegistration};
 
 /// A transport file of the shape `lunalux-pattern` writes.
@@ -162,31 +162,36 @@ fn the_client_reads_an_empty_receiver_list_rather_than_an_error() {
     assert!(client.video_receivers().is_err());
 }
 
-/// The one place the two halves disagree — recorded, not hidden.
+/// The one place the two halves used to disagree — now settled.
 ///
-/// [`NmosClient::transport_file`] builds an **IS-05** URL
-/// (`/x-nmos/connection/v1.1/single/senders/<id>/transportfile`). That is
-/// where the Blackmagic converter serves it, so it has always worked; but
-/// it is a place the client *assumes* rather than one IS-04 told it about.
-/// IS-04's own answer is the sender's `manifest_href`, which is a full URL
-/// the sender publishes precisely so a controller does not have to guess.
+/// M6-02 found this and recorded it rather than fixing it: our client built
+/// an **IS-05** URL for a sender's transport file
+/// (`/x-nmos/connection/v1.1/single/senders/<id>/transportfile`), which is
+/// where the Blackmagic converter happens to serve it, so it had always
+/// worked. IS-04's own answer is the sender's `manifest_href` — a full URL
+/// the sender publishes precisely so a controller does not have to guess —
+/// and the client was the half that was wrong.
 ///
-/// So the client is the half that is wrong, and it is wrong in a way that
-/// happens not to matter against hardware that also has IS-05. This node
-/// has no IS-05 (M6-04's subject) and does not pretend to: serving one
-/// route out of a Connection API would advertise a `staged`/`active`
-/// surface that is not there, which is a worse lie than a 404.
+/// M6-05 fixed it, and this node is why it mattered: it serves no IS-05
+/// (M6-04's subject) and does not pretend to, since advertising a
+/// `staged`/`active` surface that is not there would be a worse lie than a
+/// 404. Before the fix, our own senders were unreadable by our own client.
+/// After it, they are readable by any controller that follows IS-04 —
+/// which is what makes this machine patchable onto other people's
+/// receivers before it can be patched onto itself.
 ///
-/// Left for M6-04, which brings IS-05 to this crate and can decide both
-/// halves at once. Meanwhile this test pins both facts: a controller that
-/// follows IS-04 gets the transport file today, and our own client does not.
+/// It also pins the *cross-spelling* case, and by accident rather than by
+/// construction: this node writes `localhost` into its hrefs while the
+/// client reaches it at `127.0.0.1`. Comparing those two as strings would
+/// refuse a URL that is perfectly reachable, so `TcpTransport` does not
+/// compare them — it connects.
 #[test]
-fn transport_file_lives_where_is04_says_it_does_not_where_the_client_guesses() {
+fn the_client_reads_our_own_senders_transport_file_from_the_address_is04_publishes() {
     let hosted = Hosted::start("manifest");
     let client = hosted.client();
     let sender = &client.senders().unwrap()[0];
 
-    // What IS-04 says: follow the sender's own manifest_href.
+    // What IS-04 says, read straight off the wire.
     let listing = TcpTransport::new("127.0.0.1", hosted.port, Duration::from_secs(5))
         .request(Method::Get, "/x-nmos/node/v1.3/senders", None)
         .expect("the node must answer");
@@ -199,25 +204,32 @@ fn transport_file_lives_where_is04_says_it_does_not_where_the_client_guesses() {
             hosted.port, sender.id
         )
     );
-
-    let path = manifest_href
-        .split_once(&format!(":{}", hosted.port))
-        .expect("the href names this node's port")
-        .1;
-    let manifest = TcpTransport::new("127.0.0.1", hosted.port, Duration::from_secs(5))
-        .request(Method::Get, path, None)
-        .expect("the manifest must be fetchable");
-    assert_eq!(manifest.status, 200);
     assert_eq!(
-        manifest.body, SDP,
-        "a controller following IS-04 must get the stream description verbatim"
+        sender.manifest_href, manifest_href,
+        "the client carries the address the node published, verbatim"
     );
 
-    // What our client does instead, and why it comes back empty-handed.
-    let guessed = client.transport_file(sender);
+    // And what the client now does with it: no guessing, no IS-05.
+    assert_eq!(
+        client
+            .transport_file(sender)
+            .expect("the client must follow the published address"),
+        SDP,
+        "a controller following IS-04 gets the stream description verbatim"
+    );
+
+    // The node still serves no connection API, and still says so plainly
+    // rather than being PATCHed at a guessed URL (M6-04 changes this).
+    let device = &client.devices().unwrap()[0];
+    let refusal = device.connection_api("this machine").unwrap_err();
     assert!(
-        guessed.is_err(),
-        "this node serves no IS-05, so the client's guessed path cannot work: {guessed:?}"
+        matches!(refusal, NmosError::NoConnectionApi { .. }),
+        "{refusal:?}"
+    );
+    assert!(
+        refusal.detail().contains("nothing at all"),
+        "the refusal names what the device did list: {}",
+        refusal.detail()
     );
 }
 

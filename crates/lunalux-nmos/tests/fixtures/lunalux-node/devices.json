@@ -1,0 +1,14 @@
+[
+  {
+    "controls": [],
+    "description": "LunaLux senders and receivers on this machine",
+    "id": "d466c77d-fd96-4ece-bdb4-fc38ac7754da",
+    "label": "LunaLux",
+    "node_id": "f7ea98b2-e70c-43d9-8e75-0534f6cf0f6b",
+    "receivers": [],
+    "senders": [],
+    "tags": {},
+    "type": "urn:x-nmos:device:generic",
+    "version": "1788078668:307305000"
+  }
+]

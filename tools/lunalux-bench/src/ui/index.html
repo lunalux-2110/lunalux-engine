@@ -160,6 +160,33 @@
   .sdp-box textarea { min-height: 7em; }
   .sdp-box .lead { margin: 0 0 4px; }
   #set-interface { flex: 1; width: auto; }
+  /* Connections (M6-05): two columns of things to route between. Wide
+     enough to read a label and what it is doing without hovering, and it
+     collapses to one column on a narrow window rather than truncating —
+     an operator picking the wrong SDI because a name was cut off is the
+     failure this panel exists to avoid. */
+  .patchbay { display: grid; gap: 16px; margin-top: 16px;
+              grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); }
+  .pick h3 { font-size: 13px; text-transform: uppercase; letter-spacing: .08em;
+             color: var(--dim); margin: 0 0 10px; font-weight: 600; }
+  .node-group { border: 1px solid var(--edge); border-radius: 10px; padding: 10px 12px;
+                margin-bottom: 10px; }
+  .node-group > .who { display: flex; align-items: baseline; gap: 8px; flex-wrap: wrap;
+                       margin-bottom: 8px; }
+  .node-group > .who b { font-weight: 600; }
+  .node-group > .who span { color: var(--dim); font-size: 12px; }
+  .device-name { color: var(--dim); font-size: 11px; text-transform: uppercase;
+                 letter-spacing: .06em; margin: 8px 0 4px; }
+  .port { display: block; width: 100%; text-align: left; margin-bottom: 6px;
+          padding: 8px 10px; }
+  .port b { font-weight: 600; }
+  .port span { display: block; color: var(--dim); font-size: 12px; }
+  .port.chosen { border-color: var(--accent); box-shadow: inset 0 0 0 1px var(--accent); }
+  .port .routed { color: var(--good); }
+  .port-row { display: flex; gap: 6px; align-items: stretch; margin-bottom: 6px; }
+  .port-row .port { margin-bottom: 0; flex: 1; min-width: 0; }
+  .port-row button.unpatch { flex: none; }
+  .empty-note { color: var(--dim); font-size: 12px; margin: 4px 0 0; }
   /* The mode badge: which source every value on this page came from. */
   .mode { display: inline-flex; align-items: center; gap: 6px; font-size: 11px;
           padding: 2px 9px; border-radius: 999px; border: 1px solid var(--accent);
@@ -201,6 +228,37 @@
       <p class="advice hidden" id="status-advice"></p>
       <p class="detail hidden" id="status-detail"></p>
       <div class="channels" id="channels"></div>
+    </div>
+  </section>
+
+  <!-- The controller (M6-05). Built from what discovery found, never from
+       the one device named in Settings: a bench with two converters and
+       two Macs on it is the case this exists for. The manual panel below
+       is untouched and stays that way — typed addresses and pasted SDPs
+       are how debugging works (goals/app-family.md). -->
+  <section id="connections-section">
+    <h2>Connections</h2>
+    <div class="panel">
+      <p class="advice">
+        Everything LunaLux found on this network. Pick something to send, pick where to send
+        it, then press Patch. Nothing here needs an address.
+      </p>
+      <p class="advice hidden" id="connections-message"></p>
+      <div class="patchbay">
+        <div class="pick">
+          <h3>Send this</h3>
+          <div id="connections-sources"></div>
+        </div>
+        <div class="pick">
+          <h3>To here</h3>
+          <div id="connections-destinations"></div>
+        </div>
+      </div>
+      <div class="row">
+        <button class="primary" id="connections-patch" disabled>Patch</button>
+        <button id="connections-clear" class="hidden">Start again</button>
+      </div>
+      <p class="result hidden" id="connections-result"></p>
     </div>
   </section>
 
@@ -633,6 +691,245 @@ function formatElapsed(seconds) {
   const ss = String(s).padStart(2, '0');
   return h ? `${h}:${mm}:${ss}` : `${mm}:${ss}`;
 }
+
+// The controller's own state: the whole picture, and the two things the
+// operator has picked out of it. Selections survive a refresh — the panel
+// re-reads every few seconds and losing a half-made choice to a poll tick
+// is the kind of thing that makes an operator stop trusting a tool.
+let CONNECTIONS = null, PATCH_FROM = null, PATCH_TO = null;
+
+function renderConnections(data) {
+  CONNECTIONS = data;
+  const message = $('connections-message');
+  if (!data.supported || data.message) {
+    show(message, data.message ||
+      'This build of LunaLux cannot look for devices on this network.');
+  } else {
+    message.classList.add('hidden');
+  }
+
+  // A node or resource that has gone away takes any choice pointing at it
+  // with it, rather than leaving a button that would fail when pressed.
+  PATCH_FROM = stillThere(PATCH_FROM, 'sources');
+  PATCH_TO = stillThere(PATCH_TO, 'destinations');
+
+  drawPorts($('connections-sources'), 'sources');
+  drawPorts($('connections-destinations'), 'destinations');
+  updatePatchButton();
+}
+
+// Whether a choice still names something on the network.
+function stillThere(choice, which) {
+  if (!choice) return null;
+  for (const node of (CONNECTIONS.nodes || [])) {
+    if (node.key !== choice.node) continue;
+    for (const device of node.devices) {
+      for (const port of device[which]) {
+        if (port.id === choice.id) return choice;
+      }
+    }
+  }
+  return null;
+}
+
+function drawPorts(container, which) {
+  container.innerHTML = '';
+  const nodes = CONNECTIONS.nodes || [];
+  if (!nodes.length) {
+    const nothing = document.createElement('p');
+    nothing.className = 'empty-note';
+    nothing.textContent = CONNECTIONS.supported
+      ? 'Nothing found yet. Devices appear here on their own as they come up.'
+      : 'Not looking.';
+    container.appendChild(nothing);
+    return;
+  }
+  for (const node of nodes) {
+    container.appendChild(drawNode(node, which));
+  }
+}
+
+function drawNode(node, which) {
+  const group = document.createElement('div');
+  group.className = 'node-group';
+  const who = document.createElement('div');
+  who.className = 'who';
+  who.innerHTML = `<b>${escapeHtml(node.label)}</b>` +
+    `<span>${escapeHtml(node.endpoint)}${node.is_self ? ' · this Mac' : ''}</span>`;
+  group.appendChild(who);
+
+  // A node that cannot be reached, or that says nothing can be routed to
+  // it, says so here — it is never dropped from the list. A device an
+  // operator can see on a shelf and cannot see on this page is a bug
+  // report, and a node with an empty list is an honest answer (our own
+  // has no receivers until M6-04).
+  if (node.note) {
+    const note = document.createElement('p');
+    note.className = 'empty-note';
+    note.textContent = node.note;
+    group.appendChild(note);
+  }
+  if (which === 'destinations' && node.reachable && !node.can_be_routed) {
+    const note = document.createElement('p');
+    note.className = 'empty-note';
+    note.textContent = `${node.label} does not take routing changes yet.`;
+    group.appendChild(note);
+  }
+
+  let drew = 0;
+  for (const device of node.devices) {
+    const ports = device[which];
+    if (!ports.length) continue;
+    // The device name is only worth showing when a node has more than one
+    // — "SDI 1" under "SDI 1" reads like a mistake.
+    if (node.devices.filter((d) => d[which].length).length > 1) {
+      const name = document.createElement('p');
+      name.className = 'device-name';
+      name.textContent = device.name;
+      group.appendChild(name);
+    }
+    for (const port of ports) {
+      group.appendChild(which === 'sources'
+        ? drawSource(node, port)
+        : drawDestination(node, port));
+      drew += 1;
+    }
+  }
+  if (!drew && !node.note) {
+    const note = document.createElement('p');
+    note.className = 'empty-note';
+    note.textContent = which === 'sources'
+      ? `${node.label} has nothing to send.`
+      : `${node.label} has nowhere to send anything.`;
+    group.appendChild(note);
+  }
+  return group;
+}
+
+function drawSource(node, source) {
+  const button = document.createElement('button');
+  button.className = 'port';
+  const chosen = PATCH_FROM && PATCH_FROM.node === node.key && PATCH_FROM.id === source.id;
+  if (chosen) button.classList.add('chosen');
+  // No format means the device is not describing a stream — nothing to
+  // hand a receiver, so the button says why instead of failing later.
+  const sendable = !!source.format;
+  const facts = sendable
+    ? `${source.format}${source.destination ? ' · ' + source.destination : ''}`
+    : (source.note || 'not sending a picture');
+  button.innerHTML =
+    `<b>${escapeHtml(source.name)}</b>` +
+    `<span>${escapeHtml(source.essence)} · ${escapeHtml(facts)}</span>` +
+    (source.also_called ? `<span>${escapeHtml(source.also_called)}</span>` : '');
+  button.disabled = !sendable;
+  button.onclick = () => {
+    PATCH_FROM = chosen
+      ? null
+      : {node: node.key, nodeLabel: node.label, id: source.id, name: source.name};
+    renderConnections(CONNECTIONS);
+  };
+  return button;
+}
+
+function drawDestination(node, destination) {
+  const row = document.createElement('div');
+  row.className = 'port-row';
+  const button = document.createElement('button');
+  button.className = 'port';
+  const chosen = PATCH_TO && PATCH_TO.node === node.key && PATCH_TO.id === destination.id;
+  if (chosen) button.classList.add('chosen');
+  const routed = destination.receiving
+    ? (destination.source
+        ? `receiving ${destination.source}`
+        : `receiving ${destination.listening_to || 'something'}`)
+    : 'free';
+  button.innerHTML =
+    `<b>${escapeHtml(destination.name)}</b>` +
+    `<span class="${destination.receiving ? 'routed' : ''}">` +
+    `${escapeHtml(destination.essence)} · ${escapeHtml(routed)}</span>` +
+    (destination.also_called ? `<span>${escapeHtml(destination.also_called)}</span>` : '') +
+    (destination.note ? `<span>${escapeHtml(destination.note)}</span>` : '');
+  button.disabled = !node.can_be_routed;
+  button.onclick = () => {
+    PATCH_TO = chosen
+      ? null
+      : {node: node.key, nodeLabel: node.label, id: destination.id, name: destination.name};
+    renderConnections(CONNECTIONS);
+  };
+  row.appendChild(button);
+
+  if (destination.receiving && node.can_be_routed) {
+    const stop = document.createElement('button');
+    stop.className = 'unpatch';
+    stop.textContent = 'Unpatch';
+    stop.onclick = async () => {
+      stop.disabled = true;
+      const answer = await postJSON('/api/connections/unpatch',
+        {node: node.key, receiver: destination.id});
+      showConnectionsResult(answer);
+      await refreshConnections();
+    };
+    row.appendChild(stop);
+  }
+  return row;
+}
+
+// The button says what it is about to do, in the operator's words:
+// "Patch SDI 1 to Viewer", never "PATCH /staged".
+function updatePatchButton() {
+  const button = $('connections-patch');
+  const clear = $('connections-clear');
+  const ready = PATCH_FROM && PATCH_TO;
+  button.disabled = !ready;
+  if (ready) {
+    button.textContent = `Patch ${PATCH_FROM.name} to ${PATCH_TO.name}`;
+  } else if (PATCH_FROM) {
+    button.textContent = `Patch ${PATCH_FROM.name} — now pick where to send it`;
+  } else if (PATCH_TO) {
+    button.textContent = `Patch something to ${PATCH_TO.name} — now pick what to send`;
+  } else {
+    button.textContent = 'Patch';
+  }
+  clear.classList.toggle('hidden', !PATCH_FROM && !PATCH_TO);
+}
+
+// Like a patch result on the manual panel, this stays until the next
+// attempt rather than fading: the operator is looking at a monitor across
+// the room, not at the browser (M4-06).
+function showConnectionsResult(answer) {
+  const el = $('connections-result');
+  el.classList.remove('hidden', 'ok', 'bad');
+  if (answer && answer.error) {
+    el.textContent = answer.error;
+    el.classList.add('bad');
+  } else {
+    el.textContent = (answer && answer.message) || 'Done.';
+    el.classList.add('ok');
+  }
+}
+
+async function refreshConnections() { renderConnections(await getJSON('/api/connections')); }
+
+$('connections-patch').onclick = async () => {
+  if (!PATCH_FROM || !PATCH_TO) return;
+  const button = $('connections-patch');
+  button.disabled = true;
+  try {
+    const answer = await postJSON('/api/connections/patch', {
+      from_node: PATCH_FROM.node, sender: PATCH_FROM.id,
+      to_node: PATCH_TO.node, receiver: PATCH_TO.id,
+    });
+    showConnectionsResult(answer);
+    await refreshConnections();
+  } finally {
+    updatePatchButton();
+  }
+};
+$('connections-clear').onclick = () => {
+  PATCH_FROM = null;
+  PATCH_TO = null;
+  renderConnections(CONNECTIONS);
+};
 
 function renderStatus(status) {
   STATUS = status;
@@ -1648,6 +1945,7 @@ $('settings-section').addEventListener('change', markSettingsDirty);
   setInterval(heartbeat, 2000);
 
   await refreshStatus();
+  await refreshConnections();
   renderCatalog(await getJSON('/api/catalog'));
   await refreshRun();
   await refreshWatch();
@@ -1659,6 +1957,10 @@ $('settings-section').addEventListener('change', markSettingsDirty);
   setInterval(refreshRun, 1000);
   setInterval(refreshWatch, 1500);
   setInterval(refreshDemo, 1000);
+  // Slower than the status poll: routing changes when somebody changes
+  // it, and every tick asks each node on the network a dozen questions.
+  // An action refreshes it immediately anyway.
+  setInterval(refreshConnections, 5000);
   // Slow, and a no-op unless the machine's NIC list actually changed.
   setInterval(refreshInterfaceList, 5000);
 })();

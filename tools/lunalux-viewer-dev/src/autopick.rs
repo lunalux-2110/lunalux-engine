@@ -95,7 +95,7 @@ mod tests {
                     };
                     let request = String::from_utf8_lossy(&buf[..n]).into_owned();
                     let path = request.split_whitespace().nth(1).unwrap_or("/").to_string();
-                    let (kind, body) = answer(&path, &senders, &transmitting);
+                    let (kind, body) = answer(&path, port, &senders, &transmitting);
                     let _ = stream.write_all(
                         format!(
                             "HTTP/1.1 200 OK\r\nContent-Type: {kind}\r\nContent-Length: {}\r\n\
@@ -123,14 +123,33 @@ mod tests {
 
     fn answer(
         path: &str,
+        port: u16,
         senders: &[(&'static str, &'static str)],
         transmitting: &[bool],
     ) -> (&'static str, String) {
+        // Where this device says its connection API lives. Read rather
+        // than assumed since M6-05, so a stub that publishes nothing here
+        // is a stub whose senders cannot be asked what they are doing.
+        if path.ends_with("/devices") {
+            return (
+                "application/json",
+                format!(
+                    r#"[{{"id":"device-0","label":"Stub","controls":[
+                        {{"type":"urn:x-nmos:control:sr-ctrl/v1.1",
+                          "href":"http://127.0.0.1:{port}/x-nmos/connection/v1.1",
+                          "authorization":false}}]}}]"#
+                ),
+            );
+        }
         if path.ends_with("/senders") {
             let list = senders
                 .iter()
                 .enumerate()
-                .map(|(i, (name, _))| format!(r#"{{"id":"sender-{i}","description":"{name}"}}"#))
+                .map(|(i, (name, _))| {
+                    format!(
+                        r#"{{"id":"sender-{i}","description":"{name}","device_id":"device-0"}}"#
+                    )
+                })
                 .collect::<Vec<_>>()
                 .join(",");
             return ("application/json", format!("[{list}]"));

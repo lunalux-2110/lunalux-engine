@@ -10,6 +10,9 @@ use std::fmt;
 
 use lunalux_sdp::model::{MediaType, Rational, StreamDescription};
 
+use crate::discovery::ApiVersion;
+use crate::error::NmosError;
+
 /// The video media section's multicast group and port, read the same way
 /// for a sender's transport file and for what a controller hands a
 /// receiver. `None` when the description has no video in it.
@@ -82,6 +85,18 @@ pub struct Sender {
     /// The device's label, when it differs from the description.
     pub label: String,
     pub essence: Essence,
+    /// Which [`Device`] on the node this sender belongs to. IS-05 lives on
+    /// the *device*, not the node — the bench converter is one node with
+    /// three devices, one per SDI channel — so this is what says which
+    /// `controls` list governs this sender.
+    pub device_id: String,
+    /// Where the node says this sender's transport file is, verbatim.
+    ///
+    /// IS-04 publishes this precisely so a controller need not guess, and
+    /// since M6-05 [`crate::NmosClient::transport_file`] follows it. Empty
+    /// when the node published none, which is the only case that falls back
+    /// to the IS-05 location this client used to assume.
+    pub manifest_href: String,
 }
 
 impl Sender {
@@ -139,6 +154,9 @@ pub struct Receiver {
     /// The device's label, when it differs from the description.
     pub label: String,
     pub essence: Essence,
+    /// Which [`Device`] on the node this receiver belongs to — the one
+    /// whose `controls` say where to PATCH it. See [`Sender::device_id`].
+    pub device_id: String,
 }
 
 impl Receiver {
@@ -165,6 +183,154 @@ pub struct ReceiverState {
     /// resolved one. `staged` may answer `"auto"`/`null` for a leg it has
     /// not resolved yet, which is why this is optional rather than assumed.
     pub listening_to: Option<Destination>,
+}
+
+/// The IS-05 Connection API versions this client knows how to drive.
+///
+/// Highest first is not assumed anywhere — [`Device::connection_api`]
+/// sorts — but both are listed because a device offering only the older
+/// one is still a device we can patch: the single `staged`/`active`
+/// endpoints and the `transport_file` shape this client sends are v1.0's,
+/// unchanged in v1.1. **v1.1 is the version proven on hardware** (the
+/// bench converter offers v1.0 and v1.1 and this picks v1.1); v1.0 is
+/// accepted rather than exercised.
+pub const SUPPORTED_CONNECTION_VERSIONS: &[ApiVersion] =
+    &[ApiVersion::new(1, 0), ApiVersion::new(1, 1)];
+
+/// The control type that means "the IS-05 Connection API is here", with
+/// the version after the slash: `urn:x-nmos:control:sr-ctrl/v1.1`.
+const SR_CTRL: &str = "urn:x-nmos:control:sr-ctrl/";
+
+/// One entry of a device's IS-04 `controls` list: an API the device says
+/// it serves, and where.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Control {
+    /// The control type urn, e.g. `urn:x-nmos:control:sr-ctrl/v1.1`.
+    pub urn: String,
+    /// The absolute URL the device published for it.
+    pub href: String,
+    /// Whether the device requires an authorized client. This LunaLux has
+    /// none (a stated v1 non-goal), so a control that wants one is a
+    /// control it cannot use — which is worth saying, not skipping in
+    /// silence.
+    pub authorization: bool,
+}
+
+impl Control {
+    /// The IS-05 version this control announces, when it is one.
+    fn connection_version(&self) -> Option<ApiVersion> {
+        ApiVersion::parse(self.urn.strip_prefix(SR_CTRL)?)
+    }
+}
+
+/// One device as IS-04 lists it: the thing that owns senders and receivers
+/// and says where its connection API is.
+///
+/// A node is not a device. The bench converter is **one node with three
+/// devices**, one per SDI channel, each with its own `controls` list — so
+/// "which IS-05 do I PATCH this receiver on" is a per-device question and
+/// this is what answers it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Device {
+    /// IS-04 device id (a UUID) — never shown to an operator.
+    pub id: String,
+    /// The device's own name for itself, e.g. `SDI 1`.
+    pub label: String,
+    /// Its longer description, e.g. `Blackmagic 2110 IP Video Converter`.
+    pub description: String,
+    /// Every API it says it serves, in its own order.
+    pub controls: Vec<Control>,
+}
+
+impl Device {
+    /// The name to put in front of a person.
+    pub fn display_name(&self) -> &str {
+        if !self.label.is_empty() {
+            &self.label
+        } else if !self.description.is_empty() {
+            &self.description
+        } else {
+            "unnamed device"
+        }
+    }
+
+    /// Where this device's IS-05 Connection API is and which version it
+    /// speaks — read from what it published, never assumed.
+    ///
+    /// The highest version both sides know wins, the same rule M6-03
+    /// applied to the Node API version in a node's TXT record. A device
+    /// that lists no usable connection API is refused with the list it did
+    /// give, because "patching does not work here" and "LunaLux guessed a
+    /// URL and got a 404" look identical to an operator otherwise.
+    pub fn connection_api(&self, node: &str) -> Result<ConnectionApi, NmosError> {
+        let mut usable: Vec<(ApiVersion, &Control)> = self
+            .controls
+            .iter()
+            .filter(|control| !control.authorization)
+            .filter_map(|control| Some((control.connection_version()?, control)))
+            .filter(|(version, _)| SUPPORTED_CONNECTION_VERSIONS.contains(version))
+            .collect();
+        usable.sort_by_key(|(version, _)| *version);
+        match usable.pop() {
+            Some((version, control)) => Ok(ConnectionApi {
+                base_url: control.href.trim_end_matches('/').to_string(),
+                version,
+            }),
+            None => Err(NmosError::NoConnectionApi {
+                node: node.to_string(),
+                device: self.display_name().to_string(),
+                offered: self.offered(),
+                needs_authorization: self.only_authorized_connection_apis(),
+            }),
+        }
+    }
+
+    /// What this device did list, for the sentence a refusal produces.
+    fn offered(&self) -> String {
+        if self.controls.is_empty() {
+            return "nothing at all".to_string();
+        }
+        self.controls
+            .iter()
+            .map(|control| control.urn.clone())
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+
+    /// Whether the only connection APIs on offer are ones that want a
+    /// login — a different problem from having none, and a different thing
+    /// to tell an operator.
+    fn only_authorized_connection_apis(&self) -> bool {
+        let connection: Vec<&Control> = self
+            .controls
+            .iter()
+            .filter(|control| control.urn.starts_with(SR_CTRL))
+            .collect();
+        !connection.is_empty() && connection.iter().all(|control| control.authorization)
+    }
+}
+
+/// Where a device's IS-05 Connection API is, and which version of it this
+/// client will speak there.
+///
+/// Until M6-05 this was a constant — `/x-nmos/connection/v1.1` on whatever
+/// host the Node API was on — which worked because the one box the project
+/// owns happens to serve it exactly there. This is the same two facts,
+/// read from the device instead (M6-03's SESSION-NOTES, note 4).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConnectionApi {
+    /// The absolute base URL, e.g.
+    /// `http://10.0.0.2:8090/x-nmos/connection/v1.1`, without a trailing
+    /// slash.
+    pub base_url: String,
+    pub version: ApiVersion,
+}
+
+impl ConnectionApi {
+    /// One resource's connection document, e.g. `…/single/receivers/<id>/staged`.
+    pub(crate) fn single(&self, kind: &str, id: &str, document: &str) -> String {
+        format!("{}/single/{kind}/{id}/{document}", self.base_url)
+    }
 }
 
 /// The video a sender says it is sending, read from its transport file.
@@ -339,6 +505,87 @@ mod tests {
         assert_eq!(format.sdp, text);
     }
 
+    fn control(urn: &str, href: &str) -> Control {
+        Control {
+            urn: urn.into(),
+            href: href.into(),
+            authorization: false,
+        }
+    }
+
+    #[test]
+    fn the_highest_connection_api_both_sides_speak_wins_whatever_order_it_came_in() {
+        // The bench converter lists v1.0 before v1.1; a device listing them
+        // the other way round, or listing a version from the future, must
+        // reach the same answer.
+        let device = Device {
+            id: "d".into(),
+            label: "SDI 1".into(),
+            description: String::new(),
+            controls: vec![
+                control(
+                    "urn:x-nmos:control:sr-ctrl/v1.1",
+                    "http://box/connection/v1.1",
+                ),
+                control(
+                    "urn:x-nmos:control:sr-ctrl/v9.9",
+                    "http://box/connection/v9.9",
+                ),
+                control(
+                    "urn:x-nmos:control:sr-ctrl/v1.0",
+                    "http://box/connection/v1.0",
+                ),
+                control(
+                    "urn:x-nmos:control:manifest-base/v1.0",
+                    "http://box/x-manifest/",
+                ),
+            ],
+        };
+        let api = device.connection_api("a box").unwrap();
+        assert_eq!(api.version, ApiVersion::new(1, 1));
+        assert_eq!(api.base_url, "http://box/connection/v1.1");
+    }
+
+    #[test]
+    fn a_trailing_slash_does_not_become_a_double_one_in_a_path() {
+        let device = Device {
+            id: "d".into(),
+            label: "SDI 1".into(),
+            description: String::new(),
+            controls: vec![control(
+                "urn:x-nmos:control:sr-ctrl/v1.1",
+                "http://box/x-nmos/connection/v1.1/",
+            )],
+        };
+        let api = device.connection_api("a box").unwrap();
+        assert_eq!(
+            api.single("receivers", "abc", "staged"),
+            "http://box/x-nmos/connection/v1.1/single/receivers/abc/staged"
+        );
+    }
+
+    #[test]
+    fn a_device_with_no_usable_control_names_what_it_did_list() {
+        let device = Device {
+            id: "d".into(),
+            label: "LunaLux".into(),
+            description: String::new(),
+            controls: vec![control(
+                "urn:x-nmos:control:manifest-base/v1.0",
+                "http://box/x-manifest/",
+            )],
+        };
+        let error = device.connection_api("Bench Mac").unwrap_err();
+        assert!(
+            error
+                .detail()
+                .contains("urn:x-nmos:control:manifest-base/v1.0"),
+            "{}",
+            error.detail()
+        );
+        assert!(error.to_string().contains("Bench Mac"), "{error}");
+    }
+
     #[test]
     fn a_sender_falls_back_to_its_label_for_a_name() {
         let sender = Sender {
@@ -346,6 +593,8 @@ mod tests {
             description: String::new(),
             label: "Output 1".into(),
             essence: Essence::Video,
+            device_id: String::new(),
+            manifest_href: String::new(),
         };
         assert_eq!(sender.display_name(), "Output 1");
     }
@@ -357,6 +606,7 @@ mod tests {
             description: String::new(),
             label: "Input 1".into(),
             essence: Essence::Video,
+            device_id: String::new(),
         };
         assert_eq!(receiver.display_name(), "Input 1");
     }
