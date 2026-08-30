@@ -412,6 +412,48 @@ fn one_slot_fed_by_hand_and_one_routed_here_are_both_shown_by_name() {
     );
 }
 
+/// A slot deleted while it is showing something takes its window with it.
+///
+/// The window belongs to the destination, not the other way round (ADR
+/// 0018) — so a tile left open for a destination this machine no longer
+/// offers would be a window with nothing on the page able to close it.
+#[test]
+fn deleting_a_slot_that_is_showing_something_closes_it() {
+    let machine = Machine::start("delete-live");
+    assert!(machine.save_slots("Program, Confidence")["error"].is_null());
+    assert!(post(
+        &machine.page,
+        "/api/slots/show",
+        &serde_json::json!({ "slot": "Confidence", "sdp": SDP }).to_string(),
+    )
+    .expect("the manual door answers")["error"]
+        .is_null());
+    wait_until(Duration::from_secs(10), || {
+        (machine.slot("Confidence")["phase"] == "live").then_some(())
+    })
+    .expect("the slot should be showing something before it is deleted");
+
+    assert!(machine.save_slots("Program")["error"].is_null());
+
+    // Gone from the network…
+    let advertised = machine.advertised();
+    assert_eq!(advertised.len(), 1, "{advertised:?}");
+    // …and gone from this machine's screen, rather than left running with
+    // nothing able to stop it.
+    let watching: Vec<String> = get(&machine.page, "/api/watch").expect("the watch list answers")
+        ["channels"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|row| row["finished"] == false)
+        .map(|row| row["channel"].as_str().unwrap_or_default().to_string())
+        .collect();
+    assert!(
+        !watching.contains(&"Confidence".to_string()),
+        "a deleted slot left its window open: {watching:?}"
+    );
+}
+
 /// Slots are configured, not conjured: nothing opens a window for a
 /// destination this machine does not advertise, whichever door it comes
 /// through.

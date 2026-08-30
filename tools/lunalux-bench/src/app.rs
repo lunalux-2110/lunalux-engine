@@ -565,15 +565,21 @@ impl App {
     /// window nothing can close.
     fn reshape_slots(&self, config: &Config) {
         let kept: Vec<String> = config.viewer_slots();
+        // What this machine was offering a moment ago is read off the
+        // *node*, not off the settings: by the time a save gets here the
+        // new configuration is already in place, so the settings can no
+        // longer say what is being replaced. The node still can — it is
+        // what the network has been looking at.
         let gone: Vec<String> = self
-            .slots()
-            .into_iter()
-            .map(|slot| slot.name)
-            .filter(|name| !kept.contains(name))
+            .node()
+            .receiver_states()
+            .iter()
+            .filter_map(|state| crate::slots::name_of_key(&state.key))
+            .filter(|name| !kept.iter().any(|k| k == name))
+            .map(str::to_string)
             .collect();
         for name in gone {
             let _ = self.stop_watch(&name);
-            self.node().receiver_closed(&crate::slots::key_for(&name));
             self.note_receiver(&name, None);
         }
         crate::node::declare_slots(&self.node(), config, &self.machine_label);
