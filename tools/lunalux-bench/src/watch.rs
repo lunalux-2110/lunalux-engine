@@ -198,6 +198,9 @@ const STOP_TIMEOUT: Duration = Duration::from_secs(3);
 /// A watch in flight: shared state plus the flag the UI can set.
 pub struct WatchHandle {
     state: Mutex<SessionState>,
+    /// What this session was asked to show, kept so a caller can rebuild
+    /// the set (add one, drop one) without re-asking the operator.
+    sources: Vec<WatchSource>,
     stop: AtomicBool,
 }
 
@@ -208,6 +211,11 @@ impl WatchHandle {
     }
 
     /// The channels in this session's window.
+    /// The sources this session was started with, for rebuilding the set.
+    pub fn sources(&self) -> Vec<WatchSource> {
+        self.sources.clone()
+    }
+
     pub fn channels(&self) -> Vec<String> {
         self.state.lock().unwrap().channels.clone()
     }
@@ -256,6 +264,28 @@ impl WatchHandle {
 /// Shared with `run.rs` so the file a run writes and the file a viewer is
 /// pointed at can never drift apart, and so that a watch on several
 /// channels cannot write three streams over one name.
+/// One thing a watch window can show: a channel the configured box is
+/// sending (resolved to its SDP over IS-04/IS-05 at start), or SDP text
+/// the operator already has in hand — pasted or saved. The second kind
+/// never touches the device at all, which is the whole point: a machine
+/// on the receiving end of a two-Mac test has no box in the chain
+/// (TR-04, 2026-08-30).
+#[derive(Debug, Clone)]
+pub enum WatchSource {
+    Channel(String),
+    Pasted { name: String, sdp: String },
+}
+
+impl WatchSource {
+    /// The name a watch row shows and stop/start address it by.
+    pub fn label(&self) -> &str {
+        match self {
+            WatchSource::Channel(name) => name,
+            WatchSource::Pasted { name, .. } => name,
+        }
+    }
+}
+
 pub fn stream_sdp_filename(channel: &str) -> String {
     format!("stream-{}.sdp", channel.replace(['/', ' '], "-"))
 }
@@ -274,10 +304,12 @@ pub fn spawn(
     interface: String,
     results: ResultsStore,
     receiving: Receiving,
-    channels: Vec<String>,
+    sources: Vec<WatchSource>,
 ) -> Arc<WatchHandle> {
+    let labels: Vec<String> = sources.iter().map(|s| s.label().to_string()).collect();
     let handle = Arc::new(WatchHandle {
-        state: Mutex::new(SessionState::starting(&channels)),
+        state: Mutex::new(SessionState::starting(&labels)),
+        sources: sources.clone(),
         stop: AtomicBool::new(false),
     });
     let thread_handle = Arc::clone(&handle);
@@ -290,7 +322,7 @@ pub fn spawn(
                 &interface,
                 &results,
                 &receiving,
-                &channels,
+                &sources,
                 &thread_handle,
             )
         })
@@ -304,22 +336,30 @@ fn run(
     interface: &str,
     results: &ResultsStore,
     receiving: &Receiving,
-    channels: &[String],
+    sources: &[WatchSource],
     handle: &Arc<WatchHandle>,
 ) {
     // Every stream description first, before anything is written or
-    // launched: a set of channels where one is missing is a failure of the
-    // whole watch, and finding that out after a window has opened would be
-    // a worse way to learn it.
-    let mut sdps = Vec::with_capacity(channels.len());
-    for channel in channels {
-        let sender = match device.find_video_sender(channel) {
-            Ok(s) => s,
-            Err(e) => return fail(handle, &format!("{channel}: {e}"), &e.what_to_do()),
-        };
-        match device.transport_file(&sender) {
-            Ok(s) => sdps.push(s),
-            Err(e) => return fail(handle, &format!("{channel}: {e}"), &e.what_to_do()),
+    // launched: a set where one is missing is a failure of the whole
+    // watch, and finding that out after a window has opened would be a
+    // worse way to learn it. Only device channels ask the device anything;
+    // a pasted stream already *is* its description.
+    let channels: Vec<String> = sources.iter().map(|s| s.label().to_string()).collect();
+    let channels = &channels[..];
+    let mut sdps = Vec::with_capacity(sources.len());
+    for source in sources {
+        match source {
+            WatchSource::Channel(channel) => {
+                let sender = match device.find_video_sender(channel) {
+                    Ok(s) => s,
+                    Err(e) => return fail(handle, &format!("{channel}: {e}"), &e.what_to_do()),
+                };
+                match device.transport_file(&sender) {
+                    Ok(s) => sdps.push(s),
+                    Err(e) => return fail(handle, &format!("{channel}: {e}"), &e.what_to_do()),
+                }
+            }
+            WatchSource::Pasted { sdp, .. } => sdps.push(sdp.clone()),
         }
     }
     let folder = match results.create_run() {

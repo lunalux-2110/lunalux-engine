@@ -645,6 +645,66 @@ fn a_sender_nothing_arrives_from_still_publishes_its_sdp_and_keeps_sending() {
 }
 
 #[test]
+fn an_unreachable_box_does_not_take_the_sender_down_with_it() {
+    // The TR-04 shape (2026-08-30): two Macs on a Thunderbolt bridge, no
+    // converter reachable from the sender. The demo's patch step used to
+    // kill the sender when the box could not be reached, which stopped the
+    // stream ~6 s in — right as the operator was carrying its SDP to the
+    // other machine. Patching is what Demo offers, not what the sender
+    // depends on: it must keep sending, say the patch did not happen, and
+    // leave the SDP up.
+    let launcher = Arc::new(FakeLauncher {
+        fails_to_build: None,
+        sends_packets: true,
+        dies_after: None,
+        spawned: Arc::new(AtomicUsize::new(0)),
+    });
+    // A port with nothing behind it: find_video_receiver will fail fast.
+    let results = temp_dir("results-deadbox");
+    let app = lunalux_bench::app::App::new_with_launcher_and_demo_arrival_budget(
+        test_config(1, &results),
+        results.join("config.toml"),
+        launcher,
+        TEST_ARRIVAL_BUDGET,
+    );
+    let page = serve_for_test(&app);
+
+    post(&page, "/api/demo/start", start_demo_body()).unwrap();
+
+    let state = wait_until(Duration::from_secs(20), || {
+        let demo = get(&page, "/api/demo")?;
+        let state = demo["state"].clone();
+        (state["phase"] == "live").then_some(state)
+    })
+    .expect("the demo never reached live despite the box being unreachable");
+
+    assert!(
+        state["sdp"].as_str().is_some_and(|s| s.contains("v=0")),
+        "the SDP is the whole point when no box can be patched: {state}"
+    );
+    let log = state["log"]
+        .as_array()
+        .expect("a log")
+        .iter()
+        .filter_map(|l| l.as_str())
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert!(
+        log.contains("was not patched"),
+        "a skipped patch must be said out loud: {log}"
+    );
+    assert!(
+        state["resolved"].is_null(),
+        "nothing was resolved on the box, so nothing may claim to be: {state}"
+    );
+
+    // And it is still sending: stop it cleanly rather than finding a corpse.
+    // (No device to stop — an unreachable box is this test's premise.)
+    post(&page, "/api/demo/stop", "{}").unwrap();
+    let _ = std::fs::remove_dir_all(app.results().root());
+}
+
+#[test]
 fn a_sender_that_dies_on_its_own_is_disconnected_rather_than_left_locked_to_a_dead_group() {
     let device = ReceiverDevice::start();
     let launcher = Arc::new(FakeLauncher {

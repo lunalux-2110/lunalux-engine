@@ -616,19 +616,49 @@ impl App {
     /// `run.rs` and is not tracked here, so the two do not contend with
     /// each other.
     pub fn start_watch(&self, channel: &str) -> Result<(), String> {
+        self.add_watch_source(watch::WatchSource::Channel(channel.to_string()))
+    }
+
+    /// Open a viewer on SDP text the operator already has — pasted into
+    /// the receiver panel, or a saved stream. No device is consulted at
+    /// any point: the receiving half of a two-machine test has no box in
+    /// the chain (TR-04), and "cannot reach the video device" was exactly
+    /// the wrong answer to a stream whose description is already in hand.
+    pub fn start_watch_sdp(&self, name: Option<&str>, sdp: &str) -> Result<(), String> {
+        // Refuse un-parseable text now, with the paste panel's own
+        // vocabulary, rather than letting a viewer window open and die.
+        let understood = crate::sdp_paste::understand("The pasted SDP", sdp)?;
+        let name = name
+            .map(str::trim)
+            .filter(|n| !n.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| {
+                understood
+                    .session_name
+                    .clone()
+                    .unwrap_or_else(|| "Pasted stream".to_string())
+            });
+        self.add_watch_source(watch::WatchSource::Pasted {
+            name,
+            sdp: sdp.to_string(),
+        })
+    }
+
+    fn add_watch_source(&self, source: watch::WatchSource) -> Result<(), String> {
+        let label = source.label().to_string();
         let mut slot = self.watch.lock().unwrap();
         let live = slot.as_ref().filter(|handle| !handle.is_finished());
-        let mut channels = match live {
+        let mut sources = match live {
             Some(handle) => {
-                if handle.watches(channel) {
-                    return Err(format!("Already watching {channel} — stop it first."));
+                if handle.watches(&label) {
+                    return Err(format!("Already watching {label} — stop it first."));
                 }
-                handle.channels()
+                handle.sources()
             }
             None => Vec::new(),
         };
-        channels.push(channel.to_string());
-        self.replace_watch(&mut slot, Some(channels));
+        sources.push(source);
+        self.replace_watch(&mut slot, Some(sources));
         Ok(())
     }
 
@@ -647,10 +677,10 @@ impl App {
             // only still there so the operator can read what happened.
             return Ok(());
         }
-        let remaining: Vec<String> = handle
-            .channels()
+        let remaining: Vec<watch::WatchSource> = handle
+            .sources()
             .into_iter()
-            .filter(|c| c != channel)
+            .filter(|s| s.label() != channel)
             .collect();
         self.replace_watch(&mut slot, (!remaining.is_empty()).then_some(remaining));
         Ok(())
@@ -662,7 +692,11 @@ impl App {
     /// The old window is waited for rather than merely asked to go: two
     /// viewers joined to the same groups would briefly be the two-tap
     /// arrangement this whole design exists to avoid.
-    fn replace_watch(&self, slot: &mut Option<Arc<WatchHandle>>, channels: Option<Vec<String>>) {
+    fn replace_watch(
+        &self,
+        slot: &mut Option<Arc<WatchHandle>>,
+        sources: Option<Vec<watch::WatchSource>>,
+    ) {
         if let Some(old) = slot.take() {
             old.stop_and_wait();
             let mut finished = self.finished_watches.lock().unwrap();
@@ -670,15 +704,15 @@ impl App {
                 finished.insert(row.channel.clone(), row);
             }
         }
-        let Some(channels) = channels else {
+        let Some(sources) = sources else {
             return;
         };
-        // Whatever these channels did in an earlier session is no longer
+        // Whatever these streams did in an earlier session is no longer
         // what the UI should show for them.
         {
             let mut finished = self.finished_watches.lock().unwrap();
-            for channel in &channels {
-                finished.remove(channel);
+            for source in &sources {
+                finished.remove(source.label());
             }
         }
         let (device, interface, results) = {
@@ -695,7 +729,7 @@ impl App {
             interface,
             results,
             self.receiving.clone(),
-            channels,
+            sources,
         ));
     }
 

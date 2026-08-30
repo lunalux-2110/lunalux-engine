@@ -380,27 +380,44 @@ fn run(context: &DemoContext, request: &DemoRequest, handle: &Arc<DemoHandle>) {
         }
     }
 
-    let receiver = match context.device.find_video_receiver(&request.channel) {
-        Ok(r) => r,
+    // Patching the configured box is what Demo *offers*, not what the
+    // sender depends on. On a bench where the box is unreachable — a
+    // Thunderbolt bridge between two Macs being the live example — killing
+    // the sender because the patch failed takes down the exact stream the
+    // operator is about to hand the SDP for. The sender only dies for
+    // sender reasons; a patch that cannot happen is reported and skipped.
+    let patched = context
+        .device
+        .find_video_receiver(&request.channel)
+        .and_then(|receiver| {
+            context
+                .device
+                .patch_receiver(&receiver, StreamSource::Sdp(&sdp_text), true)
+                .map(|()| receiver)
+        });
+    let resolved = match patched {
+        Ok(receiver) => {
+            std::thread::sleep(Duration::from_millis(400));
+            let resolved = confirm_patch(&context.device, &request.channel, &receiver);
+            handle.log(resolved.clone());
+            Some(resolved)
+        }
         Err(e) => {
-            process.kill();
-            return fail(handle, &e.to_string(), &e.what_to_do());
+            handle.log(format!(
+                "The box was not patched — {e}. {} Still sending; use the SDP above to \
+                 point a receiver here yourself.",
+                e.what_to_do()
+            ));
+            None
         }
     };
-    if let Err(e) = context
-        .device
-        .patch_receiver(&receiver, StreamSource::Sdp(&sdp_text), true)
-    {
-        process.kill();
-        return fail(handle, &e.to_string(), &e.what_to_do());
-    }
-    std::thread::sleep(Duration::from_millis(400));
-    let resolved = confirm_patch(&context.device, &request.channel, &receiver);
-    handle.log(resolved.clone());
     handle.update(|s| {
         s.phase = DemoPhase::Live;
-        s.message = resolved.clone();
-        s.resolved = Some(resolved);
+        s.message = match &resolved {
+            Some(text) => text.clone(),
+            None => "Sending. No box was patched — point a receiver at the SDP above.".to_string(),
+        };
+        s.resolved = resolved;
     });
 
     let mut viewer: Option<Box<dyn LaunchedProcess>> = None;

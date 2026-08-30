@@ -254,6 +254,7 @@
       <div class="row" style="margin-top:14px;">
         <input id="receiver-channel" type="text" placeholder="SDI 1" style="width:7em;">
         <button class="primary" id="receiver-patch">Patch</button>
+        <button id="receiver-watch-here">Watch on this Mac</button>
         <button id="receiver-disconnect">Disconnect</button>
       </div>
 
@@ -695,11 +696,19 @@ function renderStatus(status) {
 function renderWatchSection() {
   const container = $('watch-list');
   container.innerHTML = '';
-  const channels = (STATUS ? STATUS.channels : []) || [];
+  // The box's channels, then every watch row that is not one of them — a
+  // pasted or saved stream being watched (TR-04) has no device channel,
+  // and a section that only listed channels would silently hide it.
+  const channels = ((STATUS ? STATUS.channels : []) || []).slice();
+  const known = new Set(channels.map(c => c.name));
+  for (const name of Object.keys(WATCH)) {
+    if (!known.has(name)) channels.push({name, transmitting: false, pasted: true});
+  }
   if (!channels.length) {
     const p = document.createElement('p');
     p.className = 'advice';
-    p.textContent = 'No channels configured yet.';
+    p.textContent = 'No channels yet. Paste an SDP in the receiver panel and press ' +
+      '"Watch on this Mac", or set a device control address in Settings.';
     container.appendChild(p);
     return;
   }
@@ -1272,6 +1281,26 @@ $('stream-save').onclick = async () => {
   showReceiverResult(answer);
   await refreshStreams();
   await refreshSettings();
+};
+
+// Watching a pasted stream needs no device at all: the SDP *is* the
+// stream's description, and the viewer joins it directly. This is the
+// receiving half of a two-machine test (TR-04) — "cannot reach the video
+// device" was the wrong answer to a stream already described in hand.
+$('receiver-watch-here').onclick = async () => {
+  const button = $('receiver-watch-here');
+  button.disabled = true;
+  try {
+    const sdp = $('receiver-sdp').value.trim();
+    if (!sdp) { toast('Paste an SDP first.'); return; }
+    const name = $('stream-name').value.trim();
+    const answer = await postJSON('/api/watch/start', name ? {sdp, name} : {sdp});
+    if (answer.error) { toast(answer.error); return; }
+    refreshWatch();
+    toast('Opening a viewer window…');
+  } finally {
+    button.disabled = false;
+  }
 };
 
 $('receiver-patch').onclick = async () => {

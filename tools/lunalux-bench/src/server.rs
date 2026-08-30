@@ -367,12 +367,20 @@ fn text_field(body: &Value, key: &str) -> Option<String> {
         .map(str::to_string)
 }
 
+/// `{channel}` watches one of the box's channels (resolved over IS-04);
+/// `{sdp, name?}` watches SDP text directly, touching no device — the
+/// receiving half of a two-machine test (TR-04).
 fn start_watch(app: &Arc<App>, body: &str) -> Result<Value, String> {
     let body: Value = serde_json::from_str(body).unwrap_or(Value::Null);
+    if let Some(sdp) = body.get("sdp").and_then(Value::as_str) {
+        let name = body.get("name").and_then(Value::as_str);
+        app.start_watch_sdp(name, sdp)?;
+        return Ok(json!({ "ok": true }));
+    }
     let channel = body
         .get("channel")
         .and_then(Value::as_str)
-        .ok_or("No channel was named.")?;
+        .ok_or("No channel was named, and no SDP was sent.")?;
     app.start_watch(channel)?;
     Ok(json!({ "ok": true }))
 }

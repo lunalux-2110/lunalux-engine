@@ -866,3 +866,85 @@ fn loopback_interface_name() -> String {
         .expect("this machine has a loopback interface")
         .name
 }
+
+#[test]
+fn pasted_sdp_is_watched_with_no_device_anywhere_in_the_chain() {
+    // TR-04 (2026-08-30): the receiving Mac of a two-machine test has no
+    // converter. Pasting the sender's SDP and pressing "Watch on this Mac"
+    // must open a viewer without one NMOS request being made — the failure
+    // this pins was "cannot reach the video device at :8090" on a machine
+    // whose device address was, correctly, empty.
+    let results = temp_dir("watch-pasted");
+    let spawned = Arc::new(AtomicUsize::new(0));
+    let sdp_paths = Arc::new(Mutex::new(Vec::new()));
+    let launcher = Arc::new(FakeLauncher {
+        spawned: Arc::clone(&spawned),
+        sdp_paths: Arc::clone(&sdp_paths),
+        writes_snapshot: true,
+        fails: false,
+    });
+
+    // No device: empty address, the fresh-install shape.
+    let mut config = lunalux_config::Config::default();
+    config.network.interface = Some(loopback_interface_name());
+    config.bench.results = results.to_path_buf();
+    let app =
+        lunalux_bench::app::App::new_with_launcher(config, results.join("config.toml"), launcher);
+    let page = serve_for_test(&app);
+
+    let sdp = "v=0\r\no=- 1 1 IN IP4 10.99.0.1\r\ns=TB bridge pattern\r\nt=0 0\r\n\
+               m=video 5004 RTP/AVP 96\r\nc=IN IP4 239.10.10.1/64\r\n\
+               a=rtpmap:96 raw/90000\r\n\
+               a=fmtp:96 sampling=YCbCr-4:2:2; depth=10; width=1280; height=720; \
+               exactframerate=60; colorimetry=BT709; PM=2110GPM; SSN=ST2110-20:2017; \
+               TP=2110TPN;\r\na=mediaclk:direct=0\r\n";
+    let started = post(
+        &page,
+        "/api/watch/start",
+        &serde_json::json!({ "sdp": sdp }).to_string(),
+    )
+    .unwrap();
+    assert_eq!(started["ok"], Value::Bool(true), "{started}");
+
+    // The row appears under the SDP's own session name, goes live, and the
+    // viewer was really spawned with an --sdp path whose file holds the
+    // pasted text.
+    let live = wait_until(Duration::from_secs(5), || {
+        let watch = get(&page, "/api/watch")?;
+        let row = watch["channels"]
+            .as_array()?
+            .iter()
+            .find(|w| w["channel"] == "TB bridge pattern")?
+            .clone();
+        (row["phase"] == "live").then_some(row)
+    })
+    .expect("the pasted stream never went live");
+    assert_eq!(live["phase"], "live", "{live}");
+    assert_eq!(spawned.load(Ordering::Relaxed), 1, "one viewer window");
+    let paths = sdp_paths.lock().unwrap().clone();
+    let written = std::fs::read_to_string(&paths[0][0]).expect("the SDP file the viewer was given");
+    assert!(
+        written.contains("239.10.10.1"),
+        "the viewer must be pointed at the pasted stream: {written}"
+    );
+
+    // And garbage is refused with a sentence, not a dead window.
+    let refused = post(
+        &page,
+        "/api/watch/start",
+        &serde_json::json!({ "sdp": "this is not an sdp" }).to_string(),
+    )
+    .unwrap();
+    assert!(
+        refused["error"].as_str().is_some_and(|e| !e.is_empty()),
+        "{refused}"
+    );
+
+    post(
+        &page,
+        "/api/watch/stop",
+        r#"{"channel":"TB bridge pattern"}"#,
+    )
+    .unwrap();
+    let _ = std::fs::remove_dir_all(&results);
+}
