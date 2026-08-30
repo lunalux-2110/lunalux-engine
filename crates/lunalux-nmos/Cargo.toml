@@ -10,5 +10,6 @@ authors.workspace = true
 [dependencies]
 lunalux-sdp.workspace = true
 lunalux-stream.workspace = true
+libc.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true

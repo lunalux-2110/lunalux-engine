@@ -30,16 +30,6 @@ use lunalux_config::Config;
 use lunalux_nmos_node::{Identity, Node, NodeConfig, NodeInterface, STATE_FILE_NAME};
 use tiny_http::{Header, Response, Server};
 
-/// The port the Node API is served on until there is a setting for it.
-///
-/// One above the page's own 7810, so the pair reads as one tool's two
-/// ports. Like `device.port`'s 8090 this is a starting value rather than a
-/// registered one — IS-04 has no assigned port, and every implementation
-/// picks its own. **A `node.port` setting is proposed to the architect in
-/// M6-02's SESSION-NOTES**; `interfaces/configuration.md` is STABLE, so
-/// this brief does not add a key to it. `--node-port` overrides for now.
-pub const DEFAULT_NODE_PORT: u16 = 7811;
-
 /// One worker is plenty: a controller polls a node a few times a second,
 /// and the answers come out of a lock held for microseconds.
 const WORKERS: usize = 2;
@@ -87,11 +77,12 @@ pub fn build(config: &Config, config_path: &Path, port: u16) -> Arc<Node> {
     Arc::new(Node::new(
         NodeConfig {
             // Two Macs on one bench must not both be called "LunaLux",
-            // which is the entire problem M6 exists to solve. The address
-            // is the only thing this process knows that tells them apart
-            // until there is a `node.label` setting for an operator to say
-            // it properly (proposed alongside `node.port`).
-            label: format!("LunaLux ({host})"),
+            // which is the entire problem M6 exists to solve. `node.label`
+            // is where an operator says which machine this is; empty — the
+            // default — generates "LunaLux (<address>)", the address being
+            // the only thing this process knows that tells them apart
+            // (M6-02 proposed the setting, M6-03 implements it).
+            label: config.node_label(&host),
             description: "LunaLux 2110 — senders and receivers on this machine".to_string(),
             host,
             port,

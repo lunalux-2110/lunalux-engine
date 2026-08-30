@@ -84,6 +84,25 @@ pub enum NmosError {
     #[error("this device has no video inputs at all")]
     NoVideoReceivers,
 
+    /// A discovered node advertises no version of the Node API this
+    /// client can read. Found rather than configured (M6-03): the node is
+    /// on the network and worth listing, it simply cannot be talked to.
+    #[error("{node} speaks {offered} of the NMOS API, and this LunaLux speaks {supported}")]
+    NoSharedApiVersion {
+        /// The node's advertised name.
+        node: String,
+        /// What its TXT record offered.
+        offered: String,
+        /// What this client can read.
+        supported: String,
+    },
+
+    /// A discovered node serves its API over something this client has no
+    /// way to speak — in practice `https`, which BCP-003-01 defines and
+    /// this project has as an explicit v1 non-goal (`goals/lunalux-nmos.md`).
+    #[error("{node} serves its NMOS API over {protocol}, which this LunaLux cannot speak")]
+    UnsupportedApiProtocol { node: String, protocol: String },
+
     /// The sender exists but the device will not describe its stream —
     /// with this hardware that means nothing is plugged into that input.
     #[error("\"{name}\" is not describing a video stream")]
@@ -142,6 +161,14 @@ impl NmosError {
                     )
                 }
             }
+            NmosError::NoSharedApiVersion { node, .. } => format!(
+                "{node} is on the network but speaks a version of NMOS this LunaLux does not. \
+                 Update LunaLux, or drive that device from its own web page."
+            ),
+            NmosError::UnsupportedApiProtocol { node, .. } => format!(
+                "{node} wants a secure connection, which this LunaLux cannot make yet. Set that \
+                 device to plain HTTP if it allows it, or drive it from its own web page."
+            ),
             NmosError::NoVideoSenders => {
                 "Check that this is the video device you meant, and that it has finished \
                  starting up."
@@ -205,6 +232,10 @@ impl NmosError {
             NmosError::NoVideoReceivers => String::new(),
             NmosError::NoTransportFile { detail, .. }
             | NmosError::BadTransportFile { detail, .. } => detail.clone(),
+            NmosError::NoSharedApiVersion {
+                offered, supported, ..
+            } => format!("node offers: [{offered}]; this client reads: [{supported}]"),
+            NmosError::UnsupportedApiProtocol { protocol, .. } => format!("api_proto={protocol}"),
         }
     }
 }

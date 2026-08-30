@@ -14,7 +14,8 @@ One Cargo workspace, layered bottom-up:
 | `crates/lunalux-net` | Multicast UDP receive/send, pacing, platform fast paths. |
 | `crates/lunalux-config` | Per-machine settings: interface, device, multicast ranges, registry, results. Every tool reads it; nothing is hardcoded to one bench. |
 | `crates/lunalux-stream` | Sessions: streams in ⇄ frames out, multi-stream engine. |
-| `crates/lunalux-nmos` | NMOS IS-04/IS-05: the controller-side client today, the node half at M6. |
+| `crates/lunalux-nmos` | NMOS IS-04/IS-05, controller side: the client that drives a device, and DNS-SD discovery — finding nodes on the network instead of typing their addresses. |
+| `crates/lunalux-nmos-node` | The other side: LunaLux's own IS-04 Node API, over this machine's senders and receivers (ADR 0018). |
 | `crates/lunalux-pcap` | Classic pcap reading + fixture-replay `PacketSource`s. Dev/tool concern, not engine-core — apps must not need it. |
 | `tools/lunalux-bench` | LunaLux Bench: the local web app that runs the hardware bench. |
 | `tools/lunalux-probe` | CLI analyzer: pcap/live → stats, PNG frame dumps. |

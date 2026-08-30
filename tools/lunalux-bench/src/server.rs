@@ -17,6 +17,7 @@ use tiny_http::{Header, Request, Response, Server};
 use crate::app::App;
 use crate::catalog::{self, Requirement};
 use crate::demo::{DemoRequest, DemoState, PatternRequest};
+use crate::discovery::Directory;
 use crate::results::ResultsStore;
 use crate::run::{RunRequest, RunState};
 use crate::settings;
@@ -70,7 +71,7 @@ fn handle(app: &Arc<App>, mut request: Request) {
 
     let response = match path.as_str() {
         "/" | "/index.html" => return respond_html(request, ui::PAGE),
-        "/api/status" => Ok(status_json(&app.status())),
+        "/api/status" => Ok(status_json(&app.status(), &app.discovered())),
         "/api/catalog" => Ok(catalog_json()),
         "/api/run" => Ok(match app.run_state() {
             Some(state) => run_json(&state, &app.results()),
@@ -451,7 +452,7 @@ fn start_demo(app: &Arc<App>, body: &str) -> Result<Value, String> {
     Ok(json!({ "ok": true }))
 }
 
-fn status_json(status: &BenchStatus) -> Value {
+fn status_json(status: &BenchStatus, discovered: &Directory) -> Value {
     json!({
         "checked_at": status.checked_at_unix_ms,
         // The running build, not the crate version: two builds a week
@@ -481,6 +482,30 @@ fn status_json(status: &BenchStatus) -> Value {
             "arriving_packet_rate": c.arriving_packet_rate,
             "note": c.note,
         })).collect::<Vec<_>>(),
+        // Everything on this network that answers to NMOS, found rather
+        // than configured (M6-03). `supported` is the difference between
+        // "nothing is there" and "this machine cannot look", which are
+        // very different things to show an operator. The controller that
+        // renders this is M6-05; nothing on the page reads it yet.
+        "nodes": {
+            "supported": discovered.supported,
+            "message": discovered.message,
+            "found": discovered.nodes.iter().map(|node| json!({
+                "name": node.name,
+                "endpoint": node.endpoint,
+                "host": node.host,
+                "port": node.port,
+                "api_versions": node.api_versions,
+                "api_version": node.api_version,
+                "interfaces": node.interfaces,
+                "is_self": node.is_self,
+                "reachable": node.reachable,
+                "senders": node.senders,
+                "receivers": node.receivers,
+                "publishes_counters": node.publishes_counters,
+                "note": node.note,
+            })).collect::<Vec<_>>(),
+        },
     })
 }
 

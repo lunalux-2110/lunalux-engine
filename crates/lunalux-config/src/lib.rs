@@ -83,6 +83,16 @@ pub const CONFIG_ENV: &str = "LUNALUX_CONFIG";
 /// The default port a LunaLux Bench server listens on.
 pub const DEFAULT_BENCH_PORT: u16 = 7810;
 
+/// The default port this machine's IS-04 Node API is served on.
+///
+/// One above [`DEFAULT_BENCH_PORT`], so the pair reads as one tool's two
+/// ports. Like `device.port`'s 8090 this is a starting value rather than a
+/// registered one — IS-04 assigns no port and every implementation picks
+/// its own — which is exactly why it belongs in an editable file
+/// (`interfaces/configuration.md`, ratified 2026-08-30) rather than in the
+/// constant M6-02 had to ship it as.
+pub const DEFAULT_NODE_PORT: u16 = 7811;
+
 /// The default RTP port for both the send and receive group ranges.
 ///
 /// 5004 is the conventional first port of an RTP/AVP session and what
@@ -268,6 +278,27 @@ impl RegistrySettings {
     }
 }
 
+/// This machine as an NMOS node: the IS-04 Node API LunaLux serves for
+/// its own senders and receivers (ADR 0018 — one node per machine, hosted
+/// by LunaLux Bench).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NodeSettings {
+    /// The port the Node API is served on.
+    pub port: u16,
+    /// What a controller's list calls this machine. Empty means the
+    /// generated `LunaLux (<address>)` — see [`Config::node_label`].
+    pub label: String,
+}
+
+impl Default for NodeSettings {
+    fn default() -> Self {
+        Self {
+            port: DEFAULT_NODE_PORT,
+            label: String::new(),
+        }
+    }
+}
+
 /// The groups and ports this machine sends on.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SendSettings {
@@ -329,6 +360,7 @@ pub struct Config {
     pub network: NetworkSettings,
     pub device: DeviceSettings,
     pub registry: RegistrySettings,
+    pub node: NodeSettings,
     pub send: SendSettings,
     pub receive: ReceiveSettings,
     pub bench: BenchSettings,
@@ -401,6 +433,27 @@ impl Config {
             .map(|a| a.trim().to_string())
             .filter(|a| !a.is_empty())
             .map(|address| format!("{address}:{port}"))
+    }
+
+    /// The port this machine's IS-04 Node API is served on.
+    pub fn node_port(&self, flag: Option<u16>) -> u16 {
+        flag.unwrap_or(self.node.port)
+    }
+
+    /// The name a controller shows for this machine's node.
+    ///
+    /// The operator's label when they have typed one, and otherwise
+    /// `LunaLux (<address>)` — deliberately address-suffixed, because two
+    /// Macs on one bench must never both read "LunaLux", which is the
+    /// whole problem discovery exists to solve. An honest generated name
+    /// beats a hostname read through a widened API; an operator who wants
+    /// "Rack 3 sender" types it (`interfaces/configuration.md`).
+    pub fn node_label(&self, address: &str) -> String {
+        let chosen = self.node.label.trim();
+        if !chosen.is_empty() {
+            return chosen.to_string();
+        }
+        format!("LunaLux ({address})")
     }
 
     /// The port LunaLux Bench serves its page on.
@@ -756,6 +809,17 @@ impl Config {
             .integer("port", i64::from(self.registry.port))
             .blank();
 
+        w.comment(
+            "This machine as an NMOS node: what other tools on the network find\n\
+             when they look for it. Bench serves this while it is running.",
+        )
+        .table("node")
+        .comment("Port the Node API is served on (every interface, unlike the page).")
+        .integer("port", i64::from(self.node.port))
+        .comment("What a controller's list calls this machine. Leave empty for\nLunaLux and this machine's address, which is what keeps two\nLunaLux machines on one bench apart. Changing it takes effect\nnext time Bench starts: a node that renamed itself mid-session\nwould look like a different node to everything watching.")
+        .string("label", self.node.label.trim())
+        .blank();
+
         w.comment("Multicast groups this machine sends on.")
             .table("send")
             .comment("The range runs from first_group upwards for group_count\naddresses, all on the same port.")
@@ -822,6 +886,13 @@ impl Config {
             config.registry.port = port;
         }
 
+        if let Some(port) = port(&doc, "node", "port")? {
+            config.node.port = port;
+        }
+        if let Some(label) = string(&doc, "node", "label")? {
+            config.node.label = label.trim().to_string();
+        }
+
         read_range(&doc, "send", &mut config.send.groups)?;
         if let Some(ttl) = integer(&doc, "send", "ttl")? {
             config.send.ttl = u32::try_from(ttl).map_err(|_| {
@@ -875,6 +946,8 @@ const KNOWN_KEYS: &[&str] = &[
     "device.port",
     "registry.address",
     "registry.port",
+    "node.port",
+    "node.label",
     "send.first_group",
     "send.group_count",
     "send.port",
