@@ -265,6 +265,10 @@ impl DiscoveredNode {
             changes: 0,
         };
         node.apply_txt(&resolved.txt);
+        // The record it arrived with is not a change to it: a node is
+        // found at zero, and every count after that is something that
+        // moved while we were watching.
+        node.changes = 0;
         node
     }
 
