@@ -1,0 +1,15 @@
+viewer-dev: synthetic 1920x1080@60 — loopback 127.0.0.1:64140
+viewer-dev: synthetic 1920x1080@60 — loopback 127.0.0.1:54362
+viewer-dev: synthetic 1920x1080@60 — loopback 127.0.0.1:54958
+viewer-dev: rendering on Apple M2 (IntegratedGpu, metal backend, driver unreported)
+viewer-dev: [synthetic :64140] 294 frames ok, 16 damaged, 1 dropped (1 consumer, 0 no buffer, 0 partial start); 1101422 packets placed, 0 lost in 0 events; rx 1101434 packets, 0 drops, 16 resyncs
+viewer-dev: [synthetic :64140] sender not measured (too few frames) (settling state, 14 baseline frames, 16 estimator resets); display 305 shown / 1164 repeated / 4 skipped / 0 resyncs; latency p50 69.6ms p99 139.3ms max 166.0ms over 311 frames
+viewer-dev: [synthetic :64140] upload 4.17 ms copy + 0.43 ms submit (worst 18.32 / 4.36) over 305 frames
+viewer-dev: [synthetic :54362] 296 frames ok, 16 damaged, 1 dropped (1 consumer, 0 no buffer, 0 partial start); 1108927 packets placed, 0 lost in 0 events; rx 1108932 packets, 0 drops, 16 resyncs
+viewer-dev: [synthetic :54362] sender not measured (too few frames) (settling state, 16 baseline frames, 16 estimator resets); display 307 shown / 1162 repeated / 4 skipped / 0 resyncs; latency p50 69.6ms p99 131.1ms max 186.0ms over 313 frames
+viewer-dev: [synthetic :54362] upload 4.07 ms copy + 0.40 ms submit (worst 17.81 / 2.58) over 307 frames
+viewer-dev: [synthetic :54958] 301 frames ok, 17 damaged, 1 dropped (1 consumer, 0 no buffer, 0 partial start); 1123934 packets placed, 0 lost in 0 events; rx 1123934 packets, 0 drops, 17 resyncs
+viewer-dev: [synthetic :54958] sender not measured (too few frames) (settling state, 2 baseline frames, 17 estimator resets); display 312 shown / 1157 repeated / 4 skipped / 0 resyncs; latency p50 69.6ms p99 131.1ms max 201.6ms over 318 frames
+viewer-dev: [synthetic :54958] upload 3.68 ms copy + 0.36 ms submit (worst 15.35 / 1.43) over 312 frames
+viewer-dev: input latency once running — p50 0.03 ms / p99 0.68 ms / worst 3.85 ms at +7.3 s over 4239 wake-ups (0 past one 60 Hz frame, 0.0%)
+viewer-dev: input latency including startup — p50 0.03 ms / p99 54.76 ms / worst 329.67 ms at +0.0 s over 4576 wake-ups (59 past one 60 Hz frame, 1.3%)
