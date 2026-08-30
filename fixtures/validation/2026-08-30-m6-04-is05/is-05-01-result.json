@@ -1,0 +1,662 @@
+{
+    "config": {
+        "API_PROCESSING_TIMEOUT": 1,
+        "AUTH_TOKEN": null,
+        "BIND_INTERFACE": null,
+        "CACHE_PATH": "cache",
+        "CERTS_MOCKS": [
+            "test_data/BCP00301/ca/intermediate/certs/ecdsa.mocks.testsuite.nmos.tv.cert.chain.pem",
+            "test_data/BCP00301/ca/intermediate/certs/rsa.mocks.testsuite.nmos.tv.cert.chain.pem"
+        ],
+        "CERT_TRUST_ROOT_CA": "test_data/BCP00301/ca/certs/ca.cert.pem",
+        "CONTROLLER_TESTING_TIMEOUT": 120,
+        "DNS_DOMAIN": "testsuite.nmos.tv",
+        "DNS_SD_ADVERT_TIMEOUT": 30,
+        "DNS_SD_BROWSE_TIMEOUT": 2,
+        "DNS_SD_MODE": "multicast",
+        "DNS_UPSTREAM_IP": null,
+        "ENABLE_AUTH": false,
+        "ENABLE_DNS_SD": false,
+        "ENABLE_HTTPS": false,
+        "ENABLE_MQTT_BROKER": true,
+        "GARBAGE_COLLECTION_TIMEOUT": 12,
+        "HEARTBEAT_INTERVAL": 5,
+        "HTTP_TIMEOUT": 1,
+        "IS11_REFERENCE_SENDER_CONNECTION_API_URL": "",
+        "IS11_REFERENCE_SENDER_NODE_API_URL": "",
+        "JWKS_URI": null,
+        "KEYS_MOCKS": [
+            "test_data/BCP00301/ca/intermediate/private/ecdsa.mocks.testsuite.nmos.tv.key.pem",
+            "test_data/BCP00301/ca/intermediate/private/rsa.mocks.testsuite.nmos.tv.key.pem"
+        ],
+        "KEY_TRUST_ROOT_CA": "test_data/BCP00301/ca/private/ca.key.pem",
+        "MAX_TEST_ITERATIONS": 0,
+        "MOCK_SERVICES_WARM_UP_DELAY": 0,
+        "MQTT_BROKER_HOSTNAME": "mqtt",
+        "MQTT_BROKER_IP": "127.0.0.1",
+        "MQTT_BROKER_PORT": 1883,
+        "MQTT_MESSAGE_TIMEOUT": 2,
+        "MQTT_PASSWORD": null,
+        "MQTT_USERNAME": null,
+        "MS05_EXHAUSTIVE_TESTING": false,
+        "MS05_INTERACTIVE_TESTING": false,
+        "MS05_INVASIVE_TESTING": false,
+        "MULTICAST_STREAM_TARGET": "233.252.0.1",
+        "PORT_BASE": 8600,
+        "PREVALIDATE_API": true,
+        "QUERY_API_HOST": "127.0.0.1",
+        "QUERY_API_PORT": 80,
+        "RANDOM_SEED": 2912218799599706170,
+        "REDIRECT_URI": null,
+        "SCOPE": null,
+        "SDP_PREFERENCES": {
+            "RANGE": null,
+            "TCS": "SDR",
+            "TP": "2110TPW",
+            "bit_rate": 109000,
+            "channels": 2,
+            "colorimetry": "BT709",
+            "depth": 10,
+            "exactframerate": "25",
+            "height": 1080,
+            "interlace": true,
+            "level": "2k-1",
+            "max_packet_time": 1,
+            "packet_time": 1,
+            "profile": "High444.12",
+            "sample_rate": 48000,
+            "sampling": "YCbCr-4:2:2",
+            "sublevel": "Sublev3bpp",
+            "width": 1920
+        },
+        "STABLE_STATE_ATTEMPTS": 5,
+        "STABLE_STATE_DELAY": 3,
+        "TESTING_FACADE_PORT": 5001,
+        "TEST_SSL_BASH": "bash",
+        "UNICAST_STREAM_TARGET": "192.0.2.1",
+        "VERSION": "4779eed",
+        "WEBSOCKET_PORT_BASE": 8700,
+        "WS_MESSAGE_TIMEOUT": 2
+    },
+    "duration": 6.5595033168792725,
+    "endpoints": [
+        {
+            "host": "127.0.0.1",
+            "port": 7911,
+            "selector": null,
+            "urlpath": null,
+            "version": "v1.1"
+        }
+    ],
+    "results": [
+        {
+            "description": "Test initialisation",
+            "detail": "",
+            "duration": 0.31728601455688477,
+            "name": "__init__",
+            "state": "Not Applicable"
+        },
+        {
+            "description": "Test setup",
+            "detail": "",
+            "duration": 0.015034675598144531,
+            "name": "set_up_tests",
+            "state": "Not Applicable"
+        },
+        {
+            "description": "GET /x-nmos",
+            "detail": "",
+            "duration": 0.002198934555053711,
+            "name": "auto_connection_1",
+            "state": "Pass"
+        },
+        {
+            "description": "GET /x-nmos/connection",
+            "detail": "",
+            "duration": 0.0017189979553222656,
+            "name": "auto_connection_2",
+            "state": "Pass"
+        },
+        {
+            "description": "GET /x-nmos/connection/v1.1",
+            "detail": "",
+            "duration": 0.002768278121948242,
+            "name": "auto_connection_3",
+            "state": "Pass"
+        },
+        {
+            "description": "GET /x-nmos/connection/v1.1/bulk",
+            "detail": "",
+            "duration": 0.002283811569213867,
+            "name": "auto_connection_4",
+            "state": "Pass"
+        },
+        {
+            "description": "OPTIONS /x-nmos/connection/v1.1/bulk/receivers",
+            "detail": "",
+            "duration": 0.0017948150634765625,
+            "name": "auto_connection_5",
+            "state": "Pass"
+        },
+        {
+            "description": "OPTIONS /x-nmos/connection/v1.1/bulk/senders",
+            "detail": "",
+            "duration": 0.0016901493072509766,
+            "name": "auto_connection_6",
+            "state": "Pass"
+        },
+        {
+            "description": "GET /x-nmos/connection/v1.1/single",
+            "detail": "",
+            "duration": 0.0020983219146728516,
+            "name": "auto_connection_7",
+            "state": "Pass"
+        },
+        {
+            "description": "GET /x-nmos/connection/v1.1/single/receivers",
+            "detail": "",
+            "duration": 0.0023698806762695312,
+            "name": "auto_connection_8",
+            "state": "Pass"
+        },
+        {
+            "description": "GET /x-nmos/connection/v1.1/single/receivers/{receiverId}",
+            "detail": "",
+            "duration": 0.009450197219848633,
+            "name": "auto_connection_9",
+            "state": "Pass"
+        },
+        {
+            "description": "GET /x-nmos/connection/v1.1/single/receivers/{receiverId}/active",
+            "detail": "",
+            "duration": 0.05028510093688965,
+            "name": "auto_connection_10",
+            "state": "Pass"
+        },
+        {
+            "description": "GET /x-nmos/connection/v1.1/single/receivers/{receiverId}/constraints",
+            "detail": "",
+            "duration": 0.23414301872253418,
+            "name": "auto_connection_11",
+            "state": "Pass"
+        },
+        {
+            "description": "GET /x-nmos/connection/v1.1/single/receivers/{receiverId}/staged",
+            "detail": "",
+            "duration": 0.06807398796081543,
+            "name": "auto_connection_12",
+            "state": "Pass"
+        },
+        {
+            "description": "OPTIONS /x-nmos/connection/v1.1/single/receivers/{receiverId}/staged",
+            "detail": "",
+            "duration": 0.015918970108032227,
+            "name": "auto_connection_13",
+            "state": "Pass"
+        },
+        {
+            "description": "GET /x-nmos/connection/v1.1/single/receivers/{receiverId}/transporttype",
+            "detail": "",
+            "duration": 0.016657352447509766,
+            "name": "auto_connection_14",
+            "state": "Pass"
+        },
+        {
+            "description": "GET /x-nmos/connection/v1.1/single/senders",
+            "detail": "",
+            "duration": 0.002051115036010742,
+            "name": "auto_connection_15",
+            "state": "Pass"
+        },
+        {
+            "description": "GET /x-nmos/connection/v1.1/single/senders/{senderId}",
+            "detail": "No resources found to perform this test",
+            "duration": 1.8835067749023438e-05,
+            "name": "auto_connection_16",
+            "state": "Could Not Test"
+        },
+        {
+            "description": "GET /x-nmos/connection/v1.1/single/senders/{senderId}/active",
+            "detail": "No resources found to perform this test",
+            "duration": 1.2159347534179688e-05,
+            "name": "auto_connection_17",
+            "state": "Could Not Test"
+        },
+        {
+            "description": "GET /x-nmos/connection/v1.1/single/senders/{senderId}/constraints",
+            "detail": "No resources found to perform this test",
+            "duration": 1.1205673217773438e-05,
+            "name": "auto_connection_18",
+            "state": "Could Not Test"
+        },
+        {
+            "description": "GET /x-nmos/connection/v1.1/single/senders/{senderId}/staged",
+            "detail": "No resources found to perform this test",
+            "duration": 1.0251998901367188e-05,
+            "name": "auto_connection_19",
+            "state": "Could Not Test"
+        },
+        {
+            "description": "OPTIONS /x-nmos/connection/v1.1/single/senders/{senderId}/staged",
+            "detail": "No resources found to perform this test",
+            "duration": 9.775161743164062e-06,
+            "name": "auto_connection_20",
+            "state": "Could Not Test"
+        },
+        {
+            "description": "GET /x-nmos/connection/v1.1/single/senders/{senderId}/transporttype",
+            "detail": "No resources found to perform this test",
+            "duration": 1.0013580322265625e-05,
+            "name": "auto_connection_21",
+            "state": "Could Not Test"
+        },
+        {
+            "description": "GET /x-nmos/connection/v1.1/7dfeaf3d-70e7-4ec1-a4b6-e4886b709d4e (Invalid Path)",
+            "detail": "",
+            "duration": 0.0029392242431640625,
+            "name": "auto_connection_22",
+            "state": "Pass"
+        },
+        {
+            "description": "GET /x-nmos/connection/v1.1 (Missing Authorization Header)",
+            "detail": "This test is only performed when an API supports Authorization and 'ENABLE_AUTH' is True",
+            "duration": 1.0967254638671875e-05,
+            "name": "auto_connection_23",
+            "state": "Test Disabled"
+        },
+        {
+            "description": "GET /x-nmos/connection/v1.1 (Invalid Authorization Token)",
+            "detail": "This test is only performed when an API supports Authorization and 'ENABLE_AUTH' is True",
+            "duration": 7.867813110351562e-06,
+            "name": "auto_connection_24",
+            "state": "Test Disabled"
+        },
+        {
+            "description": "GET /x-nmos/connection/v1.1 (Expired Authorization Token)",
+            "detail": "This test is only performed when an API supports Authorization and 'ENABLE_AUTH' is True",
+            "duration": 2.193450927734375e-05,
+            "name": "auto_connection_25",
+            "state": "Test Disabled"
+        },
+        {
+            "description": "GET /x-nmos/connection/v1.1 (Incorrect Authorization Audience)",
+            "detail": "This test is only performed when an API supports Authorization and 'ENABLE_AUTH' is True",
+            "duration": 0.010843276977539062,
+            "name": "auto_connection_26",
+            "state": "Test Disabled"
+        },
+        {
+            "description": "GET /x-nmos/connection/v1.1 (Incorrect Authorization Scope)",
+            "detail": "This test is only performed when an API supports Authorization and 'ENABLE_AUTH' is True",
+            "duration": 3.3855438232421875e-05,
+            "name": "auto_connection_27",
+            "state": "Test Disabled"
+        },
+        {
+            "description": "GET /x-nmos/connection/v1.1 (Valid Authorization Scope)",
+            "detail": "This test is only performed when an API supports Authorization and 'ENABLE_AUTH' is True",
+            "duration": 2.5033950805664062e-05,
+            "name": "auto_connection_28",
+            "state": "Test Disabled"
+        },
+        {
+            "description": "GET /x-nmos/connection/v1.1 (No Matching Public Keys)",
+            "detail": "This test is only performed when an API supports Authorization and 'ENABLE_AUTH' is True",
+            "duration": 6.198883056640625e-06,
+            "name": "auto_connection_29",
+            "state": "Test Disabled"
+        },
+        {
+            "description": "API root matches the spec",
+            "detail": "Replaced by 'auto' test",
+            "duration": 3.1948089599609375e-05,
+            "name": "test_01",
+            "state": "Not Applicable"
+        },
+        {
+            "description": "Single endpoint root matches the spec",
+            "detail": "Replaced by 'auto' test",
+            "duration": 1.0013580322265625e-05,
+            "name": "test_02",
+            "state": "Not Applicable"
+        },
+        {
+            "description": "Root of /single/senders/ matches the spec",
+            "detail": "Replaced by 'auto' test",
+            "duration": 6.9141387939453125e-06,
+            "name": "test_03",
+            "state": "Not Applicable"
+        },
+        {
+            "description": "Root of /single/receivers/ matches the spec",
+            "detail": "Replaced by 'auto' test",
+            "duration": 7.867813110351562e-06,
+            "name": "test_04",
+            "state": "Not Applicable"
+        },
+        {
+            "description": "Index of /single/senders/{senderId}/ matches the spec",
+            "detail": "Replaced by 'auto' test",
+            "duration": 6.9141387939453125e-06,
+            "name": "test_05",
+            "state": "Not Applicable"
+        },
+        {
+            "description": "Index of /single/receivers/{receiverId}/ matches the spec",
+            "detail": "Replaced by 'auto' test",
+            "duration": 7.867813110351562e-06,
+            "name": "test_06",
+            "state": "Not Applicable"
+        },
+        {
+            "description": "Return of /single/senders/{senderId}/constraints/ meets the schema",
+            "detail": "Replaced by 'auto' test",
+            "duration": 1.9311904907226562e-05,
+            "name": "test_07",
+            "state": "Not Applicable"
+        },
+        {
+            "description": "Return of /single/receivers/{receiverId}/constraints/ meets the schema",
+            "detail": "Replaced by 'auto' test",
+            "duration": 6.9141387939453125e-06,
+            "name": "test_08",
+            "state": "Not Applicable"
+        },
+        {
+            "description": "All params listed in /single/senders/{senderId}/constraints/ matches /staged/ and /active/",
+            "detail": "Not tested. No resources found.",
+            "duration": 1.0967254638671875e-05,
+            "name": "test_09",
+            "state": "Could Not Test"
+        },
+        {
+            "description": "All params listed in /single/senders/{senderId}/active/ match their corresponding SDP files",
+            "detail": "Not tested. No resources found.",
+            "duration": 8.821487426757812e-06,
+            "name": "test_09_01",
+            "state": "Could Not Test"
+        },
+        {
+            "description": "All params listed in /single/receivers/{receiverId}/constraints/ matches /staged/ and /active/",
+            "detail": "",
+            "duration": 0.028750896453857422,
+            "name": "test_10",
+            "state": "Pass"
+        },
+        {
+            "description": "Senders are using valid combination of parameters",
+            "detail": "Not tested. No resources found.",
+            "duration": 1.2159347534179688e-05,
+            "name": "test_11",
+            "state": "Could Not Test"
+        },
+        {
+            "description": "Sender /active parameters do not use the keyword 'auto'",
+            "detail": "Not tested. No resources found.",
+            "duration": 9.298324584960938e-06,
+            "name": "test_11_01",
+            "state": "Could Not Test"
+        },
+        {
+            "description": "Patched 'auto' values are translated on '/active' endpoint for all senders",
+            "detail": "Not tested. No resources found.",
+            "duration": 6.9141387939453125e-06,
+            "name": "test_11_02",
+            "state": "Could Not Test"
+        },
+        {
+            "description": "Receivers are using valid combination of parameters",
+            "detail": "",
+            "duration": 0.006310939788818359,
+            "name": "test_12",
+            "state": "Pass"
+        },
+        {
+            "description": "Receiver /active parameters do not use the keyword 'auto'",
+            "detail": "",
+            "duration": 0.007135152816772461,
+            "name": "test_12_01",
+            "state": "Pass"
+        },
+        {
+            "description": "Patched 'auto' values are translated on '/active' endpoint for all receivers",
+            "detail": "",
+            "duration": 0.022286176681518555,
+            "name": "test_12_02",
+            "state": "Pass"
+        },
+        {
+            "description": "Return of /single/senders/{senderId}/staged/ meets the schema",
+            "detail": "Not tested. No resources found.",
+            "duration": 1.2159347534179688e-05,
+            "name": "test_13",
+            "state": "Could Not Test"
+        },
+        {
+            "description": "Return of /single/receivers/{receiverId}/staged/ meets the schema",
+            "detail": "",
+            "duration": 0.08006906509399414,
+            "name": "test_14",
+            "state": "Pass"
+        },
+        {
+            "description": "Staged parameters for senders comply with constraints",
+            "detail": "Not tested. No resources found.",
+            "duration": 8.106231689453125e-06,
+            "name": "test_15",
+            "state": "Could Not Test"
+        },
+        {
+            "description": "Staged parameters for receivers comply with constraints",
+            "detail": "",
+            "duration": 0.03606390953063965,
+            "name": "test_16",
+            "state": "Pass"
+        },
+        {
+            "description": "Sender patch response meets the schema",
+            "detail": "Not tested. No resources found.",
+            "duration": 1.0967254638671875e-05,
+            "name": "test_17",
+            "state": "Could Not Test"
+        },
+        {
+            "description": "Receiver patch response meets the schema",
+            "detail": "",
+            "duration": 0.08103799819946289,
+            "name": "test_18",
+            "state": "Pass"
+        },
+        {
+            "description": "Sender invalid patch is refused",
+            "detail": "Not tested. No resources found.",
+            "duration": 1.3113021850585938e-05,
+            "name": "test_19",
+            "state": "Could Not Test"
+        },
+        {
+            "description": "Receiver invalid patch is refused",
+            "detail": "",
+            "duration": 0.00764918327331543,
+            "name": "test_20",
+            "state": "Pass"
+        },
+        {
+            "description": "Sender id on staged receiver is changeable",
+            "detail": "",
+            "duration": 0.026247739791870117,
+            "name": "test_21",
+            "state": "Pass"
+        },
+        {
+            "description": "Receiver id on staged sender is changeable",
+            "detail": "Not tested. No resources found.",
+            "duration": 1.2159347534179688e-05,
+            "name": "test_22",
+            "state": "Could Not Test"
+        },
+        {
+            "description": "Sender transport parameters are changeable",
+            "detail": "Not tested. No resources found.",
+            "duration": 8.106231689453125e-06,
+            "name": "test_23",
+            "state": "Could Not Test"
+        },
+        {
+            "description": "Senders accept a patch request with empty leg(s) in transport parameters",
+            "detail": "Not tested. No resources found.",
+            "duration": 6.9141387939453125e-06,
+            "name": "test_23_01",
+            "state": "Could Not Test"
+        },
+        {
+            "description": "Receiver transport parameters are changeable",
+            "detail": "",
+            "duration": 0.02649974822998047,
+            "name": "test_24",
+            "state": "Pass"
+        },
+        {
+            "description": "Receivers accept a patch request with empty leg(s) in transport parameters",
+            "detail": "",
+            "duration": 0.012942075729370117,
+            "name": "test_24_01",
+            "state": "Pass"
+        },
+        {
+            "description": "Immediate activation of a sender is possible",
+            "detail": "Not tested. No resources found.",
+            "duration": 1.1205673217773438e-05,
+            "name": "test_25",
+            "state": "Could Not Test"
+        },
+        {
+            "description": "Immediate activation of a receiver is possible",
+            "detail": "",
+            "duration": 0.044938087463378906,
+            "name": "test_26",
+            "state": "Pass"
+        },
+        {
+            "description": "Relative activation of a sender is possible",
+            "detail": "Not tested. No resources found.",
+            "duration": 1.2874603271484375e-05,
+            "name": "test_27",
+            "state": "Could Not Test"
+        },
+        {
+            "description": "Relative activation of a receiver is possible",
+            "detail": "",
+            "duration": 0.8729257583618164,
+            "name": "test_28",
+            "state": "Pass"
+        },
+        {
+            "description": "Absolute activation of a sender is possible",
+            "detail": "Not tested. No resources found.",
+            "duration": 1.8835067749023438e-05,
+            "name": "test_29",
+            "state": "Could Not Test"
+        },
+        {
+            "description": "Absolute activation of a receiver is possible",
+            "detail": "",
+            "duration": 4.458757162094116,
+            "name": "test_30",
+            "state": "Pass"
+        },
+        {
+            "description": "Return of /single/senders/{senderId}/active/ meets the schema",
+            "detail": "Not tested. No resources found.",
+            "duration": 1.2874603271484375e-05,
+            "name": "test_31",
+            "state": "Could Not Test"
+        },
+        {
+            "description": "Return of /single/receivers/{receiverId}/active/ meets the schema",
+            "detail": "",
+            "duration": 0.03319716453552246,
+            "name": "test_32",
+            "state": "Pass"
+        },
+        {
+            "description": "/bulk/ endpoint returns correct JSON",
+            "detail": "Replaced by 'auto' test",
+            "duration": 9.059906005859375e-06,
+            "name": "test_33",
+            "state": "Not Applicable"
+        },
+        {
+            "description": "GET on /bulk/senders returns 405",
+            "detail": "",
+            "duration": 0.0030732154846191406,
+            "name": "test_34",
+            "state": "Pass"
+        },
+        {
+            "description": "GET on /bulk/receivers returns 405",
+            "detail": "",
+            "duration": 0.0032138824462890625,
+            "name": "test_35",
+            "state": "Pass"
+        },
+        {
+            "description": "Bulk interface can be used to change destination port on all senders",
+            "detail": "Not tested. No resources found.",
+            "duration": 1.2874603271484375e-05,
+            "name": "test_36",
+            "state": "Could Not Test"
+        },
+        {
+            "description": "Bulk interface can be used to change destination port on all receivers",
+            "detail": "",
+            "duration": 0.024706602096557617,
+            "name": "test_37",
+            "state": "Pass"
+        },
+        {
+            "description": "Number of legs matches on constraints, staged and active endpoint for senders",
+            "detail": "Not tested. No resources found.",
+            "duration": 2.47955322265625e-05,
+            "name": "test_38",
+            "state": "Could Not Test"
+        },
+        {
+            "description": "Number of legs matches on constraints, staged and active endpoint for receivers",
+            "detail": "",
+            "duration": 0.023540973663330078,
+            "name": "test_39",
+            "state": "Pass"
+        },
+        {
+            "description": "Only valid transport types for a given API version are advertised",
+            "detail": "",
+            "duration": 2.5272369384765625e-05,
+            "name": "test_40",
+            "state": "Pass"
+        },
+        {
+            "description": "SDP transport files pass SDPoker tests",
+            "detail": "Not tested. No resources found.",
+            "duration": 1.0967254638671875e-05,
+            "name": "test_41",
+            "state": "Could Not Test"
+        },
+        {
+            "description": "Transport files use the expected Content-Type",
+            "detail": "Not tested. No resources found.",
+            "duration": 8.106231689453125e-06,
+            "name": "test_42",
+            "state": "Could Not Test"
+        },
+        {
+            "description": "Test teardown",
+            "detail": "",
+            "duration": 9.059906005859375e-06,
+            "name": "tear_down_tests",
+            "state": "Not Applicable"
+        }
+    ],
+    "suite": "IS-05-01",
+    "timestamp": 1788101146.5453289
+}

@@ -413,7 +413,11 @@ impl App {
             // a picture it has not been told the shape of. This is a real
             // limitation, said plainly rather than shown as an empty window.
             return Err(format!(
-                "{} was routed to {}, but no stream description came with it, so LunaLux does                  not know what shape the picture is. Route it from a controller that sends the                  stream description.",
+                concat!(
+                    "{} was routed to {}, but no stream description came with it, so LunaLux ",
+                    "does not know what shape the picture is. Route it from a controller that ",
+                    "sends the stream description.",
+                ),
                 change.label,
                 change
                     .destination

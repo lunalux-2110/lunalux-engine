@@ -178,13 +178,21 @@ impl Node {
     /// because a controller's next read has to see it; a host that cannot
     /// do its half says so with [`Node::receiver_closed`].
     pub fn respond(&self, method: &str, path: &str, body: Option<&str>) -> NodeAnswer {
+        // A scheduled activation whose moment has passed happens *before*
+        // this request is answered, so a controller that asks what a
+        // receiver is doing never reads a stale answer it caused itself.
+        // The host's timer ([`Node::due_activations`]) is the backstop for
+        // when nobody is asking.
+        let mut changes = self.due_activations();
         if is05::owns(path) {
-            let (response, changes) = is05::respond(&mut self.lock(), method, path, body).changes();
+            let (response, produced) =
+                is05::respond(&mut self.lock(), method, path, body).changes();
+            changes.extend(produced);
             return NodeAnswer { response, changes };
         }
         NodeAnswer {
             response: api::respond(&self.lock(), method, path),
-            changes: Vec::new(),
+            changes,
         }
     }
 

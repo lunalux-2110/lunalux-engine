@@ -273,6 +273,14 @@ mod tests {
         assert!(PAGE.contains("`Patch ${PATCH_FROM.name} to ${PATCH_TO.name}`"));
     }
 
+    /// M6-04: a stream routed *to* this machine that could not be shown is
+    /// the one thing NMOS itself cannot say, so the page says it.
+    #[test]
+    fn what_this_machine_could_not_show_is_said_on_the_page() {
+        assert!(PAGE.contains("STATUS.receivers"));
+        assert!(PAGE.contains("node.is_self"));
+    }
+
     /// R-18: a test that asks a device for a channel says so in the list,
     /// rather than only failing when it is clicked — and that note tracks
     /// live status rather than being drawn once and left stale.

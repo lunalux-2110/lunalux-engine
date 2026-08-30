@@ -44,6 +44,25 @@ pub const CONNECTION_API_VERSION: &str = "v1.1";
 /// The control type that says where a device's Connection API is.
 pub const SR_CTRL_URN: &str = "urn:x-nmos:control:sr-ctrl";
 
+/// The transport every sender and receiver on this node speaks, as **IS-04**
+/// names it: RTP to a multicast group, which is ST 2110's own.
+pub const TRANSPORT: &str = "urn:x-nmos:transport:rtp.mcast";
+
+/// The same transport as **IS-05** names it.
+///
+/// The two specifications deliberately differ in how specific they are, and
+/// this is not a duplicate to keep in step: IS-05's own
+/// `transporttype-response-schema` says "transport type URN base […] with
+/// any subclassifications or versions removed", and its enum contains no
+/// `.mcast` at all. IS-04 says *how* the stream travels because a
+/// controller choosing a route needs to know; IS-05 says *which family of
+/// transport parameters* the constraints below are about, and multicast and
+/// unicast RTP have the same ones.
+///
+/// [`the_two_specifications_name_the_same_transport_at_different_depths`]
+/// keeps the pair honest.
+pub const TRANSPORT_BASE: &str = "urn:x-nmos:transport:rtp";
+
 /// The IS-04 API version this crate implements.
 ///
 /// One entry, and it is the truth: v1.3 is what the code below builds, so
@@ -532,7 +551,7 @@ impl SenderResource {
         let mut object = Map::new();
         self.core.write_into(&mut object);
         object.insert("flow_id".into(), json!(self.flow_id.to_string()));
-        object.insert("transport".into(), json!("urn:x-nmos:transport:rtp.mcast"));
+        object.insert("transport".into(), json!(TRANSPORT));
         object.insert("device_id".into(), json!(self.device_id.to_string()));
         object.insert("manifest_href".into(), json!(self.manifest_href));
         object.insert(
@@ -604,7 +623,7 @@ impl ReceiverResource {
         let mut object = Map::new();
         self.core.write_into(&mut object);
         object.insert("device_id".into(), json!(self.device_id.to_string()));
-        object.insert("transport".into(), json!("urn:x-nmos:transport:rtp.mcast"));
+        object.insert("transport".into(), json!(TRANSPORT));
         object.insert("format".into(), json!("urn:x-nmos:format:video"));
         // What this receiver can actually be given. Uncompressed video is
         // what LunaLux's viewer renders; claiming anything else would be a
@@ -644,6 +663,19 @@ fn grain_rate(rate: Rational) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The one thing that could go wrong with having both spellings: they
+    /// have to be the same transport, one of them simply less specific.
+    #[test]
+    fn the_two_specifications_name_the_same_transport_at_different_depths() {
+        let subclassification = TRANSPORT
+            .strip_prefix(TRANSPORT_BASE)
+            .expect("IS-04's transport is IS-05's with something added");
+        assert!(
+            subclassification.starts_with('.'),
+            "{TRANSPORT} is not a subclassification of {TRANSPORT_BASE}"
+        );
+    }
 
     const BENCH_SDP: &str = "v=0\r\n\
         o=- 888783702 2 IN IP4 10.0.0.2\r\n\

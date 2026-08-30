@@ -29,6 +29,7 @@ use crate::api::ApiResponse;
 use crate::connection::{self, ActivationMode, ConnectionState};
 use crate::registry::NodeRegistry;
 use crate::resource::CONNECTION_API_VERSION;
+use crate::resource::TRANSPORT_BASE;
 use crate::version::ResourceVersion;
 
 /// What a receiver's activation asks of the host: show this, or stop.
@@ -158,8 +159,16 @@ fn route(registry: &mut NodeRegistry, method: &str, rest: &[&str], body: Option<
         ["single", "receivers", id] => match registry.receiver_index(id) {
             Some(_) => Answer::plain(read_only(
                 method,
-                json!(["constraints/", "staged/", "active/"]),
+                json!(["constraints/", "staged/", "active/", "transporttype/"]),
             )),
+            None => Answer::plain(no_such_receiver()),
+        },
+        // v1.1 added this: the transport a receiver speaks, which a
+        // controller needs before it can know which transport parameters
+        // the constraints above are even about. Answered without the
+        // `.mcast` IS-04 uses — see [`TRANSPORT_BASE`].
+        ["single", "receivers", id, "transporttype"] => match registry.receiver_index(id) {
+            Some(_) => Answer::plain(read_only(method, json!(TRANSPORT_BASE))),
             None => Answer::plain(no_such_receiver()),
         },
         ["single", "receivers", id, "constraints"] => match registry.receiver_index(id) {
@@ -247,13 +256,12 @@ fn patch_staged(registry: &mut NodeRegistry, index: usize, body: Option<&str>) -
             registry.stage(index, staged.state);
             let now = ResourceVersion::now();
             let active = registry.activate(index, now);
-            // The answer to an immediate activation says it happened, even
-            // though the stored staged document has already been cleared:
-            // a controller has to be able to see the time it landed.
-            let mut document = active.to_json();
-            document["activation"]["mode"] = json!(ActivationMode::Immediate.as_str());
+            // The answer to an immediate activation is the document it
+            // produced — mode, requested time and all — even though the
+            // stored *staged* document has already gone back to having no
+            // intention. A controller has to be able to see it landed.
             Answer {
-                response: ApiResponse::json(&document),
+                response: ApiResponse::json(&active.to_json()),
                 change: Some(change_for(registry, index, &active)),
                 queued: Vec::new(),
             }
@@ -479,7 +487,15 @@ mod tests {
                 &mut registry,
                 &format!("/x-nmos/connection/v1.1/single/receivers/{id}")
             ),
-            json!(["constraints/", "staged/", "active/"])
+            json!(["constraints/", "staged/", "active/", "transporttype/"])
+        );
+        assert_eq!(
+            get(
+                &mut registry,
+                &format!("/x-nmos/connection/v1.1/single/receivers/{id}/transporttype")
+            ),
+            json!("urn:x-nmos:transport:rtp"),
+            "IS-05 names the transport without IS-04's subclassification"
         );
     }
 
@@ -528,7 +544,14 @@ mod tests {
         assert_eq!(active["transport_params"][0]["multicast_ip"], "239.10.10.1");
         assert_eq!(active["transport_params"][0]["destination_port"], 5004);
         assert_eq!(active["transport_params"][0]["interface_ip"], "10.0.0.100");
-        assert!(active["activation"]["mode"].is_null());
+        // The active document records how it came to be doing this.
+        assert_eq!(active["activation"]["mode"], "activate_immediate");
+        // …and the staged one has gone back to having no intention.
+        let staged = get(
+            &mut registry,
+            &format!("/x-nmos/connection/v1.1/single/receivers/{id}/staged"),
+        );
+        assert!(staged["activation"]["mode"].is_null());
 
         // IS-04 shows it too, for a controller reading only the Node API.
         assert!(registry.receivers[0].receiver.active);

@@ -490,15 +490,28 @@ pub(crate) fn activate(
 ) -> ConnectionState {
     let mut active = staged.clone();
     active.params.resolve(interface_address);
-    active.activation = Activation {
-        // An active document never names a mode or a requested time: those
-        // describe an intention, and this is the record of it having
-        // happened.
-        mode: None,
-        requested_time: None,
-        activation_time: Some(at),
-    };
+    // The active document **keeps** the mode and the requested time. They
+    // are not a leftover intention: IS-05 defines `/active`'s activation as
+    // the record of *how* this receiver came to be doing what it is doing,
+    // and a controller reconciling a scheduled cut reads them back to check
+    // it landed the way it asked. (Measured, not assumed: the AMWA
+    // IS-05-01 suite's `_check_perform_activation` requires
+    // `active.activation.mode` to equal the mode used and, for a scheduled
+    // activation, `requested_time` to equal the time asked for.)
+    active.activation.activation_time = Some(at);
     active
+}
+
+/// An `active` document for a receiver nothing has ever routed to.
+///
+/// Not simply the default: IS-05 forbids `"auto"` anywhere in an active
+/// document, and that holds before the first activation as much as after
+/// it. A receiver that has never been used is not receiving, and is
+/// perfectly clear about which interface and port it would use.
+pub(crate) fn idle(interface_address: &str) -> ConnectionState {
+    let mut state = ConnectionState::default();
+    state.params.resolve(interface_address);
+    state
 }
 
 /// What a staged document looks like immediately after an activation: the

@@ -769,6 +769,17 @@ function drawNode(node, which) {
     note.textContent = node.note;
     group.appendChild(note);
   }
+  // What this machine has to say about its own destinations — the one
+  // thing a controller cannot learn by reading them (M6-04): a stream was
+  // routed here that could not be shown, and why.
+  if (node.is_self && which === 'destinations' && STATUS && STATUS.receivers) {
+    for (const receiver of STATUS.receivers) {
+      const note = document.createElement('p');
+      note.className = 'empty-note';
+      note.textContent = receiver.note;
+      group.appendChild(note);
+    }
+  }
   if (which === 'destinations' && node.reachable && !node.can_be_routed) {
     const note = document.createElement('p');
     note.className = 'empty-note';

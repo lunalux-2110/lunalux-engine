@@ -312,6 +312,7 @@ impl NodeRegistry {
     ) -> Result<Uuid, NodeError> {
         let key = registration.key.trim();
         check_key(&registration.key, key)?;
+        let interface = self.interface_address();
         let [receiver_id] = self.identity.ids_for([&format!("receiver:{key}")]);
         let existing = self.receivers.iter().position(|r| r.key == key);
 
@@ -340,7 +341,7 @@ impl NodeRegistry {
             }
             None => (
                 ConnectionState::default(),
-                ConnectionState::default(),
+                connection::idle(&interface),
                 None,
                 false,
             ),
