@@ -1,0 +1,507 @@
+//! M6-08's acceptance, end to end: the operator reshapes this machine's
+//! destinations from the Settings panel, and a controller on the network
+//! sees the reshape without anything restarting.
+//!
+//! Two properties are load-bearing and both are pinned here, because they
+//! are the two the brief says must survive replacing M6-04's four
+//! constants with a setting:
+//!
+//! 1. **A slot exists before anything is routed to it** (ADR 0018) — the
+//!    machine advertises exactly the slots that were declared, and an
+//!    empty one is still a destination.
+//! 2. **Identity persists per slot name** — grow two slots into four and
+//!    the two that kept their names keep their UUIDs, so a controller's
+//!    saved route to them is still valid. Rename one and it is a new
+//!    resource, which is what `ver_rcv` exists to announce.
+//!
+//! Everything here runs against a real socket on loopback with no device,
+//! no GPU and no window: the page's own HTTP API drives the settings, our
+//! own `lunalux-nmos` client stands in for the controller, and a fake
+//! process launcher stands in for `viewer-dev` (the same seam
+//! `watch_smoke.rs` uses).
+
+use std::io::{Read, Write};
+use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use serde_json::Value;
+
+use lunalux_bench::app::App;
+use lunalux_bench::launcher::{Binary, LaunchedProcess, LineSink, ProcessLauncher, ProcessState};
+use lunalux_nmos::{NmosClient, StreamSource, TcpTransport};
+
+mod support;
+use support::{serve_for_test, wait_until};
+
+/// A stream description of the shape `lunalux-pattern` writes — what a
+/// controller sends when it routes something here, and what an operator
+/// pastes into the panel.
+const SDP: &str = "v=0\r\n\
+    o=- 1 1 IN IP4 127.0.0.1\r\n\
+    s=LunaLux pattern\r\n\
+    t=0 0\r\n\
+    m=video 5004 RTP/AVP 96\r\n\
+    c=IN IP4 239.21.10.1/64\r\n\
+    a=rtpmap:96 raw/90000\r\n\
+    a=fmtp:96 sampling=YCbCr-4:2:2; depth=10; width=1920; height=1080; \
+    exactframerate=60; colorimetry=BT709; PM=2110GPM; SSN=ST2110-20:2017; TP=2110TPN;\r\n\
+    a=mediaclk:direct=0\r\n";
+
+/// A second stream, so "fed manually" and "routed here" are visibly
+/// different pictures rather than the same one twice.
+const OTHER_SDP: &str = "v=0\r\n\
+    o=- 2 2 IN IP4 127.0.0.1\r\n\
+    s=Pasted by hand\r\n\
+    t=0 0\r\n\
+    m=video 5006 RTP/AVP 96\r\n\
+    c=IN IP4 239.21.10.9/64\r\n\
+    a=rtpmap:96 raw/90000\r\n\
+    a=fmtp:96 sampling=YCbCr-4:2:2; depth=10; width=1280; height=720; \
+    exactframerate=60; colorimetry=BT709; PM=2110GPM; SSN=ST2110-20:2017; TP=2110TPN;\r\n\
+    a=mediaclk:direct=0\r\n";
+
+// ------------------------------------------------------------- the fixture
+
+/// A launcher that opens no window and touches no GPU. A slot being
+/// "filled" is this being asked for a process; the test drives the rest.
+struct FakeLauncher {
+    spawned: Arc<AtomicUsize>,
+    /// The `--sdp` set handed to each spawn, in order, so a test can see
+    /// that two filled slots went to *one* process as two streams rather
+    /// than to two processes (M4-14).
+    sdp_paths: Arc<Mutex<Vec<Vec<String>>>>,
+}
+
+struct FakeProcess {
+    killed: bool,
+}
+
+impl LaunchedProcess for FakeProcess {
+    fn poll(&mut self) -> ProcessState {
+        if self.killed {
+            ProcessState::Exited { code: Some(0) }
+        } else {
+            ProcessState::Running
+        }
+    }
+    fn kill(&mut self) {
+        self.killed = true;
+    }
+}
+
+impl ProcessLauncher for FakeLauncher {
+    fn spawn(
+        &self,
+        binary: Binary,
+        args: &[String],
+        _on_stderr: LineSink,
+        _on_stdout: LineSink,
+    ) -> Result<Box<dyn LaunchedProcess>, String> {
+        assert_eq!(binary, Binary::Viewer);
+        self.spawned.fetch_add(1, Ordering::Relaxed);
+        self.sdp_paths.lock().unwrap().push(
+            args.iter()
+                .zip(args.iter().skip(1))
+                .filter(|(flag, _)| *flag == "--sdp")
+                .map(|(_, path)| path.clone())
+                .collect(),
+        );
+        Ok(Box::new(FakeProcess { killed: false }))
+    }
+}
+
+/// This machine: the page on one port, the NMOS node on another, wired
+/// together exactly as `main` wires them — an IS-05 activation on the node
+/// calls into the App, which is what opens a window.
+struct Machine {
+    page: String,
+    node_port: u16,
+    app: Arc<App>,
+    directory: PathBuf,
+    spawned: Arc<AtomicUsize>,
+    sdp_paths: Arc<Mutex<Vec<Vec<String>>>>,
+}
+
+impl Machine {
+    fn start(name: &str) -> Self {
+        let directory = temp_dir(name);
+        let spawned = Arc::new(AtomicUsize::new(0));
+        let sdp_paths = Arc::new(Mutex::new(Vec::new()));
+        let mut config = lunalux_config::Config::default();
+        config.bench.results = directory.join("results");
+        config.streams.directory = directory.join("streams");
+        let node_port = free_port();
+        config.node.port = node_port;
+
+        let app = App::new_with_launcher(
+            config,
+            directory.join("config.toml"),
+            Arc::new(FakeLauncher {
+                spawned: Arc::clone(&spawned),
+                sdp_paths: Arc::clone(&sdp_paths),
+            }),
+        );
+        let page = serve_for_test(&app);
+        lunalux_bench::node::serve(
+            app.node(),
+            SocketAddr::new(Ipv4Addr::LOCALHOST.into(), node_port),
+            {
+                let app = Arc::clone(&app);
+                Arc::new(move |change| app.apply_receiver_change(change))
+            },
+        )
+        .expect("the node must serve");
+        Self {
+            page,
+            node_port,
+            app,
+            directory,
+            spawned,
+            sdp_paths,
+        }
+    }
+
+    /// A controller looking at this machine from outside — our own
+    /// `lunalux-nmos` client, the one written against real hardware.
+    fn controller(&self) -> NmosClient<TcpTransport> {
+        NmosClient::with_timeout("127.0.0.1", self.node_port, Duration::from_secs(5))
+    }
+
+    /// Every destination this machine advertises, by the label a
+    /// controller reads, paired with its resource id.
+    fn advertised(&self) -> Vec<(String, String)> {
+        self.controller()
+            .receivers()
+            .expect("this machine's receivers must list")
+            .into_iter()
+            .map(|receiver| (receiver.label, receiver.id))
+            .collect()
+    }
+
+    /// The Settings panel's own round trip: read what it shows, change one
+    /// field, send the whole form back — which is how the browser does it.
+    fn save_slots(&self, slots: &str) -> Value {
+        let settings = get(&self.page, "/api/settings").expect("the settings panel answers");
+        let mut form = settings["settings"].clone();
+        form["viewer"]["slots"] = Value::String(slots.to_string());
+        post(&self.page, "/api/settings/save", &form.to_string()).expect("a save answers")
+    }
+
+    fn slots(&self) -> Vec<Value> {
+        get(&self.page, "/api/slots").expect("the slot list answers")["slots"]
+            .as_array()
+            .expect("a list of slots")
+            .clone()
+    }
+
+    fn slot(&self, name: &str) -> Value {
+        self.slots()
+            .into_iter()
+            .find(|slot| slot["name"] == name)
+            .unwrap_or_else(|| panic!("no slot called {name}"))
+    }
+}
+
+impl Drop for Machine {
+    fn drop(&mut self) {
+        std::fs::remove_dir_all(&self.directory).ok();
+    }
+}
+
+// -------------------------------------------------------------- acceptance
+
+/// The brief's first acceptance criterion, in one test: reshape from two
+/// slots to four in Settings; the node advertises four, a controller sees
+/// the new names, and the UUIDs of the kept names have not moved.
+#[test]
+fn growing_two_slots_into_four_keeps_the_two_that_were_already_there() {
+    let machine = Machine::start("reshape");
+
+    // A machine nobody has configured is already routable: two
+    // destinations, present with no window open anywhere (ADR 0018).
+    let before = machine.advertised();
+    assert_eq!(before.len(), 2, "{before:?}");
+    assert!(
+        before[0].0.ends_with(".viewer.Viewer 1"),
+        "a slot's advertised name says whose machine and which slot: {:?}",
+        before[0].0
+    );
+
+    let saved = machine.save_slots("Viewer 1, Viewer 2, MultiviewTopLeft, MultiviewTopRight");
+    assert!(saved["error"].is_null(), "{saved}");
+
+    // The reshape is live — nothing restarted, and the node did not have
+    // to be rebuilt to advertise it.
+    let after = machine.advertised();
+    assert_eq!(after.len(), 4, "{after:?}");
+    let names: Vec<&str> = after.iter().map(|(label, _)| label.as_str()).collect();
+    assert!(
+        names
+            .iter()
+            .any(|l| l.ends_with(".viewer.MultiviewTopLeft"))
+            && names
+                .iter()
+                .any(|l| l.ends_with(".viewer.MultiviewTopRight")),
+        "a controller cannot see the slots that were just added: {names:?}"
+    );
+
+    // …and the two the operator did not touch are the same resources they
+    // were, so a controller's saved route to them still points at them.
+    for (label, id) in &before {
+        assert_eq!(
+            after.iter().find(|(l, _)| l == label).map(|(_, id)| id),
+            Some(id),
+            "{label} changed identity when a *different* slot was added"
+        );
+    }
+
+    // Shrinking is the same act in the other direction: a destination this
+    // machine no longer offers stops being advertised, rather than
+    // lingering as something a controller can route to and get nothing
+    // from.
+    assert!(machine.save_slots("Viewer 1")["error"].is_null());
+    let smaller = machine.advertised();
+    assert_eq!(smaller.len(), 1, "{smaller:?}");
+    assert_eq!(smaller[0].1, before[0].1, "the survivor changed identity");
+
+    // And a slot that comes back under its old name comes back as itself —
+    // the identity file remembers slots nothing is currently offering.
+    assert!(machine.save_slots("Viewer 1, Viewer 2")["error"].is_null());
+    assert_eq!(
+        machine.advertised(),
+        before,
+        "a slot came back as a stranger"
+    );
+}
+
+/// Renaming is the other half of the same rule, and the reason it is not
+/// merely an implementation detail: a slot's name *is* its identity, so a
+/// rename is a new destination and a controller has to be told.
+#[test]
+fn a_renamed_slot_is_a_new_destination_and_the_old_one_is_gone() {
+    let machine = Machine::start("rename");
+    let before = machine.advertised();
+    let (old_label, old_id) = before[1].clone();
+
+    assert!(machine.save_slots("Viewer 1, Confidence")["error"].is_null());
+
+    let after = machine.advertised();
+    assert_eq!(after.len(), 2);
+    assert!(
+        !after.iter().any(|(label, _)| *label == old_label),
+        "the slot kept its old name after being renamed: {after:?}"
+    );
+    let confidence = after
+        .iter()
+        .find(|(label, _)| label.ends_with(".viewer.Confidence"))
+        .expect("the new name is advertised");
+    assert_ne!(
+        confidence.1, old_id,
+        "a renamed slot must be a different resource — a controller's saved \
+         route to the old one is not a route to this"
+    );
+}
+
+/// The brief's second acceptance criterion: one slot fed by hand and one
+/// routed here by a controller, at the same time, both visible and both
+/// named — *"one slot, two doors, same window tile"*.
+#[test]
+fn one_slot_fed_by_hand_and_one_routed_here_are_both_shown_by_name() {
+    let machine = Machine::start("two-doors");
+    assert!(machine.save_slots("Program, Confidence")["error"].is_null());
+
+    // Door one: a stream the operator already has in hand. No device is
+    // consulted at any point — this is the receiving half of a two-machine
+    // test, which has no box in the chain at all (TR-04).
+    let shown = post(
+        &machine.page,
+        "/api/slots/show",
+        &serde_json::json!({ "slot": "Confidence", "sdp": OTHER_SDP }).to_string(),
+    )
+    .expect("the manual door answers");
+    assert!(shown["error"].is_null(), "{shown}");
+
+    // Door two: a controller elsewhere routes something to the other slot.
+    let controller = machine.controller();
+    let program = controller
+        .receivers()
+        .unwrap()
+        .into_iter()
+        .find(|r| r.label.ends_with(".viewer.Program"))
+        .expect("Program is one of this machine's destinations");
+    controller
+        .patch_receiver(&program, StreamSource::Sdp(SDP), true)
+        .expect("a controller must be able to route to a declared slot");
+
+    // Both doors led to the same place: two filled slots, each saying
+    // which door it was. A watch starts on its own thread, so this waits
+    // for the window rather than assuming the button press was the whole
+    // of it.
+    let (confidence, program_slot) = wait_until(Duration::from_secs(10), || {
+        let confidence = machine.slot("Confidence");
+        let program_slot = machine.slot("Program");
+        (confidence["phase"] == "live" && program_slot["phase"] == "live")
+            .then_some((confidence, program_slot))
+    })
+    .expect("both slots should have ended up showing something");
+    assert_eq!(confidence["source"], "manual", "{confidence}");
+    assert_eq!(program_slot["source"], "nmos", "{program_slot}");
+    assert_eq!(confidence["live"], true, "{confidence}");
+    assert_eq!(program_slot["live"], true, "{program_slot}");
+
+    // Named on the card, and named the same way on the Watch list — the
+    // window's tiles are the slots, so one name serves all three views.
+    let watched: Vec<String> = get(&machine.page, "/api/watch").expect("the watch list answers")
+        ["channels"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|row| row["finished"] == false)
+        .map(|row| row["channel"].as_str().unwrap_or_default().to_string())
+        .collect();
+    assert!(
+        watched.contains(&"Program".to_string()) && watched.contains(&"Confidence".to_string()),
+        "the Watch list does not name both slots: {watched:?}"
+    );
+
+    // One window, however many slots (M4-14, unchanged by this brief):
+    // both streams went to the *same* process as two `--sdp` flags, not to
+    // one process per slot — on Darwin a second viewer process means a
+    // second capture tap, and taps are charged per interface rather than
+    // per flow.
+    assert!(
+        machine.spawned.load(Ordering::Relaxed) >= 1,
+        "no viewer ran"
+    );
+    let last = machine
+        .sdp_paths
+        .lock()
+        .unwrap()
+        .last()
+        .cloned()
+        .expect("a viewer was launched");
+    assert_eq!(
+        last.len(),
+        2,
+        "two filled slots must be two tiles in one window, not two windows: {last:?}"
+    );
+
+    // Emptying one leaves the other showing, and the emptied slot is still
+    // a destination — ADR 0018's "closing the window sets the receiver
+    // inactive rather than deleting it".
+    let cleared = post(
+        &machine.page,
+        "/api/slots/clear",
+        &serde_json::json!({ "slot": "Program" }).to_string(),
+    )
+    .expect("clearing answers");
+    assert!(cleared["error"].is_null(), "{cleared}");
+    assert_eq!(machine.slot("Program")["source"], "empty");
+    assert_eq!(machine.slot("Confidence")["source"], "manual");
+    assert!(
+        !controller.receiver_active(&program).unwrap().enabled,
+        "a controller must be told this machine stopped showing its stream"
+    );
+    assert_eq!(
+        machine.advertised().len(),
+        2,
+        "an emptied slot is still somewhere a controller can route to"
+    );
+}
+
+/// Slots are configured, not conjured: nothing opens a window for a
+/// destination this machine does not advertise, whichever door it comes
+/// through.
+#[test]
+fn a_slot_nobody_declared_is_refused_rather_than_invented() {
+    let machine = Machine::start("undeclared");
+    let refused = post(
+        &machine.page,
+        "/api/slots/show",
+        &serde_json::json!({ "slot": "MultiviewTopLeft", "sdp": SDP }).to_string(),
+    )
+    .expect("an answer");
+    let message = refused["error"].as_str().expect("a sentence, not a panic");
+    assert!(message.contains("MultiviewTopLeft"), "{message}");
+    assert!(message.contains("Settings"), "{message}");
+    assert_eq!(machine.spawned.load(Ordering::Relaxed), 0);
+}
+
+/// A slot list the panel would accept and the file would refuse is a
+/// machine that cannot reopen its own settings, so both doors use the one
+/// parser — and a refusal names what was wrong with what was typed.
+#[test]
+fn a_slot_list_that_could_not_be_saved_is_refused_in_words() {
+    let machine = Machine::start("refusals");
+    for (typed, needle) in [
+        ("Left, Left", "more than one slot"),
+        ("Left,,Right", "has no name"),
+    ] {
+        let answer = machine.save_slots(typed);
+        let message = answer["error"]
+            .as_str()
+            .unwrap_or_else(|| panic!("{typed:?} was accepted: {answer}"));
+        assert!(message.contains(needle), "{typed:?} said {message:?}");
+    }
+    // Nothing was written down, so the machine still offers what it did.
+    assert_eq!(machine.advertised().len(), 2);
+    assert_eq!(
+        machine.app.config().viewer_slots(),
+        ["Viewer 1", "Viewer 2"]
+    );
+}
+
+// ------------------------------------------------------------------ plumbing
+
+fn temp_dir(name: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!(
+        "lunalux-bench-viewer-slots-{name}-{}-{:?}",
+        std::process::id(),
+        std::thread::current().id()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+/// A port nothing is using. The node has to be *built* with the port it
+/// serves on — the port ends up in every URL it publishes — so binding
+/// zero and reading it back afterwards is not open to us.
+fn free_port() -> u16 {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("a free port");
+    let port = listener.local_addr().unwrap().port();
+    drop(listener);
+    port
+}
+
+fn request(base: &str, path: &str, body: Option<&str>) -> Option<String> {
+    let addr = base.trim_start_matches("http://");
+    let mut stream = TcpStream::connect(addr).ok()?;
+    stream
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .ok()?;
+    let request = match body {
+        Some(body) => format!(
+            "POST {path} HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\n\
+             Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        ),
+        None => format!("GET {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n"),
+    };
+    stream.write_all(request.as_bytes()).ok()?;
+    let mut answer = Vec::new();
+    stream.read_to_end(&mut answer).ok()?;
+    let text = String::from_utf8_lossy(&answer);
+    let (_, body) = text.split_once("\r\n\r\n")?;
+    Some(body.to_string())
+}
+
+fn get(base: &str, path: &str) -> Option<Value> {
+    serde_json::from_str(&request(base, path, None)?).ok()
+}
+
+fn post(base: &str, path: &str, body: &str) -> Option<Value> {
+    serde_json::from_str(&request(base, path, Some(body))?).ok()
+}

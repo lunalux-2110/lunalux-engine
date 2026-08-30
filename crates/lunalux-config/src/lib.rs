@@ -129,6 +129,37 @@ pub const DEFAULT_FIRST_GROUP: Ipv4Addr = Ipv4Addr::new(239, 21, 10, 1);
 /// How many consecutive groups the default ranges cover.
 pub const DEFAULT_GROUP_COUNT: u32 = 16;
 
+/// The viewer slots a machine advertises when nobody has said otherwise.
+///
+/// Two, named plainly, so a fresh install is routable the moment it is
+/// installed: a controller on another machine sees somewhere to send
+/// video without anyone having opened Settings first. Two rather than
+/// four (M6-04's constant) because a machine should advertise what it
+/// will actually be asked to show, and the operator adds the third and
+/// fourth when they want a quad split.
+pub const DEFAULT_VIEWER_SLOTS: [&str; 2] = ["Viewer 1", "Viewer 2"];
+
+/// How many viewer slots one machine may declare.
+///
+/// Not a rendering limit — M4-14 showed three 1080p60 streams in one
+/// window and the ceiling there is bandwidth, not slot count. This is a
+/// limit on how much of a controller's flat receiver list one LunaLux
+/// machine is allowed to fill by typo: a stray digit in a settings box
+/// should be refused by name, not turn into hundreds of resources
+/// everything on the network then has to page through. Sixteen covers a
+/// 4x4 multiviewer, which is the largest layout anyone has asked for.
+pub const MAX_VIEWER_SLOTS: usize = 16;
+
+/// The character that separates slot names in the settings file.
+///
+/// The configuration format is scalars only (`toml`'s module docs say why
+/// there is no array type), and R-03's precedent — "when the schema wants
+/// a collection of documents, store documents and put their location in
+/// the config" — does not apply: these are short names, not documents.
+/// One comma-separated scalar is the smallest honest shape, and it is one
+/// an operator can read and edit in place.
+const SLOT_SEPARATOR: char = ',';
+
 /// A run of consecutive multicast groups on one port — the addresses this
 /// machine may send on, or expects to receive on.
 ///
@@ -299,6 +330,102 @@ impl Default for NodeSettings {
     }
 }
 
+/// The destinations this machine offers: how many viewer slots there are,
+/// and what each one is called.
+///
+/// Machine tier (ADR 0017), and the one setting in this file that changes
+/// **this machine's advertised identity** rather than how it behaves: the
+/// node advertises exactly one IS-04 receiver per slot named here, no
+/// more (ADR 0018 — a destination exists before anything is routed to it,
+/// so a controller has somewhere to send video *before* a window is
+/// open). Rename a slot and it becomes a different resource; keep the
+/// name and its UUID survives restarts, so a controller's saved routes
+/// stay valid.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ViewerSettings {
+    /// The slots, in the order they were written, which is the order the
+    /// page lists them in. Empty is a real answer — a send-only machine
+    /// that offers no destinations at all.
+    pub slots: Vec<String>,
+}
+
+impl Default for ViewerSettings {
+    fn default() -> Self {
+        Self {
+            slots: DEFAULT_VIEWER_SLOTS.iter().map(|s| s.to_string()).collect(),
+        }
+    }
+}
+
+impl ViewerSettings {
+    /// The slots as the settings file spells them: one comma-separated
+    /// scalar (see [`SLOT_SEPARATOR`]).
+    pub fn to_setting(&self) -> String {
+        self.slots.join(", ")
+    }
+}
+
+/// Reads a slot list as it is written in the settings file or typed into
+/// the Settings panel — `"Left, Right"` — refusing, by sentence, anything
+/// that could not survive being a slot.
+///
+/// One parser for both doors on purpose: the panel and the file have to
+/// agree about what a slot list is, and a second reading of the same
+/// string is how they stop agreeing.
+///
+/// Four ways a list is refused, each for a concrete reason:
+///
+/// - **an empty name** (`"Left,,Right"`) — a slot nothing can be called
+///   is one an operator cannot pick out of a list;
+/// - **a duplicate** — two slots of one name would be one destination
+///   wearing two labels, and the second would silently take the first's
+///   identity;
+/// - **`=`, `#` or a line break** — a slot name is half a line in the
+///   node's identity file (`key = uuid`), and a name carrying those
+///   characters would corrupt the file that remembers its UUID;
+/// - **more than [`MAX_VIEWER_SLOTS`]**.
+///
+/// An entirely empty string is *not* an error: it means this machine
+/// offers no destinations, which is a legitimate thing for a send-only
+/// machine to say.
+pub fn parse_slot_list(text: &str) -> Result<Vec<String>, String> {
+    if text.trim().is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut slots: Vec<String> = Vec::new();
+    for (index, raw) in text.split(SLOT_SEPARATOR).enumerate() {
+        let name = raw.trim();
+        if name.is_empty() {
+            return Err(format!(
+                "Slot {} has no name. Separate slot names with commas, and give every one of \
+                 them a name.",
+                index + 1
+            ));
+        }
+        if name.contains(['=', '#', '\n', '\r']) {
+            return Err(format!(
+                "\"{name}\" cannot be a slot name: `=`, `#` and line breaks are not allowed, \
+                 because a slot's name is what LunaLux writes down to remember its identity \
+                 across restarts."
+            ));
+        }
+        if slots.iter().any(|existing| existing == name) {
+            return Err(format!(
+                "There is more than one slot called \"{name}\". Every slot needs its own name — \
+                 it is what a controller on another machine routes to."
+            ));
+        }
+        slots.push(name.to_string());
+    }
+    if slots.len() > MAX_VIEWER_SLOTS {
+        return Err(format!(
+            "{} slots is more than one machine advertises: the most is {MAX_VIEWER_SLOTS}.",
+            slots.len()
+        ));
+    }
+    Ok(slots)
+}
+
 /// The groups and ports this machine sends on.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SendSettings {
@@ -361,6 +488,7 @@ pub struct Config {
     pub device: DeviceSettings,
     pub registry: RegistrySettings,
     pub node: NodeSettings,
+    pub viewer: ViewerSettings,
     pub send: SendSettings,
     pub receive: ReceiveSettings,
     pub bench: BenchSettings,
@@ -454,6 +582,17 @@ impl Config {
             return chosen.to_string();
         }
         format!("LunaLux ({address})")
+    }
+
+    /// The viewer slots this machine offers, in the order they are listed.
+    ///
+    /// The one place anything asks "how many destinations does this
+    /// machine have, and what are they called" — so that the node, the
+    /// page and the Settings panel cannot answer it differently. Names
+    /// are trimmed and de-duplicated on the way in ([`parse_slot_list`]),
+    /// so what comes back here is always usable as a resource key.
+    pub fn viewer_slots(&self) -> Vec<String> {
+        self.viewer.slots.clone()
     }
 
     /// The port LunaLux Bench serves its page on.
@@ -820,6 +959,23 @@ impl Config {
         .string("label", self.node.label.trim())
         .blank();
 
+        w.comment(
+            "The destinations this machine offers — one viewer tile each.\n\
+             \n\
+             Every name here becomes a receiver a controller anywhere on the\n\
+             network can route video to, whether or not a window is open yet;\n\
+             routing to one is what opens it. Name them for what they are on\n\
+             screen (\"MultiviewTopLeft\", \"Confidence\"): another machine sees\n\
+             this list flat, next to every other machine's.\n\
+             \n\
+             Comma-separated. Rename a slot and controllers see a new\n\
+             destination; leave a name alone and it keeps its identity across\n\
+             restarts. Empty means this machine offers no destinations at all.",
+        )
+        .table("viewer")
+        .string("slots", &self.viewer.to_setting())
+        .blank();
+
         w.comment("Multicast groups this machine sends on.")
             .table("send")
             .comment("The range runs from first_group upwards for group_count\naddresses, all on the same port.")
@@ -893,6 +1049,11 @@ impl Config {
             config.node.label = label.trim().to_string();
         }
 
+        if let Some(slots) = string(&doc, "viewer", "slots")? {
+            config.viewer.slots = parse_slot_list(&slots)
+                .map_err(|message| ConfigError::setting("viewer.slots", message))?;
+        }
+
         read_range(&doc, "send", &mut config.send.groups)?;
         if let Some(ttl) = integer(&doc, "send", "ttl")? {
             config.send.ttl = u32::try_from(ttl).map_err(|_| {
@@ -948,6 +1109,7 @@ const KNOWN_KEYS: &[&str] = &[
     "registry.port",
     "node.port",
     "node.label",
+    "viewer.slots",
     "send.first_group",
     "send.group_count",
     "send.port",
@@ -1147,6 +1309,14 @@ impl Config {
                 "No control address is set for a video device. Not needed to send, receive, \
                  or loop a stream back to yourself — only to drive a third-party converter \
                  over its NMOS control API.",
+            ));
+        }
+
+        if self.viewer.slots.is_empty() {
+            problems.push(Problem::advisory(
+                "viewer.slots",
+                "This machine offers no viewer slots, so nothing on the network can route video \
+                 to it. Name at least one slot to make this machine a destination.",
             ));
         }
 

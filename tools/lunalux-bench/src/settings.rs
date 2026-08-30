@@ -136,6 +136,19 @@ fn settings_json(config: &Config) -> Value {
             "label": config.node.label,
             "default_label": config.node_label(&node_address(config)),
         },
+        // The destinations this machine offers (M6-08). Sent as the one
+        // comma-separated line the file itself holds, plus the qualified
+        // labels the rest of the network will see — a reshape is the one
+        // settings change whose effect is entirely on other people's
+        // screens, so the panel shows what those screens will say.
+        "viewer": {
+            "slots": config.viewer.to_setting(),
+            "labels": config
+                .viewer_slots()
+                .iter()
+                .map(|name| crate::slots::label_for(&config.node_label(&node_address(config)), name))
+                .collect::<Vec<_>>(),
+        },
         "send": range_json(&config.send.groups, Some(config.send.ttl)),
         "receive": range_json(&config.receive.groups, None),
         "streams": {
@@ -211,6 +224,14 @@ pub fn parse(body: &Value, current: &Config) -> Result<Config, String> {
         }
         if let Some(label) = string_field(node, "label")? {
             config.node.label = label;
+        }
+    }
+    if let Some(viewer) = body.get("viewer") {
+        if let Some(slots) = string_field(viewer, "slots")? {
+            // One parser for the file and the panel: a slot list the panel
+            // accepts and the file refuses (or the reverse) would be a
+            // machine that cannot reopen its own settings.
+            config.viewer.slots = lunalux_config::parse_slot_list(&slots)?;
         }
     }
     if let Some(send) = body.get("send") {

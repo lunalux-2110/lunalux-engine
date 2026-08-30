@@ -376,6 +376,30 @@ impl NodeRegistry {
         Ok(receiver_id)
     }
 
+    /// Takes a receiver out of what this node advertises. `false` if
+    /// nothing was registered under that key.
+    ///
+    /// The deliberate counterpart to the rule above: a receiver is not
+    /// removed because nothing is *using* it, but it is removed when the
+    /// operator says this machine no longer has that destination. Those
+    /// are different events, and only the second one is a reshape of the
+    /// machine's identity — which is what `ver_rcv` exists to announce.
+    ///
+    /// The identity is kept in the state file, so a slot deleted and
+    /// named again next week comes back as the same resource with the
+    /// same UUID, and a controller's saved route to it still points
+    /// somewhere real.
+    pub(crate) fn remove_receiver(&mut self, key: &str) -> bool {
+        let key = key.trim();
+        let Some(index) = self.receivers.iter().position(|r| r.key == key) else {
+            return false;
+        };
+        self.receivers.remove(index);
+        self.counters.receiver = self.counters.receiver.wrapping_add(1);
+        self.restamp_device();
+        true
+    }
+
     /// The receiver with this IS-04 id, if there is one.
     pub(crate) fn receiver_index(&self, id: &str) -> Option<usize> {
         self.receivers
@@ -621,6 +645,72 @@ mod tests {
         unique.sort();
         unique.dedup();
         assert_eq!(unique.len(), ids.len(), "two resources share an id");
+    }
+
+    fn viewer(key: &str) -> ReceiverRegistration {
+        ReceiverRegistration {
+            key: key.into(),
+            label: format!("Test Mac.viewer.{key}"),
+            description: "A viewer window on this machine.".into(),
+            interface_bindings: vec!["en7".into()],
+        }
+    }
+
+    /// Reshaping is the one thing that takes a destination away, and it
+    /// has to be announced: `ver_rcv` and the device's own list both move,
+    /// because a controller watching this node has to learn that a place
+    /// it could route to is gone (M6-08).
+    #[test]
+    fn removing_a_receiver_takes_it_off_the_device_and_says_so() {
+        let mut registry = registry();
+        registry.register_receiver(&viewer("viewer:Left")).unwrap();
+        let right = registry.register_receiver(&viewer("viewer:Right")).unwrap();
+        let before = registry.counters();
+
+        assert!(registry.remove_receiver("viewer:Left"));
+
+        assert_eq!(registry.receivers.len(), 1);
+        assert_eq!(registry.device.receivers, vec![right]);
+        assert_eq!(
+            registry.counters().receiver,
+            before.receiver.wrapping_add(1)
+        );
+        assert_eq!(registry.counters().device, before.device.wrapping_add(1));
+        assert!(
+            !registry.remove_receiver("viewer:Left"),
+            "removing twice must be false"
+        );
+    }
+
+    /// The property M6-08's acceptance pins: a slot that keeps its name
+    /// keeps its UUID, so a controller's saved route survives the reshape
+    /// — and a slot that comes *back* under the same name comes back as
+    /// the same resource rather than as a new one.
+    #[test]
+    fn a_receiver_keeps_its_identity_across_a_reshape() {
+        let mut registry = registry();
+        let left = registry.register_receiver(&viewer("viewer:Left")).unwrap();
+        let right = registry.register_receiver(&viewer("viewer:Right")).unwrap();
+
+        // The operator goes from two slots to three, keeping both names.
+        registry.remove_receiver("viewer:Right");
+        assert_eq!(
+            registry.register_receiver(&viewer("viewer:Left")).unwrap(),
+            left,
+            "a slot nobody touched changed identity"
+        );
+        assert_eq!(
+            registry.register_receiver(&viewer("viewer:Right")).unwrap(),
+            right,
+            "a slot that came back is the same destination it was"
+        );
+        assert_ne!(
+            registry
+                .register_receiver(&viewer("viewer:Middle"))
+                .unwrap(),
+            left
+        );
+        assert_eq!(registry.receivers.len(), 3);
     }
 
     #[test]
