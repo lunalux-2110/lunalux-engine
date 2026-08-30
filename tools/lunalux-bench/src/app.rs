@@ -567,8 +567,11 @@ impl App {
         let arrival = arrival::sample(group, destination.port, local, PRE_PATCH_ARRIVAL_CHECK)
             .map_err(|e| format!("Could not check whether video is arriving: {e}"))?;
         if !arrival.is_arriving() {
+            // Which wire was listened on is half the diagnosis (R-20): the
+            // sender may be fine and this machine joined on the wrong NIC.
             return Err(format!(
-                "Nothing is arriving on {}:{} — is lunalux-pattern still running?",
+                "Nothing is arriving on {}:{} via {interface} — is the sender still running, \
+                 and is {interface} the interface the video is on?",
                 destination.ip, destination.port
             ));
         }

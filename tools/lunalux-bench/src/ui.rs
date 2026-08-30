@@ -112,6 +112,93 @@ mod tests {
         assert!(PAGE.contains("function heartbeat()"));
     }
 
+    /// Every `placeholder="…"` value in the page, so a rule about
+    /// placeholders is checked against all of them, not the ones someone
+    /// remembered to look at (R-19 fixed one panel and missed another).
+    fn placeholders() -> Vec<String> {
+        PAGE.match_indices("placeholder=\"")
+            .map(|(start, marker)| {
+                let value = &PAGE[start + marker.len()..];
+                let end = value.find('"').expect("an unterminated placeholder");
+                value[..end].to_string()
+            })
+            .collect()
+    }
+
+    /// Whether any whole token of `text` parses as an IPv4 address — the
+    /// thing that makes a placeholder read as a working configuration.
+    fn contains_ipv4(text: &str) -> bool {
+        text.split(|c: char| !c.is_ascii_digit() && c != '.')
+            .any(|token| token.parse::<std::net::Ipv4Addr>().is_ok())
+    }
+
+    /// R-20: twice now a placeholder that read as real data has cost the
+    /// owner an evening — first addresses in Settings (R-19), then a
+    /// complete, valid-looking SDP document in the one box the operator had
+    /// nothing else to put in ("sample text that looked correct but didnt
+    /// count as being entered and couldnt be copied"). "Remember not to
+    /// write convincing placeholders" has failed twice, so the whole class
+    /// is a rule a machine checks: no placeholder may contain a newline
+    /// (a document), an `=` (an SDP/config line), or a literal IPv4
+    /// address (a working endpoint).
+    #[test]
+    fn no_placeholder_can_be_mistaken_for_content() {
+        let placeholders = placeholders();
+        assert!(
+            !placeholders.is_empty(),
+            "the extraction found nothing — if placeholders moved, move this rule with them"
+        );
+        for text in placeholders {
+            assert!(
+                !text.contains("&#10;") && !text.contains('\n'),
+                "a multi-line placeholder reads as a document: {text:?}"
+            );
+            assert!(
+                !text.contains('='),
+                "a placeholder with `=` reads as an SDP or config line: {text:?}"
+            );
+            assert!(
+                !contains_ipv4(&text),
+                "a placeholder with a literal IPv4 address reads as a working endpoint: {text:?}"
+            );
+        }
+    }
+
+    /// The specific box that burned the owner (R-20 §2): the SDP paste
+    /// area gets its hint outside the box, never a body of fake content
+    /// inside it.
+    #[test]
+    fn the_sdp_paste_box_has_no_placeholder_at_all() {
+        let start = PAGE
+            .find("<textarea id=\"receiver-sdp\"")
+            .expect("the paste box exists");
+        let tag = &PAGE[start..start + PAGE[start..].find('>').unwrap()];
+        assert!(
+            !tag.contains("placeholder"),
+            "the paste box has grown a placeholder again: {tag}"
+        );
+    }
+
+    /// R-20: every sender this page starts shows the SDP it generated,
+    /// copyable, with a way to keep it — the Demo panel and the loopback
+    /// check both, and a refreshable interface list next to the picker.
+    #[test]
+    fn a_sender_run_hands_the_operator_its_sdp_and_the_nic_list_refreshes() {
+        for control in [
+            "demo-sdp-box",
+            "demo-sdp-copy",
+            "demo-sdp-save",
+            "run-sdp-box",
+            "run-sdp-copy",
+            "run-sdp-save",
+            "set-interface-refresh",
+        ] {
+            assert!(PAGE.contains(control), "the page has no {control} control");
+        }
+        assert!(PAGE.contains("function updateSdpBox"));
+        assert!(PAGE.contains("function refreshInterfaceList"));
+    }
+
     /// R-18: a test that asks a device for a channel says so in the list,
     /// rather than only failing when it is clicked — and that note tracks
     /// live status rather than being drawn once and left stale.

@@ -148,6 +148,12 @@ pub struct RunState {
     pub highlights: Vec<(String, String)>,
     /// Folders this run wrote, in order.
     pub folders: Vec<String>,
+    /// The stream description of a signal this run generated itself —
+    /// today only the loopback check's own `lunalux-pattern` sender (R-20:
+    /// shown copyable on the page, so a run that proves this Mac can send
+    /// also hands the operator the file a receiver needs). Device-backed
+    /// runs measure someone else's stream and leave this `None`.
+    pub sdp: Option<String>,
     pub started_unix_ms: u64,
 }
 
@@ -170,6 +176,7 @@ impl RunState {
             verdict: None,
             highlights: Vec::new(),
             folders: Vec::new(),
+            sdp: None,
             started_unix_ms: crate::clock::unix_ms(),
         }
     }
@@ -375,6 +382,14 @@ fn execute(
         }
         Shape::SysctlSweep => sweep(context, handle, test, request, requirement),
         Shape::Loopback => {
+            // The whole check happens on this machine's loopback interface,
+            // whatever Settings says (R-20): `network.interface` is where
+            // real tests reach the wire, and making a self-contained check
+            // share it forced the operator to flip one global setting back
+            // and forth between tests — the exact failure that sent
+            // 1,840,472 perfect packets out lo0 at a Blackmagic that never
+            // saw one.
+            let context = &loopback_context(context)?;
             let (prepared, sender) = prepare_loopback(context, handle)?;
             // Kept alive for the whole measurement, on every exit path:
             // this shape is the only one that owns the sender it measures,
@@ -580,8 +595,10 @@ fn await_arrival(
             }
             Ok(_) => {
                 let instruction = format!(
-                    "{channel} is switched on, but no video is arriving. Switch on the picture \
-                     source feeding it and check its cable."
+                    "{channel} is switched on, but no video is arriving here via {}. Switch on \
+                     the picture source feeding it and check its cable — and if the picture is \
+                     on, check that {} is the interface the video is on.",
+                    context.interface, context.interface
                 );
                 if !asked {
                     handle.log(instruction.clone());
@@ -617,6 +634,32 @@ fn await_arrival(
 /// no device channel to name, so this stands in the same slot
 /// [`Prepared::channel`] fills for every other shape.
 const LOOPBACK_CHANNEL: &str = "This Mac";
+
+/// The run context with this machine's loopback interface in place of the
+/// configured one — sender, arrival check, measurement and viewer all
+/// included, since every one of them reads the same two fields.
+///
+/// Resolved fresh from the machine rather than from Settings: the loopback
+/// check is self-contained by definition (R-18), so it must pass on a
+/// fresh install with no interface chosen and must not require the media
+/// NIC setting every real test needs to be flipped to `lo0` first (R-20).
+fn loopback_context(context: &RunContext) -> Step<RunContext> {
+    let loopback = lunalux_net::list_interfaces()
+        .unwrap_or_default()
+        .into_iter()
+        .find(|interface| interface.flags.is_loopback)
+        .ok_or_else(|| {
+            Halt::failed(
+                "This machine reports no loopback interface.",
+                "Report this — the loopback check cannot run without one, and every macOS and \
+                 Linux machine is expected to have one.",
+            )
+        })?;
+    let mut context = context.clone();
+    context.interface_address = loopback.primary_ipv4();
+    context.interface = loopback.name;
+    Ok(context)
+}
 
 /// Starts this machine's own `lunalux-pattern` sender and waits until its
 /// signal is really on the wire — the loopback check's `prepare`, with a
@@ -704,7 +747,13 @@ fn prepare_loopback(
             "Report this — it is a fault in what lunalux-pattern wrote, not something you did.",
         ));
     };
-    handle.update(|state| state.format = Some(format.label()));
+    handle.update(|state| {
+        state.format = Some(format.label());
+        // Shown copyable on the page (R-20): the run that proves this Mac
+        // can send is also where an operator gets the SDP a third-party
+        // receiver needs.
+        state.sdp = Some(format.sdp.clone());
+    });
     handle.log(format!(
         "Sending and receiving {} on this Mac.",
         format.label()
@@ -786,10 +835,19 @@ fn await_test_signal(
             }
         }
     }
+    // Naming what this machine listened on is the difference between "true
+    // and useless" and a lead (R-20): the one real failure of this shape
+    // was a measurement pointed at the wrong wire, not a broken sender.
     Err(Halt::failed(
-        format!("No test signal ever arrived on {destination}."),
-        "This usually means the configured network interface and multicast groups do not \
-         actually agree with each other — check them in Settings.",
+        format!(
+            "No test signal ever arrived on {destination} via {}.",
+            context.interface
+        ),
+        format!(
+            "The signal was sent and listened for on {} — if that is not where the send group \
+             {destination} can be reached, check the multicast groups in Settings.",
+            context.interface
+        ),
     ))
 }
 

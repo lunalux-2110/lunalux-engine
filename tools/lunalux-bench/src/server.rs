@@ -554,6 +554,9 @@ fn run_json(state: &RunState, results: &ResultsStore) -> Value {
         "verdict": state.verdict.as_ref().map(verdict_json),
         "started_at": state.started_unix_ms,
         "snapshot_url": snapshot_url,
+        // The loopback check's own generated stream description (R-20);
+        // null for a device-backed run, which measures someone else's.
+        "sdp": state.sdp,
     })
 }
 
@@ -609,6 +612,9 @@ fn demo_state_json(state: &DemoState) -> Value {
         "channel": state.channel,
         "destination": state.destination,
         "resolved": state.resolved,
+        // The SDP this demo's sender wrote (R-20) — what an operator
+        // pastes into a third-party receiver, or saves as a stream.
+        "sdp": state.sdp,
         "watch": state.watch,
         "stats": state.stats.map(|s| json!({
             "elapsed_s": s.elapsed_s,

@@ -184,8 +184,13 @@ fn spawn_sender(dest: std::net::SocketAddrV4, sending: Arc<AtomicBool>) {
     });
 }
 
-/// This machine's settings, with **no device address at all** — the exact
-/// shape of a fresh install's config, which is the whole point of R-18.
+/// This machine's settings, with **no device address and no interface at
+/// all** — the exact shape of a fresh install's config, which is the whole
+/// point of R-18, re-verified the hard way for R-20: the check used to
+/// pass only because this function set the interface to loopback by hand,
+/// exactly the manual step the owner had to discover on a real bench
+/// ("note i had to choose lo0 loopback to make that work"). The check now
+/// finds this machine's loopback interface itself, so nothing is set here.
 ///
 /// The send range is a single unicast "group" on loopback, the same choice
 /// `tests/demo_smoke.rs` makes and explains: a real multicast join is not
@@ -193,7 +198,6 @@ fn spawn_sender(dest: std::net::SocketAddrV4, sending: Arc<AtomicBool>) {
 /// `arrival::sample` exactly the same way.
 fn test_config(results: &std::path::Path) -> lunalux_config::Config {
     let mut config = lunalux_config::Config::default();
-    config.network.interface = Some(loopback_interface_name());
     config.bench.results = results.to_path_buf();
     config.send.groups = lunalux_config::MulticastRange {
         first_group: std::net::Ipv4Addr::new(127, 0, 0, 1),
@@ -201,18 +205,6 @@ fn test_config(results: &std::path::Path) -> lunalux_config::Config {
         port: free_port(),
     };
     config
-}
-
-/// This machine's loopback interface name — `lo0` on Darwin, `lo` on Linux
-/// (R-10): discovered at runtime instead of assumed, so this suite passes
-/// on every OS `lunalux_net::list_interfaces` supports.
-fn loopback_interface_name() -> String {
-    lunalux_net::list_interfaces()
-        .expect("enumerate interfaces")
-        .into_iter()
-        .find(|i| i.flags.is_loopback)
-        .expect("this machine has a loopback interface")
-        .name
 }
 
 const TEST_ARRIVAL_BUDGET: lunalux_bench::demo::ArrivalBudget =
@@ -330,6 +322,10 @@ fn the_loopback_check_runs_and_opens_a_window_with_no_device_configured_at_all()
 
     assert_eq!(run["phase"], "done", "run ended: {}", run["message"]);
     assert_eq!(run["channels"], serde_json::json!(["This Mac"]));
+    // R-20: a run that proves this Mac can send also hands the operator
+    // the SDP a receiver needs, on the page, not only in the run folder.
+    let sdp = run["sdp"].as_str().expect("the run carries its own SDP");
+    assert!(sdp.starts_with("v=0"), "{sdp}");
     assert_ne!(
         run["verdict"]["outcome"], "failed",
         "nothing arrived at all: {}",

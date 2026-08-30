@@ -153,6 +153,13 @@
                    word-break: break-all; }
   .understood .refusal { margin: 0; color: var(--bad); font-weight: 600; }
   .understood .warning { margin: 8px 0 0; color: var(--warn); font-size: 12px; }
+  /* A sender run's own SDP (R-20): the file the operator needs to hand to
+     a third-party receiver, shown where the run is, not hidden in a run
+     folder. Read-only but selectable — the whole point is copying it. */
+  .sdp-box { margin-top: 14px; }
+  .sdp-box textarea { min-height: 7em; }
+  .sdp-box .lead { margin: 0 0 4px; }
+  #set-interface { flex: 1; width: auto; }
   /* The mode badge: which source every value on this page came from. */
   .mode { display: inline-flex; align-items: center; gap: 6px; font-size: 11px;
           padding: 2px 9px; border-radius: 999px; border: 1px solid var(--accent);
@@ -225,9 +232,16 @@
         <button id="stream-forget">Forget</button>
       </div>
 
+      <!-- No placeholder in this box, deliberately (R-20): a multi-line
+           placeholder that read as a complete SDP has now cost the owner
+           two evenings — sample text that "looked correct but didnt count
+           as being entered and couldnt be copied". The hint lives outside
+           the box, where hints belong. -->
       <div class="field" style="margin-top:12px;">
         <label for="receiver-sdp">SDP</label>
-        <textarea id="receiver-sdp" spellcheck="false" placeholder="v=0&#10;o=- 888783702 2 IN IP4 10.0.0.2&#10;s=SDI 1&#10;t=0 0&#10;m=video 5004 RTP/AVP 96&#10;c=IN IP4 239.21.10.1/64&#10;…"></textarea>
+        <textarea id="receiver-sdp" spellcheck="false"></textarea>
+        <span class="hint">Paste the SDP text itself. Sending from this Mac? The Demo panel
+          and the Loopback check each show the SDP of the stream they send.</span>
       </div>
 
       <div class="understood hidden" id="sdp-understood"></div>
@@ -341,6 +355,15 @@
             <td class="num" id="demo-tx-drops">—</td>
           </tr>
         </table>
+        <div class="sdp-box hidden" id="demo-sdp-box">
+          <p class="advice lead">This stream's SDP — paste it into any receiver, or keep it:</p>
+          <textarea id="demo-sdp" readonly spellcheck="false"></textarea>
+          <div class="row">
+            <button id="demo-sdp-copy">Copy SDP</button>
+            <input id="demo-sdp-name" type="text" value="Demo pattern" style="flex:1; min-width:10em;">
+            <button id="demo-sdp-save">Save to saved streams</button>
+          </div>
+        </div>
         <div class="log" id="demo-log"></div>
       </div>
     </div>
@@ -360,6 +383,15 @@
       </div>
       <svg class="spark hidden" id="run-spark" viewBox="0 0 300 60" preserveAspectRatio="none"></svg>
       <img class="snapshot hidden" id="run-snapshot" alt="What the stream looked like">
+      <div class="sdp-box hidden" id="run-sdp-box">
+        <p class="advice lead">This test signal's SDP — paste it into any receiver, or keep it:</p>
+        <textarea id="run-sdp" readonly spellcheck="false"></textarea>
+        <div class="row">
+          <button id="run-sdp-copy">Copy SDP</button>
+          <input id="run-sdp-name" type="text" value="Loopback check" style="flex:1; min-width:10em;">
+          <button id="run-sdp-save">Save to saved streams</button>
+        </div>
+      </div>
       <div id="run-verdict"></div>
       <div class="log" id="run-log"></div>
     </div>
@@ -385,7 +417,10 @@
       <div class="settings" style="margin-top:16px;">
         <div class="field">
           <label for="set-interface">Network interface</label>
-          <select id="set-interface"></select>
+          <div class="row" style="margin-top:0;">
+            <select id="set-interface"></select>
+            <button id="set-interface-refresh" title="Look at this machine's interfaces again">Refresh</button>
+          </div>
           <span class="hint" id="set-interface-hint"></span>
         </div>
         <div class="field">
@@ -407,7 +442,7 @@
           <div class="trio" style="grid-template-columns:2fr 1fr;">
             <div class="field">
               <label for="set-device-address">Address</label>
-              <input id="set-device-address" type="text" placeholder="e.g. 10.0.0.2">
+              <input id="set-device-address" type="text">
             </div>
             <div class="field">
               <label for="set-device-port">Port</label>
@@ -424,7 +459,7 @@
           <div class="trio" style="grid-template-columns:2fr 1fr;">
             <div class="field">
               <label for="set-registry-address">Address</label>
-              <input id="set-registry-address" type="text" placeholder="e.g. 10.0.0.1 (optional)">
+              <input id="set-registry-address" type="text">
             </div>
             <div class="field">
               <label for="set-registry-port">Port</label>
@@ -894,6 +929,8 @@ function renderRun(run) {
   }
   drawSpark(spark, (run.ticks || []).map((t) => t.loss_percent));
 
+  updateSdpBox('run', run.sdp);
+
   const snapshot = $('run-snapshot');
   if (run.snapshot_url) {
     if (snapshot.src !== location.origin + run.snapshot_url) snapshot.src = run.snapshot_url;
@@ -1057,6 +1094,37 @@ function showReceiverResult(answer) {
     el.classList.add('ok');
   }
 }
+
+// ------------------------------------------------------- a sender's own SDP
+// Every sender this page starts shows the SDP it generated (R-20): the
+// owner once ran the pattern generator for an evening with "no source of
+// SDP file on the testing machine" while the tool was writing exactly that
+// file into a run folder. The box is filled only when the text changes, so
+// polling never stamps on a half-made selection.
+function updateSdpBox(prefix, sdp) {
+  const box = $(prefix + '-sdp-box');
+  if (!sdp) { box.classList.add('hidden'); return; }
+  const text = $(prefix + '-sdp');
+  if (text.value !== sdp) text.value = sdp;
+  box.classList.remove('hidden');
+}
+
+// Saving drops the SDP in the streams folder, so it appears in the
+// saved-streams list the receiver panel reads from — the same store a
+// pasted stream is kept in.
+async function saveShownSdp(prefix) {
+  const name = $(prefix + '-sdp-name').value.trim();
+  const sdp = $(prefix + '-sdp').value;
+  if (!name) { toast('Give the stream a name to save it under.'); return; }
+  const answer = await postJSON('/api/streams/save', {name, sdp});
+  if (answer && !answer.error) toast(answer.message || 'Saved.');
+  refreshStreams();
+}
+
+$('demo-sdp-copy').onclick = () => copy($('demo-sdp').value, 'SDP copied.');
+$('run-sdp-copy').onclick = () => copy($('run-sdp').value, 'SDP copied.');
+$('demo-sdp-save').onclick = () => saveShownSdp('demo');
+$('run-sdp-save').onclick = () => saveShownSdp('run');
 
 // ------------------------------------------------------------ pasted SDP
 // The text is parsed as it is typed and the result is drawn under the box,
@@ -1277,6 +1345,8 @@ function renderDemo(data) {
     DEMO.watch ? 'watching on this Mac too' : null,
   ].filter(Boolean).join(' · ');
 
+  updateSdpBox('demo', DEMO.sdp);
+
   const table = $('demo-stats-table');
   if (DEMO.stats) {
     table.classList.remove('hidden');
@@ -1360,30 +1430,7 @@ function renderSettings(data) {
     $('settings-mode').textContent = data.mode.name + ' mode. ' + data.mode.explanation;
   }
 
-  const picker = $('set-interface');
-  picker.innerHTML = '';
-  const chosen = data.settings.interface || '';
-  const none = document.createElement('option');
-  none.value = '';
-  none.textContent = 'Let the kernel choose';
-  picker.appendChild(none);
-  let listed = false;
-  for (const nic of data.interfaces) {
-    const option = document.createElement('option');
-    option.value = nic.name;
-    option.textContent = `${nic.name} — ${nic.note}` + (nic.usable ? '' : '  (not usable)');
-    picker.appendChild(option);
-    if (nic.name === chosen) listed = true;
-  }
-  // A configured interface this machine does not have must still appear,
-  // or the picker would silently show something the tool is not using.
-  if (chosen && !listed) {
-    const option = document.createElement('option');
-    option.value = chosen;
-    option.textContent = `${chosen} — not on this machine`;
-    picker.appendChild(option);
-  }
-  picker.value = chosen;
+  fillInterfacePicker(data.interfaces, data.settings.interface || '');
 
   $('set-results').value = data.settings.bench.results;
   $('set-streams').value = data.settings.streams.directory;
@@ -1424,6 +1471,57 @@ function renderSettings(data) {
   // completed save, or "Undo my changes".
   markSettingsClean();
 }
+
+// The one part of the Settings panel that describes the machine rather
+// than the file: which NICs exist. Redrawn on its own so the list can be
+// refreshed without redrawing the whole panel over unsaved edits.
+// `interfacesShown` remembers what the picker was last built from, so the
+// recurring re-enumeration below can leave the DOM alone (and any open
+// dropdown undisturbed) while nothing has changed.
+let interfacesShown = '';
+function fillInterfacePicker(interfaces, chosen) {
+  interfacesShown = JSON.stringify(interfaces);
+  const picker = $('set-interface');
+  picker.innerHTML = '';
+  const none = document.createElement('option');
+  none.value = '';
+  none.textContent = 'Let the kernel choose';
+  picker.appendChild(none);
+  let listed = false;
+  for (const nic of interfaces) {
+    const option = document.createElement('option');
+    option.value = nic.name;
+    option.textContent = `${nic.name} — ${nic.note}` + (nic.usable ? '' : '  (not usable)');
+    picker.appendChild(option);
+    if (nic.name === chosen) listed = true;
+  }
+  // A configured interface this machine does not have must still appear,
+  // or the picker would silently show something the tool is not using.
+  if (chosen && !listed) {
+    const option = document.createElement('option');
+    option.value = chosen;
+    option.textContent = `${chosen} — not on this machine`;
+    picker.appendChild(option);
+  }
+  picker.value = chosen;
+}
+
+// Plugging in a NIC after launch is the normal case on a bench, not an
+// edge case (R-20): the owner discovered the old list could only be
+// refreshed by pressing Save, which looks destructive. This re-enumerates
+// on a timer — so `en12` simply appears when its cable does — and the
+// Refresh button next to the picker does the same on demand. Only the
+// picker's *options* are rebuilt; whatever is selected (saved or not yet)
+// is kept, and no other field is touched.
+async function refreshInterfaceList(force) {
+  const data = await getJSON('/api/settings');
+  if (!force && JSON.stringify(data.interfaces) === interfacesShown) return;
+  fillInterfacePicker(data.interfaces, $('set-interface').value);
+}
+$('set-interface-refresh').onclick = async () => {
+  await refreshInterfaceList(true);
+  toast('Looked again — this is every interface on the machine right now.');
+};
 
 // A green "Saved to …" banner sitting above a form the operator has since
 // typed over is exactly R-19's second bug: the banner is true about the
@@ -1529,5 +1627,7 @@ $('settings-section').addEventListener('change', markSettingsDirty);
   setInterval(refreshRun, 1000);
   setInterval(refreshWatch, 1500);
   setInterval(refreshDemo, 1000);
+  // Slow, and a no-op unless the machine's NIC list actually changed.
+  setInterval(refreshInterfaceList, 5000);
 })();
 </script>

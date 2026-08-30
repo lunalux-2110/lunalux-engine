@@ -192,6 +192,11 @@ pub struct DemoState {
     pub destination: String,
     /// What the box's `active` document said once patched.
     pub resolved: Option<String>,
+    /// The SDP `lunalux-pattern` wrote for this stream, verbatim — the file
+    /// the owner spent an evening not having (R-20). Present from the
+    /// moment the sender is on the wire, so the page can show it copyable
+    /// and offer to keep it in the saved-streams folder.
+    pub sdp: Option<String>,
     pub watch: bool,
     pub stats: Option<DemoStats>,
     pub log: Vec<String>,
@@ -210,6 +215,7 @@ impl DemoState {
             channel: request.channel.clone(),
             destination: String::new(),
             resolved: None,
+            sdp: None,
             watch: request.watch,
             stats: None,
             log: Vec::new(),
@@ -353,6 +359,10 @@ fn run(context: &DemoContext, request: &DemoRequest, handle: &Arc<DemoHandle>) {
             );
         }
     };
+    // Shown on the page from here on (R-20): this is the file an operator
+    // needs to hand to a third-party receiver, and it exists whether or not
+    // the patch below succeeds.
+    handle.update(|s| s.sdp = Some(sdp_text.clone()));
 
     let receiver = match context.device.find_video_receiver(&request.channel) {
         Ok(r) => r,
@@ -514,11 +524,21 @@ fn wait_for_arrival(
             }
         }
     }
+    // The measurement was fine the time this failed for real (R-20): the
+    // sender was pointed at the wrong wire. Naming the interface this
+    // machine listened on is what turns "true and useless" into a lead.
     fail(
         handle,
-        &format!("no video ever arrived on {destination}"),
-        "lunalux-pattern started but nothing showed up on the wire — check the log below for \
-         what it said, and that the destination group and interface are right.",
+        &format!(
+            "no video ever arrived on {destination} via {}",
+            context.interface
+        ),
+        &format!(
+            "lunalux-pattern started but nothing showed up where this machine was listening — \
+             is {} the interface the video is on? Check the log below for what the sender said, \
+             and the destination group and interface in Settings.",
+            context.interface
+        ),
     );
     false
 }
