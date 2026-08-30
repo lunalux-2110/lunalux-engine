@@ -24,6 +24,10 @@ mod support;
 use support::{free_port, serve_for_test, wait_until};
 
 const RECEIVER_ID: &str = "77777777-6666-5555-4444-333333333333";
+/// The device that receiver belongs to. IS-05 is a property of a device,
+/// not of a node, so a receiver with no device is a receiver with nowhere
+/// to send a routing change (M6-05).
+const DEVICE_ID: &str = "22222222-3333-4444-5555-666666666666";
 
 fn temp_dir(name: &str) -> std::path::PathBuf {
     let dir = std::env::temp_dir().join(format!(
@@ -79,7 +83,7 @@ impl ReceiverDevice {
                 let method = parts.next().unwrap_or_default().to_string();
                 let path = parts.next().unwrap_or("/").to_string();
                 let body = request.split("\r\n\r\n").nth(1).unwrap_or_default();
-                let (kind, response_body) = answer(&method, &path, body, &thread_state);
+                let (kind, response_body) = answer(&method, &path, body, port, &thread_state);
                 let _ = stream.write_all(
                     format!(
                         "HTTP/1.1 200 OK\r\nContent-Type: {kind}\r\nContent-Length: {}\r\n\
@@ -108,12 +112,31 @@ fn answer(
     method: &str,
     path: &str,
     body: &str,
+    port: u16,
     state: &Arc<Mutex<ReceiverState>>,
 ) -> (&'static str, String) {
+    // Where this device says its connection API is. A controller has read
+    // this rather than assumed it since M6-05, so a fake device that does
+    // not publish it is a device nothing can be patched onto — which is
+    // the right behaviour, and the reason this arm exists.
+    if path.ends_with("/devices") {
+        return (
+            "application/json",
+            format!(
+                r#"[{{"id":"{DEVICE_ID}","label":"SDI","controls":[
+                    {{"type":"urn:x-nmos:control:sr-ctrl/v1.1",
+                      "href":"http://127.0.0.1:{port}/x-nmos/connection/v1.1",
+                      "authorization":false}}]}}]"#
+            ),
+        );
+    }
     if path.ends_with("/receivers") {
         return (
             "application/json",
-            format!(r#"[{{"id":"{RECEIVER_ID}","description":"SDI 1","label":"SDI 1"}}]"#),
+            format!(
+                r#"[{{"id":"{RECEIVER_ID}","description":"SDI 1","label":"SDI 1",
+                     "device_id":"{DEVICE_ID}"}}]"#
+            ),
         );
     }
     if method == "PATCH" && path.contains("/receivers/") && path.ends_with("/staged") {

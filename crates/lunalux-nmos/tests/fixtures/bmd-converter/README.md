@@ -1,8 +1,8 @@
 # Recorded NMOS responses — Blackmagic converter
 
-Captured 2026-08-19 (senders) and 2026-08-20 (receivers, M4-05) from the
-bench device with plain `curl`, exactly as `scripts/bench-check.sh` talks
-to it. They exist so the IS-04/IS-05 client is testable in CI with no
+Captured 2026-08-19 (senders), 2026-08-20 (receivers, M4-05) and
+2026-08-30 (devices, M6-05) from the bench device with plain `curl`,
+exactly as `scripts/bench-check.sh` talks to it. They exist so the IS-04/IS-05 client is testable in CI with no
 hardware attached (M2-08 Stage A; extended to the receiver half in M4-05).
 
 - Device: Blackmagic Design converter, `Server: BlackmagicDesign`, NMOS at
@@ -22,11 +22,12 @@ hardware attached (M2-08 Stage A; extended to the receiver half in M4-05).
 | `senders.json` | `GET /x-nmos/node/v1.3/senders` |
 | `active-sdi{1,2,3}.json` | `GET /x-nmos/connection/v1.1/single/senders/<id>/active` |
 | `staged-sdi1.json` | `GET /x-nmos/connection/v1.1/single/senders/<id>/staged` |
-| `transportfile-sdi{1,2,3}.sdp` | `GET /x-nmos/connection/v1.1/single/senders/<id>/transportfile` |
+| `transportfile-sdi{1,2,3}.sdp` | the sender's transport file — captured 2026-08-19 from `GET /x-nmos/connection/v1.1/single/senders/<id>/transportfile`, and served in the tests at the `manifest_href` the same capture's `senders.json` publishes (see §3 below) |
 | `error-unknown-sender.json` | body of the 404 for a sender or receiver id the device does not have — same generic body either way |
 | `receivers.json` | `GET /x-nmos/node/v1.3/receivers` |
 | `receiver-active-sdi{1,2}.json` | `GET /x-nmos/connection/v1.1/single/receivers/<id>/active`, idle |
 | `receiver-staged-sdi{1,2}.json` | `GET /x-nmos/connection/v1.1/single/receivers/<id>/staged`, idle |
+| `devices.json` | `GET /x-nmos/node/v1.3/devices` |
 
 JSON bodies are pretty-printed and key-sorted so a diff is readable; the
 SDP files are byte-for-byte what the device returned.
@@ -47,3 +48,36 @@ kind of thing that breaks a client written against the spec alone:
    only thing distinguishing them is the `description` string: video
    senders are the ones *without* a `/` (`"SDI 1"` vs `"SDI 1/Audio"`).
    That filter is what the bench scripts use and what the client ports.
+3. **The transport file has two addresses on this box, and only one of
+   them is IS-04's answer.** Each sender publishes a
+   `manifest_href` of `http://10.0.0.2:8090/x-manifest/senders/<id>/manifest`,
+   and the box *also* serves the same document at the IS-05
+   `…/transportfile` location this client used to build for itself. Having
+   both is why the guess went unnoticed for four milestones (M6-02's
+   SESSION-NOTES found it; M6-05 fixed it), and it is why
+   `recorded_device.rs` records the **published** address only: a client
+   that goes back to guessing must fail the fixture rather than pass by
+   luck.
+
+   What was verified, and when: the `manifest_href` values are from the
+   2026-08-19 `senders.json` capture. On 2026-08-30 both locations were
+   asked for all three senders and answered *identically* — 404 with
+   `"Sender is not configured with a Transport File."`, because the bench's
+   SDI inputs had no signal that day, so the box had no transport file to
+   serve at either. The recorded SDP bodies are the 2026-08-19 ones from
+   the IS-05 location. A byte-for-byte comparison of the two locations
+   while a sender is live has **not** been made.
+
+## `devices.json` — where IS-05 actually is (M6-05)
+
+Three devices, one per SDI channel, each listing the same three controls:
+`manifest-base/v1.0`, `sr-ctrl/v1.0` and `sr-ctrl/v1.1`. That list is the
+device's own statement of where its Connection API is and which versions it
+serves, and since M6-05 the client reads it instead of assuming
+`/x-nmos/connection/v1.1` (M6-03's SESSION-NOTES, note 4). The answer for
+this box is the same URL the client used to assume — which is the point:
+the fixture proves it is now *read*, and the hardware path is unchanged.
+
+`../lunalux-node/devices.json` is the contrasting capture, taken the same
+day from LunaLux's own node: one device with `"controls": []`, because
+IS-05 on our side arrives with M6-04. It is what pins the refusal.

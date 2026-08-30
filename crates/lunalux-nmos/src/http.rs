@@ -93,6 +93,112 @@ pub trait HttpTransport: Send + Sync {
         path: &str,
         json_body: Option<&str>,
     ) -> Result<HttpResponse, TransportError>;
+
+    /// Performs one request against an **absolute URL a device published**
+    /// rather than a path this crate built.
+    ///
+    /// IS-04 publishes two such URLs and M6-05 made the client follow both
+    /// instead of guessing at them: a sender's `manifest_href`, and the
+    /// `href` of the connection API in a device's `controls` list. Neither
+    /// is required to sit on the same host and port as the Node API — the
+    /// specs allow a node to serve its manifests or its IS-05 from
+    /// somewhere else entirely — so following them is a transport
+    /// question, not a string one.
+    ///
+    /// The default answers only URLs on this transport's own endpoint and
+    /// refuses the rest by naming both addresses, which is what a recorded
+    /// transport in a test should do: a fake device that has never heard of
+    /// another host must say so rather than quietly answer for it.
+    /// [`TcpTransport`] overrides it and actually goes there.
+    fn request_url(
+        &self,
+        method: Method,
+        url: &str,
+        json_body: Option<&str>,
+    ) -> Result<HttpResponse, TransportError> {
+        let target = Target::parse(url)?;
+        if target.endpoint() != self.endpoint() {
+            return Err(TransportError::Protocol(format!(
+                "{url} is served by {}, and this connection only reaches {}",
+                target.endpoint(),
+                self.endpoint()
+            )));
+        }
+        self.request(method, &target.path, json_body)
+    }
+}
+
+/// Where an absolute URL points: what [`HttpTransport::request_url`] has to
+/// take apart before it can go there.
+///
+/// Deliberately small — `http://host[:port][/path]`, with IPv6 literals in
+/// the brackets RFC 3986 requires — because the only URLs this crate
+/// follows are ones an NMOS device published about itself, and anything
+/// with a query, a fragment or credentials in it is not one of those.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Target {
+    pub host: String,
+    pub port: u16,
+    pub path: String,
+}
+
+impl Target {
+    pub(crate) fn parse(url: &str) -> Result<Target, TransportError> {
+        let rest = match url.split_once("://") {
+            Some(("http", rest)) => rest,
+            // https is a stated v1 non-goal (goals/lunalux-nmos.md), and a
+            // scheme we have never seen is worth naming rather than
+            // guessing at.
+            Some((scheme, _)) => {
+                return Err(TransportError::Protocol(format!(
+                    "{url} is served over {scheme}, which this LunaLux cannot speak"
+                )))
+            }
+            None => {
+                return Err(TransportError::Protocol(format!(
+                    "{url} is not a whole address a device can be reached at"
+                )))
+            }
+        };
+        let (authority, path) = match rest.find('/') {
+            Some(at) => (&rest[..at], &rest[at..]),
+            None => (rest, "/"),
+        };
+        let (host, port) = split_authority(authority).ok_or_else(|| {
+            TransportError::Protocol(format!("{url} does not name a host this tool can read"))
+        })?;
+        Ok(Target {
+            host,
+            port,
+            path: path.to_string(),
+        })
+    }
+
+    /// `host:port`, matching [`HttpTransport::endpoint`]'s spelling so the
+    /// two can be compared.
+    pub(crate) fn endpoint(&self) -> String {
+        format!("{}:{}", self.host, self.port)
+    }
+}
+
+/// `host`, `host:port`, `[::1]`, `[::1]:7811` — with 80 where a URL leaves
+/// the port to the scheme.
+fn split_authority(authority: &str) -> Option<(String, u16)> {
+    const DEFAULT_HTTP_PORT: u16 = 80;
+    if let Some(rest) = authority.strip_prefix('[') {
+        let (host, rest) = rest.split_once(']')?;
+        let port = match rest.strip_prefix(':') {
+            Some(port) => port.parse().ok()?,
+            None if rest.is_empty() => DEFAULT_HTTP_PORT,
+            None => return None,
+        };
+        return (!host.is_empty()).then(|| (host.to_string(), port));
+    }
+    let (host, port) = match authority.rsplit_once(':') {
+        Some((host, port)) => (host, port.parse().ok()?),
+        None => (authority, DEFAULT_HTTP_PORT),
+    };
+    (!host.is_empty()).then(|| (host.to_string(), port))
 }
 
 /// Borrowing a transport is enough to drive a client with it: this is what
@@ -110,6 +216,15 @@ impl<T: HttpTransport + ?Sized> HttpTransport for &T {
         json_body: Option<&str>,
     ) -> Result<HttpResponse, TransportError> {
         (**self).request(method, path, json_body)
+    }
+
+    fn request_url(
+        &self,
+        method: Method,
+        url: &str,
+        json_body: Option<&str>,
+    ) -> Result<HttpResponse, TransportError> {
+        (**self).request_url(method, url, json_body)
     }
 }
 
@@ -180,6 +295,31 @@ impl HttpTransport for TcpTransport {
             .and_then(|()| stream.flush())
             .map_err(|e| TransportError::Unreachable(format!("sending {path}: {e}")))?;
         read_response(&mut stream)
+    }
+
+    /// Goes wherever the URL says, with this transport's patience.
+    ///
+    /// A node reached as `bench-mac.local:7811` publishes manifest hrefs
+    /// spelling its own address as `10.0.0.100:7811` — the same machine,
+    /// written two ways, because mDNS answers with a host name and the node
+    /// writes the address of the interface it was configured on. Comparing
+    /// the two as strings would refuse a URL that is perfectly reachable,
+    /// so this does not compare them: it connects.
+    fn request_url(
+        &self,
+        method: Method,
+        url: &str,
+        json_body: Option<&str>,
+    ) -> Result<HttpResponse, TransportError> {
+        let target = Target::parse(url)?;
+        if target.host == self.host && target.port == self.port {
+            return self.request(method, &target.path, json_body);
+        }
+        TcpTransport::new(target.host, target.port, self.timeout).request(
+            method,
+            &target.path,
+            json_body,
+        )
     }
 }
 
@@ -472,6 +612,113 @@ mod tests {
         let request = server.join().unwrap();
         assert!(request.starts_with("PATCH /staged HTTP/1.1"), "{request}");
         assert!(request.ends_with("{\"a\":1}"), "{request}");
+    }
+
+    #[test]
+    fn a_published_url_is_taken_apart_into_somewhere_to_connect() {
+        let target = Target::parse("http://10.0.0.2:8090/x-manifest/senders/abc/manifest").unwrap();
+        assert_eq!(target.endpoint(), "10.0.0.2:8090");
+        assert_eq!(target.path, "/x-manifest/senders/abc/manifest");
+
+        // No path, and no port: both have an answer, and neither is a
+        // failure a device should be blamed for.
+        let bare = Target::parse("http://node.local").unwrap();
+        assert_eq!(bare.endpoint(), "node.local:80");
+        assert_eq!(bare.path, "/");
+
+        let v6 = Target::parse("http://[fe80::1]:7811/x-manifest/x.sdp").unwrap();
+        assert_eq!(v6.host, "fe80::1");
+        assert_eq!(v6.port, 7811);
+    }
+
+    #[test]
+    fn a_url_this_tool_cannot_follow_says_which_part_it_could_not() {
+        for (url, said) in [
+            ("https://10.0.0.2:8090/x-manifest/", "https"),
+            ("10.0.0.2:8090/x-manifest/", "whole address"),
+            ("http://:8090/x-manifest/", "does not name a host"),
+        ] {
+            let error = Target::parse(url).unwrap_err();
+            assert!(
+                error.to_string().contains(said),
+                "{url} was refused as {error}, which does not mention {said:?}"
+            );
+        }
+    }
+
+    /// The default `request_url` is what a *fake* transport gets, and its
+    /// job is to be honest: a recorded device that has never heard of
+    /// another host must say so rather than answer for it by path.
+    #[test]
+    fn the_default_url_request_refuses_a_url_on_someone_elses_host() {
+        struct OnlyUs;
+        impl HttpTransport for OnlyUs {
+            fn endpoint(&self) -> String {
+                "10.0.0.2:8090".into()
+            }
+            fn request(
+                &self,
+                _method: Method,
+                path: &str,
+                _json_body: Option<&str>,
+            ) -> Result<HttpResponse, TransportError> {
+                Ok(HttpResponse {
+                    status: 200,
+                    body: path.to_string(),
+                })
+            }
+        }
+
+        let ours = OnlyUs
+            .request_url(Method::Get, "http://10.0.0.2:8090/x-manifest/a.sdp", None)
+            .unwrap();
+        assert_eq!(ours.body, "/x-manifest/a.sdp");
+
+        let error = OnlyUs
+            .request_url(Method::Get, "http://10.0.0.9:8090/x-manifest/a.sdp", None)
+            .unwrap_err();
+        assert!(error.to_string().contains("10.0.0.9:8090"), "{error}");
+        assert!(error.to_string().contains("10.0.0.2:8090"), "{error}");
+    }
+
+    /// The real transport does not compare spellings, it connects: the
+    /// same machine is `bench-mac.local` to mDNS and `10.0.0.100` to its
+    /// own node, and a controller must not refuse one for the other.
+    #[test]
+    fn the_tcp_transport_follows_a_url_onto_another_endpoint() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut seen = [0u8; 1024];
+            let n = stream.read(&mut seen).unwrap();
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nsdp")
+                .unwrap();
+            String::from_utf8_lossy(&seen[..n]).into_owned()
+        });
+
+        // A transport pointed at a port nothing is listening on, following
+        // a URL to the one that is.
+        let transport = TcpTransport::new("127.0.0.1", 1, Duration::from_secs(5));
+        let response = transport
+            .request_url(
+                Method::Get,
+                &format!("http://127.0.0.1:{port}/x-manifest/a.sdp"),
+                None,
+            )
+            .unwrap();
+        assert_eq!(response.body, "sdp");
+
+        let request = server.join().unwrap();
+        assert!(
+            request.starts_with("GET /x-manifest/a.sdp HTTP/1.1"),
+            "{request}"
+        );
+        assert!(
+            request.contains(&format!("Host: 127.0.0.1:{port}")),
+            "the Host header names where it went, not where it came from: {request}"
+        );
     }
 
     #[test]

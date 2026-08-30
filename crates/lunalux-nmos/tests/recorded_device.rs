@@ -13,6 +13,15 @@ use lunalux_nmos::{
     HttpResponse, HttpTransport, Method, NmosClient, NmosError, StreamSource, TransportError,
 };
 
+/// The three devices this box lists — one per SDI channel. IS-05 is a
+/// property of a *device*, so which device a sender belongs to is what
+/// decides where its routing changes go.
+const DEV_SDI1: &str = "d8fad1d0-e39f-5b8b-9ae9-5bd5436a416b";
+
+/// The connection API this box publishes in every device's `controls` —
+/// v1.0 and v1.1 are both offered and v1.1 is the one that must be picked.
+const CONNECTION_V1_1: &str = "http://10.0.0.2:8090/x-nmos/connection/v1.1";
+
 const SDI1: &str = "709b6c4f-e935-5b71-a323-8f93ceb872c7";
 const SDI2: &str = "3f552504-c2ee-5647-9bbc-07749f2f0336";
 
@@ -49,6 +58,10 @@ impl Recorded {
             "/x-nmos/node/v1.3/senders".into(),
             include_str!("fixtures/bmd-converter/senders.json"),
         );
+        ok(
+            "/x-nmos/node/v1.3/devices".into(),
+            include_str!("fixtures/bmd-converter/devices.json"),
+        );
         for (id, active, sdp) in [
             (
                 SDI1,
@@ -65,10 +78,12 @@ impl Recorded {
                 format!("/x-nmos/connection/v1.1/single/senders/{id}/active"),
                 active,
             );
-            ok(
-                format!("/x-nmos/connection/v1.1/single/senders/{id}/transportfile"),
-                sdp,
-            );
+            // The transport file lives where the sender's `manifest_href`
+            // says it does — `/x-manifest/…`, not the IS-05 location this
+            // client used to build. Only this one is recorded, so a client
+            // that goes back to guessing fails here rather than passing by
+            // luck (M6-02's finding, M6-05's fix).
+            ok(format!("/x-manifest/senders/{id}/manifest"), sdp);
         }
         ok(
             format!("/x-nmos/connection/v1.1/single/senders/{SDI1}/staged"),
@@ -453,7 +468,7 @@ fn an_input_with_nothing_plugged_in_says_so_in_cabling_terms() {
     // The device answers with an SDP that has no video in it when the
     // channel has no signal; that is a "plug something in", not a bug.
     let transport = Recorded::device().with(
-        &format!("/x-nmos/connection/v1.1/single/senders/{SDI2}/transportfile"),
+        &format!("/x-manifest/senders/{SDI2}/manifest"),
         200,
         "v=0\r\no=- 1 1 IN IP4 10.0.0.2\r\ns=SDI 2\r\nt=0 0\r\n",
     );
@@ -598,4 +613,288 @@ fn a_device_that_stays_away_is_still_reported_as_unreachable() {
     });
     let error = device.video_senders().unwrap_err();
     assert!(matches!(error, NmosError::Unreachable { .. }), "{error:?}");
+}
+
+// ---------------------------------------------------------------------------
+// M6-05's two client fixes, pinned against the same recorded device.
+// ---------------------------------------------------------------------------
+
+/// Fix 1 (M6-02's finding). The transport file comes from the address the
+/// **sender published**, not one this client builds. Only the published
+/// address is recorded, so a client that goes back to guessing gets a 404
+/// here rather than passing because the one box we own happens to serve
+/// both.
+#[test]
+fn a_senders_transport_file_is_fetched_from_the_address_it_published() {
+    let transport = Recorded::device();
+    let device = NmosClient::with_transport(&transport);
+    let sender = device.find_video_sender("SDI 1").unwrap();
+    assert_eq!(
+        sender.manifest_href,
+        format!("http://10.0.0.2:8090/x-manifest/senders/{SDI1}/manifest"),
+        "the sender list carries the manifest address the device published"
+    );
+
+    let sdp = device.transport_file(&sender).unwrap();
+    assert!(sdp.contains("239.10.10.1"));
+
+    let asked: Vec<String> = transport
+        .requests()
+        .into_iter()
+        .map(|(_, path, _)| path)
+        .collect();
+    assert!(
+        asked.contains(&format!("/x-manifest/senders/{SDI1}/manifest")),
+        "the published address was never asked: {asked:?}"
+    );
+    assert!(
+        !asked.iter().any(|path| path.ends_with("/transportfile")),
+        "the guessed IS-05 address was asked anyway: {asked:?}"
+    );
+}
+
+/// Fix 1's fallback, and its limit. A sender that publishes no manifest is
+/// still readable — through the connection API the *device* published, so
+/// even the fallback is a discovered address rather than a compiled-in one.
+#[test]
+fn a_sender_that_publishes_no_manifest_falls_back_to_the_connection_api() {
+    let senders = r#"[{
+        "id": "no-manifest",
+        "description": "SDI 1",
+        "label": "SDI 1",
+        "device_id": "d8fad1d0-e39f-5b8b-9ae9-5bd5436a416b"
+    }]"#;
+    let transport = Recorded::device()
+        .with("/x-nmos/node/v1.3/senders", 200, senders)
+        .with(
+            "/x-nmos/connection/v1.1/single/senders/no-manifest/transportfile",
+            200,
+            include_str!("fixtures/bmd-converter/transportfile-sdi1.sdp"),
+        );
+    let device = NmosClient::with_transport(&transport);
+    let sender = device.find_video_sender("SDI 1").unwrap();
+    assert!(sender.manifest_href.is_empty());
+    assert!(device.transport_file(&sender).unwrap().contains("m=video"));
+}
+
+/// Fix 1's honesty clause: a failure says *which* address was asked, so
+/// "the device said the stream is here and it is not" is distinguishable
+/// from "LunaLux had to guess".
+#[test]
+fn a_missing_transport_file_says_which_address_was_asked() {
+    let transport = Recorded::device().with(
+        &format!("/x-manifest/senders/{SDI1}/manifest"),
+        200,
+        "v=0\r\no=- 1 1 IN IP4 10.0.0.2\r\ns=SDI 1\r\nt=0 0\r\n",
+    );
+    let device = NmosClient::with_transport(transport);
+    let sender = device.find_video_sender("SDI 1").unwrap();
+    let error = device.stream_format(&sender).unwrap_err();
+    assert!(
+        error.detail().contains("the address the sender published"),
+        "{}",
+        error.detail()
+    );
+    assert!(
+        error.detail().contains("/x-manifest/"),
+        "{}",
+        error.detail()
+    );
+}
+
+/// Fix 2 (M6-03's finding, note 4). The connection API's location *and*
+/// version come from the device's own `controls` list. This box offers
+/// v1.0 and v1.1; the highest both sides know is the one that must be
+/// used, and it must be read rather than assumed even though the answer
+/// happens to match what M2-08 hardcoded.
+#[test]
+fn the_connection_api_is_read_from_the_devices_controls_not_assumed() {
+    let device = NmosClient::with_transport(Recorded::device());
+    let devices = device.devices().unwrap();
+    assert_eq!(devices.len(), 3, "one device per SDI channel");
+
+    let sdi1 = devices.iter().find(|d| d.id == DEV_SDI1).unwrap();
+    assert_eq!(sdi1.display_name(), "SDI 1");
+    let api = sdi1.connection_api("the bench converter").unwrap();
+    assert_eq!(api.base_url, CONNECTION_V1_1);
+    assert_eq!(api.version.to_string(), "v1.1", "the highest both speak");
+
+    // And the sender/receiver lists carry the device each belongs to, which
+    // is what points a routing change at the right controls list.
+    let sender = device.find_video_sender("SDI 1").unwrap();
+    assert_eq!(sender.device_id, DEV_SDI1);
+    assert_eq!(
+        device.find_video_receiver("SDI 1").unwrap().device_id,
+        DEV_SDI1
+    );
+}
+
+/// Fix 2 again, from the other end: the PATCH goes to the URL the device
+/// published, and the device list is read once however many resources are
+/// touched.
+#[test]
+fn a_patch_goes_to_the_published_connection_api_and_the_device_list_is_read_once() {
+    let transport = Recorded::device();
+    let device = NmosClient::with_transport(&transport);
+    let receiver = device.find_video_receiver("SDI 1").unwrap();
+    let sdp = include_str!("fixtures/bmd-converter/transportfile-sdi1.sdp");
+
+    device
+        .patch_receiver(&receiver, StreamSource::Sdp(sdp), true)
+        .unwrap();
+    device.receiver_active(&receiver).unwrap();
+    device.disconnect_receiver(&receiver).unwrap();
+
+    let asked = transport.requests();
+    let device_reads = asked
+        .iter()
+        .filter(|(_, path, _)| path == "/x-nmos/node/v1.3/devices")
+        .count();
+    assert_eq!(
+        device_reads, 1,
+        "a controller reading a node's resources must not refetch its device list each time"
+    );
+    let patched: Vec<&String> = asked
+        .iter()
+        .filter(|(method, _, _)| *method == Method::Patch)
+        .map(|(_, path, _)| path)
+        .collect();
+    assert!(!patched.is_empty());
+    for path in patched {
+        assert_eq!(
+            path,
+            &format!("/x-nmos/connection/v1.1/single/receivers/{RX_SDI1}/staged")
+        );
+    }
+}
+
+/// Fix 2's refusal, in the exact shape LunaLux's own node has today: it
+/// lists devices, and their `controls` are empty because IS-05 arrives with
+/// M6-04. A controller must say so by name rather than PATCH a guessed URL
+/// and report the 404 that comes back.
+#[test]
+fn a_node_that_lists_no_connection_api_is_refused_by_name() {
+    let transport = Recorded::device().with(
+        "/x-nmos/node/v1.3/devices",
+        200,
+        include_str!("fixtures/lunalux-node/devices.json"),
+    );
+    let device = NmosClient::with_transport(&transport).called("Bench Mac");
+    let receiver = device.find_video_receiver("SDI 1").unwrap();
+    let sdp = include_str!("fixtures/bmd-converter/transportfile-sdi1.sdp");
+
+    let error = device
+        .patch_receiver(&receiver, StreamSource::Sdp(sdp), true)
+        .unwrap_err();
+    let NmosError::NoConnectionApi {
+        node,
+        device: named,
+        offered,
+        needs_authorization,
+    } = &error
+    else {
+        panic!("wrong error: {error:?}");
+    };
+    assert_eq!(node, "Bench Mac", "a failure names the node by its label");
+    assert_eq!(named, "LunaLux");
+    assert_eq!(offered, "nothing at all");
+    assert!(!needs_authorization);
+    assert!(error.to_string().contains("Bench Mac"), "{error}");
+    // The list it did give belongs in the detail, next to the message.
+    assert!(
+        error.detail().contains("nothing at all"),
+        "{}",
+        error.detail()
+    );
+
+    // And nothing was sent: refusing means refusing, not trying anyway.
+    assert!(
+        !transport
+            .requests()
+            .iter()
+            .any(|(method, _, _)| *method == Method::Patch),
+        "a PATCH was sent to a device that never said where to send one"
+    );
+}
+
+/// A device that does connection management but only for a signed-in
+/// controller is a different problem from one that does none, and gets a
+/// different sentence.
+#[test]
+fn a_connection_api_that_wants_a_login_says_that_rather_than_nothing() {
+    let devices = r#"[{
+        "id": "d8fad1d0-e39f-5b8b-9ae9-5bd5436a416b",
+        "label": "SDI 1",
+        "controls": [
+            {"authorization": true, "href": "https://10.0.0.2/x-nmos/connection/v1.1",
+             "type": "urn:x-nmos:control:sr-ctrl/v1.1"}
+        ]
+    }]"#;
+    let device = NmosClient::with_transport(Recorded::device().with(
+        "/x-nmos/node/v1.3/devices",
+        200,
+        devices,
+    ))
+    .called("locked box");
+    let receiver = device.find_video_receiver("SDI 1").unwrap();
+    let error = device.disconnect_receiver(&receiver).unwrap_err();
+    let NmosError::NoConnectionApi {
+        needs_authorization,
+        ..
+    } = &error
+    else {
+        panic!("wrong error: {error:?}");
+    };
+    assert!(needs_authorization);
+    assert!(
+        error.what_to_do().contains("signed-in"),
+        "{}",
+        error.what_to_do()
+    );
+}
+
+/// A device offering only a version this client has never spoken is
+/// refused the same way, rather than being talked to in a dialect neither
+/// side agreed on.
+#[test]
+fn a_connection_api_version_this_client_does_not_speak_is_refused() {
+    let devices = r#"[{
+        "id": "d8fad1d0-e39f-5b8b-9ae9-5bd5436a416b",
+        "label": "SDI 1",
+        "controls": [
+            {"authorization": false, "href": "http://10.0.0.2:8090/x-nmos/connection/v2.0",
+             "type": "urn:x-nmos:control:sr-ctrl/v2.0"}
+        ]
+    }]"#;
+    let device = NmosClient::with_transport(Recorded::device().with(
+        "/x-nmos/node/v1.3/devices",
+        200,
+        devices,
+    ))
+    .called("a newer box");
+    let receiver = device.find_video_receiver("SDI 1").unwrap();
+    let error = device.receiver_active(&receiver).unwrap_err();
+    assert!(
+        matches!(error, NmosError::NoConnectionApi { .. }),
+        "{error:?}"
+    );
+    assert!(
+        error.detail().contains("sr-ctrl/v2.0"),
+        "{}",
+        error.detail()
+    );
+}
+
+/// A node that will not describe its devices cannot be routed, and says
+/// that as a fault in the answer rather than as a missing channel.
+#[test]
+fn a_node_that_lists_no_devices_at_all_is_a_bad_answer_not_a_missing_channel() {
+    let device =
+        NmosClient::with_transport(Recorded::device().with("/x-nmos/node/v1.3/devices", 200, "[]"));
+    let receiver = device.find_video_receiver("SDI 1").unwrap();
+    let error = device.receiver_active(&receiver).unwrap_err();
+    let NmosError::BadResponse { detail, .. } = &error else {
+        panic!("wrong error: {error:?}");
+    };
+    assert!(detail.contains("lists no devices"), "{detail}");
 }

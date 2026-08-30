@@ -103,6 +103,29 @@ pub enum NmosError {
     #[error("{node} serves its NMOS API over {protocol}, which this LunaLux cannot speak")]
     UnsupportedApiProtocol { node: String, protocol: String },
 
+    /// The device answered IS-04 but lists no IS-05 Connection API this
+    /// client can use, so nothing on it can be patched.
+    ///
+    /// Found rather than assumed since M6-05: this client used to build an
+    /// IS-05 URL and hope, which turned "this device does not do
+    /// connection management" into an indistinguishable 404. A device says
+    /// where its connection API is in its `controls` list, and this is
+    /// what a device that says nothing usable there gets.
+    #[error("\"{device}\" on {node} cannot be patched from here")]
+    NoConnectionApi {
+        /// The node's label, as an operator picked it out of the list.
+        node: String,
+        /// The device's label on that node, e.g. `SDI 1`.
+        device: String,
+        /// Every control the device did list, verbatim — the brief's
+        /// "name what it did list", kept exact because the next person to
+        /// read it is comparing it against a spec.
+        offered: String,
+        /// Whether it has a connection API and merely wants a login for
+        /// it. A different problem, and a different thing to do about it.
+        needs_authorization: bool,
+    },
+
     /// The sender exists but the device will not describe its stream —
     /// with this hardware that means nothing is plugged into that input.
     #[error("\"{name}\" is not describing a video stream")]
@@ -191,6 +214,25 @@ impl NmosError {
                  starting up."
                     .to_string()
             }
+            NmosError::NoConnectionApi {
+                device,
+                needs_authorization,
+                ..
+            } => {
+                if *needs_authorization {
+                    format!(
+                        "{device} will only take routing changes from a signed-in controller, \
+                         which this LunaLux cannot be yet — route it from the device's own web \
+                         page."
+                    )
+                } else {
+                    format!(
+                        "{device} does not say where to send routing changes, so LunaLux will \
+                         not guess at one. Check that connection management is switched on for \
+                         it, or route it from the device's own web page."
+                    )
+                }
+            }
             NmosError::NoTransportFile { name, .. } => format!(
                 "Plug a video source into the {name} input and switch it on — the device \
                  only describes a stream once it has a signal to send."
@@ -230,6 +272,11 @@ impl NmosError {
                 format!("device offers: [{}]", available.join(", "))
             }
             NmosError::NoVideoReceivers => String::new(),
+            // The brief's "name what it did list", kept verbatim and kept
+            // here: the next person to read it is holding a spec, and this
+            // is where this crate puts text written for them rather than
+            // for the operator.
+            NmosError::NoConnectionApi { offered, .. } => format!("device lists: [{offered}]"),
             NmosError::NoTransportFile { detail, .. }
             | NmosError::BadTransportFile { detail, .. } => detail.clone(),
             NmosError::NoSharedApiVersion {
@@ -302,6 +349,18 @@ mod tests {
             NmosError::BadTransportFile {
                 name: "SDI 2".into(),
                 detail: "line 4".into(),
+            },
+            NmosError::NoConnectionApi {
+                node: "Bench Mac".into(),
+                device: "SDI 1".into(),
+                offered: "urn:x-nmos:control:manifest-base/v1.0".into(),
+                needs_authorization: false,
+            },
+            NmosError::NoConnectionApi {
+                node: "Bench Mac".into(),
+                device: "SDI 1".into(),
+                offered: "urn:x-nmos:control:sr-ctrl/v1.1".into(),
+                needs_authorization: true,
             },
         ];
         for error in errors {
