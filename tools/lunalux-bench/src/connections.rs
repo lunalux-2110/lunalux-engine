@@ -274,12 +274,14 @@ impl Connections {
     /// routed from it. Every step confirmed the same way a patch is.
     pub fn unpatch(&self, node_key: &str, receiver_id: &str) -> Result<String, String> {
         let (node, client) = self.node(node_key)?;
-        // Taken before the receiver is switched off: afterwards the box no
-        // longer says what it was listening to, and the routing view is
-        // about to be rebuilt without it.
-        let route = self.forget(node_key, receiver_id);
+        // Read before the receiver is switched off, and only *forgotten*
+        // once it has been: afterwards the box no longer says what it was
+        // listening to, but an unpatch that failed has changed nothing and
+        // must leave the operator able to try again.
+        let route = self.route_to(node_key, receiver_id);
         let mut message = unpatch_on((&node, &client), receiver_id)?;
         if let Some(route) = route {
+            self.forget(node_key, receiver_id);
             message.push(' ');
             message.push_str(&self.settle_sender(&route));
         }
@@ -356,13 +358,19 @@ impl Connections {
         routes.push(route);
     }
 
-    /// Takes back what this controller recorded about a receiver.
-    fn forget(&self, node_key: &str, receiver_id: &str) -> Option<Route> {
-        let mut routes = self.routes();
-        let index = routes
+    /// What this controller recorded about a receiver, if it made the
+    /// route that filled it.
+    fn route_to(&self, node_key: &str, receiver_id: &str) -> Option<Route> {
+        self.routes()
             .iter()
-            .position(|held| held.to_node == node_key && held.receiver_id == receiver_id)?;
-        Some(routes.remove(index))
+            .find(|held| held.to_node == node_key && held.receiver_id == receiver_id)
+            .cloned()
+    }
+
+    /// Takes that record back.
+    fn forget(&self, node_key: &str, receiver_id: &str) {
+        self.routes()
+            .retain(|held| held.to_node != node_key || held.receiver_id != receiver_id);
     }
 
     fn routes(&self) -> std::sync::MutexGuard<'_, Vec<Route>> {

@@ -732,14 +732,23 @@ impl App {
         for change in self.node().due_sender_activations() {
             self.apply_sender_change(&change);
         }
+        // Only ever corrected *downwards*. Saying "it is sending" belongs
+        // to the thing that started it (`crate::demo` says so the moment
+        // the stream has a transport file), and a poll that also said it
+        // could undo an activation recorded a moment ago whose generator
+        // has not been spawned yet. What a poll is for is the opposite
+        // case: a generator that died leaves the node claiming to send
+        // something that is not on the wire.
         let sending = self
             .demo
             .lock()
             .unwrap()
             .as_ref()
             .is_some_and(|demo| !demo.is_finished());
-        self.node()
-            .sender_transmitting(crate::pattern_sender::KEY, sending);
+        if !sending {
+            self.node()
+                .sender_transmitting(crate::pattern_sender::KEY, false);
+        }
         let watching: Vec<String> = self
             .watch_states()
             .iter()
