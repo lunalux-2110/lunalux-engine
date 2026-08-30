@@ -779,6 +779,10 @@ impl<T: HttpTransport> NmosClient<T> {
                 .and_then(Value::as_bool)
                 .unwrap_or(false),
             destination: first_destination(&value),
+            receiver_id: value
+                .get("receiver_id")
+                .and_then(Value::as_str)
+                .map(str::to_string),
         })
     }
 

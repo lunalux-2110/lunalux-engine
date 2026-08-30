@@ -15,7 +15,7 @@
 //! generate a stream of false alarms for everything on the network watching
 //! it.
 
-use crate::connection::{self, ConnectionState};
+use crate::connection::{self, ConnectionState, SenderConnectionState, SenderWire};
 use crate::error::NodeError;
 use crate::identity::Identity;
 use crate::resource::{
@@ -27,6 +27,12 @@ use crate::uuid::Uuid;
 use crate::version::{Counters, ResourceVersion, VersionClock};
 
 /// One registered sender and everything IS-04 needs to describe it.
+///
+/// A **controllable** sender carries the two IS-05 documents a receiver
+/// does as well: what a controller has asked of it, and what it is doing.
+/// One that is not controllable never has them read, because it is not
+/// listed under the connection API at all — see
+/// [`SenderRegistration::controllable`].
 #[derive(Debug, Clone)]
 pub(crate) struct RegisteredSender {
     pub(crate) key: String,
@@ -35,6 +41,17 @@ pub(crate) struct RegisteredSender {
     pub(crate) source: SourceResource,
     /// The transport file, served at the sender's `manifest_href`.
     pub(crate) sdp: String,
+    pub(crate) controllable: bool,
+    pub(crate) staged: SenderConnectionState,
+    pub(crate) active: SenderConnectionState,
+}
+
+impl RegisteredSender {
+    /// What this sender's own transport file says it puts on the wire —
+    /// the answer to every `"auto"` a controller stages.
+    pub(crate) fn wire(&self) -> SenderWire {
+        connection::sender_wire(&self.sdp)
+    }
 }
 
 /// One registered receiver: the IS-04 resource, and the two IS-05
@@ -191,7 +208,12 @@ impl NodeRegistry {
                 || current.sender.core.description != registration.description
                 || current.sender.interface_bindings != registration.interface_bindings
                 || current.sender.manifest_href != manifest_href
-                || !current.sender.active
+                || current.controllable != registration.controllable
+                // A sender that exists only while it sends is active by
+                // construction, so finding it inactive means it is being
+                // brought back. A standing one is inactive most of the
+                // time and that is not a change.
+                || (!registration.controllable && !current.sender.active)
                 || current.sdp != registration.sdp;
         }
 
@@ -224,6 +246,24 @@ impl NodeRegistry {
             device_id,
             format,
         };
+        // A controllable sender's connection state survives
+        // re-registration: the host updates the transport file when the
+        // stream it is generating actually starts, and that must not undo
+        // the activation that asked for it.
+        let wire = connection::sender_wire(&registration.sdp);
+        let (staged, active) = match existing {
+            // Where it sends follows the transport file it now has; what a
+            // controller asked of it does not change because a stream
+            // started.
+            Some(index) => (
+                self.senders[index].staged.clone(),
+                connection::retarget_sender(&self.senders[index].active, &wire),
+            ),
+            None => (
+                SenderConnectionState::default(),
+                connection::sender_idle(&wire),
+            ),
+        };
         let sender = SenderResource {
             core: core(
                 sender_id,
@@ -236,7 +276,16 @@ impl NodeRegistry {
             device_id,
             manifest_href,
             interface_bindings: registration.interface_bindings.clone(),
-            active: true,
+            // A sender that is not controllable is registered because it is
+            // already on the wire, so it is active by construction. A
+            // standing one is active only while it is actually sending, and
+            // that is what its own IS-05 document says.
+            active: if registration.controllable {
+                active.master_enable
+            } else {
+                true
+            },
+            subscription_receiver_id: active.receiver_id,
         };
         let entry = RegisteredSender {
             key: key.to_string(),
@@ -244,6 +293,9 @@ impl NodeRegistry {
             flow,
             source,
             sdp: registration.sdp.clone(),
+            controllable: registration.controllable,
+            staged,
+            active,
         };
 
         match existing {
@@ -456,6 +508,80 @@ impl NodeRegistry {
         true
     }
 
+    /// The **controllable** sender with this IS-04 id, if there is one.
+    ///
+    /// Deliberately not "any sender with this id": a sender that answers no
+    /// connection management must be absent from the connection API rather
+    /// than present and refusing, or a controller cannot tell "not mine to
+    /// start" from "not there".
+    pub(crate) fn sender_index(&self, id: &str) -> Option<usize> {
+        self.senders
+            .iter()
+            .position(|s| s.controllable && s.sender.core.id.to_string() == id)
+    }
+
+    /// Every sender a controller may start and stop, in list order.
+    pub(crate) fn controllable_senders(&self) -> impl Iterator<Item = &RegisteredSender> {
+        self.senders.iter().filter(|sender| sender.controllable)
+    }
+
+    /// Replaces a sender's staged document.
+    pub(crate) fn stage_sender(&mut self, index: usize, staged: SenderConnectionState) {
+        self.senders[index].staged = staged;
+    }
+
+    /// Commits a sender's staged document onto its active one.
+    ///
+    /// The IS-04 sender follows, because `subscription.active` is where a
+    /// controller reading only the Node API sees whether this sender is on
+    /// — the mirror of what [`NodeRegistry::activate`] does for a receiver.
+    pub(crate) fn activate_sender(
+        &mut self,
+        index: usize,
+        at: ResourceVersion,
+    ) -> SenderConnectionState {
+        let wire = self.senders[index].wire();
+        let staged = self.senders[index].staged.clone();
+        let active = connection::activate_sender(&staged, &wire, at);
+        let entry = &mut self.senders[index];
+        entry.active = active.clone();
+        entry.staged = connection::clear_sender_activation(&staged);
+        entry.sender.active = active.master_enable;
+        entry.sender.subscription_receiver_id = active.receiver_id;
+        entry.sender.core.version = self.clock.stamp();
+        self.counters.sender = self.counters.sender.wrapping_add(1);
+        active
+    }
+
+    /// Records that a controllable sender started or stopped without a
+    /// controller having asked — the operator pressed Start on the panel,
+    /// or the process generating the pictures died.
+    ///
+    /// The counterpart of [`NodeRegistry::deactivate`], and the reason a
+    /// standing sender can be driven from both doors without the two
+    /// disagreeing. `false` if there is no such sender or it already said
+    /// this, so a host may call it whenever it notices.
+    pub(crate) fn set_sender_transmitting(&mut self, key: &str, on: bool) -> bool {
+        let key = key.trim();
+        let Some(index) = self
+            .senders
+            .iter()
+            .position(|s| s.key == key && s.controllable)
+        else {
+            return false;
+        };
+        if self.senders[index].active.master_enable == on {
+            return false;
+        }
+        let entry = &mut self.senders[index];
+        entry.active.master_enable = on;
+        entry.staged.master_enable = on;
+        entry.sender.active = on;
+        entry.sender.core.version = self.clock.stamp();
+        self.counters.sender = self.counters.sender.wrapping_add(1);
+        true
+    }
+
     /// The transport file for a sender id, as served at its
     /// `manifest_href`.
     pub(crate) fn transport_file(&self, sender_id: &str) -> Option<&str> {
@@ -516,7 +642,46 @@ mod tests {
             description: "100% colour bars, 1920x1080@60".into(),
             sdp: SDP.to_string(),
             interface_bindings: vec!["en7".into()],
+            controllable: false,
         }
+    }
+
+    /// The panel's Start button and a generator that dies both change what
+    /// is on the wire without any controller having asked. A node that did
+    /// not follow them would tell a controller a sender is sending when
+    /// nothing is.
+    #[test]
+    fn a_standing_sender_follows_the_wire_when_nobody_asked_over_is05() {
+        let mut registry = registry();
+        registry
+            .register_sender(&SenderRegistration {
+                controllable: true,
+                ..registration()
+            })
+            .unwrap();
+        assert!(!registry.senders[0].sender.active);
+
+        assert!(registry.set_sender_transmitting("demo", true));
+        assert!(registry.senders[0].sender.active);
+        assert!(registry.senders[0].active.master_enable);
+        assert!(
+            !registry.set_sender_transmitting("demo", true),
+            "saying the same thing twice is not a change"
+        );
+
+        assert!(registry.set_sender_transmitting("demo", false));
+        assert!(!registry.senders[0].sender.active);
+    }
+
+    /// A sender no controller may start is not one this drives either: it
+    /// exists only while it is already sending, so it is active by
+    /// construction and there is nothing to switch.
+    #[test]
+    fn a_sender_that_exists_only_while_it_sends_is_not_switched_this_way() {
+        let mut registry = registry();
+        registry.register_sender(&registration()).unwrap();
+        assert!(!registry.set_sender_transmitting("demo", false));
+        assert!(registry.senders[0].sender.active);
     }
 
     #[test]
