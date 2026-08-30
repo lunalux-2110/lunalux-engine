@@ -23,9 +23,11 @@ mod tests {
             // R-01: the operator changes what this machine is from here,
             // not from a text editor.
             "Settings",
-            // M4-11: the sender half of the demo loop, not just the
-            // receiver-patching panel that already existed.
-            "Demo mode",
+            // M4-11: the sender half of the loop, not just the
+            // receiver-patching panel that already existed. Renamed from
+            // "Demo mode" by the owner at M6-07 — "Demo" was a working
+            // name that stuck, and the panel sends test patterns.
+            "Test Pattern Sender",
             // M6-05: the controller.
             "Connections",
         ] {
@@ -33,7 +35,7 @@ mod tests {
         }
         // The button Stage C names, by its label.
         assert!(PAGE.contains("Copy for analysis"));
-        // The Demo panel's controls, by the ids its script drives — a demo
+        // The panel's controls, by the ids its script drives — a sender
         // that cannot be started or stopped from the page is not this
         // brief's acceptance criterion.
         for control in [
@@ -182,7 +184,8 @@ mod tests {
     }
 
     /// R-20: every sender this page starts shows the SDP it generated,
-    /// copyable, with a way to keep it — the Demo panel and the loopback
+    /// copyable, with a way to keep it — the Test Pattern Sender panel and
+    /// the loopback
     /// check both, and a refreshable interface list next to the picker.
     #[test]
     fn a_sender_run_hands_the_operator_its_sdp_and_the_nic_list_refreshes() {

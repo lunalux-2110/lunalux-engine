@@ -1277,7 +1277,7 @@ impl App {
     pub fn start_demo(&self, request: DemoRequest) -> Result<(), String> {
         let mut current = self.demo.lock().unwrap();
         if current.as_ref().is_some_and(|demo| !demo.is_finished()) {
-            return Err("A demo is already sending — stop it first.".to_string());
+            return Err("The test pattern is already sending — stop it first.".to_string());
         }
         let (device, interface, results, send_groups, interface_bindings) = {
             let settings = self.settings.lock().unwrap();
@@ -1366,8 +1366,8 @@ impl App {
             .is_some_and(|demo| !demo.is_finished())
         {
             return Err(
-                "A demo is sending — stop it before changing settings, or it would keep sending \
-                 to a group or device this machine no longer agrees with."
+                "The test pattern is sending — stop it before changing settings, or it would \
+                 keep sending to a group or device this machine no longer agrees with."
                     .to_string(),
             );
         }

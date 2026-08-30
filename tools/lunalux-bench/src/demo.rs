@@ -128,7 +128,7 @@ impl PatternRequest {
     }
 }
 
-/// What the Demo panel asked for.
+/// What the Test Pattern Sender panel asked for.
 #[derive(Debug, Clone)]
 pub struct DemoRequest {
     pub pattern: PatternRequest,

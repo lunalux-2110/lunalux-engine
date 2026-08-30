@@ -67,7 +67,7 @@ const DEFAULT_RATE: u32 = 60;
 
 /// What a controller's `master_enable: true` starts.
 ///
-/// The Demo panel's path minus the box-patch (M6-07): an empty `channel`
+/// The Test Pattern Sender panel's path minus the box-patch (M6-07): an empty `channel`
 /// means no third-party receiver is patched, which is right — the
 /// controller has already decided where this stream is going, and patching
 /// a box behind its back would be this machine routing on its own account.
