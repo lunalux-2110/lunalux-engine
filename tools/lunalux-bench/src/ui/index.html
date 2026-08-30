@@ -954,9 +954,19 @@ function renderRun(run) {
     verdict.appendChild(verdictNode(run.verdict, run.highlights));
   }
 
-  const log = $('run-log');
+  renderLog($('run-log'), run.log);
+}
+
+// Rebuilding a log node on every poll tick destroys the operator's text
+// selection within a second — which reads as "this text is impossible to
+// copy" (it was, 2026-08-30). Rebuild only when the content actually
+// changed, and only autoscroll then too.
+function renderLog(log, lines) {
+  const text = (lines || []).join('\n');
+  if (log.dataset.rendered === text) return;
+  log.dataset.rendered = text;
   log.innerHTML = '';
-  for (const line of run.log || []) {
+  for (const line of lines || []) {
     const div = document.createElement('div');
     div.textContent = line;
     log.appendChild(div);
@@ -1389,14 +1399,7 @@ function renderDemo(data) {
     table.classList.add('hidden');
   }
 
-  const log = $('demo-log');
-  log.innerHTML = '';
-  for (const line of DEMO.log || []) {
-    const div = document.createElement('div');
-    div.textContent = line;
-    log.appendChild(div);
-  }
-  log.scrollTop = log.scrollHeight;
+  renderLog($('demo-log'), DEMO.log);
 }
 
 async function refreshDemo() { renderDemo(await getJSON('/api/demo')); }

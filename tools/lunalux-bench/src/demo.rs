@@ -386,29 +386,42 @@ fn run(context: &DemoContext, request: &DemoRequest, handle: &Arc<DemoHandle>) {
     // the sender because the patch failed takes down the exact stream the
     // operator is about to hand the SDP for. The sender only dies for
     // sender reasons; a patch that cannot happen is reported and skipped.
-    let patched = context
-        .device
-        .find_video_receiver(&request.channel)
-        .and_then(|receiver| {
-            context
-                .device
-                .patch_receiver(&receiver, StreamSource::Sdp(&sdp_text), true)
-                .map(|()| receiver)
-        });
-    let resolved = match patched {
-        Ok(receiver) => {
-            std::thread::sleep(Duration::from_millis(400));
-            let resolved = confirm_patch(&context.device, &request.channel, &receiver);
-            handle.log(resolved.clone());
-            Some(resolved)
-        }
-        Err(e) => {
-            handle.log(format!(
-                "The box was not patched — {e}. {} Still sending; use the SDP above to \
-                 point a receiver here yourself.",
-                e.what_to_do()
-            ));
-            None
+    // With no control address configured there is nothing to even try —
+    // attempting it produced "cannot reach the video device at :8090", an
+    // empty address rendering as a bare port, which sends an operator
+    // looking for a network fault that does not exist (2026-08-30).
+    let resolved = if !crate::status::names_a_device(&context.device.endpoint()) {
+        handle.log(
+            "No device control address is set, so no box was patched. Still sending — \
+             use the SDP above to point a receiver here yourself."
+                .to_string(),
+        );
+        None
+    } else {
+        let patched = context
+            .device
+            .find_video_receiver(&request.channel)
+            .and_then(|receiver| {
+                context
+                    .device
+                    .patch_receiver(&receiver, StreamSource::Sdp(&sdp_text), true)
+                    .map(|()| receiver)
+            });
+        match patched {
+            Ok(receiver) => {
+                std::thread::sleep(Duration::from_millis(400));
+                let resolved = confirm_patch(&context.device, &request.channel, &receiver);
+                handle.log(resolved.clone());
+                Some(resolved)
+            }
+            Err(e) => {
+                handle.log(format!(
+                    "The box was not patched — {e}. {} Still sending; use the SDP above to \
+                     point a receiver here yourself.",
+                    e.what_to_do()
+                ));
+                None
+            }
         }
     };
     handle.update(|s| {

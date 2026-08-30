@@ -297,7 +297,7 @@ pub fn poll<T: HttpTransport>(
 /// An unconfigured install has no device address, so its client's endpoint
 /// renders as `:8090` — a port and nothing else. Checking the host half is
 /// how the panel tells "not set up yet" from "set up, and broken".
-fn names_a_device(endpoint: &str) -> bool {
+pub(crate) fn names_a_device(endpoint: &str) -> bool {
     !endpoint
         .rsplit_once(':')
         .map(|(host, _)| host)
