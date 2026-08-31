@@ -225,6 +225,15 @@ struct Cli {
     #[arg(long, value_name = "SECONDS", num_args = 0..=1, default_missing_value = "0.25")]
     resize_stress: Option<f64>,
 
+    /// Close the window this many seconds in, as if its close button had
+    /// been clicked (V-02). Not `--duration`: that is the render thread
+    /// deciding the run is over, and this is the window thread deciding
+    /// mid-pass, which is the path that used to hang. It exists so
+    /// `tests/shutdown.rs` can drive that path without an accessibility
+    /// API to click a real button with; there is no reason to type it.
+    #[arg(long, value_name = "SECONDS", hide = true)]
+    close_as_if_clicked: Option<f64>,
+
     /// How long to let the run settle before `--snapshot` fires. The
     /// default is enough for a picture and the once-a-second rate meters;
     /// the rate estimator needs twenty seconds or so before it calls
@@ -314,6 +323,9 @@ fn run(cli: Cli) -> Result<(), String> {
             resize_stress: cli
                 .resize_stress
                 .map(|secs| std::time::Duration::from_secs_f64(secs.max(0.05))),
+            close_as_if_clicked: cli
+                .close_as_if_clicked
+                .map(|secs| std::time::Duration::from_secs_f64(secs.max(0.0))),
         },
     )?;
     let several = report.streams.len() > 1;

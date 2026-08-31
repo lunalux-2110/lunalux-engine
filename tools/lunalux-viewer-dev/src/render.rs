@@ -17,21 +17,33 @@
 //!   winit events                       ┌──▶ drain messages
 //!   egui input + layout ──ToRender────▶│    pacer tick ─▶ upload ─▶ unpack
 //!   (never blocks)                     │    blit + overlay
-//!        ▲                             │    present  (blocks on vsync)
+//!        ▲                             │    pre_present_notify
+//!        │                             │      (waits on the window thread)
+//!        │                             │    present  (blocks on vsync)
 //!        └────FromRender::WantOverlay───┤    publish what the overlay shows
 //!                                       └──▶ loop
 //! ```
 //!
-//! Three properties this arrangement has to keep, and how:
+//! Four properties this arrangement has to keep, and how:
 //!
-//! - **The window thread never waits for the GPU.** It sends and returns.
-//!   The channel is unbounded, so a send cannot block even if the render
-//!   thread is mid-present.
-//! - **The render thread never waits for the window thread.** It asks for
-//!   an overlay and renders with whatever it last received; a window
-//!   thread that is busy (macOS runs its own nested loop while a window is
-//!   being dragged or live-resized) costs a repeated overlay, not a
-//!   stalled picture.
+//! - **The window thread never waits for the render thread.** It sends and
+//!   returns. The channel is unbounded, so a send cannot block even if the
+//!   render thread is mid-present, and stopping is a handshake rather than
+//!   a join — see [`RenderThread`], which is where V-02 is written down.
+//! - **The render thread never waits for the window thread *for work*.**
+//!   It asks for an overlay and renders with whatever it last received; a
+//!   window thread that is busy (macOS runs its own nested loop while a
+//!   window is being dragged or live-resized) costs a repeated overlay,
+//!   not a stalled picture.
+//!
+//!   It does, however, wait on the window thread *for AppKit*, and that is
+//!   not something this module gets to choose. Every pass calls
+//!   [`Window::pre_present_notify`](winit::window::Window::pre_present_notify),
+//!   which winit implements as a synchronous dispatch to the main thread
+//!   because the window delegate lives there. So the window thread being
+//!   *busy* is fine and the window thread being *stopped* is fatal, which
+//!   is the whole of V-02 and the reason the property above is stated the
+//!   way it is.
 //! - **egui's texture deltas are applied exactly once.** Each delta is
 //!   applied the moment it is drained, before anything can decide to skip
 //!   a paint — the font atlas arrives in the first one and is never sent
@@ -47,7 +59,6 @@
 use std::path::Path;
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::sync::{Arc, Mutex};
-use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use winit::window::Window;
@@ -97,8 +108,15 @@ pub enum ToRender {
 pub enum FromRender {
     /// A pass is starting: the overlay it draws should be the current one.
     WantOverlay,
-    /// The render thread has stopped on its own — the run's deadline
-    /// passed, every source ended, or setup failed.
+    /// The render thread has stopped and let go of everything it borrowed
+    /// — the device, the surface, the window, the sessions — and its
+    /// counters are waiting on the channel. Sent once, as the last thing
+    /// this thread does, whatever ended the run: the deadline passed,
+    /// every source ended, setup failed, or the window thread asked.
+    ///
+    /// This is the window thread's cue that it is now safe to stop
+    /// pumping its run loop and tear down. Before it, the window thread
+    /// must keep pumping — see [`RenderThread::request_stop`].
     Stopped,
 }
 
@@ -132,8 +150,11 @@ pub struct RenderSetup {
     pub surface_config: wgpu::SurfaceConfiguration,
     pub sources: Arc<RunningSources>,
     /// One per stream, in the order the streams were given. Handed over
-    /// and handed back at [`RenderThread::stop`]: these counters are the
-    /// run's report, so they outlive the thread that keeps them.
+    /// here and handed back down a channel just before
+    /// [`FromRender::Stopped`]: these counters are the run's report, so
+    /// they outlive the thread that keeps them — and they come back by
+    /// message rather than as a join value, because the window thread is
+    /// not allowed to wait on this thread to collect them.
     pub views: Vec<StreamView>,
     pub snapshot: Option<Snapshot>,
     /// When to stop on our own, for a scripted run.
@@ -145,23 +166,49 @@ pub struct RenderSetup {
     pub notify: Box<dyn Fn(FromRender) -> bool + Send>,
 }
 
-/// A running render thread, and the channel to it.
+/// A running render thread, and the channels to and from it.
+///
+/// Nothing here ever blocks, and that is the whole point. V-02: the window
+/// thread used to stop this thread by sending `Stop` and joining it, and
+/// on macOS that is a two-way deadlock rather than a wait. Winit's
+/// [`Window::pre_present_notify`](winit::window::Window::pre_present_notify)
+/// — which every pass calls, because it is what tells AppKit a frame is
+/// about to go up — reaches the window delegate with a *synchronous
+/// dispatch to the main thread*. So a render thread mid-pass is waiting on
+/// the main thread at the same moment a joining main thread is waiting on
+/// it. A sample of the hung process showed exactly that: the main thread
+/// in `_pthread_join`, the render thread in `__DISPATCH_WAIT_FOR_QUEUE__`
+/// under `pre_present_notify`. The user saw a beachball.
+///
+/// The rule that falls out of it: **the window thread must keep pumping
+/// its run loop until this thread says it has stopped.** So stopping is a
+/// handshake, not a join — [`request_stop`](Self::request_stop), then back
+/// to the run loop, then [`FromRender::Stopped`], then
+/// [`counters`](Self::counters).
 pub struct RenderThread {
     to_render: Sender<ToRender>,
-    thread: Option<JoinHandle<Vec<StreamView>>>,
+    /// Where the render thread posts the counters back, immediately before
+    /// [`FromRender::Stopped`]. One message, then the sender is dropped.
+    counters: Receiver<Vec<StreamView>>,
 }
 
 impl RenderThread {
-    /// Start rendering. The thread runs until [`stop`](Self::stop) or
-    /// until it decides the run is over, in which case it says so with
-    /// [`FromRender::Stopped`].
-    pub fn spawn(setup: RenderSetup) -> Self {
+    /// Start rendering. The thread runs until
+    /// [`request_stop`](Self::request_stop) or until it decides the run is
+    /// over; either way it ends by saying [`FromRender::Stopped`].
+    pub fn spawn(setup: RenderSetup) -> Result<Self, String> {
         let (to_render, messages) = mpsc::channel();
-        let thread = std::thread::Builder::new()
+        let (counters_out, counters) = mpsc::channel();
+        // The handle is deliberately dropped: nothing ever joins this
+        // thread, and a handle kept around is an invitation to.
+        std::thread::Builder::new()
             .name("viewer-render".into())
-            .spawn(move || render_thread(setup, messages))
-            .ok();
-        Self { to_render, thread }
+            .spawn(move || render_thread(setup, messages, &counters_out))
+            .map_err(|e| format!("starting the render thread: {e}"))?;
+        Ok(Self {
+            to_render,
+            counters,
+        })
     }
 
     /// Tell the render thread something. Silently does nothing once the
@@ -171,27 +218,41 @@ impl RenderThread {
         let _ = self.to_render.send(message);
     }
 
-    /// Stop rendering and take back the per-stream counters.
+    /// Ask the render thread to finish the pass in flight and stop, and
+    /// return immediately.
     ///
-    /// Waits for the pass in flight, which is bounded by one present.
-    pub fn stop(mut self) -> Vec<StreamView> {
+    /// The caller must go back to servicing its run loop after this: the
+    /// pass in flight may be waiting on the main thread to complete (see
+    /// the type's own docs), so a caller that stopped pumping here would
+    /// be waiting for a thread that is waiting for it. The stop arrives as
+    /// [`FromRender::Stopped`].
+    pub fn request_stop(&self) {
         self.send(ToRender::Stop);
-        match self.thread.take().map(JoinHandle::join) {
-            Some(Ok(views)) => views,
-            // A panicked render thread has already printed its own
-            // message; what matters here is that shutdown continues, so
-            // the sessions are still stopped in order.
-            Some(Err(_)) => {
-                eprintln!("viewer-dev: the render thread panicked; its counters are lost");
-                Vec::new()
-            }
-            None => Vec::new(),
-        }
+    }
+
+    /// Take back the per-stream counters, if the render thread has handed
+    /// them over yet. Never blocks.
+    ///
+    /// `None` means the render thread has not reached the end of its run —
+    /// so this is only ever the whole run's report when it is called after
+    /// [`FromRender::Stopped`]. Callers that ask earlier are choosing to
+    /// abandon the counters, which is a choice only the person closing the
+    /// window gets to make for them.
+    pub fn counters(&self) -> Option<Vec<StreamView>> {
+        self.counters.try_recv().ok()
     }
 }
 
-/// The render thread's whole life: set up, loop, hand the counters back.
-fn render_thread(setup: RenderSetup, messages: Receiver<ToRender>) -> Vec<StreamView> {
+/// The render thread's whole life: set up, loop, hand the counters back,
+/// let go of everything, and only then say it has stopped.
+///
+/// That order is the contract [`FromRender::Stopped`] describes, and every
+/// exit from this function goes through [`stopped`] to keep it.
+fn render_thread(
+    setup: RenderSetup,
+    messages: Receiver<ToRender>,
+    counters: &Sender<Vec<StreamView>>,
+) {
     let RenderSetup {
         window,
         gpu,
@@ -209,8 +270,7 @@ fn render_thread(setup: RenderSetup, messages: Receiver<ToRender>) -> Vec<Stream
         Ok(state) => state,
         Err(error) => {
             eprintln!("viewer-dev: {error}");
-            notify(FromRender::Stopped);
-            return views;
+            return stopped(counters, &notify, views, (), sources);
         }
     };
 
@@ -241,7 +301,6 @@ fn render_thread(setup: RenderSetup, messages: Receiver<ToRender>) -> Vec<Stream
             && views.iter().any(|view| view.stats.frames_shown() > 0);
         let time_up = deadline.is_some_and(|at| Instant::now() >= at);
         if sources_ended || time_up {
-            notify(FromRender::Stopped);
             break;
         }
 
@@ -259,7 +318,40 @@ fn render_thread(setup: RenderSetup, messages: Receiver<ToRender>) -> Vec<Stream
     // going away with the thread: `Textures` makes that safe wherever it
     // happens, and doing it in one place says so out loud.
     drain_remaining(&messages);
-    views
+    stopped(counters, &notify, views, state, sources)
+}
+
+/// The one way this thread ends: hand the counters back, let go of
+/// everything borrowed from the window thread, and only then say so.
+///
+/// The order matters, and it is the whole of V-02's fix on this side:
+///
+/// - **Counters first.** They travel by channel rather than as a join
+///   value precisely so that the window thread can collect them the
+///   instant it hears, without waiting on this thread for anything.
+/// - **Then let go.** `state` holds the GPU device, the surface and a
+///   reference to the window; `sources` holds the sessions. Releasing them
+///   here means it happens while the window thread is still pumping its
+///   run loop and can service whatever AppKit wants done on the main
+///   thread on the way — a `wgpu` surface and a `winit` window both being
+///   things that may ask.
+/// - **Then say `Stopped`.** After it, the window thread is entitled to
+///   stop pumping, drop its own window and end the process, so nothing
+///   this thread still needs may be outstanding when it is sent.
+fn stopped<S>(
+    counters: &Sender<Vec<StreamView>>,
+    notify: &impl Fn(FromRender) -> bool,
+    views: Vec<StreamView>,
+    state: S,
+    sources: Arc<RunningSources>,
+) {
+    // A window thread that has already given up on us (it timed out
+    // waiting, or the loop is gone) leaves nobody to receive these; the
+    // counters are then simply lost, which is what the timeout chose.
+    let _ = counters.send(views);
+    drop(state);
+    drop(sources);
+    notify(FromRender::Stopped);
 }
 
 /// Read off everything the channel still holds, so nothing is dropped by
