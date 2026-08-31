@@ -337,6 +337,16 @@ struct Remembered {
     /// probe still has somewhere to go when the name is gone.
     host: String,
     address: Option<String>,
+    /// The API root to ask when looking at this node — its own versioned
+    /// one where it said which version it speaks.
+    ///
+    /// The unversioned base is what you ask a node you know nothing about,
+    /// and a node we have talked to is not one of those. Every peek at the
+    /// bench converter since M2-08 has gone through a versioned path, so
+    /// that is the path with hardware behind it; asking the base and
+    /// getting a 404 from a device that simply does not serve it would
+    /// report a sick node as "something else took the port".
+    api_root: String,
     /// When the address was last looked up. A lookup that fails can block
     /// for seconds, and this is the thread the rest of the list is read
     /// on, so a name that would not resolve is retried on the slow timer
@@ -366,6 +376,7 @@ impl Remembered {
         Remembered {
             host: node.host_name().to_string(),
             address: resolve(node.host_name(), node.port),
+            api_root: api_root(node),
             last_resolve: now,
             port: node.port,
             was: "seen on this network".to_string(),
@@ -403,6 +414,7 @@ impl Remembered {
                 self.was = peek.note.clone();
             }
         }
+        self.api_root = api_root(node);
         self.last_seen = now;
         self.gone = None;
     }
@@ -514,11 +526,19 @@ fn record_look(gone: &mut Gone, condition: NodeCondition, now: Instant) {
 /// Goes and asks one node that has stopped advertising itself what it has
 /// to say for itself. One request, no retries — see `lunalux_nmos::health`.
 fn look_at(entry: &Remembered) -> NodeCondition {
-    health::look(&TcpTransport::new(
-        entry.probe_host(),
-        entry.port,
-        PROBE_TIMEOUT,
-    ))
+    health::look(
+        &TcpTransport::new(entry.probe_host(), entry.port, PROBE_TIMEOUT),
+        &entry.api_root,
+    )
+}
+
+/// The path to ask this node about itself: its own versioned API root,
+/// or the unversioned base when it offers no version we speak.
+fn api_root(node: &DiscoveredNode) -> String {
+    match node.api_version() {
+        Some(version) => format!("{}{version}/", health::NODE_API_ROOT),
+        None => health::NODE_API_ROOT.to_string(),
+    }
 }
 
 /// One remembered node as the page shows it.
@@ -993,6 +1013,7 @@ mod tests {
             // healthy is what gives the probe somewhere to knock.
             host: "IP-Video-Converter-3x3G.local".into(),
             address: Some("127.0.0.1".into()),
+            api_root: "/x-nmos/node/v1.3/".into(),
             last_resolve: now,
             port,
             was: "9 outputs, 9 inputs".into(),
@@ -1029,6 +1050,7 @@ mod tests {
             Remembered {
                 host: "converter.local".into(),
                 address: Some("10.0.0.2".into()),
+                api_root: "/x-nmos/node/v1.3/".into(),
                 last_resolve: Instant::now(),
                 port: 8090,
                 was: was.to_string(),
@@ -1313,6 +1335,21 @@ mod tests {
             "converter.local",
             "with nothing resolved, the name is all there is"
         );
+    }
+
+    /// A node we have talked to has already said which version it speaks,
+    /// and that versioned path is the one with hardware behind it. Asking
+    /// the unversioned base of a device that does not serve it would
+    /// report a sick node as an impostor.
+    #[test]
+    fn a_look_asks_the_version_the_node_said_it_speaks() {
+        assert_eq!(api_root(&a_node("box", true)), "/x-nmos/node/v1.3/");
+
+        // Nothing in common: there is no versioned root to ask for, so the
+        // base is all that is left.
+        let mut stranger = a_node("stranger", true);
+        stranger.api_versions = vec![ApiVersion::new(9, 9)];
+        assert_eq!(api_root(&stranger), "/x-nmos/node/");
     }
 
     /// A node still being advertised while every request to it fails is

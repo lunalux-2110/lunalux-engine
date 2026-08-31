@@ -35,13 +35,23 @@
 //!
 //! # One request
 //!
-//! A look is a single `GET` of [`NODE_API_ROOT`], the unversioned base
-//! every IS-04 node answers with the list of versions it serves. It is the
-//! cheapest question that distinguishes all four answers, and it is asked
-//! through [`HttpTransport`] rather than through [`crate::NmosClient`] on
-//! purpose: the client retries reads three times (a busy device is worth a
-//! second go), and a diagnosis must not multiply into three timeouts
-//! against a box that is already known to be sick.
+//! A look is a single `GET` of one path, and it is asked through
+//! [`HttpTransport`] rather than through [`crate::NmosClient`] on purpose:
+//! the client retries reads three times (a busy device is worth a second
+//! go), and a diagnosis must not multiply into three timeouts against a
+//! box that is already known to be sick.
+//!
+//! Which path is the caller's choice, and it matters. [`NODE_API_ROOT`] is
+//! the unversioned base every IS-04 node is meant to answer with the list
+//! of versions it serves, and it is the right question for a node nothing
+//! is known about. But a node this machine has *talked to* has already
+//! said which version it serves, and the versioned root under it is a path
+//! we have hardware evidence for — every peek at the bench converter since
+//! M2-08 has gone through one. Asking a path a device might not implement
+//! would turn a sick node into "something else took the port", which is
+//! the wrong end of the room. So a caller that knows the version passes
+//! `/x-nmos/node/v1.3/`, and only a caller that does not falls back to the
+//! base.
 
 use crate::http::{HttpTransport, Method, TransportError};
 
@@ -232,9 +242,11 @@ impl NodeCondition {
 ///
 /// One request, no retries — see the module docs. The transport's own
 /// timeout is the whole budget, so a caller sweeping several nodes gives
-/// it a short one.
-pub fn look<T: HttpTransport>(transport: &T) -> NodeCondition {
-    match transport.request(Method::Get, NODE_API_ROOT, None) {
+/// it a short one. `path` is the node's versioned API root where that is
+/// known and [`NODE_API_ROOT`] otherwise; see the module docs for why the
+/// difference is worth caring about.
+pub fn look<T: HttpTransport>(transport: &T, path: &str) -> NodeCondition {
+    match transport.request(Method::Get, path, None) {
         // A refusal is a machine saying no, which means there is a machine.
         Err(TransportError::Unreachable(detail)) => NodeCondition::NothingListening { detail },
         Err(TransportError::TimedOut(detail)) => NodeCondition::NotAnswering { detail },
@@ -249,7 +261,7 @@ pub fn look<T: HttpTransport>(transport: &T) -> NodeCondition {
         // a login there is a web server, not the API we remember.
         Ok(response) if !response.is_success() => NodeCondition::NotNmos {
             detail: format!(
-                "HTTP {} from {NODE_API_ROOT}: {}",
+                "HTTP {} from {path}: {}",
                 response.status,
                 first_line(&response.body)
             ),
@@ -259,7 +271,7 @@ pub fn look<T: HttpTransport>(transport: &T) -> NodeCondition {
         },
         Ok(response) => NodeCondition::NotNmos {
             detail: format!(
-                "{NODE_API_ROOT} answered {} with {}",
+                "{path} answered {} with {}",
                 response.status,
                 describe_body(&response.body)
             ),
@@ -312,10 +324,13 @@ mod tests {
     }
 
     fn answering(status: u16, body: &str) -> NodeCondition {
-        look(&Fake(Ok(HttpResponse {
-            status,
-            body: body.to_string(),
-        })))
+        look(
+            &Fake(Ok(HttpResponse {
+                status,
+                body: body.to_string(),
+            })),
+            NODE_API_ROOT,
+        )
     }
 
     #[test]
@@ -351,9 +366,12 @@ mod tests {
 
     #[test]
     fn a_refused_connection_says_the_machine_is_there_and_the_service_is_not() {
-        let condition = look(&Fake(Err(TransportError::Unreachable(
-            "10.0.0.2:8090: Connection refused (os error 61)".into(),
-        ))));
+        let condition = look(
+            &Fake(Err(TransportError::Unreachable(
+                "10.0.0.2:8090: Connection refused (os error 61)".into(),
+            ))),
+            NODE_API_ROOT,
+        );
         assert_eq!(condition.kind(), "nothing-listening");
         let said = condition.say(Some("the converter"), "10.0.0.2:8090");
         assert!(
@@ -365,9 +383,12 @@ mod tests {
 
     #[test]
     fn silence_asks_about_power_rather_than_about_software() {
-        let condition = look(&Fake(Err(TransportError::TimedOut(
-            "reading the answer: timed out".into(),
-        ))));
+        let condition = look(
+            &Fake(Err(TransportError::TimedOut(
+                "reading the answer: timed out".into(),
+            ))),
+            NODE_API_ROOT,
+        );
         assert_eq!(condition.kind(), "not-answering");
         let said = condition.say(Some("the converter"), "10.0.0.2:8090");
         assert!(said.contains("not answering"), "{said}");
@@ -379,8 +400,14 @@ mod tests {
     /// distinction the whole transport change was made for.
     #[test]
     fn a_refusal_and_a_silence_are_not_the_same_report() {
-        let refused = look(&Fake(Err(TransportError::Unreachable("refused".into()))));
-        let silent = look(&Fake(Err(TransportError::TimedOut("timed out".into()))));
+        let refused = look(
+            &Fake(Err(TransportError::Unreachable("refused".into()))),
+            NODE_API_ROOT,
+        );
+        let silent = look(
+            &Fake(Err(TransportError::TimedOut("timed out".into()))),
+            NODE_API_ROOT,
+        );
         assert_ne!(refused.kind(), silent.kind());
         assert_ne!(
             refused.say(Some("box"), "10.0.0.2:8090"),
@@ -410,9 +437,12 @@ mod tests {
 
     #[test]
     fn bytes_that_were_not_http_are_something_else_on_the_port() {
-        let condition = look(&Fake(Err(TransportError::Protocol(
-            "expected an HTTP status, got \"SSH-2.0-OpenSSH\"".into(),
-        ))));
+        let condition = look(
+            &Fake(Err(TransportError::Protocol(
+                "expected an HTTP status, got \"SSH-2.0-OpenSSH\"".into(),
+            ))),
+            NODE_API_ROOT,
+        );
         assert_eq!(condition.kind(), "not-nmos");
     }
 
@@ -429,9 +459,18 @@ mod tests {
             answering(500, "boom"),
             answering(404, ""),
             answering(200, "<html>"),
-            look(&Fake(Err(TransportError::Unreachable("refused".into())))),
-            look(&Fake(Err(TransportError::TimedOut("timed out".into())))),
-            look(&Fake(Err(TransportError::Protocol("not http".into())))),
+            look(
+                &Fake(Err(TransportError::Unreachable("refused".into()))),
+                NODE_API_ROOT,
+            ),
+            look(
+                &Fake(Err(TransportError::TimedOut("timed out".into()))),
+                NODE_API_ROOT,
+            ),
+            look(
+                &Fake(Err(TransportError::Protocol("not http".into()))),
+                NODE_API_ROOT,
+            ),
         ];
         for condition in conditions {
             let sentence = format!(
@@ -481,8 +520,14 @@ mod tests {
         for condition in [
             answering(500, ""),
             answering(200, "<html>"),
-            look(&Fake(Err(TransportError::Unreachable("refused".into())))),
-            look(&Fake(Err(TransportError::TimedOut("slow".into())))),
+            look(
+                &Fake(Err(TransportError::Unreachable("refused".into()))),
+                NODE_API_ROOT,
+            ),
+            look(
+                &Fake(Err(TransportError::TimedOut("slow".into()))),
+                NODE_API_ROOT,
+            ),
         ] {
             let said = condition.say(Some("Converter 3"), "10.0.0.2:8090");
             assert!(

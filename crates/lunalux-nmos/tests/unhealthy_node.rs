@@ -19,7 +19,7 @@ use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::Duration;
 
-use lunalux_nmos::health::{look, NodeCondition};
+use lunalux_nmos::health::{look, NodeCondition, NODE_API_ROOT};
 use lunalux_nmos::TcpTransport;
 
 /// Long enough that a loopback answer always beats it, short enough that
@@ -113,7 +113,10 @@ impl FakeNode {
     }
 
     fn look(&self) -> NodeCondition {
-        look(&TcpTransport::new("127.0.0.1", self.port, PATIENCE))
+        look(
+            &TcpTransport::new("127.0.0.1", self.port, PATIENCE),
+            NODE_API_ROOT,
+        )
     }
 
     fn connections(&self) -> usize {
@@ -190,7 +193,7 @@ fn a_node_that_returns_500_is_answering_but_broken_and_says_so_by_name() {
 fn nothing_listening_is_its_own_sentence() {
     // Port 1 on loopback: reserved, and nothing in CI binds it. The same
     // address `http.rs`'s own unreachable test uses.
-    let condition = look(&TcpTransport::new("127.0.0.1", 1, PATIENCE));
+    let condition = look(&TcpTransport::new("127.0.0.1", 1, PATIENCE), NODE_API_ROOT);
 
     assert_eq!(condition.kind(), "nothing-listening", "{condition:?}");
     let said = condition.say(Some("the converter"), "127.0.0.1:1");
@@ -274,7 +277,7 @@ fn the_four_failures_never_read_as_one_another() {
         broken.look(),
         impostor.look(),
         silent.look(),
-        look(&TcpTransport::new("127.0.0.1", 1, PATIENCE)),
+        look(&TcpTransport::new("127.0.0.1", 1, PATIENCE), NODE_API_ROOT),
     ];
 
     let mut sentences: Vec<String> = conditions
