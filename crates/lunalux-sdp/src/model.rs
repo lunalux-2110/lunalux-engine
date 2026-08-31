@@ -392,6 +392,17 @@ pub struct VideoFmtp {
     pub tp_mode: Option<TpMode>,
     pub troff: Option<u32>,
     pub cmax: Option<u32>,
+    /// `MAXUDP`: the largest UDP payload — RTP header included — this
+    /// stream's datagrams carry.
+    ///
+    /// Absent means the reader learns nothing and should assume the
+    /// standard-MTU case; ST 2110-20 names 1460 as the conventional value
+    /// and 8960 as the jumbo one, but the parameter is a byte count and
+    /// this crate keeps whatever was written. It is the one `fmtp`
+    /// parameter a receiver needs *before* the first packet arrives, since
+    /// it is what a receive buffer has to be sized against: too small and
+    /// every datagram is truncated.
+    pub max_udp: Option<u32>,
     /// `interlace` flag param (present/absent).
     pub interlace: bool,
     /// `segmented` flag param (present/absent; only meaningful with

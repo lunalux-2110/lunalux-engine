@@ -529,6 +529,18 @@ impl SenderConfig {
             tp_mode: Some(TP_MODE),
             troff: None,
             cmax: None,
+            // The largest datagram this sender actually emits, RTP header
+            // included — derived, like everything else here, rather than
+            // configured. It is the one number a receiver cannot recover
+            // from the picture: geometry says how many bytes a frame is,
+            // never how they were cut up, and a receive buffer sized for
+            // 1500 truncates every packet of an 8000-byte-budget stream.
+            // Declaring it is what makes a jumbo stream readable by
+            // someone who was only handed the file (TR-05).
+            max_udp: Some(
+                (self.payload_budget + st2110_core::rtp::FIXED_HEADER_LEN).min(u32::MAX as usize)
+                    as u32,
+            ),
             interlace: false,
             segmented: false,
             unrecognized: Vec::new(),
@@ -722,6 +734,27 @@ mod tests {
             "{}",
             config().to_sdp_string(Ipv4Addr::new(10, 0, 0, 100), &free_running())
         );
+    }
+
+    /// The datagram size is the one thing about a stream that geometry
+    /// cannot imply, and the only way a receiver handed nothing but this
+    /// file can size its buffers. It follows the budget, at the default
+    /// and when raised (TR-05).
+    #[test]
+    fn the_description_declares_the_size_of_the_datagrams_it_sends() {
+        let sdp = config().to_sdp_string(Ipv4Addr::new(10, 0, 0, 100), &free_running());
+        assert!(
+            sdp.contains(&format!(
+                "MAXUDP={}",
+                DEFAULT_PAYLOAD_BUDGET + st2110_core::rtp::FIXED_HEADER_LEN
+            )),
+            "{sdp}"
+        );
+
+        let jumbo = config()
+            .with_payload_budget(8000)
+            .to_sdp_string(Ipv4Addr::new(10, 0, 0, 100), &free_running());
+        assert!(jumbo.contains("MAXUDP=8012"), "{jumbo}");
     }
 
     #[test]

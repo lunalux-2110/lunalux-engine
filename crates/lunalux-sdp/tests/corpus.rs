@@ -84,6 +84,12 @@ fn our_own_sender_description_parses_with_nothing_untyped_and_nothing_to_warn_ab
         "ADR 0008 clause 4: a LunaLux sender never claims narrow"
     );
     assert!(!video.interlace && !video.segmented);
+    assert_eq!(
+        video.max_udp,
+        Some(1220),
+        "the default payload budget of 1208 bytes plus a 12-byte RTP header: a sender that does \
+         not declare its datagram size cannot be received from its file alone once it goes jumbo"
+    );
     assert!(video.unrecognized.is_empty(), "{:?}", video.unrecognized);
 
     // Free-running, and honest about whose clock it is free-running on.
