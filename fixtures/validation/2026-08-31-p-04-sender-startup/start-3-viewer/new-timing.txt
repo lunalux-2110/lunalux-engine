@@ -1,2 +1,4 @@
 pattern: sending 1920x1080@60 to 239.21.10.99:5099 as 'lunalux-pattern'
 {"settings_ms":0.154,"pattern_ms":0.005,"config_ms":0.009,"engine_ms":0.003,"add_sender_ms":8.522,"sdp_ms":0.545,"frame_cache_ms":3.099,"first_frame_ms":2.298,"shutdown_ms":35.765,"to_first_frame_ms":14.635,"teardown_ms":35.765}
+pattern: sending 1920x1080@60 to 239.21.10.99:5099 as 'lunalux-pattern'
+{"settings_ms":0.151,"pattern_ms":0.002,"config_ms":0.007,"engine_ms":0.002,"add_sender_ms":10.750,"sdp_ms":1.161,"frame_cache_ms":3.555,"first_frame_ms":2.873,"shutdown_ms":38.604,"to_first_frame_ms":18.501,"teardown_ms":38.604}
