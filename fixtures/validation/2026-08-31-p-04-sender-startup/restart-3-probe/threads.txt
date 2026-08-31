@@ -1,0 +1,217 @@
+1788207993
+ 2246   0.0 lunalux-bench-ap
+10541  63.4 lunalux-pattern 
+10542  64.3 lunalux-pattern 
+10543  63.4 lunalux-pattern 
+10548   0.0 lunalux-probe   
+
+1788207994
+ 2246   0.0 lunalux-bench-ap
+10541  92.4 lunalux-pattern 
+10542  71.1 lunalux-pattern 
+10543  71.4 lunalux-pattern 
+10548  11.0 lunalux-probe   
+
+1788207996
+ 2246   0.0 lunalux-bench-ap
+10541  93.3 lunalux-pattern 
+10542  72.1 lunalux-pattern 
+10543  72.2 lunalux-pattern 
+10548  11.4 lunalux-probe   
+
+1788207997
+ 2246   0.0 lunalux-bench-ap
+10541  93.5 lunalux-pattern 
+10542  72.2 lunalux-pattern 
+10543  72.6 lunalux-pattern 
+10548  11.4 lunalux-probe   
+
+1788207998
+ 2246   0.0 lunalux-bench-ap
+10541  93.3 lunalux-pattern 
+10542  72.3 lunalux-pattern 
+10543  72.3 lunalux-pattern 
+10548  11.5 lunalux-probe   
+
+1788207999
+ 2246   0.0 lunalux-bench-ap
+10541  91.8 lunalux-pattern 
+10542  71.0 lunalux-pattern 
+10543  71.1 lunalux-pattern 
+10548  11.6 lunalux-probe   
+
+1788208000
+ 2246   0.0 lunalux-bench-ap
+10541  92.9 lunalux-pattern 
+10542  71.9 lunalux-pattern 
+10543  72.3 lunalux-pattern 
+10548  11.3 lunalux-probe   
+
+1788208001
+ 2246   0.0 lunalux-bench-ap
+10541  93.5 lunalux-pattern 
+10542  72.4 lunalux-pattern 
+10543  73.0 lunalux-pattern 
+10548  11.8 lunalux-probe   
+10588  22.0 lunalux-pattern 
+
+1788208002
+ 2246   0.0 lunalux-bench-ap
+10541  93.5 lunalux-pattern 
+10542  73.6 lunalux-pattern 
+10543  73.7 lunalux-pattern 
+10548  12.1 lunalux-probe   
+10588  62.3 lunalux-pattern 
+
+1788208003
+ 2246   0.0 lunalux-bench-ap
+10541  93.3 lunalux-pattern 
+10542  74.8 lunalux-pattern 
+10543  75.4 lunalux-pattern 
+10548  12.7 lunalux-probe   
+10588  65.1 lunalux-pattern 
+
+1788208004
+ 2246   0.0 lunalux-bench-ap
+10541  92.2 lunalux-pattern 
+10542  73.8 lunalux-pattern 
+10543  74.3 lunalux-pattern 
+10548  12.6 lunalux-probe   
+10588  66.1 lunalux-pattern 
+
+1788208005
+ 2246   0.0 lunalux-bench-ap
+10541  92.5 lunalux-pattern 
+10542  74.0 lunalux-pattern 
+10543  74.2 lunalux-pattern 
+10548  12.5 lunalux-probe   
+10588  66.9 lunalux-pattern 
+
+1788208006
+ 2246   0.0 lunalux-bench-ap
+10541  92.7 lunalux-pattern 
+10542  74.1 lunalux-pattern 
+10543  74.4 lunalux-pattern 
+10548  12.5 lunalux-probe   
+10588  67.1 lunalux-pattern 
+
+1788208007
+ 2246   0.0 lunalux-bench-ap
+10541  92.7 lunalux-pattern 
+10542  74.5 lunalux-pattern 
+10543  74.8 lunalux-pattern 
+10548  12.5 lunalux-probe   
+10588  66.8 lunalux-pattern 
+
+1788208008
+ 2246   0.0 lunalux-bench-ap
+10541  92.6 lunalux-pattern 
+10542  73.7 lunalux-pattern 
+10543  73.6 lunalux-pattern 
+10548  12.6 lunalux-probe   
+10633  44.8 lunalux-pattern 
+
+1788208009
+ 2246   0.0 lunalux-bench-ap
+10541  92.4 lunalux-pattern 
+10542  73.4 lunalux-pattern 
+10543  72.9 lunalux-pattern 
+10548  12.2 lunalux-probe   
+10633  57.1 lunalux-pattern 
+
+1788208010
+ 2246   0.0 lunalux-bench-ap
+10541  92.2 lunalux-pattern 
+10542  73.0 lunalux-pattern 
+10543  73.0 lunalux-pattern 
+10548  12.9 lunalux-probe   
+10633  59.8 lunalux-pattern 
+
+1788208011
+ 2246   0.0 lunalux-bench-ap
+10541  91.4 lunalux-pattern 
+10542  73.0 lunalux-pattern 
+10543  72.3 lunalux-pattern 
+10548  12.8 lunalux-probe   
+10633  59.4 lunalux-pattern 
+
+1788208012
+ 2246   0.0 lunalux-bench-ap
+10541  91.1 lunalux-pattern 
+10542  72.8 lunalux-pattern 
+10543  72.6 lunalux-pattern 
+10548  12.7 lunalux-probe   
+10633  59.9 lunalux-pattern 
+
+1788208013
+ 2246   0.1 lunalux-bench-ap
+10541  92.0 lunalux-pattern 
+10542  73.7 lunalux-pattern 
+10543  73.2 lunalux-pattern 
+10548  12.8 lunalux-probe   
+10633  60.6 lunalux-pattern 
+
+1788208014
+ 2246   0.0 lunalux-bench-ap
+10541  91.8 lunalux-pattern 
+10542  73.8 lunalux-pattern 
+10543  72.9 lunalux-pattern 
+10548  12.8 lunalux-probe   
+10633  60.4 lunalux-pattern 
+
+1788208015
+ 2246   0.3 lunalux-bench-ap
+10541  90.3 lunalux-pattern 
+10542  71.8 lunalux-pattern 
+10543  72.1 lunalux-pattern 
+10548  11.9 lunalux-probe   
+
+1788208016
+ 2246   0.0 lunalux-bench-ap
+10541  89.3 lunalux-pattern 
+10542  71.1 lunalux-pattern 
+10543  71.1 lunalux-pattern 
+10548  11.9 lunalux-probe   
+
+1788208017
+ 2246   0.0 lunalux-bench-ap
+10541  89.7 lunalux-pattern 
+10542  71.4 lunalux-pattern 
+10543  71.7 lunalux-pattern 
+10548  12.0 lunalux-probe   
+
+1788208018
+ 2246   0.1 lunalux-bench-ap
+10541  89.5 lunalux-pattern 
+10542  71.4 lunalux-pattern 
+10543  71.4 lunalux-pattern 
+10548  11.9 lunalux-probe   
+
+1788208020
+ 2246   0.0 lunalux-bench-ap
+10541  90.3 lunalux-pattern 
+10542  72.1 lunalux-pattern 
+10543  72.0 lunalux-pattern 
+10548  11.8 lunalux-probe   
+
+1788208021
+ 2246   0.4 lunalux-bench-ap
+10541  90.9 lunalux-pattern 
+10542  72.0 lunalux-pattern 
+10543  72.2 lunalux-pattern 
+10548  11.9 lunalux-probe   
+
+1788208022
+ 2246   0.1 lunalux-bench-ap
+10541  90.6 lunalux-pattern 
+10542  72.2 lunalux-pattern 
+10543  71.7 lunalux-pattern 
+10548  11.9 lunalux-probe   
+
+1788208023
+ 2246   0.0 lunalux-bench-ap
+10541  89.9 lunalux-pattern 
+10542  71.6 lunalux-pattern 
+10543  71.7 lunalux-pattern 
+10548  11.9 lunalux-probe   
+

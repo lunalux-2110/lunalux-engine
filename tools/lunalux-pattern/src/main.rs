@@ -143,6 +143,14 @@ struct SendOpts {
     /// on.
     #[arg(long, value_enum, default_value_t = OverlayArg::TopLeft)]
     overlay: OverlayArg,
+    /// Print what each phase of starting and stopping this sender cost, as
+    /// one JSON object per line on stderr (P-04's instrument).
+    ///
+    /// Hidden because it is a measurement, not an operator control: the
+    /// numbers only mean anything next to `scripts/p04-sender-startup.sh`
+    /// and the evidence in `fixtures/validation/`.
+    #[arg(long, hide = true)]
+    startup_timing: bool,
 }
 
 /// `--overlay`'s CLI spelling. `Off` has no [`OverlayPosition`] counterpart
@@ -201,6 +209,7 @@ fn main() -> ExitCode {
 }
 
 fn run(command: Command, config_path: Option<&Path>) -> Result<ExitCode, String> {
+    let mut timing = StartupTiming::begin();
     // Read, never written: a CLI tool should not leave a settings file
     // behind as a side effect of sending one test pattern. LunaLux Bench,
     // the operator-facing app, is what creates it on first run.
@@ -209,6 +218,7 @@ fn run(command: Command, config_path: Option<&Path>) -> Result<ExitCode, String>
         eprintln!("pattern: {} — {warning}", settings.path.display());
     }
     let settings = &settings.config;
+    timing.mark("settings");
 
     let (pattern, width, height, send) = match command {
         Command::Bars { level, send } => {
@@ -237,7 +247,8 @@ fn run(command: Command, config_path: Option<&Path>) -> Result<ExitCode, String>
             (Pattern::image(pgroups), image_width, image_height, send)
         }
     };
-    run_send(pattern, width, height, send, settings)
+    timing.mark("pattern");
+    run_send(pattern, width, height, send, settings, timing)
 }
 
 fn require_size(send: &SendOpts) -> Result<(u32, u32), String> {
@@ -254,6 +265,7 @@ fn run_send(
     height: u32,
     send: SendOpts,
     settings: &Config,
+    mut timing: StartupTiming,
 ) -> Result<ExitCode, String> {
     let format = VideoFormat::ycbcr422_10(Colorimetry::Bt709);
     let mut config = SenderConfig::new(
@@ -278,10 +290,16 @@ fn run_send(
         config = with_payload_budget(config, budget);
     }
     let queue_capacity = config.frame_queue_capacity;
+    timing.mark("config");
 
     let timebase: Arc<dyn TimeBase> = Arc::new(SystemTimeBase::new());
     let mut engine = Engine::new(timebase);
+    timing.mark("engine");
+    // Sockets, the packet pool, the frame pool, the TX thread and the
+    // packetizing thread, and both real-time reservations — everything
+    // between "a configuration" and "a session that could send".
     let sender = engine.add_sender(config).map_err(|e| e.to_string())?;
+    timing.mark("add_sender");
 
     let overlay = send.overlay.position().map(|position| {
         let lines = [
@@ -304,6 +322,7 @@ fn run_send(
         sender.destination(),
         sender.name()
     );
+    timing.mark("sdp");
 
     let stats_interval = Duration::from_secs_f64(send.interval.max(0.01));
     let deadline = send
@@ -315,6 +334,8 @@ fn run_send(
     // The bare pattern, packed once for the whole run. Everything a frame
     // costs after this is the part of it that moves (P-01).
     let mut cache = patterns::FrameCache::new(&pattern, width, height);
+    timing.mark("frame_cache");
+    let mut first_frame_marked = false;
 
     loop {
         let Some(mut buf) = sender.acquire() else {
@@ -332,6 +353,12 @@ fn run_send(
             std::thread::sleep(Duration::from_micros(200));
         }
         let _ = sender.submit(buf);
+        if !first_frame_marked {
+            // The moment the sender has something to send: everything
+            // before this is the transition P-04 exists to characterise.
+            timing.mark("first_frame");
+            first_frame_marked = true;
+        }
         tick += 1;
 
         let now = Instant::now();
@@ -350,8 +377,77 @@ fn run_send(
         }
     }
 
+    // Closes the run out, so `shutdown` below measures the stop and not
+    // the whole session that preceded it.
+    timing.mark("run");
     engine.shutdown();
+    timing.mark("shutdown");
+    if send.startup_timing {
+        eprintln!("{}", timing.render_json());
+    }
     Ok(ExitCode::SUCCESS)
+}
+
+/// What each phase of starting (and stopping) this sender cost.
+///
+/// P-04's first question is "where does the time go, and for how long?",
+/// and it is asked about a span that no counter in the running sender can
+/// see: the sender's own `elapsed_s` clock starts *after* the session
+/// exists, so every stats line it prints is already steady state. This
+/// measures the part before that — and, at the other end, the teardown the
+/// brief suspects is as disruptive as the start.
+///
+/// Deliberately dumb: one `Instant` and a list of `(name, cumulative)`
+/// pairs, all of it off the hot path and none of it allocated per frame.
+struct StartupTiming {
+    start: Instant,
+    marks: Vec<(&'static str, Duration)>,
+}
+
+impl StartupTiming {
+    fn begin() -> Self {
+        Self {
+            start: Instant::now(),
+            marks: Vec::new(),
+        }
+    }
+
+    /// Record that `phase` has just finished.
+    fn mark(&mut self, phase: &'static str) {
+        self.marks.push((phase, self.start.elapsed()));
+    }
+
+    /// One JSON object: each phase's own cost in milliseconds, plus the
+    /// two spans a reader actually compares — how long until the first
+    /// frame was submitted, and how long the stop took.
+    fn render_json(&self) -> String {
+        let mut out = String::from("{");
+        let mut previous = Duration::ZERO;
+        let mut first_frame_ms = 0.0;
+        let mut shutdown_ms = 0.0;
+        for (phase, at) in &self.marks {
+            let cost = at.saturating_sub(previous);
+            previous = *at;
+            if *phase == "run" {
+                // How long the sender ran is the caller's own `--duration`,
+                // not a cost; it is marked only so `shutdown` starts here.
+                continue;
+            }
+            out.push_str(&format!(
+                "\"{phase}_ms\":{:.3},",
+                cost.as_secs_f64() * 1000.0
+            ));
+            match *phase {
+                "first_frame" => first_frame_ms = at.as_secs_f64() * 1000.0,
+                "shutdown" => shutdown_ms = cost.as_secs_f64() * 1000.0,
+                _ => {}
+            }
+        }
+        out.push_str(&format!(
+            "\"to_first_frame_ms\":{first_frame_ms:.3},\"teardown_ms\":{shutdown_ms:.3}}}"
+        ));
+        out
+    }
 }
 
 /// What an IPv4 datagram costs on the wire before any of its payload: a
@@ -587,5 +683,42 @@ mod tests {
         let sender = engine.add_sender(jumbo).expect("a jumbo sender starts");
         assert!(sender.sdp().contains("MAXUDP=8012"), "{}", sender.sdp());
         engine.shutdown();
+    }
+
+    /// P-04's instrument reports each phase's *own* cost, and the two
+    /// spans a reader compares: how long until the first frame went out,
+    /// and how long the stop took. The `run` mark is bookkeeping — it
+    /// exists so `shutdown` measures the teardown rather than the whole
+    /// session — and must not appear as a phase, which is the bug the
+    /// first version of this shipped with (a 2-second "teardown" that was
+    /// really the run).
+    #[test]
+    fn startup_timing_reports_phases_without_counting_the_run_as_one() {
+        let mut timing = StartupTiming {
+            start: Instant::now(),
+            marks: Vec::new(),
+        };
+        timing
+            .marks
+            .push(("add_sender", Duration::from_micros(4000)));
+        timing
+            .marks
+            .push(("first_frame", Duration::from_micros(6000)));
+        timing.marks.push(("run", Duration::from_secs(30)));
+        timing
+            .marks
+            .push(("shutdown", Duration::from_millis(30_035)));
+
+        let json = timing.render_json();
+        assert!(json.contains("\"add_sender_ms\":4.000"), "{json}");
+        assert!(
+            !json.contains("run_ms"),
+            "the run is the caller's --duration, not a startup cost: {json}"
+        );
+        // To the first frame is measured from the start, not summed.
+        assert!(json.contains("\"to_first_frame_ms\":6.000"), "{json}");
+        // The teardown is the stop alone — 35 ms, not the 30 s before it.
+        assert!(json.contains("\"teardown_ms\":35.000"), "{json}");
+        assert!(json.starts_with('{') && json.ends_with('}'), "{json}");
     }
 }

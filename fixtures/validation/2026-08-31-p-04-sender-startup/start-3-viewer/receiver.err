@@ -1,0 +1,13 @@
+viewer-dev: lunalux-pattern — live 239.21.10.1:5001 1920x1080
+viewer-dev: lunalux-pattern — live 239.21.10.2:5002 1920x1080
+viewer-dev: lunalux-pattern — live 239.21.10.3:5003 1920x1080
+viewer-dev: rendering on Apple M2 (IntegratedGpu, metal backend, driver unreported)
+viewer-dev: [lunalux-pattern] 1785 frames ok, 0 damaged, 966 dropped (965 consumer, 0 no buffer, 1 partial start); 7711777 packets placed, 0 lost in 0 events; rx 7713625 packets, 0 drops, 0 resyncs
+viewer-dev: [lunalux-pattern] sender 59.9364 fps, drift -1059.4 ppm, media +0.0 ppm vs the SDP (locked state, 1809 baseline frames, 0 estimator resets); display 273 shown / 0 repeated / 546 skipped / 0 resyncs; latency p50 18.4ms p99 21.5ms max 22.1ms over 1786 frames
+viewer-dev: [lunalux-pattern] upload 1.75 ms copy + 0.29 ms submit (worst 70.78 / 20.67) over 273 frames
+viewer-dev: [lunalux-pattern] 1780 frames ok, 0 damaged, 961 dropped (960 consumer, 0 no buffer, 1 partial start); 7690008 packets placed, 0 lost in 0 events; rx 7691825 packets, 0 drops, 0 resyncs
+viewer-dev: [lunalux-pattern] sender 59.9348 fps, drift -1086.7 ppm, media +0.0 ppm vs the SDP (locked state, 1809 baseline frames, 0 estimator resets); display 273 shown / 0 repeated / 546 skipped / 0 resyncs; latency p50 18.4ms p99 21.5ms max 22.1ms over 1781 frames
+viewer-dev: [lunalux-pattern] upload 1.81 ms copy + 0.16 ms submit (worst 19.31 / 1.20) over 273 frames
+viewer-dev: [lunalux-pattern] 1792 frames ok, 0 damaged, 974 dropped (973 consumer, 0 no buffer, 1 partial start); 7743725 packets placed, 0 lost in 0 events; rx 7745478 packets, 0 drops, 0 resyncs
+viewer-dev: [lunalux-pattern] sender 59.9375 fps, drift -1041.0 ppm, media +0.0 ppm vs the SDP (locked state, 1809 baseline frames, 0 estimator resets); display 273 shown / 0 repeated / 546 skipped / 0 resyncs; latency p50 17.4ms p99 20.5ms max 21.8ms over 1793 frames
+viewer-dev: [lunalux-pattern] upload 1.68 ms copy + 0.15 ms submit (worst 4.98 / 1.60) over 273 frames
