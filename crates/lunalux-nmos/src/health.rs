@@ -58,6 +58,23 @@ fn first_line(body: &str) -> String {
     body.lines().next().unwrap_or("").trim().to_string()
 }
 
+/// How a sentence refers to the box when it has already named the address.
+///
+/// A discovered node is known by the name it advertised; a device somebody
+/// typed into Settings is known only by where it is, and calling it "the
+/// device" beats repeating its address twice in one sentence.
+fn short(name: Option<&str>) -> String {
+    name.unwrap_or("the device").to_string()
+}
+
+/// The longer form, for a sentence that has not named the address yet.
+fn full(name: Option<&str>, endpoint: &str) -> String {
+    match name {
+        Some(name) => format!("{name} at {endpoint}"),
+        None => format!("the device at {endpoint}"),
+    }
+}
+
 /// What one look at a node found.
 ///
 /// Every variant carries a `detail` for the log and answers [`say`] and
@@ -119,54 +136,64 @@ impl NodeCondition {
 
     /// One sentence saying what is wrong, naming the box and the address.
     ///
-    /// `name` is what the operator calls it — the name it advertised, or
-    /// the address they typed into Settings. `endpoint` is `host:port`.
-    /// Both are named because an operator looking for a converter knows it
-    /// by one or the other and rarely by both.
-    pub fn say(&self, name: &str, endpoint: &str) -> String {
+    /// `name` is what the operator calls it — the name a node advertised
+    /// itself under. `None` is the manual path: a device typed into
+    /// Settings has no name but its address, and "10.0.0.2 at
+    /// 10.0.0.2:8090" is not a sentence anybody wants to read. Both paths
+    /// get the same words otherwise, because it is the same fault.
+    pub fn say(&self, name: Option<&str>, endpoint: &str) -> String {
         match self {
-            NodeCondition::Answering { .. } => format!("{name} is answering normally."),
+            NodeCondition::Answering { .. } => format!("{} is answering normally.", short(name)),
+            // A refusal takes a machine: something has to be up to send
+            // one. That is the whole difference from the case below, and
+            // it is the difference between checking software and checking
+            // cables.
             NodeCondition::NothingListening { .. } => format!(
-                "Nothing is listening on {endpoint} any more, though {name} itself is still \
-                 there to refuse the connection."
+                "{} is still there, but nothing is listening on {endpoint} any more.",
+                short(name)
             ),
-            NodeCondition::NotAnswering { .. } => {
-                format!("{name} is not answering at {endpoint} — nothing came back at all.")
-            }
+            NodeCondition::NotAnswering { .. } => format!(
+                "{} is not answering at {endpoint} — nothing came back at all.",
+                short(name)
+            ),
             NodeCondition::ServiceFailing { .. } => format!(
-                "{name} at {endpoint} is answering, but everything LunaLux asks it comes back \
-                 as an error."
+                "{} is answering, but everything LunaLux asks it comes back as an error.",
+                full(name, endpoint)
             ),
             NodeCondition::NotNmos { .. } => format!(
-                "Something is answering at {endpoint}, but not the way {name} does — another \
-                 device or program may have taken that address."
+                "Something is answering at {endpoint}, but not the way {} does — another \
+                 device or program may have taken that address.",
+                short(name)
             ),
         }
     }
 
     /// The operator's next physical or practical action, in one sentence.
-    pub fn what_to_do(&self, name: &str) -> String {
+    pub fn what_to_do(&self, name: Option<&str>, endpoint: &str) -> String {
         match self {
             NodeCondition::Answering { .. } => "Nothing — it is working.".to_string(),
             NodeCondition::NothingListening { .. } => format!(
                 "The box is running, so this is its software and not its cabling: restart the \
-                 control service on {name}, or power-cycle it."
+                 control service on {}, or power-cycle it.",
+                short(name)
             ),
             NodeCondition::NotAnswering { .. } => format!(
-                "Check that {name} is powered on and its network cable is plugged in at both \
-                 ends."
+                "Check that {} is powered on and its network cable is plugged in at both ends.",
+                short(name)
             ),
             // The sentence the whole task exists for. It has to name the
             // box and it has to say "power-cycle": an operator told only
-            // that a device is "unavailable" goes and checks cables on a
-            // box whose cables are fine.
+            // that a device is "unavailable" goes and checks the cables on
+            // a box whose cables are fine.
             NodeCondition::ServiceFailing { .. } => format!(
-                "Power-cycle {name}. The box is running and the part of it that answers \
-                 LunaLux has stopped, which a restart is the only thing that fixes."
+                "Power-cycle {}. The box is running and the part of it that answers LunaLux \
+                 has stopped, which a restart is the only thing that fixes.",
+                short(name)
             ),
             NodeCondition::NotNmos { .. } => format!(
-                "Check that this is still {name}'s address — an address gets handed to a \
-                 different box when one is switched off and another comes up."
+                "Check that {endpoint} is still {}'s address — an address gets handed to a \
+                 different box when one is switched off and another comes up.",
+                short(name)
             ),
         }
     }
@@ -304,12 +331,12 @@ mod tests {
         assert_eq!(condition.kind(), "service-failing");
         assert!(!condition.is_answering());
 
-        let said = condition.say("IP-Video-Converter-3x3G", "10.0.0.2:8090");
+        let said = condition.say(Some("IP-Video-Converter-3x3G"), "10.0.0.2:8090");
         assert!(said.contains("IP-Video-Converter-3x3G"), "{said}");
         assert!(said.contains("10.0.0.2:8090"), "{said}");
         assert!(said.contains("answering"), "{said}");
 
-        let advice = condition.what_to_do("IP-Video-Converter-3x3G");
+        let advice = condition.what_to_do(Some("IP-Video-Converter-3x3G"), "10.0.0.2:8090");
         assert!(advice.contains("Power-cycle"), "{advice}");
         assert!(advice.contains("IP-Video-Converter-3x3G"), "{advice}");
         assert!(condition.detail().contains("500"));
@@ -328,9 +355,9 @@ mod tests {
             "10.0.0.2:8090: Connection refused (os error 61)".into(),
         ))));
         assert_eq!(condition.kind(), "nothing-listening");
-        let said = condition.say("the converter", "10.0.0.2:8090");
+        let said = condition.say(Some("the converter"), "10.0.0.2:8090");
         assert!(
-            said.contains("Nothing is listening on 10.0.0.2:8090"),
+            said.contains("nothing is listening on 10.0.0.2:8090 any more"),
             "{said}"
         );
         assert!(condition.detail().contains("Connection refused"));
@@ -342,9 +369,9 @@ mod tests {
             "reading the answer: timed out".into(),
         ))));
         assert_eq!(condition.kind(), "not-answering");
-        let said = condition.say("the converter", "10.0.0.2:8090");
+        let said = condition.say(Some("the converter"), "10.0.0.2:8090");
         assert!(said.contains("not answering"), "{said}");
-        let advice = condition.what_to_do("the converter");
+        let advice = condition.what_to_do(Some("the converter"), "10.0.0.2:8090");
         assert!(advice.contains("powered on"), "{advice}");
     }
 
@@ -356,20 +383,23 @@ mod tests {
         let silent = look(&Fake(Err(TransportError::TimedOut("timed out".into()))));
         assert_ne!(refused.kind(), silent.kind());
         assert_ne!(
-            refused.say("box", "10.0.0.2:8090"),
-            silent.say("box", "10.0.0.2:8090")
+            refused.say(Some("box"), "10.0.0.2:8090"),
+            silent.say(Some("box"), "10.0.0.2:8090")
         );
-        assert_ne!(refused.what_to_do("box"), silent.what_to_do("box"));
+        assert_ne!(
+            refused.what_to_do(Some("box"), "10.0.0.2:8090"),
+            silent.what_to_do(Some("box"), "10.0.0.2:8090")
+        );
     }
 
     #[test]
     fn a_web_page_on_the_port_is_something_else_not_a_sick_node() {
         let condition = answering(200, "<!doctype html><html><body>Login</body></html>");
         assert_eq!(condition.kind(), "not-nmos");
-        let said = condition.say("the converter", "10.0.0.2:8090");
+        let said = condition.say(Some("the converter"), "10.0.0.2:8090");
         assert!(said.contains("not the way the converter does"), "{said}");
         assert!(condition
-            .what_to_do("the converter")
+            .what_to_do(Some("the converter"), "10.0.0.2:8090")
             .contains("still the converter's address"));
     }
 
@@ -406,8 +436,8 @@ mod tests {
         for condition in conditions {
             let sentence = format!(
                 "{} {}",
-                condition.say("the converter", "10.0.0.2:8090"),
-                condition.what_to_do("the converter")
+                condition.say(Some("the converter"), "10.0.0.2:8090"),
+                condition.what_to_do(Some("the converter"), "10.0.0.2:8090")
             );
             for word in jargon {
                 assert!(
@@ -418,6 +448,34 @@ mod tests {
         }
     }
 
+    /// The manual path (R-25 task 4): a device typed into Settings has no
+    /// advertised name, so the sentence has to carry the whole story on
+    /// the address alone — without saying it twice.
+    #[test]
+    fn a_typed_in_address_gets_the_same_words_without_a_name_to_repeat() {
+        let condition = answering(500, "");
+        let said = condition.say(None, "10.0.0.2:8090");
+        assert_eq!(
+            said,
+            "the device at 10.0.0.2:8090 is answering, but everything LunaLux asks it comes \
+             back as an error."
+        );
+        assert!(
+            !said.contains("10.0.0.2:8090 at"),
+            "the address must not be repeated: {said}"
+        );
+
+        let advice = condition.what_to_do(None, "10.0.0.2:8090");
+        assert!(advice.starts_with("Power-cycle the device."), "{advice}");
+
+        // Same fault, same diagnosis, whichever way the address arrived.
+        assert_eq!(
+            condition.kind(),
+            answering(500, "").kind(),
+            "a typed address and a discovered node are the same box"
+        );
+    }
+
     #[test]
     fn every_condition_names_the_box_it_is_about() {
         for condition in [
@@ -426,7 +484,7 @@ mod tests {
             look(&Fake(Err(TransportError::Unreachable("refused".into())))),
             look(&Fake(Err(TransportError::TimedOut("slow".into())))),
         ] {
-            let said = condition.say("Converter 3", "10.0.0.2:8090");
+            let said = condition.say(Some("Converter 3"), "10.0.0.2:8090");
             assert!(
                 said.contains("Converter 3") && said.contains("10.0.0.2:8090"),
                 "{} does not name the box and the address: {said}",

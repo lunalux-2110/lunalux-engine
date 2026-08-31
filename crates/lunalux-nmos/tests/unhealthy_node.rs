@@ -153,7 +153,7 @@ fn a_node_that_returns_500_is_answering_but_broken_and_says_so_by_name() {
     );
     assert!(!condition.is_answering());
 
-    let said = condition.say("IP-Video-Converter-3x3G", &node.endpoint());
+    let said = condition.say(Some("IP-Video-Converter-3x3G"), &node.endpoint());
     assert!(
         said.contains("IP-Video-Converter-3x3G"),
         "the sentence must name the box: {said}"
@@ -168,7 +168,7 @@ fn a_node_that_returns_500_is_answering_but_broken_and_says_so_by_name() {
          box that has gone: {said}"
     );
 
-    let advice = condition.what_to_do("IP-Video-Converter-3x3G");
+    let advice = condition.what_to_do(Some("IP-Video-Converter-3x3G"), &node.endpoint());
     assert!(
         advice.contains("Power-cycle") && advice.contains("IP-Video-Converter-3x3G"),
         "the fix is a power cycle of a named box: {advice}"
@@ -193,12 +193,12 @@ fn nothing_listening_is_its_own_sentence() {
     let condition = look(&TcpTransport::new("127.0.0.1", 1, PATIENCE));
 
     assert_eq!(condition.kind(), "nothing-listening", "{condition:?}");
-    let said = condition.say("the converter", "127.0.0.1:1");
+    let said = condition.say(Some("the converter"), "127.0.0.1:1");
     assert!(
-        said.contains("Nothing is listening on 127.0.0.1:1"),
+        said.contains("nothing is listening on 127.0.0.1:1 any more"),
         "{said}"
     );
-    let advice = condition.what_to_do("the converter");
+    let advice = condition.what_to_do(Some("the converter"), "127.0.0.1:1");
     assert!(
         advice.contains("power-cycle"),
         "a machine that refuses is a machine that is up: {advice}"
@@ -218,7 +218,7 @@ fn a_box_that_never_answers_is_asked_about_its_power() {
         "accepting a connection and then saying nothing is a timeout, not a refusal: \
          {condition:?}"
     );
-    let advice = condition.what_to_do("the converter");
+    let advice = condition.what_to_do(Some("the converter"), "10.0.0.2:8090");
     assert!(advice.contains("powered on"), "{advice}");
     assert!(advice.contains("cable"), "{advice}");
 }
@@ -235,11 +235,11 @@ fn something_else_on_the_port_is_named_as_something_else() {
     let condition = node.look();
 
     assert_eq!(condition.kind(), "not-nmos", "{condition:?}");
-    let said = condition.say("the converter", &node.endpoint());
+    let said = condition.say(Some("the converter"), &node.endpoint());
     assert!(said.contains("Something is answering"), "{said}");
     assert!(
         condition
-            .what_to_do("the converter")
+            .what_to_do(Some("the converter"), &node.endpoint())
             .contains("still the converter's address"),
         "an address that has moved is the thing to check"
     );
@@ -279,7 +279,7 @@ fn the_four_failures_never_read_as_one_another() {
 
     let mut sentences: Vec<String> = conditions
         .iter()
-        .map(|condition| condition.say("the converter", "10.0.0.2:8090"))
+        .map(|condition| condition.say(Some("the converter"), "10.0.0.2:8090"))
         .collect();
     sentences.sort();
     let before = sentences.len();
