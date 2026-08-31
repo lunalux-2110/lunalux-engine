@@ -17,6 +17,7 @@
 //! [`clock_char`]), the same discipline `crate::patterns` already holds
 //! itself to.
 
+use std::ops::Range;
 use std::time::Duration;
 
 use st2110_core::convert::{LUMA_BLACK, LUMA_WHITE};
@@ -86,6 +87,30 @@ impl Overlay {
         }
     }
 
+    /// The pixel columns of `row` this overlay writes, or `None` when it
+    /// writes none — the frame is too small for the plate, or this row
+    /// falls outside it.
+    ///
+    /// The single source of truth for the plate's geometry:
+    /// [`Overlay::draw`] iterates exactly this range, and
+    /// `crate::patterns` repacks exactly the pgroups it covers. Two
+    /// separate answers to "which pixels change" is how a cached renderer
+    /// starts leaving stale bytes on the wire.
+    pub fn plate_span(&self, row: u32, width: u32, height: u32) -> Option<Range<u32>> {
+        let scale = overlay_scale(width, height);
+        let offset = PLATE_OFFSET * scale;
+        let plate_w_px = (self.content_cols * CHAR_PITCH + 2 * PLATE_MARGIN) * scale;
+        let plate_h_px = (CONTENT_HEIGHT + 2 * PLATE_MARGIN) * scale;
+        if plate_w_px + offset > width || plate_h_px + offset > height {
+            return None;
+        }
+        let (x0, y0) = self.origin(width, height, plate_w_px, plate_h_px, offset);
+        if row < y0 || row >= y0 + plate_h_px {
+            return None;
+        }
+        Some(x0..(x0 + plate_w_px).min(width))
+    }
+
     /// Draws this overlay's plate into one row of `groups`, if `row` falls
     /// inside it — a no-op otherwise, including on a frame too small to
     /// hold the plate, so a caller never has to check geometry itself.
@@ -98,23 +123,19 @@ impl Overlay {
         tick: u64,
         elapsed: Duration,
     ) {
+        let Some(span) = self.plate_span(row, width, height) else {
+            return;
+        };
         let scale = overlay_scale(width, height);
         let offset = PLATE_OFFSET * scale;
-        let plate_w_px = (self.content_cols * CHAR_PITCH + 2 * PLATE_MARGIN) * scale;
         let plate_h_px = (CONTENT_HEIGHT + 2 * PLATE_MARGIN) * scale;
-        if plate_w_px + offset > width || plate_h_px + offset > height {
-            return;
-        }
-
+        let plate_w_px = (self.content_cols * CHAR_PITCH + 2 * PLATE_MARGIN) * scale;
         let (x0, y0) = self.origin(width, height, plate_w_px, plate_h_px, offset);
-        if row < y0 || row >= y0 + plate_h_px {
-            return;
-        }
         let content_y = (row - y0) as i64 / scale as i64 - PLATE_MARGIN as i64;
 
         let per_row = groups.len();
-        let x_last = (x0 + plate_w_px).min(per_row as u32 * 2);
-        for pixel_x in x0..x_last {
+        let x_last = span.end.min(per_row as u32 * 2);
+        for pixel_x in span.start..x_last {
             let content_x = (pixel_x - x0) as i64 / scale as i64 - PLATE_MARGIN as i64;
             let on = self.pixel_on(content_x, content_y, tick, elapsed);
             let (y, cb, cr) = if on {

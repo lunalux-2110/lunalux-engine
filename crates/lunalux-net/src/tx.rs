@@ -71,6 +71,7 @@
 use std::fmt;
 use std::io;
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, UdpSocket};
+use std::os::fd::{AsRawFd, RawFd};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc};
 use std::thread::{self, JoinHandle};
@@ -81,10 +82,10 @@ use socket2::{Domain, Protocol, Socket, Type};
 use crate::error::NetError;
 use crate::iface::{InterfaceSelector, ResolvedInterface};
 use crate::pacer::BurstPacer;
-use crate::packet::TxPacket;
+use crate::packet::{FlowId, TxPacket};
 use crate::pool::{BufferPool, PoolBuf};
 use crate::spsc;
-use crate::sys::{self, ThreadReservation};
+use crate::sys::{self, SendBatch, ThreadReservation, SEND_BATCH};
 
 /// Default burst period: ADR 0008's default, unchanged by ADR 0009's
 /// amendment.
@@ -170,9 +171,9 @@ const MAX_COMPUTATION_NS: u64 = 50_000_000;
 ///
 /// A runtime answer, for the same reason [`crate::ReceivePath`] is one: a
 /// throughput number whose syscall path was left to chance cannot be
-/// compared with any other. Today there is one variant, and that is a
-/// measurement result rather than an omission — see the module's
-/// SESSION-NOTES and [`SendPath::describe`].
+/// compared with any other. Which one is in force is reported by
+/// [`TxSender::send_path`], never assumed — the batched path stands down
+/// permanently if the kernel turns out not to have the syscall.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SendPath {
     /// One `send(2)` per datagram on a connected socket.
@@ -181,6 +182,16 @@ pub enum SendPath {
     /// [`TxSocket::open`] rather than on every datagram, and the hot path
     /// hands over a pointer and a length and nothing else.
     SocketSend,
+    /// One `sendmsg_x(2)` per batch of datagrams on a connected socket
+    /// (Darwin), up to [`sys::SEND_BATCH`](crate::sys) per call.
+    ///
+    /// The transmit mirror of [`ReceivePath`](crate::ReceivePath)'s
+    /// batched read. Batches never cross a burst boundary — ADR 0008
+    /// clause 3 gives spacing *within* a burst to the NIC, so grouping
+    /// packets that were already leaving back-to-back changes nothing
+    /// about when a burst departs, while grouping across a boundary would
+    /// change the pacing itself.
+    SendmsgX,
 }
 
 impl SendPath {
@@ -189,8 +200,14 @@ impl SendPath {
         match self {
             SendPath::SocketSend => {
                 "one send(2) per datagram on a connected UDP socket \
-                 (measured sufficient at 1080p60 rate; sendmsg_x batching \
-                 is the seam if a future rate demands it)"
+                 (the portable path, and Darwin's fallback if sendmsg_x \
+                 is ever withdrawn)"
+            }
+            SendPath::SendmsgX => {
+                "one sendmsg_x(2) per batch of up to 64 datagrams on a \
+                 connected UDP socket, never spanning a burst boundary \
+                 (P-01: ~290k syscalls/s at 1080p60 was 98% of the TX \
+                 thread)"
             }
         }
     }
@@ -200,6 +217,7 @@ impl fmt::Display for SendPath {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             SendPath::SocketSend => f.write_str("socket-send"),
+            SendPath::SendmsgX => f.write_str("sendmsg-x"),
         }
     }
 }
@@ -405,6 +423,12 @@ impl TxSocket {
     /// The TTL in force.
     pub fn ttl(&self) -> u32 {
         self.ttl
+    }
+
+    /// The descriptor the TX thread sends on. Crate-private: a raw fd
+    /// handed out publicly is a lifetime this type cannot enforce.
+    fn fd(&self) -> RawFd {
+        self.socket.as_raw_fd()
     }
 }
 
@@ -728,6 +752,20 @@ pub struct TxPacerSnapshot {
     /// this is a preemption, not a pacing failure — research/02 measured
     /// p99 ≈ 166 ns at this configuration with maxima far above it.
     pub boundary_error_ns_max: u64,
+    /// Send syscalls the TX thread issued.
+    ///
+    /// The transmit mirror of
+    /// [`RxLoopSnapshot::reads`](crate::RxLoopSnapshot::reads), and the
+    /// number that says whether batching is doing anything: divide
+    /// [`TxStatsSnapshot::packets`] by this for datagrams per syscall.
+    /// One means the sender is making a syscall per packet — ~290k a
+    /// second at 1080p60, which P-01 measured as 98% of the TX thread on
+    /// a real NIC. A batched sender under load reports tens.
+    ///
+    /// A machine fact, not a stream fact, which is why it lives here: the
+    /// same flow reports a different number on a platform without
+    /// `sendmsg_x`.
+    pub send_calls: u64,
     /// Summed time spent emitting bursts, nanoseconds.
     pub emit_ns_total: u64,
     /// The longest single burst emission, nanoseconds. Compare with
@@ -756,6 +794,17 @@ impl TxPacerSnapshot {
     /// which reports duty cycles above 100% for a sender that is merely
     /// behind — a number that reads like an impossibility and is only a
     /// mis-normalisation.
+    /// Datagrams the kernel took per send syscall, given the stream
+    /// counters that go with this pacer reading.
+    ///
+    /// `None` before the first syscall. One means no batching is
+    /// happening; at 1080p60 with a 1 ms burst the ceiling is the batch
+    /// size, and what the bench actually sees is the mean burst divided
+    /// across it.
+    pub fn datagrams_per_syscall(&self, stats: &TxStatsSnapshot) -> Option<f64> {
+        (self.send_calls > 0).then(|| stats.packets as f64 / self.send_calls as f64)
+    }
+
     pub fn emit_duty_cycle(&self) -> Option<f64> {
         let boundaries = self.bursts + self.missed_boundaries;
         (boundaries > 0 && self.burst_period_ns > 0)
@@ -774,6 +823,7 @@ struct PacerCounters {
     boundary_error_ns_max: AtomicU64,
     emit_ns_total: AtomicU64,
     emit_ns_max: AtomicU64,
+    send_calls: AtomicU64,
     /// Published once, by the TX thread, from the pacer it built.
     burst_period_ns: AtomicU64,
     spin_margin_ns: AtomicU64,
@@ -792,6 +842,7 @@ impl PacerCounters {
             boundary_error_ns_max: self.boundary_error_ns_max.load(Ordering::Relaxed),
             emit_ns_total: self.emit_ns_total.load(Ordering::Relaxed),
             emit_ns_max: self.emit_ns_max.load(Ordering::Relaxed),
+            send_calls: self.send_calls.load(Ordering::Relaxed),
         }
     }
 }
@@ -1057,7 +1108,11 @@ pub fn spawn_tx(
         stop,
         thread: Some(thread),
         reservation,
-        path: SendPath::SocketSend,
+        path: if sys::SendBatch::is_batched() {
+            SendPath::SendmsgX
+        } else {
+            SendPath::SocketSend
+        },
         late_threshold_ns,
     })
 }
@@ -1093,6 +1148,9 @@ fn tx_loop(
     // first not-yet-due packet without a peek operation on the ring — and
     // it is the whole of this loop's steady-state state.
     let mut held: Option<TxPacket> = None;
+    // Allocated here, before the first boundary, and reused for the life
+    // of the thread — the hot path never allocates (conventions.md).
+    let mut batch = BurstBatch::new();
 
     while !stop.load(Ordering::Acquire) {
         let wake = pacer.wait();
@@ -1118,6 +1176,14 @@ fn tx_loop(
         let boundary = timebase.now();
         let horizon = MediaTime(boundary.0.saturating_add(config.burst_period_ns as i64));
 
+        let emit = EmitContext {
+            sockets: &sockets,
+            boundary,
+            late_threshold_ns: config.late_threshold_ns,
+            stats: &stats,
+            counters: &counters,
+        };
+
         let emit_start = sys::raw_now();
         let mut sent = 0u64;
         for _ in 0..MAX_PACKETS_PER_BURST {
@@ -1129,9 +1195,14 @@ fn tx_loop(
                 held = Some(packet);
                 break;
             }
-            emit(&sockets, packet, boundary, config.late_threshold_ns, &stats);
+            batch.offer(packet, &emit);
             sent += 1;
         }
+        // The burst ends, so the batch does. ADR 0008 clause 3 hands
+        // spacing *within* a burst to the NIC, which is exactly what makes
+        // grouping these packets free; holding one back for the next
+        // boundary's company would be changing the pacing instead.
+        batch.flush(&emit);
         let emit_ns = sys::raw_units_to_ns(sys::raw_now().saturating_sub(emit_start));
         counters.emit_ns_total.fetch_add(emit_ns, Ordering::Relaxed);
         counters.emit_ns_max.fetch_max(emit_ns, Ordering::Relaxed);
@@ -1155,43 +1226,151 @@ fn tx_loop(
     }
 }
 
-/// Put one packet on the wire and account for it.
-///
-/// Takes the packet by value: whatever happens, the buffer goes back to the
-/// pool when this returns.
-#[inline]
-fn emit(
-    sockets: &[TxSocket],
-    packet: TxPacket,
+/// Everything a flush needs beyond the packets themselves, gathered once
+/// per burst so the batch's two entry points stay short.
+struct EmitContext<'a> {
+    sockets: &'a [TxSocket],
+    /// The boundary this burst woke on: the departure time every packet
+    /// in it is timed from.
     boundary: MediaTime,
     late_threshold_ns: u64,
-    stats: &TxStats,
-) {
-    let Some(socket) = sockets.get(packet.flow.0 as usize) else {
-        stats.drops_unknown_flow.fetch_add(1, Ordering::Relaxed);
-        return;
-    };
+    stats: &'a TxStats,
+    counters: &'a PacerCounters,
+}
 
-    match socket.socket.send(&packet.data) {
-        Ok(bytes) => {
-            stats.packets.fetch_add(1, Ordering::Relaxed);
-            stats.bytes.fetch_add(bytes as u64, Ordering::Relaxed);
-        }
-        Err(e) => {
-            // `ENOBUFS` is the interface queue's version of `EWOULDBLOCK`
-            // and means the same thing to us: no room right now.
-            let blocked =
-                e.kind() == io::ErrorKind::WouldBlock || e.raw_os_error() == Some(libc::ENOBUFS);
-            if blocked {
-                stats.drops_send_blocked.fetch_add(1, Ordering::Relaxed);
-            } else {
-                stats.drops_send_error.fetch_add(1, Ordering::Relaxed);
-            }
-            return;
+/// The TX thread's batching state: packets taken off the queue, due now,
+/// and not yet handed to the kernel.
+///
+/// One `sendmsg_x` names one descriptor, so a batch is a run of
+/// consecutive packets on **one** flow; a packet for another flow flushes
+/// what is pending first. At 1080p60 that costs nothing — a media flow
+/// queues thousands of packets between the one RTCP report a second that
+/// rides beside it.
+struct BurstBatch {
+    /// The datagrams, held by value across the syscall for two reasons:
+    /// the kernel reads their buffers, and a datagram the kernel refuses
+    /// still has to be counted before its buffer returns to the pool.
+    packets: Vec<TxPacket>,
+    /// The `msghdr_x` array those packets are described to the kernel in.
+    scratch: SendBatch,
+    /// Which flow `packets` are on, or `None` when there are none.
+    flow: Option<FlowId>,
+}
+
+impl BurstBatch {
+    fn new() -> Self {
+        Self {
+            packets: Vec::with_capacity(SEND_BATCH),
+            scratch: SendBatch::new(SEND_BATCH),
+            flow: None,
         }
     }
 
-    let late_ns = boundary.0.saturating_sub(packet.depart.0);
+    /// Add one due packet, flushing first if it belongs to another flow or
+    /// the batch is already full.
+    fn offer(&mut self, packet: TxPacket, emit: &EmitContext<'_>) {
+        if emit.sockets.get(packet.flow.0 as usize).is_none() {
+            // A caller bug, counted rather than panicked (conventions.md)
+            // and rather than silently dropped (packet-model.md rule 3).
+            // Checked here so `flush` can index `sockets` directly.
+            emit.stats
+                .drops_unknown_flow
+                .fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+        if self.flow.is_some_and(|flow| flow != packet.flow) || self.packets.len() == SEND_BATCH {
+            self.flush(emit);
+        }
+        self.flow = Some(packet.flow);
+        self.scratch.set_buffer(self.packets.len(), &packet.data);
+        self.packets.push(packet);
+    }
+
+    /// Hand everything pending to the kernel and account for all of it.
+    ///
+    /// # What a short batch is taken to mean
+    ///
+    /// `sendmsg_x` reports how many datagrams it took, never why it
+    /// stopped, so the datagrams past that point carry no errno. They are
+    /// counted as [`TxStatsSnapshot::drops_send_blocked`] — a full send
+    /// buffer or interface queue is what makes a batch stop short in
+    /// practice, and it is the same thing a per-packet `send` would have
+    /// reported as `EWOULDBLOCK`. They are dropped rather than retried on
+    /// the next boundary, exactly as one refused `send` was before:
+    /// retrying would hold the queue behind a socket that may never
+    /// drain, turning counted loss into an invisible stall.
+    ///
+    /// A hard error means the kernel took *none* of them, so the whole
+    /// batch is attributed to that errno.
+    fn flush(&mut self, emit: &EmitContext<'_>) {
+        let count = self.packets.len();
+        let Some(flow) = self.flow else {
+            debug_assert_eq!(count, 0, "packets pending with no flow");
+            return;
+        };
+        self.flow = None;
+        if count == 0 {
+            return;
+        }
+        // `offer` refused any packet whose flow has no socket, so this
+        // index is in range for every packet that reached the batch.
+        let socket = &emit.sockets[flow.0 as usize];
+        emit.counters.send_calls.fetch_add(1, Ordering::Relaxed);
+
+        let taken = match self.scratch.send(socket.fd(), count) {
+            Ok(taken) => taken,
+            Err(e) => {
+                // `ENOBUFS` is the interface queue's version of
+                // `EWOULDBLOCK` and means the same thing to us: no room
+                // right now.
+                let blocked = e.kind() == io::ErrorKind::WouldBlock
+                    || e.raw_os_error() == Some(libc::ENOBUFS);
+                let counter = if blocked {
+                    &emit.stats.drops_send_blocked
+                } else {
+                    &emit.stats.drops_send_error
+                };
+                counter.fetch_add(count as u64, Ordering::Relaxed);
+                self.packets.clear();
+                return;
+            }
+        };
+
+        for packet in &self.packets[..taken] {
+            emit.stats.packets.fetch_add(1, Ordering::Relaxed);
+            // A datagram send is all-or-nothing, so the bytes the kernel
+            // took are the bytes we offered — the same number the old
+            // per-packet `send` returned, without a per-packet result to
+            // read it out of.
+            emit.stats
+                .bytes
+                .fetch_add(packet.data.len() as u64, Ordering::Relaxed);
+            note_lateness(
+                emit.boundary,
+                packet.depart,
+                emit.late_threshold_ns,
+                emit.stats,
+            );
+        }
+        if taken < count {
+            emit.stats
+                .drops_send_blocked
+                .fetch_add((count - taken) as u64, Ordering::Relaxed);
+        }
+        self.packets.clear();
+    }
+}
+
+/// Count one packet's lateness, if it was late.
+///
+/// Timed from the **boundary its burst left on**, not from the moment its
+/// own datagram was handed over: ADR 0008 clause 3 gives intra-burst
+/// spacing to the NIC, so per-packet departure precision is not something
+/// this design has to claim. Batching does not change that number — every
+/// packet in a batch was already leaving on this boundary.
+#[inline]
+fn note_lateness(boundary: MediaTime, depart: MediaTime, late_threshold_ns: u64, stats: &TxStats) {
+    let late_ns = boundary.0.saturating_sub(depart.0);
     if late_ns > late_threshold_ns as i64 {
         let late_ns = late_ns as u64;
         stats.packets_late.fetch_add(1, Ordering::Relaxed);
