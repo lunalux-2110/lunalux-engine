@@ -81,6 +81,10 @@ pub fn request() -> DemoRequest {
         group_index: 0,
         channel: String::new(),
         watch: false,
+        // A controller asked for this machine's pattern, not for an
+        // experiment: the default budget is the one every MTU on the
+        // network can carry.
+        payload_budget: None,
     }
 }
 

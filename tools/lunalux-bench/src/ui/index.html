@@ -488,6 +488,17 @@
           <input id="demo-channel" type="text" placeholder="leave blank to patch nothing" value="SDI 1">
         </div>
       </div>
+      <div class="settings" style="margin-top:14px;">
+        <div class="field">
+          <label for="demo-payload-budget">Payload budget (advanced)</label>
+          <input id="demo-payload-budget" type="number" min="1" step="1" placeholder="leave blank for 1208">
+          <span class="hint">Bytes of RTP payload per packet. Blank sends the usual 1208, which
+            fits a 1500-byte MTU. Raise it only when both machines <em>and</em> every switch
+            between them are on jumbo frames — 8000 needs an MTU of 9000, and cuts a 1080p60
+            stream's packet rate about six-fold. LunaLux-to-LunaLux only: the Blackmagic box
+            expects standard packets.</span>
+        </div>
+      </div>
       <div class="row">
         <label><input id="demo-moving" type="checkbox"> moving band (reassembly stress content)</label>
         <label><input id="demo-watch" type="checkbox"> also open a viewer window on this Mac</label>
@@ -2040,6 +2051,10 @@ $('demo-start').onclick = async () => {
       height: Number($('demo-height').value) || 1080,
       rate: Number($('demo-rate').value) || 60,
       moving: $('demo-moving').checked,
+      // Blank is the answer "use the default", not a zero: the server
+      // treats a missing or zero budget as "say nothing about it" and
+      // lets lunalux-pattern pick.
+      payload_budget: Number($('demo-payload-budget').value) || 0,
       group_index: Number($('demo-group').value) || 0,
       channel,
       watch: $('demo-watch').checked,

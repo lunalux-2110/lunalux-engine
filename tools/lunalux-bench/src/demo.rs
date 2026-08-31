@@ -153,6 +153,15 @@ pub struct DemoRequest {
     /// Also open a viewer window on this Mac, on the same stream — the
     /// full loop the brief calls "the demo worth showing someone".
     pub watch: bool,
+    /// Bytes of RTP payload per datagram, or `None` for
+    /// `lunalux-pattern`'s own default (1208, which fits a 1500-byte MTU).
+    ///
+    /// The advanced knob TR-05 exists for: raising it is how a jumbo-frame
+    /// bench day is driven from the page instead of from a terminal. It is
+    /// passed straight through — `lunalux-pattern` is what checks it
+    /// against the sending interface's MTU, in one place rather than two,
+    /// and its refusal arrives here in this session's log.
+    pub payload_budget: Option<usize>,
 }
 
 /// Where a demo session has got to.
@@ -234,9 +243,21 @@ impl DemoState {
             message: "Starting lunalux-pattern…".to_string(),
             advice: None,
             started_unix_ms: crate::clock::unix_ms(),
-            pattern: request
-                .pattern
-                .describe(request.width, request.height, request.rate),
+            // A non-default payload budget belongs in the line an
+            // operator reads while the run is going: it is the whole
+            // point of a jumbo bench day, and invisible everywhere else
+            // on the page.
+            pattern: match request.payload_budget {
+                Some(budget) => format!(
+                    "{} · {budget}-byte payload",
+                    request
+                        .pattern
+                        .describe(request.width, request.height, request.rate)
+                ),
+                None => request
+                    .pattern
+                    .describe(request.width, request.height, request.rate),
+            },
             channel: request.channel.clone(),
             destination: String::new(),
             resolved: None,
@@ -843,6 +864,10 @@ fn pattern_args(
     if request.moving {
         args.push("--moving".to_string());
     }
+    if let Some(budget) = request.payload_budget {
+        args.push("--payload-budget".to_string());
+        args.push(budget.to_string());
+    }
     args
 }
 
@@ -925,6 +950,7 @@ mod tests {
             group_index: 0,
             channel: "SDI 1".into(),
             watch: false,
+            payload_budget: None,
         };
         let dest: SocketAddrV4 = "239.20.20.1:6000".parse().unwrap();
         let args = pattern_args(&request, dest, Path::new("/tmp/pattern.sdp"), "en5");
@@ -951,12 +977,52 @@ mod tests {
             group_index: 0,
             channel: "SDI 1".into(),
             watch: false,
+            payload_budget: None,
         };
         let dest: SocketAddrV4 = "239.20.20.1:6000".parse().unwrap();
         let args = pattern_args(&request, dest, Path::new("/tmp/pattern.sdp"), "en5");
         assert_eq!(args[0], "image");
         assert_eq!(args[1], "/tmp/test.png");
         assert!(!args.contains(&"--size".to_string()));
+    }
+
+    /// The Demo panel's advanced field is the door TR-04's jumbo phases
+    /// are driven through, and a blank one has to leave the sender's own
+    /// default alone rather than send a zero.
+    #[test]
+    fn a_payload_budget_reaches_the_sender_only_when_one_was_asked_for() {
+        let mut request = DemoRequest {
+            pattern: PatternRequest::Bars { level: 100 },
+            width: 1920,
+            height: 1080,
+            rate: 60,
+            moving: false,
+            group_index: 0,
+            channel: String::new(),
+            watch: false,
+            payload_budget: None,
+        };
+        let dest: SocketAddrV4 = "239.20.20.1:6000".parse().unwrap();
+        let sdp = Path::new("/tmp/pattern.sdp");
+
+        let args = pattern_args(&request, dest, sdp, "en5");
+        assert!(
+            !args.iter().any(|a| a == "--payload-budget"),
+            "a blank field must not become a flag: {args:?}"
+        );
+
+        request.payload_budget = Some(8000);
+        let args = pattern_args(&request, dest, sdp, "en5");
+        let at = args
+            .iter()
+            .position(|a| a == "--payload-budget")
+            .expect("the budget reaches lunalux-pattern");
+        assert_eq!(args[at + 1], "8000");
+
+        // And the operator can see, while it is running, that this is the
+        // jumbo run rather than an ordinary one.
+        let state = DemoState::starting(&request);
+        assert!(state.pattern.contains("8000-byte payload"), "{state:?}");
     }
 
     #[test]

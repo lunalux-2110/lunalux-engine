@@ -124,6 +124,13 @@ struct SendOpts {
     /// settings file's send TTL.
     #[arg(long)]
     ttl: Option<u32>,
+    /// Bytes of RTP payload per datagram (default 1208, which fits a
+    /// 1500-byte MTU). Raising it is how jumbo frames are tested: at 8000
+    /// a 1080p60 stream costs about a sixth of the packet rate. Both ends
+    /// and every hop in between must have an MTU that fits it — this
+    /// refuses a budget the sending interface cannot carry.
+    #[arg(long, value_name = "BYTES")]
+    payload_budget: Option<usize>,
     /// Enable multicast loopback (`IP_MULTICAST_LOOP`); off by default.
     #[arg(long)]
     multicast_loop: bool,
@@ -259,11 +266,16 @@ fn run_send(
     .map_err(|e| e.to_string())?
     .with_name(&send.name)
     .with_ttl(settings.send_ttl(send.ttl));
-    if let Some(iface) = settings.interface(send.iface.as_deref()) {
-        config = config.with_interface(InterfaceSelector::Name(iface));
+    let interface = settings.interface(send.iface.as_deref());
+    if let Some(iface) = &interface {
+        config = config.with_interface(InterfaceSelector::Name(iface.clone()));
     }
     if send.multicast_loop {
         config = config.with_multicast_loop(true);
+    }
+    if let Some(budget) = send.payload_budget {
+        refuse_a_budget_the_wire_cannot_carry(budget, interface.as_deref())?;
+        config = with_payload_budget(config, budget);
     }
     let queue_capacity = config.frame_queue_capacity;
 
@@ -340,6 +352,85 @@ fn run_send(
 
     engine.shutdown();
     Ok(ExitCode::SUCCESS)
+}
+
+/// What an IPv4 datagram costs on the wire before any of its payload: a
+/// 20-byte IPv4 header (no options — nothing this sender emits carries
+/// any) and an 8-byte UDP header. Added to the RTP header and the payload
+/// budget, this is the frame the interface has to be able to carry.
+const IPV4_UDP_HEADER_LEN: usize = 20 + 8;
+
+/// The floor under the scaled TX pool and queue counts, so an absurdly
+/// large budget cannot scale them down to nothing: a queue of a handful of
+/// packets would stall a sender that is otherwise healthy.
+const MIN_TX_PACKETS: usize = 256;
+
+/// Apply a payload budget, and give the TX pool buffers large enough to
+/// hold what it produces.
+///
+/// The buffer size is not a second knob for an operator to get wrong: a
+/// packet buffer holds exactly one datagram, so it follows the budget or
+/// the session refuses to start (`SenderConfig::validate`). The *counts*
+/// move the other way. Both defaults are documented as a span of time at
+/// the default budget — roughly 32 ms of lookahead, and twice that again
+/// in buffers — and a budget six times larger is six times fewer packets
+/// across that same span. Scaling them keeps what those numbers mean, and
+/// keeps a jumbo run from reserving 130 MB of packet buffers to hold a
+/// fifth of a second of video.
+fn with_payload_budget(config: SenderConfig, budget: usize) -> SenderConfig {
+    let scale = |count: usize| {
+        (count * lunalux_stream::DEFAULT_PAYLOAD_BUDGET / budget.max(1)).max(MIN_TX_PACKETS)
+    };
+    let pool = scale(config.packet_pool_buffers);
+    let queue = scale(config.packet_queue_capacity);
+    config.with_payload_budget(budget).with_packet_buffers(
+        pool,
+        budget + st2110_core::rtp::FIXED_HEADER_LEN,
+        queue,
+    )
+}
+
+/// Refuse a budget whose datagrams the sending interface cannot carry.
+///
+/// This is the first mistake a jumbo experiment meets: the payload goes up
+/// and the MTU does not, and what an operator sees is a stream that starts
+/// cleanly and arrives nowhere. Saying so before a socket is opened, with
+/// both numbers in the sentence, costs one ioctl.
+///
+/// Silence when the interface is unknown or will not report an MTU is
+/// deliberate: refusing on a number we could not read would block a run
+/// over a perfectly good link because `SIOCGIFMTU` was declined.
+fn refuse_a_budget_the_wire_cannot_carry(
+    budget: usize,
+    interface: Option<&str>,
+) -> Result<(), String> {
+    let Some(name) = interface else {
+        return Ok(());
+    };
+    let Ok(Some(found)) = lunalux_net::find_interface(name) else {
+        return Ok(());
+    };
+    let Some(mtu) = found.mtu else {
+        return Ok(());
+    };
+    budget_against_mtu(budget, name, mtu)
+}
+
+/// The refusal itself, with the interface's MTU already in hand — separate
+/// from the lookup so the sentence an operator reads can be tested on a
+/// machine with no jumbo-capable NIC in it.
+fn budget_against_mtu(budget: usize, name: &str, mtu: u32) -> Result<(), String> {
+    let overhead = st2110_core::rtp::FIXED_HEADER_LEN + IPV4_UDP_HEADER_LEN;
+    let datagram = budget + overhead;
+    if datagram <= mtu as usize {
+        return Ok(());
+    }
+    let largest = (mtu as usize).saturating_sub(overhead);
+    Err(format!(
+        "--payload-budget {budget} puts {datagram}-byte datagrams on {name}, whose MTU is {mtu}: \
+         raise the MTU on both machines and every switch between them (`sudo ifconfig {name} mtu \
+         9000`), or use a payload budget of at most {largest}"
+    ))
 }
 
 /// This host's name, for the overlay's identity block. `gethostname(3)` has
@@ -419,5 +510,82 @@ fn print_stats(
                 ""
             },
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The operator raising the payload without raising the MTU is the
+    /// first mistake this flag will meet, so the refusal has to name both
+    /// numbers — the size of what would go on the wire, and what the wire
+    /// will take — rather than say "too large".
+    #[test]
+    fn a_budget_larger_than_the_mtu_is_refused_naming_both_numbers() {
+        let err = budget_against_mtu(8000, "en7", 1500).unwrap_err();
+        assert!(err.contains("8040"), "{err}");
+        assert!(err.contains("1500"), "{err}");
+        assert!(err.contains("en7"), "{err}");
+        // And what to do about it, in the same sentence: the largest
+        // budget this MTU does carry.
+        assert!(err.contains("1460"), "{err}");
+    }
+
+    /// The default budget on a standard MTU is the case that must never
+    /// be refused, and the jumbo pairing TR-04 is built around is the case
+    /// that must be allowed.
+    #[test]
+    fn a_budget_that_fits_is_allowed() {
+        assert!(budget_against_mtu(lunalux_stream::DEFAULT_PAYLOAD_BUDGET, "en7", 1500).is_ok());
+        assert!(budget_against_mtu(8000, "en7", 9000).is_ok());
+        // Exactly full is not too large.
+        assert!(budget_against_mtu(1460, "en7", 1500).is_ok());
+        assert!(budget_against_mtu(1461, "en7", 1500).is_err());
+    }
+
+    /// An interface nobody named, or one the kernel would not report an
+    /// MTU for, is not grounds to refuse: the run may be perfectly fine
+    /// and we simply cannot say.
+    #[test]
+    fn an_unknown_interface_is_not_a_refusal() {
+        assert!(refuse_a_budget_the_wire_cannot_carry(8000, None).is_ok());
+        assert!(refuse_a_budget_the_wire_cannot_carry(8000, Some("no-such-if0")).is_ok());
+    }
+
+    /// The pool and queue are sized in packets for a span of time, so a
+    /// bigger budget needs fewer of them — and the buffers themselves have
+    /// to fit a whole datagram or the session declines to start.
+    #[test]
+    fn a_larger_budget_gets_larger_buffers_and_fewer_of_them() {
+        let base = SenderConfig::new(
+            "239.100.0.1:5004".parse().expect("a valid destination"),
+            VideoFormat::ycbcr422_10(Colorimetry::Bt709),
+            1920,
+            1080,
+            Rational::new(60, 1),
+        )
+        .expect("1080p60 is sendable");
+        let jumbo = with_payload_budget(base.clone(), 8000);
+
+        assert_eq!(jumbo.payload_budget, 8000);
+        assert!(
+            jumbo.packet_buffer_bytes >= 8000 + st2110_core::rtp::FIXED_HEADER_LEN,
+            "a packet buffer must hold a whole datagram: {jumbo:#?}"
+        );
+        assert!(jumbo.packet_pool_buffers < base.packet_pool_buffers);
+        assert!(jumbo.packet_queue_capacity < base.packet_queue_capacity);
+        // Roughly constant memory, not six times as much.
+        assert!(
+            jumbo.packet_pool_buffers * jumbo.packet_buffer_bytes
+                < 2 * base.packet_pool_buffers * base.packet_buffer_bytes,
+            "{jumbo:#?}"
+        );
+        // And it is a configuration a session will actually accept.
+        let timebase: Arc<dyn TimeBase> = Arc::new(SystemTimeBase::new());
+        let mut engine = Engine::new(timebase);
+        let sender = engine.add_sender(jumbo).expect("a jumbo sender starts");
+        assert!(sender.sdp().contains("MAXUDP=8012"), "{}", sender.sdp());
+        engine.shutdown();
     }
 }
