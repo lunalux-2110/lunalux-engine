@@ -459,6 +459,32 @@ fn forget_dismissed(remembered: &mut HashMap<String, Remembered>, dismissed: &Ha
     remembered.retain(|name, _| !dismissed.contains(name));
 }
 
+/// Marks everything remembered but not currently advertised as gone quiet.
+///
+/// Only when the browse is actually running. A browse that fails is
+/// restarted rather than abandoned, and while that is happening the node
+/// list is emptied and [`lunalux_nmos::NodeBrowser::browsing`] goes false
+/// (R-24). Reading that empty list as "every box on the bench went away at
+/// once" would fill the page with alarming rows about a fault that is
+/// ours, at exactly the moment an operator is already wondering what
+/// happened — which is the failure mode this whole task is about, pointed
+/// the other way.
+fn note_who_is_missing(
+    remembered: &mut HashMap<String, Remembered>,
+    nodes: &[DiscoveredNode],
+    running: bool,
+    now: Instant,
+) {
+    if !running {
+        return;
+    }
+    for (name, entry) in remembered.iter_mut() {
+        if !nodes.iter().any(|node| &node.name == name) {
+            entry.went_quiet(now);
+        }
+    }
+}
+
 /// Which remembered node, if any, is due to be looked at now.
 ///
 /// At most one, however many have gone quiet: each look costs up to
@@ -633,11 +659,7 @@ fn run(shared: &Arc<Shared>, advertisement: Option<&Advertisement>) {
                 .unwrap_or_else(PoisonError::into_inner);
             dismissed.retain(|name| !nodes.iter().any(|node| &node.name == name));
         }
-        for (name, entry) in remembered.iter_mut() {
-            if !nodes.iter().any(|node| &node.name == name) {
-                entry.went_quiet(now);
-            }
-        }
+        note_who_is_missing(&mut remembered, &nodes, running, now);
         // At most one look per tick, and at most one per node per its own
         // backoff — the ceiling R-25 asks to be stated.
         if let Some(name) = due_for_a_look(&remembered, now) {
@@ -941,6 +963,66 @@ mod tests {
 
     // ------------------------------------------------------------- R-25
 
+    /// The acceptance criterion at the level the page renders it: a real
+    /// node on a real socket, answering 500, all the way through to the
+    /// row an operator reads. Everything between `look_at` and
+    /// `missing_summary` is what the directory thread does on a tick.
+    ///
+    /// Offline by construction — a `TcpListener` on loopback, not the
+    /// bench converter, which provides the real case whenever it next
+    /// misbehaves.
+    #[test]
+    fn a_fake_node_answering_500_becomes_the_row_the_page_shows() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut seen = [0u8; 1024];
+            let _ = stream.read(&mut seen);
+            let _ = stream
+                .write_all(b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\n\r\n");
+        });
+
+        let now = Instant::now();
+        let mut entry = Remembered {
+            // The name it advertised itself under has stopped resolving,
+            // which is the ordinary case: the address kept while it was
+            // healthy is what gives the probe somewhere to knock.
+            host: "IP-Video-Converter-3x3G.local".into(),
+            address: Some("127.0.0.1".into()),
+            last_resolve: now,
+            port,
+            was: "9 outputs, 9 inputs".into(),
+            last_seen: now - Duration::from_secs(120),
+            gone: None,
+        };
+        entry.went_quiet(now);
+
+        let condition = look_at(&entry);
+        record_look(entry.gone.as_mut().unwrap(), condition, now);
+        server.join().unwrap();
+
+        let row = missing_summary("IP-Video-Converter-3x3G", &entry, now);
+        assert_eq!(
+            row.kind, "service-failing",
+            "a box answering 500 is not a box that has gone: {}",
+            row.note
+        );
+        // What it was, which is what makes the rest worth reading.
+        assert_eq!(row.was, "9 outputs, 9 inputs");
+        assert_eq!(row.last_seen_seconds_ago, 120);
+        // By name, and saying it is answering.
+        assert!(row.note.contains("IP-Video-Converter-3x3G"), "{}", row.note);
+        assert!(row.note.contains("answering"), "{}", row.note);
+        // With the power-cycle suggestion.
+        assert!(row.advice.contains("Power-cycle"), "{}", row.advice);
+        // And the status where a developer can find it.
+        assert!(row.detail.contains("500"), "{}", row.detail);
+    }
+
     fn remembered_node(name: &str, was: &str) -> (String, Remembered) {
         (
             name.to_string(),
@@ -967,6 +1049,48 @@ mod tests {
         let bench = a_bench(vec![remembered_node("box", "9 outputs, 9 inputs")]);
         assert_eq!(due_for_a_look(&bench, Instant::now()), None);
         assert!(missing_summaries(&bench, Instant::now()).is_empty());
+    }
+
+    /// R-24 meets R-25: a browse that has failed and is restarting empties
+    /// the node list. Reading that as "every box went away at once" would
+    /// be this task's own failure mode pointed backwards — alarming rows
+    /// about a fault that is ours.
+    #[test]
+    fn a_browse_that_is_restarting_does_not_make_every_node_look_gone() {
+        let now = Instant::now();
+        let mut bench = a_bench(vec![
+            remembered_node("box-a", "9 outputs, 9 inputs"),
+            remembered_node("box-b", "1 output, 1 input"),
+        ]);
+
+        // The list is empty because LunaLux is not looking, not because
+        // the bench emptied.
+        note_who_is_missing(&mut bench, &[], false, now);
+        assert!(
+            missing_summaries(&bench, now).is_empty(),
+            "nothing has gone quiet — we stopped listening"
+        );
+        assert_eq!(due_for_a_look(&bench, now), None);
+
+        // Looking again, and they really are not there.
+        note_who_is_missing(&mut bench, &[], true, now);
+        assert_eq!(missing_summaries(&bench, now).len(), 2);
+    }
+
+    /// And a node that is still in the list is not marked gone just
+    /// because another one was.
+    #[test]
+    fn only_the_nodes_that_actually_left_are_marked_as_having_left() {
+        let now = Instant::now();
+        let mut bench = a_bench(vec![
+            remembered_node("here", "9 outputs, 9 inputs"),
+            remembered_node("gone", "1 output, 1 input"),
+        ]);
+        note_who_is_missing(&mut bench, &[a_node("here", true)], true, now);
+
+        let shown = missing_summaries(&bench, now);
+        assert_eq!(shown.len(), 1);
+        assert_eq!(shown[0].name, "gone");
     }
 
     /// A node that stops being advertised is asked at once — this is the
