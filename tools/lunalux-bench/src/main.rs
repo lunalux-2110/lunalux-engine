@@ -61,10 +61,19 @@ struct Cli {
     /// them, and exit.
     #[arg(long)]
     print_settings: bool,
+
+    /// List every LunaLux process on this machine and exit — the terminal
+    /// form of the Settings page's process panel (P-03).
+    #[arg(long)]
+    ps: bool,
 }
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
+
+    if cli.ps {
+        return print_ps();
+    }
 
     // The one tool that *creates* the settings file: it is the one an
     // operator opens on a machine that has never been configured, and the
@@ -212,6 +221,50 @@ fn main() -> ExitCode {
     }
 }
 
+/// `--ps`'s whole job: the same list `/api/ps` gives the page, read as a
+/// table instead of JSON. Needs no settings file and starts nothing, so it
+/// answers even while a real Bench on this machine is misbehaving.
+fn print_ps() -> ExitCode {
+    let interfaces = lunalux_net::list_interfaces().unwrap_or_default();
+    let processes = match lunalux_bench::procs::snapshot(&interfaces) {
+        Ok(processes) => processes,
+        Err(message) => {
+            eprintln!("lunalux-bench: {message}");
+            return ExitCode::FAILURE;
+        }
+    };
+    if processes.is_empty() {
+        println!("No LunaLux processes are running on this machine.");
+        return ExitCode::SUCCESS;
+    }
+    println!(
+        "{:<8} {:<20} {:<13} {:>7}  STARTED BY",
+        "PID", "NAME", "RUNTIME", "CPU%"
+    );
+    for p in &processes {
+        println!(
+            "{:<8} {:<20} {:<13} {:>6.1}%  {}",
+            p.pid, p.name, p.runtime, p.cpu_percent, p.started_by
+        );
+        if let Some(sender) = &p.sender {
+            let carrier = match sender.has_carrier {
+                Some(true) => "carrier ok",
+                Some(false) => "NO CARRIER",
+                None => "carrier unknown",
+            };
+            println!(
+                "         sending to {} via {} ({carrier})",
+                sender.destination,
+                sender
+                    .interface
+                    .as_deref()
+                    .unwrap_or("an unnamed interface"),
+            );
+        }
+    }
+    ExitCode::SUCCESS
+}
+
 /// Folds the command line into the settings, flag first.
 ///
 /// The result is what the tool runs on *and* what the Settings panel
@@ -246,6 +299,7 @@ mod tests {
             results: None,
             check: false,
             print_settings: false,
+            ps: false,
         }
     }
 

@@ -55,6 +55,7 @@ pub mod launcher;
 pub mod measure;
 pub mod node;
 pub mod pattern_sender;
+pub mod procs;
 pub mod receiving;
 pub mod results;
 pub mod run;

@@ -73,6 +73,13 @@ struct Cli {
     #[arg(long, value_name = "PATH")]
     config: Option<PathBuf>,
 
+    /// Exit as soon as this pid is gone (P-03). Set automatically by
+    /// `lunalux-bench` on every process it launches, so a viewer never
+    /// outlives a Bench that crashed instead of quitting; not meant to be
+    /// typed by hand.
+    #[arg(long, value_name = "PID", hide = true)]
+    watch_parent: Option<u32>,
+
     /// Capture files to replay, paced by their own timestamps. Each
     /// sidecar `.sdp` is used for geometry when there is one. Give
     /// several and they are shown side by side.
@@ -234,6 +241,9 @@ const SNAPSHOT_WARMUP: std::time::Duration = std::time::Duration::from_millis(25
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
+    if let Some(parent_pid) = cli.watch_parent {
+        lunalux_viewer_dev::parent_watch::watch(parent_pid);
+    }
     match run(cli) {
         Ok(()) => ExitCode::SUCCESS,
         Err(message) => {

@@ -252,6 +252,22 @@ pub trait ProcessLauncher: Send + Sync {
     ) -> Result<Box<dyn LaunchedProcess>, String>;
 }
 
+/// Appends `--watch-parent <this_pid>` to `args` — P-03: every process
+/// this launches watches *this* process (Bench itself) and follows it
+/// down if it ever disappears without reaping its children first, the
+/// crash path [`SystemProcess::kill`] cannot cover since nothing here
+/// runs after this process is gone. See `viewer-dev`/`lunalux-pattern`'s
+/// own `parent_watch.rs` for why that is a watch from the child's side
+/// rather than a process group. Pulled out to its own function so the
+/// wiring — not just the watch mechanism itself, which each binary's own
+/// tests already cover — has something to assert against.
+fn with_watch_parent(args: &[String], this_pid: u32) -> Vec<String> {
+    let mut full_args = args.to_vec();
+    full_args.push("--watch-parent".to_string());
+    full_args.push(this_pid.to_string());
+    full_args
+}
+
 /// The real launcher: `cargo build` on demand, then a real child process.
 pub struct SystemProcessLauncher;
 
@@ -264,8 +280,9 @@ impl ProcessLauncher for SystemProcessLauncher {
         on_stdout: LineSink,
     ) -> Result<Box<dyn LaunchedProcess>, String> {
         let path = ensure_binary(binary, on_stderr.as_ref())?;
+        let full_args = with_watch_parent(args, std::process::id());
         let mut child = Command::new(&path)
-            .args(args)
+            .args(&full_args)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
@@ -389,6 +406,20 @@ impl LaunchedProcess for SystemProcess {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn every_launch_is_told_who_to_watch() {
+        // P-03: this is the one thing standing between "the mechanism
+        // works" (each binary's own `dies_with_parent.rs` proves that) and
+        // "Bench actually invokes it" — the wiring this function is pulled
+        // out to let a test reach at all.
+        let args = with_watch_parent(&["--sdp".to_string(), "a.sdp".to_string()], 4242);
+        assert_eq!(
+            args,
+            vec!["--sdp", "a.sdp", "--watch-parent", "4242"],
+            "the caller's own args must survive, in order, with the watch flag appended"
+        );
+    }
 
     #[test]
     fn each_binary_names_its_own_package_and_executable() {
