@@ -67,12 +67,51 @@ impl HttpResponse {
 /// Why a request did not produce a response.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum TransportError {
-    /// Nothing answered: refused, timed out, no route, bad name.
+    /// Nothing is there: the connection was refused, there is no route, or
+    /// the name does not resolve. Something at the far end said "no".
     #[error("{0}")]
     Unreachable(String),
+    /// Nothing said anything within this transport's patience — the
+    /// connection attempt, or an answer to a request, never arrived.
+    ///
+    /// Split from [`TransportError::Unreachable`] in R-25 because the two
+    /// are different faults with different fixes, and a controller that
+    /// calls them both "cannot reach it" sends an operator to check a
+    /// cable when the box is simply powered off. A refusal means a machine
+    /// is up and nothing is listening on that port; silence means nothing
+    /// answered at all.
+    #[error("{0}")]
+    TimedOut(String),
     /// Something answered but not in HTTP we can read.
     #[error("{0}")]
     Protocol(String),
+}
+
+/// Whether an [`io::Error`] is this transport's patience running out
+/// rather than a refusal.
+///
+/// A connect that times out reports [`io::ErrorKind::TimedOut`]; a read or
+/// write that hits the deadline set by `set_read_timeout` reports
+/// `WouldBlock` on Unix and `TimedOut` on Windows, which is why both are
+/// named here.
+///
+/// [`io::Error`]: std::io::Error
+/// [`io::ErrorKind::TimedOut`]: std::io::ErrorKind::TimedOut
+fn is_timeout(error: &std::io::Error) -> bool {
+    matches!(
+        error.kind(),
+        std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+    )
+}
+
+/// The right variant for a socket failure: silence and refusal are
+/// different answers (R-25).
+fn reach_error(error: &std::io::Error, context: String) -> TransportError {
+    if is_timeout(error) {
+        TransportError::TimedOut(context)
+    } else {
+        TransportError::Unreachable(context)
+    }
 }
 
 /// How the NMOS client reaches a device. Implemented by [`TcpTransport`]
@@ -254,7 +293,7 @@ impl TcpTransport {
 
     fn connect(&self) -> Result<TcpStream, TransportError> {
         let endpoint = format!("{}:{}", self.host, self.port);
-        let mut last = format!("no address found for {endpoint}");
+        let mut last = TransportError::Unreachable(format!("no address found for {endpoint}"));
         let addrs = endpoint
             .to_socket_addrs()
             .map_err(|e| TransportError::Unreachable(format!("{endpoint}: {e}")))?;
@@ -270,10 +309,14 @@ impl TcpTransport {
                         .map_err(|e| TransportError::Unreachable(format!("{endpoint}: {e}")))?;
                     return Ok(stream);
                 }
-                Err(e) => last = format!("{endpoint}: {e}"),
+                // Which failure it was survives the loop: a refusal and a
+                // silence are two different things to tell an operator
+                // (R-25), and they are indistinguishable once both have
+                // been flattened into a string.
+                Err(e) => last = reach_error(&e, format!("{endpoint}: {e}")),
             }
         }
-        Err(TransportError::Unreachable(last))
+        Err(last)
     }
 }
 
@@ -293,7 +336,7 @@ impl HttpTransport for TcpTransport {
         stream
             .write_all(request.as_bytes())
             .and_then(|()| stream.flush())
-            .map_err(|e| TransportError::Unreachable(format!("sending {path}: {e}")))?;
+            .map_err(|e| reach_error(&e, format!("sending {path}: {e}")))?;
         read_response(&mut stream)
     }
 
@@ -378,7 +421,7 @@ fn read_response(stream: &mut impl Read) -> Result<HttpResponse, TransportError>
 
         let n = stream
             .read(&mut scratch)
-            .map_err(|e| TransportError::Unreachable(format!("reading the answer: {e}")))?;
+            .map_err(|e| reach_error(&e, format!("reading the answer: {e}")))?;
         if n == 0 {
             break; // connection closed
         }

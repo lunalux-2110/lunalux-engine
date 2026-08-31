@@ -55,6 +55,7 @@ mod client;
 pub mod discovery;
 pub mod dnssd;
 pub mod error;
+pub mod health;
 pub mod http;
 pub mod model;
 
@@ -62,6 +63,7 @@ pub use client::{NmosClient, StreamSource, DEFAULT_NODE_API, DEFAULT_TIMEOUT};
 pub use discovery::{ApiVersion, DiscoveredNode, NodeBrowser, NodeCounters, NODE_SERVICE};
 pub use dnssd::{DnsSdError, Txt};
 pub use error::{Explained, NmosError};
+pub use health::{look, NodeCondition};
 pub use http::{HttpResponse, HttpTransport, Method, TcpTransport, TransportError};
 pub use model::{
     ConnectionApi, ConnectionState, Control, Destination, Device, Essence, Receiver, ReceiverState,

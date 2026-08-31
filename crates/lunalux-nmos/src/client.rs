@@ -792,9 +792,14 @@ impl<T: HttpTransport> NmosClient<T> {
         loop {
             match self.transport.request(Method::Get, path, None) {
                 Ok(response) => return Ok(response),
-                Err(TransportError::Unreachable(detail)) if attempt < READ_ATTEMPTS => {
+                // Both silences are worth another go: the blip this
+                // exists for shows up as a refused connection, and a
+                // device busy enough to refuse one is a device that can
+                // also be slow enough to miss a deadline.
+                Err(TransportError::Unreachable(_) | TransportError::TimedOut(_))
+                    if attempt < READ_ATTEMPTS =>
+                {
                     attempt += 1;
-                    let _ = detail;
                     std::thread::sleep(RETRY_PAUSE);
                 }
                 Err(error) => return Err(self.transport_error(error)),
@@ -812,7 +817,9 @@ impl<T: HttpTransport> NmosClient<T> {
         loop {
             match self.transport.request_url(Method::Get, url, None) {
                 Ok(response) => return Ok(response),
-                Err(TransportError::Unreachable(_)) if attempt < READ_ATTEMPTS => {
+                Err(TransportError::Unreachable(_) | TransportError::TimedOut(_))
+                    if attempt < READ_ATTEMPTS =>
+                {
                     attempt += 1;
                     std::thread::sleep(RETRY_PAUSE);
                 }
@@ -838,10 +845,15 @@ impl<T: HttpTransport> NmosClient<T> {
 
     fn transport_error(&self, error: TransportError) -> NmosError {
         match error {
-            TransportError::Unreachable(detail) => NmosError::Unreachable {
-                endpoint: self.endpoint(),
-                detail,
-            },
+            // Both are "the device did not answer" to a caller holding
+            // an `NmosError`; the distinction R-25 needs is drawn by
+            // `crate::health`, which reads the transport error itself.
+            TransportError::Unreachable(detail) | TransportError::TimedOut(detail) => {
+                NmosError::Unreachable {
+                    endpoint: self.endpoint(),
+                    detail,
+                }
+            }
             TransportError::Protocol(detail) => NmosError::NotAnNmosDevice {
                 endpoint: self.endpoint(),
                 detail,
