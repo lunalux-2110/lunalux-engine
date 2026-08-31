@@ -892,9 +892,23 @@ let CONNECTIONS = null, PATCH_FROM = null, PATCH_TO = null;
 function renderConnections(data) {
   CONNECTIONS = data;
   const message = $('connections-message');
-  if (!data.supported || data.message) {
-    show(message, data.message ||
-      'This build of LunaLux cannot look for devices on this network.');
+  // R-24: three different states, and only one of them is "this network
+  // is empty". `supported` is about the build, `running` is about right
+  // now — a search that has stopped shows an empty list that reads
+  // exactly like "nothing out there", which is the reading that sent an
+  // operator hunting for a converter that was fine.
+  // R-24: this machine's *own* address going stale is a separate report
+  // from anything about the search, and it outranks it — a controller
+  // being handed an address that is no longer here is the thing that
+  // silently breaks routing, and there is one fix (restart) that the
+  // sentence names.
+  const lines = [];
+  if (data.self_note) lines.push(data.self_note);
+  if (data.message) lines.push(data.message);
+  else if (!data.supported) lines.push('This build of LunaLux cannot look for devices on this network.');
+  else if (data.running === false) lines.push('LunaLux is not looking for devices on this network at the moment.');
+  if (lines.length) {
+    show(message, lines.join(' '));
   } else {
     message.classList.add('hidden');
   }
@@ -929,9 +943,11 @@ function drawPorts(container, which) {
   if (!nodes.length) {
     const nothing = document.createElement('p');
     nothing.className = 'empty-note';
-    nothing.textContent = CONNECTIONS.supported
-      ? 'Nothing found yet. Devices appear here on their own as they come up.'
-      : 'Not looking.';
+    nothing.textContent = !CONNECTIONS.supported
+      ? 'Not looking.'
+      : CONNECTIONS.running === false
+        ? 'Not looking right now — starting the search again.'
+        : 'Nothing found yet. Devices appear here on their own as they come up.';
     container.appendChild(nothing);
     return;
   }

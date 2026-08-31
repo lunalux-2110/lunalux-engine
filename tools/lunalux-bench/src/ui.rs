@@ -89,6 +89,30 @@ mod tests {
         );
     }
 
+    /// R-24: an empty device list has three different meanings and the
+    /// page must not collapse them. "This build cannot look" and "nothing
+    /// is there" were already distinguished; "LunaLux is not looking
+    /// right now" is the one that was missing, and it is the state an
+    /// operator sees in the seconds after a NIC goes away.
+    #[test]
+    fn a_stopped_search_does_not_read_as_an_empty_network() {
+        assert!(
+            PAGE.contains("data.running === false"),
+            "the page cannot tell a stopped search from an empty one"
+        );
+        assert!(
+            PAGE.contains("Not looking right now"),
+            "there is no sentence for a search that has stopped"
+        );
+        // …and what is wrong with *this* machine's presence on the
+        // network is a separate report from what it can see of anyone
+        // else's.
+        assert!(
+            PAGE.contains("data.self_note"),
+            "the page cannot say this machine is advertising a stale address"
+        );
+    }
+
     /// R-03: a stream is chosen by *pasting the SDP*, not only by naming a
     /// file on disk, and what LunaLux understood is shown before anything
     /// is sent to a device.

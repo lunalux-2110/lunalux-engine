@@ -36,6 +36,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use lunalux_nmos::discovery::DiscoveredNode;
+use lunalux_nmos::dnssd::DnsSdError;
 use lunalux_nmos::{dnssd, NodeBrowser};
 
 use crate::advertise::Advertisement;
@@ -50,6 +51,14 @@ const TICK: Duration = Duration::from_millis(500);
 /// changes we will hear about late, and that is the right trade against
 /// polling every device on a bench for the sake of the one that is quiet.
 const SLOW_POLL: Duration = Duration::from_secs(30);
+
+/// How long after the browse could not be started before trying again.
+///
+/// R-24: the daemon being down, or an interface being mid-flap, used to
+/// end discovery for the life of the process. Five seconds is slow enough
+/// to cost nothing and quick enough that an operator who has just plugged
+/// something back in does not notice the gap.
+const BROWSER_RESTART: Duration = Duration::from_secs(5);
 
 /// How patient a peek at one node is.
 ///
@@ -99,6 +108,16 @@ pub struct Directory {
     /// means "LunaLux cannot look", not "nothing is there" — a difference
     /// worth a sentence rather than a silence.
     pub supported: bool,
+    /// Whether the search is running *right now* (R-24).
+    ///
+    /// [`Directory::supported`] is about the build; this is about the
+    /// moment. A browse that failed is restarted rather than abandoned, so
+    /// this is normally false for a second or two at a time — but during
+    /// those seconds an empty list means "not looking", and a page that
+    /// showed it as "nothing out there" would be lying at exactly the
+    /// moment an operator is staring at it wondering where their converter
+    /// went.
+    pub running: bool,
     /// Why the list is empty or stale, when there is a reason.
     pub message: Option<String>,
     pub nodes: Vec<NodeSummary>,
@@ -211,26 +230,54 @@ struct Peek {
 }
 
 fn run(shared: &Arc<Shared>, advertisement: Option<&Advertisement>) {
-    let browser = match NodeBrowser::start() {
-        Ok(browser) => browser,
-        Err(error) => {
-            let mut directory = shared
-                .directory
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            directory.message = Some(format!("{error} — {}", error.what_to_do()));
-            return;
-        }
-    };
-
+    let mut browser: Option<NodeBrowser> = None;
+    let mut next_start = Instant::now();
     let mut peeks: HashMap<String, Peek> = HashMap::new();
     let mut seen_generation = u64::MAX;
+    let mut was_running = false;
 
     while !shared.stop.load(Ordering::Acquire) {
+        // R-24: starting the browse used to be a one-shot, so an mDNS
+        // daemon that was not there at launch — or an interface in the
+        // middle of coming up — cost this process every NMOS feature
+        // until it was restarted.
+        if browser.is_none() && Instant::now() >= next_start {
+            match NodeBrowser::start() {
+                Ok(started) => {
+                    browser = Some(started);
+                    // Everything is news to a browse that has just begun.
+                    seen_generation = u64::MAX;
+                    peeks.clear();
+                }
+                Err(error) => {
+                    // A build with no DNS-SD linked will never succeed, and
+                    // retrying it every five seconds forever would be a
+                    // thread spinning on a decision made at compile time.
+                    // `NodeDirectory::start` has already put that in the
+                    // operator's words, so leave its message standing.
+                    if matches!(error, DnsSdError::Unsupported(_)) {
+                        return;
+                    }
+                    not_looking(shared, &error);
+                    next_start = Instant::now() + BROWSER_RESTART;
+                }
+            }
+        }
+        let Some(browser) = browser.as_ref() else {
+            was_running = false;
+            std::thread::sleep(TICK);
+            continue;
+        };
+
         let generation = browser.generation();
         let nodes = browser.nodes();
-        let network_moved = generation != seen_generation;
+        let running = browser.browsing();
+        // Whether LunaLux is looking is as much a change to publish as a
+        // node arriving: it is what the page reads to tell an empty list
+        // apart from a stopped search.
+        let network_moved = generation != seen_generation || running != was_running;
         seen_generation = generation;
+        was_running = running;
 
         // Nodes that have gone away take their last answer with them.
         peeks.retain(|name, _| nodes.iter().any(|node| &node.name == name));
@@ -244,13 +291,13 @@ fn run(shared: &Arc<Shared>, advertisement: Option<&Advertisement>) {
             refreshed = true;
             // Published as each one is read: a bench with an unplugged
             // device on it still shows the rest without waiting.
-            publish(shared, &browser, &nodes, &peeks, advertisement);
+            publish(shared, browser, &nodes, &peeks, advertisement);
             if shared.stop.load(Ordering::Acquire) {
                 return;
             }
         }
         if network_moved && !refreshed {
-            publish(shared, &browser, &nodes, &peeks, advertisement);
+            publish(shared, browser, &nodes, &peeks, advertisement);
         }
 
         std::thread::sleep(TICK);
@@ -344,7 +391,23 @@ fn publish(
         .lock()
         .unwrap_or_else(PoisonError::into_inner);
     directory.nodes = summaries;
+    directory.running = browser.browsing();
     directory.message = browser.fault();
+}
+
+/// Says that nothing is being looked for, and why — the state a page has
+/// to be able to distinguish from "this network is empty" (R-24).
+fn not_looking(shared: &Arc<Shared>, error: &DnsSdError) {
+    let mut directory = shared
+        .directory
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    directory.running = false;
+    directory.nodes.clear();
+    directory.message = Some(format!(
+        "LunaLux is not looking for devices on this network: {error} — {}",
+        error.what_to_do()
+    ));
 }
 
 fn summarise(node: &DiscoveredNode, peek: Option<&Peek>, ours: Option<&str>) -> NodeSummary {

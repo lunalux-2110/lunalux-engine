@@ -570,6 +570,9 @@ fn status_json(status: &BenchStatus, discovered: &Directory, app: &Arc<App>) -> 
         // renders this is M6-05; nothing on the page reads it yet.
         "nodes": {
             "supported": discovered.supported,
+            // R-24: whether it is looking *now*, which an empty `found`
+            // cannot say on its own.
+            "running": discovered.running,
             "message": discovered.message,
             "found": discovered.nodes.iter().map(|node| json!({
                 "name": node.name,
@@ -599,7 +602,11 @@ fn status_json(status: &BenchStatus, discovered: &Directory, app: &Arc<App>) -> 
 fn connections_json(routing: &Routing) -> Value {
     json!({
         "supported": routing.supported,
+        "running": routing.running,
         "message": routing.message,
+        // R-24: what is wrong with this machine's own presence on the
+        // network, as opposed to what it can see of everybody else's.
+        "self_note": routing.self_note,
         "nodes": routing.nodes.iter().map(|node| json!({
             "key": node.key,
             "label": node.label,
