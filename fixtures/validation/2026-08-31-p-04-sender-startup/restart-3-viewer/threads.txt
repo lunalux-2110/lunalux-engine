@@ -1,0 +1,217 @@
+1788207903
+ 2246   0.0 lunalux-bench-ap
+10165  64.0 lunalux-pattern 
+10166  61.5 lunalux-pattern 
+10167  62.4 lunalux-pattern 
+10171   0.0 viewer-dev      
+
+1788207904
+ 2246   0.3 lunalux-bench-ap
+10165 101.4 lunalux-pattern 
+10166  99.9 lunalux-pattern 
+10167  98.7 lunalux-pattern 
+10171  52.7 viewer-dev      
+
+1788207905
+ 2246   0.0 lunalux-bench-ap
+10165 101.1 lunalux-pattern 
+10166  99.3 lunalux-pattern 
+10167  98.9 lunalux-pattern 
+10171  46.5 viewer-dev      
+
+1788207906
+ 2246   0.0 lunalux-bench-ap
+10165 100.5 lunalux-pattern 
+10166 100.3 lunalux-pattern 
+10167  98.4 lunalux-pattern 
+10171  47.1 viewer-dev      
+
+1788207907
+ 2246   0.0 lunalux-bench-ap
+10165 101.2 lunalux-pattern 
+10166 100.1 lunalux-pattern 
+10167  97.7 lunalux-pattern 
+10171  48.1 viewer-dev      
+
+1788207908
+ 2246   0.0 lunalux-bench-ap
+10165  99.4 lunalux-pattern 
+10166  99.0 lunalux-pattern 
+10167  97.0 lunalux-pattern 
+10171  45.4 viewer-dev      
+
+1788207909
+ 2246   0.0 lunalux-bench-ap
+10165 100.9 lunalux-pattern 
+10166  99.7 lunalux-pattern 
+10167  98.9 lunalux-pattern 
+10171  46.2 viewer-dev      
+
+1788207910
+ 2246   0.1 lunalux-bench-ap
+10165 103.1 lunalux-pattern 
+10166 102.7 lunalux-pattern 
+10167 100.6 lunalux-pattern 
+10171  45.6 viewer-dev      
+10211  34.9 lunalux-pattern 
+
+1788207911
+ 2246   0.0 lunalux-bench-ap
+10165 103.4 lunalux-pattern 
+10166 104.7 lunalux-pattern 
+10167 104.3 lunalux-pattern 
+10171  43.2 viewer-dev      
+10211  67.3 lunalux-pattern 
+
+1788207913
+ 2246   0.0 lunalux-bench-ap
+10165 104.8 lunalux-pattern 
+10166 104.9 lunalux-pattern 
+10167 104.0 lunalux-pattern 
+10171  43.5 viewer-dev      
+10211  69.8 lunalux-pattern 
+
+1788207914
+ 2246   0.0 lunalux-bench-ap
+10165 104.9 lunalux-pattern 
+10166 105.3 lunalux-pattern 
+10167 103.1 lunalux-pattern 
+10171  42.7 viewer-dev      
+10211  70.1 lunalux-pattern 
+
+1788207915
+ 2246   0.1 lunalux-bench-ap
+10165 103.7 lunalux-pattern 
+10166 105.0 lunalux-pattern 
+10167 103.6 lunalux-pattern 
+10171  41.6 viewer-dev      
+10211  70.5 lunalux-pattern 
+
+1788207916
+ 2246   0.0 lunalux-bench-ap
+10165 103.6 lunalux-pattern 
+10166 103.7 lunalux-pattern 
+10167 102.7 lunalux-pattern 
+10171  44.4 viewer-dev      
+10211  71.2 lunalux-pattern 
+
+1788207917
+ 2246   0.1 lunalux-bench-ap
+10165 104.0 lunalux-pattern 
+10166 105.1 lunalux-pattern 
+10167 102.7 lunalux-pattern 
+10171  42.8 viewer-dev      
+10211  71.0 lunalux-pattern 
+
+1788207918
+ 2246   0.0 lunalux-bench-ap
+10165 105.7 lunalux-pattern 
+10166 104.6 lunalux-pattern 
+10167 105.2 lunalux-pattern 
+10171  43.9 viewer-dev      
+10251  59.3 lunalux-pattern 
+
+1788207919
+ 2246   0.0 lunalux-bench-ap
+10165 104.4 lunalux-pattern 
+10166 104.8 lunalux-pattern 
+10167 104.1 lunalux-pattern 
+10171  43.4 viewer-dev      
+10251  67.5 lunalux-pattern 
+
+1788207920
+ 2246   0.0 lunalux-bench-ap
+10165 105.3 lunalux-pattern 
+10166 104.5 lunalux-pattern 
+10167 104.6 lunalux-pattern 
+10171  43.6 viewer-dev      
+10251  69.1 lunalux-pattern 
+
+1788207921
+ 2246   0.0 lunalux-bench-ap
+10165 104.3 lunalux-pattern 
+10166 104.5 lunalux-pattern 
+10167 104.6 lunalux-pattern 
+10171  42.9 viewer-dev      
+10251  69.9 lunalux-pattern 
+
+1788207922
+ 2246   0.3 lunalux-bench-ap
+10165 102.8 lunalux-pattern 
+10166 104.2 lunalux-pattern 
+10167 105.1 lunalux-pattern 
+10171  42.9 viewer-dev      
+10251  70.6 lunalux-pattern 
+
+1788207923
+ 2246   0.0 lunalux-bench-ap
+10165 105.3 lunalux-pattern 
+10166 105.3 lunalux-pattern 
+10167 103.6 lunalux-pattern 
+10171  43.9 viewer-dev      
+10251  70.2 lunalux-pattern 
+
+1788207924
+ 2246   0.0 lunalux-bench-ap
+10165 103.3 lunalux-pattern 
+10166 104.3 lunalux-pattern 
+10167 105.4 lunalux-pattern 
+10171  43.4 viewer-dev      
+10251  70.7 lunalux-pattern 
+
+1788207925
+ 2246   0.0 lunalux-bench-ap
+10165 101.2 lunalux-pattern 
+10166 101.2 lunalux-pattern 
+10167  99.8 lunalux-pattern 
+10171  46.4 viewer-dev      
+
+1788207926
+ 2246   0.2 lunalux-bench-ap
+10165 100.4 lunalux-pattern 
+10166 100.0 lunalux-pattern 
+10167  98.7 lunalux-pattern 
+10171  46.5 viewer-dev      
+
+1788207927
+ 2246   0.0 lunalux-bench-ap
+10165 100.6 lunalux-pattern 
+10166 100.0 lunalux-pattern 
+10167  98.5 lunalux-pattern 
+10171  48.5 viewer-dev      
+
+1788207929
+ 2246   0.0 lunalux-bench-ap
+10165  99.8 lunalux-pattern 
+10166  99.3 lunalux-pattern 
+10167  98.1 lunalux-pattern 
+10171  47.4 viewer-dev      
+
+1788207930
+ 2246   0.0 lunalux-bench-ap
+10165 101.3 lunalux-pattern 
+10166 100.4 lunalux-pattern 
+10167  98.6 lunalux-pattern 
+10171  46.5 viewer-dev      
+
+1788207931
+ 2246   0.0 lunalux-bench-ap
+10165 100.0 lunalux-pattern 
+10166  99.4 lunalux-pattern 
+10167  98.6 lunalux-pattern 
+10171  45.3 viewer-dev      
+
+1788207932
+ 2246   0.0 lunalux-bench-ap
+10165  98.8 lunalux-pattern 
+10166  99.5 lunalux-pattern 
+10167  97.7 lunalux-pattern 
+10171  47.1 viewer-dev      
+
+1788207933
+ 2246   0.0 lunalux-bench-ap
+10165 100.3 lunalux-pattern 
+10166  99.5 lunalux-pattern 
+10167  97.7 lunalux-pattern 
+10171  46.5 viewer-dev      
+

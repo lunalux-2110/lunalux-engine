@@ -1,0 +1,14 @@
+# What one sender's start and stop cost, on an otherwise quiet machine.
+# Teardown is the TX queue draining at the paced rate, so it scales with
+# the frame rate: 8192 packets is 32 ms of 1080p60 and 79 ms of 1080p24.
+# Mon Aug 31 16:28:21 EDT 2026  commit f2e3cf7
+
+rate=24 {"settings_ms":0.435,"pattern_ms":0.002,"config_ms":0.038,"engine_ms":0.053,"add_sender_ms":4.170,"sdp_ms":0.112,"frame_cache_ms":1.961,"first_frame_ms":1.171,"shutdown_ms":82.928,"to_first_frame_ms":7.942,"teardown_ms":82.928}
+rate=24 {"settings_ms":0.061,"pattern_ms":0.002,"config_ms":0.005,"engine_ms":0.001,"add_sender_ms":3.307,"sdp_ms":0.047,"frame_cache_ms":1.727,"first_frame_ms":1.003,"shutdown_ms":84.873,"to_first_frame_ms":6.152,"teardown_ms":84.873}
+rate=24 {"settings_ms":0.069,"pattern_ms":0.002,"config_ms":0.004,"engine_ms":0.001,"add_sender_ms":3.385,"sdp_ms":0.047,"frame_cache_ms":1.723,"first_frame_ms":0.965,"shutdown_ms":85.255,"to_first_frame_ms":6.195,"teardown_ms":85.255}
+rate=30 {"settings_ms":0.062,"pattern_ms":0.001,"config_ms":0.005,"engine_ms":0.001,"add_sender_ms":3.459,"sdp_ms":0.048,"frame_cache_ms":1.710,"first_frame_ms":1.012,"shutdown_ms":67.627,"to_first_frame_ms":6.297,"teardown_ms":67.627}
+rate=30 {"settings_ms":0.073,"pattern_ms":0.002,"config_ms":0.004,"engine_ms":0.001,"add_sender_ms":3.470,"sdp_ms":0.051,"frame_cache_ms":1.718,"first_frame_ms":0.958,"shutdown_ms":67.499,"to_first_frame_ms":6.278,"teardown_ms":67.499}
+rate=30 {"settings_ms":0.068,"pattern_ms":0.001,"config_ms":0.004,"engine_ms":0.001,"add_sender_ms":3.456,"sdp_ms":0.055,"frame_cache_ms":1.711,"first_frame_ms":1.020,"shutdown_ms":68.662,"to_first_frame_ms":6.317,"teardown_ms":68.662}
+rate=60 {"settings_ms":0.066,"pattern_ms":0.001,"config_ms":0.005,"engine_ms":0.001,"add_sender_ms":3.511,"sdp_ms":0.056,"frame_cache_ms":1.693,"first_frame_ms":1.035,"shutdown_ms":35.415,"to_first_frame_ms":6.368,"teardown_ms":35.415}
+rate=60 {"settings_ms":0.083,"pattern_ms":0.001,"config_ms":0.006,"engine_ms":0.001,"add_sender_ms":3.710,"sdp_ms":0.057,"frame_cache_ms":1.870,"first_frame_ms":1.083,"shutdown_ms":35.753,"to_first_frame_ms":6.813,"teardown_ms":35.753}
+rate=60 {"settings_ms":0.083,"pattern_ms":0.002,"config_ms":0.005,"engine_ms":0.001,"add_sender_ms":3.825,"sdp_ms":0.050,"frame_cache_ms":1.907,"first_frame_ms":1.078,"shutdown_ms":35.174,"to_first_frame_ms":6.952,"teardown_ms":35.174}
