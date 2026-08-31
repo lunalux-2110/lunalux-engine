@@ -2031,8 +2031,12 @@ async function refreshDemo() { renderDemo(await getJSON('/api/demo')); }
 
 $('demo-start').onclick = async () => {
   const pattern = $('demo-pattern').value;
+  // Blank is a real answer — "patch nothing" — and has been since M6-07:
+  // the field's own placeholder says so, the server accepts it, and
+  // `demo::run` skips the patch step entirely. A guard left over from when
+  // a channel was mandatory would block the one case a two-machine bench
+  // day is made of, where there is no box on this end to patch.
   const channel = $('demo-channel').value.trim();
-  if (!channel) { toast('Name the receiver to patch, e.g. "SDI 1".'); return; }
   if (pattern === 'solid' && !$('demo-color').value.trim()) {
     toast('Solid needs a colour.'); return;
   }
