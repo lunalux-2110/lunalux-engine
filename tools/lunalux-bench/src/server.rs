@@ -121,6 +121,7 @@ fn handle(app: &Arc<App>, mut request: Request) {
         }
         // The controller (M6-05). Read from a view a worker keeps up to
         // date, so a browser request never waits on a device.
+        "/api/nodes/forget" => forget_node(app, &body),
         "/api/connections" => Ok(connections_json(&app.routing())),
         "/api/connections/patch" => patch_connection(app, &body),
         "/api/connections/unpatch" => unpatch_connection(app, &body),
@@ -369,6 +370,16 @@ fn save_stream(app: &Arc<App>, body: &str) -> Result<Value, String> {
     Ok(json!({ "ok": true, "message": message }))
 }
 
+/// Dismisses a node that has gone quiet, so it stops being probed and
+/// stops being shown (R-25).
+fn forget_node(app: &Arc<App>, body: &str) -> Result<Value, String> {
+    let body: Value = serde_json::from_str(body)
+        .map_err(|_| "The page sent something unreadable.".to_string())?;
+    let name = text_field(&body, "name").ok_or("No device was named.")?;
+    let message = app.forget_node(&name)?;
+    Ok(json!({ "ok": true, "message": message }))
+}
+
 fn forget_stream(app: &Arc<App>, body: &str) -> Result<Value, String> {
     let body: Value = serde_json::from_str(body)
         .map_err(|_| "The page sent something unreadable.".to_string())?;
@@ -589,8 +600,40 @@ fn status_json(status: &BenchStatus, discovered: &Directory, app: &Arc<App>) -> 
                 "publishes_counters": node.publishes_counters,
                 "note": node.note,
             })).collect::<Vec<_>>(),
+            // R-25: nodes this session has seen and can no longer see, and
+            // what they said when asked directly. Normally empty — this is
+            // the exception list, and the page draws nothing for it until
+            // there is something in it. A node that is merely absent is
+            // still not the same as one that never existed, and a node
+            // answering 500 is neither.
+            "missing": missing_json(&discovered.missing),
         },
     })
+}
+
+/// The rows for nodes this session has seen and can no longer see (R-25).
+///
+/// Split out from [`status_json`] so it can be checked without standing up
+/// an `App` — building one polls a device, and the shape of a JSON object
+/// should not cost a network round trip to assert.
+fn missing_json(missing: &[crate::discovery::MissingNode]) -> Value {
+    Value::Array(
+        missing
+            .iter()
+            .map(|node| {
+                json!({
+                    "name": node.name,
+                    "endpoint": node.endpoint,
+                    "was": node.was,
+                    "last_seen_seconds_ago": node.last_seen_seconds_ago,
+                    "note": node.note,
+                    "advice": node.advice,
+                    "detail": node.detail,
+                    "kind": node.kind,
+                })
+            })
+            .collect(),
+    )
 }
 
 /// What is routed where, for the Connections panel.
@@ -934,6 +977,44 @@ mod tests {
     use super::*;
     use crate::run::Phase;
     use crate::watch::WatchPhase;
+
+    /// R-25: the page is handed the remembered-node rows, with the
+    /// sentence, the advice and what the box last was — everything the
+    /// row needs and nothing it has to work out for itself.
+    #[test]
+    fn the_page_is_handed_what_a_node_that_went_quiet_is_doing_now() {
+        let missing = vec![crate::discovery::MissingNode {
+            name: "IP-Video-Converter-3x3G".into(),
+            endpoint: "10.0.0.2:8090".into(),
+            was: "9 outputs, 9 inputs".into(),
+            last_seen_seconds_ago: 92,
+            note: "IP-Video-Converter-3x3G at 10.0.0.2:8090 is answering, but everything \
+                   LunaLux asks it comes back as an error."
+                .into(),
+            advice: "Power-cycle IP-Video-Converter-3x3G.".into(),
+            detail: "HTTP 500 from /x-nmos/node/".into(),
+            kind: "service-failing".into(),
+        }];
+
+        let rows = missing_json(&missing);
+        let rows = rows.as_array().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["name"], "IP-Video-Converter-3x3G");
+        assert_eq!(rows[0]["endpoint"], "10.0.0.2:8090");
+        // What it last was: the half that makes the rest worth reading.
+        assert_eq!(rows[0]["was"], "9 outputs, 9 inputs");
+        assert_eq!(rows[0]["last_seen_seconds_ago"], 92);
+        assert_eq!(rows[0]["kind"], "service-failing");
+        assert!(rows[0]["note"].as_str().unwrap().contains("answering"));
+        assert!(rows[0]["advice"].as_str().unwrap().contains("Power-cycle"));
+    }
+
+    /// The normal bench: nothing has gone away, so there is nothing to
+    /// show and the page draws no panel at all.
+    #[test]
+    fn a_bench_where_nothing_has_gone_away_sends_an_empty_list() {
+        assert!(missing_json(&[]).as_array().unwrap().is_empty());
+    }
 
     #[test]
     fn the_catalog_the_page_receives_lists_every_test_with_its_choices() {

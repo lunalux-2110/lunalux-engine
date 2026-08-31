@@ -226,6 +226,18 @@
   .port-row .port { margin-bottom: 0; flex: 1; min-width: 0; }
   .port-row button.unpatch { flex: none; }
   .empty-note { color: var(--dim); font-size: 12px; margin: 4px 0 0; }
+  /* R-25: a box that was here and is not. Warn rather than bad — nothing
+     has failed a test, something has stopped answering, and the row is
+     there to be read once and acted on rather than to alarm. */
+  .gone { border: 1px solid var(--warn); border-radius: 10px; padding: 10px 12px;
+          margin-bottom: 10px; display: flex; gap: 12px; align-items: flex-start;
+          flex-wrap: wrap; }
+  .gone .said { flex: 1; min-width: 260px; }
+  .gone b { font-weight: 600; }
+  .gone p { margin: 0 0 4px; }
+  .gone .note { color: var(--warn); }
+  .gone .facts, .gone .detail { color: var(--dim); font-size: 12px; }
+  .gone .detail { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
   /* The mode badge: which source every value on this page came from. */
   .mode { display: inline-flex; align-items: center; gap: 6px; font-size: 11px;
           padding: 2px 9px; border-radius: 999px; border: 1px solid var(--accent);
@@ -295,6 +307,22 @@
           transmitting while nothing is on the wire.
         </p>
         <div class="channels" id="channels"></div>
+      </div>
+    </section>
+
+    <!-- R-25. Hidden whenever nothing has gone quiet, which is nearly
+         always: this is one sentence about one box, in the place the
+         operator was already looking, and not a dashboard. It sits above
+         Connections because a converter that has stopped answering is the
+         reason its ports are missing from the list below. -->
+    <section id="gone-section" class="hidden">
+      <h2>Devices that have gone quiet</h2>
+      <div class="panel">
+        <p class="advice">
+          LunaLux has seen these on this network and cannot see them now, so it went and
+          asked them directly. A box that has genuinely left the bench can be dismissed.
+        </p>
+        <div id="gone-list"></div>
       </div>
     </section>
 
@@ -1162,6 +1190,8 @@ function renderStatus(status) {
   show($('status-advice'), status.advice);
   show($('status-detail'), status.detail);
 
+  renderGoneQuiet(status.nodes && status.nodes.missing);
+
   const channels = $('channels');
   channels.innerHTML = '';
   for (const channel of status.channels) {
@@ -1691,6 +1721,73 @@ async function showDetail(id, item) {
     row.appendChild(box);
   }
   item.after(row);
+}
+
+// R-25: the row for a node this session has seen and can no longer see.
+//
+// The whole point is that it exists at all. Before this, a converter whose
+// control software fell over — and which therefore stopped advertising —
+// simply vanished from the list, which is exactly what a converter that
+// was never plugged in looks like. Twenty minutes went into suspecting
+// LunaLux's own discovery code because the page said nothing.
+function renderGoneQuiet(missing) {
+  const section = $('gone-section');
+  const list = $('gone-list');
+  if (!section || !list) return;
+  missing = missing || [];
+  if (!missing.length) {
+    // Nothing has gone away: the panel is not empty, it is absent. An
+    // empty "devices that have gone quiet" box on a healthy bench is a
+    // thing to worry about for no reason.
+    section.classList.add('hidden');
+    list.innerHTML = '';
+    return;
+  }
+  section.classList.remove('hidden');
+  list.innerHTML = '';
+  for (const node of missing) {
+    list.appendChild(drawGoneNode(node));
+  }
+}
+
+function drawGoneNode(node) {
+  const row = document.createElement('div');
+  row.className = 'gone';
+
+  const said = document.createElement('div');
+  said.className = 'said';
+  // What it was, then what it is doing now, then what to do — in that
+  // order, because "this is the box with nine outputs you were using"
+  // is what makes the rest worth reading.
+  said.innerHTML =
+    `<p><b>${escapeHtml(node.name)}</b> <span class="facts">${escapeHtml(node.endpoint)}</span></p>` +
+    `<p class="facts">Last seen ${escapeHtml(howLongAgo(node.last_seen_seconds_ago))} · ` +
+    `${escapeHtml(node.was)}</p>` +
+    `<p class="note">${escapeHtml(node.note)}</p>` +
+    (node.advice ? `<p class="facts">${escapeHtml(node.advice)}</p>` : '') +
+    (node.detail ? `<p class="detail">${escapeHtml(node.detail)}</p>` : '');
+  row.appendChild(said);
+
+  const forget = document.createElement('button');
+  forget.textContent = 'Forget this device';
+  forget.onclick = async () => {
+    forget.disabled = true;
+    await postJSON('/api/nodes/forget', {name: node.name});
+    refreshStatus();
+  };
+  row.appendChild(forget);
+  return row;
+}
+
+// "40 seconds ago", "4 minutes ago" — an operator counting back to what
+// they were doing, not a timestamp they have to subtract.
+function howLongAgo(seconds) {
+  seconds = Math.max(0, Math.round(seconds || 0));
+  if (seconds < 90) return `${seconds} second${seconds === 1 ? '' : 's'} ago`;
+  const minutes = Math.round(seconds / 60);
+  if (minutes < 90) return `${minutes} minute${minutes === 1 ? '' : 's'} ago`;
+  const hours = Math.round(minutes / 60);
+  return `${hours} hour${hours === 1 ? '' : 's'} ago`;
 }
 
 function show(el, text) {

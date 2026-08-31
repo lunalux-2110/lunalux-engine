@@ -13,7 +13,7 @@ use std::net::{Ipv4Addr, SocketAddrV4};
 use std::time::Duration;
 
 use lunalux_net::find_interface;
-use lunalux_nmos::{HttpTransport, NmosClient};
+use lunalux_nmos::{HttpTransport, NmosClient, NmosError, NodeCondition};
 
 use crate::arrival;
 use crate::catalog;
@@ -197,9 +197,10 @@ pub fn poll<T: HttpTransport>(
     let senders = match device.video_senders() {
         Ok(senders) => senders,
         Err(error) => {
-            status.headline = capitalize(&error.to_string());
-            status.advice = Some(error.what_to_do());
-            status.detail = Some(error.detail());
+            let (headline, advice, detail) = describe_device_failure(&error, &status.endpoint);
+            status.headline = headline;
+            status.advice = Some(advice);
+            status.detail = Some(detail);
             return status;
         }
     };
@@ -290,6 +291,38 @@ pub fn poll<T: HttpTransport>(
     status.headline = headline;
     status.advice = advice;
     status
+}
+
+/// What to say when the configured device would not answer.
+///
+/// R-25 task 4: a typed-in `device.address` that answers 500 is the same
+/// fault as a discovered node that does, and manual paths are first-class
+/// here — so it gets the same three lines, in the same words, rather than
+/// the generic "the video device refused a request (500)" that sent the
+/// owner looking at LunaLux's own code for twenty minutes. Everything
+/// else keeps the client's wording, which is already written for a person.
+///
+/// The name is `None` because there is nothing to call it but its address:
+/// nobody typed a label into Settings, only a host and a port.
+fn describe_device_failure(error: &NmosError, endpoint: &str) -> (String, String, String) {
+    if let NmosError::Refused { status, detail, .. } = error {
+        if (500..600).contains(status) {
+            let condition = NodeCondition::ServiceFailing {
+                status: *status,
+                detail: detail.clone(),
+            };
+            return (
+                capitalize(&condition.say(None, endpoint)),
+                condition.what_to_do(None, endpoint),
+                condition.detail(),
+            );
+        }
+    }
+    (
+        capitalize(&error.to_string()),
+        error.what_to_do(),
+        error.detail(),
+    )
 }
 
 /// Whether `endpoint` names a device at all.
@@ -506,6 +539,55 @@ mod tests {
         let (headline, advice) = summarize(&status);
         assert_eq!(headline, "Nothing is transmitting.");
         assert!(advice.unwrap().contains("switch a channel on for you"));
+    }
+
+    /// R-25 task 4: the manual path is first-class. A converter typed
+    /// into Settings that answers 500 is the same fault as a discovered
+    /// one, and must not read as "cannot reach the device" — that is the
+    /// twenty minutes of 2026-08-31 spent suspecting our own code.
+    #[test]
+    fn a_typed_in_device_answering_500_is_told_to_be_power_cycled() {
+        let (headline, advice, detail) = describe_device_failure(
+            &NmosError::Refused {
+                status: 500,
+                path: "/x-nmos/node/v1.3/senders".into(),
+                detail: "internal error".into(),
+            },
+            "10.0.0.2:8090",
+        );
+
+        assert!(
+            headline.contains("10.0.0.2:8090") && headline.contains("answering"),
+            "it has to say the box is answering, which is what makes it different \
+             from an absent one: {headline}"
+        );
+        assert!(advice.starts_with("Power-cycle"), "{advice}");
+        assert!(detail.contains("500"), "{detail}");
+    }
+
+    /// And nothing else changes: every other failure keeps the client's
+    /// own wording.
+    #[test]
+    fn other_device_failures_keep_the_words_they_had() {
+        let error = NmosError::Unreachable {
+            endpoint: "10.0.0.2:8090".into(),
+            detail: "connection refused".into(),
+        };
+        let (headline, advice, _) = describe_device_failure(&error, "10.0.0.2:8090");
+        assert_eq!(headline, capitalize(&error.to_string()));
+        assert_eq!(advice, error.what_to_do());
+
+        // A 404 is not a sick service — it is a device that does not have
+        // the thing we asked for, and says so in its own words.
+        let (headline, _, _) = describe_device_failure(
+            &NmosError::Refused {
+                status: 404,
+                path: "/x-nmos/node/v1.3/senders".into(),
+                detail: String::new(),
+            },
+            "10.0.0.2:8090",
+        );
+        assert!(!headline.contains("answering"), "{headline}");
     }
 
     #[test]
