@@ -62,6 +62,34 @@ mod tests {
         }
     }
 
+    /// R-25: a node that has gone quiet gets a row in the tab the
+    /// operator was already looking at — not a log line they would have
+    /// to go and find, and not a silence.
+    #[test]
+    fn a_node_that_has_gone_quiet_gets_a_row_the_operator_can_dismiss() {
+        assert!(
+            PAGE.contains("Devices that have gone quiet"),
+            "the page has nowhere to say a box stopped answering"
+        );
+        assert!(
+            PAGE.contains("renderGoneQuiet") && PAGE.contains("nodes.missing"),
+            "nothing on the page reads the remembered-node list"
+        );
+        // Removable by the operator, so a box that has genuinely left the
+        // bench can be dismissed rather than nagging forever.
+        assert!(
+            PAGE.contains("/api/nodes/forget") && PAGE.contains("Forget this device"),
+            "a row that cannot be dismissed nags forever"
+        );
+        // And it is absent, not empty, on a bench where nothing has gone:
+        // an empty "gone quiet" box is a thing to worry about for no
+        // reason.
+        assert!(
+            PAGE.contains("<section id=\"gone-section\" class=\"hidden\">"),
+            "the panel must start hidden"
+        );
+    }
+
     /// R-24: the Processes panel does something as well as showing
     /// something. The owner's finding was that a page which names a
     /// 45-minute-old orphan and offers no way to end it is only half a

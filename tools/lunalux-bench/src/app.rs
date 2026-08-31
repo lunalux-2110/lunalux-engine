@@ -405,6 +405,27 @@ impl App {
         }
     }
 
+    /// Stops remembering, probing and showing a node that has gone quiet
+    /// (R-25).
+    ///
+    /// The operator's answer to a row about a box that has genuinely left
+    /// the bench: it is dismissed rather than nagged about forever. If the
+    /// network advertises it again it comes back, because a box that has
+    /// actually returned is not one anybody is being nagged about.
+    pub fn forget_node(&self, name: &str) -> Result<String, String> {
+        let name = name.trim();
+        if name.is_empty() {
+            return Err("No device was named.".to_string());
+        }
+        match self.discovery.lock().unwrap().as_ref() {
+            Some(directory) => {
+                directory.forget(name);
+                Ok(format!("Forgot \"{name}\"."))
+            }
+            None => Err("LunaLux is not looking for devices on this network.".to_string()),
+        }
+    }
+
     /// What is routed where, as the Connections panel shows it. Empty
     /// until [`App::spawn_discovery`] has been called.
     pub fn routing(&self) -> Routing {
