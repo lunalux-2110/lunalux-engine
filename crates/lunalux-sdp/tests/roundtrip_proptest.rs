@@ -80,6 +80,7 @@ fn video_fmtp() -> impl Strategy<Value = VideoFmtp> {
         prop::option::of(tp_mode()),
         prop::option::of(0u32..=2000),
         prop::option::of(1000u32..=5000),
+        prop::option::of(1000u32..=9000),
         any::<bool>(),
         any::<bool>(),
     )
@@ -94,6 +95,7 @@ fn video_fmtp() -> impl Strategy<Value = VideoFmtp> {
                 tp_mode,
                 troff,
                 cmax,
+                max_udp,
                 interlace,
                 segmented,
             )| VideoFmtp {
@@ -108,6 +110,7 @@ fn video_fmtp() -> impl Strategy<Value = VideoFmtp> {
                 tp_mode,
                 troff,
                 cmax,
+                max_udp,
                 interlace,
                 segmented,
                 unrecognized: Vec::new(),

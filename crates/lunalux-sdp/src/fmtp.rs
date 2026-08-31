@@ -111,6 +111,7 @@ pub(crate) fn parse_video_fmtp(
     let mut tp_mode = None;
     let mut troff = None;
     let mut cmax = None;
+    let mut max_udp = None;
     let mut interlace = false;
     let mut segmented = false;
     let mut unrecognized = Vec::new();
@@ -146,6 +147,10 @@ pub(crate) fn parse_video_fmtp(
                 Ok(v) => cmax = Some(v),
                 Err(_) => invalid(&mut unrecognized, warnings, line, key, value),
             },
+            "maxudp" => match value.parse() {
+                Ok(v) => max_udp = Some(v),
+                Err(_) => invalid(&mut unrecognized, warnings, line, key, value),
+            },
             "interlace" => interlace = true,
             "segmented" => segmented = true,
             _ => {
@@ -172,6 +177,7 @@ pub(crate) fn parse_video_fmtp(
                 tp_mode,
                 troff,
                 cmax,
+                max_udp,
                 interlace,
                 segmented,
                 unrecognized,
@@ -234,6 +240,9 @@ pub(crate) fn format_video_fmtp(v: &VideoFmtp) -> String {
     }
     if let Some(cmax) = v.cmax {
         parts.push(format!("CMAX={cmax}"));
+    }
+    if let Some(max_udp) = v.max_udp {
+        parts.push(format!("MAXUDP={max_udp}"));
     }
     if v.interlace {
         parts.push("interlace".to_string());
@@ -332,6 +341,50 @@ mod tests {
         assert!(err.contains("height"));
         assert!(err.contains("exactframerate"));
         assert!(err.contains("depth"));
+    }
+
+    /// A jumbo stream is unreadable to anyone who has to guess its
+    /// datagram size, so `MAXUDP` is typed rather than left to the
+    /// `unrecognized` bag — a parameter that arrives with a warning
+    /// attached is one no receiver can act on without apologising for it.
+    #[test]
+    fn video_fmtp_max_udp_is_understood_and_written_back() {
+        let mut warnings = Vec::new();
+        let fmtp = parse_video_fmtp(
+            "sampling=YCbCr-4:2:2;width=1920;height=1080;exactframerate=60;depth=10;MAXUDP=8012",
+            1,
+            &mut warnings,
+        )
+        .unwrap();
+        assert_eq!(fmtp.max_udp, Some(8012));
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert!(format_video_fmtp(&fmtp).contains("MAXUDP=8012"));
+    }
+
+    /// A `MAXUDP` that is not a byte count tells a receiver nothing, so it
+    /// is kept verbatim and complained about rather than guessed at.
+    #[test]
+    fn video_fmtp_unparseable_max_udp_is_a_warning_not_a_guess() {
+        let mut warnings = Vec::new();
+        let fmtp = parse_video_fmtp(
+            "sampling=YCbCr-4:2:2;width=1920;height=1080;exactframerate=60;depth=10;MAXUDP=jumbo",
+            3,
+            &mut warnings,
+        )
+        .unwrap();
+        assert_eq!(fmtp.max_udp, None);
+        assert_eq!(
+            fmtp.unrecognized,
+            vec![("MAXUDP".to_string(), "jumbo".to_string())]
+        );
+        assert_eq!(
+            warnings,
+            vec![SdpWarning::InvalidFmtpParamValue {
+                line: 3,
+                key: "MAXUDP".to_string(),
+                value: "jumbo".to_string(),
+            }]
+        );
     }
 
     #[test]

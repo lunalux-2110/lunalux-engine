@@ -261,8 +261,15 @@ fn run_loopback(config: SenderConfig, duration: Duration) -> Run {
         parsed.warnings
     );
     let receiver_config = ReceiverConfig::from_stream_description(&parsed.description)
-        .expect("what we send, we can receive")
-        .with_packet_buffers(16_384, 1500, 8192);
+        .expect("what we send, we can receive");
+    // The pool depth and queue are this harness's business; the packet
+    // *size* is the sender's, and it arrives in the description — which is
+    // the only way a receiver on another machine would ever learn it. So a
+    // jumbo run proves the `MAXUDP` path as a side effect of proving the
+    // pixels, and a harness that hard-coded 1500 here would truncate every
+    // packet of one and report it as loss (TR-05).
+    let buffer_bytes = receiver_config.packet_buffer_bytes;
+    let receiver_config = receiver_config.with_packet_buffers(16_384, buffer_bytes, 8192);
     let receiver = engine
         .add_receiver(receiver_config)
         .expect("receiver binds and starts");
@@ -388,6 +395,88 @@ fn a_sender_session_feeds_a_receiver_session_byte_for_byte() {
     assert_eq!(rx.packets_wrong_payload_type, 0, "{rx:#?}");
     assert_eq!(rx.frames_dropped_partial_start, 0, "{rx:#?}");
     assert_eq!(rx.sequence_resyncs, 0, "{rx:#?}");
+}
+
+/// A jumbo stream, end to end, from the description alone.
+///
+/// TR-04 wants to raise the payload budget until the packet rate stops
+/// being the thing that limits this project, and the claim that makes that
+/// safe is that **reassembly is geometry-agnostic**: the packetizer cuts a
+/// row wherever the budget lands, the SRD headers say where each piece
+/// goes, and nothing on either side cares that the pieces are no longer a
+/// quarter of a 1080p row. That claim has never been pinned, so this pins
+/// it — at 8000 bytes, the size TR-04's headline run uses, over a loopback
+/// interface whose MTU (16384 on macOS, 65536 on Linux) can carry it
+/// without anybody reconfiguring a NIC.
+///
+/// The geometry is chosen to be awkward on purpose. 1358 pixels of 4:2:2
+/// 10-bit is 3395 bytes a row, which is neither a multiple of the budget
+/// nor divided evenly by it, so packets straddle row ends and a frame's
+/// last packet is a short one — exactly the cases a budget-shaped
+/// assumption would get wrong.
+#[test]
+fn a_jumbo_payload_budget_round_trips_through_our_own_receiver() {
+    const BUDGET: usize = 8000;
+
+    let port = free_port_pair();
+    let config = sender_config(port, 1358, 12, Rational::new(30, 1))
+        .with_payload_budget(BUDGET)
+        .with_packet_buffers(1024, BUDGET + 64, 512);
+    let run = run_loopback(config, Duration::from_secs(2));
+    report(
+        "1358x12p30 loopback at an 8000-byte payload budget",
+        run.seconds,
+        run.submitted,
+        run.complete,
+        &run.sender_stats,
+        &run.receiver_stats,
+    );
+
+    // The description has to carry the datagram size, or a receiver that
+    // was handed only this file sizes its buffers for 1500 and truncates
+    // every packet.
+    assert!(
+        run.sdp.contains(&format!(
+            "MAXUDP={}",
+            BUDGET + st2110_core::rtp::FIXED_HEADER_LEN
+        )),
+        "the sender did not declare the size of what it sends:\n{}",
+        run.sdp
+    );
+
+    let tx = &run.sender_stats;
+    assert_eq!(tx.packetize_errors, 0, "{tx:#?}");
+    assert!(!tx.has_unexplained_drops(), "{tx:#?}");
+
+    let rx = &run.receiver_stats;
+    assert!(
+        run.complete > 20,
+        "too few complete frames arrived at a jumbo budget: {rx:#?}"
+    );
+    // `verify_frame` in the consumer has already checked every byte of
+    // every complete frame; these are the ways a truncated or misplaced
+    // jumbo packet would show up instead of as wrong pixels.
+    assert_eq!(rx.packets_lost, 0, "{rx:#?}");
+    assert_eq!(rx.rx.truncated, 0, "{rx:#?}");
+    assert_eq!(rx.parse_errors_rtp + rx.parse_errors_srd, 0, "{rx:#?}");
+    assert_eq!(rx.placement_errors, 0, "{rx:#?}");
+    assert_eq!(rx.frames_damaged, 0, "{rx:#?}");
+
+    // And the point of the exercise, asserted rather than assumed: these
+    // really were jumbo datagrams. Without this the test would still pass
+    // against a sender that quietly ignored the budget and sent the
+    // default 1208 bytes — the same pixels, none of the packet-rate saving
+    // TR-04 is after.
+    let mean_payload = tx.payload_bytes / tx.packets_queued.max(1);
+    assert!(
+        mean_payload > 4 * lunalux_stream::DEFAULT_PAYLOAD_BUDGET as u64,
+        "the mean RTP payload was {mean_payload} bytes against a budget of {BUDGET}: the budget \
+         was not honoured"
+    );
+    assert!(
+        mean_payload <= BUDGET as u64,
+        "the mean RTP payload was {mean_payload} bytes, over the {BUDGET}-byte budget"
+    );
 }
 
 /// The SDP is the interface between the two halves, so it is asserted as

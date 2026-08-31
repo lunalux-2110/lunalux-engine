@@ -492,6 +492,15 @@ fn start_demo(app: &Arc<App>, body: &str) -> Result<Value, String> {
         group_index: body.get("group_index").and_then(Value::as_u64).unwrap_or(0) as u32,
         channel,
         watch: body.get("watch").and_then(Value::as_bool).unwrap_or(false),
+        // Absent, null, or zero all mean "don't say anything about it",
+        // which is what an empty advanced field on the page sends — and
+        // is different from a number, which is an operator deliberately
+        // asking for a datagram size (TR-05).
+        payload_budget: body
+            .get("payload_budget")
+            .and_then(Value::as_u64)
+            .filter(|bytes| *bytes > 0)
+            .map(|bytes| bytes as usize),
     };
     app.start_demo(request)?;
     Ok(json!({ "ok": true }))

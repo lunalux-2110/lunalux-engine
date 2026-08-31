@@ -24,8 +24,21 @@ use crate::error::ConfigError;
 /// Default receive buffer size per packet. 1500 bytes is the standard MTU
 /// every ST 2110 sender this project has met stays inside; a stream using
 /// jumbo frames needs this raised, and will otherwise show up as
-/// `maybe_truncated` in the RX counters rather than silently corrupt.
+/// `truncated` in the RX counters rather than silently corrupt.
+///
+/// A description that declares `MAXUDP` raises it on its own —
+/// see [`ReceiverConfig::from_media`].
 pub const DEFAULT_PACKET_BUFFER_BYTES: usize = 1500;
+
+/// The largest per-packet receive buffer a *declaration* may ask for.
+///
+/// `MAXUDP` arrives from outside, and the pool built from it is
+/// [`DEFAULT_PACKET_POOL_BUFFERS`] buffers deep — so a file claiming
+/// 65535-byte datagrams would have this engine allocate half a gigabyte
+/// before deciding whether it liked the stream. 9216 is the largest jumbo
+/// frame any Ethernet interface this project runs on will carry, which
+/// makes anything above it a claim no wire could honour anyway.
+pub const MAX_DECLARED_PACKET_BUFFER_BYTES: usize = 9216;
 
 /// Default packet pool size: ~30 ms of a 1080p59.94 flow (~270k packets/s),
 /// the sizing packet-model.md rule 1 asks for.
@@ -200,7 +213,7 @@ impl ReceiverConfig {
             frame_pool_frames: DEFAULT_FRAME_POOL_FRAMES,
             frame_queue_capacity: DEFAULT_FRAME_QUEUE_CAPACITY,
             packet_pool_buffers: DEFAULT_PACKET_POOL_BUFFERS,
-            packet_buffer_bytes: DEFAULT_PACKET_BUFFER_BYTES,
+            packet_buffer_bytes: declared_packet_buffer_bytes(fmtp),
             packet_queue_capacity: DEFAULT_PACKET_QUEUE_CAPACITY,
         })
     }
@@ -252,6 +265,30 @@ impl ReceiverConfig {
         self.payload_type = payload_type;
         self
     }
+}
+
+/// How large this stream's datagrams say they are, as a receive buffer
+/// size.
+///
+/// `MAXUDP` is the sender's own statement of its largest UDP payload, RTP
+/// header included, and it is the only thing in a description that says
+/// how the pixels were cut up. Honouring it is what lets a jumbo stream be
+/// received from its SDP alone rather than from an SDP plus a phone call.
+///
+/// It only ever raises: a sender that declares small datagrams has said
+/// nothing about what *else* might arrive on that group, and shrinking the
+/// buffer below the standard MTU on its word would turn a neighbouring
+/// stream's ordinary packets into truncated ones. And it stops at
+/// [`MAX_DECLARED_PACKET_BUFFER_BYTES`], because a description is not a
+/// wire: a claim larger than any Ethernet frame is capped, and if such
+/// datagrams somehow arrive the RX counters report them as `truncated`
+/// rather than the engine pre-allocating for a stream that cannot exist.
+fn declared_packet_buffer_bytes(fmtp: &VideoFmtp) -> usize {
+    let declared = fmtp.max_udp.unwrap_or(0) as usize;
+    declared.clamp(
+        DEFAULT_PACKET_BUFFER_BYTES,
+        MAX_DECLARED_PACKET_BUFFER_BYTES,
+    )
 }
 
 /// Map a declared ST 2110-20 format onto the engine's format.
@@ -314,6 +351,10 @@ a=ts-refclk:ptp=IEEE1588-2008:7C-2E-0D-FF-FE-1B-A4-74:127\r
 a=mediaclk:direct=0\r
 ";
 
+    /// The fixture's `a=fmtp` line, verbatim — the anchor the declining
+    /// tests swap out and the jumbo tests extend.
+    const ORACLE_FMTP: &str = "a=fmtp:96 sampling=YCbCr-4:2:2; depth=10; width=1920; height=1080; exactframerate=60; colorimetry=BT709; PM=2110GPM; SSN=ST2110-20:2017; TP=2110TPN;";
+
     fn oracle_config() -> ReceiverConfig {
         let sdp = lunalux_sdp::parse(ORACLE_SDP).expect("fixture SDP parses");
         ReceiverConfig::from_stream_description(&sdp.description).expect("and is receivable")
@@ -340,6 +381,42 @@ a=mediaclk:direct=0\r
         assert_eq!(config.frame_bytes(), 1920 / 2 * 5 * 1080);
     }
 
+    /// A jumbo stream has to be receivable from its description alone —
+    /// that is the whole reason `MAXUDP` is written into it. A receiver
+    /// that kept the 1500-byte default would hand every packet to
+    /// reassembly with its tail missing.
+    #[test]
+    fn a_declared_jumbo_datagram_size_sizes_the_receive_buffer() {
+        let config =
+            config_from_fmtp_line(&format!("{ORACLE_FMTP} MAXUDP=8012;")).expect("receivable");
+        assert_eq!(config.packet_buffer_bytes, 8012);
+    }
+
+    /// Only ever upward. A sender declaring small datagrams has said
+    /// nothing about what else shares its group, and believing it would
+    /// turn a neighbouring stream's ordinary packets into truncated ones.
+    #[test]
+    fn a_small_declared_datagram_size_does_not_shrink_the_receive_buffer() {
+        let config =
+            config_from_fmtp_line(&format!("{ORACLE_FMTP} MAXUDP=800;")).expect("receivable");
+        assert_eq!(config.packet_buffer_bytes, DEFAULT_PACKET_BUFFER_BYTES);
+        // And a description that says nothing keeps the default too — the
+        // Blackmagic's own SDP is exactly that case.
+        assert_eq!(
+            oracle_config().packet_buffer_bytes,
+            DEFAULT_PACKET_BUFFER_BYTES
+        );
+    }
+
+    /// A description is not a wire. A claim no Ethernet frame could carry
+    /// must not make this engine allocate a pool for it.
+    #[test]
+    fn an_impossible_declared_datagram_size_is_capped() {
+        let config =
+            config_from_fmtp_line(&format!("{ORACLE_FMTP} MAXUDP=65535;")).expect("receivable");
+        assert_eq!(config.packet_buffer_bytes, MAX_DECLARED_PACKET_BUFFER_BYTES);
+    }
+
     #[test]
     fn builders_override_the_defaults() {
         let config = oracle_config()
@@ -361,10 +438,7 @@ a=mediaclk:direct=0\r
     /// Every declining path, checked through the same door a device's SDP
     /// comes in by.
     fn config_from_fmtp_line(fmtp: &str) -> Result<ReceiverConfig, ConfigError> {
-        let text = ORACLE_SDP.replace(
-            "a=fmtp:96 sampling=YCbCr-4:2:2; depth=10; width=1920; height=1080; exactframerate=60; colorimetry=BT709; PM=2110GPM; SSN=ST2110-20:2017; TP=2110TPN;",
-            fmtp,
-        );
+        let text = ORACLE_SDP.replace(ORACLE_FMTP, fmtp);
         let sdp = lunalux_sdp::parse(&text).expect("SDP parses");
         ReceiverConfig::from_stream_description(&sdp.description)
     }
