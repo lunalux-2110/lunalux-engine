@@ -110,6 +110,21 @@ set -u
 # a menu-bar agent serving a local web page, so without this an uninstall
 # leaves 127.0.0.1 still answering, the port still held, and capture
 # possibly still live — while the dialog claims everything is gone.
+#
+# This is every executable the .pkg installs, which is what makes it the
+# complete list: scripts/lib-build.sh's LUNALUX_SHIP_NAMES plus the two
+# .app bundle executables. The NMOS node added since (port 7811) needs no
+# entry of its own — it is served from inside `lunalux-bench`, not by a
+# process of its own, so it goes when the bench does. SIGTERM first and
+# only then SIGKILL, below, is what makes that going "cleanly": the node
+# withdraws its Bonjour advertisement as its process exits, rather than
+# leaving the network pointed at a machine that no longer answers.
+#
+# Names are matched whole (`pkill -x`). That is safe for the long ones
+# even though the process table truncates a name to 16 characters —
+# `lunalux-bench-app` shows in `ps` as `lunalux-bench-ap`, but pgrep/pkill
+# match against the untruncated name and find it (checked on this machine
+# against a running Bench).
 LUNALUX_EXES=(lunalux-bench-app lunalux-viewer-dev lunalux-bench lunalux-probe lunalux-pattern)
 was_running=""
 for exe in "${LUNALUX_EXES[@]}"; do
@@ -177,10 +192,14 @@ HELPER
     # administrator privileges` pops the native macOS auth dialog — no
     # Terminal, no sudo typed by hand, matching R-05's "no terminal at
     # any point" all the way through to removal.
-    cat >"$contents/MacOS/LunaLux Uninstall" <<'LAUNCHER'
+    #
+    # This is a Resource, not the bundle's executable — which is where it
+    # used to be, and is exactly what R-21 was about. See the launcher
+    # below.
+    cat >"$contents/Resources/run-uninstall.sh" <<'RUNNER'
 #!/bin/bash
 set -u
-HELPER="$(cd "$(dirname "$0")/../Resources" && pwd)/do-uninstall.sh"
+HELPER="$(cd "$(dirname "$0")" && pwd)/do-uninstall.sh"
 
 # `do shell script` hands back the helper's stdout, and the helper reports
 # what it actually achieved rather than assuming. Show that, so a partial
@@ -192,9 +211,104 @@ if RESULT="$(osascript -e "do shell script \"/bin/bash '$HELPER'\" with administ
 else
     osascript -e 'display dialog "Uninstall was cancelled." with title "LunaLux Uninstall" buttons {"OK"} default button 1'
 fi
-LAUNCHER
-    chmod +x "$contents/MacOS/LunaLux Uninstall"
+RUNNER
+    chmod +x "$contents/Resources/run-uninstall.sh"
 
+    # The bundle's CFBundleExecutable, and the only compiled thing in this
+    # app: a launcher whose entire job is to exec the shell script above.
+    #
+    # R-21: it has to be compiled. LaunchServices decides what architecture
+    # an app is by reading the Mach-O header of CFBundleExecutable. When
+    # that file is a shell script there is no header to read, LS falls back
+    # to x86_64, and on an Apple Silicon Mac with no Rosetta installed it
+    # refuses to launch the app at all — the uninstaller, of all things:
+    #
+    #   CoreServicesUIAgent  LAUNCH: User preference exists for x86_64 but
+    #                        runtime support is not installed.
+    #   CoreServicesUIAgent  LAUNCH: Launch failure with -10669
+    #
+    # This is a different mechanism from the .pkg's own Rosetta prompt that
+    # hostArchitectures fixed in v0.1.4 (see distribution.xml below): that
+    # one is the Installer deciding about the *package*, this one is
+    # LaunchServices deciding about an *app bundle*, and fixing the first
+    # did nothing for the second. Measured on a Rosetta-less Mac with four
+    # otherwise identical bundles: script executable fails with -10669;
+    # script executable plus LSRequiresNativeExecution still fails; script
+    # executable plus `LSArchitecturePriority = (arm64)` launches; a
+    # compiled arm64 executable launches and is the only one of the four
+    # that LS records as `platform: native` / `slices: arm64` rather than
+    # `platform: #` with no slices at all. The compiled launcher is what
+    # ships because it removes the guess instead of overriding it — the
+    # same shape as every other .app here, and nothing for a future macOS
+    # to change its mind about.
+    #
+    # The removal logic stays where it was, in a plain shell script.
+    local launcher_dir
+    launcher_dir="$(mktemp -d)"
+    cat >"$launcher_dir/launcher.c" <<'LAUNCHER'
+#include <mach-o/dyld.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+#include <unistd.h>
+
+/* Contents/MacOS/<exe> -> Contents/Resources/run-uninstall.sh. Derived
+   from this binary's own path rather than argv[0] or a working directory,
+   neither of which LaunchServices promises anything useful about. */
+int main(void)
+{
+    char exe[4096];
+    uint32_t size = (uint32_t)sizeof exe;
+    if (_NSGetExecutablePath(exe, &size) != 0) {
+        fprintf(stderr, "LunaLux Uninstall: could not find my own path\n");
+        return 1;
+    }
+
+    char *slash = strrchr(exe, '/');
+    if (slash == NULL) {
+        fprintf(stderr, "LunaLux Uninstall: my own path has no directory\n");
+        return 1;
+    }
+    *slash = '\0';
+
+    char script[4096];
+    int written = snprintf(script, sizeof script,
+                           "%s/../Resources/run-uninstall.sh", exe);
+    if (written < 0 || (size_t)written >= sizeof script) {
+        fprintf(stderr, "LunaLux Uninstall: my own path is too long\n");
+        return 1;
+    }
+
+    execl("/bin/bash", "/bin/bash", script, (char *)NULL);
+    perror("LunaLux Uninstall: could not run the uninstall script");
+    return 1;
+}
+LAUNCHER
+    clang -arch arm64 -O2 -Wall -Werror \
+        -mmacosx-version-min="$MACOSX_DEPLOYMENT_TARGET" \
+        -o "$contents/MacOS/LunaLux Uninstall" "$launcher_dir/launcher.c"
+    rm -rf "$launcher_dir"
+
+    # The check that would have caught R-21 at build time. A launcher that
+    # is not an arm64 Mach-O is the bug, and it is invisible on any Mac
+    # that happens to have Rosetta installed — which is why it shipped.
+    local launcher="$contents/MacOS/LunaLux Uninstall" archs minos
+    archs="$(lipo -archs "$launcher" 2>/dev/null || true)"
+    if [ "$archs" != "arm64" ]; then
+        echo "error: uninstaller launcher reports archs '$archs', expected arm64" >&2
+        echo "       (LaunchServices reads this to decide the app is native)" >&2
+        exit 1
+    fi
+    minos=$(otool -l "$launcher" | awk '/minos/ { print $2; exit }')
+    if [ "$minos" != "$MACOSX_DEPLOYMENT_TARGET" ]; then
+        echo "error: uninstaller launcher reports minos=$minos, expected $MACOSX_DEPLOYMENT_TARGET" >&2
+        exit 1
+    fi
+    echo "  LunaLux Uninstall.app: launcher $archs, minos $minos OK"
+
+    # Executable first, then the assembled bundle — codesign seals
+    # Resources at sign time, and Gatekeeper checks the .app as a whole.
+    codesign -s - --force --timestamp=none "$launcher"
     codesign -s - --force --timestamp=none "$app_dir"
 }
 build_uninstall_app "$PAYLOAD/Applications/LunaLux Uninstall.app"
