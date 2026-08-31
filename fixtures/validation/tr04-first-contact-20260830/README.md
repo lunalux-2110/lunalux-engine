@@ -66,3 +66,24 @@ with a number attached.
    2 at once.
 4. Headless receive (probe, no viewer) on the M2 to apportion the stall
    budget between display and network.
+
+---
+
+## ADDENDUM (2026-08-31, from P-01): these numbers were contaminated
+
+P-01's profiling found **twelve orphaned shell busy-loops** (an abandoned
+session's load generator whose `kill` did not take) burning **~634% CPU
+for 3 days 14 hours** on this eight-core machine — spanning every
+measurement above. Finding 1's "113% CPU, 96% late" was taken through
+roughly six stolen cores; the clean post-kill baseline was ~100% of a
+core and 0.5-9% late, since fixed by P-01 to ~74% and 0.01-0.02%.
+
+**Finding 2 (receive loss, the input-queue signature) is suspect for the
+same reason**: the ~0.8-1 ms stalls that overflow a 256-slot queue are
+exactly what six stolen cores produce. The mechanism is real; the
+magnitude needs re-measuring on a settled machine before any rcvq/jumbo
+conclusions are drawn. Finding 3 (the -36.3 ppm clock drift) stands —
+drift is a ratio of counted timestamps, not a load measurement.
+
+The p01 harness now records load average beside every run so this class
+of contamination is visible in the evidence rather than in retrospect.
