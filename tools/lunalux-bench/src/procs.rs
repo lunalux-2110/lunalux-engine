@@ -76,8 +76,19 @@ fn run_ps() -> Result<String, String> {
     let output = Command::new("ps")
         // `-e` (every process) and named `field=` columns are POSIX/Unix98,
         // honoured the same way by macOS's BSD `ps` and Linux's procps —
-        // unlike `-ax`, whose meaning drifts between the two.
-        .args(["-eo", "pid=,ppid=,etime=,pcpu=,comm=,args="])
+        // unlike `-ax`, whose meaning drifts between the two. `ucomm`, not
+        // `comm`: found the hard way against a real bench.app on this
+        // machine — `comm` here is argv[0] as invoked (a LaunchServices
+        // double-click gives it the *full bundle path*), and every column
+        // but the last one in a `-o` list is truncated to a fixed display
+        // width, so a long `comm` silently became "/Applications/Lu" and
+        // matched nothing. `ucomm` is the kernel's own short process name
+        // (Darwin's `p_comm`, Linux's `/proc/pid/comm`) — always a bare
+        // executable name, never a path, so there is nothing for a
+        // display-width truncation to cut into but the name itself, which
+        // still keeps its `lunalux-` prefix even at each platform's short
+        // cap (Darwin ~16 chars, Linux 15) — see `is_lunalux`'s tests.
+        .args(["-eo", "pid=,ppid=,etime=,pcpu=,ucomm=,args="])
         .output()
         .map_err(|e| format!("could not run ps: {e}"))?;
     if !output.status.success() {
@@ -90,16 +101,16 @@ fn run_ps() -> Result<String, String> {
     Ok(String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
-/// One parsed `ps` row: `pid ppid etime pcpu comm args…`, where `comm` is
-/// exactly one token and `args` is everything left on the line — a real
-/// command's own arguments are themselves space-separated, so this is the
-/// only field that must keep its internal whitespace.
+/// One parsed `ps` row: `pid ppid etime pcpu ucomm args…`, where `ucomm`
+/// is exactly one token and `args` is everything left on the line — a
+/// real command's own arguments are themselves space-separated, so this
+/// is the only field that must keep its internal whitespace.
 struct Row {
     pid: u32,
     ppid: u32,
     etime: String,
     pcpu: f64,
-    comm: String,
+    ucomm: String,
     args: String,
 }
 
@@ -117,21 +128,21 @@ fn parse_row(line: &str) -> Option<Row> {
         ppid: tokens[1].parse().ok()?,
         etime: tokens[2].to_string(),
         pcpu: tokens[3].parse().ok()?,
-        comm: tokens[4].to_string(),
+        ucomm: tokens[4].to_string(),
         args: rest.trim_start().to_string(),
     })
 }
 
-/// The executable name a `ps` `comm` field names, with any directory path
-/// stripped — macOS's `ps` reports it either way depending on how deep
-/// the invocation was, and only the name at the end is ever meaningful
-/// here.
-fn basename(comm: &str) -> &str {
-    comm.rsplit('/').next().unwrap_or(comm)
+/// `ucomm` is already a bare executable name, never a path — but this
+/// stays cheap defensive normalisation rather than a bet on that always
+/// holding, since the failure mode (a name that quietly stops matching)
+/// is exactly what sent `comm` to the wrong field to begin with.
+fn basename(name: &str) -> &str {
+    name.rsplit('/').next().unwrap_or(name)
 }
 
-fn is_lunalux(comm: &str) -> bool {
-    let name = basename(comm);
+fn is_lunalux(ucomm: &str) -> bool {
+    let name = basename(ucomm);
     NAME_PREFIXES.iter().any(|prefix| name.starts_with(prefix))
 }
 
@@ -143,14 +154,14 @@ fn parse(text: &str, interfaces: &[Interface]) -> Vec<ProcessInfo> {
     // a LunaLux process and so never appears as a row of its own.
     let names: HashMap<u32, String> = rows
         .iter()
-        .map(|r| (r.pid, basename(&r.comm).to_string()))
+        .map(|r| (r.pid, basename(&r.ucomm).to_string()))
         .collect();
 
     rows.iter()
-        .filter(|r| is_lunalux(&r.comm))
+        .filter(|r| is_lunalux(&r.ucomm))
         .map(|r| ProcessInfo {
             pid: r.pid,
-            name: basename(&r.comm).to_string(),
+            name: basename(&r.ucomm).to_string(),
             runtime: r.etime.clone(),
             cpu_percent: r.pcpu,
             started_by: describe_parent(r.ppid, &names),
@@ -253,10 +264,12 @@ mod tests {
         }
     }
 
-    /// A fixed sample of `ps -eo pid=,ppid=,etime=,pcpu=,comm=,args=`
+    /// A fixed sample of `ps -eo pid=,ppid=,etime=,pcpu=,ucomm=,args=`
     /// output: a bench, a viewer it started, an orphaned pattern sender
     /// aimed at a dead interface (the ten-hour-ghost shape), and one
-    /// ordinary process this page must never mention.
+    /// ordinary process this page must never mention. `ucomm` values here
+    /// are left full-length; [`a_kernel_truncated_ucomm_still_matches`]
+    /// below covers the truncated case on its own.
     const SAMPLE: &str = "\
   501     1 3-01:23:45  12.5 lunalux-bench-app /Applications/LunaLux Bench.app/Contents/MacOS/lunalux-bench-app
   620   501    00:04:10   3.0 lunalux-viewer-dev lunalux-viewer-dev --sdp /tmp/a.sdp --iface en5
@@ -344,5 +357,23 @@ mod tests {
     fn an_unrelated_process_is_not_mistaken_for_one_of_ours() {
         assert!(!is_lunalux("loginwindow"));
         assert!(!is_lunalux("node")); // not this project's "node" — npm's
+    }
+
+    /// The bug this module actually shipped with once, on a real machine:
+    /// a LaunchServices-started `LunaLux Bench.app` has `lunalux-bench-app`
+    /// (17 chars) as its kernel `ucomm`, which Darwin's `MAXCOMLEN` (16)
+    /// truncates to `lunalux-bench-ap`. Matching by prefix rather than
+    /// equality is what survives that; this pins it against regressing
+    /// back to an equality check that would quietly stop seeing it again.
+    #[test]
+    fn a_kernel_truncated_ucomm_still_matches() {
+        assert!(is_lunalux("lunalux-bench-ap")); // lunalux-bench-app, cut at 16
+        assert!(is_lunalux("lunalux-viewer-d")); // lunalux-viewer-dev, cut at 16
+        let truncated = "\
+  13677     1 12:01:28   0.0 lunalux-bench-ap /Applications/LunaLux Bench.app/Contents/MacOS/lunalux-bench-app
+";
+        let processes = parse(truncated, &[]);
+        assert_eq!(processes.len(), 1, "{processes:?}");
+        assert_eq!(processes[0].pid, 13677);
     }
 }
