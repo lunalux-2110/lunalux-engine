@@ -12,7 +12,6 @@
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
 use std::process::ExitCode;
-use std::sync::Arc;
 
 use clap::Parser;
 use lunalux_bench::app::App;
@@ -114,65 +113,16 @@ fn main() -> ExitCode {
     let app = App::new(config.clone(), path.clone());
     app.spawn_status_poller();
 
-    // This machine's NMOS node (ADR 0018). Unlike the page it listens on
-    // every interface, because a node nothing else on the network can reach
-    // is not a node. A port that is already taken is *not* fatal: the bench
-    // is a measurement tool first, and refusing to start it because
-    // something else holds 7811 would be the tail wagging the dog.
+    // Both this binary and the .app bring NMOS up the same way, through
+    // one function, because they did not once and the .app shipped without
+    // any of it (R-23).
+    let nmos = lunalux_bench::startup::bring_up_nmos(&app, &config);
+    for note in &nmos.notes {
+        eprintln!("lunalux-bench: {note}");
+    }
+    let node_serving = nmos.serving;
+    let advertisement = nmos.advertisement.clone();
     let node_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), config.node.port);
-    let node_serving = match lunalux_bench::node::serve(app.node(), node_addr, {
-        // ADR 0018: routing a stream to one of this machine's receivers is
-        // what opens a viewer window for it. M6-07: switching on one of
-        // its senders is what starts the pattern generator.
-        let receiving = Arc::clone(&app);
-        let sending = Arc::clone(&app);
-        lunalux_bench::node::Actions::receivers(Arc::new(move |change| {
-            receiving.apply_receiver_change(change)
-        }))
-        .with_senders(Arc::new(move |change| sending.apply_sender_change(change)))
-    }) {
-        Ok(()) => true,
-        Err(message) => {
-            eprintln!("lunalux-bench: {message}");
-            false
-        }
-    };
-
-    // Announcing it, so nobody has to type this machine's address either
-    // (M6-03). Held for the life of the process: dropping it withdraws the
-    // service. Not being able to advertise is not fatal — the node is
-    // still there for anything that knows where to look.
-    let host = lunalux_bench::node::host(&config);
-    let advertisable = lunalux_bench::advertise::is_reachable_from_the_network(&host);
-    if node_serving && !advertisable {
-        // Not an error, and said as such: loopback is how every
-        // self-contained check on this bench runs (M6-04).
-        eprintln!(
-            "lunalux-bench: {}",
-            lunalux_bench::advertise::LOOPBACK_NOT_ADVERTISED
-        );
-    }
-    let advertisement = (node_serving && advertisable)
-        .then(|| {
-            lunalux_bench::advertise::Advertisement::start(app.node(), &config.node_label(&host))
-                .map(Arc::new)
-                .map_err(|error| {
-                    eprintln!(
-                        "lunalux-bench: this machine's node is not being advertised: {error} — {}",
-                        error.what_to_do()
-                    );
-                })
-                .ok()
-        })
-        .flatten();
-    // …and looking for everyone else's.
-    app.spawn_discovery(advertisement.clone());
-    // Every one of these means "this node's resources may come back with
-    // different ids next time", which is exactly the sort of thing that is
-    // invisible until a controller's routing mysteriously stops working.
-    for warning in app.node().identity_warnings() {
-        eprintln!("lunalux-bench: {warning}");
-    }
 
     println!("LunaLux Bench");
     if loaded.created {
