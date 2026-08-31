@@ -25,6 +25,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use lunalux_bench::app::App;
+use lunalux_bench::node::{self, Actions};
+use lunalux_nmos_node::Node;
 
 /// A port nothing is listening on, at the moment this returns — not a
 /// guarantee it stays free, which is exactly the race [`serve_for_test`]
@@ -112,4 +114,29 @@ pub fn serve_for_test(app: &Arc<App>) -> String {
              each, with no bind error reported"
         ),
     }
+}
+
+/// Same race as [`serve_for_test`], for a test's own NMOS node rather than
+/// the page: pick a port, `node::serve` on it, and — since that bind can
+/// lose the same free-port race under `--no-fail-fast --all-features`
+/// (P-03 found this the hard way, hunting a flake that turned out to
+/// predate it) — try again on a fresh port rather than fail outright.
+///
+/// `actions` is a factory, not a value: [`node::Actions`] holds `Arc<dyn
+/// Fn>` closures that a failed [`node::serve`] call already consumed, so
+/// each retry needs its own freshly-built one.
+pub fn serve_node_for_test(node: &Arc<Node>, actions: impl Fn() -> Actions) -> u16 {
+    let mut last_bind_error = None;
+    for _ in 0..BIND_ATTEMPTS {
+        let port = free_port();
+        let addr: SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
+        match node::serve(Arc::clone(node), addr, actions()) {
+            Ok(()) => return port,
+            Err(e) => last_bind_error = Some(e),
+        }
+    }
+    panic!(
+        "this test's node could not bind after {BIND_ATTEMPTS} attempts: \
+         {last_bind_error:?}"
+    );
 }
