@@ -44,7 +44,7 @@ const RATE_WINDOW: usize = 20;
 const MAX_FRAME_TICKS: u32 = VIDEO_RTP_CLOCK_HZ;
 
 /// A rate measured by counting events against the clock.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 struct RateMeter {
     window_start: Instant,
     count: u32,
@@ -140,7 +140,12 @@ pub enum SignalState {
 pub const SIGNAL_LOST_AFTER: Duration = Duration::from_secs(2);
 
 /// Everything the overlay reports about what has been received and shown.
-#[derive(Debug)]
+///
+/// `Clone` because the thread that keeps these is not the thread that
+/// draws them (P-02): the render thread publishes a copy at the end of
+/// each pass, and the window thread lays the overlay out from that rather
+/// than reaching across for the live state.
+#[derive(Debug, Clone)]
 pub struct ViewStats {
     /// The last time a frame was actually shown to the texture (V-01).
     last_frame_at: Option<Instant>,

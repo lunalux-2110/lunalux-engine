@@ -1,0 +1,882 @@
+//! The render thread: everything that touches the GPU, off the thread that
+//! answers the mouse.
+//!
+//! P-02 is the reason this module exists. The viewer used to redraw inline
+//! on the event-loop thread, which meant the thread macOS delivers
+//! mouse-down on spent most of its life inside `get_current_texture` —
+//! blocked on vsync — or copying five megabytes a stream into a staging
+//! buffer. A window drag cannot begin until AppKit has the mouse-down, so
+//! the drag waited for whatever the redraw was doing: measured at p50
+//! 8.4 ms, p99 43.8 ms and a worst case of 270 ms with three 1080p60
+//! streams. Real Mac apps keep the main thread for events and render
+//! somewhere else, and that is all this module is.
+//!
+//! ```text
+//!   window thread                      render thread
+//!   ─────────────                      ─────────────
+//!   winit events                       ┌──▶ drain messages
+//!   egui input + layout ──ToRender────▶│    pacer tick ─▶ upload ─▶ unpack
+//!   (never blocks)                     │    blit + overlay
+//!        ▲                             │    present  (blocks on vsync)
+//!        └────FromRender::WantOverlay───┤    publish what the overlay shows
+//!                                       └──▶ loop
+//! ```
+//!
+//! Three properties this arrangement has to keep, and how:
+//!
+//! - **The window thread never waits for the GPU.** It sends and returns.
+//!   The channel is unbounded, so a send cannot block even if the render
+//!   thread is mid-present.
+//! - **The render thread never waits for the window thread.** It asks for
+//!   an overlay and renders with whatever it last received; a window
+//!   thread that is busy (macOS runs its own nested loop while a window is
+//!   being dragged or live-resized) costs a repeated overlay, not a
+//!   stalled picture.
+//! - **egui's texture deltas are applied exactly once.** Each delta is
+//!   applied the moment it is drained, before anything can decide to skip
+//!   a paint — the font atlas arrives in the first one and is never sent
+//!   again. Superseded *geometry* is dropped freely; superseded deltas are
+//!   not, which is what [`Textures`] guarantees even on the paths that
+//!   drop a message unread.
+//!
+//! The receive side is untouched by any of this. A session hands frames to
+//! a bounded newest-wins queue and never waits for whoever is reading it
+//! (`lunalux-stream`'s `queue.rs`), so which thread the reader happens to
+//! be on is not something the RX path can observe.
+
+use std::path::Path;
+use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
+use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+use winit::window::Window;
+
+use lunalux_stream::{SessionStatsSnapshot, Tick};
+
+use crate::app::{cell, grid, letterbox, StreamDisplay, StreamView};
+use crate::gpu::GpuContext;
+use crate::snapshot::Snapshot;
+use crate::source::{RunningSource, RunningSources};
+use crate::unpack::{Unpacker, OUTPUT_FORMAT};
+
+/// This tool's half of the WGSL story: display plumbing, not shared pixel
+/// math (see `unpack.rs` for the part that is).
+const BLIT_WGSL: &str = include_str!("blit.wgsl");
+
+/// How long to wait between passes while the compositor is giving us no
+/// drawable. Slow enough to cost nothing, often enough that the frame
+/// queue keeps being drained — a viewer that stopped listening would make
+/// the session count evictions for as long as it stayed hidden.
+///
+/// It matters more here than it did on the event-loop thread: with no
+/// drawable there is no present to block on, so nothing else paces this
+/// loop at all.
+const HIDDEN_PASS_INTERVAL: Duration = Duration::from_millis(100);
+
+/// What the window thread sends the render thread.
+pub enum ToRender {
+    /// One pass of the overlay, already laid out and tessellated.
+    Overlay {
+        primitives: Vec<egui::ClippedPrimitive>,
+        pixels_per_point: f32,
+        textures: Textures,
+    },
+    /// The window's new size in physical pixels.
+    Resized { width: u32, height: u32 },
+    /// The `s` key: write another snapshot.
+    Snapshot,
+    /// Finish the pass in flight and stop.
+    Stop,
+}
+
+/// What the render thread sends the window thread, via the event loop's
+/// proxy — so it arrives as an event rather than as a lock the window
+/// thread would have to poll.
+#[derive(Debug, Clone, Copy)]
+pub enum FromRender {
+    /// A pass is starting: the overlay it draws should be the current one.
+    WantOverlay,
+    /// The render thread has stopped on its own — the run's deadline
+    /// passed, every source ended, or setup failed.
+    Stopped,
+}
+
+/// egui's texture changes in transit, wrapped so that dropping them
+/// unapplied cannot take the process down.
+///
+/// `epaint`'s own `Drop` panics on a delta that still holds entries, and
+/// M3-05 is the record of what that costs here: the panic escapes through
+/// `draw_rect`, a `nounwind` Objective-C callback boundary, and becomes an
+/// `abort()`. Every message this crosses a channel in can be dropped
+/// unread — the render thread stops, the channel closes mid-send — so the
+/// guarantee is made structural instead of by inspection: this `Drop` runs
+/// first and empties the delta, and `epaint`'s then finds nothing to
+/// object to.
+pub struct Textures(pub egui::epaint::textures::TexturesDelta);
+
+impl Drop for Textures {
+    fn drop(&mut self) {
+        self.0.clear();
+    }
+}
+
+/// Everything the render thread needs to start. Assembled on the window
+/// thread, because a `winit` window and a `wgpu` surface for it can only
+/// be made there; used from the render thread afterwards, which is what
+/// `wgpu`'s `Send` types and winit's `Arc<Window>` are for.
+pub struct RenderSetup {
+    pub window: Arc<Window>,
+    pub gpu: GpuContext,
+    pub surface: wgpu::Surface<'static>,
+    pub surface_config: wgpu::SurfaceConfiguration,
+    pub sources: Arc<RunningSources>,
+    /// One per stream, in the order the streams were given. Handed over
+    /// and handed back at [`RenderThread::stop`]: these counters are the
+    /// run's report, so they outlive the thread that keeps them.
+    pub views: Vec<StreamView>,
+    pub snapshot: Option<Snapshot>,
+    /// When to stop on our own, for a scripted run.
+    pub deadline: Option<Instant>,
+    /// Where each pass publishes what the overlay should say next.
+    pub display: Arc<Mutex<Vec<StreamDisplay>>>,
+    /// How to reach the window thread. Returns `false` once the event loop
+    /// has gone away.
+    pub notify: Box<dyn Fn(FromRender) -> bool + Send>,
+}
+
+/// A running render thread, and the channel to it.
+pub struct RenderThread {
+    to_render: Sender<ToRender>,
+    thread: Option<JoinHandle<Vec<StreamView>>>,
+}
+
+impl RenderThread {
+    /// Start rendering. The thread runs until [`stop`](Self::stop) or
+    /// until it decides the run is over, in which case it says so with
+    /// [`FromRender::Stopped`].
+    pub fn spawn(setup: RenderSetup) -> Self {
+        let (to_render, messages) = mpsc::channel();
+        let thread = std::thread::Builder::new()
+            .name("viewer-render".into())
+            .spawn(move || render_thread(setup, messages))
+            .ok();
+        Self { to_render, thread }
+    }
+
+    /// Tell the render thread something. Silently does nothing once the
+    /// thread has stopped: every caller is on a path that is about to find
+    /// that out anyway, and none of them can do anything about it.
+    pub fn send(&self, message: ToRender) {
+        let _ = self.to_render.send(message);
+    }
+
+    /// Stop rendering and take back the per-stream counters.
+    ///
+    /// Waits for the pass in flight, which is bounded by one present.
+    pub fn stop(mut self) -> Vec<StreamView> {
+        self.send(ToRender::Stop);
+        match self.thread.take().map(JoinHandle::join) {
+            Some(Ok(views)) => views,
+            // A panicked render thread has already printed its own
+            // message; what matters here is that shutdown continues, so
+            // the sessions are still stopped in order.
+            Some(Err(_)) => {
+                eprintln!("viewer-dev: the render thread panicked; its counters are lost");
+                Vec::new()
+            }
+            None => Vec::new(),
+        }
+    }
+}
+
+/// The render thread's whole life: set up, loop, hand the counters back.
+fn render_thread(setup: RenderSetup, messages: Receiver<ToRender>) -> Vec<StreamView> {
+    let RenderSetup {
+        window,
+        gpu,
+        surface,
+        surface_config,
+        sources,
+        mut views,
+        mut snapshot,
+        deadline,
+        display,
+        notify,
+    } = setup;
+
+    let mut state = match WindowState::new(window, gpu, surface, surface_config, views.len()) {
+        Ok(state) => state,
+        Err(error) => {
+            eprintln!("viewer-dev: {error}");
+            notify(FromRender::Stopped);
+            return views;
+        }
+    };
+
+    // The window thread has nothing to draw yet; ask before the first
+    // pass rather than after it, so the first picture arrives with its
+    // overlay instead of a frame later.
+    notify(FromRender::WantOverlay);
+
+    loop {
+        let stop = state.drain(&messages, &mut snapshot);
+        if stop {
+            break;
+        }
+
+        state.pass(&sources, &mut views, snapshot.as_mut());
+        publish(&display, &sources, &views);
+        notify(FromRender::WantOverlay);
+
+        // Two things end a run without the user: a non-looping replay
+        // running out, and a `--duration` deadline. With several streams
+        // it takes *every* one of them ending to close the window — one
+        // capture reaching its end is not a reason to stop showing the
+        // others.
+        let sources_ended = sources
+            .streams()
+            .iter()
+            .all(|stream| !stream.receiver().frames().is_connected())
+            && views.iter().any(|view| view.stats.frames_shown() > 0);
+        let time_up = deadline.is_some_and(|at| Instant::now() >= at);
+        if sources_ended || time_up {
+            notify(FromRender::Stopped);
+            break;
+        }
+
+        // With no drawable there was no present, so nothing paced this
+        // pass. Frames still have to come off the queue — the session
+        // must not count evictions because its consumer stopped listening
+        // — but there is no reason to do it at vsync when nothing is
+        // visible.
+        if state.no_drawable {
+            std::thread::sleep(HIDDEN_PASS_INTERVAL);
+        }
+    }
+
+    // Anything still in flight is dropped here rather than by the channel
+    // going away with the thread: `Textures` makes that safe wherever it
+    // happens, and doing it in one place says so out loud.
+    drain_remaining(&messages);
+    views
+}
+
+/// Read off everything the channel still holds, so nothing is dropped by
+/// accident on the way out.
+fn drain_remaining(messages: &Receiver<ToRender>) {
+    while messages.try_recv().is_ok() {}
+}
+
+/// Publish what the next overlay should say.
+///
+/// The session snapshot travels with the display's own counters, rather
+/// than being read again on the window thread, so that the estimate the
+/// display paced against and the estimate the overlay reports are the same
+/// estimate — the picture and the numbers explaining it must not drift
+/// apart just because two threads read the same atomics at two moments.
+fn publish(display: &Mutex<Vec<StreamDisplay>>, sources: &RunningSources, views: &[StreamView]) {
+    let published: Vec<StreamDisplay> = sources
+        .streams()
+        .iter()
+        .zip(views)
+        .map(|(stream, view)| StreamDisplay {
+            session: stream.stats(),
+            stats: view.stats.clone(),
+            pacing: view.pacer.stats(),
+        })
+        .collect();
+    // Poisoning is ignored for the same reason the frame queue ignores it:
+    // what is behind the lock is a snapshot with no invariant a panicking
+    // reader could have broken, and a viewer that stopped drawing because
+    // its overlay thread tripped would be a worse failure than a stale
+    // number.
+    match display.lock() {
+        Ok(mut slot) => *slot = published,
+        Err(poisoned) => *poisoned.into_inner() = published,
+    }
+}
+
+/// One stream's cell of the grid: everything the picture it shows needs,
+/// allocated when that stream's first frame says what geometry to allocate
+/// for.
+struct Tile {
+    /// `None` until the first frame says what geometry to allocate for.
+    unpacker: Option<Unpacker>,
+    /// Rebuilt whenever this tile's texture is (re)allocated.
+    bind_group: Option<wgpu::BindGroup>,
+    /// Whether a frame has ever been unpacked into this tile, i.e. whether
+    /// its texture holds a picture worth blitting.
+    has_picture: bool,
+}
+
+impl Tile {
+    fn new() -> Self {
+        Self {
+            unpacker: None,
+            bind_group: None,
+            has_picture: false,
+        }
+    }
+}
+
+/// The fullscreen pass that puts an unpacked texture on screen. One of
+/// these however many streams there are: the pipeline, its layout and the
+/// sampler do not depend on which picture is being drawn, only the bind
+/// group does, and that lives on the [`Tile`].
+struct Blit {
+    pipeline: wgpu::RenderPipeline,
+    layout: wgpu::BindGroupLayout,
+    sampler: wgpu::Sampler,
+}
+
+/// Everything the render thread owns: the surface, the device, one tile
+/// per stream, and the geometry egui last handed over.
+struct WindowState {
+    window: Arc<Window>,
+    gpu: GpuContext,
+    surface: wgpu::Surface<'static>,
+    surface_config: wgpu::SurfaceConfiguration,
+    /// One per stream, in the same order — the grid, cell by cell.
+    tiles: Vec<Tile>,
+    blit: Blit,
+    egui_renderer: egui_wgpu::Renderer,
+    /// The most recent overlay geometry, redrawn as-is on any pass the
+    /// window thread did not manage to send a new one for.
+    overlay: Vec<egui::ClippedPrimitive>,
+    pixels_per_point: f32,
+    /// Texture ids egui has finished with, released after the paint that
+    /// might still have referenced them.
+    freed: Vec<egui::TextureId>,
+    /// Set when the compositor hands out no drawable: the window is
+    /// occluded by another, minimised, or the surface timed out. Cleared on
+    /// the next successful acquire.
+    no_drawable: bool,
+}
+
+impl WindowState {
+    fn new(
+        window: Arc<Window>,
+        gpu: GpuContext,
+        surface: wgpu::Surface<'static>,
+        surface_config: wgpu::SurfaceConfiguration,
+        streams: usize,
+    ) -> Result<Self, String> {
+        let format = surface_config.format;
+        let blit = Blit::new(&gpu.device, format);
+        let egui_renderer =
+            egui_wgpu::Renderer::new(&gpu.device, format, egui_wgpu::RendererOptions::default());
+        Ok(Self {
+            window,
+            gpu,
+            surface,
+            surface_config,
+            tiles: (0..streams.max(1)).map(|_| Tile::new()).collect(),
+            blit,
+            egui_renderer,
+            overlay: Vec::new(),
+            pixels_per_point: 1.0,
+            freed: Vec::new(),
+            no_drawable: false,
+        })
+    }
+
+    /// Take everything the window thread has said since the last pass.
+    /// Returns whether it asked us to stop.
+    fn drain(&mut self, messages: &Receiver<ToRender>, snapshot: &mut Option<Snapshot>) -> bool {
+        loop {
+            match messages.try_recv() {
+                Ok(ToRender::Overlay {
+                    primitives,
+                    pixels_per_point,
+                    textures,
+                }) => {
+                    // Applied here, not at paint time: a pass that turns
+                    // out to have nothing to draw into still has to
+                    // consume this, or the atlas that arrived in it is
+                    // lost and every later overlay renders from a texture
+                    // that was never filled in.
+                    self.apply(&textures.0);
+                    self.overlay = primitives;
+                    self.pixels_per_point = pixels_per_point;
+                }
+                Ok(ToRender::Resized { width, height }) => self.resize(width, height),
+                Ok(ToRender::Snapshot) => {
+                    if let Some(snapshot) = snapshot.as_mut() {
+                        snapshot.retrigger();
+                    }
+                }
+                Ok(ToRender::Stop) => return true,
+                // The window thread has gone without saying so, which
+                // means the process is on its way out: stop.
+                Err(TryRecvError::Disconnected) => return true,
+                Err(TryRecvError::Empty) => return false,
+            }
+        }
+    }
+
+    /// Apply one overlay pass's texture changes, keeping its releases for
+    /// after the next paint.
+    fn apply(&mut self, textures: &egui::epaint::textures::TexturesDelta) {
+        // Iteration order does not matter: each entry is an independent
+        // upload to its own texture.
+        #[allow(clippy::iter_over_hash_type)]
+        for (id, deltas) in &textures.set {
+            for delta in deltas {
+                self.egui_renderer
+                    .update_texture(&self.gpu.device, &self.gpu.queue, *id, delta);
+            }
+        }
+        #[allow(clippy::iter_over_hash_type)]
+        for id in &textures.free {
+            self.freed.push(*id);
+        }
+    }
+
+    fn resize(&mut self, width: u32, height: u32) {
+        if width == 0 || height == 0 {
+            // Minimised: a zero-sized surface is not configurable, and
+            // there is nothing to draw anyway.
+            return;
+        }
+        if (self.surface_config.width, self.surface_config.height) == (width, height) {
+            return;
+        }
+        self.surface_config.width = width;
+        self.surface_config.height = height;
+        self.surface
+            .configure(&self.gpu.device, &self.surface_config);
+    }
+
+    /// Whether any tile holds a picture — what `--snapshot` waits for.
+    fn has_picture(&self) -> bool {
+        self.tiles.iter().any(|tile| tile.has_picture)
+    }
+
+    /// What egui's geometry was laid out against, corrected to the surface
+    /// this pass will actually paint into.
+    ///
+    /// The window thread lays the overlay out against the size winit told
+    /// it, and a resize reaches the two threads at two moments; taking the
+    /// pixel size from the surface we are about to render into means a
+    /// scissor rectangle can never fall outside it, which is a validation
+    /// error rather than a cosmetic one.
+    fn screen(&self) -> egui_wgpu::ScreenDescriptor {
+        egui_wgpu::ScreenDescriptor {
+            size_in_pixels: [self.surface_config.width, self.surface_config.height],
+            pixels_per_point: self.pixels_per_point,
+        }
+    }
+
+    /// One pass: choose what each stream shows, put it on the GPU, paint
+    /// the window, present.
+    fn pass(
+        &mut self,
+        sources: &RunningSources,
+        views: &mut [StreamView],
+        mut snapshot: Option<&mut Snapshot>,
+    ) {
+        let now = Instant::now();
+        // One snapshot of each session per pass, shared by that stream's
+        // pacer and by what gets published for the overlay.
+        let sessions: Vec<SessionStatsSnapshot> =
+            sources.streams().iter().map(RunningSource::stats).collect();
+        for (index, (stream, view)) in sources.streams().iter().zip(views.iter_mut()).enumerate() {
+            view.stats.record_redraw(now);
+            view.pacer.update(&sessions[index].rate);
+            self.advance_picture(index, stream, view, now);
+        }
+
+        // The snapshot renders the same scene into a texture of its own
+        // rather than copying the swapchain. That costs one extra pass on
+        // the rare frames it happens, and buys a `--snapshot` that works
+        // when the compositor is handing out no drawable at all — a window
+        // behind another window, a minimised window, a machine with no
+        // display attached. What is written is what the viewer draws,
+        // which is the thing worth checking.
+        if snapshot.as_mut().is_some_and(|s| s.due(self.has_picture())) {
+            let snapshot = snapshot.as_mut().expect("just checked");
+            match self.render_snapshot(snapshot.path()) {
+                Ok(()) => eprintln!("viewer-dev: wrote {}", snapshot.path().display()),
+                Err(e) => eprintln!("viewer-dev: {e}"),
+            }
+            snapshot.mark_taken();
+        }
+
+        use wgpu::CurrentSurfaceTexture as Acquired;
+        match self.surface.get_current_texture() {
+            Acquired::Success(frame) | Acquired::Suboptimal(frame) => {
+                self.no_drawable = false;
+                let view = frame
+                    .texture
+                    .create_view(&wgpu::TextureViewDescriptor::default());
+
+                let mut encoder =
+                    self.gpu
+                        .device
+                        .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                            label: Some("viewer redraw"),
+                        });
+                let egui_jobs = self.prepare_overlay(&mut encoder);
+                self.draw_scene(&mut encoder, &view);
+
+                self.gpu
+                    .queue
+                    .submit(egui_jobs.into_iter().chain([encoder.finish()]));
+                self.window.pre_present_notify();
+                self.gpu.queue.present(frame);
+            }
+            // Lost and outdated surfaces happen on resize and on display
+            // changes; reconfiguring and skipping this pass is the whole
+            // recovery.
+            Acquired::Lost | Acquired::Outdated => {
+                self.surface
+                    .configure(&self.gpu.device, &self.surface_config);
+            }
+            // No drawable: another window is over this one, it is
+            // minimised, or the compositor simply did not produce one in
+            // time. Either way there is nothing to render into and nothing
+            // to pace against, so the loop is told to back off.
+            Acquired::Occluded | Acquired::Timeout => {
+                self.no_drawable = true;
+            }
+            Acquired::Validation => {
+                eprintln!("viewer-dev: the surface raised a validation error; skipping a redraw");
+            }
+        };
+
+        // Releases happen after the paint that might still have referenced
+        // them, and on every outcome above — including the ones with
+        // nothing to paint into, whose primitives referenced nothing new.
+        for id in self.freed.drain(..) {
+            self.egui_renderer.free_texture(&id);
+        }
+    }
+
+    /// Draw every stream's picture into its cell, and the overlay on top.
+    ///
+    /// The whole visible output of this tool, in one place, so the
+    /// swapchain and a snapshot cannot drift into showing different things.
+    fn draw_scene(&self, encoder: &mut wgpu::CommandEncoder, target: &wgpu::TextureView) {
+        let screen = self.screen();
+        let mut pass = encoder
+            .begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("viewer blit + overlay"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: target,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        // The letterbox bars, the gaps between cells, and
+                        // the whole window before the first frame arrives.
+                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            })
+            .forget_lifetime();
+
+        let (width, height) = (self.surface_config.width, self.surface_config.height);
+        let (columns, rows) = grid(self.tiles.len());
+        let mut drew = false;
+        for (index, tile) in self.tiles.iter().enumerate() {
+            let (Some(bind_group), Some(unpacker), true) = (
+                tile.bind_group.as_ref(),
+                tile.unpacker.as_ref(),
+                tile.has_picture,
+            ) else {
+                continue;
+            };
+            let cell = cell(index, columns, rows, width, height);
+            let (x, y, w, h) = letterbox(unpacker.width(), unpacker.height(), cell);
+            // A viewport of zero extent is a validation error, and a
+            // window dragged down to nothing produces one.
+            if w < 1.0 || h < 1.0 {
+                continue;
+            }
+            pass.set_viewport(x, y, w, h, 0.0, 1.0);
+            pass.set_pipeline(&self.blit.pipeline);
+            pass.set_bind_group(0, bind_group, &[]);
+            pass.draw(0..3, 0..1);
+            drew = true;
+        }
+        if drew {
+            // egui draws in window coordinates, so hand the viewport back
+            // before it runs.
+            pass.set_viewport(0.0, 0.0, width as f32, height as f32, 0.0, 1.0);
+        }
+
+        self.egui_renderer.render(&mut pass, &self.overlay, &screen);
+    }
+
+    /// Draw the scene into a texture of its own and write it out as a PNG.
+    fn render_snapshot(&mut self, path: &Path) -> Result<(), String> {
+        let (width, height) = (self.surface_config.width, self.surface_config.height);
+        let texture = self.gpu.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("viewer snapshot target"),
+            size: wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            // Same format as the window, so the snapshot goes through the
+            // same pipeline and the same colour handling.
+            format: self.surface_config.format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+
+        let mut encoder = self
+            .gpu
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("viewer snapshot"),
+            });
+        let egui_jobs = self.prepare_overlay(&mut encoder);
+        self.draw_scene(&mut encoder, &view);
+        let capture = crate::snapshot::record(&self.gpu.device, &mut encoder, &texture);
+        self.gpu
+            .queue
+            .submit(egui_jobs.into_iter().chain([encoder.finish()]));
+
+        crate::snapshot::write_png(&self.gpu.device, &capture, path)
+    }
+
+    /// Upload the current overlay's geometry for a paint into one target.
+    fn prepare_overlay(&mut self, encoder: &mut wgpu::CommandEncoder) -> Vec<wgpu::CommandBuffer> {
+        let screen = self.screen();
+        self.egui_renderer.update_buffers(
+            &self.gpu.device,
+            &self.gpu.queue,
+            encoder,
+            &self.overlay,
+            &screen,
+        )
+    }
+
+    /// Ask one stream's pacer what to show this pass, and unpack it on the
+    /// GPU if the answer is a new frame.
+    ///
+    /// `Repeat` needs no work at all: the tile's unpacked texture still
+    /// holds the last frame, so the blit above puts the same picture up
+    /// again. That is what a repeat *is*, and doing nothing is the honest
+    /// implementation of it.
+    fn advance_picture(
+        &mut self,
+        index: usize,
+        stream: &RunningSource,
+        view: &mut StreamView,
+        now: Instant,
+    ) {
+        let media_now = stream.timebase().now();
+        let Tick::Show(frame) = view.pacer.tick(stream.receiver().frames(), media_now) else {
+            return;
+        };
+        view.stats.record_frame(&frame, now);
+
+        // Split borrows: the tile is written while the device is read.
+        let Self {
+            gpu, tiles, blit, ..
+        } = self;
+        let tile = &mut tiles[index];
+
+        // Geometry can only change when the session is reconfigured, but
+        // the first frame is always a change from "nothing allocated yet".
+        let needs_bind_group = match tile.unpacker.as_mut() {
+            Some(unpacker) => {
+                let changed = (unpacker.width(), unpacker.height()) != (frame.width, frame.height);
+                if changed {
+                    if let Err(e) = unpacker.resize(&gpu.device, frame.width, frame.height) {
+                        eprintln!(
+                            "viewer-dev: {}: cannot display {}x{}: {e}",
+                            stream.label(),
+                            frame.width,
+                            frame.height
+                        );
+                        return;
+                    }
+                }
+                changed
+            }
+            None => match Unpacker::new(&gpu.device, frame.width, frame.height) {
+                Ok(unpacker) => {
+                    tile.unpacker = Some(unpacker);
+                    true
+                }
+                Err(e) => {
+                    eprintln!(
+                        "viewer-dev: {}: cannot display {}x{}: {e}",
+                        stream.label(),
+                        frame.width,
+                        frame.height
+                    );
+                    return;
+                }
+            },
+        };
+
+        let unpacker = tile.unpacker.as_mut().expect("just created or resized");
+        if needs_bind_group {
+            tile.bind_group = Some(blit.bind_group(&gpu.device, unpacker.texture_view()));
+        }
+        // Timed in two halves rather than through `Unpacker::run`, because
+        // the two halves answer different questions and research 06 item 3
+        // asked both: `write_buffer` is the CPU memcpy of a whole frame
+        // (~5 MB at 1080p, ~20 MB at 4K), and the rest is the driver work
+        // of recording and submitting the unpack pass.
+        let started = Instant::now();
+        // Frame damage is a display fact, not an error: holes carry the
+        // previous frame's pixels and frame-model.md says to show them.
+        if let Err(e) = unpacker.upload(&gpu.queue, &frame.data) {
+            eprintln!("viewer-dev: {}: dropping a frame: {e}", stream.label());
+            return;
+        }
+        let uploaded = Instant::now();
+        let mut encoder = gpu
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("unpack_ycbcr422_10"),
+            });
+        unpacker.dispatch(&mut encoder);
+        gpu.queue.submit([encoder.finish()]);
+        let dispatched = Instant::now();
+        view.stats
+            .record_upload(uploaded - started, dispatched - uploaded);
+        tile.has_picture = true;
+    }
+}
+
+impl Blit {
+    fn new(device: &wgpu::Device, target: wgpu::TextureFormat) -> Self {
+        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("viewer blit"),
+            source: wgpu::ShaderSource::Wgsl(BLIT_WGSL.into()),
+        });
+        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("viewer blit bindings"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+            ],
+        });
+        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("viewer blit layout"),
+            bind_group_layouts: &[Some(&layout)],
+            immediate_size: 0,
+        });
+        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("viewer blit"),
+            layout: Some(&pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &module,
+                entry_point: Some("vs"),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                buffers: &[],
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &module,
+                entry_point: Some("fs"),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                targets: &[Some(target.into())],
+            }),
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            multiview_mask: None,
+            cache: None,
+        });
+        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("viewer blit sampler"),
+            // Linear both ways: a 64x36 test picture blown up to a window
+            // is the common case here, and nearest-neighbour on it reads as
+            // a rendering bug rather than as magnification.
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            address_mode_u: wgpu::AddressMode::ClampToEdge,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            ..Default::default()
+        });
+        Self {
+            pipeline,
+            layout,
+            sampler,
+        }
+    }
+
+    /// A bind group pointing this blit at one tile's unpacked texture.
+    fn bind_group(&self, device: &wgpu::Device, view: &wgpu::TextureView) -> wgpu::BindGroup {
+        device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("viewer blit bindings"),
+            layout: &self.layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::Sampler(&self.sampler),
+                },
+            ],
+        })
+    }
+}
+
+/// Silence the unused-import warning when the constant is only used to
+/// document intent; the unpack output format is what [`Blit`] samples.
+const _: wgpu::TextureFormat = OUTPUT_FORMAT;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The guarantee M3-05 paid for: a delta that never reaches the
+    /// renderer — because the render thread stopped, or the channel closed
+    /// mid-send — must not take the process down when it drops.
+    #[test]
+    fn an_unapplied_texture_delta_can_be_dropped() {
+        let mut delta = egui::epaint::textures::TexturesDelta::default();
+        delta.free.insert(egui::TextureId::Managed(7));
+        drop(Textures(delta));
+    }
+
+    /// Messages left in the channel when the render thread stops are
+    /// dropped by the channel itself, deltas included.
+    #[test]
+    fn a_channel_of_unread_overlays_can_be_dropped() {
+        let (to_render, messages) = mpsc::channel();
+        let mut delta = egui::epaint::textures::TexturesDelta::default();
+        delta.free.insert(egui::TextureId::Managed(1));
+        to_render
+            .send(ToRender::Overlay {
+                primitives: Vec::new(),
+                pixels_per_point: 2.0,
+                textures: Textures(delta),
+            })
+            .expect("the receiver is alive");
+        drop(messages);
+        drop(to_render);
+    }
+}
