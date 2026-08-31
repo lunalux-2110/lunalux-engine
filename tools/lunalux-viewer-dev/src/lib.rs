@@ -29,6 +29,7 @@
 pub mod app;
 pub mod autopick;
 pub mod gpu;
+pub mod parent_watch;
 pub mod profile;
 // The GPU thread P-02 moved the frame path onto. Internal: nothing
 // outside this package should be reaching for it.

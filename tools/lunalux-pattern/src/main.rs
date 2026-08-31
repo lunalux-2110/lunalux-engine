@@ -10,6 +10,7 @@
 mod color;
 mod image;
 mod overlay;
+mod parent_watch;
 mod patterns;
 
 use std::net::SocketAddrV4;
@@ -38,6 +39,13 @@ struct Cli {
     /// Every flag below still overrides what it says.
     #[arg(long, value_name = "PATH", global = true)]
     config: Option<PathBuf>,
+
+    /// Exit as soon as this pid is gone (P-03). Set automatically by
+    /// `lunalux-bench` on every process it launches, so a sender never
+    /// outlives a Bench that crashed instead of quitting; not meant to be
+    /// typed by hand.
+    #[arg(long, value_name = "PID", global = true, hide = true)]
+    watch_parent: Option<u32>,
 
     #[command(subcommand)]
     command: Command,
@@ -173,6 +181,9 @@ fn parse_size(s: &str) -> Result<(u32, u32), String> {
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
+    if let Some(parent_pid) = cli.watch_parent {
+        parent_watch::watch(parent_pid);
+    }
     match run(cli.command, cli.config.as_deref()) {
         Ok(code) => code,
         Err(msg) => {

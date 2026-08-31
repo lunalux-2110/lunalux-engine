@@ -127,6 +127,11 @@ fn handle(app: &Arc<App>, mut request: Request) {
         "/api/history" => Ok(history_json(app, &query)),
         "/api/history/detail" => Ok(history_detail_json(app, &query)),
         "/api/history/snapshot" => return respond_snapshot(request, app, &query),
+        // P-03: every LunaLux process this machine's own process table
+        // lists, not only what this Bench instance remembers spawning —
+        // the ten-hour-ghost-sender case needs the whole machine, not this
+        // process's memory of it.
+        "/api/ps" => Ok(crate::procs::page_json()),
         _ => {
             let response = Response::from_string("not found").with_status_code(404);
             let _ = request.respond(response);

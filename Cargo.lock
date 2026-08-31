@@ -1639,6 +1639,7 @@ dependencies = [
  "egui",
  "egui-wgpu",
  "egui-winit",
+ "libc",
  "lunalux-config",
  "lunalux-net",
  "lunalux-nmos",

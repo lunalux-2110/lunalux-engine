@@ -60,6 +60,28 @@ priv() {
 }
 
 if [ "$UNINSTALL" -eq 1 ]; then
+    # Stop anything still running FIRST (P-03): deleting a running binary on
+    # macOS does not stop it — the process holds the inode and keeps going,
+    # so without this an "uninstall" leaves the page still answering, the
+    # port still held, and capture possibly still live, while this script
+    # goes on to report a clean removal. The same list `scripts/package.sh`'s
+    # `.pkg` uninstaller kills for the same reason — kept in sync with it by
+    # hand, since neither is generated from the other.
+    LUNALUX_EXES=(lunalux-bench-app lunalux-viewer-dev lunalux-bench lunalux-probe lunalux-pattern)
+    was_running=""
+    for exe in "${LUNALUX_EXES[@]}"; do
+        if pkill -x "$exe" 2>/dev/null; then
+            was_running="yes"
+        fi
+    done
+    if [ -n "$was_running" ]; then
+        sleep 2
+        for exe in "${LUNALUX_EXES[@]}"; do
+            pkill -9 -x "$exe" 2>/dev/null || true
+        done
+        sleep 1
+    fi
+
     echo "==> Removing LunaLux binaries from $PREFIX"
     removed=0
     for name in "${BINARIES[@]}"; do

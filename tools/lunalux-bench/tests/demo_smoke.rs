@@ -22,7 +22,7 @@ use serde_json::Value;
 use lunalux_bench::launcher::{Binary, LaunchedProcess, LineSink, ProcessLauncher, ProcessState};
 
 mod support;
-use support::{free_port, serve_for_test, wait_until};
+use support::{free_port, serve_for_test, serve_node_for_test, wait_until};
 
 const RECEIVER_ID: &str = "77777777-6666-5555-4444-333333333333";
 /// The device that receiver belongs to. IS-05 is a property of a device,
@@ -797,20 +797,14 @@ fn a_controller_enabling_our_pattern_sender_starts_and_stops_real_packets() {
         spawned: Arc::new(AtomicUsize::new(0)),
     });
     let app = start_app(&device, Arc::clone(&launcher));
-    let node_port = free_port();
-    lunalux_bench::node::serve(
-        app.node(),
-        SocketAddr::new(Ipv4Addr::LOCALHOST.into(), node_port),
-        {
-            let receiving = Arc::clone(&app);
-            let sending = Arc::clone(&app);
-            lunalux_bench::node::Actions::receivers(Arc::new(move |change| {
-                receiving.apply_receiver_change(change)
-            }))
-            .with_senders(Arc::new(move |change| sending.apply_sender_change(change)))
-        },
-    )
-    .expect("this machine's node must serve");
+    let node_port = serve_node_for_test(&app.node(), || {
+        let receiving = Arc::clone(&app);
+        let sending = Arc::clone(&app);
+        lunalux_bench::node::Actions::receivers(Arc::new(move |change| {
+            receiving.apply_receiver_change(change)
+        }))
+        .with_senders(Arc::new(move |change| sending.apply_sender_change(change)))
+    });
 
     // Found the way a controller finds it: the sender is listed under the
     // connection API *before* anything is sending, which is what makes

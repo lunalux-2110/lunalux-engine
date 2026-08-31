@@ -32,6 +32,25 @@ BIN="${BIN:-target/release/lunalux-pattern}"
 OUT="fixtures/validation/2026-08-30-p-01-sender-cost/$LABEL"
 mkdir -p "$OUT"
 
+# P-01's own harness left a `kill $LOADPIDS` in place that did not take,
+# and orphaned load generators from exactly that gap cost TR-04 three days
+# of contaminated measurements (twelve of them, 634% CPU). A trap is what
+# a plain `kill` at the bottom of the script is not: it also fires on
+# Ctrl-C or any early `exit`, not only the successful path, so the sender
+# and the sampler below never survive this script by accident.
+cleanup() {
+    [ -n "${SAMPLER:-}" ] && kill "$SAMPLER" 2>/dev/null
+    [ -n "${PID:-}" ] && kill "$PID" 2>/dev/null
+}
+trap cleanup EXIT INT TERM
+
+# Bash defers a pending trap until the *foreground* command it is blocked
+# on returns — so a plain `sleep N` here would sit on a signal for up to N
+# seconds before cleanup ran. `wait` on a backgrounded sleep does not: it
+# is interrupted immediately, which is what makes the trap above actually
+# fire promptly instead of just being correct on paper.
+sleep_interruptibly() { sleep "$1" & wait $!; }
+
 {
     date
     hostname
@@ -60,7 +79,7 @@ PID=$!
 
 # Let the pacer settle before anything is believed: the first second is
 # socket setup and the first frame's lead-in, not steady state.
-sleep 6
+sleep_interruptibly 6
 
 sample "$PID" 20 -f "$OUT/sample.txt" > "$OUT/sample-run.txt" 2>&1 &
 SAMPLER=$!
@@ -68,7 +87,7 @@ SAMPLER=$!
 : > "$OUT/threads.txt"
 while kill -0 "$PID" 2>/dev/null; do
     { date +%s; ps -M "$PID"; echo; } >> "$OUT/threads.txt" 2>&1
-    sleep 1
+    sleep_interruptibly 1
 done
 wait "$SAMPLER" 2>/dev/null
 wait "$PID" 2>/dev/null

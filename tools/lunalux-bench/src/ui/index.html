@@ -247,6 +247,10 @@
   <!-- R-22: a test keeps measuring even while another tab is open, so
        leaving Tests must never hide that it is still running. -->
   <a href="#tests" class="run-indicator hidden" id="run-indicator">Test running…</a>
+  <!-- P-03: nonzero here means "something LunaLux-spawned is still using
+       this machine" — visible from every section, not only Settings,
+       which is where the full list with carrier detail lives. -->
+  <a href="#settings" class="run-indicator hidden" id="ps-indicator"></a>
 </header>
 
 <!-- A stale tab must be unmistakable, not merely quiet (R-02): the owner
@@ -702,6 +706,37 @@
         <span class="hint hidden" id="settings-dirty" style="color:var(--warn);">Unsaved changes — not written down yet.</span>
       </div>
       <p class="result hidden" id="settings-result"></p>
+    </div>
+  </section>
+
+  <!-- P-03: "one place that lists every LunaLux process alive on this
+       machine" — read from the machine's own process table (`/api/ps`),
+       not from what this running Bench remembers starting, so a process
+       from an old session or a script run by hand shows up here too. -->
+  <section id="ps-section">
+    <h2>Processes</h2>
+    <div class="panel">
+      <p class="advice">
+        Every LunaLux process on this machine right now — name, how long it has been running,
+        who started it, and for a sender: where it is aimed, and whether that interface
+        currently has carrier. Nothing here stops on its own; a process left running after
+        you are done with it keeps costing this machine until something ends it.
+      </p>
+      <p class="advice" id="ps-error"></p>
+      <table id="ps-table" class="hidden">
+        <thead>
+          <tr>
+            <th>Name</th>
+            <th>PID</th>
+            <th>Runtime</th>
+            <th class="num">CPU%</th>
+            <th>Started by</th>
+            <th>Sending to</th>
+          </tr>
+        </thead>
+        <tbody id="ps-rows"></tbody>
+      </table>
+      <p class="advice" id="ps-empty">Nothing found.</p>
     </div>
   </section>
   </section>
@@ -2091,6 +2126,53 @@ function renderSettings(data) {
   markSettingsClean();
 }
 
+// P-03: everything LunaLux is running on this machine, as the machine's
+// own process table sees it — not this page's memory of what it opened.
+async function refreshPs() { renderPs(await getJSON('/api/ps')); }
+
+function renderPs(data) {
+  const indicator = $('ps-indicator');
+  const errorEl = $('ps-error');
+  const table = $('ps-table');
+  const empty = $('ps-empty');
+  const rows = $('ps-rows');
+
+  if (data.error) {
+    errorEl.textContent = 'Could not read this machine\'s process list: ' + data.error;
+    errorEl.classList.remove('hidden');
+  } else {
+    errorEl.classList.add('hidden');
+  }
+
+  const processes = data.processes || [];
+  indicator.classList.toggle('hidden', processes.length === 0);
+  if (processes.length) {
+    indicator.textContent = processes.length + (processes.length === 1 ? ' process' : ' processes') + ' running';
+  }
+
+  empty.classList.toggle('hidden', processes.length !== 0);
+  table.classList.toggle('hidden', processes.length === 0);
+  rows.innerHTML = '';
+  for (const p of processes) {
+    const tr = document.createElement('tr');
+    const sending = p.sender
+      ? p.sender.destination + ' via ' + (p.sender.interface || '?') +
+        (p.sender.note ? ' — ' + p.sender.note : '')
+      : '—';
+    tr.innerHTML =
+      '<td>' + escapeHtml(p.name) + '</td>' +
+      '<td class="num">' + p.pid + '</td>' +
+      '<td>' + escapeHtml(p.runtime) + '</td>' +
+      '<td class="num">' + p.cpu_percent.toFixed(1) + '</td>' +
+      '<td>' + escapeHtml(p.started_by) + '</td>' +
+      '<td>' + escapeHtml(sending) + '</td>';
+    if (p.sender && p.sender.has_carrier === false) {
+      tr.style.color = 'var(--bad)';
+    }
+    rows.appendChild(tr);
+  }
+}
+
 // The one part of the Settings panel that describes the machine rather
 // than the file: which NICs exist. Redrawn on its own so the list can be
 // refreshed without redrawing the whole panel over unsaved edits.
@@ -2251,6 +2333,7 @@ $('settings-section').addEventListener('change', markSettingsDirty);
   await refreshStreams();
   await refreshDemo();
   await refreshSettings();
+  await refreshPs();
   await renderHistory();
   setInterval(refreshStatus, 3000);
   setInterval(refreshRun, 1000);
@@ -2265,5 +2348,8 @@ $('settings-section').addEventListener('change', markSettingsDirty);
   setInterval(refreshConnections, 5000);
   // Slow, and a no-op unless the machine's NIC list actually changed.
   setInterval(refreshInterfaceList, 5000);
+  // P-03: "named on the page within one poll cycle" — a shell round trip,
+  // not worth running as often as the status line.
+  setInterval(refreshPs, 5000);
 })();
 </script>

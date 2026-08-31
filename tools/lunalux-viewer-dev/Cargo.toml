@@ -29,6 +29,10 @@ lunalux-nmos.workspace = true
 lunalux-pcap.workspace = true
 clap.workspace = true
 thiserror.workspace = true
+# P-03: --watch-parent's kqueue/EVFILT_PROC watch on the process that
+# launched this one. Already a workspace dependency used the same way by
+# lunalux-net and lunalux-pattern — not a new one.
+libc.workspace = true
 # --snapshot writes what the window is showing to a PNG. Already a
 # workspace dependency (lunalux-probe's frame dumps), not a new one.
 png.workspace = true
