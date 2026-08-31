@@ -24,7 +24,7 @@
 //!                                              present (vsync)
 //! ```
 //!
-//! Four decisions worth stating:
+//! Five decisions worth stating:
 //!
 //! - **Nothing on this thread waits for the GPU** (P-02). macOS begins a
 //!   window drag only once AppKit has the mouse-down, and it gets that by
@@ -57,6 +57,17 @@
 //!   counters, unpacker, texture — is per-tile; everything per-window —
 //!   device, surface, overlay — is allocated once however many streams
 //!   there are.
+//! - **Closing is a handshake, and this thread never waits for the render
+//!   thread** (V-02). The arrow back up the diagram is not decoration: a
+//!   render thread mid-pass is inside winit's `pre_present_notify`, which
+//!   on macOS is a synchronous dispatch *to this thread*, so this thread
+//!   waiting on that one is a deadlock and not a wait. The first thing the
+//!   original P-02 split got wrong was to join here, and a beachball on
+//!   the close button is what that cost. So
+//!   [`Viewer::begin_shutdown`] only asks, keeps the run loop turning
+//!   — which is what lets the render thread finish at all — and
+//!   [`Viewer::finish`] tears down when the render thread reports
+//!   [`FromRender::Stopped`], or when [`STOP_GRACE`] says it never will.
 
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -100,6 +111,19 @@ const MAX_INITIAL_WINDOW: (u32, u32) = (1440, 900);
 /// wedged should still have a clock ticking on its no-signal card rather
 /// than a frozen one.
 const OVERLAY_FALLBACK_INTERVAL: Duration = Duration::from_millis(100);
+
+/// How long the window will stay open, still pumping its run loop, waiting
+/// for the render thread to say it has stopped.
+///
+/// The ordinary wait is one pass — a present, a release of the device and
+/// the surface — so a few milliseconds, and nobody sees it. This is the
+/// bound for the case where that never comes: a render thread that
+/// panicked before it could say so, or one wedged on something. The window
+/// closes anyway when it expires, because V-02's rule is that the window
+/// thread must never be at the mercy of the render thread; what it costs
+/// is that run's counters, which is the right price for a window that
+/// always closes.
+const STOP_GRACE: Duration = Duration::from_millis(500);
 
 /// What one stream's completed run measured.
 #[derive(Debug, Default)]
@@ -164,6 +188,16 @@ pub struct RunOptions {
     /// Resize the window on a timer, this often, for as long as the run
     /// lasts (P-02's `--resize-stress`).
     pub resize_stress: Option<Duration>,
+    /// Act as if the window's close button had been clicked, this long
+    /// into the run (V-02's `--close-as-if-clicked`).
+    ///
+    /// Distinct from `duration` in the one way that matters, which is why
+    /// it exists: `duration` is the *render* thread deciding the run is
+    /// over and reporting that it has stopped, while this is the *window*
+    /// thread deciding, mid-pass, exactly as a click on the X does. Those
+    /// are different code paths, and V-02 was a hang in the second one
+    /// that the first could never have shown.
+    pub close_as_if_clicked: Option<Duration>,
 }
 
 /// A window that resizes itself, so that "resizing does not disturb the
@@ -222,6 +256,7 @@ pub fn run(sources: RunningSources, options: RunOptions) -> Result<RunReport, St
         who,
         measure_input_latency,
         resize_stress,
+        close_as_if_clicked,
     } = options;
     if sources.is_empty() {
         return Err("nothing to show: no stream was started".to_string());
@@ -286,6 +321,8 @@ pub fn run(sources: RunningSources, options: RunOptions) -> Result<RunReport, St
         resize_stress: None,
         input_latency: measure_input_latency.then(InputLatency::new),
         probe,
+        close_at: close_as_if_clicked.map(|d| Instant::now() + d),
+        stop_by: None,
         final_report: None,
     };
     event_loop
@@ -383,6 +420,15 @@ struct Viewer {
     /// The thread posting the wake-ups that measurement is made of. Held
     /// so it stops when the run does.
     probe: Option<Probe>,
+    /// When to close as if the X had been clicked, for the test that
+    /// drives V-02's path without a person or an accessibility API to
+    /// click with (`--close-as-if-clicked`).
+    close_at: Option<Instant>,
+    /// Set by [`Viewer::begin_shutdown`] when the render thread has been
+    /// asked to stop: when to give up on it and close the window anyway.
+    /// `None` means either nothing has asked to stop yet, or the teardown
+    /// has already run.
+    stop_by: Option<Instant>,
     /// Set by [`Viewer::shutdown`] once teardown has actually run. `run`
     /// returns this rather than computing it fresh, so the report always
     /// reflects sessions that were stopped before the window's egui/wgpu
@@ -481,7 +527,7 @@ impl Viewer {
             deadline: self.deadline,
             display: Arc::clone(&self.display),
             notify: Box::new(move |event| proxy.send_event(UserEvent::Render(event)).is_ok()),
-        });
+        })?;
 
         self.resize_stress = self.resize_stress_period.map(|period| ResizeStress {
             period,
@@ -563,15 +609,27 @@ impl Viewer {
         });
     }
 
-    /// Tear down in a defined order and stop the event loop: the render
-    /// thread first, so nothing is still reading frames or holding the
-    /// device; then the sessions, so the receive threads wind down; then
-    /// the window. Every path that ends the loop — the user closing the
-    /// window or quitting, a non-looping source running out, a
-    /// `--duration` deadline — calls this rather than `event_loop.exit()`
-    /// directly, so teardown order never depends on whatever the active
-    /// event loop happens to be doing when the decision to exit is made.
-    fn shutdown(&mut self, event_loop: &ActiveEventLoop) {
+    /// Start closing: ask the render thread to stop, and **return to the
+    /// run loop** rather than waiting for it.
+    ///
+    /// Every path that ends the run — the user closing the window or
+    /// quitting, a non-looping source running out, a `--duration` deadline
+    /// — comes through here or through [`Viewer::finish`], never through
+    /// `event_loop.exit()` directly, so teardown order never depends on
+    /// whatever the active event loop happens to be doing when the
+    /// decision to exit is made.
+    ///
+    /// V-02 is why this is two functions rather than one. The old single
+    /// `shutdown` sent `Stop` and then joined the render thread on this
+    /// thread, which hangs the app: a render thread mid-pass is inside
+    /// `pre_present_notify`, and winit implements that as a synchronous
+    /// dispatch *to this thread*. Joining here is therefore not a wait but
+    /// a deadlock, and a deadlocked main thread is a beachball and a force
+    /// quit. So this half only asks, and keeps the run loop turning —
+    /// which is exactly what lets the render thread finish — and
+    /// [`finish`](Self::finish) does the teardown once it reports back
+    /// with [`FromRender::Stopped`].
+    fn begin_shutdown(&mut self, event_loop: &ActiveEventLoop) {
         if self.final_report.is_some() {
             // Two things can decide to stop at once — the user closing the
             // window as the deadline passes. Whichever got here first did
@@ -579,8 +637,56 @@ impl Viewer {
             event_loop.exit();
             return;
         }
+        let Some(render) = self.render.as_ref() else {
+            // No render thread to wait for: setup failed before it
+            // started, or it has already been collected.
+            self.finish(event_loop);
+            return;
+        };
+        if self.stop_by.is_some() {
+            // Already asked. Asking twice — the X after Escape, say —
+            // must not push the deadline out.
+            return;
+        }
+        render.request_stop();
+        let stop_by = Instant::now() + STOP_GRACE;
+        self.stop_by = Some(stop_by);
+        // The window is still up and this thread is still pumping, both on
+        // purpose. `about_to_wait` closes it when the render thread
+        // answers, or when this deadline passes without it.
+        event_loop.set_control_flow(ControlFlow::WaitUntil(stop_by));
+    }
+
+    /// Tear down in a defined order and stop the event loop: the render
+    /// thread's counters first, so nothing is still reading frames or
+    /// holding the device; then the sessions, so the receive threads wind
+    /// down; then the window.
+    ///
+    /// Reached when the render thread says [`FromRender::Stopped`] — which
+    /// it sends only after letting go of the device, the surface, the
+    /// window and the sessions — or, failing that, when
+    /// [`STOP_GRACE`] runs out. Nothing here blocks on the render thread:
+    /// its counters arrive by channel, and if they have not arrived they
+    /// are abandoned rather than waited for.
+    fn finish(&mut self, event_loop: &ActiveEventLoop) {
+        if self.final_report.is_some() {
+            event_loop.exit();
+            return;
+        }
+        self.stop_by = None;
         if let Some(render) = self.render.take() {
-            self.views = render.stop();
+            match render.counters() {
+                Some(views) => self.views = views,
+                // Only reachable through the grace deadline: a render
+                // thread that never reported back. Say so, because the
+                // report that follows is missing this run's display
+                // counters and the reader should know why.
+                None => eprintln!(
+                    "viewer-dev: the render thread did not stop within {:?}; closing the \
+                     window without it, and this run's display counters are lost",
+                    STOP_GRACE
+                ),
+            }
         }
         // Stopped before its numbers are read, so the report is of a
         // measurement that has finished rather than one still running.
@@ -649,7 +755,9 @@ impl ApplicationHandler<UserEvent> for Viewer {
                 }
             }
             UserEvent::Render(FromRender::WantOverlay) => self.overlay_due = true,
-            UserEvent::Render(FromRender::Stopped) => self.shutdown(event_loop),
+            // The render thread has let go of everything: teardown can
+            // run, and the counters are on the channel waiting.
+            UserEvent::Render(FromRender::Stopped) => self.finish(event_loop),
         }
     }
 
@@ -675,12 +783,32 @@ impl ApplicationHandler<UserEvent> for Viewer {
             return;
         }
         let now = Instant::now();
+        // Closing. The window is still up only because this thread has to
+        // keep pumping until the render thread is out of its pass; there
+        // is no reason to lay out another overlay for it, and every reason
+        // to close the moment the grace runs out.
+        if let Some(stop_by) = self.stop_by {
+            if now >= stop_by {
+                self.finish(event_loop);
+            } else {
+                event_loop.set_control_flow(ControlFlow::WaitUntil(stop_by));
+            }
+            return;
+        }
+        if self.close_at.is_some_and(|at| now >= at) {
+            self.close_at = None;
+            self.begin_shutdown(event_loop);
+            return;
+        }
         if self.overlay_due || now >= self.next_overlay {
             self.overlay_due = false;
             self.next_overlay = now + OVERLAY_FALLBACK_INTERVAL;
             self.send_overlay();
         }
         let mut wake_at = self.next_overlay;
+        if let Some(at) = self.close_at {
+            wake_at = wake_at.min(at);
+        }
         if let (Some(stress), Some(ui)) = (self.resize_stress.as_mut(), self.window.as_ref()) {
             if let Some(size) = stress.due(now) {
                 // The `Resized` this produces travels the ordinary path —
@@ -706,7 +834,7 @@ impl ApplicationHandler<UserEvent> for Viewer {
         let _ = ui.egui_state.on_window_event(&ui.window, &event);
 
         match event {
-            WindowEvent::CloseRequested => self.shutdown(event_loop),
+            WindowEvent::CloseRequested => self.begin_shutdown(event_loop),
             WindowEvent::Resized(size) => {
                 if let Some(render) = self.render.as_ref() {
                     render.send(ToRender::Resized {
@@ -727,8 +855,8 @@ impl ApplicationHandler<UserEvent> for Viewer {
             WindowEvent::RedrawRequested => self.overlay_due = true,
             WindowEvent::KeyboardInput { event, .. } if event.state.is_pressed() => {
                 match event.logical_key.as_ref() {
-                    Key::Named(NamedKey::Escape) => self.shutdown(event_loop),
-                    Key::Character("q") => self.shutdown(event_loop),
+                    Key::Named(NamedKey::Escape) => self.begin_shutdown(event_loop),
+                    Key::Character("q") => self.begin_shutdown(event_loop),
                     Key::Character("h") => {
                         self.show_overlay = !self.show_overlay;
                         self.overlay_due = true;
