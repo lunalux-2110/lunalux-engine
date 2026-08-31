@@ -29,7 +29,8 @@
 //!   read, so one device that has been unplugged cannot hold up the rest
 //!   of the list.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::net::ToSocketAddrs;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::JoinHandle;
@@ -37,7 +38,8 @@ use std::time::{Duration, Instant};
 
 use lunalux_nmos::discovery::DiscoveredNode;
 use lunalux_nmos::dnssd::DnsSdError;
-use lunalux_nmos::{dnssd, NodeBrowser};
+use lunalux_nmos::health::{self, NodeCondition};
+use lunalux_nmos::{dnssd, NmosError, NodeBrowser, TcpTransport};
 
 use crate::advertise::Advertisement;
 
@@ -67,6 +69,26 @@ const BROWSER_RESTART: Duration = Duration::from_secs(5);
 /// announced and then unplugged must cost a couple of seconds, not the
 /// five a foreground request can afford.
 const PEEK_TIMEOUT: Duration = Duration::from_millis(1500);
+
+/// How patient one look at a node that has gone quiet is.
+///
+/// The same patience as a peek, and for the same reason: a box that is not
+/// answering must cost a second or two of a background thread, never the
+/// five a foreground request can afford.
+const PROBE_TIMEOUT: Duration = Duration::from_millis(1500);
+
+/// How long after a look at a remembered node before the next one, and the
+/// ceiling that doubling stops at.
+///
+/// The first look happens the moment a node stops being advertised, which
+/// is when an operator is most likely to be staring at the tab wondering
+/// where their converter went. After that it backs off — 5 s, 10 s, 20 s
+/// and so on to a five-minute ceiling, which is **twelve requests an hour
+/// for a box nobody has dismissed**. That is the bound R-25 asks for: a
+/// dead device is a thing to be told about once and reminded of rarely,
+/// not a source of load or of a log line every tick.
+const PROBE_BACKOFF_FIRST: Duration = Duration::from_secs(5);
+const PROBE_BACKOFF_MAX: Duration = Duration::from_secs(300);
 
 /// One discovered node, as the bench shows it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -100,6 +122,43 @@ pub struct NodeSummary {
     pub note: String,
 }
 
+/// A node this session has seen and can no longer see, and what it is
+/// doing now that somebody has gone and asked it.
+///
+/// This is the row R-25 exists for. Discovery on its own reports what is
+/// on the network *now*, so a converter whose control software falls over
+/// — and which therefore stops advertising — simply vanishes from the
+/// list, indistinguishable from one that was never plugged in. It is not
+/// the same thing at all, and the difference is exactly what an operator
+/// needs: this machine was talking to that box minutes ago, and can go and
+/// find out what it says for itself.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MissingNode {
+    /// The name it advertised itself under, while it still was.
+    pub name: String,
+    /// Where it was — an address rather than a `.local.` name wherever one
+    /// could be resolved while the node was still answering, because the
+    /// name is the first thing to go when a box's mDNS stops.
+    pub endpoint: String,
+    /// What it last was, in the words the list used for it: "9 outputs,
+    /// 9 inputs".
+    pub was: String,
+    /// How long ago it was last seen on the network, in seconds.
+    pub last_seen_seconds_ago: u64,
+    /// What it is doing now, in one sentence, or that it has not been
+    /// asked yet.
+    pub note: String,
+    /// What to do about it. Empty until it has been looked at.
+    pub advice: String,
+    /// The status or socket error behind the sentence, for the log.
+    pub detail: String,
+    /// Which of the four conditions this is (`service-failing`,
+    /// `nothing-listening`, `not-answering`, `not-nmos`), or empty before
+    /// the first look. Not shown to an operator — it is what a test and a
+    /// log line can be precise about.
+    pub kind: String,
+}
+
 /// Everything the page needs to say about discovery, including that there
 /// is none.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -121,6 +180,11 @@ pub struct Directory {
     /// Why the list is empty or stale, when there is a reason.
     pub message: Option<String>,
     pub nodes: Vec<NodeSummary>,
+    /// Nodes this session has seen that are not being advertised any more
+    /// (R-25). Empty on a bench where nothing has gone away, which is the
+    /// normal case — this list is the exception, and the page draws
+    /// nothing at all for it until there is something in it.
+    pub missing: Vec<MissingNode>,
 }
 
 #[derive(Debug, Default)]
@@ -132,6 +196,14 @@ struct Shared {
     /// [`NodeSummary`] is written for a page to render; this is what
     /// `lunalux_nmos` needs to open a connection.
     found: Mutex<Vec<DiscoveredNode>>,
+    /// Nodes the operator has dismissed with "Forget this node".
+    ///
+    /// A box that has genuinely left the bench should be able to be sent
+    /// away rather than nagging forever, and a dismissed node is not
+    /// remembered, not looked at, and not shown. It comes back out of here
+    /// the moment the network advertises it again: something that has
+    /// actually returned is not something anybody is being nagged about.
+    dismissed: Mutex<HashSet<String>>,
     stop: AtomicBool,
 }
 
@@ -193,6 +265,26 @@ impl NodeDirectory {
             .clone()
     }
 
+    /// Stops remembering, looking at, or showing the node called `name`.
+    ///
+    /// The operator's answer to a row about a box that has genuinely left
+    /// the bench. It takes effect on the published list at once rather
+    /// than at the next tick, because the button that triggers it is being
+    /// looked at while it is pressed.
+    pub fn forget(&self, name: &str) {
+        self.shared
+            .dismissed
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(name.to_string());
+        let mut directory = self
+            .shared
+            .directory
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        directory.missing.retain(|node| node.name != name);
+    }
+
     /// The node advertised under `name`, for a caller that needs to talk to
     /// it. `None` once it has gone off the network — which is the ordinary
     /// case between a page rendering a button and somebody pressing it.
@@ -229,10 +321,223 @@ struct Peek {
     note: String,
 }
 
+/// What this session knows about one node it has seen, whether or not the
+/// network is still advertising it.
+#[derive(Debug, Clone)]
+struct Remembered {
+    /// The host the node resolved to, and the address it resolved *to*
+    /// where one could be had.
+    ///
+    /// Both are kept because they fail at different times. A `.local.`
+    /// name stops resolving when a box's mDNS responder goes down, which
+    /// is often the same moment its service stops being advertised — and
+    /// the fault R-25 was written for is a box whose responder is fine and
+    /// whose control software is not, still perfectly answerable at the
+    /// address it had. Looking one up while the node is healthy means the
+    /// probe still has somewhere to go when the name is gone.
+    host: String,
+    address: Option<String>,
+    /// When the address was last looked up. A lookup that fails can block
+    /// for seconds, and this is the thread the rest of the list is read
+    /// on, so a name that would not resolve is retried on the slow timer
+    /// rather than every tick.
+    last_resolve: Instant,
+    port: u16,
+    /// What it last was, in the words the list used: "9 outputs, 9 inputs".
+    was: String,
+    last_seen: Instant,
+    /// `None` while the network is still advertising it.
+    gone: Option<Gone>,
+}
+
+/// A remembered node that has stopped being advertised, and what has been
+/// found out about it since.
+#[derive(Debug, Clone)]
+struct Gone {
+    /// What the last look found. `None` before the first one.
+    condition: Option<NodeCondition>,
+    /// When the next look is due, and the gap after that one.
+    next_look: Instant,
+    backoff: Duration,
+}
+
+impl Remembered {
+    fn new(node: &DiscoveredNode, now: Instant) -> Remembered {
+        Remembered {
+            host: node.host_name().to_string(),
+            address: resolve(node.host_name(), node.port),
+            last_resolve: now,
+            port: node.port,
+            was: "seen on this network".to_string(),
+            last_seen: now,
+            gone: None,
+        }
+    }
+
+    /// Folds in a node that is on the network right now. A node being
+    /// advertised is a node that is not missing, whatever was found about
+    /// it while it was.
+    fn seen(&mut self, node: &DiscoveredNode, peek: Option<&Peek>, now: Instant) {
+        if self.host != node.host_name() || self.port != node.port {
+            self.host = node.host_name().to_string();
+            self.port = node.port;
+            self.address = resolve(&self.host, self.port);
+            self.last_resolve = now;
+        } else if self.address.is_none()
+            && now.saturating_duration_since(self.last_resolve) >= SLOW_POLL
+        {
+            // It may not have been resolvable the first time we looked —
+            // an interface that had just come up, say. Worth another go
+            // while the node is here to answer, but on the slow timer: a
+            // name with nothing behind it takes the resolver seconds to
+            // give up on, and doing that every half-second would stall
+            // every other node's peek behind it.
+            self.address = resolve(&self.host, self.port);
+            self.last_resolve = now;
+        }
+        // Only an answer counts as "what it was". A peek that failed
+        // carries an error sentence, which is not a description of the
+        // node and would read very strangely as one.
+        if let Some(peek) = peek {
+            if peek.reachable {
+                self.was = peek.note.clone();
+            }
+        }
+        self.last_seen = now;
+        self.gone = None;
+    }
+
+    /// Notices that the network has stopped advertising it. The first look
+    /// is due immediately: this is the moment an operator is most likely
+    /// to be watching the tab and wondering where their converter went.
+    fn went_quiet(&mut self, now: Instant) {
+        if self.gone.is_none() {
+            self.gone = Some(Gone {
+                condition: None,
+                next_look: now,
+                backoff: PROBE_BACKOFF_FIRST,
+            });
+        }
+    }
+
+    /// Where a look at this node should go: the address it resolved to
+    /// while it was healthy, or the name if that is all there ever was.
+    fn probe_host(&self) -> &str {
+        self.address.as_deref().unwrap_or(&self.host)
+    }
+
+    /// `10.0.0.2:8090` — what the sentence about this node names.
+    fn endpoint(&self) -> String {
+        format!("{}:{}", self.probe_host(), self.port)
+    }
+}
+
+/// The address a name stands for, looked up while there is still something
+/// there to answer.
+///
+/// Blocking, and deliberately done at most once or twice per node per
+/// session rather than per look: for a `.local.` name it is an mDNS query,
+/// which is cheap on-link and pointless to repeat.
+fn resolve(host: &str, port: u16) -> Option<String> {
+    (host, port)
+        .to_socket_addrs()
+        .ok()?
+        .next()
+        .map(|address| address.ip().to_string())
+}
+
+/// Drops everything the operator has dismissed.
+///
+/// This is what makes "forget this node" mean it: a name in `dismissed` is
+/// not remembered, so it is never due for a look and never drawn. If the
+/// network advertises it again it is remembered afresh — a box that has
+/// actually come back is not one anybody is being nagged about.
+fn forget_dismissed(remembered: &mut HashMap<String, Remembered>, dismissed: &HashSet<String>) {
+    if dismissed.is_empty() {
+        return;
+    }
+    remembered.retain(|name, _| !dismissed.contains(name));
+}
+
+/// Which remembered node, if any, is due to be looked at now.
+///
+/// At most one, however many have gone quiet: each look costs up to
+/// [`PROBE_TIMEOUT`] of this thread, and a bench where four boxes went
+/// down with a power strip must not spend six seconds of every tick
+/// finding that out. The one whose look is furthest overdue goes first, so
+/// none of them starves.
+fn due_for_a_look(remembered: &HashMap<String, Remembered>, now: Instant) -> Option<String> {
+    remembered
+        .iter()
+        .filter_map(|(name, entry)| {
+            let gone = entry.gone.as_ref()?;
+            (now >= gone.next_look).then(|| (gone.next_look, name.clone()))
+        })
+        .min()
+        .map(|(_, name)| name)
+}
+
+/// Writes down what a look found and schedules the next one, twice as far
+/// off as the last gap and never further than [`PROBE_BACKOFF_MAX`].
+fn record_look(gone: &mut Gone, condition: NodeCondition, now: Instant) {
+    gone.condition = Some(condition);
+    gone.next_look = now + gone.backoff;
+    gone.backoff = (gone.backoff * 2).min(PROBE_BACKOFF_MAX);
+}
+
+/// Goes and asks one node that has stopped advertising itself what it has
+/// to say for itself. One request, no retries — see `lunalux_nmos::health`.
+fn look_at(entry: &Remembered) -> NodeCondition {
+    health::look(&TcpTransport::new(
+        entry.probe_host(),
+        entry.port,
+        PROBE_TIMEOUT,
+    ))
+}
+
+/// One remembered node as the page shows it.
+fn missing_summary(name: &str, entry: &Remembered, now: Instant) -> MissingNode {
+    let endpoint = entry.endpoint();
+    let (note, advice, kind) = match entry.gone.as_ref().and_then(|gone| gone.condition.as_ref()) {
+        Some(condition) => (
+            condition.say(Some(name), &endpoint),
+            condition.what_to_do(Some(name), &endpoint),
+            condition.kind().to_string(),
+        ),
+        // Between a node dropping off the network and the first look
+        // finishing. Says what is known — it was here, it is not being
+        // advertised now — and does not guess at the rest.
+        None => (
+            format!("{name} has stopped announcing itself. Asking it directly."),
+            String::new(),
+            String::new(),
+        ),
+    };
+    MissingNode {
+        name: name.to_string(),
+        endpoint,
+        was: entry.was.clone(),
+        last_seen_seconds_ago: now.saturating_duration_since(entry.last_seen).as_secs(),
+        note,
+        advice,
+        detail: entry
+            .gone
+            .as_ref()
+            .and_then(|gone| gone.condition.as_ref())
+            .map(NodeCondition::detail)
+            .unwrap_or_default(),
+        kind,
+    }
+}
+
 fn run(shared: &Arc<Shared>, advertisement: Option<&Advertisement>) {
     let mut browser: Option<NodeBrowser> = None;
     let mut next_start = Instant::now();
     let mut peeks: HashMap<String, Peek> = HashMap::new();
+    // Kept across browser restarts, unlike `peeks`: what this session has
+    // seen is exactly the knowledge R-25 needs, and a browse restarting is
+    // not a reason to forget that a converter was here five minutes ago.
+    let mut remembered: HashMap<String, Remembered> = HashMap::new();
     let mut seen_generation = u64::MAX;
     let mut was_running = false;
 
@@ -291,13 +596,62 @@ fn run(shared: &Arc<Shared>, advertisement: Option<&Advertisement>) {
             refreshed = true;
             // Published as each one is read: a bench with an unplugged
             // device on it still shows the rest without waiting.
-            publish(shared, browser, &nodes, &peeks, advertisement);
+            publish(shared, browser, &nodes, &peeks, &remembered, advertisement);
             if shared.stop.load(Ordering::Acquire) {
                 return;
             }
         }
         if network_moved && !refreshed {
-            publish(shared, browser, &nodes, &peeks, advertisement);
+            publish(shared, browser, &nodes, &peeks, &remembered, advertisement);
+        }
+
+        // ---------------------------------------------------- R-25
+        // Everything above is about what is on the network now. This is
+        // about what was, and is not: a node that has been seen and then
+        // stops being advertised is a different state from one that was
+        // never there, and it is the state that cost an afternoon.
+        let now = Instant::now();
+        forget_dismissed(
+            &mut remembered,
+            &shared
+                .dismissed
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner),
+        );
+        for node in &nodes {
+            remembered
+                .entry(node.name.clone())
+                .or_insert_with(|| Remembered::new(node, now))
+                .seen(node, peeks.get(&node.name), now);
+        }
+        // Anything advertised again is not dismissed any more: an operator
+        // who sent a box away and then plugged it back in wants to see it.
+        if !nodes.is_empty() {
+            let mut dismissed = shared
+                .dismissed
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            dismissed.retain(|name| !nodes.iter().any(|node| &node.name == name));
+        }
+        for (name, entry) in remembered.iter_mut() {
+            if !nodes.iter().any(|node| &node.name == name) {
+                entry.went_quiet(now);
+            }
+        }
+        // At most one look per tick, and at most one per node per its own
+        // backoff — the ceiling R-25 asks to be stated.
+        if let Some(name) = due_for_a_look(&remembered, now) {
+            if let Some(entry) = remembered.get(&name) {
+                let condition = look_at(entry);
+                if let Some(gone) = remembered.get_mut(&name).and_then(|e| e.gone.as_mut()) {
+                    record_look(gone, condition, Instant::now());
+                }
+                publish(shared, browser, &nodes, &peeks, &remembered, advertisement);
+            }
+        } else if !remembered.is_empty() {
+            // Ages tick over even when nothing was probed: "last seen 4
+            // minutes ago" going stale on the page is its own small lie.
+            publish_missing(shared, &remembered, Instant::now());
         }
 
         std::thread::sleep(TICK);
@@ -353,9 +707,35 @@ fn peek(node: &DiscoveredNode) -> Peek {
             reachable: false,
             senders: None,
             receivers: None,
-            note: format!("{error} — {}", error.what_to_do()),
+            note: unhealthy_note(node, &error),
         },
     }
+}
+
+/// What to say about a node that is on the network and would not answer.
+///
+/// A node still advertising itself while every request to it comes back
+/// 500 is the same fault as one that has gone quiet and does the same
+/// thing — the converter on 2026-08-31 did both — so it gets the same
+/// sentence rather than a second vocabulary for one box's bad day
+/// (R-25: "for the same reason and in the same words"). Everything else
+/// keeps the client's own wording, which is already written for a person.
+fn unhealthy_note(node: &DiscoveredNode, error: &NmosError) -> String {
+    if let NmosError::Refused { status, detail, .. } = error {
+        if (500..600).contains(status) {
+            let condition = NodeCondition::ServiceFailing {
+                status: *status,
+                detail: detail.clone(),
+            };
+            let endpoint = node.endpoint();
+            return format!(
+                "{} {}",
+                condition.say(Some(&node.name), &endpoint),
+                condition.what_to_do(Some(&node.name), &endpoint)
+            );
+        }
+    }
+    format!("{error} — {}", error.what_to_do())
 }
 
 fn describe(senders: usize, receivers: usize) -> String {
@@ -378,6 +758,7 @@ fn publish(
     browser: &NodeBrowser,
     nodes: &[DiscoveredNode],
     peeks: &HashMap<String, Peek>,
+    remembered: &HashMap<String, Remembered>,
     advertisement: Option<&Advertisement>,
 ) {
     let ours = advertisement.map(Advertisement::advertised_name);
@@ -391,8 +772,38 @@ fn publish(
         .lock()
         .unwrap_or_else(PoisonError::into_inner);
     directory.nodes = summaries;
+    directory.missing = missing_summaries(remembered, Instant::now());
     directory.running = browser.browsing();
     directory.message = browser.fault();
+}
+
+/// The remembered-node rows on their own, for a tick where nothing about
+/// the network itself changed.
+fn publish_missing(shared: &Arc<Shared>, remembered: &HashMap<String, Remembered>, now: Instant) {
+    let missing = missing_summaries(remembered, now);
+    let mut directory = shared
+        .directory
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    if directory.missing != missing {
+        directory.missing = missing;
+    }
+}
+
+/// Every remembered node the network is not advertising, oldest sighting
+/// first so the list does not reshuffle itself under a pointer.
+fn missing_summaries(remembered: &HashMap<String, Remembered>, now: Instant) -> Vec<MissingNode> {
+    let mut missing: Vec<MissingNode> = remembered
+        .iter()
+        .filter(|(_, entry)| entry.gone.is_some())
+        .map(|(name, entry)| missing_summary(name, entry, now))
+        .collect();
+    missing.sort_by(|a, b| {
+        b.last_seen_seconds_ago
+            .cmp(&a.last_seen_seconds_ago)
+            .then_with(|| a.name.cmp(&b.name))
+    });
+    missing
 }
 
 /// Says that nothing is being looked for, and why — the state a page has
@@ -526,6 +937,280 @@ mod tests {
         assert_eq!(summary.api_versions, vec!["v1.2", "v1.3"]);
         assert_eq!(summary.senders, Some(9));
         assert_eq!(summary.receivers, Some(9));
+    }
+
+    // ------------------------------------------------------------- R-25
+
+    fn remembered_node(name: &str, was: &str) -> (String, Remembered) {
+        (
+            name.to_string(),
+            Remembered {
+                host: "converter.local".into(),
+                address: Some("10.0.0.2".into()),
+                last_resolve: Instant::now(),
+                port: 8090,
+                was: was.to_string(),
+                last_seen: Instant::now(),
+                gone: None,
+            },
+        )
+    }
+
+    fn a_bench(entries: Vec<(String, Remembered)>) -> HashMap<String, Remembered> {
+        entries.into_iter().collect()
+    }
+
+    /// The distinction the whole task turns on: a node still on the
+    /// network is not a node to go chasing.
+    #[test]
+    fn a_node_that_is_still_being_advertised_is_never_looked_at() {
+        let bench = a_bench(vec![remembered_node("box", "9 outputs, 9 inputs")]);
+        assert_eq!(due_for_a_look(&bench, Instant::now()), None);
+        assert!(missing_summaries(&bench, Instant::now()).is_empty());
+    }
+
+    /// A node that stops being advertised is asked at once — this is the
+    /// moment the operator is staring at the tab.
+    #[test]
+    fn a_node_that_goes_quiet_is_asked_straight_away() {
+        let now = Instant::now();
+        let mut bench = a_bench(vec![remembered_node("box", "9 outputs, 9 inputs")]);
+        bench.get_mut("box").unwrap().went_quiet(now);
+        assert_eq!(due_for_a_look(&bench, now).as_deref(), Some("box"));
+    }
+
+    /// Bounded, as R-25 requires: after a look, the next one is a backoff
+    /// away and doubles from there to a ceiling.
+    #[test]
+    fn looks_back_off_and_stop_getting_rarer_at_the_ceiling() {
+        let start = Instant::now();
+        let mut entry = remembered_node("box", "9 outputs, 9 inputs").1;
+        entry.went_quiet(start);
+        let gone = entry.gone.as_mut().unwrap();
+
+        let mut at = start;
+        let mut gaps = Vec::new();
+        for _ in 0..12 {
+            record_look(
+                gone,
+                NodeCondition::ServiceFailing {
+                    status: 500,
+                    detail: String::new(),
+                },
+                at,
+            );
+            gaps.push(gone.next_look - at);
+            at = gone.next_look;
+        }
+
+        assert_eq!(gaps[0], PROBE_BACKOFF_FIRST);
+        assert_eq!(gaps[1], PROBE_BACKOFF_FIRST * 2);
+        assert!(
+            gaps.windows(2).all(|pair| pair[1] >= pair[0]),
+            "a backoff must never get quicker: {gaps:?}"
+        );
+        assert_eq!(
+            *gaps.last().unwrap(),
+            PROBE_BACKOFF_MAX,
+            "the gap has to stop growing somewhere, or a box goes unasked for a day"
+        );
+    }
+
+    /// Whatever has gone down, one tick spends at most one timeout.
+    #[test]
+    fn only_one_node_is_looked_at_per_cycle_however_many_have_gone() {
+        let now = Instant::now();
+        let mut bench = a_bench(vec![
+            remembered_node("box-a", "9 outputs, 9 inputs"),
+            remembered_node("box-b", "1 output, 0 inputs"),
+            remembered_node("box-c", "0 outputs, 4 inputs"),
+        ]);
+        for entry in bench.values_mut() {
+            entry.went_quiet(now);
+        }
+        // Three are due; exactly one is named.
+        assert!(due_for_a_look(&bench, now).is_some());
+        assert_eq!(
+            missing_summaries(&bench, now).len(),
+            3,
+            "all three are shown"
+        );
+    }
+
+    /// The overdue one goes first, so nothing starves behind a box that is
+    /// backing off slowly.
+    #[test]
+    fn the_node_waiting_longest_is_the_one_asked() {
+        let now = Instant::now();
+        let mut bench = a_bench(vec![
+            remembered_node("recent", "9 outputs, 9 inputs"),
+            remembered_node("overdue", "9 outputs, 9 inputs"),
+        ]);
+        bench.get_mut("recent").unwrap().went_quiet(now);
+        bench.get_mut("overdue").unwrap().went_quiet(now);
+        bench
+            .get_mut("recent")
+            .unwrap()
+            .gone
+            .as_mut()
+            .unwrap()
+            .next_look = now - Duration::from_secs(1);
+        bench
+            .get_mut("overdue")
+            .unwrap()
+            .gone
+            .as_mut()
+            .unwrap()
+            .next_look = now - Duration::from_secs(60);
+        assert_eq!(due_for_a_look(&bench, now).as_deref(), Some("overdue"));
+    }
+
+    /// The acceptance criterion: a node that genuinely leaves and is
+    /// forgotten stops being probed.
+    #[test]
+    fn a_node_that_is_forgotten_stops_being_probed_and_stops_being_shown() {
+        let now = Instant::now();
+        let mut bench = a_bench(vec![
+            remembered_node("gone-for-good", "9 outputs, 9 inputs"),
+            remembered_node("still-here", "1 output, 1 input"),
+        ]);
+        for entry in bench.values_mut() {
+            entry.went_quiet(now);
+        }
+        assert_eq!(missing_summaries(&bench, now).len(), 2);
+
+        let dismissed: HashSet<String> = ["gone-for-good".to_string()].into_iter().collect();
+        forget_dismissed(&mut bench, &dismissed);
+
+        assert!(!bench.contains_key("gone-for-good"), "it is not remembered");
+        assert_eq!(
+            due_for_a_look(&bench, now).as_deref(),
+            Some("still-here"),
+            "the dismissed node is never the one asked"
+        );
+        let shown = missing_summaries(&bench, now);
+        assert_eq!(shown.len(), 1);
+        assert_eq!(shown[0].name, "still-here");
+    }
+
+    /// A node coming back is a node that is not missing any more, whatever
+    /// was found about it while it was.
+    #[test]
+    fn a_node_that_comes_back_stops_being_reported_as_missing() {
+        let now = Instant::now();
+        let node = a_node("box", true);
+        // Built directly rather than through `Remembered::new`, which
+        // resolves a name: these tests must not depend on what this
+        // machine's resolver says about `converter.local`.
+        let mut entry = remembered_node("box", "9 outputs, 9 inputs").1;
+        entry.host = node.host_name().to_string();
+        entry.went_quiet(now);
+        record_look(
+            entry.gone.as_mut().unwrap(),
+            NodeCondition::ServiceFailing {
+                status: 500,
+                detail: String::new(),
+            },
+            now,
+        );
+        assert!(entry.gone.is_some());
+
+        entry.seen(
+            &node,
+            Some(&peeked(0, true, Duration::ZERO)),
+            Instant::now(),
+        );
+        assert!(
+            entry.gone.is_none(),
+            "it is here — there is nothing to report"
+        );
+    }
+
+    /// What the operator reads about the box that cost the afternoon: what
+    /// it was, what it is doing now, by name, with the power cycle.
+    #[test]
+    fn a_remembered_node_answering_500_is_a_row_that_says_so() {
+        let now = Instant::now();
+        let mut entry = remembered_node("IP-Video-Converter-3x3G", "9 outputs, 9 inputs").1;
+        entry.last_seen = now - Duration::from_secs(90);
+        entry.went_quiet(now);
+        record_look(
+            entry.gone.as_mut().unwrap(),
+            NodeCondition::ServiceFailing {
+                status: 500,
+                detail: "internal error".into(),
+            },
+            now,
+        );
+
+        let row = missing_summary("IP-Video-Converter-3x3G", &entry, now);
+        assert_eq!(row.was, "9 outputs, 9 inputs", "what it last was");
+        assert_eq!(row.endpoint, "10.0.0.2:8090", "the address, not the name");
+        assert_eq!(row.last_seen_seconds_ago, 90);
+        assert_eq!(row.kind, "service-failing");
+        assert!(row.note.contains("IP-Video-Converter-3x3G"), "{}", row.note);
+        assert!(row.note.contains("10.0.0.2:8090"), "{}", row.note);
+        assert!(row.note.contains("answering"), "{}", row.note);
+        assert!(row.advice.contains("Power-cycle"), "{}", row.advice);
+        assert!(row.detail.contains("500"), "{}", row.detail);
+    }
+
+    /// Before the first look has finished, the row says what is known and
+    /// does not guess at the rest.
+    #[test]
+    fn a_node_that_has_only_just_gone_quiet_does_not_pretend_to_know_why() {
+        let now = Instant::now();
+        let mut entry = remembered_node("box", "9 outputs, 9 inputs").1;
+        entry.went_quiet(now);
+
+        let row = missing_summary("box", &entry, now);
+        assert!(row.kind.is_empty());
+        assert!(row.advice.is_empty(), "no advice until there is a reason");
+        assert!(
+            row.note.contains("stopped announcing itself"),
+            "{}",
+            row.note
+        );
+    }
+
+    /// The probe goes to the address the node resolved to while it was
+    /// healthy — a `.local.` name is the first thing to stop working when
+    /// a box's mDNS goes down, and the 500 case needs somewhere to knock.
+    #[test]
+    fn a_look_goes_to_the_address_rather_than_the_name_that_may_have_gone() {
+        let entry = remembered_node("box", "9 outputs, 9 inputs").1;
+        assert_eq!(entry.probe_host(), "10.0.0.2");
+        assert_eq!(entry.endpoint(), "10.0.0.2:8090");
+
+        let mut nameless = entry.clone();
+        nameless.address = None;
+        assert_eq!(
+            nameless.probe_host(),
+            "converter.local",
+            "with nothing resolved, the name is all there is"
+        );
+    }
+
+    /// A node still being advertised while every request to it fails is
+    /// the same fault, and gets the same sentence.
+    #[test]
+    fn a_node_that_is_present_and_answering_500_gets_the_same_words() {
+        let node = a_node("IP-Video-Converter-3x3G", true);
+        let note = unhealthy_note(
+            &node,
+            &NmosError::Refused {
+                status: 500,
+                path: "/x-nmos/node/v1.3/senders".into(),
+                detail: "internal error".into(),
+            },
+        );
+        assert!(note.contains("IP-Video-Converter-3x3G"), "{note}");
+        assert!(note.contains("Power-cycle"), "{note}");
+
+        // Anything else keeps the client's own words, which are already
+        // written for a person.
+        let other = unhealthy_note(&node, &NmosError::NoVideoSenders);
+        assert!(!other.contains("Power-cycle"), "{other}");
     }
 
     #[test]
