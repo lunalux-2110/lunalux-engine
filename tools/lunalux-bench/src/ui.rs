@@ -62,6 +62,33 @@ mod tests {
         }
     }
 
+    /// R-24: the Processes panel does something as well as showing
+    /// something. The owner's finding was that a page which names a
+    /// 45-minute-old orphan and offers no way to end it is only half a
+    /// tool — so every row carries a Stop, it asks first because the act
+    /// cannot be undone, and it reports what actually happened.
+    #[test]
+    fn every_process_row_can_be_stopped_by_the_operator_who_is_looking_at_it() {
+        assert!(
+            PAGE.contains("/api/ps/stop"),
+            "the page cannot stop anything"
+        );
+        assert!(
+            PAGE.contains("stopProcess"),
+            "no per-row handler drives that route"
+        );
+        assert!(
+            PAGE.contains("confirm('Stop "),
+            "an act with no undo must be confirmed"
+        );
+        // The two link states R-24 separated must both colour a row; the
+        // vanished-adapter one is the case P-03 shipped silent.
+        assert!(
+            PAGE.contains("'no-carrier'") && PAGE.contains("'gone'"),
+            "the page still reads carrier as a single yes/no"
+        );
+    }
+
     /// R-03: a stream is chosen by *pasting the SDP*, not only by naming a
     /// file on disk, and what LunaLux understood is shown before anything
     /// is sent to a device.
