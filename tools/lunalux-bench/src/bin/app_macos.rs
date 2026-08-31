@@ -111,8 +111,23 @@ mod macos {
         let port = match action {
             Action::Serve(port) => {
                 let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port);
-                let app = App::new(config, config_path);
+                let app = App::new(config.clone(), config_path);
                 app.spawn_status_poller();
+                // The whole of M6 lives behind this call, and this binary
+                // did not make it until R-23: the operator's app served the
+                // page and nothing else, so the NMOS tab said "not
+                // looking", nothing could route here, and nothing on the
+                // network could see this machine. Held for the process's
+                // life — dropping the advertisement withdraws it.
+                let nmos = lunalux_bench::startup::bring_up_nmos(&app, &config);
+                for note in &nmos.notes {
+                    eprintln!("lunalux-bench-app: {note}");
+                }
+                // Deliberately leaked rather than bound: this match arm
+                // returns a port and then the process runs the menu bar
+                // forever, so a binding would drop here and withdraw the
+                // advertisement seconds after making it.
+                std::mem::forget(nmos.advertisement);
                 std::thread::Builder::new()
                     .name("bench-app-server".into())
                     .spawn(move || {
