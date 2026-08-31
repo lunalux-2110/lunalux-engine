@@ -15,6 +15,7 @@ use std::process::ExitCode;
 
 use clap::Parser;
 use lunalux_bench::app::App;
+use lunalux_bench::procs::LinkState;
 use lunalux_bench::server::serve;
 use lunalux_config::Config;
 
@@ -197,13 +198,16 @@ fn print_ps() -> ExitCode {
             p.pid, p.name, p.runtime, p.cpu_percent, p.started_by
         );
         if let Some(sender) = &p.sender {
-            let carrier = match sender.has_carrier {
-                Some(true) => "carrier ok",
-                Some(false) => "NO CARRIER",
-                None => "carrier unknown",
+            let link = match sender.link {
+                LinkState::Carrier => "carrier ok",
+                LinkState::NoCarrier => "NO CARRIER",
+                // R-24: the adapter itself is gone, which is a louder
+                // report than a cable being out — see `procs::LinkState`.
+                LinkState::Gone => "INTERFACE GONE",
+                LinkState::Unknown => "carrier unknown",
             };
             println!(
-                "         sending to {} via {} ({carrier})",
+                "         sending to {} via {} ({link})",
                 sender.destination,
                 sender
                     .interface

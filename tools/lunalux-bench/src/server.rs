@@ -132,6 +132,10 @@ fn handle(app: &Arc<App>, mut request: Request) {
         // the ten-hour-ghost-sender case needs the whole machine, not this
         // process's memory of it.
         "/api/ps" => Ok(crate::procs::page_json()),
+        // R-24: and the one thing an operator can do about what they see
+        // there. Still nothing automatic — this route exists only because
+        // somebody pressed a button next to a row.
+        "/api/ps/stop" => stop_process(&body),
         _ => {
             let response = Response::from_string("not found").with_status_code(404);
             let _ = request.respond(response);
@@ -428,6 +432,21 @@ fn clear_slot(app: &Arc<App>, body: &str) -> Result<Value, String> {
     Ok(json!({ "ok": true, "message": app.clear_slot(slot)? }))
 }
 
+/// Stops one LunaLux process by pid (R-24).
+///
+/// The pid is checked against this machine's own process table by
+/// [`crate::procs::stop`], not here: whoever asked can only stop something
+/// this page would have listed.
+fn stop_process(body: &str) -> Result<Value, String> {
+    let body: Value = serde_json::from_str(body).unwrap_or(Value::Null);
+    let pid = body
+        .get("pid")
+        .and_then(Value::as_u64)
+        .and_then(|pid| u32::try_from(pid).ok())
+        .ok_or("No process was named.")?;
+    Ok(json!({ "ok": true, "message": crate::procs::stop(pid)? }))
+}
+
 fn stop_watch(app: &Arc<App>, body: &str) -> Result<Value, String> {
     let body: Value = serde_json::from_str(body).unwrap_or(Value::Null);
     let channel = body
@@ -551,6 +570,9 @@ fn status_json(status: &BenchStatus, discovered: &Directory, app: &Arc<App>) -> 
         // renders this is M6-05; nothing on the page reads it yet.
         "nodes": {
             "supported": discovered.supported,
+            // R-24: whether it is looking *now*, which an empty `found`
+            // cannot say on its own.
+            "running": discovered.running,
             "message": discovered.message,
             "found": discovered.nodes.iter().map(|node| json!({
                 "name": node.name,
@@ -580,7 +602,11 @@ fn status_json(status: &BenchStatus, discovered: &Directory, app: &Arc<App>) -> 
 fn connections_json(routing: &Routing) -> Value {
     json!({
         "supported": routing.supported,
+        "running": routing.running,
         "message": routing.message,
+        // R-24: what is wrong with this machine's own presence on the
+        // network, as opposed to what it can see of everybody else's.
+        "self_note": routing.self_note,
         "nodes": routing.nodes.iter().map(|node| json!({
             "key": node.key,
             "label": node.label,

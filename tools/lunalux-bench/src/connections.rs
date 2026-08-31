@@ -153,7 +153,17 @@ pub struct Routing {
     /// False where this build cannot browse the network at all: an empty
     /// list then means "LunaLux cannot look", not "nothing is there".
     pub supported: bool,
+    /// Whether the search is running right now — the moment-by-moment
+    /// twin of `supported`, straight off
+    /// [`crate::discovery::Directory::running`] (R-24). An empty panel
+    /// means something different depending on it.
+    pub running: bool,
     pub message: Option<String>,
+    /// What is wrong with *this machine's own* presence on the network,
+    /// when something is — see [`crate::app::App::stale_address_note`].
+    /// Filled in by the App rather than by the controller, which reads
+    /// other people's nodes and not its own settings.
+    pub self_note: Option<String>,
     pub nodes: Vec<NodeView>,
 }
 
@@ -778,7 +788,11 @@ fn run(shared: &Arc<Shared>, directory: &Arc<NodeDirectory>) {
         let found = directory.directory();
         let mut routing = Routing {
             supported: found.supported,
+            running: found.running,
             message: found.message.clone(),
+            // The App fills this in on the way out (`App::routing`): the
+            // controller has no view of this machine's own settings.
+            self_note: None,
             nodes: Vec::with_capacity(found.nodes.len()),
         };
         for summary in &found.nodes {
@@ -1577,7 +1591,9 @@ mod tests {
         };
         let routing = Routing {
             supported: true,
+            running: true,
             message: None,
+            self_note: None,
             nodes: vec![
                 node(
                     "bench",
@@ -1816,7 +1832,9 @@ mod tests {
     fn a_route_across_two_nodes_is_named_by_the_sender_feeding_it() {
         let mut routing = Routing {
             supported: true,
+            running: true,
             message: None,
+            self_note: None,
             nodes: vec![
                 NodeView {
                     key: "a".into(),

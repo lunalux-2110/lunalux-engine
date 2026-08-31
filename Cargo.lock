@@ -1498,6 +1498,7 @@ name = "lunalux-bench"
 version = "0.0.1"
 dependencies = [
  "clap",
+ "libc",
  "lunalux-config",
  "lunalux-net",
  "lunalux-nmos",

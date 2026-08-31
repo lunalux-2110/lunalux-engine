@@ -38,6 +38,33 @@
 //! [`DiscoveredNode`] per instance name and remembers which interfaces it
 //! arrived on ([`DiscoveredNode::interface_indices`]); it disappears only
 //! when the last interface reports it gone.
+//!
+//! # Surviving an interface that goes away and comes back (R-24)
+//!
+//! *"i replugged the thunderbolt ethernet adapter... after replugging i
+//! only see my lunalux source and dest in NMOS, none of the blackmagic
+//! stuff shows up."*
+//!
+//! The browse itself is not the problem: it is started on
+//! `kDNSServiceInterfaceIndexAny`, so the daemon — which owns the machine's
+//! multicast socket and outlives any one interface — re-announces every
+//! instance when a NIC returns, with no help from us. **The announcement
+//! that used to be dropped is the one arriving in the same second as the
+//! interface.** A new instance is resolved inline, and a resolve that
+//! timed out (1.5 s, [`RESOLVE_TIMEOUT`]) or that the daemon refused
+//! simply returned "nothing to list" — the browse Add event was consumed
+//! and never repeated, so the node stayed invisible until Bench was
+//! restarted. Which is exactly what an interface coming back looks like:
+//! the service is announced the instant the link is up, and its address
+//! record is not answerable yet.
+//!
+//! So an announcement that will not resolve is *kept* and retried on a
+//! backoff ([`RESOLVE_RETRY`] doubling to [`RESOLVE_RETRY_MAX`]) until it
+//! resolves or the daemon says the instance has gone. And, as the belt to
+//! that brace, a browse that fails after startup no longer ends the thread
+//! — the list is emptied, [`NodeBrowser::browsing`] goes false so a page
+//! can say so instead of showing an empty list that reads as "nothing out
+//! there", and the browse is started again.
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -45,7 +72,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::client::{NmosClient, DEFAULT_TIMEOUT};
 use crate::dnssd::{self, Browse, DnsSdError, Txt, TxtWatch};
@@ -67,6 +94,21 @@ const RESOLVE_TIMEOUT: Duration = Duration::from_millis(1500);
 /// stop flag. The daemon pushes changes, so this is only how quickly a
 /// browser shuts down, not how quickly a node appears.
 const TICK: Duration = Duration::from_millis(250);
+
+/// How long before an announcement that could not be resolved is tried
+/// again, and the ceiling that retry doubles up to.
+///
+/// The first retry is quick because the case it exists for is quick: an
+/// interface has just come back and its address record is a moment behind
+/// its service announcement. The ceiling is what keeps a device that
+/// announces itself and then never answers — a machine half-asleep, a
+/// firewall — from costing a resolve attempt every second for as long as
+/// Bench runs.
+const RESOLVE_RETRY: Duration = Duration::from_secs(1);
+const RESOLVE_RETRY_MAX: Duration = Duration::from_secs(30);
+
+/// How long after the browse itself fails before it is started again.
+const BROWSE_RESTART: Duration = Duration::from_secs(2);
 
 /// A version of the IS-04 Node API, as a TXT record spells it: `v1.3`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -327,6 +369,13 @@ struct Shared {
     /// nothing on the network moved, without asking a single node.
     generation: AtomicU64,
     stop: AtomicBool,
+    /// Whether the browse is running right now.
+    ///
+    /// False between a browse failing and the next one starting. A page
+    /// needs this to tell "there is nothing on this network" apart from
+    /// "LunaLux is not looking at the moment", which an empty list alone
+    /// cannot say (R-24).
+    browsing: AtomicBool,
     /// A fault after startup (the daemon going away). Kept rather than
     /// logged so the tool can say why its list stopped updating.
     fault: Mutex<Option<String>>,
@@ -415,6 +464,17 @@ impl NodeBrowser {
         self.shared.generation.load(Ordering::Acquire)
     }
 
+    /// Whether the browse is running right now.
+    ///
+    /// An empty [`NodeBrowser::nodes`] means two very different things
+    /// depending on this: nothing is on the network, or nothing is
+    /// looking. A browse that fails is restarted rather than abandoned
+    /// (R-24), so `false` is normally a second or two rather than for
+    /// good — but it is a second or two a page should be honest about.
+    pub fn browsing(&self) -> bool {
+        self.shared.browsing.load(Ordering::Acquire)
+    }
+
     /// Why the list stopped updating, if it did.
     pub fn fault(&self) -> Option<String> {
         self.shared
@@ -443,10 +503,14 @@ struct Watched {
 }
 
 fn run(service_type: &str, shared: &Arc<Shared>, ready: &mpsc::Sender<Result<(), DnsSdError>>) {
+    // Startup is still all-or-nothing, and reported to the caller: a
+    // machine with no DNS-SD at all should say so rather than retry
+    // forever in the background. Everything after startup is recoverable.
     let mut browse = match Browse::start(service_type) {
         Ok(browse) => {
             let _ = ready.send(Ok(()));
-            browse
+            shared.browsing.store(true, Ordering::Release);
+            Some(browse)
         }
         Err(error) => {
             let _ = ready.send(Err(error));
@@ -458,9 +522,39 @@ fn run(service_type: &str, shared: &Arc<Shared>, ready: &mpsc::Sender<Result<(),
     // network: the same node seen on three interfaces is one entry with
     // three interface indices.
     let mut watched: BTreeMap<String, Watched> = BTreeMap::new();
+    // Announcements that have not resolved yet — the ones an interface
+    // coming back produces (R-24).
+    let mut pending: Vec<Pending> = Vec::new();
+    let mut restart_at = Instant::now();
 
     while !shared.stop.load(Ordering::Acquire) {
-        let mut fds = vec![browse.fd()];
+        if browse.is_none() && Instant::now() >= restart_at {
+            match Browse::start(service_type) {
+                Ok(started) => {
+                    // The daemon replays every instance it knows to a new
+                    // browse, so there is nothing to carry across and
+                    // nothing to ask for.
+                    browse = Some(started);
+                    shared.browsing.store(true, Ordering::Release);
+                    clear_fault(shared);
+                }
+                Err(error) => {
+                    fault(
+                        shared,
+                        format!(
+                            "LunaLux is not looking for devices on this network: {error} — {}",
+                            error.what_to_do()
+                        ),
+                    );
+                    restart_at = Instant::now() + BROWSE_RESTART;
+                }
+            }
+        }
+
+        // `-1` while the browse is down: `poll` ignores a negative fd, so
+        // the wait below still paces the loop and still serves whatever
+        // TXT watches are left.
+        let mut fds = vec![browse.as_ref().map_or(-1, Browse::fd)];
         let names: Vec<String> = watched.keys().cloned().collect();
         for name in &names {
             match watched.get(name).and_then(|w| w.watch.as_ref()) {
@@ -484,19 +578,38 @@ fn run(service_type: &str, shared: &Arc<Shared>, ready: &mpsc::Sender<Result<(),
         }
 
         let mut changed = false;
+        let mut browse_failed = None;
 
         if ready_fds.first() == Some(&true) {
-            match browse.read() {
-                Ok(events) => {
-                    for event in events {
-                        changed |= apply_browse_event(&mut watched, event);
+            if let Some(handle) = browse.as_mut() {
+                match handle.read() {
+                    Ok(events) => {
+                        for event in events {
+                            changed |= apply_browse_event(&mut watched, &mut pending, event);
+                        }
                     }
-                }
-                Err(error) => {
-                    fault(shared, format!("the mDNS browse stopped: {error}"));
-                    return;
+                    Err(error) => browse_failed = Some(error),
                 }
             }
+        }
+
+        // R-24: this used to end the thread, which made "the daemon
+        // hiccuped once" and "this machine will never discover anything
+        // again until Bench restarts" the same event. Drop the dead
+        // handle, say the list is not being kept up any more, and start
+        // another one in a moment.
+        if let Some(error) = browse_failed {
+            browse = None;
+            shared.browsing.store(false, Ordering::Release);
+            watched.clear();
+            pending.clear();
+            shared.publish(Vec::new());
+            fault(
+                shared,
+                format!("the mDNS browse stopped: {error} — LunaLux is starting it again."),
+            );
+            restart_at = Instant::now() + BROWSE_RESTART;
+            continue;
         }
 
         for (index, name) in names.iter().enumerate() {
@@ -522,16 +635,125 @@ fn run(service_type: &str, shared: &Arc<Shared>, ready: &mpsc::Sender<Result<(),
             }
         }
 
+        changed |= retry_pending(&mut watched, &mut pending);
+
         if changed {
             shared.publish(watched.values().map(|w| w.node.clone()).collect());
         }
     }
 }
 
+/// One announcement the daemon has made that has not resolved to a host
+/// and port yet, and when to try it again.
+///
+/// This is the whole of R-24's discovery fix: an instance announced while
+/// its interface is still settling used to be dropped on the floor.
+#[derive(Debug, Clone)]
+struct Pending {
+    event: dnssd::BrowseEvent,
+    next_try: Instant,
+    /// How many times resolving it has already failed, which is what the
+    /// backoff is computed from.
+    attempts: u32,
+}
+
+/// How long to wait before the `attempts`-th retry: [`RESOLVE_RETRY`]
+/// doubling up to [`RESOLVE_RETRY_MAX`].
+fn backoff(attempts: u32) -> Duration {
+    let factor = 1u32.checked_shl(attempts.min(16)).unwrap_or(u32::MAX);
+    RESOLVE_RETRY.saturating_mul(factor).min(RESOLVE_RETRY_MAX)
+}
+
+/// Files an announcement to try again, unless the same one is already
+/// waiting — the daemon repeats itself, and a repeat must not reset a
+/// backoff that is doing its job.
+fn remember_pending(pending: &mut Vec<Pending>, event: dnssd::BrowseEvent) {
+    if pending
+        .iter()
+        .any(|p| p.event.name == event.name && p.event.interface_index == event.interface_index)
+    {
+        return;
+    }
+    pending.push(Pending {
+        next_try: Instant::now() + backoff(0),
+        attempts: 0,
+        event,
+    });
+}
+
+/// Resolves whatever is due and files the rest for later. Returns whether
+/// the published list would look different.
+fn retry_pending(watched: &mut BTreeMap<String, Watched>, pending: &mut Vec<Pending>) -> bool {
+    if pending.is_empty() {
+        return false;
+    }
+    let now = Instant::now();
+    let mut changed = false;
+    let mut still = Vec::with_capacity(pending.len());
+
+    for mut item in std::mem::take(pending) {
+        if item.next_try > now {
+            still.push(item);
+            continue;
+        }
+        // It resolved on another interface while this one was waiting, so
+        // this announcement is no longer a node to find — it is one more
+        // interface for a node we already have.
+        if let Some(entry) = watched.get_mut(&item.event.name) {
+            let index = item.event.interface_index;
+            if !entry.node.interface_indices.contains(&index) {
+                entry.node.interface_indices.push(index);
+                entry.node.interface_indices.sort_unstable();
+                changed = true;
+            }
+            continue;
+        }
+        if resolve_into(watched, &item.event) {
+            changed = true;
+            continue;
+        }
+        item.attempts = item.attempts.saturating_add(1);
+        item.next_try = now + backoff(item.attempts);
+        still.push(item);
+    }
+
+    *pending = still;
+    changed
+}
+
+/// Resolves one announcement to a host and port and files the node it
+/// describes. `false` when the daemon had no answer within
+/// [`RESOLVE_TIMEOUT`] — which is a "not yet", not a "no".
+fn resolve_into(watched: &mut BTreeMap<String, Watched>, event: &dnssd::BrowseEvent) -> bool {
+    let resolved = match dnssd::resolve(
+        &event.name,
+        &event.service_type,
+        &event.domain,
+        event.interface_index,
+        RESOLVE_TIMEOUT,
+    ) {
+        Ok(Some(resolved)) => resolved,
+        Ok(None) | Err(_) => return false,
+    };
+    let node = DiscoveredNode::from_parts(event.name.clone(), resolved, event.interface_index);
+    let watch = TxtWatch::start(&node.fullname).ok();
+    watched.insert(event.name.clone(), Watched { node, watch });
+    true
+}
+
 /// Adds, extends or removes an instance. Returns whether the published
 /// list would look different.
-fn apply_browse_event(watched: &mut BTreeMap<String, Watched>, event: dnssd::BrowseEvent) -> bool {
+fn apply_browse_event(
+    watched: &mut BTreeMap<String, Watched>,
+    pending: &mut Vec<Pending>,
+    event: dnssd::BrowseEvent,
+) -> bool {
     if !event.added {
+        // An instance going away takes any unresolved announcement of it
+        // with it: there is nothing left to keep trying to find.
+        pending.retain(|p| {
+            p.event.name != event.name || p.event.interface_index != event.interface_index
+        });
         let Some(entry) = watched.get_mut(&event.name) else {
             return false;
         };
@@ -561,27 +783,35 @@ fn apply_browse_event(watched: &mut BTreeMap<String, Watched>, event: dnssd::Bro
         return true;
     }
 
-    let resolved = match dnssd::resolve(
-        &event.name,
-        &event.service_type,
-        &event.domain,
-        event.interface_index,
-        RESOLVE_TIMEOUT,
-    ) {
-        Ok(Some(resolved)) => resolved,
-        // Announced and then gone before it could be resolved, or a
-        // resolve the daemon refused: either way there is nothing to list.
-        Ok(None) | Err(_) => return false,
-    };
-    let node = DiscoveredNode::from_parts(event.name.clone(), resolved, event.interface_index);
-    let watch = TxtWatch::start(&node.fullname).ok();
-    watched.insert(event.name, Watched { node, watch });
-    true
+    if resolve_into(watched, &event) {
+        return true;
+    }
+    // Announced and not resolvable *yet* — which is what an interface
+    // coming back looks like, and what R-24 found this dropping on the
+    // floor. Keep it and try again rather than losing the node until the
+    // next restart.
+    remember_pending(pending, event);
+    false
 }
 
+/// Records why the list is not moving. Idempotent: a fault repeated on
+/// every restart attempt must not look to a consumer like the network
+/// changing every two seconds.
 fn fault(shared: &Arc<Shared>, message: String) {
-    *shared.fault.lock().unwrap_or_else(PoisonError::into_inner) = Some(message);
+    let mut current = shared.fault.lock().unwrap_or_else(PoisonError::into_inner);
+    if current.as_deref() == Some(message.as_str()) {
+        return;
+    }
+    *current = Some(message);
     shared.generation.fetch_add(1, Ordering::Release);
+}
+
+/// …and clears it when whatever it described starts working again.
+fn clear_fault(shared: &Arc<Shared>) {
+    let mut current = shared.fault.lock().unwrap_or_else(PoisonError::into_inner);
+    if current.take().is_some() {
+        shared.generation.fetch_add(1, Ordering::Release);
+    }
 }
 
 #[cfg(test)]
@@ -691,9 +921,147 @@ mod tests {
         assert_eq!(ApiVersion::new(1, 10).to_string(), "v1.10");
     }
 
+    fn browse_event(name: &str, added: bool, interface_index: u32) -> dnssd::BrowseEvent {
+        dnssd::BrowseEvent {
+            added,
+            interface_index,
+            name: name.to_string(),
+            service_type: "_nmos-node._tcp.".into(),
+            domain: "local.".into(),
+        }
+    }
+
+    /// R-24, the half that made the owner's converter vanish for good:
+    /// an instance the daemon announces but that will not resolve yet.
+    /// This name is not on anybody's network, so `dnssd::resolve` either
+    /// times out (macOS) or refuses outright (anywhere else) — both the
+    /// shapes a just-returned interface produces. Either way the
+    /// announcement must be *kept*, not dropped.
+    #[test]
+    fn an_announcement_that_will_not_resolve_is_kept_to_try_again() {
+        let mut watched = BTreeMap::new();
+        let mut pending = Vec::new();
+
+        let listed = apply_browse_event(
+            &mut watched,
+            &mut pending,
+            browse_event("r24-nothing-answers-to-this", true, 21),
+        );
+        assert!(!listed, "there is nothing to show for it yet");
+        assert!(watched.is_empty());
+        assert_eq!(pending.len(), 1, "the announcement was thrown away");
+        assert_eq!(pending[0].event.name, "r24-nothing-answers-to-this");
+        assert_eq!(pending[0].attempts, 0);
+
+        // The daemon repeating itself must not reset a backoff that is
+        // already doing its job.
+        apply_browse_event(
+            &mut watched,
+            &mut pending,
+            browse_event("r24-nothing-answers-to-this", true, 21),
+        );
+        assert_eq!(pending.len(), 1, "the same announcement was filed twice");
+    }
+
+    /// The instance goes away before it ever resolved: stop looking for
+    /// it, rather than retrying a device that has left the network until
+    /// Bench is restarted.
+    #[test]
+    fn an_instance_that_leaves_before_resolving_stops_being_retried() {
+        let mut watched = BTreeMap::new();
+        let mut pending = vec![Pending {
+            event: browse_event("gone-again", true, 21),
+            next_try: Instant::now() + Duration::from_secs(60),
+            attempts: 0,
+        }];
+
+        apply_browse_event(
+            &mut watched,
+            &mut pending,
+            browse_event("gone-again", false, 21),
+        );
+        assert!(pending.is_empty(), "{pending:?}");
+    }
+
+    /// A retry for an instance that has since resolved on *another*
+    /// interface is not a second node: it is one more way to reach the
+    /// one already listed. This is the path that must not call
+    /// `resolve` again, and must not overwrite what is there.
+    #[test]
+    fn a_retry_for_a_node_that_arrived_another_way_just_adds_the_interface() {
+        let mut watched = BTreeMap::new();
+        watched.insert(
+            "box".to_string(),
+            Watched {
+                node: DiscoveredNode {
+                    name: "box".into(),
+                    interface_indices: vec![4],
+                    ..converter()
+                },
+                watch: None,
+            },
+        );
+        let mut pending = vec![Pending {
+            event: browse_event("box", true, 21),
+            next_try: Instant::now() - Duration::from_secs(1),
+            attempts: 0,
+        }];
+
+        assert!(retry_pending(&mut watched, &mut pending));
+        assert!(pending.is_empty(), "the retry was not retired");
+        assert_eq!(watched.len(), 1, "one node, not two");
+        assert_eq!(watched["box"].node.interface_indices, vec![4, 21]);
+
+        // And doing it again changes nothing — an interface already known
+        // is not news.
+        let mut again = vec![Pending {
+            event: browse_event("box", true, 21),
+            next_try: Instant::now() - Duration::from_secs(1),
+            attempts: 0,
+        }];
+        assert!(!retry_pending(&mut watched, &mut again));
+        assert_eq!(watched["box"].node.interface_indices, vec![4, 21]);
+    }
+
+    /// Nothing due yet costs nothing: no resolve, no change, and the item
+    /// is still waiting afterwards.
+    #[test]
+    fn a_retry_that_is_not_due_is_left_alone() {
+        let mut watched = BTreeMap::new();
+        let mut pending = vec![Pending {
+            event: browse_event("later", true, 21),
+            next_try: Instant::now() + Duration::from_secs(60),
+            attempts: 0,
+        }];
+        assert!(!retry_pending(&mut watched, &mut pending));
+        assert_eq!(pending.len(), 1);
+        assert_eq!(
+            pending[0].attempts, 0,
+            "an untried item was counted as tried"
+        );
+    }
+
+    /// A device that announces itself and then never answers must not
+    /// cost a resolve every second for as long as Bench runs.
+    #[test]
+    fn retrying_backs_off_and_stops_getting_slower_at_the_ceiling() {
+        assert_eq!(backoff(0), RESOLVE_RETRY);
+        assert_eq!(backoff(1), RESOLVE_RETRY * 2);
+        assert_eq!(backoff(2), RESOLVE_RETRY * 4);
+        assert_eq!(backoff(20), RESOLVE_RETRY_MAX, "no overflow, no runaway");
+        assert_eq!(backoff(u32::MAX), RESOLVE_RETRY_MAX);
+        assert!(
+            (0..u16::MAX as u32)
+                .step_by(97)
+                .all(|n| backoff(n) <= RESOLVE_RETRY_MAX),
+            "the backoff went past its ceiling"
+        );
+    }
+
     #[test]
     fn a_node_seen_on_three_interfaces_is_one_node_until_the_last_one_goes() {
         let mut watched = BTreeMap::new();
+        let mut pending = Vec::new();
         let name = "fake-node".to_string();
         // Built by hand rather than through a browse event, because
         // resolving needs a daemon and this is about the bookkeeping.
@@ -707,28 +1075,31 @@ mod tests {
                 watch: None,
             },
         );
-        let event = |added, index| dnssd::BrowseEvent {
-            added,
-            interface_index: index,
-            name: name.clone(),
-            service_type: "_nmos-node._tcp.".into(),
-            domain: "local.".into(),
-        };
+        let event = |added, index| browse_event(&name, added, index);
 
-        apply_browse_event(&mut watched, event(true, 11));
-        apply_browse_event(&mut watched, event(true, 15));
+        apply_browse_event(&mut watched, &mut pending, event(true, 11));
+        apply_browse_event(&mut watched, &mut pending, event(true, 15));
         assert_eq!(watched.len(), 1, "one node, three interfaces");
         assert_eq!(watched[&name].node.interface_indices, vec![4, 11, 15]);
 
         // A second announcement on an interface already known changes
         // nothing at all.
-        assert!(!apply_browse_event(&mut watched, event(true, 11)));
+        assert!(!apply_browse_event(
+            &mut watched,
+            &mut pending,
+            event(true, 11)
+        ));
 
-        apply_browse_event(&mut watched, event(false, 11));
-        apply_browse_event(&mut watched, event(false, 15));
+        apply_browse_event(&mut watched, &mut pending, event(false, 11));
+        apply_browse_event(&mut watched, &mut pending, event(false, 15));
         assert_eq!(watched.len(), 1, "still reachable on interface 4");
 
-        assert!(apply_browse_event(&mut watched, event(false, 4)));
+        assert!(apply_browse_event(
+            &mut watched,
+            &mut pending,
+            event(false, 4)
+        ));
         assert!(watched.is_empty(), "the last interface reported it gone");
+        assert!(pending.is_empty(), "nothing here ever failed to resolve");
     }
 }

@@ -161,6 +161,22 @@ pub struct App {
     /// once here rather than recomputed per slot against settings that
     /// may have been saved since (M6-08, `crate::slots`).
     machine_label: String,
+    /// The address this machine's node was built with — what a controller
+    /// reads back in `href`, `manifest_href` and the generated
+    /// `LunaLux (<address>)` label.
+    ///
+    /// Kept only so that [`App::stale_address_note`] can notice when it
+    /// has stopped being true. It is deliberately *not* a thing that gets
+    /// updated: `interfaces/configuration.md` ratifies that "the node
+    /// binds its identity at startup and does not follow a mid-session
+    /// settings change — a node that changes address mid-session is a
+    /// different node to everything watching it (restart Bench to move
+    /// it)". R-24 found that a media NIC returning on a different address
+    /// puts the machine in exactly that state without anybody editing a
+    /// setting, so what changes here is that it is *said* rather than
+    /// left silent. Whether the node should follow the address instead is
+    /// the architect's call, recorded in R-24's SESSION-NOTES.
+    node_address: String,
 }
 
 /// Which door filled a slot — or that nothing has.
@@ -317,9 +333,8 @@ impl App {
             settings.config.send_destination(None),
             settings.config.receive_destination(None, None),
         );
-        let machine_label = settings
-            .config
-            .node_label(&crate::node::host(&settings.config));
+        let node_address = crate::node::host(&settings.config);
+        let machine_label = settings.config.node_label(&node_address);
         let node = crate::node::build(
             &settings.config,
             &config_path,
@@ -328,6 +343,7 @@ impl App {
         Arc::new(Self {
             node,
             machine_label,
+            node_address,
             discovery: Mutex::new(None),
             connections: Mutex::new(None),
             receiver_notes: Mutex::new(Vec::new()),
@@ -392,10 +408,48 @@ impl App {
     /// What is routed where, as the Connections panel shows it. Empty
     /// until [`App::spawn_discovery`] has been called.
     pub fn routing(&self) -> Routing {
-        match self.connections.lock().unwrap().as_ref() {
+        let mut routing = match self.connections.lock().unwrap().as_ref() {
             Some(connections) => connections.routing(),
             None => Routing::default(),
-        }
+        };
+        // Attached here rather than inside the controller because only
+        // the App knows both halves: the address this machine's node was
+        // built with, and the one its interface has now.
+        routing.self_note = self.stale_address_note();
+        routing
+    }
+
+    /// Whether this machine is telling the network an address it no longer
+    /// has, and what to do about it (R-24).
+    ///
+    /// The node's `href`, every sender's `manifest_href` and the generated
+    /// `LunaLux (<address>)` label are all built from the media
+    /// interface's address at startup, and `interfaces/configuration.md`
+    /// ratifies that they stay that way for the life of the process. That
+    /// is a sound rule for an operator editing a setting — and it was
+    /// written before anybody unplugged a Thunderbolt adapter, which puts
+    /// a machine in the same state with nobody editing anything: the NIC
+    /// comes back on a different DHCP lease and this node goes on
+    /// publishing URLs to an address that is not here any more. A
+    /// controller finds the node (the mDNS registration carries no
+    /// address of ours — the daemon publishes this machine's own hostname
+    /// and re-publishes it when a NIC returns, so *that* half heals
+    /// itself), reads `/self`, and is handed somewhere to go that has
+    /// nothing at the other end.
+    ///
+    /// So this says so. It does not re-address anything: that would be
+    /// changing a ratified contract, which is the architect's to change.
+    ///
+    /// `None` — the normal answer — when the address still holds, and
+    /// when there is nothing to compare against because no interface is
+    /// configured (`localhost`, the loopback case, which is not
+    /// advertised at all).
+    pub fn stale_address_note(&self) -> Option<String> {
+        stale_address_note(
+            &self.node_address,
+            &crate::node::host(&self.config()),
+            &self.interface(),
+        )
     }
 
     /// Points a receiver on one node at a sender on another — the whole
@@ -1457,6 +1511,42 @@ impl App {
     }
 }
 
+/// The sentence for [`App::stale_address_note`], split out from the App so
+/// the wording can be tested without standing a whole bench up.
+///
+/// `was` is the address the node was built with, `now` what
+/// [`crate::node::host`] answers for the same settings today, and
+/// `interface` the configured media NIC's kernel name (empty when none is
+/// set). `localhost` is `host`'s own word for "no interface, or none with
+/// an address", on either side.
+fn stale_address_note(was: &str, now: &str, interface: &str) -> Option<String> {
+    // A node that started on loopback is not advertised at all
+    // (`advertise::is_reachable_from_the_network`), so there is nothing
+    // out there holding a stale address to correct.
+    if was == "localhost" || now == was {
+        return None;
+    }
+    let interface = if interface.is_empty() {
+        "the media interface"
+    } else {
+        interface
+    };
+    Some(match now {
+        // The interface is gone, or is back without an address — the
+        // unplugged-adapter case itself.
+        "localhost" => format!(
+            "This machine is telling the network it is at {was}, but {interface} has no address \
+             now. Anything routed here will not arrive until {interface} is back and LunaLux \
+             Bench has been restarted."
+        ),
+        has => format!(
+            "This machine is telling the network it is at {was}, but {interface} is now at {has}. \
+             Restart LunaLux Bench so its node moves with it — until then a controller is being \
+             handed an address that is no longer here."
+        ),
+    })
+}
+
 /// The configured interface's kernel name, or `""` — the spelling the
 /// status panel and the socket code have always taken.
 fn interface_of(config: &Config) -> String {
@@ -1523,5 +1613,65 @@ impl Mode {
             ));
         }
         said
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// R-24's third finding, the half about *this* machine. A media NIC
+    /// that comes back on a different DHCP lease leaves the node
+    /// publishing `href` and `manifest_href` for an address that is not
+    /// here any more — and `interfaces/configuration.md` ratifies that
+    /// the node keeps the identity it started with, so the honest thing
+    /// (short of the architect changing that contract) is to say so and
+    /// name the one action that fixes it.
+    #[test]
+    fn a_media_nic_that_came_back_on_another_address_is_said_rather_than_left_silent() {
+        let note = stale_address_note("10.0.0.100", "10.0.0.117", "en5")
+            .expect("this machine is advertising an address it no longer has");
+        assert!(note.contains("10.0.0.100"), "the stale address: {note}");
+        assert!(note.contains("10.0.0.117"), "the real one: {note}");
+        assert!(note.contains("en5"), "which interface moved: {note}");
+        assert!(note.contains("Restart"), "what to do about it: {note}");
+    }
+
+    /// The unplug itself, before any replug: `node::host` answers
+    /// `localhost` for an interface that is gone or has no address, and
+    /// that is not "this machine moved to loopback" — it is "there is
+    /// nowhere for anything routed here to arrive".
+    #[test]
+    fn an_interface_that_has_gone_says_nothing_can_arrive_rather_than_naming_loopback() {
+        let note = stale_address_note("10.0.0.100", "localhost", "en5")
+            .expect("the interface this node was addressed from is gone");
+        assert!(!note.contains("localhost"), "a person reads this: {note}");
+        assert!(note.contains("no address now"), "{note}");
+        assert!(note.contains("en5"), "{note}");
+    }
+
+    #[test]
+    fn an_address_that_still_holds_is_not_worth_a_sentence() {
+        assert_eq!(stale_address_note("10.0.0.100", "10.0.0.100", "en5"), None);
+    }
+
+    /// A node that started on loopback was never advertised
+    /// (`advertise::is_reachable_from_the_network`), so nothing on the
+    /// network is holding a stale address for it — including when an
+    /// interface is chosen later, which is a restart-to-take-effect
+    /// setting rather than a machine that has moved.
+    #[test]
+    fn a_node_that_started_on_loopback_has_no_stale_address_to_correct() {
+        assert_eq!(stale_address_note("localhost", "localhost", ""), None);
+        assert_eq!(stale_address_note("localhost", "10.0.0.100", "en5"), None);
+    }
+
+    /// With no interface configured there is no kernel name to name, and
+    /// the sentence must still read as English.
+    #[test]
+    fn with_no_interface_configured_the_sentence_still_names_something() {
+        let note = stale_address_note("10.0.0.100", "localhost", "")
+            .expect("the address it started with is gone either way");
+        assert!(note.contains("the media interface"), "{note}");
     }
 }

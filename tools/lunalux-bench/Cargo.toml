@@ -24,6 +24,13 @@ name = "lunalux-bench-app"
 path = "src/bin/app_macos.rs"
 
 [dependencies]
+# R-24: `kill(2)` for the Processes panel's Stop button. Already a
+# workspace dependency (lunalux-net's getifaddrs/ioctl/poll), rust-lang
+# owned, MIT OR Apache-2.0 — this adds a user, not a dependency. std has
+# no way to signal a process it did not spawn, and shelling out to
+# `kill(1)` would trade the exact errno this needs (EPERM vs ESRCH, which
+# are two different sentences to an operator) for a parsed error string.
+libc.workspace = true
 lunalux-config.workspace = true
 lunalux-net.workspace = true
 lunalux-nmos.workspace = true

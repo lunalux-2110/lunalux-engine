@@ -729,9 +729,10 @@
     <div class="panel">
       <p class="advice">
         Every LunaLux process on this machine right now — name, how long it has been running,
-        who started it, and for a sender: where it is aimed, and whether that interface
-        currently has carrier. Nothing here stops on its own; a process left running after
-        you are done with it keeps costing this machine until something ends it.
+        who started it, and for a sender: where it is aimed, and whether that interface still
+        has carrier or has left this machine altogether. Nothing here stops on its own — a
+        process left running after you are done with it keeps costing this machine until
+        something ends it, and <strong>Stop</strong> is how you are that something.
       </p>
       <p class="advice" id="ps-error"></p>
       <table id="ps-table" class="hidden">
@@ -743,6 +744,7 @@
             <th class="num">CPU%</th>
             <th>Started by</th>
             <th>Sending to</th>
+            <th></th>
           </tr>
         </thead>
         <tbody id="ps-rows"></tbody>
@@ -890,9 +892,23 @@ let CONNECTIONS = null, PATCH_FROM = null, PATCH_TO = null;
 function renderConnections(data) {
   CONNECTIONS = data;
   const message = $('connections-message');
-  if (!data.supported || data.message) {
-    show(message, data.message ||
-      'This build of LunaLux cannot look for devices on this network.');
+  // R-24: three different states, and only one of them is "this network
+  // is empty". `supported` is about the build, `running` is about right
+  // now — a search that has stopped shows an empty list that reads
+  // exactly like "nothing out there", which is the reading that sent an
+  // operator hunting for a converter that was fine.
+  // R-24: this machine's *own* address going stale is a separate report
+  // from anything about the search, and it outranks it — a controller
+  // being handed an address that is no longer here is the thing that
+  // silently breaks routing, and there is one fix (restart) that the
+  // sentence names.
+  const lines = [];
+  if (data.self_note) lines.push(data.self_note);
+  if (data.message) lines.push(data.message);
+  else if (!data.supported) lines.push('This build of LunaLux cannot look for devices on this network.');
+  else if (data.running === false) lines.push('LunaLux is not looking for devices on this network at the moment.');
+  if (lines.length) {
+    show(message, lines.join(' '));
   } else {
     message.classList.add('hidden');
   }
@@ -927,9 +943,11 @@ function drawPorts(container, which) {
   if (!nodes.length) {
     const nothing = document.createElement('p');
     nothing.className = 'empty-note';
-    nothing.textContent = CONNECTIONS.supported
-      ? 'Nothing found yet. Devices appear here on their own as they come up.'
-      : 'Not looking.';
+    nothing.textContent = !CONNECTIONS.supported
+      ? 'Not looking.'
+      : CONNECTIONS.running === false
+        ? 'Not looking right now — starting the search again.'
+        : 'Nothing found yet. Devices appear here on their own as they come up.';
     container.appendChild(nothing);
     return;
   }
@@ -2185,11 +2203,37 @@ function renderPs(data) {
       '<td class="num">' + p.cpu_percent.toFixed(1) + '</td>' +
       '<td>' + escapeHtml(p.started_by) + '</td>' +
       '<td>' + escapeHtml(sending) + '</td>';
-    if (p.sender && p.sender.has_carrier === false) {
+    // R-24: an interface that no longer exists is as bad as one with no
+    // carrier, and used to colour nothing at all because it arrived as
+    // "unknown". Both are red; "unknown" still is not.
+    if (p.sender && (p.sender.link === 'no-carrier' || p.sender.link === 'gone')) {
       tr.style.color = 'var(--bad)';
     }
+
+    const action = document.createElement('td');
+    const stop = document.createElement('button');
+    stop.textContent = 'Stop';
+    stop.onclick = () => stopProcess(p, stop);
+    action.appendChild(stop);
+    tr.appendChild(action);
     rows.appendChild(tr);
   }
+}
+
+// R-24: the operator stopping one. SIGTERM, then SIGKILL if it is still
+// there — and the answer is whatever actually happened, including the
+// refusals (another user's process, or one that had already gone).
+//
+// Confirmed first because it cannot be undone, and named in the question:
+// a mis-clicked row on a table that redraws every five seconds should not
+// be able to end a measurement somebody is in the middle of.
+async function stopProcess(p, button) {
+  if (!confirm('Stop ' + p.name + ' (pid ' + p.pid + ')?\n\nIt is asked to stop first, and killed if it will not.')) return;
+  button.disabled = true;
+  button.textContent = 'Stopping…';
+  const answer = await postJSON('/api/ps/stop', {pid: p.pid});
+  if (answer && answer.message) toast(answer.message);
+  await refreshPs();
 }
 
 // The one part of the Settings panel that describes the machine rather

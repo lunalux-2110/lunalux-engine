@@ -13,9 +13,23 @@
 //! (`ps -ax -o pid,pcpu,pmem,etime,comm | grep -i lunalux`), and turn it
 //! into the sentence an operator needs — "sending 10h to bridge0, which
 //! has no carrier" — instead of a column of numbers.
+//!
+//! # Stopping one (R-24)
+//!
+//! P-03 built visibility and deliberately stopped there: the rule was "no
+//! auto-stop", because humans run long things on purpose. The owner's
+//! finding after living with it was that a page which names a
+//! 45-minute-old orphan and offers nothing to do about it is only half a
+//! tool — *"theres been a process orphaned for 45 minutes and thers
+//! nothing actionable i can do abuout that as a user"*. So [`stop`]
+//! exists, and the rule it was written under is unchanged: **nothing here
+//! ever stops anything on its own.** The operator asks, by pressing a
+//! button next to a row; this module has no timer, no threshold and no
+//! opinion about how long is too long.
 
 use std::collections::HashMap;
 use std::process::Command;
+use std::time::{Duration, Instant};
 
 use lunalux_net::Interface;
 use serde_json::{json, Value};
@@ -52,22 +66,69 @@ pub struct ProcessInfo {
 pub struct SenderTarget {
     pub destination: String,
     pub interface: Option<String>,
-    /// `Some(false)` is the ten-hour-ghost case this feature exists to
-    /// surface: the named interface's `InterfaceFlags::is_running`
-    /// ("the driver believes the link is usable" — `iface.rs`), i.e.
-    /// carrier. `None` when the interface could not be found at all, or
-    /// the process named none.
-    pub has_carrier: Option<bool>,
+    /// What the interface it names is doing now — see [`LinkState`], and
+    /// note in particular that "no carrier" and "not there at all" are
+    /// two different answers.
+    pub link: LinkState,
+}
+
+/// What the interface a sender was told to use is doing, as this machine's
+/// interface list describes it *now*.
+///
+/// The three-way split is R-24's finding and the reason this is an enum
+/// rather than the `Option<bool>` P-03 shipped. Unplugging a cable from a
+/// NIC that stays in the machine leaves the interface listed with
+/// `IFF_RUNNING` clear — [`LinkState::NoCarrier`]. Unplugging a
+/// *Thunderbolt Ethernet adapter* takes the whole interface out of
+/// `getifaddrs`, so the lookup finds nothing — which read as "unknown",
+/// said nothing, and is why P-03's carrier warning never appeared on the
+/// bench it was written for. An interface that is gone is the louder of
+/// the two reports, not the quieter one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LinkState {
+    /// The interface is there and the driver believes the link is usable
+    /// (`InterfaceFlags::is_running` — "cable in", `iface.rs`).
+    Carrier,
+    /// The interface is there and has no carrier: still plugged into the
+    /// machine, nothing plugged into it.
+    NoCarrier,
+    /// The interface is not in this machine's list at all. The adapter it
+    /// named has been unplugged, and this sender is aimed at a NIC that
+    /// no longer exists.
+    Gone,
+    /// Nothing to say: the process named no `--iface`, or this machine's
+    /// interface list could not be read at all.
+    Unknown,
+}
+
+impl LinkState {
+    /// The word `/api/ps` carries, and the one the page switches on.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            LinkState::Carrier => "carrier",
+            LinkState::NoCarrier => "no-carrier",
+            LinkState::Gone => "gone",
+            LinkState::Unknown => "unknown",
+        }
+    }
 }
 
 /// Every LunaLux process this machine's own process table lists right
 /// now.
 ///
-/// `interfaces` decides carrier for a sender's `--iface`; pass
+/// `interfaces` decides the link state of a sender's `--iface`; pass
 /// `lunalux_net::list_interfaces().unwrap_or_default()`, the same
 /// tolerance every other caller in this crate gives "the interface list
-/// could not be read" — a process still gets listed, its carrier just
-/// reads unknown rather than the whole page failing on it.
+/// could not be read" — a process still gets listed, its link just reads
+/// unknown rather than the whole page failing on it.
+///
+/// **An empty slice means "this machine's interface list could not be
+/// read", not "this machine has no interfaces".** That is what
+/// `unwrap_or_default()` above produces on failure, and every machine
+/// that can run a sender has at least a loopback interface — so an empty
+/// list must never be read as evidence that a named interface has
+/// vanished ([`LinkState::Gone`]), or one failed `getifaddrs` would
+/// accuse every sender on the page of pointing at an unplugged adapter.
 pub fn snapshot(interfaces: &[Interface]) -> Result<Vec<ProcessInfo>, String> {
     Ok(parse(&run_ps()?, interfaces))
 }
@@ -183,15 +244,26 @@ fn describe_parent(ppid: u32, names: &HashMap<u32, String>) -> String {
 fn sender_target(args: &str, interfaces: &[Interface]) -> Option<SenderTarget> {
     let destination = arg_value(args, "--dest")?.to_string();
     let interface = arg_value(args, "--iface").map(str::to_string);
-    let has_carrier = interface
-        .as_deref()
-        .and_then(|name| interfaces.iter().find(|i| i.name == name))
-        .map(|i| i.flags.is_running);
     Some(SenderTarget {
+        link: link_state(interface.as_deref(), interfaces),
         destination,
         interface,
-        has_carrier,
     })
+}
+
+/// What `name` is doing, given the machine's interface list.
+///
+/// See [`snapshot`] for why an empty `interfaces` is "we could not look"
+/// rather than "there is nothing there".
+fn link_state(name: Option<&str>, interfaces: &[Interface]) -> LinkState {
+    let (Some(name), false) = (name, interfaces.is_empty()) else {
+        return LinkState::Unknown;
+    };
+    match interfaces.iter().find(|i| i.name == name) {
+        Some(interface) if interface.flags.is_running => LinkState::Carrier,
+        Some(_) => LinkState::NoCarrier,
+        None => LinkState::Gone,
+    }
 }
 
 fn arg_value<'a>(args: &'a str, flag: &str) -> Option<&'a str> {
@@ -207,10 +279,193 @@ fn arg_value<'a>(args: &'a str, flag: &str) -> Option<&'a str> {
 /// `None` for a sender that is not obviously in trouble — the reading a
 /// glance at the page needs, not just the raw fields.
 fn sender_note(sender: &SenderTarget) -> Option<String> {
-    match (sender.has_carrier, &sender.interface) {
-        (Some(false), Some(iface)) => Some(format!("sending to {iface}, which has no carrier")),
-        _ => None,
+    let iface = sender.interface.as_deref()?;
+    match sender.link {
+        LinkState::NoCarrier => Some(format!("sending to {iface}, which has no carrier")),
+        // Said as a different sentence on purpose (R-24). "No carrier" is
+        // a cable; this is the adapter itself gone from the machine, which
+        // is what an operator who has just unplugged a Thunderbolt dongle
+        // needs to read back — not a quieter version of the same warning,
+        // and certainly not the silence P-03 shipped.
+        LinkState::Gone => Some(format!(
+            "sending to {iface}, which is no longer on this machine — that adapter has been \
+             unplugged"
+        )),
+        LinkState::Carrier | LinkState::Unknown => None,
     }
+}
+
+/// How long a process gets to leave on its own after `SIGTERM` before
+/// [`stop`] resorts to `SIGKILL`.
+///
+/// A viewer unwinding a GPU device, or a sender finishing the frame it is
+/// packetising, takes tens of milliseconds; three seconds is generous for
+/// that and still short enough that an operator who pressed a button is
+/// told what happened rather than left watching a spinner.
+const TERM_GRACE: Duration = Duration::from_secs(3);
+
+/// How long `SIGKILL` gets. The kernel does not negotiate, so this only
+/// covers the process being torn down.
+const KILL_GRACE: Duration = Duration::from_millis(500);
+
+/// How often those waits look at whether the process is still there.
+const STOP_POLL: Duration = Duration::from_millis(50);
+
+/// Stops one LunaLux process on this machine, and says what happened.
+///
+/// `SIGTERM` first, `SIGKILL` only if it is still there after
+/// [`TERM_GRACE`] — the ordinary polite-then-firm sequence, so a process
+/// that has a shutdown to do gets to do it.
+///
+/// **This is never called on a timer.** It answers one operator pressing
+/// one button; see the module docs.
+///
+/// It refuses, with a sentence rather than a signal, when the pid is not
+/// one of this project's own processes — the page must not become a way to
+/// kill anything on the machine by typing a number — and it reports rather
+/// than hides the two cases the OS will not let it through: a process
+/// owned by another user (`EPERM`), and one that has already gone
+/// (`ESRCH`).
+pub fn stop(pid: u32) -> Result<String, String> {
+    let target = i32::try_from(pid).map_err(|_| format!("{pid} is not a process id."))?;
+    if target <= 1 {
+        return Err(format!(
+            "pid {pid} is the kernel or launchd, which LunaLux will not signal."
+        ));
+    }
+    if pid == std::process::id() {
+        return Err(
+            "That is LunaLux Bench itself — the process drawing this page. Quit it the ordinary \
+             way instead."
+                .to_string(),
+        );
+    }
+
+    // Named from the machine's own process table rather than trusted from
+    // the request: whoever asked can only stop something this page would
+    // have listed, and the answer can say what it stopped by name.
+    let listed = parse(&run_ps()?, &[]);
+    let name = match listed.iter().find(|p| p.pid == pid) {
+        Some(process) => process.name.clone(),
+        None => {
+            return Err(format!(
+                "Nothing on this machine's process list with pid {pid} is a LunaLux process. \
+                 LunaLux only stops its own."
+            ))
+        }
+    };
+
+    match signal(target, libc::SIGTERM) {
+        Ok(()) => {}
+        Err(SignalError::NoSuchProcess) => {
+            return Ok(format!("{name} (pid {pid}) had already stopped."))
+        }
+        Err(SignalError::NotPermitted) => {
+            return Err(format!(
+                "{name} (pid {pid}) belongs to another user, so this machine will not let LunaLux \
+                 stop it. It has to be stopped from the account that started it, or with `sudo \
+                 kill {pid}` in a terminal."
+            ))
+        }
+        Err(SignalError::Other(error)) => {
+            return Err(format!("Could not stop {name} (pid {pid}): {error}"))
+        }
+    }
+    if wait_until_gone(target, TERM_GRACE) {
+        return Ok(format!("{name} (pid {pid}) stopped."));
+    }
+
+    match signal(target, libc::SIGKILL) {
+        Ok(()) => {}
+        Err(SignalError::NoSuchProcess) => return Ok(format!("{name} (pid {pid}) stopped.")),
+        Err(SignalError::NotPermitted) => {
+            return Err(format!(
+                "{name} (pid {pid}) ignored the request to stop, and this machine will not let \
+                 LunaLux kill it — it belongs to another user."
+            ))
+        }
+        Err(SignalError::Other(error)) => {
+            return Err(format!("Could not kill {name} (pid {pid}): {error}"))
+        }
+    }
+    if wait_until_gone(target, KILL_GRACE) {
+        return Ok(format!(
+            "{name} (pid {pid}) ignored the request to stop, so it was killed."
+        ));
+    }
+    Err(format!(
+        "{name} (pid {pid}) is still there after being killed, which means it is stuck in the \
+         kernel — an unkillable process needs a restart of this machine, not another button."
+    ))
+}
+
+/// Why a signal did not land. Only the two an operator can do anything
+/// about are named; everything else carries the OS's own words.
+#[derive(Debug)]
+enum SignalError {
+    /// `ESRCH` — no such process. Between listing a pid and signalling it,
+    /// the ordinary case rather than a failure.
+    NoSuchProcess,
+    /// `EPERM` — it is not ours to signal.
+    NotPermitted,
+    Other(std::io::Error),
+}
+
+/// `kill(2)`. Signal `0` sends nothing and only reports whether the
+/// process is there, which is how the waits below work.
+fn signal(pid: libc::pid_t, sig: libc::c_int) -> Result<(), SignalError> {
+    // SAFETY: `kill` takes two integers and returns one — no memory is
+    // shared with the kernel here, so there is nothing to keep alive and
+    // no invariant for a caller to uphold. The established FFI pattern in
+    // `lunalux-net/src/sys.rs` and `lunalux-timebase/src/sys/darwin.rs`
+    // (conventions.md: a comment, no ADR). What makes this *safe to do*
+    // rather than merely sound is above it, not here: `stop` has already
+    // checked the pid against this machine's own process table.
+    if unsafe { libc::kill(pid, sig) } == 0 {
+        return Ok(());
+    }
+    let error = std::io::Error::last_os_error();
+    match error.raw_os_error() {
+        Some(libc::ESRCH) => Err(SignalError::NoSuchProcess),
+        Some(libc::EPERM) => Err(SignalError::NotPermitted),
+        _ => Err(SignalError::Other(error)),
+    }
+}
+
+/// Waits up to `budget` for `pid` to leave the process table.
+fn wait_until_gone(pid: libc::pid_t, budget: Duration) -> bool {
+    let deadline = Instant::now() + budget;
+    loop {
+        if matches!(signal(pid, 0), Err(SignalError::NoSuchProcess)) {
+            return true;
+        }
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            break;
+        }
+        std::thread::sleep(STOP_POLL.min(left));
+    }
+    // Still answering `kill(pid, 0)` — which a **zombie** does too. A
+    // process this Bench started and has not yet reaped has genuinely
+    // stopped; the kernel is only holding its exit status until somebody
+    // collects it, and reporting that as "would not stop" would be a lie
+    // told about a process that did exactly what it was asked. `ps` is the
+    // one that can tell the difference, and it is already this module's
+    // instrument. Asked once, at the end, rather than inside the poll.
+    is_zombie(pid)
+}
+
+/// Whether `pid` is a zombie: stopped, but not yet reaped by its parent.
+fn is_zombie(pid: libc::pid_t) -> bool {
+    Command::new("ps")
+        .args(["-o", "state=", "-p", &pid.to_string()])
+        .output()
+        .map(|output| {
+            String::from_utf8_lossy(&output.stdout)
+                .trim_start()
+                .starts_with('Z')
+        })
+        .unwrap_or(false)
 }
 
 /// `/api/ps`'s whole answer: every LunaLux process on this machine, or an
@@ -237,7 +492,7 @@ fn process_json(p: &ProcessInfo) -> Value {
         "sender": p.sender.as_ref().map(|s| json!({
             "destination": s.destination,
             "interface": s.interface,
-            "has_carrier": s.has_carrier,
+            "link": s.link.as_str(),
             "note": sender_note(s),
         })),
     })
@@ -266,21 +521,23 @@ mod tests {
 
     /// A fixed sample of `ps -eo pid=,ppid=,etime=,pcpu=,ucomm=,args=`
     /// output: a bench, a viewer it started, an orphaned pattern sender
-    /// aimed at a dead interface (the ten-hour-ghost shape), and one
-    /// ordinary process this page must never mention. `ucomm` values here
+    /// aimed at a dead interface (the ten-hour-ghost shape), a second
+    /// sender that named no `--iface` at all, and one ordinary process
+    /// this page must never mention. `ucomm` values here
     /// are left full-length; [`a_kernel_truncated_ucomm_still_matches`]
     /// below covers the truncated case on its own.
     const SAMPLE: &str = "\
   501     1 3-01:23:45  12.5 lunalux-bench-app /Applications/LunaLux Bench.app/Contents/MacOS/lunalux-bench-app
   620   501    00:04:10   3.0 lunalux-viewer-dev lunalux-viewer-dev --sdp /tmp/a.sdp --iface en5
   731     1    10:00:02 634.0 lunalux-pattern lunalux-pattern bars --dest 239.20.20.1:6000 --iface bridge0 --rate 60
+  800   501    00:00:30   2.0 lunalux-pattern lunalux-pattern bars --dest 239.20.20.9:6000 --rate 60
    88     1    02:11:00   0.1 loginwindow /System/Library/CoreServices/loginwindow.app/Contents/MacOS/loginwindow
 ";
 
     #[test]
     fn only_lunalux_rows_survive() {
         let processes = parse(SAMPLE, &[]);
-        assert_eq!(processes.len(), 3, "{processes:?}");
+        assert_eq!(processes.len(), 4, "{processes:?}");
         assert!(processes.iter().all(|p| p.name != "loginwindow"));
     }
 
@@ -301,32 +558,85 @@ mod tests {
         );
     }
 
+    fn sender_in(sample_pid: u32, interfaces: &[Interface]) -> SenderTarget {
+        let processes = parse(SAMPLE, interfaces);
+        processes
+            .iter()
+            .find(|p| p.pid == sample_pid)
+            .expect("the sample has this pid")
+            .sender
+            .clone()
+            .expect("a --dest process is a sender")
+    }
+
     #[test]
     fn a_sender_to_a_carrierless_interface_is_named_as_such() {
-        let interfaces = [interface("bridge0", false)];
-        let processes = parse(SAMPLE, &interfaces);
-        let pattern = processes.iter().find(|p| p.pid == 731).unwrap();
-        let sender = pattern
-            .sender
-            .as_ref()
-            .expect("a --dest process is a sender");
+        let sender = sender_in(731, &[interface("bridge0", false)]);
         assert_eq!(sender.destination, "239.20.20.1:6000");
         assert_eq!(sender.interface.as_deref(), Some("bridge0"));
-        assert_eq!(sender.has_carrier, Some(false));
+        assert_eq!(sender.link, LinkState::NoCarrier);
         assert_eq!(
-            sender_note(sender).as_deref(),
+            sender_note(&sender).as_deref(),
             Some("sending to bridge0, which has no carrier")
         );
     }
 
     #[test]
     fn a_sender_with_carrier_gets_no_warning_note() {
-        let interfaces = [interface("bridge0", true)];
-        let processes = parse(SAMPLE, &interfaces);
-        let pattern = processes.iter().find(|p| p.pid == 731).unwrap();
-        let sender = pattern.sender.as_ref().unwrap();
-        assert_eq!(sender.has_carrier, Some(true));
-        assert_eq!(sender_note(sender), None);
+        let sender = sender_in(731, &[interface("bridge0", true)]);
+        assert_eq!(sender.link, LinkState::Carrier);
+        assert_eq!(sender_note(&sender), None);
+    }
+
+    /// **The R-24 test that unplugs nothing.** P-03's acceptance — "a
+    /// sender to a carrier-less interface is named on the page within one
+    /// poll cycle" — passed on synthetic `ps` output and then did nothing
+    /// on a real Mac, because pulling the Thunderbolt adapter does not
+    /// leave `bridge0` carrier-less: it takes the interface out of
+    /// `getifaddrs` altogether. The lookup then found nothing, which read
+    /// as "unknown" and said nothing at all. This feeds the snapshot an
+    /// interface list that simply does not contain the sender's `--iface`,
+    /// which is exactly what that unplug looks like from here.
+    #[test]
+    fn a_sender_whose_interface_has_vanished_from_the_machine_says_so() {
+        let still_here = [interface("en0", true)];
+        let sender = sender_in(731, &still_here);
+        assert_eq!(
+            sender.interface.as_deref(),
+            Some("bridge0"),
+            "the process still names the interface it was started with"
+        );
+        assert_eq!(sender.link, LinkState::Gone);
+        let note = sender_note(&sender).expect("a vanished adapter is worth a sentence");
+        assert!(
+            note.contains("no longer on this machine") && note.contains("unplugged"),
+            "an operator who has just pulled a dongle should read that back: {note}"
+        );
+        assert!(
+            note != "sending to bridge0, which has no carrier",
+            "a gone interface and a carrier-less one are different reports"
+        );
+    }
+
+    /// The other half of the same distinction: a failed `getifaddrs`
+    /// arrives here as an empty list (`unwrap_or_default`), and must not
+    /// be mistaken for "every adapter on this machine has been unplugged".
+    #[test]
+    fn an_unreadable_interface_list_accuses_nobody_of_being_unplugged() {
+        let sender = sender_in(731, &[]);
+        assert_eq!(sender.link, LinkState::Unknown);
+        assert_eq!(sender_note(&sender), None);
+    }
+
+    /// A sender started without `--iface` names no interface, so there is
+    /// nothing to have a link state about.
+    #[test]
+    fn a_sender_that_named_no_interface_has_nothing_to_report_about_one() {
+        let sender = sender_in(800, &[interface("en0", true)]);
+        assert_eq!(sender.destination, "239.20.20.9:6000");
+        assert_eq!(sender.interface, None);
+        assert_eq!(sender.link, LinkState::Unknown);
+        assert_eq!(sender_note(&sender), None);
     }
 
     #[test]
@@ -357,6 +667,66 @@ mod tests {
     fn an_unrelated_process_is_not_mistaken_for_one_of_ours() {
         assert!(!is_lunalux("loginwindow"));
         assert!(!is_lunalux("node")); // not this project's "node" — npm's
+    }
+
+    /// pid 1 is `launchd` on macOS and `init` on Linux. Signalling it is
+    /// never what an operator meant, and there is no undo.
+    #[test]
+    fn the_machine_itself_is_not_something_this_page_can_stop() {
+        let refusal = stop(1).expect_err("pid 1 is not ours to signal");
+        assert!(refusal.contains("launchd"), "{refusal}");
+    }
+
+    /// Stopping the process that is drawing the page would take the page
+    /// with it, and the answer would never arrive.
+    #[test]
+    fn bench_will_not_stop_itself_from_its_own_page() {
+        let refusal =
+            stop(std::process::id()).expect_err("this process is the one serving the button");
+        assert!(refusal.contains("LunaLux Bench itself"), "{refusal}");
+    }
+
+    /// The guard that matters most: this panel must not become a way to
+    /// kill anything on the machine by typing a number into it. A real,
+    /// live, unrelated process is refused **and is still running
+    /// afterwards** — the second half being the part that would catch a
+    /// future refactor that signals first and checks second.
+    #[test]
+    fn a_process_that_is_not_one_of_ours_is_refused_and_left_alone() {
+        let mut bystander = Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .expect("this machine has sleep(1)");
+        let pid = bystander.id();
+
+        let refusal = stop(pid).expect_err("sleep is not a LunaLux process");
+        assert!(
+            refusal.contains("only stops its own"),
+            "the refusal should say why: {refusal}"
+        );
+        assert!(
+            bystander.try_wait().expect("wait").is_none(),
+            "the bystander was signalled anyway"
+        );
+
+        bystander.kill().ok();
+        bystander.wait().ok();
+    }
+
+    /// A pid nothing is using answers the same way a non-LunaLux one does
+    /// — there is no such LunaLux process — rather than pretending to have
+    /// stopped something.
+    #[test]
+    fn a_pid_that_is_not_running_at_all_is_refused_rather_than_reported_stopped() {
+        // `ps` was just read by `stop` itself, so pick a pid that was not
+        // in it: the highest one on the machine plus a margin.
+        let highest = parse(&run_ps().expect("ps runs on this machine"), &[])
+            .iter()
+            .map(|p| p.pid)
+            .max()
+            .unwrap_or(1000);
+        let refusal = stop(highest + 100_000).expect_err("nothing is running under that pid");
+        assert!(refusal.contains("only stops its own"), "{refusal}");
     }
 
     /// The bug this module actually shipped with once, on a real machine:
