@@ -916,6 +916,13 @@ function formatElapsed(seconds) {
 // re-reads every few seconds and losing a half-made choice to a poll tick
 // is the kind of thing that makes an operator stop trusting a tool.
 let CONNECTIONS = null, PATCH_FROM = null, PATCH_TO = null;
+// How many refreshes in a row each choice has been missing from the list.
+// R-29: a port absent from one refresh is not enough to call it gone —
+// that is exactly the shape a node merely slow to answer used to leave
+// behind — so a choice is only dropped after it has been missing across
+// more than one completed refresh in a row.
+let patchFromMissing = 0, patchToMissing = 0;
+const SELECTION_MISSING_LIMIT = 1;
 
 function renderConnections(data) {
   CONNECTIONS = data;
@@ -942,9 +949,11 @@ function renderConnections(data) {
   }
 
   // A node or resource that has gone away takes any choice pointing at it
-  // with it, rather than leaving a button that would fail when pressed.
-  PATCH_FROM = stillThere(PATCH_FROM, 'sources');
-  PATCH_TO = stillThere(PATCH_TO, 'destinations');
+  // with it, rather than leaving a button that would fail when pressed —
+  // but only once a completed refresh has failed to find it more than
+  // once in a row, not on the first miss (R-29).
+  [PATCH_FROM, patchFromMissing] = holdSelection(PATCH_FROM, 'sources', patchFromMissing);
+  [PATCH_TO, patchToMissing] = holdSelection(PATCH_TO, 'destinations', patchToMissing);
 
   drawPorts($('connections-sources'), 'sources');
   drawPorts($('connections-destinations'), 'destinations');
@@ -963,6 +972,18 @@ function stillThere(choice, which) {
     }
   }
   return null;
+}
+
+// A choice that is momentarily missing is held rather than dropped: only
+// once it has failed to turn up in more than `SELECTION_MISSING_LIMIT`
+// completed refreshes in a row is it treated as genuinely gone. That is
+// the operator's in-progress pick, held across exactly the window a
+// briefly slow node used to blink through.
+function holdSelection(choice, which, missing) {
+  if (!choice) return [null, 0];
+  if (stillThere(choice, which)) return [choice, 0];
+  if (missing < SELECTION_MISSING_LIMIT) return [choice, missing + 1];
+  return [null, 0];
 }
 
 function drawPorts(container, which) {
@@ -1072,6 +1093,7 @@ function drawSource(node, source) {
     PATCH_FROM = chosen
       ? null
       : {node: node.key, nodeLabel: node.label, id: source.id, name: source.name};
+    patchFromMissing = 0;
     renderConnections(CONNECTIONS);
   };
   return button;
@@ -1100,6 +1122,7 @@ function drawDestination(node, destination) {
     PATCH_TO = chosen
       ? null
       : {node: node.key, nodeLabel: node.label, id: destination.id, name: destination.name};
+    patchToMissing = 0;
     renderConnections(CONNECTIONS);
   };
   row.appendChild(button);
@@ -1174,6 +1197,8 @@ $('connections-patch').onclick = async () => {
 $('connections-clear').onclick = () => {
   PATCH_FROM = null;
   PATCH_TO = null;
+  patchFromMissing = 0;
+  patchToMissing = 0;
   renderConnections(CONNECTIONS);
 };
 

@@ -776,6 +776,43 @@ fn explain(node: &str, error: &lunalux_nmos::NmosError) -> String {
     format!("{node}: {}", Explained(error))
 }
 
+/// Replaces the entry `fresh` belongs to, matched by key, or adds it if
+/// this is the first time this pass has seen that node.
+///
+/// Never truncates and rebuilds: a list update in place is what keeps a
+/// node discovery still knows about from ever being briefly absent from a
+/// published view (R-29).
+fn upsert(nodes: &mut Vec<NodeView>, fresh: NodeView) {
+    match nodes.iter_mut().find(|node| node.key == fresh.key) {
+        Some(existing) => *existing = fresh,
+        None => nodes.push(fresh),
+    }
+}
+
+/// What to publish for a node that just failed to answer, given what it
+/// answered last time.
+///
+/// Dropping it is the behaviour R-29 exists to remove, and silently
+/// keeping the old devices/sources/destinations with no sign anything is
+/// wrong would let a genuinely gone-quiet node sit there looking healthy
+/// forever. So neither: the previous devices stay, and the note says this
+/// read failed and what is shown is what it last reported.
+fn stale_with_note(previous: NodeView, fresh: NodeView) -> NodeView {
+    let note = match &fresh.note {
+        Some(reason) => format!("{reason} Showing what it last reported."),
+        None => format!(
+            "{} did not answer this time. Showing what it last reported.",
+            previous.label
+        ),
+    };
+    NodeView {
+        note: Some(note),
+        detail: fresh.detail,
+        reachable: false,
+        ..previous
+    }
+}
+
 fn run(shared: &Arc<Shared>, directory: &Arc<NodeDirectory>) {
     // The first pass happens immediately: a page opened while the poll
     // timer is halfway through should not show an empty panel for five
@@ -786,6 +823,18 @@ fn run(shared: &Arc<Shared>, directory: &Arc<NodeDirectory>) {
         }
         shared.wanted.store(false, Ordering::Release);
         let found = directory.directory();
+        // What was published before this pass started, so a node discovery
+        // still lists never has to sit at "not read yet" — it starts this
+        // pass showing what it showed last, and only changes once its own
+        // turn comes. A node discovery has stopped listing is dropped here,
+        // by simply not being carried forward: that is the one way a node
+        // is allowed to leave (R-29).
+        let previous = shared
+            .routing
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .nodes
+            .clone();
         let mut routing = Routing {
             supported: found.supported,
             running: found.running,
@@ -793,15 +842,33 @@ fn run(shared: &Arc<Shared>, directory: &Arc<NodeDirectory>) {
             // The App fills this in on the way out (`App::routing`): the
             // controller has no view of this machine's own settings.
             self_note: None,
-            nodes: Vec::with_capacity(found.nodes.len()),
+            nodes: found
+                .nodes
+                .iter()
+                .filter_map(|summary| previous.iter().find(|node| node.key == summary.name))
+                .cloned()
+                .collect(),
         };
         for summary in &found.nodes {
             let Some(node) = directory.node(&summary.name) else {
                 continue;
             };
-            routing.nodes.push(read_node(&node, summary.is_self));
+            let stale = previous.iter().find(|node| node.key == summary.name);
+            let fresh = read_node(&node, summary.is_self);
+            // A node that failed to answer this time round is worse off
+            // shown empty than shown as it last was: the read that just
+            // failed is not the read that filled in what is on it. Only a
+            // node with nothing remembered yet — its very first read —
+            // falls back to the empty-with-a-note shape `read_node` builds.
+            let fresh = match stale {
+                Some(stale) if !fresh.reachable => stale_with_note(stale.clone(), fresh),
+                _ => fresh,
+            };
+            upsert(&mut routing.nodes, fresh);
             // Published as each node is read, so one unplugged device
-            // cannot hold up the rest of the panel.
+            // cannot hold up the rest of the panel — and, since `nodes`
+            // was seeded above, that publish is never missing a node
+            // discovery still knows about (R-29).
             attribute_sources(&mut routing);
             publish(shared, &routing);
             if shared.stop.load(Ordering::Acquire) {
@@ -999,6 +1066,7 @@ mod tests {
     use super::*;
     use std::io::{Read, Write};
     use std::net::{TcpListener, TcpStream};
+    use std::time::Instant;
 
     use lunalux_nmos::discovery::ApiVersion;
 
@@ -1028,6 +1096,10 @@ mod tests {
         /// LunaLux's own shape until M6-04.
         routable: bool,
         label: String,
+        /// How long to sit on every request before answering — a node
+        /// slow to read, for R-29's regression test. Zero the rest of the
+        /// time.
+        delay: Duration,
     }
 
     const DEVICE: &str = "device-0";
@@ -1118,6 +1190,12 @@ mod tests {
                 .map(|(_, on, group)| (*on, group.clone()))
                 .unwrap_or((false, None))
         }
+
+        /// Makes every answer this node gives take `delay` — the node
+        /// that is slow to read, in R-29's regression test.
+        fn set_delay(&self, delay: Duration) {
+            self.state.lock().unwrap().delay = delay;
+        }
     }
 
     impl Drop for FakeNode {
@@ -1145,6 +1223,10 @@ mod tests {
         port: u16,
         state: &Arc<Mutex<FakeState>>,
     ) -> (u16, &'static str, String) {
+        let delay = state.lock().unwrap().delay;
+        if !delay.is_zero() {
+            std::thread::sleep(delay);
+        }
         let json = "application/json";
         if path.ends_with("/self") {
             let label = state.lock().unwrap().label.clone();
@@ -1894,5 +1976,162 @@ mod tests {
                 .as_deref(),
             Some("Demo on Pattern Mac")
         );
+    }
+
+    /// Blocks until `condition` is true, or panics — never spins forever
+    /// on a worker thread that has hung.
+    fn wait_until(mut condition: impl FnMut() -> bool, timeout: Duration) {
+        let deadline = Instant::now() + timeout;
+        while !condition() {
+            assert!(Instant::now() < deadline, "timed out waiting");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// R-29's headline regression: a node slow to read must never make the
+    /// published view drop below what discovery still lists. Before the
+    /// fix, the worker rebuilt into an empty `Vec` and pushed as each node
+    /// was read, so the slow node's entry — and only its entry — was
+    /// missing from every publish made while its read was in flight. This
+    /// samples hard through that exact window and must find both nodes in
+    /// every single sample.
+    #[test]
+    fn a_slow_node_never_makes_the_published_list_shrink() {
+        let a = FakeNode::start(
+            "Pattern Mac",
+            FakeState {
+                routable: true,
+                ..Default::default()
+            },
+        );
+        let b = FakeNode::start(
+            "Converter",
+            FakeState {
+                routable: true,
+                ..Default::default()
+            },
+        );
+        let directory = Arc::new(NodeDirectory::for_test(vec![
+            (a.discovered("a"), false),
+            (b.discovered("b"), false),
+        ]));
+        let connections = Connections::start(Arc::clone(&directory));
+
+        // The very first pass legitimately climbs from nothing — wait it
+        // out before the part of the test that must not see a dip.
+        wait_until(
+            || connections.routing().nodes.len() == 2,
+            Duration::from_secs(5),
+        );
+
+        // Now make the second node slow, and force a fresh pass to read it
+        // that way.
+        b.set_delay(Duration::from_millis(150));
+        connections.refresh_now();
+
+        let deadline = Instant::now() + Duration::from_millis(900);
+        let mut samples = 0;
+        while Instant::now() < deadline {
+            let routing = connections.routing();
+            let keys: Vec<&str> = routing.nodes.iter().map(|n| n.key.as_str()).collect();
+            assert!(
+                keys.contains(&"a") && keys.contains(&"b"),
+                "a node discovery still lists must never be missing from a published view, but \
+                 got {keys:?}"
+            );
+            samples += 1;
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            samples > 10,
+            "the sampling window must run long enough to actually catch the old bug"
+        );
+    }
+
+    /// The other half: a node discovery has genuinely stopped listing
+    /// *does* leave the published view — the one way R-29 says a node may
+    /// go, as opposed to a read that is merely slow or that failed once.
+    #[test]
+    fn a_node_discovery_drops_leaves_the_published_view() {
+        let a = FakeNode::start(
+            "Pattern Mac",
+            FakeState {
+                routable: true,
+                ..Default::default()
+            },
+        );
+        let b = FakeNode::start(
+            "Converter",
+            FakeState {
+                routable: true,
+                ..Default::default()
+            },
+        );
+        let directory = Arc::new(NodeDirectory::for_test(vec![
+            (a.discovered("a"), false),
+            (b.discovered("b"), false),
+        ]));
+        let connections = Connections::start(Arc::clone(&directory));
+        wait_until(
+            || connections.routing().nodes.len() == 2,
+            Duration::from_secs(5),
+        );
+
+        directory.set_nodes_for_test(vec![(a.discovered("a"), false)]);
+        connections.refresh_now();
+
+        wait_until(
+            || connections.routing().nodes.len() == 1,
+            Duration::from_secs(5),
+        );
+        let routing = connections.routing();
+        assert_eq!(routing.nodes.len(), 1);
+        assert_eq!(routing.nodes[0].key, "a");
+    }
+
+    /// A node whose read fails outright — as opposed to one merely slow —
+    /// is shown with what it last reported and a note saying the read
+    /// failed, rather than either dropped or silently left looking
+    /// healthy on stale data.
+    #[test]
+    fn a_failed_read_keeps_the_stale_view_with_a_note() {
+        let stale = NodeView {
+            key: "b".into(),
+            label: "Converter".into(),
+            endpoint: "b:8090".into(),
+            is_self: false,
+            reachable: true,
+            can_be_routed: true,
+            note: None,
+            detail: None,
+            devices: vec![DeviceView {
+                id: "d".into(),
+                name: "Device".into(),
+                sources: Vec::new(),
+                destinations: Vec::new(),
+            }],
+        };
+        let fresh = NodeView {
+            key: "b".into(),
+            label: "b".into(),
+            endpoint: "b:8090".into(),
+            is_self: false,
+            reachable: false,
+            can_be_routed: false,
+            note: Some("Converter is not answering.".into()),
+            detail: Some("connection refused".into()),
+            devices: Vec::new(),
+        };
+
+        let merged = stale_with_note(stale.clone(), fresh);
+
+        assert_eq!(
+            merged.devices, stale.devices,
+            "what it last reported is kept, not wiped to empty"
+        );
+        assert!(!merged.reachable);
+        let note = merged.note.expect("a failed read says so");
+        assert!(note.contains("not answering"), "{note}");
+        assert!(note.contains("last reported"), "{note}");
     }
 }
