@@ -103,6 +103,8 @@ mod duty;
 #[cfg(unix)]
 mod iface;
 #[cfg(unix)]
+mod rejoin;
+#[cfg(unix)]
 mod rx;
 #[cfg(unix)]
 mod sys;
@@ -118,6 +120,8 @@ pub use pool::{BufferPool, PoolBuf};
 pub use duty::RxLoopSnapshot;
 #[cfg(unix)]
 pub use iface::{find_interface, list_interfaces, Interface, InterfaceFlags, InterfaceSelector};
+#[cfg(unix)]
+pub use rejoin::{RxLink, RxLinkSnapshot, RxLinkState};
 #[cfg(unix)]
 pub use rx::{
     spawn_rx, spawn_rx_flows, spawn_rx_with, ReceivePath, ReceivePathPreference, RxConfig, RxFlow,

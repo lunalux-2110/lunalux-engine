@@ -49,6 +49,7 @@ use crate::error::NetError;
 use crate::iface::{InterfaceSelector, ResolvedInterface};
 use crate::packet::{FlowId, RxPacket};
 use crate::pool::{BufferPool, PoolBuf};
+use crate::rejoin::{rejoin_group, InterfaceSource, LinkTarget, LinkWatch, Membership, RxLink};
 use crate::spsc;
 use crate::sys::ThreadReservation;
 
@@ -618,6 +619,29 @@ impl RxSocket {
     }
 }
 
+/// The distinct named interfaces a socket set depends on, as they were at
+/// bind time.
+///
+/// [`InterfaceSelector::Default`] names none, so a socket on it is not
+/// watched: there is no interface whose departure or return could be
+/// noticed, and the kernel picked whatever it picked.
+fn link_targets(sockets: &[RxSocket]) -> Vec<LinkTarget> {
+    let mut targets: Vec<LinkTarget> = Vec::new();
+    for socket in sockets {
+        if socket.interface.name.is_empty()
+            || targets.iter().any(|t| t.interface == socket.interface.name)
+        {
+            continue;
+        }
+        targets.push(LinkTarget {
+            interface: socket.interface.name.clone(),
+            index: socket.interface.index,
+            address: socket.interface.addr,
+        });
+    }
+    targets
+}
+
 /// Ask for `requested` bytes of receive buffer; halve until the kernel
 /// stops refusing. Returns the size `getsockopt` reports afterwards.
 fn set_recv_buffer_best_effort(socket: &Socket, requested: usize) -> io::Result<usize> {
@@ -953,6 +977,9 @@ pub struct RxReceiver {
     loop_stats: Arc<RxLoopStats>,
     path: ReceivePath,
     path_note: Option<String>,
+    /// One entry per socket, in the order they were given: the interface
+    /// watch for that flow, or `None` if it named no interface.
+    links: Vec<Option<RxLink>>,
 }
 
 impl RxReceiver {
@@ -989,6 +1016,17 @@ impl RxReceiver {
     /// Whether the RX thread is still running.
     pub fn is_running(&self) -> bool {
         !self.queue.is_disconnected()
+    }
+
+    /// What has happened to the interface one flow arrives on: whether
+    /// it is still there, and whether it has gone away and been rejoined
+    /// (V-03).
+    ///
+    /// `None` for a flow this thread does not serve, and for one whose
+    /// socket named no interface — there is then nothing whose return
+    /// could be noticed.
+    pub fn link(&self, flow: FlowId) -> Option<RxLink> {
+        self.links.get(flow.0 as usize).cloned().flatten()
     }
 
     /// Which backend the RX thread is actually taking packets off the
@@ -1087,6 +1125,7 @@ pub struct RxFlow {
     queue: spsc::Consumer<RxPacket>,
     stats: Arc<RxStats>,
     shared: Arc<RxStats>,
+    link: Option<RxLink>,
 }
 
 impl RxFlow {
@@ -1106,6 +1145,12 @@ impl RxFlow {
     /// Packets of this flow waiting in its queue right now.
     pub fn queued(&self) -> usize {
         self.queue.len()
+    }
+
+    /// What has happened to the interface this flow arrives on. See
+    /// [`RxReceiver::link`].
+    pub fn link(&self) -> Option<RxLink> {
+        self.link.clone()
     }
 
     /// Whether the RX thread is still running.
@@ -1145,6 +1190,8 @@ pub struct RxThread {
     loop_stats: Arc<RxLoopStats>,
     path: ReceivePath,
     path_note: Option<String>,
+    /// One entry per flow: see [`RxReceiver::links`].
+    links: Vec<Option<RxLink>>,
 }
 
 impl RxThread {
@@ -1156,6 +1203,12 @@ impl RxThread {
     /// Whether the thread is still running.
     pub fn is_running(&self) -> bool {
         self.thread.is_some()
+    }
+
+    /// What has happened to the interface one flow arrives on. See
+    /// [`RxReceiver::link`], which this mirrors exactly.
+    pub fn link(&self, flow: FlowId) -> Option<RxLink> {
+        self.links.get(flow.0 as usize).cloned().flatten()
     }
 
     /// Which backend this thread is taking packets off the network with.
@@ -1291,7 +1344,28 @@ pub fn spawn_rx_with(
     timebase: Arc<dyn TimeBase>,
     config: &RxConfig,
 ) -> Result<RxReceiver, NetError> {
+    spawn_rx_inner(sockets, pool, timebase, config, InterfaceSource::Machine)
+}
+
+/// [`spawn_rx_with`] with the interface list under the caller's control,
+/// so a test can take an interface out of the picture the code sees and
+/// put it back (V-03) without anybody touching a cable.
+fn spawn_rx_inner(
+    sockets: Vec<RxSocket>,
+    pool: BufferPool,
+    timebase: Arc<dyn TimeBase>,
+    config: &RxConfig,
+    interfaces: InterfaceSource,
+) -> Result<RxReceiver, NetError> {
     validate_socket_set(&sockets, config)?;
+
+    // Built before the backend takes the sockets, because it is the
+    // sockets that say which interfaces this thread depends on.
+    let watch = LinkWatch::new(&link_targets(&sockets), interfaces, Instant::now());
+    let links: Vec<Option<RxLink>> = sockets
+        .iter()
+        .map(|socket| watch.link_for(&socket.interface.name))
+        .collect();
 
     let (backend, path, path_note) = select_backend(sockets, &pool, config)?;
 
@@ -1299,7 +1373,7 @@ pub fn spawn_rx_with(
     let stats = Arc::new(RxStats::default());
     let sink = Sink::shared_lane(producer, Arc::clone(&stats));
 
-    let started = start_rx_thread(backend, pool, timebase, sink, config)?;
+    let started = start_rx_thread(backend, pool, timebase, sink, config, watch)?;
 
     Ok(RxReceiver {
         queue: consumer,
@@ -1310,6 +1384,7 @@ pub fn spawn_rx_with(
         loop_stats: Arc::clone(&started.loop_stats),
         path,
         path_note,
+        links,
     })
 }
 
@@ -1354,14 +1429,32 @@ pub fn spawn_rx_flows(
     timebase: Arc<dyn TimeBase>,
     config: &RxConfig,
 ) -> Result<(RxThread, Vec<RxFlow>), NetError> {
+    spawn_rx_flows_inner(sockets, pool, timebase, config, InterfaceSource::Machine)
+}
+
+/// [`spawn_rx_flows`] with the interface list under the caller's control.
+/// See [`spawn_rx_inner`].
+fn spawn_rx_flows_inner(
+    sockets: Vec<RxSocket>,
+    pool: BufferPool,
+    timebase: Arc<dyn TimeBase>,
+    config: &RxConfig,
+    interfaces: InterfaceSource,
+) -> Result<(RxThread, Vec<RxFlow>), NetError> {
     let flow_count = validate_socket_set(&sockets, config)?;
+
+    let watch = LinkWatch::new(&link_targets(&sockets), interfaces, Instant::now());
+    let links: Vec<Option<RxLink>> = sockets
+        .iter()
+        .map(|socket| watch.link_for(&socket.interface.name))
+        .collect();
 
     let (backend, path, path_note) = select_backend(sockets, &pool, config)?;
 
     let mut lanes = Vec::with_capacity(flow_count);
     let mut flows = Vec::with_capacity(flow_count);
     let shared = Arc::new(RxStats::default());
-    for index in 0..flow_count {
+    for (index, link) in links.iter().enumerate().take(flow_count) {
         let (producer, consumer) = spsc::channel::<RxPacket>(config.queue_capacity);
         let stats = Arc::new(RxStats::default());
         lanes.push(Lane {
@@ -1373,12 +1466,13 @@ pub fn spawn_rx_flows(
             queue: consumer,
             stats,
             shared: Arc::clone(&shared),
+            link: link.clone(),
         });
     }
     let lane_stats: Vec<Arc<RxStats>> = lanes.iter().map(|l| Arc::clone(&l.stats)).collect();
     let sink = Sink::per_flow(lanes, Arc::clone(&shared));
 
-    let started = start_rx_thread(backend, pool, timebase, sink, config)?;
+    let started = start_rx_thread(backend, pool, timebase, sink, config, watch)?;
 
     Ok((
         RxThread {
@@ -1390,6 +1484,7 @@ pub fn spawn_rx_flows(
             loop_stats: Arc::clone(&started.loop_stats),
             path,
             path_note,
+            links,
         },
         flows,
     ))
@@ -1434,6 +1529,7 @@ fn start_rx_thread(
     timebase: Arc<dyn TimeBase>,
     sink: Sink,
     config: &RxConfig,
+    watch: LinkWatch,
 ) -> Result<StartedThread, NetError> {
     let waker = Arc::new(Waker::new()?);
     let thread_waker = Arc::clone(&waker);
@@ -1469,6 +1565,7 @@ fn start_rx_thread(
                     sink,
                     thread_waker,
                     &thread_loop_stats,
+                    watch,
                 ),
                 #[cfg(target_os = "macos")]
                 Backend::Bpf(taps) => bpf_rx_loop(
@@ -1479,6 +1576,7 @@ fn start_rx_thread(
                     thread_waker,
                     verify_udp_checksum,
                     &thread_loop_stats,
+                    watch,
                 ),
             }
         })
@@ -1630,6 +1728,7 @@ fn try_open_bpf(
 
 /// The RX thread body. Everything it allocates, it allocates here, before
 /// the loop.
+#[allow(clippy::too_many_arguments)]
 fn rx_loop(
     sockets: Vec<RxSocket>,
     pool: BufferPool,
@@ -1637,6 +1736,7 @@ fn rx_loop(
     sink: Sink,
     waker: Arc<Waker>,
     loop_stats: &RxLoopStats,
+    mut watch: LinkWatch,
 ) {
     let mut poller = Poller::new(sockets.iter().map(|s| s.socket.as_raw_fd()), &waker);
 
@@ -1667,16 +1767,28 @@ fn rx_loop(
         match outcome {
             PollOutcome::Ready => {}
             PollOutcome::Idle => {
+                // A round that found nothing is the only kind that looks
+                // at the interface list, and `check` does nothing even
+                // then until the flows have been silent for a second
+                // (V-03, `crate::rejoin`) — so a stream that is
+                // delivering never reaches that code at all.
+                recover_sockets(&mut watch, &sockets, ready);
                 mark = ready;
                 continue;
             }
             PollOutcome::Stop => break,
         }
 
+        let mut had_input = false;
         for (index, socket) in sockets.iter().enumerate() {
             if !poller.is_ready(index) {
                 continue;
             }
+            // `POLLIN` specifically, not "ready": a socket that reported
+            // only `POLLERR` has no datagram on it, and treating that as
+            // traffic would keep the interface watch permanently reset —
+            // which is the one state in which it must not be.
+            had_input |= poller.has_input(index);
             drain_socket(
                 &socket.socket,
                 FlowId(index as u16),
@@ -1694,6 +1806,12 @@ fn rx_loop(
         mark = Instant::now();
         loop_stats.record_pass(mark.duration_since(ready));
 
+        if had_input {
+            watch.saw_traffic();
+        } else {
+            recover_sockets(&mut watch, &sockets, mark);
+        }
+
         rounds = rounds.wrapping_add(1);
         if rounds.is_multiple_of(CPU_SAMPLE_EVERY) {
             loop_stats.sample_cpu();
@@ -1703,6 +1821,44 @@ fn rx_loop(
     // samples must not lose the tail of its own CPU figure, exactly as
     // with the kernel drop counter below.
     loop_stats.sample_cpu();
+}
+
+/// Join the groups again on any watched interface that has come back
+/// (V-03).
+///
+/// Called only from an idle round of the socket receive loop. The socket
+/// itself needs nothing done to it: it is bound to the *group*, not to an
+/// interface address, so it survives the interface leaving and is ready
+/// to deliver the moment the membership is back.
+fn recover_sockets(watch: &mut LinkWatch, sockets: &[RxSocket], now: Instant) {
+    for returned in watch.check(now) {
+        let mut touched = false;
+        let mut restored_any = false;
+        let mut failed = false;
+        for socket in sockets {
+            let Some(group) = socket.group() else {
+                continue;
+            };
+            if socket.interface.name != returned.interface {
+                continue;
+            }
+            match rejoin_group(&socket.socket, group, &socket.sources, returned.address) {
+                Ok(restored) => {
+                    touched = true;
+                    restored_any |= restored;
+                }
+                Err(_) => {
+                    failed = true;
+                    break;
+                }
+            }
+        }
+        if failed {
+            watch.failed(&returned);
+        } else {
+            watch.recovered(&returned, touched.then_some(!restored_any));
+        }
+    }
 }
 
 /// The `poll` skeleton both backends sit on: N sources plus the wake
@@ -1781,6 +1937,37 @@ impl Poller {
 
     fn is_ready(&self, index: usize) -> bool {
         self.fds[index].revents & (libc::POLLIN | libc::POLLERR | libc::POLLHUP) != 0
+    }
+
+    /// Whether this source has data waiting, as opposed to merely having
+    /// something to report. The receive loop drains on
+    /// [`Poller::is_ready`] and decides whether the flow is *alive* on
+    /// this, which are different questions.
+    fn has_input(&self, index: usize) -> bool {
+        self.fds[index].revents & libc::POLLIN != 0
+    }
+
+    /// Stop polling one source, keeping every other index where it is.
+    ///
+    /// `poll` ignores a negative descriptor, which is exactly what a
+    /// detached BPF tap needs: it answers every read with `ENXIO` and
+    /// would otherwise report itself ready forever, spinning this loop at
+    /// 100% CPU for as long as the cable is out.
+    #[cfg(target_os = "macos")]
+    fn disable(&mut self, index: usize) {
+        if let Some(slot) = self.fds.get_mut(index) {
+            slot.fd = -1;
+            slot.revents = 0;
+        }
+    }
+
+    /// Put a source back, with whatever descriptor it has now.
+    #[cfg(target_os = "macos")]
+    fn rearm(&mut self, index: usize, fd: RawFd) {
+        if let Some(slot) = self.fds.get_mut(index) {
+            slot.fd = fd;
+            slot.revents = 0;
+        }
     }
 }
 
@@ -1942,7 +2129,11 @@ struct BpfBackend {
     /// and the NIC's multicast filter (ADR 0012 clause 2). Bound to an
     /// ephemeral port rather than the flow's, so no datagram is ever
     /// delivered to them and no socket buffer overruns behind our back.
-    _memberships: Vec<UdpSocket>,
+    ///
+    /// Each one carries the group and interface it was joined on, because
+    /// when that interface comes back these are the sockets the join has
+    /// to be made on again (V-03).
+    memberships: Vec<Membership>,
     /// Unicast sockets, kept bound exactly as they were — filled in by
     /// [`Backend::retain_sockets`], which explains why. Never read: held
     /// open for the whole life of the thread purely so the kernel keeps
@@ -2069,7 +2260,7 @@ impl BpfBackend {
         Ok(Self {
             taps,
             routes,
-            _memberships: memberships,
+            memberships,
             unicast: Vec::new(),
             note: format!("BPF receive path: {note}"),
             read_timeout,
@@ -2096,7 +2287,7 @@ impl BpfBackend {
 /// bypassed socket would sit there overflowing at 3 Gb/s, and every
 /// `netstat` reading taken during a bench run would be unreadable.
 #[cfg(target_os = "macos")]
-fn open_membership_sockets(sockets: &[RxSocket]) -> io::Result<Vec<UdpSocket>> {
+fn open_membership_sockets(sockets: &[RxSocket]) -> io::Result<Vec<Membership>> {
     let mut memberships = Vec::new();
     for socket in sockets {
         let Some(group) = socket.group() else {
@@ -2112,7 +2303,12 @@ fn open_membership_sockets(sockets: &[RxSocket]) -> io::Result<Vec<UdpSocket>> {
                 membership.join_ssm_v4(source, &group, &socket.interface.addr)?;
             }
         }
-        memberships.push(UdpSocket::from(membership));
+        memberships.push(Membership {
+            socket: UdpSocket::from(membership),
+            interface: socket.interface.name.clone(),
+            group,
+            sources: socket.sources().to_vec(),
+        });
     }
     Ok(memberships)
 }
@@ -2172,15 +2368,19 @@ fn bpf_rx_loop(
     waker: Arc<Waker>,
     verify_udp_checksum: bool,
     loop_stats: &RxLoopStats,
+    mut watch: LinkWatch,
 ) {
-    // `memberships` and `unicast` are never touched again: they are held
-    // to the end of this function because closing either would change what
-    // the kernel delivers. Destructured with real bindings, not `_`, which
-    // would drop them here and take the IGMP membership with them.
+    // `unicast` is never touched again: it is held to the end of this
+    // function because closing it would make this host answer the sender
+    // with ICMP port-unreachable. `memberships` is held for the same
+    // reason — dropping one takes its IGMP membership with it — and is
+    // now also read, because a returned interface needs the joins made on
+    // it again (V-03). Destructured with real bindings, not `_`, which
+    // would drop them here.
     let BpfBackend {
         mut taps,
         routes,
-        _memberships,
+        memberships,
         unicast: _held_unicast,
         note: _,
         read_timeout,
@@ -2188,6 +2388,12 @@ fn bpf_rx_loop(
     } = backend;
 
     let mut poller = Poller::new(taps.iter().map(|tap| tap.as_raw_fd()), &waker);
+    // Which watched interface each tap is bound to, resolved once: the
+    // loop needs it on every detached read and every recovery.
+    let tap_entries: Vec<Option<usize>> = taps
+        .iter()
+        .map(|tap| watch.entry_for(tap.interface()))
+        .collect();
     let mut rounds: u32 = 0;
 
     // Immediate mode wakes the poll on every frame, so a caller who asked
@@ -2233,10 +2439,16 @@ fn bpf_rx_loop(
 
         let mut drained = false;
         for (index, tap) in taps.iter_mut().enumerate() {
+            // A tap whose interface is away answers every read with
+            // `ENXIO`. Skipping it is what keeps an unplugged adapter from
+            // costing a syscall per round for as long as the cable is out.
+            if tap_entries[index].is_some_and(|entry| watch.is_gone(entry)) {
+                continue;
+            }
             if !timed_out && !poller.is_ready(index) {
                 continue;
             }
-            drained |= drain_tap(
+            match drain_tap(
                 tap,
                 index,
                 &routes,
@@ -2245,6 +2457,30 @@ fn bpf_rx_loop(
                 &sink,
                 verify_udp_checksum,
                 loop_stats,
+            ) {
+                TapPass::Frames => drained = true,
+                TapPass::Quiet => {}
+                TapPass::Detached => {
+                    if let Some(entry) = tap_entries[index] {
+                        watch.mark_gone(entry);
+                    }
+                    poller.disable(index);
+                }
+            }
+        }
+        if drained {
+            watch.saw_traffic();
+        } else {
+            // Same rule as the socket loop: the interface list is only
+            // ever looked at on a round that produced nothing, and only
+            // after a second of silence.
+            recover_taps(
+                &mut watch,
+                &mut taps,
+                &mut poller,
+                &tap_entries,
+                &memberships,
+                Instant::now(),
             );
         }
         idle_rounds = if drained {
@@ -2295,7 +2531,7 @@ fn drain_tap(
     sink: &Sink,
     verify_udp_checksum: bool,
     loop_stats: &RxLoopStats,
-) -> bool {
+) -> TapPass {
     let link = tap.link();
     let mut saw_frames = false;
     for _ in 0..BPF_READS_PER_POLL {
@@ -2311,6 +2547,14 @@ fn drain_tap(
                 // tap, not to any one flow on it.
                 loop_stats.record_read(0);
                 note_recv_error(&e, sink.shared());
+                // `ENXIO` is not an error to count and carry on from: it
+                // is Darwin saying this descriptor's interface has
+                // detached, and it will say it for the rest of the
+                // process's life. It is the fastest, most direct notice
+                // of a cable coming out that this receive path gets.
+                if e.raw_os_error() == Some(libc::ENXIO) {
+                    return TapPass::Detached;
+                }
                 break;
             }
         }
@@ -2356,7 +2600,88 @@ fn drain_tap(
         }
         loop_stats.record_read(placed);
     }
-    saw_frames
+    if saw_frames {
+        TapPass::Frames
+    } else {
+        TapPass::Quiet
+    }
+}
+
+/// What one pass over a BPF tap did.
+#[cfg(target_os = "macos")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TapPass {
+    /// Nothing was waiting — the ordinary answer for a quiet tap.
+    Quiet,
+    /// Frames were read and placed.
+    Frames,
+    /// The tap's interface has gone: `read` answered `ENXIO`.
+    Detached,
+}
+
+/// Re-attach to any watched interface that has come back: open its taps
+/// again, then join its groups again (V-03).
+///
+/// Order matters. The tap is what delivers the packets and the membership
+/// is what makes the switch and the NIC hand them over, so a recovery that
+/// did only one of the two would look like it had worked and receive
+/// nothing. A failure in either half leaves the interface
+/// [`RxLinkState::Gone`](crate::RxLinkState::Gone) and is retried on the
+/// next check, which is the right shape for an adapter whose address
+/// arrives a moment after the link does.
+#[cfg(target_os = "macos")]
+fn recover_taps(
+    watch: &mut LinkWatch,
+    taps: &mut [crate::bpf::BpfTap],
+    poller: &mut Poller,
+    tap_entries: &[Option<usize>],
+    memberships: &[Membership],
+    now: Instant,
+) {
+    for returned in watch.check(now) {
+        let mut failed = false;
+        for (index, tap) in taps.iter_mut().enumerate() {
+            if tap_entries[index] != Some(returned.entry) {
+                continue;
+            }
+            match tap.reopen() {
+                Ok(()) => poller.rearm(index, tap.as_raw_fd()),
+                Err(_) => {
+                    failed = true;
+                    break;
+                }
+            }
+        }
+        let mut touched = false;
+        let mut restored_any = false;
+        if !failed {
+            for membership in memberships {
+                if membership.interface != returned.interface {
+                    continue;
+                }
+                match rejoin_group(
+                    &membership.socket,
+                    membership.group,
+                    &membership.sources,
+                    returned.address,
+                ) {
+                    Ok(restored) => {
+                        touched = true;
+                        restored_any |= restored;
+                    }
+                    Err(_) => {
+                        failed = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if failed {
+            watch.failed(&returned);
+        } else {
+            watch.recovered(&returned, touched.then_some(!restored_any));
+        }
+    }
 }
 
 /// How long ago the kernel captured a frame stamped `tstamp_us`.
@@ -2484,6 +2809,128 @@ fn place_frame(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::iface::{list_interfaces, Interface};
+    use crate::rejoin::RxLinkState;
+
+    /// Wait for `condition`, or give up and let the caller say what was
+    /// not true. The waits here are seconds, not milliseconds: the watch
+    /// deliberately does nothing until a flow has been silent for
+    /// [`crate::rejoin::QUIET_BEFORE_WATCHING`].
+    fn within(limit: Duration, mut condition: impl FnMut() -> bool) -> bool {
+        let deadline = Instant::now() + limit;
+        while Instant::now() < deadline {
+            if condition() {
+                return true;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        condition()
+    }
+
+    /// V-03's test that needs no cable: a session comes up on an
+    /// interface, the interface is taken out of the picture the code sees,
+    /// it is put back, and the session joins its group again on it.
+    ///
+    /// The socket path is forced so this needs no capture permission and
+    /// runs the same way on CI. What it cannot do is take the *kernel's*
+    /// membership away — nothing was really unplugged — so the rejoin
+    /// finds the group still joined and says so, which is the honest
+    /// answer and is asserted as such. That the two verdicts are told
+    /// apart at all is proved by
+    /// `rejoin::tests::a_rejoin_says_whether_the_kernel_had_kept_the_membership`.
+    #[test]
+    fn a_session_whose_interface_returns_joins_its_group_again() {
+        let Some(loopback) = list_interfaces()
+            .expect("enumerate interfaces")
+            .into_iter()
+            .find(|i| i.flags.is_loopback && i.flags.supports_multicast && !i.ipv4.is_empty())
+        else {
+            eprintln!("SKIP: this host's loopback interface does not carry multicast");
+            return;
+        };
+
+        let group = Ipv4Addr::new(239, 100, 4, 4);
+        let socket = RxSocket::bind(
+            &RxSocketConfig::multicast(group, 0)
+                .with_interface(InterfaceSelector::Name(loopback.name.clone()))
+                .with_recv_buffer_bytes(MIN_RECV_BUFFER_BYTES),
+        )
+        .expect("bind and join on the loopback interface");
+
+        let script = Arc::new(std::sync::Mutex::new(vec![loopback.clone()]));
+        let timebase: Arc<dyn TimeBase> = Arc::new(lunalux_timebase::SystemTimeBase::new());
+        let rx = spawn_rx_inner(
+            vec![socket],
+            BufferPool::new(8, 1500).expect("pool"),
+            timebase,
+            &RxConfig::new(8).with_path(ReceivePathPreference::Socket),
+            crate::rejoin::InterfaceSource::Scripted(Arc::clone(&script)),
+        )
+        .expect("spawn the receive thread");
+
+        let link = rx.link(FlowId(0)).expect("a named interface is watched");
+        assert_eq!(link.interface(), loopback.name);
+        assert_eq!(link.snapshot().state, RxLinkState::Present);
+
+        // Unplugged: gone from the list the code enumerates.
+        script.lock().expect("script").clear();
+        assert!(
+            within(Duration::from_secs(8), || link.snapshot().state
+                == RxLinkState::Gone),
+            "the session never noticed the interface leave: {:?}",
+            link.snapshot()
+        );
+        assert_eq!(link.snapshot().departures, 1);
+        assert_eq!(link.snapshot().address, None);
+
+        // Replugged: back, with the new kernel index a returning adapter
+        // gets rather than the one it left with.
+        script.lock().expect("script").push(Interface {
+            index: loopback.index + 1_000,
+            ..loopback.clone()
+        });
+        assert!(
+            within(Duration::from_secs(8), || link.snapshot().state
+                == RxLinkState::Rejoined),
+            "the session never rejoined: {:?}",
+            link.snapshot()
+        );
+
+        let after = link.snapshot();
+        assert_eq!(after.rejoins, 1, "one rejoin, for one cable event");
+        assert_eq!(after.failures, 0);
+        assert_eq!(after.address, loopback.primary_ipv4());
+        assert_eq!(
+            after.membership_survived,
+            Some(true),
+            "nothing was really unplugged, so the kernel still held the membership"
+        );
+        assert!(after.note().is_some_and(|n| n.contains("came back")));
+    }
+
+    /// A flow that named no interface has nothing to watch — the kernel
+    /// chose, and there is no departure or return this could notice.
+    #[test]
+    fn a_flow_on_the_default_interface_is_not_watched() {
+        let socket = RxSocket::bind(&RxSocketConfig::unicast(SocketAddrV4::new(
+            Ipv4Addr::LOCALHOST,
+            0,
+        )))
+        .expect("bind");
+        let timebase: Arc<dyn TimeBase> = Arc::new(lunalux_timebase::SystemTimeBase::new());
+        let rx = spawn_rx(
+            vec![socket],
+            BufferPool::new(8, 1500).expect("pool"),
+            timebase,
+            8,
+        )
+        .expect("spawn");
+        assert!(rx.link(FlowId(0)).is_none());
+        assert!(
+            rx.link(FlowId(7)).is_none(),
+            "and no flow it does not serve"
+        );
+    }
 
     #[test]
     fn multicast_config_defaults_match_the_platform() {

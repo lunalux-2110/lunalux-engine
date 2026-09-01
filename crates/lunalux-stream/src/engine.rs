@@ -13,8 +13,8 @@ use std::sync::Arc;
 
 use lunalux_net::{
     list_interfaces, spawn_rx, spawn_rx_flows, BufferPool, FlowId, InterfaceSelector, ReceivePath,
-    RxConfig, RxLoopSnapshot, RxSocket, RxSocketConfig, RxThread, SendPath, ThreadReservation,
-    TxPacerSnapshot,
+    RxConfig, RxLink, RxLinkSnapshot, RxLoopSnapshot, RxSocket, RxSocketConfig, RxThread, SendPath,
+    ThreadReservation, TxPacerSnapshot,
 };
 use lunalux_sdp::StreamDescription;
 use lunalux_timebase::{MediaTime, TimeBase};
@@ -46,6 +46,10 @@ pub struct Receiver {
     receive_path: Option<ReceivePath>,
     receive_path_note: Option<String>,
     thread_policy: Option<ThreadReservation>,
+    /// The interface watch for this session's flow, captured while the
+    /// packet source was still in the engine's hands — the same moment,
+    /// and for the same reason, as `receive_path`.
+    link: Option<RxLink>,
 }
 
 impl Receiver {
@@ -109,6 +113,18 @@ impl Receiver {
     /// record it cannot be interpreted.
     pub fn thread_policy(&self) -> Option<ThreadReservation> {
         self.thread_policy
+    }
+
+    /// What has happened to the interface this session's stream arrives
+    /// on: whether it is still there, and whether it went away and has
+    /// been rejoined (V-03).
+    ///
+    /// `None` for a session that named no interface, and for one fed by a
+    /// replayed capture — neither has an interface whose return could be
+    /// noticed. Cheap enough to call on every redraw: it reads a handful
+    /// of relaxed atomics.
+    pub fn link(&self) -> Option<RxLinkSnapshot> {
+        self.link.as_ref().map(RxLink::snapshot)
     }
 
     /// Drop the handle but keep the frame queue.
@@ -374,14 +390,17 @@ impl Engine {
         )?;
 
         // Captured before the source is moved into the session: this is
-        // the only moment the engine can see which backend was selected.
+        // the only moment the engine can see which backend was selected,
+        // and the only one at which the interface watch is reachable.
         let receive_path = Some(source.receive_path());
         let receive_path_note = source.receive_path_note().map(str::to_string);
+        let link = source.link(FlowId(0));
 
         // One socket in the set, so this session's packets are flow 0.
         let mut receiver = self.add_receiver_with_source(config, source, FlowId(0))?;
         receiver.receive_path = receive_path;
         receiver.receive_path_note = receive_path_note;
+        receiver.link = link;
         Ok(receiver)
     }
 
@@ -472,9 +491,11 @@ impl Engine {
         let mut receivers = Vec::with_capacity(configs.len());
         for (config, flow) in configs.into_iter().zip(flows) {
             let id = flow.flow();
+            let link = flow.link();
             let mut receiver = self.add_receiver_with_source(config, flow, id)?;
             receiver.receive_path = receive_path;
             receiver.receive_path_note = receive_path_note.clone();
+            receiver.link = link;
             receivers.push(receiver);
         }
         Ok(receivers)
@@ -509,6 +530,7 @@ impl Engine {
             receive_path: None,
             receive_path_note: None,
             thread_policy,
+            link: None,
         })
     }
 

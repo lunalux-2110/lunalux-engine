@@ -426,7 +426,12 @@ fn mac_of(_addr: *const libc::sockaddr) -> Option<[u8; 6]> {
 }
 
 /// `if_nametoindex`, or 0 if the interface vanished between calls.
-fn if_nametoindex(name: &str) -> u32 {
+/// The kernel index of an interface, or 0 if this machine has no such
+/// interface.
+///
+/// Allocation-free and one syscall, which is what makes it the check the
+/// idle receive loop can afford once a second (see `crate::rejoin`).
+pub(crate) fn if_nametoindex(name: &str) -> u32 {
     let Some(cname) = c_ifname(name) else {
         return 0;
     };
