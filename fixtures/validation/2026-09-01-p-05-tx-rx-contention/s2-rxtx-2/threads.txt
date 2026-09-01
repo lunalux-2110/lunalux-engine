@@ -1,0 +1,220 @@
+1788265366
+69156   0.0 lunalux-bench   
+84023  87.6 lunalux-pattern 
+84036   0.0 viewer-dev      
+
+1788265367
+69156   1.1 lunalux-bench   
+84023  76.0 lunalux-pattern 
+84036  51.9 viewer-dev      
+
+1788265368
+69156   0.0 lunalux-bench   
+84023  73.1 lunalux-pattern 
+84036  47.5 viewer-dev      
+
+1788265369
+69156   0.0 lunalux-bench   
+84023  73.5 lunalux-pattern 
+84036  46.8 viewer-dev      
+
+1788265370
+69156   0.0 lunalux-bench   
+84023  74.3 lunalux-pattern 
+84036  49.3 viewer-dev      
+
+1788265371
+69156   0.0 lunalux-bench   
+84023  73.5 lunalux-pattern 
+84036  47.3 viewer-dev      
+
+1788265373
+69156   0.7 lunalux-bench   
+84023  73.4 lunalux-pattern 
+84036  48.0 viewer-dev      
+
+1788265374
+69156   0.0 lunalux-bench   
+84023  73.0 lunalux-pattern 
+84036  47.5 viewer-dev      
+
+1788265375
+69156   0.0 lunalux-bench   
+84023  73.0 lunalux-pattern 
+84036  48.3 viewer-dev      
+
+1788265376
+69156   0.0 lunalux-bench   
+84023  74.1 lunalux-pattern 
+84036  48.2 viewer-dev      
+
+1788265377
+69156   0.0 lunalux-bench   
+84023  73.9 lunalux-pattern 
+84036  46.7 viewer-dev      
+
+1788265378
+69156   0.8 lunalux-bench   
+84023  74.1 lunalux-pattern 
+84036  47.2 viewer-dev      
+
+1788265379
+69156   0.0 lunalux-bench   
+84023  73.9 lunalux-pattern 
+84036  47.8 viewer-dev      
+
+1788265380
+69156   0.0 lunalux-bench   
+84023  73.6 lunalux-pattern 
+84036  47.4 viewer-dev      
+
+1788265381
+69156   0.0 lunalux-bench   
+84023  74.2 lunalux-pattern 
+84036  48.6 viewer-dev      
+
+1788265382
+69156   0.0 lunalux-bench   
+84023  73.5 lunalux-pattern 
+84036  47.0 viewer-dev      
+
+1788265383
+69156   0.2 lunalux-bench   
+84023  73.9 lunalux-pattern 
+84036  46.6 viewer-dev      
+
+1788265384
+69156   0.0 lunalux-bench   
+84023  73.6 lunalux-pattern 
+84036  47.0 viewer-dev      
+
+1788265385
+69156   0.0 lunalux-bench   
+84023  73.3 lunalux-pattern 
+84036  47.9 viewer-dev      
+
+1788265386
+69156   0.1 lunalux-bench   
+84023  73.6 lunalux-pattern 
+84036  47.8 viewer-dev      
+
+1788265387
+69156   0.0 lunalux-bench   
+84023  73.6 lunalux-pattern 
+84036  47.9 viewer-dev      
+
+1788265388
+69156   0.1 lunalux-bench   
+84023  73.7 lunalux-pattern 
+84036  46.8 viewer-dev      
+
+1788265389
+69156   0.0 lunalux-bench   
+84023  73.9 lunalux-pattern 
+84036  46.7 viewer-dev      
+
+1788265390
+69156   0.0 lunalux-bench   
+84023  73.7 lunalux-pattern 
+84036  47.2 viewer-dev      
+
+1788265391
+69156   0.0 lunalux-bench   
+84023  73.6 lunalux-pattern 
+84036  47.8 viewer-dev      
+
+1788265392
+69156   0.0 lunalux-bench   
+84023  73.7 lunalux-pattern 
+84036  47.8 viewer-dev      
+
+1788265393
+69156   0.1 lunalux-bench   
+84023  74.5 lunalux-pattern 
+84036  48.1 viewer-dev      
+
+1788265394
+69156   0.0 lunalux-bench   
+84023  74.0 lunalux-pattern 
+84036  49.5 viewer-dev      
+
+1788265395
+69156   0.0 lunalux-bench   
+84023  74.5 lunalux-pattern 
+84036  48.3 viewer-dev      
+
+1788265396
+69156   0.0 lunalux-bench   
+84023  74.7 lunalux-pattern 
+84036  48.2 viewer-dev      
+
+1788265398
+69156   0.0 lunalux-bench   
+84023  74.2 lunalux-pattern 
+84036  47.3 viewer-dev      
+
+1788265399
+69156   0.0 lunalux-bench   
+84023  73.7 lunalux-pattern 
+84036  47.5 viewer-dev      
+
+1788265400
+69156   0.0 lunalux-bench   
+84023  73.4 lunalux-pattern 
+84036  47.2 viewer-dev      
+
+1788265401
+69156   0.0 lunalux-bench   
+84023  73.3 lunalux-pattern 
+84036  47.4 viewer-dev      
+
+1788265402
+69156   0.0 lunalux-bench   
+84023  74.0 lunalux-pattern 
+84036  47.3 viewer-dev      
+
+1788265403
+69156   0.0 lunalux-bench   
+84023  74.5 lunalux-pattern 
+84036  46.9 viewer-dev      
+
+1788265404
+69156   0.0 lunalux-bench   
+84023  73.9 lunalux-pattern 
+84036  46.5 viewer-dev      
+
+1788265405
+69156   0.0 lunalux-bench   
+84023  73.4 lunalux-pattern 
+84036  47.2 viewer-dev      
+
+1788265406
+69156   0.0 lunalux-bench   
+84023  73.3 lunalux-pattern 
+84036  47.2 viewer-dev      
+
+1788265407
+69156   0.0 lunalux-bench   
+84023  74.0 lunalux-pattern 
+84036  47.9 viewer-dev      
+
+1788265408
+69156   0.3 lunalux-bench   
+84023  74.6 lunalux-pattern 
+84036  48.9 viewer-dev      
+
+1788265409
+69156   0.0 lunalux-bench   
+84023  73.7 lunalux-pattern 
+84036  46.8 viewer-dev      
+
+1788265410
+69156   0.0 lunalux-bench   
+84023  73.7 lunalux-pattern 
+84036  46.5 viewer-dev      
+
+1788265411
+69156   0.0 lunalux-bench   
+84023  73.5 lunalux-pattern 
+84036  47.7 viewer-dev      
+

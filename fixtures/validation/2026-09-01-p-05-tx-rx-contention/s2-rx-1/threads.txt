@@ -1,0 +1,176 @@
+1788265260
+69156   0.2 lunalux-bench   
+83487   0.0 viewer-dev      
+
+1788265261
+69156   0.0 lunalux-bench   
+83487  45.6 viewer-dev      
+
+1788265262
+69156   0.0 lunalux-bench   
+83487  42.7 viewer-dev      
+
+1788265263
+69156   0.0 lunalux-bench   
+83487  46.1 viewer-dev      
+
+1788265264
+69156   0.0 lunalux-bench   
+83487  45.4 viewer-dev      
+
+1788265265
+69156   0.0 lunalux-bench   
+83487  42.3 viewer-dev      
+
+1788265266
+69156   0.0 lunalux-bench   
+83487  42.7 viewer-dev      
+
+1788265267
+69156   0.0 lunalux-bench   
+83487  43.6 viewer-dev      
+
+1788265268
+69156   0.0 lunalux-bench   
+83487  43.0 viewer-dev      
+
+1788265270
+69156   0.0 lunalux-bench   
+83487  42.0 viewer-dev      
+
+1788265271
+69156   0.0 lunalux-bench   
+83487  41.7 viewer-dev      
+
+1788265272
+69156   0.0 lunalux-bench   
+83487  42.1 viewer-dev      
+
+1788265273
+69156   0.0 lunalux-bench   
+83487  43.5 viewer-dev      
+
+1788265274
+69156   0.0 lunalux-bench   
+83487  43.1 viewer-dev      
+
+1788265275
+69156   0.0 lunalux-bench   
+83487  42.6 viewer-dev      
+
+1788265276
+69156   0.0 lunalux-bench   
+83487  42.8 viewer-dev      
+
+1788265277
+69156   0.0 lunalux-bench   
+83487  43.7 viewer-dev      
+
+1788265278
+69156   0.0 lunalux-bench   
+83487  43.4 viewer-dev      
+
+1788265279
+69156   0.0 lunalux-bench   
+83487  41.7 viewer-dev      
+
+1788265280
+69156   0.0 lunalux-bench   
+83487  42.0 viewer-dev      
+
+1788265281
+69156   1.0 lunalux-bench   
+83487  42.9 viewer-dev      
+
+1788265282
+69156   0.0 lunalux-bench   
+83487  42.7 viewer-dev      
+
+1788265283
+69156   0.0 lunalux-bench   
+83487  43.4 viewer-dev      
+
+1788265284
+69156   0.1 lunalux-bench   
+83487  42.4 viewer-dev      
+
+1788265285
+69156   0.0 lunalux-bench   
+83487  42.0 viewer-dev      
+
+1788265286
+69156   1.0 lunalux-bench   
+83487  42.1 viewer-dev      
+
+1788265287
+69156   0.0 lunalux-bench   
+83487  41.8 viewer-dev      
+
+1788265288
+69156   0.0 lunalux-bench   
+83487  44.0 viewer-dev      
+
+1788265289
+69156   0.0 lunalux-bench   
+83487  42.8 viewer-dev      
+
+1788265290
+69156   0.0 lunalux-bench   
+83487  42.2 viewer-dev      
+
+1788265291
+69156   1.0 lunalux-bench   
+83487  42.4 viewer-dev      
+
+1788265292
+69156   0.0 lunalux-bench   
+83487  42.3 viewer-dev      
+
+1788265293
+69156   0.0 lunalux-bench   
+83487  41.6 viewer-dev      
+
+1788265294
+69156   0.0 lunalux-bench   
+83487  41.7 viewer-dev      
+
+1788265295
+69156   0.0 lunalux-bench   
+83487  41.5 viewer-dev      
+
+1788265296
+69156   0.9 lunalux-bench   
+83487  42.2 viewer-dev      
+
+1788265297
+69156   0.0 lunalux-bench   
+83487  42.5 viewer-dev      
+
+1788265298
+69156   0.0 lunalux-bench   
+83487  42.9 viewer-dev      
+
+1788265299
+69156   0.0 lunalux-bench   
+83487  42.2 viewer-dev      
+
+1788265300
+69156   0.0 lunalux-bench   
+83487  42.1 viewer-dev      
+
+1788265302
+69156   0.5 lunalux-bench   
+83487  42.1 viewer-dev      
+
+1788265303
+69156   0.0 lunalux-bench   
+83487  42.8 viewer-dev      
+
+1788265304
+69156   0.0 lunalux-bench   
+83487  42.8 viewer-dev      
+
+1788265305
+69156   0.0 lunalux-bench   
+83487  42.6 viewer-dev      
+

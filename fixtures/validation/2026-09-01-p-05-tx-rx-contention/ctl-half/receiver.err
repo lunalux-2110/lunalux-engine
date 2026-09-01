@@ -1,0 +1,13 @@
+viewer-dev: converter SDI 1 — live 239.10.10.1:5004 1920x1080
+viewer-dev: converter SDI 2 — live 239.10.10.2:5005 1920x1080
+viewer-dev: converter SDI 3 — live 239.10.10.3:5006 1920x1080
+viewer-dev: rendering on Apple M2 (IntegratedGpu, metal backend, driver unreported)
+viewer-dev: [converter SDI 1] 2678 frames ok, 20 damaged, 9 dropped (7 consumer, 0 no buffer, 2 partial start); 11651382 packets placed, 11765 lost in 362 events; rx 11653412 packets, 0 drops, 0 kernel-tap drops, 0 resyncs
+viewer-dev: [converter SDI 1] sender 60.0001 fps, drift +1.9 ppm, media +0.0 ppm vs the SDP (locked state, 2700 baseline frames, 0 estimator resets); display 2670 shown / 18 repeated / 21 skipped / 0 resyncs; latency p50 17.4ms p99 17.4ms max 19.0ms over 2701 frames
+viewer-dev: [converter SDI 1] upload 1.07 ms copy + 0.08 ms submit (worst 3.63 / 2.53) over 2670 frames
+viewer-dev: [converter SDI 2] 2678 frames ok, 20 damaged, 8 dropped (7 consumer, 0 no buffer, 1 partial start); 11651365 packets placed, 11785 lost in 361 events; rx 11652308 packets, 0 drops, 0 kernel-tap drops, 0 resyncs
+viewer-dev: [converter SDI 2] sender 60.0001 fps, drift +1.9 ppm, media +0.0 ppm vs the SDP (locked state, 2700 baseline frames, 0 estimator resets); display 2156 shown / 532 repeated / 536 skipped / 0 resyncs; latency p50 17.4ms p99 17.4ms max 18.9ms over 2701 frames
+viewer-dev: [converter SDI 2] upload 1.11 ms copy + 0.06 ms submit (worst 2.61 / 0.42) over 2156 frames
+viewer-dev: [converter SDI 3] 2678 frames ok, 20 damaged, 8 dropped (7 consumer, 0 no buffer, 1 partial start); 11651409 packets placed, 11746 lost in 359 events; rx 11652352 packets, 0 drops, 0 kernel-tap drops, 0 resyncs
+viewer-dev: [converter SDI 3] sender 60.0001 fps, drift +1.9 ppm, media +0.0 ppm vs the SDP (locked state, 2700 baseline frames, 0 estimator resets); display 2187 shown / 501 repeated / 505 skipped / 0 resyncs; latency p50 17.4ms p99 17.4ms max 19.0ms over 2701 frames
+viewer-dev: [converter SDI 3] upload 1.10 ms copy + 0.06 ms submit (worst 2.71 / 0.64) over 2187 frames
