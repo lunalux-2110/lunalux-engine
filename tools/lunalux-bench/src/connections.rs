@@ -164,6 +164,13 @@ pub struct Routing {
     /// Filled in by the App rather than by the controller, which reads
     /// other people's nodes and not its own settings.
     pub self_note: Option<String>,
+    /// Which network NMOS discovery runs on and which one carries video,
+    /// when an operator has set them apart (ADR 0020 §5) — see
+    /// [`crate::app::App::network_split_note`]. `None` when they are the
+    /// same interface, which is the ordinary single-NIC case and needs no
+    /// sentence. Never a warning: out-of-band control is one of two normal
+    /// topologies, not a fault to steer an operator away from.
+    pub network_note: Option<String>,
     pub nodes: Vec<NodeView>,
 }
 
@@ -850,6 +857,7 @@ fn run(shared: &Arc<Shared>, directory: &Arc<NodeDirectory>) {
             // The App fills this in on the way out (`App::routing`): the
             // controller has no view of this machine's own settings.
             self_note: None,
+            network_note: None,
             nodes: found
                 .nodes
                 .iter()
@@ -1685,6 +1693,7 @@ mod tests {
             running: true,
             message: None,
             self_note: None,
+            network_note: None,
             nodes: vec![
                 node(
                     "bench",
@@ -1927,6 +1936,7 @@ mod tests {
             running: true,
             message: None,
             self_note: None,
+            network_note: None,
             nodes: vec![
                 NodeView {
                     key: "a".into(),

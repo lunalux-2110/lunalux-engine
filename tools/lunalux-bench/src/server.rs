@@ -650,6 +650,9 @@ fn connections_json(routing: &Routing) -> Value {
         // R-24: what is wrong with this machine's own presence on the
         // network, as opposed to what it can see of everybody else's.
         "self_note": routing.self_note,
+        // R-26: which network carries NMOS and which carries video, said
+        // once for the panel when an operator has set them apart.
+        "network_note": routing.network_note,
         "nodes": routing.nodes.iter().map(|node| json!({
             "key": node.key,
             "label": node.label,
