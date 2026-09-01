@@ -1580,10 +1580,19 @@ fn stale_address_note(was: &str, now: &str, interface: &str) -> Option<String> {
         // it is "usable now, but only after a restart" — the shape a
         // headline alone cannot say because the App is the only thing
         // that remembers what the node was built with.
+        // The startup fact is deliberately not pinned to an interface
+        // *name*: `interface` is the link as configured **now**, and the
+        // operator who reaches this state most often is one who has just
+        // changed that setting to fix it (bridge0 -> en5). Saying "en5 had
+        // no address when Bench started" would then be plainly false, and
+        // would contradict the node's own message, which correctly still
+        // names bridge0. What was true at startup is that there was no
+        // address to use; which interface that was is the node message's
+        // business.
         ("localhost", has) => format!(
-            "This machine's node is on localhost because {interface} had no address when \
-             LunaLux Bench started; {interface} now has one ({has}) — restart LunaLux Bench to \
-             move it there."
+            "This machine's node is on localhost, so the network cannot see it. \
+             There was no address to use when LunaLux Bench started. \
+             {interface} is now at {has} — restart LunaLux Bench to move the node there."
         ),
         (_, has) => format!(
             "This machine is telling the network it is at {was}, but {interface} is now at {has}. \

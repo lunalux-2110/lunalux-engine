@@ -1539,9 +1539,8 @@ fn describe_interface_state(interface: &Interface) -> String {
 /// distrust.
 pub fn bridge0_caveat(name: &str) -> &'static str {
     if name == "bridge0" {
-        " bridge0 is the Thunderbolt Bridge, which macOS keeps whether or not anything is \
-         plugged into Thunderbolt — it only carries video once a Thunderbolt cable to another \
-         Thunderbolt-networked machine is actually in the port."
+        " bridge0 is the Thunderbolt Bridge. macOS keeps it even when nothing is plugged in, \
+         so it looks fine while carrying nothing."
     } else {
         ""
     }
