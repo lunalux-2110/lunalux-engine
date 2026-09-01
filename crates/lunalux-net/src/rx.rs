@@ -1732,7 +1732,9 @@ fn validate_socket_set(sockets: &[RxSocket], config: &RxConfig) -> Result<usize,
         let key = flow_key(socket);
         if sockets[..index].iter().any(|other| flow_key(other) == key) {
             return Err(NetError::InvalidSocketSet {
-                reason: "two sockets in the set receive the same flow — one socket with several                          consumers (spawn_rx_fanout) is how one stream feeds several readers",
+                reason: "two sockets in the set receive the same flow — one socket with \
+                         several consumers (spawn_rx_fanout) is how one stream feeds \
+                         several readers",
             });
         }
     }
