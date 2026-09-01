@@ -1,0 +1,13 @@
+viewer-dev: converter SDI 1 — live 239.10.10.1:5004 1920x1080
+viewer-dev: converter SDI 2 — live 239.10.10.2:5005 1920x1080
+viewer-dev: converter SDI 3 — live 239.10.10.3:5006 1920x1080
+viewer-dev: rendering on Apple M2 (IntegratedGpu, metal backend, driver unreported)
+viewer-dev: [converter SDI 1] 2645 frames ok, 54 damaged, 10 dropped (8 consumer, 0 no buffer, 2 partial start); 11646761 packets placed, 19953 lost in 658 events; rx 11649291 packets, 0 drops, 0 kernel-tap drops, 0 resyncs
+viewer-dev: [converter SDI 1] sender 60.0002 fps, drift +2.7 ppm, media +0.0 ppm vs the SDP (locked state, 2700 baseline frames, 0 estimator resets); display 2678 shown / 11 repeated / 13 skipped / 0 resyncs; latency p50 17.4ms p99 18.4ms max 19.2ms over 2701 frames
+viewer-dev: [converter SDI 1] upload 1.16 ms copy + 0.07 ms submit (worst 2.80 / 1.27) over 2678 frames
+viewer-dev: [converter SDI 2] 2645 frames ok, 54 damaged, 9 dropped (8 consumer, 0 no buffer, 1 partial start); 11646761 packets placed, 19951 lost in 656 events; rx 11648203 packets, 0 drops, 0 kernel-tap drops, 0 resyncs
+viewer-dev: [converter SDI 2] sender 60.0002 fps, drift +2.7 ppm, media +0.0 ppm vs the SDP (locked state, 2700 baseline frames, 0 estimator resets); display 2678 shown / 11 repeated / 13 skipped / 0 resyncs; latency p50 17.4ms p99 18.4ms max 19.2ms over 2701 frames
+viewer-dev: [converter SDI 2] upload 1.07 ms copy + 0.06 ms submit (worst 2.63 / 1.34) over 2678 frames
+viewer-dev: [converter SDI 3] 2645 frames ok, 54 damaged, 9 dropped (8 consumer, 0 no buffer, 1 partial start); 11646772 packets placed, 19939 lost in 655 events; rx 11648265 packets, 0 drops, 0 kernel-tap drops, 0 resyncs
+viewer-dev: [converter SDI 3] sender 60.0002 fps, drift +2.7 ppm, media +0.0 ppm vs the SDP (locked state, 2700 baseline frames, 0 estimator resets); display 2671 shown / 18 repeated / 20 skipped / 0 resyncs; latency p50 17.4ms p99 18.4ms max 19.2ms over 2701 frames
+viewer-dev: [converter SDI 3] upload 0.93 ms copy + 0.04 ms submit (worst 2.82 / 0.62) over 2671 frames

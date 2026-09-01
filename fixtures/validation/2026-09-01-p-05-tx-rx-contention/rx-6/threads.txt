@@ -1,0 +1,176 @@
+1788264797
+69156   0.0 lunalux-bench   
+81778   0.0 viewer-dev      
+
+1788264798
+69156   0.0 lunalux-bench   
+81778  76.6 viewer-dev      
+
+1788264799
+69156   0.1 lunalux-bench   
+81778  71.9 viewer-dev      
+
+1788264800
+69156   0.0 lunalux-bench   
+81778  71.9 viewer-dev      
+
+1788264801
+69156   0.0 lunalux-bench   
+81778  71.5 viewer-dev      
+
+1788264802
+69156   0.0 lunalux-bench   
+81778  68.9 viewer-dev      
+
+1788264803
+69156   0.0 lunalux-bench   
+81778  68.5 viewer-dev      
+
+1788264804
+69156   0.0 lunalux-bench   
+81778  68.3 viewer-dev      
+
+1788264805
+69156   0.0 lunalux-bench   
+81778  68.4 viewer-dev      
+
+1788264806
+69156   0.1 lunalux-bench   
+81778  69.0 viewer-dev      
+
+1788264807
+69156   0.0 lunalux-bench   
+81778  69.0 viewer-dev      
+
+1788264808
+69156   0.0 lunalux-bench   
+81778  70.6 viewer-dev      
+
+1788264809
+69156   0.0 lunalux-bench   
+81778  68.1 viewer-dev      
+
+1788264810
+69156   0.0 lunalux-bench   
+81778  67.9 viewer-dev      
+
+1788264811
+69156   0.0 lunalux-bench   
+81778  67.7 viewer-dev      
+
+1788264812
+69156   0.0 lunalux-bench   
+81778  67.5 viewer-dev      
+
+1788264813
+69156   0.5 lunalux-bench   
+81778  69.0 viewer-dev      
+
+1788264814
+69156   0.0 lunalux-bench   
+81778  67.7 viewer-dev      
+
+1788264815
+69156   0.0 lunalux-bench   
+81778  68.6 viewer-dev      
+
+1788264816
+69156   0.0 lunalux-bench   
+81778  67.9 viewer-dev      
+
+1788264817
+69156   0.0 lunalux-bench   
+81778  69.1 viewer-dev      
+
+1788264818
+69156   0.7 lunalux-bench   
+81778  68.8 viewer-dev      
+
+1788264820
+69156   0.0 lunalux-bench   
+81778  67.7 viewer-dev      
+
+1788264821
+69156   0.0 lunalux-bench   
+81778  67.9 viewer-dev      
+
+1788264822
+69156   0.0 lunalux-bench   
+81778  67.0 viewer-dev      
+
+1788264823
+69156   0.0 lunalux-bench   
+81778  67.3 viewer-dev      
+
+1788264824
+69156   0.7 lunalux-bench   
+81778  68.7 viewer-dev      
+
+1788264825
+69156   0.0 lunalux-bench   
+81778  68.4 viewer-dev      
+
+1788264826
+69156   0.0 lunalux-bench   
+81778  68.4 viewer-dev      
+
+1788264827
+69156   0.0 lunalux-bench   
+81778  67.3 viewer-dev      
+
+1788264828
+69156   0.0 lunalux-bench   
+81778  67.1 viewer-dev      
+
+1788264829
+69156   0.4 lunalux-bench   
+81778  67.7 viewer-dev      
+
+1788264830
+69156   0.0 lunalux-bench   
+81778  70.7 viewer-dev      
+
+1788264831
+69156   0.0 lunalux-bench   
+81778  68.9 viewer-dev      
+
+1788264832
+69156   0.0 lunalux-bench   
+81778  68.7 viewer-dev      
+
+1788264833
+69156   0.0 lunalux-bench   
+81778  68.7 viewer-dev      
+
+1788264834
+69156   0.3 lunalux-bench   
+81778  69.2 viewer-dev      
+
+1788264835
+69156   0.0 lunalux-bench   
+81778  67.3 viewer-dev      
+
+1788264836
+69156   0.1 lunalux-bench   
+81778  67.6 viewer-dev      
+
+1788264837
+69156   0.0 lunalux-bench   
+81778  68.3 viewer-dev      
+
+1788264838
+69156   0.0 lunalux-bench   
+81778  68.4 viewer-dev      
+
+1788264839
+69156   0.1 lunalux-bench   
+81778  69.0 viewer-dev      
+
+1788264840
+69156   0.0 lunalux-bench   
+81778  68.8 viewer-dev      
+
+1788264841
+69156   0.0 lunalux-bench   
+81778  67.0 viewer-dev      
+

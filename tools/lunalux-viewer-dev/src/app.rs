@@ -1131,9 +1131,10 @@ fn stream_block(
         session.packets_placed, session.packets_lost, session.loss_events
     ));
     ui.label(format!(
-        "rx         {} packets, {} drops, {} resyncs",
+        "rx         {} packets, {} drops, {} kernel-tap, {} resyncs",
         session.rx.packets,
         session.rx.drops(),
+        session.rx.drops_bpf_kernel,
         session.sequence_resyncs
     ));
 }

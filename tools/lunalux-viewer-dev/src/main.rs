@@ -342,10 +342,17 @@ fn run(cli: Cli) -> Result<(), String> {
         // The counters are the honest account of what was received; printing
         // them on exit means a session that looked fine but was quietly losing
         // packets does not get away with it.
+        //
+        // `drops()` deliberately excludes kernel-side loss (see
+        // `RxStatsSnapshot::drops`), so the tap's own overruns are printed
+        // beside it rather than folded in. Without that second number a run
+        // reads "0 drops" whether the packets died in our BPF buffer or never
+        // arrived at all — which is exactly the distinction P-05 needed, and
+        // could not make from the six runs recorded before this line changed.
         eprintln!(
             "viewer-dev: {prefix}{} frames ok, {} damaged, {} dropped ({} consumer, {} no buffer, \
              {} partial start); {} packets placed, {} lost in {} events; rx {} packets, {} drops, \
-             {} resyncs",
+             {} kernel-tap drops, {} resyncs",
             stats.frames_completed,
             stats.frames_damaged,
             stats.frames_dropped(),
@@ -357,6 +364,7 @@ fn run(cli: Cli) -> Result<(), String> {
             stats.loss_events,
             stats.rx.packets,
             stats.rx.drops(),
+            stats.rx.drops_bpf_kernel,
             stats.sequence_resyncs,
         );
         // And the clock account (ADR 0010): what the sender's rate turned out

@@ -1,0 +1,172 @@
+1788264100
+69156   3.4 lunalux-bench   
+79206   0.0 viewer-dev      
+
+1788264101
+69156   0.0 lunalux-bench   
+79206  84.2 viewer-dev      
+
+1788264102
+69156   0.0 lunalux-bench   
+79206  74.9 viewer-dev      
+
+1788264103
+69156   0.0 lunalux-bench   
+79206  76.5 viewer-dev      
+
+1788264104
+69156   0.0 lunalux-bench   
+79206  76.0 viewer-dev      
+
+1788264105
+69156   0.4 lunalux-bench   
+79206  72.9 viewer-dev      
+
+1788264106
+69156   0.0 lunalux-bench   
+79206  72.2 viewer-dev      
+
+1788264107
+69156   0.0 lunalux-bench   
+79206  73.2 viewer-dev      
+
+1788264108
+69156   0.0 lunalux-bench   
+79206  73.1 viewer-dev      
+
+1788264109
+69156   0.0 lunalux-bench   
+79206  72.3 viewer-dev      
+
+1788264110
+69156   0.7 lunalux-bench   
+79206  78.6 viewer-dev      
+
+1788264111
+69156   0.0 lunalux-bench   
+79206  73.6 viewer-dev      
+
+1788264112
+69156   0.1 lunalux-bench   
+79206  75.6 viewer-dev      
+
+1788264113
+69156   0.0 lunalux-bench   
+79206  73.9 viewer-dev      
+
+1788264114
+69156   0.0 lunalux-bench   
+79206  73.6 viewer-dev      
+
+1788264115
+69156   0.3 lunalux-bench   
+79206  74.1 viewer-dev      
+
+1788264116
+69156   0.0 lunalux-bench   
+79206  73.0 viewer-dev      
+
+1788264117
+69156   0.0 lunalux-bench   
+79206  73.1 viewer-dev      
+
+1788264118
+69156   0.0 lunalux-bench   
+79206  74.7 viewer-dev      
+
+1788264119
+69156   0.0 lunalux-bench   
+79206  74.5 viewer-dev      
+
+1788264120
+69156   0.3 lunalux-bench   
+79206  73.1 viewer-dev      
+
+1788264121
+69156   0.0 lunalux-bench   
+79206  72.4 viewer-dev      
+
+1788264122
+69156   0.0 lunalux-bench   
+79206  73.0 viewer-dev      
+
+1788264124
+69156   0.0 lunalux-bench   
+79206  72.7 viewer-dev      
+
+1788264125
+69156   0.0 lunalux-bench   
+79206  74.8 viewer-dev      
+
+1788264126
+69156   0.1 lunalux-bench   
+79206  73.6 viewer-dev      
+
+1788264127
+69156   0.0 lunalux-bench   
+79206  73.3 viewer-dev      
+
+1788264128
+69156   0.0 lunalux-bench   
+79206  72.9 viewer-dev      
+
+1788264129
+69156   0.0 lunalux-bench   
+79206  71.9 viewer-dev      
+
+1788264130
+69156   0.0 lunalux-bench   
+79206  72.8 viewer-dev      
+
+1788264131
+69156   0.1 lunalux-bench   
+79206  72.3 viewer-dev      
+
+1788264132
+69156   0.0 lunalux-bench   
+79206  72.4 viewer-dev      
+
+1788264133
+69156   0.0 lunalux-bench   
+79206  75.8 viewer-dev      
+
+1788264134
+69156   0.0 lunalux-bench   
+79206  72.6 viewer-dev      
+
+1788264135
+69156   0.3 lunalux-bench   
+79206  48.5 viewer-dev      
+
+1788264137
+69156   0.0 lunalux-bench   
+79206  71.3 viewer-dev      
+
+1788264138
+69156   0.0 lunalux-bench   
+79206  63.7 viewer-dev      
+
+1788264139
+69156   0.0 lunalux-bench   
+79206  62.7 viewer-dev      
+
+1788264140
+69156   0.0 lunalux-bench   
+79206  63.7 viewer-dev      
+
+1788264141
+69156   0.3 lunalux-bench   
+79206  64.0 viewer-dev      
+
+1788264142
+69156   0.0 lunalux-bench   
+79206  63.5 viewer-dev      
+
+1788264143
+69156   0.0 lunalux-bench   
+79206  61.4 viewer-dev      
+
+1788264144
+69156   0.0 lunalux-bench   
+79206  62.1 viewer-dev      
+

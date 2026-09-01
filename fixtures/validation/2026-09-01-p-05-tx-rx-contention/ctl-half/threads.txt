@@ -1,0 +1,220 @@
+1788264329
+69156   0.0 lunalux-bench   
+80298  50.0 lunalux-pattern 
+80305   0.0 viewer-dev      
+
+1788264330
+69156   0.0 lunalux-bench   
+80298  43.4 lunalux-pattern 
+80305  72.8 viewer-dev      
+
+1788264331
+69156   0.0 lunalux-bench   
+80298  42.6 lunalux-pattern 
+80305  70.4 viewer-dev      
+
+1788264332
+69156   0.0 lunalux-bench   
+80298  42.4 lunalux-pattern 
+80305  68.3 viewer-dev      
+
+1788264333
+69156   0.0 lunalux-bench   
+80298  42.6 lunalux-pattern 
+80305  69.5 viewer-dev      
+
+1788264334
+69156   0.0 lunalux-bench   
+80298  42.6 lunalux-pattern 
+80305  69.1 viewer-dev      
+
+1788264335
+69156   0.1 lunalux-bench   
+80298  42.5 lunalux-pattern 
+80305  67.4 viewer-dev      
+
+1788264336
+69156   0.0 lunalux-bench   
+80298  42.7 lunalux-pattern 
+80305  67.8 viewer-dev      
+
+1788264337
+69156   0.0 lunalux-bench   
+80298  42.7 lunalux-pattern 
+80305  67.8 viewer-dev      
+
+1788264338
+69156   0.0 lunalux-bench   
+80298  42.8 lunalux-pattern 
+80305  68.2 viewer-dev      
+
+1788264339
+69156   0.0 lunalux-bench   
+80298  42.8 lunalux-pattern 
+80305  68.1 viewer-dev      
+
+1788264340
+69156   1.3 lunalux-bench   
+80298  42.9 lunalux-pattern 
+80305  68.2 viewer-dev      
+
+1788264341
+69156   0.0 lunalux-bench   
+80298  43.0 lunalux-pattern 
+80305  67.3 viewer-dev      
+
+1788264342
+69156   0.0 lunalux-bench   
+80298  42.9 lunalux-pattern 
+80305  68.2 viewer-dev      
+
+1788264343
+69156   0.0 lunalux-bench   
+80298  43.6 lunalux-pattern 
+80305  70.7 viewer-dev      
+
+1788264344
+69156   0.0 lunalux-bench   
+80298  43.1 lunalux-pattern 
+80305  68.5 viewer-dev      
+
+1788264345
+69156   1.0 lunalux-bench   
+80298  43.2 lunalux-pattern 
+80305  69.2 viewer-dev      
+
+1788264346
+69156   0.1 lunalux-bench   
+80298  43.0 lunalux-pattern 
+80305  67.9 viewer-dev      
+
+1788264347
+69156   0.0 lunalux-bench   
+80298  43.1 lunalux-pattern 
+80305  67.2 viewer-dev      
+
+1788264348
+69156   0.0 lunalux-bench   
+80298  43.5 lunalux-pattern 
+80305  68.1 viewer-dev      
+
+1788264349
+69156   0.0 lunalux-bench   
+80298  43.0 lunalux-pattern 
+80305  68.5 viewer-dev      
+
+1788264350
+69156   0.4 lunalux-bench   
+80298  42.9 lunalux-pattern 
+80305  69.7 viewer-dev      
+
+1788264351
+69156   0.0 lunalux-bench   
+80298  42.4 lunalux-pattern 
+80305  67.8 viewer-dev      
+
+1788264352
+69156   0.0 lunalux-bench   
+80298  42.6 lunalux-pattern 
+80305  68.5 viewer-dev      
+
+1788264353
+69156   0.0 lunalux-bench   
+80298  43.0 lunalux-pattern 
+80305  68.3 viewer-dev      
+
+1788264354
+69156   0.0 lunalux-bench   
+80298  42.7 lunalux-pattern 
+80305  67.6 viewer-dev      
+
+1788264356
+69156   0.4 lunalux-bench   
+80298  42.9 lunalux-pattern 
+80305  68.7 viewer-dev      
+
+1788264357
+69156   0.0 lunalux-bench   
+80298  43.1 lunalux-pattern 
+80305  67.5 viewer-dev      
+
+1788264358
+69156   0.0 lunalux-bench   
+80298  43.3 lunalux-pattern 
+80305  67.2 viewer-dev      
+
+1788264359
+69156   0.0 lunalux-bench   
+80298  43.3 lunalux-pattern 
+80305  68.2 viewer-dev      
+
+1788264360
+69156   0.0 lunalux-bench   
+80298  43.4 lunalux-pattern 
+80305  68.2 viewer-dev      
+
+1788264361
+69156   0.3 lunalux-bench   
+80298  43.3 lunalux-pattern 
+80305  67.6 viewer-dev      
+
+1788264362
+69156   0.0 lunalux-bench   
+80298  43.2 lunalux-pattern 
+80305  66.6 viewer-dev      
+
+1788264363
+69156   0.0 lunalux-bench   
+80298  42.9 lunalux-pattern 
+80305  67.1 viewer-dev      
+
+1788264364
+69156   0.0 lunalux-bench   
+80298  43.1 lunalux-pattern 
+80305  67.6 viewer-dev      
+
+1788264365
+69156   0.0 lunalux-bench   
+80298  42.8 lunalux-pattern 
+80305  66.8 viewer-dev      
+
+1788264366
+69156   0.1 lunalux-bench   
+80298  43.1 lunalux-pattern 
+80305  67.9 viewer-dev      
+
+1788264367
+69156   0.0 lunalux-bench   
+80298  43.3 lunalux-pattern 
+80305  68.3 viewer-dev      
+
+1788264368
+69156   0.0 lunalux-bench   
+80298  43.2 lunalux-pattern 
+80305  68.1 viewer-dev      
+
+1788264369
+69156   0.0 lunalux-bench   
+80298  43.2 lunalux-pattern 
+80305  67.0 viewer-dev      
+
+1788264370
+69156   0.0 lunalux-bench   
+80298  43.2 lunalux-pattern 
+80305  66.9 viewer-dev      
+
+1788264371
+69156   0.1 lunalux-bench   
+80298  43.4 lunalux-pattern 
+80305  68.1 viewer-dev      
+
+1788264372
+69156   0.0 lunalux-bench   
+80298  43.2 lunalux-pattern 
+80305  67.2 viewer-dev      
+
+1788264373
+69156   0.0 lunalux-bench   
+80298  43.2 lunalux-pattern 
+80305  67.0 viewer-dev      
+

@@ -1,0 +1,13 @@
+viewer-dev: converter SDI 1 — live 239.10.10.1:5004 1920x1080
+viewer-dev: converter SDI 2 — live 239.10.10.2:5005 1920x1080
+viewer-dev: converter SDI 3 — live 239.10.10.3:5006 1920x1080
+viewer-dev: rendering on Apple M2 (IntegratedGpu, metal backend, driver unreported)
+viewer-dev: [converter SDI 1] 2665 frames ok, 34 damaged, 15 dropped (13 consumer, 0 no buffer, 2 partial start); 11649295 packets placed, 18629 lost in 614 events; rx 11652815 packets, 0 drops, 0 kernel-tap drops, 0 resyncs
+viewer-dev: [converter SDI 1] sender 60.0002 fps, drift +2.5 ppm, media +0.0 ppm vs the SDP (locked state, 2702 baseline frames, 0 estimator resets); display 2673 shown / 10 repeated / 14 skipped / 0 resyncs; latency p50 17.4ms p99 18.4ms max 18.5ms over 2702 frames
+viewer-dev: [converter SDI 1] upload 1.44 ms copy + 0.12 ms submit (worst 3.70 / 3.01) over 2673 frames
+viewer-dev: [converter SDI 2] 2664 frames ok, 35 damaged, 14 dropped (12 consumer, 0 no buffer, 2 partial start); 11649154 packets placed, 18608 lost in 618 events; rx 11652033 packets, 0 drops, 0 kernel-tap drops, 0 resyncs
+viewer-dev: [converter SDI 2] sender 60.0001 fps, drift +1.5 ppm, media +0.0 ppm vs the SDP (locked state, 2700 baseline frames, 0 estimator resets); display 2670 shown / 13 repeated / 17 skipped / 0 resyncs; latency p50 17.4ms p99 18.4ms max 18.4ms over 2701 frames
+viewer-dev: [converter SDI 2] upload 1.29 ms copy + 0.08 ms submit (worst 4.29 / 1.17) over 2670 frames
+viewer-dev: [converter SDI 3] 2665 frames ok, 34 damaged, 14 dropped (12 consumer, 0 no buffer, 2 partial start); 11649131 packets placed, 18626 lost in 615 events; rx 11651994 packets, 0 drops, 0 kernel-tap drops, 0 resyncs
+viewer-dev: [converter SDI 3] sender 60.0001 fps, drift +1.5 ppm, media +0.0 ppm vs the SDP (locked state, 2700 baseline frames, 0 estimator resets); display 2588 shown / 95 repeated / 99 skipped / 0 resyncs; latency p50 17.4ms p99 18.3ms max 18.3ms over 2701 frames
+viewer-dev: [converter SDI 3] upload 1.09 ms copy + 0.07 ms submit (worst 3.08 / 0.48) over 2588 frames

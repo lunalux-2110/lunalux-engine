@@ -1,0 +1,13 @@
+viewer-dev: converter SDI 1 — live 239.10.10.1:5004 1920x1080
+viewer-dev: converter SDI 2 — live 239.10.10.2:5005 1920x1080
+viewer-dev: converter SDI 3 — live 239.10.10.3:5006 1920x1080
+viewer-dev: rendering on Apple M2 (IntegratedGpu, metal backend, driver unreported)
+viewer-dev: [converter SDI 1] 2609 frames ok, 91 damaged, 53 dropped (51 consumer, 0 no buffer, 2 partial start); 11606304 packets placed, 65259 lost in 1762 events; rx 11607654 packets, 0 drops, 0 kernel-tap drops, 0 resyncs
+viewer-dev: [converter SDI 1] sender 60.0001 fps, drift +2.2 ppm, media +0.0 ppm vs the SDP (locked state, 2702 baseline frames, 0 estimator resets); display 2582 shown / 63 repeated / 67 skipped / 0 resyncs; latency p50 17.4ms p99 18.4ms max 19.5ms over 2703 frames
+viewer-dev: [converter SDI 1] upload 1.16 ms copy + 0.08 ms submit (worst 63.58 / 29.36) over 2582 frames
+viewer-dev: [converter SDI 2] 2609 frames ok, 91 damaged, 56 dropped (55 consumer, 0 no buffer, 1 partial start); 11606487 packets placed, 65323 lost in 1762 events; rx 11606622 packets, 0 drops, 0 kernel-tap drops, 0 resyncs
+viewer-dev: [converter SDI 2] sender 60.0001 fps, drift +2.2 ppm, media +0.0 ppm vs the SDP (locked state, 2702 baseline frames, 0 estimator resets); display 2586 shown / 59 repeated / 60 skipped / 0 resyncs; latency p50 17.4ms p99 18.4ms max 19.5ms over 2703 frames
+viewer-dev: [converter SDI 2] upload 1.07 ms copy + 0.06 ms submit (worst 34.56 / 0.96) over 2586 frames
+viewer-dev: [converter SDI 3] 2609 frames ok, 91 damaged, 56 dropped (55 consumer, 0 no buffer, 1 partial start); 11606620 packets placed, 65302 lost in 1760 events; rx 11606646 packets, 0 drops, 0 kernel-tap drops, 0 resyncs
+viewer-dev: [converter SDI 3] sender 60.0001 fps, drift +2.2 ppm, media +0.0 ppm vs the SDP (locked state, 2702 baseline frames, 0 estimator resets); display 2583 shown / 62 repeated / 63 skipped / 0 resyncs; latency p50 17.4ms p99 18.4ms max 19.4ms over 2703 frames
+viewer-dev: [converter SDI 3] upload 0.94 ms copy + 0.04 ms submit (worst 6.85 / 1.43) over 2583 frames

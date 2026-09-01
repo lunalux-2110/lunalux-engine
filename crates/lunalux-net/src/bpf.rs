@@ -64,6 +64,16 @@ const MAX_BPF_DEVICES: u32 = 256;
 /// ~1.6 ms of slack, which is the same order as the socket path's
 /// `SO_RCVBUF` headroom and was enough for tcpdump to hold the full rate
 /// with zero drops on this bench.
+///
+/// **That 1.6 ms is one flow's figure, and the tap is shared.** A
+/// multi-stream receiver opens *one* tap filtered to every flow
+/// (`Engine::add_receivers`), so the slack divides by the flow count:
+/// ~0.5 ms at the three 1080p60 streams the viewer is usually pointed at.
+/// P-05 measured whether that is why sending costs the receiver, and it is
+/// not — `drops_bpf_kernel` stayed at zero across 25 bench runs, including
+/// ones losing 10% of their packets upstream. The number is recorded here
+/// so the next person sizing this constant starts from the shared figure
+/// rather than the single-flow one.
 pub(crate) const DEFAULT_BPF_BUFFER_BYTES: usize = 512 * 1024;
 
 /// Default `BIOCSRTIMEOUT`: how long a reader may be kept waiting for a

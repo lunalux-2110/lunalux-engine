@@ -1,0 +1,176 @@
+1788265413
+69156   1.8 lunalux-bench   
+84300   0.0 viewer-dev      
+
+1788265414
+69156   0.0 lunalux-bench   
+84300  46.9 viewer-dev      
+
+1788265415
+69156   0.0 lunalux-bench   
+84300  44.7 viewer-dev      
+
+1788265416
+69156   0.0 lunalux-bench   
+84300  45.1 viewer-dev      
+
+1788265417
+69156   0.0 lunalux-bench   
+84300  44.5 viewer-dev      
+
+1788265419
+69156   0.2 lunalux-bench   
+84300  41.9 viewer-dev      
+
+1788265420
+69156   0.0 lunalux-bench   
+84300  41.7 viewer-dev      
+
+1788265421
+69156   0.0 lunalux-bench   
+84300  41.3 viewer-dev      
+
+1788265422
+69156   0.0 lunalux-bench   
+84300  42.1 viewer-dev      
+
+1788265423
+69156   0.0 lunalux-bench   
+84300  41.6 viewer-dev      
+
+1788265424
+69156   0.1 lunalux-bench   
+84300  41.6 viewer-dev      
+
+1788265425
+69156   0.0 lunalux-bench   
+84300  40.8 viewer-dev      
+
+1788265426
+69156   0.0 lunalux-bench   
+84300  40.9 viewer-dev      
+
+1788265427
+69156   0.0 lunalux-bench   
+84300  41.1 viewer-dev      
+
+1788265428
+69156   0.0 lunalux-bench   
+84300  41.8 viewer-dev      
+
+1788265429
+69156   0.1 lunalux-bench   
+84300  41.1 viewer-dev      
+
+1788265430
+69156   0.0 lunalux-bench   
+84300  44.4 viewer-dev      
+
+1788265431
+69156   0.0 lunalux-bench   
+84300  42.1 viewer-dev      
+
+1788265432
+69156   0.0 lunalux-bench   
+84300  42.3 viewer-dev      
+
+1788265433
+69156   0.0 lunalux-bench   
+84300  42.7 viewer-dev      
+
+1788265434
+69156   0.0 lunalux-bench   
+84300  42.4 viewer-dev      
+
+1788265435
+69156   0.0 lunalux-bench   
+84300  41.7 viewer-dev      
+
+1788265436
+69156   0.0 lunalux-bench   
+84300  41.8 viewer-dev      
+
+1788265437
+69156   0.0 lunalux-bench   
+84300  41.7 viewer-dev      
+
+1788265438
+69156   0.0 lunalux-bench   
+84300  42.5 viewer-dev      
+
+1788265439
+69156   0.0 lunalux-bench   
+84300  41.5 viewer-dev      
+
+1788265440
+69156   0.1 lunalux-bench   
+84300  41.3 viewer-dev      
+
+1788265441
+69156   0.0 lunalux-bench   
+84300  41.2 viewer-dev      
+
+1788265442
+69156   0.0 lunalux-bench   
+84300  41.3 viewer-dev      
+
+1788265443
+69156   0.0 lunalux-bench   
+84300  41.3 viewer-dev      
+
+1788265444
+69156   0.0 lunalux-bench   
+84300  40.4 viewer-dev      
+
+1788265445
+69156   0.0 lunalux-bench   
+84300  40.4 viewer-dev      
+
+1788265446
+69156   0.0 lunalux-bench   
+84300  40.5 viewer-dev      
+
+1788265447
+69156   0.0 lunalux-bench   
+84300  41.7 viewer-dev      
+
+1788265448
+69156   0.0 lunalux-bench   
+84300  41.7 viewer-dev      
+
+1788265449
+69156   0.0 lunalux-bench   
+84300  41.2 viewer-dev      
+
+1788265451
+69156   0.0 lunalux-bench   
+84300  41.3 viewer-dev      
+
+1788265452
+69156   0.0 lunalux-bench   
+84300  40.7 viewer-dev      
+
+1788265453
+69156   0.0 lunalux-bench   
+84300  41.5 viewer-dev      
+
+1788265454
+69156   0.0 lunalux-bench   
+84300  41.0 viewer-dev      
+
+1788265455
+69156   0.0 lunalux-bench   
+84300  40.8 viewer-dev      
+
+1788265456
+69156   0.0 lunalux-bench   
+84300  41.2 viewer-dev      
+
+1788265457
+69156   0.0 lunalux-bench   
+84300  42.6 viewer-dev      
+
+1788265458
+69156   0.0 lunalux-bench   
+84300  42.8 viewer-dev      
+
