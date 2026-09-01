@@ -946,6 +946,12 @@ async function heartbeat() {
 // should have to justify itself."
 let PAGE_HIDDEN = document.visibilityState === 'hidden';
 const POLLERS = [];
+// Bumped every time polling stops. A chain carries the epoch it started
+// under, so a continuation whose fetch was still in flight when the tab
+// was hidden can tell that it no longer owns its poller — `p.timer` alone
+// cannot say this, because it still holds the already-fired handle while
+// `fn()` is running (R-31 review).
+let POLL_EPOCH = 0;
 function poll(fn, interval) {
   POLLERS.push({
     fn,
@@ -953,21 +959,29 @@ function poll(fn, interval) {
     timer: null,
   });
 }
-function runPoller(p) {
-  if (PAGE_HIDDEN) { p.timer = null; return; }
+function runPoller(p, epoch) {
+  // A stale chain returns without touching `p.timer`: by the time it gets
+  // here `startPolling` may already have scheduled the live chain, and
+  // clearing or overwriting that handle is exactly how one poller ends up
+  // with two chains running at once — the unbounded polling this brief
+  // exists to remove, arriving by the back door.
+  if (PAGE_HIDDEN || epoch !== POLL_EPOCH) return;
   Promise.resolve(p.fn()).finally(() => {
-    p.timer = PAGE_HIDDEN ? null : setTimeout(() => runPoller(p), p.interval());
+    if (PAGE_HIDDEN || epoch !== POLL_EPOCH) return;
+    p.timer = setTimeout(() => runPoller(p, epoch), p.interval());
   });
 }
 function startPolling(immediate) {
+  const epoch = POLL_EPOCH;
   for (const p of POLLERS) {
     if (p.timer) continue;
-    p.timer = immediate
-      ? setTimeout(() => runPoller(p), 0)
-      : setTimeout(() => runPoller(p), p.interval());
+    p.timer = setTimeout(() => runPoller(p, epoch), immediate ? 0 : p.interval());
   }
 }
 function stopPolling() {
+  // The epoch bump is what reaches a poller sitting between `fn()` and its
+  // `.finally`; clearing timers cannot.
+  POLL_EPOCH += 1;
   for (const p of POLLERS) {
     clearTimeout(p.timer);
     p.timer = null;

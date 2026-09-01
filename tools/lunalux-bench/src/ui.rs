@@ -418,6 +418,36 @@ mod tests {
         }
     }
 
+    /// R-31 review: stopping and restarting must not leave a poller with
+    /// two chains. While a poller's `fn()` is in flight its `timer` still
+    /// holds the already-fired handle, so `stopPolling` nulling it and
+    /// `startPolling` scheduling a fresh chain can race the in-flight
+    /// continuation into rescheduling as well — one hidden/visible flip
+    /// caught mid-fetch and that poller runs at double rate for the life
+    /// of the page. An epoch the chain carries is what tells a stale
+    /// continuation it no longer owns its poller.
+    #[test]
+    fn a_stopped_chain_cannot_reschedule_itself_after_polling_restarts() {
+        assert!(
+            PAGE.contains("let POLL_EPOCH = 0;"),
+            "the poll registry needs an epoch to invalidate in-flight chains"
+        );
+        assert!(
+            PAGE.contains("POLL_EPOCH += 1;"),
+            "stopPolling must bump the epoch — clearing timers cannot reach a \
+             poller between fn() and its .finally"
+        );
+        assert!(
+            PAGE.contains("if (PAGE_HIDDEN || epoch !== POLL_EPOCH) return;"),
+            "both the entry and the continuation must bail on a stale epoch, \
+             and must do so without touching p.timer"
+        );
+        assert!(
+            !PAGE.contains("p.timer = PAGE_HIDDEN ? null : setTimeout"),
+            "the old unguarded continuation must be gone"
+        );
+    }
+
     /// The heartbeat drives the "Bench is gone" overlay
     /// (`HEARTBEAT_MISSES_BEFORE_DEAD`), so a tab that paused while hidden
     /// must not count the paused stretch as missed beats and flash that
