@@ -17,11 +17,26 @@
 //!   (`dnssd::SUPPORTED` is false off macOS today) and where the daemon
 //!   refuses to start an operation at all. What it will not do is pass
 //!   quietly when the daemon *is* there and answers wrongly.
+//! - It registers and browses on **one interface** (R-30), the first
+//!   usable one this machine has, and skips when there is none. Before
+//!   R-30 both halves passed the daemon's "every interface" index, so a
+//!   `cargo test` on a laptop announced onto every network it was attached
+//!   to at once. One interface is what the shipped path does, and testing
+//!   the shipped path is why this is not local-only: mDNSResponder does
+//!   not push record *updates* for a local-only registration, so the
+//!   `ver_*` counter that a controller watches instead of polling could
+//!   not be demonstrated at all.
+//!
+//! [`an_announcement_on_one_interface_is_invisible_on_another`] is the
+//! half that measures R-30 itself, and it needs two usable interfaces —
+//! a laptop on Wi-Fi with a media NIC plugged in, which is every LunaLux
+//! bench. It skips where there is only one, and the two-machine version
+//! is on the bench-day checklist.
 
 use std::time::{Duration, Instant};
 
 use lunalux_nmos::discovery::{ApiVersion, DiscoveredNode, NodeBrowser};
-use lunalux_nmos::dnssd::{self, Registration, Txt};
+use lunalux_nmos::dnssd::{self, InterfaceIndex, Registration, Txt};
 
 /// A service type no real device answers, so this test measures only what
 /// it registered itself. Ten characters: RFC 6763 allows fifteen.
@@ -31,6 +46,22 @@ const TEST_SERVICE: &str = "_lunaluxdisc._tcp";
 /// on one machine answers in milliseconds; this is the bound on a machine
 /// under load, not an expected wait.
 const PATIENCE: Duration = Duration::from_secs(10);
+
+/// The interfaces a DNS-SD operation can honestly be pinned to on this
+/// machine, in kernel order: up, running, multicast-capable, addressed and
+/// not loopback — the same test `lunalux_config::discover_interface` uses
+/// to choose one, because a test that named an interface production would
+/// refuse is not testing production.
+fn usable_interfaces() -> Vec<(String, InterfaceIndex)> {
+    lunalux_net::list_interfaces()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|i| {
+            i.is_usable_for_multicast() && !i.flags.is_loopback && i.primary_ipv4().is_some()
+        })
+        .filter_map(|i| InterfaceIndex::new(i.index).map(|index| (i.name, index)))
+        .collect()
+}
 
 fn node_txt(versions: &str, senders: u8) -> Txt {
     let mut txt = Txt::new();
@@ -88,11 +119,17 @@ fn two_advertised_nodes_are_found_read_watched_and_lost_again() {
     // Names unique to this process, so a stale registration from an
     // interrupted run — or two runs at once — cannot be mistaken for this
     // one's.
+    let Some((interface_name, here)) = usable_interfaces().into_iter().next() else {
+        eprintln!("skipped: this machine has no usable interface to pin DNS-SD to");
+        return;
+    };
+    eprintln!("browsing and advertising on {interface_name} ({here})");
+
     let run = std::process::id();
     let first_name = format!("lunalux-test-a-{run}");
     let second_name = format!("lunalux-test-b-{run}");
 
-    let browser = match NodeBrowser::start_service(TEST_SERVICE) {
+    let browser = match NodeBrowser::start_service(TEST_SERVICE, here) {
         Ok(browser) => browser,
         Err(error) => {
             eprintln!("skipped: this machine's mDNS daemon would not browse ({error})");
@@ -100,14 +137,19 @@ fn two_advertised_nodes_are_found_read_watched_and_lost_again() {
         }
     };
 
-    let first =
-        match Registration::start(&first_name, TEST_SERVICE, 7811, &node_txt("v1.2,v1.3", 0)) {
-            Ok(registration) => registration,
-            Err(error) => {
-                eprintln!("skipped: this machine's mDNS daemon would not register ({error})");
-                return;
-            }
-        };
+    let first = match Registration::start(
+        &first_name,
+        TEST_SERVICE,
+        7811,
+        &node_txt("v1.2,v1.3", 0),
+        here,
+    ) {
+        Ok(registration) => registration,
+        Err(error) => {
+            eprintln!("skipped: this machine's mDNS daemon would not register ({error})");
+            return;
+        }
+    };
 
     let found = wait_for(&browser, "the first node to appear", |nodes| {
         nodes.iter().any(|node| node.name == first_name)
@@ -134,9 +176,10 @@ fn two_advertised_nodes_are_found_read_watched_and_lost_again() {
     assert_eq!(node.api_proto, "http");
     assert!(!node.api_auth);
     assert_eq!(node.counters.expect("ver_* counters").sender, 0);
-    assert!(
-        !node.interface_indices.is_empty(),
-        "a found node was seen on at least one interface"
+    assert_eq!(
+        node.interface_indices,
+        vec![here.get()],
+        "a browse pinned to one interface can only report that one (ADR 0020)"
     );
     assert_eq!(
         node.interface_indices.len(),
@@ -150,7 +193,7 @@ fn two_advertised_nodes_are_found_read_watched_and_lost_again() {
     // The second peer. This is the case the sprint exists for: a bench
     // that grows without anyone typing an address.
     let second =
-        Registration::start(&second_name, TEST_SERVICE, 7812, &node_txt("v1.3", 0)).unwrap();
+        Registration::start(&second_name, TEST_SERVICE, 7812, &node_txt("v1.3", 0), here).unwrap();
     let both = wait_for(&browser, "both nodes to be listed", |nodes| {
         nodes.iter().any(|n| n.name == first_name) && nodes.iter().any(|n| n.name == second_name)
     });
@@ -194,4 +237,74 @@ fn two_advertised_nodes_are_found_read_watched_and_lost_again() {
     wait_for(&browser, "the first node to disappear too", |nodes| {
         !nodes.iter().any(|n| n.name == first_name)
     });
+}
+
+/// **R-30, measured.** A node advertised on one interface is not seen by a
+/// browse on another — which is the whole of the defect, in the smallest
+/// arrangement that can show it.
+///
+/// The bench-day version of this uses two machines: `dns-sd -B
+/// _nmos-node._tcp` from a laptop on Wi-Fi, with LunaLux's NMOS link set
+/// to the media NIC, must not list it. This is the same claim asked of the
+/// one daemon that would have to answer both, and it is the half a CI
+/// runner can be held to.
+///
+/// It needs two usable interfaces — a laptop on Wi-Fi with a media NIC
+/// plugged in, which is every LunaLux bench and no CI runner — so it skips
+/// rather than fails where there is only one. What it will not do is pass
+/// quietly on a machine that has two and leaks between them.
+#[test]
+fn an_announcement_on_one_interface_is_invisible_on_another() {
+    if !dnssd::SUPPORTED {
+        eprintln!("skipped: this platform has no DNS-SD API linked");
+        return;
+    }
+    let interfaces = usable_interfaces();
+    let (Some((advertise_on_name, advertise_on)), Some((browse_on_name, browse_on))) =
+        (interfaces.first(), interfaces.get(1))
+    else {
+        eprintln!(
+            "skipped: this machine has {} usable interface(s); showing that an announcement \
+             does not cross between two needs two",
+            interfaces.len()
+        );
+        return;
+    };
+    eprintln!("advertising on {advertise_on_name}, browsing on {browse_on_name}");
+
+    let name = format!("lunalux-one-network-{}", std::process::id());
+    let elsewhere = match NodeBrowser::start_service(TEST_SERVICE, *browse_on) {
+        Ok(browser) => browser,
+        Err(error) => {
+            eprintln!("skipped: this machine's mDNS daemon would not browse ({error})");
+            return;
+        }
+    };
+    let _here = match Registration::start(
+        &name,
+        TEST_SERVICE,
+        7811,
+        &node_txt("v1.3", 0),
+        *advertise_on,
+    ) {
+        Ok(registration) => registration,
+        Err(error) => {
+            eprintln!("skipped: this machine's mDNS daemon would not register ({error})");
+            return;
+        }
+    };
+
+    // Long enough that the same registration would have been listed many
+    // times over by a browse on the interface it *was* made on — the
+    // sibling test above sees one in well under a second.
+    let watch_for = Duration::from_secs(3);
+    let deadline = Instant::now() + watch_for;
+    while Instant::now() < deadline {
+        assert!(
+            !elsewhere.nodes().iter().any(|node| node.name == name),
+            "{name} was advertised on {advertise_on_name} and a browse on {browse_on_name} saw \
+             it — the announcement is crossing networks nobody chose"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
 }

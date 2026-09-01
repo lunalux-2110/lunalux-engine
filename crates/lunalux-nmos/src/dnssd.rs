@@ -50,6 +50,65 @@ use std::time::{Duration, Instant};
 /// found" as if it were an answer rather than an absence.
 pub const SUPPORTED: bool = sys::SUPPORTED;
 
+/// The one interface a DNS-SD operation happens on.
+///
+/// Every call in this module takes one, and there is no way to construct
+/// the daemon's "any interface" value (0) through it. That is ADR 0020
+/// made unrepresentable rather than merely documented: an NMOS node
+/// announced on every interface the responder has puts this machine's
+/// label, its IS-04 endpoint and its whole resource list in front of
+/// anything on the office Wi-Fi or a guest VLAN, and it is also how
+/// R-26's two Macs discovered each other perfectly over a network their
+/// video could never take. The value was never chosen — it is what you
+/// write while getting the first version working, and on a one-NIC bench
+/// it is indistinguishable from correct.
+///
+/// A node whose interface cannot be resolved therefore has nothing to
+/// pass here, and the right answer is that it does not come up (ADR 0020
+/// §3) rather than that it falls back to everything.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct InterfaceIndex(u32);
+
+impl InterfaceIndex {
+    /// This machine only — nothing reaches a wire, and a browse sees only
+    /// what this machine registered.
+    ///
+    /// The honest index for a LunaLux set up on loopback: the daemon does
+    /// not run multicast DNS over `lo0`, so naming loopback's kernel index
+    /// would be a browse that can never hear anything, while this finds
+    /// the node this machine is hosting. It is also what this project's
+    /// own tests use, so running `cargo test` does not advertise half a
+    /// dozen imaginary nodes onto whatever network the developer is on.
+    pub const LOCAL_ONLY: InterfaceIndex = InterfaceIndex(sys::kDNSServiceInterfaceIndexLocalOnly);
+
+    /// One interface by its kernel index, as `if_nametoindex` — or
+    /// `lunalux_net::Interface::index`, which comes from the same
+    /// `getifaddrs` walk — gives it.
+    ///
+    /// `None` for 0, which is not an interface: the daemon reads it as
+    /// *every* interface, which is the leak this type exists to prevent.
+    /// A caller holding a 0 has failed to resolve an interface and should
+    /// say so, not carry on.
+    pub fn new(index: u32) -> Option<InterfaceIndex> {
+        (index != 0).then_some(InterfaceIndex(index))
+    }
+
+    /// The index as the daemon's C API takes it.
+    pub fn get(self) -> u32 {
+        self.0
+    }
+}
+
+impl std::fmt::Display for InterfaceIndex {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if *self == InterfaceIndex::LOCAL_ONLY {
+            f.write_str("this machine only")
+        } else {
+            write!(f, "interface {}", self.0)
+        }
+    }
+}
+
 /// Why a DNS-SD operation did not happen.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum DnsSdError {
@@ -379,8 +438,14 @@ pub struct Browse {
 
 impl Browse {
     /// Starts browsing `service_type` (e.g. `_nmos-node._tcp`) in `local.`
-    /// on every interface.
-    pub fn start(service_type: &str) -> Result<Browse, DnsSdError> {
+    /// on one interface.
+    ///
+    /// One, never all: browsing narrows with advertising (ADR 0020), so a
+    /// node found here is a node on the network this machine's own node is
+    /// announced on — which is the only network video could be routed over
+    /// anyway. An operator who wants to look somewhere else changes the
+    /// NMOS link in Settings.
+    pub fn start(service_type: &str, interface: InterfaceIndex) -> Result<Browse, DnsSdError> {
         let regtype = c_string("a service type", service_type)?;
         let mut sink = Box::new(BrowseSink::default());
         let mut raw: sys::DNSServiceRef = std::ptr::null_mut();
@@ -392,7 +457,7 @@ impl Browse {
             sys::DNSServiceBrowse(
                 &mut raw,
                 0,
-                sys::kDNSServiceInterfaceIndexAny,
+                interface.get(),
                 regtype.as_ptr(),
                 std::ptr::null(),
                 browse_reply,
@@ -486,7 +551,7 @@ pub fn resolve(
     name: &str,
     service_type: &str,
     domain: &str,
-    interface_index: u32,
+    interface: InterfaceIndex,
     timeout: Duration,
 ) -> Result<Option<Resolved>, DnsSdError> {
     let c_name = c_string("a service name", name)?;
@@ -500,7 +565,7 @@ pub fn resolve(
         sys::DNSServiceResolve(
             &mut raw,
             0,
-            interface_index,
+            interface.get(),
             c_name.as_ptr(),
             c_type.as_ptr(),
             c_domain.as_ptr(),
@@ -601,8 +666,8 @@ pub struct TxtWatch {
 
 impl TxtWatch {
     /// Starts watching the TXT record of `fullname`, as
-    /// [`Resolved::fullname`] spells it.
-    pub fn start(fullname: &str) -> Result<TxtWatch, DnsSdError> {
+    /// [`Resolved::fullname`] spells it, on the interface it was found on.
+    pub fn start(fullname: &str, interface: InterfaceIndex) -> Result<TxtWatch, DnsSdError> {
         let name = c_string("a service name", fullname)?;
         let mut sink = Box::new(TxtSink::default());
         let mut raw: sys::DNSServiceRef = std::ptr::null_mut();
@@ -611,7 +676,7 @@ impl TxtWatch {
             sys::DNSServiceQueryRecord(
                 &mut raw,
                 0,
-                sys::kDNSServiceInterfaceIndexAny,
+                interface.get(),
                 name.as_ptr(),
                 sys::kDNSServiceType_TXT,
                 sys::kDNSServiceClass_IN,
@@ -693,7 +758,13 @@ pub struct Registration {
 
 impl Registration {
     /// Advertises `name` as an instance of `service_type` on `port`, on
-    /// every interface, with `txt` as its TXT record.
+    /// one interface, with `txt` as its TXT record.
+    ///
+    /// **One interface, chosen by the operator** (ADR 0020). What goes out
+    /// here is this machine's name and the address of an API that answers
+    /// unauthenticated IS-05 PATCHes, so the network it goes out on is not
+    /// a detail: it is the whole of LunaLux's security model at this
+    /// stage.
     ///
     /// The daemon renames on a conflict — `LunaLux (10.0.0.5) (2)` — and
     /// [`Registration::advertised_name`] reports what it settled on once
@@ -705,6 +776,7 @@ impl Registration {
         service_type: &str,
         port: u16,
         txt: &Txt,
+        interface: InterfaceIndex,
     ) -> Result<Registration, DnsSdError> {
         let c_name = c_string("a service name", name)?;
         let c_type = c_string("a service type", service_type)?;
@@ -721,7 +793,7 @@ impl Registration {
             sys::DNSServiceRegister(
                 &mut raw,
                 0,
-                sys::kDNSServiceInterfaceIndexAny,
+                interface.get(),
                 c_name.as_ptr(),
                 c_type.as_ptr(),
                 std::ptr::null(),
@@ -881,6 +953,31 @@ mod tests {
         assert_eq!(Txt::parse(&txt.encode()), txt);
     }
 
+    /// ADR 0020's rule, as a type: there is no way to ask for "every
+    /// interface", because that is what LunaLux was doing by accident.
+    #[test]
+    fn there_is_no_index_meaning_every_interface() {
+        assert_eq!(
+            InterfaceIndex::new(0),
+            None,
+            "0 is the daemon's \"any interface\", and it is the leak"
+        );
+        assert_eq!(InterfaceIndex::new(21).map(InterfaceIndex::get), Some(21));
+        assert_ne!(
+            InterfaceIndex::LOCAL_ONLY.get(),
+            0,
+            "local-only must not collide with any-interface"
+        );
+    }
+
+    /// The index appears in operator-facing sentences, so its two shapes
+    /// have to read as sentences.
+    #[test]
+    fn an_index_says_which_network_it_means() {
+        assert_eq!(InterfaceIndex::LOCAL_ONLY.to_string(), "this machine only");
+        assert_eq!(InterfaceIndex::new(21).unwrap().to_string(), "interface 21");
+    }
+
     #[test]
     fn setting_a_key_twice_replaces_it_rather_than_advertising_it_twice() {
         let mut txt = Txt::new();
@@ -891,8 +988,14 @@ mod tests {
 
     #[test]
     fn a_name_with_a_zero_byte_is_refused_before_it_reaches_the_daemon() {
-        let error = Registration::start("bad\0name", "_nmos-node._tcp", 7811, &Txt::new())
-            .expect_err("a name with a zero byte cannot be a C string");
+        let error = Registration::start(
+            "bad\0name",
+            "_nmos-node._tcp",
+            7811,
+            &Txt::new(),
+            InterfaceIndex::LOCAL_ONLY,
+        )
+        .expect_err("a name with a zero byte cannot be a C string");
         assert!(matches!(error, DnsSdError::BadName(_)));
     }
 }

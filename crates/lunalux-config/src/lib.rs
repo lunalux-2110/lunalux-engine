@@ -319,6 +319,20 @@ pub struct NodeSettings {
     /// What a controller's list calls this machine. Empty means the
     /// generated `LunaLux (<address>)` — see [`Config::node_label`].
     pub label: String,
+    /// The **NMOS link**: the interface this machine's node advertises on
+    /// and serves IS-04/IS-05 from (ADR 0020).
+    ///
+    /// `None` is the default and means *the same interface as
+    /// `network.interface`* — the stored form of the Settings dropdown's
+    /// first option, "Same as the media network", and the likelier of the
+    /// two normal cases at this scale. Naming an interface here is the
+    /// other normal case: a large facility's out-of-band control LAN,
+    /// where a controller talks to a device on one network about traffic
+    /// that will never appear on it.
+    ///
+    /// What it is **not** is a way to say "everywhere". There is no such
+    /// value: see [`Config::node_interface`].
+    pub interface: Option<String>,
 }
 
 impl Default for NodeSettings {
@@ -326,6 +340,7 @@ impl Default for NodeSettings {
         Self {
             port: DEFAULT_NODE_PORT,
             label: String::new(),
+            interface: None,
         }
     }
 }
@@ -566,6 +581,43 @@ impl Config {
     /// The port this machine's IS-04 Node API is served on.
     pub fn node_port(&self, flag: Option<u16>) -> u16 {
         flag.unwrap_or(self.node.port)
+    }
+
+    /// The interface NMOS runs on: `node.interface` when one is named,
+    /// otherwise `network.interface`.
+    ///
+    /// `None` means neither names one, and that is **not** "every
+    /// interface" — it is a machine with no NMOS link chosen, whose node
+    /// does not come up (ADR 0020 §3). A node that fails to start is a
+    /// better outcome than one that announces this machine's label, its
+    /// API endpoint and its whole resource list onto the office Wi-Fi.
+    ///
+    /// Deliberately takes no flag: unlike the media interface there is no
+    /// `--nmos-iface`, because the node's identity is settled at startup
+    /// from the file a person can read (`interfaces/configuration.md`).
+    ///
+    /// ```
+    /// use lunalux_config::Config;
+    ///
+    /// let mut config = Config::default();
+    /// assert_eq!(config.node_interface(), None);
+    ///
+    /// // Unset follows the media network…
+    /// config.network.interface = Some("en7".into());
+    /// assert_eq!(config.node_interface().as_deref(), Some("en7"));
+    ///
+    /// // …and naming one is how control goes out of band.
+    /// config.node.interface = Some("en0".into());
+    /// assert_eq!(config.node_interface().as_deref(), Some("en0"));
+    /// ```
+    pub fn node_interface(&self) -> Option<String> {
+        self.node
+            .interface
+            .as_deref()
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+            .map(str::to_string)
+            .or_else(|| self.interface(None))
     }
 
     /// The name a controller shows for this machine's node.
@@ -953,8 +1005,12 @@ impl Config {
              when they look for it. Bench serves this while it is running.",
         )
         .table("node")
-        .comment("Port the Node API is served on (every interface, unlike the page).")
+        .comment("Port the Node API is served on.")
         .integer("port", i64::from(self.node.port))
+        .comment(
+            "The NMOS link: which interface this machine's node is advertised\n             on and serves its API from. Leave empty to use the same interface\n             as [network] above, which is the usual answer; name another one\n             when NMOS control runs on its own network. It is never \"all of\n             them\" — whatever is named here is the only network that can see\n             this machine's node or reach its API.",
+        )
+        .string("interface", self.node.interface.as_deref().unwrap_or(""))
         .comment("What a controller's list calls this machine. Leave empty for\nLunaLux and this machine's address, which is what keeps two\nLunaLux machines on one bench apart. Changing it takes effect\nnext time Bench starts: a node that renamed itself mid-session\nwould look like a different node to everything watching.")
         .string("label", self.node.label.trim())
         .blank();
@@ -1048,6 +1104,9 @@ impl Config {
         if let Some(label) = string(&doc, "node", "label")? {
             config.node.label = label.trim().to_string();
         }
+        if let Some(name) = string(&doc, "node", "interface")? {
+            config.node.interface = Some(name).filter(|n| !n.trim().is_empty());
+        }
 
         if let Some(slots) = string(&doc, "viewer", "slots")? {
             config.viewer.slots = parse_slot_list(&slots)
@@ -1109,6 +1168,7 @@ const KNOWN_KEYS: &[&str] = &[
     "registry.port",
     "node.port",
     "node.label",
+    "node.interface",
     "viewer.slots",
     "send.first_group",
     "send.group_count",
@@ -1301,6 +1361,64 @@ impl Config {
                 }
                 Some(_) => {}
             },
+        }
+
+        // The control role, checked on its own terms (ADR 0020): an
+        // interface can be wrong for NMOS while the media interface is
+        // perfectly good, and the two must never be diagnosed by comparing
+        // them against each other. Only when one is *named* here — unset
+        // means "the same interface as above", and saying the same thing
+        // twice about one NIC is noise rather than diligence.
+        if let Some(name) = self
+            .node
+            .interface
+            .as_deref()
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+        {
+            match interfaces.iter().find(|i| i.name == name) {
+                None => problems.push(Problem::blocking(
+                    "node.interface",
+                    format!(
+                        "There is no interface called {name} on this machine, so this machine's \
+                         NMOS node would have no network to appear on and would not start. It \
+                         has: {}.",
+                        name_list(interfaces)
+                    ),
+                )),
+                Some(interface) if !interface.flags.is_up || !interface.flags.is_running => {
+                    problems.push(Problem::blocking(
+                        "node.interface",
+                        format!(
+                            "NMOS is set to run on {name}, which is {}. Plug it in, bring it up, \
+                             or choose another NMOS link.",
+                            describe_interface_state(interface)
+                        ),
+                    ))
+                }
+                Some(interface) if interface.primary_ipv4().is_none() => {
+                    problems.push(Problem::blocking(
+                        "node.interface",
+                        format!(
+                            "NMOS is set to run on {name}, which has no IPv4 address — there is \
+                             nothing for this machine's node to advertise or to serve its API on."
+                        ),
+                    ))
+                }
+                // Not a typo and not blocking: a machine deliberately set
+                // up for loopback work still runs its node, it just runs
+                // it for itself. Said out loud because "the other Mac
+                // cannot see me" is otherwise how it is discovered.
+                Some(interface) if interface.flags.is_loopback => problems.push(Problem::advisory(
+                    "node.interface",
+                    format!(
+                        "NMOS is set to run on {name}, which is loopback: this machine's node \
+                             answers here and is announced to nothing. Choose a real interface \
+                             when another machine needs to find it."
+                    ),
+                )),
+                Some(_) => {}
+            }
         }
 
         if self.device.address.trim().is_empty() {

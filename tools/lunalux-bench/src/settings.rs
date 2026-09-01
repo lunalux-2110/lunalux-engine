@@ -47,7 +47,10 @@ pub fn describe(
     // discovering it as "the other Mac cannot see me".
     if !crate::advertise::is_reachable_from_the_network(&node_host(config, interfaces)) {
         problems.push(json!({
-            "setting": "network.interface",
+            // Keyed to the NMOS link since R-30: which network this
+            // machine's node is on is that setting's answer, and the media
+            // interface may be perfectly good while this is not.
+            "setting": "node.interface",
             "message": crate::advertise::LOOPBACK_NOT_ADVERTISED,
             "blocking": false,
         }));
@@ -64,9 +67,13 @@ pub fn describe(
 /// The address this machine's node would reach the network by — the same
 /// answer `main` gives the node itself, worked out from the interface list
 /// already in hand rather than by asking the kernel a second time.
+///
+/// The **NMOS link's** address since R-30, not the media interface's: that
+/// is what the node binds, publishes as its `href` and is advertised as
+/// (ADR 0020 §4). The two are the same address on a single-NIC machine.
 fn node_host(config: &Config, interfaces: &[Interface]) -> String {
     config
-        .interface(None)
+        .node_interface()
         .and_then(|name| {
             interfaces
                 .iter()
@@ -135,6 +142,16 @@ fn settings_json(config: &Config) -> Value {
             "port": config.node.port,
             "label": config.node.label,
             "default_label": config.node_label(&node_address(config)),
+            // The NMOS link (ADR 0020). `interface` is what is stored —
+            // empty meaning "same as the media network" — and
+            // `follows_media` is the name that choice currently resolves
+            // to, so the dropdown's first option can *show* it rather than
+            // leaving a blank that reads as "nothing is happening". Empty
+            // in `follows_media` means no media interface is chosen
+            // either, which is the one state in which this machine's node
+            // does not come up at all.
+            "interface": config.node.interface.clone().unwrap_or_default(),
+            "follows_media": config.interface(None).unwrap_or_default(),
         },
         // The destinations this machine offers (M6-08). Sent as the one
         // comma-separated line the file itself holds, plus the qualified
@@ -161,19 +178,13 @@ fn settings_json(config: &Config) -> Value {
     })
 }
 
-/// The address the generated node name carries: the configured media
-/// interface's, exactly as `crate::node::build` resolves it, and
-/// `localhost` when no interface has been chosen. Kept to one sentence
-/// here because the panel only needs it to show a placeholder — the node
+/// The address the generated node name carries: the NMOS link's, exactly
+/// as `crate::node::host` resolves it, and `localhost` when there is no
+/// usable link. The panel only needs it to show a placeholder — the node
 /// itself takes its name at startup and does not follow a later save
 /// (`interfaces/configuration.md`).
 fn node_address(config: &Config) -> String {
-    config
-        .interface(None)
-        .and_then(|name| lunalux_net::find_interface(&name).ok().flatten())
-        .and_then(|interface| interface.primary_ipv4())
-        .map(|address| address.to_string())
-        .unwrap_or_else(|| "localhost".to_string())
+    crate::node::host(config)
 }
 
 fn range_json(range: &MulticastRange, ttl: Option<u32>) -> Value {
@@ -224,6 +235,13 @@ pub fn parse(body: &Value, current: &Config) -> Result<Config, String> {
         }
         if let Some(label) = string_field(node, "label")? {
             config.node.label = label;
+        }
+        // The NMOS link. An empty box is the dropdown's first option,
+        // "Same as the media network", and it is stored as nothing at all
+        // — never as an interface called "" and never as "all of them"
+        // (ADR 0020 §3).
+        if let Some(name) = string_field(node, "interface")? {
+            config.node.interface = Some(name).filter(|n| !n.is_empty());
         }
     }
     if let Some(viewer) = body.get("viewer") {
@@ -419,6 +437,40 @@ mod tests {
         assert_eq!(
             shown["receive"]["describes"],
             json!("239.30.30.1–239.30.30.2 port 5006")
+        );
+    }
+
+    /// ADR 0020's dropdown, round-tripped. The panel has to be able to say
+    /// both normal things — "same as the media network" and "this one" —
+    /// and neither of them may come back as "all of them".
+    #[test]
+    fn the_nmos_link_round_trips_and_its_first_option_stores_nothing() {
+        let current = a_config();
+
+        // Picking an interface writes its name.
+        let out_of_band = parse(&json!({ "node": { "interface": "en0" } }), &current).unwrap();
+        assert_eq!(out_of_band.node.interface.as_deref(), Some("en0"));
+        assert_eq!(
+            out_of_band.network.interface.as_deref(),
+            Some("en7"),
+            "choosing where NMOS runs must not move where the video goes"
+        );
+
+        // …and the first option stores nothing at all, so the machine goes
+        // back to following the media network.
+        let follows = parse(&json!({ "node": { "interface": "" } }), &out_of_band).unwrap();
+        assert_eq!(follows.node.interface, None);
+        assert_eq!(follows.node_interface().as_deref(), Some("en7"));
+
+        // What the page is handed next time says the same thing, and says
+        // what "same as the media network" currently resolves to so the
+        // dropdown can show a name instead of a blank.
+        let shown = settings_json(&follows);
+        assert_eq!(shown["node"]["interface"], json!(""));
+        assert_eq!(shown["node"]["follows_media"], json!("en7"));
+        assert_eq!(
+            settings_json(&out_of_band)["node"]["interface"],
+            json!("en0")
         );
     }
 

@@ -10,23 +10,32 @@
 //! somewhere else and changing nothing about the crate. The resources keep
 //! their UUIDs, because those live in a file rather than in either program.
 //!
-//! # This one listens to the network, unlike the page
+//! # This one listens to one network, unlike the page — and unlike itself
 //!
 //! The bench page binds loopback and serves one operator (goal doc). The
-//! Node API is the opposite by definition: a node nothing else on the
-//! network can reach is not a node, and the whole point of M6 is a
-//! controller on another machine finding this one. So it binds every
-//! interface, on its own port, and serves the same unauthenticated
-//! read-only view of this machine's senders that every NMOS node on a
-//! plant does. There is nothing here that reaching the port does not
-//! already imply: labels, formats, and the SDP of whatever is being
-//! multicast to the network anyway.
+//! Node API is not that: a node nothing else on the network can reach is
+//! not a node, and the whole point of M6 is a controller on another
+//! machine finding this one. So it listens to the network, on its own
+//! port, and serves the same unauthenticated read-only view of this
+//! machine's senders that every NMOS node on a plant does.
+//!
+//! **One network, though.** Until R-30 it bound `0.0.0.0` and its
+//! advertisement went out on every interface the mDNS daemon had, which
+//! nobody chose. Narrowing the announcement alone would only have hidden
+//! the door: IS-05 is an unauthenticated PATCH that starts and stops
+//! senders, so reachable-from-Wi-Fi is re-routable-from-Wi-Fi. It now
+//! binds the resolved address of the **NMOS link** ([`nmos_link`]) — the
+//! one interface an operator named — and ADR 0020 §4 records that
+//! interface binding is LunaLux's whole security model at this stage.
+//! Read-only or not, what is on the wire is this machine's identity and an
+//! API that switches its senders on.
 
-use std::net::SocketAddr;
+use std::net::{Ipv4Addr, SocketAddr};
 use std::path::Path;
 use std::sync::Arc;
 
 use lunalux_config::Config;
+use lunalux_nmos::dnssd::InterfaceIndex;
 use lunalux_nmos_node::{Identity, Node, NodeConfig, NodeInterface, STATE_FILE_NAME};
 use lunalux_nmos_node::{ReceiverChange, SenderChange};
 use tiny_http::{Header, Response, Server};
@@ -85,24 +94,104 @@ pub fn declare_slots(node: &Node, config: &Config, machine_label: &str) {
     }
 }
 
-/// The address this machine's node reaches the network by — the
-/// configured media interface's, and `localhost` when no interface has
-/// been chosen.
+/// Where this machine's NMOS node runs: the one interface it is
+/// advertised on and serves IS-04/IS-05 from (ADR 0020).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NmosLink {
+    /// The interface's kernel name, for a sentence an operator can act on.
+    pub name: String,
+    /// The address the node binds, publishes as its `href`, and is known
+    /// by in the generated `LunaLux (<address>)` label.
+    pub address: Ipv4Addr,
+    /// What the mDNS daemon is told to advertise and browse on.
+    pub index: InterfaceIndex,
+}
+
+/// Resolves the NMOS link from the settings, or says in one sentence why
+/// this machine has no node.
+///
+/// **There is no fallback**, and that is the whole of R-30. An unresolved
+/// interface used to become `kDNSServiceInterfaceIndexAny` and `0.0.0.0`
+/// — this machine's label, its API endpoint and its resource list offered
+/// to anything on the office Wi-Fi or a guest VLAN, and the reason R-26's
+/// two Macs found each other over a network their video could never take.
+/// ADR 0020 §3 rules that a node which does not come up is the better
+/// failure, so an interface that has gone is an error with a name in it
+/// rather than a quiet widening.
+///
+/// The index is resolved **once, at startup**, from the name. Kernel
+/// indices are not stable across replugs (R-26 watched `en5` come back as
+/// `en3`), so a link that has renumbered is a link this process no longer
+/// holds — restarting Bench is what moves it, exactly as it is what moves
+/// the node's address (`interfaces/configuration.md`).
+pub fn nmos_link(config: &Config) -> Result<NmosLink, String> {
+    let Some(name) = config.node_interface() else {
+        return Err(
+            "This machine's NMOS node is not running: no NMOS link is chosen, so there is no \
+             network to advertise it on. Choose one in Settings — LunaLux will not fall back to \
+             announcing itself on every network this machine is attached to."
+                .to_string(),
+        );
+    };
+    let found = lunalux_net::find_interface(&name)
+        .ok()
+        .flatten()
+        .ok_or_else(|| {
+            format!(
+                "This machine's NMOS node is not running: there is no interface called {name} on \
+                 this machine. Choose the NMOS link in Settings — LunaLux will not fall back to \
+                 announcing itself somewhere nobody chose."
+            )
+        })?;
+    let address = found.primary_ipv4().ok_or_else(|| {
+        format!(
+            "This machine's NMOS node is not running: {name} has no IPv4 address, so there is \
+             nothing to advertise and nothing to serve the node API on."
+        )
+    })?;
+    // The daemon does not run multicast DNS over loopback, so a loopback
+    // link's kernel index would be a browse that can never hear anything.
+    // Local-only is the daemon's own word for what this machine means when
+    // it says loopback, and it still finds a node hosted here.
+    let index = if found.flags.is_loopback {
+        InterfaceIndex::LOCAL_ONLY
+    } else {
+        InterfaceIndex::new(found.index).ok_or_else(|| {
+            format!(
+                "This machine's NMOS node is not running: the kernel gave {name} no interface \
+                 index, so LunaLux cannot confine the node to it."
+            )
+        })?
+    };
+    Ok(NmosLink {
+        name,
+        address,
+        index,
+    })
+}
+
+/// The address this machine's node reaches the network by — the NMOS
+/// link's, and `localhost` when there is no usable link.
 ///
 /// Public because the node's *name* is settled before the node exists:
 /// `main` needs this to name the advertisement, and the App needs it to
 /// qualify slot labels with the machine they are on. One answer, asked
 /// for in one place, so those three cannot disagree.
+///
+/// Note which interface this is: the **control** one. A sender's SDP
+/// connection address and every transport address handed out over IS-05
+/// still come from the media interface, always, and are never substituted
+/// with this merely because it is where the conversation is happening
+/// (ADR 0020 §6). On a single-NIC machine they are the same address, which
+/// is the degenerate case of the general model rather than the other way
+/// round.
 pub fn host(config: &Config) -> String {
-    // When there is no interface, this node genuinely is only reachable
-    // from this machine, and saying "localhost" is truer than guessing at
-    // a NIC nobody chose.
-    config
-        .interface(None)
-        .and_then(|name| lunalux_net::find_interface(&name).ok().flatten())
-        .and_then(|interface| interface.primary_ipv4())
-        .map(|address| address.to_string())
-        .unwrap_or_else(|| "localhost".to_string())
+    // When there is no link, this node genuinely is only reachable from
+    // this machine, and saying "localhost" is truer than guessing at a NIC
+    // nobody chose.
+    nmos_link(config)
+        .map(|link| link.address.to_string())
+        .unwrap_or_else(|_| "localhost".to_string())
 }
 
 /// Builds this machine's node from its settings.
@@ -301,6 +390,71 @@ mod tests {
             std::env::temp_dir().join(format!("lunalux-bench-node-{}-{name}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    /// ADR 0020 §3, and the acceptance criterion R-30 was cut for: a
+    /// configured interface that is not on this machine fails, by name,
+    /// and does not quietly become "every interface".
+    ///
+    /// `en5-that-is-not-here` is R-26's own shape — an adapter replugged
+    /// and renumbered, so the name in the file names nothing.
+    #[test]
+    fn an_nmos_link_that_is_not_on_this_machine_does_not_fall_back_to_everywhere() {
+        let mut config = Config::default();
+        config.node.interface = Some("en5-that-is-not-here".into());
+        let refusal = nmos_link(&config).expect_err("a link that is not here cannot be resolved");
+        assert!(refusal.contains("en5-that-is-not-here"), "{refusal}");
+        assert!(
+            refusal.contains("not running"),
+            "the operator has to learn the node did not come up: {refusal}"
+        );
+        assert!(
+            refusal.contains("will not fall back"),
+            "and that nothing was announced in its place: {refusal}"
+        );
+        assert_eq!(
+            host(&config),
+            "localhost",
+            "a node with no link has no network address to publish"
+        );
+    }
+
+    /// The other half of "no implicit all-interfaces state": naming
+    /// nothing anywhere is not a licence to broadcast everywhere.
+    #[test]
+    fn a_machine_that_names_no_interface_at_all_has_no_nmos_link() {
+        let refusal =
+            nmos_link(&Config::default()).expect_err("nothing named is not 'every interface'");
+        assert!(refusal.contains("no NMOS link is chosen"), "{refusal}");
+        assert!(refusal.contains("Settings"), "{refusal}");
+    }
+
+    /// Unset follows the media network, and the media network is where a
+    /// single-NIC machine's node has always been — so a bench that sets
+    /// nothing in `[node]` behaves exactly as it did.
+    #[test]
+    fn an_unset_nmos_link_follows_the_media_network() {
+        let Some(real) = lunalux_net::list_interfaces()
+            .unwrap_or_default()
+            .into_iter()
+            .find(|i| i.is_usable_for_multicast() && i.primary_ipv4().is_some())
+        else {
+            eprintln!("skipped: this machine has no usable interface to resolve");
+            return;
+        };
+
+        let mut config = Config::default();
+        config.network.interface = Some(real.name.clone());
+        let link = nmos_link(&config).expect("the media interface resolves");
+        assert_eq!(link.name, real.name);
+        assert_eq!(Some(link.address), real.primary_ipv4());
+        assert_eq!(host(&config), link.address.to_string());
+
+        // And naming it explicitly in `[node]` lands in the same place —
+        // the single-NIC machine is the degenerate case of the two-network
+        // model, not a different one.
+        config.node.interface = Some(real.name.clone());
+        assert_eq!(nmos_link(&config).expect("still resolves"), link);
     }
 
     #[test]

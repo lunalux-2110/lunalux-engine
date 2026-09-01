@@ -29,7 +29,6 @@ use lunalux_net::find_interface;
 use lunalux_nmos::{Destination, NmosClient, Receiver, StreamSource, TcpTransport};
 use lunalux_nmos_node::{Node, ReceiverChange, SenderChange};
 
-use crate::advertise::Advertisement;
 use crate::arrival;
 use crate::catalog;
 use crate::connections::{Connections, Routing};
@@ -242,6 +241,7 @@ pub struct SlotState {
 fn setting_changed(setting: &str, requested: &Config, current: &Config) -> bool {
     match setting {
         "network.interface" => requested.network.interface != current.network.interface,
+        "node.interface" => requested.node.interface != current.node.interface,
         "send.first_group" => requested.send.groups.first_group != current.send.groups.first_group,
         "send.group_count" => requested.send.groups.group_count != current.send.groups.group_count,
         "send.port" => requested.send.groups.port != current.send.groups.port,
@@ -384,13 +384,19 @@ impl App {
         Arc::clone(&self.node)
     }
 
-    /// Starts looking for other NMOS nodes on this network, marking
-    /// `advertisement`'s own node as this machine when there is one.
+    /// Adopts the directory this machine looks at the network through, and
+    /// starts the controller on top of it.
+    ///
+    /// The directory is built by the caller rather than here because which
+    /// network to browse — or that there is none, and why
+    /// ([`NodeDirectory::not_looking`]) — is a startup decision about this
+    /// machine's NMOS link, made once in `crate::startup` beside the
+    /// matching decision about where the node itself is served (ADR 0020).
     ///
     /// Separate from construction on purpose: browsing is a thing the
     /// running tool does, not a thing every `App` in a test does.
-    pub fn spawn_discovery(self: &Arc<Self>, advertisement: Option<Arc<Advertisement>>) {
-        let directory = Arc::new(NodeDirectory::start(advertisement));
+    pub fn spawn_discovery(self: &Arc<Self>, directory: NodeDirectory) {
+        let directory = Arc::new(directory);
         *self.connections.lock().unwrap() =
             Some(Arc::new(Connections::start(Arc::clone(&directory))));
         *self.discovery.lock().unwrap() = Some(directory);
@@ -466,10 +472,14 @@ impl App {
     /// configured (`localhost`, the loopback case, which is not
     /// advertised at all).
     pub fn stale_address_note(&self) -> Option<String> {
+        let config = self.config();
         stale_address_note(
             &self.node_address,
-            &crate::node::host(&self.config()),
-            &self.interface(),
+            &crate::node::host(&config),
+            // The NMOS link, since that is the interface whose address the
+            // node was built with (ADR 0020). On a single-NIC machine it
+            // is the same name the media setting holds.
+            &config.node_interface().unwrap_or_default(),
         )
     }
 
@@ -1537,9 +1547,9 @@ impl App {
 ///
 /// `was` is the address the node was built with, `now` what
 /// [`crate::node::host`] answers for the same settings today, and
-/// `interface` the configured media NIC's kernel name (empty when none is
-/// set). `localhost` is `host`'s own word for "no interface, or none with
-/// an address", on either side.
+/// `interface` the NMOS link's kernel name (empty when none is set).
+/// `localhost` is `host`'s own word for "no link, or none with an
+/// address", on either side.
 fn stale_address_note(was: &str, now: &str, interface: &str) -> Option<String> {
     // A node that started on loopback is not advertised at all
     // (`advertise::is_reachable_from_the_network`), so there is nothing
@@ -1548,7 +1558,7 @@ fn stale_address_note(was: &str, now: &str, interface: &str) -> Option<String> {
         return None;
     }
     let interface = if interface.is_empty() {
-        "the media interface"
+        "the NMOS link"
     } else {
         interface
     };
@@ -1688,11 +1698,14 @@ mod tests {
     }
 
     /// With no interface configured there is no kernel name to name, and
-    /// the sentence must still read as English.
+    /// the sentence must still read as English. It names the NMOS link
+    /// rather than the media interface (R-30): the address a node is
+    /// telling the network about is the one it binds and advertises, and
+    /// since ADR 0020 that is the control interface's.
     #[test]
     fn with_no_interface_configured_the_sentence_still_names_something() {
         let note = stale_address_note("10.0.0.100", "localhost", "")
             .expect("the address it started with is gone either way");
-        assert!(note.contains("the media interface"), "{note}");
+        assert!(note.contains("the NMOS link"), "{note}");
     }
 }

@@ -165,6 +165,49 @@ fn this_machines_node_is_a_setting_rather_than_a_constant() {
     assert_eq!(config.node_label("10.9.9.5"), "Rack 3 sender");
 }
 
+/// ADR 0020's two normal cases, and the absence of a third. NMOS over the
+/// media network is the likelier one for a couple of Macs on a switch;
+/// NMOS on its own network is how a large facility is built. What there is
+/// no way to express is "everywhere", which is what LunaLux was doing
+/// before R-30.
+#[test]
+fn the_nmos_link_is_the_media_network_until_something_says_otherwise() {
+    let (config, warnings) = Config::from_toml(
+        "[network]\n\
+         interface = \"en7\"\n\
+         [node]\n\
+         interface = \"en0\"\n",
+    )
+    .unwrap();
+    assert!(warnings.is_empty(), "{warnings:?}");
+    assert_eq!(config.node_interface().as_deref(), Some("en0"));
+    assert_eq!(
+        config.interface(None).as_deref(),
+        Some("en7"),
+        "out-of-band control must not move where the video goes"
+    );
+
+    // The default, and the one a single-NIC machine writes nothing for.
+    let (shared, _) = Config::from_toml("[network]\ninterface = \"en7\"\n").unwrap();
+    assert_eq!(shared.node.interface, None, "unset is the stored form");
+    assert_eq!(shared.node_interface().as_deref(), Some("en7"));
+
+    // Neither names one: not "every interface", but "no NMOS link".
+    assert_eq!(Config::default().node_interface(), None);
+}
+
+/// A blank in the file is the same answer as no key at all — otherwise
+/// saving the dropdown's first option would write down something that read
+/// as an interface called "".
+#[test]
+fn an_empty_nmos_link_reads_as_unset_rather_than_as_an_interface() {
+    let (config, warnings) =
+        Config::from_toml("[network]\ninterface = \"en7\"\n[node]\ninterface = \"\"\n").unwrap();
+    assert!(warnings.is_empty(), "{warnings:?}");
+    assert_eq!(config.node.interface, None);
+    assert_eq!(config.node_interface().as_deref(), Some("en7"));
+}
+
 /// Two Macs on one bench must never both read "LunaLux" in a controller's
 /// list — that is the confusion M6 exists to remove — so the default name
 /// carries the address that tells them apart
@@ -312,6 +355,7 @@ fn writing_then_reading_gives_the_same_settings_back() {
     let path = temp_path("round-trip");
     let mut config = Config::default();
     config.network.interface = Some("en7".into());
+    config.node.interface = Some("en0".into());
     config.device.address = "10.9.9.2".into();
     config.bench.results = PathBuf::from("/var/lunalux");
     config.write(&path).unwrap();
@@ -406,6 +450,71 @@ fn an_interface_that_is_unplugged_says_so_rather_than_failing_later() {
     assert!(problem.blocking);
     assert!(
         problem.message.contains("switched off") || problem.message.contains("not connected"),
+        "{}",
+        problem.message
+    );
+}
+
+/// ADR 0020: the control role is diagnosed on its own terms, never by
+/// comparing it against the media one. A perfectly good media interface
+/// does not excuse an NMOS link that is not on this machine — and the
+/// message has to say what it costs, because a node that does not start is
+/// the deliberate outcome.
+#[test]
+fn an_nmos_link_that_is_not_there_is_refused_on_its_own_terms() {
+    let mut config = Config::filled_from(&a_machine());
+    config.network.interface = Some("en7".into());
+    config.node.interface = Some("en5".into());
+    let problems = config.problems(&a_machine());
+    assert!(
+        !problems.iter().any(|p| p.setting == "network.interface"),
+        "the media interface is fine and must not be blamed: {problems:?}"
+    );
+    let problem = problems
+        .iter()
+        .find(|p| p.setting == "node.interface")
+        .expect("the missing NMOS link is reported");
+    assert!(problem.blocking);
+    assert!(problem.message.contains("en5"), "{}", problem.message);
+    assert!(
+        problem.message.contains("would not start"),
+        "the operator has to learn that the node does not come up: {}",
+        problem.message
+    );
+}
+
+/// The same NIC named for both roles must not be complained about twice —
+/// one interface, one sentence.
+#[test]
+fn the_nmos_link_is_not_reported_twice_when_it_follows_the_media_network() {
+    let mut config = Config::filled_from(&a_machine());
+    config.network.interface = Some("en5".into());
+    config.node.interface = None;
+    let problems = config.problems(&a_machine());
+    let named: Vec<&str> = problems
+        .iter()
+        .map(|p| p.setting.as_str())
+        .filter(|setting| setting.ends_with(".interface"))
+        .collect();
+    assert_eq!(named, vec!["network.interface"], "{named:?}");
+}
+
+/// A machine set up for loopback still runs its node; it just runs it for
+/// itself. Advisory, because that is a legitimate way to work and R-01
+/// already ruled that a setting is not refused for the world being
+/// temporarily wrong.
+#[test]
+fn an_nmos_link_on_loopback_is_said_out_loud_but_not_refused() {
+    let mut config = Config::filled_from(&a_machine());
+    config.node.interface = Some("lo0".into());
+    let problem = config
+        .problems(&a_machine())
+        .into_iter()
+        .find(|p| p.setting == "node.interface")
+        .expect("a loopback NMOS link is reported");
+    assert!(!problem.blocking, "{problem:?}");
+    assert!(
+        problem.message.contains("announced to nothing"),
         "{}",
         problem.message
     );

@@ -39,11 +39,22 @@ pub const kDNSServiceErr_ServiceNotRunning: DNSServiceErrorType = -65563;
 /// The service in this browse callback appeared (rather than went away).
 pub const kDNSServiceFlagsAdd: DNSServiceFlags = 0x2;
 
-/// Every interface the daemon knows about — the only value this project
-/// uses. A node reachable on two of this machine's networks is one node,
-/// and de-duplicating it is [`crate::discovery`]'s job rather than
-/// something to avoid by browsing a single interface.
-pub const kDNSServiceInterfaceIndexAny: u32 = 0;
+/// This machine and nothing else: registrations made with it never reach
+/// a wire, and a browse made with it sees only what this machine has
+/// registered. `dns_sd.h` spells it `(uint32_t)-1`.
+///
+/// It is how a LunaLux configured for loopback still finds its own node,
+/// and how this crate's tests browse for a service they registered a
+/// moment earlier without announcing anything on the developer's network.
+pub const kDNSServiceInterfaceIndexLocalOnly: u32 = u32::MAX;
+
+// There is deliberately no `kDNSServiceInterfaceIndexAny` here. It is 0,
+// and it means "every interface the daemon has" — Wi-Fi, Thunderbolt
+// bridges, guest networks, anything plugged in. ADR 0020 rules that out
+// for both advertising and browsing: NMOS runs on exactly one named
+// interface, so announcing this machine's identity and API endpoint onto
+// networks nobody nominated cannot happen by passing the wrong constant.
+// [`crate::dnssd::InterfaceIndex::new`] refuses 0 for the same reason.
 
 /// DNS record type 16, `TXT`. What a node's `ver_*` counters live in.
 pub const kDNSServiceType_TXT: u16 = 16;
