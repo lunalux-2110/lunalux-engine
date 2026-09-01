@@ -1685,9 +1685,9 @@ fn network_split_note(nmos: Option<&str>, media: Option<&str>) -> Option<String>
         return None;
     }
     Some(format!(
-        "NMOS discovery and control run on {nmos}; video runs on {media}. That is a deliberate \
-         choice (Settings → the NMOS link), not a fault — a node found here may carry video on \
-         a network this machine cannot see at all."
+        "NMOS discovery and control run on {nmos}. Video runs on {media}. \
+         That is deliberate, not a fault — change it in Settings. \
+         A node found here may carry video on a network this machine cannot see."
     ))
 }
 
