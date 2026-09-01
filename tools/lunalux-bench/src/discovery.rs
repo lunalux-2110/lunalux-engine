@@ -28,6 +28,20 @@
 //! - Nothing is read under a lock, and each node is published as it is
 //!   read, so one device that has been unplugged cannot hold up the rest
 //!   of the list.
+//!
+//! # Which network is looked at (ADR 0020, R-30)
+//!
+//! One: the NMOS link this machine advertises its own node on. Browsing
+//! narrows with advertising, because a node on a network we do not
+//! advertise on is one we cannot route video to anyway — that is where
+//! R-26's phantom entries came from, two Macs finding each other perfectly
+//! over Wi-Fi while the Thunderbolt bridge that was meant to carry the
+//! video was not working. An operator who wants to look somewhere else
+//! changes the NMOS link in Settings.
+//!
+//! A machine with no usable link does not browse at all, and
+//! [`NodeDirectory::not_looking`] is how it says so — a blank list with no
+//! explanation is the state this module exists to prevent.
 
 use std::collections::{HashMap, HashSet};
 use std::net::ToSocketAddrs;
@@ -37,7 +51,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use lunalux_nmos::discovery::DiscoveredNode;
-use lunalux_nmos::dnssd::DnsSdError;
+use lunalux_nmos::dnssd::{DnsSdError, InterfaceIndex};
 use lunalux_nmos::health::{self, NodeCondition};
 use lunalux_nmos::{dnssd, NmosError, NodeBrowser, TcpTransport};
 
@@ -221,7 +235,13 @@ impl NodeDirectory {
     /// says so in [`Directory::message`] rather than refusing to start.
     /// `advertisement` is this machine's own, so its node can be marked as
     /// itself instead of looking like a stranger.
-    pub fn start(advertisement: Option<Arc<Advertisement>>) -> NodeDirectory {
+    ///
+    /// `interface` is the NMOS link, and the browse never widens past it
+    /// (ADR 0020).
+    pub fn start(
+        advertisement: Option<Arc<Advertisement>>,
+        interface: InterfaceIndex,
+    ) -> NodeDirectory {
         let shared = Arc::new(Shared::default());
         {
             let mut directory = shared
@@ -242,7 +262,7 @@ impl NodeDirectory {
             let shared = Arc::clone(&shared);
             std::thread::Builder::new()
                 .name("bench-discovery".into())
-                .spawn(move || run(&shared, advertisement.as_deref()))
+                .spawn(move || run(&shared, interface, advertisement.as_deref()))
                 .ok()
         };
         if thread.is_none() {
@@ -254,6 +274,30 @@ impl NodeDirectory {
                 Some("LunaLux could not start looking for devices on this network.".to_string());
         }
         NodeDirectory { shared, thread }
+    }
+
+    /// A directory that is deliberately not looking, and says why.
+    ///
+    /// The answer when there is no NMOS link to browse on (R-30). A node
+    /// that does not come up is ADR 0020's chosen failure, but an empty
+    /// panel with nothing written on it is not: an operator who cannot see
+    /// the reason assumes the one that suits them, so the reason is
+    /// carried here and drawn where the node list would have been.
+    pub fn not_looking(reason: String) -> NodeDirectory {
+        let shared = Arc::new(Shared::default());
+        {
+            let mut directory = shared
+                .directory
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            directory.supported = dnssd::SUPPORTED;
+            directory.running = false;
+            directory.message = Some(reason);
+        }
+        NodeDirectory {
+            shared,
+            thread: None,
+        }
     }
 
     /// The list as it stands.
@@ -616,7 +660,7 @@ fn missing_summary(name: &str, entry: &Remembered, now: Instant) -> MissingNode 
     }
 }
 
-fn run(shared: &Arc<Shared>, advertisement: Option<&Advertisement>) {
+fn run(shared: &Arc<Shared>, interface: InterfaceIndex, advertisement: Option<&Advertisement>) {
     let mut browser: Option<NodeBrowser> = None;
     let mut next_start = Instant::now();
     let mut peeks: HashMap<String, Peek> = HashMap::new();
@@ -633,7 +677,7 @@ fn run(shared: &Arc<Shared>, advertisement: Option<&Advertisement>) {
         // middle of coming up — cost this process every NMOS feature
         // until it was restarted.
         if browser.is_none() && Instant::now() >= next_start {
-            match NodeBrowser::start() {
+            match NodeBrowser::start(interface) {
                 Ok(started) => {
                     browser = Some(started);
                     // Everything is news to a browse that has just begun.

@@ -30,11 +30,19 @@
 //!   one node's API instead of polling every node on the bench
 //!   ([`DiscoveredNode::counters`], [`NodeBrowser::generation`]).
 //!
-//! # One node, however many interfaces
+//! # One network, chosen (ADR 0020, R-30)
 //!
-//! The daemon reports an instance once per interface it was seen on — a
-//! Mac with Ethernet, Thunderbolt and Wi-Fi on the same network sees the
-//! same converter three times. [`NodeBrowser`] keeps one
+//! A browse happens on **one interface**: the same one this machine's own
+//! node is advertised on, which is the NMOS link an operator picked in
+//! Settings. Browsing narrows with advertising because a node on a network
+//! we do not advertise on is a node we cannot route video to anyway — and
+//! because browsing everything is how R-26's two Macs found each other
+//! perfectly over Wi-Fi while nothing could be routed, leaving the panel
+//! offering a Patch button for a path video could never take.
+//!
+//! The daemon still reports an instance once per interface it was seen on,
+//! so the de-duplication below stays: a node reachable twice over one
+//! browsed interface is one node. [`NodeBrowser`] keeps one
 //! [`DiscoveredNode`] per instance name and remembers which interfaces it
 //! arrived on ([`DiscoveredNode::interface_indices`]); it disappears only
 //! when the last interface reports it gone.
@@ -45,10 +53,14 @@
 //! only see my lunalux source and dest in NMOS, none of the blackmagic
 //! stuff shows up."*
 //!
-//! The browse itself is not the problem: it is started on
-//! `kDNSServiceInterfaceIndexAny`, so the daemon — which owns the machine's
-//! multicast socket and outlives any one interface — re-announces every
-//! instance when a NIC returns, with no help from us. **The announcement
+//! The browse itself is not the problem: the daemon owns the machine's
+//! multicast socket and outlives any one interface, so it re-announces
+//! every instance when a NIC returns, with no help from us. (R-30 pinned
+//! the browse to one interface index, and that is a *kernel* index, not a
+//! name: an adapter that comes back as a different index is a browse
+//! pointing at nothing. Resolving the name happens once at startup, and
+//! restarting LunaLux Bench is what moves it — see R-26's renumbering
+//! finding and R-30's SESSION-NOTES.) **The announcement
 //! that used to be dropped is the one arriving in the same second as the
 //! interface.** A new instance is resolved inline, and a resolve that
 //! timed out (1.5 s, [`RESOLVE_TIMEOUT`]) or that the daemon refused
@@ -75,7 +87,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use crate::client::{NmosClient, DEFAULT_TIMEOUT};
-use crate::dnssd::{self, Browse, DnsSdError, Txt, TxtWatch};
+use crate::dnssd::{self, Browse, DnsSdError, InterfaceIndex, Txt, TxtWatch};
 use crate::error::NmosError;
 use crate::http::TcpTransport;
 
@@ -401,19 +413,26 @@ pub struct NodeBrowser {
 }
 
 impl NodeBrowser {
-    /// Starts browsing for `_nmos-node._tcp` in `local.`.
+    /// Starts browsing for `_nmos-node._tcp` in `local.` on one interface.
+    ///
+    /// `interface` is the NMOS link — the same one this machine advertises
+    /// its own node on (ADR 0020). There is no "look everywhere" form, and
+    /// that is the point: see this module's docs.
     ///
     /// Fails only when the machine has no DNS-SD to browse with; a network
     /// with no nodes on it is an empty list, not an error.
-    pub fn start() -> Result<NodeBrowser, DnsSdError> {
-        Self::start_service(NODE_SERVICE)
+    pub fn start(interface: InterfaceIndex) -> Result<NodeBrowser, DnsSdError> {
+        Self::start_service(NODE_SERVICE, interface)
     }
 
     /// [`NodeBrowser::start`] for a named service type — the seam this
     /// crate's own tests use to browse a type no real device answers, so a
     /// developer's bench (or a CI machine on somebody else's network)
     /// cannot make the tests pass or fail by what is plugged into it.
-    pub fn start_service(service_type: &str) -> Result<NodeBrowser, DnsSdError> {
+    pub fn start_service(
+        service_type: &str,
+        interface: InterfaceIndex,
+    ) -> Result<NodeBrowser, DnsSdError> {
         let shared = Arc::new(Shared::default());
         let (ready, started) = mpsc::channel();
         let service_type = service_type.to_string();
@@ -421,7 +440,7 @@ impl NodeBrowser {
             let shared = Arc::clone(&shared);
             std::thread::Builder::new()
                 .name("nmos-discovery".into())
-                .spawn(move || run(&service_type, &shared, &ready))
+                .spawn(move || run(&service_type, interface, &shared, &ready))
                 .map_err(|e| DnsSdError::Failed {
                     call: "thread::spawn",
                     code: 0,
@@ -502,11 +521,16 @@ struct Watched {
     watch: Option<TxtWatch>,
 }
 
-fn run(service_type: &str, shared: &Arc<Shared>, ready: &mpsc::Sender<Result<(), DnsSdError>>) {
+fn run(
+    service_type: &str,
+    interface: InterfaceIndex,
+    shared: &Arc<Shared>,
+    ready: &mpsc::Sender<Result<(), DnsSdError>>,
+) {
     // Startup is still all-or-nothing, and reported to the caller: a
     // machine with no DNS-SD at all should say so rather than retry
     // forever in the background. Everything after startup is recoverable.
-    let mut browse = match Browse::start(service_type) {
+    let mut browse = match Browse::start(service_type, interface) {
         Ok(browse) => {
             let _ = ready.send(Ok(()));
             shared.browsing.store(true, Ordering::Release);
@@ -529,7 +553,7 @@ fn run(service_type: &str, shared: &Arc<Shared>, ready: &mpsc::Sender<Result<(),
 
     while !shared.stop.load(Ordering::Acquire) {
         if browse.is_none() && Instant::now() >= restart_at {
-            match Browse::start(service_type) {
+            match Browse::start(service_type, interface) {
                 Ok(started) => {
                     // The daemon replays every instance it knows to a new
                     // browse, so there is nothing to carry across and
@@ -585,7 +609,8 @@ fn run(service_type: &str, shared: &Arc<Shared>, ready: &mpsc::Sender<Result<(),
                 match handle.read() {
                     Ok(events) => {
                         for event in events {
-                            changed |= apply_browse_event(&mut watched, &mut pending, event);
+                            changed |=
+                                apply_browse_event(&mut watched, &mut pending, event, interface);
                         }
                     }
                     Err(error) => browse_failed = Some(error),
@@ -635,7 +660,7 @@ fn run(service_type: &str, shared: &Arc<Shared>, ready: &mpsc::Sender<Result<(),
             }
         }
 
-        changed |= retry_pending(&mut watched, &mut pending);
+        changed |= retry_pending(&mut watched, &mut pending, interface);
 
         if changed {
             shared.publish(watched.values().map(|w| w.node.clone()).collect());
@@ -683,7 +708,11 @@ fn remember_pending(pending: &mut Vec<Pending>, event: dnssd::BrowseEvent) {
 
 /// Resolves whatever is due and files the rest for later. Returns whether
 /// the published list would look different.
-fn retry_pending(watched: &mut BTreeMap<String, Watched>, pending: &mut Vec<Pending>) -> bool {
+fn retry_pending(
+    watched: &mut BTreeMap<String, Watched>,
+    pending: &mut Vec<Pending>,
+    interface: InterfaceIndex,
+) -> bool {
     if pending.is_empty() {
         return false;
     }
@@ -708,7 +737,7 @@ fn retry_pending(watched: &mut BTreeMap<String, Watched>, pending: &mut Vec<Pend
             }
             continue;
         }
-        if resolve_into(watched, &item.event) {
+        if resolve_into(watched, &item.event, interface) {
             changed = true;
             continue;
         }
@@ -724,19 +753,27 @@ fn retry_pending(watched: &mut BTreeMap<String, Watched>, pending: &mut Vec<Pend
 /// Resolves one announcement to a host and port and files the node it
 /// describes. `false` when the daemon had no answer within
 /// [`RESOLVE_TIMEOUT`] — which is a "not yet", not a "no".
-fn resolve_into(watched: &mut BTreeMap<String, Watched>, event: &dnssd::BrowseEvent) -> bool {
+fn resolve_into(
+    watched: &mut BTreeMap<String, Watched>,
+    event: &dnssd::BrowseEvent,
+    interface: InterfaceIndex,
+) -> bool {
+    // The browse is pinned to one interface, so the announcement can only
+    // have arrived over it: the resolve and the TXT watch go to the same
+    // place rather than being widened back out to "wherever this name
+    // answers", which would undo the narrowing a line at a time.
     let resolved = match dnssd::resolve(
         &event.name,
         &event.service_type,
         &event.domain,
-        event.interface_index,
+        interface,
         RESOLVE_TIMEOUT,
     ) {
         Ok(Some(resolved)) => resolved,
         Ok(None) | Err(_) => return false,
     };
     let node = DiscoveredNode::from_parts(event.name.clone(), resolved, event.interface_index);
-    let watch = TxtWatch::start(&node.fullname).ok();
+    let watch = TxtWatch::start(&node.fullname, interface).ok();
     watched.insert(event.name.clone(), Watched { node, watch });
     true
 }
@@ -747,6 +784,7 @@ fn apply_browse_event(
     watched: &mut BTreeMap<String, Watched>,
     pending: &mut Vec<Pending>,
     event: dnssd::BrowseEvent,
+    interface: InterfaceIndex,
 ) -> bool {
     if !event.added {
         // An instance going away takes any unresolved announcement of it
@@ -783,7 +821,7 @@ fn apply_browse_event(
         return true;
     }
 
-    if resolve_into(watched, &event) {
+    if resolve_into(watched, &event, interface) {
         return true;
     }
     // Announced and not resolvable *yet* — which is what an interface
@@ -921,6 +959,13 @@ mod tests {
         assert_eq!(ApiVersion::new(1, 10).to_string(), "v1.10");
     }
 
+    /// The interface these bookkeeping tests browse on. Nothing here
+    /// touches a daemon that would honour it — `resolve` is the only call
+    /// that reaches one, and the announcements below are for names nothing
+    /// answers to — but it has to be *an* interface, because there is no
+    /// "every interface" to pass any more (ADR 0020).
+    const HERE: InterfaceIndex = InterfaceIndex::LOCAL_ONLY;
+
     fn browse_event(name: &str, added: bool, interface_index: u32) -> dnssd::BrowseEvent {
         dnssd::BrowseEvent {
             added,
@@ -946,6 +991,7 @@ mod tests {
             &mut watched,
             &mut pending,
             browse_event("r24-nothing-answers-to-this", true, 21),
+            HERE,
         );
         assert!(!listed, "there is nothing to show for it yet");
         assert!(watched.is_empty());
@@ -959,6 +1005,7 @@ mod tests {
             &mut watched,
             &mut pending,
             browse_event("r24-nothing-answers-to-this", true, 21),
+            HERE,
         );
         assert_eq!(pending.len(), 1, "the same announcement was filed twice");
     }
@@ -979,6 +1026,7 @@ mod tests {
             &mut watched,
             &mut pending,
             browse_event("gone-again", false, 21),
+            HERE,
         );
         assert!(pending.is_empty(), "{pending:?}");
     }
@@ -1007,7 +1055,7 @@ mod tests {
             attempts: 0,
         }];
 
-        assert!(retry_pending(&mut watched, &mut pending));
+        assert!(retry_pending(&mut watched, &mut pending, HERE));
         assert!(pending.is_empty(), "the retry was not retired");
         assert_eq!(watched.len(), 1, "one node, not two");
         assert_eq!(watched["box"].node.interface_indices, vec![4, 21]);
@@ -1019,7 +1067,7 @@ mod tests {
             next_try: Instant::now() - Duration::from_secs(1),
             attempts: 0,
         }];
-        assert!(!retry_pending(&mut watched, &mut again));
+        assert!(!retry_pending(&mut watched, &mut again, HERE));
         assert_eq!(watched["box"].node.interface_indices, vec![4, 21]);
     }
 
@@ -1033,7 +1081,7 @@ mod tests {
             next_try: Instant::now() + Duration::from_secs(60),
             attempts: 0,
         }];
-        assert!(!retry_pending(&mut watched, &mut pending));
+        assert!(!retry_pending(&mut watched, &mut pending, HERE));
         assert_eq!(pending.len(), 1);
         assert_eq!(
             pending[0].attempts, 0,
@@ -1077,8 +1125,8 @@ mod tests {
         );
         let event = |added, index| browse_event(&name, added, index);
 
-        apply_browse_event(&mut watched, &mut pending, event(true, 11));
-        apply_browse_event(&mut watched, &mut pending, event(true, 15));
+        apply_browse_event(&mut watched, &mut pending, event(true, 11), HERE);
+        apply_browse_event(&mut watched, &mut pending, event(true, 15), HERE);
         assert_eq!(watched.len(), 1, "one node, three interfaces");
         assert_eq!(watched[&name].node.interface_indices, vec![4, 11, 15]);
 
@@ -1087,17 +1135,19 @@ mod tests {
         assert!(!apply_browse_event(
             &mut watched,
             &mut pending,
-            event(true, 11)
+            event(true, 11),
+            HERE
         ));
 
-        apply_browse_event(&mut watched, &mut pending, event(false, 11));
-        apply_browse_event(&mut watched, &mut pending, event(false, 15));
+        apply_browse_event(&mut watched, &mut pending, event(false, 11), HERE);
+        apply_browse_event(&mut watched, &mut pending, event(false, 15), HERE);
         assert_eq!(watched.len(), 1, "still reachable on interface 4");
 
         assert!(apply_browse_event(
             &mut watched,
             &mut pending,
-            event(false, 4)
+            event(false, 4),
+            HERE
         ));
         assert!(watched.is_empty(), "the last interface reported it gone");
         assert!(pending.is_empty(), "nothing here ever failed to resolve");

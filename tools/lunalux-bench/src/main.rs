@@ -121,9 +121,7 @@ fn main() -> ExitCode {
     for note in &nmos.notes {
         eprintln!("lunalux-bench: {note}");
     }
-    let node_serving = nmos.serving;
     let advertisement = nmos.advertisement.clone();
-    let node_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), config.node.port);
 
     println!("LunaLux Bench");
     if loaded.created {
@@ -143,20 +141,18 @@ fn main() -> ExitCode {
         None => println!("  interface not set yet — choose one in Settings"),
     }
     println!("  results   {}", config.bench.results.display());
-    if node_serving {
-        match &advertisement {
+    // The address, not just the port: which network this machine's node is
+    // on is now a decision somebody made (ADR 0020), so it is worth
+    // printing where anyone starting the tool will read it.
+    match nmos.address {
+        Some(node_addr) => match &advertisement {
             Some(advertisement) => println!(
-                "  nmos node port {} — advertised as \"{}\"",
-                node_addr.port(),
+                "  nmos node {node_addr} — advertised as \"{}\"",
                 advertisement.advertised_name()
             ),
-            None => println!(
-                "  nmos node port {} (this machine, as an IS-04 node)",
-                node_addr.port()
-            ),
-        }
-    } else {
-        println!("  nmos node not serving — see the message above");
+            None => println!("  nmos node {node_addr} (this machine, as an IS-04 node)"),
+        },
+        None => println!("  nmos node not serving — see the message above"),
     }
     println!();
     println!("  open http://{addr}");

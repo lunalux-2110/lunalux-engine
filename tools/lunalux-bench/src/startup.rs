@@ -13,18 +13,22 @@
 //! point is a second product. So there is one function, both callers use
 //! it, and a test asserts the `.app` calls it.
 
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 
 use lunalux_config::Config;
 
 use crate::advertise::Advertisement;
 use crate::app::App;
+use crate::discovery::NodeDirectory;
 
 /// What came up, and anything worth telling the operator about it.
 pub struct Nmos {
     /// Whether this machine is serving its Node API at all.
     pub serving: bool,
+    /// The address the Node API is served on, when it is — the NMOS link's
+    /// address, never `0.0.0.0` (ADR 0020 §4).
+    pub address: Option<SocketAddr>,
     /// Held for the life of the process — dropping it withdraws the
     /// service, so the caller must keep it.
     pub advertisement: Option<Arc<Advertisement>>,
@@ -33,16 +37,40 @@ pub struct Nmos {
     pub notes: Vec<String>,
 }
 
-/// Serves this machine's node, advertises it if the network can reach it,
-/// and starts looking for other nodes. Nothing here is fatal — a port
-/// already taken, or an interface that cannot be advertised on, costs the
-/// NMOS features and leaves the rest of the bench working.
+/// Serves this machine's node on the NMOS link, advertises it there if the
+/// network can reach it, and looks for other nodes on the same link.
+///
+/// Nothing here is fatal to the *bench* — a port already taken, or a link
+/// that cannot be advertised on, costs the NMOS features and leaves the
+/// measurement tool working. What is deliberately fatal to the **node** is
+/// having no NMOS link at all: ADR 0020 §3 rules that a node which does
+/// not come up beats one that announces itself, its API endpoint and its
+/// resource list on every network this machine happens to be attached to.
+/// So there is no fallback here, only a sentence.
 pub fn bring_up_nmos(app: &Arc<App>, config: &Config) -> Nmos {
     let mut notes = Vec::new();
 
-    // Unlike the page, the node listens on every interface: a node nothing
-    // else on the network can reach is not a node.
-    let node_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), config.node.port);
+    let link = match crate::node::nmos_link(config) {
+        Ok(link) => link,
+        Err(message) => {
+            // Not looking, either: browsing narrows with advertising, and
+            // a machine that is announcing nothing has no network it could
+            // route video over anyway.
+            app.spawn_discovery(NodeDirectory::not_looking(message.clone()));
+            notes.push(message);
+            return Nmos {
+                serving: false,
+                address: None,
+                advertisement: None,
+                notes,
+            };
+        }
+    };
+
+    // One interface, chosen. Not `0.0.0.0`: narrowing the announcement
+    // while the service answers everywhere only hides the door, and IS-05
+    // is an unauthenticated PATCH that starts and stops senders.
+    let node_addr = SocketAddr::new(IpAddr::V4(link.address), config.node.port);
     let serving = match crate::node::serve(app.node(), node_addr, {
         // ADR 0018: routing a stream to one of this machine's receivers is
         // what opens a viewer window for it. M6-07: switching on one of its
@@ -61,7 +89,7 @@ pub fn bring_up_nmos(app: &Arc<App>, config: &Config) -> Nmos {
         }
     };
 
-    let host = crate::node::host(config);
+    let host = link.address.to_string();
     let advertisable = crate::advertise::is_reachable_from_the_network(&host);
     if serving && !advertisable {
         // Not an error, and said as such: loopback is how every
@@ -70,7 +98,7 @@ pub fn bring_up_nmos(app: &Arc<App>, config: &Config) -> Nmos {
     }
     let advertisement = (serving && advertisable)
         .then(|| {
-            Advertisement::start(app.node(), &config.node_label(&host))
+            Advertisement::start(app.node(), &config.node_label(&host), link.index)
                 .map(Arc::new)
                 .map_err(|error| {
                     notes.push(format!(
@@ -82,7 +110,10 @@ pub fn bring_up_nmos(app: &Arc<App>, config: &Config) -> Nmos {
         })
         .flatten();
 
-    app.spawn_discovery(advertisement.clone());
+    // The same interface it is advertised on: a node found somewhere this
+    // machine's node is not announced is a node video could not be routed
+    // to (ADR 0020).
+    app.spawn_discovery(NodeDirectory::start(advertisement.clone(), link.index));
 
     // Every one of these means "this node's resources may come back with
     // different ids next time", which is exactly the sort of thing that is
@@ -91,6 +122,7 @@ pub fn bring_up_nmos(app: &Arc<App>, config: &Config) -> Nmos {
 
     Nmos {
         serving,
+        address: serving.then_some(node_addr),
         advertisement,
         notes,
     }
@@ -98,6 +130,60 @@ pub fn bring_up_nmos(app: &Arc<App>, config: &Config) -> Nmos {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+    use lunalux_config::Config;
+    use std::path::PathBuf;
+
+    fn scratch(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "lunalux-bench-startup-{}-{name}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).expect("a temp directory");
+        dir.join("config.toml")
+    }
+
+    /// R-30's acceptance criterion, end to end through the function both
+    /// entry points call: an NMOS link that is not on this machine means
+    /// **nothing comes up** — no server on any address, no advertisement,
+    /// and no browse — and the reason is a sentence with the interface's
+    /// name in it.
+    ///
+    /// The thing being pinned here is the absence of a fallback. The old
+    /// shape bound `0.0.0.0` and advertised on every interface the daemon
+    /// had, which on a one-NIC bench is indistinguishable from correct and
+    /// on a laptop is this machine's identity and an unauthenticated IS-05
+    /// PATCH endpoint offered to the office Wi-Fi.
+    #[test]
+    fn a_node_whose_interface_is_gone_does_not_come_up_anywhere() {
+        let path = scratch("no-such-link");
+        let mut config = Config::default();
+        config.node.interface = Some("en99-not-here".into());
+        let app = App::new(config.clone(), path.clone());
+
+        let nmos = bring_up_nmos(&app, &config);
+        assert!(!nmos.serving, "a node with no link must not serve");
+        assert_eq!(
+            nmos.address, None,
+            "there is no address to serve on, and 0.0.0.0 is not a fallback"
+        );
+        assert!(nmos.advertisement.is_none(), "nor anything to announce");
+
+        let said = nmos.notes.join(" ");
+        assert!(said.contains("en99-not-here"), "{said}");
+        assert!(said.contains("will not fall back"), "{said}");
+
+        // Browsing narrows with advertising, and the panel is told why
+        // rather than shown an empty list that reads as "nothing is out
+        // there" (R-24's lesson, pointed at R-30's failure).
+        let directory = app.discovered();
+        assert!(!directory.running, "a machine with no link is not looking");
+        let message = directory.message.expect("the panel is told why");
+        assert!(message.contains("en99-not-here"), "{message}");
+
+        std::fs::remove_file(&path).ok();
+    }
+
     /// Both entry points must bring NMOS up, and the reason this is a test
     /// rather than a convention is that the convention failed: the `.app`
     /// shipped in v0.1.6 and v0.2.0 serving the page and nothing else,

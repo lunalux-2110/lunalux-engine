@@ -13,3 +13,16 @@ lunalux-stream.workspace = true
 libc.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
+
+# Tests only. R-30 pinned every DNS-SD call to one interface index, so the
+# tests that exercise the real daemon need a real interface to name — and
+# the one that proves the narrowing needs two, to show that a registration
+# on one is invisible to a browse on the other. `lunalux-net` is this
+# workspace's own crate and already in the tree; it owns the `getifaddrs`
+# walk production resolves interfaces with (`crate::dnssd::InterfaceIndex`
+# is fed from `Interface::index`), so a test that enumerated interfaces any
+# other way would be testing a different resolution than the one shipped.
+# Dev-only: nothing in the library links it, and this adds no third-party
+# dependency (ADR 0003 unaffected).
+[dev-dependencies]
+lunalux-net.workspace = true

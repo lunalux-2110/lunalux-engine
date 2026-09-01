@@ -12,6 +12,14 @@
 //! The one thing it cannot do offline is the converter's own nine senders
 //! and nine receivers. That is a bench-day check (M6-03 SESSION-NOTES);
 //! the *mechanism* it would exercise is the one measured here.
+//!
+//! Everything mDNS here happens **local-only** (R-30): the two nodes are
+//! registered and browsed on [`dnssd::InterfaceIndex::LOCAL_ONLY`], so a
+//! `cargo test` does not put two imaginary LunaLux machines onto whatever
+//! network the developer is on. It is also what a machine set up for
+//! loopback does in earnest — `crate::node::nmos_link` resolves a loopback
+//! NMOS link to exactly this index — so the path under test is the shipped
+//! one rather than a test-only shortcut.
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
@@ -22,7 +30,7 @@ use lunalux_bench::advertise::Advertisement;
 use lunalux_bench::discovery::{NodeDirectory, NodeSummary};
 use lunalux_bench::node;
 use lunalux_config::Config;
-use lunalux_nmos::dnssd;
+use lunalux_nmos::dnssd::{self, InterfaceIndex};
 use lunalux_nmos_node::{Node, SenderRegistration};
 
 /// Ports well away from anything this project serves by default, so a
@@ -125,7 +133,11 @@ fn a_second_lunalux_node_shows_up_beside_the_first_with_nothing_configured() {
         })
         .expect("a sender the node can describe");
 
-    let first = match Advertisement::start(Arc::clone(&first_node), &first_name) {
+    let first = match Advertisement::start(
+        Arc::clone(&first_node),
+        &first_name,
+        InterfaceIndex::LOCAL_ONLY,
+    ) {
         Ok(advertisement) => Arc::new(advertisement),
         Err(error) => {
             eprintln!("skipped: this machine's mDNS daemon would not register ({error})");
@@ -133,7 +145,7 @@ fn a_second_lunalux_node_shows_up_beside_the_first_with_nothing_configured() {
         }
     };
 
-    let directory = NodeDirectory::start(Some(Arc::clone(&first)));
+    let directory = NodeDirectory::start(Some(Arc::clone(&first)), InterfaceIndex::LOCAL_ONLY);
     assert!(
         directory.directory().supported,
         "macOS has DNS-SD, so the page must not be told otherwise"
@@ -172,7 +184,8 @@ fn a_second_lunalux_node_shows_up_beside_the_first_with_nothing_configured() {
     let Some(second_node) = host("second", SECOND_PORT) else {
         return;
     };
-    let second = Advertisement::start(second_node, &second_name).expect("a second registration");
+    let second = Advertisement::start(second_node, &second_name, InterfaceIndex::LOCAL_ONLY)
+        .expect("a second registration");
     let both = wait_for(&directory, "both nodes to be listed", |nodes| {
         nodes.iter().any(|n| n.name == first_name)
             && nodes.iter().any(|n| n.name == second_name && n.reachable)

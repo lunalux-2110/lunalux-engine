@@ -626,6 +626,11 @@
       <p class="advice" id="settings-mode"></p>
       <div id="settings-problems"></div>
 
+      <!-- The two networks (ADR 0020), side by side and in their own row so
+           neither picker has to truncate the interface name it is showing:
+           which one carries the video, and which one this machine's NMOS
+           node lives on. They are the same interface on most benches and
+           different ones in a large facility, and both are ordinary. -->
       <div class="settings" style="margin-top:16px;">
         <div class="field">
           <label for="set-interface">Network interface</label>
@@ -635,6 +640,14 @@
           </div>
           <span class="hint" id="set-interface-hint"></span>
         </div>
+        <div class="field">
+          <label for="set-node-interface">NMOS link</label>
+          <select id="set-node-interface"></select>
+          <span class="hint" id="set-node-interface-hint"></span>
+        </div>
+      </div>
+
+      <div class="settings" style="margin-top:14px;">
         <div class="field">
           <label for="set-results">Results folder</label>
           <input id="set-results" type="text" placeholder="/path/to/results">
@@ -2236,6 +2249,7 @@ function renderSettings(data) {
   }
 
   fillInterfacePicker(data.interfaces, data.settings.interface || '');
+  fillNmosLinkPicker(data.interfaces, data.settings.node);
 
   $('set-results').value = data.settings.bench.results;
   $('set-slots').value = data.settings.viewer.slots;
@@ -2263,6 +2277,14 @@ function renderSettings(data) {
   $('set-bench-port').value = data.settings.bench.port;
   $('set-interface-hint').textContent =
     'The network LunaLux sends and receives video on.';
+  // ADR 0020: two normal cases, and the operator has to have seen which
+  // one this machine is in. Never a blank — what NMOS runs on is always a
+  // value a person can read and change.
+  $('set-node-interface-hint').textContent = data.settings.node.follows_media
+    ? 'The network this machine is announced on and serves its NMOS API from. '
+      + 'It is the only network that can see this machine or route video to it.'
+    : 'No media network is chosen above, so nothing is left for NMOS to follow — '
+      + 'this machine has no node until one of these two settings names an interface.';
 
   const problems = $('settings-problems');
   problems.innerHTML = '';
@@ -2392,6 +2414,46 @@ function fillInterfacePicker(interfaces, chosen) {
   picker.value = chosen;
 }
 
+// The NMOS link (ADR 0020, R-30): which network this machine's node is
+// announced on and serves its API from. A dropdown rather than a checkbox
+// because there are two normal cases, not one case and a deviation —
+// NMOS over the media network for a couple of Macs on a switch, and NMOS
+// on a separate control LAN for a large facility. The first option is
+// "same as the media network" because that is the likelier one at this
+// scale, and it *shows the name it resolves to* rather than leaving a
+// blank: whichever the operator picks, they have seen where NMOS runs.
+//
+// There is deliberately no "all interfaces" option. That was the defect.
+function fillNmosLinkPicker(interfaces, node) {
+  const picker = $('set-node-interface');
+  const chosen = (node && node.interface) || '';
+  const media = (node && node.follows_media) || '';
+  picker.innerHTML = '';
+  const follow = document.createElement('option');
+  follow.value = '';
+  follow.textContent = media
+    ? `Same as the media network (${media})`
+    : 'Same as the media network — none chosen yet';
+  picker.appendChild(follow);
+  let listed = false;
+  for (const nic of interfaces) {
+    const option = document.createElement('option');
+    option.value = nic.name;
+    option.textContent = `${nic.name} — ${nic.note}` + (nic.usable ? '' : '  (not usable)');
+    picker.appendChild(option);
+    if (nic.name === chosen) listed = true;
+  }
+  // As with the media picker: a name this machine does not have must stay
+  // visible, because it is the reason this machine's node did not start.
+  if (chosen && !listed) {
+    const option = document.createElement('option');
+    option.value = chosen;
+    option.textContent = `${chosen} — not on this machine`;
+    picker.appendChild(option);
+  }
+  picker.value = chosen;
+}
+
 // Plugging in a NIC after launch is the normal case on a bench, not an
 // edge case (R-20): the owner discovered the old list could only be
 // refreshed by pressing Save, which looks destructive. This re-enumerates
@@ -2403,6 +2465,13 @@ async function refreshInterfaceList(force) {
   const data = await getJSON('/api/settings');
   if (!force && JSON.stringify(data.interfaces) === interfacesShown) return;
   fillInterfacePicker(data.interfaces, $('set-interface').value);
+  // The NMOS link is drawn from the same list, so it has to move with it —
+  // and its first option names whatever the media picker is showing right
+  // now, saved or not, rather than what the file said at page load.
+  fillNmosLinkPicker(data.interfaces, {
+    interface: $('set-node-interface').value,
+    follows_media: $('set-interface').value,
+  });
 }
 $('set-interface-refresh').onclick = async () => {
   await refreshInterfaceList(true);
@@ -2441,6 +2510,9 @@ function settingsFromForm() {
       first_group: $('set-receive-group').value,
       group_count: $('set-receive-count').value,
       port: $('set-receive-port').value,
+    },
+    node: {
+      interface: $('set-node-interface').value,
     },
     viewer: {
       slots: $('set-slots').value,

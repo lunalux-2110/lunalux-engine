@@ -1539,6 +1539,7 @@ name = "lunalux-nmos"
 version = "0.0.1"
 dependencies = [
  "libc",
+ "lunalux-net",
  "lunalux-sdp",
  "lunalux-stream",
  "serde_json",

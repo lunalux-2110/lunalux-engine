@@ -11,12 +11,19 @@
 //! second peer this sprint's multi-node criterion asks for: two Macs
 //! running Bench find each other with nothing configured on either.
 //!
-//! # What is advertised, and what is not
+//! # What is advertised, where, and what is not
 //!
 //! The registration says where this node is and how big its lists are. It
 //! says nothing about what is on the wire — a controller that wants that
 //! reads the Node API, which is the same unauthenticated read-only view
 //! `crate::node` already serves to anything that can reach the port.
+//!
+//! **On one interface** (ADR 0020, R-30): the NMOS link the operator
+//! chose, resolved by [`crate::node::nmos_link`]. Until R-30 this went out
+//! on every interface the daemon had, so a Mac on office Wi-Fi announced
+//! its name, its API endpoint and — to anything that followed the link —
+//! its whole resource list to that network. Nobody chose that; it is the
+//! value you write while getting the first version working.
 //!
 //! The name comes from `node.label` (or the generated `LunaLux
 //! (<address>)`), taken once at startup. A node that renamed itself
@@ -30,7 +37,7 @@ use std::sync::{mpsc, Arc, Mutex, PoisonError};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
-use lunalux_nmos::dnssd::{self, DnsSdError, Registration, Txt};
+use lunalux_nmos::dnssd::{self, DnsSdError, InterfaceIndex, Registration, Txt};
 use lunalux_nmos_node::{Counters, Node};
 
 /// How often the advertiser looks at the node's counters, and how quickly
@@ -76,7 +83,7 @@ pub fn is_reachable_from_the_network(host: &str) -> bool {
 /// setting that would change it.
 pub const LOOPBACK_NOT_ADVERTISED: &str = concat!(
     "This machine is set up for loopback, so it is not announcing itself to the network. ",
-    "Other machines cannot route video here until a real network interface is chosen above. ",
+    "Other machines cannot route video here until the NMOS link names a real interface. ",
     "Everything on this machine still works.",
 );
 
@@ -95,14 +102,18 @@ struct Shared {
 }
 
 impl Advertisement {
-    /// Advertises `node` under `label`.
+    /// Advertises `node` under `label`, on `interface` and nowhere else.
     ///
     /// Fails only when the machine has no DNS-SD at all, or the daemon
     /// refuses the registration outright. A name already taken on the
     /// network is *not* a failure: the daemon renames
     /// ([`Advertisement::advertised_name`] reports what it settled on),
     /// because two LunaLux machines being visible is the point.
-    pub fn start(node: Arc<Node>, label: &str) -> Result<Advertisement, DnsSdError> {
+    pub fn start(
+        node: Arc<Node>,
+        label: &str,
+        interface: InterfaceIndex,
+    ) -> Result<Advertisement, DnsSdError> {
         let shared = Arc::new(Shared {
             name: Mutex::new(label.to_string()),
             stop: AtomicBool::new(false),
@@ -114,7 +125,7 @@ impl Advertisement {
             let shared = Arc::clone(&shared);
             std::thread::Builder::new()
                 .name("bench-nmos-advertise".into())
-                .spawn(move || run(&node, &label, &shared, &ready))
+                .spawn(move || run(&node, &label, interface, &shared, &ready))
                 .map_err(|e| DnsSdError::Failed {
                     call: "thread::spawn",
                     code: 0,
@@ -188,6 +199,7 @@ fn txt_for(node: &Node, counters: Counters) -> Txt {
 fn run(
     node: &Arc<Node>,
     label: &str,
+    interface: InterfaceIndex,
     shared: &Arc<Shared>,
     ready: &mpsc::Sender<Result<(), DnsSdError>>,
 ) {
@@ -197,6 +209,7 @@ fn run(
         lunalux_nmos::NODE_SERVICE,
         node.port(),
         &txt_for(node, counters),
+        interface,
     ) {
         Ok(registration) => {
             let _ = ready.send(Ok(()));
