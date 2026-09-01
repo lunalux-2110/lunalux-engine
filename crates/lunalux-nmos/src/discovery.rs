@@ -854,6 +854,22 @@ fn apply_browse_event(
 /// the daemon hiccups is what made a browse restarting look, to an
 /// operator mid-patch, like the whole network vanishing.
 ///
+/// **The trade this makes, which a consumer of this crate needs to know.**
+/// `watched` is only ever pruned by a Remove event (see
+/// [`apply_browse_event`]), and a new browse replays the instances that
+/// exist *now* as Adds — it does not report what went away while the old
+/// handle was dead. So a node that disappears inside the
+/// [`BROWSE_RESTART`] window is never contradicted and stays in the
+/// published list. That is deliberate: clearing the list to stay
+/// perfectly reconciled is precisely the flicker R-27 removed, and two
+/// seconds is a small window to be wrong in. But it means **the published
+/// list is not self-correcting across a browse restart**, and a consumer
+/// must age out entries it can no longer reach rather than trusting
+/// presence in this list as proof of life. LunaLux Bench does exactly
+/// that — it probes, marks a node gone quiet, and forgets it after
+/// `MISSING_FORGET_AFTER` — and anything else hosting this crate
+/// (`goals/app-family.md` invariant 1) needs its own equivalent.
+///
 /// Returns when the browse should be tried again.
 fn browse_read_failed(shared: &Arc<Shared>, error: DnsSdError) -> Instant {
     shared.browsing.store(false, Ordering::Release);

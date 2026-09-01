@@ -586,13 +586,16 @@ fn forget_stale(remembered: &mut HashMap<String, Remembered>, now: Instant) {
 /// Marks everything remembered but not currently advertised as gone quiet.
 ///
 /// Only when the browse is actually running. A browse that fails is
-/// restarted rather than abandoned, and while that is happening the node
-/// list is emptied and [`lunalux_nmos::NodeBrowser::browsing`] goes false
-/// (R-24). Reading that empty list as "every box on the bench went away at
-/// once" would fill the page with alarming rows about a fault that is
-/// ours, at exactly the moment an operator is already wondering what
-/// happened — which is the failure mode this whole task is about, pointed
-/// the other way.
+/// restarted rather than abandoned, and while that is happening
+/// [`lunalux_nmos::NodeBrowser::browsing`] goes false while the published
+/// list stays exactly as it was — R-27; it used to be emptied, which is
+/// the behaviour this guard was originally written against (R-24).
+/// Either way the list has stopped being updated, and reading a list that
+/// is merely not moving as "every box on the bench went away at once"
+/// would fill the page with alarming rows about a fault that is ours, at
+/// exactly the moment an operator is already wondering what happened —
+/// which is the failure mode this whole task is about, pointed the other
+/// way.
 fn note_who_is_missing(
     remembered: &mut HashMap<String, Remembered>,
     nodes: &[DiscoveredNode],
