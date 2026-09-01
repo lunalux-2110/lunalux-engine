@@ -938,6 +938,10 @@ fn draw_no_signal(
                 .last_frame_at()
                 .map(|at| now.saturating_duration_since(at)),
             shown.session.packets_placed,
+            // V-03: read straight off the session's own atomics rather
+            // than through the render thread, because it is state about
+            // the wire and not a number this display measured.
+            stream.receiver().link().and_then(|link| link.note()),
         ));
     }
     if cards.is_empty() {
@@ -969,6 +973,15 @@ fn draw_no_signal(
 
 /// The no-signal card's lines for one stream — pure, so the wording is
 /// testable without a GPU (V-01).
+///
+/// `link_note` is what the receive path has to say about the interface,
+/// and it is the difference between a recovery nobody was told about and
+/// one that was stated (V-03): "waiting" and "the interface came back and
+/// I have rejoined" are different situations to an operator watching a
+/// dark picture, and the second one means the picture is about to return.
+/// It goes above the "listening on" line because it explains it, and it
+/// leaves with the whole card the moment frames arrive.
+#[allow(clippy::too_many_arguments)]
 fn no_signal_lines(
     label: &str,
     description: &str,
@@ -977,6 +990,7 @@ fn no_signal_lines(
     waited: std::time::Duration,
     last_seen: Option<std::time::Duration>,
     packets: u64,
+    link_note: Option<String>,
 ) -> Vec<String> {
     use crate::viewstats::SignalState;
     let mut lines = Vec::new();
@@ -992,6 +1006,9 @@ fn no_signal_lines(
             }
         }
         SignalState::Live => return lines,
+    }
+    if let Some(note) = link_note {
+        lines.push(note);
     }
     match iface {
         Some(iface) => lines.push(format!("listening on {description} via {iface}")),
@@ -1413,6 +1430,7 @@ mod no_signal_tests {
             Duration::from_secs(12),
             None,
             0,
+            None,
         );
         let text = lines.join("\n");
         assert!(text.contains("no signal yet"), "{text}");
@@ -1434,6 +1452,7 @@ mod no_signal_tests {
             Duration::from_secs(60),
             Some(Duration::from_millis(4200)),
             15_727_868,
+            None,
         );
         let text = lines.join("\n");
         assert!(text.contains("signal lost"), "{text}");
@@ -1454,7 +1473,51 @@ mod no_signal_tests {
             Duration::ZERO,
             None,
             1,
+            None,
         );
         assert!(lines.is_empty());
+    }
+
+    /// V-03: a recovery the operator can read. The card already says the
+    /// picture is gone; this is the line that says the cable event is over
+    /// and the receiver has done its part, so nobody re-patches a route
+    /// that was never wrong.
+    #[test]
+    fn the_card_says_when_the_interface_came_back_and_was_rejoined() {
+        let lines = no_signal_lines(
+            "SDI 1",
+            "live 239.10.10.1:5004",
+            Some("en5"),
+            SignalState::Lost,
+            Duration::from_secs(90),
+            Some(Duration::from_millis(8100)),
+            15_727_868,
+            Some("en5 came back as 10.0.0.100 — this receiver has re-attached to it".to_string()),
+        );
+        let text = lines.join("\n");
+        assert!(text.contains("signal lost"), "{text}");
+        assert!(text.contains("en5 came back as 10.0.0.100"), "{text}");
+        assert!(
+            text.find("came back").unwrap() < text.find("listening on").unwrap(),
+            "the explanation belongs above the thing it explains: {text}"
+        );
+    }
+
+    /// And while it is still away, the card says that rather than leaving
+    /// "signal lost" to be read as a routing mistake.
+    #[test]
+    fn the_card_says_when_the_interface_is_the_thing_that_is_missing() {
+        let lines = no_signal_lines(
+            "SDI 1",
+            "live 239.10.10.1:5004",
+            Some("en5"),
+            SignalState::Lost,
+            Duration::from_secs(90),
+            Some(Duration::from_millis(2000)),
+            15_727_868,
+            Some("en5 is not on this machine right now — waiting for it to come back".to_string()),
+        );
+        let text = lines.join("\n");
+        assert!(text.contains("not on this machine"), "{text}");
     }
 }
