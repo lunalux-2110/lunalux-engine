@@ -1026,6 +1026,14 @@ impl Sink {
         // splitting from the back rather than the front means the
         // single-consumer path never even looks at the copy branch.
         let Some((owner, extra)) = lanes.split_last() else {
+            // Unreachable: `lanes_of` never returns an empty slice, and a
+            // flow with no consumer is refused before the thread exists.
+            // Counted anyway rather than returned silently — rule 3 has no
+            // exception for a branch we believe cannot be taken.
+            debug_assert!(false, "a flow with no lane to deliver into");
+            self.shared
+                .packets_ignored_flow
+                .fetch_add(1, Ordering::Relaxed);
             return;
         };
         for lane in extra {
