@@ -543,6 +543,7 @@ mod tests {
             name: "en0".into(),
             index: 1,
             ipv4: vec![],
+            netmask: vec![],
             flags: lunalux_net::InterfaceFlags {
                 is_up: true,
                 is_running: false,
@@ -572,6 +573,7 @@ mod tests {
             name: "bridge0".into(),
             index: 2,
             ipv4: vec![],
+            netmask: vec![],
             flags: lunalux_net::InterfaceFlags {
                 is_up: true,
                 is_running: true,

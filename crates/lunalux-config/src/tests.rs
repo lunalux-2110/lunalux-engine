@@ -23,6 +23,7 @@ fn iface(name: &str, addresses: &[Ipv4Addr], up: bool, multicast: bool) -> Inter
         name: name.to_string(),
         index: 1,
         ipv4: addresses.to_vec(),
+        netmask: Vec::new(),
         flags: InterfaceFlags {
             is_up: up,
             is_running: up,

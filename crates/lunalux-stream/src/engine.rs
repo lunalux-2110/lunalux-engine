@@ -776,6 +776,7 @@ mod tests {
             name: name.to_string(),
             index: 1,
             ipv4: ipv4.to_vec(),
+            netmask: Vec::new(),
             flags: InterfaceFlags {
                 is_up: up,
                 is_running: up,

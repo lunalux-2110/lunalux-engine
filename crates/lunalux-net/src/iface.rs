@@ -68,6 +68,12 @@ pub struct Interface {
     pub index: u32,
     /// IPv4 addresses assigned to the interface, in `getifaddrs` order.
     pub ipv4: Vec<Ipv4Addr>,
+    /// The subnet mask that goes with each entry of [`Interface::ipv4`], at
+    /// the same index. `255.255.255.255` (a /32, no other host on the same
+    /// wire) for any address whose `ifa_netmask` the kernel did not hand
+    /// back — a conservative default that under-reports a subnet collision
+    /// rather than inventing one.
+    pub netmask: Vec<Ipv4Addr>,
     /// Decoded `ifa_flags`.
     pub flags: InterfaceFlags,
     /// Link MTU, or `None` if the `SIOCGIFMTU` ioctl was refused.
@@ -110,6 +116,21 @@ impl Interface {
     /// receiving a 2110 flow on it.
     pub fn is_usable_for_multicast(&self) -> bool {
         self.flags.is_up && self.flags.is_running && self.flags.supports_multicast
+    }
+
+    /// The network prefix [`Interface::primary_ipv4`] sits on, and the mask
+    /// that produced it.
+    ///
+    /// This is what a same-subnet foot-gun check needs — two interfaces
+    /// whose addresses both fall in `10.0.0.0/24` is a configuration macOS
+    /// resolves by guessing which one traffic leaves by, and this is the
+    /// arithmetic behind naming that (R-26). `None` when the interface has
+    /// no address at all.
+    pub fn primary_network(&self) -> Option<(Ipv4Addr, Ipv4Addr)> {
+        let addr = self.primary_ipv4()?;
+        let mask = self.netmask.first().copied().unwrap_or(Ipv4Addr::BROADCAST);
+        let network = Ipv4Addr::from(u32::from(addr) & u32::from(mask));
+        Some((network, mask))
     }
 }
 
@@ -203,12 +224,13 @@ pub fn list_interfaces() -> Result<Vec<Interface>, NetError> {
 
     Ok(raw
         .into_iter()
-        .map(|(name, flags, ipv4, mac)| {
+        .map(|(name, flags, ipv4, netmask, mac)| {
             let index = if_nametoindex(&name);
             let mtu = scratch.as_ref().and_then(|s| interface_mtu(s, &name));
             Interface {
                 index,
                 ipv4,
+                netmask,
                 flags: decode_flags(flags),
                 mtu,
                 // An all-zero hardware address is not a hardware address:
@@ -232,8 +254,10 @@ pub fn find_interface(name: &str) -> Result<Option<Interface>, NetError> {
 
 /// Walk `getifaddrs` once, aggregating addresses per interface name.
 ///
-/// Returns `(name, ifa_flags, ipv4 addresses, mac)` in first-seen order.
-type RawInterface = (String, u32, Vec<Ipv4Addr>, Option<[u8; 6]>);
+/// Returns `(name, ifa_flags, ipv4 addresses, their netmasks, mac)` in
+/// first-seen order. The netmask vector is index-aligned with the address
+/// one: entry `i` of each describes the same `ifa_addr`/`ifa_netmask` pair.
+type RawInterface = (String, u32, Vec<Ipv4Addr>, Vec<Ipv4Addr>, Option<[u8; 6]>);
 
 fn raw_interfaces() -> io::Result<Vec<RawInterface>> {
     let mut list: *mut libc::ifaddrs = ptr::null_mut();
@@ -252,18 +276,18 @@ fn raw_interfaces() -> io::Result<Vec<RawInterface>> {
         // SAFETY: `cur` is a non-null node of the list `getifaddrs` just
         // built; it stays valid until `freeifaddrs`. `ifa_name` is a
         // NUL-terminated string owned by that allocation.
-        let (name, flags, addr) = unsafe {
+        let (name, flags, addr, netmask) = unsafe {
             let node = &*cur;
             cur = node.ifa_next;
             let name = CStr::from_ptr(node.ifa_name).to_string_lossy().into_owned();
-            (name, node.ifa_flags as u32, node.ifa_addr)
+            (name, node.ifa_flags as u32, node.ifa_addr, node.ifa_netmask)
         };
 
         let slot = match seen.get(&name) {
             Some(&i) => i,
             None => {
                 seen.insert(name.clone(), order.len());
-                order.push((name, flags, Vec::new(), None));
+                order.push((name, flags, Vec::new(), Vec::new(), None));
                 order.len() - 1
             }
         };
@@ -272,11 +296,20 @@ fn raw_interfaces() -> io::Result<Vec<RawInterface>> {
         // repeat them, so OR-ing would be wrong. Keep the first.
         if let Some(v4) = ipv4_of(addr) {
             order[slot].2.push(v4);
+            // `ifa_netmask` is a sibling field of the same node, so it
+            // describes the address just pushed — index-aligned by
+            // construction rather than matched up afterwards. Missing or
+            // unreadable falls back to a /32: under-reporting a shared
+            // subnet is the safe direction for a check that exists to warn
+            // about one.
+            order[slot]
+                .3
+                .push(ipv4_of(netmask).unwrap_or(Ipv4Addr::BROADCAST));
         }
         // The link-layer entry is a separate node of the same list, so the
         // MAC arrives on its own pass over this interface's name.
         if let Some(mac) = mac_of(addr) {
-            order[slot].3 = Some(mac);
+            order[slot].4 = Some(mac);
         }
     }
 
@@ -536,6 +569,50 @@ mod tests {
             lo.mtu.is_some_and(|m| m >= 1024),
             "loopback MTU looks wrong: {:?}",
             lo.mtu
+        );
+        assert_eq!(
+            lo.netmask.len(),
+            lo.ipv4.len(),
+            "a netmask has to be reported per address, or not counted at all"
+        );
+    }
+
+    /// The network prefix an address sits on is `address & netmask` — real
+    /// enumerated data, so this only pins the arithmetic rather than a
+    /// specific machine's addressing.
+    #[test]
+    fn primary_network_masks_the_primary_address() {
+        let lo = list_interfaces()
+            .expect("getifaddrs")
+            .into_iter()
+            .find(|i| i.flags.is_loopback && i.primary_ipv4().is_some())
+            .expect("no addressed loopback");
+        let (network, mask) = lo.primary_network().expect("loopback has an address");
+        assert_eq!(
+            Ipv4Addr::from(u32::from(lo.primary_ipv4().unwrap()) & u32::from(mask)),
+            network
+        );
+
+        let addressless = Interface {
+            name: "nope0".into(),
+            index: 9,
+            ipv4: vec![],
+            netmask: vec![],
+            flags: InterfaceFlags::default(),
+            mtu: None,
+            mac: None,
+        };
+        assert_eq!(addressless.primary_network(), None);
+
+        // A missing netmask entry falls back to a /32 rather than treating
+        // two unrelated machines as sharing a subnet.
+        let unmasked = Interface {
+            ipv4: vec![Ipv4Addr::new(10, 0, 0, 5)],
+            ..addressless
+        };
+        assert_eq!(
+            unmasked.primary_network(),
+            Some((Ipv4Addr::new(10, 0, 0, 5), Ipv4Addr::BROADCAST))
         );
     }
 

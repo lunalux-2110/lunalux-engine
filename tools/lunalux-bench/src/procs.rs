@@ -633,6 +633,7 @@ mod tests {
             name: name.to_string(),
             index: 1,
             ipv4: vec![],
+            netmask: vec![],
             flags: InterfaceFlags {
                 is_up: true,
                 is_running: running,
