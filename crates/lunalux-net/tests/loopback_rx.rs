@@ -28,7 +28,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use lunalux_net::{
-    list_interfaces, spawn_rx_flows, spawn_rx_with, BufferPool, FlowId, Interface,
+    list_interfaces, spawn_rx_fanout, spawn_rx_flows, spawn_rx_with, BufferPool, FlowId, Interface,
     InterfaceSelector, ReceivePathPreference, RxConfig, RxFlow, RxPacket, RxReceiver, RxSocket,
     RxSocketConfig, RxStatsSnapshot, RxThread,
 };
@@ -846,4 +846,172 @@ fn an_empty_flow_set_is_refused_synchronously() {
         err.to_string().contains("at least one socket"),
         "the error should say what to do about it: {err}"
     );
+}
+
+// ---------------------------------------------------------------------
+// One flow, many consumers (V-05)
+// ---------------------------------------------------------------------
+
+/// One unicast flow on a shared RX thread, read by `consumers` independent
+/// readers — the shape of one camera in N viewer windows.
+fn fanned_out_flow(
+    pool: &BufferPool,
+    queue_capacity: usize,
+    consumers: usize,
+) -> (RxThread, Vec<RxFlow>, SocketAddrV4) {
+    let socket = RxSocket::bind(&RxSocketConfig::unicast(SocketAddrV4::new(
+        Ipv4Addr::LOCALHOST,
+        0,
+    )))
+    .expect("bind");
+    let addr = socket.local_addr();
+    let timebase: Arc<dyn TimeBase> = Arc::new(SystemTimeBase::new());
+    let (thread, mut flows) = spawn_rx_fanout(
+        vec![socket],
+        &[consumers],
+        pool.clone(),
+        timebase,
+        &RxConfig::new(queue_capacity).with_path(ReceivePathPreference::Socket),
+    )
+    .expect("spawn fanned-out rx");
+    assert_eq!(
+        flows.len(),
+        1,
+        "one socket is one flow, however many read it"
+    );
+    (thread, flows.pop().expect("one flow"), addr)
+}
+
+/// V-05's contract at the transport layer: every consumer of a flow gets
+/// every packet of it, with the flow's own [`FlowId`] and the same bytes.
+#[test]
+fn every_consumer_of_one_flow_gets_every_packet() {
+    const SENT: usize = 5;
+    let pool = BufferPool::new(64, 1500).unwrap();
+    let (thread, consumers, addr) = fanned_out_flow(&pool, 64, 3);
+    assert_eq!(thread.flow_count(), 1);
+    assert!(
+        consumers.iter().all(|c| c.flow() == FlowId(0)),
+        "every consumer of one flow reads the same flow"
+    );
+
+    send_datagrams(addr, SENT, 32);
+    wait_for_thread_received(&thread, (SENT * consumers.len()) as u64);
+
+    for (index, consumer) in consumers.iter().enumerate() {
+        let mut seen = Vec::new();
+        while let Some(packet) = consumer.try_recv() {
+            assert_eq!(packet.flow, FlowId(0));
+            assert_eq!(packet.data.len(), 32);
+            seen.push(packet.data[0]);
+        }
+        assert_eq!(
+            seen,
+            (0..SENT as u8).collect::<Vec<_>>(),
+            "consumer {index} did not get the whole flow — the packets went to its neighbour"
+        );
+    }
+}
+
+/// A slow window must not slow down the window beside it, even when both
+/// are watching the same camera: `drops_queue_full` belongs to one
+/// consumer alone.
+#[test]
+fn a_stalled_consumer_does_not_starve_the_one_beside_it() {
+    const QUEUE: usize = 2;
+    const SENT: usize = 16;
+    let pool = BufferPool::new(256, 1500).unwrap();
+    let (thread, consumers, addr) = fanned_out_flow(&pool, QUEUE, 2);
+
+    // Nobody reads consumer 0, so its queue of two fills and stays full.
+    // Consumer 1 is drained one datagram at a time, so its own queue never
+    // has more than one in it — the two consumers are on the same flow and
+    // must still keep separate books.
+    let mut drained = 0;
+    for _ in 0..SENT {
+        send_datagrams(addr, 1, 32);
+        let deadline = Instant::now() + SETTLE;
+        while Instant::now() < deadline {
+            if consumers[1].try_recv().is_some() {
+                drained += 1;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    let stalled = consumers[0].stats_snapshot();
+    let healthy = consumers[1].stats_snapshot();
+    assert_eq!(stalled.packets, QUEUE as u64, "{stalled:?}");
+    assert_eq!(
+        stalled.drops_queue_full,
+        (SENT - QUEUE) as u64,
+        "{stalled:?}"
+    );
+    assert_eq!(drained, SENT, "{healthy:?}");
+    assert_eq!(healthy.drops_queue_full, 0, "{healthy:?}");
+    let _ = thread;
+}
+
+/// Unpatching one window leaves the other playing: the flow leaves the
+/// thread only when its *last* consumer goes.
+#[test]
+fn dropping_one_consumer_leaves_the_flow_arriving_for_the_rest() {
+    let pool = BufferPool::new(64, 1500).unwrap();
+    let (thread, mut consumers, addr) = fanned_out_flow(&pool, 64, 2);
+
+    let survivor = consumers.pop().expect("two consumers");
+    drop(consumers); // the first window is unpatched
+
+    send_datagrams(addr, 3, 32);
+    wait_for_thread_received(&thread, 3);
+    assert!(
+        survivor.is_running(),
+        "one consumer leaving tore the flow out from under the other"
+    );
+    let mut seen = 0;
+    while survivor.try_recv().is_some() {
+        seen += 1;
+    }
+    assert_eq!(seen, 3, "the surviving window stopped receiving");
+}
+
+/// The set is validated before any thread exists. Two sockets on one flow
+/// is the mistake V-05 was: the second used to receive nothing at all, so
+/// it is now a synchronous error naming the API that does mean it.
+#[test]
+fn two_sockets_on_one_flow_are_refused_synchronously() {
+    let addr = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0);
+    let first = RxSocket::bind(&RxSocketConfig::unicast(addr)).expect("bind");
+    let same = RxSocketConfig::unicast(first.local_addr()).with_reuse_port(true);
+    let Ok(second) = RxSocket::bind(&same) else {
+        // A platform that refuses the second bind outright has made the
+        // same point the check makes.
+        return;
+    };
+
+    let pool = BufferPool::new(8, 1500).unwrap();
+    let timebase: Arc<dyn TimeBase> = Arc::new(SystemTimeBase::new());
+    let err = spawn_rx_flows(vec![first, second], pool, timebase, &RxConfig::new(8))
+        .expect_err("two sockets on one flow cannot both receive it");
+    assert!(
+        err.to_string().contains("spawn_rx_fanout"),
+        "the error should name the API that does mean this: {err}"
+    );
+}
+
+/// A flow nobody consumes would be received into nothing, so it is refused
+/// where every other caller mistake is: before a thread exists.
+#[test]
+fn a_flow_with_no_consumer_is_refused_synchronously() {
+    let socket = RxSocket::bind(&RxSocketConfig::unicast(SocketAddrV4::new(
+        Ipv4Addr::LOCALHOST,
+        0,
+    )))
+    .expect("bind");
+    let pool = BufferPool::new(8, 1500).unwrap();
+    let timebase: Arc<dyn TimeBase> = Arc::new(SystemTimeBase::new());
+    let err = spawn_rx_fanout(vec![socket], &[0], pool, timebase, &RxConfig::new(8))
+        .expect_err("a flow with no consumer receives into nothing");
+    assert!(err.to_string().contains("no consumer"), "{err}");
 }

@@ -124,8 +124,8 @@ pub use iface::{find_interface, list_interfaces, Interface, InterfaceFlags, Inte
 pub use rejoin::{RxLink, RxLinkSnapshot, RxLinkState};
 #[cfg(unix)]
 pub use rx::{
-    spawn_rx, spawn_rx_flows, spawn_rx_with, ReceivePath, ReceivePathPreference, RxConfig, RxFlow,
-    RxReceiver, RxSocket, RxSocketConfig, RxStats, RxStatsSnapshot, RxThread,
+    spawn_rx, spawn_rx_fanout, spawn_rx_flows, spawn_rx_with, ReceivePath, ReceivePathPreference,
+    RxConfig, RxFlow, RxReceiver, RxSocket, RxSocketConfig, RxStats, RxStatsSnapshot, RxThread,
     DEFAULT_RECV_BUFFER_BYTES,
 };
 #[cfg(unix)]

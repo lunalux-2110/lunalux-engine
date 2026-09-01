@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use lunalux_net::{
-    list_interfaces, spawn_rx, spawn_rx_flows, BufferPool, FlowId, InterfaceSelector, ReceivePath,
+    list_interfaces, spawn_rx, spawn_rx_fanout, BufferPool, FlowId, InterfaceSelector, ReceivePath,
     RxConfig, RxLink, RxLinkSnapshot, RxLoopSnapshot, RxSocket, RxSocketConfig, RxThread, SendPath,
     ThreadReservation, TxPacerSnapshot,
 };
@@ -428,6 +428,20 @@ impl Engine {
     /// the packet pool and the RX thread, so the packet pool is sized as
     /// the sum of what the configs asked for.
     ///
+    /// # One source, several destinations (V-05)
+    ///
+    /// Two configs naming the same group, port and interface are **two
+    /// destinations for one arriving stream** — one camera in two viewer
+    /// windows, which is the multiviewer's core operation and the reason
+    /// ST 2110 uses multicast at all. This binds one socket for them and
+    /// asks the RX thread for two consumers of that flow
+    /// ([`lunalux_net::spawn_rx_fanout`]); both sessions then see every
+    /// packet, and stopping one leaves the other receiving. Binding a
+    /// second socket instead was the V-05 bug: on the BPF path the tap's
+    /// flow table is keyed by `(interface, group, port)` and the second
+    /// window received nothing, and for a unicast stream the second bind
+    /// is refused outright.
+    ///
     /// # When to use which
     ///
     /// Prefer this whenever more than one stream is being received.
@@ -447,9 +461,31 @@ impl Engine {
             return Err(StreamError::NoReceivers);
         }
 
-        let mut sockets = Vec::with_capacity(configs.len());
+        // Which distinct socket each config wants, and how many sessions
+        // want that same one. Sessions asking for the same stream share a
+        // socket and are separate consumers of its flow; the order is the
+        // configs' own, so a flow's consumers come out in the order they
+        // were asked for and can be handed back the same way.
+        let mut socket_configs: Vec<RxSocketConfig> = Vec::new();
+        let mut consumers: Vec<usize> = Vec::new();
+        let mut flow_of_config: Vec<usize> = Vec::with_capacity(configs.len());
         for config in &configs {
-            sockets.push(RxSocket::bind(&socket_config_for(config))?);
+            let wanted = socket_config_for(config);
+            let flow = match socket_configs.iter().position(|open| *open == wanted) {
+                Some(existing) => existing,
+                None => {
+                    socket_configs.push(wanted);
+                    consumers.push(0);
+                    socket_configs.len() - 1
+                }
+            };
+            consumers[flow] += 1;
+            flow_of_config.push(flow);
+        }
+
+        let mut sockets = Vec::with_capacity(socket_configs.len());
+        for socket_config in &socket_configs {
+            sockets.push(RxSocket::bind(socket_config)?);
         }
 
         // One pool for the thread, sized as the sum of what the configs
@@ -458,6 +494,9 @@ impl Engine {
         // starved while its neighbour's share sat idle. The queue depth
         // stays per-flow — each session gets its own queue of the depth it
         // asked for — so the largest request wins rather than the sum.
+        // Summing over *configs* rather than sockets is deliberate: a
+        // fanned-out flow copies into a buffer per extra consumer, so the
+        // pool has to cover the consumers, not the sockets.
         let pool_buffers: usize = configs.iter().map(|c| c.packet_pool_buffers).sum();
         let buffer_bytes = configs
             .iter()
@@ -474,8 +513,9 @@ impl Engine {
         // The BPF kernel buffer scales itself with the flows on the tap —
         // see `RxConfig::bpf_buffer_bytes`, which is per flow rather than
         // per tap for exactly this reason.
-        let (rx_thread, flows) = spawn_rx_flows(
+        let (rx_thread, flows) = spawn_rx_fanout(
             sockets,
+            &consumers,
             pool,
             Arc::clone(&self.timebase),
             &RxConfig::new(queue_capacity),
@@ -488,8 +528,15 @@ impl Engine {
         let receive_path_note = rx_thread.receive_path_note().map(str::to_string);
         self.rx_threads.push(rx_thread);
 
+        // A flow's consumers come back in the order they were asked for,
+        // so taking the next one for each config in turn gives every
+        // session the consumer that was created for it.
+        let mut unclaimed: Vec<_> = flows.into_iter().map(Vec::into_iter).collect();
         let mut receivers = Vec::with_capacity(configs.len());
-        for (config, flow) in configs.into_iter().zip(flows) {
+        for (config, flow_index) in configs.into_iter().zip(flow_of_config) {
+            let flow = unclaimed[flow_index]
+                .next()
+                .expect("one consumer was requested per config");
             let id = flow.flow();
             let link = flow.link();
             let mut receiver = self.add_receiver_with_source(config, flow, id)?;
