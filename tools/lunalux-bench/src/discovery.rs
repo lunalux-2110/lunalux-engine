@@ -104,6 +104,20 @@ const PROBE_TIMEOUT: Duration = Duration::from_millis(1500);
 const PROBE_BACKOFF_FIRST: Duration = Duration::from_secs(5);
 const PROBE_BACKOFF_MAX: Duration = Duration::from_secs(300);
 
+/// How long a node stays remembered after it stops being advertised,
+/// before this session simply forgets it the way an operator's own
+/// "Forget this node" does (R-27's bound on R-25's memory).
+///
+/// Three unanswered probes at [`PROBE_BACKOFF_MAX`] — fifteen minutes —
+/// is long enough that a box mid-reboot has had every reasonable chance to
+/// answer, and short enough that a bench that gets rearranged does not
+/// carry a growing list of rows for boxes nobody unplugged so much as
+/// moved to a different network. Nothing here bounds `HashMap` growth by
+/// count, because there is no scenario on a bench where that is the risk:
+/// this is about a list an operator reads staying a list an operator would
+/// recognise, not about memory.
+const MISSING_FORGET_AFTER: Duration = Duration::from_secs(900);
+
 /// One discovered node, as the bench shows it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NodeSummary {
@@ -555,6 +569,20 @@ fn forget_dismissed(remembered: &mut HashMap<String, Remembered>, dismissed: &Ha
     remembered.retain(|name, _| !dismissed.contains(name));
 }
 
+/// Drops a remembered node once it has been gone long enough that
+/// remembering it is noise rather than help (R-27, [`MISSING_FORGET_AFTER`]).
+///
+/// A node the network is still advertising is never touched here, however
+/// long ago it was first seen — `gone` is only set once it stops being
+/// advertised, so this is entirely about the missing list, never the live
+/// one.
+fn forget_stale(remembered: &mut HashMap<String, Remembered>, now: Instant) {
+    remembered.retain(|_, entry| match &entry.gone {
+        None => true,
+        Some(_) => now.saturating_duration_since(entry.last_seen) < MISSING_FORGET_AFTER,
+    });
+}
+
 /// Marks everything remembered but not currently advertised as gone quiet.
 ///
 /// Only when the browse is actually running. A browse that fails is
@@ -748,6 +776,7 @@ fn run(shared: &Arc<Shared>, interface: InterfaceIndex, advertisement: Option<&A
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner),
         );
+        forget_stale(&mut remembered, now);
         for node in &nodes {
             remembered
                 .entry(node.name.clone())
@@ -934,13 +963,18 @@ fn missing_summaries(remembered: &HashMap<String, Remembered>, now: Instant) -> 
 
 /// Says that nothing is being looked for, and why — the state a page has
 /// to be able to distinguish from "this network is empty" (R-24).
+///
+/// **R-27:** this used to clear `directory.nodes` too, which meant a
+/// browse that could not (re)start after having run for a while emptied
+/// the panel exactly the way a failed read used to in the browser itself.
+/// The rows already on screen are not wrong just because the browse is
+/// between attempts — leave them, and let `running` say what changed.
 fn not_looking(shared: &Arc<Shared>, error: &DnsSdError) {
     let mut directory = shared
         .directory
         .lock()
         .unwrap_or_else(PoisonError::into_inner);
     directory.running = false;
-    directory.nodes.clear();
     directory.message = Some(format!(
         "LunaLux is not looking for devices on this network: {error} — {}",
         error.what_to_do()
@@ -1293,6 +1327,55 @@ mod tests {
             .unwrap()
             .next_look = now - Duration::from_secs(60);
         assert_eq!(due_for_a_look(&bench, now).as_deref(), Some("overdue"));
+    }
+
+    /// R-27's bound on R-25's memory: a node gone long enough is dropped,
+    /// not carried forever.
+    #[test]
+    fn a_node_gone_longer_than_the_ceiling_is_forgotten() {
+        let now = Instant::now();
+        let mut bench = a_bench(vec![remembered_node("box", "9 outputs, 9 inputs")]);
+        bench.get_mut("box").unwrap().last_seen = now - MISSING_FORGET_AFTER;
+        bench.get_mut("box").unwrap().went_quiet(now);
+
+        forget_stale(&mut bench, now);
+        assert!(
+            bench.is_empty(),
+            "gone long enough ago to be noise, not news"
+        );
+    }
+
+    /// A node still within the ceiling is left alone, whatever backoff it
+    /// happens to be on.
+    #[test]
+    fn a_node_gone_less_than_the_ceiling_is_kept() {
+        let now = Instant::now();
+        let mut bench = a_bench(vec![remembered_node("box", "9 outputs, 9 inputs")]);
+        bench.get_mut("box").unwrap().last_seen =
+            now - (MISSING_FORGET_AFTER - Duration::from_secs(1));
+        bench.get_mut("box").unwrap().went_quiet(now);
+
+        forget_stale(&mut bench, now);
+        assert!(
+            bench.contains_key("box"),
+            "still within the window a person would call recent"
+        );
+    }
+
+    /// The ceiling only ever applies to the missing list: a node the
+    /// network is still advertising is not touched by it, no matter how
+    /// long it has been on the bench.
+    #[test]
+    fn a_node_still_being_advertised_is_never_forgotten_for_its_age() {
+        let now = Instant::now();
+        let mut bench = a_bench(vec![remembered_node("box", "9 outputs, 9 inputs")]);
+        bench.get_mut("box").unwrap().last_seen = now - MISSING_FORGET_AFTER * 4;
+
+        forget_stale(&mut bench, now);
+        assert!(
+            bench.contains_key("box"),
+            "still here — age alone is not a reason to forget it"
+        );
     }
 
     /// The acceptance criterion: a node that genuinely leaves and is

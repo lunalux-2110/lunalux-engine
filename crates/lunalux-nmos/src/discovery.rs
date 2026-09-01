@@ -74,9 +74,27 @@
 //! backoff ([`RESOLVE_RETRY`] doubling to [`RESOLVE_RETRY_MAX`]) until it
 //! resolves or the daemon says the instance has gone. And, as the belt to
 //! that brace, a browse that fails after startup no longer ends the thread
-//! — the list is emptied, [`NodeBrowser::browsing`] goes false so a page
-//! can say so instead of showing an empty list that reads as "nothing out
-//! there", and the browse is started again.
+//! — [`NodeBrowser::browsing`] goes false so a page can say so, and the
+//! browse is started again.
+//!
+//! # A restarting browse must not empty the screen (R-27)
+//!
+//! *"usually I have just enough time to select the source and destination
+//! but before I can click patch it vanishes from the screen."*
+//!
+//! The fix above used to stop there, and left one thing exactly as
+//! flinching as the interface-loss fault it was written to survive: on a
+//! failed `read()` it cleared `watched`, published an empty list, and only
+//! then started the browse again. A TXT watch failing one branch below was
+//! already handled as "that node's problem, not the browse's" — a browse
+//! read failing got the harsher answer for no better reason. The daemon
+//! replays every instance it knows to a new browse (that is what makes the
+//! interface-loss fix above work at all), so a failed read has nothing to
+//! reconcile: [`browse_read_failed`] marks the browse not running and
+//! records the fault, and leaves `watched` — and everything published from
+//! it — exactly where it was. The list a page shows during
+//! [`BROWSE_RESTART`] is the same list it showed a moment before, not a
+//! blank one that fills back in.
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -625,15 +643,7 @@ fn run(
         // another one in a moment.
         if let Some(error) = browse_failed {
             browse = None;
-            shared.browsing.store(false, Ordering::Release);
-            watched.clear();
-            pending.clear();
-            shared.publish(Vec::new());
-            fault(
-                shared,
-                format!("the mDNS browse stopped: {error} — LunaLux is starting it again."),
-            );
-            restart_at = Instant::now() + BROWSE_RESTART;
+            restart_at = browse_read_failed(shared, error);
             continue;
         }
 
@@ -830,6 +840,28 @@ fn apply_browse_event(
     // next restart.
     remember_pending(pending, event);
     false
+}
+
+/// What a browse read failing does to what we know: nothing.
+///
+/// **R-27.** This used to clear `watched` and publish an empty list, on the
+/// theory that a dead browse handle meant a network we could no longer
+/// vouch for. But a TXT watch failing one branch above is already handled
+/// as "that node's problem, not the browse's" — and a browse read failing
+/// is exactly as recoverable: the daemon replays every instance it knows to
+/// a new browse (see the module docs), so there is nothing to reconcile
+/// once it restarts. Discarding every row for [`BROWSE_RESTART`] every time
+/// the daemon hiccups is what made a browse restarting look, to an
+/// operator mid-patch, like the whole network vanishing.
+///
+/// Returns when the browse should be tried again.
+fn browse_read_failed(shared: &Arc<Shared>, error: DnsSdError) -> Instant {
+    shared.browsing.store(false, Ordering::Release);
+    fault(
+        shared,
+        format!("the mDNS browse stopped: {error} — LunaLux is starting it again."),
+    );
+    Instant::now() + BROWSE_RESTART
 }
 
 /// Records why the list is not moving. Idempotent: a fault repeated on
@@ -1104,6 +1136,56 @@ mod tests {
                 .all(|n| backoff(n) <= RESOLVE_RETRY_MAX),
             "the backoff went past its ceiling"
         );
+    }
+
+    /// R-27, at the level the loop actually acts on: a browse read failing
+    /// must mark the browse as not running without discarding what it had
+    /// already found. `browse_read_failed` is exactly the code path
+    /// `run()`'s failed-`read()` branch takes; there is nothing left in
+    /// that branch that touches `watched` or publishes anything, so this
+    /// is the whole of the fix, exercised directly.
+    #[test]
+    fn a_browse_read_failing_does_not_empty_the_published_list() {
+        let shared = Arc::new(Shared::default());
+        shared.publish(vec![converter()]);
+        shared.browsing.store(true, Ordering::Release);
+        assert!(shared
+            .fault
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_none());
+
+        let restart_at = browse_read_failed(
+            &shared,
+            DnsSdError::Failed {
+                call: "DNSServiceProcessResult",
+                code: -1,
+                detail: "kDNSServiceErr_Unknown".to_string(),
+            },
+        );
+
+        assert!(
+            !shared.browsing.load(Ordering::Acquire),
+            "not looking is true while the browse is down"
+        );
+        assert_eq!(
+            shared
+                .nodes
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .len(),
+            1,
+            "the list must not empty just because the browse hiccupped"
+        );
+        assert!(
+            shared
+                .fault
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .is_some(),
+            "a page needs to be told why"
+        );
+        assert!(restart_at > Instant::now());
     }
 
     #[test]
