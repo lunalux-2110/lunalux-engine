@@ -467,10 +467,13 @@ impl App {
     /// So this says so. It does not re-address anything: that would be
     /// changing a ratified contract, which is the architect's to change.
     ///
-    /// `None` — the normal answer — when the address still holds, and
-    /// when there is nothing to compare against because no interface is
-    /// configured (`localhost`, the loopback case, which is not
-    /// advertised at all).
+    /// `None` — the normal answer — when the address still holds,
+    /// including a node that has stayed on `localhost` throughout: it was
+    /// never advertised, so there is nothing out there to correct. A node
+    /// that *started* on `localhost` and has since gained a real address
+    /// still gets a note (R-28) — nobody heard about the address it
+    /// started with, but a restart is still what an operator needs to be
+    /// told to do.
     pub fn stale_address_note(&self) -> Option<String> {
         let config = self.config();
         stale_address_note(
@@ -1551,10 +1554,10 @@ impl App {
 /// `localhost` is `host`'s own word for "no link, or none with an
 /// address", on either side.
 fn stale_address_note(was: &str, now: &str, interface: &str) -> Option<String> {
-    // A node that started on loopback is not advertised at all
-    // (`advertise::is_reachable_from_the_network`), so there is nothing
-    // out there holding a stale address to correct.
-    if was == "localhost" || now == was {
+    // Nothing changed: still `None` when a node that has stayed on
+    // localhost throughout was never advertised, so there is nothing out
+    // there holding a stale address to correct.
+    if now == was {
         return None;
     }
     let interface = if interface.is_empty() {
@@ -1562,15 +1565,36 @@ fn stale_address_note(was: &str, now: &str, interface: &str) -> Option<String> {
     } else {
         interface
     };
-    Some(match now {
+    Some(match (was, now) {
         // The interface is gone, or is back without an address — the
         // unplugged-adapter case itself.
-        "localhost" => format!(
+        (_, "localhost") => format!(
             "This machine is telling the network it is at {was}, but {interface} has no address \
              now. Anything routed here will not arrive until {interface} is back and LunaLux \
              Bench has been restarted."
         ),
-        has => format!(
+        // R-28: the node came up before its interface had an address, and
+        // an address has since appeared — a cable plugged in, or DHCP
+        // finally answering. Nobody was told the address it started with
+        // (a loopback node is never advertised), so this is not "moved",
+        // it is "usable now, but only after a restart" — the shape a
+        // headline alone cannot say because the App is the only thing
+        // that remembers what the node was built with.
+        // The startup fact is deliberately not pinned to an interface
+        // *name*: `interface` is the link as configured **now**, and the
+        // operator who reaches this state most often is one who has just
+        // changed that setting to fix it (bridge0 -> en5). Saying "en5 had
+        // no address when Bench started" would then be plainly false, and
+        // would contradict the node's own message, which correctly still
+        // names bridge0. What was true at startup is that there was no
+        // address to use; which interface that was is the node message's
+        // business.
+        ("localhost", has) => format!(
+            "This machine's node is on localhost, so the network cannot see it. \
+             There was no address to use when LunaLux Bench started. \
+             {interface} is now at {has} — restart LunaLux Bench to move the node there."
+        ),
+        (_, has) => format!(
             "This machine is telling the network it is at {was}, but {interface} is now at {has}. \
              Restart LunaLux Bench so its node moves with it — until then a controller is being \
              handed an address that is no longer here."
@@ -1686,15 +1710,32 @@ mod tests {
         assert_eq!(stale_address_note("10.0.0.100", "10.0.0.100", "en5"), None);
     }
 
-    /// A node that started on loopback was never advertised
+    /// A node that started *and stayed* on loopback was never advertised
     /// (`advertise::is_reachable_from_the_network`), so nothing on the
-    /// network is holding a stale address for it — including when an
-    /// interface is chosen later, which is a restart-to-take-effect
-    /// setting rather than a machine that has moved.
+    /// network is holding a stale address for it.
     #[test]
-    fn a_node_that_started_on_loopback_has_no_stale_address_to_correct() {
+    fn a_node_that_stayed_on_loopback_has_no_stale_address_to_correct() {
         assert_eq!(stale_address_note("localhost", "localhost", ""), None);
-        assert_eq!(stale_address_note("localhost", "10.0.0.100", "en5"), None);
+    }
+
+    /// R-28: the sibling case the guard above used to swallow. `bridge0`
+    /// had no address when Bench started, so the node came up on
+    /// `localhost` — genuinely never advertised, same as the case above —
+    /// but the interface has since gained an address, and a restart is
+    /// what moves the node there. The old code read "started on loopback"
+    /// as "nothing to say", which was true about advertising and false
+    /// about what the operator needed to do next.
+    #[test]
+    fn an_interface_that_gained_an_address_after_starting_on_loopback_says_restart() {
+        let note = stale_address_note("localhost", "10.0.0.100", "en5")
+            .expect("an address became available and nobody was told to restart for it");
+        assert!(note.contains("localhost"), "{note}");
+        assert!(note.contains("en5"), "which interface: {note}");
+        assert!(
+            note.contains("10.0.0.100"),
+            "the address now available: {note}"
+        );
+        assert!(note.contains("restart"), "{note}");
     }
 
     /// With no interface configured there is no kernel name to name, and

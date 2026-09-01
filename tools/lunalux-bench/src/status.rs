@@ -162,6 +162,21 @@ pub fn poll<T: HttpTransport>(
         arrival_paused: !sample_arrival,
     };
 
+    // A *named* interface with no address outranks even "no device
+    // configured" below (R-28): the operator chose a real network and
+    // nothing can be sent, received, or looped back until it has an
+    // address. The old order let this hide behind "sending, receiving,
+    // and loopback all still work" — true only when the interface
+    // actually has an address, which that headline never checked before
+    // saying it. No interface *chosen* at all is not this case — R-18's
+    // loopback check needs none, so that stays behind "no device
+    // configured" exactly as before.
+    if let Some((headline, advice)) = addressless_interface_headline(&status) {
+        status.headline = headline;
+        status.advice = advice;
+        return status;
+    }
+
     // Before anything is asked of a device, check there is one to ask.
     // A fresh install has no device control address in its settings, and
     // polling that produces a connection error about an address that is
@@ -339,30 +354,57 @@ pub(crate) fn names_a_device(endpoint: &str) -> bool {
         .is_empty()
 }
 
-/// The one line at the top, and the fix under it.
-fn summarize(status: &BenchStatus) -> (String, Option<String>) {
+/// The headline for a *named* interface with no address. `None` when no
+/// interface is named at all (R-18's loopback check needs none — that is
+/// [`summarize`]'s "no interface chosen" case, not this one) or the named
+/// interface has an address.
+///
+/// Checked by [`poll`] before anything else can hide behind it (R-28), and
+/// by [`interface_headline`] as the second of its two cases.
+fn addressless_interface_headline(status: &BenchStatus) -> Option<(String, Option<String>)> {
+    if status.interface_name.is_empty() || status.interface_address.is_some() {
+        return None;
+    }
+    Some((
+        format!(
+            "This machine has no network address on {}.{}",
+            status.interface_name,
+            lunalux_config::bridge0_caveat(&status.interface_name)
+        ),
+        Some(format!(
+            "Plug the bench network cable into {}, or choose the interface the video is on in \
+             Settings.",
+            status.interface_name
+        )),
+    ))
+}
+
+/// The headline for a bench interface that cannot carry anything: none
+/// chosen, or chosen but addressless. `None` when the interface is fine
+/// and something else has to be checked.
+///
+/// Only used by [`summarize`], which checks it first among everything that
+/// can go wrong once a device is being asked something — unlike
+/// [`addressless_interface_headline`], "no interface chosen" belongs here
+/// and nowhere earlier, since loopback testing does not need one.
+fn interface_headline(status: &BenchStatus) -> Option<(String, Option<String>)> {
     if status.interface_name.is_empty() {
-        return (
+        return Some((
             "No network interface has been chosen for this machine.".to_string(),
             Some(
                 "Open the Settings tab and pick the interface the video arrives on — the list \
                  there is this machine's own."
                     .to_string(),
             ),
-        );
+        ));
     }
-    if status.interface_address.is_none() {
-        return (
-            format!(
-                "This machine has no network address on {}.",
-                status.interface_name
-            ),
-            Some(format!(
-                "Plug the bench network cable into {}, or choose the interface the video is \
-                 on in Settings.",
-                status.interface_name
-            )),
-        );
+    addressless_interface_headline(status)
+}
+
+/// The one line at the top, and the fix under it.
+fn summarize(status: &BenchStatus) -> (String, Option<String>) {
+    if let Some(result) = interface_headline(status) {
+        return result;
     }
     if status.channels.is_empty() {
         return (
@@ -459,6 +501,19 @@ fn capitalize(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A real interface with a real address, for tests that need `poll`
+    /// to see the interface as usable rather than exercising R-28's
+    /// addressless-interface headline. Loopback always qualifies, on
+    /// every machine `cargo test` runs on.
+    fn an_addressed_interface() -> String {
+        lunalux_net::list_interfaces()
+            .unwrap_or_default()
+            .into_iter()
+            .find(|i| i.primary_ipv4().is_some())
+            .map(|i| i.name)
+            .expect("every machine running this test has at least loopback")
+    }
 
     fn status_with(channels: Vec<ChannelStatus>) -> BenchStatus {
         BenchStatus {
@@ -612,12 +667,15 @@ mod tests {
     #[test]
     fn no_device_control_address_says_what_still_works_rather_than_whats_missing() {
         // R-17: an unconfigured control address is a normal state, not a
-        // fault, and the operator is told what already works without one.
+        // fault, and the operator is told what already works without one —
+        // which needs a real, addressed interface (R-28 made an addressless
+        // one outrank this), so this asks the machine running the test for
+        // one rather than naming a NIC that may not exist here.
         use lunalux_nmos::TcpTransport;
         let device: NmosClient<TcpTransport> = NmosClient::connect("", 8090);
         let send = SocketAddrV4::new(Ipv4Addr::new(239, 21, 10, 1), 5004);
         let receive = SocketAddrV4::new(Ipv4Addr::new(239, 21, 10, 2), 5004);
-        let status = poll(&device, "en5", false, send, receive);
+        let status = poll(&device, &an_addressed_interface(), false, send, receive);
 
         assert!(!status.device_configured);
         assert!(
@@ -661,6 +719,39 @@ mod tests {
         assert!(headline.contains("no network address on en5"));
         assert!(advice.unwrap().contains("bench network cable"));
         assert!(!status.ready_to_test());
+    }
+
+    /// R-28: this is the bug itself. `bridge0` always exists on macOS, so
+    /// a machine with no address on it still names an interface — and the
+    /// old headline check ran *after* "is a device configured", so this
+    /// blocking problem hid behind "sending, receiving, and loopback all
+    /// still work", which is false the moment nothing has an address.
+    #[test]
+    fn an_addressless_configured_interface_outranks_no_device_configured() {
+        use lunalux_nmos::TcpTransport;
+        let device: NmosClient<TcpTransport> = NmosClient::connect("", 8090);
+        let send = SocketAddrV4::new(Ipv4Addr::new(239, 21, 10, 1), 5004);
+        let receive = SocketAddrV4::new(Ipv4Addr::new(239, 21, 10, 2), 5004);
+        // Not a real interface, so it resolves with no address — the same
+        // shape as bridge0 with nothing plugged into Thunderbolt.
+        let status = poll(&device, "bridge0", false, send, receive);
+
+        assert!(!status.device_configured, "the bug needs both true at once");
+        assert!(
+            status.headline.contains("no network address on bridge0"),
+            "{}",
+            status.headline
+        );
+        assert!(
+            !status.headline.contains("still work"),
+            "an addressless interface makes that claim false: {}",
+            status.headline
+        );
+        assert!(
+            status.headline.contains("Thunderbolt Bridge"),
+            "bridge0 earns its own sentence: {}",
+            status.headline
+        );
     }
 
     #[test]

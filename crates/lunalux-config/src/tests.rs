@@ -565,6 +565,45 @@ fn no_multicast_does_not_excuse_an_interface_that_is_also_unaddressed() {
     );
 }
 
+/// R-28: `bridge0` always exists on macOS, addressed or not, so an
+/// operator who names it in Settings with nothing plugged into Thunderbolt
+/// gets a machine that looks configured and cannot work. Both roles that
+/// can name an interface earn the same caveat when that is what happened.
+#[test]
+fn an_addressless_bridge0_earns_its_own_sentence() {
+    let machine = vec![iface("bridge0", &[], true, true)];
+
+    let mut network_only = Config::filled_from(&machine);
+    network_only.network.interface = Some("bridge0".into());
+    let problem = network_only
+        .problems(&machine)
+        .into_iter()
+        .find(|p| p.setting == "network.interface")
+        .expect("the addressless interface is reported");
+    assert!(problem.blocking, "{problem:?}");
+    assert!(
+        problem.message.contains("Thunderbolt Bridge"),
+        "{}",
+        problem.message
+    );
+
+    let mut node_link = Config::filled_from(&machine);
+    node_link.node.interface = Some("bridge0".into());
+    let problem = node_link
+        .problems(&machine)
+        .into_iter()
+        .find(|p| p.setting == "node.interface")
+        .expect("the addressless NMOS link is reported");
+    assert!(problem.blocking, "{problem:?}");
+    assert!(
+        problem.message.contains("Thunderbolt Bridge"),
+        "{}",
+        problem.message
+    );
+
+    assert_eq!(bridge0_caveat("en5"), "", "only bridge0 earns the caveat");
+}
+
 #[test]
 fn a_workable_machine_has_only_advice_left() {
     let mut config = Config::filled_from(&a_machine());

@@ -37,15 +37,25 @@ pub fn describe(
     interfaces: &[Interface],
     warnings: &[String],
 ) -> Value {
-    let mut problems: Vec<Value> = config
-        .problems(interfaces)
-        .iter()
-        .map(problem_json)
-        .collect();
+    let raw_problems = config.problems(interfaces);
+    // R-28: a blocking problem on either interface setting already says
+    // *why* nothing is reachable — no such interface, or one with no
+    // address — and says it accurately. LOOPBACK_NOT_ADVERTISED below
+    // claims "everything on this machine still works", which is only true
+    // when the reason this machine is unreachable is a genuine, working
+    // choice of loopback, not when the NMOS link cannot carry anything at
+    // all. Without this check both messages showed together and
+    // contradicted each other.
+    let interface_already_blocking = raw_problems.iter().any(|p| {
+        p.blocking && matches!(p.setting.as_str(), "node.interface" | "network.interface")
+    });
+    let mut problems: Vec<Value> = raw_problems.iter().map(problem_json).collect();
     // M6-04: a node whose address is loopback is deliberately not announced
     // to the network, and an operator has to be told that here rather than
     // discovering it as "the other Mac cannot see me".
-    if !crate::advertise::is_reachable_from_the_network(&node_host(config, interfaces)) {
+    if !interface_already_blocking
+        && !crate::advertise::is_reachable_from_the_network(&node_host(config, interfaces))
+    {
         problems.push(json!({
             // Keyed to the NMOS link since R-30: which network this
             // machine's node is on is that setting's answer, and the media
@@ -92,6 +102,15 @@ fn describe_interface(interface: &Interface) -> Value {
     let mut notes = Vec::new();
     if addresses.is_empty() {
         notes.push("no IPv4 address".to_string());
+        // R-28: bridge0 is always in this list, addressed or not, so an
+        // addressless one is easy to pick without meaning to — the other
+        // notes here are transient (plug something in, wait for DHCP);
+        // this one is a standing reason to look elsewhere.
+        if interface.name == "bridge0" {
+            notes.push(
+                "Thunderbolt Bridge — always listed, even with nothing plugged in".to_string(),
+            );
+        }
     } else {
         notes.push(addresses.join(", "));
     }
@@ -538,6 +557,52 @@ mod tests {
         let note = shown["note"].as_str().unwrap();
         assert!(note.contains("no IPv4 address"), "{note}");
         assert!(note.contains("nothing plugged in"), "{note}");
+    }
+
+    /// R-28: an addressless NMOS link used to produce two problems that
+    /// contradicted each other — the correct blocking one from
+    /// `Config::problems`, and `LOOPBACK_NOT_ADVERTISED` right under it
+    /// insisting "everything on this machine still works". Only the first
+    /// should appear once the interface itself is what is blocking.
+    #[test]
+    fn an_addressless_nmos_link_is_not_also_told_it_still_works() {
+        let mut config = a_config();
+        config.node.interface = Some("bridge0".into());
+        let interfaces = vec![Interface {
+            name: "bridge0".into(),
+            index: 2,
+            ipv4: vec![],
+            flags: lunalux_net::InterfaceFlags {
+                is_up: true,
+                is_running: true,
+                is_loopback: false,
+                supports_multicast: true,
+            },
+            mtu: Some(1500),
+            mac: None,
+        }];
+        let shown = describe(&config, Path::new("/tmp/config.toml"), &interfaces, &[]);
+        let problems = shown["problems"].as_array().expect("a problems list");
+
+        let blocking: Vec<&Value> = problems
+            .iter()
+            .filter(|p| p["setting"] == "node.interface" && p["blocking"] == json!(true))
+            .collect();
+        assert_eq!(blocking.len(), 1, "{problems:#?}");
+        assert!(
+            blocking[0]["message"]
+                .as_str()
+                .unwrap()
+                .contains("Thunderbolt Bridge"),
+            "{problems:#?}"
+        );
+
+        assert!(
+            !problems.iter().any(|p| p["message"]
+                .as_str()
+                .is_some_and(|m| m.contains("still work"))),
+            "an addressless link cannot also be told everything still works: {problems:#?}"
+        );
     }
 
     #[test]
