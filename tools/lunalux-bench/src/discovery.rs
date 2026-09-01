@@ -297,6 +297,46 @@ impl NodeDirectory {
             .find(|node| node.name == name)
             .cloned()
     }
+
+    /// Builds a directory that says exactly `nodes` are out there, with no
+    /// browsing thread behind it — for a test that needs to drive a
+    /// consumer of this type (`connections.rs`'s routing worker) against a
+    /// discovery list it controls, rather than a real network.
+    #[cfg(test)]
+    pub(crate) fn for_test(nodes: Vec<(DiscoveredNode, bool)>) -> NodeDirectory {
+        let shared = Arc::new(Shared::default());
+        NodeDirectory::apply_test_nodes(&shared, nodes);
+        NodeDirectory {
+            shared,
+            thread: None,
+        }
+    }
+
+    /// Changes what a test directory reports discovery as knowing about —
+    /// for a test that needs a node to appear, go slow, or disappear
+    /// partway through.
+    #[cfg(test)]
+    pub(crate) fn set_nodes_for_test(&self, nodes: Vec<(DiscoveredNode, bool)>) {
+        NodeDirectory::apply_test_nodes(&self.shared, nodes);
+    }
+
+    #[cfg(test)]
+    fn apply_test_nodes(shared: &Arc<Shared>, nodes: Vec<(DiscoveredNode, bool)>) {
+        {
+            let mut directory = shared
+                .directory
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            directory.supported = true;
+            directory.running = true;
+            directory.nodes = nodes
+                .iter()
+                .map(|(node, is_self)| summarise(node, None, is_self.then_some(node.name.as_str())))
+                .collect();
+        }
+        *shared.found.lock().unwrap_or_else(PoisonError::into_inner) =
+            nodes.into_iter().map(|(node, _)| node).collect();
+    }
 }
 
 impl Drop for NodeDirectory {
