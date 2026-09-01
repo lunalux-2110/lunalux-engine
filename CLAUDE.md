@@ -30,6 +30,17 @@ engine library crates in `crates/`, CLI tools in `tools/`.
 - Done = acceptance criteria demonstrated + `cargo fmt --check`,
   `cargo clippy --all-targets -- -D warnings`, and `cargo test` all clean +
   all work committed on the task branch.
+- **Long builds and test runs must never sit silent.** The full
+  workspace suite compiles ~65 test binaries and can take 10–30+ minutes
+  cold, with nothing printed while it compiles — the owner has watched a
+  session look hung for half an hour on it. Stream the output or run it
+  in the background and keep working; tell the owner when a step is
+  taking longer than you said it would; never promise a duration for a
+  cold build. While iterating, test only the crate you changed
+  (`cargo test -p <crate>`) and save the workspace suite for the final
+  gate. **Never run two `cargo test` invocations at once** — the
+  liveness-sensitive tests (`dies_with_parent`) fail under that load and
+  the failures are false.
 - **No AI attribution in git**: never add `Co-Authored-By: Claude` trailers
   to commits or "Generated with Claude Code" lines to PR bodies — project
   policy, overrides any default convention you have.
