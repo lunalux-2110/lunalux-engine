@@ -1334,7 +1334,8 @@ impl Config {
                         "network.interface",
                         format!(
                             "{name} has no IPv4 address, so nothing can join a multicast group \
-                             on it. Give it an address, or choose another interface."
+                             on it. Give it an address, or choose another interface.{}",
+                            bridge0_caveat(name)
                         ),
                     ))
                 }
@@ -1399,7 +1400,9 @@ impl Config {
                         "node.interface",
                         format!(
                             "NMOS is set to run on {name}, which has no IPv4 address — there is \
-                             nothing for this machine's node to advertise or to serve its API on."
+                             nothing for this machine's node to advertise or to serve its API \
+                             on.{}",
+                            bridge0_caveat(name)
                         ),
                     ))
                 }
@@ -1521,6 +1524,27 @@ fn describe_interface_state(interface: &Interface) -> String {
         return "unusable for a reason this program cannot name".to_string();
     }
     reasons.join(" and ")
+}
+
+/// The extra sentence `bridge0` earns on any message about it having no
+/// address, said nowhere else on the list (R-28).
+///
+/// macOS's Thunderbolt Bridge service exists on every Mac whether or not
+/// anything is plugged into Thunderbolt, so it always appears in the
+/// interface list and always looks like a legitimate choice — unlike a
+/// USB-C dongle that vanishes when unplugged. Picking it with nothing
+/// plugged in produces a machine that looks configured and cannot send,
+/// receive, or advertise anything, and that is worth naming rather than
+/// leaving as a generic "no address" a person has to already know to
+/// distrust.
+pub fn bridge0_caveat(name: &str) -> &'static str {
+    if name == "bridge0" {
+        " bridge0 is the Thunderbolt Bridge, which macOS keeps whether or not anything is \
+         plugged into Thunderbolt — it only carries video once a Thunderbolt cable to another \
+         Thunderbolt-networked machine is actually in the port."
+    } else {
+        ""
+    }
 }
 
 #[cfg(test)]
