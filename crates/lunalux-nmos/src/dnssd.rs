@@ -642,6 +642,121 @@ unsafe fn txt_bytes(ptr: *const u8, len: u16) -> Vec<u8> {
     unsafe { std::slice::from_raw_parts(ptr, usize::from(len)) }.to_vec()
 }
 
+// ------------------------------------------------------------ addressing
+
+/// Turns a resolved instance's host into an address, scoped to the same
+/// interface the resolve happened on.
+///
+/// **Why this exists rather than handing [`Resolved::host`] to
+/// `to_socket_addrs`**: the system resolver answers from every source it
+/// has — every interface's mDNS responder, unicast DNS, `/etc/hosts` —
+/// with no way to say "only what interface 21 would tell you". A `.local.`
+/// name can carry more than one address (this machine's Wi-Fi and its
+/// Thunderbolt bridge both know the same node), and an unscoped lookup can
+/// return one this machine no longer has, or a link-local IPv6 next to it
+/// with no zone id to make it dialable. This project's own bug report
+/// (R-26): a controller shown `prawnstar.local:7811` reached for an
+/// address the OS resolver handed back that was not the one the mDNS
+/// browse — pinned to one interface since R-30 — had just answered on.
+///
+/// `Ok(None)` when nothing answered within `timeout`, which a caller
+/// should treat as "connect by name instead", not as a hard failure: a
+/// node the browse just resolved is still real, and losing the ability to
+/// *dial* it a moment later is a worse outcome than a name-based connect
+/// occasionally guessing wrong.
+pub fn resolve_address(
+    hostname: &str,
+    interface: InterfaceIndex,
+    timeout: Duration,
+) -> Result<Option<std::net::Ipv4Addr>, DnsSdError> {
+    let c_hostname = c_string("a hostname", hostname)?;
+    let mut sink = Box::new(AddrSink::default());
+    let mut raw: sys::DNSServiceRef = std::ptr::null_mut();
+    // SAFETY: as `resolve` — `c_hostname` outlives the call and the
+    // context is a heap pointer that outlives `handle` below.
+    let code = unsafe {
+        sys::DNSServiceGetAddrInfo(
+            &mut raw,
+            0,
+            interface.get(),
+            sys::kDNSServiceProtocol_IPv4,
+            c_hostname.as_ptr(),
+            get_addr_info_reply,
+            &mut *sink as *mut AddrSink as *mut c_void,
+        )
+    };
+    check("DNSServiceGetAddrInfo", code)?;
+    let handle = Handle { raw };
+
+    let deadline = Instant::now() + timeout;
+    loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Ok(None);
+        }
+        let ready = wait_readable(&[handle.fd()], left).map_err(|e| DnsSdError::Failed {
+            call: "poll",
+            code: e.raw_os_error().unwrap_or(0),
+            detail: e.to_string(),
+        })?;
+        if ready.first() != Some(&true) {
+            continue;
+        }
+        handle.process("DNSServiceProcessResult")?;
+        if let Some(code) = sink.error.take() {
+            return Err(DnsSdError::from_code("DNSServiceGetAddrInfo", code));
+        }
+        if let Some(address) = sink.address.take() {
+            return Ok(Some(address));
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+struct AddrSink {
+    address: Option<std::net::Ipv4Addr>,
+    error: Option<i32>,
+}
+
+unsafe extern "C" fn get_addr_info_reply(
+    _sd: sys::DNSServiceRef,
+    flags: sys::DNSServiceFlags,
+    _interface_index: u32,
+    error: sys::DNSServiceErrorType,
+    _hostname: *const c_char,
+    address: *const libc::sockaddr,
+    _ttl: u32,
+    context: *mut c_void,
+) {
+    // SAFETY: as `browse_reply`.
+    let sink = unsafe { &mut *(context as *mut AddrSink) };
+    if error != sys::kDNSServiceErr_NoError {
+        sink.error = Some(error);
+        return;
+    }
+    // A record going away (the daemon's TTL expiring) arrives without the
+    // add flag. There is nothing to do with a withdrawal here: a caller
+    // asked once and is not watching, unlike a TXT record.
+    if flags & sys::kDNSServiceFlagsAdd == 0 {
+        return;
+    }
+    // SAFETY: `address` points at a `sockaddr` the daemon owns for the
+    // duration of the callback. `sa_family` is read first and the larger
+    // read only happens once it says `AF_INET`, exactly as `ipv4_of` in
+    // `lunalux-net` does for the same shape of pointer.
+    let ipv4 = unsafe {
+        if address.is_null() || (*address).sa_family as libc::c_int != libc::AF_INET {
+            None
+        } else {
+            let sin = std::ptr::read_unaligned(address as *const libc::sockaddr_in);
+            Some(std::net::Ipv4Addr::from(u32::from_be(sin.sin_addr.s_addr)))
+        }
+    };
+    if let Some(ipv4) = ipv4 {
+        sink.address = Some(ipv4);
+    }
+}
+
 // ------------------------------------------------------------- watching TXT
 
 #[derive(Debug, Default)]
@@ -997,5 +1112,39 @@ mod tests {
         )
         .expect_err("a name with a zero byte cannot be a C string");
         assert!(matches!(error, DnsSdError::BadName(_)));
+    }
+
+    /// Same refusal, for the address lookup: a hostname is a string handed
+    /// to a C API and has to be checked the same way every other one here
+    /// is, rather than trusting `Resolved::host` to always be well-formed.
+    #[test]
+    fn resolve_address_refuses_a_bad_hostname_before_it_reaches_the_daemon() {
+        let error = resolve_address(
+            "bad\0host.local.",
+            InterfaceIndex::LOCAL_ONLY,
+            Duration::from_millis(50),
+        )
+        .expect_err("a hostname with a zero byte cannot be a C string");
+        assert!(matches!(error, DnsSdError::BadName(_)));
+    }
+
+    /// A name nothing answers to times out to `Ok(None)` rather than an
+    /// error — the same "not yet, not no" contract [`resolve`] keeps, and
+    /// the one a caller needs so a resolve that cannot get an address
+    /// falls back to connecting by name instead of failing outright.
+    /// Unsupported on Linux (no daemon linked) reports that instead, which
+    /// this only requires to be a real answer either way.
+    #[test]
+    fn resolve_address_for_a_name_nothing_answers_to_does_not_hang_or_panic() {
+        let result = resolve_address(
+            "r26-nothing-answers-to-this.local.",
+            InterfaceIndex::LOCAL_ONLY,
+            Duration::from_millis(200),
+        );
+        match result {
+            Ok(None) => {}
+            Err(DnsSdError::Unsupported(_)) => {}
+            other => panic!("expected a timeout or an unsupported-platform error: {other:?}"),
+        }
     }
 }

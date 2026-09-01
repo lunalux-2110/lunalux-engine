@@ -48,6 +48,11 @@ pub const kDNSServiceFlagsAdd: DNSServiceFlags = 0x2;
 /// moment earlier without announcing anything on the developer's network.
 pub const kDNSServiceInterfaceIndexLocalOnly: u32 = u32::MAX;
 
+/// `kDNSServiceProtocol_IPv4` — restricts `DNSServiceGetAddrInfo` to `A`
+/// records. This project has no IPv6 story anywhere else, so there is
+/// nothing to gain from also asking for `AAAA` and then throwing it away.
+pub const kDNSServiceProtocol_IPv4: u32 = 0x01;
+
 // There is deliberately no `kDNSServiceInterfaceIndexAny` here. It is 0,
 // and it means "every interface the daemon has" — Wi-Fi, Thunderbolt
 // bridges, guest networks, anything plugged in. ADR 0020 rules that out
@@ -109,6 +114,17 @@ pub type DNSServiceRegisterReply = unsafe extern "C" fn(
     context: *mut c_void,
 );
 
+pub type DNSServiceGetAddrInfoReply = unsafe extern "C" fn(
+    sdRef: DNSServiceRef,
+    flags: DNSServiceFlags,
+    interfaceIndex: u32,
+    errorCode: DNSServiceErrorType,
+    hostname: *const c_char,
+    address: *const libc::sockaddr,
+    ttl: u32,
+    context: *mut c_void,
+);
+
 #[cfg(target_os = "macos")]
 extern "C" {
     /// `DNSServiceBrowse(3)` — ask the daemon to report instances of
@@ -165,6 +181,23 @@ extern "C" {
         txtLen: u16,
         txtRecord: *const c_void,
         callBack: Option<DNSServiceRegisterReply>,
+        context: *mut c_void,
+    ) -> DNSServiceErrorType;
+
+    /// `DNSServiceGetAddrInfo(3)` — turn a hostname into the address it
+    /// resolves to *on this interface*, the way [`DNSServiceResolve`]'s
+    /// `hosttarget` needs to be turned into something a socket can dial.
+    /// The interface scoping is the whole reason this is called rather
+    /// than handing the hostname to the system resolver: a `.local.` name
+    /// answered over one interface can still resolve, unscoped, to an
+    /// address this machine no longer has on another (R-26).
+    pub fn DNSServiceGetAddrInfo(
+        sdRef: *mut DNSServiceRef,
+        flags: DNSServiceFlags,
+        interfaceIndex: u32,
+        protocol: u32,
+        hostname: *const c_char,
+        callBack: DNSServiceGetAddrInfoReply,
         context: *mut c_void,
     ) -> DNSServiceErrorType;
 
@@ -266,6 +299,21 @@ mod unsupported {
         _txtLen: u16,
         _txtRecord: *const c_void,
         _callBack: Option<DNSServiceRegisterReply>,
+        _context: *mut c_void,
+    ) -> DNSServiceErrorType {
+        kDNSServiceErr_Unsupported
+    }
+
+    /// # Safety
+    /// See [`DNSServiceBrowse`].
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn DNSServiceGetAddrInfo(
+        _sdRef: *mut DNSServiceRef,
+        _flags: DNSServiceFlags,
+        _interfaceIndex: u32,
+        _protocol: u32,
+        _hostname: *const c_char,
+        _callBack: DNSServiceGetAddrInfoReply,
         _context: *mut c_void,
     ) -> DNSServiceErrorType {
         kDNSServiceErr_Unsupported

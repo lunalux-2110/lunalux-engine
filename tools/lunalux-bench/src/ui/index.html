@@ -1052,6 +1052,11 @@ function renderConnections(data) {
   // sentence names.
   const lines = [];
   if (data.self_note) lines.push(data.self_note);
+  // R-26: which network NMOS runs on and which carries video, said once
+  // for the panel when an operator has deliberately set them apart —
+  // never a warning, since out-of-band control is one of two normal
+  // topologies (ADR 0020).
+  if (data.network_note) lines.push(data.network_note);
   if (data.message) lines.push(data.message);
   else if (!data.supported) lines.push('This build of LunaLux cannot look for devices on this network.');
   else if (data.running === false) lines.push('LunaLux is not looking for devices on this network at the moment.');

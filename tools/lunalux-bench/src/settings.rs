@@ -65,6 +65,18 @@ pub fn describe(
             "blocking": false,
         }));
     }
+    // R-26: two interfaces on the same subnet is a configuration the OS
+    // resolves by guessing which one traffic leaves by — not a bug, but a
+    // foot-gun this project's own bench hit. Named here rather than
+    // treated as a fault of either setting, since neither interface did
+    // anything wrong on its own.
+    if let Some(note) = same_subnet_note(interfaces) {
+        problems.push(json!({
+            "setting": "network.interface",
+            "message": note,
+            "blocking": false,
+        }));
+    }
     json!({
         "path": path.display().to_string(),
         "interfaces": interfaces.iter().map(describe_interface).collect::<Vec<_>>(),
@@ -94,6 +106,46 @@ fn node_host(config: &Config, interfaces: &[Interface]) -> String {
         .unwrap_or_default()
 }
 
+/// Two interfaces whose primary address sits on the same network prefix —
+/// the bridge at `10.0.0.104` and the media NIC at `10.0.0.100`, both
+/// `/24`, is the shape this project's own bench hit. Not a fault of
+/// either setting: the OS resolves the ambiguity by guessing which
+/// interface a packet leaves by, and that guess is what this names.
+///
+/// Only the primary address of each interface is checked, matching every
+/// other "which address is this interface" question in this codebase
+/// ([`Interface::primary_ipv4`]) — an interface with a second address on
+/// a colliding subnet is a narrower case this does not chase.
+fn same_subnet_note(interfaces: &[Interface]) -> Option<String> {
+    let addressed: Vec<&Interface> = interfaces
+        .iter()
+        .filter(|i| !i.flags.is_loopback && i.primary_network().is_some())
+        .collect();
+    for (index, a) in addressed.iter().enumerate() {
+        for b in &addressed[index + 1..] {
+            let (a_network, a_mask) = a.primary_network().unwrap();
+            let (b_network, b_mask) = b.primary_network().unwrap();
+            if a_network == b_network && a_mask == b_mask {
+                return Some(format!(
+                    "{} and {} are both on {}/{}; video may leave by either.",
+                    a.name,
+                    b.name,
+                    a_network,
+                    prefix_length(a_mask)
+                ));
+            }
+        }
+    }
+    None
+}
+
+/// `255.255.255.0` reads as `/24` — the shorthand a sentence naming a
+/// subnet should use, not the four octets a person has to do the
+/// arithmetic on themselves.
+fn prefix_length(mask: std::net::Ipv4Addr) -> u32 {
+    u32::from(mask).count_ones()
+}
+
 /// One NIC as the picker shows it: never a bare name, because "which of
 /// these is the media network" is exactly the question an operator is
 /// trying to answer.
@@ -113,6 +165,19 @@ fn describe_interface(interface: &Interface) -> Value {
         }
     } else {
         notes.push(addresses.join(", "));
+        // R-30's audit: `primary_ipv4` is `ipv4.first()` — whichever
+        // address `getifaddrs` happened to report first is the one this
+        // machine binds and advertises, silently. An interface with only
+        // one address has nothing to be ambiguous about; one with several
+        // is told which is in play rather than leaving a person to guess
+        // which of the addresses just listed is the one actually used.
+        if addresses.len() > 1 {
+            notes.push(format!(
+                "using {} (the first of {})",
+                addresses[0],
+                addresses.len()
+            ));
+        }
     }
     if let Some(mtu) = interface.mtu {
         notes.push(format!("MTU {mtu}"));
@@ -543,6 +608,7 @@ mod tests {
             name: "en0".into(),
             index: 1,
             ipv4: vec![],
+            netmask: vec![],
             flags: lunalux_net::InterfaceFlags {
                 is_up: true,
                 is_running: false,
@@ -559,6 +625,104 @@ mod tests {
         assert!(note.contains("nothing plugged in"), "{note}");
     }
 
+    /// A NIC with a real address and a netmask, for the same-subnet and
+    /// multi-address checks — [`describe_interface`]'s own helper only
+    /// covers the addressless shapes above.
+    fn addressed(name: &str, ipv4: &[Ipv4Addr], netmask: &[Ipv4Addr]) -> Interface {
+        Interface {
+            name: name.into(),
+            index: 1,
+            ipv4: ipv4.to_vec(),
+            netmask: netmask.to_vec(),
+            flags: lunalux_net::InterfaceFlags {
+                is_up: true,
+                is_running: true,
+                is_loopback: false,
+                supports_multicast: true,
+            },
+            mtu: Some(1500),
+            mac: None,
+        }
+    }
+
+    /// R-30's audit: `primary_ipv4` silently picks whichever address
+    /// `getifaddrs` reported first. An interface with only one address has
+    /// nothing to be silent about; one with several is told which is used.
+    #[test]
+    fn an_interface_with_more_than_one_address_says_which_one_is_used() {
+        let one = addressed("en0", &[Ipv4Addr::new(10, 0, 0, 5)], &[]);
+        let note = describe_interface(&one)["note"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert!(!note.contains("first of"), "{note}");
+
+        let several = addressed(
+            "en0",
+            &[Ipv4Addr::new(10, 0, 0, 5), Ipv4Addr::new(10, 0, 0, 6)],
+            &[],
+        );
+        let note = describe_interface(&several)["note"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert!(note.contains("using 10.0.0.5 (the first of 2)"), "{note}");
+    }
+
+    /// R-26: the bridge at `10.0.0.104` and the media NIC at `10.0.0.100`,
+    /// both `/24` — a real bench found this exact shape, and it is the OS
+    /// that resolves it by guessing, not either interface being wrong.
+    #[test]
+    fn two_interfaces_on_one_subnet_are_named_for_the_operator() {
+        let mask = Ipv4Addr::new(255, 255, 255, 0);
+        let interfaces = vec![
+            addressed("bridge0", &[Ipv4Addr::new(10, 0, 0, 104)], &[mask]),
+            addressed("en5", &[Ipv4Addr::new(10, 0, 0, 100)], &[mask]),
+        ];
+        let note = same_subnet_note(&interfaces).expect("the collision is named");
+        assert!(note.contains("bridge0"), "{note}");
+        assert!(note.contains("en5"), "{note}");
+        assert!(note.contains("10.0.0.0/24"), "{note}");
+    }
+
+    #[test]
+    fn interfaces_on_different_subnets_earn_no_note() {
+        let mask = Ipv4Addr::new(255, 255, 255, 0);
+        let interfaces = vec![
+            addressed("en0", &[Ipv4Addr::new(10, 0, 0, 5)], &[mask]),
+            addressed("en5", &[Ipv4Addr::new(192, 168, 1, 5)], &[mask]),
+        ];
+        assert_eq!(same_subnet_note(&interfaces), None);
+    }
+
+    /// Loopback shares `127.0.0.0/8` with nothing that matters — excluding
+    /// it keeps every machine's own `lo0` from being reported as a
+    /// collision with itself-shaped virtual interfaces.
+    #[test]
+    fn loopback_is_never_part_of_a_same_subnet_note() {
+        let interfaces = vec![
+            Interface {
+                flags: lunalux_net::InterfaceFlags {
+                    is_up: true,
+                    is_running: true,
+                    is_loopback: true,
+                    supports_multicast: true,
+                },
+                ..addressed(
+                    "lo0",
+                    &[Ipv4Addr::LOCALHOST],
+                    &[Ipv4Addr::new(255, 0, 0, 0)],
+                )
+            },
+            addressed(
+                "lo1-fake",
+                &[Ipv4Addr::new(127, 0, 0, 2)],
+                &[Ipv4Addr::new(255, 0, 0, 0)],
+            ),
+        ];
+        assert_eq!(same_subnet_note(&interfaces), None);
+    }
+
     /// R-28: an addressless NMOS link used to produce two problems that
     /// contradicted each other — the correct blocking one from
     /// `Config::problems`, and `LOOPBACK_NOT_ADVERTISED` right under it
@@ -572,6 +736,7 @@ mod tests {
             name: "bridge0".into(),
             index: 2,
             ipv4: vec![],
+            netmask: vec![],
             flags: lunalux_net::InterfaceFlags {
                 is_up: true,
                 is_running: true,

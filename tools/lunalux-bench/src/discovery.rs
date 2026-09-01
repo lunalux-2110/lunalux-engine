@@ -1016,6 +1016,7 @@ mod tests {
             fullname: format!("{name}._nmos-node._tcp.local."),
             host: "converter.local.".into(),
             port: 8090,
+            address: None,
             api_versions: vec![ApiVersion::new(1, 2), ApiVersion::new(1, 3)],
             api_proto: "http".into(),
             api_auth: false,

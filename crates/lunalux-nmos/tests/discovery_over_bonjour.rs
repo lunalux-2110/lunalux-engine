@@ -164,6 +164,18 @@ fn two_advertised_nodes_are_found_read_watched_and_lost_again() {
         "a node resolves to a hostname, not an address: {}",
         node.host
     );
+    // R-26: the name is a label, but what a controller *dials* is the
+    // address the interface-scoped lookup found — this machine's own
+    // address on the interface everything here is pinned to, since the
+    // node advertised is this same process.
+    let this_machines_address = lunalux_net::find_interface(&interface_name)
+        .ok()
+        .flatten()
+        .and_then(|i| i.primary_ipv4());
+    assert_eq!(
+        node.address, this_machines_address,
+        "the address-behind-the-name lookup should have landed on {interface_name}'s own address"
+    );
     assert_eq!(
         node.api_versions,
         vec![ApiVersion::new(1, 2), ApiVersion::new(1, 3)]

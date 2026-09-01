@@ -21,7 +21,16 @@
 //!
 //! - **It resolves to a `.local.` name, not an address**, even though the
 //!   instance name has an address embedded in it. The resolution is what
-//!   we connect to; the name is a label.
+//!   we connect to; the name is a label. **A name is what we show, not
+//!   what we dial (R-26).** `dnssd::resolve_address` turns that name into
+//!   an address on the same interface the browse itself is pinned to —
+//!   never the system resolver's unscoped answer, which can hand back an
+//!   address this machine no longer has on another interface. Two Macs
+//!   whose Thunderbolt bridge had gone down still discovered each other
+//!   over Wi-Fi and could not be patched, failing with *"cannot reach the
+//!   video device at prawnstar.local:7811"* — a stale address the name
+//!   resolved to, not the one the browse had just answered on
+//!   ([`DiscoveredNode::address`]).
 //! - **`api_ver` is a list.** The version to speak is the highest we and
 //!   the node have in common ([`DiscoveredNode::api_version`]), never a
 //!   compiled-in assumption.
@@ -98,6 +107,7 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
+use std::net::Ipv4Addr;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -136,6 +146,17 @@ const TICK: Duration = Duration::from_millis(250);
 /// Bench runs.
 const RESOLVE_RETRY: Duration = Duration::from_secs(1);
 const RESOLVE_RETRY_MAX: Duration = Duration::from_secs(30);
+
+/// How long to wait for the address behind a name that has just resolved
+/// (R-26).
+///
+/// Shorter than [`RESOLVE_TIMEOUT`] on purpose: this is a second question
+/// about a node that has just answered the first one, over the same
+/// interface, so the daemon almost always has the record already. A node
+/// stays connectable by name while this is pending or never lands
+/// ([`DiscoveredNode::client`]), so there is nothing to be gained by
+/// making a browse wait as long for it as it does for the first answer.
+const ADDRESS_TIMEOUT: Duration = Duration::from_millis(750);
 
 /// How long after the browse itself fails before it is started again.
 const BROWSE_RESTART: Duration = Duration::from_secs(2);
@@ -238,6 +259,10 @@ pub struct DiscoveredNode {
     /// What the instance resolved to: usually a `.local.` hostname.
     pub host: String,
     pub port: u16,
+    /// The address `host` resolves to on the interface this node was found
+    /// on, or `None` when that lookup has not answered (yet, or ever —
+    /// [`DiscoveredNode::client`] falls back to connecting by name).
+    pub address: Option<Ipv4Addr>,
     /// The Node API versions the node's TXT record offers.
     pub api_versions: Vec<ApiVersion>,
     /// `http` or `https`, from `api_proto`. Defaults to `http`, which is
@@ -310,10 +335,18 @@ impl DiscoveredNode {
                 offered: version_list(&self.api_versions),
                 supported: version_list(SUPPORTED_API_VERSIONS),
             })?;
-        Ok(
-            NmosClient::with_timeout(self.host_name(), self.port, timeout)
-                .speaking_node_api(version),
-        )
+        // The address, when the interface-scoped lookup found one — never
+        // the `.local.` name handed to the system resolver, which answers
+        // from every interface it knows about and can hand back one this
+        // machine no longer has (R-26, this module's docs). Falling back
+        // to the name when there is no address keeps a node still
+        // connectable while that lookup is pending or has never landed,
+        // rather than making every node undialable until it does.
+        let host = self
+            .address
+            .map(|addr| addr.to_string())
+            .unwrap_or_else(|| self.host_name().to_string());
+        Ok(NmosClient::with_timeout(host, self.port, timeout).speaking_node_api(version))
     }
 
     /// Whether this node publishes the `ver_*` counters. A node that does
@@ -323,12 +356,18 @@ impl DiscoveredNode {
         self.counters.is_some()
     }
 
-    fn from_parts(name: String, resolved: dnssd::Resolved, interface_index: u32) -> DiscoveredNode {
+    fn from_parts(
+        name: String,
+        resolved: dnssd::Resolved,
+        address: Option<Ipv4Addr>,
+        interface_index: u32,
+    ) -> DiscoveredNode {
         let mut node = DiscoveredNode {
             name,
             fullname: resolved.fullname,
             host: resolved.host,
             port: resolved.port,
+            address,
             api_versions: Vec::new(),
             api_proto: "http".to_string(),
             api_auth: false,
@@ -782,7 +821,14 @@ fn resolve_into(
         Ok(Some(resolved)) => resolved,
         Ok(None) | Err(_) => return false,
     };
-    let node = DiscoveredNode::from_parts(event.name.clone(), resolved, event.interface_index);
+    // Best-effort: a node that has just resolved is still worth listing
+    // and still connectable by name even when this second lookup times out
+    // or this build has no DNS-SD address query to make.
+    let address = dnssd::resolve_address(&resolved.host, interface, ADDRESS_TIMEOUT)
+        .ok()
+        .flatten();
+    let node =
+        DiscoveredNode::from_parts(event.name.clone(), resolved, address, event.interface_index);
     let watch = TxtWatch::start(&node.fullname, interface).ok();
     watched.insert(event.name.clone(), Watched { node, watch });
     true
@@ -918,6 +964,7 @@ mod tests {
             fullname: "bmd_nmos_10-0-0-2:8090._nmos-node._tcp.local.".into(),
             host: "IP-Video-Converter-3x3G.local.".into(),
             port: 8090,
+            address: None,
             api_versions: Vec::new(),
             api_proto: "http".into(),
             api_auth: false,

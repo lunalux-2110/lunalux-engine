@@ -164,7 +164,33 @@ pub struct Routing {
     /// Filled in by the App rather than by the controller, which reads
     /// other people's nodes and not its own settings.
     pub self_note: Option<String>,
+    /// Which network NMOS discovery runs on and which one carries video,
+    /// when an operator has set them apart (ADR 0020 §5) — see
+    /// [`crate::app::App::network_split_note`]. `None` when they are the
+    /// same interface, which is the ordinary single-NIC case and needs no
+    /// sentence. Never a warning: out-of-band control is one of two normal
+    /// topologies, not a fault to steer an operator away from.
+    pub network_note: Option<String>,
     pub nodes: Vec<NodeView>,
+}
+
+/// Whether this machine's own media interface can receive multicast right
+/// now, and why not when it cannot.
+///
+/// ADR 0020 §5: the question that decides whether a patch can work is not
+/// which network a node was *discovered* on — under out-of-band control,
+/// found-on-Wi-Fi is the normal case — it is whether the interface that
+/// will actually receive the stream can join the multicast group the
+/// sender's transport file names. The App computes this once, live, from
+/// the same settings and interface list Settings itself checks, and hands
+/// it to a patch rather than the controller re-deriving it — the
+/// controller reads other nodes, not this machine's own configuration.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LocalMedia {
+    pub usable: bool,
+    /// Why not, when `usable` is false — named so a refused patch can say
+    /// more than "no".
+    pub reason: Option<String>,
 }
 
 /// One route this controller made, and what making it cost.
@@ -251,20 +277,33 @@ impl Connections {
     /// published, and the PATCH goes to the address the receiving device
     /// published. The sentence that comes back is read from the receiver's
     /// own `active` document afterwards — never "done" without asking.
+    ///
+    /// `local_media` is only ever consulted when `to_node` is this
+    /// machine's own node (R-26): a remote receiver's media interface is
+    /// not something this controller can see, so nothing here is
+    /// second-guessed on its behalf.
     pub fn patch(
         &self,
         from_node: &str,
         sender_id: &str,
         to_node: &str,
         receiver_id: &str,
+        local_media: &LocalMedia,
     ) -> Result<String, String> {
         let (source_node, source) = self.node(from_node)?;
         let (target_node, target) = self.node(to_node)?;
+        let target_is_self = self
+            .routing()
+            .nodes
+            .iter()
+            .find(|node| node.key == to_node)
+            .is_some_and(|node| node.is_self);
         let patched = patch_between(
             (&source_node, &source),
             sender_id,
             (&target_node, &target),
             receiver_id,
+            target_is_self.then_some(local_media),
         )?;
         self.remember(Route {
             to_node: to_node.to_string(),
@@ -466,6 +505,7 @@ fn patch_between(
     sender_id: &str,
     target: Talking<'_>,
     receiver_id: &str,
+    target_media: Option<&LocalMedia>,
 ) -> Result<Patched, String> {
     let (source_node, source_client) = source;
     let (target_node, target_client) = target;
@@ -537,11 +577,43 @@ fn patch_between(
         }
         Err(e) => return Err(undo(explain(source_node, &e))),
     };
-    let destination = lunalux_sdp::parse(&sdp)
+    let parsed_destination = lunalux_sdp::parse(&sdp)
         .ok()
         .and_then(|parsed| lunalux_nmos::StreamFormat::from_sdp(&sdp, &parsed.description))
-        .and_then(|format| format.destination)
-        .map(|destination| destination.to_string());
+        .and_then(|format| format.destination);
+
+    // R-26, ADR 0020 §5: the transport file just fetched carries the
+    // answer to the question that actually decides whether this patch can
+    // work — not which network the sender was *discovered* on, which is
+    // never the test (found-on-Wi-Fi is the normal shape under out-of-band
+    // control), but whether this machine's own media interface can
+    // receive the multicast group named there. Checked only when the
+    // receiver being patched is this machine's own — a remote node's
+    // media interface is not something this controller can see, so
+    // nothing here is second-guessed on its behalf — and only for
+    // multicast: a unicast transport is a narrower question this does not
+    // chase (the module docs of `lunalux-net`'s subnet check make the
+    // same call). Refused *before* the PATCH is sent, with a reason,
+    // rather than sent and left to fail silently once video never shows
+    // up.
+    if let Some(media) = target_media.filter(|media| !media.usable) {
+        let group_is_multicast = parsed_destination
+            .as_ref()
+            .and_then(|d| d.ip.parse::<std::net::Ipv4Addr>().ok())
+            .is_some_and(|ip| ip.is_multicast());
+        if group_is_multicast {
+            let reason = media
+                .reason
+                .as_deref()
+                .unwrap_or("its media interface cannot receive multicast right now");
+            return Err(undo(format!(
+                "{sender_name} on {source_node} sends to a multicast group this machine cannot \
+                 receive: {reason}. Fix the media interface in Settings, then patch again."
+            )));
+        }
+    }
+
+    let destination = parsed_destination.map(|destination| destination.to_string());
 
     if let Err(e) = target_client.patch_receiver(&receiver, StreamSource::Sdp(&sdp), true) {
         return Err(undo(explain(target_node, &e)));
@@ -850,6 +922,7 @@ fn run(shared: &Arc<Shared>, directory: &Arc<NodeDirectory>) {
             // The App fills this in on the way out (`App::routing`): the
             // controller has no view of this machine's own settings.
             self_note: None,
+            network_note: None,
             nodes: found
                 .nodes
                 .iter()
@@ -1163,6 +1236,7 @@ mod tests {
                 fullname: format!("{name}._nmos-node._tcp.local."),
                 host: "127.0.0.1".into(),
                 port: self.port,
+                address: None,
                 api_versions: vec![ApiVersion::new(1, 3)],
                 api_proto: "http".into(),
                 api_auth: false,
@@ -1436,6 +1510,7 @@ mod tests {
             "s1",
             ("Converter", &b.client("Converter")),
             "r1",
+            None,
         )
         .expect("the patch must go through");
 
@@ -1463,6 +1538,90 @@ mod tests {
         assert!(!b.routed("r1").0);
     }
 
+    /// R-26, ADR 0020 §5: the question that decides whether a patch can
+    /// work is whether this machine's media interface can receive the
+    /// multicast group the sender's transport file names — checked and
+    /// said *before* the PATCH goes out, rather than sent and left to
+    /// silently fail. Only consulted when the receiver being patched is
+    /// this machine's own, which is what `Some(&media)` stands in for
+    /// here.
+    #[test]
+    fn a_multicast_route_this_machines_media_cannot_receive_is_refused_before_it_is_sent() {
+        let a = FakeNode::start(
+            "Pattern Mac",
+            a_sender("s1", "Demo", true, "239.20.20.1", 6000),
+        );
+        let b = FakeNode::start(
+            "Bench Mac",
+            FakeState {
+                receivers: vec![("r1".into(), "Viewer 1".into())],
+                routable: true,
+                ..Default::default()
+            },
+        );
+        let media = LocalMedia {
+            usable: false,
+            reason: Some("en5 has no IPv4 address".to_string()),
+        };
+
+        let error = patch_between(
+            ("Pattern Mac", &a.client("Pattern Mac")),
+            "s1",
+            ("Bench Mac", &b.client("Bench Mac")),
+            "r1",
+            Some(&media),
+        )
+        .unwrap_err();
+
+        assert!(
+            error.contains("cannot receive: en5 has no IPv4 address"),
+            "{error}"
+        );
+        assert!(
+            error.contains("Settings"),
+            "an operator needs somewhere to go: {error}"
+        );
+        assert_eq!(
+            b.routed("r1"),
+            (false, None),
+            "the PATCH must never have been sent"
+        );
+    }
+
+    /// The same broken media interface is not this controller's business
+    /// when the receiver being patched belongs to somebody else's node —
+    /// `None` is what a remote target passes, and nothing here should
+    /// second-guess a box this machine cannot see the interfaces of.
+    #[test]
+    fn a_remote_receiver_is_never_second_guessed_about_media_it_cannot_be_known() {
+        let a = FakeNode::start(
+            "Pattern Mac",
+            a_sender("s1", "Demo", true, "239.20.20.1", 6000),
+        );
+        let b = FakeNode::start(
+            "Converter",
+            FakeState {
+                receivers: vec![("r1".into(), "SDI 1".into())],
+                routable: true,
+                ..Default::default()
+            },
+        );
+
+        let patched = patch_between(
+            ("Pattern Mac", &a.client("Pattern Mac")),
+            "s1",
+            ("Converter", &b.client("Converter")),
+            "r1",
+            None,
+        )
+        .expect("a remote node's patch is not gated on this machine's own media interface");
+        assert!(
+            patched.message.starts_with("Patched"),
+            "{}",
+            patched.message
+        );
+    }
+
     /// M6-07's headline, in the owner's words: *"shouldnt a patch event
     /// start a source sending as soon as its needed?"* A sender that is
     /// switched off used to be refused here — "start it, then patch it",
@@ -1487,6 +1646,7 @@ mod tests {
             "s1",
             ("Bench Mac", &b.client("Bench Mac")),
             "r1",
+            None,
         )
         .expect("the sender is started rather than the patch refused");
 
@@ -1536,6 +1696,7 @@ mod tests {
             "s1",
             ("Bench Mac", &b.client("Bench Mac")),
             "r1",
+            None,
         )
         .unwrap_err();
 
@@ -1573,6 +1734,7 @@ mod tests {
             "s1",
             ("Bench Mac", &b.client("Bench Mac")),
             "r1",
+            None,
         )
         .unwrap();
         assert!(a.sending("s1"));
@@ -1684,6 +1846,7 @@ mod tests {
             running: true,
             message: None,
             self_note: None,
+            network_note: None,
             nodes: vec![
                 node(
                     "bench",
@@ -1741,6 +1904,7 @@ mod tests {
             "s1",
             ("Bench Mac", &b.client("Bench Mac")),
             "r1",
+            None,
         )
         .unwrap_err();
         assert!(error.starts_with("Bench Mac: "), "{error}");
@@ -1902,6 +2066,7 @@ mod tests {
             fullname: "gone._nmos-node._tcp.local.".into(),
             host: "127.0.0.1".into(),
             port: unreachable,
+            address: None,
             api_versions: vec![ApiVersion::new(1, 3)],
             api_proto: "http".into(),
             api_auth: false,
@@ -1925,6 +2090,7 @@ mod tests {
             running: true,
             message: None,
             self_note: None,
+            network_note: None,
             nodes: vec![
                 NodeView {
                     key: "a".into(),
@@ -2145,5 +2311,85 @@ mod tests {
         let note = merged.note.expect("a failed read says so");
         assert!(note.contains("not answering"), "{note}");
         assert!(note.contains("last reported"), "{note}");
+    }
+
+    /// [`Connections::patch`]'s own half of R-26: it has to work out
+    /// *whether* the target is this machine's own node before deciding
+    /// whether a broken `LocalMedia` applies at all — [`patch_between`]'s
+    /// tests above cover the gating logic itself once that decision is
+    /// made.
+    #[test]
+    fn patch_only_gates_on_local_media_when_the_target_is_this_machines_own_node() {
+        let a = FakeNode::start(
+            "Pattern Mac",
+            a_sender("s1", "Demo", true, "239.20.20.1", 6000),
+        );
+        let b = FakeNode::start(
+            "Bench Mac",
+            FakeState {
+                receivers: vec![("r1".into(), "Viewer 1".into())],
+                routable: true,
+                ..Default::default()
+            },
+        );
+        let directory = Arc::new(NodeDirectory::for_test(vec![
+            (a.discovered("a"), false),
+            (b.discovered("b"), true),
+        ]));
+        let connections = Connections::start(Arc::clone(&directory));
+        wait_until(
+            || connections.routing().nodes.len() == 2,
+            Duration::from_secs(5),
+        );
+
+        let broken = LocalMedia {
+            usable: false,
+            reason: Some("en5 has no IPv4 address".to_string()),
+        };
+        let error = connections
+            .patch("a", "s1", "b", "r1", &broken)
+            .unwrap_err();
+        assert!(
+            error.contains("cannot receive: en5 has no IPv4 address"),
+            "{error}"
+        );
+        assert_eq!(b.routed("r1"), (false, None), "the PATCH was never sent");
+    }
+
+    /// The same broken `LocalMedia`, but the target is a stranger's node —
+    /// this controller has no view of that box's media interface, so the
+    /// patch must go through exactly as it would with nothing to check.
+    #[test]
+    fn patch_never_gates_a_remote_nodes_route_on_this_machines_own_media() {
+        let a = FakeNode::start(
+            "Pattern Mac",
+            a_sender("s1", "Demo", true, "239.20.20.1", 6000),
+        );
+        let b = FakeNode::start(
+            "Converter",
+            FakeState {
+                receivers: vec![("r1".into(), "SDI 1".into())],
+                routable: true,
+                ..Default::default()
+            },
+        );
+        let directory = Arc::new(NodeDirectory::for_test(vec![
+            (a.discovered("a"), false),
+            (b.discovered("b"), false),
+        ]));
+        let connections = Connections::start(Arc::clone(&directory));
+        wait_until(
+            || connections.routing().nodes.len() == 2,
+            Duration::from_secs(5),
+        );
+
+        let broken = LocalMedia {
+            usable: false,
+            reason: Some("en5 has no IPv4 address".to_string()),
+        };
+        let message = connections
+            .patch("a", "s1", "b", "r1", &broken)
+            .expect("a remote node's own media is not this controller's to second-guess");
+        assert!(message.starts_with("Patched"), "{message}");
     }
 }
