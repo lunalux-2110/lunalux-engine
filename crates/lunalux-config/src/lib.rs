@@ -1315,8 +1315,9 @@ impl Config {
                 None => problems.push(Problem::blocking(
                     "network.interface",
                     format!(
-                        "There is no interface called {name} on this machine. It has: {}.",
-                        name_list(interfaces)
+                        "There is no interface called {name} on this machine. It has: {}.{}",
+                        name_list(interfaces),
+                        self.unclaimed_hint(interfaces)
                     ),
                 )),
                 Some(interface) if !interface.flags.is_up || !interface.flags.is_running => {
@@ -1381,8 +1382,9 @@ impl Config {
                     format!(
                         "There is no interface called {name} on this machine, so this machine's \
                          NMOS node would have no network to appear on and would not start. It \
-                         has: {}.",
-                        name_list(interfaces)
+                         has: {}.{}",
+                        name_list(interfaces),
+                        self.unclaimed_hint(interfaces)
                     ),
                 )),
                 Some(interface) if !interface.flags.is_up || !interface.flags.is_running => {
@@ -1496,6 +1498,80 @@ fn check_range(table: &str, range: &MulticastRange, problems: &mut Vec<Problem>)
             "Port 0 means \"any port the kernel likes\", which is never what a stream wants.",
         ));
     }
+}
+
+impl Config {
+    /// A sentence pointing at an interface nothing has claimed, for a
+    /// "there is no X on this machine" message that would otherwise read
+    /// like a typo when it is really a renumbering (R-26): macOS gives a
+    /// Thunderbolt adapter a new kernel name (`en5` → `en3`) across a
+    /// replug or a reboot, with nothing about the hardware changed and
+    /// nothing an operator edited.
+    ///
+    /// Restricted to names that look like a physical NIC (`en`, `eth`,
+    /// `wlan` — the shapes macOS and Linux hand out for real adapters) and
+    /// that no setting already names: a Mac routinely carries a dozen
+    /// virtual interfaces (`utun*`, `awdl0`, `bridge100`, …) that are
+    /// addressless as a matter of course, and naming all of them would be
+    /// exactly the noise this hint exists to avoid — "beats listing every
+    /// interface on the machine" is the bar, not "lists one more of them".
+    fn unclaimed_hint(&self, interfaces: &[Interface]) -> String {
+        let claimed: Vec<&str> = [
+            self.network.interface.as_deref(),
+            self.node.interface.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        .map(str::trim)
+        .collect();
+        let candidates: Vec<&Interface> = interfaces
+            .iter()
+            .filter(|i| looks_like_a_nic(&i.name) && !claimed.contains(&i.name.as_str()))
+            .filter(|i| i.ipv4.is_empty() || i.ipv4.iter().copied().all(is_apipa))
+            .collect();
+
+        match candidates.as_slice() {
+            [] => String::new(),
+            [only] => format!(
+                " {} is not named by any setting and {} — worth checking whether it is the \
+                 same adapter under a new name after a replug or reboot.",
+                only.name,
+                if only.ipv4.is_empty() {
+                    "has no IPv4 address".to_string()
+                } else {
+                    format!(
+                        "only has a self-assigned address ({})",
+                        only.primary_ipv4().expect("checked non-empty above")
+                    )
+                }
+            ),
+            many => format!(
+                " {} are not named by any setting and have no address a person set up — one of \
+                 them may be the same adapter under a new name after a replug or reboot.",
+                many.iter()
+                    .map(|i| i.name.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+        }
+    }
+}
+
+/// Whether `name` reads as a physical network adapter rather than one of
+/// the virtual interfaces a modern OS carries by the dozen.
+fn looks_like_a_nic(name: &str) -> bool {
+    ["en", "eth", "wlan"]
+        .iter()
+        .any(|prefix| name.starts_with(prefix))
+}
+
+/// `169.254.0.0/16` — the range a NIC gives itself when nothing else
+/// answered, which on a Mac is exactly the state an adapter is in for the
+/// first moment after a replug, before DHCP has run or a person has set a
+/// static address.
+fn is_apipa(addr: std::net::Ipv4Addr) -> bool {
+    let [a, b, ..] = addr.octets();
+    a == 169 && b == 254
 }
 
 fn name_list(interfaces: &[Interface]) -> String {

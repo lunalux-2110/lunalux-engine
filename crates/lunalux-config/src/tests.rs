@@ -439,6 +439,137 @@ fn an_interface_that_is_not_there_is_said_in_a_sentence() {
     );
 }
 
+/// R-26's renumbering finding: a NIC that was `en5` all week comes back as
+/// `en3` after a replug, with a self-assigned address and nothing an
+/// operator edited. "No interface called en5" alone reads like a typo;
+/// this checks the hint that separates the two.
+#[test]
+fn a_vanished_interface_points_at_the_one_nothing_claims() {
+    let mut config = Config::filled_from(&a_machine());
+    config.network.interface = Some("en5".into());
+    let machine = vec![
+        iface("lo0", &[Ipv4Addr::LOCALHOST], true, true),
+        // The renumbered adapter: not en5 any more, and not yet handed a
+        // real address.
+        iface("en3", &[], true, true),
+        iface("en7", &[Ipv4Addr::new(10, 9, 9, 5)], true, true),
+    ];
+    let problem = config
+        .problems(&machine)
+        .into_iter()
+        .find(|p| p.setting == "network.interface")
+        .expect("the missing interface is reported");
+    assert!(
+        problem.message.contains("en3 is not named by any setting"),
+        "{}",
+        problem.message
+    );
+    assert!(
+        problem.message.contains("replug"),
+        "the hint should explain what kind of thing this is: {}",
+        problem.message
+    );
+    // en7 is claimed by nothing here either, but it has a real address, so
+    // it is not a candidate for "this might be the renumbered adapter".
+    assert!(!problem.message.contains("en7 is not named"));
+}
+
+/// The same hint, worded for self-assigned addresses: a NIC that has
+/// picked itself a `169.254` address is exactly as unclaimed as one with
+/// none, and the message should say which it found.
+#[test]
+fn a_self_assigned_address_reads_as_unclaimed_too() {
+    let mut config = Config::filled_from(&a_machine());
+    config.network.interface = Some("en5".into());
+    let machine = vec![
+        iface("lo0", &[Ipv4Addr::LOCALHOST], true, true),
+        iface("en3", &[Ipv4Addr::new(169, 254, 3, 9)], true, true),
+    ];
+    let problem = config
+        .problems(&machine)
+        .into_iter()
+        .find(|p| p.setting == "network.interface")
+        .expect("the missing interface is reported");
+    assert!(
+        problem
+            .message
+            .contains("only has a self-assigned address (169.254.3.9)"),
+        "{}",
+        problem.message
+    );
+}
+
+/// More than one unclaimed candidate is listed rather than guessed at —
+/// naming one of two as *the* replacement would be a claim this code
+/// cannot back up.
+#[test]
+fn more_than_one_unclaimed_candidate_is_listed_without_picking_one() {
+    let mut config = Config::filled_from(&a_machine());
+    config.network.interface = Some("en5".into());
+    let machine = vec![iface("en3", &[], true, true), iface("en8", &[], true, true)];
+    let problem = config
+        .problems(&machine)
+        .into_iter()
+        .find(|p| p.setting == "network.interface")
+        .expect("the missing interface is reported");
+    assert!(problem.message.contains("en3, en8"), "{}", problem.message);
+    assert!(
+        problem.message.contains("one of them may be"),
+        "with two candidates neither is singled out as *the* answer: {}",
+        problem.message
+    );
+    assert!(
+        !problem.message.contains("en3 is not named"),
+        "the singular phrasing is for exactly one candidate: {}",
+        problem.message
+    );
+}
+
+/// A machine's virtual interfaces (`utun*`, `awdl0`, …) are addressless as
+/// a matter of course and must never be offered up as "maybe this is your
+/// renumbered NIC" — that would be the exact noise this hint exists to
+/// avoid.
+#[test]
+fn virtual_interfaces_are_never_offered_as_a_renumbered_nic() {
+    let mut config = Config::filled_from(&a_machine());
+    config.network.interface = Some("en5".into());
+    let machine = vec![
+        iface("utun3", &[], true, false),
+        iface("awdl0", &[], true, true),
+        iface("bridge0", &[], true, true),
+    ];
+    let problem = config
+        .problems(&machine)
+        .into_iter()
+        .find(|p| p.setting == "network.interface")
+        .expect("the missing interface is reported");
+    assert!(
+        !problem.message.contains("not named by any setting"),
+        "none of these should read as a candidate: {}",
+        problem.message
+    );
+}
+
+/// An interface already named by the *other* setting is not "unclaimed" —
+/// it is doing something else, not sitting there waiting to be found.
+#[test]
+fn an_interface_already_claimed_by_the_other_setting_is_not_offered() {
+    let mut config = Config::filled_from(&a_machine());
+    config.network.interface = Some("en5".into());
+    config.node.interface = Some("en3".into());
+    let machine = vec![iface("en3", &[], true, true)];
+    let problem = config
+        .problems(&machine)
+        .into_iter()
+        .find(|p| p.setting == "network.interface")
+        .expect("the missing interface is reported");
+    assert!(
+        !problem.message.contains("not named by any setting"),
+        "en3 is named by node.interface, so it is not unclaimed: {}",
+        problem.message
+    );
+}
+
 #[test]
 fn an_interface_that_is_unplugged_says_so_rather_than_failing_later() {
     let mut config = Config::default();
