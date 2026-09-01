@@ -626,6 +626,11 @@
       <p class="advice" id="settings-mode"></p>
       <div id="settings-problems"></div>
 
+      <!-- The two networks (ADR 0020), side by side and in their own row so
+           neither picker has to truncate the interface name it is showing:
+           which one carries the video, and which one this machine's NMOS
+           node lives on. They are the same interface on most benches and
+           different ones in a large facility, and both are ordinary. -->
       <div class="settings" style="margin-top:16px;">
         <div class="field">
           <label for="set-interface">Network interface</label>
@@ -640,6 +645,9 @@
           <select id="set-node-interface"></select>
           <span class="hint" id="set-node-interface-hint"></span>
         </div>
+      </div>
+
+      <div class="settings" style="margin-top:14px;">
         <div class="field">
           <label for="set-results">Results folder</label>
           <input id="set-results" type="text" placeholder="/path/to/results">

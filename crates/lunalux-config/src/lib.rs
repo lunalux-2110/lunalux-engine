@@ -1007,9 +1007,7 @@ impl Config {
         .table("node")
         .comment("Port the Node API is served on.")
         .integer("port", i64::from(self.node.port))
-        .comment(
-            "The NMOS link: which interface this machine's node is advertised\n             on and serves its API from. Leave empty to use the same interface\n             as [network] above, which is the usual answer; name another one\n             when NMOS control runs on its own network. It is never \"all of\n             them\" — whatever is named here is the only network that can see\n             this machine's node or reach its API.",
-        )
+        .comment("The NMOS link: which interface this machine's node is advertised on\nand serves its API from. Leave empty to use the same interface as\n[network] above, which is the usual answer; name another one when\nNMOS control runs on its own network. It is never \"all of them\" —\nwhatever is named here is the only network that can see this\nmachine's node or reach its API.")
         .string("interface", self.node.interface.as_deref().unwrap_or(""))
         .comment("What a controller's list calls this machine. Leave empty for\nLunaLux and this machine's address, which is what keeps two\nLunaLux machines on one bench apart. Changing it takes effect\nnext time Bench starts: a node that renamed itself mid-session\nwould look like a different node to everything watching.")
         .string("label", self.node.label.trim())
