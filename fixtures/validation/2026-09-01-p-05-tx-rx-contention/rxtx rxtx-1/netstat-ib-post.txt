@@ -1,6 +1,0 @@
-1788263665
-Name       Mtu   Network       Address            Ipkts Ierrs     Ibytes    Opkts Oerrs     Obytes  Coll Drop
-en5        1500  <Link#21>   64:4b:f0:14:1f:50 91047498     0 112781390859 41514790     0 50294199652     0   0
-en5        1500  10/24         10.0.0.100      91047498     - 112781390859 41514790     - 50294199652     -   -
-Name       Mtu   Network       Address            Ipkts Ierrs     Ibytes    Opkts Oerrs     Obytes  Coll Drop
-bridge0    1500  <Link#12>   36:81:62:77:8b:40     4655     0     567386 154555907 13476 195035482612     0   0

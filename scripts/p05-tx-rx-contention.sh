@@ -33,6 +33,14 @@ cd "$(dirname "$0")/.." || exit 1
 
 ARM="${1:?usage: p05-tx-rx-contention.sh <rx|rxtx|rxtx-other|rxtx-dense|rxtx-half> [label]}"
 LABEL="${2:-$ARM}"
+# Reject an unknown arm rather than falling through the case below, which
+# would start a default sender under whatever name the caller passed — a
+# run labelled `rx` that is quietly transmitting is contaminated evidence,
+# and this script produced three of them before this check existed.
+case "$ARM" in
+    rx|rxtx|rxtx-other|rxtx-dense|rxtx-half) ;;
+    *) echo "p05: unknown arm '$ARM'" >&2; exit 1 ;;
+esac
 IFACE="${IFACE:-en5}"
 TXIFACE="${TXIFACE:-bridge0}"
 SECS="${SECS:-45}"

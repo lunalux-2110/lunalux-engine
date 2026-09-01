@@ -15,12 +15,15 @@ arriving.** Three 1080p60 streams are 778k packets/s (~8.0 Gb/s of wire)
 and that alone is at the limit of what this adapter delivers — it loses
 0.05–0.56% with nothing being sent. A sender on the same adapter pushes it
 past that edge; a sender on a *different* adapter costs nothing at all.
+(The 8.7–10.0% figures further down belong to the two *control* arms,
+whose senders differ in packet size and frame rate — not to the plain
+1080p60 sender, which topped out at 4.05%.)
 
 | geometry | receive only | + one 1080p60 sender on `en5` |
 |---|---|---|
 | 1 stream arriving | — | **0.000%** |
 | 2 streams arriving | **0.000%** (n=2) | **0.000%** (n=2) |
-| 3 streams arriving | 0.047–0.559% (n=7) | 0.160–9.99% (n=7) |
+| 3 streams arriving | 0.047–0.559% (n=7) | 0.160–4.054% (n=7) |
 
 Every one of the seven neighbouring three-stream pairs shows the sender
 costing between **×2.9 and ×21**, and the tightest pairs — run back to
