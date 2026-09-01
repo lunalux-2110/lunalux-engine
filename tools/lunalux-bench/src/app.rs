@@ -31,7 +31,7 @@ use lunalux_nmos_node::{Node, ReceiverChange, SenderChange};
 
 use crate::arrival;
 use crate::catalog;
-use crate::connections::{Connections, Routing};
+use crate::connections::{Connections, LocalMedia, Routing};
 use crate::demo::{self, DemoHandle, DemoRequest, DemoState};
 use crate::discovery::{Directory, NodeDirectory};
 use crate::launcher::{ProcessLauncher, SystemProcessLauncher};
@@ -507,8 +507,23 @@ impl App {
         to_node: &str,
         receiver_id: &str,
     ) -> Result<String, String> {
+        let local_media = self.local_media();
         self.connections()?
-            .patch(from_node, sender_id, to_node, receiver_id)
+            .patch(from_node, sender_id, to_node, receiver_id, &local_media)
+    }
+
+    /// Whether this machine's own media interface can receive multicast
+    /// right now, and why not when it cannot (R-26).
+    ///
+    /// Read live rather than cached, the same way a Save's reachability
+    /// check is: a patch is an infrequent, deliberate click, not a
+    /// per-packet decision, so there is nothing to be gained by making
+    /// this any less current than the interface actually is at the
+    /// moment somebody presses the button.
+    fn local_media(&self) -> LocalMedia {
+        let config = self.config();
+        let interfaces = lunalux_net::list_interfaces().unwrap_or_default();
+        local_media(config.interface(None).as_deref(), &interfaces)
     }
 
     /// Switches a receiver off, from the Connections panel.
@@ -1627,6 +1642,42 @@ fn stale_address_note(was: &str, now: &str, interface: &str) -> Option<String> {
 /// statement of both names — it never compares whether the two can reach
 /// each other, and it never suggests changing either. R-26's whole
 /// finding was that the silence was the bug, not the divergence.
+/// Whether the named media interface can receive multicast right now, as
+/// [`App::local_media`] answers it from a live interface list.
+///
+/// Checked on the same terms `Config::problems` checks it with in
+/// Settings — named, up, running, addressed, multicast-capable — because
+/// a patch that would fail for a reason Settings would already have said
+/// out loud deserves the same sentence, not a second, differently-worded
+/// one invented here.
+fn local_media(name: Option<&str>, interfaces: &[lunalux_net::Interface]) -> LocalMedia {
+    let unusable = |reason: String| LocalMedia {
+        usable: false,
+        reason: Some(reason),
+    };
+    let Some(name) = name else {
+        return unusable("no media interface is chosen in Settings".to_string());
+    };
+    let Some(interface) = interfaces.iter().find(|i| i.name == name) else {
+        return unusable(format!(
+            "there is no interface called {name} on this machine"
+        ));
+    };
+    if !interface.flags.is_up || !interface.flags.is_running {
+        return unusable(format!("{name} is not up and connected"));
+    }
+    if interface.primary_ipv4().is_none() {
+        return unusable(format!("{name} has no IPv4 address"));
+    }
+    if !interface.flags.supports_multicast {
+        return unusable(format!("{name} cannot carry multicast"));
+    }
+    LocalMedia {
+        usable: true,
+        reason: None,
+    }
+}
+
 fn network_split_note(nmos: Option<&str>, media: Option<&str>) -> Option<String> {
     let nmos = nmos?;
     let media = media?;
@@ -1821,5 +1872,67 @@ mod tests {
         assert_eq!(network_split_note(None, None), None);
         assert_eq!(network_split_note(None, Some("en5")), None);
         assert_eq!(network_split_note(Some("en0"), None), None);
+    }
+
+    fn iface(name: &str, ipv4: &[Ipv4Addr], up: bool, multicast: bool) -> lunalux_net::Interface {
+        lunalux_net::Interface {
+            name: name.to_string(),
+            index: 1,
+            ipv4: ipv4.to_vec(),
+            netmask: Vec::new(),
+            flags: lunalux_net::InterfaceFlags {
+                is_up: up,
+                is_running: up,
+                is_loopback: false,
+                supports_multicast: multicast,
+            },
+            mtu: Some(1500),
+            mac: None,
+        }
+    }
+
+    /// The pre-patch check R-26 asks for, on the same terms
+    /// `Config::problems` already checks a media interface with — a
+    /// working one is `usable` and names nothing.
+    #[test]
+    fn a_working_media_interface_is_usable() {
+        let interfaces = vec![iface("en5", &[Ipv4Addr::new(10, 0, 0, 5)], true, true)];
+        assert_eq!(
+            local_media(Some("en5"), &interfaces),
+            LocalMedia {
+                usable: true,
+                reason: None
+            }
+        );
+    }
+
+    #[test]
+    fn no_media_interface_chosen_is_unusable_and_says_so() {
+        let media = local_media(None, &[]);
+        assert!(!media.usable);
+        assert!(media.reason.unwrap().contains("no media interface"));
+    }
+
+    #[test]
+    fn a_vanished_media_interface_is_unusable_and_names_itself() {
+        let media = local_media(Some("en5"), &[]);
+        assert!(!media.usable);
+        assert!(media.reason.unwrap().contains("en5"));
+    }
+
+    #[test]
+    fn an_interface_with_nothing_plugged_in_is_unusable() {
+        let interfaces = vec![iface("en5", &[], false, true)];
+        let media = local_media(Some("en5"), &interfaces);
+        assert!(!media.usable);
+        assert!(media.reason.unwrap().contains("en5"));
+    }
+
+    #[test]
+    fn an_interface_that_cannot_carry_multicast_is_unusable() {
+        let interfaces = vec![iface("lo0", &[Ipv4Addr::LOCALHOST], true, false)];
+        let media = local_media(Some("lo0"), &interfaces);
+        assert!(!media.usable);
+        assert!(media.reason.unwrap().contains("multicast"));
     }
 }
