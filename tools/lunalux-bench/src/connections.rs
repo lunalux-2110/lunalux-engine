@@ -809,6 +809,14 @@ fn stale_with_note(previous: NodeView, fresh: NodeView) -> NodeView {
         note: Some(note),
         detail: fresh.detail,
         reachable: false,
+        // Not inherited from `previous`, deliberately: the panel disables
+        // Patch on `!can_be_routed`, and offering to route through a node
+        // that just failed to answer is a promise this controller cannot
+        // keep. `read_node`'s own failure path sets it false for the same
+        // reason — showing what a node last reported is informative,
+        // offering to act on it is not. A later pass that succeeds turns
+        // it back on.
+        can_be_routed: false,
         ..previous
     }
 }
@@ -2130,6 +2138,10 @@ mod tests {
             "what it last reported is kept, not wiped to empty"
         );
         assert!(!merged.reachable);
+        assert!(
+            !merged.can_be_routed,
+            "a node that just failed to answer must not still offer Patch"
+        );
         let note = merged.note.expect("a failed read says so");
         assert!(note.contains("not answering"), "{note}");
         assert!(note.contains("last reported"), "{note}");
