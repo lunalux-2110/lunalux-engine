@@ -849,9 +849,9 @@ impl Waker {
 /// Where the RX thread puts a placed packet, and which counters move when
 /// it does.
 ///
-/// Two shapes behind one hot-path type, because M4-08 needed a second one
-/// and two receive loops would have been two receive loops to keep
-/// correct:
+/// Three shapes behind one hot-path type, because M4-08 needed a second
+/// one and V-05 a third, and three receive loops would have been three
+/// receive loops to keep correct:
 ///
 /// - **One lane, every flow** — [`spawn_rx`]'s shape since M2-01. All the
 ///   counters are the same object, so [`RxReceiver::stats_snapshot`] is
@@ -859,12 +859,23 @@ impl Waker {
 /// - **One lane per flow** — [`spawn_rx_flows`]'s shape. Each flow gets
 ///   its own queue and its own counters, so N sessions can read one tap
 ///   without reading each other's numbers.
+/// - **N lanes per flow** — [`spawn_rx_fanout`]'s shape, and V-05's fix.
+///   One arriving flow, several independent consumers of it: the
+///   multiviewer's core operation, and the reason ST 2110 uses multicast
+///   at all. Every consumer gets every packet of the flow, and one
+///   consumer going away leaves the rest receiving.
 ///
 /// The branch costs a predictable test per packet and no allocation; the
 /// alternative — a shared queue that N consumers race for — would have
 /// cost a lock on the hot path, which the conventions forbid outright.
 struct Sink {
     lanes: Box<[Lane]>,
+    /// Where each flow's consumers live in `lanes`: `(start, count)`
+    /// indexed by [`FlowId`], so a flow's lanes are always one contiguous
+    /// run and the hot path reaches them with a slice rather than a
+    /// search. Empty in the one-lane shape, where every flow shares
+    /// `lanes[0]`.
+    flows: Box<[(u16, u16)]>,
     /// Counters that belong to the *thread* or the *tap* rather than to
     /// any one flow: `recv_errors`, `packets_ignored_flow`,
     /// `drops_bpf_kernel`, and the truncation a BPF snaplen clipped before
@@ -872,13 +883,62 @@ struct Sink {
     /// object as `lanes[0].stats`, which is what keeps the M2-01 snapshot
     /// bit-for-bit unchanged.
     shared: Arc<RxStats>,
-    /// Whether `lanes` is indexed by [`FlowId`].
+    /// Whether `flows` says which lanes a [`FlowId`] belongs to.
     demuxed: bool,
 }
 
 struct Lane {
     queue: spsc::Producer<RxPacket>,
     stats: Arc<RxStats>,
+}
+
+impl Lane {
+    /// Hand one packet to this consumer, counting either the delivery or
+    /// the overflow.
+    #[inline]
+    fn push(&self, packet: RxPacket) {
+        let len = packet.data.len() as u64;
+        match self.queue.try_push(packet) {
+            Ok(()) => {
+                self.stats.packets.fetch_add(1, Ordering::Relaxed);
+                self.stats.bytes.fetch_add(len, Ordering::Relaxed);
+            }
+            Err(rejected) => {
+                // Dropping the packet returns its buffer to the pool,
+                // which is why the RX thread can keep going.
+                drop(rejected);
+                self.stats.drops_queue_full.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+}
+
+/// The counters of every consumer of one flow.
+///
+/// A packet lost *before* it reaches a queue — no pool buffer, a truncated
+/// datagram, a checksum that did not verify — is lost by all of them
+/// equally, so those counters move together. A slice rather than one
+/// `RxStats` is what makes that impossible to forget: there is no way to
+/// charge such a drop to only the first window and leave the second
+/// reporting a clean stream it never received.
+#[derive(Clone, Copy)]
+struct FlowCounters<'a>(&'a [Lane]);
+
+impl<'a> FlowCounters<'a> {
+    /// Count one event against every consumer of the flow.
+    #[inline]
+    fn bump(self, pick: impl Fn(&RxStats) -> &AtomicU64) {
+        for stats in self.iter() {
+            pick(stats).fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// Each consumer's counters, for the handful of places that move more
+    /// than one counter at a time.
+    #[inline]
+    fn iter(self) -> impl Iterator<Item = &'a RxStats> {
+        self.0.iter().map(|lane| lane.stats.as_ref())
+    }
 }
 
 impl Sink {
@@ -891,42 +951,57 @@ impl Sink {
                 stats: Arc::clone(&stats),
             }]
             .into_boxed_slice(),
+            flows: Box::new([]),
             shared: stats,
             demuxed: false,
         }
     }
 
-    /// One queue and one set of counters per flow, plus the thread-level
+    /// One queue and one set of counters per *consumer*, with `flows`
+    /// saying which consumers each [`FlowId`] feeds, plus the thread-level
     /// counters no flow owns.
-    fn per_flow(lanes: Vec<Lane>, shared: Arc<RxStats>) -> Self {
+    fn per_flow(lanes: Vec<Lane>, flows: Vec<(u16, u16)>, shared: Arc<RxStats>) -> Self {
         debug_assert!(!lanes.is_empty(), "a sink with no lanes delivers nothing");
+        debug_assert!(
+            flows.iter().all(|(_, count)| *count > 0),
+            "a flow with no consumer would receive into nothing"
+        );
         Self {
             lanes: lanes.into_boxed_slice(),
+            flows: flows.into_boxed_slice(),
             shared,
             demuxed: true,
         }
     }
 
+    /// Every consumer of one flow. Never empty.
     #[inline]
-    fn lane(&self, flow: FlowId) -> &Lane {
+    fn lanes_of(&self, flow: FlowId) -> &[Lane] {
         if !self.demuxed {
-            return &self.lanes[0];
+            return &self.lanes[..1];
         }
         debug_assert!(
-            (flow.0 as usize) < self.lanes.len(),
-            "a FlowId outside the lane set"
+            (flow.0 as usize) < self.flows.len(),
+            "a FlowId outside the flow set"
         );
         // A `FlowId` is the index of its socket within the set this thread
         // was given, so this cannot miss by construction. Falling back
         // rather than indexing keeps a future caller's bug a misrouted
         // packet instead of a dead RX thread.
-        self.lanes.get(flow.0 as usize).unwrap_or(&self.lanes[0])
+        match self.flows.get(flow.0 as usize) {
+            Some(&(start, count)) => {
+                let start = start as usize;
+                &self.lanes[start..start + count as usize]
+            }
+            None => &self.lanes[..1],
+        }
     }
 
-    /// Counters for one flow. Every per-packet counter goes through here.
+    /// Counters for one flow — one set per consumer of it. Every
+    /// per-packet counter goes through here.
     #[inline]
-    fn flow(&self, flow: FlowId) -> &RxStats {
-        &self.lane(flow).stats
+    fn flow(&self, flow: FlowId) -> FlowCounters<'_> {
+        FlowCounters(self.lanes_of(flow))
     }
 
     /// Counters for the thread and its taps.
@@ -935,28 +1010,58 @@ impl Sink {
         &self.shared
     }
 
-    /// Hand a placed packet to its flow's consumer, counting either the
-    /// delivery or the overflow.
+    /// Hand a placed packet to **every** consumer of its flow, counting
+    /// each delivery or overflow separately.
+    ///
+    /// A [`PoolBuf`] has a single owner by design — that is what lets the
+    /// pool be lock-free and lets a buffer go home the moment the last
+    /// reader drops it — so a second consumer needs a second buffer, and
+    /// fan-out costs one pool copy (1.4 KB at 2110 MTU) per *extra*
+    /// consumer. The overwhelmingly common case, one consumer, copies
+    /// nothing: the packet is moved into its queue exactly as before.
     #[inline]
-    fn deliver(&self, packet: RxPacket) {
-        let lane = self.lane(packet.flow);
-        let len = packet.data.len() as u64;
-        match lane.queue.try_push(packet) {
-            Ok(()) => {
-                lane.stats.packets.fetch_add(1, Ordering::Relaxed);
-                lane.stats.bytes.fetch_add(len, Ordering::Relaxed);
-            }
-            Err(rejected) => {
-                // Dropping the packet returns its buffer to the pool,
-                // which is why the RX thread can keep going.
-                drop(rejected);
-                lane.stats.drops_queue_full.fetch_add(1, Ordering::Relaxed);
-            }
+    fn deliver(&self, pool: &BufferPool, packet: RxPacket) {
+        let lanes = self.lanes_of(packet.flow);
+        // The last consumer takes the buffer that was already filled;
+        // splitting from the back rather than the front means the
+        // single-consumer path never even looks at the copy branch.
+        let Some((owner, extra)) = lanes.split_last() else {
+            // Unreachable: `lanes_of` never returns an empty slice, and a
+            // flow with no consumer is refused before the thread exists.
+            // Counted anyway rather than returned silently — rule 3 has no
+            // exception for a branch we believe cannot be taken.
+            debug_assert!(false, "a flow with no lane to deliver into");
+            self.shared
+                .packets_ignored_flow
+                .fetch_add(1, Ordering::Relaxed);
+            return;
+        };
+        for lane in extra {
+            let Some(mut copy) = pool.acquire() else {
+                // This consumer alone missed the packet — the pool ran dry
+                // between one lane and the next. Its neighbours still get
+                // it, and rule 3 still has a counter for what it lost.
+                lane.stats
+                    .drops_pool_exhausted
+                    .fetch_add(1, Ordering::Relaxed);
+                continue;
+            };
+            let len = packet.data.len();
+            copy.fill_mut()[..len].copy_from_slice(&packet.data);
+            copy.set_len(len);
+            lane.push(RxPacket {
+                data: copy,
+                rx_time: packet.rx_time,
+                flow: packet.flow,
+            });
         }
+        owner.push(packet);
     }
 
     /// Whether every consumer has gone away. One session dropping its
-    /// handle must not stop the flows its neighbours are still reading.
+    /// handle must not stop the flows its neighbours are still reading —
+    /// nor the flow it shares with them (V-05): a flow leaves the thread
+    /// only when its *last* consumer does.
     fn is_disconnected(&self) -> bool {
         self.lanes.iter().all(|lane| lane.queue.is_disconnected())
     }
@@ -1111,14 +1216,17 @@ impl Drop for RxReceiver {
     }
 }
 
-/// One flow's consumer end of a shared RX thread ([`spawn_rx_flows`]).
+/// One flow's consumer end of a shared RX thread ([`spawn_rx_flows`]) —
+/// and, when a stream was fanned out ([`spawn_rx_fanout`]), one *of* that
+/// flow's consumers.
 ///
-/// Independent of every other flow on the same thread: its own bounded
-/// queue, its own counters, and its own lifetime. Dropping it stops
-/// nothing — the thread keeps serving the flows still being read, and this
-/// flow's packets are counted as `drops_queue_full` from the moment its
-/// queue fills. The thread stops when the [`RxThread`] is dropped (or when
-/// every flow has been).
+/// Independent of every other consumer on the same thread, including the
+/// ones reading the same flow: its own bounded queue, its own counters,
+/// and its own lifetime. Dropping it stops nothing — the thread keeps
+/// serving the consumers still reading, this flow keeps arriving for its
+/// neighbours, and this consumer's packets are counted as
+/// `drops_queue_full` from the moment its queue fills. The thread stops
+/// when the [`RxThread`] is dropped (or when every consumer has been).
 #[derive(Debug)]
 pub struct RxFlow {
     flow: FlowId,
@@ -1183,7 +1291,10 @@ impl RxFlow {
 #[derive(Debug)]
 pub struct RxThread {
     shared: Arc<RxStats>,
-    flows: Vec<Arc<RxStats>>,
+    /// One entry per flow, holding that flow's *consumers'* counters —
+    /// usually one, several when a stream was fanned out
+    /// ([`spawn_rx_fanout`]).
+    flows: Vec<Vec<Arc<RxStats>>>,
     waker: Arc<Waker>,
     thread: Option<JoinHandle<()>>,
     thread_policy: Option<ThreadReservation>,
@@ -1241,16 +1352,21 @@ impl RxThread {
         self.loop_stats.snapshot()
     }
 
-    /// The whole thread's counters: the tap-level ones plus every flow's,
-    /// each counted exactly once.
+    /// The whole thread's counters: the tap-level ones plus every
+    /// consumer's, each counted exactly once.
     ///
     /// This is the number to compare against what a sender offered across
-    /// all flows. A per-flow view is [`RxFlow::stats_snapshot`].
+    /// all flows — with one caveat, and only when a flow was fanned out
+    /// ([`spawn_rx_fanout`]): a datagram delivered to three consumers is
+    /// three deliveries here, because three readers received it. A
+    /// per-flow view is [`RxThread::flow_stats_snapshot`] and a per-consumer
+    /// one is [`RxFlow::stats_snapshot`].
     pub fn stats_snapshot(&self) -> RxStatsSnapshot {
         self.flows
             .iter()
-            .fold(self.shared.snapshot(), |total, flow| {
-                add_snapshots(total, flow.snapshot())
+            .flatten()
+            .fold(self.shared.snapshot(), |total, consumer| {
+                add_snapshots(total, consumer.snapshot())
             })
     }
 
@@ -1258,9 +1374,21 @@ impl RxThread {
     /// per-flow half of [`RxFlow::stats_snapshot`], readable after that
     /// flow's handle has been given away.
     ///
+    /// A flow with several consumers ([`spawn_rx_fanout`]) reports the sum
+    /// across them, so a fanned-out flow's `packets` counts each arriving
+    /// datagram once *per consumer* — which is what happened: every
+    /// consumer really did receive it. Read a single consumer's own
+    /// account through its [`RxFlow::stats_snapshot`].
+    ///
     /// `None` for a flow this thread does not serve.
     pub fn flow_stats_snapshot(&self, flow: FlowId) -> Option<RxStatsSnapshot> {
-        self.flows.get(flow.0 as usize).map(|s| s.snapshot())
+        self.flows.get(flow.0 as usize).map(|consumers| {
+            consumers
+                .iter()
+                .fold(RxStatsSnapshot::default(), |total, consumer| {
+                    add_snapshots(total, consumer.snapshot())
+                })
+        })
     }
 
     /// Stop the RX thread and wait for it, returning the final counters.
@@ -1429,19 +1557,94 @@ pub fn spawn_rx_flows(
     timebase: Arc<dyn TimeBase>,
     config: &RxConfig,
 ) -> Result<(RxThread, Vec<RxFlow>), NetError> {
-    spawn_rx_flows_inner(sockets, pool, timebase, config, InterfaceSource::Machine)
+    let one_each = vec![1usize; sockets.len()];
+    let (thread, flows) = spawn_rx_fanout_inner(
+        sockets,
+        &one_each,
+        pool,
+        timebase,
+        config,
+        InterfaceSource::Machine,
+    )?;
+    Ok((
+        thread,
+        flows
+            .into_iter()
+            .map(|mut consumers| consumers.pop().expect("one consumer per flow"))
+            .collect(),
+    ))
 }
 
-/// [`spawn_rx_flows`] with the interface list under the caller's control.
-/// See [`spawn_rx_inner`].
-fn spawn_rx_flows_inner(
+/// [`spawn_rx_flows`], but with **several consumers per flow**: one
+/// arriving stream feeding N independent readers.
+///
+/// `consumers[i]` is how many readers flow `i` — the socket at index `i` —
+/// should feed, and must be at least one. The result has the same shape:
+/// one `Vec<RxFlow>` per socket, in the order the sockets were given,
+/// holding that flow's consumers in the order they were asked for.
+///
+/// # Why this exists (V-05)
+///
+/// Fan-out is the reason ST 2110 uses multicast at all: one camera feeds
+/// the switcher, the multiviewer and a confidence monitor at once, and the
+/// network replicates while the sender pays nothing. Inside one process
+/// the same thing has to be true — two viewer windows on one source are
+/// two consumers of one `(group, port)`, and the owner's V-05 report is
+/// what happens when the dispatch cannot express that: the second window
+/// says "no signal" while the packets arrive fine.
+///
+/// Binding a second socket instead is not the answer. On the socket path
+/// it costs a second kernel delivery of every packet, and for a *unicast*
+/// stream the second bind is simply refused; on the BPF path there is no
+/// second delivery to have, because the tap's flow table is keyed by
+/// `(interface, group, port)` and that key would no longer be unique.
+/// One socket, N lanes, is the shape that works on both.
+///
+/// # What it costs
+///
+/// A [`PoolBuf`] has one owner — that is what makes the pool lock-free —
+/// so each *extra* consumer of a flow costs one pool-buffer copy of the
+/// datagram (about 1.4 KB at 2110 MTU). Nothing is allocated: the copies
+/// come from the same pool, so size it for the consumers, not the flows.
+/// A flow with one consumer copies nothing and runs exactly the code it
+/// ran before.
+///
+/// # Counters
+///
+/// Every consumer keeps its own [`RxStats`], and a packet lost before it
+/// reaches any queue — no pool buffer, truncated, a bad checksum — is
+/// counted against *all* of that flow's consumers, because all of them
+/// lost it. `drops_queue_full` therefore belongs to one slow consumer
+/// alone, which is exactly what makes it readable.
+pub fn spawn_rx_fanout(
     sockets: Vec<RxSocket>,
+    consumers: &[usize],
+    pool: BufferPool,
+    timebase: Arc<dyn TimeBase>,
+    config: &RxConfig,
+) -> Result<(RxThread, Vec<Vec<RxFlow>>), NetError> {
+    spawn_rx_fanout_inner(
+        sockets,
+        consumers,
+        pool,
+        timebase,
+        config,
+        InterfaceSource::Machine,
+    )
+}
+
+/// [`spawn_rx_fanout`] with the interface list under the caller's control.
+/// See [`spawn_rx_inner`].
+fn spawn_rx_fanout_inner(
+    sockets: Vec<RxSocket>,
+    consumers: &[usize],
     pool: BufferPool,
     timebase: Arc<dyn TimeBase>,
     config: &RxConfig,
     interfaces: InterfaceSource,
-) -> Result<(RxThread, Vec<RxFlow>), NetError> {
+) -> Result<(RxThread, Vec<Vec<RxFlow>>), NetError> {
     let flow_count = validate_socket_set(&sockets, config)?;
+    validate_consumers(consumers, flow_count)?;
 
     let watch = LinkWatch::new(&link_targets(&sockets), interfaces, Instant::now());
     let links: Vec<Option<RxLink>> = sockets
@@ -1451,33 +1654,45 @@ fn spawn_rx_flows_inner(
 
     let (backend, path, path_note) = select_backend(sockets, &pool, config)?;
 
-    let mut lanes = Vec::with_capacity(flow_count);
-    let mut flows = Vec::with_capacity(flow_count);
+    let lane_count: usize = consumers.iter().sum();
+    let mut lanes = Vec::with_capacity(lane_count);
+    let mut ranges = Vec::with_capacity(flow_count);
+    let mut flows: Vec<Vec<RxFlow>> = Vec::with_capacity(flow_count);
+    let mut flow_stats: Vec<Vec<Arc<RxStats>>> = Vec::with_capacity(flow_count);
     let shared = Arc::new(RxStats::default());
     for (index, link) in links.iter().enumerate().take(flow_count) {
-        let (producer, consumer) = spsc::channel::<RxPacket>(config.queue_capacity);
-        let stats = Arc::new(RxStats::default());
-        lanes.push(Lane {
-            queue: producer,
-            stats: Arc::clone(&stats),
-        });
-        flows.push(RxFlow {
-            flow: FlowId(index as u16),
-            queue: consumer,
-            stats,
-            shared: Arc::clone(&shared),
-            link: link.clone(),
-        });
+        let wanted = consumers[index];
+        let start = lanes.len() as u16;
+        let mut of_this_flow = Vec::with_capacity(wanted);
+        let mut stats_of_this_flow = Vec::with_capacity(wanted);
+        for _ in 0..wanted {
+            let (producer, consumer) = spsc::channel::<RxPacket>(config.queue_capacity);
+            let stats = Arc::new(RxStats::default());
+            lanes.push(Lane {
+                queue: producer,
+                stats: Arc::clone(&stats),
+            });
+            stats_of_this_flow.push(Arc::clone(&stats));
+            of_this_flow.push(RxFlow {
+                flow: FlowId(index as u16),
+                queue: consumer,
+                stats,
+                shared: Arc::clone(&shared),
+                link: link.clone(),
+            });
+        }
+        ranges.push((start, wanted as u16));
+        flow_stats.push(stats_of_this_flow);
+        flows.push(of_this_flow);
     }
-    let lane_stats: Vec<Arc<RxStats>> = lanes.iter().map(|l| Arc::clone(&l.stats)).collect();
-    let sink = Sink::per_flow(lanes, Arc::clone(&shared));
+    let sink = Sink::per_flow(lanes, ranges, Arc::clone(&shared));
 
     let started = start_rx_thread(backend, pool, timebase, sink, config, watch)?;
 
     Ok((
         RxThread {
             shared,
-            flows: lane_stats,
+            flows: flow_stats,
             waker: started.waker,
             thread: Some(started.thread),
             thread_policy: started.thread_policy,
@@ -1507,7 +1722,57 @@ fn validate_socket_set(sockets: &[RxSocket], config: &RxConfig) -> Result<usize,
     if config.queue_capacity == 0 {
         return Err(NetError::InvalidQueueCapacity);
     }
+    // Two sockets on one flow is never what the caller meant, and used to
+    // be silent: the BPF tap's flow table is keyed by
+    // `(interface, group, port)`, so the second of two identical keys
+    // never received a packet while the first received them all — the
+    // V-05 report, exactly. Several consumers of one stream is a real and
+    // supported thing; it is spelled `spawn_rx_fanout`, not a second bind.
+    for (index, socket) in sockets.iter().enumerate() {
+        let key = flow_key(socket);
+        if sockets[..index].iter().any(|other| flow_key(other) == key) {
+            return Err(NetError::InvalidSocketSet {
+                reason: "two sockets in the set receive the same flow — one socket with \
+                         several consumers (spawn_rx_fanout) is how one stream feeds \
+                         several readers",
+            });
+        }
+    }
     Ok(sockets.len())
+}
+
+/// What makes two sockets the same arriving flow: the interface they
+/// listen on and the destination the datagrams are addressed to. Exactly
+/// the key the BPF tap demuxes by, so the two cannot disagree about what
+/// "the same flow" means.
+fn flow_key(socket: &RxSocket) -> (&str, Ipv4Addr, u16) {
+    (
+        socket.interface.name.as_str(),
+        socket.group.unwrap_or(*socket.local_addr.ip()),
+        socket.local_addr.port(),
+    )
+}
+
+/// The checks [`spawn_rx_fanout`] makes on the consumer counts, before a
+/// thread exists.
+fn validate_consumers(consumers: &[usize], flow_count: usize) -> Result<(), NetError> {
+    if consumers.len() != flow_count {
+        return Err(NetError::InvalidSocketSet {
+            reason: "one consumer count per socket is required",
+        });
+    }
+    if consumers.contains(&0) {
+        return Err(NetError::InvalidSocketSet {
+            reason: "a flow with no consumer would be received into nothing",
+        });
+    }
+    let total: usize = consumers.iter().sum();
+    if total > u16::MAX as usize {
+        return Err(NetError::InvalidSocketSet {
+            reason: "more consumers than one RX thread will index",
+        });
+    }
+    Ok(())
 }
 
 /// What [`start_rx_thread`] hands back: everything about the running
@@ -1993,7 +2258,9 @@ fn drain_socket(
 ) {
     let fd = socket.as_raw_fd();
     // Every counter this function moves belongs to the flow whose socket
-    // it is draining — the socket path knows the flow before it reads.
+    // it is draining — the socket path knows the flow before it reads —
+    // and therefore to every consumer of that flow, which is why this is
+    // `FlowCounters` and not one `RxStats`.
     let stats = sink.flow(flow);
 
     // Take what the pool can spare, up to a full burst.
@@ -2021,13 +2288,24 @@ fn drain_socket(
             // denominator has to include the trip that found it.
             bufs.clear();
             loop_stats.record_read(0);
-            note_recv_error(&e, stats);
+            for one in stats.iter() {
+                note_recv_error(&e, one);
+            }
             return;
         }
     };
     loop_stats.record_read(count);
 
-    for (slot, mut buf) in bufs.drain(..count).enumerate() {
+    // Buffers the kernel had no datagram for go home *before* anything is
+    // placed, not after. A burst asks the pool for `RECV_BURST` buffers
+    // and usually gets a handful of datagrams, so holding the surplus
+    // across the placement loop would keep up to 63 buffers out of a pool
+    // that fan-out is about to want copies from — and would make
+    // `pool.in_use()` read high for the whole loop rather than for the
+    // packets actually in flight.
+    bufs.truncate(count);
+
+    for (slot, mut buf) in bufs.drain(..).enumerate() {
         let received = batch.message(slot);
 
         if received.truncated {
@@ -2036,7 +2314,7 @@ fn drain_socket(
             // untouched. Rule 3: every drop is counted. No `rx_time` to
             // stamp or fall back to either — a dropped datagram was never
             // delivered.
-            stats.truncated.fetch_add(1, Ordering::Relaxed);
+            stats.bump(|s| &s.truncated);
             continue;
         }
 
@@ -2050,22 +2328,25 @@ fn drain_socket(
         {
             Some(stamped) => stamped,
             None => {
-                stats.rx_time_fallbacks.fetch_add(1, Ordering::Relaxed);
+                stats.bump(|s| &s.rx_time_fallbacks);
                 timebase.now()
             }
         };
 
         buf.set_len(received.len);
-        sink.deliver(RxPacket {
-            data: buf,
-            rx_time,
-            flow,
-        });
+        sink.deliver(
+            pool,
+            RxPacket {
+                data: buf,
+                rx_time,
+                flow,
+            },
+        );
     }
 
-    // Buffers the kernel had no datagram for. Returning them here rather
-    // than holding them to the next round is what keeps `pool.in_use()`
-    // meaning what the tests assert it means.
+    // Nothing should be left, but a `clear` costs nothing and keeps the
+    // "no buffer is held across rounds" invariant true by construction
+    // rather than by reading the loop above.
     bufs.clear();
 }
 
@@ -2073,12 +2354,21 @@ fn drain_socket(
 /// socket drains — leaving it would keep the fd readable and spin the loop
 /// at 100% CPU — and count it as lost. The honest version of "we couldn't
 /// keep up".
-fn drain_to_discard(fd: std::os::fd::RawFd, stats: &RxStats, discard: &mut [u8], cbuf: &mut [u8]) {
+fn drain_to_discard(
+    fd: std::os::fd::RawFd,
+    stats: FlowCounters<'_>,
+    discard: &mut [u8],
+    cbuf: &mut [u8],
+) {
     match crate::sys::recv(fd, discard, cbuf) {
         Ok(_) => {
-            stats.drops_pool_exhausted.fetch_add(1, Ordering::Relaxed);
+            stats.bump(|s| &s.drops_pool_exhausted);
         }
-        Err(e) => note_recv_error(&e, stats),
+        Err(e) => {
+            for one in stats.iter() {
+                note_recv_error(&e, one);
+            }
+        }
     }
 }
 
@@ -2757,6 +3047,13 @@ fn place_frame(
         return;
     };
 
+    // One route per `(tap, group, port)`: [`validate_socket_set`] refuses a
+    // socket set that would make this key ambiguous, because stopping at
+    // the first of two identical routes is exactly the V-05 bug — the
+    // second window says "no signal" while the packets arrive fine. Two
+    // windows on one camera are two *consumers of one flow* (see
+    // [`spawn_rx_fanout`]), which `Sink::deliver` fans out below; they are
+    // never two routes.
     let Some(route) = routes.iter().find(|route| {
         route.tap == tap_index && route.dst_port == packet.dst_port && route.dst_ip == packet.dst_ip
     }) else {
@@ -2770,17 +3067,17 @@ fn place_frame(
     let stats = sink.flow(route.flow);
 
     if packet.payload.len() > pool.buffer_bytes() {
-        stats.truncated.fetch_add(1, Ordering::Relaxed);
+        stats.bump(|s| &s.truncated);
         return;
     }
 
     if verify_udp_checksum && !packet.checksum_ok() {
-        stats.drops_bad_checksum.fetch_add(1, Ordering::Relaxed);
+        stats.bump(|s| &s.drops_bad_checksum);
         return;
     }
 
     let Some(mut buf) = pool.acquire() else {
-        stats.drops_pool_exhausted.fetch_add(1, Ordering::Relaxed);
+        stats.bump(|s| &s.drops_pool_exhausted);
         return;
     };
 
@@ -2797,13 +3094,16 @@ fn place_frame(
     // missing); on this path it is a structural constant equal to
     // `packets`, kept only so a consumer reading the counter alone, without
     // knowing which backend produced it, is never lied to.
-    stats.rx_time_fallbacks.fetch_add(1, Ordering::Relaxed);
+    stats.bump(|s| &s.rx_time_fallbacks);
 
-    sink.deliver(RxPacket {
-        data: buf,
-        rx_time,
-        flow: route.flow,
-    });
+    sink.deliver(
+        pool,
+        RxPacket {
+            data: buf,
+            rx_time,
+            flow: route.flow,
+        },
+    );
 }
 
 #[cfg(test)]

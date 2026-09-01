@@ -17,6 +17,12 @@
 //! its own plumbing as much as the streams. Several *processes* still pay
 //! per tap — see this tool's README section in `main.rs`.
 //!
+//! **The same stream twice is one stream, twice shown.** Passing the same
+//! SDP for two windows is a normal thing to want — it is the multiviewer's
+//! core operation — and it reaches `add_receivers` as two identical
+//! configs, which binds one socket and gives each window its own consumer
+//! of that one flow (V-05). Nothing here has to special-case it.
+//!
 //! The live-mode resolution rules here mirror `probe live`'s deliberately
 //! (SDP file, or `--addr/--port/--width/--height` for the field case with
 //! no SDP at hand), so the two tools take the same flags and mean the same

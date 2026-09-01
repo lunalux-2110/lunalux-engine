@@ -456,6 +456,99 @@ fn deleting_a_slot_that_is_showing_something_closes_it() {
     );
 }
 
+/// V-05's acceptance at the machine level: **one source, several
+/// destinations**.
+///
+/// The owner patched one source to a second window and it said "no
+/// signal". Fan-out is not an edge case — it is the reason ST 2110 uses
+/// multicast at all, and it is the multiviewer's core operation. So: the
+/// same stream into three slots, through both doors (pasted by hand and
+/// routed by a controller), all three filled at once; emptying one leaves
+/// the others showing; and filling it again works.
+#[test]
+fn one_source_patched_to_three_slots_fills_all_three() {
+    let machine = Machine::start("one-source-many-slots");
+    assert!(machine.save_slots("Program, Confidence, Preview")["error"].is_null());
+
+    // Two slots fed by hand from the *same* description — the manual path,
+    // first-class as always (R-03).
+    for slot in ["Confidence", "Preview"] {
+        let shown = post(
+            &machine.page,
+            "/api/slots/show",
+            &serde_json::json!({ "slot": slot, "sdp": SDP }).to_string(),
+        )
+        .expect("the manual door answers");
+        assert!(shown["error"].is_null(), "{slot}: {shown}");
+    }
+
+    // And the third from a controller, routing that same source here.
+    let controller = machine.controller();
+    let program = controller
+        .receivers()
+        .unwrap()
+        .into_iter()
+        .find(|r| r.label.ends_with(".viewer.Program"))
+        .expect("Program is one of this machine's destinations");
+    controller
+        .patch_receiver(&program, StreamSource::Sdp(SDP), true)
+        .expect("a controller must be able to route to a declared slot");
+
+    let live = |machine: &Machine| {
+        ["Program", "Confidence", "Preview"]
+            .iter()
+            .all(|name| machine.slot(name)["phase"] == "live")
+    };
+    wait_until(Duration::from_secs(10), || live(&machine).then_some(()))
+        .expect("one source patched to three slots must fill all three");
+
+    // One window, three tiles, one arriving flow: the viewer is asked for
+    // all three streams in one process, and `Engine::add_receivers` binds
+    // *one* socket for them and gives each slot its own consumer of that
+    // flow. Three processes — or three sockets — would be three taps and
+    // three copies of a stream that arrives once.
+    let last = machine
+        .sdp_paths
+        .lock()
+        .unwrap()
+        .last()
+        .cloned()
+        .expect("a viewer was launched");
+    assert_eq!(
+        last.len(),
+        3,
+        "three slots on one source must be three tiles in one window: {last:?}"
+    );
+
+    // Unpatching one leaves the others playing.
+    let cleared = post(
+        &machine.page,
+        "/api/slots/clear",
+        &serde_json::json!({ "slot": "Preview" }).to_string(),
+    )
+    .expect("clearing answers");
+    assert!(cleared["error"].is_null(), "{cleared}");
+    assert_eq!(machine.slot("Preview")["source"], "empty");
+    wait_until(Duration::from_secs(10), || {
+        (machine.slot("Program")["phase"] == "live"
+            && machine.slot("Confidence")["phase"] == "live")
+            .then_some(())
+    })
+    .expect("emptying one slot stopped the two still routed from the same source");
+
+    // And re-patching it works — the same source, back into the slot it
+    // just left.
+    let again = post(
+        &machine.page,
+        "/api/slots/show",
+        &serde_json::json!({ "slot": "Preview", "sdp": SDP }).to_string(),
+    )
+    .expect("the manual door answers");
+    assert!(again["error"].is_null(), "{again}");
+    wait_until(Duration::from_secs(10), || live(&machine).then_some(()))
+        .expect("re-patching a source into a slot it had left must work");
+}
+
 /// Slots are configured, not conjured: nothing opens a window for a
 /// destination this machine does not advertise, whichever door it comes
 /// through.
