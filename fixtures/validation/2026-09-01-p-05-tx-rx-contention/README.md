@@ -104,8 +104,11 @@ Loss at three streams moves in blocks of minutes that swamp single runs:
 the first six runs of the day sat at 0.13–4.05%, the middle block at
 0.03–0.33%, and one late block reached 8.7–10.0% before recovering to
 0.069% in the next run. No thermal warning was ever recorded (`pmset -g
-therm`), no LunaLux process was orphaned, and the converter's offered rate
-never moved. This is the owner's working desktop, not a quiet bench —
+therm`), and the converter's offered rate never moved. The one
+long-lived LunaLux process on the machine — a `lunalux-bench` up for
+2h21m — was checked and cleared: idle at 0.1% CPU, no channels, and
+holding no UDP or BPF descriptor (`lsof`), so not P-01's orphaned-load-
+generator problem returning. This is the owner's working desktop, not a quiet bench —
 WindowServer alone was at 25% with Safari, VS Code and three viewer
 windows live — and that is the most likely source.
 
