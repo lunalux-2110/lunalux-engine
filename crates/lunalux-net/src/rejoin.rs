@@ -49,10 +49,13 @@
 //! The check itself is one `if_nametoindex` per watched interface: no
 //! allocation, no `getifaddrs` walk. Comparing the *index* rather than
 //! mere presence is deliberate — a replugged adapter comes back as a new
-//! interface with a new kernel index, so this notices even in the case
-//! where the name reappears between two checks. The full enumeration is
-//! done once, at the moment something has actually changed, to find out
-//! what address the interface came back with; that is not steady state.
+//! `ifnet` with a new kernel index, so a name that reappears between two
+//! checks is still noticed as long as the kernel does not hand out the
+//! same index again. On Darwin that gap is covered from the other side
+//! anyway: the tap's `ENXIO` reports the detach the moment it happens,
+//! whatever the index does afterwards. The full enumeration is done once,
+//! at the moment something has actually changed, to find out what address
+//! the interface came back with; that is not steady state.
 
 use std::io;
 use std::net::{Ipv4Addr, UdpSocket};
