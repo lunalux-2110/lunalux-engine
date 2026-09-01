@@ -373,4 +373,150 @@ mod tests {
         assert!(PAGE.contains("function updateDeviceNotes()"));
         assert!(PAGE.contains("device_configured"));
     }
+
+    /// R-31: a hidden tab must stop polling, not merely slow down — the
+    /// owner's four forgotten tabs were still forking `ps` and repainting
+    /// while behind another window. `document.visibilityState` is the only
+    /// signal a page has for "nobody could be looking at this", and it has
+    /// to gate every one of the recurring polls, not just one of them.
+    #[test]
+    fn a_hidden_tab_stops_every_poll_and_a_visible_one_restarts_them_at_once() {
+        assert!(
+            PAGE.contains("document.visibilityState"),
+            "nothing on the page reads whether the tab is hidden"
+        );
+        assert!(
+            PAGE.contains("addEventListener('visibilitychange'"),
+            "nothing reacts when the tab is hidden or shown"
+        );
+        assert!(
+            PAGE.contains("function stopPolling()") && PAGE.contains("function startPolling("),
+            "hiding and showing the tab has nothing to stop or restart"
+        );
+        // Every poll started at the bottom of the file goes through the
+        // shared registry — a `setInterval` started on its own would keep
+        // running while the tab is hidden.
+        assert!(
+            !PAGE.contains("setInterval("),
+            "a poll still uses its own setInterval, so hiding the tab cannot stop it"
+        );
+        for refresh in [
+            "heartbeat",
+            "refreshStatus",
+            "refreshRun",
+            "refreshWatch",
+            "refreshSlots",
+            "refreshDemo",
+            "refreshConnections",
+            "refreshInterfaceList",
+            "refreshPs",
+        ] {
+            assert!(
+                PAGE.contains(&format!("poll({refresh}")),
+                "{refresh} is not registered with the pausable poller"
+            );
+        }
+    }
+
+    /// The heartbeat drives the "Bench is gone" overlay
+    /// (`HEARTBEAT_MISSES_BEFORE_DEAD`), so a tab that paused while hidden
+    /// must not count the paused stretch as missed beats and flash that
+    /// overlay the moment it is looked at again.
+    #[test]
+    fn waking_from_hidden_resets_the_heartbeat_before_judging_it_again() {
+        let start = PAGE
+            .find("addEventListener('visibilitychange'")
+            .expect("the visibility handler exists");
+        let end = start
+            + PAGE[start..]
+                .find("});")
+                .expect("the visibility handler has a body");
+        let handler = &PAGE[start..end];
+        assert!(
+            handler.contains("heartbeatMisses = 0"),
+            "waking from hidden does not reset the miss counter: {handler}"
+        );
+        assert!(
+            handler.contains("startPolling(true)"),
+            "waking from hidden does not do an immediate refresh: {handler}"
+        );
+    }
+
+    /// R-31: "only touch the DOM when something changed." Every poller that
+    /// redraws a panel with an `innerHTML` teardown compares the payload it
+    /// just fetched against the last one it rendered first, so an idle tick
+    /// with nothing new never reaches that teardown.
+    #[test]
+    fn a_refresh_skips_its_own_render_when_the_payload_has_not_changed() {
+        assert!(PAGE.contains("function changed(key, data, omit)"));
+        for pair in [
+            ("refreshStatus", "renderStatus"),
+            ("refreshRun", "renderRun"),
+            ("refreshWatch", "renderWatchSection"),
+            ("refreshSlots", "renderSlots"),
+            ("refreshDemo", "renderDemo"),
+            ("refreshConnections", "renderConnections"),
+            ("refreshPs", "renderPs"),
+        ] {
+            let (refresh, render) = pair;
+            let start = PAGE
+                .find(&format!("async function {refresh}("))
+                .unwrap_or_else(|| panic!("{refresh} does not exist"));
+            let end = start
+                + PAGE[start..]
+                    .find("\n}")
+                    .unwrap_or_else(|| panic!("{refresh} has no closing brace"));
+            let body = &PAGE[start..end];
+            assert!(
+                body.contains("changed(") && body.contains(render),
+                "{refresh} redraws {render} without checking whether the payload changed: {body}"
+            );
+        }
+    }
+
+    /// R-31: "a 1-second poll should have to justify itself." refreshRun
+    /// and refreshDemo only need that cadence while there is something
+    /// actually measuring or sending to watch in real time — idle, they
+    /// fall back like the rest of the page.
+    #[test]
+    fn the_two_one_second_polls_slow_down_once_theres_nothing_to_watch() {
+        for refresh in ["refreshRun", "refreshDemo"] {
+            assert!(
+                PAGE.contains(&format!("poll({refresh}, () =>")),
+                "{refresh} still polls at a flat cadence regardless of whether anything is running"
+            );
+        }
+    }
+
+    /// R-31: the operator who is actually looking at Run output or a Watch
+    /// session must not see it get slower because the idle-cost fix
+    /// touched the same code path.
+    #[test]
+    fn a_live_run_or_demo_still_polls_every_second() {
+        assert!(PAGE.contains("(RUN && !RUN.finished) ? 1000"));
+        assert!(PAGE.contains("(DEMO && !DEMO.finished) ? 1000"));
+    }
+
+    /// R-31, found by actually watching a live tab through Chrome's own
+    /// devtools rather than by reading the diff: `/api/status`'s
+    /// `checked_at` field is refreshed by the background status poller
+    /// every three seconds (`app.rs`'s `POLL_INTERVAL`) whether or not
+    /// anything it reports changed, and nothing on the page ever reads it.
+    /// Left in the comparison, it would make every status payload compare
+    /// different from the last and quietly defeat "only touch the DOM when
+    /// something changed" for the page's busiest panel — an idle tab would
+    /// still rebuild the channels grid once every three seconds, forever.
+    #[test]
+    fn the_status_diff_ignores_the_field_nothing_on_the_page_reads() {
+        assert!(
+            !PAGE.contains(".checked_at"),
+            "the page reads a .checked_at property now — the diff exclusion this test pins may \
+             no longer be safe, and should be reconsidered rather than just widened"
+        );
+        assert!(
+            PAGE.contains("changed('status', data, ['checked_at'])"),
+            "refreshStatus no longer excludes the field that changes on every poll regardless \
+             of what the operator would see differently"
+        );
+    }
 }

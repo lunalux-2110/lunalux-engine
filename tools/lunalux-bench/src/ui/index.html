@@ -877,10 +877,39 @@ async function postJSON(url, body) {
   if (answer && answer.error) toast(answer.error);
   return answer;
 }
+
+// R-31: "only touch the DOM when something changed." Every polled refresh
+// below compares the JSON it just fetched against the last one it
+// rendered and returns early on a match, so an idle payload never reaches
+// an `innerHTML` teardown — the repaint storm four forgotten tabs were
+// feeding a screen-share encoder. These payloads are small; stringify and
+// compare is the cheap version the brief asks for, not a real diff.
+//
+// `omit` names fields to leave out of the comparison — status's own
+// `checked_at` is the reason this exists: the status poller behind it
+// refreshes every 3 seconds whether or not anything it reports changed, so
+// that one field would otherwise make every status payload compare
+// different from the last and defeat this function's entire point for the
+// page's busiest panel. Nothing on the page ever reads `checked_at`
+// (`grep` confirms it), so leaving it out of the comparison costs nothing
+// real.
+const LAST_PAYLOAD = {};
+function changed(key, data, omit) {
+  const text = JSON.stringify(data, omit && ((k, v) => (omit.includes(k) ? undefined : v)));
+  if (LAST_PAYLOAD[key] === text) return false;
+  LAST_PAYLOAD[key] = text;
+  return true;
+}
+
 // How many misses in a row before the overlay shows — one dropped request
 // on an otherwise-fine connection must not flash it, but the server being
 // truly gone must not go unnoticed for more than a couple of polls either.
 const HEARTBEAT_MISSES_BEFORE_DEAD = 2;
+// R-31: 2s was chosen when the page was small and nothing else polled it
+// this often. 3s still catches a dead server within two misses (6s, worse
+// case) — plenty fast for a sentence a human reads — for a third fewer
+// requests from every tab, watched or not.
+const HEARTBEAT_INTERVAL_MS = 3000;
 let heartbeatMisses = 0;
 async function heartbeat() {
   try {
@@ -894,12 +923,69 @@ async function heartbeat() {
     heartbeatMisses += 1;
     if (heartbeatMisses >= HEARTBEAT_MISSES_BEFORE_DEAD) {
       $('dead-detail').textContent =
-        `Last reachable ${new Date().toLocaleTimeString()} — checking every 2 seconds; ` +
-        'this page will come back on its own once the app is running again.';
+        `Last reachable ${new Date().toLocaleTimeString()} — checking every ` +
+        `${HEARTBEAT_INTERVAL_MS / 1000} seconds; this page will come back on its own ` +
+        'once the app is running again.';
       $('dead-overlay').classList.remove('hidden');
     }
   }
 }
+
+// ------------------------------------------------------------ idle polling
+// R-31: a hidden tab — behind another window, minimised, on another Space
+// — must cost this machine and the network nothing. Every recurring poll
+// started at the bottom of this file is registered here with `poll()`
+// instead of its own `setInterval`, so `document.visibilityState` can stop
+// every one of them as a single unit the moment nobody could be looking at
+// this page, and bring them all back — with an immediate refresh, not a
+// stale wait for the next tick — the moment somebody is again.
+//
+// `interval` may be a function: refreshRun and refreshDemo use that to
+// poll fast (1s) only while there is something actually running to watch,
+// and slow down the rest of the time, per the brief's "a 1-second poll
+// should have to justify itself."
+let PAGE_HIDDEN = document.visibilityState === 'hidden';
+const POLLERS = [];
+function poll(fn, interval) {
+  POLLERS.push({
+    fn,
+    interval: typeof interval === 'function' ? interval : () => interval,
+    timer: null,
+  });
+}
+function runPoller(p) {
+  if (PAGE_HIDDEN) { p.timer = null; return; }
+  Promise.resolve(p.fn()).finally(() => {
+    p.timer = PAGE_HIDDEN ? null : setTimeout(() => runPoller(p), p.interval());
+  });
+}
+function startPolling(immediate) {
+  for (const p of POLLERS) {
+    if (p.timer) continue;
+    p.timer = immediate
+      ? setTimeout(() => runPoller(p), 0)
+      : setTimeout(() => runPoller(p), p.interval());
+  }
+}
+function stopPolling() {
+  for (const p of POLLERS) {
+    clearTimeout(p.timer);
+    p.timer = null;
+  }
+}
+document.addEventListener('visibilitychange', () => {
+  PAGE_HIDDEN = document.visibilityState === 'hidden';
+  if (PAGE_HIDDEN) {
+    stopPolling();
+    return;
+  }
+  // The tab was not able to hear a heartbeat while it could not poll at
+  // all — charging the paused stretch as misses would flash the "Bench is
+  // gone" overlay on every ordinary alt-tab back. Reset, beat once, then
+  // judge from there, same as the brief asks.
+  heartbeatMisses = 0;
+  startPolling(true);
+});
 function toast(text) {
   const el = $('toast');
   el.textContent = text;
@@ -1190,7 +1276,10 @@ function showConnectionsResult(answer) {
   }
 }
 
-async function refreshConnections() { renderConnections(await getJSON('/api/connections')); }
+async function refreshConnections() {
+  const data = await getJSON('/api/connections');
+  if (changed('connections', data)) renderConnections(data);
+}
 
 $('connections-patch').onclick = async () => {
   if (!PATCH_FROM || !PATCH_TO) return;
@@ -1374,7 +1463,10 @@ function fillSlotPicker() {
   $('slot-show').disabled = !names.length;
 }
 
-async function refreshSlots() { renderSlots(await getJSON('/api/slots')); }
+async function refreshSlots() {
+  const data = await getJSON('/api/slots');
+  if (changed('slots', data)) renderSlots(data);
+}
 
 // Watch used to live only as a button on a transmitting channel's card —
 // invisible otherwise, and gone entirely once nothing was sending (R-19).
@@ -1839,15 +1931,20 @@ function escapeHtml(text) {
     .replace(/"/g, '&quot;');
 }
 
-async function refreshStatus() { renderStatus(await getJSON('/api/status')); }
+async function refreshStatus() {
+  const data = await getJSON('/api/status');
+  if (changed('status', data, ['checked_at'])) renderStatus(data);
+}
 async function refreshRun() {
   const run = await getJSON('/api/run');
+  if (!changed('run', run)) return;
   const wasRunning = RUN && !RUN.finished;
   renderRun(run);
   if (wasRunning && run && run.finished) renderHistory();
 }
 async function refreshWatch() {
   const watch = await getJSON('/api/watch');
+  if (!changed('watch', watch)) return;
   WATCH = {};
   for (const channel of (watch && watch.channels) || []) WATCH[channel.channel] = channel;
   // A phase change or a fresh snapshot shows up in the Watch section,
@@ -2180,7 +2277,10 @@ function renderDemo(data) {
   renderLog($('demo-log'), DEMO.log);
 }
 
-async function refreshDemo() { renderDemo(await getJSON('/api/demo')); }
+async function refreshDemo() {
+  const data = await getJSON('/api/demo');
+  if (changed('demo', data)) renderDemo(data);
+}
 
 $('demo-start').onclick = async () => {
   const pattern = $('demo-pattern').value;
@@ -2309,7 +2409,10 @@ function renderSettings(data) {
 
 // P-03: everything LunaLux is running on this machine, as the machine's
 // own process table sees it — not this page's memory of what it opened.
-async function refreshPs() { renderPs(await getJSON('/api/ps')); }
+async function refreshPs() {
+  const data = await getJSON('/api/ps');
+  if (changed('ps', data)) renderPs(data);
+}
 
 function renderPs(data) {
   const indicator = $('ps-indicator');
@@ -2579,7 +2682,6 @@ $('settings-section').addEventListener('change', markSettingsDirty);
   // still has a working "is it dead?" indicator, and still recovers on its
   // own once the server answers again.
   await heartbeat();
-  setInterval(heartbeat, 2000);
 
   await refreshStatus();
   await refreshConnections();
@@ -2592,21 +2694,35 @@ $('settings-section').addEventListener('change', markSettingsDirty);
   await refreshSettings();
   await refreshPs();
   await renderHistory();
-  setInterval(refreshStatus, 3000);
-  setInterval(refreshRun, 1000);
-  setInterval(refreshWatch, 1500);
+
+  // R-31: every recurring poll goes through `poll()` rather than its own
+  // `setInterval`, so a hidden tab can stop all nine as one unit — see
+  // "idle polling" above. The one-shot loads just above (catalog, settings,
+  // streams, history) already happened once and are not repeated here.
+  poll(heartbeat, HEARTBEAT_INTERVAL_MS);
+  poll(refreshStatus, 3000);
+  // A 1-second poll has to justify itself (R-31): it earns that only while
+  // there is something actually measuring or sending to watch change in
+  // real time. Idle, the operator is not reading either of these, so both
+  // fall back to the same cadence as the rest of the page.
+  poll(refreshRun, () => (RUN && !RUN.finished) ? 1000 : 4000);
+  poll(refreshWatch, 1500);
   // Same cadence as the Watch list: a slot changes when a window opens or
   // closes, and both lists are looking at the same windows.
-  setInterval(refreshSlots, 1500);
-  setInterval(refreshDemo, 1000);
+  poll(refreshSlots, 1500);
+  poll(refreshDemo, () => (DEMO && !DEMO.finished) ? 1000 : 4000);
   // Slower than the status poll: routing changes when somebody changes
   // it, and every tick asks each node on the network a dozen questions.
   // An action refreshes it immediately anyway.
-  setInterval(refreshConnections, 5000);
+  poll(refreshConnections, 5000);
   // Slow, and a no-op unless the machine's NIC list actually changed.
-  setInterval(refreshInterfaceList, 5000);
+  poll(refreshInterfaceList, 5000);
   // P-03: "named on the page within one poll cycle" — a shell round trip,
-  // not worth running as often as the status line.
-  setInterval(refreshPs, 5000);
+  // not worth running as often as the status line. The server itself also
+  // caches this for a couple of seconds, so several tabs polling at once
+  // cost one `ps` between them, not one each.
+  poll(refreshPs, 5000);
+
+  if (!PAGE_HIDDEN) startPolling(false);
 })();
 </script>

@@ -29,6 +29,7 @@
 
 use std::collections::HashMap;
 use std::process::Command;
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use lunalux_net::Interface;
@@ -355,6 +356,11 @@ pub fn stop(pid: u32) -> Result<String, String> {
         }
     };
 
+    // The row this pid drew on the page is about to become stale — the
+    // next `/api/ps` read must not hand back a cached answer that still
+    // shows it running.
+    PS_CACHE.invalidate();
+
     match signal(target, libc::SIGTERM) {
         Ok(()) => {}
         Err(SignalError::NoSuchProcess) => {
@@ -468,10 +474,67 @@ fn is_zombie(pid: libc::pid_t) -> bool {
         .unwrap_or(false)
 }
 
+/// R-31: the single most expensive thing an idle Bench tab does — forking
+/// `ps` on a timer for a diagnostic panel nobody may be reading — costs
+/// once per [`PS_CACHE_TTL`] no matter how many tabs (or browser windows)
+/// are polling `/api/ps` inside that window, rather than once per poll per
+/// tab. A short-lived cache rather than gating the poll on which panel is
+/// on screen: the header's own process-count badge (`ps-indicator`) reads
+/// this same endpoint from every section, not just Settings, so the
+/// endpoint itself has to stay cheap rather than rarely called.
+const PS_CACHE_TTL: Duration = Duration::from_secs(2);
+
+/// A single cached answer, valid for `ttl` after it was computed. Generic
+/// over the refresh closure so the caching *policy* — one write, read
+/// until stale — can be tested on its own, without spawning a real `ps`
+/// or fighting the process-wide static every other test in this module
+/// also exercises.
+struct TtlCache {
+    entry: Mutex<Option<(Instant, Value)>>,
+    ttl: Duration,
+}
+
+impl TtlCache {
+    const fn new(ttl: Duration) -> Self {
+        Self {
+            entry: Mutex::new(None),
+            ttl,
+        }
+    }
+
+    /// Returns the cached value if it is still fresh; otherwise calls
+    /// `refresh`, caches what it returns, and hands that back instead.
+    fn get_or_refresh(&self, refresh: impl FnOnce() -> Value) -> Value {
+        let mut guard = self.entry.lock().unwrap();
+        if let Some((at, value)) = guard.as_ref() {
+            if at.elapsed() < self.ttl {
+                return value.clone();
+            }
+        }
+        let value = refresh();
+        *guard = Some((Instant::now(), value.clone()));
+        value
+    }
+
+    /// Forces the next [`Self::get_or_refresh`] to call through rather
+    /// than serve a stale answer — used after [`stop`] changes what `ps`
+    /// would report, so the operator who just pressed a button does not
+    /// read the process they stopped as still running.
+    fn invalidate(&self) {
+        *self.entry.lock().unwrap() = None;
+    }
+}
+
+static PS_CACHE: TtlCache = TtlCache::new(PS_CACHE_TTL);
+
 /// `/api/ps`'s whole answer: every LunaLux process on this machine, or an
 /// error sentence if `ps` itself could not be read — never a hard
 /// failure, since this panel is a diagnostic, not a control.
 pub fn page_json() -> Value {
+    PS_CACHE.get_or_refresh(page_json_uncached)
+}
+
+fn page_json_uncached() -> Value {
     let interfaces = lunalux_net::list_interfaces().unwrap_or_default();
     match snapshot(&interfaces) {
         Ok(processes) => json!({
@@ -502,6 +565,68 @@ fn process_json(p: &ProcessInfo) -> Value {
 mod tests {
     use super::*;
     use lunalux_net::InterfaceFlags;
+    use std::cell::Cell;
+
+    /// R-31: a second call inside the TTL must not run `refresh` again —
+    /// this is the whole point of caching `ps`'s output, and it is tested
+    /// against a `TtlCache` built fresh in the test rather than the real
+    /// process-wide [`PS_CACHE`], which every other test touching `stop`
+    /// or `page_json` also shares and would make this flaky under
+    /// `cargo test`'s default parallelism.
+    #[test]
+    fn a_second_call_within_the_ttl_does_not_refresh() {
+        let cache = TtlCache::new(Duration::from_secs(60));
+        let calls = Cell::new(0);
+        let refresh = || {
+            calls.set(calls.get() + 1);
+            json!({ "call": calls.get() })
+        };
+
+        let first = cache.get_or_refresh(refresh);
+        let second = cache.get_or_refresh(refresh);
+
+        assert_eq!(first, second);
+        assert_eq!(calls.get(), 1, "the second call forked ps again");
+    }
+
+    /// The other half: once the TTL has genuinely elapsed, the next call
+    /// must see fresh data rather than serve the cached answer forever.
+    #[test]
+    fn a_call_after_the_ttl_refreshes() {
+        let cache = TtlCache::new(Duration::from_millis(1));
+        let calls = Cell::new(0);
+        let refresh = || {
+            calls.set(calls.get() + 1);
+            json!({ "call": calls.get() })
+        };
+
+        let first = cache.get_or_refresh(refresh);
+        std::thread::sleep(Duration::from_millis(20));
+        let second = cache.get_or_refresh(refresh);
+
+        assert_ne!(first, second);
+        assert_eq!(calls.get(), 2);
+    }
+
+    /// `invalidate` is what keeps an operator who just pressed Stop from
+    /// reading the process they stopped as still running for up to
+    /// [`PS_CACHE_TTL`] afterwards.
+    #[test]
+    fn invalidate_forces_the_next_call_to_refresh_even_inside_the_ttl() {
+        let cache = TtlCache::new(Duration::from_secs(60));
+        let calls = Cell::new(0);
+        let refresh = || {
+            calls.set(calls.get() + 1);
+            json!({ "call": calls.get() })
+        };
+
+        let first = cache.get_or_refresh(refresh);
+        cache.invalidate();
+        let second = cache.get_or_refresh(refresh);
+
+        assert_ne!(first, second);
+        assert_eq!(calls.get(), 2);
+    }
 
     fn interface(name: &str, running: bool) -> Interface {
         Interface {
