@@ -178,6 +178,9 @@ pub(crate) struct BpfTap {
     /// What [`BpfTap::open`] was asked for, kept so the receive-path note
     /// can say which trade this run was measured under.
     config: TapConfig,
+    /// The flows this tap was filtered to, kept so it can be opened again
+    /// against the same interface when that interface comes back (V-03).
+    flows: Box<[FlowFilter]>,
 }
 
 impl BpfTap {
@@ -334,7 +337,29 @@ impl BpfTap {
             filled: 0,
             last_drop_count: 0,
             config: *config,
+            flows: flows.to_vec().into_boxed_slice(),
         })
+    }
+
+    /// Open this tap again, on the same interface, with the same filter
+    /// and the same settings.
+    ///
+    /// What a returned interface needs on Darwin (V-03): unplugging an
+    /// adapter detaches every BPF descriptor bound to it, and `read` on a
+    /// detached descriptor returns `ENXIO` for good — replugging does not
+    /// re-attach it, because the interface that came back is a new
+    /// `ifnet`. Rejoining the group without this would restore the
+    /// membership and still deliver nothing.
+    ///
+    /// The old device, its kernel buffer and this tap's mirror of it are
+    /// released as the replacement is moved in. That is a heap
+    /// allocation, and it is deliberately not on the hot path: it happens
+    /// once per cable event, on a thread that has had nothing to receive
+    /// for at least a second.
+    pub fn reopen(&mut self) -> io::Result<()> {
+        let fresh = Self::open(&self.interface, &self.flows, &self.config)?;
+        *self = fresh;
+        Ok(())
     }
 
     /// The batching trade this tap is running under, for the record in a
