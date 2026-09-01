@@ -65,9 +65,9 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use lunalux_net::{
-    list_interfaces, spawn_rx_with, spawn_tx, BufferPool, FlowId, InterfaceSelector, NetError,
-    ReceivePath, ReceivePathPreference, RxConfig, RxSocket, RxSocketConfig, TxConfig, TxPacket,
-    TxSocket, TxSocketConfig,
+    list_interfaces, spawn_rx_fanout, spawn_rx_with, spawn_tx, BufferPool, FlowId,
+    InterfaceSelector, NetError, ReceivePath, ReceivePathPreference, RxConfig, RxSocket,
+    RxSocketConfig, TxConfig, TxPacket, TxSocket, TxSocketConfig,
 };
 use lunalux_timebase::{MediaTime, SystemTimeBase, TimeBase};
 
@@ -345,6 +345,26 @@ fn steady_state_bpf_receive_allocates_nothing() {
     }
 }
 
+/// The same proof for fan-out (V-05): one arriving flow copied to three
+/// consumers, on both backends, with the allocator untouched.
+///
+/// The copy an extra consumer needs comes out of the same buffer pool as
+/// the original — a `PoolBuf` has one owner, so a second reader needs a
+/// second buffer — and this is what says the pool is really where it comes
+/// from. A `Vec` grown per extra consumer, or a queue that reallocated as
+/// it fanned out, would show up here at three times the packet rate of the
+/// flow.
+#[test]
+fn steady_state_fanout_allocates_nothing() {
+    measure_fanout(ReceivePathPreference::Socket, 3).expect("the socket path is always available");
+    if measure_fanout(ReceivePathPreference::Bpf, 3).is_none() {
+        eprintln!(
+            "SKIP: this host cannot open a BPF device, so only the socket path's \
+             fan-out was measured."
+        );
+    }
+}
+
 /// The same proof for the transmit path: a caller taking a pool buffer,
 /// filling it, queueing a [`TxPacket`] and the TX thread pacing and
 /// sending it, all with the allocator untouched.
@@ -584,6 +604,90 @@ fn measure(preference: ReceivePathPreference) -> Option<()> {
         measured.on_path, 0,
         "{measured} across {MEASURED} received packets on {rx_path:?} — something \
          on the RX path is allocating"
+    );
+    Some(())
+}
+
+/// [`measure`] for a flow with `consumers` readers rather than one.
+///
+/// Every consumer is drained on each round, so the run stays in a steady
+/// state and the pool is back where it started at the end — which is the
+/// other half of the claim: fan-out neither allocates nor leaks a buffer.
+fn measure_fanout(preference: ReceivePathPreference, consumers: usize) -> Option<()> {
+    let _serialized = measurement_guard();
+
+    const WARMUP: usize = 16;
+    const MEASURED: usize = 200;
+    const LEN: usize = 1200;
+
+    let pool = BufferPool::new(64, 1500).unwrap();
+    let timebase: Arc<dyn TimeBase> = Arc::new(SystemTimeBase::new());
+    let socket = RxSocket::bind(
+        &RxSocketConfig::unicast(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0))
+            .with_interface(InterfaceSelector::Name(loopback_interface_name())),
+    )
+    .expect("bind");
+    let target = socket.local_addr();
+    let (thread, mut flows) = match spawn_rx_fanout(
+        vec![socket],
+        &[consumers],
+        pool.clone(),
+        timebase,
+        &RxConfig::new(64).with_path(preference),
+    ) {
+        Ok(started) => started,
+        Err(NetError::BpfUnavailable { .. }) => return None,
+        Err(other) => panic!("spawn rx: {other}"),
+    };
+    assert_eq!(
+        thread.receive_path() == ReceivePath::Bpf,
+        preference == ReceivePathPreference::Bpf,
+        "this run measured a different backend than it asked for"
+    );
+    let readers = flows.pop().expect("one flow");
+    assert_eq!(readers.len(), consumers);
+
+    let sender = UdpSocket::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)).expect("bind sender");
+    let payload = vec![0x5au8; LEN];
+
+    let round = |sender: &UdpSocket| {
+        sender.send_to(&payload, target).expect("send");
+        for reader in &readers {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                if reader.try_recv().is_some() {
+                    break;
+                }
+                assert!(Instant::now() < deadline, "a consumer never got its copy");
+                std::hint::spin_loop();
+            }
+        }
+    };
+
+    for _ in 0..WARMUP {
+        round(&sender);
+    }
+
+    arm();
+    for index in 0..MEASURED {
+        PROGRESS.store(index as u64, Ordering::Relaxed);
+        round(&sender);
+    }
+    let measured = disarm();
+
+    let rx_path = thread.receive_path();
+    let snapshot = thread.shutdown();
+    assert_eq!(
+        snapshot.received(),
+        ((WARMUP + MEASURED) * consumers) as u64,
+        "every consumer should have received every datagram: {snapshot:?}"
+    );
+    assert_eq!(snapshot.drops(), 0, "{snapshot:?}");
+    assert_eq!(pool.in_use(), 0, "every buffer went back to the pool");
+    assert_eq!(
+        measured.on_path, 0,
+        "{measured} across {MEASURED} datagrams fanned out to {consumers} consumers on \
+         {rx_path:?} — the fan-out copy is allocating"
     );
     Some(())
 }
