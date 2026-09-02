@@ -246,8 +246,8 @@ struct Cli {
     /// default location under this machine's results folder, or
     /// `--log <path>` for a file of your choosing. Off unless asked for,
     /// and costs the render and receive paths nothing when off.
-    #[arg(long, value_name = "PATH", num_args = 0..=1, default_missing_value = "")]
-    log: Option<PathBuf>,
+    #[arg(long, value_name = "PATH", num_args = 0..=1)]
+    log: Option<Option<PathBuf>>,
 }
 
 /// How long to let the viewer run before a `--snapshot` fires. Long enough
@@ -286,7 +286,7 @@ fn main() -> ExitCode {
 /// each stream turned out to be. Reconstructing those afterwards is what
 /// R-28 and P-05 had to do, and what L-01 exists to stop.
 fn start_log(
-    dest: &Path,
+    dest: Option<&Path>,
     settings: &lunalux_config::Loaded,
     cli: &Cli,
     specs: &[source::SourceSpec],
@@ -294,7 +294,7 @@ fn start_log(
     let results = settings.config.results_dir(None);
     let mut options =
         lunalux_log::LogOptions::new(lunalux_log::log_dir(&results), "viewer", lunalux_log::BUILD)
-            .at(lunalux_log::flag_path(dest))
+            .at(dest.map(Path::to_path_buf))
             .setting("results", results.display().to_string())
             .setting("settings_file", settings.path.display().to_string())
             .maybe_setting("interface", settings.config.interface(cli.iface.as_deref()))
@@ -344,7 +344,7 @@ fn run(cli: Cli) -> Result<(), String> {
     // Opened before the sources start, so the header describes the run
     // from its first moment and every stream joining is inside the file.
     if let Some(dest) = &cli.log {
-        start_log(dest, &settings, &cli, &specs);
+        start_log(dest.as_deref(), &settings, &cli, &specs);
     }
     let sources = source::start(&specs)?;
     for stream in sources.streams() {

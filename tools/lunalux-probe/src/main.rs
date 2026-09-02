@@ -136,8 +136,8 @@ enum Command {
         /// the default location under this machine's results folder, or
         /// `--log <path>` for a file of your choosing. Off unless asked
         /// for, and costs the receive path nothing when off.
-        #[arg(long, value_name = "PATH", num_args = 0..=1, default_missing_value = "")]
-        log: Option<PathBuf>,
+        #[arg(long, value_name = "PATH", num_args = 0..=1)]
+        log: Option<Option<PathBuf>>,
     },
 }
 
@@ -236,7 +236,7 @@ fn run(command: Command, config_path: Option<&Path>) -> Result<ExitCode, String>
             // below whichever way the run ends, so the file an operator
             // carries away is a complete account and not a truncated one.
             if let Some(dest) = &log {
-                start_log(dest, &settings, &sdp, iface.as_deref());
+                start_log(dest.as_deref(), &settings, &sdp, iface.as_deref());
             }
             let healthy = cmd_live::run(
                 cmd_live::LiveOptions {
@@ -276,7 +276,7 @@ fn run(command: Command, config_path: Option<&Path>) -> Result<ExitCode, String>
 /// flags that were typed. Reconstructing those after the fact is precisely
 /// what R-28 and P-05 had to do.
 fn start_log(
-    dest: &Path,
+    dest: Option<&Path>,
     settings: &lunalux_config::Loaded,
     sdp: &Option<cmd_live::SdpInput>,
     iface: Option<&str>,
@@ -284,7 +284,7 @@ fn start_log(
     let results = settings.config.results_dir(None);
     let options =
         lunalux_log::LogOptions::new(lunalux_log::log_dir(&results), "probe", lunalux_log::BUILD)
-            .at(lunalux_log::flag_path(dest))
+            .at(dest.map(Path::to_path_buf))
             .setting("results", results.display().to_string())
             .setting("settings_file", settings.path.display().to_string())
             .maybe_setting("interface", settings.config.interface(iface))

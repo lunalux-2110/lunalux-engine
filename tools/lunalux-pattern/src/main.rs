@@ -121,8 +121,8 @@ struct SendOpts {
     /// default location under this machine's results folder, or
     /// `--log <path>` for a file of your choosing. Off unless asked for,
     /// and costs the transmit path nothing when off.
-    #[arg(long, value_name = "PATH", num_args = 0..=1, default_missing_value = "")]
-    log: Option<PathBuf>,
+    #[arg(long, value_name = "PATH", num_args = 0..=1)]
+    log: Option<Option<PathBuf>>,
     /// Emit stats lines as JSON (one object per line) instead of text.
     #[arg(long)]
     json: bool,
@@ -319,7 +319,7 @@ fn run_send(
                 "pattern",
                 lunalux_log::BUILD,
             )
-            .at(lunalux_log::flag_path(dest))
+            .at(dest.clone())
             .setting("results", results.display().to_string())
             .setting("settings_file", settings_path.display().to_string())
             .maybe_setting("interface", interface.clone())
