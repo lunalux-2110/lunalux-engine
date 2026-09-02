@@ -372,6 +372,42 @@ mod tests {
         assert!(PAGE.contains("`Patch ${PATCH_FROM.name} to ${destination.name}`"));
     }
 
+    /// The `.hidden` utility must be declared after every class rule that
+    /// sets its own `display`, because they share its specificity and the
+    /// later declaration wins. Declared earlier it loses silently: the
+    /// element keeps its `display: flex` and stays on screen while every
+    /// bit of markup and JS believes it is hidden.
+    ///
+    /// This has bitten four times — `.run-indicator` and `.dead-overlay`
+    /// carry one-off `.x.hidden` patches from earlier rounds, R-34's
+    /// "Patching from:" chip shipped permanently visible and empty, and
+    /// `.mode` would have shown an empty pill the first time the badge had
+    /// no text. Ordering fixes all of them at once, including rules nobody
+    /// has written yet, so it is worth a test rather than a comment.
+    #[test]
+    fn the_hidden_rule_is_declared_last() {
+        let css = PAGE.split("</style>").next().expect("a stylesheet");
+        let hidden = css
+            .find("\n  .hidden { display: none; }")
+            .expect("the generic .hidden utility rule");
+        for (offset, _) in css.match_indices("display:") {
+            if offset <= hidden {
+                continue;
+            }
+            // Find the selector this declaration belongs to.
+            let selector_start = css[..offset].rfind('}').map_or(0, |i| i + 1);
+            let selector = css[selector_start..offset].trim();
+            assert!(
+                !selector.starts_with('.') || selector.contains(".hidden"),
+                "`{}` sets a display after `.hidden` is declared, so it wins on \
+                 equal specificity and `.hidden` will not hide it — move `.hidden` \
+                 back to the end of the stylesheet, or give this one its own \
+                 `.x.hidden` rule",
+                selector.lines().next().unwrap_or(selector)
+            );
+        }
+    }
+
     /// R-34: "select a source, then every destination is one click" — the
     /// owner's own description of how a broadcast routing panel works. Each
     /// destination row gets its own Patch action, disabled with the same

@@ -158,7 +158,6 @@
   .problem { margin-top: 10px; padding: 8px 12px; border-radius: 8px;
              border-left: 3px solid var(--warn); color: var(--dim); font-size: 13px; }
   .problem.blocking { border-left-color: var(--bad); color: var(--ink); }
-  .hidden { display: none; }
   .toast { position: fixed; bottom: 20px; left: 50%; transform: translateX(-50%);
            background: var(--panel); border: 1px solid var(--edge); border-radius: 10px;
            padding: 10px 16px; opacity: 0; transition: opacity .25s; pointer-events: none; }
@@ -263,6 +262,19 @@
   .dead-box h1 { font-size: 22px; margin: 0 0 10px; color: var(--bad); }
   .dead-box p { margin: 4px 0; color: #c8ced9; max-width: 440px; }
   .dead-detail { font-size: 12px; color: #8b93a3; }
+
+  /* Utility classes last, deliberately. `.hidden` and a class like `.chip`
+     or `.mode` have the same specificity, so whichever is declared later
+     wins — and every one of those rules sets its own `display`. Declared
+     earlier, `.hidden` silently loses and the element stays on screen:
+     that is why `.run-indicator.hidden` and `.dead-overlay.hidden` exist
+     as one-off patches above, and it is what left an empty "Patching
+     from:" chip permanently visible (R-34) and would have shown an empty
+     mode pill. Last means it wins over all of them, including ones nobody
+     has written yet. `the_hidden_rule_is_declared_last` in `ui.rs` holds
+     this in place.
+     Anything that must beat `.hidden` needs its own `.x.hidden` rule. */
+  .hidden { display: none; }
 </style>
 
 <header>
