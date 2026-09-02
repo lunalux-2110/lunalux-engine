@@ -38,7 +38,9 @@ engine library crates in `crates/`, CLI tools in `tools/`.
   taking longer than you said it would; never promise a duration for a
   cold build. While iterating, test only the crate you changed
   (`cargo test -p <crate>`) and save the workspace suite for the final
-  gate. **Never run two `cargo test` invocations at once** — the
+  gate — **the full suite runs exactly once per brief**, at the end, in
+  the background while you write your SESSION-NOTES; a small fix after a
+  green gate re-runs the affected crate, not the world. **Never run two `cargo test` invocations at once** — the
   liveness-sensitive tests (`dies_with_parent`) fail under that load and
   the failures are false.
 - **No AI attribution in git**: never add `Co-Authored-By: Claude` trailers
