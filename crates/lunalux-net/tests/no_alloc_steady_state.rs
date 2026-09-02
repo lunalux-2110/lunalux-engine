@@ -56,6 +56,35 @@
 //! direction: acquiring a buffer, filling it, queueing it, pacing to a
 //! burst boundary and sending it must not allocate either. See
 //! [`steady_state_transmit_allocates_nothing`].
+//!
+//! ## Every measurement is made twice, with the run log off and on (L-01)
+//!
+//! L-01 added an opt-in run log, and its central claim is that a tool
+//! logging a run costs the media path nothing it did not already cost.
+//! That claim is about *these* threads, so it is checked here rather than
+//! asserted in a doc comment: each measurement below runs once with
+//! logging off and once with a real log open and a tick record put on its
+//! queue from inside the measured window — the same `Record` a tool
+//! writes once a second, from the same thread the rule covers.
+//!
+//! Both runs are held to zero. If a future change to `lunalux-log` made a
+//! producer allocate — a `String` on a record, a boxed queue element, a
+//! lock that heap-allocates on contention — it would show up here as a
+//! failure on the media path, which is exactly where it would hurt and
+//! exactly where it would otherwise be invisible.
+//!
+//! The log writer's *own* thread allocates freely and is supposed to —
+//! that is what it is for. It is named `lunalux-log`, which does carry
+//! this project's worker prefix, so it is excluded from the measured side
+//! by exact name; [`LOG_WRITER_THREAD`] explains why that is a correction
+//! to a proxy rather than an exemption, and
+//! [`the_counter_watches_worker_threads_and_not_the_harness`] holds the
+//! exclusion to that one name.
+//!
+//! Writing this test is how the misattribution was found: with the writer
+//! counted, all three measurements failed the moment logging was switched
+//! on, reporting allocations "on the RX path" that were the log writer
+//! formatting JSON on a thread of its own.
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
@@ -153,7 +182,7 @@ fn thread_is_a_crate_worker() -> bool {
     // SAFETY: `read_thread_name` succeeded, so `name[..len]` is
     // initialised, and `libc::c_char` and `u8` have the same layout.
     let bytes = unsafe { std::slice::from_raw_parts(name.as_ptr() as *const u8, len) };
-    bytes.starts_with(WORKER_THREAD_PREFIX)
+    bytes.starts_with(WORKER_THREAD_PREFIX) && bytes != LOG_WRITER_THREAD
 }
 
 /// Write the calling thread's name into `buf` as a NUL-terminated string,
@@ -191,6 +220,29 @@ fn read_thread_name(_buf: &mut [libc::c_char; 64]) -> bool {
 /// agree is
 /// [`the_counter_watches_worker_threads_and_not_the_harness`].
 const WORKER_THREAD_PREFIX: &[u8] = b"lunalux-";
+
+/// The one thread that carries the project's worker prefix and is **not**
+/// a media thread: `lunalux-log`'s writer (L-01).
+///
+/// This is not an exemption for the hot path, and it is worth being
+/// precise about why, because "the test stopped counting a thread" is
+/// exactly the shape a false pass takes.
+///
+/// The claim these measurements make is about the threads that touch
+/// packets. The log writer touches none: it exists so that formatting,
+/// buffering and disk I/O happen on the far side of a bounded queue,
+/// where allocating is not merely allowed but the point — L-01 puts the
+/// writer on its own thread for that reason. What it is *not* is
+/// `lunalux-net`'s, and the prefix above is a proxy for "a thread this
+/// crate spawned" that this one name happens to satisfy without being
+/// one.
+///
+/// The exclusion is by exact name, never by prefix, so it can only ever
+/// cover this single thread: a future `lunalux-log-something` would be
+/// counted, and so would every media thread.
+/// [`the_counter_watches_worker_threads_and_not_the_harness`] holds that
+/// to be true.
+const LOG_WRITER_THREAD: &[u8] = b"lunalux-log";
 
 /// Charge one allocation to whichever side of the line made it.
 fn note_allocation() {
@@ -327,9 +379,117 @@ fn measurement_guard() -> MutexGuard<'static, ()> {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
+/// Whether a measurement is being made with L-01's run log open.
+///
+/// Passed down rather than read from a global so each test says, in its
+/// own body, that it makes the measurement both ways — the two runs are
+/// the assertion, and a reader should not have to find a static to see
+/// that.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Logging {
+    Off,
+    On,
+}
+
+impl Logging {
+    /// Both ways round, in the order a failure is easiest to read: if the
+    /// first fails the path itself is broken, and if only the second
+    /// fails then logging is what broke it.
+    const BOTH: [Logging; 2] = [Logging::Off, Logging::On];
+}
+
+/// An open run log for the duration of a measurement, cleaned up however
+/// the measurement ends.
+///
+/// Writing to a real file rather than to nowhere on purpose: the point is
+/// that a producer's cost does not depend on what the writer is doing, and
+/// a writer with no disk to touch would be a weaker claim than the one
+/// being made.
+struct OpenLog {
+    dir: std::path::PathBuf,
+}
+
+impl OpenLog {
+    fn open(what: &str) -> OpenLog {
+        let dir = std::env::temp_dir().join(format!(
+            "lunalux-net-noalloc-log-{what}-{}-{:?}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        lunalux_log::start(lunalux_log::LogOptions::new(&dir, "probe", "no-alloc-test"))
+            .expect("open a run log");
+        assert!(lunalux_log::is_on());
+        OpenLog { dir }
+    }
+}
+
+impl Drop for OpenLog {
+    fn drop(&mut self) {
+        lunalux_log::stop();
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+/// One receive tick, exactly as `probe live` writes one: the real RX
+/// counters inside the session snapshot whose `rx` field they belong to.
+///
+/// Called from inside the armed window, on the measured thread, at the
+/// cadence a tool logs at. `is_on` is checked here and not inside
+/// `lunalux_log::log` because that is the call-site pattern the whole
+/// design rests on — behind a closed gate, nothing is built at all.
+fn log_a_receive_tick(index: usize, rx: &lunalux_net::RxStatsSnapshot) {
+    if !lunalux_log::is_on() {
+        return;
+    }
+    lunalux_log::log(lunalux_log::Record::ReceiverTick {
+        name: lunalux_log::Name::new("no-alloc measurement"),
+        elapsed_ms: index as u64,
+        stats: lunalux_stream::SessionStatsSnapshot {
+            rx: *rx,
+            ..Default::default()
+        },
+        drain: lunalux_stream::DrainSnapshot::default(),
+    });
+}
+
+/// One transmit tick, exactly as `lunalux-pattern` writes one.
+fn log_a_transmit_tick(
+    index: usize,
+    tx: &lunalux_net::TxStatsSnapshot,
+    pacer: &lunalux_net::TxPacerSnapshot,
+) {
+    if !lunalux_log::is_on() {
+        return;
+    }
+    lunalux_log::log(lunalux_log::Record::SenderTick {
+        name: lunalux_log::Name::new("no-alloc measurement"),
+        elapsed_ms: index as u64,
+        stats: lunalux_stream::SenderStatsSnapshot {
+            tx: *tx,
+            ..Default::default()
+        },
+        pacer: *pacer,
+    });
+}
+
+/// How often a tick is logged inside a measured window.
+///
+/// A real tool logs one a second and pushes ~259,000 packets past in the
+/// same time. These windows are 500 packets long, so one tick per 50 of
+/// them is thousands of times more logging per packet than anything real
+/// — deliberately, since the number being asserted is zero and a rate that
+/// flatters the claim would prove nothing.
+const TICK_EVERY: usize = 50;
+
 #[test]
 fn steady_state_receive_allocates_nothing() {
-    measure(ReceivePathPreference::Socket).expect("the socket path is always available");
+    for logging in Logging::BOTH {
+        measure(ReceivePathPreference::Socket, logging)
+            .unwrap_or_else(|| panic!("the socket path is always available ({logging:?})"));
+    }
 }
 
 /// The same proof for the BPF backend, which does the parsing, demux and
@@ -337,11 +497,14 @@ fn steady_state_receive_allocates_nothing() {
 /// allocated before the loop.
 #[test]
 fn steady_state_bpf_receive_allocates_nothing() {
-    if measure(ReceivePathPreference::Bpf).is_none() {
-        eprintln!(
-            "SKIP: this host cannot open a BPF device. On macOS run \
-             lunalux-meta/workflow/setup-macos-bpf-capture.sh once."
-        );
+    for logging in Logging::BOTH {
+        if measure(ReceivePathPreference::Bpf, logging).is_none() {
+            eprintln!(
+                "SKIP: this host cannot open a BPF device. On macOS run \
+                 lunalux-meta/workflow/setup-macos-bpf-capture.sh once."
+            );
+            return;
+        }
     }
 }
 
@@ -375,7 +538,14 @@ fn steady_state_fanout_allocates_nothing() {
 /// times a second on a real 1080p60 sender.
 #[test]
 fn steady_state_transmit_allocates_nothing() {
+    for logging in Logging::BOTH {
+        measure_transmit(logging);
+    }
+}
+
+fn measure_transmit(logging: Logging) {
     let _serialized = measurement_guard();
+    let _log = (logging == Logging::On).then(|| OpenLog::open("tx"));
 
     const WARMUP: usize = 16;
     const MEASURED: usize = 500;
@@ -435,11 +605,15 @@ fn steady_state_transmit_allocates_nothing() {
     while tx.stats_snapshot().accepted() < sent {
         std::hint::spin_loop();
     }
+    log_a_transmit_tick(0, &tx.stats_snapshot(), &tx.pacer_snapshot());
 
     arm();
     for index in 0..MEASURED {
         PROGRESS.store(index as u64, Ordering::Relaxed);
         send_one(&mut tx, &mut sent);
+        if index % TICK_EVERY == 0 {
+            log_a_transmit_tick(index, &tx.stats_snapshot(), &tx.pacer_snapshot());
+        }
     }
     while tx.stats_snapshot().accepted() < sent {
         std::hint::spin_loop();
@@ -458,8 +632,8 @@ fn steady_state_transmit_allocates_nothing() {
     assert_eq!(pool.in_use(), 0, "every buffer went back to the pool");
     assert_eq!(
         measured.on_path, 0,
-        "{measured} across {MEASURED} transmitted packets — something on the TX \
-         path is allocating"
+        "{measured} across {MEASURED} transmitted packets with logging {logging:?} \
+         — something on the TX path is allocating"
     );
 }
 
@@ -498,6 +672,30 @@ fn the_counter_watches_worker_threads_and_not_the_harness() {
         harness.off_path >= 1,
         "the allocation this test made on purpose was not counted at all, so \
          this check would pass with the counter switched off entirely: {harness}"
+    );
+
+    // L-01: the log writer is the one thread carrying the worker prefix
+    // that is not a media thread, and it is excluded by exact name. Both
+    // halves are checked, because the danger of an exclusion is that it
+    // quietly widens: the exact name must be off the path, and a name
+    // merely starting with it must not be.
+    let writer = allocate_on_a_thread_named("lunalux-log");
+    assert_eq!(
+        writer.on_path, 0,
+        "the log writer was charged to the media path; it is allowed to \
+         allocate, and counting it would make every run with logging on fail \
+         for the wrong reason: {writer}"
+    );
+    assert!(
+        writer.off_path >= 1,
+        "the log writer's allocation went uncounted entirely: {writer}"
+    );
+
+    let lookalike = allocate_on_a_thread_named("lunalux-logger");
+    assert!(
+        lookalike.on_path >= 1,
+        "the exclusion is matching a prefix rather than one exact name, so a \
+         future worker thread could hide behind it: {lookalike}"
     );
 }
 
@@ -540,8 +738,13 @@ fn allocate_on_a_thread_named(name: &str) -> Measured {
 /// Run the measurement over one backend. `None` means this host cannot
 /// provide it — never a silent fallback, which would prove the wrong
 /// path allocates nothing.
-fn measure(preference: ReceivePathPreference) -> Option<()> {
+fn measure(preference: ReceivePathPreference, logging: Logging) -> Option<()> {
     let _serialized = measurement_guard();
+    // Opened before the warm-up so the writer thread, the channel buffer
+    // and the file all exist before anything is counted: a one-time
+    // initialisation is not a per-tick cost, and the same argument the
+    // packet warm-up rests on applies to it.
+    let _log = (logging == Logging::On).then(|| OpenLog::open("rx"));
 
     const WARMUP: usize = 16;
     const MEASURED: usize = 500;
@@ -581,11 +784,18 @@ fn measure(preference: ReceivePathPreference) -> Option<()> {
         recv_one(&rx);
     }
 
+    // Warm the log too, for the same reason: the first record pays for
+    // the writer thread and its buffers.
+    log_a_receive_tick(0, &rx.stats_snapshot());
+
     arm();
     for index in 0..MEASURED {
         PROGRESS.store(index as u64, Ordering::Relaxed);
         sender.send_to(&payload, target).expect("send");
         recv_one(&rx);
+        if index % TICK_EVERY == 0 {
+            log_a_receive_tick(index, &rx.stats_snapshot());
+        }
     }
     let measured = disarm();
 
@@ -602,8 +812,8 @@ fn measure(preference: ReceivePathPreference) -> Option<()> {
     assert_eq!(pool.in_use(), 0, "every buffer went back to the pool");
     assert_eq!(
         measured.on_path, 0,
-        "{measured} across {MEASURED} received packets on {rx_path:?} — something \
-         on the RX path is allocating"
+        "{measured} across {MEASURED} received packets on {rx_path:?} with logging \
+         {logging:?} — something on the RX path is allocating"
     );
     Some(())
 }

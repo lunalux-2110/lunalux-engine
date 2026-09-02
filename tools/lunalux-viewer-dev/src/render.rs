@@ -269,10 +269,12 @@ fn render_thread(
     let mut state = match WindowState::new(window, gpu, surface, surface_config, views.len()) {
         Ok(state) => state,
         Err(error) => {
-            eprintln!("viewer-dev: {error}");
+            lunalux_log::say!("viewer-dev: {error}");
             return stopped(counters, &notify, views, (), sources);
         }
     };
+
+    let mut run_log = crate::runlog::RunLog::new(Instant::now());
 
     // The window thread has nothing to draw yet; ask before the first
     // pass rather than after it, so the first picture arrives with its
@@ -287,6 +289,9 @@ fn render_thread(
 
         state.pass(&sources, &mut views, snapshot.as_mut());
         publish(&display, &sources, &views);
+        // L-01: one line a second per stream, and the transitions between
+        // them. With `--log` off this is one relaxed atomic load per pass.
+        run_log.tick(sources.streams(), &views, Instant::now());
         notify(FromRender::WantOverlay);
 
         // Two things end a run without the user: a non-looping replay
@@ -589,8 +594,8 @@ impl WindowState {
         if snapshot.as_mut().is_some_and(|s| s.due(self.has_picture())) {
             let snapshot = snapshot.as_mut().expect("just checked");
             match self.render_snapshot(snapshot.path()) {
-                Ok(()) => eprintln!("viewer-dev: wrote {}", snapshot.path().display()),
-                Err(e) => eprintln!("viewer-dev: {e}"),
+                Ok(()) => lunalux_log::say!("viewer-dev: wrote {}", snapshot.path().display()),
+                Err(e) => lunalux_log::say!("viewer-dev: {e}"),
             }
             snapshot.mark_taken();
         }
@@ -633,7 +638,9 @@ impl WindowState {
                 self.no_drawable = true;
             }
             Acquired::Validation => {
-                eprintln!("viewer-dev: the surface raised a validation error; skipping a redraw");
+                lunalux_log::say!(
+                    "viewer-dev: the surface raised a validation error; skipping a redraw"
+                );
             }
         };
 
@@ -787,7 +794,7 @@ impl WindowState {
                 let changed = (unpacker.width(), unpacker.height()) != (frame.width, frame.height);
                 if changed {
                     if let Err(e) = unpacker.resize(&gpu.device, frame.width, frame.height) {
-                        eprintln!(
+                        lunalux_log::say!(
                             "viewer-dev: {}: cannot display {}x{}: {e}",
                             stream.label(),
                             frame.width,
@@ -804,7 +811,7 @@ impl WindowState {
                     true
                 }
                 Err(e) => {
-                    eprintln!(
+                    lunalux_log::say!(
                         "viewer-dev: {}: cannot display {}x{}: {e}",
                         stream.label(),
                         frame.width,
@@ -828,7 +835,7 @@ impl WindowState {
         // Frame damage is a display fact, not an error: holes carry the
         // previous frame's pixels and frame-model.md says to show them.
         if let Err(e) = unpacker.upload(&gpu.queue, &frame.data) {
-            eprintln!("viewer-dev: {}: dropping a frame: {e}", stream.label());
+            lunalux_log::say!("viewer-dev: {}: dropping a frame: {e}", stream.label());
             return;
         }
         let uploaded = Instant::now();

@@ -1,0 +1,24 @@
+[package]
+name = "lunalux-log"
+description = "One run's diagnostics as one JSON Lines file you can hand to someone else."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[dependencies]
+# The snapshot structs whose *fields* this crate serialises. L-01's rule is
+# that the log writer records the struct, not the line a tool rendered from
+# it, so the crate that writes the file has to know those types. Both are
+# `Copy` plain-data snapshots, which is also what lets a producer put one on
+# the queue without allocating.
+lunalux-net.workspace = true
+lunalux-stream.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+# The no-allocation proof for the producer side (tests/no_alloc_logging.rs)
+# builds a real receiver session's snapshot to log; same crates as above.
+lunalux-net.workspace = true
+lunalux-stream.workspace = true

@@ -117,9 +117,14 @@ fn main() -> ExitCode {
     // Both this binary and the .app bring NMOS up the same way, through
     // one function, because they did not once and the .app shipped without
     // any of it (R-23).
+    // L-01: before NMOS, so the node coming up (or not) is inside the
+    // file rather than a moment before it starts.
+    if let Some(note) = lunalux_bench::startup::open_run_log(&config, &path) {
+        eprintln!("lunalux-bench: {note}");
+    }
     let nmos = lunalux_bench::startup::bring_up_nmos(&app, &config);
     for note in &nmos.notes {
-        eprintln!("lunalux-bench: {note}");
+        lunalux_log::say!("lunalux-bench: {note}");
     }
     let advertisement = nmos.advertisement.clone();
 

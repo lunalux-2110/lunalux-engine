@@ -42,3 +42,7 @@ egui.workspace = true
 egui-wgpu.workspace = true
 egui-winit.workspace = true
 pollster.workspace = true
+# L-01: `--log` writes a viewer run's overlay counters, session counters
+# and transitions to one JSON Lines file. An existing workspace crate, off
+# unless the flag asks for it.
+lunalux-log.workspace = true

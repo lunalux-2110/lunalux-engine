@@ -241,6 +241,13 @@ struct Cli {
     /// figure wants a larger number here.
     #[arg(long, value_name = "SECONDS")]
     snapshot_after: Option<f64>,
+
+    /// Write this run's diagnostics to a JSON Lines file: `--log` for the
+    /// default location under this machine's results folder, or
+    /// `--log <path>` for a file of your choosing. Off unless asked for,
+    /// and costs the render and receive paths nothing when off.
+    #[arg(long, value_name = "PATH", num_args = 0..=1, default_missing_value = "")]
+    log: Option<PathBuf>,
 }
 
 /// How long to let the viewer run before a `--snapshot` fires. Long enough
@@ -253,13 +260,50 @@ fn main() -> ExitCode {
     if let Some(parent_pid) = cli.watch_parent {
         lunalux_viewer_dev::parent_watch::watch(parent_pid);
     }
-    match run(cli) {
+    let outcome = run(cli);
+    // Closed here rather than left to the process exiting, so the file an
+    // operator carries away is complete — including a startup error, which
+    // is exactly the run someone will want to send somebody else.
+    if let Err(message) = &outcome {
+        if lunalux_log::is_on() {
+            lunalux_log::event("failed").message(message.clone()).emit();
+        }
+    }
+    lunalux_log::stop();
+    match outcome {
         Ok(()) => ExitCode::SUCCESS,
         Err(message) => {
             eprintln!("viewer-dev: {message}");
             ExitCode::FAILURE
         }
     }
+}
+
+/// Opens this run's log, with everything the viewer has already resolved
+/// written into the header.
+///
+/// The answers, not the flags: which interface was really chosen, and what
+/// each stream turned out to be. Reconstructing those afterwards is what
+/// R-28 and P-05 had to do, and what L-01 exists to stop.
+fn start_log(
+    dest: &Path,
+    settings: &lunalux_config::Loaded,
+    cli: &Cli,
+    specs: &[source::SourceSpec],
+) {
+    let results = settings.config.results_dir(None);
+    let mut options =
+        lunalux_log::LogOptions::new(lunalux_log::log_dir(&results), "viewer", lunalux_log::BUILD)
+            .at(lunalux_log::flag_path(dest))
+            .setting("results", results.display().to_string())
+            .setting("settings_file", settings.path.display().to_string())
+            .maybe_setting("interface", settings.config.interface(cli.iface.as_deref()))
+            .maybe_setting("identity", cli.identity.clone())
+            .setting("streams", specs.len().to_string());
+    for (index, spec) in specs.iter().enumerate() {
+        options = options.setting(format!("stream_{index}"), spec.describe());
+    }
+    lunalux_log::start_or_say(options);
 }
 
 fn run(cli: Cli) -> Result<(), String> {
@@ -285,7 +329,7 @@ fn run(cli: Cli) -> Result<(), String> {
     // not leave a settings file behind. LunaLux Bench creates it.
     let settings = Config::open(cli.config.as_deref()).map_err(|e| e.to_string())?;
     for warning in &settings.warnings {
-        eprintln!("viewer-dev: {} — {warning}", settings.path.display());
+        lunalux_log::say!("viewer-dev: {} — {warning}", settings.path.display());
     }
     let library = settings.config.stream_library(None);
     if cli.list_streams {
@@ -297,9 +341,14 @@ fn run(cli: Cli) -> Result<(), String> {
     // with no terminal to read an error, or ask a question, from (R-02).
     let bundle_launch = std::env::args().count() <= 1;
     let specs = resolve(&cli, &settings.config, &library, bundle_launch)?;
+    // Opened before the sources start, so the header describes the run
+    // from its first moment and every stream joining is inside the file.
+    if let Some(dest) = &cli.log {
+        start_log(dest, &settings, &cli, &specs);
+    }
     let sources = source::start(&specs)?;
     for stream in sources.streams() {
-        eprintln!("viewer-dev: {}", stream.description());
+        lunalux_log::say!("viewer-dev: {}", stream.description());
     }
 
     let duration = cli
@@ -349,7 +398,7 @@ fn run(cli: Cli) -> Result<(), String> {
         // reads "0 drops" whether the packets died in our BPF buffer or never
         // arrived at all — which is exactly the distinction P-05 needed, and
         // could not make from the six runs recorded before this line changed.
-        eprintln!(
+        lunalux_log::say!(
             "viewer-dev: {prefix}{} frames ok, {} damaged, {} dropped ({} consumer, {} no buffer, \
              {} partial start); {} packets placed, {} lost in {} events; rx {} packets, {} drops, \
              {} kernel-tap drops, {} resyncs",
@@ -369,7 +418,7 @@ fn run(cli: Cli) -> Result<(), String> {
         );
         // And the clock account (ADR 0010): what the sender's rate turned out
         // to be, and what this display had to do about it.
-        eprintln!(
+        lunalux_log::say!(
             "viewer-dev: {prefix}sender {} ({} state, {} baseline frames, {} estimator resets); \
              display {} shown / {} repeated / {} skipped / {} resyncs; \
              latency p50 {} p99 {} max {} over {} frames",
@@ -388,7 +437,7 @@ fn run(cli: Cli) -> Result<(), String> {
         );
         // And what the display path itself cost, which is the other half
         // of a multi-stream viewer's bill (research 06 item 3).
-        eprintln!(
+        lunalux_log::say!(
             "viewer-dev: {prefix}upload {} over {} frames",
             upload_line(stream.upload),
             stream.upload.frames,
@@ -397,11 +446,11 @@ fn run(cli: Cli) -> Result<(), String> {
     // Not per stream: this is what the *window* did, and it is the one
     // number a person feels directly (P-02).
     if let Some(latency) = report.input_latency {
-        eprintln!(
+        lunalux_log::say!(
             "viewer-dev: input latency once running — {}",
             latency.settled
         );
-        eprintln!(
+        lunalux_log::say!(
             "viewer-dev: input latency including startup — {}",
             latency.whole_run
         );
@@ -592,7 +641,7 @@ fn resolve_from_device(settings: &Config, bundle_launch: bool) -> Result<Vec<Sou
         NmosClient::connect(settings.device.address.trim(), settings.device.port);
     match autopick::discover(&device) {
         AutoSource::Found { sdp, label } => {
-            eprintln!("viewer-dev: opening the configured source — {label}");
+            lunalux_log::say!("viewer-dev: opening the configured source — {label}");
             live_spec_from_sdp(&sdp, &label, settings)
         }
         AutoSource::NothingLive => {
@@ -733,7 +782,7 @@ mod dialog {
     }
 
     pub fn explain(title: &str, message: &str) {
-        eprintln!("viewer-dev: {title}: {message}");
+        lunalux_log::say!("viewer-dev: {title}: {message}");
     }
 }
 

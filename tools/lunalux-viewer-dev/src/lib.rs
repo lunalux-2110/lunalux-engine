@@ -35,6 +35,9 @@ pub mod profile;
 // outside this package should be reaching for it.
 pub(crate) mod render;
 pub mod responsiveness;
+// L-01: what a viewer run puts in its log file, and how often. Internal
+// for the same reason `render` is.
+pub(crate) mod runlog;
 pub mod snapshot;
 pub mod source;
 pub mod synthetic;

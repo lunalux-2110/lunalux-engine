@@ -1500,6 +1500,7 @@ dependencies = [
  "clap",
  "libc",
  "lunalux-config",
+ "lunalux-log",
  "lunalux-net",
  "lunalux-nmos",
  "lunalux-nmos-node",
@@ -1525,10 +1526,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "lunalux-log"
+version = "0.0.1"
+dependencies = [
+ "lunalux-net",
+ "lunalux-stream",
+ "thiserror 2.0.20",
+]
+
+[[package]]
 name = "lunalux-net"
 version = "0.0.1"
 dependencies = [
  "libc",
+ "lunalux-log",
+ "lunalux-stream",
  "lunalux-timebase",
  "socket2",
  "thiserror 2.0.20",
@@ -1562,6 +1574,7 @@ dependencies = [
  "clap",
  "libc",
  "lunalux-config",
+ "lunalux-log",
  "lunalux-net",
  "lunalux-sdp",
  "lunalux-stream",
@@ -1587,6 +1600,7 @@ version = "0.0.1"
 dependencies = [
  "clap",
  "lunalux-config",
+ "lunalux-log",
  "lunalux-net",
  "lunalux-pcap",
  "lunalux-sdp",
@@ -1643,6 +1657,7 @@ dependencies = [
  "egui-winit",
  "libc",
  "lunalux-config",
+ "lunalux-log",
  "lunalux-net",
  "lunalux-nmos",
  "lunalux-pcap",

@@ -47,6 +47,19 @@ mod tests {
         ] {
             assert!(PAGE.contains(control), "the page has no {control} control");
         }
+        // L-01's run-log switch and the two ways off this machine. The
+        // download link is asserted by its href, not just its id: it is
+        // the affordance the brief asks for by name, and a button that
+        // points nowhere would still pass an id check.
+        for control in [
+            "log-enabled",
+            "log-directory",
+            "log-reveal",
+            "log-download",
+            "/api/logging/download",
+        ] {
+            assert!(PAGE.contains(control), "the page has no {control} control");
+        }
         // The Settings panel's controls, by the ids its script drives.
         // A picker of real NICs, not a text field (R-01).
         assert!(PAGE.contains("<select id=\"set-interface\">"));

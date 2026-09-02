@@ -37,6 +37,28 @@ pub struct Nmos {
     pub notes: Vec<String>,
 }
 
+/// Opens this launch's run log if the settings say to (L-01), and returns
+/// the sentence to print about it.
+///
+/// Here rather than in either `main` for exactly the reason this module
+/// exists: a second entry point is a second product, and a `.app` that
+/// silently ignored the switch an operator set on the page would be the
+/// M6-shaped failure again in a new place. `None` means logging is off,
+/// which is the shipped default and worth no sentence at all.
+pub fn open_run_log(config: &Config, settings_path: &std::path::Path) -> Option<String> {
+    if !config.bench_logging(None) {
+        return None;
+    }
+    Some(match crate::runlog::start(config, settings_path) {
+        Ok(path) => format!("logging this run to {}", path.display()),
+        // Never fatal, for the same reason nothing in this module is: a
+        // bench that could not write its diagnostics is still a
+        // measurement tool, and the operator is told rather than left to
+        // find an empty folder later.
+        Err(message) => format!("not logging this run — {message}"),
+    })
+}
+
 /// Serves this machine's node on the NMOS link, advertises it there if the
 /// network can reach it, and looks for other nodes on the same link.
 ///
@@ -120,6 +142,26 @@ pub fn bring_up_nmos(app: &Arc<App>, config: &Config) -> Nmos {
     // invisible until a controller's routing mysteriously stops working.
     notes.extend(app.node().identity_warnings());
 
+    // L-01 asks for "NMOS node up/down". This is the moment it is decided
+    // for the life of the process, and the answer is three separate facts
+    // an operator conflates: serving the API, being advertised, and being
+    // findable. R-30 made the difference between them matter.
+    if lunalux_log::is_on() {
+        lunalux_log::event("nmos_node")
+            .about(&host)
+            .message(if serving {
+                format!("this machine's node is serving on {node_addr}")
+            } else {
+                "this machine's node is not serving".to_string()
+            })
+            .field("serving", serving)
+            .field("address", serving.then(|| node_addr.to_string()))
+            .field("advertised", advertisement.is_some())
+            .field("interface", link.name.clone())
+            .field("notes", notes.join(" "))
+            .emit();
+    }
+
     Nmos {
         serving,
         address: serving.then_some(node_addr),
@@ -202,5 +244,33 @@ mod tests {
                  absent from it"
             );
         }
+    }
+
+    /// The same guard for L-01's switch, and for the same reason: an
+    /// operator who turns logging on from the page and then launches the
+    /// `.app` tomorrow must get a log, not silence.
+    #[test]
+    fn every_entry_point_opens_the_run_log() {
+        for (what, source) in [
+            ("the CLI", include_str!("main.rs")),
+            ("the .app", include_str!("bin/app_macos.rs")),
+        ] {
+            assert!(
+                source.contains("open_run_log"),
+                "{what} ignores the run-log switch, so an operator who turned \
+                 logging on gets nothing from it"
+            );
+        }
+    }
+
+    #[test]
+    fn logging_off_opens_nothing_and_says_nothing() {
+        let config = Config::default();
+        assert!(!config.bench_logging(None), "logging must ship off");
+        assert_eq!(
+            open_run_log(&config, std::path::Path::new("/nowhere")),
+            None
+        );
+        assert!(!lunalux_log::is_on());
     }
 }

@@ -111,6 +111,12 @@ mod macos {
         let port = match action {
             Action::Serve(port) => {
                 let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port);
+                // L-01, and here for the same reason the NMOS call below
+                // is: a switch an operator set on the page must mean the
+                // same thing whichever way this machine was started.
+                if let Some(note) = lunalux_bench::startup::open_run_log(&config, &config_path) {
+                    eprintln!("lunalux-bench-app: {note}");
+                }
                 let app = App::new(config.clone(), config_path);
                 app.spawn_status_poller();
                 // The whole of M6 lives behind this call, and this binary
@@ -121,7 +127,7 @@ mod macos {
                 // life — dropping the advertisement withdraws it.
                 let nmos = lunalux_bench::startup::bring_up_nmos(&app, &config);
                 for note in &nmos.notes {
-                    eprintln!("lunalux-bench-app: {note}");
+                    lunalux_log::say!("lunalux-bench-app: {note}");
                 }
                 // Deliberately leaked rather than bound: this match arm
                 // returns a port and then the process runs the menu bar

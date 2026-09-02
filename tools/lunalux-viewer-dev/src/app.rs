@@ -474,7 +474,7 @@ impl Viewer {
             .create_surface(Arc::clone(&window))
             .map_err(|e| format!("creating a surface for the window: {e}"))?;
         let gpu = GpuContext::for_surface(instance, &surface).map_err(|e| e.to_string())?;
-        eprintln!("viewer-dev: rendering on {}", gpu.describe());
+        lunalux_log::say!("viewer-dev: rendering on {}", gpu.describe());
 
         let size = window.inner_size();
         let capabilities = surface.get_capabilities(&gpu.adapter);
@@ -681,7 +681,7 @@ impl Viewer {
                 // thread that never reported back. Say so, because the
                 // report that follows is missing this run's display
                 // counters and the reader should know why.
-                None => eprintln!(
+                None => lunalux_log::say!(
                     "viewer-dev: the render thread did not stop within {:?}; closing the \
                      window without it, and this run's display counters are lost",
                     STOP_GRACE
@@ -709,7 +709,7 @@ impl Viewer {
             Some(sources) => match Arc::into_inner(sources) {
                 Some(sources) => sources.shutdown(),
                 None => {
-                    eprintln!(
+                    lunalux_log::say!(
                         "viewer-dev: something still holds the streams at shutdown; \
                          their sessions were left to stop on their own"
                     );
@@ -1283,7 +1283,7 @@ fn choose_surface_format(capabilities: &wgpu::SurfaceCapabilities) -> wgpu::Text
         .copied()
         .find(|f| !f.is_srgb())
         .unwrap_or_else(|| {
-            eprintln!(
+            lunalux_log::say!(
                 "viewer-dev: this surface offers only sRGB formats; the picture will be \
                  lighter than the stream's actual values."
             );

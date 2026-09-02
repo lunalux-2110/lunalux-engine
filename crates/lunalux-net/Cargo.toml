@@ -20,3 +20,17 @@ socket2.workspace = true
 # setter. Same already-justified dependency as above, no new one.
 [target.'cfg(unix)'.dev-dependencies]
 socket2.workspace = true
+
+[dev-dependencies]
+# L-01: `tests/no_alloc_steady_state.rs` makes every measurement twice,
+# once with the run log open, so "logging a run costs the media path
+# nothing" is proved on the RX and TX threads themselves rather than
+# asserted in a doc comment. Both are existing workspace crates, and both
+# are dev-only — nothing in this crate's own build learns about logging.
+#
+# `lunalux-log` depends on this crate (it serialises these snapshot
+# structs) and `lunalux-stream` depends on it too, so this is a
+# dev-dependency cycle. Cargo supports one deliberately: the library is
+# built first and only this crate's *tests* pull the other two in.
+lunalux-log.workspace = true
+lunalux-stream.workspace = true

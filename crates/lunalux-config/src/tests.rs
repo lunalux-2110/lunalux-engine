@@ -315,6 +315,13 @@ fn a_configuration_survives_a_trip_through_the_file() {
     config.node.label = "Rack 3 sender".into();
     config.bench.port = 9000;
     config.bench.results = PathBuf::from("/tmp/lunalux results/with spaces");
+    // Every field here must be set to something *other* than its default,
+    // or this test cannot see a field the writer forgot: a value that was
+    // never written comes back as the default and compares equal.
+    // `bench.logging` was added at its default and this test passed while
+    // `to_toml` was silently omitting it, which would have cost an
+    // operator their switch on the next restart (L-01).
+    config.bench.logging = true;
 
     let (round_tripped, warnings) = Config::from_toml(&config.to_toml()).unwrap();
     assert_eq!(round_tripped, config);
