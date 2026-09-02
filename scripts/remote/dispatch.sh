@@ -20,6 +20,7 @@
 #   api POST /api/…  (allowlist)   start/stop runs, patch, toggle logging
 #   run-tool pattern|probe <args>  launch a LunaLux CLI tool, --log forced on
 #   stop                           stop LunaLux CLI tools started this way
+#   reap                           kill orphaned viewer/pattern/probe (parent=launchd)
 #   logs-tar                       the L-01 run-log folder, as a tarball on stdout
 #   update                         ~/.lunalux/dev-update.sh (installed by enroll)
 set -euo pipefail
@@ -97,6 +98,21 @@ logs-tar)
     fi
     [ -d "$RESULTS" ] || refuse "no run logs at $RESULTS"
     tar czf - -C "$RESULTS" .
+    ;;
+reap)
+    # An orphaned viewer left by a re-patch (R-35) keeps rendering and
+    # keeps its multicast memberships, invisibly doubling receive load.
+    # Kill only tool processes whose parent is launchd (pid 1) — a
+    # Bench-started one has Bench as its parent, and the Bench app itself
+    # is never matched here.
+    killed=0
+    for pid in $(pgrep -f 'lunalux-(viewer-dev|pattern|probe)' 2>/dev/null); do
+        ppid=$(ps -o ppid= -p "$pid" 2>/dev/null | tr -d ' ')
+        if [ "$ppid" = "1" ]; then
+            kill "$pid" 2>/dev/null && killed=$((killed + 1)) && echo "reaped orphan pid $pid"
+        fi
+    done
+    [ "$killed" -eq 0 ] && echo "no orphaned tool processes"
     ;;
 update)
     [ -x "$LX/dev-update.sh" ] || refuse "no updater installed; re-run enroll"

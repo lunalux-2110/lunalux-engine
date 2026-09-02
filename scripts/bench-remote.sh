@@ -13,6 +13,7 @@
 #   bash scripts/bench-remote.sh api      <host> POST /api/stop [< body.json]
 #   bash scripts/bench-remote.sh run-tool <host> pattern|probe <args…>
 #   bash scripts/bench-remote.sh stop     <host>
+#   bash scripts/bench-remote.sh reap     <host>   # kill orphaned viewers left by a re-patch
 #   bash scripts/bench-remote.sh logs     <host> [dest]
 #   bash scripts/bench-remote.sh update   <host>
 #
@@ -46,6 +47,7 @@ api)     METHOD="${3:?GET|POST}"; APIPATH="${4:?/api/...}"
          "${SSH[@]}" "api $METHOD $APIPATH" ;;
 run-tool) shift 2; "${SSH[@]}" "run-tool $*" ;;
 stop)    "${SSH[@]}" stop ;;
+reap)    "${SSH[@]}" reap ;;
 logs)
     DEST="${3:-fixtures/validation/remote-${HOST//[@.]/-}/$(date -u +%Y%m%dT%H%M%SZ)}"
     mkdir -p "$DEST"
