@@ -1525,6 +1525,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "lunalux-log"
+version = "0.0.1"
+dependencies = [
+ "lunalux-net",
+ "lunalux-stream",
+ "thiserror 2.0.20",
+]
+
+[[package]]
 name = "lunalux-net"
 version = "0.0.1"
 dependencies = [

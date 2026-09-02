@@ -1,0 +1,431 @@
+//! One run's diagnostics as one file you can hand to someone else.
+//!
+//! Task brief: `../lunalux-meta/workflow/task-briefs/`L-01. The owner ran
+//! a three-stream performance test, got a good result, and had no way to
+//! keep the evidence except a screenshot. This crate is the answer: a
+//! **run** — one process lifetime — writes **one JSON Lines file** that is
+//! self-contained enough to be read on a machine that has never seen this
+//! one, and it is **off unless someone turns it on**.
+//!
+//! ```text
+//!   probe live stream.sdp --log        the default location
+//!   probe live stream.sdp --log run.jsonl
+//! ```
+//!
+//! ## What is in the file
+//!
+//! One JSON object per line, `kind` first. The first line is always
+//! `header` — build, machine, resolved configuration, every interface as
+//! it stood at start — so nothing afterwards has to be reconstructed from
+//! memory (which is exactly what R-28 and P-05 had to do). After it come
+//! `receiver_tick` / `sender_tick` / `viewer_tick` records carrying the
+//! counters a tool already samples once a second, and `event` records for
+//! the transitions between them and for anything that also reached
+//! stderr. The last line is `closed`.
+//!
+//! Ticks record the *snapshot struct*, field for field, not the line a
+//! tool rendered from it. A reader gets numbers to compute with rather
+//! than prose to parse, and the field names are the ratified counter names
+//! `SessionStatsSnapshot` and friends already fix.
+//!
+//! ## What it costs
+//!
+//! Off by default, and off has to mean free. Every call site is written
+//!
+//! ```no_run
+//! # use lunalux_log::{Record, ViewerCounters, Name};
+//! # let (name, elapsed_ms, view) = (Name::new("SDI 1"), 0, ViewerCounters::default());
+//! if lunalux_log::is_on() {
+//!     lunalux_log::log(Record::ViewerTick { name, elapsed_ms, view });
+//! }
+//! ```
+//!
+//! so that a closed gate costs one `Ordering::Relaxed` load and builds
+//! nothing. That is the whole reason [`is_on`] is public: a tool must be
+//! able to skip *building the record*, not just skip writing it.
+//!
+//! With the gate open, a producer copies a `Copy` snapshot onto a
+//! **bounded** queue and returns. It never blocks, never takes a lock,
+//! never allocates, and never touches the disk:
+//!
+//! - **Bounded, drop-and-count.** If the writer cannot keep up, records
+//!   are discarded and counted — a media thread waiting on a log queue is
+//!   a media thread that has stopped being a media thread. The count is
+//!   written into the file as a `log_dropped` record as soon as there is
+//!   room again, so a gappy file says out loud that it is gappy rather
+//!   than quietly reading as a clean run.
+//! - **No allocation on the producer.** `tests/no_alloc_logging.rs` holds
+//!   that to zero with a counting allocator, and
+//!   `lunalux-net`'s `no_alloc_steady_state.rs` re-proves it with logging
+//!   *on* against the real receive and transmit paths.
+//! - **Tick cadence only.** Per-packet logging is out of scope by design
+//!   (the brief's words: "the owner asked for a switch, not a firehose").
+//!
+//! ## Where the file goes
+//!
+//! `<results>/<tool>/<tool>-<stamp>.jsonl`, where `<results>` is the
+//! results location this machine's settings already name. Starting a run
+//! creates a new file and rotates older ones away, keeping the last
+//! [`DEFAULT_KEEP`]: a file is a complete account of one run, never a
+//! sediment of several.
+
+mod clock;
+mod header;
+mod json;
+mod name;
+mod record;
+mod writer;
+
+pub use header::{Header, MachineFacts};
+pub use name::{Name, NAME_BYTES};
+pub use record::{Event, Record, Value, ViewerCounters};
+
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::{sync_channel, SyncSender};
+use std::sync::{Mutex, OnceLock};
+use std::time::Duration;
+
+use writer::Message;
+
+/// How many of a tool's log files survive rotation, including the one
+/// about to be written. The brief's "keep the last few, say 5".
+pub const DEFAULT_KEEP: usize = 5;
+
+/// How many records may be waiting for the writer before they start being
+/// dropped.
+///
+/// Sized for the shape of the traffic rather than for a memory budget:
+/// ticks arrive once a second per session, and events in bursts of a few
+/// when something changes. 256 absorbs any plausible burst while the
+/// writer is blocked on a slow disk, and costs a fixed allocation once, at
+/// startup, on the thread that turned logging on.
+pub const QUEUE_CAPACITY: usize = 256;
+
+/// The gate. One relaxed load is the entire cost of logging being off.
+///
+/// Relaxed is right and not a shortcut: the only thing being published is
+/// "somebody turned this on", the queue's own synchronisation orders
+/// everything that follows, and a producer that misses the flip by a few
+/// nanoseconds loses at most one record from the start of a run.
+static ENABLED: AtomicBool = AtomicBool::new(false);
+
+/// Records discarded because the queue was full, for the life of the
+/// process. Written into the file by the writer as soon as it catches up.
+static DROPPED: AtomicU64 = AtomicU64::new(0);
+
+/// The queue to the writer thread. Created once and kept for the life of
+/// the process, so [`log`] reaches it with one atomic load and no lock —
+/// turning logging off closes the *file*, it does not tear this down.
+static SENDER: OnceLock<SyncSender<Message>> = OnceLock::new();
+
+/// Serialises [`start`] and [`stop`] against each other. Never touched by
+/// [`log`], which is the path that has a cost rule.
+static CONTROL: Mutex<Option<PathBuf>> = Mutex::new(None);
+
+/// How long [`stop`] waits for the writer to finish the file before
+/// giving up and letting the process exit anyway. A tool must not hang on
+/// its own diagnostics.
+const CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// What went wrong opening a log.
+#[derive(Debug, thiserror::Error)]
+pub enum LogError {
+    #[error("cannot use {} for logs: {source}", .path.display())]
+    Directory {
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
+    #[error("cannot create the log file {}: {source}", .path.display())]
+    Create {
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
+}
+
+/// Where a log should be written and what to say in its header.
+pub struct LogOptions {
+    /// The directory logs live under — normally this machine's results
+    /// location. The file lands in a `<tool>` subfolder of it.
+    pub dir: PathBuf,
+    /// An exact file to write instead, from `--log <path>`. Bypasses the
+    /// subfolder and the rotation: an operator who names a file means that
+    /// file.
+    pub path: Option<PathBuf>,
+    /// How many of this tool's files to keep, including the new one.
+    pub keep: usize,
+    /// The header, minus the machine facts and interfaces this crate
+    /// gathers itself.
+    pub header: Header,
+}
+
+impl LogOptions {
+    /// Options for `tool` at `build`, writing under `dir`.
+    pub fn new(
+        dir: impl Into<PathBuf>,
+        tool: &'static str,
+        build: impl Into<String>,
+    ) -> LogOptions {
+        LogOptions {
+            dir: dir.into(),
+            path: None,
+            keep: DEFAULT_KEEP,
+            header: Header::new(tool, build),
+        }
+    }
+
+    /// Writes to exactly this path instead of the default location.
+    pub fn at(mut self, path: Option<PathBuf>) -> LogOptions {
+        self.path = path;
+        self
+    }
+
+    /// Records a resolved setting in the header.
+    pub fn setting(mut self, key: impl Into<String>, value: impl Into<String>) -> LogOptions {
+        self.header = self.header.setting(key, value);
+        self
+    }
+
+    /// Records a resolved setting, when there is one.
+    pub fn maybe_setting(
+        mut self,
+        key: impl Into<String>,
+        value: Option<impl Into<String>>,
+    ) -> LogOptions {
+        self.header = self.header.maybe_setting(key, value);
+        self
+    }
+}
+
+/// Whether logging is on.
+///
+/// One `Ordering::Relaxed` load. Call it *before* building anything a
+/// record needs — that is the point of it being here rather than hidden
+/// inside [`log`].
+#[inline]
+pub fn is_on() -> bool {
+    ENABLED.load(Ordering::Relaxed)
+}
+
+/// Opens a log for this run and turns logging on. Returns the file that
+/// will be written.
+///
+/// The file is created on *this* thread, so a results directory that
+/// cannot be written to is an error the caller can show a person now,
+/// rather than a silence discovered when they go looking for the file.
+/// Calling it again while a log is open closes that one first — Bench's
+/// toggle does exactly that.
+pub fn start(options: LogOptions) -> Result<PathBuf, LogError> {
+    let mut control = CONTROL.lock().unwrap_or_else(|e| e.into_inner());
+
+    let (path, file) = match &options.path {
+        Some(exact) => {
+            if let Some(parent) = exact.parent().filter(|p| !p.as_os_str().is_empty()) {
+                std::fs::create_dir_all(parent).map_err(|source| LogError::Directory {
+                    path: parent.to_path_buf(),
+                    source,
+                })?;
+            }
+            let file = std::fs::File::create(exact).map_err(|source| LogError::Create {
+                path: exact.clone(),
+                source,
+            })?;
+            (exact.clone(), file)
+        }
+        None => writer::create(&options.dir, options.header.tool, options.keep)?,
+    };
+
+    let opened = writer::Opened {
+        file,
+        path: path.clone(),
+        header: options.header,
+        machine: MachineFacts::detect(),
+        interfaces: lunalux_net::list_interfaces().unwrap_or_default(),
+        opened_at_ms: clock::unix_ms(),
+    };
+
+    let sender = sender();
+    // The queue is empty of anything urgent at this point and the writer
+    // is idle, so a blocking send is safe here in a way it never is on a
+    // producer's path.
+    if sender.send(Message::Open(Box::new(opened))).is_err() {
+        return Err(LogError::Create {
+            path,
+            source: std::io::Error::other("the log writer thread is gone"),
+        });
+    }
+    *control = Some(path.clone());
+    ENABLED.store(true, Ordering::Relaxed);
+    Ok(path)
+}
+
+/// Turns logging off and finishes the file.
+///
+/// Waits — briefly — for the writer to put the last records on the disk,
+/// because "a run is a file you can hand over" is only true if the file is
+/// complete when the tool exits. Never waits long: a tool must not hang on
+/// its own diagnostics.
+pub fn stop() {
+    let mut control = CONTROL.lock().unwrap_or_else(|e| e.into_inner());
+    ENABLED.store(false, Ordering::Relaxed);
+    if control.take().is_none() {
+        return;
+    }
+    let Some(sender) = SENDER.get() else {
+        return;
+    };
+    let (ack, done) = sync_channel(1);
+    if sender.send(Message::Close(ack)).is_ok() {
+        let _ = done.recv_timeout(CLOSE_TIMEOUT);
+    }
+}
+
+/// The file currently being written, if any.
+pub fn current_path() -> Option<PathBuf> {
+    CONTROL.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+/// Waits for everything logged so far to reach the disk.
+///
+/// For anything that wants to *read* the file while the run is still going
+/// — Bench's download link is the reason this exists.
+pub fn flush() {
+    if let Some(sender) = SENDER.get() {
+        let (ack, done) = sync_channel(1);
+        if sender.send(Message::Flush(ack)).is_ok() {
+            let _ = done.recv_timeout(CLOSE_TIMEOUT);
+        }
+    }
+}
+
+/// Records discarded so far because the queue was full.
+pub fn dropped() -> u64 {
+    DROPPED.load(Ordering::Relaxed)
+}
+
+/// Puts a record on the queue, or counts it as dropped.
+///
+/// Never blocks and never allocates. Callers still check [`is_on`] first,
+/// so that building the record is skipped too; the check here is the
+/// backstop for the race between a producer reading the gate and [`stop`]
+/// closing the file.
+#[inline]
+pub fn log(record: Record) {
+    if !is_on() {
+        return;
+    }
+    let Some(sender) = SENDER.get() else {
+        return;
+    };
+    if sender.try_send(Message::Record(record)).is_err() {
+        // Full, or the writer has gone. Either way the run carries on and
+        // the file will say a record is missing.
+        DROPPED.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// Starts an event record. Build it and [`EventBuilder::emit`] it — behind
+/// an [`is_on`] check, since the wording usually costs a `format!`.
+///
+/// ```no_run
+/// if lunalux_log::is_on() {
+///     lunalux_log::event("signal_lost")
+///         .about("SDI 1")
+///         .message("no frame for 2.0s")
+///         .field("packets", 0u64)
+///         .emit();
+/// }
+/// ```
+pub fn event(kind: &'static str) -> EventBuilder {
+    EventBuilder {
+        event: Event {
+            kind,
+            subject: Name::EMPTY,
+            message: String::new(),
+            fields: Vec::new(),
+        },
+    }
+}
+
+/// An [`Event`] under construction.
+pub struct EventBuilder {
+    event: Event,
+}
+
+impl EventBuilder {
+    /// What the event is about: a session, an interface, a slot.
+    pub fn about(mut self, subject: &str) -> EventBuilder {
+        self.event.subject = Name::new(subject);
+        self
+    }
+
+    /// The sentence a person would have been shown.
+    pub fn message(mut self, message: impl Into<String>) -> EventBuilder {
+        self.event.message = message.into();
+        self
+    }
+
+    /// A structured field alongside the wording.
+    pub fn field(mut self, key: &'static str, value: impl Into<Value>) -> EventBuilder {
+        self.event.fields.push((key, value.into()));
+        self
+    }
+
+    pub fn emit(self) {
+        log(Record::Event(self.event));
+    }
+}
+
+/// Writes `args` to stderr, and mirrors the same line into the run log.
+///
+/// The brief asks for "anything that today reaches stderr" to be in the
+/// file. Rather than a second call at every site, tools say it once
+/// through here — see the [`say!`] macro.
+pub fn say(args: std::fmt::Arguments<'_>) {
+    // The line is going to stderr regardless, so it is formatted whether
+    // or not logging is on; there is no gate to win here, only a second
+    // copy to avoid.
+    let line = args.to_string();
+    eprintln!("{line}");
+    if is_on() {
+        event("stderr").message(line).emit();
+    }
+}
+
+/// `eprintln!` that also reaches the run log. See [`say`].
+#[macro_export]
+macro_rules! say {
+    ($($arg:tt)*) => {
+        $crate::say(format_args!($($arg)*))
+    };
+}
+
+fn sender() -> &'static SyncSender<Message> {
+    SENDER.get_or_init(|| {
+        let (tx, rx) = sync_channel(QUEUE_CAPACITY);
+        // Named like every other thread this project spawns, so it is
+        // identifiable in a sample and so the no-allocation harness in
+        // `lunalux-net` can tell it apart from a media thread.
+        let spawned = std::thread::Builder::new()
+            .name("lunalux-log".to_string())
+            .spawn(move || writer::run(rx));
+        if spawned.is_err() {
+            // No thread means no writer. The queue fills once and every
+            // record after that is counted as dropped, which is the same
+            // honest failure as a writer that cannot keep up.
+            ENABLED.store(false, Ordering::Relaxed);
+        }
+        tx
+    })
+}
+
+/// Resolves the directory logs go in from a results location.
+///
+/// One function so that every tool, and Bench's Settings panel, name the
+/// same folder — the panel shows an operator where to look, and being
+/// wrong about it is worse than not showing it.
+pub fn log_dir(results: &Path) -> PathBuf {
+    results.join("logs")
+}

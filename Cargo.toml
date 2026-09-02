@@ -10,6 +10,7 @@ members = [
     "crates/lunalux-nmos",
     "crates/lunalux-nmos-node",
     "crates/lunalux-pcap",
+    "crates/lunalux-log",
     "tools/lunalux-bench",
     "tools/lunalux-probe",
     "tools/lunalux-pattern",
@@ -35,6 +36,7 @@ lunalux-stream = { path = "crates/lunalux-stream" }
 lunalux-nmos = { path = "crates/lunalux-nmos" }
 lunalux-nmos-node = { path = "crates/lunalux-nmos-node" }
 lunalux-pcap = { path = "crates/lunalux-pcap" }
+lunalux-log = { path = "crates/lunalux-log" }
 
 # External deps are added here as task briefs justify them (see
 # ../lunalux-meta/interfaces/conventions.md — every new dep needs a reason).

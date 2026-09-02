@@ -1,0 +1,400 @@
+//! What one line of a run log can be.
+//!
+//! Two shapes, for two costs:
+//!
+//! - **Ticks** — [`Record::ReceiverTick`], [`Record::SenderTick`],
+//!   [`Record::ViewerTick`] — are plain `Copy` data. They are the counters
+//!   a tool already samples once a second, handed over as the snapshot
+//!   struct rather than as the line the tool rendered from it, so a reader
+//!   on another machine gets fields it can compute with instead of prose
+//!   it has to parse. Putting one on the queue copies bytes and allocates
+//!   nothing, which is what lets a tick be logged from a thread the
+//!   hot-path rules cover.
+//! - **Events** — [`Record::Event`] — are the transitions between them:
+//!   a session joining, a signal lost, an interface coming back, a patch
+//!   refused, a line that would otherwise have gone only to stderr. These
+//!   carry free text, because the wording *is* the content (V-03's
+//!   link-watch note is the card's own sentence, not a code), and they own
+//!   `String`s. That is control-plane cost, paid at human cadence, behind
+//!   the same gate.
+//!
+//! Field names inside a tick mirror the snapshot structs exactly —
+//! `SessionStatsSnapshot`, `SenderStatsSnapshot`, `RxStatsSnapshot`,
+//! `TxStatsSnapshot`. Those names are API (see each struct's docs), and a
+//! log file that renamed them would be a second, drifting vocabulary for
+//! the same counters.
+
+use lunalux_net::{RxStatsSnapshot, TxPacerSnapshot, TxStatsSnapshot};
+use lunalux_stream::{DrainSnapshot, SenderStatsSnapshot, SessionStatsSnapshot};
+
+use crate::json::Line;
+use crate::name::Name;
+
+/// One line of the file.
+#[derive(Debug)]
+pub enum Record {
+    /// A receiver session's counters at one tick.
+    ReceiverTick {
+        /// What the session is called — the SDP session name, usually.
+        name: Name,
+        /// Milliseconds since this session started, so a reader can line
+        /// ticks up without trusting two machines' wall clocks.
+        elapsed_ms: u64,
+        stats: SessionStatsSnapshot,
+        drain: DrainSnapshot,
+    },
+    /// A sender session's counters at one tick.
+    SenderTick {
+        name: Name,
+        elapsed_ms: u64,
+        stats: SenderStatsSnapshot,
+        pacer: TxPacerSnapshot,
+    },
+    /// What the viewer's overlay is showing at one tick.
+    ViewerTick {
+        name: Name,
+        elapsed_ms: u64,
+        view: ViewerCounters,
+    },
+    /// A state transition, or anything that also reaches stderr.
+    Event(Event),
+}
+
+/// The viewer overlay's counters, as plain data.
+///
+/// The viewer keeps these in `ViewStats`, which is a tool-local type full
+/// of `Instant`s and a rolling window — none of which means anything on
+/// another machine. This is the part that does: what the overlay would
+/// have shown, in numbers, at this tick.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct ViewerCounters {
+    /// Frames actually put on the screen.
+    pub frames_shown: u64,
+    /// Frames the session assembled that the viewer never displayed,
+    /// counted from jumps in the frame index.
+    pub index_gaps: u64,
+    /// The largest single jump — one hiccup versus chronically behind.
+    pub largest_gap: u64,
+    /// Frames displayed with holes in them.
+    pub damaged_frames: u64,
+    /// What the picture is, if one has arrived.
+    pub width: Option<u32>,
+    pub height: Option<u32>,
+    /// Frames per second reaching the screen.
+    pub display_fps: Option<f64>,
+    /// The stream's own rate as the viewer measures it.
+    pub stream_fps: Option<f64>,
+    /// `never_seen`, `live` or `lost` — V-01's three states, as the card
+    /// itself names them.
+    pub signal: &'static str,
+    /// How long since a frame last reached the screen, if one ever has.
+    pub since_last_frame_ms: Option<u64>,
+}
+
+/// A transition worth a line of its own.
+#[derive(Debug, Clone)]
+pub struct Event {
+    /// A stable machine-readable tag: `session_join`, `signal_lost`,
+    /// `link_watch`, `nmos_node`, `patch`, `stderr`. Grep keys, so they
+    /// are `&'static str` and chosen once.
+    pub kind: &'static str,
+    /// What the event is about, when that is a nameable thing.
+    pub subject: Name,
+    /// The sentence a person would have been shown. Empty when the fields
+    /// say everything.
+    pub message: String,
+    /// Anything else worth recording as data rather than prose.
+    pub fields: Vec<(&'static str, Value)>,
+}
+
+/// A field value on an [`Event`].
+#[derive(Debug, Clone)]
+pub enum Value {
+    Str(String),
+    U64(u64),
+    I64(i64),
+    F64(f64),
+    Bool(bool),
+    Null,
+}
+
+impl From<String> for Value {
+    fn from(v: String) -> Value {
+        Value::Str(v)
+    }
+}
+
+impl From<&str> for Value {
+    fn from(v: &str) -> Value {
+        Value::Str(v.to_string())
+    }
+}
+
+impl From<u64> for Value {
+    fn from(v: u64) -> Value {
+        Value::U64(v)
+    }
+}
+
+impl From<usize> for Value {
+    fn from(v: usize) -> Value {
+        Value::U64(v as u64)
+    }
+}
+
+impl From<i64> for Value {
+    fn from(v: i64) -> Value {
+        Value::I64(v)
+    }
+}
+
+impl From<f64> for Value {
+    fn from(v: f64) -> Value {
+        Value::F64(v)
+    }
+}
+
+impl From<bool> for Value {
+    fn from(v: bool) -> Value {
+        Value::Bool(v)
+    }
+}
+
+impl<T: Into<Value>> From<Option<T>> for Value {
+    fn from(v: Option<T>) -> Value {
+        match v {
+            Some(v) => v.into(),
+            None => Value::Null,
+        }
+    }
+}
+
+impl Record {
+    /// Writes this record into `line` as one JSON object.
+    ///
+    /// `at` is the wall-clock stamp and `uptime_ms` the milliseconds since
+    /// the log was opened; both go on every line so a reader can order
+    /// records by either the machine's clock or the run's own.
+    pub(crate) fn write(&self, line: &mut Line, at: &str, uptime_ms: u64) {
+        match self {
+            Record::ReceiverTick {
+                name,
+                elapsed_ms,
+                stats,
+                drain,
+            } => {
+                line.object("receiver_tick");
+                stamp(line, at, uptime_ms);
+                line.str("name", name.as_str())
+                    .u64("elapsed_ms", *elapsed_ms);
+                write_session_stats(line, stats);
+                write_drain(line, drain);
+            }
+            Record::SenderTick {
+                name,
+                elapsed_ms,
+                stats,
+                pacer,
+            } => {
+                line.object("sender_tick");
+                stamp(line, at, uptime_ms);
+                line.str("name", name.as_str())
+                    .u64("elapsed_ms", *elapsed_ms);
+                write_sender_stats(line, stats);
+                write_pacer(line, pacer);
+            }
+            Record::ViewerTick {
+                name,
+                elapsed_ms,
+                view,
+            } => {
+                line.object("viewer_tick");
+                stamp(line, at, uptime_ms);
+                line.str("name", name.as_str())
+                    .u64("elapsed_ms", *elapsed_ms)
+                    .u64("frames_shown", view.frames_shown)
+                    .u64("index_gaps", view.index_gaps)
+                    .u64("largest_gap", view.largest_gap)
+                    .u64("damaged_frames", view.damaged_frames)
+                    .opt_u64("width", view.width.map(u64::from))
+                    .opt_u64("height", view.height.map(u64::from))
+                    .str("signal", view.signal)
+                    .opt_u64("since_last_frame_ms", view.since_last_frame_ms);
+                match view.display_fps {
+                    Some(fps) => line.f64("display_fps", fps),
+                    None => line.null("display_fps"),
+                };
+                match view.stream_fps {
+                    Some(fps) => line.f64("stream_fps", fps),
+                    None => line.null("stream_fps"),
+                };
+            }
+            Record::Event(event) => {
+                line.object("event");
+                stamp(line, at, uptime_ms);
+                line.str("event", event.kind);
+                if !event.subject.is_empty() {
+                    line.str("subject", event.subject.as_str());
+                }
+                if !event.message.is_empty() {
+                    line.str("message", &event.message);
+                }
+                for (key, value) in &event.fields {
+                    match value {
+                        Value::Str(v) => line.str(key, v),
+                        Value::U64(v) => line.u64(key, *v),
+                        Value::I64(v) => line.i64(key, *v),
+                        Value::F64(v) => line.f64(key, *v),
+                        Value::Bool(v) => line.bool(key, *v),
+                        Value::Null => line.null(key),
+                    };
+                }
+            }
+        }
+    }
+}
+
+fn stamp(line: &mut Line, at: &str, uptime_ms: u64) {
+    line.str("at", at).u64("uptime_ms", uptime_ms);
+}
+
+/// Mirrors `SessionStatsSnapshot` field for field. Deliberately flat and
+/// exhaustive: a counter this leaves out is a counter the machine reading
+/// the file cannot see, and "which one did we drop?" is the question the
+/// whole exercise exists to stop being asked after the fact.
+fn write_session_stats(line: &mut Line, s: &SessionStatsSnapshot) {
+    line.u64("packets_placed", s.packets_placed)
+        .u64("packets_ignored_flow", s.packets_ignored_flow)
+        .u64("packets_wrong_payload_type", s.packets_wrong_payload_type)
+        .u64("packets_duplicate", s.packets_duplicate)
+        .u64("packets_too_late", s.packets_too_late)
+        .u64("packets_dropped_no_frame", s.packets_dropped_no_frame)
+        .u64("packets_reordered", s.packets_reordered)
+        .u64("packets_lost", s.packets_lost)
+        .u64("packets_lost_at_join", s.packets_lost_at_join)
+        .u64("loss_events", s.loss_events)
+        .u64("parse_errors_rtp", s.parse_errors_rtp)
+        .u64("parse_errors_srd", s.parse_errors_srd)
+        .u64("placement_errors", s.placement_errors)
+        .u64("frames_completed", s.frames_completed)
+        .u64("frames_damaged", s.frames_damaged)
+        .u64("frames_damaged_at_teardown", s.frames_damaged_at_teardown)
+        .u64("frames_damaged_at_join", s.frames_damaged_at_join)
+        .u64("frames_dropped_consumer", s.frames_dropped_consumer)
+        .u64("frames_dropped_no_buffer", s.frames_dropped_no_buffer)
+        .u64(
+            "frames_dropped_partial_start",
+            s.frames_dropped_partial_start,
+        )
+        .u64("sequence_resyncs", s.sequence_resyncs);
+    match s.last_loss {
+        Some(loss) => {
+            line.begin_object("last_loss")
+                .u64("at_ext_seq", u64::from(loss.at_ext_seq))
+                .u64("missing", u64::from(loss.missing))
+                .end_object();
+        }
+        None => {
+            line.null("last_loss");
+        }
+    }
+    write_rx_stats(line, &s.rx);
+    // `RateState`'s own `Display` is the vocabulary Probe already prints
+    // ("settling", "locked"); going through it keeps the file and the
+    // screen using one set of words for one state.
+    let rate_state = s.rate.state.to_string();
+    line.begin_object("rate")
+        .str("state", &rate_state)
+        .opt_u64("source_period_ns", s.rate.source_period_ns)
+        .opt_i64("media_ppb", s.rate.media_ppb)
+        .opt_i64("drift_ppb", s.rate.drift_ppb)
+        .u64("baseline_frames", s.rate.baseline_frames)
+        .u64("resets", s.rate.resets)
+        .end_object();
+    line.begin_object("latency")
+        .u64("samples", s.latency.samples)
+        .opt_u64("p50_ns", s.latency.p50_ns)
+        .opt_u64("p99_ns", s.latency.p99_ns)
+        .opt_u64("max_ns", s.latency.max_ns)
+        .opt_u64("mean_ns", s.latency.mean_ns)
+        .end_object();
+}
+
+fn write_rx_stats(line: &mut Line, rx: &RxStatsSnapshot) {
+    line.begin_object("rx")
+        .u64("packets", rx.packets)
+        .u64("bytes", rx.bytes)
+        .u64("drops_pool_exhausted", rx.drops_pool_exhausted)
+        .u64("drops_queue_full", rx.drops_queue_full)
+        .u64("recv_errors", rx.recv_errors)
+        .u64("truncated", rx.truncated)
+        .u64("rx_time_fallbacks", rx.rx_time_fallbacks)
+        .u64("packets_ignored_flow", rx.packets_ignored_flow)
+        .u64("drops_bad_checksum", rx.drops_bad_checksum)
+        .u64("drops_bpf_kernel", rx.drops_bpf_kernel)
+        .end_object();
+}
+
+fn write_drain(line: &mut Line, d: &DrainSnapshot) {
+    line.begin_object("drain")
+        .u64("iterations", d.iterations)
+        .u64("busy_ns", d.busy_ns)
+        .u64("stalls", d.stalls)
+        .u64("stall_max_ns", d.stall_max_ns)
+        .u64("stall_total_ns", d.stall_total_ns)
+        .u64("queue_depth_max", d.queue_depth_max as u64)
+        .u64("frame_handoffs", d.frame_handoffs)
+        .u64("frame_handoff_max_ns", d.frame_handoff_max_ns)
+        .u64("frame_handoff_total_ns", d.frame_handoff_total_ns)
+        .end_object();
+}
+
+fn write_sender_stats(line: &mut Line, s: &SenderStatsSnapshot) {
+    line.u64("frames_submitted", s.frames_submitted)
+        .u64("frames_sent", s.frames_sent)
+        .u64("frames_dropped_queue_full", s.frames_dropped_queue_full)
+        .u64("frames_dropped_no_session", s.frames_dropped_no_session)
+        .u64("frames_dropped_at_teardown", s.frames_dropped_at_teardown)
+        .u64("frames_sent_at_teardown", s.frames_sent_at_teardown)
+        .u64("slots_skipped", s.slots_skipped)
+        .u64("packets_queued", s.packets_queued)
+        .u64("payload_bytes", s.payload_bytes)
+        .u64("packets_dropped_queue_full", s.packets_dropped_queue_full)
+        .u64("packets_dropped_no_buffer", s.packets_dropped_no_buffer)
+        .u64("packetize_errors", s.packetize_errors)
+        .u64("rtcp_reports", s.rtcp_reports)
+        .u64("rtcp_dropped", s.rtcp_dropped);
+    write_tx_stats(line, &s.tx);
+}
+
+fn write_tx_stats(line: &mut Line, tx: &TxStatsSnapshot) {
+    line.begin_object("tx")
+        .u64("packets", tx.packets)
+        .u64("bytes", tx.bytes)
+        .u64("packets_late", tx.packets_late)
+        .u64("late_ns_total", tx.late_ns_total)
+        .u64("late_ns_max", tx.late_ns_max)
+        .u64("drops_send_blocked", tx.drops_send_blocked)
+        .u64("drops_send_error", tx.drops_send_error)
+        .u64("drops_unknown_flow", tx.drops_unknown_flow)
+        .u64("drops_shutdown", tx.drops_shutdown)
+        .u64("queue_full", tx.queue_full)
+        .u64("pool_exhausted", tx.pool_exhausted)
+        .end_object();
+}
+
+fn write_pacer(line: &mut Line, p: &TxPacerSnapshot) {
+    line.begin_object("pacer")
+        .u64("burst_period_ns", p.burst_period_ns)
+        .u64("spin_margin_ns", p.spin_margin_ns)
+        .u64("bursts", p.bursts)
+        .u64("bursts_with_packets", p.bursts_with_packets)
+        .u64("burst_packets_max", p.burst_packets_max)
+        .u64("missed_boundaries", p.missed_boundaries)
+        .u64("boundary_error_ns_total", p.boundary_error_ns_total)
+        .u64("boundary_error_ns_max", p.boundary_error_ns_max)
+        .u64("send_calls", p.send_calls)
+        .u64("emit_ns_total", p.emit_ns_total)
+        .u64("emit_ns_max", p.emit_ns_max)
+        .end_object();
+}
