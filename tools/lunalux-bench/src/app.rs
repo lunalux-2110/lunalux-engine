@@ -175,6 +175,12 @@ pub struct App {
     /// setting, so what changes here is that it is *said* rather than
     /// left silent. Whether the node should follow the address instead is
     /// the architect's call, recorded in R-24's SESSION-NOTES.
+    ///
+    /// `crate::node::host` only ever answers its own literal fallback,
+    /// `"localhost"`, when the node's NMOS link could not be resolved at
+    /// all — so this string doubles as "did the node come up at startup",
+    /// which is what R-33's `App::nmos_would_start_now` compares against
+    /// the same settings read live.
     node_address: String,
 }
 
@@ -405,10 +411,21 @@ impl App {
     /// The NMOS nodes on this network, as the page shows them. Empty and
     /// unsupported-looking until [`App::spawn_discovery`] has been called.
     pub fn discovered(&self) -> Directory {
-        match self.discovery.lock().unwrap().as_ref() {
+        let mut directory = match self.discovery.lock().unwrap().as_ref() {
             Some(directory) => directory.directory(),
             None => Directory::default(),
+        };
+        // R-33: when the node never came up, `directory.message` is
+        // whatever `nmos_link` said at startup — never revised, because
+        // `NodeDirectory::not_looking` starts no thread to revise it. Once
+        // the settings as saved would resolve a link the node was not
+        // built with, that frozen reason is stale, so this machine's own
+        // status carries the fresh one instead of repeating what was wrong
+        // with a setting that has since been fixed.
+        if self.nmos_would_start_now() {
+            directory.message = self.nmos_restart_note();
         }
+        directory
     }
 
     /// Stops remembering, probing and showing a node that has gone quiet
@@ -444,6 +461,16 @@ impl App {
         // built with, and the one its interface has now.
         routing.self_note = self.stale_address_note();
         routing.network_note = self.network_split_note();
+        // R-33: once `self_note` already says the node would start on a
+        // restart, `routing.message` — the reason discovery gave for not
+        // running, fixed once when the node could not come up at all and
+        // never revisited — is stale, and would either repeat the same
+        // fact in different words or name whatever the *old* setting got
+        // wrong. `self_note` is the fresh half of this machine's own
+        // story; here it is also the only half shown.
+        if self.nmos_would_start_now() {
+            routing.message = None;
+        }
         routing
     }
 
@@ -495,6 +522,29 @@ impl App {
             // is the same name the media setting holds.
             &config.node_interface().unwrap_or_default(),
         )
+    }
+
+    /// Whether this machine's node did not come up at startup and the
+    /// settings as saved would let it start now (R-33) — see
+    /// [`nmos_would_start_now`]. Exposed on its own, apart from the
+    /// sentence it implies, for callers that only need the fact:
+    /// [`App::discovered`] and [`App::routing`] use it to stop repeating a
+    /// startup-time reason that a later save has made stale.
+    fn nmos_would_start_now(&self) -> bool {
+        nmos_would_start_now(&self.node_address, &crate::node::host(&self.config()))
+    }
+
+    /// R-33's one sentence for Settings and `/api/status`: `None` when the
+    /// node is running, or when it is not running for a reason the
+    /// settings as saved have not fixed — that path already has its own
+    /// answer, from `Config::problems` or `nmos_link` itself.
+    pub fn nmos_restart_note(&self) -> Option<String> {
+        if !self.nmos_would_start_now() {
+            return None;
+        }
+        Some(restart_to_start_note(
+            &self.config().node_interface().unwrap_or_default(),
+        ))
     }
 
     /// Points a receiver on one node at a sender on another — the whole
@@ -1645,6 +1695,13 @@ fn stale_address_note(was: &str, now: &str, interface: &str) -> Option<String> {
     if now == was {
         return None;
     }
+    // R-33: the node never coming up at all (`was == "localhost"`, its own
+    // never-resolved fallback) and the settings as saved now resolving one
+    // is its own case, with its own short sentence — see
+    // [`nmos_would_start_now`].
+    if nmos_would_start_now(was, now) {
+        return Some(restart_to_start_note(interface));
+    }
     let interface = if interface.is_empty() {
         "the NMOS link"
     } else {
@@ -1658,33 +1715,44 @@ fn stale_address_note(was: &str, now: &str, interface: &str) -> Option<String> {
              now. Anything routed here will not arrive until {interface} is back and LunaLux \
              Bench has been restarted."
         ),
-        // R-28: the node came up before its interface had an address, and
-        // an address has since appeared — a cable plugged in, or DHCP
-        // finally answering. Nobody was told the address it started with
-        // (a loopback node is never advertised), so this is not "moved",
-        // it is "usable now, but only after a restart" — the shape a
-        // headline alone cannot say because the App is the only thing
-        // that remembers what the node was built with.
-        // The startup fact is deliberately not pinned to an interface
-        // *name*: `interface` is the link as configured **now**, and the
-        // operator who reaches this state most often is one who has just
-        // changed that setting to fix it (bridge0 -> en5). Saying "en5 had
-        // no address when Bench started" would then be plainly false, and
-        // would contradict the node's own message, which correctly still
-        // names bridge0. What was true at startup is that there was no
-        // address to use; which interface that was is the node message's
-        // business.
-        ("localhost", has) => format!(
-            "This machine's node is on localhost, so the network cannot see it. \
-             There was no address to use when LunaLux Bench started. \
-             {interface} is now at {has} — restart LunaLux Bench to move the node there."
-        ),
         (_, has) => format!(
             "This machine is telling the network it is at {was}, but {interface} is now at {has}. \
              Restart LunaLux Bench so its node moves with it — until then a controller is being \
              handed an address that is no longer here."
         ),
     })
+}
+
+/// Whether this machine's node did not come up at startup, and the
+/// settings as saved would let it start now (R-33).
+///
+/// `crate::node::host` only ever answers `localhost` when its NMOS link
+/// could not be resolved at all — a real loopback link prints its address,
+/// `127.0.0.1`, not this word — so `was == "localhost"` is exactly "the
+/// node did not come up" and `now != "localhost"` is exactly
+/// "`nmos_link(config)` resolves against the settings as saved". That is
+/// the one comparison ADR 0018's silent dead end asks for, and it is
+/// already what `was`/`now` carry into [`stale_address_note`] — this names
+/// it so [`App::nmos_restart_note`] and [`App::discovered`] can ask the
+/// same question without a second way to compute either half of it.
+fn nmos_would_start_now(was: &str, now: &str) -> bool {
+    was == "localhost" && now != "localhost"
+}
+
+/// R-33's one sentence, quoted from the brief: three call sites
+/// (Connections' `self_note`, Settings, and `/api/status`'s `nodes`
+/// section) say this and nothing else about it, so an operator reads the
+/// same words wherever they are looking.
+fn restart_to_start_note(interface: &str) -> String {
+    let interface = if interface.is_empty() {
+        "the NMOS link"
+    } else {
+        interface
+    };
+    format!(
+        "Settings changed since launch. Quit and reopen LunaLux Bench to start the node on \
+         {interface}."
+    )
 }
 
 /// Which network NMOS discovery runs on and which one carries video, as
@@ -1866,24 +1934,61 @@ mod tests {
         assert_eq!(stale_address_note("localhost", "localhost", ""), None);
     }
 
-    /// R-28: the sibling case the guard above used to swallow. `bridge0`
-    /// had no address when Bench started, so the node came up on
+    /// R-28/R-33: the sibling case the guard above used to swallow.
+    /// `bridge0` had no address when Bench started, so the node came up on
     /// `localhost` — genuinely never advertised, same as the case above —
-    /// but the interface has since gained an address, and a restart is
-    /// what moves the node there. The old code read "started on loopback"
-    /// as "nothing to say", which was true about advertising and false
-    /// about what the operator needed to do next.
+    /// but the interface has since gained an address, so the node would
+    /// start if only it were relaunched. R-33 gave this its own short,
+    /// named-action sentence (`nmos_would_start_now`) rather than the
+    /// longer "why" R-28 shipped it with — the test below this one pins
+    /// the exact wording.
     #[test]
     fn an_interface_that_gained_an_address_after_starting_on_loopback_says_restart() {
         let note = stale_address_note("localhost", "10.0.0.100", "en5")
             .expect("an address became available and nobody was told to restart for it");
-        assert!(note.contains("localhost"), "{note}");
         assert!(note.contains("en5"), "which interface: {note}");
         assert!(
-            note.contains("10.0.0.100"),
-            "the address now available: {note}"
+            note.to_lowercase().contains("quit and reopen"),
+            "the one action, named: {note}"
         );
-        assert!(note.contains("restart"), "{note}");
+    }
+
+    /// R-33's acceptance criterion at the sentence level: the exact words
+    /// the brief asks for, with the interface named and nothing else piled
+    /// on — "short sentences" per R-28's own review note on this class of
+    /// message.
+    #[test]
+    fn r33_the_exact_sentence_names_the_action_and_nothing_else() {
+        assert_eq!(
+            stale_address_note("localhost", "10.0.0.100", "en12").as_deref(),
+            Some(
+                "Settings changed since launch. Quit and reopen LunaLux Bench to start the node \
+                 on en12."
+            )
+        );
+    }
+
+    /// With no NMOS link named at all — `nmos_link`'s "no NMOS link is
+    /// chosen" case — the sentence still reads as English rather than
+    /// naming an empty string.
+    #[test]
+    fn r33_with_no_interface_named_the_sentence_says_the_nmos_link() {
+        let note = stale_address_note("localhost", "10.0.0.100", "")
+            .expect("localhost to a real address is always worth a sentence");
+        assert!(note.contains("the NMOS link"), "{note}");
+    }
+
+    /// The distinction the brief draws between "would start now" and
+    /// "started, then moved" — both pass through `stale_address_note`, and
+    /// only the first is R-33's case. A node that started on a real
+    /// address and later lost it (`was` a real address, `now`
+    /// `"localhost"`) is the R-24 unplugged-adapter shape, not this one.
+    #[test]
+    fn r33_would_start_now_is_only_the_never_came_up_shape() {
+        assert!(!nmos_would_start_now("10.0.0.100", "localhost"));
+        assert!(!nmos_would_start_now("10.0.0.100", "10.0.0.117"));
+        assert!(!nmos_would_start_now("localhost", "localhost"));
+        assert!(nmos_would_start_now("localhost", "10.0.0.100"));
     }
 
     /// With no interface configured there is no kernel name to name, and

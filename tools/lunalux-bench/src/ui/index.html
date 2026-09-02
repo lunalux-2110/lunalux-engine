@@ -675,6 +675,10 @@
           <label for="set-node-interface">NMOS link</label>
           <select id="set-node-interface"></select>
           <span class="hint" id="set-node-interface-hint"></span>
+          <!-- R-33: ADR 0018 binds the node up at startup, so fixing this
+               dropdown does not start it — only a relaunch does, and this
+               is where the operator who just fixed it is looking. -->
+          <p class="advice hidden" id="set-node-interface-restart"></p>
         </div>
       </div>
 
@@ -2460,6 +2464,17 @@ function renderSettings(data) {
       + 'It is the only network that can see this machine or route video to it.'
     : 'No media network is chosen above, so nothing is left for NMOS to follow — '
       + 'this machine has no node until one of these two settings names an interface.';
+  // R-33: ADR 0018 binds the node's up/down state at startup the same way
+  // it binds its address, so a save that fixes this dropdown does not
+  // bring the node up — only relaunching does, and the operator who just
+  // changed this setting is looking here, not at the NMOS page.
+  const restartNote = $('set-node-interface-restart');
+  if (data.settings.node.restart_note) {
+    restartNote.textContent = data.settings.node.restart_note;
+    restartNote.classList.remove('hidden');
+  } else {
+    restartNote.classList.add('hidden');
+  }
 
   const problems = $('settings-problems');
   problems.innerHTML = '';

@@ -154,6 +154,22 @@ mod tests {
         );
     }
 
+    /// R-33: the "no NMOS node is running" dead end. The operator who just
+    /// fixed the NMOS link is looking at this dropdown, not the NMOS page,
+    /// so the restart-to-pick-this-up sentence has to be shown right here
+    /// too, not only on the page they came from.
+    #[test]
+    fn the_nmos_link_dropdown_can_say_a_restart_is_needed() {
+        assert!(
+            PAGE.contains("<p class=\"advice hidden\" id=\"set-node-interface-restart\">"),
+            "there is nowhere beside the dropdown to say a restart would pick up the change"
+        );
+        assert!(
+            PAGE.contains("data.settings.node.restart_note"),
+            "the page never reads the note the server computed"
+        );
+    }
+
     /// R-03: a stream is chosen by *pasting the SDP*, not only by naming a
     /// file on disk, and what LunaLux understood is shown before anything
     /// is sent to a device.

@@ -299,6 +299,12 @@ fn settings_json(app: &Arc<App>) -> Value {
     };
     let interfaces = lunalux_net::list_interfaces().unwrap_or_default();
     let mut described = settings::describe(&app.config(), &path, &interfaces, &warnings);
+    // R-33: the operator who just fixed the NMOS link is looking at this
+    // dropdown, not the NMOS page — so the "restart to pick this up"
+    // sentence rides beside it rather than only on the page they came
+    // from. `None` renders as `null`, which the picker's JS treats as
+    // nothing to show.
+    described["settings"]["node"]["restart_note"] = json!(app.nmos_restart_note());
     // Which source these values came from, said rather than left to be
     // assumed (R-03). It rides on the settings answer because that is the
     // panel it labels, and because it is derived from the same settings.

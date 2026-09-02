@@ -226,6 +226,80 @@ mod tests {
         std::fs::remove_file(&path).ok();
     }
 
+    /// R-33's reproduction, end to end: the owner's exact sequence, driven
+    /// through the same function both entry points call. A launch with a
+    /// link that cannot resolve, fixed by a Settings save while the
+    /// process keeps running — ADR 0018 means the node does not follow
+    /// that save, and every surface that says "not running" has to name
+    /// the restart rather than leaving an operator to guess it the way the
+    /// M4 machine did on 2026-09-01.
+    #[test]
+    fn settings_fixed_after_a_broken_launch_names_the_restart_on_every_surface() {
+        let Some(real) = lunalux_net::list_interfaces()
+            .unwrap_or_default()
+            .into_iter()
+            .find(|i| i.is_usable_for_multicast() && i.primary_ipv4().is_some())
+        else {
+            eprintln!("skipped: this machine has no usable interface to resolve");
+            return;
+        };
+
+        let path = scratch("settings-fixed-after-broken-launch");
+        let dir = path.parent().unwrap().to_path_buf();
+
+        let mut broken = Config::default();
+        broken.node.interface = Some("en99-not-here".into());
+        broken.bench.results = dir.join("results");
+        let app = App::new(broken.clone(), path.clone());
+        let nmos = bring_up_nmos(&app, &broken);
+        assert!(
+            !nmos.serving,
+            "starts broken, exactly like the owner's machine"
+        );
+        assert!(
+            app.nmos_restart_note().is_none(),
+            "the settings as saved still would not let it run"
+        );
+
+        // The operator's fix: point the NMOS link at a real interface and
+        // save, without restarting — R-28/R-30 already accept this write.
+        let mut fixed = broken.clone();
+        fixed.node.interface = Some(real.name.clone());
+        app.save_settings(fixed)
+            .expect("a real interface saves cleanly");
+
+        let expected = format!(
+            "Settings changed since launch. Quit and reopen LunaLux Bench to start the node on \
+             {}.",
+            real.name
+        );
+
+        // Settings: the one sentence, next to the dropdown that changed.
+        assert_eq!(app.nmos_restart_note().as_deref(), Some(expected.as_str()));
+
+        // The NMOS page (Connections panel): self_note carries it, and the
+        // stale reason discovery started with is not shown alongside it —
+        // R-28's own architect review flagged exactly this shape of
+        // contradiction the other way round.
+        let routing = app.routing();
+        assert_eq!(routing.self_note.as_deref(), Some(expected.as_str()));
+        assert_eq!(
+            routing.message, None,
+            "the frozen startup-time reason must not contradict self_note: {:?}",
+            routing.message
+        );
+
+        // `/api/status`'s `nodes` section — R-30's SESSION-NOTES calls it
+        // "/api/nodes" — carries the same sentence rather than the frozen
+        // "en99-not-here" reason from before the fix.
+        let directory = app.discovered();
+        assert!(!directory.running, "the node still is not actually up");
+        assert_eq!(directory.message.as_deref(), Some(expected.as_str()));
+
+        std::fs::remove_file(&path).ok();
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
     /// Both entry points must bring NMOS up, and the reason this is a test
     /// rather than a convention is that the convention failed: the `.app`
     /// shipped in v0.1.6 and v0.2.0 serving the page and nothing else,
