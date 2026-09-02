@@ -119,7 +119,21 @@ impl Binary {
                 candidates
             }
             InstallShape::CliTool { exe_name } => {
-                vec![PathBuf::from("/usr/local/bin").join(exe_name)]
+                // The `.pkg` drops CLI tools in `/usr/local/bin`; the
+                // dev-update tarball (scripts/dev-update.sh) unpacks them
+                // into `bin/` beside the app bundles. Derive that second
+                // location from Bench's own bundle the same way the app
+                // case does, so a machine updated without the .pkg still
+                // finds its pattern sender rather than telling the
+                // operator to install a .pkg they deliberately did not use.
+                let mut candidates = vec![PathBuf::from("/usr/local/bin").join(exe_name)];
+                if let Some(dir) = current_exe.and_then(bundle_container_dir) {
+                    let beside = dir.join("bin").join(exe_name);
+                    if !candidates.contains(&beside) {
+                        candidates.push(beside);
+                    }
+                }
+                candidates
             }
         }
     }
@@ -135,8 +149,8 @@ impl Binary {
                 self.what()
             ),
             InstallShape::CliTool { exe_name } => format!(
-                "Could not find {}: {exe_name} is not installed in /usr/local/bin. Install \
-                 LunaLux from its .pkg, then try again.",
+                "Could not find {}: {exe_name} is not in /usr/local/bin or beside this app. \
+                 Install LunaLux from its .pkg, or update the dev copy, then try again.",
                 self.what()
             ),
         }
@@ -511,6 +525,38 @@ mod tests {
         assert_eq!(
             locate(Binary::Viewer, Some(&bench_exe), &exists),
             Some(expected)
+        );
+    }
+
+    #[test]
+    fn a_cli_tool_is_found_in_the_dev_bin_beside_a_moved_bench() {
+        // The dev-update layout: ~/Applications/LunaLux/LunaLux Bench.app
+        // and ~/Applications/LunaLux/bin/lunalux-pattern. Bench must find
+        // the pattern sender there, not only in /usr/local/bin — the bug
+        // the owner hit on shrimpbrat after a dev install (no .pkg).
+        let bench_exe = PathBuf::from(
+            "/Users/me/Applications/LunaLux/LunaLux Bench.app/Contents/MacOS/lunalux-bench-app",
+        );
+        let expected = PathBuf::from("/Users/me/Applications/LunaLux/bin/lunalux-pattern");
+        let exists = |p: &Path| p == expected;
+        assert_eq!(
+            locate(Binary::Pattern, Some(&bench_exe), &exists),
+            Some(expected)
+        );
+    }
+
+    #[test]
+    fn a_cli_tool_still_prefers_usr_local_bin_when_the_pkg_installed_it() {
+        // The .pkg path wins when it is present, so a machine with both a
+        // pkg install and a dev copy behaves as it always did.
+        let bench_exe = PathBuf::from(
+            "/Users/me/Applications/LunaLux/LunaLux Bench.app/Contents/MacOS/lunalux-bench-app",
+        );
+        let pkg = PathBuf::from("/usr/local/bin/lunalux-pattern");
+        let exists = |p: &Path| p == pkg;
+        assert_eq!(
+            locate(Binary::Pattern, Some(&bench_exe), &exists),
+            Some(pkg)
         );
     }
 
