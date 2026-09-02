@@ -308,8 +308,10 @@ fn an_announcement_on_one_interface_is_invisible_on_another() {
 
     // Long enough that the same registration would have been listed many
     // times over by a browse on the interface it *was* made on — the
-    // sibling test above sees one in well under a second.
-    let watch_for = Duration::from_secs(3);
+    // sibling test above sees one in well under a second. (T-01: was 3s;
+    // 1s is still several multiples of that "well under a second", and
+    // every second here is paid by every future run.)
+    let watch_for = Duration::from_secs(1);
     let deadline = Instant::now() + watch_for;
     while Instant::now() < deadline {
         assert!(

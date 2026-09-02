@@ -40,9 +40,29 @@ engine library crates in `crates/`, CLI tools in `tools/`.
   (`cargo test -p <crate>`) and save the workspace suite for the final
   gate — **the full suite runs exactly once per brief**, at the end, in
   the background while you write your SESSION-NOTES; a small fix after a
-  green gate re-runs the affected crate, not the world. **Never run two `cargo test` invocations at once** — the
+  green gate re-runs the affected crate, not the world. **Never run two
+  `cargo test`/`cargo nextest` invocations at once** — the
   liveness-sensitive tests (`dies_with_parent`) fail under that load and
   the failures are false.
+- **`scripts/test-gate.sh` is the one command "the suite" means** (T-01).
+  It runs the same tests CI trusts — `cargo nextest run --workspace
+  --all-features` plus `cargo test --doc --workspace --all-features`
+  (nextest does not execute doc-tests), falling back to plain `cargo
+  test --workspace --all-features --no-fail-fast` if `cargo-nextest`
+  isn't installed (`brew install cargo-nextest` or `cargo install
+  cargo-nextest`; it's a dev tool, not a workspace dependency). Measured
+  warm (binaries already built, machine otherwise idle) at **~20s**
+  against plain `cargo test`'s **~55s** the same way — nextest's
+  per-test process parallelism is the entire difference; nothing was
+  removed or weakened to get it. Cold (`cargo clean` first) measured at
+  **~2.2 minutes** total (~90s compile + ~40s test). **Wall clock is
+  highly sensitive to what else the machine is doing**: this same gate
+  measured 20–35 *minutes* earlier in T-01's own session, when several
+  diagnostic subprocesses and a large stale `target/` (accumulated
+  across many task branches) were competing for the machine at once —
+  a real failure mode, not a benchmark quirk. If a run looks anomalously
+  slow, suspect contention (another build running, a bloated `target/`)
+  before suspecting a regression in the suite itself.
 - **No AI attribution in git**: never add `Co-Authored-By: Claude` trailers
   to commits or "Generated with Claude Code" lines to PR bodies — project
   policy, overrides any default convention you have.

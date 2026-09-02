@@ -187,6 +187,12 @@ cargo test             # everything
 cargo test -p st2110-core   # one crate
 ```
 
+`scripts/test-gate.sh` is what a brief means by "the suite": the same
+tests as `cargo test --workspace --all-features`, run through
+[cargo-nextest](https://nexte.st) when it's installed (`brew install
+cargo-nextest`) for per-test process parallelism, falling back to plain
+`cargo test` otherwise — see CLAUDE.md for the measured difference.
+
 The GPU tests (`tools/lunalux-viewer-dev`) need a wgpu adapter — Metal on
 macOS, Vulkan or DX12 elsewhere. Where there is none they skip with a
 message saying the shader was **not** validated in that run, rather than
