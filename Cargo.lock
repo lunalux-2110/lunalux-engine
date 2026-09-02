@@ -1539,6 +1539,8 @@ name = "lunalux-net"
 version = "0.0.1"
 dependencies = [
  "libc",
+ "lunalux-log",
+ "lunalux-stream",
  "lunalux-timebase",
  "socket2",
  "thiserror 2.0.20",
