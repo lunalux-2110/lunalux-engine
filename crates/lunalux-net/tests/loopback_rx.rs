@@ -969,9 +969,23 @@ fn dropping_one_consumer_leaves_the_flow_arriving_for_the_rest() {
         survivor.is_running(),
         "one consumer leaving tore the flow out from under the other"
     );
+    // Drain patiently rather than once. `wait_for_thread_received` returns
+    // whatever it has when its deadline passes — it does not assert — so on
+    // a loaded machine (the whole workspace suite running in parallel) the
+    // RX thread can still be a datagram or two behind when it returns, and
+    // a single drain then reads 2 of 3 and calls it a lost packet. The
+    // claim under test is that the survivor keeps receiving after its
+    // neighbour leaves, which is about *whether* they arrive, not how
+    // quickly; waiting for them says that and nothing else.
     let mut seen = 0;
-    while survivor.try_recv().is_some() {
-        seen += 1;
+    let deadline = Instant::now() + SETTLE;
+    while seen < 3 && Instant::now() < deadline {
+        while survivor.try_recv().is_some() {
+            seen += 1;
+        }
+        if seen < 3 {
+            std::thread::sleep(Duration::from_millis(1));
+        }
     }
     assert_eq!(seen, 3, "the surviving window stopped receiving");
 }
