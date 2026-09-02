@@ -132,6 +132,12 @@ enum Command {
         /// Stop after this many seconds (omit to run until interrupted).
         #[arg(long)]
         duration: Option<f64>,
+        /// Write this run's diagnostics to a JSON Lines file: `--log` for
+        /// the default location under this machine's results folder, or
+        /// `--log <path>` for a file of your choosing. Off unless asked
+        /// for, and costs the receive path nothing when off.
+        #[arg(long, value_name = "PATH", num_args = 0..=1, default_missing_value = "")]
+        log: Option<PathBuf>,
     },
 }
 
@@ -209,6 +215,7 @@ fn run(command: Command, config_path: Option<&Path>) -> Result<ExitCode, String>
             png_on_damage,
             png_dir,
             duration,
+            log,
         } => {
             // The settings file is read only for `live` — the pcap
             // subcommands touch no network and have nothing to resolve.
@@ -224,6 +231,13 @@ fn run(command: Command, config_path: Option<&Path>) -> Result<ExitCode, String>
                 return Ok(ExitCode::SUCCESS);
             }
             let sdp = read_sdp_input(sdp.as_deref(), stream.as_deref(), &library)?;
+            // Opened before the session so the header, and every line
+            // after it, describes the run from its first moment. Closed
+            // below whichever way the run ends, so the file an operator
+            // carries away is a complete account and not a truncated one.
+            if let Some(dest) = &log {
+                start_log(dest, &settings, &sdp, iface.as_deref());
+            }
             let healthy = cmd_live::run(
                 cmd_live::LiveOptions {
                     sdp,
@@ -241,7 +255,9 @@ fn run(command: Command, config_path: Option<&Path>) -> Result<ExitCode, String>
                     duration_secs: duration,
                 },
                 &settings.config,
-            )?;
+            );
+            lunalux_log::stop();
+            let healthy = healthy?;
             Ok(if healthy {
                 ExitCode::SUCCESS
             } else {
@@ -249,6 +265,37 @@ fn run(command: Command, config_path: Option<&Path>) -> Result<ExitCode, String>
             })
         }
     }
+}
+
+/// Opens this run's log, with everything Probe has already resolved
+/// written into the header.
+///
+/// The rule L-01 sets is that the file must make sense on a machine that
+/// has never seen this one, so what goes in is the *answers* — the
+/// interface actually chosen, the receive location actually used — not the
+/// flags that were typed. Reconstructing those after the fact is precisely
+/// what R-28 and P-05 had to do.
+fn start_log(
+    dest: &Path,
+    settings: &lunalux_config::Loaded,
+    sdp: &Option<cmd_live::SdpInput>,
+    iface: Option<&str>,
+) {
+    let results = settings.config.results_dir(None);
+    let options =
+        lunalux_log::LogOptions::new(lunalux_log::log_dir(&results), "probe", lunalux_log::BUILD)
+            .at(lunalux_log::flag_path(dest))
+            .setting("results", results.display().to_string())
+            .setting("settings_file", settings.path.display().to_string())
+            .maybe_setting("interface", settings.config.interface(iface))
+            .setting(
+                "sdp",
+                match sdp {
+                    Some(sdp) => sdp.what.clone(),
+                    None => "none (manual mode)".to_string(),
+                },
+            );
+    lunalux_log::start_or_say(options);
 }
 
 /// Which SDP `probe live` was pointed at: a file, standard input, a stream

@@ -1571,6 +1571,7 @@ dependencies = [
  "clap",
  "libc",
  "lunalux-config",
+ "lunalux-log",
  "lunalux-net",
  "lunalux-sdp",
  "lunalux-stream",
@@ -1596,6 +1597,7 @@ version = "0.0.1"
 dependencies = [
  "clap",
  "lunalux-config",
+ "lunalux-log",
  "lunalux-net",
  "lunalux-pcap",
  "lunalux-sdp",

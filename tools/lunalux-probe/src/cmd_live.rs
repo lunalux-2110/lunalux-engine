@@ -12,6 +12,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use lunalux_config::Config;
+use lunalux_log::{Name, Record};
 use lunalux_net::InterfaceSelector;
 use lunalux_stream::{
     DrainSnapshot, Engine, ReceiverConfig, SessionStatsSnapshot, VideoFrame,
@@ -76,36 +77,59 @@ pub fn run(opts: LiveOptions, settings: &Config) -> Result<bool, String> {
         std::fs::create_dir_all(dir).map_err(|e| format!("creating {}: {e}", dir.display()))?;
     }
 
+    // Read off before the config is handed to the engine, which takes it
+    // by value: these three are what the log header cannot infer.
+    let (bind, width, height) = (config.bind, config.width, config.height);
+
     let timebase: Arc<dyn TimeBase> = Arc::new(SystemTimeBase::new());
     let mut engine = Engine::new(timebase);
     let receiver = engine.add_receiver(config).map_err(|e| e.to_string())?;
-    eprintln!(
+    lunalux_log::say!(
         "probe live: joined \"{}\" (session {})",
         receiver.name(),
         receiver.id()
     );
+    // The session's own line in the file, as data rather than as the
+    // sentence above: what was joined, where, and over which backend —
+    // the three things a reader on another machine cannot infer.
+    if lunalux_log::is_on() {
+        lunalux_log::event("session_join")
+            .about(receiver.name())
+            .message(format!("joined {bind}"))
+            .field("session", receiver.id().to_string())
+            .field("bind", bind.to_string())
+            .field("width", u64::from(width))
+            .field("height", u64::from(height))
+            .field(
+                "receive_path",
+                receiver.receive_path().map(|p| p.to_string()),
+            )
+            .emit();
+    }
     // Which backend the packets are coming over, printed before the first
     // stats line so it lands in every artifact. On Darwin this is the
     // difference between a clean 1080p60 and half of it (ADR 0012), and a
     // bench run that did not record it cannot be interpreted afterwards.
     if let Some(path) = receiver.receive_path() {
-        eprintln!("probe live: receive path: {path}");
+        lunalux_log::say!("probe live: receive path: {path}");
     }
     if let Some(note) = receiver.receive_path_note() {
-        eprintln!("probe live: {note}");
+        lunalux_log::say!("probe live: {note}");
     }
     // And how the session thread is scheduled, for the same reason: M2-10
     // measured the difference between a reservation and ordinary priority
     // as the difference between a queue that stays near empty and one that
     // overflows on a busy machine.
     match receiver.thread_policy() {
-        Some(p) => eprintln!(
+        Some(p) => lunalux_log::say!(
             "probe live: session thread: {} µs reserved per {} µs period (constraint {} µs)",
             p.computation_ns / 1_000,
             p.period_ns / 1_000,
             p.constraint_ns / 1_000
         ),
-        None => eprintln!("probe live: session thread: ordinary priority (no reservation granted)"),
+        None => lunalux_log::say!(
+            "probe live: session thread: ordinary priority (no reservation granted)"
+        ),
     }
 
     let start = Instant::now();
@@ -117,6 +141,11 @@ pub fn run(opts: LiveOptions, settings: &Config) -> Result<bool, String> {
         .duration_secs
         .map(|secs| start + Duration::from_secs_f64(secs.max(0.0)));
     let mut last_print = start;
+    // V-03's link watch, as a transition rather than as a state: the file
+    // should carry the moment the interface went and the moment it came
+    // back, in the wording the viewer's no-signal card uses, not one line
+    // a second repeating that nothing has changed.
+    let mut last_link_note: Option<String> = None;
 
     loop {
         if let Some((frame, _skipped)) = receiver.frames().try_recv_latest() {
@@ -132,6 +161,13 @@ pub fn run(opts: LiveOptions, settings: &Config) -> Result<bool, String> {
                 &receiver.stats(),
                 &receiver.drain(),
             );
+            // On the tick and not on every poll: `link()` and `note()`
+            // both build a `String`, and this loop comes round every 20 ms.
+            // A second's delay in noticing a cable is nothing next to the
+            // two seconds V-01 waits before calling a signal lost.
+            if lunalux_log::is_on() {
+                note_link_change(&receiver, &mut last_link_note);
+            }
             last_print = now;
         }
 
@@ -146,6 +182,13 @@ pub fn run(opts: LiveOptions, settings: &Config) -> Result<bool, String> {
     }
 
     let elapsed = start.elapsed();
+    if lunalux_log::is_on() {
+        lunalux_log::event("session_teardown")
+            .about(receiver.name())
+            .message("the session was stopped")
+            .field("elapsed_ms", elapsed.as_millis() as u64)
+            .emit();
+    }
     // Read before the session is stopped and the last drain pass recorded:
     // both handles keep working afterwards, but the counters and the drain
     // figures should describe the same instant.
@@ -182,7 +225,7 @@ fn resolve_config(opts: &LiveOptions, settings: &Config) -> Result<ReceiverConfi
             // explains a stream that "should work" and does not, so they
             // are said before the join rather than dropped.
             for warning in &outcome.warnings {
-                eprintln!("probe live: {}: {warning}", sdp.what);
+                lunalux_log::say!("probe live: {}: {warning}", sdp.what);
             }
             ReceiverConfig::from_stream_description(&outcome.description)
                 .map_err(|e| format!("{}: {e}", sdp.what))?
@@ -252,7 +295,7 @@ fn maybe_write_png(opts: &LiveOptions, frame: &VideoFrame) -> Result<(), String>
     let rgb =
         png_writer::frame_to_rgb_bytes(&frame.data, frame.width, frame.height, frame.row_bytes());
     png_writer::write_png(&path, frame.width, frame.height, &rgb)?;
-    eprintln!("probe live: wrote {}", path.display());
+    lunalux_log::say!("probe live: wrote {}", path.display());
     Ok(())
 }
 
@@ -294,6 +337,25 @@ fn has_unexplained_drops(s: &SessionStatsSnapshot) -> bool {
         || s.placement_errors > 0
 }
 
+/// Logs the link watch's verdict when it changes, in the wording the
+/// viewer's no-signal card uses (V-03). Only the changes: a file that
+/// repeated "the interface is fine" once a second would bury the one line
+/// that matters.
+fn note_link_change(receiver: &lunalux_stream::Receiver, last: &mut Option<String>) {
+    let note = receiver.link().and_then(|link| link.note());
+    if note == *last {
+        return;
+    }
+    let said = note
+        .clone()
+        .unwrap_or_else(|| "the interface is present and nothing has happened to it".to_string());
+    lunalux_log::event("link_watch")
+        .about(receiver.name())
+        .message(said)
+        .emit();
+    *last = note;
+}
+
 fn print_stats(
     json: bool,
     elapsed: Duration,
@@ -301,6 +363,19 @@ fn print_stats(
     snap: &SessionStatsSnapshot,
     drain: &DrainSnapshot,
 ) {
+    // The gate first, and the record built only behind it: with `--log`
+    // off this is one relaxed atomic load and nothing else, which is the
+    // whole of what L-01 lets logging cost a run that did not ask for it.
+    // The snapshot is `Copy`, so the record costs a memcpy and no
+    // allocation even when the gate is open.
+    if lunalux_log::is_on() {
+        lunalux_log::log(Record::ReceiverTick {
+            name: Name::new(name),
+            elapsed_ms: elapsed.as_millis() as u64,
+            stats: *snap,
+            drain: *drain,
+        });
+    }
     if json {
         println!("{}", render_json(elapsed, name, snap, drain));
     } else {

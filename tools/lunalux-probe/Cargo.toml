@@ -23,3 +23,7 @@ lunalux-timebase.workspace = true
 # M3-03: the classic pcap reader moved to a shared dev crate once a third
 # caller (lunalux-viewer-dev) needed it too (M2-02's rule).
 lunalux-pcap.workspace = true
+# L-01: `probe live --log` writes the run's ticks and transitions to one
+# JSON Lines file. An existing workspace crate, and off unless the flag
+# asks for it — see its docs for what "off" costs the receive path.
+lunalux-log.workspace = true

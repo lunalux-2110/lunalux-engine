@@ -88,6 +88,13 @@ use std::time::Duration;
 
 use writer::Message;
 
+/// The build every tool records in its log header: `git describe` at
+/// compile time, falling back to the crate version where there is no git.
+///
+/// One string for the whole workspace, so two tools logging the same run
+/// cannot disagree about which build they are.
+pub const BUILD: &str = env!("LUNALUX_GIT_VERSION");
+
 /// How many of a tool's log files survive rotation, including the one
 /// about to be written. The brief's "keep the last few, say 5".
 pub const DEFAULT_KEEP: usize = 5;
@@ -419,6 +426,31 @@ fn sender() -> &'static SyncSender<Message> {
         }
         tx
     })
+}
+
+/// The exact file a `--log[=PATH]` flag names, or `None` meaning "the
+/// default location".
+///
+/// Every tool spells the flag the same way — absent is off, bare is the
+/// default location, with a path is that file — so the interpretation
+/// lives here once rather than in four `main`s that could drift.
+pub fn flag_path(flag: &Path) -> Option<PathBuf> {
+    (!flag.as_os_str().is_empty()).then(|| flag.to_path_buf())
+}
+
+/// Starts a log and says where it went, or says why it could not and
+/// carries on regardless.
+///
+/// The policy, in one place: a tool never fails to do its job because its
+/// diagnostics could not be written. An operator who asked for a log and
+/// did not get one is told on stderr, at the top of the run, where they
+/// will see it.
+pub fn start_or_say(options: LogOptions) {
+    let tool = options.header.tool;
+    match start(options) {
+        Ok(path) => eprintln!("{tool}: logging this run to {}", path.display()),
+        Err(e) => eprintln!("{tool}: not logging this run — {e}"),
+    }
 }
 
 /// Resolves the directory logs go in from a results location.

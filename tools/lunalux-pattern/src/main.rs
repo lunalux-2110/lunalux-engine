@@ -117,6 +117,12 @@ struct SendOpts {
     /// Seconds between stats lines.
     #[arg(long, default_value_t = 1.0)]
     interval: f64,
+    /// Write this run's diagnostics to a JSON Lines file: `--log` for the
+    /// default location under this machine's results folder, or
+    /// `--log <path>` for a file of your choosing. Off unless asked for,
+    /// and costs the transmit path nothing when off.
+    #[arg(long, value_name = "PATH", num_args = 0..=1, default_missing_value = "")]
+    log: Option<PathBuf>,
     /// Emit stats lines as JSON (one object per line) instead of text.
     #[arg(long)]
     json: bool,
@@ -217,6 +223,7 @@ fn run(command: Command, config_path: Option<&Path>) -> Result<ExitCode, String>
     for warning in &settings.warnings {
         eprintln!("pattern: {} — {warning}", settings.path.display());
     }
+    let settings_path = settings.path.clone();
     let settings = &settings.config;
     timing.mark("settings");
 
@@ -248,7 +255,15 @@ fn run(command: Command, config_path: Option<&Path>) -> Result<ExitCode, String>
         }
     };
     timing.mark("pattern");
-    run_send(pattern, width, height, send, settings, timing)
+    run_send(
+        pattern,
+        width,
+        height,
+        send,
+        settings,
+        &settings_path,
+        timing,
+    )
 }
 
 fn require_size(send: &SendOpts) -> Result<(u32, u32), String> {
@@ -265,6 +280,10 @@ fn run_send(
     height: u32,
     send: SendOpts,
     settings: &Config,
+    // Where the settings came from, for `--log`'s header: a `Config` does
+    // not carry its own path, and a reader on another machine needs to
+    // know which file these answers came out of.
+    settings_path: &Path,
     mut timing: StartupTiming,
 ) -> Result<ExitCode, String> {
     let format = VideoFormat::ycbcr422_10(Colorimetry::Bt709);
@@ -290,6 +309,25 @@ fn run_send(
         config = with_payload_budget(config, budget);
     }
     let queue_capacity = config.frame_queue_capacity;
+    // Opened before the session, so the header describes the run from its
+    // first moment and the join itself is inside the file.
+    if let Some(dest) = &send.log {
+        let results = settings.results_dir(None);
+        lunalux_log::start_or_say(
+            lunalux_log::LogOptions::new(
+                lunalux_log::log_dir(&results),
+                "pattern",
+                lunalux_log::BUILD,
+            )
+            .at(lunalux_log::flag_path(dest))
+            .setting("results", results.display().to_string())
+            .setting("settings_file", settings_path.display().to_string())
+            .maybe_setting("interface", interface.clone())
+            .setting("destination", config.destination.to_string())
+            .setting("geometry", format!("{width}x{height}@{}", send.rate))
+            .setting("ttl", settings.send_ttl(send.ttl).to_string()),
+        );
+    }
     timing.mark("config");
 
     let timebase: Arc<dyn TimeBase> = Arc::new(SystemTimeBase::new());
@@ -316,12 +354,23 @@ fn run_send(
         Some("-") | None => print!("{sdp}"),
         Some(path) => std::fs::write(path, &sdp).map_err(|e| format!("{path}: {e}"))?,
     }
-    eprintln!(
+    lunalux_log::say!(
         "pattern: sending {width}x{height}@{} to {} as '{}'",
         send.rate,
         sender.destination(),
         sender.name()
     );
+    if lunalux_log::is_on() {
+        lunalux_log::event("session_start")
+            .about(sender.name())
+            .message(format!("sending to {}", sender.destination()))
+            .field("destination", sender.destination().to_string())
+            .field("local_addr", sender.local_addr().to_string())
+            .field("width", u64::from(width))
+            .field("height", u64::from(height))
+            .field("rate", u64::from(send.rate))
+            .emit();
+    }
     timing.mark("sdp");
 
     let stats_interval = Duration::from_secs_f64(send.interval.max(0.01));
@@ -380,11 +429,22 @@ fn run_send(
     // Closes the run out, so `shutdown` below measures the stop and not
     // the whole session that preceded it.
     timing.mark("run");
+    if lunalux_log::is_on() {
+        lunalux_log::event("session_stop")
+            .about(sender.name())
+            .message("the sender was shut down")
+            .field("elapsed_ms", start.elapsed().as_millis() as u64)
+            .field("frames_submitted", sender.stats().frames_submitted)
+            .emit();
+    }
     engine.shutdown();
     timing.mark("shutdown");
     if send.startup_timing {
-        eprintln!("{}", timing.render_json());
+        lunalux_log::say!("{}", timing.render_json());
     }
+    // Closed here rather than left to the process exiting, so the file an
+    // operator carries away is complete the moment `pattern` returns.
+    lunalux_log::stop();
     Ok(ExitCode::SUCCESS)
 }
 
@@ -560,6 +620,18 @@ fn print_stats(
     stats: &SenderStatsSnapshot,
     pacer: &TxPacerSnapshot,
 ) {
+    // The gate first, and nothing built behind it when it is closed: with
+    // `--log` off this is one relaxed atomic load, which is all L-01 lets
+    // logging cost a run that did not ask for it. Both snapshots are
+    // `Copy`, so an open gate costs a memcpy and no allocation.
+    if lunalux_log::is_on() {
+        lunalux_log::log(lunalux_log::Record::SenderTick {
+            name: lunalux_log::Name::new(name),
+            elapsed_ms: elapsed.as_millis() as u64,
+            stats: *stats,
+            pacer: *pacer,
+        });
+    }
     let per_syscall = pacer.datagrams_per_syscall(&stats.tx).unwrap_or(0.0);
     if json {
         println!(
