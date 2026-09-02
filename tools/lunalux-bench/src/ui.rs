@@ -307,7 +307,7 @@ mod tests {
         for control in [
             "connections-sources",
             "connections-destinations",
-            "connections-patch",
+            "patch-from-chip",
             "connections-result",
         ] {
             assert!(PAGE.contains(control), "the page has no {control} control");
@@ -364,8 +364,125 @@ mod tests {
                 "the controller's own text leaks {jargon:?}"
             );
         }
-        // The button names both ends of what it is about to do.
-        assert!(PAGE.contains("`Patch ${PATCH_FROM.name} to ${PATCH_TO.name}`"));
+        // R-34: the destination row's own button names both ends too — the
+        // destination is implicit in which row the button sits on, so only
+        // the source's name need appear in the label itself; the full
+        // sentence still exists, in the title an operator sees on hover.
+        assert!(PAGE.contains("`Patch ${PATCH_FROM.name} here`"));
+        assert!(PAGE.contains("`Patch ${PATCH_FROM.name} to ${destination.name}`"));
+    }
+
+    /// The `.hidden` utility must be declared after every class rule that
+    /// sets its own `display`, because they share its specificity and the
+    /// later declaration wins. Declared earlier it loses silently: the
+    /// element keeps its `display: flex` and stays on screen while every
+    /// bit of markup and JS believes it is hidden.
+    ///
+    /// This has bitten four times — `.run-indicator` and `.dead-overlay`
+    /// carry one-off `.x.hidden` patches from earlier rounds, R-34's
+    /// "Patching from:" chip shipped permanently visible and empty, and
+    /// `.mode` would have shown an empty pill the first time the badge had
+    /// no text. Ordering fixes all of them at once, including rules nobody
+    /// has written yet, so it is worth a test rather than a comment.
+    #[test]
+    fn the_hidden_rule_is_declared_last() {
+        let css = PAGE.split("</style>").next().expect("a stylesheet");
+        let hidden = css
+            .find("\n  .hidden { display: none; }")
+            .expect("the generic .hidden utility rule");
+        for (offset, _) in css.match_indices("display:") {
+            if offset <= hidden {
+                continue;
+            }
+            // Find the selector this declaration belongs to.
+            let selector_start = css[..offset].rfind('}').map_or(0, |i| i + 1);
+            let selector = css[selector_start..offset].trim();
+            assert!(
+                !selector.starts_with('.') || selector.contains(".hidden"),
+                "`{}` sets a display after `.hidden` is declared, so it wins on \
+                 equal specificity and `.hidden` will not hide it — move `.hidden` \
+                 back to the end of the stylesheet, or give this one its own \
+                 `.x.hidden` rule",
+                selector.lines().next().unwrap_or(selector)
+            );
+        }
+    }
+
+    /// R-34: "select a source, then every destination is one click" — the
+    /// owner's own description of how a broadcast routing panel works. Each
+    /// destination row gets its own Patch action, disabled with the same
+    /// refusal vocabulary the panel already uses elsewhere until a source
+    /// is chosen, and wired to the same route the old bottom-of-panel
+    /// button used.
+    #[test]
+    fn each_destination_row_carries_its_own_patch_button() {
+        let start = PAGE
+            .find("function drawDestination")
+            .expect("drawDestination exists");
+        let end = start
+            + PAGE[start..]
+                .find("\nfunction updatePatchFromChip")
+                .expect("drawDestination ends before the chip updater");
+        let body = &PAGE[start..end];
+        assert!(
+            body.contains("take.className = 'primary take'"),
+            "the destination row has no per-row Patch button"
+        );
+        assert!(
+            body.contains("Pick a source first"),
+            "the per-row button gives no reason for being disabled without a source"
+        );
+        assert!(
+            body.contains("does not take routing changes yet"),
+            "the per-row button does not reuse the panel's existing refusal vocabulary"
+        );
+        assert!(
+            body.contains("/api/connections/patch") && body.contains("to_node: node.key"),
+            "the per-row button is not wired to patch this destination"
+        );
+        // Unpatch is unchanged: still per-destination, still its own button.
+        assert!(body.contains("/api/connections/unpatch"));
+    }
+
+    /// R-34: the selected source survives a patch — this is what turns
+    /// one-to-many routing into a click per destination instead of a
+    /// re-pick per destination — and stays visible near the top of the
+    /// panel so an operator scrolled down to a distant destination is never
+    /// guessing what they chose. Only an explicit re-click, via the chip's
+    /// own clear affordance, gives it up.
+    #[test]
+    fn the_chosen_source_survives_a_patch_and_only_clears_on_request() {
+        assert!(PAGE.contains("id=\"patch-from-chip\""));
+        assert!(PAGE.contains("Patching from:"));
+        let start = PAGE
+            .find("function drawDestination")
+            .expect("drawDestination exists");
+        let end = start
+            + PAGE[start..]
+                .find("\nfunction updatePatchFromChip")
+                .expect("drawDestination ends before the chip updater");
+        assert!(
+            !PAGE[start..end].contains("PATCH_FROM = null"),
+            "a per-row patch must not clear the selected source"
+        );
+        assert!(PAGE.contains("$('patch-from-chip-clear').onclick"));
+    }
+
+    /// R-34: "do not keep two competing patch affordances" — the bottom
+    /// bar's single Patch button and its "Start again" clear are gone now
+    /// that every destination row carries its own.
+    #[test]
+    fn the_bottom_patch_bar_is_gone_in_favour_of_the_per_row_button() {
+        assert!(!PAGE.contains("id=\"connections-patch\""));
+        assert!(!PAGE.contains("id=\"connections-clear\""));
+    }
+
+    /// R-34: "reduce the scrolling itself where it is cheap" — each
+    /// column's own header stays on screen while its list scrolls past it,
+    /// so the operator always knows which half of the patchbay they are in.
+    #[test]
+    fn each_pick_columns_header_is_sticky() {
+        assert!(PAGE.contains(".pick h3 { position: sticky; top: 0;"));
     }
 
     /// M6-04: a stream routed *to* this machine that could not be shown is

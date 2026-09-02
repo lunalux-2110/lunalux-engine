@@ -158,7 +158,6 @@
   .problem { margin-top: 10px; padding: 8px 12px; border-radius: 8px;
              border-left: 3px solid var(--warn); color: var(--dim); font-size: 13px; }
   .problem.blocking { border-left-color: var(--bad); color: var(--ink); }
-  .hidden { display: none; }
   .toast { position: fixed; bottom: 20px; left: 50%; transform: translateX(-50%);
            background: var(--panel); border: 1px solid var(--edge); border-radius: 10px;
            padding: 10px 16px; opacity: 0; transition: opacity .25s; pointer-events: none; }
@@ -206,8 +205,14 @@
      failure this panel exists to avoid. */
   .patchbay { display: grid; gap: 16px; margin-top: 16px;
               grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); }
-  .pick h3 { font-size: 13px; text-transform: uppercase; letter-spacing: .08em;
-             color: var(--dim); margin: 0 0 10px; font-weight: 600; }
+  /* R-34: sticky group headers, so an operator scrolled deep into a long
+     source or destination list still knows which half of the patchbay they
+     are looking at — the sticky sidenav (R-22) sets the precedent for
+     `top: 0`, and an opaque background is what keeps rows from sliding
+     through the header rather than under it. */
+  .pick h3 { position: sticky; top: 0; z-index: 1; background: var(--bg);
+             font-size: 13px; text-transform: uppercase; letter-spacing: .08em;
+             color: var(--dim); margin: 0 0 10px; padding: 6px 0; font-weight: 600; }
   .node-group { border: 1px solid var(--edge); border-radius: 10px; padding: 10px 12px;
                 margin-bottom: 10px; }
   .node-group > .who { display: flex; align-items: baseline; gap: 8px; flex-wrap: wrap;
@@ -224,8 +229,16 @@
   .port .routed { color: var(--good); }
   .port-row { display: flex; gap: 6px; align-items: stretch; margin-bottom: 6px; }
   .port-row .port { margin-bottom: 0; flex: 1; min-width: 0; }
-  .port-row button.unpatch { flex: none; }
+  .port-row button.unpatch, .port-row button.take { flex: none; }
   .empty-note { color: var(--dim); font-size: 12px; margin: 4px 0 0; }
+  /* R-34: the persistent reminder of what is about to be patched, so the
+     operator working their way down a long destination list never has to
+     scroll back up to check what they picked. */
+  .chip { display: flex; align-items: center; gap: 8px; margin-top: 12px;
+          padding: 8px 12px; border: 1px solid var(--accent); border-radius: 999px;
+          background: var(--panel); width: fit-content; font-size: 13px; }
+  .chip b { font-weight: 600; }
+  .chip button { padding: 3px 10px; font-size: 12px; }
   /* R-25: a box that was here and is not. Warn rather than bad — nothing
      has failed a test, something has stopped answering, and the row is
      there to be read once and acted on rather than to alarm. */
@@ -249,6 +262,19 @@
   .dead-box h1 { font-size: 22px; margin: 0 0 10px; color: var(--bad); }
   .dead-box p { margin: 4px 0; color: #c8ced9; max-width: 440px; }
   .dead-detail { font-size: 12px; color: #8b93a3; }
+
+  /* Utility classes last, deliberately. `.hidden` and a class like `.chip`
+     or `.mode` have the same specificity, so whichever is declared later
+     wins — and every one of those rules sets its own `display`. Declared
+     earlier, `.hidden` silently loses and the element stays on screen:
+     that is why `.run-indicator.hidden` and `.dead-overlay.hidden` exist
+     as one-off patches above, and it is what left an empty "Patching
+     from:" chip permanently visible (R-34) and would have shown an empty
+     mode pill. Last means it wins over all of them, including ones nobody
+     has written yet. `the_hidden_rule_is_declared_last` in `ui.rs` holds
+     this in place.
+     Anything that must beat `.hidden` needs its own `.x.hidden` rule. */
+  .hidden { display: none; }
 </style>
 
 <header>
@@ -335,12 +361,21 @@
       <h2>Connections</h2>
       <div class="panel">
         <p class="advice">
-          Everything LunaLux found on this network. Pick something to send, pick where to send
-          it, then press Patch. Nothing here needs an address, and nothing needs starting
-          first — patching switches the source on, and unpatching switches it off again if
-          this was the only thing routed from it.
+          Everything LunaLux found on this network. Pick something to send, then press Patch
+          on any destination to send it there — one click per destination once a source is
+          chosen. Nothing here needs an address, and nothing needs starting first — patching
+          switches the source on, and unpatching switches it off again if this was the only
+          thing routed from it.
         </p>
         <p class="advice hidden" id="connections-message"></p>
+        <!-- R-34: the source, chosen once, travels with the operator down the
+             page — this is what turns "patch this to five destinations" into
+             five clicks on five rows instead of five scroll-and-click round
+             trips to a bar at the bottom. -->
+        <div class="chip hidden" id="patch-from-chip">
+          Patching from: <b id="patch-from-chip-name"></b>
+          <button id="patch-from-chip-clear">change</button>
+        </div>
         <div class="patchbay">
           <div class="pick">
             <h3>Send this</h3>
@@ -350,10 +385,6 @@
             <h3>To here</h3>
             <div id="connections-destinations"></div>
           </div>
-        </div>
-        <div class="row">
-          <button class="primary" id="connections-patch" disabled>Patch</button>
-          <button id="connections-clear" class="hidden">Start again</button>
         </div>
         <p class="result hidden" id="connections-result"></p>
       </div>
@@ -1048,17 +1079,19 @@ function formatElapsed(seconds) {
   return h ? `${h}:${mm}:${ss}` : `${mm}:${ss}`;
 }
 
-// The controller's own state: the whole picture, and the two things the
-// operator has picked out of it. Selections survive a refresh — the panel
-// re-reads every few seconds and losing a half-made choice to a poll tick
-// is the kind of thing that makes an operator stop trusting a tool.
-let CONNECTIONS = null, PATCH_FROM = null, PATCH_TO = null;
-// How many refreshes in a row each choice has been missing from the list.
+// The controller's own state: the whole picture, and the one thing the
+// operator has picked out of it. R-34 dropped the separate destination
+// pick — every destination row is now its own Patch action — so only the
+// source survives across a refresh. It does, though: the panel re-reads
+// every few seconds and losing a half-made choice to a poll tick is the
+// kind of thing that makes an operator stop trusting a tool.
+let CONNECTIONS = null, PATCH_FROM = null;
+// How many refreshes in a row the choice has been missing from the list.
 // R-29: a port absent from one refresh is not enough to call it gone —
 // that is exactly the shape a node merely slow to answer used to leave
 // behind — so a choice is only dropped after it has been missing across
 // more than one completed refresh in a row.
-let patchFromMissing = 0, patchToMissing = 0;
+let patchFromMissing = 0;
 const SELECTION_MISSING_LIMIT = 1;
 
 function renderConnections(data) {
@@ -1095,11 +1128,10 @@ function renderConnections(data) {
   // but only once a completed refresh has failed to find it more than
   // once in a row, not on the first miss (R-29).
   [PATCH_FROM, patchFromMissing] = holdSelection(PATCH_FROM, 'sources', patchFromMissing);
-  [PATCH_TO, patchToMissing] = holdSelection(PATCH_TO, 'destinations', patchToMissing);
 
   drawPorts($('connections-sources'), 'sources');
   drawPorts($('connections-destinations'), 'destinations');
-  updatePatchButton();
+  updatePatchFromChip();
 }
 
 // Whether a choice still names something on the network.
@@ -1244,30 +1276,55 @@ function drawSource(node, source) {
 function drawDestination(node, destination) {
   const row = document.createElement('div');
   row.className = 'port-row';
-  const button = document.createElement('button');
-  button.className = 'port';
-  const chosen = PATCH_TO && PATCH_TO.node === node.key && PATCH_TO.id === destination.id;
-  if (chosen) button.classList.add('chosen');
+  const info = document.createElement('div');
+  info.className = 'port';
   const routed = destination.receiving
     ? (destination.source
         ? `receiving ${destination.source}`
         : `receiving ${destination.listening_to || 'something'}`)
     : 'free';
-  button.innerHTML =
+  info.innerHTML =
     `<b>${escapeHtml(destination.name)}</b>` +
     `<span class="${destination.receiving ? 'routed' : ''}">` +
     `${escapeHtml(destination.essence)} · ${escapeHtml(routed)}</span>` +
     (destination.also_called ? `<span>${escapeHtml(destination.also_called)}</span>` : '') +
     (destination.note ? `<span>${escapeHtml(destination.note)}</span>` : '');
-  button.disabled = !node.can_be_routed;
-  button.onclick = () => {
-    PATCH_TO = chosen
-      ? null
-      : {node: node.key, nodeLabel: node.label, id: destination.id, name: destination.name};
-    patchToMissing = 0;
-    renderConnections(CONNECTIONS);
+  row.appendChild(info);
+
+  // R-34: the destination is the row you patch from now — a Take, in
+  // routing-panel terms, that fires immediately once a source is chosen
+  // rather than staging a second pick for a bottom bar to act on later.
+  // Disabled state uses the same refusal vocabulary as the rest of the
+  // panel (the "does not take routing changes yet" note above) so a
+  // greyed-out button is never a silent dead end.
+  const take = document.createElement('button');
+  take.className = 'primary take';
+  take.textContent = PATCH_FROM ? `Patch ${PATCH_FROM.name} here` : 'Patch';
+  const refusal = !PATCH_FROM
+    ? 'Pick a source first.'
+    : !node.can_be_routed
+      ? `${node.label} does not take routing changes yet.`
+      : '';
+  take.disabled = !!refusal;
+  take.title = refusal || `Patch ${PATCH_FROM.name} to ${destination.name}`;
+  take.onclick = async () => {
+    if (!PATCH_FROM || !node.can_be_routed) return;
+    take.disabled = true;
+    try {
+      const answer = await postJSON('/api/connections/patch', {
+        from_node: PATCH_FROM.node, sender: PATCH_FROM.id,
+        to_node: node.key, receiver: destination.id,
+      });
+      showConnectionsResult(answer);
+      await refreshConnections();
+    } finally {
+      // The chosen source is never cleared by a patch — that is what turns
+      // one-to-many into a click per destination instead of a re-pick per
+      // destination. Only the chip's own clear button does that.
+      take.disabled = !PATCH_FROM || !node.can_be_routed;
+    }
   };
-  row.appendChild(button);
+  row.appendChild(take);
 
   if (destination.receiving && node.can_be_routed) {
     const stop = document.createElement('button');
@@ -1285,23 +1342,13 @@ function drawDestination(node, destination) {
   return row;
 }
 
-// The button says what it is about to do, in the operator's words:
-// "Patch SDI 1 to Viewer", never "PATCH /staged".
-function updatePatchButton() {
-  const button = $('connections-patch');
-  const clear = $('connections-clear');
-  const ready = PATCH_FROM && PATCH_TO;
-  button.disabled = !ready;
-  if (ready) {
-    button.textContent = `Patch ${PATCH_FROM.name} to ${PATCH_TO.name}`;
-  } else if (PATCH_FROM) {
-    button.textContent = `Patch ${PATCH_FROM.name} — now pick where to send it`;
-  } else if (PATCH_TO) {
-    button.textContent = `Patch something to ${PATCH_TO.name} — now pick what to send`;
-  } else {
-    button.textContent = 'Patch';
-  }
-  clear.classList.toggle('hidden', !PATCH_FROM && !PATCH_TO);
+// The persistent "patching from" chip near the top of the panel — so an
+// operator working their way down a long destination list never has to
+// scroll back up to the Sources column to remember what they picked.
+function updatePatchFromChip() {
+  const chip = $('patch-from-chip');
+  chip.classList.toggle('hidden', !PATCH_FROM);
+  if (PATCH_FROM) $('patch-from-chip-name').textContent = PATCH_FROM.name;
 }
 
 // Like a patch result on the manual panel, this stays until the next
@@ -1324,26 +1371,11 @@ async function refreshConnections() {
   if (changed('connections', data)) renderConnections(data);
 }
 
-$('connections-patch').onclick = async () => {
-  if (!PATCH_FROM || !PATCH_TO) return;
-  const button = $('connections-patch');
-  button.disabled = true;
-  try {
-    const answer = await postJSON('/api/connections/patch', {
-      from_node: PATCH_FROM.node, sender: PATCH_FROM.id,
-      to_node: PATCH_TO.node, receiver: PATCH_TO.id,
-    });
-    showConnectionsResult(answer);
-    await refreshConnections();
-  } finally {
-    updatePatchButton();
-  }
-};
-$('connections-clear').onclick = () => {
+// The chip is the only way left to abandon a chosen source — a per-row
+// patch never clears it, by design (see drawDestination above).
+$('patch-from-chip-clear').onclick = () => {
   PATCH_FROM = null;
-  PATCH_TO = null;
   patchFromMissing = 0;
-  patchToMissing = 0;
   renderConnections(CONNECTIONS);
 };
 
