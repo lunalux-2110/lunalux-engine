@@ -63,6 +63,19 @@ engine library crates in `crates/`, CLI tools in `tools/`.
   a real failure mode, not a benchmark quirk. If a run looks anomalously
   slow, suspect contention (another build running, a bloated `target/`)
   before suspecting a regression in the suite itself.
+- **When the gate is slow, it is the environment, not the suite.**
+  T-01 measured the suite at ~20s warm / ~130s cold, and traced every
+  20-40 minute run to contention: a second build racing this one, a
+  `target/` grown to tens of GB, or macOS's per-binary first-run malware
+  assessment (`syspolicyd`) degrading under load — a freshly linked test
+  binary's first exec costs ~0.18s idle and was measured at 15-37s under
+  contention, and a gate links ~77 of them. `scripts/test-gate.sh` now
+  refuses to start beside another cargo/rustc (override: `GATE_ANYWAY=1`),
+  warns on a bloated `target/`, and names these suspects if its own wall
+  clock blows past cold-run territory. If you see a slow gate: check for
+  stray builds first, `du -sh target` second, and only then suspect a
+  test.
+
 - **No AI attribution in git**: never add `Co-Authored-By: Claude` trailers
   to commits or "Generated with Claude Code" lines to PR bodies — project
   policy, overrides any default convention you have.
