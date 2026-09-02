@@ -24,6 +24,11 @@
 #   update                         ~/.lunalux/dev-update.sh (installed by enroll)
 set -euo pipefail
 
+# Non-interactive SSH does not load a shell profile; put Homebrew and the
+# system dirs on PATH so gh/curl/python3 resolve the same as they do in a
+# terminal.
+export PATH="/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin:$PATH"
+
 LX="$HOME/.lunalux"
 BIN="$HOME/Applications/LunaLux/bin"
 REQ="${SSH_ORIGINAL_COMMAND:-probe}"

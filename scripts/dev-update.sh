@@ -26,6 +26,11 @@
 # (`brew install gh && gh auth login` — the repo is private).
 set -euo pipefail
 
+# A non-interactive SSH session (the dispatcher's `update` verb) does not
+# source your shell profile, so Homebrew's bin is not on PATH and `gh`
+# looks missing though it is installed. Prepend both Homebrew locations.
+export PATH="/opt/homebrew/bin:/usr/local/bin:$PATH"
+
 REPO="lunalux-2110/lunalux-engine"
 DEST="$HOME/Applications/LunaLux"
 
