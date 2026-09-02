@@ -33,7 +33,12 @@ use support::serve_for_test;
 static ONE_LOG_AT_A_TIME: Mutex<()> = Mutex::new(());
 
 fn serialised() -> MutexGuard<'static, ()> {
-    ONE_LOG_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner())
+    let guard = ONE_LOG_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    // A test that panicked left the gate open, and the next one would then
+    // fail for its neighbour's reason rather than its own — which is how
+    // one real failure here first showed up as three. Start from off.
+    lunalux_log::stop();
+    guard
 }
 
 fn temp_dir(name: &str) -> PathBuf {

@@ -1080,7 +1080,14 @@ impl Config {
             .comment("Port the local web page is served on (loopback only).")
             .integer("port", i64::from(self.bench.port))
             .comment("Where run evidence is written. Nothing here is ever deleted or\noverwritten.")
-            .string("results", &self.bench.results.to_string_lossy());
+            .string("results", &self.bench.results.to_string_lossy())
+            .comment(
+                "Whether to write a run log: one JSON Lines file per launch, under\n\
+                 <results>/logs/, holding this run's stats ticks and state changes.\n\
+                 Off by default. Unlike the results folder, only the last few are\n\
+                 kept and older ones are rotated away.",
+            )
+            .boolean("logging", self.bench.logging);
 
         w.finish()
     }
