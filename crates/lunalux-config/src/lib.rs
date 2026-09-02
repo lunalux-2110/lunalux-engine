@@ -471,6 +471,15 @@ pub struct BenchSettings {
     pub port: u16,
     /// Where run evidence is written.
     pub results: PathBuf,
+    /// Whether Bench writes a run log (L-01).
+    ///
+    /// **Off by default, and off is the shipped state.** It is here rather
+    /// than only in memory because R-01's rule is that an operator's
+    /// choices about this machine survive a restart — a person who turned
+    /// logging on to catch an intermittent fault should not have to
+    /// remember to turn it on again tomorrow. Turning it on still opens a
+    /// *new* file for each launch: one run, one file.
+    pub logging: bool,
 }
 
 impl Default for BenchSettings {
@@ -478,6 +487,7 @@ impl Default for BenchSettings {
         Self {
             port: DEFAULT_BENCH_PORT,
             results: PathBuf::new(),
+            logging: false,
         }
     }
 }
@@ -650,6 +660,12 @@ impl Config {
     /// The port LunaLux Bench serves its page on.
     pub fn bench_port(&self, flag: Option<u16>) -> u16 {
         flag.unwrap_or(self.bench.port)
+    }
+
+    /// Whether Bench should write a run log (L-01). A flag wins over the
+    /// file, exactly as everywhere else here.
+    pub fn bench_logging(&self, flag: Option<bool>) -> bool {
+        flag.unwrap_or(self.bench.logging)
     }
 
     /// Where results go. Falls back to discovery if the file has nothing,
@@ -1139,6 +1155,9 @@ impl Config {
                 config.bench.results = PathBuf::from(results);
             }
         }
+        if let Some(on) = boolean(&doc, "bench", "logging")? {
+            config.bench.logging = on;
+        }
 
         let known = KNOWN_KEYS;
         let warnings = doc
@@ -1178,6 +1197,7 @@ const KNOWN_KEYS: &[&str] = &[
     "streams.directory",
     "bench.port",
     "bench.results",
+    "bench.logging",
 ];
 
 fn read_range(doc: &Document, table: &str, range: &mut MulticastRange) -> Result<(), ConfigError> {
@@ -1229,6 +1249,17 @@ fn integer(doc: &Document, table: &str, key: &str) -> Result<Option<i64>, Config
         Some(other) => Err(ConfigError::setting(
             format!("{table}.{key}"),
             format!("expected a whole number, found {}.", other.type_name()),
+        )),
+    }
+}
+
+fn boolean(doc: &Document, table: &str, key: &str) -> Result<Option<bool>, ConfigError> {
+    match doc.get(table, key) {
+        None => Ok(None),
+        Some(Value::Boolean(value)) => Ok(Some(*value)),
+        Some(other) => Err(ConfigError::setting(
+            format!("{table}.{key}"),
+            format!("expected true or false, found {}.", other.type_name()),
         )),
     }
 }

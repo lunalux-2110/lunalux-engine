@@ -752,6 +752,30 @@
         </div>
       </div>
 
+      <div class="settings" style="margin-top:14px;">
+        <fieldset>
+          <legend>Run log (L-01)</legend>
+          <p class="hint">
+            One file per launch, holding this run's stats ticks and everything that
+            changed — enough for somebody on another machine to read the run cold.
+            Off by default; turning it on starts logging immediately, with no restart.
+            Older files are rotated away, the last <span id="log-keep">5</span> kept.
+          </p>
+          <div class="row">
+            <label><input id="log-enabled" type="checkbox"> write a run log</label>
+            <span class="hint" id="log-state"></span>
+          </div>
+          <p class="hint">
+            <code style="display:inline;padding:1px 5px;" id="log-directory"></code>
+          </p>
+          <div class="row">
+            <button id="log-reveal">Show in Finder</button>
+            <a id="log-download" href="/api/logging/download" download>Download the latest log</a>
+          </div>
+          <p class="result hidden" id="log-result"></p>
+        </fieldset>
+      </div>
+
       <div class="row">
         <button class="primary" id="settings-save">Save settings</button>
         <button id="settings-revert">Undo my changes</button>
@@ -2604,7 +2628,13 @@ $('set-interface-refresh').onclick = async () => {
 // typed over is exactly R-19's second bug: the banner is true about the
 // past, not about what is currently in the boxes. This says so directly,
 // rather than leaving a stale save result as the only visible state.
-function markSettingsDirty() {
+function markSettingsDirty(event) {
+  // The run-log switch lives in this section but is not part of the form:
+  // it takes effect the moment it is clicked and has already been written
+  // down by the time this would fire. Warning "unsaved changes" for it
+  // would be telling the operator to press Save for something that is
+  // already saved (L-01).
+  if (event && event.target && event.target.id && event.target.id.startsWith('log-')) return;
   $('settings-dirty').classList.remove('hidden');
 }
 function markSettingsClean() {
@@ -2665,7 +2695,79 @@ function showSettingsResult(answer) {
   }
 }
 
-async function refreshSettings() { renderSettings(await getJSON('/api/settings')); }
+// ---------------------------------------------------------------- run log
+// L-01. Its own endpoint rather than part of the settings form, because it
+// is not a setting that takes effect on save: the switch opens the file
+// there and then, mid-run, without a restart. What the panel shows is read
+// back from the server every time, so the file name and size next to the
+// download link are the ones the link will actually give you.
+function renderLogging(data) {
+  if (!data) return;
+  $('log-enabled').checked = !!data.enabled;
+  $('log-keep').textContent = data.keep;
+  $('log-directory').textContent = data.directory;
+  const download = $('log-download');
+  const state = $('log-state');
+  if (data.enabled) {
+    let said = 'writing ' + (data.current_name || 'this run');
+    if (data.bytes !== null && data.bytes !== undefined) said += ' (' + fileSize(data.bytes) + ')';
+    // A gappy file has to say it is gappy here too, not only inside
+    // itself: the operator reading this panel is the one who would
+    // otherwise hand over a partial file believing it whole.
+    if (data.dropped) said += ' — ' + data.dropped + ' records dropped; the file says where';
+    state.textContent = said;
+  } else if (data.files && data.files.length) {
+    state.textContent = 'off — ' + data.files.length + ' earlier ' +
+      (data.files.length === 1 ? 'file' : 'files') + ' kept';
+  } else {
+    state.textContent = 'off — nothing logged on this machine yet';
+  }
+  const has = data.enabled || (data.files && data.files.length > 0);
+  download.classList.toggle('hidden', !has);
+}
+
+function fileSize(bytes) {
+  if (bytes < 1024) return bytes + ' B';
+  if (bytes < 1024 * 1024) return (bytes / 1024).toFixed(1) + ' kB';
+  return (bytes / (1024 * 1024)).toFixed(1) + ' MB';
+}
+
+function showLogResult(answer) {
+  const el = $('log-result');
+  el.classList.remove('hidden', 'ok', 'bad');
+  if (answer && answer.error) {
+    el.textContent = answer.error;
+    el.classList.add('bad');
+    return false;
+  }
+  el.textContent = (answer && answer.message) || 'Done.';
+  el.classList.add('ok');
+  return true;
+}
+
+async function refreshLogging() { renderLogging(await getJSON('/api/logging')); }
+
+$('log-enabled').onchange = async () => {
+  const box = $('log-enabled');
+  const wanted = box.checked;
+  box.disabled = true;
+  try {
+    const answer = await postJSON('/api/logging/set', {on: wanted});
+    if (showLogResult(answer)) renderLogging(answer);
+    else box.checked = !wanted;
+  } finally {
+    box.disabled = false;
+  }
+};
+
+$('log-reveal').onclick = async () => {
+  showLogResult(await postJSON('/api/logging/reveal', {}));
+};
+
+async function refreshSettings() {
+  renderSettings(await getJSON('/api/settings'));
+  await refreshLogging();
+}
 
 $('settings-save').onclick = async () => {
   const button = $('settings-save');

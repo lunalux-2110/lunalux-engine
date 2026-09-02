@@ -930,6 +930,27 @@ impl App {
             send_destination,
             receive_source,
         );
+        // L-01: the machine's own state, logged when it *changes* rather
+        // than on every poll. A file repeating the same headline every
+        // three seconds would bury the one line where the device stopped
+        // answering, which is the line somebody reading this on another
+        // machine is looking for.
+        if lunalux_log::is_on() {
+            let changed = {
+                let current = self.status.lock().unwrap();
+                current.headline != fresh.headline
+                    || current.device_reachable != fresh.device_reachable
+            };
+            if changed {
+                lunalux_log::event("bench_status")
+                    .message(fresh.headline.clone())
+                    .field("device_reachable", fresh.device_reachable)
+                    .field("interface", fresh.interface_name.clone())
+                    .field("interface_address", fresh.interface_address.clone())
+                    .field("advice", fresh.advice.clone())
+                    .emit();
+            }
+        }
         *self.status.lock().unwrap() = fresh;
     }
 
@@ -1559,6 +1580,44 @@ impl App {
         ) {
             message.push(' ');
             message.push_str(said);
+        }
+        Ok(message)
+    }
+
+    /// Turns this launch's run log on or off (L-01), and writes the
+    /// choice into the settings file.
+    ///
+    /// Deliberately *not* routed through [`App::save_settings`]: that
+    /// refuses while a test is running, because saving changes what this
+    /// machine is and a run filed against changed settings is evidence
+    /// about neither machine. This changes nothing about the machine — and
+    /// the run an operator most wants logged is the one that is already
+    /// going wrong, which is precisely the run `save_settings` would
+    /// refuse to touch.
+    ///
+    /// The file write is best-effort and separate from the switch: logging
+    /// starting is what the operator asked for, and a settings file that
+    /// could not be written is worth a sentence but not worth refusing
+    /// them.
+    pub fn set_logging(&self, on: bool) -> Result<String, String> {
+        let config = self.config();
+        let mut message = crate::runlog::set(on, &config, &self.config_path)?;
+        let persisted = {
+            let mut settings = self.settings.lock().unwrap();
+            if settings.config.bench.logging == on {
+                None
+            } else {
+                settings.config.bench.logging = on;
+                Some(settings.config.clone())
+            }
+        };
+        if let Some(config) = persisted {
+            if let Err(e) = config.write(&self.config_path) {
+                message.push_str(&format!(
+                    " (The switch is set, but {} could not be updated: {e} — it will be off again                      next time LunaLux Bench starts.)",
+                    self.config_path.display()
+                ));
+            }
         }
         Ok(message)
     }

@@ -268,6 +268,28 @@ fn with_watch_parent(args: &[String], this_pid: u32) -> Vec<String> {
     full_args
 }
 
+/// Appends `--log` when this Bench is logging — L-01's "plus whatever
+/// launches it passes through".
+///
+/// A bench run is one story told by three processes: Bench, the viewer it
+/// opened and the pattern sender it started. If only Bench keeps a log,
+/// the evidence for "the picture broke" stops at the boundary of the
+/// process that was not watching the picture. Each child writes its own
+/// file in its own subfolder — `viewer/`, `pattern/` — because each is
+/// its own run with its own lifetime, and stamps in the names line them
+/// up afterwards.
+///
+/// Bare `--log`, never a path: the child resolves the default location
+/// from the same settings file Bench read, so the two cannot disagree
+/// about where logs live.
+fn with_log(args: Vec<String>, logging: bool) -> Vec<String> {
+    let mut args = args;
+    if logging {
+        args.push("--log".to_string());
+    }
+    args
+}
+
 /// The real launcher: `cargo build` on demand, then a real child process.
 pub struct SystemProcessLauncher;
 
@@ -280,7 +302,10 @@ impl ProcessLauncher for SystemProcessLauncher {
         on_stdout: LineSink,
     ) -> Result<Box<dyn LaunchedProcess>, String> {
         let path = ensure_binary(binary, on_stderr.as_ref())?;
-        let full_args = with_watch_parent(args, std::process::id());
+        let full_args = with_log(
+            with_watch_parent(args, std::process::id()),
+            lunalux_log::is_on(),
+        );
         let mut child = Command::new(&path)
             .args(&full_args)
             .stdout(Stdio::piped())
@@ -419,6 +444,24 @@ mod tests {
             vec!["--sdp", "a.sdp", "--watch-parent", "4242"],
             "the caller's own args must survive, in order, with the watch flag appended"
         );
+    }
+
+    #[test]
+    fn a_logging_bench_tells_what_it_launches_to_log_too() {
+        // L-01: "the viewer gets the same flag, plus whatever launches it
+        // passes through". Bare, so the child resolves the default
+        // location from the same settings file rather than being handed a
+        // path Bench guessed.
+        let args = with_log(vec!["--sdp".to_string()], true);
+        assert_eq!(args, vec!["--sdp", "--log"]);
+    }
+
+    #[test]
+    fn a_bench_that_is_not_logging_adds_nothing_to_a_launch() {
+        // The whole "off by default" claim, at the one place where a
+        // mistake would turn logging on for somebody who never asked.
+        let args = with_log(vec!["--sdp".to_string()], false);
+        assert_eq!(args, vec!["--sdp"]);
     }
 
     #[test]

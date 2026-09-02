@@ -114,6 +114,78 @@ pub enum SourceSpec {
     },
 }
 
+impl SourceSpec {
+    /// One line naming what this source is, for a run log's header (L-01).
+    ///
+    /// Deliberately the *resolved* spec rather than the flags that were
+    /// typed: a reader on another machine needs to know it was a live join
+    /// on `en5` at 1920x1080, not that somebody wrote `--sdp cam1.sdp`.
+    /// The SDP is named by where it came from, never quoted whole — the
+    /// header is one line, and a paste of an SDP would swamp it.
+    pub fn describe(&self) -> String {
+        match self {
+            SourceSpec::Pcap {
+                path,
+                width,
+                height,
+                looping,
+                ..
+            } => format!(
+                "capture {}{}{}",
+                path.display(),
+                geometry(*width, *height),
+                if *looping { " (looping)" } else { "" }
+            ),
+            SourceSpec::Live {
+                sdp,
+                addr,
+                port,
+                width,
+                height,
+                iface,
+                ..
+            } => {
+                let what = match sdp {
+                    Some(sdp) => sdp.what.clone(),
+                    None => match (addr, port) {
+                        (Some(addr), Some(port)) => format!("{addr}:{port}"),
+                        (Some(addr), None) => addr.to_string(),
+                        _ => "the settings file's receive location".to_string(),
+                    },
+                };
+                format!(
+                    "live {what}{}{}",
+                    geometry(*width, *height),
+                    match iface {
+                        Some(name) => format!(" on {name}"),
+                        None => String::new(),
+                    }
+                )
+            }
+            SourceSpec::Synthetic {
+                width,
+                height,
+                fps,
+                drift_ppm,
+            } => format!(
+                "synthetic {width}x{height}@{fps}{}",
+                if *drift_ppm == 0.0 {
+                    String::new()
+                } else {
+                    format!(" drifting {drift_ppm:+} ppm")
+                }
+            ),
+        }
+    }
+}
+
+fn geometry(width: Option<u32>, height: Option<u32>) -> String {
+    match (width, height) {
+        (Some(w), Some(h)) => format!(" {w}x{h}"),
+        _ => String::new(),
+    }
+}
+
 /// One stream that is running: the session delivering its frames, and what
 /// a window needs to label it.
 pub struct RunningSource {
@@ -573,7 +645,7 @@ fn config_from_sdp(sdp: &SdpInput) -> Result<ReceiverConfig, String> {
     // one in front of a person (R-03): they are what explains a stream
     // that "should work" and does not.
     for warning in &outcome.warnings {
-        eprintln!("viewer-dev: {}: {warning}", sdp.what);
+        lunalux_log::say!("viewer-dev: {}: {warning}", sdp.what);
     }
     ReceiverConfig::from_stream_description(&outcome.description)
         .map_err(|e| format!("{}: {e}", sdp.what))

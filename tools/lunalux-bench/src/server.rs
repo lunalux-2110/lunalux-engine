@@ -100,6 +100,18 @@ fn handle(app: &Arc<App>, mut request: Request) {
         "/api/receiver" => set_receiver(app, &body),
         "/api/settings" => Ok(settings_json(app)),
         "/api/settings/save" => save_settings(app, &body),
+        // L-01. Separate from `/api/settings/save` on purpose: that route
+        // refuses while a test is running, because a save changes what
+        // this machine *is* and a run filed against changed settings would
+        // be evidence about neither. Turning the log on changes nothing
+        // about the machine, and the run you most want logged is the one
+        // already going wrong.
+        "/api/logging" => Ok(crate::runlog::status(&app.config())),
+        "/api/logging/set" => set_logging(app, &body),
+        "/api/logging/reveal" => {
+            crate::runlog::reveal(&app.config()).map(|message| json!({ "message": message }))
+        }
+        "/api/logging/download" => return respond_log(request, app),
         "/api/sdp/describe" => describe_sdp(&body),
         "/api/streams" => Ok(streams_json(app)),
         "/api/streams/save" => save_stream(app, &body),
@@ -206,6 +218,72 @@ fn respond_snapshot(request: Request, app: &Arc<App>, query: &str) {
     }
 }
 
+/// Turns this launch's run log on or off, and remembers the choice.
+///
+/// It takes effect now — no restart, R2 — and it is written to the
+/// settings file so an operator who turned logging on to catch something
+/// intermittent does not have to remember again tomorrow. Off is still the
+/// shipped default; this only persists a decision somebody made.
+fn set_logging(app: &Arc<App>, body: &str) -> Result<Value, String> {
+    let body: Value = serde_json::from_str(body).unwrap_or(Value::Null);
+    let on = body
+        .get("on")
+        .and_then(Value::as_bool)
+        .ok_or("The Settings panel did not say whether to turn logging on or off.")?;
+    let message = app.set_logging(on)?;
+    let mut status = crate::runlog::status(&app.config());
+    status["message"] = json!(message);
+    Ok(status)
+}
+
+/// The run log, downloaded through the browser the operator already has
+/// open.
+///
+/// The second of L-01's two cheap affordances for getting a file off this
+/// machine, and no new mechanism: the page is served on loopback only, so
+/// this is reachable from this Mac and nowhere else. R-30 has just
+/// finished narrowing what this machine offers the network, and a file
+/// full of interface names and addresses is exactly what must not be
+/// added back to it.
+fn respond_log(request: Request, app: &Arc<App>) {
+    let Some(path) = crate::runlog::newest(&app.config()) else {
+        let response = Response::from_string("no run has been logged on this machine yet")
+            .with_status_code(404);
+        let _ = request.respond(response);
+        return;
+    };
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_else(|| "lunalux.jsonl".to_string());
+    match std::fs::read(&path) {
+        Ok(bytes) => {
+            // `application/x-ndjson` is what JSON Lines is served as, and
+            // the `attachment` disposition is what makes a browser save it
+            // under its own name instead of rendering a megabyte of JSON
+            // into a tab.
+            let content_type =
+                Header::from_bytes(&b"Content-Type"[..], &b"application/x-ndjson"[..])
+                    .expect("a valid header");
+            let disposition = Header::from_bytes(
+                &b"Content-Disposition"[..],
+                format!("attachment; filename=\"{name}\"").as_bytes(),
+            )
+            .expect("a valid header");
+            let _ = request.respond(
+                Response::from_data(bytes)
+                    .with_header(content_type)
+                    .with_header(disposition),
+            );
+        }
+        Err(e) => {
+            let response = Response::from_string(format!("cannot read {}: {e}", path.display()))
+                .with_status_code(500);
+            let _ = request.respond(response);
+        }
+    }
+}
+
 /// What the Settings panel draws itself from: the settings in use, the
 /// machine's real interfaces, and everything wrong with the combination.
 ///
@@ -267,6 +345,16 @@ fn start_run(app: &Arc<App>, body: &str) -> Result<Value, String> {
         seconds: body.get("seconds").and_then(Value::as_u64),
         watch: body.get("watch").and_then(Value::as_bool).unwrap_or(false),
     };
+    if lunalux_log::is_on() {
+        lunalux_log::event("run_start")
+            .about(&request.test_id)
+            .message(format!("starting the \"{}\" test", request.test_id))
+            .field("channel", request.channel.clone())
+            .field("format", request.format_label.clone())
+            .field("seconds", request.seconds)
+            .field("watch", request.watch)
+            .emit();
+    }
     app.start_run(request)?;
     Ok(json!({ "ok": true }))
 }
@@ -705,7 +793,24 @@ fn patch_connection(app: &Arc<App>, body: &str) -> Result<Value, String> {
     let sender = field("sender", "Pick something to send.")?;
     let to_node = field("to_node", "Pick where to send it.")?;
     let receiver = field("receiver", "Pick where to send it.")?;
-    let message = app.patch_connection(&from_node, &sender, &to_node, &receiver)?;
+    let outcome = app.patch_connection(&from_node, &sender, &to_node, &receiver);
+    // L-01 asks for "patches made and refused with their reasons". A
+    // refusal is the more interesting of the two — it is the one somebody
+    // will want explained on another machine — so both go in, told apart
+    // by `made` rather than by one being silent.
+    if lunalux_log::is_on() {
+        let event = lunalux_log::event("patch")
+            .about(&receiver)
+            .field("from_node", from_node.as_str())
+            .field("sender", sender.as_str())
+            .field("to_node", to_node.as_str())
+            .field("receiver", receiver.as_str());
+        match &outcome {
+            Ok(message) => event.field("made", true).message(message.clone()).emit(),
+            Err(reason) => event.field("made", false).message(reason.clone()).emit(),
+        }
+    }
+    let message = outcome?;
     Ok(json!({ "ok": true, "message": message }))
 }
 
@@ -721,7 +826,18 @@ fn unpatch_connection(app: &Arc<App>, body: &str) -> Result<Value, String> {
         .get("receiver")
         .and_then(Value::as_str)
         .ok_or("No input was named.")?;
-    let message = app.unpatch_connection(node, receiver)?;
+    let outcome = app.unpatch_connection(node, receiver);
+    if lunalux_log::is_on() {
+        let event = lunalux_log::event("unpatch")
+            .about(receiver)
+            .field("node", node)
+            .field("receiver", receiver);
+        match &outcome {
+            Ok(message) => event.field("made", true).message(message.clone()).emit(),
+            Err(reason) => event.field("made", false).message(reason.clone()).emit(),
+        }
+    }
+    let message = outcome?;
     Ok(json!({ "ok": true, "message": message }))
 }
 

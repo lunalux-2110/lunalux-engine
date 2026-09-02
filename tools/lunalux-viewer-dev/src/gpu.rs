@@ -104,7 +104,7 @@ impl GpuContext {
         // pipeline shows up as a blank window and no explanation. It cost
         // an afternoon once (M3-01); it costs three lines to prevent.
         device.on_uncaptured_error(std::sync::Arc::new(|error| {
-            eprintln!("wgpu error: {error}");
+            lunalux_log::say!("wgpu error: {error}");
         }));
 
         Ok(Self {
