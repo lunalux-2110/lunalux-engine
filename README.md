@@ -17,6 +17,7 @@ One Cargo workspace, layered bottom-up:
 | `crates/lunalux-nmos` | NMOS IS-04/IS-05, controller side: the client that drives a device, and DNS-SD discovery — finding nodes on the network instead of typing their addresses. |
 | `crates/lunalux-nmos-node` | The other side: LunaLux's own IS-04 Node API, over this machine's senders and receivers (ADR 0018). |
 | `crates/lunalux-pcap` | Classic pcap reading + fixture-replay `PacketSource`s. Dev/tool concern, not engine-core — apps must not need it. |
+| `crates/lunalux-log` | Opt-in run logs: one process lifetime, one self-contained JSON Lines file you can hand to someone on another machine. Off by default, and off costs the hot paths one atomic load. |
 | `tools/lunalux-bench` | LunaLux Bench: the local web app that runs the hardware bench. |
 | `tools/lunalux-probe` | CLI analyzer: pcap/live → stats, PNG frame dumps. |
 | `tools/lunalux-pattern` | Test pattern / static image sender. |
@@ -130,6 +131,51 @@ A stream that is understood can be kept by name. Saved streams are
 ordinary `.sdp` files in a folder the settings file names — one per stream
 — so one can be copied in or out with a file manager and read with any
 editor. `--list-streams` shows what this machine has.
+
+## Keeping a run's evidence: `--log`
+
+Every tool can write one run's diagnostics to one file, and none of them
+does unless asked. `--log` puts it in the default location under this
+machine's results folder; `--log <path>` puts it where you say.
+
+```sh
+probe live cam1.sdp --log
+viewer-dev --sdp cam1.sdp --sdp cam2.sdp --log
+lunalux-pattern bars --size 1920x1080 --rate 60 --log
+```
+
+In LunaLux Bench it is a switch in Settings, next to the folder path and
+a "Show in Finder" button, with a download link on the page. It takes
+effect on the click — nothing is restarted — and a Bench that is logging
+tells the viewers and senders it launches to log too.
+
+The file is **JSON Lines**: one object per line, `kind` first. The first
+line is a header carrying the build, the machine, the settings as
+resolved and every network interface as it stood at the start, so the
+file means something on a machine that has never seen this one. After it
+come the per-second counters each tool already prints — recorded as the
+snapshot *struct*, not the line it rendered — and the state changes
+between them: sessions joining and stopping, a signal lost and returned,
+an interface going and coming back in the viewer card's own words,
+patches made and refused, and anything that also reached stderr.
+
+A run is a file. Starting a tool again starts a new one and rotates the
+older ones away, keeping the last five per tool: a file is a complete
+account of one run, never a sediment of several.
+
+Off costs the hot paths one relaxed atomic load — records are not built
+behind a closed gate. On costs a producer nothing it did not already pay:
+a `Copy` snapshot goes onto a bounded queue and the writer thread does
+the formatting and the disk. If the writer ever falls behind, records are
+dropped and counted rather than blocking a media thread, and the file
+says so in as many words. All of that is held to by tests rather than
+promised here — `crates/lunalux-log/tests/` and `lunalux-net`'s
+`no_alloc_steady_state.rs`, which makes every measurement twice, with
+logging off and on.
+
+Logs are never served on any non-loopback interface. Bench's download
+link is on its localhost-only page; getting the file to another machine
+is a file transfer, which is the point.
 
 ## Building
 
