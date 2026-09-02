@@ -7,6 +7,7 @@
 # a misbehaving session on this Mac. Enrollment (one command, no sudo,
 # revocable by deleting one line) is scripts/remote/enroll.sh.
 #
+#   bash scripts/bench-remote.sh enroll   <host>   # once, right after ssh-copy-id
 #   bash scripts/bench-remote.sh probe    <host>
 #   bash scripts/bench-remote.sh api      <host> GET  /api/status
 #   bash scripts/bench-remote.sh api      <host> POST /api/stop [< body.json]
@@ -26,6 +27,20 @@ CMD="${1:-}"; HOST="${2:-}"
 SSH=(ssh -o ConnectTimeout=3 -o BatchMode=yes "$HOST")
 
 case "$CMD" in
+enroll)
+    # Runs from the dev Mac right after `ssh-copy-id`, while the key is
+    # still an ordinary login key. Copies the dispatcher and updater over,
+    # then rewrites authorized_keys to bind the key to the dispatcher with
+    # restrict,command= — so the last thing this does is take away its own
+    # shell. No remote gh needed (that is only for the `update` verb after).
+    [ -f "$HOME/.ssh/id_ed25519.pub" ] || { echo "enroll: no automation key at ~/.ssh/id_ed25519.pub" >&2; exit 1; }
+    KEY=$(cat "$HOME/.ssh/id_ed25519.pub")
+    "${SSH[@]}" 'mkdir -p ~/.lunalux ~/.ssh && chmod 700 ~/.ssh && cat > ~/.lunalux/dispatch.sh' < scripts/remote/dispatch.sh
+    "${SSH[@]}" 'cat > ~/.lunalux/dev-update.sh' < scripts/dev-update.sh
+    "${SSH[@]}" "chmod 755 ~/.lunalux/*.sh && touch ~/.ssh/authorized_keys && chmod 600 ~/.ssh/authorized_keys && grep -v lunalux-bench-automation ~/.ssh/authorized_keys > ~/.ssh/ak.tmp || true && printf 'restrict,command=\"%s/.lunalux/dispatch.sh\" %s\n' \"\$HOME\" '$KEY' >> ~/.ssh/ak.tmp && mv ~/.ssh/ak.tmp ~/.ssh/authorized_keys && chmod 600 ~/.ssh/authorized_keys"
+    echo "enroll: $HOST is enrolled — its key is now restricted to the dispatcher."
+    "${SSH[@]}" probe
+    ;;
 probe)   "${SSH[@]}" probe ;;
 api)     METHOD="${3:?GET|POST}"; APIPATH="${4:?/api/...}"
          "${SSH[@]}" "api $METHOD $APIPATH" ;;
