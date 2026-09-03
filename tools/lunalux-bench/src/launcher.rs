@@ -98,43 +98,50 @@ impl Binary {
         ))
     }
 
-    /// Every place an *installed* copy could be, in the order to try them:
-    /// the standard `.pkg` destination first, then — for an app bundle
-    /// only — wherever Bench's own bundle actually is, derived from
-    /// `current_exe` rather than assumed, so a pair of apps moved together
-    /// out of `/Applications` still find each other.
+    /// Every place an *installed* copy could be, in the order to try them.
+    ///
+    /// **A copy sitting beside the running Bench wins over the fixed system
+    /// path.** `dev-update` ships Bench and its tools together, so a sibling
+    /// is guaranteed to be the *same build* — while `/usr/local/bin` (or
+    /// `/Applications`) may still hold a stale copy from an earlier `.pkg`
+    /// that `dev-update` never touches. Preferring the system path (the
+    /// original R-34 order) made a v0.2.5 dev Bench launch a v0.2.4 pkg
+    /// `lunalux-pattern`, which then rejected the `--log` flag L-01 had
+    /// added — a version skew from Bench shadowing its own matched tool.
+    /// For a `.pkg`-installed Bench the sibling and the system path are the
+    /// same location, and dedup collapses them.
     fn install_candidates(self, current_exe: Option<&Path>) -> Vec<PathBuf> {
+        let beside = current_exe
+            .and_then(bundle_container_dir)
+            .map(|dir| self.beside_bench(&dir));
+        let system = self.system_path();
+        match beside {
+            Some(beside) if beside != system => vec![beside, system],
+            _ => vec![system],
+        }
+    }
+
+    /// The version-matched copy that sits beside Bench's own bundle in
+    /// `dir` (the directory Bench's `.app` lives in): a `bin/` sibling for
+    /// a CLI tool, a sibling `.app` for a bundle.
+    fn beside_bench(self, dir: &Path) -> PathBuf {
         match self.install_shape() {
             InstallShape::AppBundle { app_name, exe_name } => {
-                let mut candidates = vec![PathBuf::from("/Applications")
-                    .join(app_name)
-                    .join("Contents/MacOS")
-                    .join(exe_name)];
-                if let Some(dir) = current_exe.and_then(bundle_container_dir) {
-                    let beside = dir.join(app_name).join("Contents/MacOS").join(exe_name);
-                    if !candidates.contains(&beside) {
-                        candidates.push(beside);
-                    }
-                }
-                candidates
+                dir.join(app_name).join("Contents/MacOS").join(exe_name)
             }
-            InstallShape::CliTool { exe_name } => {
-                // The `.pkg` drops CLI tools in `/usr/local/bin`; the
-                // dev-update tarball (scripts/dev-update.sh) unpacks them
-                // into `bin/` beside the app bundles. Derive that second
-                // location from Bench's own bundle the same way the app
-                // case does, so a machine updated without the .pkg still
-                // finds its pattern sender rather than telling the
-                // operator to install a .pkg they deliberately did not use.
-                let mut candidates = vec![PathBuf::from("/usr/local/bin").join(exe_name)];
-                if let Some(dir) = current_exe.and_then(bundle_container_dir) {
-                    let beside = dir.join("bin").join(exe_name);
-                    if !candidates.contains(&beside) {
-                        candidates.push(beside);
-                    }
-                }
-                candidates
-            }
+            InstallShape::CliTool { exe_name } => dir.join("bin").join(exe_name),
+        }
+    }
+
+    /// The fixed location the `.pkg` installs to — the fallback when no
+    /// version-matched sibling is beside Bench (a real `.pkg` install).
+    fn system_path(self) -> PathBuf {
+        match self.install_shape() {
+            InstallShape::AppBundle { app_name, exe_name } => PathBuf::from("/Applications")
+                .join(app_name)
+                .join("Contents/MacOS")
+                .join(exe_name),
+            InstallShape::CliTool { exe_name } => PathBuf::from("/usr/local/bin").join(exe_name),
         }
     }
 
@@ -546,9 +553,9 @@ mod tests {
     }
 
     #[test]
-    fn a_cli_tool_still_prefers_usr_local_bin_when_the_pkg_installed_it() {
-        // The .pkg path wins when it is present, so a machine with both a
-        // pkg install and a dev copy behaves as it always did.
+    fn a_cli_tool_falls_back_to_usr_local_bin_when_nothing_is_beside_bench() {
+        // A real .pkg install: no bin/ sibling next to Bench, so the system
+        // path is used exactly as it always was.
         let bench_exe = PathBuf::from(
             "/Users/me/Applications/LunaLux/LunaLux Bench.app/Contents/MacOS/lunalux-bench-app",
         );
@@ -557,6 +564,43 @@ mod tests {
         assert_eq!(
             locate(Binary::Pattern, Some(&bench_exe), &exists),
             Some(pkg)
+        );
+    }
+
+    #[test]
+    fn a_version_matched_sibling_beats_a_stale_usr_local_bin() {
+        // The skew that broke the owner's test: BOTH exist, and the copy
+        // beside a dev-update Bench is the one that matches its --log flag.
+        // The stale /usr/local/bin pkg copy must not win.
+        let bench_exe = PathBuf::from(
+            "/Users/me/Applications/LunaLux/LunaLux Bench.app/Contents/MacOS/lunalux-bench-app",
+        );
+        let sibling = PathBuf::from("/Users/me/Applications/LunaLux/bin/lunalux-pattern");
+        let stale = PathBuf::from("/usr/local/bin/lunalux-pattern");
+        let exists = |p: &Path| p == sibling || p == stale;
+        assert_eq!(
+            locate(Binary::Pattern, Some(&bench_exe), &exists),
+            Some(sibling),
+            "the version-matched sibling must win over a stale /usr/local/bin"
+        );
+    }
+
+    #[test]
+    fn a_version_matched_viewer_sibling_beats_a_stale_applications_copy() {
+        // Same skew, the AppBundle arm: a dev Bench must not launch a stale
+        // /Applications viewer over its own matched one.
+        let bench_exe = PathBuf::from(
+            "/Users/me/Applications/LunaLux/LunaLux Bench.app/Contents/MacOS/lunalux-bench-app",
+        );
+        let sibling = PathBuf::from(
+            "/Users/me/Applications/LunaLux/LunaLux Viewer.app/Contents/MacOS/lunalux-viewer-dev",
+        );
+        let stale =
+            PathBuf::from("/Applications/LunaLux Viewer.app/Contents/MacOS/lunalux-viewer-dev");
+        let exists = |p: &Path| p == sibling || p == stale;
+        assert_eq!(
+            locate(Binary::Viewer, Some(&bench_exe), &exists),
+            Some(sibling)
         );
     }
 
