@@ -444,9 +444,24 @@ mod tests {
             emit_ns_total: 26_000_000_000,
             emit_ns_max: 904_000,
             send_calls: 210_000,
+            // Non-zero on purpose: these four are the P-06 mechanism
+            // counters, and a mirror that silently dropped one of them
+            // would leave a run's diagnosis reading "healthy" for the
+            // exact reason the sender was not.
+            sleeps_skipped: 9,
+            reservation_checks: 45,
+            reservation_lost: 2,
+            spin_iterations: 2_400_000,
+            spin_ns: 45_000_000,
         };
         stats.set_pacer(pacer);
         assert_eq!(stats.pacer(), pacer);
+        // The derived figure the thermal question is read off, through the
+        // mirror rather than from the struct it came from.
+        assert_eq!(
+            stats.pacer().spin_turns_per_us(),
+            Some(2_400_000.0 * 1_000.0 / 45_000_000.0)
+        );
         // Nothing machine-shaped leaked into the stream snapshot: it is
         // still exactly the default plus whatever the stream did.
         assert_eq!(stats.snapshot(), SenderStatsSnapshot::default());

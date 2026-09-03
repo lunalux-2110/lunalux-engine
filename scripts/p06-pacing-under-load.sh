@@ -9,9 +9,30 @@
 # thing being measured — see below — so profiling and pacing runs are
 # separate runs, never the same one.
 #
-#     tx      one 1080p60 sender on en5, nothing received
-#     rx      two converter streams received and displayed, nothing sent
-#     rxtx    both at once — the geometry the first trace was taken in
+#     tx        one 1080p60 sender on en5, nothing received
+#     rx        two converter streams received and displayed, nothing sent
+#     rxtx      both at once — the geometry the first trace was taken in
+#     tx-dense  the sender at --payload-budget 604: twice the datagrams for
+#               the same picture bits, and otherwise identical
+#     tx-half   the sender at 30 fps: half the datagrams and half the bits
+#     tx-moving    the sender with --moving, nothing received
+#     rxtx-moving  --moving plus the two received streams
+#
+# The `moving` pair exist because the run this brief was written from used
+# `--moving` and the brief describes it as "a *static* pattern from a
+# cache". `--moving` re-renders a diagonal band into every frame, so
+# P-01's FrameCache — the reason a static pattern costs almost nothing —
+# is not doing the work it does in the arms above. Reproducing the
+# reported 108.6% needs the flag the reported run actually used.
+#
+# The last two exist to answer one question the first three cannot: the
+# sender's cost is 2.8 us of kernel time per datagram, and whether that is
+# charged per *datagram* or per *byte* decides which lever is worth
+# pulling. `tx-dense` holds the bytes and doubles the datagrams;
+# `tx-half` halves both. If emit duty tracks the datagram count in both,
+# the cost is per-packet and a larger payload (TR-05's jumbo path) is the
+# only real lever — a second round of syscall batching would not be,
+# because batching already amortises the per-*call* part.
 #
 # The three arms are the brief's Question 2 written as a script: `tx` and
 # `rx` are the single-role envelopes, `rxtx` is the combined geometry, and
@@ -21,10 +42,17 @@
 # ## Run length
 #
 # 45 s by default, which is the standing cap (CLAUDE.md). The sender's
-# onset is at t≈80 s, so the `tx` and `rx` envelopes cannot be
-# characterised inside it; the owner authorised a longer run for those two
-# arms specifically on 2026-09-02, and `P06_LONG=1` is that authorisation
-# made explicit at the call site. `rxtx` stays at 45 s.
+# onset is at t≈80 s, so no envelope that has to cross it can be
+# characterised inside the cap. The owner authorised longer runs twice, and
+# `P06_LONG=1` is that authorisation made explicit at the call site:
+#
+#   2026-09-02 — the `tx` and `rx` single-role envelopes, 150 s each.
+#   2026-09-03 — `rxtx` as well, 150 s, three repeats, after all three
+#                45-150 s arms came back clean and the combined arm turned
+#                out to be the only one that could still reach the onset.
+#
+# Nothing here is licence to run longer on a session's own initiative; a
+# fourth arm needs a fourth ruling.
 #
 # ## What it records that p05 did not
 #
@@ -46,16 +74,15 @@ cd "$(dirname "$0")/.." || exit 1
 ARM="${1:?usage: p06-pacing-under-load.sh <tx|rx|rxtx> [label]}"
 LABEL="${2:-$ARM}"
 case "$ARM" in
-    tx|rx|rxtx) ;;
+    tx|rx|rxtx|tx-dense|tx-half|tx-moving|rxtx-moving) ;;
     *) echo "p06: unknown arm '$ARM'" >&2; exit 1 ;;
 esac
 
 IFACE="${IFACE:-en5}"
 SECS="${SECS:-45}"
-# The cap, and the one documented way past it. `rxtx` is never exempt:
-# the combined geometry's question is answered in 45 s.
+# The cap, and the one documented way past it.
 CAP=45
-if [ "${P06_LONG:-0}" = 1 ] && [ "$ARM" != rxtx ]; then CAP=150; fi
+if [ "${P06_LONG:-0}" = 1 ]; then CAP=150; fi
 if [ "$SECS" -gt "$CAP" ]; then
     echo "p06: ${SECS}s exceeds the ${CAP}s cap for arm '$ARM'; get the owner's go-ahead" >&2
     exit 1
@@ -114,9 +141,16 @@ TX=""
 RX=""
 
 start_sender() { # <duration>
-    "$PATTERN" bars --size 1920x1080 --rate 60 --iface "$IFACE" \
+    local rate=60 extra=()
+    case "$ARM" in
+        tx-dense)                extra=(--payload-budget 604) ;;
+        tx-half)                 rate=30 ;;
+        tx-moving|rxtx-moving)   extra=(--moving) ;;
+    esac
+    "$PATTERN" bars --size 1920x1080 --rate "$rate" --iface "$IFACE" \
         --dest 239.10.10.9:5009 --ttl 1 --duration "$1" \
         --sdp-out "$OUT/tx.sdp" --interval 1 --json --log "$OUT/tx-log.jsonl" \
+        ${extra[@]+"${extra[@]}"} \
         > "$OUT/tx.jsonl" 2> "$OUT/tx.err" &
     TX=$!
     PIDS+=("$TX")
@@ -134,15 +168,16 @@ start_receiver() { # <duration>
 # The sender goes first and is given six seconds to settle wherever both
 # roles are running, matching p05 so the two sets of numbers compare.
 case "$ARM" in
-    tx)   start_sender "$SECS" ;;
-    rx)   start_receiver "$SECS" ;;
-    rxtx) start_sender $((SECS + 14)); sleep_i 6; start_receiver "$SECS" ;;
+    tx|tx-dense|tx-half|tx-moving) start_sender "$SECS" ;;
+    rx)                            start_receiver "$SECS" ;;
+    rxtx|rxtx-moving)
+        start_sender $((SECS + 14)); sleep_i 6; start_receiver "$SECS" ;;
 esac
 
 # Whichever process defines the run's length is the one to wait on.
 case "$ARM" in
-    tx) MAIN=$TX ;;
-    *)  MAIN=$RX ;;
+    tx|tx-dense|tx-half|tx-moving) MAIN=$TX ;;
+    *)                             MAIN=$RX ;;
 esac
 
 # ---------------------------------------------------------------------
@@ -169,19 +204,27 @@ esac
 # The machine itself: what it is drawing and how warm it is. Without root
 # this is the whole of the thermal evidence, so it is sampled at the same
 # cadence as everything else and written as one CSV a plot can read.
-echo "epoch,system_power_mw,system_load_mw,batt_temp_c,virtual_temp_c" > "$OUT/machine.csv"
+# `charging` is not decoration. `SystemPowerIn` is what the machine draws
+# at the wall, which includes topping the battery up: an arm that happened
+# to run while macOS was charging reads several watts higher than an
+# identical arm that did not, and P-06's first pass compared two arms
+# across exactly that difference before noticing. Power is only
+# comparable between rows with the same charging state.
+echo "epoch,system_power_mw,system_load_mw,batt_temp_c,virtual_temp_c,charging" \
+    > "$OUT/machine.csv"
 (
     while kill -0 "$MAIN" 2>/dev/null; do
         pwr=$(ioreg -rc IOPMPowerSource -d1 2>/dev/null \
               | tr ',' '\n' | grep -E '"(SystemPowerIn|SystemLoad)"=' \
               | sed 's/.*=//' | tr '\n' ' ')
-        tmp=$(ioreg -rc AppleSmartBattery -d1 2>/dev/null \
-              | grep -E '^ *"(Temperature|VirtualTemperature)" =' \
+        bat=$(ioreg -rc AppleSmartBattery -d1 2>/dev/null)
+        tmp=$(echo "$bat" | grep -E '^ *"(Temperature|VirtualTemperature)" =' \
               | sed 's/.*= //' | tr '\n' ' ')
+        chg=$(echo "$bat" | grep -E '^ *"IsCharging" =' | sed 's/.*= //')
         # SystemLoad and SystemPowerIn are milliwatts; the two
         # temperatures are hundredths of a degree Celsius.
         echo "$(date +%s),$(echo "$pwr $tmp" | awk \
-            '{printf "%s,%s,%.2f,%.2f", $1, $2, $3/100, $4/100}')" \
+            '{printf "%s,%s,%.2f,%.2f", $1, $2, $3/100, $4/100}'),${chg:-?}" \
             >> "$OUT/machine.csv"
         sleep 1
     done

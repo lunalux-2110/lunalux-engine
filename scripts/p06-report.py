@@ -97,17 +97,48 @@ def main():
               else "-- no late packet in the whole run")
 
     rx = os.path.join(run, "rx-log.jsonl")
-    if os.path.exists(rx):
-        last = {}
-        for line in open(rx):
-            d = json.loads(line)
-            if d.get("kind") in ("receiver_tick", "session_tick", "stream_tick"):
-                last[d.get("name", "?")] = d
-        for name, d in last.items():
-            print(f"-- receiver {name!r}: " + ", ".join(
-                f"{k}={d[k]}" for k in sorted(d)
-                if isinstance(d.get(k), int) and k.startswith(
-                    ("frames_", "packets_", "damaged", "lost"))))
+    if not os.path.exists(rx):
+        return
+
+    # Per stream, in windows, the three receive-side numbers P-06 cares
+    # about: wire loss, reassembly damage, and frames the GPU could not
+    # take. The last one is a display ceiling and not a network fault, so
+    # it is kept in its own column rather than summed with the others.
+    keys = ("packets_lost", "frames_damaged", "frames_dropped_consumer",
+            "frames_completed")
+    per = {}
+    for line in open(rx):
+        d = json.loads(line)
+        if d.get("kind") != "receiver_tick":
+            continue
+        per.setdefault(d.get("name", "?"), []).append(d)
+
+    for name, ticks in per.items():
+        # The join transient is a lifecycle artifact, not a steady-state
+        # loss: `*_at_join` counters exist to keep it out of these, and
+        # the first tick is dropped so the ramp is out of the windows too.
+        ticks = ticks[1:]
+        print(f"-- receiver {name!r}: {len(ticks)} ticks")
+        print(f"{'window':>13} {'fps':>7} {'lost':>9} {'damaged':>8} "
+              f"{'consumerDrop':>13}")
+        base = ticks[0]
+        b = 0.0
+        end = ticks[-1]["elapsed_ms"] / 1000.0
+        while b < end:
+            w = [t for t in ticks if b <= t["elapsed_ms"] / 1000.0 < b + win]
+            if w:
+                first, last_ = w[0], w[-1]
+                d = {k: last_.get(k, 0) - first.get(k, 0) for k in keys}
+                print(f"{b:5.0f}-{b+win:<7.0f} "
+                      f"{d['frames_completed']/max(1e-9, win):7.1f} "
+                      f"{d['packets_lost']:9d} {d['frames_damaged']:8d} "
+                      f"{d['frames_dropped_consumer']:13d}")
+            b += win
+        tot = {k: ticks[-1].get(k, 0) - base.get(k, 0) for k in keys}
+        print(f"   total: lost={tot['packets_lost']} "
+              f"damaged={tot['frames_damaged']} "
+              f"consumer_drop={tot['frames_dropped_consumer']} "
+              f"frames={tot['frames_completed']}")
 
 
 main()
