@@ -117,6 +117,13 @@ mod macos {
                 if let Some(note) = lunalux_bench::startup::open_run_log(&config, &config_path) {
                     eprintln!("lunalux-bench-app: {note}");
                 }
+                // R-35, and only on this branch: `Action::Adopt` means
+                // another Bench is already serving here and owns whatever
+                // it launched, so sweeping from here would be reaping a
+                // running Bench's children out from under it.
+                for note in lunalux_bench::startup::clear_leftovers() {
+                    lunalux_log::say!("lunalux-bench-app: {note}");
+                }
                 let app = App::new(config.clone(), config_path);
                 app.spawn_status_poller();
                 // The whole of M6 lives behind this call, and this binary

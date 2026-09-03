@@ -671,8 +671,10 @@ impl App {
     /// no box in the chain at all.
     pub fn show_in_slot(&self, slot: &str, sdp: &str) -> Result<String, String> {
         let slot = self.find_slot(slot)?;
-        let _ = self.stop_watch(&slot.name);
-        self.start_watch_sdp(Some(&slot.name), sdp)?;
+        // Understood before anything is stopped: text no viewer could open
+        // must not cost the operator the picture that was already there.
+        let source = pasted_source(Some(&slot.name), sdp)?;
+        self.point_slot_at(&slot.name, Some(source));
         self.note_receiver(&slot.name, None);
         Ok(format!("{} is showing the stream you gave it.", slot.name))
     }
@@ -685,7 +687,7 @@ impl App {
     /// having.
     pub fn clear_slot(&self, slot: &str) -> Result<String, String> {
         let slot = self.find_slot(slot)?;
-        let stopped = self.stop_watch(&slot.name).is_ok();
+        let stopped = self.point_slot_at(&slot.name, None);
         let deactivated = self.node().receiver_closed(&slot.key);
         self.note_receiver(&slot.name, None);
         if !stopped && !deactivated {
@@ -789,12 +791,15 @@ impl App {
 
     fn show_receiver(&self, slot: &str, change: &ReceiverChange) -> Result<Option<String>, String> {
         // Whether it is going away or being pointed somewhere else, any
-        // window this receiver already has stops first.
-        let _ = self.stop_watch(slot);
+        // window this receiver already has stops first — as part of the
+        // same act that starts the new one, so the slot never owns two
+        // viewer processes at once (R-35).
         if !change.receiving {
+            self.point_slot_at(slot, None);
             return Ok(None);
         }
         let Some(sdp) = &change.sdp else {
+            self.point_slot_at(slot, None);
             // Transport parameters alone say which group to join and
             // nothing about what is in it, and a 2110 receiver cannot size
             // a picture it has not been told the shape of. This is a real
@@ -813,7 +818,17 @@ impl App {
                     .unwrap_or_else(|| "nowhere in particular".to_string()),
             ));
         };
-        self.start_watch_sdp(Some(slot), sdp)?;
+        let source = match pasted_source(Some(slot), sdp) {
+            Ok(source) => source,
+            Err(problem) => {
+                // A description this machine cannot open is not something
+                // to keep showing the old picture under: the controller
+                // has re-pointed this receiver, and the slot follows.
+                self.point_slot_at(slot, None);
+                return Err(problem);
+            }
+        };
+        self.point_slot_at(slot, Some(source));
         Ok(Some(format!(
             "{} is showing {}.",
             slot,
@@ -1322,23 +1337,7 @@ impl App {
     /// the chain (TR-04), and "cannot reach the video device" was exactly
     /// the wrong answer to a stream whose description is already in hand.
     pub fn start_watch_sdp(&self, name: Option<&str>, sdp: &str) -> Result<(), String> {
-        // Refuse un-parseable text now, with the paste panel's own
-        // vocabulary, rather than letting a viewer window open and die.
-        let understood = crate::sdp_paste::understand("The pasted SDP", sdp)?;
-        let name = name
-            .map(str::trim)
-            .filter(|n| !n.is_empty())
-            .map(str::to_string)
-            .unwrap_or_else(|| {
-                understood
-                    .session_name
-                    .clone()
-                    .unwrap_or_else(|| "Pasted stream".to_string())
-            });
-        self.add_watch_source(watch::WatchSource::Pasted {
-            name,
-            sdp: sdp.to_string(),
-        })
+        self.add_watch_source(pasted_source(name, sdp)?)
     }
 
     fn add_watch_source(&self, source: watch::WatchSource) -> Result<(), String> {
@@ -1362,25 +1361,52 @@ impl App {
     /// Takes `channel` out of the window, leaving the rest of the set
     /// showing. The last channel out closes the window.
     pub fn stop_watch(&self, channel: &str) -> Result<(), String> {
+        self.point_slot_at(channel, None)
+            .then_some(())
+            .ok_or_else(|| format!("{channel} is not being watched."))
+    }
+
+    /// Points one row of the window — a slot, or a channel on the Watch
+    /// list — at `source`, replacing whatever it was showing, or empties
+    /// it when `source` is `None`. Says whether that row was there at all.
+    ///
+    /// **One act, under one lock (R-35).** Re-pointing used to be a
+    /// [`App::stop_watch`] followed by a start, which is two replacements
+    /// for one operator action: the remaining set was spawned into a
+    /// viewer of its own and then immediately killed to spawn the real
+    /// one. Every extra spawn is another process joining the same
+    /// multicast groups, and another chance for one of them to be left
+    /// behind — which is what happened on shrimpbrat, where the previous
+    /// viewer survived a re-patch and went on receiving all three streams
+    /// at 79% of a core with nothing in the UI naming it.
+    ///
+    /// The stop is finished before the start begins: [`replace_watch`]
+    /// reaps the old process on this thread, so two viewers are never
+    /// joined to one group, even briefly.
+    ///
+    /// [`replace_watch`]: App::replace_watch
+    fn point_slot_at(&self, label: &str, source: Option<watch::WatchSource>) -> bool {
         let mut slot = self.watch.lock().unwrap();
-        let Some(handle) = slot.as_ref() else {
-            return Err(format!("{channel} is not being watched."));
-        };
-        if !handle.watches(channel) {
-            return Err(format!("{channel} is not being watched."));
+        // A finished session still counts as "this row is here": its row
+        // is on the page saying what happened, and clearing it is a
+        // reasonable thing to have asked for. It has no process to reap.
+        let known = slot.as_ref().is_some_and(|handle| handle.watches(label));
+        let showing: Vec<watch::WatchSource> = slot
+            .as_ref()
+            .filter(|handle| !handle.is_finished())
+            .map(|handle| handle.sources())
+            .unwrap_or_default();
+        let live = showing.iter().any(|s| s.label() == label);
+        if !live && source.is_none() {
+            // Nothing to change. Emptying a row that is already empty must
+            // not restart the window every *other* row is sharing.
+            return known;
         }
-        if handle.is_finished() {
-            // Nothing to stop: the window is already gone, and the row is
-            // only still there so the operator can read what happened.
-            return Ok(());
-        }
-        let remaining: Vec<watch::WatchSource> = handle
-            .sources()
-            .into_iter()
-            .filter(|s| s.label() != channel)
-            .collect();
-        self.replace_watch(&mut slot, (!remaining.is_empty()).then_some(remaining));
-        Ok(())
+        let mut sources: Vec<watch::WatchSource> =
+            showing.into_iter().filter(|s| s.label() != label).collect();
+        sources.extend(source);
+        self.replace_watch(&mut slot, (!sources.is_empty()).then_some(sources));
+        known || live
     }
 
     /// Stop whatever session is in `slot`, remember what its channels
@@ -1395,6 +1421,10 @@ impl App {
         sources: Option<Vec<watch::WatchSource>>,
     ) {
         if let Some(old) = slot.take() {
+            // Synchronous: the old viewer is dead, and has left its
+            // multicast groups, before the new one below is started
+            // (R-35). `stop_and_wait` kills on this thread rather than
+            // asking the watch thread to get round to it.
             old.stop_and_wait();
             let mut finished = self.finished_watches.lock().unwrap();
             for row in old.snapshot() {
@@ -1822,6 +1852,34 @@ fn network_split_note(nmos: Option<&str>, media: Option<&str>) -> Option<String>
 /// status panel and the socket code have always taken.
 fn interface_of(config: &Config) -> String {
     config.interface(None).unwrap_or_default()
+}
+
+/// A stream description the operator already has in hand, as something a
+/// window can be pointed at — refusing un-parseable text now, with the
+/// paste panel's own vocabulary, rather than letting a viewer window open
+/// and die.
+///
+/// Free rather than a method, and separate from the act of showing it, so
+/// that every door into a slot can check the description *before* it stops
+/// whatever that slot was already showing (R-35): a controller sending
+/// nonsense must not be able to blank a working picture on its way to
+/// being refused.
+fn pasted_source(name: Option<&str>, sdp: &str) -> Result<watch::WatchSource, String> {
+    let understood = crate::sdp_paste::understand("The pasted SDP", sdp)?;
+    let name = name
+        .map(str::trim)
+        .filter(|n| !n.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| {
+            understood
+                .session_name
+                .clone()
+                .unwrap_or_else(|| "Pasted stream".to_string())
+        });
+    Ok(watch::WatchSource::Pasted {
+        name,
+        sdp: sdp.to_string(),
+    })
 }
 
 /// A path or a name, quoted, for use in a refusal — so a message reads

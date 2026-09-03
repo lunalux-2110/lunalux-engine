@@ -69,14 +69,28 @@ const OTHER_SDP: &str = "v=0\r\n\
 /// "filled" is this being asked for a process; the test drives the rest.
 struct FakeLauncher {
     spawned: Arc<AtomicUsize>,
+    /// How many launched processes have not been killed — the count R-35
+    /// is about. See [`FakeProcess`] for why dropping one does not
+    /// decrement it.
+    live: Arc<AtomicUsize>,
     /// The `--sdp` set handed to each spawn, in order, so a test can see
     /// that two filled slots went to *one* process as two streams rather
     /// than to two processes (M4-14).
     sdp_paths: Arc<Mutex<Vec<Vec<String>>>>,
 }
 
+/// A stand-in for a real `viewer-dev`, and deliberately one that models
+/// the failure R-35 exists to stop: `live` goes up when it is launched and
+/// down only when something **kills** it.
+///
+/// Dropping the handle without killing leaves the count up, because that
+/// is exactly what dropping a `std::process::Child` does — the process
+/// goes on running, joined to the same multicast groups, with nothing left
+/// holding a handle to it. A test that let `Drop` decrement this would
+/// pass on the very bug the owner found at 79% CPU on shrimpbrat.
 struct FakeProcess {
     killed: bool,
+    live: Arc<AtomicUsize>,
 }
 
 impl LaunchedProcess for FakeProcess {
@@ -88,7 +102,10 @@ impl LaunchedProcess for FakeProcess {
         }
     }
     fn kill(&mut self) {
-        self.killed = true;
+        if !self.killed {
+            self.killed = true;
+            self.live.fetch_sub(1, Ordering::Relaxed);
+        }
     }
 }
 
@@ -102,6 +119,7 @@ impl ProcessLauncher for FakeLauncher {
     ) -> Result<Box<dyn LaunchedProcess>, String> {
         assert_eq!(binary, Binary::Viewer);
         self.spawned.fetch_add(1, Ordering::Relaxed);
+        self.live.fetch_add(1, Ordering::Relaxed);
         self.sdp_paths.lock().unwrap().push(
             args.iter()
                 .zip(args.iter().skip(1))
@@ -109,7 +127,10 @@ impl ProcessLauncher for FakeLauncher {
                 .map(|(_, path)| path.clone())
                 .collect(),
         );
-        Ok(Box::new(FakeProcess { killed: false }))
+        Ok(Box::new(FakeProcess {
+            killed: false,
+            live: Arc::clone(&self.live),
+        }))
     }
 }
 
@@ -122,6 +143,7 @@ struct Machine {
     app: Arc<App>,
     directory: PathBuf,
     spawned: Arc<AtomicUsize>,
+    live: Arc<AtomicUsize>,
     sdp_paths: Arc<Mutex<Vec<Vec<String>>>>,
 }
 
@@ -129,6 +151,7 @@ impl Machine {
     fn start(name: &str) -> Self {
         let directory = temp_dir(name);
         let spawned = Arc::new(AtomicUsize::new(0));
+        let live = Arc::new(AtomicUsize::new(0));
         let sdp_paths = Arc::new(Mutex::new(Vec::new()));
         let mut config = lunalux_config::Config::default();
         config.bench.results = directory.join("results");
@@ -141,6 +164,7 @@ impl Machine {
             directory.join("config.toml"),
             Arc::new(FakeLauncher {
                 spawned: Arc::clone(&spawned),
+                live: Arc::clone(&live),
                 sdp_paths: Arc::clone(&sdp_paths),
             }),
         );
@@ -162,8 +186,15 @@ impl Machine {
             app,
             directory,
             spawned,
+            live,
             sdp_paths,
         }
+    }
+
+    /// How many viewer processes this machine has running and has not
+    /// killed — `/api/ps`'s question, asked of the fake launcher.
+    fn live_viewers(&self) -> usize {
+        self.live.load(Ordering::Relaxed)
     }
 
     /// A controller looking at this machine from outside — our own
@@ -547,6 +578,158 @@ fn one_source_patched_to_three_slots_fills_all_three() {
     assert!(again["error"].is_null(), "{again}");
     wait_until(Duration::from_secs(10), || live(&machine).then_some(()))
         .expect("re-patching a source into a slot it had left must work");
+}
+
+/// R-35's acceptance, and the regression the owner watched live on
+/// shrimpbrat on 2026-09-02: **a re-patched viewer must not leave the old
+/// one running.**
+///
+/// Re-patching a slot opened a new viewer without reaping the old one.
+/// The old process's parent died and launchd adopted it, so nothing in
+/// the UI named it — the slot showed the new viewer — while it stayed
+/// joined to the same three multicast groups at 79% of a core, receiving
+/// every stream twice through one adapter. The sender's own stats measured
+/// what that cost: 2,165,532 late packets over the run, and the instant
+/// the ghost was killed, `late` froze at that number while 2.1M more
+/// packets went out with none.
+///
+/// So: patch a slot, re-patch it to a different source, re-patch it back,
+/// and count. Exactly one viewer process may survive each step, and it
+/// must be the current one.
+#[test]
+fn re_patching_a_slot_does_not_leave_the_old_viewer_running() {
+    let machine = Machine::start("repatch-reaps-the-old-viewer");
+    assert!(machine.save_slots("Program")["error"].is_null());
+
+    let show = |sdp: &str| {
+        let answer = post(
+            &machine.page,
+            "/api/slots/show",
+            &serde_json::json!({ "slot": "Program", "sdp": sdp }).to_string(),
+        )
+        .expect("the manual door answers");
+        assert!(answer["error"].is_null(), "{answer}");
+        wait_until(Duration::from_secs(10), || {
+            (machine.slot("Program")["phase"] == "live").then_some(())
+        })
+        .expect("the slot should end up showing what it was given");
+    };
+
+    show(SDP);
+    assert_eq!(
+        machine.live_viewers(),
+        1,
+        "the first patch opened no window"
+    );
+
+    // The re-patch: the same slot, a different source. This is the exact
+    // act that orphaned pid 43599.
+    show(OTHER_SDP);
+    assert_eq!(
+        machine.live_viewers(),
+        1,
+        "re-patching left the old viewer running — it is still joined to \
+         the old groups, and nothing in the UI names it"
+    );
+
+    // And again, back to where it started: an orphan per re-patch would
+    // show up here as two.
+    show(SDP);
+    assert_eq!(
+        machine.live_viewers(),
+        1,
+        "each re-patch leaves another viewer behind"
+    );
+
+    // It really did restart rather than quietly reusing one window, which
+    // is the other way this assertion could pass for the wrong reason.
+    assert!(
+        machine.spawned.load(Ordering::Relaxed) >= 3,
+        "the slot never actually re-pointed: {} spawns",
+        machine.spawned.load(Ordering::Relaxed)
+    );
+
+    // Emptying the slot takes the last one with it: no process outlives
+    // the slot that owned it.
+    let cleared = post(
+        &machine.page,
+        "/api/slots/clear",
+        &serde_json::json!({ "slot": "Program" }).to_string(),
+    )
+    .expect("clearing answers");
+    assert!(cleared["error"].is_null(), "{cleared}");
+    assert_eq!(
+        machine.live_viewers(),
+        0,
+        "clearing a slot left its viewer running"
+    );
+}
+
+/// The same rule where it is hardest and where V-05 must not be
+/// regressed: three slots sharing **one** viewer process (M4-14 fan-out),
+/// and one of them re-patched.
+///
+/// The set is rebuilt, so the process is genuinely replaced — but there is
+/// still exactly one of it, showing three streams, and no ghost of the
+/// previous set left behind holding three multicast memberships open.
+#[test]
+fn re_patching_one_of_three_fanned_out_slots_still_leaves_one_viewer() {
+    let machine = Machine::start("repatch-during-fan-out");
+    assert!(machine.save_slots("Program, Confidence, Preview")["error"].is_null());
+
+    let show = |slot: &str, sdp: &str| {
+        let answer = post(
+            &machine.page,
+            "/api/slots/show",
+            &serde_json::json!({ "slot": slot, "sdp": sdp }).to_string(),
+        )
+        .expect("the manual door answers");
+        assert!(answer["error"].is_null(), "{slot}: {answer}");
+    };
+
+    for slot in ["Program", "Confidence", "Preview"] {
+        show(slot, SDP);
+    }
+    wait_until(Duration::from_secs(10), || {
+        ["Program", "Confidence", "Preview"]
+            .iter()
+            .all(|name| machine.slot(name)["phase"] == "live")
+            .then_some(())
+    })
+    .expect("three slots on one source must all fill");
+    assert_eq!(machine.live_viewers(), 1, "fan-out is one process (M4-14)");
+
+    // Re-point the middle one somewhere else. The other two keep playing,
+    // in the same single window, and the window they were in goes.
+    show("Confidence", OTHER_SDP);
+    wait_until(Duration::from_secs(10), || {
+        ["Program", "Confidence", "Preview"]
+            .iter()
+            .all(|name| machine.slot(name)["phase"] == "live")
+            .then_some(())
+    })
+    .expect("re-patching one slot must not stop the other two");
+    assert_eq!(
+        machine.live_viewers(),
+        1,
+        "a re-patch during fan-out left the previous three-stream viewer \
+         running — the machine is now receiving everything twice"
+    );
+
+    // Still one window with three tiles: this is the V-05 property, and
+    // R-35 must not have traded it for the reaping.
+    let last = machine
+        .sdp_paths
+        .lock()
+        .unwrap()
+        .last()
+        .cloned()
+        .expect("a viewer was launched");
+    assert_eq!(
+        last.len(),
+        3,
+        "three filled slots must still be three tiles in one window: {last:?}"
+    );
 }
 
 /// Slots are configured, not conjured: nothing opens a window for a

@@ -122,6 +122,12 @@ fn main() -> ExitCode {
     if let Some(note) = lunalux_bench::startup::open_run_log(&config, &path) {
         eprintln!("lunalux-bench: {note}");
     }
+    // R-35: before anything of this launch's own is started, so a viewer
+    // left behind by a Bench that is gone cannot go on receiving into
+    // every measurement this one takes.
+    for note in lunalux_bench::startup::clear_leftovers() {
+        lunalux_log::say!("lunalux-bench: {note}");
+    }
     let nmos = lunalux_bench::startup::bring_up_nmos(&app, &config);
     for note in &nmos.notes {
         lunalux_log::say!("lunalux-bench: {note}");

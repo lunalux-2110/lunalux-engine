@@ -59,6 +59,68 @@ pub fn open_run_log(config: &Config, settings_path: &std::path::Path) -> Option<
     })
 }
 
+/// Clears anything a *previous* Bench left running on this machine, and
+/// says what it found — the first thing a launch does, before it starts a
+/// viewer or a sender of its own.
+///
+/// R-35's fourth criterion. The owner's shrimpbrat session found a
+/// `viewer-dev` from an earlier Bench still alive at 79% of a core, still
+/// joined to three multicast groups, receiving every stream a second time
+/// through the one adapter — and invisible everywhere except `/api/ps`,
+/// because the slot on the page was showing the *new* viewer. The cost was
+/// measured on the sender: 2,165,532 late packets that stopped
+/// accumulating the instant the ghost was killed. Inheriting one of those
+/// silently is P-01's contamination all over again, and no operator is
+/// going to think to hunt for a ghost by pid.
+///
+/// What is stopped is only what can be proved — see
+/// [`crate::procs::leftovers`]: a LunaLux process orphaned onto launchd
+/// that carries the `--watch-parent <pid>` flag Bench puts on everything
+/// it launches, for a Bench that is no longer running. Anything else
+/// orphaned is *named and left alone*, because a `LunaLux Viewer.app`
+/// double-clicked in the Finder is orphaned in exactly the same way and is
+/// somebody's deliberate window.
+///
+/// Never fatal, like everything else here: a machine whose `ps` cannot be
+/// read is still a bench.
+pub fn clear_leftovers() -> Vec<String> {
+    let processes = match crate::procs::snapshot(&[]) {
+        Ok(processes) => processes,
+        // Not worth a sentence to an operator: the process panel says the
+        // same thing, at more length, on a page they can act from.
+        Err(_) => return Vec::new(),
+    };
+    let me = std::process::id();
+    let (stale, unproven) = crate::procs::leftovers(&processes, me, &crate::procs::is_running);
+
+    let mut notes = Vec::new();
+    for process in stale {
+        let what = format!(
+            "{} (pid {}, running {}) was left behind by a LunaLux Bench that is no longer here",
+            process.name, process.pid, process.runtime
+        );
+        notes.push(match crate::procs::stop(process.pid) {
+            Ok(said) => format!("{what} — stopped it: {said}"),
+            Err(problem) => format!("{what}, and could not be stopped: {problem}"),
+        });
+    }
+    for process in unproven {
+        // Said, never signalled: this is not provably ours (P-03).
+        notes.push(format!(
+            "{} (pid {}) has been running {} with no parent watching it. LunaLux did not start              it, so it has been left alone — stop it from the process panel if it should not be              there.",
+            process.name, process.pid, process.runtime
+        ));
+    }
+
+    if lunalux_log::is_on() && !notes.is_empty() {
+        lunalux_log::event("leftover_processes")
+            .message(notes.join(" "))
+            .field("count", notes.len())
+            .emit();
+    }
+    notes
+}
+
 /// Serves this machine's node on the NMOS link, advertises it there if the
 /// network can reach it, and looks for other nodes on the same link.
 ///
@@ -333,6 +395,43 @@ mod tests {
                 source.contains("open_run_log"),
                 "{what} ignores the run-log switch, so an operator who turned \
                  logging on gets nothing from it"
+            );
+        }
+    }
+
+    /// The third thing both entry points must do, guarded for the reason
+    /// the two above are: a leftover viewer costs every measurement taken
+    /// while it lives (R-35), and a `.app` that swept for them while the
+    /// CLI did not — or the other way round — would be the R-23 failure
+    /// again in a third place.
+    #[test]
+    fn every_entry_point_clears_what_a_previous_bench_left_running() {
+        for (what, source) in [
+            ("the CLI", include_str!("main.rs")),
+            ("the .app", include_str!("bin/app_macos.rs")),
+        ] {
+            assert!(
+                source.contains("clear_leftovers"),
+                "{what} starts without sweeping for a previous Bench's orphans, so it can                  inherit one and measure through it"
+            );
+        }
+    }
+
+    /// It is safe to run on a machine with nothing to clear — which is
+    /// every machine this suite runs on — and says nothing when there is
+    /// nothing to say.
+    ///
+    /// This really does shell out to `ps` and read this machine's own
+    /// process table. What it must never do is stop anything: the only
+    /// candidates are processes orphaned onto launchd carrying a
+    /// `--watch-parent` for a dead pid, and a test runner's own children
+    /// are neither.
+    #[test]
+    fn a_machine_with_nothing_left_over_is_swept_in_silence() {
+        for note in clear_leftovers() {
+            assert!(
+                !note.contains("stopped it"),
+                "the sweep stopped something on a machine running the test suite: {note}"
             );
         }
     }

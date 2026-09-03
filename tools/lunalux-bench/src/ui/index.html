@@ -2543,7 +2543,13 @@ function renderPs(data) {
     // R-24: an interface that no longer exists is as bad as one with no
     // carrier, and used to colour nothing at all because it arrived as
     // "unknown". Both are red; "unknown" still is not.
-    if (p.sender && (p.sender.link === 'no-carrier' || p.sender.link === 'gone')) {
+    //
+    // R-35 adds the other invisible one: a process whose parent is gone is
+    // running with nothing watching it and nothing else on this page
+    // naming it. That is what cost the owner 2.1M late packets on
+    // shrimpbrat while the slot cards all looked correct, so it reads as
+    // red here rather than as one more sentence in a column of them.
+    if (p.orphaned || (p.sender && (p.sender.link === 'no-carrier' || p.sender.link === 'gone'))) {
       tr.style.color = 'var(--bad)';
     }
 

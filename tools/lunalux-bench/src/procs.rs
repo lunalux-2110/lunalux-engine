@@ -56,6 +56,18 @@ pub struct ProcessInfo {
     /// Who started it: this machine's node, another LunaLux process, or
     /// nobody watching it any more (`launchd`, pid 1 — the orphan case).
     pub started_by: String,
+    /// Whether its parent is `launchd` (pid 1) — the same fact
+    /// [`Self::started_by`] says in a sentence, as something to branch on.
+    pub orphaned: bool,
+    /// The pid this process was told to follow down, from the
+    /// `--watch-parent <pid>` flag Bench puts on everything it launches
+    /// (P-03; `launcher.rs`). `None` for anything nobody launched that
+    /// way — a viewer double-clicked in the Finder, a sender started by
+    /// hand in a terminal, or Bench itself.
+    ///
+    /// This is what makes a leftover *provable* rather than merely
+    /// suspicious: see [`leftovers`].
+    pub watching: Option<u32>,
     /// Present only when this process's own command line names a
     /// `--dest` — a sender, as opposed to a viewer or the bench itself.
     pub sender: Option<SenderTarget>,
@@ -227,6 +239,8 @@ fn parse(text: &str, interfaces: &[Interface]) -> Vec<ProcessInfo> {
             runtime: r.etime.clone(),
             cpu_percent: r.pcpu,
             started_by: describe_parent(r.ppid, &names),
+            orphaned: r.ppid == 1,
+            watching: arg_value(&r.args, "--watch-parent").and_then(|pid| pid.parse().ok()),
             sender: sender_target(&r.args, interfaces),
         })
         .collect()
@@ -240,6 +254,73 @@ fn describe_parent(ppid: u32, names: &HashMap<u32, String>) -> String {
         Some(name) => format!("{name} (pid {ppid})"),
         None => format!("pid {ppid} (no longer running)"),
     }
+}
+
+/// Everything on this machine that a *previous* Bench launched and that
+/// should not have outlived it, split into what can be proved and what
+/// can only be reported.
+///
+/// R-35, fourth bullet. The owner found a `viewer-dev` at 79% of a core
+/// whose parent was launchd, still joined to three multicast groups,
+/// invisible everywhere but `/api/ps` — and every measurement taken while
+/// it lived was wrong. P-03 called the same shape "orphaned-process
+/// contamination"; this is the sweep that stops a fresh Bench inheriting
+/// it.
+///
+/// **The proof is `--watch-parent`, not orphanhood.** Bench puts
+/// `--watch-parent <its own pid>` on every process it launches, and
+/// nothing else does — so a LunaLux process carrying that flag for a pid
+/// that is no longer running is one this project's own Bench started, and
+/// which was supposed to follow that Bench down and did not. That is
+/// provably ours and provably stale.
+///
+/// Orphanhood on its own proves nothing of the sort, and is the trap this
+/// deliberately avoids: a `LunaLux Viewer.app` **double-clicked in the
+/// Finder** has launchd as its parent too, and killing that would be
+/// killing a window an operator opened on purpose. Those are handed back
+/// separately, to be said out loud and left alone — P-03's rule that this
+/// module never stops anything the operator did not ask it to stop is
+/// unchanged for everything it cannot prove.
+///
+/// `alive` answers "is this pid still running" (`signal(pid, 0)`, which
+/// [`is_running`] does); `me` is this process's own pid, so a Bench never
+/// counts its *own* children — which are not orphans anyway — as leftovers
+/// of somebody else.
+pub fn leftovers<'a>(
+    processes: &'a [ProcessInfo],
+    me: u32,
+    alive: &dyn Fn(u32) -> bool,
+) -> (Vec<&'a ProcessInfo>, Vec<&'a ProcessInfo>) {
+    let mut provable = Vec::new();
+    let mut unproven = Vec::new();
+    for process in processes {
+        if process.pid == me || !process.orphaned {
+            continue;
+        }
+        match process.watching {
+            // Told to follow a Bench that is gone, and still here. There
+            // is no reading of that under which it should be running.
+            Some(parent) if parent != me && !alive(parent) => provable.push(process),
+            // Told to follow a Bench that is still up: not ours to judge.
+            Some(_) => {}
+            // Nobody's child that we can show. Said, never signalled.
+            None => unproven.push(process),
+        }
+    }
+    (provable, unproven)
+}
+
+/// Whether `pid` is a live process on this machine — `kill(pid, 0)`, which
+/// sends nothing and only reports whether it could have.
+///
+/// `EPERM` counts as alive: a pid owned by another user is running, it is
+/// simply not ours, and reading it as gone would let [`leftovers`] declare
+/// a live Bench dead.
+pub fn is_running(pid: u32) -> bool {
+    let Ok(pid) = i32::try_from(pid) else {
+        return false;
+    };
+    !matches!(signal(pid, 0), Err(SignalError::NoSuchProcess))
 }
 
 fn sender_target(args: &str, interfaces: &[Interface]) -> Option<SenderTarget> {
@@ -552,6 +633,7 @@ fn process_json(p: &ProcessInfo) -> Value {
         "runtime": p.runtime,
         "cpu_percent": p.cpu_percent,
         "started_by": p.started_by,
+        "orphaned": p.orphaned,
         "sender": p.sender.as_ref().map(|s| json!({
             "destination": s.destination,
             "interface": s.interface,
@@ -665,6 +747,94 @@ mod tests {
         let processes = parse(SAMPLE, &[]);
         assert_eq!(processes.len(), 4, "{processes:?}");
         assert!(processes.iter().all(|p| p.name != "loginwindow"));
+    }
+
+    /// The shrimpbrat shape (R-35), plus the three things around it that
+    /// must be told apart from it:
+    ///
+    /// * 43599 — a viewer orphaned onto launchd, told to follow a Bench
+    ///   (43000) that is gone. **Provably a leftover.**
+    /// * 43600 — orphaned, but watching a Bench that is still running.
+    ///   Somebody else's child, however odd its parentage looks.
+    /// * 43601 — orphaned with no `--watch-parent` at all: a
+    ///   `LunaLux Viewer.app` double-clicked in the Finder, which is a
+    ///   deliberate window and must not be killed.
+    /// * 44628 — this Bench's own current viewer, parented to it.
+    const LEFTOVERS: &str = "\
+44000     1 00:20:00   5.0 lunalux-bench-app lunalux-bench-app
+43599     1 14:17:00  78.9 lunalux-viewer-dev lunalux-viewer-dev --sdp /tmp/a.sdp --iface en5 --watch-parent 43000
+43600     1 00:09:00  40.0 lunalux-viewer-dev lunalux-viewer-dev --sdp /tmp/b.sdp --watch-parent 44000
+43601     1 00:03:00  30.0 lunalux-viewer-dev lunalux-viewer-dev --sdp /tmp/c.sdp
+44628 44000 00:01:19  84.7 lunalux-viewer-dev lunalux-viewer-dev --sdp /tmp/d.sdp --watch-parent 44000
+";
+
+    /// Only 43000 is gone; this machine's own Bench (44000) is up.
+    fn alive_except_the_dead_bench(pid: u32) -> bool {
+        pid != 43000
+    }
+
+    #[test]
+    fn a_viewer_watching_a_bench_that_is_gone_is_provably_a_leftover() {
+        let processes = parse(LEFTOVERS, &[]);
+        let (stale, _) = leftovers(&processes, 44000, &alive_except_the_dead_bench);
+        assert_eq!(
+            stale.iter().map(|p| p.pid).collect::<Vec<_>>(),
+            [43599],
+            "the ghost the owner found — and nothing else — is provably ours to stop"
+        );
+    }
+
+    #[test]
+    fn a_viewer_nobody_launched_from_bench_is_named_and_left_alone() {
+        // The Finder case. Orphaned onto launchd looks identical to the
+        // ghost from the outside; the difference is that Bench never
+        // started it, so Bench does not get to end it.
+        let processes = parse(LEFTOVERS, &[]);
+        let (stale, unproven) = leftovers(&processes, 44000, &alive_except_the_dead_bench);
+        assert!(!stale.iter().any(|p| p.pid == 43601), "{stale:?}");
+        assert_eq!(unproven.iter().map(|p| p.pid).collect::<Vec<_>>(), [43601]);
+    }
+
+    #[test]
+    fn a_viewer_still_watching_a_live_bench_is_neither_stopped_nor_reported() {
+        let processes = parse(LEFTOVERS, &[]);
+        let (stale, unproven) = leftovers(&processes, 44000, &alive_except_the_dead_bench);
+        for group in [&stale, &unproven] {
+            assert!(
+                !group.iter().any(|p| p.pid == 43600),
+                "a process following a Bench that is still up was touched: {group:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_benchs_own_children_are_never_leftovers() {
+        let processes = parse(LEFTOVERS, &[]);
+        let (stale, unproven) = leftovers(&processes, 44000, &alive_except_the_dead_bench);
+        for group in [&stale, &unproven] {
+            assert!(!group.iter().any(|p| p.pid == 44628), "{group:?}");
+            assert!(!group.iter().any(|p| p.pid == 44000), "{group:?}");
+        }
+    }
+
+    #[test]
+    fn a_command_line_gives_up_the_bench_it_was_told_to_follow() {
+        let processes = parse(LEFTOVERS, &[]);
+        let ghost = processes.iter().find(|p| p.pid == 43599).unwrap();
+        assert_eq!(ghost.watching, Some(43000));
+        assert!(ghost.orphaned);
+        let finder = processes.iter().find(|p| p.pid == 43601).unwrap();
+        assert_eq!(finder.watching, None);
+        let ours = processes.iter().find(|p| p.pid == 44628).unwrap();
+        assert!(!ours.orphaned);
+    }
+
+    /// `kill(pid, 0)` against two pids nothing can be wrong about: this
+    /// process, and one that cannot exist.
+    #[test]
+    fn a_pid_that_is_running_is_told_from_one_that_is_not() {
+        assert!(is_running(std::process::id()));
+        assert!(!is_running(0x7fff_fffe));
     }
 
     #[test]
