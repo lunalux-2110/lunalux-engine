@@ -70,19 +70,30 @@ called a clock, which is exactly what `clockClass 248` is for.
 - **No Delay_Req, no Delay_Resp, no Pdelay anything.** Nothing on this
   segment is behaving as a follower. The peer-delay group `224.0.0.107`
   was joined for a full 45 s run and received zero frames.
-- **The second converter (10.0.0.3) is silent — and it is a follower.**
-  It answers ping in 0.5 ms and is otherwise healthy, but emits no PTP at
-  all. **The owner confirms it is configured follower-only** (2026-09-03),
-  which settles what the wire could not and turns the silence into a
-  finding: *this follower never runs the delay mechanism.* Not one
-  Delay_Req in 45 s, where a follower doing end-to-end delay measurement
-  would send them every few seconds. So it is **syntonizing** — taking
-  frequency from Sync — and not correcting phase at all, or it defers the
-  delay mechanism far longer than this window. Either way, a second
-  Blackmagic box on this network is not measuring its path delay, which
-  is worth knowing before assuming ours must. *(Window caveat: 45 s. A
-  longer capture would distinguish "never" from "rarely", and is one of
-  the runs pending the owner's approval.)*
+- **The second converter (10.0.0.3) is configured follower-only and we
+  see nothing from it — which is not what a follower should look like.**
+  The owner confirms the setting (2026-09-03): it is not trying to be
+  grandmaster, 10.0.0.2 is, and that part is working as intended. But a
+  follower runs the end-to-end delay mechanism — Delay_Req every few
+  seconds, and Delay_Resp back — and we captured **not one** in 45 s.
+  That is an anomaly to explain, not a behaviour to write down. Three
+  candidates, in the order they are worth checking:
+
+  1. **It is sending Delay_Req as unicast to 10.0.0.2, and we cannot see
+     it.** This is the most likely explanation and the one our method is
+     blind to: on a switched network a unicast frame between two other
+     ports never reaches ours. Both capture points (the BPF tap and the
+     joined multicast group) would miss it entirely. Mixed-mode PTP —
+     multicast Sync/Announce, unicast delay — is common in real gear.
+  2. **It has not selected a master.** A port in LISTENING sends nothing;
+     the box's own UI would say whether it reports locked.
+  3. **Its delay mechanism is genuinely not running**, in which case it
+     is syntonizing on Sync alone and its phase is uncorrected.
+
+  **How to tell, cheaply:** capture at 10.0.0.2 instead of at us, or a
+  mirror/SPAN port on the M4300, or simply read 10.0.0.3's PTP status
+  page. Until then this is open, and it is *our capture geometry* that is
+  the prime suspect rather than the box.
 - **BMCA has never had to run here.** One candidate, one follower, no
   election — so nothing on this bench has ever exercised the part of a
   PTP client that decides *which* clock to follow.
@@ -92,15 +103,13 @@ called a clock, which is exactly what `clockClass 248` is for.
   appears. Nothing in the path is a boundary clock either.
 
 **So the M4300 is passing PTP as ordinary multicast** — not BC, not TC,
-not adding residence time. **The owner confirms the switch cannot be a
-boundary clock** (2026-09-03), so this is not a configuration we are
-leaving on the table: it is the only behaviour available here. The
-consequence is permanent for this bench — **the switch's queuing delay
-stays inside every offset measurement**, uncorrected and unadvertised,
-because there is no residence-time correction and no BC to re-time the
-stream. Any phase figure measured here therefore carries a switch
-crossing that a real facility with a boundary-clock-capable spine would
-have removed.
+not adding residence time. The owner confirms it cannot be a boundary
+clock (2026-09-03), and that is fine: it is a good switch for video, and
+a plain switch is an ordinary PTP deployment. It simply means **the
+delay mechanism has to work the path out for itself**, end-to-end,
+without help from the network — which is what the E2E mechanism is for.
+The only residue is queuing asymmetry between the two directions, which
+a client cannot see and which shows up as a small fixed phase error.
 
 ### The finding that limits everything else
 
@@ -226,9 +235,7 @@ Bounded by three things measured above, in order of severity:
 
 1. **This master's synthetic timestamps** — its own ±50 µs emission
    jitter is unrecoverable by any follower. Against *this* box, tens of
-   microseconds is the floor no matter what we build. The M4300 cannot be
-   a boundary clock, so its queuing delay sits inside that figure too and
-   cannot be removed here.
+   microseconds is the floor no matter what we build.
 2. **Software receive stamps** — PDV p99 356 µs (socket) or 83 µs (BPF)
    per Sync; a servo averaging over seconds pulls the *frequency* well
    below 1 ppm but leaves offset at the tens-of-µs level.
@@ -287,10 +294,11 @@ Sized so the architect can cut briefs from it. Nothing here is a decision.
   mean path delay and a *corrected* offset. Still measurement, still no
   discipline, but it is the first thing that turns "rate" into "offset"
   and it is small. It also, finally, makes something on this network act
-  as a follower — which will tell us whether the converter answers at
-  all. Worth doing precisely *because* the other Blackmagic follower on
-  this network never asks: nothing has ever sent this master a Delay_Req,
-  so whether it responds is genuinely unknown.
+  as a follower — and with no boundary clock in the path, working the
+  delay out for ourselves is exactly the job. It also settles the
+  10.0.0.3 puzzle from the other end: if our Delay_Req is answered, the
+  master's half works, and the question narrows to what the other
+  follower is doing or where it is sending it.
 - **M7-03 — `SoftwarePtp` as a `TimeBase` backend.** The virtual clock
   described above: BMCA (trivial with one master, correct with two),
   servo, `ClockQuality` reporting `Locked`/`Holdover`/`FreeRunning` with
