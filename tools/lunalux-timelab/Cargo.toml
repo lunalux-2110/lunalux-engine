@@ -10,3 +10,11 @@ authors.workspace = true
 [dependencies]
 clap.workspace = true
 libc.workspace = true
+# `timelab ptp` (M7-01) replays committed captures through the same analysis
+# it runs live: lunalux-pcap reads the container, lunalux-net unwraps the
+# Ethernet/IPv4/UDP frame and resolves the interface to join a group on.
+# Both are workspace crates — no new external dependency. The live path
+# opens its own socket (as `socket-ts` does), because this tool measures
+# what the OS delivers rather than what our RX path makes of it.
+lunalux-net.workspace = true
+lunalux-pcap.workspace = true

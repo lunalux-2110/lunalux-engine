@@ -14,6 +14,8 @@
 //!   small-budget reservation actually delivers.
 //! - `timelab socket-ts` — whether the kernel's UDP receive timestamp beats
 //!   a userspace clock read after `recvmsg`.
+//! - `timelab ptp` — what PTP is on the media network, and how far this
+//!   Mac's clock is from whatever is mastering it.
 //!
 //! Every subcommand prints a human-readable report and, with `--json`, a
 //! machine-readable document carrying the machine, the moment and the exact
@@ -29,6 +31,8 @@
 //! than pretending to measure something.
 
 use clap::{Parser, Subcommand, ValueEnum};
+use std::net::Ipv4Addr;
+use std::path::PathBuf;
 use std::process::ExitCode;
 
 // The measurement modules use these; the non-macOS stub does not, and a
@@ -41,10 +45,20 @@ mod report;
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 mod stats;
 
+// The PTP wire parser and its analysis are platform-independent and stay
+// compiled everywhere, so their tests (including the fixture replay) run on
+// every CI target — only the live capture below is macOS-only.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+mod ptp;
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+mod ptp_pcap;
+
 #[cfg(target_os = "macos")]
 mod cmd_clocks;
 #[cfg(target_os = "macos")]
 mod cmd_constraint;
+#[cfg(target_os = "macos")]
+mod cmd_ptp;
 #[cfg(target_os = "macos")]
 mod cmd_sleep;
 #[cfg(target_os = "macos")]
@@ -187,6 +201,30 @@ enum Command {
         /// Only run the idle passes.
         #[arg(long)]
         no_load: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// What PTP is on the network, and our clock's offset from it.
+    Ptp {
+        /// Interface to listen on — the media network (ADR 0020).
+        #[arg(long, default_value = "en5")]
+        iface: String,
+        /// PTP multicast group. The peer-delay group is always joined
+        /// alongside it.
+        #[arg(long, default_value_t = ptp::PRIMARY_GROUP)]
+        group: Ipv4Addr,
+        /// Seconds to listen. 45 is the project's cap on an unattended
+        /// bench run; longer needs the owner's say-so.
+        #[arg(long, default_value_t = 45)]
+        secs: u64,
+        /// Analyze only this PTP domain (SMPTE ST 2059-2 uses 127).
+        /// Omitted, every domain heard is reported.
+        #[arg(long)]
+        domain: Option<u8>,
+        /// Replay a capture instead of listening. Measures against the
+        /// capture's wall-clock timestamps, not the media timebase.
+        #[arg(long)]
+        pcap: Option<PathBuf>,
         #[arg(long)]
         json: bool,
     },
@@ -390,6 +428,32 @@ fn run(command: Command) -> Result<(), String> {
                 cfg.to_json(),
                 cmd_socket_ts::to_json(&report),
                 cmd_socket_ts::render_text(&report),
+                json,
+            );
+            Ok(())
+        }
+        Command::Ptp {
+            iface,
+            group,
+            secs,
+            domain,
+            pcap,
+            json,
+        } => {
+            let cfg = cmd_ptp::Config {
+                interface: iface,
+                group,
+                secs,
+                domain,
+                pcap,
+            };
+            let report = cmd_ptp::run(&cfg)?;
+            emit(
+                "ptp",
+                &machine,
+                cfg.to_json(),
+                cmd_ptp::to_json(&report),
+                cmd_ptp::render_text(&report),
                 json,
             );
             Ok(())
