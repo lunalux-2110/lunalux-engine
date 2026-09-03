@@ -39,12 +39,18 @@ cargo test -p lunalux-pattern --release --bin lunalux-pattern \
 
 ## 30 s loopback, grid against a static-pattern baseline
 
-`lunalux-pattern` at 1920x1080@60 into a real `lunalux-probe live` over
-unicast loopback, 30 s (the brief's acceptance length, inside the
-project's 45 s bench-run cap), PNG snapshots every 450 frames and on any
-damaged frame. `baseline-bars/` is the same run with `bars`, taken
-immediately before, so "beyond the static pattern's baseline" is a
-measured comparison rather than a memory.
+`scripts/g01-loopback.sh` — `lunalux-pattern` at 1920x1080@60 into a real
+`lunalux-probe live` over unicast loopback, 30 s (the brief's acceptance
+length, inside the project's 45 s bench-run cap), PNG snapshots every 450
+frames and on any damaged frame. `baseline-bars/` is the same script run
+with `bars`, immediately before, so "beyond the static pattern's
+baseline" is a measured comparison rather than a memory:
+
+```
+cargo build --release -p lunalux-pattern -p lunalux-probe
+bash scripts/g01-loopback.sh baseline-bars bars
+bash scripts/g01-loopback.sh grid-scroll2 grid --scroll 2
+```
 
 | last stats line              | `baseline-bars` | `grid-scroll2` |
 | ---------------------------- | --------------: | -------------: |
