@@ -13,8 +13,10 @@
 //! shape, one per binary rather than a new shared crate for two
 //! consumers) argues the `kqueue`-over-process-group choice at length;
 //! this file is that argument applied here.
-
-use std::process;
+//!
+//! P-07: the exit taken when the watch fires is `libc::_exit`, not
+//! `std::process::exit` — see `hard_exit` below for why that difference
+//! is the whole point of this module working at all.
 
 /// Platforms `kqueue`/`EVFILT_PROC` exists on — BSD-family kernels, which
 /// is every target this project's `sys/darwin.rs`-style code already
@@ -51,6 +53,50 @@ pub fn watch(parent_pid: u32) {
         .name("watch-parent".into())
         .spawn(move || run(parent_pid))
         .expect("a thread to watch the parent process");
+}
+
+/// Leaves this process **now**: `_exit(2)`, not [`std::process::exit`].
+///
+/// P-07. Both callers below run on the watcher thread, and by the time
+/// either fires the parent is already gone — so there is nothing left
+/// worth finishing here, and the only thing that matters is that this
+/// process actually stops.
+///
+/// `std::process::exit` does not guarantee that. It runs libc's `atexit`
+/// chain on the *calling* thread first, and on macOS most of that chain
+/// is not ours: it is the static destructors of every framework the
+/// process has loaded. Running them from a background thread while the
+/// main thread is inside Metal or CoreAnimation can deadlock on a lock
+/// that thread holds — and a process wedged in `exit()` still has all its
+/// other threads. That is exactly the ghost R-35 found and could only mop
+/// up after: orphaned, unkillable-looking, and still burning a core
+/// because the render loop never stopped. `_exit` cannot wedge that way:
+/// it runs no handler belonging to anyone, and hands the teardown to the
+/// kernel, which nothing this process holds can block.
+///
+/// Nothing here wants what it skips. This binary registers no `atexit`
+/// handler of its own, and L-01's run log is written by its own thread,
+/// which flushes after every record and again on a one-second idle timer
+/// — the file on disk is already current, and `process::exit` would not
+/// have run that thread's teardown either (it drops nothing, on any
+/// thread). The only real loss is a partial line still sitting in
+/// `stdout`'s buffer; what this module has to say it says on `stderr`,
+/// which is unbuffered.
+#[cfg(any(
+    test,
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "freebsd",
+    target_os = "netbsd",
+    target_os = "openbsd",
+    target_os = "dragonfly"
+))]
+fn hard_exit(code: i32) -> ! {
+    // SAFETY: `_exit` takes an integer, reads no memory of ours, cannot
+    // fail, and never returns. Being callable at any moment, from any
+    // thread, whatever the rest of the process is in the middle of, is the
+    // whole property this path needs.
+    unsafe { libc::_exit(code) }
 }
 
 #[cfg(any(
@@ -93,7 +139,7 @@ fn run(parent_pid: u32) {
                 "viewer-dev: --watch-parent {parent_pid} could not be watched (it may already \
                  be gone) — exiting rather than risk outliving it unseen"
             );
-            process::exit(1);
+            hard_exit(1);
         }
 
         let mut event: libc::kevent = std::mem::zeroed();
@@ -101,12 +147,121 @@ fn run(parent_pid: u32) {
             let n = libc::kevent(kq, std::ptr::null(), 0, &mut event, 1, std::ptr::null());
             if n > 0 && event.filter == libc::EVFILT_PROC && (event.fflags & libc::NOTE_EXIT) != 0 {
                 eprintln!("viewer-dev: parent process {parent_pid} exited — following it down");
-                process::exit(1);
+                hard_exit(1);
             }
             // n <= 0 is a spurious wake (an interrupted syscall) rather
             // than a real answer; the registration above is level, not
             // one-shot, so looping straight back to another blocking call
             // needs no re-arming.
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    //! The wedge itself needs a GPU window and a real framework teardown to
+    //! reproduce, so what is pinned here is the property that forecloses
+    //! it: this module's exit runs nothing on the way out. A child process
+    //! registers an `atexit` handler that writes a marker file and then
+    //! takes one of the two exits. The shipped path must leave the marker
+    //! unwritten — and the control proves `std::process::exit` does write
+    //! it, so the absence means something rather than the handler simply
+    //! never having worked.
+
+    use std::path::PathBuf;
+    use std::process::{Command, Stdio};
+    use std::sync::OnceLock;
+
+    /// The child half, by its full path in this test binary.
+    const CHILD_TEST: &str = "parent_watch::tests::takes_one_of_the_two_exits";
+    /// Which exit the child should take: `hard` (the shipped path) or
+    /// `soft` (the control).
+    const HOW: &str = "LUNALUX_P07_EXIT";
+    /// Where the child's `atexit` handler writes, if it ever runs.
+    const MARKER: &str = "LUNALUX_P07_MARKER";
+    /// The child's exit status. Distinct from anything libtest itself
+    /// returns, so the assertion below can tell "left through the exit
+    /// under test" from "finished the test normally".
+    const CHILD_CODE: i32 = 7;
+
+    /// Set once by the child before it registers the handler; read only by
+    /// the handler, which cannot be passed an argument.
+    static MARKER_PATH: OnceLock<PathBuf> = OnceLock::new();
+
+    extern "C" fn note_that_exit_handlers_ran() {
+        if let Some(path) = MARKER_PATH.get() {
+            let _ = std::fs::write(path, b"atexit\n");
+        }
+    }
+
+    /// Not an assertion of its own: the child half of the two tests below.
+    /// In an ordinary run [`HOW`] is unset and this returns having done
+    /// nothing at all.
+    #[test]
+    fn takes_one_of_the_two_exits() {
+        let Ok(how) = std::env::var(HOW) else {
+            return;
+        };
+        let marker = std::env::var(MARKER).expect("the parent test to name a marker file");
+        MARKER_PATH
+            .set(PathBuf::from(marker))
+            .expect("one child process, one marker");
+        // SAFETY: `atexit` stores a plain `extern "C"` fn pointer, which
+        // lives for the program. The handler reads only the `OnceLock`
+        // above, written before this call and never written again.
+        unsafe {
+            libc::atexit(note_that_exit_handlers_ran);
+        }
+        if how == "hard" {
+            super::hard_exit(CHILD_CODE);
+        }
+        std::process::exit(CHILD_CODE);
+    }
+
+    /// Runs this test binary again as a child, asking for one of the two
+    /// exits, and answers whether the `atexit` handler ran.
+    fn exit_handlers_ran(how: &str) -> bool {
+        let marker =
+            std::env::temp_dir().join(format!("lunalux-p07-{how}-{}.marker", std::process::id()));
+        let _ = std::fs::remove_file(&marker);
+
+        let status = Command::new(std::env::current_exe().expect("this test binary's own path"))
+            .args([CHILD_TEST, "--exact", "--test-threads", "1"])
+            .env(HOW, how)
+            .env(MARKER, &marker)
+            // The child is a whole test binary; its own libtest chatter
+            // would land in the middle of this run's output.
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .expect("to re-run this test binary as a child");
+
+        assert_eq!(
+            status.code(),
+            Some(CHILD_CODE),
+            "the child should have left through the exit under test, not through libtest"
+        );
+
+        let ran = marker.exists();
+        let _ = std::fs::remove_file(&marker);
+        ran
+    }
+
+    #[test]
+    fn the_parent_watch_exit_runs_nothing_on_the_way_out() {
+        assert!(
+            !exit_handlers_ran("hard"),
+            "the parent-watch exit ran an `atexit` handler, so it is `exit`, not `_exit` — \
+             the wedge P-07 closes is open again"
+        );
+    }
+
+    #[test]
+    fn and_std_process_exit_would_have_run_them() {
+        assert!(
+            exit_handlers_ran("soft"),
+            "the control did not run its `atexit` handler either, so the test above proves \
+             nothing — fix the marker before trusting it"
+        );
     }
 }
