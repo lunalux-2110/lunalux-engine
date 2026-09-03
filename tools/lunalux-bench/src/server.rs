@@ -596,6 +596,23 @@ fn start_demo(app: &Arc<App>, body: &str) -> Result<Value, String> {
             PatternRequest::Solid { color }
         }
         Some("gradient") => PatternRequest::Gradient,
+        Some("grid") => PatternRequest::Grid {
+            // What the request leaves out stays out, all the way to the
+            // command line: `lunalux-pattern` holds the grid's defaults,
+            // and a copy of them here would be a second opinion free to
+            // drift from it. A zero pitch is how the page spells a blank
+            // box; a zero *scroll* is a real answer ("hold it still"),
+            // which is why only one of the two is filtered.
+            pitch: body
+                .get("pitch")
+                .and_then(Value::as_u64)
+                .filter(|pitch| *pitch > 0)
+                .map(|pitch| pitch as u32),
+            scroll: body
+                .get("scroll")
+                .and_then(Value::as_i64)
+                .map(|scroll| scroll as i32),
+        },
         Some("image") => {
             let path = body
                 .get("image_path")
