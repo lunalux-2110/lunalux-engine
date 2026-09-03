@@ -1,0 +1,1040 @@
+1788405585
+USER       PID   TT   %CPU STAT PRI     STIME     UTIME COMMAND
+engineer 23423   ??    0.0 S    31T   0:00.00   0:00.00 target/release/lunalux-pattern bars --size 1920x1080 --rate 60 --iface en5 --dest 239.10.10.9:5009 --ttl 1 --duration 150 --sdp-out fixtures/validation/2026-09-02-p-06-pacing-under-load/tx-150s/tx.sdp --interval 1 --json --log fixtures/validation/2026-09-02-p-06-pacing-under-load/tx-150s/tx-log.jsonl
+
+1788405586
+USER       PID   TT   %CPU STAT PRI     STIME     UTIME COMMAND
+engineer 23423   ??    5.5 S    31T   0:00.01   0:00.06 target/release/lunalux-pattern bars --size 1920x1080 --rate 60 --iface en5 --dest 239.10.10.9:5009 --ttl 1 --duration 150 --sdp-out fixtures/validation/2026-09-02-p-06-pacing-under-load/tx-150s/tx.sdp --interval 1 --json --log fixtures/validation/2026-09-02-p-06-pacing-under-load/tx-150s/tx-log.jsonl
+         23423         0.0 S    31T   0:00.00   0:00.00 
+         23423        69.4 R    97R   0:00.66   0:00.05 
+         23423         2.2 S    97R   0:00.00   0:00.02 
+
+1788405587
+USER       PID   TT   %CPU STAT PRI     STIME     UTIME COMMAND
+engineer 23423   ??    5.5 S    31T   0:00.02   0:00.11 target/release/lunalux-pattern bars --size 1920x1080 --rate 60 --iface en5 --dest 239.10.10.9:5009 --ttl 1 --duration 150 --sdp-out fixtures/validation/2026-09-02-p-06-pacing-under-load/tx-150s/tx.sdp --interval 1 --json --log fixtures/validation/2026-09-02-p-06-pacing-under-load/tx-150s/tx-log.jsonl
+         23423         0.0 S    31T   0:00.00   0:00.00 
+         23423        71.5 R    97R   0:01.34   0:00.11 
+         23423         2.5 S    97R   0:00.01   0:00.05 
+
+1788405588
+USER       PID   TT   %CPU STAT PRI     STIME     UTIME COMMAND
+engineer 23423   ??    5.5 S    31T   0:00.03   0:00.16 target/release/lunalux-pattern bars --size 1920x1080 --rate 60 --iface en5 --dest 239.10.10.9:5009 --ttl 1 --duration 150 --sdp-out fixtures/validation/2026-09-02-p-06-pacing-under-load/tx-150s/tx.sdp --interval 1 --json --log fixtures/validation/2026-09-02-p-06-pacing-under-load/tx-150s/tx-log.jsonl
+         23423         0.0 S    31T   0:00.00   0:00.00 
+         23423        71.8 R    97R   0:02.00   0:00.16 
+         23423         2.4 S    97R   0:00.01   0:00.07 
+
+1788405589
+USER       PID   TT   %CPU STAT PRI     STIME     UTIME COMMAND
+engineer 23423   ??    5.5 S    31T   0:00.04   0:00.21 target/release/lunalux-pattern bars --size 1920x1080 --rate 60 --iface en5 --dest 239.10.10.9:5009 --ttl 1 --duration 150 --sdp-out fixtures/validation/2026-09-02-p-06-pacing-under-load/tx-150s/tx.sdp --interval 1 --json --log fixtures/validation/2026-09-02-p-06-pacing-under-load/tx-150s/tx-log.jsonl
+         23423         0.0 S    31T   0:00.00   0:00.00 
+         23423        71.5 R    97R   0:02.67   0:00.21 
+         23423         2.5 S    97R   0:00.01   0:00.09 
+
+1788405590
+USER       PID   TT   %CPU STAT PRI     STIME     UTIME COMMAND
+engineer 23423   ??    5.5 S    31T   0:00.05   0:00.26 target/release/lunalux-pattern bars --size 1920x1080 --rate 60 --iface en5 --dest 239.10.10.9:5009 --ttl 1 --duration 150 --sdp-out fixtures/validation/2026-09-02-p-06-pacing-under-load/tx-150s/tx.sdp --interval 1 --json --log fixtures/validation/2026-09-02-p-06-pacing-under-load/tx-150s/tx-log.jsonl
+         23423         0.0 S    31T   0:00.00   0:00.00 
+         23423        71.9 R    97R   0:03.35   0:00.27 
+         23423         2.5 S    97R   0:00.01   0:00.12 
+
+1788405591
+USER       PID   TT   %CPU STAT PRI     STIME     UTIME COMMAND
+engineer 23423   ??    5.5 S    31T   0:00.05   0:00.30 target/release/lunalux-pattern bars --size 1920x1080 --rate 60 --iface en5 --dest 239.10.10.9:5009 --ttl 1 --duration 150 --sdp-out fixtures/validation/2026-09-02-p-06-pacing-under-load/tx-150s/tx.sdp --interval 1 --json --log fixtures/validation/2026-09-02-p-06-pacing-under-load/tx-150s/tx-log.jsonl
+         23423         0.0 S    31T   0:00.00   0:00.00 
+         23423        72.0 R    97R   0:04.02   0:00.32 
+         23423         2.7 S    97R   0:00.02   0:00.15 
+
+1788405592
+USER       PID   TT   %CPU STAT PRI     STIME     UTIME COMMAND
+engineer 23423   ??    5.5 S    31T   0:00.06   0:00.35 target/release/lunalux-pattern bars --size 1920x1080 --rate 60 --iface en5 --dest 239.10.10.9:5009 --ttl 1 --duration 150 --sdp-out fixtures/validation/2026-09-02-p-06-pacing-under-load/tx-150s/tx.sdp --interval 1 --json --log fixtures/validation/2026-09-02-p-06-pacing-under-load/tx-150s/tx-log.jsonl
+         23423         0.0 S    31T   0:00.00   0:00.00 
+         23423        71.9 R    97R   0:04.70   0:00.37 
+         23423         2.8 S    97R   0:00.02   0:00.18 
+
+1788405593
+USER       PID   TT   %CPU STAT PRI     STIME     UTIME COMMAND
+engineer 23423   ??    5.5 S    31T   0:00.07   0:00.40 target/release/lunalux-pattern bars --size 1920x1080 --rate 60 --iface en5 --dest 239.10.10.9:5009 --ttl 1 --duration 150 --sdp-out fixtures/validation/2026-09-02-p-06-pacing-under-load/tx-150s/tx.sdp --interval 1 --json --log fixtures/validation/2026-09-02-p-06-pacing-under-load/tx-150s/tx-log.jsonl
+         23423         0.0 S    31T   0:00.00   0:00.00 
+         23423        71.8 S    97R   0:05.37   0:00.43 
+         23423         2.8 S    97R   0:00.02   0:00.20 
+
+1788405594
+USER       PID   TT   %CPU STAT PRI     STIME     UTIME COMMAND
+engineer 23423   ??    5.6 S    31T   0:00.08   0:00.45 target/release/lunalux-pattern bars --size 1920x1080 --rate 60 --iface en5 --dest 239.10.10.9:5009 --ttl 1 --duration 150 --sdp-out fixtures/validation/2026-09-02-p-06-pacing-under-load/tx-150s/tx.sdp --interval 1 --json --log fixtures/validation/2026-09-02-p-06-pacing-under-load/tx-150s/tx-log.jsonl
+         23423         0.0 S    31T   0:00.00   0:00.00 
+         23423        71.9 R    97R   0:06.05   0:00.48 
+         23423         2.7 S    97R   0:00.02   0:00.23 
+
+1788405595
+USER       PID   TT   %CPU STAT PRI     STIME     UTIME COMMAND
+engineer 23423   ??    5.4 S    31T   0:00.09   0:00.50 target/release/lunalux-pattern bars --size 1920x1080 --rate 60 --iface en5 --dest 239.10.10.9:5009 --ttl 1 --duration 150 --sdp-out fixtures/validation/2026-09-02-p-06-pacing-under-load/tx-150s/tx.sdp --interval 1 --json --log fixtures/validation/2026-09-02-p-06-pacing-under-load/tx-150s/tx-log.jsonl
+         23423         0.0 S    31T   0:00.00   0:00.00 
+         23423        71.7 S    97R   0:06.72   0:00.54 
+         23423         2.7 S    97R   0:00.03   0:00.26 
+
+1788405596
+USER       PID   TT   %CPU STAT PRI     STIME     UTIME COMMAND
+engineer 23423   ??    5.5 S    31T   0:00.09   0:00.55 target/release/lunalux-pattern bars --size 1920x1080 --rate 60 --iface en5 --dest 239.10.10.9:5009 --ttl 1 --duration 150 --sdp-out fixtures/validation/2026-09-02-p-06-pacing-under-load/tx-150s/tx.sdp --interval 1 --json --log fixtures/validation/2026-09-02-p-06-pacing-under-load/tx-150s/tx-log.jsonl
+         23423         0.0 S    31T   0:00.00   0:00.00 
+         23423        71.8 S    97R   0:07.39   0:00.59 
+         23423         2.7 S    97R   0:00.03   0:00.29 
+
+1788405597
+USER       PID   TT   %CPU STAT PRI     STIME     UTIME COMMAND
+engineer 23423   ??    5.4 S    31T   0:00.10   0:00.60 target/release/lunalux-pattern bars --size 1920x1080 --rate 60 --iface en5 --dest 239.10.10.9:5009 --ttl 1 --duration 150 --sdp-out fixtures/validation/2026-09-02-p-06-pacing-under-load/tx-150s/tx.sdp --interval 1 --json --log fixtures/validation/2026-09-02-p-06-pacing-under-load/tx-150s/tx-log.jsonl
+         23423         0.0 S    31T   0:00.00   0:00.00 
+         23423        71.7 R    97R   0:08.07   0:00.64 
+         23423         2.8 S    97R   0:00.03   0:00.32 
+
+1788405598
+USER       PID   TT   %CPU STAT PRI     STIME     UTIME COMMAND
+engineer 23423   ??    5.5 S    31T   0:00.11   0:00.65 target/release/lunalux-pattern bars --size 1920x1080 --rate 60 --iface en5 --dest 239.10.10.9:5009 --ttl 1 --duration 150 --sdp-out fixtures/validation/2026-09-02-p-06-pacing-under-load/tx-150s/tx.sdp --interval 1 --json --log fixtures/validation/2026-09-02-p-06-pacing-under-load/tx-150s/tx-log.jsonl
+         23423         0.0 S    31T   0:00.00   0:00.00 
+         23423        71.4 R    97R   0:08.74   0:00.70 
+         23423         2.9 S    97R   0:00.03   0:00.35 
+
+1788405599
+USER       PID   TT   %CPU STAT PRI     STIME     UTIME COMMAND
+engineer 23423   ??    5.5 S    31T   0:00.12   0:00.70 target/release/lunalux-pattern bars --size 1920x1080 --rate 60 --iface en5 --dest 239.10.10.9:5009 --ttl 1 --duration 150 --sdp-out fixtures/validation/2026-09-02-p-06-pacing-under-load/tx-150s/tx.sdp --interval 1 --json --log fixtures/validation/2026-09-02-p-06-pacing-under-load/tx-150s/tx-log.jsonl
+         23423         0.0 S    31T   0:00.00   0:00.00 
+         23423        70.9 R    97R   0:09.39   0:00.75 
+         23423         3.0 S    97R   0:00.04   0:00.38 
+
+1788405600
+USER       PID   TT   %CPU STAT PRI     STIME     UTIME COMMAND
+engineer 23423   ??    5.5 S    31T   0:00.13   0:00.74 target/release/lunalux-pattern bars --size 1920x1080 --rate 60 --iface en5 --dest 239.10.10.9:5009 --ttl 1 --duration 150 --sdp-out fixtures/validation/2026-09-02-p-06-pacing-under-load/tx-150s/tx.sdp --interval 1 --json --log fixtures/validation/2026-09-02-p-06-pacing-under-load/tx-150s/tx-log.jsonl
+         23423         0.0 S    31T   0:00.00   0:00.00 
+         23423        71.8 R    97R   0:10.07   0:00.80 
+         23423         2.9 S    97R   0:00.04   0:00.41 
+
+1788405601
+USER       PID   TT   %CPU STAT PRI     STIME     UTIME COMMAND
+engineer 23423   ??    5.4 S    31T   0:00.13   0:00.79 target/release/lunalux-pattern bars --size 1920x1080 --rate 60 --iface en5 --dest 239.10.10.9:5009 --ttl 1 --duration 150 --sdp-out fixtures/validation/2026-09-02-p-06-pacing-under-load/tx-150s/tx.sdp --interval 1 --json --log fixtures/validation/2026-09-02-p-06-pacing-under-load/tx-150s/tx-log.jsonl
+         23423         0.0 S    31T   0:00.00   0:00.00 
+         23423        71.4 S    97R   0:10.74   0:00.86 
+         23423         2.8 S    97R   0:00.04   0:00.44 
+
+1788405602
+USER       PID   TT   %CPU STAT PRI     STIME     UTIME COMMAND
+engineer 23423   ??    5.5 S    31T   0:00.14   0:00.84 target/release/lunalux-pattern bars --size 1920x1080 --rate 60 --iface en5 --dest 239.10.10.9:5009 --ttl 1 --duration 150 --sdp-out fixtures/validation/2026-09-02-p-06-pacing-under-load/tx-150s/tx.sdp --interval 1 --json --log fixtures/validation/2026-09-02-p-06-pacing-under-load/tx-150s/tx-log.jsonl
+         23423         0.0 S    31T   0:00.00   0:00.00 
+         23423        71.5 R    97R   0:11.41   0:00.91 
+         23423         2.9 S    97R   0:00.04   0:00.47 
+
+1788405603
+USER       PID   TT   %CPU STAT PRI     STIME     UTIME COMMAND
+engineer 23423   ??    5.5 S    31T   0:00.15   0:00.89 target/release/lunalux-pattern bars --size 1920x1080 --rate 60 --iface en5 --dest 239.10.10.9:5009 --ttl 1 --duration 150 --sdp-out fixtures/validation/2026-09-02-p-06-pacing-under-load/tx-150s/tx.sdp --interval 1 --json --log fixtures/validation/2026-09-02-p-06-pacing-under-load/tx-150s/tx-log.jsonl
+         23423         0.0 S    31T   0:00.00   0:00.00 
+         23423        71.2 R    97R   0:12.09   0:00.96 
+         23423         3.1 S    97R   0:00.05   0:00.50 
+
+1788405604
+USER       PID   TT   %CPU STAT PRI     STIME     UTIME COMMAND
+engineer 23423   ??    5.4 S    31T   0:00.16   0:00.94 target/release/lunalux-pattern bars --size 1920x1080 --rate 60 --iface en5 --dest 239.10.10.9:5009 --ttl 1 --duration 150 --sdp-out fixtures/validation/2026-09-02-p-06-pacing-under-load/tx-150s/tx.sdp --interval 1 --json --log fixtures/validation/2026-09-02-p-06-pacing-under-load/tx-150s/tx-log.jsonl
+         23423         0.0 S    31T   0:00.00   0:00.00 
+         23423        71.7 R    97R   0:12.75   0:01.02 
+         23423         3.9 S    97R   0:00.05   0:00.54 
+
+1788405605
+USER       PID   TT   %CPU STAT PRI     STIME     UTIME COMMAND
+engineer 23423   ??    6.7 R    31T   0:00.17   0:00.99 target/release/lunalux-pattern bars --size 1920x1080 --rate 60 --iface en5 --dest 239.10.10.9:5009 --ttl 1 --duration 150 --sdp-out fixtures/validation/2026-09-02-p-06-pacing-under-load/tx-150s/tx.sdp --interval 1 --json --log fixtures/validation/2026-09-02-p-06-pacing-under-load/tx-150s/tx-log.jsonl
+         23423         0.0 S    31T   0:00.00   0:00.00 
+         23423        60.3 S    97R   0:13.37   0:01.07 
+         23423         5.2 S    97R   0:00.05   0:00.58 
+
+1788405606
+USER       PID   TT   %CPU STAT PRI     STIME     UTIME COMMAND
+engineer 23423   ??    7.2 S    31T   0:00.18   0:01.06 target/release/lunalux-pattern bars --size 1920x1080 --rate 60 --iface en5 --dest 239.10.10.9:5009 --ttl 1 --duration 150 --sdp-out fixtures/validation/2026-09-02-p-06-pacing-under-load/tx-150s/tx.sdp --interval 1 --json --log fixtures/validation/2026-09-02-p-06-pacing-under-load/tx-150s/tx-log.jsonl
+         23423         0.0 S    31T   0:00.00   0:00.00 
+         23423        65.5 S    97R   0:13.96   0:01.13 
+         23423         5.7 S    97R   0:00.05   0:00.64 
+
+1788405607
+USER       PID   TT   %CPU STAT PRI     STIME     UTIME COMMAND
+engineer 23423   ??    7.9 S    31T   0:00.19   0:01.13 target/release/lunalux-pattern bars --size 1920x1080 --rate 60 --iface en5 --dest 239.10.10.9:5009 --ttl 1 --duration 150 --sdp-out fixtures/validation/2026-09-02-p-06-pacing-under-load/tx-150s/tx.sdp --interval 1 --json --log fixtures/validation/2026-09-02-p-06-pacing-under-load/tx-150s/tx-log.jsonl
+         23423         0.0 S    31T   0:00.00   0:00.00 
+         23423        64.7 S    97R   0:14.60   0:01.18 
+         23423         5.7 S    97R   0:00.06   0:00.69 
+
+1788405608
+USER       PID   TT   %CPU STAT PRI     STIME     UTIME COMMAND
+engineer 23423   ??    5.9 S    31T   0:00.20   0:01.18 target/release/lunalux-pattern bars --size 1920x1080 --rate 60 --iface en5 --dest 239.10.10.9:5009 --ttl 1 --duration 150 --sdp-out fixtures/validation/2026-09-02-p-06-pacing-under-load/tx-150s/tx.sdp --interval 1 --json --log fixtures/validation/2026-09-02-p-06-pacing-under-load/tx-150s/tx-log.jsonl
+         23423         0.0 S    31T   0:00.00   0:00.00 
+         23423        63.3 R    97R   0:15.23   0:01.24 
+         23423         4.0 S    97R   0:00.06   0:00.73 
+
+1788405609
+USER       PID   TT   %CPU STAT PRI     STIME     UTIME COMMAND
+engineer 23423   ??    5.7 S    31T   0:00.20   0:01.23 target/release/lunalux-pattern bars --size 1920x1080 --rate 60 --iface en5 --dest 239.10.10.9:5009 --ttl 1 --duration 150 --sdp-out fixtures/validation/2026-09-02-p-06-pacing-under-load/tx-150s/tx.sdp --interval 1 --json --log fixtures/validation/2026-09-02-p-06-pacing-under-load/tx-150s/tx-log.jsonl
+         23423         0.0 S    31T   0:00.00   0:00.00 
+         23423        70.8 R    97R   0:15.89   0:01.29 
+         23423         3.4 S    97R   0:00.06   0:00.76 
+
+1788405610
+USER       PID   TT   %CPU STAT PRI     STIME     UTIME COMMAND
+engineer 23423   ??    5.7 S    31T   0:00.21   0:01.28 target/release/lunalux-pattern bars --size 1920x1080 --rate 60 --iface en5 --dest 239.10.10.9:5009 --ttl 1 --duration 150 --sdp-out fixtures/validation/2026-09-02-p-06-pacing-under-load/tx-150s/tx.sdp --interval 1 --json --log fixtures/validation/2026-09-02-p-06-pacing-under-load/tx-150s/tx-log.jsonl
+         23423         0.0 S    31T   0:00.00   0:00.00 
+         23423        70.6 R    97R   0:16.56   0:01.34 
+         23423         3.4 S    97R   0:00.06   0:00.79 
+
+1788405611
+USER       PID   TT   %CPU STAT PRI     STIME     UTIME COMMAND
+engineer 23423   ??    5.7 R    31T   0:00.22   0:01.33 target/release/lunalux-pattern bars --size 1920x1080 --rate 60 --iface en5 --dest 239.10.10.9:5009 --ttl 1 --duration 150 --sdp-out fixtures/validation/2026-09-02-p-06-pacing-under-load/tx-150s/tx.sdp --interval 1 --json --log fixtures/validation/2026-09-02-p-06-pacing-under-load/tx-150s/tx-log.jsonl
+         23423         0.0 S    31T   0:00.00   0:00.00 
+         23423        70.6 R    97R   0:17.22   0:01.40 
+         23423         3.1 R    97R   0:00.07   0:00.82 
+
+1788405612
+USER       PID   TT   %CPU STAT PRI     STIME     UTIME COMMAND
+engineer 23423   ??    5.7 S    31T   0:00.23   0:01.38 target/release/lunalux-pattern bars --size 1920x1080 --rate 60 --iface en5 --dest 239.10.10.9:5009 --ttl 1 --duration 150 --sdp-out fixtures/validation/2026-09-02-p-06-pacing-under-load/tx-150s/tx.sdp --interval 1 --json --log fixtures/validation/2026-09-02-p-06-pacing-under-load/tx-150s/tx-log.jsonl
+         23423         0.0 S    31T   0:00.00   0:00.00 
+         23423        70.3 R    97R   0:17.87   0:01.45 
+         23423         3.3 S    97R   0:00.07   0:00.85 
+
+1788405613
+USER       PID   TT   %CPU STAT PRI     STIME     UTIME COMMAND
+engineer 23423   ??    5.7 S    31T   0:00.24   0:01.43 target/release/lunalux-pattern bars --size 1920x1080 --rate 60 --iface en5 --dest 239.10.10.9:5009 --ttl 1 --duration 150 --sdp-out fixtures/validation/2026-09-02-p-06-pacing-under-load/tx-150s/tx.sdp --interval 1 --json --log fixtures/validation/2026-09-02-p-06-pacing-under-load/tx-150s/tx-log.jsonl
+         23423         0.0 S    31T   0:00.00   0:00.00 
+         23423        70.3 R    97R   0:18.54   0:01.51 
+         23423         3.0 S    97R   0:00.07   0:00.88 
+
+1788405614
+USER       PID   TT   %CPU STAT PRI     STIME     UTIME COMMAND
+engineer 23423   ??    5.5 S    31T   0:00.24   0:01.48 target/release/lunalux-pattern bars --size 1920x1080 --rate 60 --iface en5 --dest 239.10.10.9:5009 --ttl 1 --duration 150 --sdp-out fixtures/validation/2026-09-02-p-06-pacing-under-load/tx-150s/tx.sdp --interval 1 --json --log fixtures/validation/2026-09-02-p-06-pacing-under-load/tx-150s/tx-log.jsonl
+         23423         0.0 S    31T   0:00.00   0:00.00 
+         23423        70.8 R    97R   0:19.19   0:01.56 
+         23423         3.3 S    97R   0:00.08   0:00.91 
+
+1788405615
+USER       PID   TT   %CPU STAT PRI     STIME     UTIME COMMAND
+engineer 23423   ??    5.5 S    31T   0:00.25   0:01.53 target/release/lunalux-pattern bars --size 1920x1080 --rate 60 --iface en5 --dest 239.10.10.9:5009 --ttl 1 --duration 150 --sdp-out fixtures/validation/2026-09-02-p-06-pacing-under-load/tx-150s/tx.sdp --interval 1 --json --log fixtures/validation/2026-09-02-p-06-pacing-under-load/tx-150s/tx-log.jsonl
+         23423         0.0 S    31T   0:00.00   0:00.00 
+         23423        70.5 R    97R   0:19.85   0:01.61 
+         23423         3.2 S    97R   0:00.08   0:00.94 
+
+1788405616
+USER       PID   TT   %CPU STAT PRI     STIME     UTIME COMMAND
+engineer 23423   ??    5.6 S    31T   0:00.26   0:01.57 target/release/lunalux-pattern bars --size 1920x1080 --rate 60 --iface en5 --dest 239.10.10.9:5009 --ttl 1 --duration 150 --sdp-out fixtures/validation/2026-09-02-p-06-pacing-under-load/tx-150s/tx.sdp --interval 1 --json --log fixtures/validation/2026-09-02-p-06-pacing-under-load/tx-150s/tx-log.jsonl
+         23423         0.0 S    31T   0:00.00   0:00.00 
+         23423        70.0 R    97R   0:20.51   0:01.67 
+         23423         3.1 S    97R   0:00.08   0:00.97 
+
+1788405617
+USER       PID   TT   %CPU STAT PRI     STIME     UTIME COMMAND
+engineer 23423   ??    5.6 S    31T   0:00.27   0:01.62 target/release/lunalux-pattern bars --size 1920x1080 --rate 60 --iface en5 --dest 239.10.10.9:5009 --ttl 1 --duration 150 --sdp-out fixtures/validation/2026-09-02-p-06-pacing-under-load/tx-150s/tx.sdp --interval 1 --json --log fixtures/validation/2026-09-02-p-06-pacing-under-load/tx-150s/tx-log.jsonl
+         23423         0.0 S    31T   0:00.00   0:00.00 
+         23423        70.8 S    97R   0:21.17   0:01.72 
+         23423         3.0 S    97R   0:00.08   0:00.99 
+
+1788405618
+USER       PID   TT   %CPU STAT PRI     STIME     UTIME COMMAND
+engineer 23423   ??    5.7 S    31T   0:00.28   0:01.67 target/release/lunalux-pattern bars --size 1920x1080 --rate 60 --iface en5 --dest 239.10.10.9:5009 --ttl 1 --duration 150 --sdp-out fixtures/validation/2026-09-02-p-06-pacing-under-load/tx-150s/tx.sdp --interval 1 --json --log fixtures/validation/2026-09-02-p-06-pacing-under-load/tx-150s/tx-log.jsonl
+         23423         0.0 S    31T   0:00.00   0:00.00 
+         23423        70.3 R    97R   0:21.83   0:01.77 
+         23423         3.0 S    97R   0:00.09   0:01.02 
+
+1788405619
+USER       PID   TT   %CPU STAT PRI     STIME     UTIME COMMAND
+engineer 23423   ??    5.7 S    31T   0:00.28   0:01.72 target/release/lunalux-pattern bars --size 1920x1080 --rate 60 --iface en5 --dest 239.10.10.9:5009 --ttl 1 --duration 150 --sdp-out fixtures/validation/2026-09-02-p-06-pacing-under-load/tx-150s/tx.sdp --interval 1 --json --log fixtures/validation/2026-09-02-p-06-pacing-under-load/tx-150s/tx-log.jsonl
+         23423         0.0 S    31T   0:00.00   0:00.00 
+         23423        70.2 S    97R   0:22.48   0:01.83 
+         23423         3.1 S    97R   0:00.09   0:01.06 
+
+1788405620
+USER       PID   TT   %CPU STAT PRI     STIME     UTIME COMMAND
+engineer 23423   ??    5.7 S    31T   0:00.29   0:01.77 target/release/lunalux-pattern bars --size 1920x1080 --rate 60 --iface en5 --dest 239.10.10.9:5009 --ttl 1 --duration 150 --sdp-out fixtures/validation/2026-09-02-p-06-pacing-under-load/tx-150s/tx.sdp --interval 1 --json --log fixtures/validation/2026-09-02-p-06-pacing-under-load/tx-150s/tx-log.jsonl
+         23423         0.0 S    31T   0:00.00   0:00.00 
+         23423        70.2 R    97R   0:23.14   0:01.88 
+         23423         2.9 S    97R   0:00.09   0:01.09 
+
+1788405621
+USER       PID   TT   %CPU STAT PRI     STIME     UTIME COMMAND
+engineer 23423   ??    5.7 S    31T   0:00.30   0:01.82 target/release/lunalux-pattern bars --size 1920x1080 --rate 60 --iface en5 --dest 239.10.10.9:5009 --ttl 1 --duration 150 --sdp-out fixtures/validation/2026-09-02-p-06-pacing-under-load/tx-150s/tx.sdp --interval 1 --json --log fixtures/validation/2026-09-02-p-06-pacing-under-load/tx-150s/tx-log.jsonl
+         23423         0.0 S    31T   0:00.00   0:00.00 
+         23423        70.5 S    97R   0:23.80   0:01.94 
+         23423         3.0 S    97R   0:00.09   0:01.12 
+
+1788405622
+USER       PID   TT   %CPU STAT PRI     STIME     UTIME COMMAND
+engineer 23423   ??    5.7 S    31T   0:00.31   0:01.87 target/release/lunalux-pattern bars --size 1920x1080 --rate 60 --iface en5 --dest 239.10.10.9:5009 --ttl 1 --duration 150 --sdp-out fixtures/validation/2026-09-02-p-06-pacing-under-load/tx-150s/tx.sdp --interval 1 --json --log fixtures/validation/2026-09-02-p-06-pacing-under-load/tx-150s/tx-log.jsonl
+         23423         0.0 S    31T   0:00.00   0:00.00 
+         23423        70.5 S    97R   0:24.46   0:01.99 
+         23423         3.0 S    97R   0:00.10   0:01.14 
+
+1788405623
+USER       PID   TT   %CPU STAT PRI     STIME     UTIME COMMAND
+engineer 23423   ??    5.7 S    31T   0:00.32   0:01.92 target/release/lunalux-pattern bars --size 1920x1080 --rate 60 --iface en5 --dest 239.10.10.9:5009 --ttl 1 --duration 150 --sdp-out fixtures/validation/2026-09-02-p-06-pacing-under-load/tx-150s/tx.sdp --interval 1 --json --log fixtures/validation/2026-09-02-p-06-pacing-under-load/tx-150s/tx-log.jsonl
+         23423         0.0 S    31T   0:00.00   0:00.00 
+         23423        70.2 R    97R   0:25.12   0:02.04 
+         23423         3.1 S    97R   0:00.10   0:01.17 
+
+1788405624
+USER       PID   TT   %CPU STAT PRI     STIME     UTIME COMMAND
+engineer 23423   ??    5.7 S    31T   0:00.32   0:01.97 target/release/lunalux-pattern bars --size 1920x1080 --rate 60 --iface en5 --dest 239.10.10.9:5009 --ttl 1 --duration 150 --sdp-out fixtures/validation/2026-09-02-p-06-pacing-under-load/tx-150s/tx.sdp --interval 1 --json --log fixtures/validation/2026-09-02-p-06-pacing-under-load/tx-150s/tx-log.jsonl
+         23423         0.0 S    31T   0:00.00   0:00.00 
+         23423        70.5 R    97R   0:25.78   0:02.10 
+         23423         3.0 S    97R   0:00.10   0:01.20 
+
+1788405625
+USER       PID   TT   %CPU STAT PRI     STIME     UTIME COMMAND
+engineer 23423   ??    5.7 S    31T   0:00.33   0:02.02 target/release/lunalux-pattern bars --size 1920x1080 --rate 60 --iface en5 --dest 239.10.10.9:5009 --ttl 1 --duration 150 --sdp-out fixtures/validation/2026-09-02-p-06-pacing-under-load/tx-150s/tx.sdp --interval 1 --json --log fixtures/validation/2026-09-02-p-06-pacing-under-load/tx-150s/tx-log.jsonl
+         23423         0.0 S    31T   0:00.00   0:00.00 
+         23423        70.3 R    97R   0:26.44   0:02.15 
+         23423         3.1 S    97R   0:00.10   0:01.23 
+
+1788405626
+USER       PID   TT   %CPU STAT PRI     STIME     UTIME COMMAND
+engineer 23423   ??    5.5 S    31T   0:00.34   0:02.07 target/release/lunalux-pattern bars --size 1920x1080 --rate 60 --iface en5 --dest 239.10.10.9:5009 --ttl 1 --duration 150 --sdp-out fixtures/validation/2026-09-02-p-06-pacing-under-load/tx-150s/tx.sdp --interval 1 --json --log fixtures/validation/2026-09-02-p-06-pacing-under-load/tx-150s/tx-log.jsonl
+         23423         0.0 S    31T   0:00.00   0:00.00 
+         23423        70.4 R    97R   0:27.10   0:02.20 
+         23423         2.7 S    97R   0:00.11   0:01.26 
+
+1788405628
+USER       PID   TT   %CPU STAT PRI     STIME     UTIME COMMAND
+engineer 23423   ??    5.5 S    31T   0:00.35   0:02.12 target/release/lunalux-pattern bars --size 1920x1080 --rate 60 --iface en5 --dest 239.10.10.9:5009 --ttl 1 --duration 150 --sdp-out fixtures/validation/2026-09-02-p-06-pacing-under-load/tx-150s/tx.sdp --interval 1 --json --log fixtures/validation/2026-09-02-p-06-pacing-under-load/tx-150s/tx-log.jsonl
+         23423         0.0 S    31T   0:00.00   0:00.00 
+         23423        70.2 R    97R   0:27.76   0:02.26 
+         23423         2.8 S    97R   0:00.11   0:01.29 
+
+1788405629
+USER       PID   TT   %CPU STAT PRI     STIME     UTIME COMMAND
+engineer 23423   ??    5.5 S    31T   0:00.36   0:02.17 target/release/lunalux-pattern bars --size 1920x1080 --rate 60 --iface en5 --dest 239.10.10.9:5009 --ttl 1 --duration 150 --sdp-out fixtures/validation/2026-09-02-p-06-pacing-under-load/tx-150s/tx.sdp --interval 1 --json --log fixtures/validation/2026-09-02-p-06-pacing-under-load/tx-150s/tx-log.jsonl
+         23423         0.0 S    31T   0:00.00   0:00.00 
+         23423        70.8 S    97R   0:28.43   0:02.31 
+         23423         2.8 S    97R   0:00.11   0:01.32 
+
+1788405630
+USER       PID   TT   %CPU STAT PRI     STIME     UTIME COMMAND
+engineer 23423   ??    5.5 R    31T   0:00.36   0:02.22 target/release/lunalux-pattern bars --size 1920x1080 --rate 60 --iface en5 --dest 239.10.10.9:5009 --ttl 1 --duration 150 --sdp-out fixtures/validation/2026-09-02-p-06-pacing-under-load/tx-150s/tx.sdp --interval 1 --json --log fixtures/validation/2026-09-02-p-06-pacing-under-load/tx-150s/tx-log.jsonl
+         23423         0.0 S    31T   0:00.00   0:00.00 
+         23423        70.3 S    97R   0:29.09   0:02.36 
+         23423         3.0 S    97R   0:00.11   0:01.35 
+
+1788405631
+USER       PID   TT   %CPU STAT PRI     STIME     UTIME COMMAND
+engineer 23423   ??    5.5 S    31T   0:00.37   0:02.27 target/release/lunalux-pattern bars --size 1920x1080 --rate 60 --iface en5 --dest 239.10.10.9:5009 --ttl 1 --duration 150 --sdp-out fixtures/validation/2026-09-02-p-06-pacing-under-load/tx-150s/tx.sdp --interval 1 --json --log fixtures/validation/2026-09-02-p-06-pacing-under-load/tx-150s/tx-log.jsonl
+         23423         0.0 S    31T   0:00.00   0:00.00 
+         23423        70.1 S    97R   0:29.74   0:02.42 
+         23423         2.8 S    97R   0:00.12   0:01.38 
+
+1788405632
+USER       PID   TT   %CPU STAT PRI     STIME     UTIME COMMAND
+engineer 23423   ??    5.5 S    31T   0:00.38   0:02.31 target/release/lunalux-pattern bars --size 1920x1080 --rate 60 --iface en5 --dest 239.10.10.9:5009 --ttl 1 --duration 150 --sdp-out fixtures/validation/2026-09-02-p-06-pacing-under-load/tx-150s/tx.sdp --interval 1 --json --log fixtures/validation/2026-09-02-p-06-pacing-under-load/tx-150s/tx-log.jsonl
+         23423         0.0 S    31T   0:00.00   0:00.00 
+         23423        71.1 R    97R   0:30.41   0:02.47 
+         23423         3.0 S    97R   0:00.12   0:01.41 
+
+1788405633
+USER       PID   TT   %CPU STAT PRI     STIME     UTIME COMMAND
+engineer 23423   ??    5.5 S    31T   0:00.39   0:02.36 target/release/lunalux-pattern bars --size 1920x1080 --rate 60 --iface en5 --dest 239.10.10.9:5009 --ttl 1 --duration 150 --sdp-out fixtures/validation/2026-09-02-p-06-pacing-under-load/tx-150s/tx.sdp --interval 1 --json --log fixtures/validation/2026-09-02-p-06-pacing-under-load/tx-150s/tx-log.jsonl
+         23423         0.0 S    31T   0:00.00   0:00.00 
+         23423        71.2 R    97R   0:31.07   0:02.52 
+         23423         3.0 S    97R   0:00.12   0:01.44 
+
+1788405634
+USER       PID   TT   %CPU STAT PRI     STIME     UTIME COMMAND
+engineer 23423   ??    5.5 S    31T   0:00.40   0:02.41 target/release/lunalux-pattern bars --size 1920x1080 --rate 60 --iface en5 --dest 239.10.10.9:5009 --ttl 1 --duration 150 --sdp-out fixtures/validation/2026-09-02-p-06-pacing-under-load/tx-150s/tx.sdp --interval 1 --json --log fixtures/validation/2026-09-02-p-06-pacing-under-load/tx-150s/tx-log.jsonl
+         23423         0.0 S    31T   0:00.00   0:00.00 
+         23423        71.0 S    97R   0:31.74   0:02.58 
+         23423         3.0 S    97R   0:00.12   0:01.47 
+
+1788405635
+USER       PID   TT   %CPU STAT PRI     STIME     UTIME COMMAND
+engineer 23423   ??    5.5 S    31T   0:00.40   0:02.46 target/release/lunalux-pattern bars --size 1920x1080 --rate 60 --iface en5 --dest 239.10.10.9:5009 --ttl 1 --duration 150 --sdp-out fixtures/validation/2026-09-02-p-06-pacing-under-load/tx-150s/tx.sdp --interval 1 --json --log fixtures/validation/2026-09-02-p-06-pacing-under-load/tx-150s/tx-log.jsonl
+         23423         0.0 S    31T   0:00.00   0:00.00 
+         23423        70.7 R    97R   0:32.40   0:02.63 
+         23423         3.1 S    97R   0:00.13   0:01.50 
+
+1788405636
+USER       PID   TT   %CPU STAT PRI     STIME     UTIME COMMAND
+engineer 23423   ??    5.7 S    31T   0:00.41   0:02.51 target/release/lunalux-pattern bars --size 1920x1080 --rate 60 --iface en5 --dest 239.10.10.9:5009 --ttl 1 --duration 150 --sdp-out fixtures/validation/2026-09-02-p-06-pacing-under-load/tx-150s/tx.sdp --interval 1 --json --log fixtures/validation/2026-09-02-p-06-pacing-under-load/tx-150s/tx-log.jsonl
+         23423         0.0 S    31T   0:00.00   0:00.00 
+         23423        70.9 R    97R   0:33.06   0:02.69 
+         23423         3.4 S    97R   0:00.13   0:01.53 
+
+1788405637
+USER       PID   TT   %CPU STAT PRI     STIME     UTIME COMMAND
+engineer 23423   ??    5.7 S    31T   0:00.42   0:02.56 target/release/lunalux-pattern bars --size 1920x1080 --rate 60 --iface en5 --dest 239.10.10.9:5009 --ttl 1 --duration 150 --sdp-out fixtures/validation/2026-09-02-p-06-pacing-under-load/tx-150s/tx.sdp --interval 1 --json --log fixtures/validation/2026-09-02-p-06-pacing-under-load/tx-150s/tx-log.jsonl
+         23423         0.0 S    31T   0:00.00   0:00.00 
+         23423        70.3 R    97R   0:33.72   0:02.74 
+         23423         3.1 S    97R   0:00.13   0:01.56 
+
+1788405638
+USER       PID   TT   %CPU STAT PRI     STIME     UTIME COMMAND
+engineer 23423   ??    5.5 S    31T   0:00.43   0:02.61 target/release/lunalux-pattern bars --size 1920x1080 --rate 60 --iface en5 --dest 239.10.10.9:5009 --ttl 1 --duration 150 --sdp-out fixtures/validation/2026-09-02-p-06-pacing-under-load/tx-150s/tx.sdp --interval 1 --json --log fixtures/validation/2026-09-02-p-06-pacing-under-load/tx-150s/tx-log.jsonl
+         23423         0.0 S    31T   0:00.00   0:00.00 
+         23423        70.0 R    97R   0:34.38   0:02.79 
+         23423         2.8 S    97R   0:00.13   0:01.59 
+
+1788405639
+USER       PID   TT   %CPU STAT PRI     STIME     UTIME COMMAND
+engineer 23423   ??    5.6 S    31T   0:00.44   0:02.66 target/release/lunalux-pattern bars --size 1920x1080 --rate 60 --iface en5 --dest 239.10.10.9:5009 --ttl 1 --duration 150 --sdp-out fixtures/validation/2026-09-02-p-06-pacing-under-load/tx-150s/tx.sdp --interval 1 --json --log fixtures/validation/2026-09-02-p-06-pacing-under-load/tx-150s/tx-log.jsonl
+         23423         0.0 S    31T   0:00.00   0:00.00 
+         23423        70.5 R    97R   0:35.04   0:02.85 
+         23423         2.9 S    97R   0:00.14   0:01.62 
+
+1788405640
+USER       PID   TT   %CPU STAT PRI     STIME     UTIME COMMAND
+engineer 23423   ??    5.5 S    31T   0:00.44   0:02.71 target/release/lunalux-pattern bars --size 1920x1080 --rate 60 --iface en5 --dest 239.10.10.9:5009 --ttl 1 --duration 150 --sdp-out fixtures/validation/2026-09-02-p-06-pacing-under-load/tx-150s/tx.sdp --interval 1 --json --log fixtures/validation/2026-09-02-p-06-pacing-under-load/tx-150s/tx-log.jsonl
+         23423         0.0 S    31T   0:00.00   0:00.00 
+         23423        70.5 S    97R   0:35.70   0:02.90 
+         23423         2.9 S    97R   0:00.14   0:01.64 
+
+1788405641
+USER       PID   TT   %CPU STAT PRI     STIME     UTIME COMMAND
+engineer 23423   ??    5.5 S    31T   0:00.45   0:02.76 target/release/lunalux-pattern bars --size 1920x1080 --rate 60 --iface en5 --dest 239.10.10.9:5009 --ttl 1 --duration 150 --sdp-out fixtures/validation/2026-09-02-p-06-pacing-under-load/tx-150s/tx.sdp --interval 1 --json --log fixtures/validation/2026-09-02-p-06-pacing-under-load/tx-150s/tx-log.jsonl
+         23423         0.0 S    31T   0:00.00   0:00.00 
+         23423        70.7 S    97R   0:36.36   0:02.96 
+         23423         3.2 S    97R   0:00.14   0:01.68 
+
+1788405642
+USER       PID   TT   %CPU STAT PRI     STIME     UTIME COMMAND
+engineer 23423   ??    5.5 S    31T   0:00.46   0:02.81 target/release/lunalux-pattern bars --size 1920x1080 --rate 60 --iface en5 --dest 239.10.10.9:5009 --ttl 1 --duration 150 --sdp-out fixtures/validation/2026-09-02-p-06-pacing-under-load/tx-150s/tx.sdp --interval 1 --json --log fixtures/validation/2026-09-02-p-06-pacing-under-load/tx-150s/tx-log.jsonl
+         23423         0.0 S    31T   0:00.00   0:00.00 
+         23423        70.8 R    97R   0:37.02   0:03.01 
+         23423         3.2 S    97R   0:00.14   0:01.71 
+
+1788405643
+USER       PID   TT   %CPU STAT PRI     STIME     UTIME COMMAND
+engineer 23423   ??    5.5 S    31T   0:00.47   0:02.86 target/release/lunalux-pattern bars --size 1920x1080 --rate 60 --iface en5 --dest 239.10.10.9:5009 --ttl 1 --duration 150 --sdp-out fixtures/validation/2026-09-02-p-06-pacing-under-load/tx-150s/tx.sdp --interval 1 --json --log fixtures/validation/2026-09-02-p-06-pacing-under-load/tx-150s/tx-log.jsonl
+         23423         0.0 S    31T   0:00.00   0:00.00 
+         23423        70.8 S    97R   0:37.69   0:03.06 
+         23423         3.3 S    97R   0:00.15   0:01.74 
+
+1788405644
+USER       PID   TT   %CPU STAT PRI     STIME     UTIME COMMAND
+engineer 23423   ??    5.5 S    31T   0:00.48   0:02.91 target/release/lunalux-pattern bars --size 1920x1080 --rate 60 --iface en5 --dest 239.10.10.9:5009 --ttl 1 --duration 150 --sdp-out fixtures/validation/2026-09-02-p-06-pacing-under-load/tx-150s/tx.sdp --interval 1 --json --log fixtures/validation/2026-09-02-p-06-pacing-under-load/tx-150s/tx-log.jsonl
+         23423         0.0 S    31T   0:00.00   0:00.00 
+         23423        70.7 R    97R   0:38.35   0:03.12 
+         23423         3.1 S    97R   0:00.15   0:01.77 
+
+1788405645
+USER       PID   TT   %CPU STAT PRI     STIME     UTIME COMMAND
+engineer 23423   ??    5.8 S    31T   0:00.48   0:02.96 target/release/lunalux-pattern bars --size 1920x1080 --rate 60 --iface en5 --dest 239.10.10.9:5009 --ttl 1 --duration 150 --sdp-out fixtures/validation/2026-09-02-p-06-pacing-under-load/tx-150s/tx.sdp --interval 1 --json --log fixtures/validation/2026-09-02-p-06-pacing-under-load/tx-150s/tx-log.jsonl
+         23423         0.0 S    31T   0:00.00   0:00.00 
+         23423        70.8 S    97R   0:39.01   0:03.17 
+         23423         3.3 S    97R   0:00.15   0:01.80 
+
+1788405646
+USER       PID   TT   %CPU STAT PRI     STIME     UTIME COMMAND
+engineer 23423   ??    5.5 S    31T   0:00.49   0:03.01 target/release/lunalux-pattern bars --size 1920x1080 --rate 60 --iface en5 --dest 239.10.10.9:5009 --ttl 1 --duration 150 --sdp-out fixtures/validation/2026-09-02-p-06-pacing-under-load/tx-150s/tx.sdp --interval 1 --json --log fixtures/validation/2026-09-02-p-06-pacing-under-load/tx-150s/tx-log.jsonl
+         23423         0.0 S    31T   0:00.00   0:00.00 
+         23423        70.2 R    97R   0:39.67   0:03.22 
+         23423         2.8 S    97R   0:00.15   0:01.83 
+
+1788405647
+USER       PID   TT   %CPU STAT PRI     STIME     UTIME COMMAND
+engineer 23423   ??    5.7 S    31T   0:00.50   0:03.06 target/release/lunalux-pattern bars --size 1920x1080 --rate 60 --iface en5 --dest 239.10.10.9:5009 --ttl 1 --duration 150 --sdp-out fixtures/validation/2026-09-02-p-06-pacing-under-load/tx-150s/tx.sdp --interval 1 --json --log fixtures/validation/2026-09-02-p-06-pacing-under-load/tx-150s/tx-log.jsonl
+         23423         0.0 S    31T   0:00.00   0:00.00 
+         23423        70.9 R    97R   0:40.32   0:03.28 
+         23423         3.3 S    97R   0:00.16   0:01.86 
+
+1788405648
+USER       PID   TT   %CPU STAT PRI     STIME     UTIME COMMAND
+engineer 23423   ??    5.7 S    31T   0:00.51   0:03.11 target/release/lunalux-pattern bars --size 1920x1080 --rate 60 --iface en5 --dest 239.10.10.9:5009 --ttl 1 --duration 150 --sdp-out fixtures/validation/2026-09-02-p-06-pacing-under-load/tx-150s/tx.sdp --interval 1 --json --log fixtures/validation/2026-09-02-p-06-pacing-under-load/tx-150s/tx-log.jsonl
+         23423         0.0 S    31T   0:00.00   0:00.00 
+         23423        70.7 R    97R   0:40.98   0:03.33 
+         23423         3.2 R    97R   0:00.16   0:01.88 
+
+1788405649
+USER       PID   TT   %CPU STAT PRI     STIME     UTIME COMMAND
+engineer 23423   ??    5.7 S    31T   0:00.52   0:03.16 target/release/lunalux-pattern bars --size 1920x1080 --rate 60 --iface en5 --dest 239.10.10.9:5009 --ttl 1 --duration 150 --sdp-out fixtures/validation/2026-09-02-p-06-pacing-under-load/tx-150s/tx.sdp --interval 1 --json --log fixtures/validation/2026-09-02-p-06-pacing-under-load/tx-150s/tx-log.jsonl
+         23423         0.0 S    31T   0:00.00   0:00.00 
+         23423        70.2 R    97R   0:41.64   0:03.39 
+         23423         3.2 S    97R   0:00.16   0:01.92 
+
+1788405650
+USER       PID   TT   %CPU STAT PRI     STIME     UTIME COMMAND
+engineer 23423   ??    5.7 S    31T   0:00.52   0:03.20 target/release/lunalux-pattern bars --size 1920x1080 --rate 60 --iface en5 --dest 239.10.10.9:5009 --ttl 1 --duration 150 --sdp-out fixtures/validation/2026-09-02-p-06-pacing-under-load/tx-150s/tx.sdp --interval 1 --json --log fixtures/validation/2026-09-02-p-06-pacing-under-load/tx-150s/tx-log.jsonl
+         23423         0.0 S    31T   0:00.00   0:00.00 
+         23423        70.1 R    97R   0:42.30   0:03.44 
+         23423         2.8 S    97R   0:00.16   0:01.95 
+
+1788405651
+USER       PID   TT   %CPU STAT PRI     STIME     UTIME COMMAND
+engineer 23423   ??    5.7 S    31T   0:00.53   0:03.25 target/release/lunalux-pattern bars --size 1920x1080 --rate 60 --iface en5 --dest 239.10.10.9:5009 --ttl 1 --duration 150 --sdp-out fixtures/validation/2026-09-02-p-06-pacing-under-load/tx-150s/tx.sdp --interval 1 --json --log fixtures/validation/2026-09-02-p-06-pacing-under-load/tx-150s/tx-log.jsonl
+         23423         0.0 S    31T   0:00.00   0:00.00 
+         23423        70.0 R    97R   0:42.96   0:03.49 
+         23423         3.0 S    97R   0:00.17   0:01.97 
+
+1788405652
+USER       PID   TT   %CPU STAT PRI     STIME     UTIME COMMAND
+engineer 23423   ??    5.7 S    31T   0:00.54   0:03.30 target/release/lunalux-pattern bars --size 1920x1080 --rate 60 --iface en5 --dest 239.10.10.9:5009 --ttl 1 --duration 150 --sdp-out fixtures/validation/2026-09-02-p-06-pacing-under-load/tx-150s/tx.sdp --interval 1 --json --log fixtures/validation/2026-09-02-p-06-pacing-under-load/tx-150s/tx-log.jsonl
+         23423         0.0 S    31T   0:00.00   0:00.00 
+         23423        70.7 R    97R   0:43.62   0:03.55 
+         23423         3.6 S    97R   0:00.17   0:02.01 
+
+1788405653
+USER       PID   TT   %CPU STAT PRI     STIME     UTIME COMMAND
+engineer 23423   ??    5.7 S    31T   0:00.55   0:03.35 target/release/lunalux-pattern bars --size 1920x1080 --rate 60 --iface en5 --dest 239.10.10.9:5009 --ttl 1 --duration 150 --sdp-out fixtures/validation/2026-09-02-p-06-pacing-under-load/tx-150s/tx.sdp --interval 1 --json --log fixtures/validation/2026-09-02-p-06-pacing-under-load/tx-150s/tx-log.jsonl
+         23423         0.0 S    31T   0:00.00   0:00.00 
+         23423        70.0 R    97R   0:44.28   0:03.60 
+         23423         2.7 S    97R   0:00.17   0:02.03 
+
+1788405654
+USER       PID   TT   %CPU STAT PRI     STIME     UTIME COMMAND
+engineer 23423   ??    5.7 S    31T   0:00.56   0:03.40 target/release/lunalux-pattern bars --size 1920x1080 --rate 60 --iface en5 --dest 239.10.10.9:5009 --ttl 1 --duration 150 --sdp-out fixtures/validation/2026-09-02-p-06-pacing-under-load/tx-150s/tx.sdp --interval 1 --json --log fixtures/validation/2026-09-02-p-06-pacing-under-load/tx-150s/tx-log.jsonl
+         23423         0.0 S    31T   0:00.00   0:00.00 
+         23423        70.5 R    97R   0:44.94   0:03.65 
+         23423         3.0 S    97R   0:00.17   0:02.07 
+
+1788405655
+USER       PID   TT   %CPU STAT PRI     STIME     UTIME COMMAND
+engineer 23423   ??    5.7 S    31T   0:00.57   0:03.45 target/release/lunalux-pattern bars --size 1920x1080 --rate 60 --iface en5 --dest 239.10.10.9:5009 --ttl 1 --duration 150 --sdp-out fixtures/validation/2026-09-02-p-06-pacing-under-load/tx-150s/tx.sdp --interval 1 --json --log fixtures/validation/2026-09-02-p-06-pacing-under-load/tx-150s/tx-log.jsonl
+         23423         0.0 S    31T   0:00.00   0:00.00 
+         23423        69.7 R    97R   0:45.60   0:03.71 
+         23423         3.7 S    97R   0:00.18   0:02.10 
+
+1788405656
+USER       PID   TT   %CPU STAT PRI     STIME     UTIME COMMAND
+engineer 23423   ??    5.6 S    31T   0:00.57   0:03.50 target/release/lunalux-pattern bars --size 1920x1080 --rate 60 --iface en5 --dest 239.10.10.9:5009 --ttl 1 --duration 150 --sdp-out fixtures/validation/2026-09-02-p-06-pacing-under-load/tx-150s/tx.sdp --interval 1 --json --log fixtures/validation/2026-09-02-p-06-pacing-under-load/tx-150s/tx-log.jsonl
+         23423         0.0 S    31T   0:00.00   0:00.00 
+         23423        68.0 R    97R   0:46.24   0:03.76 
+         23423         3.0 S    97R   0:00.18   0:02.13 
+
+1788405657
+USER       PID   TT   %CPU STAT PRI     STIME     UTIME COMMAND
+engineer 23423   ??    5.5 S    31T   0:00.58   0:03.55 target/release/lunalux-pattern bars --size 1920x1080 --rate 60 --iface en5 --dest 239.10.10.9:5009 --ttl 1 --duration 150 --sdp-out fixtures/validation/2026-09-02-p-06-pacing-under-load/tx-150s/tx.sdp --interval 1 --json --log fixtures/validation/2026-09-02-p-06-pacing-under-load/tx-150s/tx-log.jsonl
+         23423         0.0 S    31T   0:00.00   0:00.00 
+         23423        70.4 R    97R   0:46.90   0:03.81 
+         23423         3.0 S    97R   0:00.18   0:02.16 
+
+1788405658
+USER       PID   TT   %CPU STAT PRI     STIME     UTIME COMMAND
+engineer 23423   ??    5.8 S    31T   0:00.59   0:03.60 target/release/lunalux-pattern bars --size 1920x1080 --rate 60 --iface en5 --dest 239.10.10.9:5009 --ttl 1 --duration 150 --sdp-out fixtures/validation/2026-09-02-p-06-pacing-under-load/tx-150s/tx.sdp --interval 1 --json --log fixtures/validation/2026-09-02-p-06-pacing-under-load/tx-150s/tx-log.jsonl
+         23423         0.0 S    31T   0:00.00   0:00.00 
+         23423        70.2 R    97R   0:47.56   0:03.87 
+         23423         3.0 S    97R   0:00.18   0:02.19 
+
+1788405659
+USER       PID   TT   %CPU STAT PRI     STIME     UTIME COMMAND
+engineer 23423   ??    5.7 S    31T   0:00.60   0:03.65 target/release/lunalux-pattern bars --size 1920x1080 --rate 60 --iface en5 --dest 239.10.10.9:5009 --ttl 1 --duration 150 --sdp-out fixtures/validation/2026-09-02-p-06-pacing-under-load/tx-150s/tx.sdp --interval 1 --json --log fixtures/validation/2026-09-02-p-06-pacing-under-load/tx-150s/tx-log.jsonl
+         23423         0.0 S    31T   0:00.00   0:00.00 
+         23423        64.1 S    97R   0:48.18   0:03.92 
+         23423         3.2 S    97R   0:00.19   0:02.23 
+
+1788405660
+USER       PID   TT   %CPU STAT PRI     STIME     UTIME COMMAND
+engineer 23423   ??    5.7 S    31T   0:00.61   0:03.70 target/release/lunalux-pattern bars --size 1920x1080 --rate 60 --iface en5 --dest 239.10.10.9:5009 --ttl 1 --duration 150 --sdp-out fixtures/validation/2026-09-02-p-06-pacing-under-load/tx-150s/tx.sdp --interval 1 --json --log fixtures/validation/2026-09-02-p-06-pacing-under-load/tx-150s/tx-log.jsonl
+         23423         0.0 S    31T   0:00.00   0:00.00 
+         23423        70.5 R    97R   0:48.85   0:03.97 
+         23423         3.3 S    97R   0:00.19   0:02.26 
+
+1788405661
+USER       PID   TT   %CPU STAT PRI     STIME     UTIME COMMAND
+engineer 23423   ??    5.7 S    31T   0:00.61   0:03.75 target/release/lunalux-pattern bars --size 1920x1080 --rate 60 --iface en5 --dest 239.10.10.9:5009 --ttl 1 --duration 150 --sdp-out fixtures/validation/2026-09-02-p-06-pacing-under-load/tx-150s/tx.sdp --interval 1 --json --log fixtures/validation/2026-09-02-p-06-pacing-under-load/tx-150s/tx-log.jsonl
+         23423         0.0 S    31T   0:00.00   0:00.00 
+         23423        69.8 R    97R   0:49.50   0:04.03 
+         23423         2.7 S    97R   0:00.19   0:02.29 
+
+1788405662
+USER       PID   TT   %CPU STAT PRI     STIME     UTIME COMMAND
+engineer 23423   ??    5.8 S    31T   0:00.62   0:03.80 target/release/lunalux-pattern bars --size 1920x1080 --rate 60 --iface en5 --dest 239.10.10.9:5009 --ttl 1 --duration 150 --sdp-out fixtures/validation/2026-09-02-p-06-pacing-under-load/tx-150s/tx.sdp --interval 1 --json --log fixtures/validation/2026-09-02-p-06-pacing-under-load/tx-150s/tx-log.jsonl
+         23423         0.0 S    31T   0:00.00   0:00.00 
+         23423        69.9 S    97R   0:50.15   0:04.08 
+         23423         3.3 S    97R   0:00.19   0:02.32 
+
+1788405663
+USER       PID   TT   %CPU STAT PRI     STIME     UTIME COMMAND
+engineer 23423   ??    5.7 S    31T   0:00.63   0:03.85 target/release/lunalux-pattern bars --size 1920x1080 --rate 60 --iface en5 --dest 239.10.10.9:5009 --ttl 1 --duration 150 --sdp-out fixtures/validation/2026-09-02-p-06-pacing-under-load/tx-150s/tx.sdp --interval 1 --json --log fixtures/validation/2026-09-02-p-06-pacing-under-load/tx-150s/tx-log.jsonl
+         23423         0.0 S    31T   0:00.00   0:00.00 
+         23423        69.6 R    97R   0:50.80   0:04.14 
+         23423         2.8 S    97R   0:00.20   0:02.35 
+
+1788405664
+USER       PID   TT   %CPU STAT PRI     STIME     UTIME COMMAND
+engineer 23423   ??    5.6 S    31T   0:00.64   0:03.90 target/release/lunalux-pattern bars --size 1920x1080 --rate 60 --iface en5 --dest 239.10.10.9:5009 --ttl 1 --duration 150 --sdp-out fixtures/validation/2026-09-02-p-06-pacing-under-load/tx-150s/tx.sdp --interval 1 --json --log fixtures/validation/2026-09-02-p-06-pacing-under-load/tx-150s/tx-log.jsonl
+         23423         0.0 S    31T   0:00.00   0:00.00 
+         23423        70.6 S    97R   0:51.46   0:04.19 
+         23423         3.3 S    97R   0:00.20   0:02.38 
+
+1788405665
+USER       PID   TT   %CPU STAT PRI     STIME     UTIME COMMAND
+engineer 23423   ??    5.7 S    31T   0:00.65   0:03.95 target/release/lunalux-pattern bars --size 1920x1080 --rate 60 --iface en5 --dest 239.10.10.9:5009 --ttl 1 --duration 150 --sdp-out fixtures/validation/2026-09-02-p-06-pacing-under-load/tx-150s/tx.sdp --interval 1 --json --log fixtures/validation/2026-09-02-p-06-pacing-under-load/tx-150s/tx-log.jsonl
+         23423         0.0 S    31T   0:00.00   0:00.00 
+         23423        70.0 R    97R   0:52.12   0:04.24 
+         23423         3.3 S    97R   0:00.20   0:02.41 
+
+1788405666
+USER       PID   TT   %CPU STAT PRI     STIME     UTIME COMMAND
+engineer 23423   ??    5.7 S    31T   0:00.65   0:04.00 target/release/lunalux-pattern bars --size 1920x1080 --rate 60 --iface en5 --dest 239.10.10.9:5009 --ttl 1 --duration 150 --sdp-out fixtures/validation/2026-09-02-p-06-pacing-under-load/tx-150s/tx.sdp --interval 1 --json --log fixtures/validation/2026-09-02-p-06-pacing-under-load/tx-150s/tx-log.jsonl
+         23423         0.0 S    31T   0:00.00   0:00.00 
+         23423        70.5 S    97R   0:52.78   0:04.30 
+         23423         3.1 S    97R   0:00.20   0:02.44 
+
+1788405667
+USER       PID   TT   %CPU STAT PRI     STIME     UTIME COMMAND
+engineer 23423   ??    5.7 S    31T   0:00.66   0:04.05 target/release/lunalux-pattern bars --size 1920x1080 --rate 60 --iface en5 --dest 239.10.10.9:5009 --ttl 1 --duration 150 --sdp-out fixtures/validation/2026-09-02-p-06-pacing-under-load/tx-150s/tx.sdp --interval 1 --json --log fixtures/validation/2026-09-02-p-06-pacing-under-load/tx-150s/tx-log.jsonl
+         23423         0.0 S    31T   0:00.00   0:00.00 
+         23423        70.3 R    97R   0:53.43   0:04.35 
+         23423         3.1 S    97R   0:00.21   0:02.47 
+
+1788405668
+USER       PID   TT   %CPU STAT PRI     STIME     UTIME COMMAND
+engineer 23423   ??    5.7 S    31T   0:00.67   0:04.10 target/release/lunalux-pattern bars --size 1920x1080 --rate 60 --iface en5 --dest 239.10.10.9:5009 --ttl 1 --duration 150 --sdp-out fixtures/validation/2026-09-02-p-06-pacing-under-load/tx-150s/tx.sdp --interval 1 --json --log fixtures/validation/2026-09-02-p-06-pacing-under-load/tx-150s/tx-log.jsonl
+         23423         0.0 S    31T   0:00.00   0:00.00 
+         23423        69.4 R    97R   0:54.09   0:04.40 
+         23423         3.1 S    97R   0:00.21   0:02.50 
+
+1788405669
+USER       PID   TT   %CPU STAT PRI     STIME     UTIME COMMAND
+engineer 23423   ??    5.5 S    31T   0:00.68   0:04.15 target/release/lunalux-pattern bars --size 1920x1080 --rate 60 --iface en5 --dest 239.10.10.9:5009 --ttl 1 --duration 150 --sdp-out fixtures/validation/2026-09-02-p-06-pacing-under-load/tx-150s/tx.sdp --interval 1 --json --log fixtures/validation/2026-09-02-p-06-pacing-under-load/tx-150s/tx-log.jsonl
+         23423         0.0 S    31T   0:00.00   0:00.00 
+         23423        70.2 R    97R   0:54.76   0:04.46 
+         23423         2.9 S    97R   0:00.21   0:02.53 
+
+1788405670
+USER       PID   TT   %CPU STAT PRI     STIME     UTIME COMMAND
+engineer 23423   ??    5.5 S    31T   0:00.69   0:04.19 target/release/lunalux-pattern bars --size 1920x1080 --rate 60 --iface en5 --dest 239.10.10.9:5009 --ttl 1 --duration 150 --sdp-out fixtures/validation/2026-09-02-p-06-pacing-under-load/tx-150s/tx.sdp --interval 1 --json --log fixtures/validation/2026-09-02-p-06-pacing-under-load/tx-150s/tx-log.jsonl
+         23423         0.0 S    31T   0:00.00   0:00.00 
+         23423        70.5 R    97R   0:55.42   0:04.51 
+         23423         2.9 S    97R   0:00.21   0:02.56 
+
+1788405671
+USER       PID   TT   %CPU STAT PRI     STIME     UTIME COMMAND
+engineer 23423   ??    5.6 S    31T   0:00.69   0:04.24 target/release/lunalux-pattern bars --size 1920x1080 --rate 60 --iface en5 --dest 239.10.10.9:5009 --ttl 1 --duration 150 --sdp-out fixtures/validation/2026-09-02-p-06-pacing-under-load/tx-150s/tx.sdp --interval 1 --json --log fixtures/validation/2026-09-02-p-06-pacing-under-load/tx-150s/tx-log.jsonl
+         23423         0.0 S    31T   0:00.00   0:00.00 
+         23423        70.6 R    97R   0:56.08   0:04.57 
+         23423         3.1 S    97R   0:00.22   0:02.59 
+
+1788405672
+USER       PID   TT   %CPU STAT PRI     STIME     UTIME COMMAND
+engineer 23423   ??    5.5 S    31T   0:00.70   0:04.29 target/release/lunalux-pattern bars --size 1920x1080 --rate 60 --iface en5 --dest 239.10.10.9:5009 --ttl 1 --duration 150 --sdp-out fixtures/validation/2026-09-02-p-06-pacing-under-load/tx-150s/tx.sdp --interval 1 --json --log fixtures/validation/2026-09-02-p-06-pacing-under-load/tx-150s/tx-log.jsonl
+         23423         0.0 S    31T   0:00.00   0:00.00 
+         23423        69.6 R    97R   0:56.74   0:04.62 
+         23423         3.2 S    97R   0:00.22   0:02.62 
+
+1788405673
+USER       PID   TT   %CPU STAT PRI     STIME     UTIME COMMAND
+engineer 23423   ??    5.5 S    31T   0:00.71   0:04.34 target/release/lunalux-pattern bars --size 1920x1080 --rate 60 --iface en5 --dest 239.10.10.9:5009 --ttl 1 --duration 150 --sdp-out fixtures/validation/2026-09-02-p-06-pacing-under-load/tx-150s/tx.sdp --interval 1 --json --log fixtures/validation/2026-09-02-p-06-pacing-under-load/tx-150s/tx-log.jsonl
+         23423         0.0 S    31T   0:00.00   0:00.00 
+         23423        70.5 R    97R   0:57.39   0:04.67 
+         23423         3.2 S    97R   0:00.22   0:02.65 
+
+1788405674
+USER       PID   TT   %CPU STAT PRI     STIME     UTIME COMMAND
+engineer 23423   ??    5.5 S    31T   0:00.72   0:04.39 target/release/lunalux-pattern bars --size 1920x1080 --rate 60 --iface en5 --dest 239.10.10.9:5009 --ttl 1 --duration 150 --sdp-out fixtures/validation/2026-09-02-p-06-pacing-under-load/tx-150s/tx.sdp --interval 1 --json --log fixtures/validation/2026-09-02-p-06-pacing-under-load/tx-150s/tx-log.jsonl
+         23423         0.0 S    31T   0:00.00   0:00.00 
+         23423        70.6 R    97R   0:58.05   0:04.73 
+         23423         3.2 S    97R   0:00.23   0:02.68 
+
+1788405675
+USER       PID   TT   %CPU STAT PRI     STIME     UTIME COMMAND
+engineer 23423   ??    5.5 S    31T   0:00.73   0:04.44 target/release/lunalux-pattern bars --size 1920x1080 --rate 60 --iface en5 --dest 239.10.10.9:5009 --ttl 1 --duration 150 --sdp-out fixtures/validation/2026-09-02-p-06-pacing-under-load/tx-150s/tx.sdp --interval 1 --json --log fixtures/validation/2026-09-02-p-06-pacing-under-load/tx-150s/tx-log.jsonl
+         23423         0.0 S    31T   0:00.00   0:00.00 
+         23423        70.4 R    97R   0:58.71   0:04.78 
+         23423         3.1 S    97R   0:00.23   0:02.71 
+
+1788405676
+USER       PID   TT   %CPU STAT PRI     STIME     UTIME COMMAND
+engineer 23423   ??    5.7 S    31T   0:00.73   0:04.49 target/release/lunalux-pattern bars --size 1920x1080 --rate 60 --iface en5 --dest 239.10.10.9:5009 --ttl 1 --duration 150 --sdp-out fixtures/validation/2026-09-02-p-06-pacing-under-load/tx-150s/tx.sdp --interval 1 --json --log fixtures/validation/2026-09-02-p-06-pacing-under-load/tx-150s/tx-log.jsonl
+         23423         0.0 S    31T   0:00.00   0:00.00 
+         23423        70.6 R    97R   0:59.36   0:04.83 
+         23423         3.6 S    97R   0:00.23   0:02.74 
+
+1788405677
+USER       PID   TT   %CPU STAT PRI     STIME     UTIME COMMAND
+engineer 23423   ??    5.7 S    31T   0:00.74   0:04.54 target/release/lunalux-pattern bars --size 1920x1080 --rate 60 --iface en5 --dest 239.10.10.9:5009 --ttl 1 --duration 150 --sdp-out fixtures/validation/2026-09-02-p-06-pacing-under-load/tx-150s/tx.sdp --interval 1 --json --log fixtures/validation/2026-09-02-p-06-pacing-under-load/tx-150s/tx-log.jsonl
+         23423         0.0 S    31T   0:00.00   0:00.00 
+         23423        70.5 R    97R   1:00.03   0:04.89 
+         23423         3.3 S    97R   0:00.23   0:02.77 
+
+1788405678
+USER       PID   TT   %CPU STAT PRI     STIME     UTIME COMMAND
+engineer 23423   ??    5.7 S    31T   0:00.75   0:04.59 target/release/lunalux-pattern bars --size 1920x1080 --rate 60 --iface en5 --dest 239.10.10.9:5009 --ttl 1 --duration 150 --sdp-out fixtures/validation/2026-09-02-p-06-pacing-under-load/tx-150s/tx.sdp --interval 1 --json --log fixtures/validation/2026-09-02-p-06-pacing-under-load/tx-150s/tx-log.jsonl
+         23423         0.0 S    31T   0:00.00   0:00.00 
+         23423        70.5 R    97R   1:00.69   0:04.94 
+         23423         3.1 S    97R   0:00.24   0:02.80 
+
+1788405679
+USER       PID   TT   %CPU STAT PRI     STIME     UTIME COMMAND
+engineer 23423   ??    5.5 S    31T   0:00.76   0:04.64 target/release/lunalux-pattern bars --size 1920x1080 --rate 60 --iface en5 --dest 239.10.10.9:5009 --ttl 1 --duration 150 --sdp-out fixtures/validation/2026-09-02-p-06-pacing-under-load/tx-150s/tx.sdp --interval 1 --json --log fixtures/validation/2026-09-02-p-06-pacing-under-load/tx-150s/tx-log.jsonl
+         23423         0.0 S    31T   0:00.00   0:00.00 
+         23423        70.8 S    97R   1:01.35   0:05.00 
+         23423         3.1 S    97R   0:00.24   0:02.83 
+
+1788405680
+USER       PID   TT   %CPU STAT PRI     STIME     UTIME COMMAND
+engineer 23423   ??    5.5 S    31T   0:00.77   0:04.69 target/release/lunalux-pattern bars --size 1920x1080 --rate 60 --iface en5 --dest 239.10.10.9:5009 --ttl 1 --duration 150 --sdp-out fixtures/validation/2026-09-02-p-06-pacing-under-load/tx-150s/tx.sdp --interval 1 --json --log fixtures/validation/2026-09-02-p-06-pacing-under-load/tx-150s/tx-log.jsonl
+         23423         0.0 S    31T   0:00.00   0:00.00 
+         23423        70.6 R    97R   1:02.01   0:05.05 
+         23423         3.1 S    97R   0:00.24   0:02.85 
+
+1788405681
+USER       PID   TT   %CPU STAT PRI     STIME     UTIME COMMAND
+engineer 23423   ??    5.5 S    31T   0:00.77   0:04.74 target/release/lunalux-pattern bars --size 1920x1080 --rate 60 --iface en5 --dest 239.10.10.9:5009 --ttl 1 --duration 150 --sdp-out fixtures/validation/2026-09-02-p-06-pacing-under-load/tx-150s/tx.sdp --interval 1 --json --log fixtures/validation/2026-09-02-p-06-pacing-under-load/tx-150s/tx-log.jsonl
+         23423         0.0 S    31T   0:00.00   0:00.00 
+         23423        70.3 R    97R   1:02.66   0:05.10 
+         23423         3.1 S    97R   0:00.24   0:02.88 
+
+1788405682
+USER       PID   TT   %CPU STAT PRI     STIME     UTIME COMMAND
+engineer 23423   ??    5.7 R    31T   0:00.78   0:04.79 target/release/lunalux-pattern bars --size 1920x1080 --rate 60 --iface en5 --dest 239.10.10.9:5009 --ttl 1 --duration 150 --sdp-out fixtures/validation/2026-09-02-p-06-pacing-under-load/tx-150s/tx.sdp --interval 1 --json --log fixtures/validation/2026-09-02-p-06-pacing-under-load/tx-150s/tx-log.jsonl
+         23423         0.0 S    31T   0:00.00   0:00.00 
+         23423        69.9 S    97R   1:03.32   0:05.16 
+         23423         2.8 S    97R   0:00.25   0:02.91 
+
+1788405683
+USER       PID   TT   %CPU STAT PRI     STIME     UTIME COMMAND
+engineer 23423   ??    5.5 S    31T   0:00.79   0:04.83 target/release/lunalux-pattern bars --size 1920x1080 --rate 60 --iface en5 --dest 239.10.10.9:5009 --ttl 1 --duration 150 --sdp-out fixtures/validation/2026-09-02-p-06-pacing-under-load/tx-150s/tx.sdp --interval 1 --json --log fixtures/validation/2026-09-02-p-06-pacing-under-load/tx-150s/tx-log.jsonl
+         23423         0.0 S    31T   0:00.00   0:00.00 
+         23423        69.7 R    97R   1:03.98   0:05.21 
+         23423         2.7 S    97R   0:00.25   0:02.94 
+
+1788405684
+USER       PID   TT   %CPU STAT PRI     STIME     UTIME COMMAND
+engineer 23423   ??    5.5 S    31T   0:00.80   0:04.88 target/release/lunalux-pattern bars --size 1920x1080 --rate 60 --iface en5 --dest 239.10.10.9:5009 --ttl 1 --duration 150 --sdp-out fixtures/validation/2026-09-02-p-06-pacing-under-load/tx-150s/tx.sdp --interval 1 --json --log fixtures/validation/2026-09-02-p-06-pacing-under-load/tx-150s/tx-log.jsonl
+         23423         0.0 S    31T   0:00.00   0:00.00 
+         23423        69.8 R    97R   1:04.63   0:05.26 
+         23423         2.6 S    97R   0:00.25   0:02.97 
+
+1788405685
+USER       PID   TT   %CPU STAT PRI     STIME     UTIME COMMAND
+engineer 23423   ??    5.5 R    31T   0:00.81   0:04.93 target/release/lunalux-pattern bars --size 1920x1080 --rate 60 --iface en5 --dest 239.10.10.9:5009 --ttl 1 --duration 150 --sdp-out fixtures/validation/2026-09-02-p-06-pacing-under-load/tx-150s/tx.sdp --interval 1 --json --log fixtures/validation/2026-09-02-p-06-pacing-under-load/tx-150s/tx-log.jsonl
+         23423         0.0 S    31T   0:00.00   0:00.00 
+         23423        70.2 S    97R   1:05.29   0:05.32 
+         23423         2.9 R    97R   0:00.25   0:03.00 
+
+1788405686
+USER       PID   TT   %CPU STAT PRI     STIME     UTIME COMMAND
+engineer 23423   ??    5.5 S    31T   0:00.81   0:04.98 target/release/lunalux-pattern bars --size 1920x1080 --rate 60 --iface en5 --dest 239.10.10.9:5009 --ttl 1 --duration 150 --sdp-out fixtures/validation/2026-09-02-p-06-pacing-under-load/tx-150s/tx.sdp --interval 1 --json --log fixtures/validation/2026-09-02-p-06-pacing-under-load/tx-150s/tx-log.jsonl
+         23423         0.0 S    31T   0:00.00   0:00.00 
+         23423        69.1 R    97R   1:05.94   0:05.37 
+         23423         2.6 S    97R   0:00.26   0:03.03 
+
+1788405687
+USER       PID   TT   %CPU STAT PRI     STIME     UTIME COMMAND
+engineer 23423   ??    5.5 S    31T   0:00.82   0:05.03 target/release/lunalux-pattern bars --size 1920x1080 --rate 60 --iface en5 --dest 239.10.10.9:5009 --ttl 1 --duration 150 --sdp-out fixtures/validation/2026-09-02-p-06-pacing-under-load/tx-150s/tx.sdp --interval 1 --json --log fixtures/validation/2026-09-02-p-06-pacing-under-load/tx-150s/tx-log.jsonl
+         23423         0.0 S    31T   0:00.00   0:00.00 
+         23423        69.1 R    97R   1:06.59   0:05.42 
+         23423         2.8 S    97R   0:00.26   0:03.06 
+
+1788405688
+USER       PID   TT   %CPU STAT PRI     STIME     UTIME COMMAND
+engineer 23423   ??    5.5 S    31T   0:00.83   0:05.08 target/release/lunalux-pattern bars --size 1920x1080 --rate 60 --iface en5 --dest 239.10.10.9:5009 --ttl 1 --duration 150 --sdp-out fixtures/validation/2026-09-02-p-06-pacing-under-load/tx-150s/tx.sdp --interval 1 --json --log fixtures/validation/2026-09-02-p-06-pacing-under-load/tx-150s/tx-log.jsonl
+         23423         0.0 S    31T   0:00.00   0:00.00 
+         23423        69.8 R    97R   1:07.23   0:05.48 
+         23423         2.8 S    97R   0:00.26   0:03.09 
+
+1788405689
+USER       PID   TT   %CPU STAT PRI     STIME     UTIME COMMAND
+engineer 23423   ??    5.5 S    31T   0:00.84   0:05.13 target/release/lunalux-pattern bars --size 1920x1080 --rate 60 --iface en5 --dest 239.10.10.9:5009 --ttl 1 --duration 150 --sdp-out fixtures/validation/2026-09-02-p-06-pacing-under-load/tx-150s/tx.sdp --interval 1 --json --log fixtures/validation/2026-09-02-p-06-pacing-under-load/tx-150s/tx-log.jsonl
+         23423         0.0 S    31T   0:00.00   0:00.00 
+         23423        69.6 R    97R   1:07.89   0:05.53 
+         23423         2.7 S    97R   0:00.26   0:03.12 
+
+1788405690
+USER       PID   TT   %CPU STAT PRI     STIME     UTIME COMMAND
+engineer 23423   ??    5.5 S    31T   0:00.85   0:05.18 target/release/lunalux-pattern bars --size 1920x1080 --rate 60 --iface en5 --dest 239.10.10.9:5009 --ttl 1 --duration 150 --sdp-out fixtures/validation/2026-09-02-p-06-pacing-under-load/tx-150s/tx.sdp --interval 1 --json --log fixtures/validation/2026-09-02-p-06-pacing-under-load/tx-150s/tx-log.jsonl
+         23423         0.0 S    31T   0:00.00   0:00.00 
+         23423        69.8 R    97R   1:08.54   0:05.59 
+         23423         2.7 S    97R   0:00.27   0:03.15 
+
+1788405691
+USER       PID   TT   %CPU STAT PRI     STIME     UTIME COMMAND
+engineer 23423   ??    5.5 S    31T   0:00.85   0:05.23 target/release/lunalux-pattern bars --size 1920x1080 --rate 60 --iface en5 --dest 239.10.10.9:5009 --ttl 1 --duration 150 --sdp-out fixtures/validation/2026-09-02-p-06-pacing-under-load/tx-150s/tx.sdp --interval 1 --json --log fixtures/validation/2026-09-02-p-06-pacing-under-load/tx-150s/tx-log.jsonl
+         23423         0.0 S    31T   0:00.00   0:00.00 
+         23423        69.7 R    97R   1:09.20   0:05.64 
+         23423         2.7 S    97R   0:00.27   0:03.18 
+
+1788405692
+USER       PID   TT   %CPU STAT PRI     STIME     UTIME COMMAND
+engineer 23423   ??    5.7 S    31T   0:00.86   0:05.28 target/release/lunalux-pattern bars --size 1920x1080 --rate 60 --iface en5 --dest 239.10.10.9:5009 --ttl 1 --duration 150 --sdp-out fixtures/validation/2026-09-02-p-06-pacing-under-load/tx-150s/tx.sdp --interval 1 --json --log fixtures/validation/2026-09-02-p-06-pacing-under-load/tx-150s/tx-log.jsonl
+         23423         0.0 S    31T   0:00.00   0:00.00 
+         23423        69.4 S    97R   1:09.86   0:05.69 
+         23423         2.7 S    97R   0:00.27   0:03.20 
+
+1788405693
+USER       PID   TT   %CPU STAT PRI     STIME     UTIME COMMAND
+engineer 23423   ??    5.7 S    31T   0:00.87   0:05.33 target/release/lunalux-pattern bars --size 1920x1080 --rate 60 --iface en5 --dest 239.10.10.9:5009 --ttl 1 --duration 150 --sdp-out fixtures/validation/2026-09-02-p-06-pacing-under-load/tx-150s/tx.sdp --interval 1 --json --log fixtures/validation/2026-09-02-p-06-pacing-under-load/tx-150s/tx-log.jsonl
+         23423         0.0 S    31T   0:00.00   0:00.00 
+         23423        69.9 S    97R   1:10.52   0:05.75 
+         23423         2.7 R    97R   0:00.27   0:03.23 
+
+1788405694
+USER       PID   TT   %CPU STAT PRI     STIME     UTIME COMMAND
+engineer 23423   ??    5.7 S    31T   0:00.88   0:05.38 target/release/lunalux-pattern bars --size 1920x1080 --rate 60 --iface en5 --dest 239.10.10.9:5009 --ttl 1 --duration 150 --sdp-out fixtures/validation/2026-09-02-p-06-pacing-under-load/tx-150s/tx.sdp --interval 1 --json --log fixtures/validation/2026-09-02-p-06-pacing-under-load/tx-150s/tx-log.jsonl
+         23423         0.0 S    31T   0:00.00   0:00.00 
+         23423        70.0 S    97R   1:11.18   0:05.80 
+         23423         2.7 S    97R   0:00.28   0:03.26 
+
+1788405695
+USER       PID   TT   %CPU STAT PRI     STIME     UTIME COMMAND
+engineer 23423   ??    5.6 R    31T   0:00.89   0:05.43 target/release/lunalux-pattern bars --size 1920x1080 --rate 60 --iface en5 --dest 239.10.10.9:5009 --ttl 1 --duration 150 --sdp-out fixtures/validation/2026-09-02-p-06-pacing-under-load/tx-150s/tx.sdp --interval 1 --json --log fixtures/validation/2026-09-02-p-06-pacing-under-load/tx-150s/tx-log.jsonl
+         23423         0.0 S    31T   0:00.00   0:00.00 
+         23423        70.0 R    97R   1:11.83   0:05.85 
+         23423         2.7 R    97R   0:00.28   0:03.29 
+
+1788405696
+USER       PID   TT   %CPU STAT PRI     STIME     UTIME COMMAND
+engineer 23423   ??    5.5 S    31T   0:00.89   0:05.48 target/release/lunalux-pattern bars --size 1920x1080 --rate 60 --iface en5 --dest 239.10.10.9:5009 --ttl 1 --duration 150 --sdp-out fixtures/validation/2026-09-02-p-06-pacing-under-load/tx-150s/tx.sdp --interval 1 --json --log fixtures/validation/2026-09-02-p-06-pacing-under-load/tx-150s/tx-log.jsonl
+         23423         0.0 S    31T   0:00.00   0:00.00 
+         23423        69.7 R    97R   1:12.49   0:05.91 
+         23423         2.7 S    97R   0:00.28   0:03.32 
+
+1788405697
+USER       PID   TT   %CPU STAT PRI     STIME     UTIME COMMAND
+engineer 23423   ??    5.6 S    31T   0:00.90   0:05.53 target/release/lunalux-pattern bars --size 1920x1080 --rate 60 --iface en5 --dest 239.10.10.9:5009 --ttl 1 --duration 150 --sdp-out fixtures/validation/2026-09-02-p-06-pacing-under-load/tx-150s/tx.sdp --interval 1 --json --log fixtures/validation/2026-09-02-p-06-pacing-under-load/tx-150s/tx-log.jsonl
+         23423         0.0 S    31T   0:00.00   0:00.00 
+         23423        69.8 S    97R   1:13.14   0:05.96 
+         23423         3.0 S    97R   0:00.28   0:03.35 
+
+1788405698
+USER       PID   TT   %CPU STAT PRI     STIME     UTIME COMMAND
+engineer 23423   ??    5.5 S    31T   0:00.91   0:05.57 target/release/lunalux-pattern bars --size 1920x1080 --rate 60 --iface en5 --dest 239.10.10.9:5009 --ttl 1 --duration 150 --sdp-out fixtures/validation/2026-09-02-p-06-pacing-under-load/tx-150s/tx.sdp --interval 1 --json --log fixtures/validation/2026-09-02-p-06-pacing-under-load/tx-150s/tx-log.jsonl
+         23423         0.0 S    31T   0:00.00   0:00.00 
+         23423        70.1 R    97R   1:13.80   0:06.01 
+         23423         2.8 S    97R   0:00.29   0:03.38 
+
+1788405699
+USER       PID   TT   %CPU STAT PRI     STIME     UTIME COMMAND
+engineer 23423   ??    5.5 S    31T   0:00.92   0:05.62 target/release/lunalux-pattern bars --size 1920x1080 --rate 60 --iface en5 --dest 239.10.10.9:5009 --ttl 1 --duration 150 --sdp-out fixtures/validation/2026-09-02-p-06-pacing-under-load/tx-150s/tx.sdp --interval 1 --json --log fixtures/validation/2026-09-02-p-06-pacing-under-load/tx-150s/tx-log.jsonl
+         23423         0.0 S    31T   0:00.00   0:00.00 
+         23423        70.0 R    97R   1:14.46   0:06.07 
+         23423         2.7 S    97R   0:00.29   0:03.41 
+
+1788405700
+USER       PID   TT   %CPU STAT PRI     STIME     UTIME COMMAND
+engineer 23423   ??    5.5 S    31T   0:00.93   0:05.67 target/release/lunalux-pattern bars --size 1920x1080 --rate 60 --iface en5 --dest 239.10.10.9:5009 --ttl 1 --duration 150 --sdp-out fixtures/validation/2026-09-02-p-06-pacing-under-load/tx-150s/tx.sdp --interval 1 --json --log fixtures/validation/2026-09-02-p-06-pacing-under-load/tx-150s/tx-log.jsonl
+         23423         0.0 S    31T   0:00.00   0:00.00 
+         23423        70.2 R    97R   1:15.12   0:06.12 
+         23423         2.8 S    97R   0:00.29   0:03.44 
+
+1788405701
+USER       PID   TT   %CPU STAT PRI     STIME     UTIME COMMAND
+engineer 23423   ??    5.5 S    31T   0:00.93   0:05.72 target/release/lunalux-pattern bars --size 1920x1080 --rate 60 --iface en5 --dest 239.10.10.9:5009 --ttl 1 --duration 150 --sdp-out fixtures/validation/2026-09-02-p-06-pacing-under-load/tx-150s/tx.sdp --interval 1 --json --log fixtures/validation/2026-09-02-p-06-pacing-under-load/tx-150s/tx-log.jsonl
+         23423         0.0 S    31T   0:00.00   0:00.00 
+         23423        70.3 R    97R   1:15.77   0:06.18 
+         23423         2.9 S    97R   0:00.29   0:03.47 
+
+1788405702
+USER       PID   TT   %CPU STAT PRI     STIME     UTIME COMMAND
+engineer 23423   ??    5.5 S    31T   0:00.94   0:05.77 target/release/lunalux-pattern bars --size 1920x1080 --rate 60 --iface en5 --dest 239.10.10.9:5009 --ttl 1 --duration 150 --sdp-out fixtures/validation/2026-09-02-p-06-pacing-under-load/tx-150s/tx.sdp --interval 1 --json --log fixtures/validation/2026-09-02-p-06-pacing-under-load/tx-150s/tx-log.jsonl
+         23423         0.0 S    31T   0:00.00   0:00.00 
+         23423        70.2 R    97R   1:16.43   0:06.23 
+         23423         2.9 S    97R   0:00.30   0:03.49 
+
+1788405703
+USER       PID   TT   %CPU STAT PRI     STIME     UTIME COMMAND
+engineer 23423   ??    5.5 S    31T   0:00.95   0:05.82 target/release/lunalux-pattern bars --size 1920x1080 --rate 60 --iface en5 --dest 239.10.10.9:5009 --ttl 1 --duration 150 --sdp-out fixtures/validation/2026-09-02-p-06-pacing-under-load/tx-150s/tx.sdp --interval 1 --json --log fixtures/validation/2026-09-02-p-06-pacing-under-load/tx-150s/tx-log.jsonl
+         23423         0.0 S    31T   0:00.00   0:00.00 
+         23423        70.2 R    97R   1:17.09   0:06.28 
+         23423         2.8 S    97R   0:00.30   0:03.52 
+
+1788405704
+USER       PID   TT   %CPU STAT PRI     STIME     UTIME COMMAND
+engineer 23423   ??    5.6 S    31T   0:00.96   0:05.87 target/release/lunalux-pattern bars --size 1920x1080 --rate 60 --iface en5 --dest 239.10.10.9:5009 --ttl 1 --duration 150 --sdp-out fixtures/validation/2026-09-02-p-06-pacing-under-load/tx-150s/tx.sdp --interval 1 --json --log fixtures/validation/2026-09-02-p-06-pacing-under-load/tx-150s/tx-log.jsonl
+         23423         0.0 S    31T   0:00.00   0:00.00 
+         23423        70.6 R    97R   1:17.74   0:06.34 
+         23423         3.2 S    97R   0:00.30   0:03.55 
+
+1788405705
+USER       PID   TT   %CPU STAT PRI     STIME     UTIME COMMAND
+engineer 23423   ??    5.6 S    31T   0:00.97   0:05.92 target/release/lunalux-pattern bars --size 1920x1080 --rate 60 --iface en5 --dest 239.10.10.9:5009 --ttl 1 --duration 150 --sdp-out fixtures/validation/2026-09-02-p-06-pacing-under-load/tx-150s/tx.sdp --interval 1 --json --log fixtures/validation/2026-09-02-p-06-pacing-under-load/tx-150s/tx-log.jsonl
+         23423         0.0 S    31T   0:00.00   0:00.00 
+         23423        70.6 R    97R   1:18.40   0:06.39 
+         23423         3.3 R    97R   0:00.31   0:03.58 
+
+1788405706
+USER       PID   TT   %CPU STAT PRI     STIME     UTIME COMMAND
+engineer 23423   ??    5.6 S    31T   0:00.97   0:05.97 target/release/lunalux-pattern bars --size 1920x1080 --rate 60 --iface en5 --dest 239.10.10.9:5009 --ttl 1 --duration 150 --sdp-out fixtures/validation/2026-09-02-p-06-pacing-under-load/tx-150s/tx.sdp --interval 1 --json --log fixtures/validation/2026-09-02-p-06-pacing-under-load/tx-150s/tx-log.jsonl
+         23423         0.0 S    31T   0:00.00   0:00.00 
+         23423        70.9 S    97R   1:19.06   0:06.44 
+         23423         3.4 S    97R   0:00.31   0:03.61 
+
+1788405707
+USER       PID   TT   %CPU STAT PRI     STIME     UTIME COMMAND
+engineer 23423   ??    5.7 S    31T   0:00.98   0:06.02 target/release/lunalux-pattern bars --size 1920x1080 --rate 60 --iface en5 --dest 239.10.10.9:5009 --ttl 1 --duration 150 --sdp-out fixtures/validation/2026-09-02-p-06-pacing-under-load/tx-150s/tx.sdp --interval 1 --json --log fixtures/validation/2026-09-02-p-06-pacing-under-load/tx-150s/tx-log.jsonl
+         23423         0.0 S    31T   0:00.00   0:00.00 
+         23423        71.1 S    97R   1:19.72   0:06.50 
+         23423         3.4 S    97R   0:00.31   0:03.64 
+
+1788405708
+USER       PID   TT   %CPU STAT PRI     STIME     UTIME COMMAND
+engineer 23423   ??    5.7 S    31T   0:00.99   0:06.07 target/release/lunalux-pattern bars --size 1920x1080 --rate 60 --iface en5 --dest 239.10.10.9:5009 --ttl 1 --duration 150 --sdp-out fixtures/validation/2026-09-02-p-06-pacing-under-load/tx-150s/tx.sdp --interval 1 --json --log fixtures/validation/2026-09-02-p-06-pacing-under-load/tx-150s/tx-log.jsonl
+         23423         0.0 S    31T   0:00.00   0:00.00 
+         23423        71.0 S    97R   1:20.37   0:06.55 
+         23423         3.5 S    97R   0:00.31   0:03.67 
+
+1788405709
+USER       PID   TT   %CPU STAT PRI     STIME     UTIME COMMAND
+engineer 23423   ??    5.7 S    31T   0:01.00   0:06.12 target/release/lunalux-pattern bars --size 1920x1080 --rate 60 --iface en5 --dest 239.10.10.9:5009 --ttl 1 --duration 150 --sdp-out fixtures/validation/2026-09-02-p-06-pacing-under-load/tx-150s/tx.sdp --interval 1 --json --log fixtures/validation/2026-09-02-p-06-pacing-under-load/tx-150s/tx-log.jsonl
+         23423         0.0 S    31T   0:00.00   0:00.00 
+         23423        70.5 S    97R   1:21.03   0:06.60 
+         23423         3.6 S    97R   0:00.32   0:03.70 
+
+1788405710
+USER       PID   TT   %CPU STAT PRI     STIME     UTIME COMMAND
+engineer 23423   ??    5.7 S    31T   0:01.01   0:06.16 target/release/lunalux-pattern bars --size 1920x1080 --rate 60 --iface en5 --dest 239.10.10.9:5009 --ttl 1 --duration 150 --sdp-out fixtures/validation/2026-09-02-p-06-pacing-under-load/tx-150s/tx.sdp --interval 1 --json --log fixtures/validation/2026-09-02-p-06-pacing-under-load/tx-150s/tx-log.jsonl
+         23423         0.0 S    31T   0:00.00   0:00.00 
+         23423        71.0 R    97R   1:21.69   0:06.66 
+         23423         3.5 S    97R   0:00.32   0:03.73 
+
+1788405711
+USER       PID   TT   %CPU STAT PRI     STIME     UTIME COMMAND
+engineer 23423   ??    5.7 S    31T   0:01.01   0:06.21 target/release/lunalux-pattern bars --size 1920x1080 --rate 60 --iface en5 --dest 239.10.10.9:5009 --ttl 1 --duration 150 --sdp-out fixtures/validation/2026-09-02-p-06-pacing-under-load/tx-150s/tx.sdp --interval 1 --json --log fixtures/validation/2026-09-02-p-06-pacing-under-load/tx-150s/tx-log.jsonl
+         23423         0.0 S    31T   0:00.00   0:00.00 
+         23423        70.9 S    97R   1:22.35   0:06.71 
+         23423         3.3 S    97R   0:00.32   0:03.75 
+
+1788405712
+USER       PID   TT   %CPU STAT PRI     STIME     UTIME COMMAND
+engineer 23423   ??    5.7 S    31T   0:01.02   0:06.26 target/release/lunalux-pattern bars --size 1920x1080 --rate 60 --iface en5 --dest 239.10.10.9:5009 --ttl 1 --duration 150 --sdp-out fixtures/validation/2026-09-02-p-06-pacing-under-load/tx-150s/tx.sdp --interval 1 --json --log fixtures/validation/2026-09-02-p-06-pacing-under-load/tx-150s/tx-log.jsonl
+         23423         0.0 S    31T   0:00.00   0:00.00 
+         23423        70.5 R    97R   1:23.00   0:06.77 
+         23423         3.3 S    97R   0:00.32   0:03.78 
+
+1788405713
+USER       PID   TT   %CPU STAT PRI     STIME     UTIME COMMAND
+engineer 23423   ??    5.7 S    31T   0:01.03   0:06.31 target/release/lunalux-pattern bars --size 1920x1080 --rate 60 --iface en5 --dest 239.10.10.9:5009 --ttl 1 --duration 150 --sdp-out fixtures/validation/2026-09-02-p-06-pacing-under-load/tx-150s/tx.sdp --interval 1 --json --log fixtures/validation/2026-09-02-p-06-pacing-under-load/tx-150s/tx-log.jsonl
+         23423         0.0 S    31T   0:00.00   0:00.00 
+         23423        70.3 R    97R   1:23.66   0:06.82 
+         23423         3.1 S    97R   0:00.33   0:03.81 
+
+1788405714
+USER       PID   TT   %CPU STAT PRI     STIME     UTIME COMMAND
+engineer 23423   ??    5.6 S    31T   0:01.04   0:06.36 target/release/lunalux-pattern bars --size 1920x1080 --rate 60 --iface en5 --dest 239.10.10.9:5009 --ttl 1 --duration 150 --sdp-out fixtures/validation/2026-09-02-p-06-pacing-under-load/tx-150s/tx.sdp --interval 1 --json --log fixtures/validation/2026-09-02-p-06-pacing-under-load/tx-150s/tx-log.jsonl
+         23423         0.0 S    31T   0:00.00   0:00.00 
+         23423        70.0 S    97R   1:24.32   0:06.87 
+         23423         3.0 S    97R   0:00.33   0:03.84 
+
+1788405716
+USER       PID   TT   %CPU STAT PRI     STIME     UTIME COMMAND
+engineer 23423   ??    5.6 S    31T   0:01.05   0:06.41 target/release/lunalux-pattern bars --size 1920x1080 --rate 60 --iface en5 --dest 239.10.10.9:5009 --ttl 1 --duration 150 --sdp-out fixtures/validation/2026-09-02-p-06-pacing-under-load/tx-150s/tx.sdp --interval 1 --json --log fixtures/validation/2026-09-02-p-06-pacing-under-load/tx-150s/tx-log.jsonl
+         23423         0.0 S    31T   0:00.00   0:00.00 
+         23423        70.2 S    97R   1:24.97   0:06.93 
+         23423         3.1 S    97R   0:00.33   0:03.87 
+
+1788405717
+USER       PID   TT   %CPU STAT PRI     STIME     UTIME COMMAND
+engineer 23423   ??    5.5 S    31T   0:01.05   0:06.46 target/release/lunalux-pattern bars --size 1920x1080 --rate 60 --iface en5 --dest 239.10.10.9:5009 --ttl 1 --duration 150 --sdp-out fixtures/validation/2026-09-02-p-06-pacing-under-load/tx-150s/tx.sdp --interval 1 --json --log fixtures/validation/2026-09-02-p-06-pacing-under-load/tx-150s/tx-log.jsonl
+         23423         0.0 S    31T   0:00.00   0:00.00 
+         23423        69.9 R    97R   1:25.62   0:06.98 
+         23423         2.9 S    97R   0:00.33   0:03.90 
+
+1788405718
+USER       PID   TT   %CPU STAT PRI     STIME     UTIME COMMAND
+engineer 23423   ??    5.7 S    31T   0:01.06   0:06.51 target/release/lunalux-pattern bars --size 1920x1080 --rate 60 --iface en5 --dest 239.10.10.9:5009 --ttl 1 --duration 150 --sdp-out fixtures/validation/2026-09-02-p-06-pacing-under-load/tx-150s/tx.sdp --interval 1 --json --log fixtures/validation/2026-09-02-p-06-pacing-under-load/tx-150s/tx-log.jsonl
+         23423         0.0 S    31T   0:00.00   0:00.00 
+         23423        70.0 R    97R   1:26.29   0:07.03 
+         23423         2.8 S    97R   0:00.34   0:03.92 
+
+1788405719
+USER       PID   TT   %CPU STAT PRI     STIME     UTIME COMMAND
+engineer 23423   ??    5.7 S    31T   0:01.07   0:06.56 target/release/lunalux-pattern bars --size 1920x1080 --rate 60 --iface en5 --dest 239.10.10.9:5009 --ttl 1 --duration 150 --sdp-out fixtures/validation/2026-09-02-p-06-pacing-under-load/tx-150s/tx.sdp --interval 1 --json --log fixtures/validation/2026-09-02-p-06-pacing-under-load/tx-150s/tx-log.jsonl
+         23423         0.0 S    31T   0:00.00   0:00.00 
+         23423        70.2 S    97R   1:26.95   0:07.09 
+         23423         3.0 S    97R   0:00.34   0:03.96 
+
+1788405720
+USER       PID   TT   %CPU STAT PRI     STIME     UTIME COMMAND
+engineer 23423   ??    5.7 S    31T   0:01.08   0:06.61 target/release/lunalux-pattern bars --size 1920x1080 --rate 60 --iface en5 --dest 239.10.10.9:5009 --ttl 1 --duration 150 --sdp-out fixtures/validation/2026-09-02-p-06-pacing-under-load/tx-150s/tx.sdp --interval 1 --json --log fixtures/validation/2026-09-02-p-06-pacing-under-load/tx-150s/tx-log.jsonl
+         23423         0.0 S    31T   0:00.00   0:00.00 
+         23423        69.7 R    97R   1:27.59   0:07.14 
+         23423         2.9 S    97R   0:00.34   0:03.98 
+
+1788405721
+USER       PID   TT   %CPU STAT PRI     STIME     UTIME COMMAND
+engineer 23423   ??    5.6 S    31T   0:01.09   0:06.66 target/release/lunalux-pattern bars --size 1920x1080 --rate 60 --iface en5 --dest 239.10.10.9:5009 --ttl 1 --duration 150 --sdp-out fixtures/validation/2026-09-02-p-06-pacing-under-load/tx-150s/tx.sdp --interval 1 --json --log fixtures/validation/2026-09-02-p-06-pacing-under-load/tx-150s/tx-log.jsonl
+         23423         0.0 S    31T   0:00.00   0:00.00 
+         23423        69.9 S    97R   1:28.25   0:07.20 
+         23423         2.9 S    97R   0:00.34   0:04.01 
+
+1788405722
+USER       PID   TT   %CPU STAT PRI     STIME     UTIME COMMAND
+engineer 23423   ??    5.7 S    31T   0:01.09   0:06.71 target/release/lunalux-pattern bars --size 1920x1080 --rate 60 --iface en5 --dest 239.10.10.9:5009 --ttl 1 --duration 150 --sdp-out fixtures/validation/2026-09-02-p-06-pacing-under-load/tx-150s/tx.sdp --interval 1 --json --log fixtures/validation/2026-09-02-p-06-pacing-under-load/tx-150s/tx-log.jsonl
+         23423         0.0 S    31T   0:00.00   0:00.00 
+         23423        70.1 R    97R   1:28.91   0:07.25 
+         23423         3.0 S    97R   0:00.35   0:04.05 
+
+1788405723
+USER       PID   TT   %CPU STAT PRI     STIME     UTIME COMMAND
+engineer 23423   ??    5.7 S    31T   0:01.10   0:06.76 target/release/lunalux-pattern bars --size 1920x1080 --rate 60 --iface en5 --dest 239.10.10.9:5009 --ttl 1 --duration 150 --sdp-out fixtures/validation/2026-09-02-p-06-pacing-under-load/tx-150s/tx.sdp --interval 1 --json --log fixtures/validation/2026-09-02-p-06-pacing-under-load/tx-150s/tx-log.jsonl
+         23423         0.0 S    31T   0:00.00   0:00.00 
+         23423        70.1 R    97R   1:29.56   0:07.30 
+         23423         2.9 S    97R   0:00.35   0:04.07 
+
+1788405724
+USER       PID   TT   %CPU STAT PRI     STIME     UTIME COMMAND
+engineer 23423   ??    5.7 S    31T   0:01.11   0:06.80 target/release/lunalux-pattern bars --size 1920x1080 --rate 60 --iface en5 --dest 239.10.10.9:5009 --ttl 1 --duration 150 --sdp-out fixtures/validation/2026-09-02-p-06-pacing-under-load/tx-150s/tx.sdp --interval 1 --json --log fixtures/validation/2026-09-02-p-06-pacing-under-load/tx-150s/tx-log.jsonl
+         23423         0.0 S    31T   0:00.00   0:00.00 
+         23423        69.9 S    97R   1:30.22   0:07.36 
+         23423         2.8 S    97R   0:00.35   0:04.10 
+
+1788405725
+USER       PID   TT   %CPU STAT PRI     STIME     UTIME COMMAND
+engineer 23423   ??    5.7 S    31T   0:01.12   0:06.85 target/release/lunalux-pattern bars --size 1920x1080 --rate 60 --iface en5 --dest 239.10.10.9:5009 --ttl 1 --duration 150 --sdp-out fixtures/validation/2026-09-02-p-06-pacing-under-load/tx-150s/tx.sdp --interval 1 --json --log fixtures/validation/2026-09-02-p-06-pacing-under-load/tx-150s/tx-log.jsonl
+         23423         0.0 S    31T   0:00.00   0:00.00 
+         23423        70.2 R    97R   1:30.88   0:07.41 
+         23423         2.9 S    97R   0:00.35   0:04.13 
+
+1788405726
+USER       PID   TT   %CPU STAT PRI     STIME     UTIME COMMAND
+engineer 23423   ??    5.7 S    31T   0:01.13   0:06.90 target/release/lunalux-pattern bars --size 1920x1080 --rate 60 --iface en5 --dest 239.10.10.9:5009 --ttl 1 --duration 150 --sdp-out fixtures/validation/2026-09-02-p-06-pacing-under-load/tx-150s/tx.sdp --interval 1 --json --log fixtures/validation/2026-09-02-p-06-pacing-under-load/tx-150s/tx-log.jsonl
+         23423         0.0 S    31T   0:00.00   0:00.00 
+         23423        69.7 R    97R   1:31.53   0:07.46 
+         23423         3.0 S    97R   0:00.36   0:04.16 
+
+1788405727
+USER       PID   TT   %CPU STAT PRI     STIME     UTIME COMMAND
+engineer 23423   ??    5.5 S    31T   0:01.13   0:06.95 target/release/lunalux-pattern bars --size 1920x1080 --rate 60 --iface en5 --dest 239.10.10.9:5009 --ttl 1 --duration 150 --sdp-out fixtures/validation/2026-09-02-p-06-pacing-under-load/tx-150s/tx.sdp --interval 1 --json --log fixtures/validation/2026-09-02-p-06-pacing-under-load/tx-150s/tx-log.jsonl
+         23423         0.0 S    31T   0:00.00   0:00.00 
+         23423        69.7 R    97R   1:32.19   0:07.52 
+         23423         2.8 S    97R   0:00.36   0:04.19 
+
+1788405728
+USER       PID   TT   %CPU STAT PRI     STIME     UTIME COMMAND
+engineer 23423   ??    5.5 S    31T   0:01.14   0:07.00 target/release/lunalux-pattern bars --size 1920x1080 --rate 60 --iface en5 --dest 239.10.10.9:5009 --ttl 1 --duration 150 --sdp-out fixtures/validation/2026-09-02-p-06-pacing-under-load/tx-150s/tx.sdp --interval 1 --json --log fixtures/validation/2026-09-02-p-06-pacing-under-load/tx-150s/tx-log.jsonl
+         23423         0.0 S    31T   0:00.00   0:00.00 
+         23423        69.7 R    97R   1:32.84   0:07.57 
+         23423         2.7 S    97R   0:00.36   0:04.22 
+
+1788405729
+USER       PID   TT   %CPU STAT PRI     STIME     UTIME COMMAND
+engineer 23423   ??    5.5 S    31T   0:01.15   0:07.05 target/release/lunalux-pattern bars --size 1920x1080 --rate 60 --iface en5 --dest 239.10.10.9:5009 --ttl 1 --duration 150 --sdp-out fixtures/validation/2026-09-02-p-06-pacing-under-load/tx-150s/tx.sdp --interval 1 --json --log fixtures/validation/2026-09-02-p-06-pacing-under-load/tx-150s/tx-log.jsonl
+         23423         0.0 S    31T   0:00.00   0:00.00 
+         23423        69.9 S    97R   1:33.50   0:07.62 
+         23423         2.8 S    97R   0:00.36   0:04.25 
+
+1788405730
+USER       PID   TT   %CPU STAT PRI     STIME     UTIME COMMAND
+engineer 23423   ??    5.5 S    31T   0:01.16   0:07.10 target/release/lunalux-pattern bars --size 1920x1080 --rate 60 --iface en5 --dest 239.10.10.9:5009 --ttl 1 --duration 150 --sdp-out fixtures/validation/2026-09-02-p-06-pacing-under-load/tx-150s/tx.sdp --interval 1 --json --log fixtures/validation/2026-09-02-p-06-pacing-under-load/tx-150s/tx-log.jsonl
+         23423         0.0 S    31T   0:00.00   0:00.00 
+         23423        70.1 R    97R   1:34.15   0:07.68 
+         23423         3.0 S    97R   0:00.37   0:04.28 
+
+1788405731
+USER       PID   TT   %CPU STAT PRI     STIME     UTIME COMMAND
+engineer 23423   ??    5.5 S    31T   0:01.16   0:07.15 target/release/lunalux-pattern bars --size 1920x1080 --rate 60 --iface en5 --dest 239.10.10.9:5009 --ttl 1 --duration 150 --sdp-out fixtures/validation/2026-09-02-p-06-pacing-under-load/tx-150s/tx.sdp --interval 1 --json --log fixtures/validation/2026-09-02-p-06-pacing-under-load/tx-150s/tx-log.jsonl
+         23423         0.0 S    31T   0:00.00   0:00.00 
+         23423        70.2 R    97R   1:34.81   0:07.73 
+         23423         2.8 S    97R   0:00.37   0:04.30 
+
+1788405732
+USER       PID   TT   %CPU STAT PRI     STIME     UTIME COMMAND
+engineer 23423   ??    5.5 S    31T   0:01.17   0:07.20 target/release/lunalux-pattern bars --size 1920x1080 --rate 60 --iface en5 --dest 239.10.10.9:5009 --ttl 1 --duration 150 --sdp-out fixtures/validation/2026-09-02-p-06-pacing-under-load/tx-150s/tx.sdp --interval 1 --json --log fixtures/validation/2026-09-02-p-06-pacing-under-load/tx-150s/tx-log.jsonl
+         23423         0.0 S    31T   0:00.00   0:00.00 
+         23423        70.2 S    97R   1:35.46   0:07.79 
+         23423         2.8 S    97R   0:00.37   0:04.33 
+
+1788405733
+USER       PID   TT   %CPU STAT PRI     STIME     UTIME COMMAND
+engineer 23423   ??    5.6 S    31T   0:01.18   0:07.25 target/release/lunalux-pattern bars --size 1920x1080 --rate 60 --iface en5 --dest 239.10.10.9:5009 --ttl 1 --duration 150 --sdp-out fixtures/validation/2026-09-02-p-06-pacing-under-load/tx-150s/tx.sdp --interval 1 --json --log fixtures/validation/2026-09-02-p-06-pacing-under-load/tx-150s/tx-log.jsonl
+         23423         0.0 S    31T   0:00.00   0:00.00 
+         23423        69.8 R    97R   1:36.12   0:07.84 
+         23423         2.9 S    97R   0:00.37   0:04.36 
+
+1788405734
+USER       PID   TT   %CPU STAT PRI     STIME     UTIME COMMAND
+engineer 23423   ??    5.5 S    31T   0:01.19   0:07.30 target/release/lunalux-pattern bars --size 1920x1080 --rate 60 --iface en5 --dest 239.10.10.9:5009 --ttl 1 --duration 150 --sdp-out fixtures/validation/2026-09-02-p-06-pacing-under-load/tx-150s/tx.sdp --interval 1 --json --log fixtures/validation/2026-09-02-p-06-pacing-under-load/tx-150s/tx-log.jsonl
+         23423         0.0 S    31T   0:00.00   0:00.00 
+         23423        70.1 R    97R   1:36.77   0:07.89 
+         23423         2.8 S    97R   0:00.38   0:04.39 
+
+1788405735
+USER       PID   TT   %CPU STAT PRI     STIME     UTIME COMMAND
+engineer 23423   ??    5.5 S    31T   0:01.20   0:07.35 target/release/lunalux-pattern bars --size 1920x1080 --rate 60 --iface en5 --dest 239.10.10.9:5009 --ttl 1 --duration 150 --sdp-out fixtures/validation/2026-09-02-p-06-pacing-under-load/tx-150s/tx.sdp --interval 1 --json --log fixtures/validation/2026-09-02-p-06-pacing-under-load/tx-150s/tx-log.jsonl
+         23423         0.0 S    31T   0:00.00   0:00.00 
+         23423        70.1 S    97R   1:37.43   0:07.95 
+         23423         2.9 S    97R   0:00.38   0:04.42 
+
