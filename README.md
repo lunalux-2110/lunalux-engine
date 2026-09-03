@@ -21,7 +21,7 @@ One Cargo workspace, layered bottom-up:
 | `tools/lunalux-bench` | LunaLux Bench: the local web app that runs the hardware bench. |
 | `tools/lunalux-probe` | CLI analyzer: pcap/live → stats, PNG frame dumps. |
 | `tools/lunalux-pattern` | Test pattern / static image sender. |
-| `tools/lunalux-timelab` | Rerunnable measurements of macOS clock, timer and socket-timestamp behaviour. |
+| `tools/lunalux-timelab` | Rerunnable measurements of macOS clock, timer, socket-timestamp and PTP behaviour. |
 | `tools/lunalux-viewer-dev` | Dev viewer: one or more streams in a window, pgroups → RGB on the GPU. |
 
 Plus one directory that belongs to no crate:
