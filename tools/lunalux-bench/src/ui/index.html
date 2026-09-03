@@ -2549,7 +2549,7 @@ function renderPs(data) {
     // naming it. That is what cost the owner 2.1M late packets on
     // shrimpbrat while the slot cards all looked correct, so it reads as
     // red here rather than as one more sentence in a column of them.
-    if (p.orphaned || (p.sender && (p.sender.link === 'no-carrier' || p.sender.link === 'gone'))) {
+    if (p.unwatched || (p.sender && (p.sender.link === 'no-carrier' || p.sender.link === 'gone'))) {
       tr.style.color = 'var(--bad)';
     }
 

@@ -56,8 +56,11 @@ pub struct ProcessInfo {
     /// Who started it: this machine's node, another LunaLux process, or
     /// nobody watching it any more (`launchd`, pid 1 — the orphan case).
     pub started_by: String,
-    /// Whether its parent is `launchd` (pid 1) — the same fact
-    /// [`Self::started_by`] says in a sentence, as something to branch on.
+    /// Whether its parent is `launchd` (pid 1).
+    ///
+    /// True of every `.app` an operator double-clicks, including Bench
+    /// itself — LaunchServices, not a dead parent, is what puts launchd
+    /// there. [`Self::unwatched`] is the fact worth acting on.
     pub orphaned: bool,
     /// The pid this process was told to follow down, from the
     /// `--watch-parent <pid>` flag Bench puts on everything it launches
@@ -71,6 +74,38 @@ pub struct ProcessInfo {
     /// Present only when this process's own command line names a
     /// `--dest` — a sender, as opposed to a viewer or the bench itself.
     pub sender: Option<SenderTarget>,
+}
+
+impl ProcessInfo {
+    /// Whether this is a *tool* — a viewer, a sender, a probe — running
+    /// with nothing watching it.
+    ///
+    /// This, and not [`Self::orphaned`], is what a red row and a startup
+    /// sweep are about. Bench's own `.app` is parented to launchd on every
+    /// machine it has ever run on, because that is what double-clicking an
+    /// app does; a row that flagged it would cry wolf on every launch and
+    /// teach an operator to ignore the one row that matters. A viewer or a
+    /// sender is never launched that way by Bench (it launches them as its
+    /// own children, `launcher.rs`), so launchd as *their* parent means the
+    /// thing that started them is gone.
+    pub fn unwatched(&self) -> bool {
+        self.orphaned && !is_bench(&self.name)
+    }
+}
+
+/// Whether a `ps` name is LunaLux Bench itself rather than one of the
+/// tools it launches.
+///
+/// Prefix rather than equality: the shipped `.app` executable is
+/// `lunalux-bench-app` and the CLI is `lunalux-bench`, and Darwin's
+/// 16-character `ucomm` cap cuts the first to `lunalux-bench-ap` — all
+/// three start with the 13 characters compared here (see
+/// [`a_kernel_truncated_ucomm_still_matches`] for the same reasoning
+/// applied to the prefix list itself).
+///
+/// [`a_kernel_truncated_ucomm_still_matches`]: tests::a_kernel_truncated_ucomm_still_matches
+fn is_bench(name: &str) -> bool {
+    basename(name).starts_with("lunalux-bench")
 }
 
 /// Where a sender process is aimed, and whether that is still a place
@@ -238,7 +273,7 @@ fn parse(text: &str, interfaces: &[Interface]) -> Vec<ProcessInfo> {
             name: basename(&r.ucomm).to_string(),
             runtime: r.etime.clone(),
             cpu_percent: r.pcpu,
-            started_by: describe_parent(r.ppid, &names),
+            started_by: describe_parent(&r.ucomm, r.ppid, &names),
             orphaned: r.ppid == 1,
             watching: arg_value(&r.args, "--watch-parent").and_then(|pid| pid.parse().ok()),
             sender: sender_target(&r.args, interfaces),
@@ -246,9 +281,17 @@ fn parse(text: &str, interfaces: &[Interface]) -> Vec<ProcessInfo> {
         .collect()
 }
 
-fn describe_parent(ppid: u32, names: &HashMap<u32, String>) -> String {
+fn describe_parent(name: &str, ppid: u32, names: &HashMap<u32, String>) -> String {
     if ppid == 1 {
-        return "orphaned — its parent is launchd (pid 1)".to_string();
+        // Bench's own `.app` is *always* here, on every machine, because
+        // LaunchServices is what starts a double-clicked app — calling
+        // that orphaned spends the word on the one process it never
+        // applies to, and R-35 needs it to mean something.
+        return if is_bench(name) {
+            "launchd (pid 1) — this app was opened normally".to_string()
+        } else {
+            "orphaned — its parent is launchd (pid 1)".to_string()
+        };
     }
     match names.get(&ppid) {
         Some(name) => format!("{name} (pid {ppid})"),
@@ -282,6 +325,12 @@ fn describe_parent(ppid: u32, names: &HashMap<u32, String>) -> String {
 /// module never stops anything the operator did not ask it to stop is
 /// unchanged for everything it cannot prove.
 ///
+/// Another *Bench* is never a candidate either, whichever list it would
+/// land in: every Bench `.app` on every machine has launchd as its parent
+/// ([`ProcessInfo::unwatched`]), and a second Bench holding the port is
+/// M4-10's problem, answered by the `.app`'s own probe-and-adopt dialog
+/// rather than by one Bench signalling another at startup.
+///
 /// `alive` answers "is this pid still running" (`signal(pid, 0)`, which
 /// [`is_running`] does); `me` is this process's own pid, so a Bench never
 /// counts its *own* children — which are not orphans anyway — as leftovers
@@ -294,7 +343,7 @@ pub fn leftovers<'a>(
     let mut provable = Vec::new();
     let mut unproven = Vec::new();
     for process in processes {
-        if process.pid == me || !process.orphaned {
+        if process.pid == me || !process.unwatched() {
             continue;
         }
         match process.watching {
@@ -633,7 +682,7 @@ fn process_json(p: &ProcessInfo) -> Value {
         "runtime": p.runtime,
         "cpu_percent": p.cpu_percent,
         "started_by": p.started_by,
-        "orphaned": p.orphaned,
+        "unwatched": p.unwatched(),
         "sender": p.sender.as_ref().map(|s| json!({
             "destination": s.destination,
             "interface": s.interface,
@@ -760,7 +809,11 @@ mod tests {
     ///   `LunaLux Viewer.app` double-clicked in the Finder, which is a
     ///   deliberate window and must not be killed.
     /// * 44628 — this Bench's own current viewer, parented to it.
+    /// * 42000 — a Bench `.app` that is not this one. Orphaned onto
+    ///   launchd like every Bench ever launched from the Finder, and not
+    ///   this sweep's business either way (M4-10 owns that conversation).
     const LEFTOVERS: &str = "\
+42000     1 02:00:00   4.0 lunalux-bench-ap lunalux-bench-app
 44000     1 00:20:00   5.0 lunalux-bench-app lunalux-bench-app
 43599     1 14:17:00  78.9 lunalux-viewer-dev lunalux-viewer-dev --sdp /tmp/a.sdp --iface en5 --watch-parent 43000
 43600     1 00:09:00  40.0 lunalux-viewer-dev lunalux-viewer-dev --sdp /tmp/b.sdp --watch-parent 44000
@@ -831,6 +884,32 @@ mod tests {
 
     /// `kill(pid, 0)` against two pids nothing can be wrong about: this
     /// process, and one that cannot exist.
+    /// The row that would have cried wolf on every machine: Bench's own
+    /// `.app` has launchd as its parent because that is what
+    /// double-clicking an app does, not because anything died.
+    #[test]
+    fn a_bench_app_is_never_called_an_orphan_or_swept() {
+        let processes = parse(LEFTOVERS, &[]);
+        let other = processes.iter().find(|p| p.pid == 42000).unwrap();
+        assert!(other.orphaned, "launchd really is its parent");
+        assert!(
+            !other.unwatched(),
+            "a double-clicked Bench must not read as a process nobody is watching"
+        );
+        assert_eq!(
+            other.started_by,
+            "launchd (pid 1) — this app was opened normally"
+        );
+
+        let (stale, unproven) = leftovers(&processes, 44000, &alive_except_the_dead_bench);
+        for group in [&stale, &unproven] {
+            assert!(
+                !group.iter().any(|p| p.pid == 42000),
+                "one Bench must not sweep another: {group:?}"
+            );
+        }
+    }
+
     #[test]
     fn a_pid_that_is_running_is_told_from_one_that_is_not() {
         assert!(is_running(std::process::id()));
