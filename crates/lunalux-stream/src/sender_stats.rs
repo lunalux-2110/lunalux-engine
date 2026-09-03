@@ -314,6 +314,11 @@ struct PacerMirror {
     emit_ns_total: AtomicU64,
     emit_ns_max: AtomicU64,
     send_calls: AtomicU64,
+    sleeps_skipped: AtomicU64,
+    reservation_checks: AtomicU64,
+    reservation_lost: AtomicU64,
+    spin_iterations: AtomicU64,
+    spin_ns: AtomicU64,
 }
 
 impl PacerMirror {
@@ -336,6 +341,15 @@ impl PacerMirror {
         self.emit_ns_total.store(s.emit_ns_total, Ordering::Relaxed);
         self.emit_ns_max.store(s.emit_ns_max, Ordering::Relaxed);
         self.send_calls.store(s.send_calls, Ordering::Relaxed);
+        self.sleeps_skipped
+            .store(s.sleeps_skipped, Ordering::Relaxed);
+        self.reservation_checks
+            .store(s.reservation_checks, Ordering::Relaxed);
+        self.reservation_lost
+            .store(s.reservation_lost, Ordering::Relaxed);
+        self.spin_iterations
+            .store(s.spin_iterations, Ordering::Relaxed);
+        self.spin_ns.store(s.spin_ns, Ordering::Relaxed);
     }
 
     fn load(&self) -> TxPacerSnapshot {
@@ -351,6 +365,11 @@ impl PacerMirror {
             emit_ns_total: self.emit_ns_total.load(Ordering::Relaxed),
             emit_ns_max: self.emit_ns_max.load(Ordering::Relaxed),
             send_calls: self.send_calls.load(Ordering::Relaxed),
+            sleeps_skipped: self.sleeps_skipped.load(Ordering::Relaxed),
+            reservation_checks: self.reservation_checks.load(Ordering::Relaxed),
+            reservation_lost: self.reservation_lost.load(Ordering::Relaxed),
+            spin_iterations: self.spin_iterations.load(Ordering::Relaxed),
+            spin_ns: self.spin_ns.load(Ordering::Relaxed),
         }
     }
 }

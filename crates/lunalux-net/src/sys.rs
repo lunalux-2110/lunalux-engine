@@ -1367,8 +1367,15 @@ pub fn reserve_realtime(period_ns: u64, computation_ns: u64) -> Option<ThreadRes
 }
 
 /// Read back the reservation actually in force on the calling thread.
+///
+/// Called once at startup by [`reserve_realtime`], and again periodically
+/// by the TX loop — because ADR 0009 clause 2's demotion is something the
+/// kernel does *later*, to a thread that stopped yielding, and a
+/// reservation read only at startup can never see it. `get_default` going
+/// true is exactly that event: the thread is no longer in the real-time
+/// band and is being told the default policy instead.
 #[cfg(target_os = "macos")]
-fn read_thread_reservation() -> Option<ThreadReservation> {
+pub(crate) fn read_thread_reservation() -> Option<ThreadReservation> {
     let mut policy = libc::thread_time_constraint_policy {
         period: 0,
         computation: 0,
@@ -1463,6 +1470,12 @@ pub(crate) fn thread_cpu_time() -> Option<(u64, u64)> {
 /// not a reason to report half an answer here.
 #[cfg(not(target_os = "macos"))]
 pub(crate) fn thread_cpu_time() -> Option<(u64, u64)> {
+    None
+}
+
+/// See the Darwin implementation. Nowhere else has a reservation to lose.
+#[cfg(not(target_os = "macos"))]
+pub(crate) fn read_thread_reservation() -> Option<ThreadReservation> {
     None
 }
 

@@ -157,6 +157,10 @@ const MAX_PACKETS_PER_BURST: usize = 8192;
 const EMIT_BUDGET_NUMERATOR: u64 = 1;
 const EMIT_BUDGET_DENOMINATOR: u64 = 2;
 
+/// Nanoseconds in a second, for the once-a-second cadence the TX thread
+/// re-reads its scheduling policy on.
+const NS_PER_SEC: u64 = 1_000_000_000;
+
 /// The kernel's admission bounds on `computation` (research/02): outside
 /// them the reservation is simply refused, so a derived budget is clamped
 /// into range rather than silently costing the thread its elevation.
@@ -772,9 +776,61 @@ pub struct TxPacerSnapshot {
     /// `burst_period_ns`: a burst approaching its period is the same
     /// warning `missed_boundaries` gives, one step earlier.
     pub emit_ns_max: u64,
+    /// Waits that could not block, because the boundary was already
+    /// inside the spin margin when the wait began.
+    ///
+    /// ADR 0009 clause 2's demotion trigger, counted. `missed_boundaries`
+    /// only fires once a burst has overrun a *whole* period; this fires as
+    /// soon as one has eaten everything but the margin, which is already
+    /// the state the scheduler punishes. A sender with this climbing and
+    /// `missed_boundaries` still at zero is a sender whose next
+    /// disturbance is the one that shows.
+    pub sleeps_skipped: u64,
+    /// Times the TX thread re-read its own scheduling policy.
+    ///
+    /// About once a second, never per burst — one Mach RPC.
+    pub reservation_checks: u64,
+    /// How many of those checks found the real-time reservation gone.
+    ///
+    /// A reservation is granted once, at thread start, and ADR 0009
+    /// records that the kernel takes it away again from a thread that
+    /// stops yielding. Nothing read it back after startup before P-06,
+    /// which is why "is the reservation still being granted under load?"
+    /// had no answer. Non-zero here means the pacer spent that part of the
+    /// run as an ordinary timeshare thread, and every lateness figure
+    /// beside it should be read in that light.
+    pub reservation_lost: u64,
+    /// Turns the spin loop made, summed over the run.
+    pub spin_iterations: u64,
+    /// Nanoseconds spent spinning, summed over the run.
+    ///
+    /// With [`spin_iterations`](Self::spin_iterations) this is a clock-rate
+    /// probe the pacer gets for free — see
+    /// [`TxPacerSnapshot::spin_turns_per_us`]. It is *not* a cost figure:
+    /// the spin is bought deliberately, and research/02 priced it.
+    pub spin_ns: u64,
 }
 
 impl TxPacerSnapshot {
+    /// Turns of the pacer's spin loop per microsecond of spinning, or
+    /// `None` before it has spun.
+    ///
+    /// The spin loop body is fixed work — one counter read, one compare,
+    /// one `YIELD` — so how many turns fit in a microsecond falls when the
+    /// core running them slows down, and is untouched by how busy the rest
+    /// of the machine is. That makes it the unprivileged answer to a
+    /// question `powermetrics` would otherwise own: on a fanless machine,
+    /// did the core get *slower* (thermal), or did the thread stop being
+    /// *run* (scheduling)? The two look identical in every lateness
+    /// counter and opposite in this one.
+    ///
+    /// Compare a window against the same machine's own idle figure, never
+    /// against another machine's: it is a relative probe, and its absolute
+    /// value means nothing across chips.
+    pub fn spin_turns_per_us(&self) -> Option<f64> {
+        (self.spin_ns > 0).then(|| self.spin_iterations as f64 * 1_000.0 / self.spin_ns as f64)
+    }
+
     /// Mean absolute boundary error, nanoseconds; `None` before the first
     /// boundary.
     pub fn mean_boundary_error_ns(&self) -> Option<f64> {
@@ -824,6 +880,11 @@ struct PacerCounters {
     emit_ns_total: AtomicU64,
     emit_ns_max: AtomicU64,
     send_calls: AtomicU64,
+    sleeps_skipped: AtomicU64,
+    reservation_checks: AtomicU64,
+    reservation_lost: AtomicU64,
+    spin_iterations: AtomicU64,
+    spin_ns: AtomicU64,
     /// Published once, by the TX thread, from the pacer it built.
     burst_period_ns: AtomicU64,
     spin_margin_ns: AtomicU64,
@@ -843,6 +904,11 @@ impl PacerCounters {
             emit_ns_total: self.emit_ns_total.load(Ordering::Relaxed),
             emit_ns_max: self.emit_ns_max.load(Ordering::Relaxed),
             send_calls: self.send_calls.load(Ordering::Relaxed),
+            sleeps_skipped: self.sleeps_skipped.load(Ordering::Relaxed),
+            reservation_checks: self.reservation_checks.load(Ordering::Relaxed),
+            reservation_lost: self.reservation_lost.load(Ordering::Relaxed),
+            spin_iterations: self.spin_iterations.load(Ordering::Relaxed),
+            spin_ns: self.spin_ns.load(Ordering::Relaxed),
         }
     }
 }
@@ -1152,6 +1218,14 @@ fn tx_loop(
     // of the thread — the hot path never allocates (conventions.md).
     let mut batch = BurstBatch::new();
 
+    // How many boundaries lie between two scheduling-policy checks. One
+    // Mach RPC a second is nothing against a thread making thousands of
+    // syscalls in the same second, and a reservation the kernel revokes
+    // mid-run is invisible at any coarser cadence — including the
+    // startup-only read that was all this thread did before P-06.
+    let bursts_per_check = (NS_PER_SEC / pacer.period_ns().max(1)).max(1);
+    let mut bursts_since_check = 0u64;
+
     while !stop.load(Ordering::Acquire) {
         let wake = pacer.wait();
 
@@ -1160,6 +1234,22 @@ fn tx_loop(
             counters
                 .missed_boundaries
                 .fetch_add(wake.missed_boundaries, Ordering::Relaxed);
+        }
+        if wake.sleep_skipped {
+            counters.sleeps_skipped.fetch_add(1, Ordering::Relaxed);
+        }
+        counters
+            .spin_iterations
+            .fetch_add(wake.spin_iterations, Ordering::Relaxed);
+        counters.spin_ns.fetch_add(wake.spin_ns, Ordering::Relaxed);
+
+        bursts_since_check += 1;
+        if bursts_since_check >= bursts_per_check {
+            bursts_since_check = 0;
+            counters.reservation_checks.fetch_add(1, Ordering::Relaxed);
+            if sys::read_thread_reservation().is_none() {
+                counters.reservation_lost.fetch_add(1, Ordering::Relaxed);
+            }
         }
         let error_ns = wake.error_ns().unsigned_abs();
         counters

@@ -396,5 +396,10 @@ fn write_pacer(line: &mut Line, p: &TxPacerSnapshot) {
         .u64("send_calls", p.send_calls)
         .u64("emit_ns_total", p.emit_ns_total)
         .u64("emit_ns_max", p.emit_ns_max)
+        .u64("sleeps_skipped", p.sleeps_skipped)
+        .u64("reservation_checks", p.reservation_checks)
+        .u64("reservation_lost", p.reservation_lost)
+        .u64("spin_iterations", p.spin_iterations)
+        .u64("spin_ns", p.spin_ns)
         .end_object();
 }

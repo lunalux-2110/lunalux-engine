@@ -73,6 +73,32 @@ pub(crate) struct Wakeup {
     /// period is a burst that never blocked — also the warning that
     /// ADR 0009's demotion trigger is in reach.
     pub(crate) missed_boundaries: u64,
+    /// The wait could not block: by the time it began, the boundary was
+    /// already inside the spin margin, so `mach_wait_until` returned at
+    /// once and the whole wait was spin.
+    ///
+    /// This is [`missed_boundaries`](Self::missed_boundaries)'s quieter
+    /// sibling and the more precise reading of ADR 0009 clause 2. A
+    /// boundary can be *hit* — no boundary missed, no packet late — by a
+    /// thread that nonetheless never yielded within the period, because
+    /// the caller's burst ate everything except the margin. That thread
+    /// is in the demotion-eligible state while every counter beside this
+    /// one still says the sender is healthy, which is exactly why P-06
+    /// could see the consequence and not the cause.
+    pub(crate) sleep_skipped: bool,
+    /// Turns of the spin loop this wait made.
+    ///
+    /// Paired with [`spin_ns`](Self::spin_ns) this is a *free* clock-rate
+    /// probe: the loop body is a fixed amount of work, so turns per
+    /// microsecond tracks the core's frequency without the pacer doing
+    /// one instruction of synthetic work for it. On a fanless machine
+    /// under investigation for thermal throttling, that is the difference
+    /// between "the core got slower" and "the thread stopped being run",
+    /// and the two demand opposite fixes.
+    pub(crate) spin_iterations: u64,
+    /// Nanoseconds spent in the spin loop — from the sleep returning to
+    /// the boundary being reached.
+    pub(crate) spin_ns: u64,
 }
 
 impl Wakeup {
@@ -162,32 +188,52 @@ impl BurstPacer {
         }
 
         let target = self.deadline;
-        sys::wait_until_raw(target.saturating_sub(self.spin_margin_units));
-        let actual = spin_until(target);
+        let sleep_until = target.saturating_sub(self.spin_margin_units);
+        // Judged against the reading taken on entry rather than a fresh
+        // one, which makes it an undercount and never an overcount: the
+        // catch-up arithmetic above cannot move the deadline *later*, so a
+        // wait this says blocked might have been overtaken in the
+        // intervening nanoseconds, but a wait it says did not block
+        // certainly did not.
+        let sleep_skipped = sleep_until <= now;
+        sys::wait_until_raw(sleep_until);
+        let woke = sys::raw_now();
+        let (actual, spin_iterations) = spin_until(target);
         self.deadline = target + self.period_units;
 
         Wakeup {
             target,
             actual,
             missed_boundaries,
+            sleep_skipped,
+            spin_iterations,
+            spin_ns: sys::raw_units_to_ns(actual.saturating_sub(woke)),
         }
     }
 }
 
 /// Busy-wait until the counter reaches `deadline`, returning the reading
-/// that got there.
+/// that got there and how many turns it took to get there.
 ///
 /// `spin_loop` is the architecture's "I am spinning" hint (a `YIELD` on
 /// AArch64): it lets the core back off without giving the thread up, which
 /// is the entire point — a scheduler round trip here would cost more than
 /// the margin being spun.
+///
+/// The turn count is a local increment on a register, which is why this
+/// loop can afford to be a clock-rate probe as well as a wait: the counter
+/// read at the top of it is fixed work, so turns per microsecond of
+/// spinning falls as the core's frequency falls and is untouched by
+/// anything else the machine is doing. See [`Wakeup::spin_iterations`].
 #[inline]
-fn spin_until(deadline: u64) -> u64 {
+fn spin_until(deadline: u64) -> (u64, u64) {
+    let mut turns = 0u64;
     loop {
         let now = sys::raw_now();
         if now >= deadline {
-            return now;
+            return (now, turns);
         }
+        turns += 1;
         std::hint::spin_loop();
     }
 }
@@ -337,6 +383,57 @@ mod tests {
         );
     }
 
+    /// The pure-spin corner is also the corner where the thread never
+    /// blocks, which is ADR 0009 clause 2's demotion trigger. It is legal
+    /// and it is measured; what it must not be is silent.
+    #[test]
+    fn a_wait_with_no_time_left_reports_that_it_could_not_sleep() {
+        const PERIOD_NS: u64 = 100_000;
+        // Margin past the period: `target - margin` is always behind the
+        // clock, so `mach_wait_until` can never block.
+        let mut pacer = BurstPacer::new(PERIOD_NS, PERIOD_NS * 2);
+        for _ in 0..5 {
+            assert!(
+                pacer.wait().sleep_skipped,
+                "a wait with the whole period inside the spin margin \
+                 reported that it slept"
+            );
+        }
+    }
+
+    /// The other side of the same signal, and the one that matters for a
+    /// healthy sender: an ordinary configuration blocks every period. The
+    /// period is long and the margin small so that a preempted test thread
+    /// cannot manufacture the failure.
+    #[test]
+    fn an_ordinary_wait_blocks() {
+        let mut pacer = BurstPacer::new(5_000_000, 50_000);
+        for _ in 0..3 {
+            let wake = pacer.wait();
+            assert!(
+                !wake.sleep_skipped,
+                "a 5 ms period with a 50 us margin reported it could not sleep"
+            );
+            assert_eq!(wake.missed_boundaries, 0);
+        }
+    }
+
+    /// The clock-rate probe has to actually count something, or the
+    /// throttle-versus-preemption question it exists to answer reads as a
+    /// division by zero.
+    #[test]
+    fn the_spin_reports_the_turns_it_made() {
+        let mut pacer = BurstPacer::new(2_000_000, 200_000);
+        // The first wait's spin can be cut short by the sleep overshooting
+        // the whole margin on a loaded machine; a few waits cannot all be.
+        let (turns, ns) = (0..5).fold((0u64, 0u64), |(t, n), _| {
+            let wake = pacer.wait();
+            (t + wake.spin_iterations, n + wake.spin_ns)
+        });
+        assert!(turns > 0, "the spin loop counted no turns at all");
+        assert!(ns > 0, "the spin loop took no measurable time");
+    }
+
     #[test]
     fn the_period_in_force_is_reported_not_echoed() {
         let pacer = BurstPacer::new(1_000_000, 50_000);
@@ -352,11 +449,17 @@ mod tests {
             target: sys::raw_units_from_ns(1_000_000),
             actual: sys::raw_units_from_ns(999_000),
             missed_boundaries: 0,
+            sleep_skipped: false,
+            spin_iterations: 0,
+            spin_ns: 0,
         };
         let late = Wakeup {
             target: sys::raw_units_from_ns(999_000),
             actual: sys::raw_units_from_ns(1_000_000),
             missed_boundaries: 0,
+            sleep_skipped: false,
+            spin_iterations: 0,
+            spin_ns: 0,
         };
         assert!(early.error_ns() < 0, "{}", early.error_ns());
         assert!(late.error_ns() > 0, "{}", late.error_ns());
