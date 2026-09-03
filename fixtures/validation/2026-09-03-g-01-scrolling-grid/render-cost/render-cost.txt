@@ -1,0 +1,14 @@
+   Compiling lunalux-pattern v0.0.1 (/Users/engineer/Desktop/Project 2110/lunalux-engine/tools/lunalux-pattern)
+    Finished `release` profile [optimized] target(s) in 3.65s
+     Running unittests src/main.rs (target/release/deps/lunalux_pattern-0e4b743b5694bcab)
+
+running 1 test
+                  bars:   108.8 us/frame  (0.7% of a 1080p60 slot)
+          bars+overlay:   575.6 us/frame  (3.5% of a 1080p60 slot)
+            grid still:   107.9 us/frame  (0.6% of a 1080p60 slot)
+         grid scroll 2:   105.9 us/frame  (0.6% of a 1080p60 slot)
+ grid scroll 2+overlay:   544.7 us/frame  (3.3% of a 1080p60 slot)
+test patterns::tests::render_cost_of_a_scrolling_grid_is_the_order_of_a_static_one ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 36 filtered out; finished in 0.44s
+
