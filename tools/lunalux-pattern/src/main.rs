@@ -83,6 +83,40 @@ enum Command {
         #[command(flatten)]
         send: SendOpts,
     },
+    /// A grid of white lines over a dark field, scrolling down the frame.
+    ///
+    /// The pattern to reach for when the question is *timing*: a still
+    /// picture hides a repeated or dropped frame, and a moving one puts
+    /// every one of them on the screen.
+    Grid {
+        /// Pixels between grid lines. Every fourth line is drawn twice as
+        /// thick, giving the eye a coarse reference to read the movement
+        /// against.
+        #[arg(long, default_value_t = 64, value_parser = parse_pitch)]
+        pitch: u32,
+        /// Rows to scroll per frame. Negative scrolls up; 0 holds the
+        /// grid still, which is a legal thing to ask for.
+        #[arg(long, default_value_t = 2, allow_negative_numbers = true)]
+        scroll: i32,
+        #[command(flatten)]
+        send: SendOpts,
+    },
+}
+
+/// `--pitch`, refused below [`patterns::GRID_MIN_PITCH`] rather than
+/// silently clamped: someone who typed `--pitch 1` meant something, and a
+/// solid white field is not it.
+fn parse_pitch(s: &str) -> Result<u32, String> {
+    let pitch: u32 = s
+        .parse()
+        .map_err(|_| format!("'{s}' is not a whole number of pixels"))?;
+    if pitch < patterns::GRID_MIN_PITCH {
+        return Err(format!(
+            "a pitch of {pitch} is below the {} that still reads as a grid",
+            patterns::GRID_MIN_PITCH
+        ));
+    }
+    Ok(pitch)
 }
 
 #[derive(Args)]
@@ -252,6 +286,14 @@ fn run(command: Command, config_path: Option<&Path>) -> Result<ExitCode, String>
                 }
             }
             (Pattern::image(pgroups), image_width, image_height, send)
+        }
+        Command::Grid {
+            pitch,
+            scroll,
+            send,
+        } => {
+            let (width, height) = require_size(&send)?;
+            (Pattern::grid(width, pitch, scroll), width, height, send)
         }
     };
     timing.mark("pattern");

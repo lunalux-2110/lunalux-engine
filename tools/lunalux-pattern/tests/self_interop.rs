@@ -381,6 +381,31 @@ fn gradient_with_counter_over_loopback_is_clean() {
     run("gradient", 3.0);
 }
 
+/// The scrolling grid on the wire (G-01). Worth its own case rather than
+/// leaving the pattern to the unit tests: the grid is the first generator
+/// whose frames differ from one another by construction, so every frame
+/// this sends is fresh content through the packetizer, and a scroll that
+/// composed a frame wrongly would show up here as a damaged one rather
+/// than as a picture nobody looked at.
+#[test]
+#[ignore = "asserts zero packets_lost over several seconds of real, paced \
+            loopback traffic; a scheduler hiccup on a loaded or \
+            virtualized host can cost a kernel-level drop the receive code \
+            never sees, the same risk rx_throughput.rs's own \"gentle rate\" \
+            tests are written to avoid asserting"]
+fn scrolling_grid_over_loopback_is_clean() {
+    run("grid", 3.0);
+}
+
+/// G-01's acceptance run: 30 seconds of the scrolling grid, checked for
+/// damage and loss the same way the static patterns are. Inside the
+/// project's 45 s bench cap; not run by default.
+#[test]
+#[ignore = "30s scrolling-grid acceptance run; invoke explicitly"]
+fn scrolling_grid_over_loopback_is_clean_for_30_seconds() {
+    run("grid", 30.0);
+}
+
 /// The brief's acceptance run: 45 seconds, the project's bench-run cap
 /// (`../lunalux-meta` policy — never run longer without the owner's
 /// explicit go-ahead). Not run by default; invoke explicitly with

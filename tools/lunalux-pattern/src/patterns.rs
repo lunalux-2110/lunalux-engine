@@ -27,6 +27,19 @@
 //! one definition and a cached frame cannot disagree with a freshly
 //! rendered one. `render_frame_uncached` is kept as the reference the
 //! tests hold the cache against.
+//!
+//! # Movement is an offset, not a re-render (G-01)
+//!
+//! [`Pattern::Grid`] scrolls, and it obeys the paragraph above rather
+//! than making an exception to it. A vertical scroll is a shift of whole
+//! rows, so the base buffer holds a whole number of the grid's *vertical
+//! periods* — enough rows that the pattern repeats exactly at the end of
+//! it — and each frame is a `height`-row window into that buffer starting
+//! at [`scroll_offset`]. Composing a frame is one `copy_from_slice`, or
+//! two when the window wraps round the buffer's end; the grid itself is
+//! packed once, at [`FrameCache::new`], exactly like every static pattern
+//! here. `FrameCache`'s one-frame assumption is the only thing this
+//! changed — the sender's acquire/fill/submit loop did not move.
 
 use std::ops::Range;
 use std::time::Duration;
@@ -50,6 +63,32 @@ pub enum Pattern {
     /// A decoded static image: full `width/2 * height` pgroups, since
     /// content varies by both row and column.
     Image { pgroups: Vec<PixelGroup> },
+    /// A grid of white lines over a dark field, scrolling vertically.
+    ///
+    /// Two row templates are enough for it: a row that falls on a
+    /// horizontal line is solid across its whole width, and every other
+    /// row is the dark field with the vertical lines standing in it.
+    /// Which one a row gets is [`on_grid_line`]'s answer for that row,
+    /// and that answer repeats every `period` rows — the fact the
+    /// scrolling cache is built on.
+    Grid {
+        /// A row lying on a horizontal line: solid, full width.
+        line_row: Vec<PixelGroup>,
+        /// A row between horizontal lines: dark, with the vertical lines.
+        field_row: Vec<PixelGroup>,
+        /// Pixels between one line and the next.
+        pitch: u32,
+        /// Minor line width in pixels; a major line is twice this.
+        thickness: u32,
+        /// Rows the grid moves down per frame. Negative scrolls up; zero
+        /// holds it still, which is a legal thing to ask for and the
+        /// cheapest case of all.
+        scroll: i32,
+        /// Rows after which the grid repeats itself exactly:
+        /// `pitch * GRID_MAJOR_EVERY`, since the major lines are what
+        /// makes one line different from the next.
+        period: u32,
+    },
 }
 
 impl Pattern {
@@ -109,6 +148,134 @@ impl Pattern {
     pub fn image(pgroups: Vec<PixelGroup>) -> Self {
         Pattern::Image { pgroups }
     }
+
+    /// A grid of white lines over legal black, `pitch` pixels apart,
+    /// moving `scroll` rows down the frame each frame.
+    ///
+    /// Movement is the point of it: a still pattern hides a repeated or
+    /// dropped frame and a moving one shows every one. Every
+    /// [`GRID_MAJOR_EVERY`]-th line is drawn twice as thick so there is a
+    /// coarse reference to read that movement against — a stalled frame
+    /// reads as a major line that failed to advance, which is legible at
+    /// a glance in a way an unbroken field of identical lines is not.
+    ///
+    /// `pitch` is clamped up to [`GRID_MIN_PITCH`]: below that a major
+    /// line meets its neighbour and the "grid" is a solid field.
+    pub fn grid(width: u32, pitch: u32, scroll: i32) -> Self {
+        let per_row = (width / 2) as usize;
+        let pitch = pitch.max(GRID_MIN_PITCH);
+        let thickness = grid_thickness(pitch);
+        let line = PixelGroup {
+            cb: st2110_core::convert::CHROMA_ZERO,
+            y0: st2110_core::convert::LUMA_WHITE,
+            cr: st2110_core::convert::CHROMA_ZERO,
+            y1: st2110_core::convert::LUMA_WHITE,
+        };
+        let field = PixelGroup {
+            cb: st2110_core::convert::CHROMA_ZERO,
+            y0: st2110_core::convert::LUMA_BLACK,
+            cr: st2110_core::convert::CHROMA_ZERO,
+            y1: st2110_core::convert::LUMA_BLACK,
+        };
+        // Neutral chroma everywhere, lines included: in 4:2:2 the two
+        // pixels of a pgroup share one Cb/Cr pair, so a coloured line
+        // landing on an odd column would tint its neighbour. A
+        // monochrome grid has no such edge case to get wrong.
+        let mut field_row = vec![field; per_row];
+        for (index, group) in field_row.iter_mut().enumerate() {
+            let x0 = (index * 2) as u32;
+            if on_grid_line(x0, pitch, thickness) {
+                group.y0 = st2110_core::convert::LUMA_WHITE;
+            }
+            if on_grid_line(x0 + 1, pitch, thickness) {
+                group.y1 = st2110_core::convert::LUMA_WHITE;
+            }
+        }
+        Pattern::Grid {
+            line_row: vec![line; per_row],
+            field_row,
+            pitch,
+            thickness,
+            scroll,
+            period: pitch * GRID_MAJOR_EVERY,
+        }
+    }
+}
+
+/// Every fourth line is a major one, drawn twice as thick — and the reason
+/// the grid's vertical period is four pitches rather than one.
+const GRID_MAJOR_EVERY: u32 = 4;
+
+/// The narrowest spacing that still reads as a grid: below it a major line
+/// and its neighbour touch. `--pitch` is validated against it on the way
+/// in, and [`Pattern::grid`] clamps to it so no caller can construct a
+/// pattern that is a solid white field.
+pub const GRID_MIN_PITCH: u32 = 4;
+
+/// Minor line width at this spacing: one pixel up to a 32-pixel pitch,
+/// then proportional, so the grid survives a viewer scaling 1080p down
+/// into a window rather than dissolving into aliasing.
+fn grid_thickness(pitch: u32) -> u32 {
+    (pitch / 32).max(1)
+}
+
+/// Whether `coord` — a pixel column, or a row of the *unscrolled* grid —
+/// falls on a line.
+///
+/// Periodic in `pitch * GRID_MAJOR_EVERY` by construction, which is what
+/// lets [`FrameCache`] wrap a window round the end of its base buffer
+/// without putting a seam in the picture.
+fn on_grid_line(coord: u32, pitch: u32, thickness: u32) -> bool {
+    let width = if (coord / pitch).is_multiple_of(GRID_MAJOR_EVERY) {
+        thickness * 2
+    } else {
+        thickness
+    };
+    coord % pitch < width
+}
+
+/// Rows the pregenerated base buffer holds: one frame for a pattern that
+/// does not move, and for the scrolling grid the smallest whole number of
+/// grid periods that covers a frame.
+///
+/// The "whole number of periods" is what makes the scroll seamless. A
+/// frame is a `height`-row window of the base that wraps round its end
+/// (see [`FrameCache::compose`]), and that wrap only lands where the
+/// grid's own repeat lands if the buffer is an exact multiple of the
+/// period. At least one period long as well, so a frame shorter than the
+/// period still has a buffer to wrap inside.
+fn base_rows(pattern: &Pattern, height: u32) -> u32 {
+    match pattern {
+        Pattern::Grid { period, .. } => height.next_multiple_of(*period).max(*period),
+        _ => height,
+    }
+}
+
+/// Which row of the base buffer this frame's window starts at, and 0 for
+/// every pattern that does not move.
+///
+/// The window walks *backwards* up the buffer as `tick` grows, because
+/// `--scroll` is stated the way a viewer sees it — a positive scroll moves
+/// the picture down the screen, so the content shown at the top of frame N
+/// is what sat `scroll` rows above it in frame N-1.
+///
+/// This is the entire per-frame cost of movement (P-01) — the pixels it
+/// selects were packed once, at [`FrameCache::new`].
+fn scroll_offset(pattern: &Pattern, tick: u64, height: u32) -> u32 {
+    let Pattern::Grid { scroll, .. } = pattern else {
+        return 0;
+    };
+    if *scroll == 0 {
+        return 0;
+    }
+    let rows = i64::from(base_rows(pattern, height));
+    // `tick` is reduced before the multiply rather than after, so no run
+    // is long enough to overflow it: `(tick % rows) * scroll` is congruent
+    // to `tick * scroll` modulo `rows`, which is all that is being asked
+    // for. `rem_euclid` is what turns either sign into an index inside the
+    // buffer instead of a negative one.
+    let shift = (tick % rows as u64) as i64 * -i64::from(*scroll);
+    shift.rem_euclid(rows) as u32
 }
 
 fn ramp_luma(pixel_x: usize, width: u32) -> u16 {
@@ -140,9 +307,13 @@ pub struct FrameContext<'a> {
 /// frame of a run: nothing here allocates after [`FrameCache::new`].
 pub struct FrameCache {
     /// The pattern with no per-frame content on it, packed to wire bytes.
-    /// Every frame starts life as a copy of this, which is what makes the
-    /// per-frame work proportional to what actually moves.
+    /// Every frame starts life as a copy of a window of this, which is
+    /// what makes the per-frame work proportional to what actually moves.
     base: Vec<u8>,
+    /// Rows `base` holds — one frame's worth for a pattern that stays
+    /// still, and a whole number of grid periods (at least a frame) for
+    /// one that scrolls. See [`base_rows`].
+    base_rows: u32,
     /// One row of pgroups, the working area for the spans being redrawn.
     groups: Vec<PixelGroup>,
     per_row: usize,
@@ -152,25 +323,58 @@ pub struct FrameCache {
 }
 
 impl FrameCache {
-    /// Pack `pattern` at `width`x`height` once.
+    /// Pack `pattern` at `width`x`height` once — or, for a pattern that
+    /// scrolls, pack one full period of it once ([`base_rows`]).
     pub fn new(pattern: &Pattern, width: u32, height: u32) -> Self {
         let per_row = (width / 2) as usize;
         let row_bytes = per_row * pgroup::PGROUP_BYTES;
+        let base_rows = base_rows(pattern, height);
         let mut cache = Self {
-            base: vec![0u8; row_bytes * height as usize],
+            base: vec![0u8; row_bytes * base_rows as usize],
+            base_rows,
             groups: vec![PixelGroup::default(); per_row],
             per_row,
             row_bytes,
             width,
             height,
         };
-        for row in 0..height {
+        for row in 0..base_rows {
             copy_template(pattern, &mut cache.groups, row, per_row, 0..per_row);
             let at = row as usize * row_bytes;
             pgroup::pack(&cache.groups, &mut cache.base[at..at + row_bytes])
                 .expect("codes are in legal 10-bit range");
         }
         cache
+    }
+
+    /// Lay this frame's window of the base buffer into `frame`: the
+    /// `height` rows starting at `offset`, wrapping round the end of the
+    /// buffer if it runs off it.
+    ///
+    /// One `copy_from_slice` when the window doesn't wrap, two when it
+    /// does — a frame's worth of bytes either way, which is why a
+    /// scrolling pattern costs the same order as a still one.
+    fn compose(&self, frame: &mut [u8], offset: u32) {
+        let at = offset as usize * self.row_bytes;
+        let to_the_end = self.base.len() - at;
+        if to_the_end >= frame.len() {
+            frame.copy_from_slice(&self.base[at..at + frame.len()]);
+        } else {
+            let wrapped = frame.len() - to_the_end;
+            let (head, tail) = frame.split_at_mut(to_the_end);
+            head.copy_from_slice(&self.base[at..]);
+            tail.copy_from_slice(&self.base[..wrapped]);
+        }
+    }
+
+    /// Which row of the base buffer frame row `row` was composed from —
+    /// the row a redrawn span has to be restored to, so what shows under
+    /// a static overlay is the scrolled grid and not the unscrolled one.
+    fn source_row(&self, row: u32, offset: u32) -> u32 {
+        if self.base_rows == 0 {
+            return row;
+        }
+        (row + offset) % self.base_rows
     }
 }
 
@@ -188,13 +392,23 @@ pub fn render_frame(
     ctx: &FrameContext,
     cache: &mut FrameCache,
 ) {
-    frame.copy_from_slice(&cache.base);
+    // Where this frame sits in a scrolling pattern; 0, and so a plain
+    // whole-buffer copy, for every pattern that stays still.
+    let offset = scroll_offset(pattern, ctx.tick, cache.height);
+    cache.compose(frame, offset);
 
     for row in 0..cache.height {
         let Some(span) = dirty_span(pattern, ctx, row, cache) else {
             continue;
         };
-        copy_template(pattern, &mut cache.groups, row, cache.per_row, span.clone());
+        let source = cache.source_row(row, offset);
+        copy_template(
+            pattern,
+            &mut cache.groups,
+            source,
+            cache.per_row,
+            span.clone(),
+        );
         draw_dynamic(
             pattern,
             &mut cache.groups,
@@ -247,12 +461,17 @@ fn dirty_span(
     span
 }
 
-/// Restore `span` of `groups` to the pattern's own content for `row`,
-/// wiping whatever the previous frame drew there.
+/// Restore `span` of `groups` to the pattern's own content for
+/// `source_row`, wiping whatever the previous frame drew there.
+///
+/// `source_row` is a row of the *pattern*, which for a scrolling one is
+/// not the row of the frame it ends up on — see
+/// [`FrameCache::source_row`]. It is only for patterns whose content
+/// varies down the frame; the single-template ones ignore it.
 fn copy_template(
     pattern: &Pattern,
     groups: &mut [PixelGroup],
-    row: u32,
+    source_row: u32,
     per_row: usize,
     span: Range<usize>,
 ) {
@@ -263,8 +482,22 @@ fn copy_template(
             groups[span.clone()].copy_from_slice(&template[span]);
         }
         Pattern::Image { pgroups } => {
-            let start = row as usize * per_row;
+            let start = source_row as usize * per_row;
             groups[span.clone()].copy_from_slice(&pgroups[start + span.start..start + span.end]);
+        }
+        Pattern::Grid {
+            line_row,
+            field_row,
+            pitch,
+            thickness,
+            ..
+        } => {
+            let template = if on_grid_line(source_row, *pitch, *thickness) {
+                line_row
+            } else {
+                field_row
+            };
+            groups[span.clone()].copy_from_slice(&template[span]);
         }
     }
 }
@@ -305,9 +538,14 @@ pub fn render_frame_uncached(
     let row_bytes = per_row * pgroup::PGROUP_BYTES;
     groups.clear();
     groups.resize(per_row, PixelGroup::default());
+    let offset = scroll_offset(pattern, ctx.tick, height);
 
     for row in 0..height {
-        copy_template(pattern, groups, row, per_row, 0..per_row);
+        // `row + offset` unwrapped, deliberately: `on_grid_line` is
+        // periodic, so the grid needs no modulo here, and *not* copying
+        // the cache's wrap arithmetic is what makes this an independent
+        // answer rather than the same answer twice.
+        copy_template(pattern, groups, row + offset, per_row, 0..per_row);
         draw_dynamic(pattern, groups, row, width, height, ctx);
         let at = row as usize * row_bytes;
         pgroup::pack(groups, &mut frame[at..at + row_bytes])
@@ -515,6 +753,9 @@ mod tests {
             ("solid", Pattern::solid(512, 512, 512, 640)),
             ("gradient", Pattern::gradient(640)),
             ("image", Pattern::image(image_pgroups(640, 360))),
+            ("grid", Pattern::grid(640, 64, 2)),
+            ("grid-still", Pattern::grid(640, 64, 0)),
+            ("grid-upwards", Pattern::grid(640, 64, -3)),
         ];
         for (name, pattern) in &patterns {
             let mut cache = FrameCache::new(pattern, 640, 360);
@@ -679,5 +920,221 @@ mod tests {
         let overlay = test_overlay();
         let pattern = Pattern::solid(512, 512, 512, 32);
         let _ = render_with(&pattern, 32, 16, 0, false, Some(&overlay));
+    }
+
+    // ------------------------------------------------------------ the grid
+
+    const GRID_W: u32 = 640;
+    const GRID_H: u32 = 360;
+    const GRID_PITCH: u32 = 64;
+
+    fn row_of(frame: &[u8], row: u32, width: u32) -> Vec<PixelGroup> {
+        let per_row = (width / 2) as usize;
+        let row_bytes = per_row * pgroup::PGROUP_BYTES;
+        let mut groups = vec![PixelGroup::default(); per_row];
+        let at = row as usize * row_bytes;
+        pgroup::unpack(&frame[at..at + row_bytes], &mut groups).unwrap();
+        groups
+    }
+
+    /// The thing the whole cache redesign exists to get right: frame N+1
+    /// is frame N moved up by exactly `--scroll` rows, with the rows that
+    /// scrolled off the top replaced by ones that are *also* correct grid
+    /// — no seam, no duplicated line, no dropped one.
+    #[test]
+    fn the_grid_scrolls_by_exactly_the_rows_asked_for() {
+        for scroll in [1i32, 2, 7, -2] {
+            let pattern = Pattern::grid(GRID_W, GRID_PITCH, scroll);
+            let mut cache = FrameCache::new(&pattern, GRID_W, GRID_H);
+            let mut previous = frame_buffer(GRID_W, GRID_H);
+            render_frame(
+                &pattern,
+                &mut previous,
+                &context(0, false, None),
+                &mut cache,
+            );
+            let mut frame = frame_buffer(GRID_W, GRID_H);
+            render_frame(&pattern, &mut frame, &context(1, false, None), &mut cache);
+
+            let row_bytes = previous.len() / GRID_H as usize;
+            let shift = scroll.unsigned_abs() as usize;
+            let kept = GRID_H as usize - shift;
+            // A downward scroll moves the picture down the screen, so the
+            // rows frame 1 keeps are frame 0's, found `shift` rows higher
+            // up; a negative scroll is the same statement mirrored.
+            let (from, to) = if scroll > 0 {
+                (&previous[..kept * row_bytes], &frame[shift * row_bytes..])
+            } else {
+                (&previous[shift * row_bytes..], &frame[..kept * row_bytes])
+            };
+            assert_eq!(from, to, "--scroll {scroll} did not move by {shift} rows");
+        }
+    }
+
+    /// The seam the base buffer's "whole number of periods" sizing exists
+    /// to prevent: at 360 rows with a 64-pixel pitch the buffer is 512
+    /// rows, so the window runs off its end from tick 77 onwards, and the
+    /// wrap has to be invisible. Held against the uncached renderer,
+    /// which does no wrapping at all.
+    #[test]
+    fn the_window_wrapping_the_end_of_the_buffer_leaves_no_seam() {
+        let pattern = Pattern::grid(GRID_W, GRID_PITCH, 2);
+        let mut cache = FrameCache::new(&pattern, GRID_W, GRID_H);
+        let mut frame = frame_buffer(GRID_W, GRID_H);
+        // 256 ticks at 2 rows each is a full trip round the 512-row
+        // buffer, wrap included.
+        for tick in (0..258u64).step_by(3) {
+            let ctx = context(tick, false, None);
+            render_frame(&pattern, &mut frame, &ctx, &mut cache);
+            assert_eq!(
+                frame,
+                render_uncached(&pattern, GRID_W, GRID_H, tick, false, None),
+                "tick {tick}"
+            );
+        }
+    }
+
+    /// A full period later the picture is the one we started with — the
+    /// grid repeats where it says it does, which is what makes the wrap
+    /// above legitimate rather than merely unnoticed.
+    #[test]
+    fn the_grid_comes_back_to_itself_after_one_period() {
+        let pattern = Pattern::grid(GRID_W, GRID_PITCH, 2);
+        let mut cache = FrameCache::new(&pattern, GRID_W, GRID_H);
+        let mut first = frame_buffer(GRID_W, GRID_H);
+        render_frame(&pattern, &mut first, &context(0, false, None), &mut cache);
+        let period = GRID_PITCH * super::GRID_MAJOR_EVERY;
+        let mut later = frame_buffer(GRID_W, GRID_H);
+        render_frame(
+            &pattern,
+            &mut later,
+            &context(u64::from(period / 2), false, None),
+            &mut cache,
+        );
+        assert_eq!(first, later, "a period of scrolling should close the loop");
+    }
+
+    /// `--scroll 0` is a legal request for a still grid, and must not be
+    /// answered with a slowly creeping one.
+    #[test]
+    fn a_grid_that_does_not_scroll_holds_still() {
+        let pattern = Pattern::grid(GRID_W, GRID_PITCH, 0);
+        let mut cache = FrameCache::new(&pattern, GRID_W, GRID_H);
+        let mut first = frame_buffer(GRID_W, GRID_H);
+        render_frame(&pattern, &mut first, &context(0, false, None), &mut cache);
+        for tick in [1u64, 99, 100_000] {
+            let mut frame = frame_buffer(GRID_W, GRID_H);
+            render_frame(
+                &pattern,
+                &mut frame,
+                &context(tick, false, None),
+                &mut cache,
+            );
+            assert_eq!(first, frame, "tick {tick} moved a still grid");
+        }
+    }
+
+    /// Lines where the pitch says, and every fourth one twice as thick.
+    #[test]
+    fn the_lines_land_where_the_pitch_says() {
+        let pattern = Pattern::grid(GRID_W, GRID_PITCH, 0);
+        let frame = render(&pattern, GRID_W, GRID_H, 0, false);
+        let white = st2110_core::convert::LUMA_WHITE;
+        let black = st2110_core::convert::LUMA_BLACK;
+        let thickness = super::grid_thickness(GRID_PITCH);
+
+        // Row 0 is a major horizontal line: solid across the frame.
+        for group in row_of(&frame, 0, GRID_W) {
+            assert_eq!((group.y0, group.y1), (white, white), "row 0 is a line");
+        }
+        // ...and it is twice as thick as the minor line at `pitch`.
+        for row in [2 * thickness - 1, GRID_PITCH + thickness - 1] {
+            assert_eq!(row_of(&frame, row, GRID_W)[9].y0, white, "row {row}");
+        }
+        for row in [2 * thickness, GRID_PITCH + thickness] {
+            assert_eq!(row_of(&frame, row, GRID_W)[9].y0, black, "row {row}");
+        }
+
+        // A row between horizontal lines is dark field with the vertical
+        // lines standing in it, on the same spacing.
+        let field = row_of(&frame, GRID_PITCH / 2, GRID_W);
+        assert_eq!(field[0].y0, white, "the major vertical line at x=0");
+        assert_eq!(field[9].y0, black, "the field between vertical lines");
+        let at_pitch = (GRID_PITCH / 2) as usize;
+        assert_eq!(field[at_pitch].y0, white, "the vertical line at the pitch");
+    }
+
+    /// A pitch smaller than the frame's own scale must not panic or
+    /// produce a buffer the renderer then indexes off the end of.
+    #[test]
+    fn a_frame_shorter_than_the_grids_period_still_renders() {
+        let pattern = Pattern::grid(64, 64, 3);
+        let mut cache = FrameCache::new(&pattern, 64, 16);
+        let mut frame = frame_buffer(64, 16);
+        for tick in 0..8u64 {
+            render_frame(
+                &pattern,
+                &mut frame,
+                &context(tick, false, None),
+                &mut cache,
+            );
+        }
+    }
+
+    /// G-01's cost claim, measured rather than asserted from the shape of
+    /// the code: composing a scrolling frame is copies, so it should land
+    /// in the same order of magnitude as a static pattern's single copy.
+    ///
+    /// Ignored because it is a measurement — a loaded machine makes it a
+    /// flaky test and nothing else. Run it deliberately, and in release:
+    ///
+    /// ```text
+    /// cargo test -p lunalux-pattern --release render_cost -- --ignored --nocapture
+    /// ```
+    #[test]
+    #[ignore = "a per-frame cost measurement, not a correctness test; run it                 explicitly and in --release"]
+    fn render_cost_of_a_scrolling_grid_is_the_order_of_a_static_one() {
+        use std::time::Instant;
+        const W: u32 = 1920;
+        const H: u32 = 1080;
+        const FRAMES: u64 = 300;
+
+        let overlay = test_overlay();
+        let cases: [(&str, Pattern, bool); 5] = [
+            ("bars", Pattern::bars(100, W), false),
+            ("bars+overlay", Pattern::bars(100, W), true),
+            ("grid still", Pattern::grid(W, 64, 0), false),
+            ("grid scroll 2", Pattern::grid(W, 64, 2), false),
+            ("grid scroll 2+overlay", Pattern::grid(W, 64, 2), true),
+        ];
+        // One frame slot at 1080p60, the budget the brief says generation
+        // must not miss.
+        let slot_us = 1_000_000.0 / 60.0;
+        for (name, pattern, with_overlay) in &cases {
+            let mut cache = FrameCache::new(pattern, W, H);
+            let mut frame = frame_buffer(W, H);
+            let overlay = with_overlay.then_some(&overlay);
+            // Warm the buffers so the first frame's page faults are not
+            // counted as the pattern's cost.
+            render_frame(pattern, &mut frame, &context(0, false, overlay), &mut cache);
+            let start = Instant::now();
+            for tick in 0..FRAMES {
+                render_frame(
+                    pattern,
+                    &mut frame,
+                    &context(tick, false, overlay),
+                    &mut cache,
+                );
+            }
+            let per_frame = start.elapsed().as_secs_f64() * 1e6 / FRAMES as f64;
+            println!(
+                "{name:>22}: {per_frame:7.1} us/frame  ({:.1}% of a 1080p60 slot)",
+                per_frame / slot_us * 100.0
+            );
+            assert!(
+                per_frame < slot_us,
+                "{name} costs {per_frame:.1} us, more than a 1080p60 frame slot"
+            );
+        }
     }
 }
