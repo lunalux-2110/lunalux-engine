@@ -70,23 +70,37 @@ called a clock, which is exactly what `clockClass 248` is for.
 - **No Delay_Req, no Delay_Resp, no Pdelay anything.** Nothing on this
   segment is behaving as a follower. The peer-delay group `224.0.0.107`
   was joined for a full 45 s run and received zero frames.
-- **The second converter (10.0.0.3) is silent.** It answers ping in
-  0.5 ms and is otherwise healthy, but emits no PTP at all — not
-  Announce, not Delay_Req. So **BMCA has never had to run here**: there
-  is exactly one candidate and no election. Whether that box has PTP
-  disabled or is a follower that never asks for a delay measurement
-  cannot be told from the wire; its own UI can say, and someone should
-  look. *(Open, cheap to close.)*
+- **The second converter (10.0.0.3) is silent — and it is a follower.**
+  It answers ping in 0.5 ms and is otherwise healthy, but emits no PTP at
+  all. **The owner confirms it is configured follower-only** (2026-09-03),
+  which settles what the wire could not and turns the silence into a
+  finding: *this follower never runs the delay mechanism.* Not one
+  Delay_Req in 45 s, where a follower doing end-to-end delay measurement
+  would send them every few seconds. So it is **syntonizing** — taking
+  frequency from Sync — and not correcting phase at all, or it defers the
+  delay mechanism far longer than this window. Either way, a second
+  Blackmagic box on this network is not measuring its path delay, which
+  is worth knowing before assuming ours must. *(Window caveat: 45 s. A
+  longer capture would distinguish "never" from "rarely", and is one of
+  the runs pending the owner's approval.)*
+- **BMCA has never had to run here.** One candidate, one follower, no
+  election — so nothing on this bench has ever exercised the part of a
+  PTP client that decides *which* clock to follow.
 - **`correctionField` is zero on all 529 messages.** Nothing in the path
   is a transparent clock.
 - **`stepsRemoved` is 0 in every Announce**, and no second clock identity
   appears. Nothing in the path is a boundary clock either.
 
 **So the M4300 is passing PTP as ordinary multicast** — not BC, not TC,
-not adding residence time. That is an observation about *this
-configuration*, not about the switch's capability: whether it can be a
-boundary clock and what it would cost to turn on has not been checked
-against Netgear's documentation. *(Open.)*
+not adding residence time. **The owner confirms the switch cannot be a
+boundary clock** (2026-09-03), so this is not a configuration we are
+leaving on the table: it is the only behaviour available here. The
+consequence is permanent for this bench — **the switch's queuing delay
+stays inside every offset measurement**, uncorrected and unadvertised,
+because there is no residence-time correction and no BC to re-time the
+stream. Any phase figure measured here therefore carries a switch
+crossing that a real facility with a boundary-clock-capable spine would
+have removed.
 
 ### The finding that limits everything else
 
@@ -212,7 +226,9 @@ Bounded by three things measured above, in order of severity:
 
 1. **This master's synthetic timestamps** — its own ±50 µs emission
    jitter is unrecoverable by any follower. Against *this* box, tens of
-   microseconds is the floor no matter what we build.
+   microseconds is the floor no matter what we build. The M4300 cannot be
+   a boundary clock, so its queuing delay sits inside that figure too and
+   cannot be removed here.
 2. **Software receive stamps** — PDV p99 356 µs (socket) or 83 µs (BPF)
    per Sync; a servo averaging over seconds pulls the *frequency* well
    below 1 ppm but leaves offset at the tens-of-µs level.
@@ -272,7 +288,9 @@ Sized so the architect can cut briefs from it. Nothing here is a decision.
   discipline, but it is the first thing that turns "rate" into "offset"
   and it is small. It also, finally, makes something on this network act
   as a follower — which will tell us whether the converter answers at
-  all.
+  all. Worth doing precisely *because* the other Blackmagic follower on
+  this network never asks: nothing has ever sent this master a Delay_Req,
+  so whether it responds is genuinely unknown.
 - **M7-03 — `SoftwarePtp` as a `TimeBase` backend.** The virtual clock
   described above: BMCA (trivial with one master, correct with two),
   servo, `ClockQuality` reporting `Locked`/`Holdover`/`FreeRunning` with
