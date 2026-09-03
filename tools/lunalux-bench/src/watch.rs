@@ -204,6 +204,34 @@ impl SessionState {
 /// interval; the caller is an operator's button press, not a hot path.
 const STOP_TIMEOUT: Duration = Duration::from_secs(3);
 
+/// The one viewer process a session owns, and whether the session has
+/// already been reaped.
+///
+/// R-35 is why this is on the handle rather than a local in [`run`]. The
+/// old shape kept the child in the watch thread's own stack frame, so the
+/// *only* thing that could kill it was that thread coming round to
+/// noticing a flag — and everything else (a re-patch, a slot cleared, a
+/// settings save that deleted the slot) could do no more than ask and
+/// hope. A viewer that outlived the ask kept its multicast memberships
+/// and went on pulling all three streams off the NIC invisibly: the owner
+/// found one at 79% CPU on shrimpbrat, and 2,165,532 late packets on the
+/// send side that stopped dead the instant it was killed.
+///
+/// So the handle holds the child, and any thread can end it. The `reaped`
+/// flag closes the other half of the race — a stop that lands while the
+/// viewer is still being *spawned*, where there is not yet a process to
+/// kill. The spawner offers its newborn to [`WatchHandle::hold`], which
+/// hands it straight back when the session is already over, and the
+/// spawner kills what it just started rather than walking away from it.
+#[derive(Default)]
+struct OwnedProcess {
+    process: Option<Box<dyn LaunchedProcess>>,
+    /// Set by [`WatchHandle::reap`], and never cleared: a session that has
+    /// been reaped stays reaped, so nothing spawned afterwards can be
+    /// installed into it.
+    reaped: bool,
+}
+
 /// A watch in flight: shared state plus the flag the UI can set.
 pub struct WatchHandle {
     state: Mutex<SessionState>,
@@ -211,6 +239,8 @@ pub struct WatchHandle {
     /// the set (add one, drop one) without re-asking the operator.
     sources: Vec<WatchSource>,
     stop: AtomicBool,
+    /// The viewer showing this session's channels — see [`OwnedProcess`].
+    process: Mutex<OwnedProcess>,
 }
 
 impl WatchHandle {
@@ -245,14 +275,76 @@ impl WatchHandle {
     /// Ask the session to stop and wait until it has, so the window is
     /// gone before a replacement one opens on the same groups.
     ///
+    /// The kill itself happens here, on the caller's thread, before this
+    /// returns — [`WatchHandle::reap`] — so "the old viewer has left the
+    /// group" is a fact by the time a replacement is started rather than
+    /// a request the watch thread may still be getting round to. The
+    /// wait that follows is for the *bookkeeping*: the thread noticing,
+    /// writing its last message and marking the session finished, plus
+    /// the one case where there is no process to reap yet because the
+    /// viewer is still being spawned (the spawner kills it on arrival and
+    /// marks the session stopped, which is what this waits to see).
+    ///
     /// Best effort with a deadline: a watch thread wedged on an
     /// unresponsive device must not wedge the button that stops it.
     pub fn stop_and_wait(&self) {
-        self.stop();
+        self.reap();
         let deadline = Instant::now() + STOP_TIMEOUT;
         while !self.is_finished() && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(20));
         }
+    }
+
+    /// Kills this session's viewer now, from whichever thread asks, and
+    /// bars any later spawn from installing one.
+    ///
+    /// Idempotent, and safe to call before the viewer exists or after it
+    /// has gone: the point is that when this returns, this session has no
+    /// process on this machine and cannot acquire one.
+    pub fn reap(&self) {
+        // Set first, so the watch thread reads the process disappearing
+        // underneath it as the stop it is, rather than as a window that
+        // closed on its own.
+        self.stop();
+        let mut process = {
+            let mut owned = self.process.lock().unwrap();
+            owned.reaped = true;
+            owned.process.take()
+        };
+        // Killing outside the lock: `kill` waits for the child, and a
+        // spawner arriving meanwhile must be able to read `reaped` and
+        // deal with its own newborn rather than block behind this.
+        if let Some(process) = process.as_mut() {
+            process.kill();
+        }
+    }
+
+    /// Hands this session's viewer to the handle, so anything that needs
+    /// it dead can kill it without waiting for the watch thread.
+    ///
+    /// Hands it straight back — `Some` — when the session has already been
+    /// reaped, which means the caller has just started a window belonging
+    /// to a session that is already over and must kill it itself.
+    #[must_use]
+    fn hold(&self, process: Box<dyn LaunchedProcess>) -> Option<Box<dyn LaunchedProcess>> {
+        let mut owned = self.process.lock().unwrap();
+        if owned.reaped {
+            return Some(process);
+        }
+        owned.process = Some(process);
+        None
+    }
+
+    /// Non-blocking: what this session's viewer is doing. A session whose
+    /// process has been reaped out from under it reads as exited, which is
+    /// what it is.
+    fn poll_process(&self) -> ProcessState {
+        self.process
+            .lock()
+            .unwrap()
+            .process
+            .as_mut()
+            .map_or(ProcessState::Exited { code: None }, |p| p.poll())
     }
 
     pub fn is_finished(&self) -> bool {
@@ -321,6 +413,7 @@ pub fn spawn(
         state: Mutex::new(SessionState::starting(&labels)),
         sources: sources.clone(),
         stop: AtomicBool::new(false),
+        process: Mutex::new(OwnedProcess::default()),
     });
     let thread_handle = Arc::clone(&handle);
     std::thread::Builder::new()
@@ -419,7 +512,7 @@ fn run(
     // window closed on its own.
     let _receiving = receiving.begin();
     let progress_handle = Arc::clone(handle);
-    let mut process = match spawn_viewer(procs, &args, move |line| {
+    let process = match spawn_viewer(procs, &args, move |line| {
         progress_handle.update(|s| s.message = line);
     }) {
         Ok(p) => p,
@@ -431,6 +524,15 @@ fn run(
             )
         }
     };
+    // The handle owns it from here, so a re-patch on another thread can
+    // reap it without waiting for the loop below (R-35). A stop that
+    // landed while the spawn was in flight gets the process handed back,
+    // and it goes now: a window belonging to a session that is already
+    // over is exactly the orphan this exists to stop.
+    if let Some(mut late) = handle.hold(process) {
+        late.kill();
+        return stopped(handle);
+    }
 
     handle.update(|s| {
         s.phase = WatchPhase::Live;
@@ -442,14 +544,16 @@ fn run(
 
     loop {
         if handle.stopping() {
-            process.kill();
-            handle.update(|s| {
-                s.phase = WatchPhase::Stopped;
-                s.message = "Stopped watching.".to_string();
-            });
-            return;
+            handle.reap();
+            return stopped(handle);
         }
-        if let ProcessState::Exited { code } = process.poll() {
+        if let ProcessState::Exited { code } = handle.poll_process() {
+            // Reaped from another thread between the check above and this
+            // one: a stop, not a window that closed on its own, and it
+            // must not be reported to the operator as a crash.
+            if handle.stopping() {
+                return stopped(handle);
+            }
             let clean = code == Some(0);
             handle.update(|s| {
                 s.phase = if clean {
@@ -478,6 +582,15 @@ fn run(
         }
         std::thread::sleep(Duration::from_millis(400));
     }
+}
+
+/// The one thing every stop path says, so a session ended by a re-patch,
+/// by the Stop button and by a slot being cleared all read the same.
+fn stopped(handle: &Arc<WatchHandle>) {
+    handle.update(|s| {
+        s.phase = WatchPhase::Stopped;
+        s.message = "Stopped watching.".to_string();
+    });
 }
 
 fn fail(handle: &Arc<WatchHandle>, problem: &str, advice: &str) {
@@ -655,6 +768,96 @@ mod tests {
         let _process = spawn_viewer(&launcher, &args, |_| {}).unwrap();
         assert_eq!(spawned.load(Ordering::Relaxed), 1);
         assert_eq!(args.sdp_paths.len(), 3);
+    }
+
+    // --- R-35: the slot owns the process, and reaping is not a request
+
+    /// A process whose death is observable from outside it, for asserting
+    /// that something *was* killed rather than merely dropped.
+    struct TrackedProcess {
+        killed: Arc<AtomicBool>,
+    }
+
+    impl LaunchedProcess for TrackedProcess {
+        fn poll(&mut self) -> ProcessState {
+            if self.killed.load(Ordering::Relaxed) {
+                ProcessState::Exited { code: Some(0) }
+            } else {
+                ProcessState::Running
+            }
+        }
+        fn kill(&mut self) {
+            self.killed.store(true, Ordering::Relaxed);
+        }
+    }
+
+    fn handle_for_test() -> Arc<WatchHandle> {
+        let channels = ["SDI 1".to_string()];
+        Arc::new(WatchHandle {
+            state: Mutex::new(SessionState::starting(&channels)),
+            sources: vec![WatchSource::Channel("SDI 1".to_string())],
+            stop: AtomicBool::new(false),
+            process: Mutex::new(OwnedProcess::default()),
+        })
+    }
+
+    #[test]
+    fn reaping_a_session_kills_the_viewer_it_holds() {
+        // The whole of R-35 in one assertion: whoever needs this window
+        // gone can end it themselves, rather than setting a flag and
+        // trusting the watch thread to come round to it.
+        let handle = handle_for_test();
+        let killed = Arc::new(AtomicBool::new(false));
+        assert!(handle
+            .hold(Box::new(TrackedProcess {
+                killed: Arc::clone(&killed)
+            }))
+            .is_none());
+
+        handle.reap();
+
+        assert!(killed.load(Ordering::Relaxed), "the viewer was not killed");
+        assert_eq!(
+            handle.poll_process(),
+            ProcessState::Exited { code: None },
+            "a reaped session must read as having no process"
+        );
+    }
+
+    #[test]
+    fn a_viewer_that_finishes_starting_after_a_reap_is_handed_back_to_be_killed() {
+        // The race the old shape could not close: a re-patch lands while
+        // the viewer for the *previous* set is still being spawned, so
+        // there is nothing to kill at the moment the stop is asked for.
+        // The spawner must not walk away from what it then starts — that
+        // is precisely how a process ends up joined to a group with
+        // nothing in the UI naming it.
+        let handle = handle_for_test();
+        handle.reap();
+
+        let killed = Arc::new(AtomicBool::new(false));
+        let late = handle.hold(Box::new(TrackedProcess {
+            killed: Arc::clone(&killed),
+        }));
+        let mut late = late.expect("a session that has been reaped must not accept a process");
+        late.kill();
+
+        assert!(killed.load(Ordering::Relaxed));
+        assert_eq!(
+            handle.poll_process(),
+            ProcessState::Exited { code: None },
+            "the late process was installed into a session that was already over"
+        );
+    }
+
+    #[test]
+    fn reaping_is_idempotent_and_safe_before_anything_has_been_spawned() {
+        // Both are ordinary: a slot cleared before its window ever opened,
+        // and a stop that arrives twice because the operator pressed twice.
+        let handle = handle_for_test();
+        handle.reap();
+        handle.reap();
+        assert!(handle.stopping());
     }
 
     #[test]
