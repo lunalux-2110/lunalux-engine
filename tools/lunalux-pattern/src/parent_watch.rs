@@ -11,9 +11,12 @@
 //! on every exit path); the gap was Bench *crashing* — no signal, no
 //! chance to run its own cleanup, nothing left to notice.
 //!
-//! P-07: the exit taken when the watch fires is `libc::_exit`, not
-//! `std::process::exit` — see `hard_exit` below for why that difference
-//! is the whole point of this module working at all.
+//! P-07: everything on that path has to be incapable of failing. The
+//! exit is `libc::_exit`, not `std::process::exit`, and the line it says
+//! first goes through `write(2)` rather than `eprintln!` — which panics
+//! on a failed write, and so was killing this module's own thread one
+//! line before its exit whenever the parent died holding the read end of
+//! this process's stderr. See `say` and `hard_exit` below.
 //!
 //! # Why watch, not a process group
 //!
@@ -132,13 +135,15 @@ fn say(line: &str) {
 /// chain on the *calling* thread first, and on macOS most of that chain
 /// is not ours: it is the static destructors of every framework the
 /// process has loaded. Running them from a background thread while the
-/// main thread is inside a framework or a blocking syscall of its own can
-/// deadlock on a lock that thread holds — and a process wedged in `exit()`
-/// still has all its other threads. That is exactly the ghost R-35 found
-/// and could only mop up after: orphaned, unkillable-looking, and still
-/// sending because the transmit loop never stopped. `_exit` cannot wedge
+/// main thread is inside a framework or a blocking syscall of its own can deadlock on a
+/// lock that thread holds — and a process wedged in `exit()` still has
+/// all its other threads, still transmitting. `_exit` cannot wedge
 /// that way: it runs no handler belonging to anyone, and hands the
 /// teardown to the kernel, which nothing this process holds can block.
+///
+/// This was P-07's stated hypothesis for R-35's ghost, and it was not the
+/// cause — see [`say`], which is. It is kept because the hazard is real
+/// and free to foreclose, not because it was ever observed.
 ///
 /// Nothing here wants what it skips. This binary registers no `atexit`
 /// handler of its own, and L-01's run log is written by its own thread,
