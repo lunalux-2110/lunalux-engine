@@ -50,7 +50,46 @@ fn wait_until_exited(child: &mut Child, timeout: Duration) -> bool {
     }
 }
 
+/// Like [`wait_until_exited`], but keeps the status: *how* a process left
+/// is the whole question here.
+///
+/// The parent-watch path exits `1`. A panic on the way to it leaves `101`
+/// (or a signal), and a process that only died because some *other*
+/// thread of it fell over on the same broken pipe would look like a pass
+/// to a test that asked no more than "is it gone" — which is exactly how
+/// P-07's defect hid behind a green suite.
+fn exit_status_within(child: &mut Child, timeout: Duration) -> Option<std::process::ExitStatus> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if let Ok(Some(status)) = child.try_wait() {
+            return Some(status);
+        }
+        if Instant::now() >= deadline {
+            return None;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+/// The status the parent-watch path leaves: `hard_exit(1)`.
+const FOLLOWED_ITS_PARENT_DOWN: i32 = 1;
+
 fn spawn_pattern(dest: &str, sdp_path: &std::path::Path, watch_parent: u32) -> Child {
+    spawn_pattern_reporting_to(dest, sdp_path, watch_parent, Stdio::null())
+}
+
+/// The same sender, with its stderr pointed wherever the caller says.
+///
+/// Where stderr goes turns out to matter (P-07): a write that *fails* is
+/// a panic, and a panic on the parent-watch thread is a sender that
+/// outlives its parent. `Stdio::null()` can never fail one, which is
+/// exactly why the two tests above passed against a broken parent watch.
+fn spawn_pattern_reporting_to(
+    dest: &str,
+    sdp_path: &std::path::Path,
+    watch_parent: u32,
+    stderr: Stdio,
+) -> Child {
     Command::new(pattern_bin())
         .env("LUNALUX_CONFIG", no_settings_file())
         .args([
@@ -69,9 +108,68 @@ fn spawn_pattern(dest: &str, sdp_path: &std::path::Path, watch_parent: u32) -> C
             &watch_parent.to_string(),
         ])
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
+        .stderr(stderr)
         .spawn()
         .expect("spawn lunalux-pattern")
+}
+
+/// The parent Bench actually is: one that *reads* its child's stderr.
+///
+/// `launcher.rs` gives every process it starts a piped stderr and drains
+/// it on a thread of its own, so a dying Bench does two things at once —
+/// the pid the child is watching goes away, and the read end of that pipe
+/// closes. `cat` here is both: its stdin is the sender's stderr, so one
+/// `kill -9` reproduces the pair exactly.
+///
+/// P-07: this is the case the sender could not survive. The watcher
+/// thread's `eprintln!` panicked on the `EPIPE`, and the panic unwound it
+/// one line before the exit it was on its way to.
+#[test]
+fn a_sender_exits_even_when_its_stderr_died_with_its_parent() {
+    let mut parent = Command::new("cat")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .spawn()
+        .expect("spawn a stand-in parent that reads its child's stderr");
+    let parent_pid = parent.id();
+    let sink = parent.stdin.take().expect("cat's stdin is the pipe");
+
+    let dest = format!("127.0.0.1:{}", free_port());
+    let sdp_path = std::env::temp_dir().join(format!(
+        "lunalux-pattern-dies-with-piped-stderr-{}.sdp",
+        std::process::id()
+    ));
+    let mut child = spawn_pattern_reporting_to(&dest, &sdp_path, parent_pid, Stdio::from(sink));
+    let child_pid = child.id();
+
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(
+        matches!(child.try_wait(), Ok(None)),
+        "the sender (pid {child_pid}) exited on its own before the test even began"
+    );
+
+    let _ = parent.kill(); // takes the parent and the pipe's reader together
+    let _ = parent.wait();
+
+    let status = exit_status_within(&mut child, Duration::from_secs(10));
+
+    let _ = child.kill();
+    let _ = child.wait();
+    let _ = std::fs::remove_file(&sdp_path);
+
+    let Some(status) = status else {
+        panic!(
+            "lunalux-pattern (pid {child_pid}) was still running 10s after its watched parent \
+             (pid {parent_pid}) was killed holding the other end of its stderr"
+        );
+    };
+    assert_eq!(
+        status.code(),
+        Some(FOLLOWED_ITS_PARENT_DOWN),
+        "the sender did leave, but not through the parent watch ({status}) — a panic on the \
+         broken pipe can take this process down by accident, which proves nothing about \
+         --watch-parent"
+    );
 }
 
 #[test]
