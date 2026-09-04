@@ -1,0 +1,39 @@
+machine:
+  model: Mac14,2
+  cpu: Apple M2
+  arch: aarch64
+  cpus: 8 logical (4P + 4E)
+  macOS: 26.6
+  kernel: 25.6.0
+  load_average: 2.05 2.01 1.94
+  power: AC Power
+  low_power_mode: false
+
+PTP traffic
+  window          60.9 s, 732 messages (732 parsed, 0 rejected)
+  domains seen    127   (127 is the SMPTE ST 2059-2 default domain)
+  local clock     pcap capture timestamps (Darwin BPF, wall clock)
+
+Source 7c:2e:0d:ff:fe:1b:a4:74 port 1
+  derived MAC     7c:2e:0d:1b:a4:74
+  addresses       10.0.0.2
+  Sync                      488    8.01/s  advertised 2^-3 s = 0.125 s
+  Announce                  244    4.00/s  advertised 2^-2 s = 0.250 s
+  flags           none set
+  step mode       one-step
+  correctionField 0 non-zero (max 0.0 ns)   <- non-zero means a transparent clock is in the path
+  sequence gaps   0
+  grandmaster     7c:2e:0d:ff:fe:1b:a4:74 (steps removed 0)
+  BMCA data set   priority1 127, clockClass 248 (default — not traceable to any reference), accuracy 0xfe (unknown), variance 0xffff, priority2 128
+  time source     0xa0 (internal oscillator), currentUtcOffset 37
+
+Clock comparison vs 7c:2e:0d:ff:fe:1b:a4:74
+  samples         488 Sync (0 unmatched)
+  arrival spacing min=124.956 ms p50=125.000 ms p90=125.017 ms p99=125.026 ms max=125.039 ms mean=125.000 ms
+  PDV per Sync    min=-39.104 us p50=64.0 ns p90=16.960 us p99=27.968 us max=43.840 us mean=387.8 ns   <- master's gap minus ours; the floor any client must filter
+  frequency       +2.943 ppm over 60.9 s (488 samples, all)
+  residual        min=-25.216 us p50=-1.728 us p90=12.537 us p99=18.489 us max=23.402 us mean=-0.0 ns
+  frequency       +3.031 ppm over 60.0 s (57 samples, 1 s min-filtered)
+  wander          min=-13.046 us p50=-739.6 ns p90=6.118 us p99=7.812 us max=8.040 us mean=0.0 ns
+  sign            positive ppm = the master's second is longer than ours (our clock runs fast)
+  absolute offset -1786912238.898 s -> -1786912238.898 s (master minus us; includes one uncorrected one-way delay)

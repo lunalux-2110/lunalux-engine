@@ -502,6 +502,7 @@
           <label for="demo-pattern">Pattern</label>
           <select id="demo-pattern">
             <option value="bars">Colour bars</option>
+            <option value="grid">Scrolling grid</option>
             <option value="gradient">Gradient</option>
             <option value="solid">Solid colour</option>
             <option value="image">Image file</option>
@@ -521,6 +522,17 @@
         <div class="field hidden" id="demo-image-field">
           <label for="demo-image-path">Image file on this Mac</label>
           <input id="demo-image-path" type="text" placeholder="/path/to/image.png">
+        </div>
+        <div class="field hidden" id="demo-pitch-field">
+          <label for="demo-pitch">Grid spacing (px)</label>
+          <input id="demo-pitch" type="number" min="4" step="1" value="64">
+        </div>
+        <div class="field hidden" id="demo-scroll-field">
+          <label for="demo-scroll">Scroll (rows/frame)</label>
+          <input id="demo-scroll" type="number" step="1" value="2">
+          <span class="hint">How far the grid moves down each frame. Negative scrolls up;
+            0 holds it still. Movement is what makes a repeated or dropped frame visible
+            to the eye — a still pattern hides both.</span>
         </div>
       </div>
       <div class="settings" style="margin-top:14px;" id="demo-geometry-fields">
@@ -2294,13 +2306,16 @@ async function refreshStreams() { renderStreams(await getJSON('/api/streams')); 
 
 // -------------------------------------------------------------- demo mode
 // Which fields matter changes with the chosen pattern: bars wants an
-// amplitude, solid wants a colour, image wants a path and takes its own
-// geometry from the file rather than the width/height boxes.
+// amplitude, solid wants a colour, the grid wants a spacing and a scroll
+// rate, and image wants a path and takes its own geometry from the file
+// rather than the width/height boxes.
 function updateDemoFields() {
   const pattern = $('demo-pattern').value;
   $('demo-level-field').classList.toggle('hidden', pattern !== 'bars');
   $('demo-color-field').classList.toggle('hidden', pattern !== 'solid');
   $('demo-image-field').classList.toggle('hidden', pattern !== 'image');
+  $('demo-pitch-field').classList.toggle('hidden', pattern !== 'grid');
+  $('demo-scroll-field').classList.toggle('hidden', pattern !== 'grid');
   $('demo-geometry-fields').classList.toggle('hidden', pattern === 'image');
 }
 $('demo-pattern').onchange = updateDemoFields;
@@ -2383,6 +2398,13 @@ $('demo-start').onclick = async () => {
       level: Number($('demo-level').value) || 100,
       color: $('demo-color').value.trim(),
       image_path: $('demo-image-path').value.trim(),
+      // A blank pitch means "whatever lunalux-pattern's own default is",
+      // which is why the server drops a zero one.
+      pitch: Number($('demo-pitch').value) || 0,
+      // A scroll of 0 is a real answer — "hold the grid still" — so it
+      // cannot use the same blank-means-default trick as pitch. An empty
+      // box sends null, which the server reads as "you pick".
+      scroll: $('demo-scroll').value.trim() === '' ? null : Number($('demo-scroll').value),
       width: Number($('demo-width').value) || 1920,
       height: Number($('demo-height').value) || 1080,
       rate: Number($('demo-rate').value) || 60,

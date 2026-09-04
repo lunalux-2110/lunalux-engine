@@ -1,0 +1,32 @@
+PTP traffic
+  window          45.0 s, 541 messages (541 parsed, 0 rejected)
+  domains seen    127   (127 is the SMPTE ST 2059-2 default domain)
+  local clock     SCM_TIMESTAMP_MONOTONIC (mach, the lunalux-timebase media domain)
+
+Source 7c:2e:0d:ff:fe:1b:a4:74 port 1
+  derived MAC     7c:2e:0d:1b:a4:74
+  addresses       10.0.0.2
+  Sync                      361    8.02/s  advertised 2^-3 s = 0.125 s
+  Announce                  180    4.00/s  advertised 2^-2 s = 0.250 s
+  flags           none set
+  step mode       one-step
+  correctionField 0 non-zero (max 0.0 ns)   <- non-zero means a transparent clock is in the path
+  sequence gaps   0
+  grandmaster     7c:2e:0d:ff:fe:1b:a4:74 (steps removed 0)
+  BMCA data set   priority1 127, clockClass 248 (default — not traceable to any reference), accuracy 0xfe (unknown), variance 0xffff, priority2 128
+  time source     0xa0 (internal oscillator), currentUtcOffset 37
+
+Clock comparison vs 7c:2e:0d:ff:fe:1b:a4:74
+  samples         361 Sync (0 unmatched)
+  arrival spacing min=124.500 ms p50=125.005 ms p90=125.222 ms p99=125.354 ms max=125.449 ms mean=125.001 ms
+  PDV per Sync    min=-448.833 us p50=-4.666 us p90=198.917 us p99=376.042 us max=500.000 us mean=-1.297 us   <- master's gap minus ours; the floor any client must filter
+  frequency       -5.168 ppm over 45.0 s (361 samples, all)
+  residual        min=-231.520 us p50=3.863 us p90=160.667 us p99=307.098 us max=351.400 us mean=-0.0 ns
+  frequency       -5.485 ppm over 44.0 s (42 samples, 1 s min-filtered)
+  wander          min=-97.790 us p50=-19.020 us p90=112.375 us p99=141.503 us max=141.503 us mean=-0.0 ns
+  sign            positive ppm = the master's second is longer than ours (our clock runs fast)
+  absolute offset -1788400533.765 s -> -1788400533.765 s (master minus us; includes one uncorrected one-way delay)
+
+Receive path
+  rx_time fallbacks 0   <- non-zero means some instants are not kernel stamps
+

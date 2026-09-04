@@ -1,0 +1,39 @@
+machine:
+  model: Mac14,2
+  cpu: Apple M2
+  arch: aarch64
+  cpus: 8 logical (4P + 4E)
+  macOS: 26.6
+  kernel: 25.6.0
+  load_average: 2.05 2.01 1.94
+  power: AC Power
+  low_power_mode: false
+
+PTP traffic
+  window          44.0 s, 529 messages (529 parsed, 0 rejected)
+  domains seen    127   (127 is the SMPTE ST 2059-2 default domain)
+  local clock     pcap capture timestamps (Darwin BPF, wall clock)
+
+Source 7c:2e:0d:ff:fe:1b:a4:74 port 1
+  derived MAC     7c:2e:0d:1b:a4:74
+  addresses       10.0.0.2
+  Sync                      352    8.00/s  advertised 2^-3 s = 0.125 s
+  Announce                  177    4.02/s  advertised 2^-2 s = 0.250 s
+  flags           none set
+  step mode       one-step
+  correctionField 0 non-zero (max 0.0 ns)   <- non-zero means a transparent clock is in the path
+  sequence gaps   0
+  grandmaster     7c:2e:0d:ff:fe:1b:a4:74 (steps removed 0)
+  BMCA data set   priority1 127, clockClass 248 (default — not traceable to any reference), accuracy 0xfe (unknown), variance 0xffff, priority2 128
+  time source     0xa0 (internal oscillator), currentUtcOffset 37
+
+Clock comparison vs 7c:2e:0d:ff:fe:1b:a4:74
+  samples         352 Sync (0 unmatched)
+  arrival spacing min=124.910 ms p50=125.001 ms p90=125.054 ms p99=125.087 ms max=125.104 ms mean=125.001 ms
+  PDV per Sync    min=-103.872 us p50=-1.216 us p90=53.056 us p99=83.008 us max=89.920 us mean=-1.263 us   <- master's gap minus ours; the floor any client must filter
+  frequency       -8.763 ppm over 43.9 s (352 samples, all)
+  residual        min=-61.551 us p50=-1.933 us p90=39.414 us p99=57.435 us max=78.583 us mean=0.0 ns
+  frequency       -8.751 ppm over 42.9 s (42 samples, 1 s min-filtered)
+  wander          min=-24.001 us p50=-194.5 ns p90=15.881 us p99=31.035 us max=31.035 us mean=-0.0 ns
+  sign            positive ppm = the master's second is longer than ours (our clock runs fast)
+  absolute offset -1788400533.765 s -> -1788400533.766 s (master minus us; includes one uncorrected one-way delay)

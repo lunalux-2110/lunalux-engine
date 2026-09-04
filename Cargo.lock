@@ -1645,6 +1645,8 @@ version = "0.0.1"
 dependencies = [
  "clap",
  "libc",
+ "lunalux-net",
+ "lunalux-pcap",
 ]
 
 [[package]]

@@ -112,6 +112,20 @@ pub enum PatternRequest {
     Image {
         path: String,
     },
+    /// A grid of lines scrolling down a dark field (G-01) — the pattern
+    /// that makes a repeated or dropped frame visible on the screen
+    /// instead of only in a counter.
+    ///
+    /// Both knobs are optional because both have a default, and the
+    /// default lives in `lunalux-pattern`: `None` reaches the command
+    /// line as a flag that is simply not passed.
+    Grid {
+        /// Pixels between grid lines.
+        pitch: Option<u32>,
+        /// Rows the picture moves down per frame; negative scrolls up,
+        /// and zero — a real answer, not a missing one — holds it still.
+        scroll: Option<i32>,
+    },
 }
 
 impl PatternRequest {
@@ -124,6 +138,19 @@ impl PatternRequest {
             PatternRequest::Solid { color } => format!("solid {color}, {width}x{height}@{rate}"),
             PatternRequest::Gradient => format!("gradient, {width}x{height}@{rate}"),
             PatternRequest::Image { path } => format!("{path}, at its own size, @{rate}"),
+            PatternRequest::Grid { pitch, scroll } => {
+                // Only what was actually asked for is named. Printing
+                // "default" in place of a number the sender has not
+                // chosen yet would be this panel guessing at it.
+                let mut how = String::new();
+                if let Some(pitch) = pitch {
+                    how.push_str(&format!("{pitch}px pitch, "));
+                }
+                if let Some(scroll) = scroll {
+                    how.push_str(&format!("{scroll} rows/frame, "));
+                }
+                format!("scrolling grid, {how}{width}x{height}@{rate}")
+            }
         }
     }
 }
@@ -847,6 +874,17 @@ fn pattern_args(
             args.push("image".to_string());
             args.push(path.clone());
         }
+        PatternRequest::Grid { pitch, scroll } => {
+            args.push("grid".to_string());
+            if let Some(pitch) = pitch {
+                args.push("--pitch".to_string());
+                args.push(pitch.to_string());
+            }
+            if let Some(scroll) = scroll {
+                args.push("--scroll".to_string());
+                args.push(scroll.to_string());
+            }
+        }
     }
     if !matches!(request.pattern, PatternRequest::Image { .. }) {
         args.push("--size".to_string());
@@ -984,6 +1022,49 @@ mod tests {
         assert_eq!(args[0], "image");
         assert_eq!(args[1], "/tmp/test.png");
         assert!(!args.contains(&"--size".to_string()));
+    }
+
+    /// The grid's two knobs are the first pattern options the panel has
+    /// that are not a single value, and both have to reach the sender —
+    /// a scroll rate that silently fell back to the default would look
+    /// like the panel working.
+    #[test]
+    fn a_grid_carries_its_pitch_and_scroll() {
+        let mut request = DemoRequest {
+            pattern: PatternRequest::Grid {
+                pitch: Some(96),
+                scroll: Some(-3),
+            },
+            width: 1920,
+            height: 1080,
+            rate: 60,
+            moving: false,
+            group_index: 0,
+            channel: String::new(),
+            watch: false,
+            payload_budget: None,
+        };
+        let dest: SocketAddrV4 = "239.20.20.1:6000".parse().unwrap();
+        let args = pattern_args(&request, dest, Path::new("/tmp/pattern.sdp"), "en5");
+        assert_eq!(args[0], "grid");
+        let pitch = args.iter().position(|a| a == "--pitch").expect("--pitch");
+        assert_eq!(args[pitch + 1], "96");
+        let scroll = args.iter().position(|a| a == "--scroll").expect("--scroll");
+        assert_eq!(args[scroll + 1], "-3");
+        assert!(args.contains(&"1920x1080".to_string()));
+
+        // ...and a request that named neither says neither, so the grid's
+        // defaults stay `lunalux-pattern`'s to define.
+        request.pattern = PatternRequest::Grid {
+            pitch: None,
+            scroll: None,
+        };
+        let args = pattern_args(&request, dest, Path::new("/tmp/pattern.sdp"), "en5");
+        assert_eq!(args[0], "grid");
+        assert!(
+            !args.iter().any(|a| a == "--pitch" || a == "--scroll"),
+            "an unspecified grid must not invent numbers: {args:?}"
+        );
     }
 
     /// The Demo panel's advanced field is the door TR-04's jumbo phases
