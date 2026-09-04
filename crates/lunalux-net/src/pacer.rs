@@ -423,9 +423,14 @@ mod tests {
     /// division by zero.
     #[test]
     fn the_spin_reports_the_turns_it_made() {
-        let mut pacer = BurstPacer::new(2_000_000, 200_000);
-        // The first wait's spin can be cut short by the sleep overshooting
-        // the whole margin on a loaded machine; a few waits cannot all be.
+        // Spin margin is half the period, deliberately huge: the spin
+        // phase is the last `margin` before each boundary, and this test
+        // asserts it *runs*, not that it is any particular length. A small
+        // margin (the production 50–200 µs) can be swallowed whole by one
+        // overshooting `mach_wait_until` on a loaded or thermally-throttled
+        // machine — which is exactly the state this ran red in — leaving
+        // zero turns to count. A 2 ms margin cannot be overshot away.
+        let mut pacer = BurstPacer::new(4_000_000, 2_000_000);
         let (turns, ns) = (0..5).fold((0u64, 0u64), |(t, n), _| {
             let wake = pacer.wait();
             (t + wake.spin_iterations, n + wake.spin_ns)
