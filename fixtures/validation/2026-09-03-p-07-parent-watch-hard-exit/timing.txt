@@ -1,0 +1,5 @@
+bench pid       67346  (kill -9 at 1788485053.531871)
+viewer-dev pid  67444  gone at 1788485053.5678642
+pattern pid     67368  gone at 1788485053.5678642
+viewer-dev: followed its parent down in 0.04s
+lunalux-pattern: followed its parent down in 0.04s
