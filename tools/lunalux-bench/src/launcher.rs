@@ -111,13 +111,43 @@ impl Binary {
     /// For a `.pkg`-installed Bench the sibling and the system path are the
     /// same location, and dedup collapses them.
     fn install_candidates(self, current_exe: Option<&Path>) -> Vec<PathBuf> {
-        let beside = current_exe
-            .and_then(bundle_container_dir)
-            .map(|dir| self.beside_bench(&dir));
-        let system = self.system_path();
-        match beside {
-            Some(beside) if beside != system => vec![beside, system],
-            _ => vec![system],
+        let mut candidates: Vec<PathBuf> = Vec::new();
+        let mut add = |p: PathBuf| {
+            if !candidates.contains(&p) {
+                candidates.push(p);
+            }
+        };
+        // A tool in the *same directory as the running Bench binary*. This
+        // is the headless / LaunchAgent case: Bench runs as the bare
+        // `…/LunaLux/bin/lunalux-bench`, not through its `.app`, so it has
+        // no bundle structure — but `lunalux-pattern` and
+        // `lunalux-viewer-dev` sit right next to it in that same `bin/`.
+        // Without this a LaunchAgent Bench found nothing but `/usr/local/bin`
+        // (empty on a dev-install machine) and could not launch its own
+        // sender (lab-brat, 2026-09-06). Version-matched by construction.
+        if let Some(dir) = current_exe.and_then(Path::parent) {
+            add(dir.join(self.sibling_exe_name()));
+        }
+        // The `.app`-bundle case: tools live in `bin/` (a CLI tool) or a
+        // sibling `.app` (the viewer), beside the bundle Bench.app lives in.
+        if let Some(dir) = current_exe.and_then(bundle_container_dir) {
+            add(self.beside_bench(&dir));
+        }
+        // The `.pkg` system location, last: it may hold a stale copy that
+        // `dev-update` never touches, so a version-matched sibling above
+        // must win over it (the R-34 version-skew fix).
+        add(self.system_path());
+        candidates
+    }
+
+    /// The binary's plain name as it appears in the tarball's `bin/` — the
+    /// same for a CLI tool and for the viewer, both of which ship as a bare
+    /// executable there beside `lunalux-bench`.
+    fn sibling_exe_name(self) -> &'static str {
+        match self.install_shape() {
+            InstallShape::AppBundle { exe_name, .. } | InstallShape::CliTool { exe_name } => {
+                exe_name
+            }
         }
     }
 
@@ -564,6 +594,22 @@ mod tests {
         assert_eq!(
             locate(Binary::Pattern, Some(&bench_exe), &exists),
             Some(pkg)
+        );
+    }
+
+    #[test]
+    fn a_cli_tool_is_found_beside_a_bare_bench_binary() {
+        // The headless / LaunchAgent case: Bench is the bare
+        // ~/Applications/LunaLux/bin/lunalux-bench (no .app), and the
+        // pattern sits next to it as bin/lunalux-pattern. Bench must find
+        // it — the lab-brat bug where a LaunchAgent Bench could not launch
+        // its own sender because it only looked in /usr/local/bin.
+        let bench_exe = PathBuf::from("/Users/me/Applications/LunaLux/bin/lunalux-bench");
+        let expected = PathBuf::from("/Users/me/Applications/LunaLux/bin/lunalux-pattern");
+        let exists = |p: &Path| p == expected;
+        assert_eq!(
+            locate(Binary::Pattern, Some(&bench_exe), &exists),
+            Some(expected)
         );
     }
 
