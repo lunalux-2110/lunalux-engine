@@ -879,6 +879,32 @@ impl Core {
         self.stats.frames_sent(1);
     }
 
+    /// The NTP field for a Sender Report taken at `now`.
+    ///
+    /// ADR 0014: a timebase with a wallclock puts a real date here, which
+    /// is what lets a *third party* align our stream against someone
+    /// else's; a timebase without one falls back to M4-02's honest
+    /// behaviour — our own reference clock, in NTP's format, with the
+    /// arbitrary epoch `ts-refclk:localmac` already declares. Both are
+    /// enough to align our two essences with each other, which needs only
+    /// that they agree (ADR 0014, consequences).
+    ///
+    /// The two clocks are read a few nanoseconds apart rather than at one
+    /// instant, which is below the resolution of anything that reads the
+    /// result. The exposure that *is* real is the other way round: a
+    /// wallclock is NTP-disciplined and therefore steps, so a step landing
+    /// between this essence's report and the other essence's shows up as a
+    /// transient in measured A/V skew. That is the price ADR 0014 accepted
+    /// for third-party alignability, and `crate::avsync` reports extremes
+    /// beside the latest reading so a step reads as an outlier rather than
+    /// as a silent bias.
+    fn ntp_at(&self, now: MediaTime) -> u64 {
+        match self.timebase.wallclock_ns() {
+            Some(unix_ns) => rtcp::ntp_from_unix_ns(unix_ns),
+            None => rtcp::ntp_from_media_time(now),
+        }
+    }
+
     /// Emit a Sender Report if one is due, ahead of the frame it precedes.
     ///
     /// Queued with the frame's own departure time so the TX queue's
@@ -911,7 +937,7 @@ impl Core {
             // The pair is taken at one instant, which is the entire
             // content of the message: *this* reading of our reference
             // clock is *this* reading of our media clock.
-            ntp_time: rtcp::ntp_from_media_time(now),
+            ntp_time: self.ntp_at(now),
             rtp_time: self.schedule.rtp_time_at(epoch, now),
             packet_count: self.rtp_packets,
             octet_count: self.rtp_octets,
@@ -1132,7 +1158,7 @@ impl Core {
         let interval = self.config.rtcp_interval_ns.max(1) as i64;
         let report = SenderReport {
             ssrc: audio.config.ssrc,
-            ntp_time: rtcp::ntp_from_media_time(now),
+            ntp_time: self.ntp_at(now),
             rtp_time: audio.rtp_time_at(epoch, now),
             packet_count: audio.rtp_packets,
             octet_count: audio.rtp_octets,

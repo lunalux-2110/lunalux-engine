@@ -33,11 +33,18 @@
 //!
 //! # Scope
 //!
-//! Building the compound packet, and nothing else — no reception reports,
-//! no RTCP bandwidth calculation, no receiver-side parsing (that arrives
-//! at M5, where it is first needed). A sender's compound packet is an SR
-//! followed by an SDES carrying one CNAME, which is the minimum RFC 3550
-//! §6.1 accepts from a well-behaved sender.
+//! Building the compound packet a sender emits, and reading the Sender
+//! Report out of one that arrives (M5-01b: the first reader of Sender
+//! Reports in the project). Still no reception reports beyond skipping
+//! over them, no RTCP bandwidth calculation, and no RTCP *transmission*
+//! rules beyond the fixed interval the sender already had.
+//!
+//! A sender's compound packet is an SR followed by an SDES carrying one
+//! CNAME, which is the minimum RFC 3550 §6.1 accepts from a well-behaved
+//! sender. [`parse_sender_report`] is deliberately more generous than
+//! that: it walks whatever compound packet arrives and returns the first
+//! Sender Report in it, because the senders whose reports we most want to
+//! read are not this one.
 
 use lunalux_timebase::MediaTime;
 use thiserror::Error;
@@ -47,6 +54,11 @@ const RTCP_VERSION: u8 = 2;
 
 /// Packet type: Sender Report (RFC 3550 §6.4.1).
 pub const PT_SENDER_REPORT: u8 = 200;
+
+/// Packet type: Receiver Report (RFC 3550 §6.4.2). Never built here; a
+/// legal head of a compound packet, so [`parse_sender_report`] has to
+/// know the number.
+pub const PT_RECEIVER_REPORT: u8 = 201;
 
 /// Packet type: Source Description (RFC 3550 §6.5).
 pub const PT_SOURCE_DESCRIPTION: u8 = 202;
@@ -113,10 +125,42 @@ pub fn ntp_from_media_time(t: MediaTime) -> u64 {
 
 /// The inverse, for tests and for whoever consumes these at M5.
 pub fn media_time_from_ntp(ntp: u64) -> MediaTime {
+    MediaTime(ns_from_ntp(ntp).min(i64::MAX as u128) as i64)
+}
+
+/// Seconds between the NTP epoch (1900-01-01) and the Unix epoch
+/// (1970-01-01) — 70 years with 17 leap days.
+pub const NTP_EPOCH_TO_UNIX_SECS: u64 = 2_208_988_800;
+
+/// A wallclock reading (nanoseconds since the Unix epoch, as
+/// [`TimeBase::wallclock_ns`](lunalux_timebase::TimeBase::wallclock_ns)
+/// gives it) in NTP's 32.32 fixed-point seconds-since-1900 format.
+///
+/// This is the field RFC 3550 actually specifies, and a sender whose
+/// timebase has a wallclock emits it (ADR 0014), which is what lets a
+/// *third party* align our stream against someone else's. A sender
+/// without one falls back to [`ntp_from_media_time`] and the honest
+/// arbitrary epoch that goes with `ts-refclk:localmac`.
+pub fn ntp_from_unix_ns(unix_ns: u64) -> u64 {
+    let ns = unix_ns as u128 + NTP_EPOCH_TO_UNIX_SECS as u128 * 1_000_000_000;
+    let seconds = ns / 1_000_000_000;
+    let fraction = ((ns % 1_000_000_000) << 32) / 1_000_000_000;
+    ((seconds as u64) << 32) | fraction as u64
+}
+
+/// Nanoseconds carried by an NTP 32.32 timestamp, counted from whatever
+/// epoch that timestamp uses.
+///
+/// **Deliberately epoch-agnostic**, because the reader cannot tell which
+/// epoch it is looking at: the same field carries seconds-since-1900 from
+/// a wallclock sender and seconds-since-something-arbitrary from a
+/// free-running one, and nothing in the packet distinguishes them. What
+/// consumers do with that is A/V sync's problem — see [`crate::avsync`],
+/// which is built so the epoch cancels.
+pub fn ns_from_ntp(ntp: u64) -> u128 {
     let seconds = (ntp >> 32) as u128;
     let fraction = (ntp & 0xFFFF_FFFF) as u128;
-    let ns = seconds * 1_000_000_000 + ((fraction * 1_000_000_000) >> 32);
-    MediaTime(ns.min(i64::MAX as u128) as i64)
+    seconds * 1_000_000_000 + ((fraction * 1_000_000_000) >> 32)
 }
 
 /// Build the compound RTCP packet a sender emits — `SR` then `SDES/CNAME`
@@ -186,6 +230,172 @@ pub fn build_sender_report(
 fn write_length(out: &mut [u8], packet_bytes: usize) {
     let words = (packet_bytes / 4).saturating_sub(1) as u16;
     out.copy_from_slice(&words.to_be_bytes());
+}
+
+/// Bytes in one reception report block (RFC 3550 §6.4.1): SSRC, loss
+/// fraction and cumulative loss, extended highest sequence number, jitter,
+/// LSR and DLSR.
+pub const RECEPTION_REPORT_LEN: usize = 24;
+
+/// Why a datagram that arrived on an RTCP port is not a Sender Report.
+///
+/// Every variant carries where the reader was and what it expected, because
+/// conventions.md's rule is that malformed network data is *expected*
+/// input: Probe shows these to a human, so "this is not RTCP" and "this is
+/// RTCP whose third sub-packet claims to be longer than the datagram" must
+/// not read the same.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
+pub enum RtcpParseError {
+    #[error("{len} bytes is too short to be an RTCP packet (4-byte header minimum)")]
+    TooShort { len: usize },
+    #[error("RTCP version {version}, not {RTCP_VERSION}")]
+    UnsupportedVersion { version: u8 },
+    #[error(
+        "a compound RTCP packet starts with SR or RR (RFC 3550 §6.1); this starts with payload \
+         type {payload_type}"
+    )]
+    NotCompoundHead { payload_type: u8 },
+    #[error(
+        "sub-packet at byte {at} declares {declared} bytes but only {available} remain in the \
+         datagram"
+    )]
+    LengthOverrun {
+        at: usize,
+        declared: usize,
+        available: usize,
+    },
+    #[error(
+        "the Sender Report at byte {at} declares {declared} bytes, short of the {needed} its own \
+         header and {report_blocks} reception report blocks require"
+    )]
+    ShortSenderReport {
+        at: usize,
+        declared: usize,
+        needed: usize,
+        report_blocks: u8,
+    },
+    #[error("padded sub-packet at byte {at} claims {padding} pad bytes of {declared}")]
+    BadPadding {
+        at: usize,
+        padding: usize,
+        declared: usize,
+    },
+    #[error("a valid compound RTCP packet, but no Sender Report in it")]
+    NoSenderReport,
+}
+
+/// Read the first Sender Report out of an RTCP datagram — the receive side
+/// of this module, and the input A/V sync is built on ([`crate::avsync`]).
+///
+/// # Why "the first one in a compound packet" and not "the packet"
+///
+/// RFC 3550 §6.1 says RTCP packets travel in compounds: an SR or RR first,
+/// then SDES, then whatever else the sender has to say. A reader that
+/// insisted on a bare SR would fail on every well-behaved sender in
+/// existence, including ours. So this walks the compound, validating each
+/// sub-packet's declared length against what is actually there, and returns
+/// the first Sender Report it finds.
+///
+/// It is deliberately more generous than [`build_sender_report`] is
+/// specific. The reports worth reading come from other people's senders,
+/// which put reception report blocks in them (ours never does — it receives
+/// nothing), pad them, and follow them with packet types this project has
+/// no opinion about. All of that is skipped by length, not by
+/// interpretation.
+///
+/// # What is checked, and what is not
+///
+/// Checked: the version, that the compound begins the way §6.1 requires,
+/// that every declared length fits inside the datagram and advances the
+/// reader, that a padded sub-packet's pad count is possible, and that a
+/// Sender Report is long enough for the reception report blocks it claims.
+/// That last one matters more than it looks: the report blocks are counted
+/// in a 5-bit field, so a corrupt byte can claim 31 blocks — 744 bytes —
+/// inside a 28-byte packet, and a reader that trusted the count instead of
+/// the length would read someone else's memory.
+///
+/// Not checked: anything about whether the *contents* make sense. A Sender
+/// Report is a claim about a clock, and this returns the claim.
+/// [`crate::avsync`] is where a claim is weighed against another one.
+///
+/// Allocation-free, and no panics on any input: every failure is a value.
+pub fn parse_sender_report(datagram: &[u8]) -> Result<SenderReport, RtcpParseError> {
+    if datagram.len() < 4 {
+        return Err(RtcpParseError::TooShort {
+            len: datagram.len(),
+        });
+    }
+    let mut at = 0usize;
+    let mut first = true;
+    while at + 4 <= datagram.len() {
+        let header = &datagram[at..at + 4];
+        let version = header[0] >> 6;
+        if version != RTCP_VERSION {
+            return Err(RtcpParseError::UnsupportedVersion { version });
+        }
+        let padded = header[0] & 0b0010_0000 != 0;
+        let count = header[0] & 0b0001_1111;
+        let payload_type = header[1];
+        if first && payload_type != PT_SENDER_REPORT && payload_type != PT_RECEIVER_REPORT {
+            return Err(RtcpParseError::NotCompoundHead { payload_type });
+        }
+        first = false;
+
+        // The length field is the sub-packet's size in 32-bit words minus
+        // one, so the smallest value it can encode is the 4-byte header
+        // itself. That floor is what makes this loop terminate: `declared`
+        // is never zero, so the reader always advances.
+        let declared = (u16::from_be_bytes([header[2], header[3]]) as usize + 1) * 4;
+        let available = datagram.len() - at;
+        if declared > available {
+            return Err(RtcpParseError::LengthOverrun {
+                at,
+                declared,
+                available,
+            });
+        }
+        if padded {
+            // §6.4.1: the last octet of a padded packet is the pad count,
+            // itself included. It cannot be zero and cannot eat the header.
+            let padding = datagram[at + declared - 1] as usize;
+            if padding == 0 || padding > declared - 4 {
+                return Err(RtcpParseError::BadPadding {
+                    at,
+                    padding,
+                    declared,
+                });
+            }
+        }
+
+        if payload_type == PT_SENDER_REPORT {
+            let needed = SENDER_REPORT_LEN + count as usize * RECEPTION_REPORT_LEN;
+            if declared < needed {
+                return Err(RtcpParseError::ShortSenderReport {
+                    at,
+                    declared,
+                    needed,
+                    report_blocks: count,
+                });
+            }
+            let body = &datagram[at..at + SENDER_REPORT_LEN];
+            return Ok(SenderReport {
+                ssrc: be32(&body[4..8]),
+                ntp_time: u64::from_be_bytes(
+                    body[8..16].try_into().expect("eight bytes, checked above"),
+                ),
+                rtp_time: be32(&body[16..20]),
+                packet_count: be32(&body[20..24]),
+                octet_count: be32(&body[24..28]),
+            });
+        }
+        at += declared;
+    }
+    Err(RtcpParseError::NoSenderReport)
+}
+
+/// A big-endian `u32` from exactly four bytes.
+fn be32(bytes: &[u8]) -> u32 {
+    u32::from_be_bytes(bytes.try_into().expect("four bytes"))
 }
 
 /// The canonical name a LunaLux sender identifies itself by:

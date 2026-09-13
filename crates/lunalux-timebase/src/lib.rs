@@ -104,6 +104,34 @@ pub trait TimeBase: Send + Sync {
         let delta_ns = raw_ns as i64 - live_raw_ns as i64;
         Some(MediaTime(live_media.0.saturating_add(delta_ns)))
     }
+
+    /// Nanoseconds since the Unix epoch, or `None` from a backend with no
+    /// wallclock (the default).
+    ///
+    /// **This is never media timing.** Its one sanctioned consumer is the
+    /// NTP field of an RTCP Sender Report — and, later, IS-04/IS-05
+    /// timestamps; every other question about "when" is answered by
+    /// [`TimeBase::now`]. ADR 0014 decided this, and the reason is
+    /// measured rather than stylistic: a wallclock is NTP-disciplined, so
+    /// it *steps*, and research/01 finding 1 caught `CLOCK_REALTIME`
+    /// absorbing a 10 ms step inside a 31 s window on an ordinary
+    /// machine. A media clock that can jump backwards by 10 ms is not a
+    /// media clock. **Do not reach for this because it is convenient to
+    /// have an absolute date on something** — if a new caller appears
+    /// that is not an RTCP or NMOS timestamp, that is an ADR, not a call
+    /// site.
+    ///
+    /// A sender whose timebase answers `Some` puts real NTP wallclock in
+    /// its Sender Reports, which is what lets a *third party* align our
+    /// stream against someone else's. A sender whose timebase answers
+    /// `None` keeps M4-02's honest behaviour: the reference clock it
+    /// declares, in NTP's format, with an arbitrary epoch. Both are
+    /// correct for a free-running `ts-refclk:localmac` declaration, and
+    /// both are enough to align two essences of *one* sender, which needs
+    /// only consistency (ADR 0014, consequences).
+    fn wallclock_ns(&self) -> Option<u64> {
+        None
+    }
 }
 
 /// Backend (a): the free-running system monotonic clock.
@@ -147,6 +175,20 @@ impl TimeBase for SystemTimeBase {
 
     fn raw_clock_ns(&self) -> Option<u64> {
         Some(sys::now_ns())
+    }
+
+    /// The system wallclock, which on both supported platforms is
+    /// `CLOCK_REALTIME` — read through `std::time::SystemTime` rather than
+    /// per-platform FFI, because unlike the monotonic side there is no
+    /// Darwin hazard to route around here and std names exactly the clock
+    /// ADR 0014 asks for. Before the Unix epoch (a machine whose clock has
+    /// not been set at all) reads as `None` rather than as a wrapped
+    /// number.
+    fn wallclock_ns(&self) -> Option<u64> {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .ok()
+            .map(|since| since.as_nanos().min(u64::MAX as u128) as u64)
     }
 }
 
@@ -213,6 +255,42 @@ mod tests {
         );
     }
 
+    /// ADR 0014: the wallclock is a real date, it advances, and it is not
+    /// the media clock. Checked against `SystemTime` directly — the point
+    /// is that this reads the same clock, not that it reads *a* clock.
+    #[test]
+    fn system_timebase_reports_a_real_unix_wallclock() {
+        let tb = SystemTimeBase::new();
+        let ns = tb.wallclock_ns().expect("a real machine has a wallclock");
+        let std_ns = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("after 1970")
+            .as_nanos() as u64;
+        assert!(
+            ns.abs_diff(std_ns) < 1_000_000_000,
+            "wallclock {ns} is not within a second of SystemTime's {std_ns}"
+        );
+        // Sanity on the scale: seconds, not milliseconds or microseconds.
+        // 2020-01-01 as a floor, year 2200 as a ceiling.
+        assert!((1_577_836_800..7_258_118_400).contains(&(ns / 1_000_000_000)));
+    }
+
+    /// The wallclock and the media clock are different clocks, and nothing
+    /// may quietly substitute one for the other: `now()` is nanoseconds
+    /// since *process start*, so the two cannot be confused numerically
+    /// either.
+    #[test]
+    fn the_wallclock_is_not_the_media_clock() {
+        let tb = SystemTimeBase::new();
+        let media = tb.now().0 as u64;
+        let wall = tb.wallclock_ns().unwrap();
+        assert!(
+            wall > media * 1_000,
+            "a media time of {media} ns since process start should be nowhere \
+             near a wallclock of {wall} ns since 1970"
+        );
+    }
+
     /// A backend that never overrides `raw_clock_ns` (the default) must
     /// decline to anchor rather than inventing a mapping.
     #[test]
@@ -231,6 +309,10 @@ mod tests {
             }
         }
         assert!(NoRawClock.media_time_from_raw_ns(123).is_none());
+        assert!(
+            NoRawClock.wallclock_ns().is_none(),
+            "the default answer to 'what is the date' is 'I do not know'"
+        );
     }
 
     /// Scaling sanity: a wall-clock sleep should read back as roughly the

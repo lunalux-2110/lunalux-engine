@@ -33,6 +33,10 @@ pub struct MockTimeBase {
     state: ClockState,
     est_error: Option<Duration>,
     source: String,
+    /// The wallclock reading this mock reports at `now() == 0`, or `None`
+    /// (the default) for a mock with no wallclock at all. See
+    /// [`MockTimeBase::with_wallclock`].
+    wallclock_origin_ns: Option<u64>,
 }
 
 impl MockTimeBase {
@@ -48,6 +52,7 @@ impl MockTimeBase {
             state: ClockState::FreeRunning,
             est_error: None,
             source: "mock".to_string(),
+            wallclock_origin_ns: None,
         }
     }
 
@@ -63,6 +68,18 @@ impl MockTimeBase {
     /// Report a different `source` string from [`TimeBase::quality`].
     pub fn with_source(mut self, source: impl Into<String>) -> Self {
         self.source = source.into();
+        self
+    }
+
+    /// Give this mock a wallclock (ADR 0014), reading `at_zero_ns`
+    /// nanoseconds since the Unix epoch at the instant this clock reads
+    /// zero and advancing with it.
+    ///
+    /// Off by default, because `None` is the state a backend without a
+    /// wallclock reports and therefore the one a consumer must handle. A
+    /// test that wants to see real NTP fields in a Sender Report says so.
+    pub fn with_wallclock(mut self, at_zero_ns: u64) -> Self {
+        self.wallclock_origin_ns = Some(at_zero_ns);
         self
     }
 
@@ -118,6 +135,11 @@ impl TimeBase for MockTimeBase {
             source: self.source.clone(),
         }
     }
+
+    fn wallclock_ns(&self) -> Option<u64> {
+        let origin = self.wallclock_origin_ns?;
+        Some(origin.saturating_add_signed(self.now().0))
+    }
 }
 
 #[cfg(test)]
@@ -158,6 +180,24 @@ mod tests {
         assert_eq!(tb.quality().state, ClockState::Locked);
         assert_eq!(tb.quality().est_error, Some(Duration::from_nanos(200)));
         assert_eq!(tb.quality().source, "mock gm=test");
+    }
+
+    /// A mock has no wallclock unless a test asks for one, and when it
+    /// does the wallclock advances with the mock rather than sitting still.
+    #[test]
+    fn the_wallclock_is_opt_in_and_moves_with_the_clock() {
+        assert_eq!(MockTimeBase::new().wallclock_ns(), None);
+
+        let tb = MockTimeBase::new().with_wallclock(1_700_000_000_000_000_000);
+        assert_eq!(tb.wallclock_ns(), Some(1_700_000_000_000_000_000));
+        tb.advance(Duration::from_millis(250));
+        assert_eq!(tb.wallclock_ns(), Some(1_700_000_000_250_000_000));
+        tb.set(MediaTime(-1_000_000));
+        assert_eq!(
+            tb.wallclock_ns(),
+            Some(1_699_999_999_999_000_000),
+            "a step backwards steps the wallclock back too"
+        );
     }
 
     /// The point of the interior mutability: a driver thread advances the
