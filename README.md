@@ -20,7 +20,7 @@ One Cargo workspace, layered bottom-up:
 | `crates/lunalux-log` | Opt-in run logs: one process lifetime, one self-contained JSON Lines file you can hand to someone on another machine. Off by default, and off costs the hot paths one atomic load. |
 | `tools/lunalux-bench` | LunaLux Bench: the local web app that runs the hardware bench. |
 | `tools/lunalux-probe` | CLI analyzer: pcap/live → stats, PNG frame dumps. |
-| `tools/lunalux-pattern` | Test pattern / static image sender. |
+| `tools/lunalux-pattern` | Test pattern / static image sender, and the 2110-30 tone. |
 | `tools/lunalux-timelab` | Rerunnable measurements of macOS clock, timer, socket-timestamp and PTP behaviour. |
 | `tools/lunalux-viewer-dev` | Dev viewer: one or more streams in a window, pgroups → RGB on the GPU. |
 
