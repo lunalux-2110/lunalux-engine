@@ -43,17 +43,41 @@ impl ResultsStore {
     /// A second run inside the same second gets a `-2`, `-3`, … suffix
     /// rather than sharing a folder: two runs in one directory is how
     /// evidence gets attributed to the wrong test.
+    ///
+    /// **The claim is the `create_dir`, not the look before it** (G-02).
+    /// Asking whether a folder exists and then creating it is two steps
+    /// with a gap in the middle, and `create_dir_all` succeeds on a
+    /// directory that is already there — so two callers a microsecond
+    /// apart inside one second both walked away with the *same* folder,
+    /// and the second one's `pattern.sdp` overwrote the first one's. That
+    /// was theoretical while only one thing at a time created a run. Two
+    /// pattern senders started together is the ordinary case now, so the
+    /// name is claimed by the only operation that can claim it: a
+    /// `create_dir` that fails when somebody else got there first.
     pub fn create_run(&self) -> std::io::Result<RunFolder> {
         let stamp = crate::clock::folder_stamp();
-        let mut id = format!("{RUN_PREFIX}{stamp}");
-        let mut attempt = 1;
-        while self.root.join(&id).exists() {
-            attempt += 1;
-            id = format!("{RUN_PREFIX}{stamp}-{attempt}");
+        fs::create_dir_all(&self.root)?;
+        let mut attempt = 1u32;
+        loop {
+            let id = match attempt {
+                1 => format!("{RUN_PREFIX}{stamp}"),
+                n => format!("{RUN_PREFIX}{stamp}-{n}"),
+            };
+            let path = self.root.join(&id);
+            match fs::create_dir(&path) {
+                Ok(()) => return Ok(RunFolder { id, path }),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    attempt += 1;
+                    // A folder a second, forever, would still not reach
+                    // this — but a caller looping on a failure it cannot
+                    // see should not spin here silently either.
+                    if attempt > 1000 {
+                        return Err(e);
+                    }
+                }
+                Err(e) => return Err(e),
+            }
         }
-        let path = self.root.join(&id);
-        fs::create_dir_all(&path)?;
-        Ok(RunFolder { id, path })
     }
 
     /// Every finished run, newest first. Folders without a manifest (an
@@ -297,6 +321,33 @@ mod tests {
         assert_ne!(first.path, second.path, "two runs must not share a folder");
         assert!(first.path.is_dir());
         assert!(first.id.starts_with("bench-"));
+        fs::remove_dir_all(dir).ok();
+    }
+
+    /// G-02: two pattern senders started together each create a run
+    /// folder in the same instant, and each writes `pattern.sdp` into it.
+    /// Sharing one folder means one sender's transport file describing the
+    /// other sender's stream — a wrong SDP handed to an operator, not a
+    /// tidiness problem.
+    #[test]
+    fn runs_created_at_the_same_instant_from_several_threads_never_share_one() {
+        const THREADS: usize = 8;
+        let (store, dir) = temp_store();
+        let folders: Vec<PathBuf> = std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..THREADS)
+                .map(|_| scope.spawn(|| store.create_run().unwrap().path))
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        let mut unique = folders.clone();
+        unique.sort();
+        unique.dedup();
+        assert_eq!(
+            unique.len(),
+            THREADS,
+            "{THREADS} runs claimed {} folders between them: {folders:?}",
+            unique.len()
+        );
         fs::remove_dir_all(dir).ok();
     }
 
