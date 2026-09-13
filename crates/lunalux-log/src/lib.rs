@@ -26,7 +26,26 @@
 //! Ticks record the *snapshot struct*, field for field, not the line a
 //! tool rendered from it. A reader gets numbers to compute with rather
 //! than prose to parse, and the field names are the ratified counter names
-//! `SessionStatsSnapshot` and friends already fix.
+//! `SessionStatsSnapshot` and friends already fix. Each one also carries a
+//! `delta` object — what those counters did since this stream's previous
+//! tick — so finding the interesting second is reading a column rather
+//! than diffing every pair of lines (S-01).
+//!
+//! ## A glitch has to leave a trace
+//!
+//! Totals once a second can say a run went wrong but not *when*, and
+//! "when" is the whole of a diagnosis: it is what lines a glitch up
+//! against a late wave, a box hiccup or the display chain. So the things a
+//! glitch could be get an `event` of their own, at the moment they happen:
+//! a damaged frame with the size of the gap that damaged it, a frame the
+//! consumer never saw, a sequence resync, a stream that stopped arriving
+//! and came back, and on the sending side a *late wave* with its onset,
+//! peak and duration.
+//!
+//! A tool does not hunt for these itself. It hands each pass's snapshot to
+//! a [`ReceiverWatch`] or a [`SenderWatch`], which say what they cost,
+//! where they may run, and why a link losing half its packets still
+//! produces a readable file rather than a firehose.
 //!
 //! ## What it costs
 //!
@@ -74,11 +93,16 @@ mod header;
 mod json;
 mod name;
 mod record;
+mod watch;
 mod writer;
 
 pub use header::{Header, MachineFacts};
 pub use name::{Name, NAME_BYTES};
 pub use record::{Event, Record, Value, ViewerCounters};
+pub use watch::{
+    ReceiverWatch, SenderWatch, COALESCE, LATE_WAVE_FRACTION, LATE_WAVE_QUIET_WINDOWS,
+    LATE_WAVE_WINDOW, SIGNAL_LOST_AFTER,
+};
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -120,6 +144,17 @@ static ENABLED: AtomicBool = AtomicBool::new(false);
 /// Records discarded because the queue was full, for the life of the
 /// process. Written into the file by the writer as soon as it catches up.
 static DROPPED: AtomicU64 = AtomicU64::new(0);
+
+/// How many logs this process has opened. Bumped by [`start`], never reset.
+///
+/// A [`ReceiverWatch`] holds a baseline of the counters it last saw, and a
+/// baseline taken before an off-and-on-again is worthless: the counters
+/// went on climbing while nothing was watching them, and reporting that
+/// whole gap as one glitch would put it at the wrong moment and at the
+/// wrong size. Comparing this number is how a watch knows to start again
+/// from what is true now — one relaxed load per pass, on the same terms as
+/// [`is_on`].
+static GENERATION: AtomicU64 = AtomicU64::new(0);
 
 /// The queue to the writer thread. Created once and kept for the life of
 /// the process, so [`log`] reaches it with one atomic load and no lock —
@@ -264,6 +299,7 @@ pub fn start(options: LogOptions) -> Result<PathBuf, LogError> {
         });
     }
     *control = Some(path.clone());
+    GENERATION.fetch_add(1, Ordering::Relaxed);
     ENABLED.store(true, Ordering::Relaxed);
     Ok(path)
 }
@@ -310,6 +346,11 @@ pub fn flush() {
 /// Records discarded so far because the queue was full.
 pub fn dropped() -> u64 {
     DROPPED.load(Ordering::Relaxed)
+}
+
+/// Which log this process is on. See [`GENERATION`].
+pub(crate) fn generation() -> u64 {
+    GENERATION.load(Ordering::Relaxed)
 }
 
 /// Puts a record on the queue, or counts it as dropped.

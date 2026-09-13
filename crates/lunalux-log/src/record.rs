@@ -18,6 +18,22 @@
 //!   `String`s. That is control-plane cost, paid at human cadence, behind
 //!   the same gate.
 //!
+//! Every tick also carries a **`delta`** object: what each of the
+//! counters worth watching did *since this stream's previous tick in this
+//! file*, and how long that was (`since_ms`). S-01's reason for it is that
+//! a session reading a run afterwards is looking for the interesting
+//! second, and finding it in a file of totals means diffing every pair of
+//! lines by hand first. The deltas are computed by the writer, from the
+//! lines it has already written, so no producer pays for them and no call
+//! site has to remember to.
+//!
+//! A delta is a finding aid, not a second set of counters: it carries the
+//! ones that answer "did anything go wrong in this second", some of them
+//! summed (`rx_drops`, `tx_drops`, `frames_dropped`), and the totals it
+//! was derived from are on the same line. The first tick a stream writes
+//! into a file has a delta equal to its totals, with `since_ms` equal to
+//! its `elapsed_ms` — the stream did all of that since the run began.
+//!
 //! Field names inside a tick mirror the snapshot structs exactly —
 //! `SessionStatsSnapshot`, `SenderStatsSnapshot`, `RxStatsSnapshot`,
 //! `TxStatsSnapshot`. Those names are API (see each struct's docs), and a
@@ -169,13 +185,59 @@ impl<T: Into<Value>> From<Option<T>> for Value {
     }
 }
 
+/// The previous tick of every stream in the file being written, so the
+/// next one can say what changed.
+///
+/// Lives on the writer's side of the queue: it is per-*file* state (a new
+/// file starts a new accounting) and it costs a producer nothing. Streams
+/// are looked up by name with a linear scan, which is the right shape for
+/// the handful a run has — the biggest geometry this project has measured
+/// is three.
+#[derive(Default)]
+pub(crate) struct Deltas {
+    receiver: Vec<(Name, u64, SessionStatsSnapshot)>,
+    sender: Vec<(Name, u64, (SenderStatsSnapshot, TxPacerSnapshot))>,
+    viewer: Vec<(Name, u64, ViewerCounters)>,
+}
+
+impl Deltas {
+    /// The previous value for `name`, and the record of this one. `None`
+    /// is a stream's first tick in this file.
+    fn swap<T: Copy + Default>(
+        table: &mut Vec<(Name, u64, T)>,
+        name: &Name,
+        elapsed_ms: u64,
+        current: T,
+    ) -> (u64, T) {
+        for entry in table.iter_mut() {
+            if entry.0.as_str() == name.as_str() {
+                let previous = (entry.1, entry.2);
+                *entry = (*name, elapsed_ms, current);
+                return previous;
+            }
+        }
+        table.push((*name, elapsed_ms, current));
+        // A stream's first tick is measured from the run's start: it did
+        // everything it has done so far in `elapsed_ms`, and saying so is
+        // more use to a reader than a hole in the first line.
+        (0, T::default())
+    }
+}
+
+/// Milliseconds between two ticks, never zero-length and never negative:
+/// `elapsed_ms` is the session's own clock, and a file can only carry a
+/// stream's ticks in order.
+fn since(elapsed_ms: u64, previous_ms: u64) -> u64 {
+    elapsed_ms.saturating_sub(previous_ms)
+}
+
 impl Record {
     /// Writes this record into `line` as one JSON object.
     ///
     /// `at` is the wall-clock stamp and `uptime_ms` the milliseconds since
     /// the log was opened; both go on every line so a reader can order
     /// records by either the machine's clock or the run's own.
-    pub(crate) fn write(&self, line: &mut Line, at: &str, uptime_ms: u64) {
+    pub(crate) fn write(&self, line: &mut Line, at: &str, uptime_ms: u64, deltas: &mut Deltas) {
         match self {
             Record::ReceiverTick {
                 name,
@@ -189,6 +251,9 @@ impl Record {
                     .u64("elapsed_ms", *elapsed_ms);
                 write_session_stats(line, stats);
                 write_drain(line, drain);
+                let (previous_ms, previous) =
+                    Deltas::swap(&mut deltas.receiver, name, *elapsed_ms, *stats);
+                write_session_delta(line, stats, &previous, since(*elapsed_ms, previous_ms));
             }
             Record::SenderTick {
                 name,
@@ -202,6 +267,14 @@ impl Record {
                     .u64("elapsed_ms", *elapsed_ms);
                 write_sender_stats(line, stats);
                 write_pacer(line, pacer);
+                let (previous_ms, (previous, previous_pacer)) =
+                    Deltas::swap(&mut deltas.sender, name, *elapsed_ms, (*stats, *pacer));
+                write_sender_delta(
+                    line,
+                    (stats, pacer),
+                    (&previous, &previous_pacer),
+                    since(*elapsed_ms, previous_ms),
+                );
             }
             Record::ViewerTick {
                 name,
@@ -228,6 +301,23 @@ impl Record {
                     Some(fps) => line.f64("stream_fps", fps),
                     None => line.null("stream_fps"),
                 };
+                let (previous_ms, previous) =
+                    Deltas::swap(&mut deltas.viewer, name, *elapsed_ms, *view);
+                line.begin_object("delta")
+                    .u64("since_ms", since(*elapsed_ms, previous_ms))
+                    .u64(
+                        "frames_shown",
+                        view.frames_shown.saturating_sub(previous.frames_shown),
+                    )
+                    .u64(
+                        "index_gaps",
+                        view.index_gaps.saturating_sub(previous.index_gaps),
+                    )
+                    .u64(
+                        "damaged_frames",
+                        view.damaged_frames.saturating_sub(previous.damaged_frames),
+                    )
+                    .end_object();
             }
             Record::Event(event) => {
                 line.object("event");
@@ -317,6 +407,154 @@ fn write_session_stats(line: &mut Line, s: &SessionStatsSnapshot) {
         .opt_u64("p99_ns", s.latency.p99_ns)
         .opt_u64("max_ns", s.latency.max_ns)
         .opt_u64("mean_ns", s.latency.mean_ns)
+        .end_object();
+}
+
+/// What changed since this stream's previous tick.
+///
+/// The counters here are the ones that make a second worth looking at, not
+/// every counter there is — the totals above are exhaustive and a reader
+/// who wants a field that is not here can still diff two lines for it. Two
+/// of them are sums (`rx_drops`, `parse_errors`) because "did the packet
+/// source lose anything" is one question, and which of its five ways it
+/// was is a question for the totals.
+fn write_session_delta(
+    line: &mut Line,
+    s: &SessionStatsSnapshot,
+    p: &SessionStatsSnapshot,
+    since_ms: u64,
+) {
+    line.begin_object("delta")
+        .u64("since_ms", since_ms)
+        .u64(
+            "packets_placed",
+            s.packets_placed.saturating_sub(p.packets_placed),
+        )
+        .u64(
+            "packets_lost",
+            s.packets_lost.saturating_sub(p.packets_lost),
+        )
+        .u64(
+            "packets_too_late",
+            s.packets_too_late.saturating_sub(p.packets_too_late),
+        )
+        .u64(
+            "packets_duplicate",
+            s.packets_duplicate.saturating_sub(p.packets_duplicate),
+        )
+        .u64(
+            "packets_reordered",
+            s.packets_reordered.saturating_sub(p.packets_reordered),
+        )
+        .u64("loss_events", s.loss_events.saturating_sub(p.loss_events))
+        .u64(
+            "frames_completed",
+            s.frames_completed.saturating_sub(p.frames_completed),
+        )
+        .u64(
+            "frames_damaged",
+            s.frames_damaged.saturating_sub(p.frames_damaged),
+        )
+        .u64(
+            "frames_dropped_consumer",
+            s.frames_dropped_consumer
+                .saturating_sub(p.frames_dropped_consumer),
+        )
+        .u64(
+            "frames_dropped_no_buffer",
+            s.frames_dropped_no_buffer
+                .saturating_sub(p.frames_dropped_no_buffer),
+        )
+        .u64(
+            "sequence_resyncs",
+            s.sequence_resyncs.saturating_sub(p.sequence_resyncs),
+        )
+        .u64(
+            "parse_errors",
+            parse_errors(s).saturating_sub(parse_errors(p)),
+        )
+        .u64("rx_packets", s.rx.packets.saturating_sub(p.rx.packets))
+        .u64("rx_bytes", s.rx.bytes.saturating_sub(p.rx.bytes))
+        .u64("rx_drops", rx_drops(&s.rx).saturating_sub(rx_drops(&p.rx)))
+        .end_object();
+}
+
+/// Everything the packet source lost or could not use, as one number.
+fn rx_drops(rx: &RxStatsSnapshot) -> u64 {
+    rx.drops_pool_exhausted
+        + rx.drops_queue_full
+        + rx.drops_bad_checksum
+        + rx.drops_bpf_kernel
+        + rx.recv_errors
+        + rx.truncated
+}
+
+/// Everything that arrived but did not parse or did not fit.
+fn parse_errors(s: &SessionStatsSnapshot) -> u64 {
+    s.parse_errors_rtp + s.parse_errors_srd + s.placement_errors
+}
+
+/// Every way a frame can fail to be sent, as one number.
+fn sender_frame_drops(s: &SenderStatsSnapshot) -> u64 {
+    s.frames_dropped_queue_full + s.frames_dropped_no_session + s.frames_dropped_at_teardown
+}
+
+/// Every way a packet can fail to leave, as one number.
+fn sender_packet_drops(s: &SenderStatsSnapshot) -> u64 {
+    s.packets_dropped_queue_full
+        + s.packets_dropped_no_buffer
+        + s.packetize_errors
+        + s.tx.drops_send_blocked
+        + s.tx.drops_send_error
+        + s.tx.drops_unknown_flow
+        + s.tx.drops_shutdown
+        + s.tx.queue_full
+        + s.tx.pool_exhausted
+}
+
+/// What changed since this sender's previous tick. Same rule as
+/// [`write_session_delta`]: the counters that make a second interesting.
+fn write_sender_delta(
+    line: &mut Line,
+    (s, pacer): (&SenderStatsSnapshot, &TxPacerSnapshot),
+    (p, previous_pacer): (&SenderStatsSnapshot, &TxPacerSnapshot),
+    since_ms: u64,
+) {
+    line.begin_object("delta")
+        .u64("since_ms", since_ms)
+        .u64("frames_sent", s.frames_sent.saturating_sub(p.frames_sent))
+        .u64(
+            "frames_dropped",
+            sender_frame_drops(s).saturating_sub(sender_frame_drops(p)),
+        )
+        .u64(
+            "slots_skipped",
+            s.slots_skipped.saturating_sub(p.slots_skipped),
+        )
+        .u64(
+            "packets_queued",
+            s.packets_queued.saturating_sub(p.packets_queued),
+        )
+        .u64("tx_packets", s.tx.packets.saturating_sub(p.tx.packets))
+        .u64("tx_bytes", s.tx.bytes.saturating_sub(p.tx.bytes))
+        .u64(
+            "tx_packets_late",
+            s.tx.packets_late.saturating_sub(p.tx.packets_late),
+        )
+        .u64(
+            "tx_drops",
+            sender_packet_drops(s).saturating_sub(sender_packet_drops(p)),
+        )
+        .u64(
+            "pacer_bursts",
+            pacer.bursts.saturating_sub(previous_pacer.bursts),
+        )
+        .u64(
+            "pacer_missed_boundaries",
+            pacer
+                .missed_boundaries
+                .saturating_sub(previous_pacer.missed_boundaries),
+        )
         .end_object();
 }
 
