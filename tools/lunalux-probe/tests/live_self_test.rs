@@ -173,17 +173,21 @@ fn scratch_dir(name: &str) -> PathBuf {
 /// and finish before the socket exists, which a fixed `sleep` only makes
 /// less likely, not impossible.
 fn run_probe_live_synced(args: &[&str], port: u16) -> (String, bool) {
-    run_probe_live_with(args, port, no_settings_file(), None)
+    run_probe_live_with(args, port, no_settings_file(), None, send_frames)
 }
 
 /// [`run_probe_live_synced`] with the two things R-03's ways in need: a
 /// settings file (so `--stream <name>` has a library to look in) and text
 /// on standard input (so `probe live -` has an SDP to read).
+/// `send` is what puts a stream on the wire once the child has joined —
+/// [`send_frames`] for the clean one every counter test uses, or something
+/// that glitches on purpose (S-01).
 fn run_probe_live_with(
     args: &[&str],
     port: u16,
     config: PathBuf,
     stdin_text: Option<&str>,
+    send: fn(u16),
 ) -> (String, bool) {
     let mut child = Command::new(probe_bin())
         .env("LUNALUX_CONFIG", config)
@@ -223,7 +227,7 @@ fn run_probe_live_with(
     // (unused by this test), so it's safe to stop reading here — no risk
     // of a full stderr pipe blocking the child later.
 
-    send_frames(port);
+    send(port);
 
     let mut stdout_buf = String::new();
     child
@@ -470,6 +474,7 @@ fn an_sdp_piped_in_joins_the_same_stream_a_file_would() {
         port,
         no_settings_file(),
         Some(&sdp),
+        send_frames,
     );
 
     let last = last_stats_line(&stdout);
@@ -521,6 +526,7 @@ fn a_stream_saved_on_this_machine_joins_by_name() {
         port,
         config,
         None,
+        send_frames,
     );
 
     let last = last_stats_line(&stdout);
@@ -562,4 +568,238 @@ fn a_stream_name_nobody_saved_is_refused_by_saying_what_is_there() {
         stderr.contains("Bench camera"),
         "the refusal should say what is saved: {stderr}"
     );
+}
+
+// ------------------------------------------------- S-01: a glitch on the wire
+
+/// Frames sent clean before anything goes wrong — enough for the session
+/// to finish joining (one clean delivered frame ends it), so the damage
+/// that follows is counted as damage and not as the cost of the join.
+const S01_CLEAN_FRAMES: u32 = 6;
+
+/// Frames sent with one packet of each deliberately withheld. The
+/// sequence number still advances over the hole, which is exactly what
+/// makes it read as a lost packet rather than as a shorter frame.
+const S01_DAMAGED_FRAMES: u32 = 6;
+
+/// Long enough to cross `lunalux_log::SIGNAL_LOST_AFTER` and be noticed,
+/// short enough that this test costs about three seconds.
+const S01_SILENCE: Duration = Duration::from_millis(2_600);
+
+/// Frames sent after the silence, from a restarted sequence space.
+const S01_RESUMED_FRAMES: u32 = 6;
+
+/// How far the extended sequence number jumps when the sender "restarts".
+///
+/// `st2110_core::reassemble::MAX_FORWARD_GAP` is 2^22 packets: past that,
+/// the assembler stops believing in the gap and resynchronises instead of
+/// charging four million lost packets. The extended sequence number's high
+/// word is 16 bits, so a jump of 65 is 65 × 65536 = 4,259,840 — clear of
+/// the threshold, and nothing a conformant sender ever does by accident.
+const S01_RESYNC_EXT_JUMP: u16 = 65;
+
+/// One frame on the wire, optionally with its `withhold`th packet never
+/// sent.
+fn send_one_frame(
+    sock: &UdpSocket,
+    target: SocketAddrV4,
+    frame: u32,
+    sequence: &mut u16,
+    ext_high: u16,
+    withhold: Option<usize>,
+) {
+    let bytes = frame_bytes(frame);
+    let mut packetizer =
+        Packetizer::new(WIDTH, HEIGHT, false, &bytes, PAYLOAD_BUDGET).expect("packetizer");
+    let mut packet = [0u8; 1500];
+    let mut payload = [0u8; PAYLOAD_BUDGET];
+    let mut index = 0usize;
+    while let Some(built) = packetizer
+        .next_into(ext_high, &mut payload)
+        .expect("payload fits its budget")
+    {
+        let header = RtpHeader {
+            marker: built.is_last,
+            payload_type: PAYLOAD_TYPE,
+            sequence_number: *sequence,
+            timestamp: FIRST_TIMESTAMP.wrapping_add(frame.wrapping_mul(TICKS_PER_FRAME)),
+            ssrc: SSRC,
+            csrc: [0; MAX_CSRC],
+            csrc_count: 0,
+            extension: None,
+            padding_len: None,
+        };
+        let len = rtp::build_into(&mut packet, &header, None, &payload[..built.len])
+            .expect("RTP packet fits");
+        if withhold != Some(index) {
+            sock.send_to(&packet[..len], target).expect("send");
+        }
+        // Advanced whether or not the datagram went: a hole in the
+        // sequence space is the whole point.
+        *sequence = sequence.wrapping_add(1);
+        index += 1;
+    }
+}
+
+/// A stream that goes wrong on purpose, in the three ways S-01 says a
+/// glitch can look from a receiver: frames arriving with holes in them,
+/// the stream stopping altogether, and the sender coming back with its
+/// sequence space restarted.
+fn send_a_stream_that_glitches(port: u16) {
+    let sock = UdpSocket::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)).expect("bind sender");
+    let target = SocketAddrV4::new(Ipv4Addr::LOCALHOST, port);
+    let mut sequence: u16 = 0;
+    let mut frame = 0u32;
+
+    for _ in 0..S01_CLEAN_FRAMES {
+        send_one_frame(&sock, target, frame, &mut sequence, 0, None);
+        frame += 1;
+        std::thread::sleep(FRAME_PERIOD);
+    }
+    for _ in 0..S01_DAMAGED_FRAMES {
+        // The second of this geometry's four packets: not the first (which
+        // would look like joining mid-frame) and not the marker (which
+        // would be a frame that never ended).
+        send_one_frame(&sock, target, frame, &mut sequence, 0, Some(1));
+        frame += 1;
+        std::thread::sleep(FRAME_PERIOD);
+    }
+
+    std::thread::sleep(S01_SILENCE);
+
+    for _ in 0..S01_RESUMED_FRAMES {
+        send_one_frame(
+            &sock,
+            target,
+            frame,
+            &mut sequence,
+            S01_RESYNC_EXT_JUMP,
+            None,
+        );
+        frame += 1;
+        std::thread::sleep(FRAME_PERIOD);
+    }
+}
+
+/// Every `event` line of one kind out of a run log.
+fn log_events<'a>(lines: &'a [String], kind: &str) -> Vec<&'a String> {
+    let needle = format!("\"event\":\"{kind}\"");
+    lines
+        .iter()
+        .filter(|l| l.contains("\"kind\":\"event\"") && l.contains(&needle))
+        .collect()
+}
+
+/// S-01's acceptance, end to end: the compiled binary, a real socket, a
+/// stream that glitches on purpose, and a file afterwards that says what
+/// happened and when.
+///
+/// This is the run the brief's worked sentence comes from — "glitch at
+/// 14:32:07 → loss event of N packets, gap of M sequence numbers, stream
+/// X" — with every part of that sentence read back out of the file here.
+#[test]
+fn every_kind_of_glitch_lands_in_the_run_log_with_the_moment_it_happened() {
+    let dir = scratch_dir("live_glitch_trace");
+    let log = dir.join("glitches.jsonl");
+    let _ = std::fs::remove_file(&log);
+    let port = free_port();
+    let sdp = write_sdp(&dir, port);
+
+    let (_stdout, success) = run_probe_live_with(
+        &[
+            "live",
+            sdp.to_str().unwrap(),
+            "--json",
+            "--interval",
+            "0.5",
+            "--duration",
+            "3.6",
+            "--log",
+            log.to_str().unwrap(),
+        ],
+        port,
+        no_settings_file(),
+        None,
+        send_a_stream_that_glitches,
+    );
+    // Deliberately *not* a clean exit: `probe live`'s exit code reflects
+    // whether anything unexplained was dropped, and this run dropped
+    // packets on purpose. A zero here would mean the health check had
+    // stopped working, which is worth asserting in the same breath.
+    assert!(
+        !success,
+        "probe live called a run with deliberate packet loss clean"
+    );
+
+    let lines: Vec<String> = std::fs::read_to_string(&log)
+        .unwrap_or_else(|e| panic!("reading {}: {e}", log.display()))
+        .lines()
+        .filter(|l| !l.is_empty())
+        .map(|l| l.to_string())
+        .collect();
+    let file = lines.join("\n");
+
+    // A damaged frame, carrying the gap that damaged it. The first one is
+    // the moment it started; the rest are coalesced, which is the other
+    // half of the contract.
+    let damaged = log_events(&lines, "frame_damaged");
+    assert!(!damaged.is_empty(), "no damage was recorded:\n{file}");
+    let first = damaged[0];
+    assert!(first.contains("\"subject\":\"live self-test\""), "{first}");
+    assert_eq!(json_u64(first, "loss_packets"), 1, "{first}");
+    assert_eq!(json_u64(first, "packets_lost"), 1, "{first}");
+    assert!(first.contains("\"at_ext_seq\":"), "{first}");
+    assert!(first.contains("\"through_ext_seq\":"), "{first}");
+    // Stamped to the millisecond, like every line — this is the "when"
+    // the whole brief is about.
+    assert!(
+        first.contains("\"at\":\"20") && first.contains("Z\""),
+        "{first}"
+    );
+
+    // The stream stopping, and coming back.
+    let signal = log_events(&lines, "stream_signal");
+    assert_eq!(signal.len(), 2, "expected a lost and a returned:\n{file}");
+    assert!(signal[0].contains("\"state\":\"lost\""), "{}", signal[0]);
+    assert!(
+        json_u64(signal[0], "quiet_ms") >= 2_000,
+        "called lost too early: {}",
+        signal[0]
+    );
+    assert!(
+        signal[1].contains("\"state\":\"returned\""),
+        "{}",
+        signal[1]
+    );
+
+    // And the restarted sequence space the sender came back with.
+    let resync = log_events(&lines, "sequence_resync");
+    assert_eq!(resync.len(), 1, "expected one resync:\n{file}");
+    assert_eq!(json_u64(resync[0], "resyncs"), 1, "{}", resync[0]);
+
+    // Every tick says what changed since the last one, so a reader can
+    // find the interesting second without diffing the file by hand.
+    let ticks: Vec<&String> = lines
+        .iter()
+        .filter(|l| l.contains("\"kind\":\"receiver_tick\""))
+        .collect();
+    assert!(ticks.len() >= 4, "{file}");
+    for tick in &ticks {
+        assert!(tick.contains("\"delta\":{\"since_ms\":"), "{tick}");
+    }
+    // At least one second was interesting, and says so in its own delta.
+    assert!(
+        ticks
+            .iter()
+            .any(|t| t.split("\"delta\":").nth(1).is_some_and(|d| d
+                .contains("\"frames_damaged\":1")
+                || d.contains("\"frames_damaged\":2")
+                || d.contains("\"frames_damaged\":3")
+                || d.contains("\"frames_damaged\":4")
+                || d.contains("\"frames_damaged\":5")
+                || d.contains("\"frames_damaged\":6"))),
+        "no tick's delta carried the damage:\n{file}"
+    );
+
+    let _ = std::fs::remove_file(&log);
 }
