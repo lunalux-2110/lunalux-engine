@@ -20,8 +20,9 @@ use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 use std::path::PathBuf;
 use std::sync::{Mutex, MutexGuard};
+use std::time::{Duration, Instant};
 
-use lunalux_log::{LogOptions, Name, Record, ViewerCounters};
+use lunalux_log::{LogOptions, Name, ReceiverWatch, Record, SenderWatch, ViewerCounters};
 use lunalux_net::TxPacerSnapshot;
 use lunalux_stream::{DrainSnapshot, SenderStatsSnapshot, SessionStatsSnapshot};
 
@@ -185,6 +186,56 @@ fn logging_on_costs_the_producer_no_allocation() {
     assert_eq!(
         allocations, 0,
         "an open gate allocated {allocations} times on the producer thread"
+    );
+
+    lunalux_log::stop();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// S-01's own version of the claim above.
+///
+/// A watch is asked on **every pass** of a tool's loop — 20 ms in Probe, a
+/// render pass in the viewer, a frame in `pattern` — and the overwhelming
+/// majority of those passes have nothing to report. That pass is the one
+/// with a cost rule: emitting an event allocates and is supposed to, but a
+/// watch that allocated while merely *looking* would put a per-pass cost
+/// on threads that are running next to media.
+#[test]
+fn watching_a_clean_stream_costs_the_caller_no_allocation() {
+    let _guard = serialised();
+    let dir = scratch();
+    let _ = std::fs::remove_dir_all(&dir);
+    lunalux_log::start(LogOptions::new(&dir, "probe", "v0")).unwrap();
+
+    let mut receiver = ReceiverWatch::new("Camera 1");
+    let mut sender = SenderWatch::new("bars 1080p59.94");
+    let mut stats = SessionStatsSnapshot::default();
+    let mut send = SenderStatsSnapshot::default();
+    let start = Instant::now();
+    // The first observe of each takes its baseline; the counted loop is
+    // every pass after that.
+    receiver.observe(&stats, start);
+    sender.observe(&send, start);
+
+    // Forty seconds of a three-stream-class load at Probe's poll cadence,
+    // with the sender crossing its late-wave window 160 times and never
+    // being late — the path that decides "nothing to report" and returns.
+    let allocations = measure(|| {
+        for pass in 1..=2_000u64 {
+            let now = start + Duration::from_millis(pass * 20);
+            stats.packets_placed += 4_320;
+            stats.rx.packets += 4_320;
+            stats.frames_completed = pass / 3;
+            send.tx.packets += 4_320;
+            send.packets_queued += 4_320;
+            send.frames_sent = pass / 3;
+            receiver.observe(&stats, now);
+            sender.observe(&send, now);
+        }
+    });
+    assert_eq!(
+        allocations, 0,
+        "watching a clean stream allocated {allocations} times"
     );
 
     lunalux_log::stop();

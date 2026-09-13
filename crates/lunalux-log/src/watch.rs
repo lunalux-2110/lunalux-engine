@@ -587,9 +587,13 @@ impl SenderWatch {
 
         match self.wave.as_mut() {
             Some(wave) => {
-                wave.packets += packets;
-                wave.packets_late += late;
                 if fraction >= LATE_WAVE_FRACTION {
+                    // Only the windows that were actually late are the
+                    // wave: the quiet ones below are hysteresis, and
+                    // counting them would dilute the percentages of the
+                    // thing being reported.
+                    wave.packets += packets;
+                    wave.packets_late += late;
                     wave.peak_fraction = wave.peak_fraction.max(fraction);
                     wave.last_above = now;
                     wave.quiet_windows = 0;
