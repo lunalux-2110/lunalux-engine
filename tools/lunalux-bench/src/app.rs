@@ -1568,9 +1568,20 @@ impl App {
         Ok(())
     }
 
+    /// Stops the Demo sender, and does not return until its generator is
+    /// gone from this machine.
+    ///
+    /// Synchronous because a restart must be safe (G-02): the next Start
+    /// may land a moment after this returns, and two `lunalux-pattern`
+    /// processes on one multicast group interleave their packets into one
+    /// another's stream. [`DemoHandle::stop_and_wait`] lets the session's
+    /// own thread do the orderly teardown first — the box's receiver is
+    /// disconnected before the sender stops — and reaps whatever is left
+    /// if that thread is wedged on a device that has gone away.
     pub fn stop_demo(&self) {
-        if let Some(demo) = self.demo.lock().unwrap().as_ref() {
-            demo.stop();
+        let handle = self.demo.lock().unwrap().as_ref().map(Arc::clone);
+        if let Some(demo) = handle {
+            demo.stop_and_wait();
         }
     }
 
