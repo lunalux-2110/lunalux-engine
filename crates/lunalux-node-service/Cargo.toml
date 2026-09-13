@@ -1,0 +1,16 @@
+[package]
+name = "lunalux-node-service"
+description = "The machine node service: the loopback registration API local apps contribute NMOS resources to this machine's node through (ADR 0022), and the client that speaks it."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[dependencies]
+# The resources being registered, and the change types the activations
+# arrive as. ADR 0022: "the bodies are the node crate's own types" — this
+# crate adds a wire format and a lease, and invents no model of its own.
+lunalux-nmos-node.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true

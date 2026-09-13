@@ -1,0 +1,722 @@
+//! The app half: a client that keeps this app's resources registered with
+//! the machine's node, and never makes the app wait for it.
+//!
+//! # The rule that shapes everything here
+//!
+//! **No call an application makes blocks on the network.** A LunaLux source
+//! in OBS renders whether or not this machine has a node service, whether
+//! or not it is answering, and whether or not it has ever answered (ADR
+//! 0022, N-01 §6 — the manual SDP path is permanent and first-class). So
+//! every method below writes down what the app *wants* and returns; two
+//! background threads make the machine's node match it.
+//!
+//! # Why two threads
+//!
+//! One waits and one works. The **poller** is parked in a long poll almost
+//! all of the time, because an IS-05 "start receiving now" should arrive in
+//! milliseconds rather than at the end of a poll interval. The **writer**
+//! does everything an app asks for — attach, register, rename, remove,
+//! report — and must answer to a source being created *now*, which it could
+//! not do if it were the thread parked in a 20-second read.
+//!
+//! # State, not edges
+//!
+//! What crosses back is a desired state ([`ReceiverChange`]), collapsed per
+//! resource, and the client re-reads the whole of it after every reattach.
+//! A dropped connection, a Bench restart, a missed message: all of them
+//! cost a resync, and none of them can leave the app doing something a
+//! controller did not ask for.
+
+use std::collections::BTreeMap;
+use std::net::{Shutdown, TcpStream};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::thread::JoinHandle;
+use std::time::Duration;
+
+use serde_json::{json, Value};
+
+use lunalux_nmos_node::ReceiverChange;
+
+use crate::http::{self, Fault};
+use crate::wire;
+
+/// How long the client asks the service to hold a long poll.
+///
+/// Shorter than the service's own patience, so the round trip is ended by
+/// this side rather than discovered as a timeout on that one.
+const POLL_SECONDS: u64 = 15;
+
+/// How long to leave it before trying again after the service was not
+/// there. A person who starts Bench should see their sources appear within
+/// a couple of seconds, and an idle machine with no Bench should not be
+/// making a connection a second for ever.
+const RETRY: Duration = Duration::from_secs(2);
+
+/// What an app can say about a resource it has registered.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Desired {
+    label: String,
+    description: String,
+    interface: Option<String>,
+    /// The attachment generation this registration was last accepted
+    /// under. `None` means the service has not been told about it yet —
+    /// which is also what every resource becomes after a reattach, and is
+    /// what makes reconnecting a resync rather than a special case.
+    accepted: Option<u64>,
+    /// The app has asked for this to go; it is kept only until the service
+    /// has been told.
+    gone: bool,
+}
+
+/// Whether this app has an NMOS presence on this machine, and the sentence
+/// to show a person about it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Presence {
+    /// Whether the machine's node service is answering and this app is
+    /// attached to it.
+    pub attached: bool,
+    /// What the machine's node calls itself, when there is one.
+    pub node_label: Option<String>,
+    /// The whole truth in a few short lines, ready to put in a properties
+    /// panel. Never empty.
+    pub note: String,
+    /// The last thing that went wrong, when something did — a refused
+    /// registration, or why the service could not be reached. Already part
+    /// of [`Presence::note`]; separate for a caller that logs it.
+    pub problem: Option<String>,
+}
+
+#[derive(Debug, Default)]
+struct State {
+    token: Option<String>,
+    /// What the service prefixes this app's keys with, learned at attach.
+    namespace: String,
+    node_label: Option<String>,
+    /// Bumped on every attachment. A resource whose `accepted` generation
+    /// is not this one has to be registered again.
+    generation: u64,
+    /// Whether the current generation's resources have all been pushed and
+    /// the node's own view read back.
+    resynced: bool,
+    desired: BTreeMap<String, Desired>,
+    /// Status facts the app has reported that the service has not been told
+    /// yet — edges, unlike registrations, so they queue rather than
+    /// collapse into desired state.
+    reports: Vec<Report>,
+    /// The newest activation for each resource, waiting for the app to
+    /// collect it.
+    changes: BTreeMap<String, ReceiverChange>,
+    /// Why there is no presence, when there is none.
+    fault: Option<String>,
+    stop: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Report {
+    ReceiverClosed(String),
+}
+
+#[derive(Debug, Default)]
+struct Shared {
+    state: Mutex<State>,
+    /// Wakes the writer: something to register, remove, report, or a
+    /// backoff that has run out.
+    work: Condvar,
+    /// Wakes the poller: there is a token to poll with, or it is time to
+    /// stop.
+    ready: Condvar,
+    /// The socket the poller is parked on, so a client going away can end
+    /// its wait now rather than in fifteen seconds.
+    parked: Mutex<Option<TcpStream>>,
+    stopping: AtomicBool,
+}
+
+impl Shared {
+    fn lock(&self) -> MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// This app's attachment to the machine's node service.
+///
+/// Created by [`Client::attach`], which starts its threads and returns
+/// immediately whether or not anything is listening. Dropping it detaches:
+/// the app's resources come off the node right away rather than waiting out
+/// a lease.
+#[derive(Debug)]
+pub struct Client {
+    shared: Arc<Shared>,
+    port: u16,
+    threads: Vec<JoinHandle<()>>,
+}
+
+impl Client {
+    /// Attaches this app to the machine's node service on `port`.
+    ///
+    /// Never fails and never blocks: with no service there, this is an app
+    /// with no NMOS presence and a sentence saying so
+    /// ([`Client::presence`]), retrying quietly in the background until
+    /// there is one.
+    ///
+    /// `app` names the application ("lunalux-obs"); the service derives the
+    /// namespace this app's keys live under from it, so it is part of
+    /// resource identity and must not change between releases. `instance`
+    /// tells two runs of it apart and is free-form — a pid will do.
+    pub fn attach(app: &str, instance: &str, port: u16) -> Client {
+        let shared = Arc::new(Shared::default());
+        shared.lock().fault = Some("not attached yet".to_string());
+
+        let writer = {
+            let shared = Arc::clone(&shared);
+            let app = app.to_string();
+            let instance = instance.to_string();
+            std::thread::Builder::new()
+                .name("lunalux-node-writer".into())
+                .spawn(move || write_loop(&shared, port, &app, &instance))
+        };
+        let poller = {
+            let shared = Arc::clone(&shared);
+            std::thread::Builder::new()
+                .name("lunalux-node-poller".into())
+                .spawn(move || poll_loop(&shared, port))
+        };
+
+        let threads = [writer, poller].into_iter().flatten().collect();
+        Client {
+            shared,
+            port,
+            threads,
+        }
+    }
+
+    /// Registers a receiver — somewhere on this machine a controller can
+    /// route a stream to — or updates the one already under `key`.
+    ///
+    /// `key` is identity and must be the app's own stable id for the
+    /// thing: the same key is the same NMOS resource, with the same UUID,
+    /// next week and next release. `label` is what a person sees and may
+    /// change as often as they like; a change to it restamps the resource
+    /// so controllers notice.
+    pub fn register_receiver(
+        &self,
+        key: &str,
+        label: &str,
+        description: &str,
+        interface: Option<&str>,
+    ) {
+        let mut state = self.shared.lock();
+        let wanted = Desired {
+            label: label.to_string(),
+            description: description.to_string(),
+            interface: interface.map(str::to_string),
+            accepted: None,
+            gone: false,
+        };
+        match state.desired.get_mut(key) {
+            // An unchanged registration is not work: OBS calls `update` for
+            // settings that have nothing to do with us, and re-registering
+            // on every one of them would be a request per keystroke.
+            Some(existing)
+                if !existing.gone
+                    && existing.label == wanted.label
+                    && existing.description == wanted.description
+                    && existing.interface == wanted.interface => {}
+            Some(existing) => {
+                *existing = wanted;
+                drop(state);
+                self.shared.work.notify_all();
+            }
+            None => {
+                state.desired.insert(key.to_string(), wanted);
+                drop(state);
+                self.shared.work.notify_all();
+            }
+        }
+    }
+
+    /// Stops advertising the resource registered under `key`.
+    ///
+    /// The identity is kept by the node, so registering the same key again
+    /// — next launch, or after the operator undoes a deletion — brings back
+    /// the same resource rather than a new one.
+    pub fn remove(&self, key: &str) {
+        let mut state = self.shared.lock();
+        match state.desired.get_mut(key) {
+            // Never registered anywhere: forget it locally and say nothing.
+            Some(existing) if existing.accepted.is_none() => {
+                state.desired.remove(key);
+                return;
+            }
+            Some(existing) => existing.gone = true,
+            None => return,
+        }
+        state.changes.remove(key);
+        drop(state);
+        self.shared.work.notify_all();
+    }
+
+    /// Reports that a receiver is not receiving after all — the app could
+    /// not show what it was patched to.
+    ///
+    /// The node puts the receiver back to inactive, so a controller reading
+    /// it a moment later sees the truth rather than an activation that
+    /// claimed to work.
+    pub fn receiver_closed(&self, key: &str) {
+        let mut state = self.shared.lock();
+        let report = Report::ReceiverClosed(key.to_string());
+        if !state.reports.contains(&report) {
+            state.reports.push(report);
+        }
+        drop(state);
+        self.shared.work.notify_all();
+    }
+
+    /// Takes the newest activation for `key`, if a controller has asked for
+    /// anything since this was last called.
+    ///
+    /// Never blocks, so an app's frame tick can call it every frame. What
+    /// comes back is a **desired state**, not an event: an app that acts on
+    /// it by reconciling — open this, close that — cannot be left doing the
+    /// wrong thing by a message it missed.
+    pub fn take_change(&self, key: &str) -> Option<ReceiverChange> {
+        self.shared.lock().changes.remove(key)
+    }
+
+    /// Whether this app has an NMOS presence, and the sentence to show for
+    /// it.
+    pub fn presence(&self) -> Presence {
+        let state = self.shared.lock();
+        let attached = state.token.is_some();
+        let node_label = state.node_label.clone();
+        let problem = state.fault.clone();
+        let note = if attached {
+            let mut note = format!(
+                "NMOS: registered with this machine's node.\nIt is advertised as {}.",
+                node_label.as_deref().unwrap_or("this machine")
+            );
+            // Attached and something still went wrong — a key the node
+            // would not file, an interface it does not advertise. Said
+            // here, because a refusal nobody sees is a refusal nobody
+            // fixes.
+            if let Some(problem) = &problem {
+                note.push('\n');
+                note.push_str(problem);
+            }
+            note
+        } else {
+            // N-01 §6, said the way the owner asked for it: what is true,
+            // what still works, and what to do about it — never an error.
+            concat!(
+                "NMOS: not available.\n",
+                "This machine's node is hosted by LunaLux Bench, which is not running.\n",
+                "Start Bench to put this source on the control plane.\n",
+                "The stream description above works either way."
+            )
+            .to_string()
+        };
+        Presence {
+            attached,
+            node_label,
+            note,
+            problem,
+        }
+    }
+
+    /// The port this client is dialling — the machine's node service, on
+    /// loopback.
+    pub fn port(&self) -> u16 {
+        self.port
+    }
+
+    /// Gives the lease back and stops the threads.
+    ///
+    /// Called by [`Drop`] as well, so an app that simply lets the client go
+    /// still leaves the node tidy. Detaching *before* joining is what makes
+    /// this quick: the service drops the attachment, the parked long poll
+    /// is answered at once, and both threads are already on their way out.
+    pub fn detach(&mut self) {
+        if self.shared.stopping.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let token = {
+            let mut state = self.shared.lock();
+            state.stop = true;
+            state.token.take()
+        };
+        if let Some(token) = token {
+            let _ = http::request(
+                self.port,
+                "POST",
+                &wire::url(wire::DETACH, ""),
+                Some(&json!({ "token": token }).to_string()),
+                Duration::from_secs(2),
+                |_| {},
+            );
+        }
+        // Whatever the detach did, the poller may still be parked on a
+        // socket. Ending it here is the difference between a host
+        // application closing now and closing in fifteen seconds.
+        if let Some(stream) = self
+            .shared
+            .parked
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+        {
+            let _ = stream.shutdown(Shutdown::Both);
+        }
+        self.shared.work.notify_all();
+        self.shared.ready.notify_all();
+        for thread in self.threads.drain(..) {
+            let _ = thread.join();
+        }
+    }
+}
+
+impl Drop for Client {
+    fn drop(&mut self) {
+        self.detach();
+    }
+}
+
+// ---------------------------------------------------------------- the writer
+
+fn write_loop(shared: &Arc<Shared>, port: u16, app: &str, instance: &str) {
+    loop {
+        if shared.lock().stop {
+            return;
+        }
+        let token = shared.lock().token.clone();
+        let Some(token) = token else {
+            if attach_once(shared, port, app, instance).is_err() {
+                wait(shared, &shared.work, RETRY);
+            }
+            continue;
+        };
+        match next_task(shared) {
+            Some(task) => {
+                if run_task(shared, port, &token, task).is_err() {
+                    wait(shared, &shared.work, RETRY);
+                }
+            }
+            // Everything the app has asked for has been done. The poller is
+            // renewing the lease; there is nothing to do but wait to be
+            // asked for something.
+            None => wait(shared, &shared.work, Duration::from_secs(60)),
+        }
+    }
+}
+
+fn attach_once(shared: &Arc<Shared>, port: u16, app: &str, instance: &str) -> Result<(), ()> {
+    let body = json!({ "app": app, "instance": instance }).to_string();
+    let reply = http::request(
+        port,
+        "POST",
+        &wire::url(wire::ATTACH, ""),
+        Some(&body),
+        Duration::from_secs(5),
+        |_| {},
+    );
+    let mut state = shared.lock();
+    match reply {
+        Ok(reply) if reply.is_success() => {
+            let Some(token) = reply.body.get("token").and_then(Value::as_str) else {
+                state.fault = Some("the machine's node service attached without a token".into());
+                return Err(());
+            };
+            state.token = Some(token.to_string());
+            state.namespace = reply
+                .body
+                .get("namespace")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string();
+            state.node_label = reply
+                .body
+                .get("node_label")
+                .and_then(Value::as_str)
+                .map(str::to_string);
+            state.fault = None;
+            // Everything this app has is new to this attachment, whether it
+            // is new to the app or not. That is the resync.
+            state.generation += 1;
+            state.resynced = false;
+            for desired in state.desired.values_mut() {
+                desired.accepted = None;
+            }
+            drop(state);
+            shared.ready.notify_all();
+            Ok(())
+        }
+        Ok(reply) => {
+            state.fault = Some(reply.message());
+            Err(())
+        }
+        Err(fault) => {
+            state.fault = Some(fault.to_string());
+            Err(())
+        }
+    }
+}
+
+/// One thing the writer can do, taken out of the shared state so the HTTP
+/// call happens with no lock held.
+enum Task {
+    Register {
+        key: String,
+        desired: Desired,
+        generation: u64,
+    },
+    Remove {
+        key: String,
+    },
+    Report(Report),
+    Resync {
+        generation: u64,
+    },
+}
+
+fn next_task(shared: &Arc<Shared>) -> Option<Task> {
+    let state = shared.lock();
+    let generation = state.generation;
+    if let Some(report) = state.reports.first().cloned() {
+        return Some(Task::Report(report));
+    }
+    if let Some(key) = state
+        .desired
+        .iter()
+        .find(|(_, desired)| desired.gone)
+        .map(|(key, _)| key.clone())
+    {
+        return Some(Task::Remove { key });
+    }
+    if let Some((key, desired)) = state
+        .desired
+        .iter()
+        .find(|(_, desired)| desired.accepted != Some(generation))
+        .map(|(key, desired)| (key.clone(), desired.clone()))
+    {
+        return Some(Task::Register {
+            key,
+            desired,
+            generation,
+        });
+    }
+    // Registered everything; now find out what the node already believes
+    // about it all, which is the half of the resync that catches an
+    // activation that happened while this app was away.
+    (!state.resynced).then_some(Task::Resync { generation })
+}
+
+fn run_task(shared: &Arc<Shared>, port: u16, token: &str, task: Task) -> Result<(), ()> {
+    match task {
+        Task::Register {
+            key,
+            desired,
+            generation,
+        } => {
+            let body = json!({
+                "token": token,
+                "key": key,
+                "label": desired.label,
+                "description": desired.description,
+                "interface": desired.interface,
+            });
+            let reply = post(shared, port, wire::RECEIVER, &body)?;
+            let mut state = shared.lock();
+            if reply.is_success() {
+                if let Some(existing) = state.desired.get_mut(&key) {
+                    existing.accepted = Some(generation);
+                }
+                Ok(())
+            } else {
+                // A refusal is about this one resource — a key the node
+                // cannot file, a name nothing can bind to. Remembering it
+                // as accepted stops the writer spinning on it; the sentence
+                // is what a person sees.
+                if let Some(existing) = state.desired.get_mut(&key) {
+                    existing.accepted = Some(generation);
+                }
+                state.fault = Some(reply.message());
+                Ok(())
+            }
+        }
+        Task::Remove { key } => {
+            let body = json!({ "token": token, "key": key });
+            let reply = post(shared, port, wire::REMOVE, &body)?;
+            if reply.is_success() {
+                shared.lock().desired.remove(&key);
+            }
+            Ok(())
+        }
+        Task::Report(Report::ReceiverClosed(key)) => {
+            let body = json!({ "token": token, "key": key });
+            let reply = post(shared, port, wire::RECEIVER_CLOSED, &body)?;
+            if reply.is_success() {
+                shared
+                    .lock()
+                    .reports
+                    .retain(|report| *report != Report::ReceiverClosed(key.clone()));
+            }
+            Ok(())
+        }
+        Task::Resync { generation } => {
+            let reply = http::request(
+                port,
+                "GET",
+                &wire::url(wire::RESOURCES, &format!("token={token}")),
+                None,
+                Duration::from_secs(5),
+                |_| {},
+            );
+            let reply = handled(shared, reply)?;
+            if !reply.is_success() {
+                return Ok(());
+            }
+            let mut state = shared.lock();
+            if state.generation != generation {
+                // A reattach happened while this was in flight; the answer
+                // describes an attachment that is gone.
+                return Ok(());
+            }
+            let namespace = state.namespace.clone();
+            if let Some(receivers) = reply.body.get("receivers").and_then(Value::as_array) {
+                for change in receivers.iter().filter_map(wire::receiver_change_of) {
+                    remember(&mut state, &namespace, change);
+                }
+            }
+            state.resynced = true;
+            Ok(())
+        }
+    }
+}
+
+fn post(shared: &Arc<Shared>, port: u16, route: &str, body: &Value) -> Result<http::Reply, ()> {
+    let reply = http::request(
+        port,
+        "POST",
+        &wire::url(route, ""),
+        Some(&body.to_string()),
+        Duration::from_secs(5),
+        |_| {},
+    );
+    handled(shared, reply)
+}
+
+/// Turns a reply into "carry on" or "start again", and records why when the
+/// answer was that nothing is there.
+fn handled(shared: &Arc<Shared>, reply: Result<http::Reply, Fault>) -> Result<http::Reply, ()> {
+    match reply {
+        Ok(reply) if reply.status == 401 && wire::says_attach_again(&reply.body) => {
+            let mut state = shared.lock();
+            state.token = None;
+            state.fault = Some(reply.message());
+            drop(state);
+            shared.work.notify_all();
+            Err(())
+        }
+        Ok(reply) => Ok(reply),
+        Err(fault) => {
+            let mut state = shared.lock();
+            state.token = None;
+            state.fault = Some(fault.to_string());
+            drop(state);
+            shared.work.notify_all();
+            Err(())
+        }
+    }
+}
+
+// ---------------------------------------------------------------- the poller
+
+fn poll_loop(shared: &Arc<Shared>, port: u16) {
+    loop {
+        let token = {
+            let state = shared.lock();
+            if state.stop {
+                return;
+            }
+            match state.token.clone() {
+                Some(token) => token,
+                None => {
+                    // Nothing to poll with. The writer is attaching; this
+                    // sleeps until it has.
+                    let (guard, _) = shared
+                        .ready
+                        .wait_timeout(state, RETRY)
+                        .unwrap_or_else(PoisonError::into_inner);
+                    drop(guard);
+                    continue;
+                }
+            }
+        };
+
+        let path = wire::url(wire::CHANGES, &format!("token={token}&wait={POLL_SECONDS}"));
+        let reply = http::request(
+            port,
+            "GET",
+            &path,
+            None,
+            Duration::from_secs(POLL_SECONDS + 5),
+            |stream| {
+                // Kept so a client that is going away can end this wait
+                // now. A failed clone costs only that promptness.
+                if let Ok(clone) = stream.try_clone() {
+                    *shared.parked.lock().unwrap_or_else(PoisonError::into_inner) = Some(clone);
+                }
+            },
+        );
+        *shared.parked.lock().unwrap_or_else(PoisonError::into_inner) = None;
+
+        if shared.stopping.load(Ordering::SeqCst) {
+            return;
+        }
+        let Ok(reply) = handled(shared, reply) else {
+            wait(shared, &shared.ready, RETRY);
+            continue;
+        };
+        if !reply.is_success() {
+            wait(shared, &shared.ready, RETRY);
+            continue;
+        }
+        let mut state = shared.lock();
+        let namespace = state.namespace.clone();
+        if let Some(receivers) = reply.body.get("receivers").and_then(Value::as_array) {
+            for change in receivers.iter().filter_map(wire::receiver_change_of) {
+                remember(&mut state, &namespace, change);
+            }
+        }
+    }
+}
+
+/// Files an activation under the app's own key, so an app looks up what it
+/// registered rather than what the node calls it.
+fn remember(state: &mut State, namespace: &str, change: ReceiverChange) {
+    let prefix = format!("{namespace}:");
+    let key = change
+        .key
+        .strip_prefix(&prefix)
+        .unwrap_or(&change.key)
+        .to_string();
+    // A change for something this app no longer has is not worth keeping:
+    // it would be collected by a resource registered under that key later
+    // and acted on out of nowhere.
+    if !state.desired.contains_key(&key) {
+        return;
+    }
+    state.changes.insert(key, change);
+}
+
+/// Waits on `condvar` unless the client is already stopping, so a shutdown
+/// is never delayed by a backoff.
+fn wait(shared: &Arc<Shared>, condvar: &Condvar, patience: Duration) {
+    let state = shared.lock();
+    if state.stop {
+        return;
+    }
+    let (guard, _) = condvar
+        .wait_timeout(state, patience)
+        .unwrap_or_else(PoisonError::into_inner);
+    drop(guard);
+}
