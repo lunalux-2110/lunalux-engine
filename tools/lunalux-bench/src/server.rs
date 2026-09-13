@@ -596,6 +596,16 @@ fn start_demo(app: &Arc<App>, body: &str) -> Result<Value, String> {
             PatternRequest::Solid { color }
         }
         Some("gradient") => PatternRequest::Gradient,
+        Some("sync-test") => PatternRequest::SyncTest {
+            // Zero is how the page spells a blank box; the blip period
+            // has a default in `lunalux-pattern` and a blank field means
+            // "whatever that is".
+            period: body
+                .get("period")
+                .and_then(Value::as_u64)
+                .filter(|period| *period > 0),
+            bounce: body.get("bounce").and_then(Value::as_bool).unwrap_or(false),
+        },
         Some("grid") => PatternRequest::Grid {
             // What the request leaves out stays out, all the way to the
             // command line: `lunalux-pattern` holds the grid's defaults,

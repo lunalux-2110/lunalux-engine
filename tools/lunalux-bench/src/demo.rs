@@ -119,6 +119,20 @@ pub enum PatternRequest {
     /// Both knobs are optional because both have a default, and the
     /// default lives in `lunalux-pattern`: `None` reaches the command
     /// line as a flag that is simply not passed.
+    /// The beep-and-flash A/V sync reference (G-03): three circles and
+    /// three beeps, then a fourth of each that is visibly and audibly
+    /// different, off one media clock.
+    ///
+    /// The only pattern here that sends **sound as well as picture**, and
+    /// the only one whose point is the relationship between the two — so
+    /// a receiver watching it needs to be playing the audio for it to
+    /// mean anything.
+    SyncTest {
+        /// Milliseconds between blips.
+        period: Option<u64>,
+        /// Add the falling ball that lands on each blip.
+        bounce: bool,
+    },
     Grid {
         /// Pixels between grid lines.
         pitch: Option<u32>,
@@ -138,6 +152,16 @@ impl PatternRequest {
             PatternRequest::Solid { color } => format!("solid {color}, {width}x{height}@{rate}"),
             PatternRequest::Gradient => format!("gradient, {width}x{height}@{rate}"),
             PatternRequest::Image { path } => format!("{path}, at its own size, @{rate}"),
+            PatternRequest::SyncTest { period, bounce } => {
+                let mut how = String::new();
+                if let Some(period) = period {
+                    how.push_str(&format!("{period} ms apart, "));
+                }
+                if *bounce {
+                    how.push_str("bouncing ball, ");
+                }
+                format!("A/V sync test, {how}{width}x{height}@{rate}")
+            }
             PatternRequest::Grid { pitch, scroll } => {
                 // Only what was actually asked for is named. Printing
                 // "default" in place of a number the sender has not
@@ -874,6 +898,20 @@ fn pattern_args(
             args.push("image".to_string());
             args.push(path.clone());
         }
+        PatternRequest::SyncTest { period, bounce } => {
+            args.push("sync-test".to_string());
+            // What the panel did not ask for stays out, all the way to
+            // the command line: `lunalux-pattern` holds this signal's
+            // defaults, and a copy of them here would be a second opinion
+            // free to drift from it — the same rule the grid follows.
+            if let Some(period) = period {
+                args.push("--period".to_string());
+                args.push(period.to_string());
+            }
+            if *bounce {
+                args.push("--bounce".to_string());
+            }
+        }
         PatternRequest::Grid { pitch, scroll } => {
             args.push("grid".to_string());
             if let Some(pitch) = pitch {
@@ -1022,6 +1060,63 @@ mod tests {
         assert_eq!(args[0], "image");
         assert_eq!(args[1], "/tmp/test.png");
         assert!(!args.contains(&"--size".to_string()));
+    }
+
+    /// The sync test is the one pattern whose command line the panel
+    /// must get right *and* whose value depends on a second essence the
+    /// panel never mentions — so what reaches `lunalux-pattern` is worth
+    /// pinning: the subcommand, the ball, and nothing invented.
+    #[test]
+    fn a_sync_test_carries_its_period_and_its_ball() {
+        let mut request = DemoRequest {
+            pattern: PatternRequest::SyncTest {
+                period: Some(750),
+                bounce: true,
+            },
+            width: 1280,
+            height: 720,
+            rate: 60,
+            moving: false,
+            group_index: 0,
+            channel: String::new(),
+            watch: false,
+            payload_budget: None,
+        };
+        let dest: SocketAddrV4 = "239.20.20.1:6000".parse().unwrap();
+        let args = pattern_args(&request, dest, Path::new("/tmp/pattern.sdp"), "en5");
+        assert_eq!(args[0], "sync-test");
+        assert!(args.contains(&"--period".to_string()));
+        assert!(args.contains(&"750".to_string()));
+        assert!(args.contains(&"--bounce".to_string()));
+        assert!(args.contains(&"1280x720".to_string()));
+
+        // A blank period and no ball leave both out, so the sender's own
+        // defaults decide — this panel does not hold a second copy of
+        // them.
+        request.pattern = PatternRequest::SyncTest {
+            period: None,
+            bounce: false,
+        };
+        let args = pattern_args(&request, dest, Path::new("/tmp/pattern.sdp"), "en5");
+        assert_eq!(args[0], "sync-test");
+        assert!(!args.contains(&"--period".to_string()), "{args:?}");
+        assert!(!args.contains(&"--bounce".to_string()), "{args:?}");
+    }
+
+    /// What a controller reads about the stream says it has sound in it,
+    /// because that is the whole difference between this pattern and
+    /// every other one here.
+    #[test]
+    fn a_sync_test_describes_itself_as_a_sync_test() {
+        let described = PatternRequest::SyncTest {
+            period: Some(500),
+            bounce: true,
+        }
+        .describe(1920, 1080, 60);
+        assert!(described.contains("A/V sync test"), "{described}");
+        assert!(described.contains("500 ms apart"), "{described}");
+        assert!(described.contains("bouncing ball"), "{described}");
+        assert!(described.contains("1920x1080@60"), "{described}");
     }
 
     /// The grid's two knobs are the first pattern options the panel has

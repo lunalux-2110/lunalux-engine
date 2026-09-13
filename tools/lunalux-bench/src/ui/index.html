@@ -503,6 +503,7 @@
           <select id="demo-pattern">
             <option value="bars">Colour bars</option>
             <option value="grid">Scrolling grid</option>
+            <option value="sync-test">A/V sync test (beep and flash)</option>
             <option value="gradient">Gradient</option>
             <option value="solid">Solid colour</option>
             <option value="image">Image file</option>
@@ -522,6 +523,22 @@
         <div class="field hidden" id="demo-image-field">
           <label for="demo-image-path">Image file on this Mac</label>
           <input id="demo-image-path" type="text" placeholder="/path/to/image.png">
+        </div>
+        <div class="field hidden" id="demo-sync-period-field">
+          <label for="demo-sync-period">Blip spacing (ms)</label>
+          <input id="demo-sync-period" type="number" min="50" step="50" value="1000">
+          <span class="hint">Three beeps at one pitch, then a fourth an octave up, with a
+            circle lighting on each. This is the only pattern that sends sound as well as
+            picture, and the point is the two arriving together — so whatever you watch it
+            on has to be playing the audio.</span>
+        </div>
+        <div class="field hidden" id="demo-bounce-field">
+          <label for="demo-bounce">Bouncing ball</label>
+          <label style="font-weight:normal;">
+            <input id="demo-bounce" type="checkbox" checked> land a ball on every blip
+          </label>
+          <span class="hint">The eye catches a landing far more sharply than something
+            switching on — the same reason a clapperboard works.</span>
         </div>
         <div class="field hidden" id="demo-pitch-field">
           <label for="demo-pitch">Grid spacing (px)</label>
@@ -2316,6 +2333,8 @@ function updateDemoFields() {
   $('demo-image-field').classList.toggle('hidden', pattern !== 'image');
   $('demo-pitch-field').classList.toggle('hidden', pattern !== 'grid');
   $('demo-scroll-field').classList.toggle('hidden', pattern !== 'grid');
+  $('demo-sync-period-field').classList.toggle('hidden', pattern !== 'sync-test');
+  $('demo-bounce-field').classList.toggle('hidden', pattern !== 'sync-test');
   $('demo-geometry-fields').classList.toggle('hidden', pattern === 'image');
 }
 $('demo-pattern').onchange = updateDemoFields;
@@ -2401,6 +2420,10 @@ $('demo-start').onclick = async () => {
       // A blank pitch means "whatever lunalux-pattern's own default is",
       // which is why the server drops a zero one.
       pitch: Number($('demo-pitch').value) || 0,
+      // Same blank-means-default rule as pitch: `lunalux-pattern` holds
+      // the sync signal's timing and this page does not repeat it.
+      period: Number($('demo-sync-period').value) || 0,
+      bounce: $('demo-bounce').checked,
       // A scroll of 0 is a real answer — "hold the grid still" — so it
       // cannot use the same blank-means-default trick as pitch. An empty
       // box sends null, which the server reads as "you pick".
