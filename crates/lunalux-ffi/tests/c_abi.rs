@@ -364,7 +364,7 @@ fn newest_wins_reports_what_it_skipped() {
                     // `skipped` counted frames the caller was then handed
                     // anyway, which is the one way this number could lie.
                     assert!(
-                        frame.index >= newest_index + skipped as u64 + 1,
+                        frame.index > newest_index + skipped as u64,
                         "reported {skipped} skipped but the index went {newest_index} -> {}",
                         frame.index
                     );
