@@ -44,6 +44,32 @@
 //! It is also not a presentation model. [`AvSync`] measures; what a player
 //! does about it (delay a buffer, print a warning, refuse) is the player's.
 //!
+//! # Why the expected answer is not zero
+//!
+//! An ST 2110-30 packet's RTP timestamp is the instant of its **first**
+//! sample, and no sender can emit a millisecond of audio before that
+//! millisecond exists. So an audio packet leaves at least one packet time
+//! after the instant it claims, and a conformant sender leaves at exactly
+//! one. Video has the mirror-image parameter in the other direction:
+//! ST 2110-21's `TROFF` is how long after a frame's own instant that
+//! frame's first packet goes out.
+//!
+//! Both numbers are *in the description* — `a=ptime` and `TROFF` — so
+//! [`AvSyncConfig::from_stream_description`] computes what the sender has
+//! declared its own packetization contributes, and
+//! [`AvSyncSnapshot::within_tolerance`] judges the measurement against
+//! *that* rather than against zero. This is frame-model.md's ratified rule
+//! applied to a new number: **a consumer asking "is this stream in sync?"
+//! must not have to subtract the sender's declared behaviour first.**
+//!
+//! Only the provable floor is accounted for. A sender that buffers *more*
+//! than one packet time before transmitting reads as skew — correctly,
+//! because that extra delay is exactly what a receiver has to compensate.
+//! And the raw measurement is never hidden: [`AvSyncSnapshot::skew_ns`] and
+//! [`AvSyncSnapshot::mean_ns`] are what was measured, with
+//! [`AvSyncSnapshot::expected_ns`] beside them saying how much of it the
+//! description already explained.
+//!
 //! # Two bases, and why the second one exists
 //!
 //! [`PairingBasis::SenderReports`] is the real answer and the one ADR 0010
@@ -150,10 +176,14 @@ impl fmt::Display for PairingRefusal {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             PairingRefusal::AwaitingMedia { video, audio } => {
-                write!(f, "waiting for {}", missing(*video, *audio))
+                write!(f, "waiting for {} to deliver", missing(*video, *audio))
             }
             PairingRefusal::AwaitingSenderReports { video, audio } => {
-                write!(f, "waiting for {} sender reports", missing(*video, *audio))
+                write!(
+                    f,
+                    "waiting for a sender report from {}",
+                    missing(*video, *audio)
+                )
             }
             PairingRefusal::MediaClkReferenceClocksDiffer => {
                 f.write_str("the two essences declare different reference clocks")
@@ -169,9 +199,9 @@ impl fmt::Display for PairingRefusal {
 
 fn missing(video_missing: bool, audio_missing: bool) -> &'static str {
     match (video_missing, audio_missing) {
-        (true, true) => "both essences'",
-        (true, false) => "the video essence's",
-        (false, true) => "the audio essence's",
+        (true, true) => "both essences",
+        (true, false) => "the video essence",
+        (false, true) => "the audio essence",
         (false, false) => "nothing",
     }
 }
@@ -190,7 +220,18 @@ pub struct AvSyncConfig {
     /// `a=mediaclk:direct=<offset>` for each essence, when both declare it
     /// against the same reference clock. `None` disables the fallback.
     pub mediaclk: Option<MediaClkPair>,
-    /// What a consumer should judge the measured skew against.
+    /// How much skew the two descriptions say the sender's own
+    /// packetization contributes: the audio essence's packet time, less
+    /// the video essence's `TROFF`. See the module docs — this is the
+    /// provable floor, not a fudge factor, and it is what
+    /// [`AvSyncSnapshot::within_tolerance`] measures departure from.
+    ///
+    /// Zero when nothing is known about either, which is the right answer
+    /// for a consumer constructing this by hand: judge against zero unless
+    /// a description says otherwise.
+    pub expected_skew_ns: i64,
+    /// How far from [`expected_skew_ns`](Self::expected_skew_ns) a
+    /// measurement may sit before a consumer should call it out.
     pub tolerance_ns: i64,
 }
 
@@ -244,6 +285,7 @@ impl AvSyncConfig {
             video_clock_rate: VIDEO_RTP_CLOCK_HZ,
             audio_clock_rate,
             mediaclk,
+            expected_skew_ns: declared_ptime_ns(audio) - declared_troff_ns(video),
             tolerance_ns: DEFAULT_TOLERANCE_NS,
         })
     }
@@ -251,6 +293,17 @@ impl AvSyncConfig {
     /// Judge skew against a different tolerance than [`DEFAULT_TOLERANCE_NS`].
     pub fn with_tolerance_ns(mut self, tolerance_ns: i64) -> Self {
         self.tolerance_ns = tolerance_ns.abs();
+        self
+    }
+
+    /// Judge the measurement against zero rather than against what the
+    /// description says the sender's packetization contributes.
+    ///
+    /// For a consumer that wants the raw number to be the one under
+    /// judgement — a conformance check on the sender, rather than a
+    /// question about whether the stream can be presented in sync.
+    pub fn without_declared_offset(mut self) -> Self {
+        self.expected_skew_ns = 0;
         self
     }
 
@@ -268,6 +321,31 @@ impl AvSyncConfig {
             && mediaclk_offset(audio).is_some()
             && !same_reference_clock(&video.ts_refclk, &audio.ts_refclk)
     }
+}
+
+/// One audio packet's duration, from `a=ptime`.
+///
+/// Absent means 1 ms — the same default `AudioReceiverConfig` applies, and
+/// for the same reason: a description that omits `ptime` has said "the
+/// usual one", and ST 2110-30 builds its conformance levels around it.
+fn declared_ptime_ns(audio: &lunalux_sdp::model::MediaDescription) -> i64 {
+    match audio.audio_format.as_ref().and_then(|f| f.ptime_ms) {
+        Some(ms) if ms.is_finite() && ms > 0.0 => (ms * 1e6).round() as i64,
+        _ => st2110_core::audio::DEFAULT_PTIME_NS as i64,
+    }
+}
+
+/// `TROFF`, in nanoseconds: how long after a frame's own instant the
+/// sender says that frame's first packet leaves (ST 2110-21). Declared in
+/// units of the 90 kHz media clock. Absent means the sender said nothing,
+/// which this reads as zero rather than as a guess at its TP class.
+fn declared_troff_ns(video: &lunalux_sdp::model::MediaDescription) -> i64 {
+    let ticks = video
+        .video_format
+        .as_ref()
+        .and_then(|f| f.troff)
+        .unwrap_or(0);
+    (i64::from(ticks) * 1_000_000_000) / i64::from(VIDEO_RTP_CLOCK_HZ)
 }
 
 fn mediaclk_offset(media: &lunalux_sdp::model::MediaDescription) -> Option<u32> {
@@ -478,6 +556,7 @@ impl AvSync {
             },
             min_ns: (self.samples > 0).then_some(self.min_ns),
             max_ns: (self.samples > 0).then_some(self.max_ns),
+            expected_ns: self.config.expected_skew_ns,
             tolerance_ns: self.config.tolerance_ns,
             video_reports: self.video.reports,
             audio_reports: self.audio.reports,
@@ -580,7 +659,13 @@ pub struct AvSyncSnapshot {
     /// 0014's accepted exposure).
     pub min_ns: Option<i64>,
     pub max_ns: Option<i64>,
-    /// What the consumer asked to judge skew against.
+    /// How much of the measurement the description already accounts for:
+    /// the audio essence's declared packet time, less the video essence's
+    /// declared `TROFF`. See the module docs for why this is not zero for
+    /// a conformant sender.
+    pub expected_ns: i64,
+    /// How far from [`expected_ns`](Self::expected_ns) a measurement may
+    /// sit before a consumer should call it out.
     pub tolerance_ns: i64,
     /// Sender Reports read for each essence.
     pub video_reports: u64,
@@ -591,11 +676,22 @@ pub struct AvSyncSnapshot {
 }
 
 impl AvSyncSnapshot {
-    /// Whether the *mean* skew is inside the tolerance. `None` while there
-    /// is no measurement — never `Some(true)`, because "we have not looked"
-    /// and "we looked and it is fine" must not read the same.
+    /// How far the mean sits from what the description accounts for — the
+    /// part of the skew the sender has *not* declared, and the only part a
+    /// receiver could be surprised by.
+    pub fn departure_ns(&self) -> Option<i64> {
+        Some(self.mean_ns? - self.expected_ns)
+    }
+
+    /// Whether the measurement is inside the tolerance, judged against
+    /// [`expected_ns`](Self::expected_ns) rather than against zero — see
+    /// the module docs.
+    ///
+    /// `None` while there is no measurement: never `Some(true)`, because
+    /// "we have not looked" and "we looked and it is fine" must not read
+    /// the same.
     pub fn within_tolerance(&self) -> Option<bool> {
-        Some(self.mean_ns?.abs() <= self.tolerance_ns)
+        Some(self.departure_ns()?.abs() <= self.tolerance_ns)
     }
 
     /// The skew in milliseconds, for display.
@@ -618,8 +714,19 @@ impl AvSyncSnapshot {
                 } else {
                     "OUT OF"
                 };
+                // The declared part is named only when there is one, so a
+                // stream that declares nothing gets the short sentence.
+                let declared = if self.expected_ns == 0 {
+                    String::new()
+                } else {
+                    format!(
+                        ", {:+.3} ms of it declared packetization",
+                        self.expected_ns as f64 / 1e6
+                    )
+                };
                 format!(
-                    "A/V skew {:+.3} ms ({} tolerance ±{:.1} ms, {} samples, via {basis})",
+                    "A/V skew {:+.3} ms ({} tolerance ±{:.1} ms{declared}, {} samples, \
+                     via {basis})",
                     mean as f64 / 1e6,
                     verdict,
                     self.tolerance_ns as f64 / 1e6,
@@ -723,11 +830,15 @@ mod tests {
         }
     }
 
+    /// A pair with nothing declared about packetization, so these tests
+    /// judge the raw measurement against zero and the arithmetic is the
+    /// only thing under test.
     fn config() -> AvSyncConfig {
         AvSyncConfig {
             video_clock_rate: 90_000,
             audio_clock_rate: 48_000,
             mediaclk: None,
+            expected_skew_ns: 0,
             tolerance_ns: DEFAULT_TOLERANCE_NS,
         }
     }
@@ -1104,6 +1215,101 @@ mod tests {
             })
         );
         assert_eq!(sync.config().tolerance_ns, DEFAULT_TOLERANCE_NS);
+        // `a=ptime:1` and no TROFF: the sender has declared one packet
+        // time of audio lead-in and nothing on the video side.
+        assert_eq!(sync.config().expected_skew_ns, 1_000_000);
+    }
+
+    /// The declared packetization is subtracted from the *verdict* and from
+    /// nothing else: the measurement itself is always the raw number.
+    #[test]
+    fn the_declared_packetization_moves_the_verdict_not_the_measurement() {
+        let bench = Bench {
+            video_transit_ns: 100_000,
+            audio_transit_ns: 1_100_000, // exactly one packet time behind
+            ..Bench::default()
+        };
+        let declared = AvSyncConfig {
+            expected_skew_ns: 1_000_000,
+            ..config()
+        };
+        let mut sync = AvSync::new(declared);
+        sync.note_report(Essence::Video, bench.video_report(0));
+        sync.note_report(Essence::Audio, bench.audio_report(0));
+        bench.observe(&mut sync, 1_000_000_000);
+
+        let s = sync.snapshot();
+        assert_near(s.skew_ns, 1_000_000, "the raw measurement is unchanged");
+        assert_near(s.departure_ns(), 0, "and nothing is left unexplained");
+        assert_eq!(s.within_tolerance(), Some(true));
+        assert!(
+            s.summary().contains("declared packetization"),
+            "{}",
+            s.summary()
+        );
+
+        // The same stream buffering 3 ms more than it declared is skew, and
+        // must read as skew.
+        let worse = Bench {
+            audio_transit_ns: 4_100_000,
+            ..bench
+        };
+        let mut sync = AvSync::new(AvSyncConfig {
+            expected_skew_ns: 1_000_000,
+            ..config()
+        });
+        sync.note_report(Essence::Video, worse.video_report(0));
+        sync.note_report(Essence::Audio, worse.audio_report(0));
+        worse.observe(&mut sync, 1_000_000_000);
+        let s = sync.snapshot();
+        assert_near(s.skew_ns, 4_000_000, "raw");
+        assert_near(s.departure_ns(), 3_000_000, "unexplained");
+        assert_eq!(s.within_tolerance(), Some(false));
+    }
+
+    /// `TROFF` is the video essence's half of the same story: a sender that
+    /// declares it is saying its video is late too, which cancels.
+    #[test]
+    fn a_declared_troff_offsets_the_audio_packetization() {
+        // TROFF in 90 kHz ticks: 90 ticks is exactly 1 ms.
+        let sdp = lunalux_sdp::parse(
+            "v=0\r\no=- 1 1 IN IP4 10.0.0.9\r\ns=x\r\nt=0 0\r\n\
+             m=video 5004 RTP/AVP 96\r\nc=IN IP4 239.1.1.1/64\r\n\
+             a=rtpmap:96 raw/90000\r\n\
+             a=fmtp:96 sampling=YCbCr-4:2:2; width=1920; height=1080; \
+             exactframerate=60; depth=10; colorimetry=BT709; TP=2110TPN; TROFF=90\r\n\
+             m=audio 5006 RTP/AVP 97\r\nc=IN IP4 239.1.1.1/64\r\n\
+             a=rtpmap:97 L24/48000/2\r\na=ptime:1\r\n",
+        )
+        .expect("parses");
+        let config =
+            AvSyncConfig::from_stream_description(&sdp.description).expect("both essences");
+        assert_eq!(
+            config.expected_skew_ns, 0,
+            "1 ms of audio packetization against 1 ms of declared TROFF"
+        );
+        assert_eq!(
+            config.without_declared_offset().expected_skew_ns,
+            0,
+            "and opting out of the accounting is still zero here"
+        );
+    }
+
+    /// A longer packet time is a longer declared lead-in, taken from the
+    /// description rather than assumed to be a millisecond.
+    #[test]
+    fn a_longer_ptime_declares_a_longer_lead_in() {
+        let sdp = lunalux_sdp::parse(
+            "v=0\r\no=- 1 1 IN IP4 10.0.0.9\r\ns=x\r\nt=0 0\r\n\
+             m=video 5004 RTP/AVP 96\r\nc=IN IP4 239.1.1.1/64\r\n\
+             a=rtpmap:96 raw/90000\r\n\
+             m=audio 5006 RTP/AVP 97\r\nc=IN IP4 239.1.1.1/64\r\n\
+             a=rtpmap:97 L24/48000/2\r\na=ptime:0.125\r\n",
+        )
+        .expect("parses");
+        let config =
+            AvSyncConfig::from_stream_description(&sdp.description).expect("both essences");
+        assert_eq!(config.expected_skew_ns, 125_000, "125 µs, as declared");
     }
 
     /// A video-only description has no pair to sync, and says so by not

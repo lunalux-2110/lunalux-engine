@@ -15,9 +15,10 @@ use lunalux_config::Config;
 use lunalux_log::{Name, Record};
 use lunalux_net::InterfaceSelector;
 use lunalux_stream::{
-    DrainSnapshot, Engine, ReceiverConfig, SessionStatsSnapshot, VideoFrame,
-    DEFAULT_FRAME_POOL_FRAMES, DEFAULT_FRAME_QUEUE_CAPACITY, DEFAULT_PACKET_BUFFER_BYTES,
-    DEFAULT_PACKET_POOL_BUFFERS, DEFAULT_PACKET_QUEUE_CAPACITY,
+    AudioReceiver, AudioReceiverConfig, AudioSessionStatsSnapshot, AvSync, AvSyncSnapshot,
+    DrainSnapshot, Engine, ReceiverConfig, RtcpReceiver, RtcpReceiverConfig, RtcpStatsSnapshot,
+    SessionStatsSnapshot, VideoFrame, DEFAULT_FRAME_POOL_FRAMES, DEFAULT_FRAME_QUEUE_CAPACITY,
+    DEFAULT_PACKET_BUFFER_BYTES, DEFAULT_PACKET_POOL_BUFFERS, DEFAULT_PACKET_QUEUE_CAPACITY,
 };
 use lunalux_timebase::{SystemTimeBase, TimeBase};
 use st2110_core::format::{Colorimetry, VideoFormat};
@@ -61,6 +62,16 @@ pub struct LiveOptions {
     pub png_on_damage: bool,
     pub png_dir: Option<PathBuf>,
     pub duration_secs: Option<f64>,
+    /// Leave the audio essence of a two-essence description alone.
+    ///
+    /// The default is to receive it, because a description that declares
+    /// `m=audio` is describing a stream that has audio in it and a tool
+    /// that silently watched half of it would be lying by omission. The
+    /// flag exists because an audio session is a second thread, a second
+    /// socket and a second pool, and a bench run measuring the video path
+    /// is entitled to not pay for them (M4-16: this tool's own cost is
+    /// part of what a self-interference measurement is measuring).
+    pub no_audio: bool,
 }
 
 /// Runs `probe live` to completion (or forever, without `--duration`).
@@ -68,7 +79,12 @@ pub struct LiveOptions {
 /// treat as a failed run; `Ok(false)` means they did. `Err` is a setup
 /// failure (bad SDP, unreceivable stream, can't bind).
 pub fn run(opts: LiveOptions, settings: &Config) -> Result<bool, String> {
-    let config = resolve_config(&opts, settings)?;
+    let Resolved {
+        video: config,
+        audio: audio_config,
+        rtcp: rtcp_config,
+        sync,
+    } = resolve(&opts, settings)?;
 
     if (opts.png_every.is_some() || opts.png_on_damage) && opts.png_dir.is_none() {
         return Err("--png-every/--png-on-damage need --png-dir".to_string());
@@ -132,6 +148,12 @@ pub fn run(opts: LiveOptions, settings: &Config) -> Result<bool, String> {
         ),
     }
 
+    // The second essence, when the description has one. Started after the
+    // video session and reported the same way: its own session, its own
+    // counters, and an A/V skew figure that exists only because both are
+    // here — see `lunalux_stream::avsync` for what that number is.
+    let mut audio_side = start_audio_side(&mut engine, audio_config, rtcp_config, sync)?;
+
     let start = Instant::now();
     let stats_interval = Duration::from_secs_f64(opts.interval_secs.max(0.01));
     let poll_interval = stats_interval
@@ -149,7 +171,17 @@ pub fn run(opts: LiveOptions, settings: &Config) -> Result<bool, String> {
 
     loop {
         if let Some((frame, _skipped)) = receiver.frames().try_recv_latest() {
+            // The newest frame rather than every frame, which is what this
+            // loop has always taken and is right for skew too: the
+            // measurement pairs the *latest* media of each essence, and a
+            // frame Probe skipped is a frame that was superseded.
+            if let Some(side) = audio_side.as_mut() {
+                side.note_video(&frame);
+            }
             maybe_write_png(&opts, &frame)?;
+        }
+        if let Some(side) = audio_side.as_mut() {
+            side.drain();
         }
 
         let now = Instant::now();
@@ -161,6 +193,9 @@ pub fn run(opts: LiveOptions, settings: &Config) -> Result<bool, String> {
                 &receiver.stats(),
                 &receiver.drain(),
             );
+            if let Some(side) = audio_side.as_ref() {
+                print_audio_stats(opts.json, now.duration_since(start), side);
+            }
             // On the tick and not on every poll: `link()` and `note()`
             // both build a `String`, and this loop comes round every 20 ms.
             // A second's delay in noticing a cable is nothing next to the
@@ -204,7 +239,142 @@ pub fn run(opts: LiveOptions, settings: &Config) -> Result<bool, String> {
         &final_drain,
     );
 
-    Ok(!has_unexplained_drops(&final_stats))
+    // The audio side's last word, read the same way: stop the session, then
+    // print, so the numbers describe a session that has finished rather
+    // than one being torn down under them.
+    let audio_clean = match audio_side.take() {
+        Some(mut side) => {
+            side.drain();
+            side.finish(&mut engine);
+            print_audio_stats(opts.json, elapsed, &side);
+            !side.audio.stats().has_unexplained_drops()
+                && !side.rtcp_stats().has_unexplained_drops()
+        }
+        None => true,
+    };
+
+    Ok(!has_unexplained_drops(&final_stats) && audio_clean)
+}
+
+/// Everything the second essence adds to a live run: its session, the RTCP
+/// reader that makes a skew figure possible, and the measurement itself.
+///
+/// All three are optional and independent. A description with `m=audio` and
+/// no control ports gets audio stats and a `mediaclk` skew figure; one with
+/// control ports gets the real thing; `--no-audio` gets none of it.
+struct AudioSide {
+    audio: AudioReceiver,
+    rtcp: Option<RtcpReceiver>,
+    sync: Option<AvSync>,
+    /// Filled in by [`AudioSide::finish`] so the closing report describes a
+    /// stopped session.
+    final_stats: Option<AudioSessionStatsSnapshot>,
+    final_rtcp: Option<RtcpStatsSnapshot>,
+}
+
+impl AudioSide {
+    fn note_video(&mut self, frame: &VideoFrame) {
+        if let Some(sync) = self.sync.as_mut() {
+            sync.note_video(frame);
+        }
+    }
+
+    /// Take everything waiting on the audio queue and the RTCP reader.
+    ///
+    /// Audio is drained rather than sampled, unlike video: a 1 ms packet is
+    /// not superseded by the next one — they are consecutive milliseconds —
+    /// so skipping them would make the delivery counters this prints
+    /// describe Probe rather than the stream.
+    fn drain(&mut self) {
+        if let Some(rtcp) = self.rtcp.as_mut() {
+            if let Some(sync) = self.sync.as_mut() {
+                rtcp.drain_into(sync);
+            }
+        }
+        while let Some(packet) = self.audio.audio().try_recv() {
+            if let Some(sync) = self.sync.as_mut() {
+                sync.note_audio(&packet);
+            }
+        }
+    }
+
+    fn stats(&self) -> AudioSessionStatsSnapshot {
+        self.final_stats.unwrap_or_else(|| self.audio.stats())
+    }
+
+    fn rtcp_stats(&self) -> RtcpStatsSnapshot {
+        self.final_rtcp
+            .or_else(|| self.rtcp.as_ref().map(RtcpReceiver::stats))
+            .unwrap_or_default()
+    }
+
+    fn sync_snapshot(&self) -> Option<AvSyncSnapshot> {
+        self.sync.as_ref().map(AvSync::snapshot)
+    }
+
+    fn finish(&mut self, engine: &mut Engine) {
+        self.final_stats = engine.stop_audio_session(self.audio.id());
+        if let Some(rtcp) = self.rtcp.as_ref() {
+            self.final_rtcp = engine.stop_rtcp_session(rtcp.id());
+        }
+    }
+}
+
+/// Start the audio session, the RTCP reader and the measurement, or none of
+/// them.
+///
+/// A failure here is a real failure — the description said there was audio
+/// on that port and we could not open it — so it comes back rather than
+/// being swallowed into "video only". The one thing that is *not* a failure
+/// is a description with no control ports: a sender that emits no RTCP is a
+/// legal ST 2110 sender, and `AvSync` says so in its own words.
+fn start_audio_side(
+    engine: &mut Engine,
+    audio_config: Option<AudioReceiverConfig>,
+    rtcp_config: Option<RtcpReceiverConfig>,
+    sync: Option<AvSync>,
+) -> Result<Option<AudioSide>, String> {
+    let Some(audio_config) = audio_config else {
+        return Ok(None);
+    };
+    let audio = engine
+        .add_audio_receiver(audio_config)
+        .map_err(|e| e.to_string())?;
+    lunalux_log::say!(
+        "probe live: also receiving {} (session {})",
+        audio.format(),
+        audio.id()
+    );
+
+    let rtcp = match rtcp_config {
+        Some(config) => {
+            let ports: Vec<String> = config
+                .streams
+                .iter()
+                .map(|s| format!("{} {}", s.essence, s.bind))
+                .collect();
+            let reader = engine
+                .add_rtcp_receiver(config)
+                .map_err(|e| e.to_string())?;
+            lunalux_log::say!("probe live: reading Sender Reports on {}", ports.join(", "));
+            Some(reader)
+        }
+        None => {
+            lunalux_log::say!(
+                "probe live: the description names no RTCP port; A/V skew will use the \
+                 declared mediaclk if both essences share a reference clock"
+            );
+            None
+        }
+    };
+
+    Ok(Some(AudioSide {
+        audio,
+        rtcp,
+        sync,
+        final_stats: None,
+        final_rtcp: None,
+    }))
 }
 
 /// Applies the project's precedence rule (flag, then settings file, then
@@ -215,7 +385,10 @@ pub fn run(opts: LiveOptions, settings: &Config) -> Result<bool, String> {
 /// can know. What the file does supply is where to listen, so
 /// `probe live --width 1920 --height 1080` works on a configured machine
 /// without repeating its own multicast group on every invocation.
-fn resolve_config(opts: &LiveOptions, settings: &Config) -> Result<ReceiverConfig, String> {
+fn resolve(opts: &LiveOptions, settings: &Config) -> Result<Resolved, String> {
+    let mut audio = None;
+    let mut rtcp = None;
+    let mut sync = None;
     let mut config = match &opts.sdp {
         Some(sdp) => {
             let outcome =
@@ -226,6 +399,19 @@ fn resolve_config(opts: &LiveOptions, settings: &Config) -> Result<ReceiverConfi
             // are said before the join rather than dropped.
             for warning in &outcome.warnings {
                 lunalux_log::say!("probe live: {}: {warning}", sdp.what);
+            }
+            if !opts.no_audio && has_audio(&outcome.description) {
+                audio = Some(
+                    AudioReceiverConfig::from_stream_description(&outcome.description)
+                        .map_err(|e| format!("{}: {e}", sdp.what))?,
+                );
+                // Both of these are `None` for a description that declares
+                // no control ports or only one essence, and neither is an
+                // error: an audio session with no skew figure is still an
+                // audio session.
+                rtcp = RtcpReceiverConfig::from_stream_description(&outcome.description)
+                    .map_err(|e| format!("{}: {e}", sdp.what))?;
+                sync = AvSync::from_stream_description(&outcome.description);
             }
             ReceiverConfig::from_stream_description(&outcome.description)
                 .map_err(|e| format!("{}: {e}", sdp.what))?
@@ -250,7 +436,33 @@ fn resolve_config(opts: &LiveOptions, settings: &Config) -> Result<ReceiverConfi
     if opts.payload_type.is_some() {
         config = config.with_payload_type(opts.payload_type);
     }
-    Ok(config)
+    // The same answer for every essence: one machine, one interface, and
+    // an SDP that cannot know which one.
+    if let Some(name) = settings.interface(opts.iface.as_deref()) {
+        audio = audio.map(|c| c.with_interface(InterfaceSelector::Name(name.clone())));
+        rtcp = rtcp.map(|c| c.with_interface(InterfaceSelector::Name(name)));
+    }
+    Ok(Resolved {
+        video: config,
+        audio,
+        rtcp,
+        sync,
+    })
+}
+
+/// Everything `probe live` was asked to receive, after flags, settings file
+/// and description have all had their say.
+struct Resolved {
+    video: ReceiverConfig,
+    audio: Option<AudioReceiverConfig>,
+    rtcp: Option<RtcpReceiverConfig>,
+    sync: Option<AvSync>,
+}
+
+fn has_audio(sdp: &lunalux_sdp::model::StreamDescription) -> bool {
+    sdp.media
+        .iter()
+        .any(|m| m.media_type == lunalux_sdp::model::MediaType::Audio && m.port != 0)
 }
 
 /// A `ReceiverConfig` built from `--addr/--port/--width/--height` alone,
@@ -381,6 +593,171 @@ fn print_stats(
     } else {
         print!("{}", render_text(elapsed, name, snap, drain));
     }
+}
+
+/// The audio essence's own tick: its counters, and the A/V skew if there is
+/// a basis for one.
+///
+/// A second line rather than more fields on the first, because they are two
+/// sessions: a reader scanning for "did the audio drop anything" should not
+/// have to find it inside a line about frames.
+fn print_audio_stats(json: bool, elapsed: Duration, side: &AudioSide) {
+    let stats = side.stats();
+    let sync = side.sync_snapshot();
+    let rtcp = side.rtcp_stats();
+    if json {
+        println!(
+            "{}",
+            render_audio_json(elapsed, &stats, &rtcp, sync.as_ref())
+        );
+    } else {
+        print!(
+            "{}",
+            render_audio_text(elapsed, &stats, &rtcp, sync.as_ref())
+        );
+    }
+}
+
+fn render_audio_text(
+    elapsed: Duration,
+    s: &AudioSessionStatsSnapshot,
+    r: &RtcpStatsSnapshot,
+    sync: Option<&AvSyncSnapshot>,
+) -> String {
+    format!(
+        "[{:>8.2}s] audio: packets {} delivered / {} lost ({} net, {} at_join, {} events) / \
+         {} recovered / {} reordered / {} duplicate | {:.3} s delivered | payload-errors {} | \
+         parse-errors {} | no_buffer {} | consumer {} | resyncs {} | rx {} pkts, {} drops | \
+         latency p50 {} p99 {} | rtcp {} reports ({} unreadable) | {}\n",
+        elapsed.as_secs_f64(),
+        s.packets_delivered,
+        s.packets_lost,
+        s.packets_lost_net(),
+        s.packets_lost_at_join,
+        s.loss_events,
+        s.packets_recovered,
+        s.packets_reordered,
+        s.packets_duplicate,
+        s.delivered_ns(48_000) as f64 / 1e9,
+        s.payload_errors,
+        s.parse_errors_rtp,
+        s.packets_dropped_no_buffer,
+        s.packets_dropped_consumer,
+        s.sequence_resyncs,
+        s.rx.packets,
+        s.rx.drops(),
+        millis(s.latency.p50_ns),
+        millis(s.latency.p99_ns),
+        r.reports(),
+        r.parse_errors,
+        match sync {
+            Some(sync) => sync.summary(),
+            None => "A/V skew unavailable: no video essence to pair with".to_string(),
+        },
+    )
+}
+
+/// One JSON object per audio tick, on its own line beside the video one.
+///
+/// Field names mirror `AudioSessionStatsSnapshot` and `AvSyncSnapshot`
+/// exactly — the same rule the video schema follows, because a consumer
+/// parsing these should be reading the ratified counter names and nothing
+/// else. `kind` distinguishes it from the video object for a reader that
+/// is tailing one file of both.
+fn render_audio_json(
+    elapsed: Duration,
+    s: &AudioSessionStatsSnapshot,
+    r: &RtcpStatsSnapshot,
+    sync: Option<&AvSyncSnapshot>,
+) -> String {
+    let latency = format!(
+        "{{\"samples\":{},\"p50_ns\":{},\"p99_ns\":{},\"max_ns\":{},\"mean_ns\":{}}}",
+        s.latency.samples,
+        json_u64(s.latency.p50_ns),
+        json_u64(s.latency.p99_ns),
+        json_u64(s.latency.max_ns),
+        json_u64(s.latency.mean_ns),
+    );
+    let avsync = match sync {
+        Some(sync) => format!(
+            "{{\"basis\":{},\"refusal\":{},\"skew_ns\":{},\"mean_ns\":{},\"min_ns\":{},\
+             \"max_ns\":{},\"samples\":{},\"expected_ns\":{},\"departure_ns\":{},\
+             \"tolerance_ns\":{},\"within_tolerance\":{},\
+             \"video_reports\":{},\"audio_reports\":{}}}",
+            match sync.basis {
+                Some(basis) => json::escape(&basis.to_string()),
+                None => "null".to_string(),
+            },
+            match sync.refusal {
+                Some(reason) => json::escape(&reason.to_string()),
+                None => "null".to_string(),
+            },
+            json_i64(sync.skew_ns),
+            json_i64(sync.mean_ns),
+            json_i64(sync.min_ns),
+            json_i64(sync.max_ns),
+            sync.samples,
+            sync.expected_ns,
+            json_i64(sync.departure_ns()),
+            sync.tolerance_ns,
+            match sync.within_tolerance() {
+                Some(v) => v.to_string(),
+                None => "null".to_string(),
+            },
+            sync.video_reports,
+            sync.audio_reports,
+        ),
+        None => "null".to_string(),
+    };
+    format!(
+        "{{\"kind\":\"audio\",\"elapsed_ms\":{},\"packets_delivered\":{},\
+         \"packets_ignored_flow\":{},\"packets_wrong_payload_type\":{},\
+         \"packets_duplicate\":{},\"packets_reordered\":{},\"packets_recovered\":{},\
+         \"packets_lost\":{},\"packets_lost_net\":{},\"packets_lost_at_join\":{},\
+         \"loss_events\":{},\"parse_errors_rtp\":{},\"payload_errors\":{},\
+         \"packets_dropped_no_buffer\":{},\"packets_dropped_consumer\":{},\
+         \"sequence_resyncs\":{},\"sample_frames_delivered\":{},\
+         \"rx\":{{\"packets\":{},\"bytes\":{},\"drops_pool_exhausted\":{},\
+         \"drops_queue_full\":{},\"recv_errors\":{},\"truncated\":{},\
+         \"rx_time_fallbacks\":{},\"packets_ignored_flow\":{},\"drops_bad_checksum\":{},\
+         \"drops_bpf_kernel\":{}}},\
+         \"rtcp\":{{\"reports_video\":{},\"reports_audio\":{},\"packets_received\":{},\
+         \"packets_without_report\":{},\"packets_ignored_flow\":{},\"parse_errors\":{}}},\
+         \"latency\":{latency},\"avsync\":{avsync}}}\n",
+        elapsed.as_millis() as u64,
+        s.packets_delivered,
+        s.packets_ignored_flow,
+        s.packets_wrong_payload_type,
+        s.packets_duplicate,
+        s.packets_reordered,
+        s.packets_recovered,
+        s.packets_lost,
+        s.packets_lost_net(),
+        s.packets_lost_at_join,
+        s.loss_events,
+        s.parse_errors_rtp,
+        s.payload_errors,
+        s.packets_dropped_no_buffer,
+        s.packets_dropped_consumer,
+        s.sequence_resyncs,
+        s.sample_frames_delivered,
+        s.rx.packets,
+        s.rx.bytes,
+        s.rx.drops_pool_exhausted,
+        s.rx.drops_queue_full,
+        s.rx.recv_errors,
+        s.rx.truncated,
+        s.rx.rx_time_fallbacks,
+        s.rx.packets_ignored_flow,
+        s.rx.drops_bad_checksum,
+        s.rx.drops_bpf_kernel,
+        r.reports_video,
+        r.reports_audio,
+        r.packets_received,
+        r.packets_without_report,
+        r.packets_ignored_flow,
+        r.parse_errors,
+    )
 }
 
 /// One compact, human-readable line per stats tick.

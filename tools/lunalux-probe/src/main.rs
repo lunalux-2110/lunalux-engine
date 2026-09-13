@@ -132,6 +132,14 @@ enum Command {
         /// Stop after this many seconds (omit to run until interrupted).
         #[arg(long)]
         duration: Option<f64>,
+        /// Watch only the video essence of a description that has both.
+        ///
+        /// An audio session is a second thread, a second socket and a
+        /// second pool. Receiving it is the default — a description that
+        /// declares `m=audio` is describing a stream with audio in it —
+        /// but a run measuring the video path alone need not pay for it.
+        #[arg(long)]
+        no_audio: bool,
         /// Write this run's diagnostics to a JSON Lines file: `--log` for
         /// the default location under this machine's results folder, or
         /// `--log <path>` for a file of your choosing. Off unless asked
@@ -215,6 +223,7 @@ fn run(command: Command, config_path: Option<&Path>) -> Result<ExitCode, String>
             png_on_damage,
             png_dir,
             duration,
+            no_audio,
             log,
         } => {
             // The settings file is read only for `live` — the pcap
@@ -253,6 +262,7 @@ fn run(command: Command, config_path: Option<&Path>) -> Result<ExitCode, String>
                     png_on_damage,
                     png_dir,
                     duration_secs: duration,
+                    no_audio,
                 },
                 &settings.config,
             );

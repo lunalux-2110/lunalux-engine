@@ -302,12 +302,15 @@ fn report(label: &str, run: &Run) {
     println!("\n=== {label} — {:.1} s, {profile} ===", run.seconds);
     println!("  {}", run.sync);
     println!(
-        "  skew      last {:?} ms  mean {:?} ms  min {:?} ns  max {:?} ns  samples {}",
+        "  skew      last {:?} ms  mean {:?} ms  declared {:.3} ms  unaccounted {:?} ns",
         run.sync.skew_ms(),
         run.sync.mean_ms(),
-        run.sync.min_ns,
-        run.sync.max_ns,
-        run.sync.samples
+        run.sync.expected_ns as f64 / 1e6,
+        run.sync.departure_ns(),
+    );
+    println!(
+        "  skew      min {:?} ns  max {:?} ns  samples {}",
+        run.sync.min_ns, run.sync.max_ns, run.sync.samples
     );
     println!(
         "  warm-up   mean {:?} ms over {} samples (steady state excludes this)",
@@ -380,25 +383,25 @@ fn assert_clean(run: &Run) {
     );
 }
 
-/// What the two essences' skew must be, and it is not zero.
+/// How far the measurement may sit from what the sender's own description
+/// accounts for.
 ///
-/// A 2110-30 packet's RTP timestamp is the instant of its **first** sample,
-/// and a sender cannot emit a millisecond of audio before that millisecond
-/// exists — so the packet leaves one packet time after the instant it
-/// claims. A 2110-20 frame's first packet leaves *on* its frame instant.
-/// One packet time of audio lead-in is therefore structural, not a defect:
-/// it is what causal packetization of a 1 ms essence costs, and every
-/// conformant 2110-30 sender pays it.
+/// The expected skew is not zero and `AvSync` knows why: a 2110-30 packet's
+/// RTP timestamp is the instant of its **first** sample, no sender can emit
+/// a millisecond of audio before that millisecond exists, and our
+/// description declares `a=ptime:1` and no `TROFF`. So one packet time of
+/// audio lead-in is what the sender has *said* it does, and
+/// `AvSyncSnapshot::departure_ns` is the part of the measurement it has
+/// not — which is the only part that could be a sync fault.
 ///
-/// So the expected skew is `+ptime`, and what this asserts is that the
-/// measurement lands there and stays there — the *variation* around it is
-/// what a sync problem would look like.
-const EXPECTED_SKEW_NS: i64 = 1_000_000;
-
-/// How far the mean may sit from `EXPECTED_SKEW_NS`. This is the real
-/// A/V-sync claim: whatever fixed offset the sender's packetization
-/// imposes, the two essences do not drift apart by more than this.
-const SKEW_TOLERANCE_NS: i64 = 1_000_000;
+/// The 500 µs allowance is for the measurement, not for the stream. On the
+/// Darwin BPF receive path an `rx_time` is the timebase read once per read
+/// batch (M3-04), so a sparse flow's stamps sit later than a dense flow's
+/// by up to the poll cadence, and pairing a 1 ms audio flow with a
+/// multi-hundred-packet-per-frame video flow puts that difference straight
+/// into the skew. The always-on cases use a raster small enough that both
+/// taps are sparse; see the SESSION-NOTES for the measured progression.
+const SKEW_TOLERANCE_NS: i64 = 500_000;
 
 fn assert_in_sync(run: &Run) {
     let s = &run.sync;
@@ -408,12 +411,16 @@ fn assert_in_sync(run: &Run) {
         "the reports were read but not used: {s:#?}"
     );
     assert!(s.samples > 100, "too few measurements: {s:#?}");
+    assert_eq!(
+        s.expected_ns, 1_000_000,
+        "a=ptime:1 with no TROFF is one packet time of declared lead-in: {s:#?}"
+    );
 
-    let mean = s.mean_ns.expect("a basis means a mean");
+    let departure = s.departure_ns().expect("a basis means a measurement");
     assert!(
-        (mean - EXPECTED_SKEW_NS).abs() <= SKEW_TOLERANCE_NS,
-        "mean skew {mean} ns is more than {SKEW_TOLERANCE_NS} ns from the {EXPECTED_SKEW_NS} ns \
-         one packet time of causal audio packetization accounts for: {s:#?}"
+        departure.abs() <= SKEW_TOLERANCE_NS,
+        "{departure} ns of the measured skew is not accounted for by the description, over the \
+         {SKEW_TOLERANCE_NS} ns this run allows: {s:#?}"
     );
 }
 
@@ -581,11 +588,14 @@ fn the_acceptance_run_is_forty_five_seconds_of_measured_sync() {
 
     let s = &run.sync;
     println!(
-        "\nACCEPTANCE: {} skew samples over {:.1} s, mean {:.3} ms, range {:.3}..{:.3} ms, \
+        "\nACCEPTANCE: {} skew samples over {:.1} s, mean {:.3} ms ({:.3} ms of it declared, \
+         {:.3} ms unaccounted), range {:.3}..{:.3} ms, \
          {} video frames and {} audio packets, 0 lost on either essence",
         s.samples,
         run.seconds,
         s.mean_ns.unwrap() as f64 / 1e6,
+        s.expected_ns as f64 / 1e6,
+        s.departure_ns().unwrap() as f64 / 1e6,
         s.min_ns.unwrap() as f64 / 1e6,
         s.max_ns.unwrap() as f64 / 1e6,
         run.video.frames_completed,

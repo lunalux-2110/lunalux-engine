@@ -786,6 +786,7 @@ mod tests {
             video_clock_rate: 90_000,
             audio_clock_rate: 48_000,
             mediaclk: None,
+            expected_skew_ns: 0,
             tolerance_ns: 1_000_000,
         });
         assert_eq!(receiver.drain_into(&mut sync), 2);
