@@ -230,6 +230,30 @@ impl Service {
         let method = method.to_ascii_uppercase();
         let parsed: Value = serde_json::from_str(body.unwrap_or("")).unwrap_or(Value::Null);
 
+        // A route that does not exist is a 404 whatever method asked for
+        // it, and a route that exists asked for the wrong way is a 405.
+        // Telling those apart is what lets a client — or a person with
+        // `curl` — see the difference between "this service has moved on"
+        // and "you typed GET".
+        let known = [
+            wire::ATTACH,
+            wire::RECEIVER,
+            wire::SENDER,
+            wire::REMOVE,
+            wire::RECEIVER_CLOSED,
+            wire::SENDER_TRANSMITTING,
+            wire::DETACH,
+            wire::CHANGES,
+            wire::RESOURCES,
+        ]
+        .contains(&route);
+        if !known {
+            return ServiceResponse {
+                status: 404,
+                body: wire::error_json("no such route on this machine's node service", false),
+            };
+        }
+
         match (method.as_str(), route) {
             ("POST", wire::ATTACH) => self.attach(&parsed),
             ("POST", wire::RECEIVER) => self.register_receiver(&parsed),
@@ -244,13 +268,9 @@ impl Service {
                 status: 405,
                 body: wire::error_json("read this one with GET", false),
             },
-            ("GET", _) => ServiceResponse {
+            _ => ServiceResponse {
                 status: 405,
                 body: wire::error_json("this one is a POST", false),
-            },
-            _ => ServiceResponse {
-                status: 404,
-                body: wire::error_json("no such route on this machine's node service", false),
             },
         }
     }

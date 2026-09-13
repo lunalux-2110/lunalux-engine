@@ -28,6 +28,7 @@ use lunalux_config::{Config, SavedStream, StreamLibrary};
 use lunalux_net::find_interface;
 use lunalux_nmos::{Destination, NmosClient, Receiver, StreamSource, TcpTransport};
 use lunalux_nmos_node::{Node, ReceiverChange, SenderChange};
+use lunalux_node_service::Service;
 
 use crate::arrival;
 use crate::catalog;
@@ -137,6 +138,18 @@ pub struct App {
     /// would be a different node to everything watching — see
     /// [`App::save_settings`], which says so to the operator instead.
     node: Arc<Node>,
+    /// The machine node service (ADR 0022): how the other LunaLux
+    /// applications on this machine — the OBS plugin first — put their own
+    /// senders and receivers on the node above.
+    ///
+    /// Bench is its **host**, exactly as it is the node's, and for the same
+    /// reason: the service is `lunalux-node-service`, which knows nothing
+    /// about this tool, so the day a standalone daemon takes the node over
+    /// it takes this with it and no client changes a line. Served on the
+    /// page's own loopback port under a versioned prefix (`crate::server`),
+    /// because the one thing that must never happen is this reaching a
+    /// network.
+    node_service: Arc<Service>,
     /// The NMOS nodes discovered on this network, once something has
     /// asked for them. `None` until [`App::spawn_discovery`] is called —
     /// which only the binary does, so a test that builds an `App` does not
@@ -346,8 +359,10 @@ impl App {
             &config_path,
             settings.config.node_port(None),
         );
+        let node_service = Arc::new(Service::new(Arc::clone(&node)));
         Arc::new(Self {
             node,
+            node_service,
             machine_label,
             node_address,
             discovery: Mutex::new(None),
@@ -388,6 +403,12 @@ impl App {
     /// for anything that has a sender to advertise.
     pub fn node(&self) -> Arc<Node> {
         Arc::clone(&self.node)
+    }
+
+    /// This machine's node service, for the server that routes to it and
+    /// the poller that expires its leases.
+    pub fn node_service(&self) -> Arc<Service> {
+        Arc::clone(&self.node_service)
     }
 
     /// Adopts the directory this machine looks at the network through, and
@@ -771,6 +792,14 @@ impl App {
     /// sentence is kept for the page as well, because "master_enable went
     /// false again" is not something an operator can act on.
     pub fn apply_receiver_change(&self, change: &ReceiverChange) {
+        // Not every receiver on this node is Bench's. An application that
+        // registered one through the node service owns its activations, and
+        // they go to it rather than here (ADR 0022) — the routing split,
+        // done once at the top of both paths a change can arrive by (an
+        // IS-05 request, and the poller below finding a scheduled one due).
+        if self.node_service.claim_receiver_change(change) {
+            return;
+        }
         // Everything this machine says to its own operator about a slot
         // uses the name they gave it, not the qualified label a controller
         // elsewhere reads (`crate::slots`). A receiver that is not one of
@@ -867,6 +896,9 @@ impl App {
     /// `active` a moment later sees the truth rather than an activation
     /// that claimed to work.
     pub fn apply_sender_change(&self, change: &SenderChange) {
+        if self.node_service.claim_sender_change(change) {
+            return;
+        }
         if change.key != crate::pattern_sender::KEY {
             return;
         }
@@ -905,6 +937,13 @@ impl App {
     /// generator can die on its own, and a node still advertising it as
     /// sending would be lying to every controller watching.
     pub fn reconcile_receivers(&self) {
+        // An application that has stopped renewing its lease has gone — a
+        // crash and a `kill -9` look exactly like a half-open socket, which
+        // is what a lease is for (ADR 0022 §5). Its resources come off the
+        // node here, off the wire first, with their identities kept.
+        for note in self.node_service.sweep() {
+            lunalux_log::say!("lunalux-bench: {note}");
+        }
         for change in self.node().due_activations() {
             self.apply_receiver_change(&change);
         }
