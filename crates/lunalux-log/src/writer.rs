@@ -19,7 +19,7 @@ use lunalux_net::Interface;
 use crate::clock;
 use crate::header::{self, Header, MachineFacts};
 use crate::json::Line;
-use crate::record::Record;
+use crate::record::{Deltas, Record};
 use crate::{LogError, DROPPED};
 
 /// How long the writer waits for a record before flushing what it has and
@@ -159,6 +159,11 @@ struct Sink {
     out: BufWriter<File>,
     line: Line,
     opened_at_ms: u64,
+    /// Each stream's previous tick, so the next one can carry what changed
+    /// (S-01). Per-file by construction: a new run starts a new file and a
+    /// new `Sink`, and its first tick is measured from the run's own start
+    /// rather than from a stream the previous file was watching.
+    deltas: Deltas,
     /// Drops already accounted for in the file, so a gap is reported once
     /// rather than on every line after it.
     dropped_reported: u64,
@@ -170,6 +175,7 @@ impl Sink {
             out: BufWriter::new(opened.file),
             line: Line::new(),
             opened_at_ms: opened.opened_at_ms,
+            deltas: Deltas::default(),
             dropped_reported: DROPPED.load(Ordering::Relaxed),
         };
         let at = clock::iso8601_ms(opened.opened_at_ms);
@@ -193,7 +199,12 @@ impl Sink {
         self.report_drops();
         let now = clock::unix_ms();
         let at = clock::iso8601_ms(now);
-        record.write(&mut self.line, &at, now.saturating_sub(self.opened_at_ms));
+        record.write(
+            &mut self.line,
+            &at,
+            now.saturating_sub(self.opened_at_ms),
+            &mut self.deltas,
+        );
         self.emit();
     }
 

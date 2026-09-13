@@ -168,6 +168,11 @@ pub fn run(opts: LiveOptions, settings: &Config) -> Result<bool, String> {
     // back, in the wording the viewer's no-signal card uses, not one line
     // a second repeating that nothing has changed.
     let mut last_link_note: Option<String> = None;
+    // S-01: the glitches themselves, watched at this loop's own resolution
+    // (20 ms) rather than rounded to whichever tick noticed the counter had
+    // moved. Nothing on a media thread — this is Probe's own poll loop, the
+    // one that already builds strings for the screen.
+    let mut glitches = lunalux_log::ReceiverWatch::new(receiver.name());
 
     loop {
         if let Some((frame, _skipped)) = receiver.frames().try_recv_latest() {
@@ -185,6 +190,12 @@ pub fn run(opts: LiveOptions, settings: &Config) -> Result<bool, String> {
         }
 
         let now = Instant::now();
+        // The gate first, so a run without `--log` never even reads the
+        // snapshot: with logging off this is one relaxed atomic load per
+        // pass and nothing else.
+        if lunalux_log::is_on() {
+            glitches.observe(&receiver.stats(), now);
+        }
         if now.duration_since(last_print) >= stats_interval {
             print_stats(
                 opts.json,
@@ -218,6 +229,9 @@ pub fn run(opts: LiveOptions, settings: &Config) -> Result<bool, String> {
 
     let elapsed = start.elapsed();
     if lunalux_log::is_on() {
+        // Anything still folded up inside the coalescing window, before
+        // the file closes: a run that ends mid-glitch still carries it.
+        glitches.finish(Instant::now());
         lunalux_log::event("session_teardown")
             .about(receiver.name())
             .message("the session was stopped")

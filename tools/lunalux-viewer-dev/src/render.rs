@@ -319,6 +319,10 @@ fn render_thread(
         }
     }
 
+    // S-01: a glitch the run ended in the middle of still belongs in the
+    // file, so the watches are emptied before the log is closed.
+    run_log.finish(Instant::now());
+
     // Anything still in flight is dropped here rather than by the channel
     // going away with the thread: `Textures` makes that safe wherever it
     // happens, and doing it in one place says so out loud.

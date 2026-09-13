@@ -22,3 +22,10 @@ thiserror.workspace = true
 # builds a real receiver session's snapshot to log; same crates as above.
 lunalux-net.workspace = true
 lunalux-stream.workspace = true
+# Tests only, and one type: `LossPosition`, which is where a gap started
+# and how wide it was. S-01's whole point is that a damaged frame carries
+# it, so `tests/glitch_trace.rs` has to be able to build one. It reaches
+# this crate through `SessionStatsSnapshot::last_loss` but is named in
+# `st2110-core`, which `lunalux-stream` does not re-export. A workspace
+# crate, so no third-party surface and nothing for ADR 0003 to weigh.
+st2110-core.workspace = true

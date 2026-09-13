@@ -821,9 +821,15 @@
           <legend>Run log (L-01)</legend>
           <p class="hint">
             One file per launch, holding this run's stats ticks and everything that
-            changed — enough for somebody on another machine to read the run cold.
-            Off by default; turning it on starts logging immediately, with no restart.
+            changed — enough for somebody on another machine to read the run cold.<br>
+            Off by default; turning it on starts logging immediately, with no restart.<br>
             Older files are rotated away, the last <span id="log-keep">5</span> kept.
+          </p>
+          <p class="hint">
+            <strong>Turn this on before a bench day.</strong><br>
+            Every glitch lands in the file with the millisecond it happened, the packets
+            it lost and the stream it was on.<br>
+            It is the difference between &ldquo;it glitched&rdquo; and a diagnosis.
           </p>
           <div class="row">
             <label><input id="log-enabled" type="checkbox"> write a run log</label>
