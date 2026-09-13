@@ -270,7 +270,7 @@ fn a_stream_that_stops_arriving_and_comes_back_brackets_the_gap() {
         // Past the threshold it is a loss.
         watch.observe(&stats, start + Duration::from_millis(2_500));
         // And then the sender comes back.
-        stats.frames_completed += 1;
+        stats.packets_placed += 4_320;
         watch.observe(&stats, start + Duration::from_millis(4_000));
     });
 
@@ -280,6 +280,33 @@ fn a_stream_that_stops_arriving_and_comes_back_brackets_the_gap() {
     assert_eq!(number(found[0], "quiet_ms"), 2_500, "{}", found[0]);
     assert_eq!(text(found[1], "state"), "returned", "{}", found[1]);
     assert_eq!(number(found[1], "quiet_ms"), 4_000, "{}", found[1]);
+}
+
+/// A stream arriving broken has not stopped arriving, and the file must
+/// not say it has: what happened to the frames is the damage events, on
+/// the same timeline, and the two together are the diagnosis.
+#[test]
+fn a_stream_whose_every_frame_is_damaged_has_not_stopped_arriving() {
+    let _guard = serialised();
+    let lines = logged("all-damaged", |start| {
+        let mut watch = ReceiverWatch::new("Camera 1");
+        let mut stats = healthy();
+        watch.observe(&stats, start);
+        // Ten seconds of packets that keep arriving and keep damaging
+        // frames: no frame completes in any of it.
+        for pass in 1..=500u64 {
+            stats.packets_placed += 4_000;
+            stats.frames_damaged = pass / 3;
+            stats.packets_lost = pass * 8;
+            watch.observe(&stats, start + Duration::from_millis(pass * 20));
+        }
+    });
+    assert!(
+        events(&lines, "stream_signal").is_empty(),
+        "arriving broken was reported as not arriving:\n{}",
+        lines.join("\n")
+    );
+    assert!(!events(&lines, "frame_damaged").is_empty());
 }
 
 #[test]

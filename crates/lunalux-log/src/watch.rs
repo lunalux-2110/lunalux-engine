@@ -67,8 +67,8 @@ use crate::name::Name;
 /// bounds the *repeat* rate, not the latency of the first report.
 pub const COALESCE: Duration = Duration::from_secs(1);
 
-/// How long a session must complete no frames at all before the watch
-/// calls the signal lost.
+/// How long a session must see no packets at all before the watch calls
+/// the stream lost.
 ///
 /// The viewer's own `SIGNAL_LOST_AFTER` (V-01) to the second, deliberately:
 /// a viewer run writes both judgements into one file and they should agree
@@ -100,6 +100,7 @@ pub const LATE_WAVE_QUIET_WINDOWS: u32 = 4;
 /// for each would put two glitches in every clean run's file.
 #[derive(Clone, Copy, Default)]
 struct Counters {
+    packets_placed: u64,
     packets_lost: u64,
     loss_events: u64,
     frames_completed: u64,
@@ -112,6 +113,7 @@ struct Counters {
 impl Counters {
     fn of(s: &SessionStatsSnapshot) -> Counters {
         Counters {
+            packets_placed: s.packets_placed,
             packets_lost: s.packets_lost,
             loss_events: s.loss_events,
             frames_completed: s.frames_completed,
@@ -202,12 +204,19 @@ pub struct ReceiverWatch {
     /// and on again is a new file and a new baseline: the counters kept
     /// climbing while nobody was watching, and reporting that gap as one
     /// enormous glitch would be a lie about when it happened.
+    ///
+    /// The same rule applies to the very first pass, which is why a watch
+    /// never reports anything on it: a watch is built when the tool first
+    /// looks, and whatever the counters already say happened before that
+    /// did not happen *while it was watching*. Nothing is lost — the first
+    /// tick's `delta` equals its totals for exactly this reason, so the
+    /// file still accounts for the run from its start.
     generation: u64,
     prior: Option<Counters>,
     pending: [Pending; KINDS],
-    /// When frames last advanced, and whether the signal is currently
-    /// being called lost.
-    last_frame_at: Option<Instant>,
+    /// When a packet of this stream was last placed, and whether the
+    /// stream is currently being called lost.
+    last_packet_at: Option<Instant>,
     signal_lost: bool,
 }
 
@@ -220,7 +229,7 @@ impl ReceiverWatch {
             generation: 0,
             prior: None,
             pending: [Pending::default(); KINDS],
-            last_frame_at: None,
+            last_packet_at: None,
             signal_lost: false,
         }
     }
@@ -295,41 +304,51 @@ impl ReceiverWatch {
         self.generation = generation;
         self.prior = Some(counters);
         self.pending = [Pending::default(); KINDS];
-        self.last_frame_at = (counters.frames_completed > 0).then_some(now);
+        self.last_packet_at = (counters.packets_placed > 0).then_some(now);
         self.signal_lost = false;
     }
 
-    /// Frames stopping, and frames coming back.
+    /// The stream stopping, and the stream coming back.
     ///
-    /// Only ever after frames have been seen at least once: a session that
-    /// has not received anything yet is a run that has not started, not a
-    /// signal that was lost, and the viewer's `never_seen` says so already.
+    /// Keyed on **packets placed** and not on frames completed, because
+    /// those are two different questions and the file should be able to
+    /// answer both: a stream whose every frame is damaged has not stopped
+    /// arriving, it is arriving broken, and calling that a lost signal
+    /// would send a reader looking at the wrong end of the cable. What
+    /// *did* happen to the frames is `frame_damaged` and `frames_missed`,
+    /// on the same timeline.
+    ///
+    /// Only ever after packets have been seen at least once: a session
+    /// that has not received anything yet is a run that has not started,
+    /// not a signal that was lost, and the viewer's card already says
+    /// `never_seen`.
     fn watch_signal(&mut self, counters: &Counters, prior: Counters, now: Instant) {
-        if counters.frames_completed > prior.frames_completed {
+        if counters.packets_placed > prior.packets_placed {
             if self.signal_lost {
                 let quiet_ms = self
-                    .last_frame_at
+                    .last_packet_at
                     .map(|at| now.duration_since(at).as_millis() as u64)
                     .unwrap_or(0);
                 self.signal_lost = false;
                 crate::event("stream_signal")
                     .about(self.name.as_str())
                     .message(format!(
-                        "frames are arriving again after {:.1}s of nothing",
+                        "packets are arriving again after {:.1}s of nothing",
                         quiet_ms as f64 / 1000.0
                     ))
                     .field("state", "returned")
                     .field("quiet_ms", quiet_ms)
+                    .field("packets_placed", counters.packets_placed)
                     .field("frames_completed", counters.frames_completed)
                     .emit();
             }
-            self.last_frame_at = Some(now);
+            self.last_packet_at = Some(now);
             return;
         }
         if self.signal_lost {
             return;
         }
-        let Some(at) = self.last_frame_at else {
+        let Some(at) = self.last_packet_at else {
             return;
         };
         let quiet = now.duration_since(at);
@@ -340,11 +359,12 @@ impl ReceiverWatch {
         crate::event("stream_signal")
             .about(self.name.as_str())
             .message(format!(
-                "no frame has completed for {:.1}s — the stream has stopped arriving",
+                "no packet has arrived for {:.1}s — the stream has stopped",
                 quiet.as_secs_f64()
             ))
             .field("state", "lost")
             .field("quiet_ms", quiet.as_millis() as u64)
+            .field("packets_placed", counters.packets_placed)
             .field("frames_completed", counters.frames_completed)
             .emit();
     }
