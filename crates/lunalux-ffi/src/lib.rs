@@ -111,7 +111,7 @@ pub use node::{
     lunalux_node_take_change, LlNode, LlNodeChange,
 };
 pub use receiver::{
-    lunalux_interface_names, lunalux_receiver_free, lunalux_receiver_info,
+    lunalux_interface_list, lunalux_receiver_free, lunalux_receiver_info,
     lunalux_receiver_open_sdp, lunalux_receiver_receive_path, lunalux_receiver_stats,
     lunalux_receiver_try_recv_latest, lunalux_video_frame_release, LlColorimetry, LlReceiver,
     LlReceiverStats, LlStreamInfo, LlVideoFrame,

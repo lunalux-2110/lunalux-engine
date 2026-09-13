@@ -110,7 +110,7 @@ pub unsafe extern "C" fn lunalux_engine_free(engine: *mut LlEngine) {
     clear_error();
 }
 
-/// Free a string this library returned (`lunalux_interface_names`).
+/// Free a string this library returned (`lunalux_interface_list`).
 ///
 /// # Safety
 ///

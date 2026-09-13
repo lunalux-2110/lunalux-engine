@@ -597,33 +597,67 @@ pub unsafe extern "C" fn lunalux_receiver_free(receiver: *mut LlReceiver) {
     clear_error();
 }
 
-/// The host's interface names, newline-separated, in the kernel's own
+/// Every network interface on this host, one per line, in the kernel's own
 /// `getifaddrs` order — what a properties panel puts in its picker.
 ///
-/// One string rather than a list API because that is the whole of what a
-/// picker needs and it keeps the surface to one entry point and one free.
-/// Interfaces with no IPv4 address are omitted: they cannot carry a
-/// multicast join, so offering them would only produce a confusing failure
-/// later.
+/// Each line is six tab-separated fields:
+///
+/// | # | field | example | meaning |
+/// |---|-------|---------|---------|
+/// | 1 | name | `en5` | the kernel name, and the string to pass back as the interface |
+/// | 2 | usable | `1` | `1` if a media flow could be joined on it right now, else `0` |
+/// | 3 | addresses | `10.0.0.100` | IPv4 addresses, comma-separated; **empty** if it has none |
+/// | 4 | MTU | `9000` | empty if the kernel would not say |
+/// | 5 | link | `up` | `up`, `no-link` (nothing plugged in) or `down` (switched off) |
+/// | 6 | note | `10.0.0.100 · MTU 9000 · up` | the whole of the above as a person reads it |
+///
+/// A picker that shows what Bench shows needs fields 1, 2 and 6, and the
+/// label is `name — note` with an unusable interface marked as such; the
+/// middle fields are the same facts in a form something can sort or filter
+/// on without parsing prose. The note is guaranteed to contain neither a
+/// tab nor a newline.
+///
+/// **Every interface is listed, addressed or not** — an addressless NIC
+/// is why somebody is looking at this list, and hiding it only sends them
+/// hunting for a NIC that "isn't there". Field 2 is what says it is not a
+/// media choice.
 ///
 /// Returns a string to free with `lunalux_string_free`, or null if the
 /// interfaces could not be enumerated (reason in `lunalux_last_error()`).
 #[no_mangle]
-pub extern "C" fn lunalux_interface_names() -> *mut c_char {
+pub extern "C" fn lunalux_interface_list() -> *mut c_char {
     let listed = guard::catch(|| {
         lunalux_net::list_interfaces().map(|interfaces| {
             interfaces
                 .into_iter()
-                .filter(|iface| !iface.ipv4.is_empty())
-                .map(|iface| iface.name)
+                .map(|iface| {
+                    let addresses = iface
+                        .ipv4
+                        .iter()
+                        .map(|a| a.to_string())
+                        .collect::<Vec<_>>()
+                        .join(",");
+                    let mtu = iface.mtu.map(|m| m.to_string()).unwrap_or_default();
+                    format!(
+                        "{}\t{}\t{addresses}\t{mtu}\t{}\t{}",
+                        // The kernel's names are short and alphanumeric,
+                        // but this is the one field of the six that comes
+                        // from outside this library, and a tab in it would
+                        // silently shift every field after it.
+                        one_field(&iface.name),
+                        u8::from(iface.is_usable_for_media()),
+                        iface.link_state().token(),
+                        iface.picker_note(),
+                    )
+                })
                 .collect::<Vec<_>>()
                 .join("\n")
         })
     });
     match listed {
-        Ok(Ok(names)) => {
+        Ok(Ok(listing)) => {
             clear_error();
-            into_c_string(names)
+            into_c_string(listing)
         }
         Ok(Err(error)) => {
             set_error(LL_ERR_OPEN, error.to_string());
@@ -634,6 +668,12 @@ pub extern "C" fn lunalux_interface_names() -> *mut c_char {
             std::ptr::null_mut()
         }
     }
+}
+
+/// A string with nothing in it that a line-and-tab reader would take for a
+/// field or a line break.
+fn one_field(text: &str) -> String {
+    text.replace(['\t', '\n', '\r'], " ")
 }
 
 /// Hand a Rust string to C as an owned `char *`.
