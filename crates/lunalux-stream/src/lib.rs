@@ -141,6 +141,10 @@
 //! frame counts, integrity and counters, with no network and no real time
 //! involved (`tests/oracle_replay.rs`).
 
+mod audio_config;
+mod audio_frame;
+mod audio_session;
+mod audio_stats;
 mod config;
 mod drain;
 mod engine;
@@ -159,13 +163,20 @@ mod stats;
 
 pub mod rtcp;
 
+pub use audio_config::{
+    audio_format_from_fmtp, AudioReceiverConfig, DEFAULT_AUDIO_PACKET_POOL_BUFFERS,
+    DEFAULT_AUDIO_PACKET_QUEUE_CAPACITY, DEFAULT_AUDIO_POOL_PACKETS, DEFAULT_AUDIO_QUEUE_CAPACITY,
+};
+pub use audio_frame::AudioFrame;
+pub use audio_session::{AudioReceiverSession, MAX_JOINING_PACKETS};
+pub use audio_stats::{AudioSessionStats, AudioSessionStatsSnapshot};
 pub use config::{
     video_format_from_fmtp, ReceiverConfig, DEFAULT_FRAME_POOL_FRAMES,
     DEFAULT_FRAME_QUEUE_CAPACITY, DEFAULT_PACKET_BUFFER_BYTES, DEFAULT_PACKET_POOL_BUFFERS,
     DEFAULT_PACKET_QUEUE_CAPACITY,
 };
 pub use drain::{DrainSnapshot, STALL_THRESHOLD};
-pub use engine::{host_clock_identity, Engine, Receiver, Sender};
+pub use engine::{host_clock_identity, AudioReceiver, Engine, Receiver, Sender};
 pub use error::{ConfigError, StreamError};
 pub use frame::{FrameBuf, FrameIntegrity, FramePool, VideoFrame};
 pub use latency::LatencySnapshot;

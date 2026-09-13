@@ -19,6 +19,17 @@
 //! arrives, which is what a display thread actually wants and what no
 //! lock-free ring gives us for free. The queue's capacity is allocated once,
 //! in [`channel`], so sending a frame allocates nothing.
+//!
+//! # Why it is generic (M5-01a)
+//!
+//! The delivery contract frame-model.md ratified is about *newest-wins
+//! bounded handoff*, not about pixels, and an audio session wants every
+//! word of it — bounded, never stalling the session thread, evicting the
+//! oldest, waking a consumer that chose to block. So the queue is generic
+//! over what it carries and `FrameSender`/`FrameReceiver` keep their names
+//! by defaulting the parameter to [`VideoFrame`]; the audio session uses
+//! `FrameSender<AudioFrame>`. One implementation, one set of eviction
+//! semantics, no second queue to keep in step with this one.
 
 use std::collections::VecDeque;
 use std::fmt;
@@ -49,10 +60,10 @@ impl Delivery {
     }
 }
 
-struct Shared {
+struct Shared<T> {
     /// Frames waiting, oldest first. Capacity is reserved up front and never
     /// exceeded, so this never reallocates.
-    queue: Mutex<VecDeque<VideoFrame>>,
+    queue: Mutex<VecDeque<T>>,
     /// Signalled when a frame is queued or an endpoint disconnects.
     ready: Condvar,
     capacity: usize,
@@ -60,7 +71,7 @@ struct Shared {
     receiver_alive: AtomicBool,
 }
 
-impl fmt::Debug for Shared {
+impl<T> fmt::Debug for Shared<T> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("FrameQueue")
             .field("capacity", &self.capacity)
@@ -74,18 +85,18 @@ impl fmt::Debug for Shared {
     }
 }
 
-impl Shared {
+impl<T> Shared<T> {
     /// Take the lock, ignoring poisoning: a consumer thread that panicked
     /// while holding a frame must not take the session down with it. The
     /// data behind the lock is a queue of frames — there is no invariant a
     /// panic can have left half-applied.
-    fn lock(&self) -> MutexGuard<'_, VecDeque<VideoFrame>> {
+    fn lock(&self) -> MutexGuard<'_, VecDeque<T>> {
         self.queue.lock().unwrap_or_else(|e| e.into_inner())
     }
 }
 
 /// Create a frame channel holding at most `capacity` frames.
-pub fn channel(capacity: usize) -> Result<(FrameSender, FrameReceiver), StreamError> {
+pub fn channel<T>(capacity: usize) -> Result<(FrameSender<T>, FrameReceiver<T>), StreamError> {
     if capacity == 0 {
         return Err(StreamError::InvalidFrameQueue {
             reason: "a frame queue must hold at least one frame",
@@ -107,16 +118,19 @@ pub fn channel(capacity: usize) -> Result<(FrameSender, FrameReceiver), StreamEr
 }
 
 /// The session's end of the frame channel.
+///
+/// `T` defaults to [`VideoFrame`], so `FrameSender` on its own still means
+/// exactly what it meant before M5-01a made the queue generic.
 #[derive(Debug)]
-pub struct FrameSender {
-    shared: Arc<Shared>,
+pub struct FrameSender<T = VideoFrame> {
+    shared: Arc<Shared<T>>,
 }
 
-impl FrameSender {
+impl<T> FrameSender<T> {
     /// Hand a frame to the consumer. Never blocks, never fails: if there is
     /// no room the oldest frame is evicted, and if there is no consumer the
     /// frame is dropped. Both are reported so the caller can count them.
-    pub fn send(&self, frame: VideoFrame) -> Delivery {
+    pub fn send(&self, frame: T) -> Delivery {
         if !self.shared.receiver_alive.load(Ordering::Acquire) {
             return Delivery::NoConsumer;
         }
@@ -155,7 +169,7 @@ impl FrameSender {
     }
 }
 
-impl Drop for FrameSender {
+impl<T> Drop for FrameSender<T> {
     fn drop(&mut self) {
         self.shared.sender_alive.store(false, Ordering::Release);
         // Wake a consumer blocked in `recv` so it sees the disconnect.
@@ -170,21 +184,21 @@ impl Drop for FrameSender {
 /// running (and keeps counting) rather than dying, because a session's
 /// lifetime belongs to whoever started it.
 #[derive(Debug)]
-pub struct FrameReceiver {
-    shared: Arc<Shared>,
+pub struct FrameReceiver<T = VideoFrame> {
+    shared: Arc<Shared<T>>,
 }
 
-impl FrameReceiver {
+impl<T> FrameReceiver<T> {
     /// Take the oldest queued frame, or `None` if none is waiting. Never
     /// blocks.
-    pub fn try_recv(&self) -> Option<VideoFrame> {
+    pub fn try_recv(&self) -> Option<T> {
         self.shared.lock().pop_front()
     }
 
     /// Take the newest queued frame, discarding any older ones — what a
     /// display wants after a stall, when the backlog is stale by definition.
     /// Returns the frame and how many older frames it dropped.
-    pub fn try_recv_latest(&self) -> Option<(VideoFrame, usize)> {
+    pub fn try_recv_latest(&self) -> Option<(T, usize)> {
         let mut queue = self.shared.lock();
         let newest = queue.pop_back()?;
         let discarded = queue.len();
@@ -194,7 +208,7 @@ impl FrameReceiver {
 
     /// Wait up to `timeout` for a frame. `None` means the timeout expired or
     /// the session ended.
-    pub fn recv_timeout(&self, timeout: Duration) -> Option<VideoFrame> {
+    pub fn recv_timeout(&self, timeout: Duration) -> Option<T> {
         let deadline = Instant::now() + timeout;
         let mut queue = self.shared.lock();
         loop {
@@ -221,7 +235,7 @@ impl FrameReceiver {
     }
 
     /// Block until a frame arrives, or the session ends (`None`).
-    pub fn recv(&self) -> Option<VideoFrame> {
+    pub fn recv(&self) -> Option<T> {
         let mut queue = self.shared.lock();
         loop {
             if let Some(frame) = queue.pop_front() {
@@ -254,7 +268,7 @@ impl FrameReceiver {
     }
 }
 
-impl Drop for FrameReceiver {
+impl<T> Drop for FrameReceiver<T> {
     fn drop(&mut self) {
         self.shared.receiver_alive.store(false, Ordering::Release);
         // Release the frames still queued (returning their buffers to the
@@ -291,7 +305,7 @@ mod tests {
 
     #[test]
     fn zero_capacity_is_rejected() {
-        assert!(channel(0).is_err());
+        assert!(channel::<VideoFrame>(0).is_err());
     }
 
     #[test]
@@ -365,7 +379,7 @@ mod tests {
 
     #[test]
     fn recv_returns_none_when_the_session_ends() {
-        let (tx, rx) = channel(2).unwrap();
+        let (tx, rx) = channel::<VideoFrame>(2).unwrap();
         let joiner = std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(10));
             drop(tx);
@@ -377,7 +391,7 @@ mod tests {
 
     #[test]
     fn recv_timeout_expires_without_a_frame() {
-        let (tx, rx) = channel(2).unwrap();
+        let (tx, rx) = channel::<VideoFrame>(2).unwrap();
         let start = Instant::now();
         assert!(rx.recv_timeout(Duration::from_millis(15)).is_none());
         assert!(start.elapsed() >= Duration::from_millis(10));

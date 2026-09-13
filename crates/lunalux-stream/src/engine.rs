@@ -19,6 +19,10 @@ use lunalux_net::{
 use lunalux_sdp::StreamDescription;
 use lunalux_timebase::{MediaTime, TimeBase};
 
+use crate::audio_config::AudioReceiverConfig;
+use crate::audio_frame::AudioFrame;
+use crate::audio_session::AudioReceiverSession;
+use crate::audio_stats::{AudioSessionStats, AudioSessionStatsSnapshot};
 use crate::config::ReceiverConfig;
 use crate::drain::DrainSnapshot;
 use crate::error::StreamError;
@@ -130,6 +134,87 @@ impl Receiver {
     /// Drop the handle but keep the frame queue.
     pub fn into_frames(self) -> FrameReceiver {
         self.frames
+    }
+}
+
+/// A consumer's handle on one audio receiver session: where its audio comes
+/// out, and what its counters say.
+///
+/// The audio twin of [`Receiver`], and deliberately the same shape — the
+/// difference between the two essences belongs in the session, not in how a
+/// consumer holds one. Dropping it does not stop the session; it only tells
+/// the session nobody is listening, which it records as
+/// `packets_dropped_consumer` and otherwise survives.
+#[derive(Debug)]
+pub struct AudioReceiver {
+    id: SessionId,
+    name: String,
+    audio: FrameReceiver<AudioFrame>,
+    stats: Arc<AudioSessionStats>,
+    format: st2110_core::audio::AudioFormat,
+    receive_path: Option<ReceivePath>,
+    receive_path_note: Option<String>,
+    thread_policy: Option<ThreadReservation>,
+    link: Option<RxLink>,
+}
+
+impl AudioReceiver {
+    /// Which session this belongs to.
+    pub fn id(&self) -> SessionId {
+        self.id
+    }
+
+    /// The session's name, for diagnostics.
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// The audio queue: `try_recv`, `recv`, `recv_timeout`,
+    /// `try_recv_latest`. One [`AudioFrame`] per ST 2110-30 packet.
+    pub fn audio(&self) -> &FrameReceiver<AudioFrame> {
+        &self.audio
+    }
+
+    /// What the samples are — the same format every frame this session
+    /// delivers carries.
+    pub fn format(&self) -> st2110_core::audio::AudioFormat {
+        self.format
+    }
+
+    /// Counters as of now. Keeps working after the session is torn down.
+    pub fn stats(&self) -> AudioSessionStatsSnapshot {
+        self.stats.snapshot()
+    }
+
+    /// Which receive backend this session's packets are arriving over, or
+    /// `None` for a session fed by something other than the network. Worth
+    /// surfacing for the same reason as [`Receiver::receive_path`]: it is
+    /// also the resolution of every `arrival` stamp this session reports.
+    pub fn receive_path(&self) -> Option<ReceivePath> {
+        self.receive_path
+    }
+
+    /// Why the preferred receive backend is not the one in use, if it is
+    /// not.
+    pub fn receive_path_note(&self) -> Option<&str> {
+        self.receive_path_note.as_deref()
+    }
+
+    /// The real-time reservation in force on this session's thread, or
+    /// `None` at ordinary priority.
+    pub fn thread_policy(&self) -> Option<ThreadReservation> {
+        self.thread_policy
+    }
+
+    /// What has happened to the interface this session's stream arrives
+    /// on (V-03).
+    pub fn link(&self) -> Option<RxLinkSnapshot> {
+        self.link.as_ref().map(RxLink::snapshot)
+    }
+
+    /// Drop the handle but keep the audio queue.
+    pub fn into_audio(self) -> FrameReceiver<AudioFrame> {
+        self.audio
     }
 }
 
@@ -327,6 +412,7 @@ impl Sender {
 pub struct Engine {
     timebase: Arc<dyn TimeBase>,
     sessions: Vec<ReceiverSession>,
+    audio_sessions: Vec<AudioReceiverSession>,
     senders: Vec<SenderSession>,
     /// The shared RX threads [`Engine::add_receivers`] started, held for
     /// as long as the sessions reading them. Dropping one stops its
@@ -344,6 +430,7 @@ impl fmt::Debug for Engine {
         f.debug_struct("Engine")
             .field("clock", &self.timebase.quality().source)
             .field("sessions", &self.sessions.len())
+            .field("audio_sessions", &self.audio_sessions.len())
             .field("senders", &self.senders.len())
             .field("rx_threads", &self.rx_threads.len())
             .finish()
@@ -360,6 +447,7 @@ impl Engine {
         Self {
             timebase,
             sessions: Vec::new(),
+            audio_sessions: Vec::new(),
             senders: Vec::new(),
             rx_threads: Vec::new(),
             next_id: 0,
@@ -581,6 +669,93 @@ impl Engine {
         })
     }
 
+    /// Open the socket `config` describes and start an ST 2110-30 audio
+    /// receiver session on it.
+    ///
+    /// The audio twin of [`add_receiver`](Self::add_receiver), with the
+    /// same isolation story: its own RX thread, its own buffer pool, its
+    /// own counters. A description carrying both essences is received by
+    /// calling this *and* `add_receiver` with configurations taken from
+    /// the same file — two independent sessions on one shared timebase,
+    /// which is exactly what M5-01b's A/V pairing needs to compare them.
+    ///
+    /// Failures a human can fix (no such interface, group refused,
+    /// permission denied) come back here, synchronously, before any thread
+    /// is spawned.
+    pub fn add_audio_receiver(
+        &mut self,
+        config: AudioReceiverConfig,
+    ) -> Result<AudioReceiver, StreamError> {
+        let socket = RxSocket::bind(&audio_socket_config_for(&config))?;
+
+        let pool = BufferPool::new(config.packet_pool_buffers, config.packet_buffer_bytes)?;
+        let source = spawn_rx(
+            vec![socket],
+            pool,
+            Arc::clone(&self.timebase),
+            config.packet_queue_capacity,
+        )?;
+
+        // Captured before the source is moved into the session, for the
+        // same reason `add_receiver` captures them there.
+        let receive_path = Some(source.receive_path());
+        let receive_path_note = source.receive_path_note().map(str::to_string);
+        let link = source.link(FlowId(0));
+
+        let mut receiver = self.add_audio_receiver_with_source(config, source, FlowId(0))?;
+        receiver.receive_path = receive_path;
+        receiver.receive_path_note = receive_path_note;
+        receiver.link = link;
+        Ok(receiver)
+    }
+
+    /// Start an audio receiver session fed by a packet source you already
+    /// have — a shared RX thread, a replayed capture, a test harness.
+    pub fn add_audio_receiver_with_source<S: PacketSource + 'static>(
+        &mut self,
+        config: AudioReceiverConfig,
+        source: S,
+        flow: FlowId,
+    ) -> Result<AudioReceiver, StreamError> {
+        let id = SessionId(self.next_id);
+        let name = config.name.clone();
+        let format = config.format;
+        let (session, audio) =
+            AudioReceiverSession::spawn(id, config, source, flow, Arc::clone(&self.timebase))?;
+        let stats = session.stats_handle();
+        let thread_policy = session.thread_policy();
+        self.next_id += 1;
+        self.audio_sessions.push(session);
+        Ok(AudioReceiver {
+            id,
+            name,
+            audio,
+            stats,
+            format,
+            receive_path: None,
+            receive_path_note: None,
+            thread_policy,
+            link: None,
+        })
+    }
+
+    /// Audio receiver sessions currently running.
+    pub fn audio_sessions(&self) -> &[AudioReceiverSession] {
+        &self.audio_sessions
+    }
+
+    /// How many audio receiver sessions this engine holds.
+    pub fn audio_session_count(&self) -> usize {
+        self.audio_sessions.len()
+    }
+
+    /// Stop one audio session and wait for its thread, returning its final
+    /// counters.
+    pub fn stop_audio_session(&mut self, id: SessionId) -> Option<AudioSessionStatsSnapshot> {
+        let index = self.audio_sessions.iter().position(|s| s.id() == id)?;
+        Some(self.audio_sessions.remove(index).stop())
+    }
+
     /// Open the sockets `config` describes and start a sender session on
     /// them: frames in, a paced ST 2110-20 flow out, RTCP Sender Reports
     /// on the paired port, and an SDP saying honestly what all of that is.
@@ -742,6 +917,10 @@ impl Engine {
             .drain(..)
             .map(|session| (session.id(), session.stop()))
             .collect();
+        // Audio sessions stop with the video ones and before the shared RX
+        // threads, for the same reason: an RX thread going away first
+        // would read, in its sessions' counters, as a stream that ended.
+        self.audio_sessions.clear();
         // After the sessions, never before: a shared RX thread stopping
         // first would show up in its sessions' counters as a stream that
         // ended, which is teardown noise frame-model.md's lifecycle rule
@@ -756,14 +935,30 @@ impl Engine {
 /// Shared by [`Engine::add_receiver`] and [`Engine::add_receivers`] so the
 /// two wirings can never disagree about what a config means.
 fn socket_config_for(config: &ReceiverConfig) -> RxSocketConfig {
-    let group = *config.bind.ip();
+    socket_config_of(config.bind, &config.interface, &config.sources)
+}
+
+/// The same, for an audio config. Both essences bind a socket the same way
+/// — a group or a unicast address, an interface, and the sources a
+/// source-specific join filters on — so the deciding is in one function and
+/// the two configs merely hand it their fields.
+fn audio_socket_config_for(config: &AudioReceiverConfig) -> RxSocketConfig {
+    socket_config_of(config.bind, &config.interface, &config.sources)
+}
+
+fn socket_config_of(
+    bind: SocketAddrV4,
+    interface: &InterfaceSelector,
+    sources: &[std::net::Ipv4Addr],
+) -> RxSocketConfig {
+    let group = *bind.ip();
     let mut socket_config = if group.is_multicast() {
-        RxSocketConfig::multicast(group, config.bind.port())
+        RxSocketConfig::multicast(group, bind.port())
     } else {
-        RxSocketConfig::unicast(config.bind)
+        RxSocketConfig::unicast(bind)
     };
-    socket_config.interface = config.interface.clone();
-    socket_config.sources = config.sources.clone();
+    socket_config.interface = interface.clone();
+    socket_config.sources = sources.to_vec();
     socket_config
 }
 
