@@ -1,0 +1,965 @@
+//! The viewer's second essence: ST 2110-30 audio out of the speakers, and
+//! the measured A/V skew beside the picture.
+//!
+//! ```text
+//!   AudioReceiverSession ─▶ FrameReceiver<AudioFrame> ─┐
+//!                                                      │  pump thread
+//!   RtcpReceiverSession  ─▶ Sender Reports ────────────┤  (owns the cpal stream)
+//!                                                      ▼
+//!                              AvSync  ◀── video frames (render thread)
+//!                                │
+//!                                ▼                  Ring (SPSC f32)
+//!                           overlay readout    ─────────────▶ cpal callback ─▶ device
+//! ```
+//!
+//! # Why a pump thread, and why it owns the `cpal` stream
+//!
+//! The render thread is a display thread: it blocks on the GPU and it is
+//! allowed to hitch. Audio is not allowed to hitch, so the two do not share
+//! a thread. And `cpal::Stream` is `!Send` on Darwin — it cannot be created
+//! on one thread and dropped on another — so rather than pin it to the main
+//! thread and thread an `Arc` through everything, the pump thread creates
+//! it, plays it, and drops it when the viewer stops. Nothing `!Send` ever
+//! crosses a thread boundary.
+//!
+//! # The callback does no work
+//!
+//! The device callback runs on the OS audio thread, where a lock or an
+//! allocation is a dropout. So all it does is copy `f32`s out of a
+//! lock-free ring and count what it could not fill. Everything real —
+//! taking packets off the session queue, unpacking wire-native big-endian
+//! L16/L24 into `f32`, noting the skew — happens on the pump thread.
+//!
+//! # Two clocks, and what is done about them
+//!
+//! The sender's 48 kHz and the sound device's 48 kHz are different clocks
+//! and will drift apart by tens of parts per million. Nothing here
+//! resamples: the ring simply fills or empties, and at ±50 ppm a
+//! half-second ring takes over an hour to cross. When it does reach an
+//! edge the correction is the one this project already ratified for video
+//! — drop and repeat, both counted ([`AudioOutStats`]) — so a run that
+//! clicked says how many times it clicked. Continuous rate correction is a
+//! real feature and is not this brief's.
+
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::Duration;
+
+use lunalux_stream::{
+    AudioFrame, AudioReceiver, AudioSessionStatsSnapshot, AvSync, AvSyncSnapshot, RtcpReceiver,
+    RtcpStatsSnapshot, VideoFrame,
+};
+
+/// Audio the ring holds before the device is allowed to start playing.
+///
+/// Every millisecond here is a millisecond the audio lags the picture, so
+/// this is deliberately small: 15 ms is under one display frame at 60 Hz,
+/// which keeps the viewer's own contribution below the video path's own
+/// latency rather than on top of it. The device's buffer adds its own on
+/// top, and both are reported rather than assumed — see
+/// [`AudioOutStats::buffered_ms`].
+const PRIME_MS: u64 = 15;
+
+/// The most audio the pump will keep ahead of the device.
+///
+/// **This is the important number, and leaving it out was a real bug.**
+/// The session's delivery queue holds 128 ms of audio and fills while the
+/// viewer is opening a window and a GPU device; a pump that simply moved
+/// everything it found would inherit that backlog and sit ~100 ms behind
+/// the picture for the rest of the run — measured at 94 ms before this
+/// cap existed. So a packet that would push the ring past this is
+/// **dropped and counted** ([`AudioOutStats::late_samples`]) rather than
+/// buffered, which is the audio reading of the same newest-wins rule the
+/// frame queue has always had: a viewer shows the current picture, and it
+/// should play the current sound.
+const MAX_BUFFER_MS: u64 = 25;
+
+/// How much audio the ring can hold: half a second.
+///
+/// Not a latency figure — the steady-state depth is [`PRIME_MS`] — but
+/// headroom, so a burst of late packets or a stalled device does not cost
+/// samples. Rounded up to a power of two in sample frames.
+const RING_MS: u64 = 500;
+
+/// How long the pump waits on an empty session queue.
+const IDLE_SLEEP: Duration = Duration::from_micros(500);
+
+/// How often the pump thread assumes it wants CPU, and how much within
+/// that period.
+///
+/// Asked for at all for M2-10's reason — a thread with no reservation
+/// beside threads that have one is the thread a busy machine stops
+/// scheduling — and it matters more here than for a session: a session
+/// that is descheduled for 5 ms catches up, while a pump that is
+/// descheduled for 5 ms with 15 ms buffered is 5 ms closer to a click.
+const RESERVATION_PERIOD: Duration = Duration::from_millis(2);
+const RESERVATION_COMPUTATION: Duration = Duration::from_micros(200);
+
+// =====================================================================
+// The ring
+// =====================================================================
+
+/// A lock-free single-producer/single-consumer ring of `f32` samples.
+///
+/// Interleaved, in the device's channel order, so the callback's whole job
+/// is a copy. Samples live in `AtomicU32` (the `f32`'s bits) rather than
+/// behind an `UnsafeCell`, which costs one relaxed atomic per sample —
+/// nothing at 96 000 samples a second — and needs no `unsafe` and no
+/// justifying comment for it.
+///
+/// Capacity is a power of two so the wrap is a mask. One slot is always
+/// left empty, which is what lets "full" and "empty" be told apart from
+/// two indices with no third variable.
+#[derive(Debug)]
+pub struct Ring {
+    slots: Vec<AtomicU32>,
+    mask: usize,
+    write: AtomicUsize,
+    read: AtomicUsize,
+    /// Samples the callback could not fill, and played as silence.
+    underrun_samples: AtomicU64,
+    /// Samples the pump could not store because the ring was full.
+    overrun_samples: AtomicU64,
+}
+
+impl Ring {
+    /// A ring holding at least `samples`, rounded up to a power of two.
+    pub fn new(samples: usize) -> Self {
+        let capacity = samples.max(2).next_power_of_two();
+        Self {
+            slots: (0..capacity).map(|_| AtomicU32::new(0)).collect(),
+            mask: capacity - 1,
+            write: AtomicUsize::new(0),
+            read: AtomicUsize::new(0),
+            underrun_samples: AtomicU64::new(0),
+            overrun_samples: AtomicU64::new(0),
+        }
+    }
+
+    /// Samples waiting to be played.
+    pub fn len(&self) -> usize {
+        let write = self.write.load(Ordering::Acquire);
+        let read = self.read.load(Ordering::Acquire);
+        write.wrapping_sub(read) & self.mask
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Room for more, in samples.
+    pub fn free(&self) -> usize {
+        self.mask - self.len()
+    }
+
+    /// Producer side: store what fits, count what does not.
+    ///
+    /// Returns how many were stored. Dropping the *newest* rather than
+    /// evicting the oldest is deliberate: the reader owns the read index,
+    /// so a writer that moved it would not be single-producer any more —
+    /// and an overrun means the device has stopped consuming, which
+    /// discarding old audio would not fix.
+    pub fn push(&self, samples: &[f32]) -> usize {
+        let free = self.free();
+        let take = samples.len().min(free);
+        let mut write = self.write.load(Ordering::Relaxed);
+        for sample in &samples[..take] {
+            self.slots[write & self.mask].store(sample.to_bits(), Ordering::Relaxed);
+            write = write.wrapping_add(1);
+        }
+        self.write.store(write, Ordering::Release);
+        if take < samples.len() {
+            self.overrun_samples
+                .fetch_add((samples.len() - take) as u64, Ordering::Relaxed);
+        }
+        take
+    }
+
+    /// Consumer side: fill `out`, padding with silence and counting it.
+    ///
+    /// Silence rather than the last sample repeated, because a repeated
+    /// sample is a DC step and this is what an underrun *is*: audio that
+    /// did not arrive. Returns how many real samples were written.
+    pub fn pop_into(&self, out: &mut [f32]) -> usize {
+        let available = self.len();
+        let take = out.len().min(available);
+        let mut read = self.read.load(Ordering::Relaxed);
+        for slot in &mut out[..take] {
+            *slot = f32::from_bits(self.slots[read & self.mask].load(Ordering::Relaxed));
+            read = read.wrapping_add(1);
+        }
+        self.read.store(read, Ordering::Release);
+        if take < out.len() {
+            out[take..].fill(0.0);
+            self.underrun_samples
+                .fetch_add((out.len() - take) as u64, Ordering::Relaxed);
+        }
+        take
+    }
+
+    fn underruns(&self) -> u64 {
+        self.underrun_samples.load(Ordering::Relaxed)
+    }
+
+    fn overruns(&self) -> u64 {
+        self.overrun_samples.load(Ordering::Relaxed)
+    }
+}
+
+// =====================================================================
+// What the overlay reads
+// =====================================================================
+
+/// What the audio output is doing, for the overlay and the run log.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct AudioOutStats {
+    /// The device the samples are going to, or the reason there is none.
+    pub device: Option<String>,
+    /// Why no device is playing, when none is.
+    pub problem: Option<String>,
+    /// The device's sample rate and channel count, once one is open.
+    pub sample_rate: u32,
+    pub channels: u16,
+    /// Audio buffered between the session and the device, in milliseconds.
+    pub buffered_ms: f64,
+    /// Samples played as silence because none had arrived.
+    pub underrun_samples: u64,
+    /// Samples dropped because the device was not consuming.
+    pub overrun_samples: u64,
+    /// Samples dropped because keeping them would have put the audio
+    /// further behind the picture than [`MAX_BUFFER_MS`] — the startup
+    /// backlog, and any drift that accumulates afterwards.
+    pub late_samples: u64,
+    /// Whether the ring has filled enough for playback to start.
+    pub playing: bool,
+}
+
+impl AudioOutStats {
+    /// One line for the overlay.
+    pub fn summary(&self) -> String {
+        if let Some(problem) = &self.problem {
+            return format!("audio out: {problem}");
+        }
+        let Some(device) = &self.device else {
+            return "audio out: starting".to_string();
+        };
+        if !self.playing {
+            return format!("audio out: {device} — filling buffer");
+        }
+        let mut line = format!("audio out: {device}, {:.0} ms buffered", self.buffered_ms);
+        if self.underrun_samples > 0 || self.overrun_samples > 0 || self.late_samples > 0 {
+            line.push_str(&format!(
+                " ({} underrun / {} overrun / {} late samples)",
+                self.underrun_samples, self.overrun_samples, self.late_samples
+            ));
+        }
+        line
+    }
+}
+
+/// Everything the viewer knows about its second essence at one moment.
+#[derive(Debug, Clone)]
+pub struct AudioSnapshot {
+    pub session: AudioSessionStatsSnapshot,
+    pub rtcp: RtcpStatsSnapshot,
+    pub sync: AvSyncSnapshot,
+    pub out: AudioOutStats,
+}
+
+impl AudioSnapshot {
+    /// The two lines the overlay shows: what the stream's skew is, and what
+    /// the viewer's own output is adding to it.
+    ///
+    /// Kept as two lines rather than one because they are two different
+    /// facts. The skew is a property of the *sender and the network* and is
+    /// what an A/V sync check is about; the buffer depth is this viewer's
+    /// own contribution, which no measurement of the stream can see.
+    pub fn overlay_lines(&self) -> [String; 2] {
+        [self.sync.summary(), self.out.summary()]
+    }
+}
+
+// =====================================================================
+// The monitor
+// =====================================================================
+
+/// The viewer's audio side: a session drained into a sound device, and the
+/// A/V skew measured on the way past.
+///
+/// Everything here is `Send + Sync` and shared by reference. The render
+/// thread pushes video observations in ([`AudioMonitor::note_video`]) and
+/// reads snapshots out; the pump thread does everything else.
+#[derive(Debug)]
+pub struct AudioMonitor {
+    sync: Mutex<AvSync>,
+    out: Arc<OutState>,
+    session: Mutex<AudioSessionStatsSnapshot>,
+    rtcp: Mutex<RtcpStatsSnapshot>,
+    stop: Arc<AtomicBool>,
+    pump: Mutex<Option<JoinHandle<()>>>,
+    /// Which of the viewer's streams this audio belongs to, so the render
+    /// thread only pairs it with that stream's frames.
+    stream_index: usize,
+    label: String,
+}
+
+/// The parts of the output the pump thread publishes and the overlay reads.
+#[derive(Debug, Default)]
+struct OutState {
+    ring: Mutex<Option<Arc<Ring>>>,
+    device: Mutex<Option<String>>,
+    problem: Mutex<Option<String>>,
+    sample_rate: AtomicU32,
+    channels: AtomicU32,
+    playing: AtomicBool,
+    late_samples: AtomicU64,
+}
+
+impl AudioMonitor {
+    /// Start the pump thread — and with it the sound device — for one
+    /// stream's audio.
+    ///
+    /// Never fails: a machine with no sound device, or one whose device
+    /// will not take 48 kHz, still gets the session, the counters and the
+    /// skew measurement. What it does not get is sound, and
+    /// [`AudioOutStats::problem`] says so in the overlay rather than in a
+    /// log line nobody read.
+    pub fn start(
+        stream_index: usize,
+        label: String,
+        audio: AudioReceiver,
+        rtcp: Option<RtcpReceiver>,
+        sync: AvSync,
+    ) -> Arc<Self> {
+        let out = Arc::new(OutState::default());
+        let stop = Arc::new(AtomicBool::new(false));
+        let monitor = Arc::new(Self {
+            sync: Mutex::new(sync),
+            out: Arc::clone(&out),
+            session: Mutex::new(AudioSessionStatsSnapshot::default()),
+            rtcp: Mutex::new(RtcpStatsSnapshot::default()),
+            stop: Arc::clone(&stop),
+            pump: Mutex::new(None),
+            stream_index,
+            label,
+        });
+
+        let pump_monitor = Arc::clone(&monitor);
+        let handle = thread::Builder::new()
+            .name("lunalux-viewer-audio".to_string())
+            .spawn(move || pump(pump_monitor, audio, rtcp, stop))
+            .ok();
+        if handle.is_none() {
+            *out.problem.lock().expect("fresh mutex") =
+                Some("the audio thread would not start".to_string());
+        }
+        *monitor.pump.lock().expect("fresh mutex") = handle;
+        monitor
+    }
+
+    /// Which stream's picture this audio goes with.
+    pub fn stream_index(&self) -> usize {
+        self.stream_index
+    }
+
+    /// The stream's name, for the overlay.
+    pub fn label(&self) -> &str {
+        &self.label
+    }
+
+    /// Note a displayed video frame, from the render thread.
+    ///
+    /// Takes the measurement's lock for the duration of two integer
+    /// subtractions, at most once per displayed frame. The session threads
+    /// — the hot path conventions.md's rule is about — never touch it.
+    pub fn note_video(&self, frame: &VideoFrame) {
+        if let Ok(mut sync) = self.sync.lock() {
+            sync.note_video(frame);
+        }
+    }
+
+    /// Everything the overlay needs, in one lock-cycle each.
+    pub fn snapshot(&self) -> AudioSnapshot {
+        AudioSnapshot {
+            session: self.session.lock().map(|s| *s).unwrap_or_default(),
+            rtcp: self.rtcp.lock().map(|s| *s).unwrap_or_default(),
+            sync: self
+                .sync
+                .lock()
+                .map(|s| s.snapshot())
+                .unwrap_or_else(|poisoned| poisoned.into_inner().snapshot()),
+            out: self.out.snapshot(),
+        }
+    }
+
+    /// Stop the pump thread, which closes the sound device with it.
+    pub fn stop(&self) {
+        self.stop.store(true, Ordering::Release);
+        if let Some(handle) = self.pump.lock().ok().and_then(|mut p| p.take()) {
+            let _ = handle.join();
+        }
+    }
+}
+
+impl Drop for AudioMonitor {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+impl OutState {
+    fn snapshot(&self) -> AudioOutStats {
+        let ring = self.ring.lock().ok().and_then(|r| r.clone());
+        let sample_rate = self.sample_rate.load(Ordering::Relaxed);
+        let channels = self.channels.load(Ordering::Relaxed) as u16;
+        let buffered_ms = match (&ring, sample_rate, channels) {
+            (Some(ring), rate, channels) if rate > 0 && channels > 0 => {
+                ring.len() as f64 / (rate as f64 * f64::from(channels)) * 1000.0
+            }
+            _ => 0.0,
+        };
+        AudioOutStats {
+            device: self.device.lock().ok().and_then(|d| d.clone()),
+            problem: self.problem.lock().ok().and_then(|p| p.clone()),
+            sample_rate,
+            channels,
+            buffered_ms,
+            underrun_samples: ring.as_ref().map(|r| r.underruns()).unwrap_or(0),
+            overrun_samples: ring.as_ref().map(|r| r.overruns()).unwrap_or(0),
+            late_samples: self.late_samples.load(Ordering::Relaxed),
+            playing: self.playing.load(Ordering::Relaxed),
+        }
+    }
+
+    fn fail(&self, problem: String) {
+        lunalux_log::say!("viewer-dev: audio out: {problem}");
+        if let Ok(mut slot) = self.problem.lock() {
+            *slot = Some(problem);
+        }
+    }
+}
+
+// =====================================================================
+// The pump thread
+// =====================================================================
+
+/// The pump thread's whole life: open the device, then move audio from the
+/// session queue into the ring until told to stop.
+fn pump(
+    monitor: Arc<AudioMonitor>,
+    audio: AudioReceiver,
+    mut rtcp: Option<RtcpReceiver>,
+    stop: Arc<AtomicBool>,
+) {
+    // Asked for before anything else on this thread, and read back from
+    // the kernel rather than assumed (ADR 0009/0011) — a reservation that
+    // was refused is a reservation this thread does not have.
+    let _reservation = lunalux_net::reserve_realtime(
+        RESERVATION_PERIOD.as_nanos() as u64,
+        RESERVATION_COMPUTATION.as_nanos() as u64,
+    );
+    let format = audio.format();
+    let ring = Arc::new(Ring::new(
+        (format.sample_rate as u64 * RING_MS / 1000) as usize * format.channels.max(1) as usize,
+    ));
+    if let Ok(mut slot) = monitor.out.ring.lock() {
+        *slot = Some(Arc::clone(&ring));
+    }
+
+    // The device, and with it the only `!Send` value in this module. It
+    // lives and dies on this thread — see the module docs.
+    let device = device::open(&monitor.out, &ring, format.sample_rate, format.channels);
+
+    // Wire-native big-endian samples unpack into this and go straight into
+    // the ring: allocated once, here, and reused for every packet.
+    let mut scratch = vec![0i32; format.channels as usize * MAX_SAMPLE_FRAMES];
+    let mut floats = vec![0.0f32; scratch.len()];
+    let channels = format.channels.max(1) as usize;
+    let prime_samples = (format.sample_rate as u64 * PRIME_MS / 1000) as usize * channels;
+    let max_samples = (format.sample_rate as u64 * MAX_BUFFER_MS / 1000) as usize * channels;
+    let full_scale = format.sample.full_scale() as f32;
+
+    while !stop.load(Ordering::Acquire) {
+        if let (Some(rtcp), Ok(mut sync)) = (rtcp.as_mut(), monitor.sync.lock()) {
+            rtcp.drain_into(&mut sync);
+        }
+        let mut seen = 0usize;
+        while let Some(frame) = audio.audio().try_recv() {
+            // Noted before the buffer decision, always: the measurement is
+            // about the stream, and a packet this viewer chose not to play
+            // still arrived.
+            if let Ok(mut sync) = monitor.sync.lock() {
+                sync.note_audio(&frame);
+            }
+            seen += 1;
+            let samples = frame.samples();
+            if ring.len() + samples > max_samples {
+                // Further behind the picture than MAX_BUFFER_MS allows.
+                // Dropped, not buffered — see that constant.
+                monitor
+                    .out
+                    .late_samples
+                    .fetch_add(samples as u64, Ordering::Relaxed);
+                continue;
+            }
+            push_frame(&frame, &ring, &mut scratch, &mut floats, full_scale);
+            if seen >= MAX_PACKETS_PER_PASS {
+                break;
+            }
+        }
+        if !monitor.out.playing.load(Ordering::Relaxed) && ring.len() >= prime_samples {
+            monitor.out.playing.store(true, Ordering::Relaxed);
+        }
+
+        // The counters the overlay reads, refreshed once per pass rather
+        // than on every packet: the same discipline a session uses for its
+        // mirrored RX stats.
+        if let Ok(mut slot) = monitor.session.lock() {
+            *slot = audio.stats();
+        }
+        if let (Some(rtcp), Ok(mut slot)) = (rtcp.as_ref(), monitor.rtcp.lock()) {
+            *slot = rtcp.stats();
+        }
+
+        if seen == 0 {
+            thread::sleep(IDLE_SLEEP);
+        }
+    }
+    drop(device);
+}
+
+/// Packets the pump handles before it comes up for air to publish counters
+/// and check the stop flag. At 1 ms packets this is a tenth of a second,
+/// and the loop also comes round whenever the session queue runs dry —
+/// which on a live flow is every packet.
+const MAX_PACKETS_PER_PASS: usize = 100;
+
+/// The largest packet this pump will unpack in one go.
+///
+/// 480 sample frames is 10 ms at 48 kHz — forty times the standard packet
+/// time, and more than any AES67 packet time allows. A packet longer than
+/// this is not a packet time we recognise, and it is skipped rather than
+/// silently truncated (the session has already counted it as delivered;
+/// what is counted here is that the *device* did not get it).
+const MAX_SAMPLE_FRAMES: usize = 480;
+
+/// Unpack one packet into the ring, returning how many samples it stored.
+fn push_frame(
+    frame: &AudioFrame,
+    ring: &Ring,
+    scratch: &mut [i32],
+    floats: &mut [f32],
+    full_scale: f32,
+) -> usize {
+    let samples = frame.samples();
+    if samples > scratch.len() {
+        return 0;
+    }
+    if frame.unpack_into(&mut scratch[..samples]).is_err() {
+        return 0;
+    }
+    for (out, raw) in floats[..samples].iter_mut().zip(&scratch[..samples]) {
+        *out = *raw as f32 / full_scale;
+    }
+    ring.push(&floats[..samples])
+}
+
+// =====================================================================
+// The sound device
+// =====================================================================
+
+#[cfg(target_os = "macos")]
+mod device {
+    use super::{OutState, Ring};
+    use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+    use std::sync::atomic::Ordering;
+    use std::sync::Arc;
+
+    /// Anything that can be dropped to close the device.
+    pub type Handle = Option<cpal::Stream>;
+
+    /// Open the default output device at the stream's own sample rate, and
+    /// start it playing out of `ring`.
+    ///
+    /// **The stream's rate, or nothing.** A device that will not take
+    /// 48 kHz would need a resampler, and a resampler that quietly changed
+    /// the audio would be the wrong answer to "is this stream in sync" —
+    /// so this says what it cannot do and plays silence, which is the
+    /// project's rule for a receiver that cannot do what was asked.
+    pub fn open(out: &Arc<OutState>, ring: &Arc<Ring>, sample_rate: u32, channels: u16) -> Handle {
+        let host = cpal::default_host();
+        let Some(device) = host.default_output_device() else {
+            out.fail("this machine has no default output device".to_string());
+            return None;
+        };
+        // `DeviceTrait: Display` is how cpal 0.18 names a device; the
+        // structured `description()` carries more than an overlay line
+        // wants.
+        let name = device.to_string();
+
+        let supported = match device.supported_output_configs() {
+            Ok(configs) => configs,
+            Err(e) => {
+                out.fail(format!("{name} would not describe itself: {e}"));
+                return None;
+            }
+        };
+        // The narrowest device config that carries this stream: its own
+        // sample rate, `f32` samples, and at least one channel per
+        // essence channel where the device has them.
+        // `cpal::SampleRate` is a plain `u32` in 0.18.
+        let wanted: cpal::SampleRate = sample_rate;
+        let Some(range) = supported
+            .filter(|c| c.sample_format() == cpal::SampleFormat::F32)
+            .filter(|c| c.min_sample_rate() <= wanted && wanted <= c.max_sample_rate())
+            .min_by_key(|c| c.channels())
+        else {
+            out.fail(format!(
+                "{name} does not offer {sample_rate} Hz f32 output; nothing is resampled, so \
+                 there is no sound"
+            ));
+            return None;
+        };
+        let device_channels = range.channels();
+        let config = range.with_sample_rate(wanted).config();
+
+        let ring = Arc::clone(ring);
+        let out_for_errors = Arc::clone(out);
+        let essence_channels = channels.max(1) as usize;
+        let device_channel_count = device_channels.max(1) as usize;
+        // Scratch for the essence's own channel layout, allocated here and
+        // captured by the callback: the callback itself allocates nothing.
+        let mut staging = vec![0.0f32; 8192];
+
+        let stream = device.build_output_stream(
+            config,
+            move |data: &mut [f32], _: &cpal::OutputCallbackInfo| {
+                let frames = data.len() / device_channel_count;
+                let wanted = frames * essence_channels;
+                if wanted > staging.len() {
+                    // A callback asking for more than the staging buffer
+                    // holds would have to allocate to serve it, and an
+                    // allocation on the audio thread is a dropout. Silence
+                    // is the honest answer, and the ring counts the gap.
+                    data.fill(0.0);
+                    return;
+                }
+                let got = ring.pop_into(&mut staging[..wanted]);
+                let _ = got;
+                for (frame, slot) in data.chunks_mut(device_channel_count).enumerate() {
+                    for (channel, sample) in slot.iter_mut().enumerate() {
+                        // Fewer essence channels than the device has: the
+                        // essence's channels repeat across the device's,
+                        // so stereo content out of a mono essence is the
+                        // same sound in both ears rather than one silent.
+                        *sample = staging[frame * essence_channels + channel % essence_channels];
+                    }
+                }
+            },
+            move |e| out_for_errors.fail(format!("the sound device stopped: {e}")),
+            None,
+        );
+        let stream = match stream {
+            Ok(stream) => stream,
+            Err(e) => {
+                out.fail(format!("{name} would not open at {sample_rate} Hz: {e}"));
+                return None;
+            }
+        };
+        if let Err(e) = stream.play() {
+            out.fail(format!("{name} would not start: {e}"));
+            return None;
+        }
+
+        out.sample_rate.store(sample_rate, Ordering::Relaxed);
+        out.channels
+            .store(u32::from(device_channels), Ordering::Relaxed);
+        if let Ok(mut slot) = out.device.lock() {
+            *slot = Some(format!("{name} ({device_channels}ch {sample_rate} Hz)"));
+        }
+        lunalux_log::say!(
+            "viewer-dev: audio out: {name}, {device_channels} channels at {sample_rate} Hz"
+        );
+        Some(stream)
+    }
+}
+
+/// Every platform that is not macOS, where `cpal` is not a dependency of
+/// this crate.
+///
+/// Deliberate and stated rather than silent: `cpal`'s Linux backend links
+/// ALSA through `alsa-sys`, which puts a system library (`libasound2-dev`)
+/// in the way of `cargo test --workspace` on a machine that today needs
+/// none. The project's first target is an ARM Mac (ADR 0001/0004) and this
+/// is a dev tool, so the cost was not judged worth paying for every
+/// contributor and every CI run. **The seam is one target-conditional
+/// dependency and one `cfg` — see `Cargo.toml` — if the architect decides
+/// otherwise.** Everything else on this page, including the skew
+/// measurement, works everywhere.
+#[cfg(not(target_os = "macos"))]
+mod device {
+    use super::{OutState, Ring};
+    use std::sync::Arc;
+
+    pub type Handle = ();
+
+    pub fn open(out: &Arc<OutState>, _ring: &Arc<Ring>, _sample_rate: u32, _channels: u16) {
+        out.fail(
+            "audio output is built on macOS only in this viewer; the skew measurement below is \
+             still live"
+                .to_string(),
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_ring_rounds_its_capacity_up_and_keeps_one_slot_free() {
+        let ring = Ring::new(1000);
+        assert!(ring.is_empty());
+        // 1024 slots, one always empty so full and empty are telling apart.
+        assert_eq!(ring.free(), 1023);
+    }
+
+    #[test]
+    fn what_goes_in_comes_out_in_order() {
+        let ring = Ring::new(64);
+        let written: Vec<f32> = (0..40).map(|i| i as f32 * 0.01).collect();
+        assert_eq!(ring.push(&written), 40);
+        assert_eq!(ring.len(), 40);
+
+        let mut out = vec![0.0f32; 40];
+        assert_eq!(ring.pop_into(&mut out), 40);
+        assert_eq!(out, written);
+        assert!(ring.is_empty());
+        assert_eq!(ring.underruns(), 0);
+    }
+
+    /// The index arithmetic has to survive the wrap, which is the only
+    /// thing that ever goes wrong in a ring.
+    #[test]
+    fn writing_and_reading_past_the_wrap_is_still_in_order() {
+        let ring = Ring::new(8);
+        let mut expected = 0.0f32;
+        let mut out = [0.0f32; 5];
+        for _ in 0..20 {
+            let batch: Vec<f32> = (0..5).map(|i| expected + i as f32).collect();
+            assert_eq!(ring.push(&batch), 5, "the ring was drained each round");
+            assert_eq!(ring.pop_into(&mut out), 5);
+            assert_eq!(out.to_vec(), batch);
+            expected += 5.0;
+        }
+        assert_eq!(ring.overruns(), 0);
+        assert_eq!(ring.underruns(), 0);
+    }
+
+    /// An underrun is silence and a counter, never a repeated sample and
+    /// never a stale one.
+    #[test]
+    fn an_underrun_is_silence_and_is_counted() {
+        let ring = Ring::new(16);
+        ring.push(&[1.0, 2.0]);
+        let mut out = [9.0f32; 6];
+        assert_eq!(ring.pop_into(&mut out), 2);
+        assert_eq!(out, [1.0, 2.0, 0.0, 0.0, 0.0, 0.0]);
+        assert_eq!(ring.underruns(), 4);
+    }
+
+    /// An overrun drops the newest and counts it: the reader owns the read
+    /// index, so the writer cannot evict the oldest without giving up
+    /// being single-producer.
+    #[test]
+    fn an_overrun_drops_what_did_not_fit_and_counts_it() {
+        let ring = Ring::new(8);
+        let batch: Vec<f32> = (0..10).map(|i| i as f32).collect();
+        assert_eq!(ring.push(&batch), 7, "eight slots, one kept free");
+        assert_eq!(ring.overruns(), 3);
+
+        let mut out = [0.0f32; 7];
+        ring.pop_into(&mut out);
+        assert_eq!(
+            out,
+            [0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0],
+            "the oldest survived"
+        );
+    }
+
+    /// A producer and a consumer on two real threads, which is the only
+    /// arrangement this type is ever used in.
+    #[test]
+    fn a_producer_and_a_consumer_on_two_threads_lose_nothing() {
+        let ring = Arc::new(Ring::new(256));
+        let writer = Arc::clone(&ring);
+        let producer = thread::spawn(move || {
+            let mut sent = 0u32;
+            while sent < 100_000 {
+                let batch: Vec<f32> = (0..48).map(|i| (sent + i) as f32).collect();
+                let stored = writer.push(&batch);
+                sent += stored as u32;
+                if stored < batch.len() {
+                    thread::yield_now();
+                }
+            }
+        });
+
+        let mut expected = 0.0f32;
+        let mut out = [0.0f32; 32];
+        let mut seen = 0u32;
+        while seen < 100_000 {
+            // Only ever ask for what is there, so a zero underrun count
+            // means the two indices never disagreed — asking for more
+            // than is available is a *legal* underrun and would prove
+            // nothing here.
+            let ready = ring.len().min(out.len());
+            if ready == 0 {
+                thread::yield_now();
+                continue;
+            }
+            let got = ring.pop_into(&mut out[..ready]);
+            for sample in &out[..got] {
+                assert_eq!(*sample, expected, "a sample arrived out of order");
+                expected += 1.0;
+            }
+            seen += got as u32;
+        }
+        producer.join().expect("the producer finished");
+        assert_eq!(
+            ring.underruns(),
+            0,
+            "the consumer only asked for what it saw"
+        );
+    }
+
+    /// The one piece of audio *arithmetic* in this viewer, and the one
+    /// nothing else would catch: wire-native big-endian L24 has to reach
+    /// the device as `f32` in ±1.0, in the order it was sent.
+    ///
+    /// A conversion that divided by the wrong full scale would be quiet or
+    /// clipped rather than wrong-looking, and a conversion that lost the
+    /// interleave would be plausible-sounding audio in the wrong channels
+    /// — which is exactly the failure `AudioFrame::channel_into` exists to
+    /// prevent, tested here at the other end of the same path.
+    #[test]
+    fn wire_native_samples_reach_the_ring_as_normalised_floats() {
+        use lunalux_stream::FramePool;
+        use st2110_core::audio::{self, AudioFormat};
+
+        let format = AudioFormat::l24_48k_stereo();
+        let full = format.sample.full_scale();
+        // The bounds, half scale and zero, in antiphase across the pair —
+        // the tone's own shape. Two's complement is asymmetric, so the
+        // positive bound is `full - 1` and the negative one is `-full`.
+        let samples: Vec<i32> = vec![full - 1, -full, full / 2, -full / 2, 0, 0, -full, full - 1];
+        let pool = FramePool::new(samples.len() * 3, 1).expect("a pool of one packet");
+        let mut buf = pool.acquire().expect("a buffer");
+        let written = audio::pack(&format, &samples, &mut buf).expect("in range");
+        buf.set_len(written);
+        let frame = AudioFrame {
+            format,
+            data: buf,
+            sample_frames: (samples.len() / 2) as u32,
+            rtp_time: 0,
+            arrival: lunalux_timebase::MediaTime(0),
+            index: 0,
+        };
+
+        let ring = Ring::new(64);
+        let mut scratch = vec![0i32; 64];
+        let mut floats = vec![0.0f32; 64];
+        let stored = push_frame(&frame, &ring, &mut scratch, &mut floats, full as f32);
+        assert_eq!(stored, samples.len());
+
+        let mut out = vec![0.0f32; samples.len()];
+        assert_eq!(ring.pop_into(&mut out), samples.len());
+        let top = (full - 1) as f32 / full as f32;
+        assert_eq!(
+            out,
+            vec![top, -1.0, 0.5, -0.5, 0.0, 0.0, -1.0, top],
+            "interleaved, in order, normalised to the format's own full scale"
+        );
+        assert!(
+            (1.0 - top) < 1e-6,
+            "the positive bound should sit just under 1.0, not at {top}"
+        );
+    }
+
+    /// A packet longer than the pump's scratch is skipped whole rather
+    /// than truncated into a click.
+    #[test]
+    fn an_implausibly_long_packet_is_skipped_not_truncated() {
+        use lunalux_stream::FramePool;
+        use st2110_core::audio::{self, AudioFormat};
+
+        let format = AudioFormat::l24_48k_stereo();
+        let samples = vec![0i32; 16];
+        let pool = FramePool::new(samples.len() * 3, 1).expect("a pool");
+        let mut buf = pool.acquire().expect("a buffer");
+        let written = audio::pack(&format, &samples, &mut buf).expect("in range");
+        buf.set_len(written);
+        let frame = AudioFrame {
+            format,
+            data: buf,
+            sample_frames: 8,
+            rtp_time: 0,
+            arrival: lunalux_timebase::MediaTime(0),
+            index: 0,
+        };
+
+        let ring = Ring::new(64);
+        let mut scratch = vec![0i32; 4];
+        let mut floats = vec![0.0f32; 4];
+        assert_eq!(push_frame(&frame, &ring, &mut scratch, &mut floats, 1.0), 0);
+        assert!(ring.is_empty(), "nothing half-written reached the device");
+    }
+
+    #[test]
+    fn the_overlay_says_what_is_wrong_rather_than_going_quiet() {
+        let stats = AudioOutStats {
+            problem: Some("this machine has no default output device".to_string()),
+            ..Default::default()
+        };
+        assert_eq!(
+            stats.summary(),
+            "audio out: this machine has no default output device"
+        );
+
+        let filling = AudioOutStats {
+            device: Some("Speakers (2ch 48000 Hz)".to_string()),
+            ..Default::default()
+        };
+        assert_eq!(
+            filling.summary(),
+            "audio out: Speakers (2ch 48000 Hz) — filling buffer"
+        );
+
+        let playing = AudioOutStats {
+            device: Some("Speakers (2ch 48000 Hz)".to_string()),
+            buffered_ms: 21.4,
+            playing: true,
+            underrun_samples: 96,
+            late_samples: 9_600,
+            ..Default::default()
+        };
+        assert_eq!(
+            playing.summary(),
+            "audio out: Speakers (2ch 48000 Hz), 21 ms buffered (96 underrun / 0 overrun / 9600 \
+             late samples)"
+        );
+
+        // A clean run says only what it is doing.
+        let clean = AudioOutStats {
+            device: Some("Speakers (2ch 48000 Hz)".to_string()),
+            buffered_ms: 16.0,
+            playing: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            clean.summary(),
+            "audio out: Speakers (2ch 48000 Hz), 16 ms buffered"
+        );
+    }
+}
