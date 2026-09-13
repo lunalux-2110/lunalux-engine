@@ -1,0 +1,29 @@
+[package]
+name = "lunalux-ffi"
+description = "A minimal C ABI over the LunaLux receiver, for host applications that are not Rust (O-02: the OBS source plugin)."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+# `staticlib` is what the OBS plugin links: one `.a` folded into the plugin
+# binary, so nothing has to be installed beside the bundle and there is no
+# second dylib to sign, notarize or find at load time. `cdylib` is kept
+# because it costs nothing and is what any other C host would want, and
+# because it is the form the O-01 spike proved.
+[lib]
+name = "lunalux_ffi"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[dependencies]
+lunalux-net.workspace = true
+lunalux-sdp.workspace = true
+lunalux-stream.workspace = true
+lunalux-timebase.workspace = true
+st2110-core.workspace = true
+
+[dev-dependencies]
+# The C ABI test drives this crate's own exports against a real sender over
+# multicast loopback — the shape of the O-01 spike's `obs_loop`, kept.
+lunalux-sdp.workspace = true

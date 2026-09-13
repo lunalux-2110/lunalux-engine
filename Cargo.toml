@@ -7,6 +7,7 @@ members = [
     "crates/lunalux-net",
     "crates/lunalux-config",
     "crates/lunalux-stream",
+    "crates/lunalux-ffi",
     "crates/lunalux-nmos",
     "crates/lunalux-nmos-node",
     "crates/lunalux-pcap",
@@ -33,6 +34,7 @@ lunalux-timebase = { path = "crates/lunalux-timebase" }
 lunalux-net = { path = "crates/lunalux-net" }
 lunalux-config = { path = "crates/lunalux-config" }
 lunalux-stream = { path = "crates/lunalux-stream" }
+lunalux-ffi = { path = "crates/lunalux-ffi" }
 lunalux-nmos = { path = "crates/lunalux-nmos" }
 lunalux-nmos-node = { path = "crates/lunalux-nmos-node" }
 lunalux-pcap = { path = "crates/lunalux-pcap" }
