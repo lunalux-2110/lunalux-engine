@@ -359,8 +359,12 @@ impl SessionStatsSnapshot {
 
 /// Mirrors `RxStatsSnapshot` in atomics so the session thread can publish it
 /// for readers that do not own the packet source.
+///
+/// `pub(crate)` because the audio session mirrors the same source counters
+/// the same way (M5-01a) — there is one packet source contract, so there is
+/// one mirror of it.
 #[derive(Debug, Default)]
-struct RxMirror {
+pub(crate) struct RxMirror {
     packets: AtomicU64,
     bytes: AtomicU64,
     drops_pool_exhausted: AtomicU64,
@@ -374,7 +378,7 @@ struct RxMirror {
 }
 
 impl RxMirror {
-    fn store(&self, s: RxStatsSnapshot) {
+    pub(crate) fn store(&self, s: RxStatsSnapshot) {
         self.packets.store(s.packets, Ordering::Relaxed);
         self.bytes.store(s.bytes, Ordering::Relaxed);
         self.drops_pool_exhausted
@@ -393,7 +397,7 @@ impl RxMirror {
             .store(s.drops_bpf_kernel, Ordering::Relaxed);
     }
 
-    fn load(&self) -> RxStatsSnapshot {
+    pub(crate) fn load(&self) -> RxStatsSnapshot {
         RxStatsSnapshot {
             packets: self.packets.load(Ordering::Relaxed),
             bytes: self.bytes.load(Ordering::Relaxed),

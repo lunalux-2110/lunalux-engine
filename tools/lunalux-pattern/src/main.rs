@@ -12,6 +12,7 @@ mod image;
 mod overlay;
 mod parent_watch;
 mod patterns;
+mod tone;
 
 use std::net::SocketAddrV4;
 use std::path::{Path, PathBuf};
@@ -23,12 +24,14 @@ use clap::{Args, Parser, Subcommand, ValueEnum};
 use lunalux_config::Config;
 use lunalux_net::InterfaceSelector;
 use lunalux_sdp::model::Rational;
-use lunalux_stream::{Engine, SenderConfig, SenderStatsSnapshot, TxPacerSnapshot};
+use lunalux_stream::{AudioConfig, Engine, SenderConfig, SenderStatsSnapshot, TxPacerSnapshot};
 use lunalux_timebase::{SystemTimeBase, TimeBase};
 use st2110_core::format::{Colorimetry, VideoFormat};
 
 use overlay::{Overlay, OverlayPosition};
 use patterns::{FrameContext, Pattern};
+use st2110_core::audio::{AudioFormat, SampleFormat};
+use tone::Tone;
 
 /// LunaLux Pattern: a controllable, known ST 2110-20 test signal source.
 #[derive(Parser)]
@@ -83,6 +86,26 @@ enum Command {
         #[command(flatten)]
         send: SendOpts,
     },
+    /// An ST 2110-30 audio tone, with no picture.
+    ///
+    /// The audio counterpart of `bars`: a known, controllable signal for
+    /// proving an audio path end to end. A video pattern can carry one
+    /// too — see `--with-tone`, which is what an A/V sync check wants.
+    Tone {
+        /// Tone frequency in Hz. 1000 is the broadcast line-up
+        /// reference; anything at or above half the sample rate is
+        /// refused rather than aliased.
+        #[arg(long, value_name = "HZ", default_value_t = tone::DEFAULT_FREQ_HZ)]
+        freq: u32,
+        /// Amplitude as a fraction of digital full scale. The default is
+        /// -6 dBFS, which leaves headroom on both sides.
+        #[arg(long, value_name = "FRACTION", default_value_t = tone::DEFAULT_AMPLITUDE)]
+        amplitude: f64,
+        #[command(flatten)]
+        audio: AudioOpts,
+        #[command(flatten)]
+        send: ToneSendOpts,
+    },
     /// A grid of white lines over a dark field, scrolling down the frame.
     ///
     /// The pattern to reach for when the question is *timing*: a still
@@ -117,6 +140,111 @@ fn parse_pitch(s: &str) -> Result<u32, String> {
         ));
     }
     Ok(pitch)
+}
+
+/// What the audio essence *is*, shared by `tone` and by `--with-tone`.
+#[derive(Args, Clone)]
+struct AudioOpts {
+    /// Sample depth: 24 (ST 2110-30's default, L24) or 16 (L16).
+    #[arg(long, value_name = "BITS", default_value_t = 24, value_parser = parse_depth)]
+    depth: u32,
+    /// Channels in the essence. Each carries the same tone, odd channels
+    /// in antiphase, so a channel-order mistake is audible.
+    #[arg(long, value_name = "N", default_value_t = 2)]
+    channels: u16,
+    /// Sample rate in Hz. ST 2110-30 is 48000.
+    #[arg(long, value_name = "HZ", default_value_t = 48_000)]
+    sample_rate: u32,
+    /// Packet time in microseconds. 1000 (1 ms) is the 2110-30 default;
+    /// 125 is the other standard one. A value that is not a whole number
+    /// of samples at this rate is refused.
+    #[arg(long, value_name = "US", default_value_t = 1000)]
+    ptime_us: u64,
+}
+
+impl AudioOpts {
+    /// The engine's audio format, or why this combination cannot be sent.
+    fn format(&self) -> Result<AudioFormat, String> {
+        let sample = match self.depth {
+            16 => SampleFormat::L16,
+            _ => SampleFormat::L24,
+        };
+        AudioFormat::new(sample, self.sample_rate, self.channels).map_err(|e| e.to_string())
+    }
+
+    /// The audio essence to send to `destination`.
+    fn config(&self, destination: SocketAddrV4) -> Result<AudioConfig, String> {
+        let format = self.format()?;
+        let config = AudioConfig::new(destination)
+            .with_format(format)
+            .with_ptime_ns(self.ptime_us.saturating_mul(1_000));
+        // Asked here, where the answer is still a sentence rather than a
+        // session that will not start.
+        config.samples_per_packet().map_err(|e| e.to_string())?;
+        Ok(config)
+    }
+}
+
+impl Default for AudioOpts {
+    fn default() -> Self {
+        Self {
+            depth: 24,
+            channels: 2,
+            sample_rate: 48_000,
+            ptime_us: 1000,
+        }
+    }
+}
+
+/// `--depth`, refused rather than silently rounded: someone who typed
+/// `--depth 20` meant L20, which this engine does not implement.
+fn parse_depth(s: &str) -> Result<u32, String> {
+    match s.parse::<u32>() {
+        Ok(16) => Ok(16),
+        Ok(24) => Ok(24),
+        Ok(other) => Err(format!(
+            "a depth of {other} is not implemented: this engine sends L16 and L24"
+        )),
+        Err(_) => Err(format!("'{s}' is not a sample depth")),
+    }
+}
+
+/// The send options `tone` takes: everything in [`SendOpts`] that is not
+/// about a picture.
+#[derive(Args)]
+struct ToneSendOpts {
+    /// Destination: a multicast group or a unicast address, with port.
+    /// Defaults to the first group of the settings file's send range.
+    #[arg(long)]
+    dest: Option<SocketAddrV4>,
+    /// Where to write the generated SDP: a file path, or `-` for stdout.
+    #[arg(long, value_name = "PATH")]
+    sdp_out: Option<String>,
+    /// Stop after this many seconds (omit to run until interrupted).
+    #[arg(long)]
+    duration: Option<f64>,
+    /// Send on this interface, by kernel name (e.g. `en7`). Defaults to
+    /// the settings file's interface.
+    #[arg(long)]
+    iface: Option<String>,
+    /// Seconds between stats lines.
+    #[arg(long, default_value_t = 1.0)]
+    interval: f64,
+    /// Write this run's diagnostics to a JSON Lines file.
+    #[arg(long, value_name = "PATH", num_args = 0..=1)]
+    log: Option<Option<PathBuf>>,
+    /// Emit stats lines as JSON (one object per line) instead of text.
+    #[arg(long)]
+    json: bool,
+    /// Multicast TTL (ignored for a unicast destination).
+    #[arg(long)]
+    ttl: Option<u32>,
+    /// Enable multicast loopback (`IP_MULTICAST_LOOP`); off by default.
+    #[arg(long)]
+    multicast_loop: bool,
+    /// Sender name, used in the generated SDP's `s=` line.
+    #[arg(long, default_value = "lunalux-tone")]
+    name: String,
 }
 
 #[derive(Args)]
@@ -183,6 +311,25 @@ struct SendOpts {
     /// on.
     #[arg(long, value_enum, default_value_t = OverlayArg::TopLeft)]
     overlay: OverlayArg,
+    /// Also send an ST 2110-30 tone, as a second `m=audio` section of the
+    /// same description.
+    ///
+    /// One sender, one media clock: the tone is generated as a function of
+    /// the same epoch the video grid is derived from, so picture and sound
+    /// stay aligned however long the run lasts. This is the signal an A/V
+    /// sync check wants.
+    #[arg(long)]
+    with_tone: bool,
+    /// The `--with-tone` tone's frequency in Hz.
+    #[arg(long, value_name = "HZ", default_value_t = tone::DEFAULT_FREQ_HZ)]
+    tone_freq: u32,
+    /// The `--with-tone` tone's amplitude as a fraction of full scale.
+    #[arg(long, value_name = "FRACTION", default_value_t = tone::DEFAULT_AMPLITUDE)]
+    tone_amplitude: f64,
+    /// Where the `--with-tone` audio goes. Defaults to the video group,
+    /// two ports along (the video flow's RTCP owns the port between).
+    #[arg(long, value_name = "ADDR:PORT")]
+    tone_dest: Option<SocketAddrV4>,
     /// Print what each phase of starting and stopping this sender cost, as
     /// one JSON object per line on stderr (P-04's instrument).
     ///
@@ -287,6 +434,23 @@ fn run(command: Command, config_path: Option<&Path>) -> Result<ExitCode, String>
             }
             (Pattern::image(pgroups), image_width, image_height, send)
         }
+        Command::Tone {
+            freq,
+            amplitude,
+            audio,
+            send,
+        } => {
+            timing.mark("pattern");
+            return run_tone(
+                freq,
+                amplitude,
+                audio,
+                send,
+                settings,
+                &settings_path,
+                timing,
+            );
+        }
         Command::Grid {
             pitch,
             scroll,
@@ -350,6 +514,21 @@ fn run_send(
         refuse_a_budget_the_wire_cannot_carry(budget, interface.as_deref())?;
         config = with_payload_budget(config, budget);
     }
+    // The audio essence, if one was asked for. Built before the session so
+    // a tone that cannot be generated is a sentence rather than a sender
+    // that starts and emits nothing.
+    let audio_source: Box<dyn lunalux_stream::AudioSource> = if send.with_tone {
+        let opts = AudioOpts::default();
+        let destination = send
+            .tone_dest
+            .unwrap_or_else(|| AudioConfig::beside(config.destination).destination);
+        let audio = opts.config(destination)?;
+        let tone = Tone::new(&audio.format, send.tone_freq, send.tone_amplitude)?;
+        config = config.with_audio(audio);
+        Box::new(tone)
+    } else {
+        Box::new(lunalux_stream::Silence)
+    };
     let queue_capacity = config.frame_queue_capacity;
     // Opened before the session, so the header describes the run from its
     // first moment and the join itself is inside the file.
@@ -378,7 +557,9 @@ fn run_send(
     // Sockets, the packet pool, the frame pool, the TX thread and the
     // packetizing thread, and both real-time reservations — everything
     // between "a configuration" and "a session that could send".
-    let sender = engine.add_sender(config).map_err(|e| e.to_string())?;
+    let sender = engine
+        .add_sender_with_audio(config, audio_source)
+        .map_err(|e| e.to_string())?;
     timing.mark("add_sender");
 
     let overlay = send.overlay.position().map(|position| {
@@ -402,6 +583,17 @@ fn run_send(
         sender.destination(),
         sender.name()
     );
+    if let Some(audio) = sender.audio() {
+        // Named separately because it is a separate flow on a separate
+        // port: an operator pointing a receiver at this stream needs both
+        // addresses, and the SDP that carries them is printed below.
+        lunalux_log::say!(
+            "pattern: + {} Hz tone, {} to {}",
+            send.tone_freq,
+            audio.format,
+            audio.destination
+        );
+    }
     if lunalux_log::is_on() {
         lunalux_log::event("session_start")
             .about(sender.name())
@@ -486,6 +678,138 @@ fn run_send(
     }
     // Closed here rather than left to the process exiting, so the file an
     // operator carries away is complete the moment `pattern` returns.
+    lunalux_log::stop();
+    Ok(ExitCode::SUCCESS)
+}
+
+/// Sends an audio tone and nothing else.
+///
+/// The mirror of [`run_send`] with the picture taken out: there is no
+/// frame loop, because a 2110-30 sender has nothing to submit — the
+/// session pulls its samples from the [`Tone`] on its own schedule (see
+/// `lunalux_stream::AudioSource`). This function's whole job after
+/// starting the session is to print stats until the duration is up.
+fn run_tone(
+    freq: u32,
+    amplitude: f64,
+    audio_opts: AudioOpts,
+    send: ToneSendOpts,
+    settings: &Config,
+    settings_path: &Path,
+    mut timing: StartupTiming,
+) -> Result<ExitCode, String> {
+    let destination = settings.send_destination(send.dest);
+    let audio = audio_opts.config(destination)?;
+    let tone = Tone::new(&audio.format, freq, amplitude)?;
+    let format = audio.format;
+
+    let mut config = SenderConfig::audio_only(audio)
+        .map_err(|e| e.to_string())?
+        .with_name(&send.name)
+        .with_ttl(settings.send_ttl(send.ttl));
+    let interface = settings.interface(send.iface.as_deref());
+    if let Some(iface) = &interface {
+        config = config.with_interface(InterfaceSelector::Name(iface.clone()));
+    }
+    if send.multicast_loop {
+        config = config.with_multicast_loop(true);
+    }
+    // Opened before the session, so the header describes the run from its
+    // first moment and the join itself is inside the file.
+    if let Some(dest) = &send.log {
+        let results = settings.results_dir(None);
+        lunalux_log::start_or_say(
+            lunalux_log::LogOptions::new(
+                lunalux_log::log_dir(&results),
+                "pattern",
+                lunalux_log::BUILD,
+            )
+            .at(dest.clone())
+            .setting("results", results.display().to_string())
+            .setting("settings_file", settings_path.display().to_string())
+            .maybe_setting("interface", interface.clone())
+            .setting("destination", config.destination.to_string())
+            .setting("essence", format.to_string())
+            .setting("tone_hz", freq.to_string())
+            .setting("ptime_us", audio_opts.ptime_us.to_string())
+            .setting("ttl", settings.send_ttl(send.ttl).to_string()),
+        );
+    }
+    timing.mark("config");
+
+    let timebase: Arc<dyn TimeBase> = Arc::new(SystemTimeBase::new());
+    let mut engine = Engine::new(timebase);
+    timing.mark("engine");
+    let sender = engine
+        .add_sender_with_audio(config, Box::new(tone))
+        .map_err(|e| e.to_string())?;
+    timing.mark("add_sender");
+
+    let sdp = sender.sdp();
+    match send.sdp_out.as_deref() {
+        Some("-") | None => print!("{sdp}"),
+        Some(path) => std::fs::write(path, &sdp).map_err(|e| format!("{path}: {e}"))?,
+    }
+    lunalux_log::say!(
+        "pattern: sending a {freq} Hz tone, {format}, to {} as '{}'",
+        sender.destination(),
+        sender.name()
+    );
+    if lunalux_log::is_on() {
+        lunalux_log::event("session_start")
+            .about(sender.name())
+            .message(format!("sending to {}", sender.destination()))
+            .field("destination", sender.destination().to_string())
+            .field("local_addr", sender.local_addr().to_string())
+            .field("tone_hz", u64::from(freq))
+            .field("sample_rate", u64::from(format.sample_rate))
+            .field("channels", u64::from(format.channels))
+            .emit();
+    }
+    timing.mark("sdp");
+    // An audio-only session has no first frame, so the moment it could
+    // send is the moment it exists. Marked all the same, so a `tone` run's
+    // startup timing lines up with a video run's.
+    timing.mark("first_frame");
+
+    let stats_interval = Duration::from_secs_f64(send.interval.max(0.01));
+    let deadline = send
+        .duration
+        .map(|secs| Instant::now() + Duration::from_secs_f64(secs.max(0.0)));
+    let start = Instant::now();
+    let mut last_print = start;
+    loop {
+        // Nothing to do between stats lines: the session thread is the one
+        // generating and pacing. Sleeping short keeps `--duration` and the
+        // stats interval honest without a spinning core.
+        std::thread::sleep(Duration::from_millis(5));
+        let now = Instant::now();
+        if now.duration_since(last_print) >= stats_interval {
+            print_stats(
+                send.json,
+                now.duration_since(start),
+                sender.name(),
+                &sender.stats(),
+                &sender.pacer(),
+            );
+            last_print = now;
+        }
+        if deadline.is_some_and(|dl| now >= dl) {
+            break;
+        }
+    }
+
+    timing.mark("run");
+    if lunalux_log::is_on() {
+        lunalux_log::event("session_stop")
+            .about(sender.name())
+            .message("the sender was shut down")
+            .field("elapsed_ms", start.elapsed().as_millis() as u64)
+            .field("packets_queued", sender.stats().packets_queued)
+            .emit();
+    }
+    engine.shutdown();
+    timing.mark("shutdown");
     lunalux_log::stop();
     Ok(ExitCode::SUCCESS)
 }

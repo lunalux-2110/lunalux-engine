@@ -10,6 +10,7 @@
 use std::io;
 
 use lunalux_net::NetError;
+use st2110_core::audio::AudioError;
 use st2110_core::scanline::ScanlineError;
 use thiserror::Error;
 
@@ -22,7 +23,8 @@ pub enum ConfigError {
     #[error("SDP describes no media sections (no m= line)")]
     NoMediaSection,
     #[error(
-        "SDP media section {index} is `m={media_type}`, not video (2110-30 audio arrives at M5)"
+        "SDP media section {index} is `m={media_type}`, not video (2110-30 audio is \
+         AudioReceiverConfig's business, not this one's)"
     )]
     NotVideo { index: usize, media_type: String },
     #[error(
@@ -67,6 +69,32 @@ pub enum ConfigError {
     #[error("SDP media section {index} declares port 0 (an inactive stream)")]
     InactivePort { index: usize },
 
+    // --- audio, 2110-30 (M5-01a) --------------------------------------
+    // The same statement as the video variants above, about the handful
+    // of fields a 2110-30 description actually carries. There are fewer
+    // of them because there is less to decline: an audio essence is
+    // described almost entirely by `a=rtpmap` and `a=ptime`.
+    #[error(
+        "SDP media section {index} is `m={media_type}`, not audio (2110-20 video is \
+         ReceiverConfig's business, not this one's)"
+    )]
+    NotAudio { index: usize, media_type: String },
+    #[error(
+        "SDP media section {index} has no typed ST 2110-30 format: without an a=rtpmap line \
+         there is nothing to say what the samples are (depth, rate and channel count all come \
+         from it)"
+    )]
+    MissingAudioFormat { index: usize },
+    #[error(
+        "SDP `a=rtpmap` encoding `{value}` is not receivable: this engine implements L16 and L24"
+    )]
+    UnsupportedEncoding { value: String },
+    #[error("SDP audio format is not receivable: {source}")]
+    UnsupportedAudioFormat {
+        #[source]
+        source: AudioError,
+    },
+
     // --- sender-side (M4-02) ------------------------------------------
     // A sender's configuration is the primary fact rather than something
     // a device declared, so these name the field of `SenderConfig` at
@@ -93,6 +121,16 @@ pub enum ConfigError {
     PayloadBudgetExceedsBuffer { budget: usize, buffer: usize },
     #[error("invalid sender frame pool: {reason}")]
     InvalidSendPool { reason: &'static str },
+    #[error("audio essence is not sendable: {source}")]
+    UnsendableAudio {
+        #[source]
+        source: AudioError,
+    },
+    #[error(
+        "audio packet of {payload} bytes plus a 12-byte RTP header does not fit a {buffer}-byte \
+         packet buffer: raise the packet buffer size or lower the packet time"
+    )]
+    AudioPacketExceedsBuffer { payload: usize, buffer: usize },
 }
 
 /// Anything that can stop a session from existing or running.
@@ -108,8 +146,15 @@ pub enum StreamError {
     InvalidFramePool { reason: &'static str },
     #[error("invalid frame queue capacity: {reason}")]
     InvalidFrameQueue { reason: &'static str },
+    #[error("audio format: {0}")]
+    Audio(#[from] AudioError),
     #[error("no receiver configurations: a shared RX thread with no flows would receive nothing")]
     NoReceivers,
+    #[error(
+        "sender configuration emits no essence: `send_video` is false and no audio essence is \
+         configured, so there would be nothing to open a socket for"
+    )]
+    NoEssences,
     #[error("spawning session thread: {source}")]
     SpawnSessionThread {
         #[source]

@@ -1,6 +1,6 @@
 [package]
 name = "lunalux-pattern"
-description = "LunaLux Pattern: test pattern and static image ST 2110 sender."
+description = "LunaLux Pattern: test pattern, static image and audio tone ST 2110 sender."
 version.workspace = true
 edition.workspace = true
 license.workspace = true
