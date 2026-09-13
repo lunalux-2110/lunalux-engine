@@ -780,6 +780,11 @@ fn run_send(
     timing.mark("frame_cache");
     let mut first_frame_marked = false;
     let mut slots_warned = false;
+    // S-01: a late wave has an onset, a peak and a duration, none of which
+    // survives being rounded to the next stats line. Watched from this
+    // loop — the tool's own frame loop, not the pacer thread — and only
+    // when a log is open.
+    let mut glitches = lunalux_log::SenderWatch::new(sender.name());
 
     loop {
         let Some(mut buf) = sender.acquire() else {
@@ -806,6 +811,9 @@ fn run_send(
         tick += 1;
 
         let now = Instant::now();
+        if lunalux_log::is_on() {
+            glitches.observe(&sender.stats(), now);
+        }
         if now.duration_since(last_print) >= stats_interval {
             let stats = sender.stats();
             // The one thing that can make a sync reference lie, said as
@@ -846,6 +854,9 @@ fn run_send(
     // the whole session that preceded it.
     timing.mark("run");
     if lunalux_log::is_on() {
+        // A wave the run ended in the middle of is still a wave with a
+        // duration, so it is closed before the file is.
+        glitches.finish(&sender.stats(), Instant::now());
         lunalux_log::event("session_stop")
             .about(sender.name())
             .message("the sender was shut down")
@@ -960,12 +971,16 @@ fn run_tone(
         .map(|secs| Instant::now() + Duration::from_secs_f64(secs.max(0.0)));
     let start = Instant::now();
     let mut last_print = start;
+    let mut glitches = lunalux_log::SenderWatch::new(sender.name());
     loop {
         // Nothing to do between stats lines: the session thread is the one
         // generating and pacing. Sleeping short keeps `--duration` and the
         // stats interval honest without a spinning core.
         std::thread::sleep(Duration::from_millis(5));
         let now = Instant::now();
+        if lunalux_log::is_on() {
+            glitches.observe(&sender.stats(), now);
+        }
         if now.duration_since(last_print) >= stats_interval {
             print_stats(
                 send.json,
@@ -983,6 +998,7 @@ fn run_tone(
 
     timing.mark("run");
     if lunalux_log::is_on() {
+        glitches.finish(&sender.stats(), Instant::now());
         lunalux_log::event("session_stop")
             .about(sender.name())
             .message("the sender was shut down")

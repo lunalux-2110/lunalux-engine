@@ -18,10 +18,24 @@
 //!
 //! Transitions are logged when they *change*. A file repeating "still no
 //! signal" once a second would bury the one line that says when it went.
+//!
+//! S-01 adds a fourth thing, on a different clock: a
+//! [`lunalux_log::ReceiverWatch`] per stream, asked on **every render
+//! pass** rather than every second, so a damaged frame, a frame the
+//! viewer never got, or a sequence resync lands in the file at the moment
+//! it happened. The gate is checked before any of it, so a viewer run
+//! without `--log` still costs one relaxed atomic load per pass.
+//!
+//! A viewer log therefore carries two verdicts about the signal and they
+//! are not redundant: `signal` is V-01's — has a picture reached the
+//! *screen* — and `stream_signal` is the watch's — is the *session* still
+//! completing frames. A glitch that shows in one and not the other has
+//! told you which half of the chain it was in, which is the whole reason
+//! S-01 exists.
 
 use std::time::{Duration, Instant};
 
-use lunalux_log::{Name, Record, ViewerCounters};
+use lunalux_log::{Name, ReceiverWatch, Record, ViewerCounters};
 
 use crate::app::StreamView;
 use crate::source::RunningSource;
@@ -44,6 +58,10 @@ pub(crate) struct RunLog {
     started: Instant,
     last_tick: Option<Instant>,
     seen: Vec<Seen>,
+    /// One per stream, in the same order, rebuilt only when the set of
+    /// streams itself changes — which is a topology change and not
+    /// something a render pass does.
+    watching: Vec<ReceiverWatch>,
 }
 
 impl RunLog {
@@ -52,6 +70,18 @@ impl RunLog {
             started: now,
             last_tick: None,
             seen: Vec::new(),
+            watching: Vec::new(),
+        }
+    }
+
+    /// Writes out anything a watch was still holding. For the end of a
+    /// run, so a viewer closed mid-glitch still carries it.
+    pub fn finish(&mut self, now: Instant) {
+        if !lunalux_log::is_on() {
+            return;
+        }
+        for watch in &mut self.watching {
+            watch.finish(now);
         }
     }
 
@@ -59,6 +89,17 @@ impl RunLog {
     pub fn tick(&mut self, streams: &[RunningSource], views: &[StreamView], now: Instant) {
         if !lunalux_log::is_on() {
             return;
+        }
+        // S-01's half, on every pass: the counters a glitch moves, watched
+        // at the render thread's own resolution so the file says *when*.
+        if self.watching.len() != streams.len() {
+            self.watching = streams
+                .iter()
+                .map(|stream| ReceiverWatch::new(stream.label()))
+                .collect();
+        }
+        for (stream, watch) in streams.iter().zip(&mut self.watching) {
+            watch.observe(&stream.stats(), now);
         }
         // Transitions are checked at tick cadence too, not on every pass:
         // `link()` and `note()` both build a `String`, and a signal going
