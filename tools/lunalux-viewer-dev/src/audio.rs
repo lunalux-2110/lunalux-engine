@@ -71,15 +71,6 @@ const MIN_BUFFER_MS: u64 = 12;
 /// produces none.
 const BLOCKS_BUFFERED: u64 = 3;
 
-/// The block size to ask the device for, in milliseconds, when it will take
-/// a fixed one.
-///
-/// Every millisecond of block is a millisecond of latency for both of the
-/// buffers above, so this asks for a small one — and a device that will not
-/// take it says so, and [`buffer_target`] sizes itself from what the
-/// callback actually asks for instead.
-const WANTED_BLOCK_MS: u64 = 5;
-
 /// The ceiling on how far ahead of the device the pump will run.
 ///
 /// **Leaving this out was a real bug.** The session's delivery queue holds
@@ -514,8 +505,12 @@ fn pump(
     }
 
     // The device, and with it the only `!Send` value in this module. It
-    // lives and dies on this thread — see the module docs.
-    let device = device::open(&monitor.out, &ring, format.sample_rate, format.channels);
+    // lives and dies on this thread — see the module docs. Bound with a
+    // leading underscore rather than dropped explicitly at the end: it
+    // must stay open for the whole loop below and close when this function
+    // returns, which is exactly what a binding does, on every platform and
+    // whether or not there turned out to be a device at all.
+    let _device = device::open(&monitor.out, &ring, format.sample_rate, format.channels);
 
     // Wire-native big-endian samples unpack into this and go straight into
     // the ring: allocated once, here, and reused for every packet.
@@ -589,7 +584,7 @@ fn pump(
             thread::sleep(IDLE_SLEEP);
         }
     }
-    drop(device);
+    // `_device` drops here, which is what closes the sound device.
 }
 
 /// Packets the pump handles before it comes up for air to publish counters
@@ -636,6 +631,16 @@ fn push_frame(
 mod device {
     use super::{OutState, Ring};
     use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+
+    /// The block size to ask the device for, in milliseconds, when it will
+    /// take a fixed one.
+    ///
+    /// Every millisecond of block is three milliseconds of ring (see
+    /// [`BLOCKS_BUFFERED`](super::BLOCKS_BUFFERED)), so this asks for a
+    /// small one — and a device that will not take it simply keeps its
+    /// own, with [`buffer_target`](super::buffer_target) sizing itself
+    /// from what the callback actually asks for instead.
+    const WANTED_BLOCK_MS: u64 = 5;
     use std::sync::atomic::Ordering;
     use std::sync::Arc;
 
@@ -692,7 +697,7 @@ mod device {
         // A device that offers no range keeps its own default, and the
         // pump sizes itself from what the callback asks for.
         if let cpal::SupportedBufferSize::Range { min, max } = *range.buffer_size() {
-            let wanted_frames = (sample_rate as u64 * super::WANTED_BLOCK_MS / 1000) as u32;
+            let wanted_frames = (sample_rate as u64 * WANTED_BLOCK_MS / 1000) as u32;
             config.buffer_size = cpal::BufferSize::Fixed(wanted_frames.clamp(min, max));
         }
 
@@ -791,14 +796,25 @@ mod device {
     use super::{OutState, Ring};
     use std::sync::Arc;
 
-    pub type Handle = ();
+    /// Nothing to close, because nothing was opened.
+    ///
+    /// A unit *struct* rather than `()` so that the `drop` at the end of
+    /// `pump` — which is what closes the device on the platform that has
+    /// one — is a real drop here too, and `pump` needs no `cfg` of its own.
+    pub struct Handle;
 
-    pub fn open(out: &Arc<OutState>, _ring: &Arc<Ring>, _sample_rate: u32, _channels: u16) {
+    pub fn open(
+        out: &Arc<OutState>,
+        _ring: &Arc<Ring>,
+        _sample_rate: u32,
+        _channels: u16,
+    ) -> Handle {
         out.fail(
             "audio output is built on macOS only in this viewer; the skew measurement below is \
              still live"
                 .to_string(),
         );
+        Handle
     }
 }
 
