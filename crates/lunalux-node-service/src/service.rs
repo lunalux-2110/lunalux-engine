@@ -449,11 +449,17 @@ impl Service {
         let Some(token) = wire::query_value(query, "token") else {
             return ServiceResponse::refused("say which attachment (`token`)");
         };
+        // Capped by this host's patience, and never longer than a lease:
+        // a client that parks for longer than its lease would have to be
+        // renewed *for* the wait, and that is what makes a crashed one
+        // linger — N-03's acceptance measured 48 s to notice a `kill -9`
+        // with a 30 s lease, because the renewal had covered the poll too.
         let asked = wire::query_value(query, "wait")
             .and_then(|seconds| seconds.parse::<u64>().ok())
             .map(Duration::from_secs)
             .unwrap_or(self.max_wait)
-            .min(self.max_wait);
+            .min(self.max_wait)
+            .min(self.lease);
         let deadline = Instant::now() + asked;
 
         let mut inner = self.lock();
@@ -465,9 +471,11 @@ impl Service {
                 );
             };
             // Parked or working, a client that is listening is a client
-            // that is alive; and it must not expire while it waits, so the
-            // renewal covers the whole of its patience.
-            inner.attachments[index].expires = Instant::now() + self.lease + asked;
+            // that is alive. Renewed on every trip round this loop — the
+            // wake as well as the entry — so a parked client cannot expire
+            // underneath itself, and a client that has *stopped* polling
+            // has exactly one lease left to run, not a lease and a poll.
+            inner.attachments[index].expires = Instant::now() + self.lease;
 
             let waiting = std::mem::take(&mut inner.attachments[index].pending);
             if !waiting.is_empty() {
@@ -1148,6 +1156,41 @@ mod tests {
         assert_eq!(answer.status, 200);
         assert_eq!(answer.body["receivers"].as_array().map(Vec::len), Some(0));
         assert!(started.elapsed() >= Duration::from_millis(900));
+    }
+
+    /// A long poll must not buy a client time it has not earned.
+    ///
+    /// N-03's acceptance measured this from the outside: a `kill -9` on OBS
+    /// took 48 seconds to clear its resources off the node against a 30
+    /// second lease, because a parked poll had been renewed for the lease
+    /// *and* the poll. A crash should cost one lease and no more, so what
+    /// is pinned here is that a poll which has just come back leaves
+    /// exactly one lease on the clock.
+    #[test]
+    fn a_parked_poll_leaves_exactly_one_lease_on_the_clock() {
+        let lease = Duration::from_secs(30);
+        let service = Service::with_timing(
+            Arc::new(Node::new(NodeConfig::default(), Identity::in_memory())),
+            lease,
+            Duration::from_millis(200),
+        );
+        let token = attach(&service, "1");
+
+        // Asks for twenty seconds, is held for this host's two hundred
+        // milliseconds, and comes back with nothing — the ordinary case.
+        let answer = service.respond(
+            "GET",
+            &wire::url(wire::CHANGES, &format!("token={token}&wait=20")),
+            None,
+        );
+        assert_eq!(answer.status, 200);
+
+        let left = service.attachments()[0].expires_in;
+        assert!(
+            left <= lease,
+            "a parked poll extended the lease past itself: {left:?} left of a {lease:?} lease"
+        );
+        assert!(left > lease - Duration::from_secs(1), "{left:?}");
     }
 
     #[test]
