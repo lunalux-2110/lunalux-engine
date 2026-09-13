@@ -12,6 +12,7 @@ mod image;
 mod overlay;
 mod parent_watch;
 mod patterns;
+mod sync_test;
 mod tone;
 
 use std::net::SocketAddrV4;
@@ -105,6 +106,48 @@ enum Command {
         audio: AudioOpts,
         #[command(flatten)]
         send: ToneSendOpts,
+    },
+    /// The beep-and-flash A/V sync reference: three short beeps and a
+    /// fourth of another pitch, with a circle lighting on each and the
+    /// fourth one visibly different.
+    ///
+    /// The standard broadcast lip-sync test, and the *human* half of the
+    /// engine's A/V sync measurement — `probe live` and the viewer report
+    /// the skew as a number, and this is how a person confirms it and
+    /// catches what a number misses. Both essences come off one media
+    /// clock, so any skew a viewer shows is the network's or the
+    /// receiver's, never this generator's.
+    SyncTest {
+        /// Milliseconds between one blip and the next. Rounded up to a
+        /// whole number of frames, because a circle can only appear *on*
+        /// a frame and the picture is what the sound is aligned to.
+        #[arg(long, value_name = "MS", default_value_t = sync_test::DEFAULT_PERIOD_MS)]
+        period: u64,
+        /// Blips to a bar. The last one is the accent — the sync point.
+        #[arg(long, value_name = "N", default_value_t = sync_test::DEFAULT_PER_BAR)]
+        per_bar: u32,
+        /// How long each blip sounds, in milliseconds. The circle stays
+        /// lit for the same time, rounded up to a frame.
+        #[arg(long, value_name = "MS", default_value_t = sync_test::DEFAULT_BLIP_MS)]
+        blip: u64,
+        /// Pitch of the three ordinary blips, in Hz.
+        #[arg(long, value_name = "HZ", default_value_t = sync_test::DEFAULT_FREQ_HZ)]
+        freq: u32,
+        /// Pitch of the accent — the fourth blip, the one to listen for.
+        #[arg(long, value_name = "HZ", default_value_t = sync_test::DEFAULT_ACCENT_FREQ_HZ)]
+        accent_freq: u32,
+        /// Amplitude as a fraction of digital full scale.
+        #[arg(long, value_name = "FRACTION", default_value_t = tone::DEFAULT_AMPLITUDE)]
+        amplitude: f64,
+        /// Add a ball that falls and lands on each blip, the way a
+        /// clapperboard's arm does — the eye catches a landing far more
+        /// sharply than it catches something switching on.
+        #[arg(long)]
+        bounce: bool,
+        #[command(flatten)]
+        audio: AudioOpts,
+        #[command(flatten)]
+        send: SendOpts,
     },
     /// A grid of white lines over a dark field, scrolling down the frame.
     ///
@@ -408,19 +451,37 @@ fn run(command: Command, config_path: Option<&Path>) -> Result<ExitCode, String>
     let settings = &settings.config;
     timing.mark("settings");
 
-    let (pattern, width, height, send) = match command {
+    let (pattern, width, height, send, audio_plan) = match command {
         Command::Bars { level, send } => {
             let (width, height) = require_size(&send)?;
-            (Pattern::bars(level, width), width, height, send)
+            (
+                Pattern::bars(level, width),
+                width,
+                height,
+                send,
+                AudioPlan::FromFlags,
+            )
         }
         Command::Solid { color, send } => {
             let (width, height) = require_size(&send)?;
             let (y, cb, cr) = color::parse_color(&color)?;
-            (Pattern::solid(y, cb, cr, width), width, height, send)
+            (
+                Pattern::solid(y, cb, cr, width),
+                width,
+                height,
+                send,
+                AudioPlan::FromFlags,
+            )
         }
         Command::Gradient { send } => {
             let (width, height) = require_size(&send)?;
-            (Pattern::gradient(width), width, height, send)
+            (
+                Pattern::gradient(width),
+                width,
+                height,
+                send,
+                AudioPlan::FromFlags,
+            )
         }
         Command::Image { path, send } => {
             let (image_width, image_height, pgroups) = image::load(&path)?;
@@ -432,7 +493,13 @@ fn run(command: Command, config_path: Option<&Path>) -> Result<ExitCode, String>
                     ));
                 }
             }
-            (Pattern::image(pgroups), image_width, image_height, send)
+            (
+                Pattern::image(pgroups),
+                image_width,
+                image_height,
+                send,
+                AudioPlan::FromFlags,
+            )
         }
         Command::Tone {
             freq,
@@ -457,7 +524,58 @@ fn run(command: Command, config_path: Option<&Path>) -> Result<ExitCode, String>
             send,
         } => {
             let (width, height) = require_size(&send)?;
-            (Pattern::grid(width, pitch, scroll), width, height, send)
+            (
+                Pattern::grid(width, pitch, scroll),
+                width,
+                height,
+                send,
+                AudioPlan::FromFlags,
+            )
+        }
+        Command::SyncTest {
+            period,
+            per_bar,
+            blip,
+            freq,
+            accent_freq,
+            amplitude,
+            bounce,
+            audio,
+            send,
+        } => {
+            let (width, height) = require_size(&send)?;
+            if send.with_tone {
+                return Err(
+                    "sync-test already sends audio — its beeps *are* the audio essence, and a \
+                     tone underneath them would drown the onset the test exists to make audible. \
+                     Drop --with-tone."
+                        .to_string(),
+                );
+            }
+            // The schedule is built here, before anything opens, because
+            // it is the one value the picture and the sound must share —
+            // and because a signal that cannot be generated honestly
+            // should be a sentence, not a sender emitting something
+            // almost right.
+            let format = audio.format()?;
+            let signal = sync_test::SyncSignal::new(
+                &format,
+                send.rate,
+                period,
+                per_bar,
+                blip,
+                freq,
+                accent_freq,
+                amplitude,
+            )?;
+            let test = sync_test::SyncTest::new(signal, width, height, bounce)?;
+            (
+                Pattern::sync_test(width, test),
+                width,
+                height,
+                send,
+                AudioPlan::Blips { signal, audio },
+            )
         }
     };
     timing.mark("pattern");
@@ -466,10 +584,27 @@ fn run(command: Command, config_path: Option<&Path>) -> Result<ExitCode, String>
         width,
         height,
         send,
+        audio_plan,
         settings,
         &settings_path,
         timing,
     )
+}
+
+/// Which audio essence a video run carries.
+///
+/// `--with-tone` is a flag on every video pattern; `sync-test`'s beeps are
+/// not a flag but the other half of the picture, so the choice is a value
+/// the dispatch makes rather than a boolean [`run_send`] reads.
+enum AudioPlan {
+    /// Whatever `--with-tone` and its companions asked for, which is
+    /// usually nothing.
+    FromFlags,
+    /// The sync test's blips, on the same schedule as the circles.
+    Blips {
+        signal: sync_test::SyncSignal,
+        audio: AudioOpts,
+    },
 }
 
 fn require_size(send: &SendOpts) -> Result<(u32, u32), String> {
@@ -480,11 +615,13 @@ fn require_size(send: &SendOpts) -> Result<(u32, u32), String> {
 /// Sends the pattern, with everything the command line left unsaid taken
 /// from `settings` — the project's precedence rule, applied in the one
 /// place this tool needs it.
+#[allow(clippy::too_many_arguments)]
 fn run_send(
     pattern: Pattern,
     width: u32,
     height: u32,
     send: SendOpts,
+    audio_plan: AudioPlan,
     settings: &Config,
     // Where the settings came from, for `--log`'s header: a `Config` does
     // not carry its own path, and a reader on another machine needs to
@@ -515,19 +652,34 @@ fn run_send(
         config = with_payload_budget(config, budget);
     }
     // The audio essence, if one was asked for. Built before the session so
-    // a tone that cannot be generated is a sentence rather than a sender
+    // a signal that cannot be generated is a sentence rather than a sender
     // that starts and emits nothing.
-    let audio_source: Box<dyn lunalux_stream::AudioSource> = if send.with_tone {
-        let opts = AudioOpts::default();
-        let destination = send
-            .tone_dest
-            .unwrap_or_else(|| AudioConfig::beside(config.destination).destination);
-        let audio = opts.config(destination)?;
-        let tone = Tone::new(&audio.format, send.tone_freq, send.tone_amplitude)?;
-        config = config.with_audio(audio);
-        Box::new(tone)
-    } else {
-        Box::new(lunalux_stream::Silence)
+    //
+    // `sync_reference` is set for the one pattern whose whole claim is
+    // that its two essences are aligned. It is what makes the run report
+    // a skipped grid slot as the invalidation it would be, below.
+    let mut sync_reference = false;
+    let audio_source: Box<dyn lunalux_stream::AudioSource> = match &audio_plan {
+        AudioPlan::Blips { signal, audio } => {
+            sync_reference = true;
+            let destination = send
+                .tone_dest
+                .unwrap_or_else(|| AudioConfig::beside(config.destination).destination);
+            let essence = audio.config(destination)?;
+            config = config.with_audio(essence);
+            Box::new(sync_test::Blips::new(*signal))
+        }
+        AudioPlan::FromFlags if send.with_tone => {
+            let opts = AudioOpts::default();
+            let destination = send
+                .tone_dest
+                .unwrap_or_else(|| AudioConfig::beside(config.destination).destination);
+            let audio = opts.config(destination)?;
+            let tone = Tone::new(&audio.format, send.tone_freq, send.tone_amplitude)?;
+            config = config.with_audio(audio);
+            Box::new(tone)
+        }
+        AudioPlan::FromFlags => Box::new(lunalux_stream::Silence),
     };
     let queue_capacity = config.frame_queue_capacity;
     // Opened before the session, so the header describes the run from its
@@ -587,12 +739,20 @@ fn run_send(
         // Named separately because it is a separate flow on a separate
         // port: an operator pointing a receiver at this stream needs both
         // addresses, and the SDP that carries them is printed below.
-        lunalux_log::say!(
-            "pattern: + {} Hz tone, {} to {}",
-            send.tone_freq,
-            audio.format,
-            audio.destination
-        );
+        match &audio_plan {
+            AudioPlan::Blips { signal, .. } => lunalux_log::say!(
+                "pattern: + sync blips, {} of {} to {}",
+                signal.describe(),
+                audio.format,
+                audio.destination
+            ),
+            AudioPlan::FromFlags => lunalux_log::say!(
+                "pattern: + {} Hz tone, {} to {}",
+                send.tone_freq,
+                audio.format,
+                audio.destination
+            ),
+        }
     }
     if lunalux_log::is_on() {
         lunalux_log::event("session_start")
@@ -619,6 +779,7 @@ fn run_send(
     let mut cache = patterns::FrameCache::new(&pattern, width, height);
     timing.mark("frame_cache");
     let mut first_frame_marked = false;
+    let mut slots_warned = false;
 
     loop {
         let Some(mut buf) = sender.acquire() else {
@@ -646,11 +807,32 @@ fn run_send(
 
         let now = Instant::now();
         if now.duration_since(last_print) >= stats_interval {
+            let stats = sender.stats();
+            // The one thing that can make a sync reference lie, said as
+            // soon as it happens and exactly once.
+            //
+            // Both essences are functions of the sender's epoch, so they
+            // cannot drift — *unless* this producer falls behind the frame
+            // grid, because then the frame it calls `tick` is sent in slot
+            // `tick + slots_skipped` and the picture has moved forward
+            // without the sound. `slots_skipped` is the sender's own name
+            // for that (M4-02), it is zero on a healthy run, and a signal
+            // that quietly misreported its own alignment would be worse
+            // than no signal at all.
+            if sync_reference && stats.slots_skipped > 0 && !slots_warned {
+                slots_warned = true;
+                lunalux_log::say!(
+                    "pattern: WARNING — this machine missed {} frame slot(s), so the picture is \
+                     that many frames ahead of the beeps. This run is not a valid sync reference; \
+                     use a smaller --size or --rate and start again.",
+                    stats.slots_skipped
+                );
+            }
             print_stats(
                 send.json,
                 now.duration_since(start),
                 sender.name(),
-                &sender.stats(),
+                &stats,
                 &sender.pacer(),
             );
             last_print = now;

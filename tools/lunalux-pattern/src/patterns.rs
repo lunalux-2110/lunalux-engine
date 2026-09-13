@@ -48,6 +48,7 @@ use st2110_core::pgroup::{self, PixelGroup};
 
 use crate::color;
 use crate::overlay::Overlay;
+use crate::sync_test::SyncTest;
 
 /// One frame's worth of pixel content, precomputed as far as geometry
 /// allows.
@@ -71,6 +72,21 @@ pub enum Pattern {
     /// Which one a row gets is [`on_grid_line`]'s answer for that row,
     /// and that answer repeats every `period` rows — the fact the
     /// scrolling cache is built on.
+    /// The beep-and-flash A/V sync reference (G-03): legal black with a
+    /// line of circles on it, one lighting per blip, and optionally a ball
+    /// landing on each.
+    ///
+    /// Everything it draws moves, so the base is one black row and the
+    /// whole signal is per-frame content — which is also why the unlit
+    /// circles are drawn each frame rather than baked into the base: they
+    /// fall inside the dirty span the lit ones already force, so drawing
+    /// them costs nothing and keeps "what is on the screen" in one
+    /// function instead of two.
+    SyncTest {
+        /// Legal black, full width.
+        row: Vec<PixelGroup>,
+        test: SyncTest,
+    },
     Grid {
         /// A row lying on a horizontal line: solid, full width.
         line_row: Vec<PixelGroup>,
@@ -161,6 +177,24 @@ impl Pattern {
     ///
     /// `pitch` is clamped up to [`GRID_MIN_PITCH`]: below that a major
     /// line meets its neighbour and the "grid" is a solid field.
+    /// The sync-test pattern: `test` already knows the geometry, having
+    /// had to refuse one it could not draw itself into.
+    pub fn sync_test(width: u32, test: SyncTest) -> Self {
+        let (y, cb, cr) = (st2110_core::convert::LUMA_BLACK, 512, 512);
+        Pattern::SyncTest {
+            row: vec![
+                PixelGroup {
+                    cb,
+                    y0: y,
+                    cr,
+                    y1: y
+                };
+                (width / 2) as usize
+            ],
+            test,
+        }
+    }
+
     pub fn grid(width: u32, pitch: u32, scroll: i32) -> Self {
         let per_row = (width / 2) as usize;
         let pitch = pitch.max(GRID_MIN_PITCH);
@@ -446,6 +480,9 @@ fn dirty_span(
     if matches!(pattern, Pattern::Gradient { .. }) {
         add(counter_span(row, cache.width, cache.height, cache.per_row));
     }
+    if let Pattern::SyncTest { test, .. } = pattern {
+        add(test.dirty_span(row, cache.per_row, ctx.tick));
+    }
     if ctx.moving {
         add(moving_span(cache.per_row, row, ctx.tick));
     }
@@ -478,7 +515,8 @@ fn copy_template(
     match pattern {
         Pattern::Bars { row: template }
         | Pattern::Solid { row: template }
-        | Pattern::Gradient { row: template } => {
+        | Pattern::Gradient { row: template }
+        | Pattern::SyncTest { row: template, .. } => {
             groups[span.clone()].copy_from_slice(&template[span]);
         }
         Pattern::Image { pgroups } => {
@@ -513,6 +551,9 @@ fn draw_dynamic(
 ) {
     if matches!(pattern, Pattern::Gradient { .. }) {
         draw_counter(groups, row, width, height, ctx.tick);
+    }
+    if let Pattern::SyncTest { test, .. } = pattern {
+        test.draw_row(groups, row, ctx.tick);
     }
     if ctx.moving {
         apply_moving_overlay(groups, row, ctx.tick);
@@ -682,6 +723,27 @@ mod tests {
         render_with(pattern, width, height, tick, moving, None)
     }
 
+    /// A sync-test pattern at the tests' geometry, with the defaults the
+    /// command line would have handed it.
+    fn sync_pattern(width: u32, height: u32, bounce: bool) -> Pattern {
+        let format = st2110_core::audio::AudioFormat::l24_48k_stereo();
+        let signal = crate::sync_test::SyncSignal::new(
+            &format,
+            60,
+            crate::sync_test::DEFAULT_PERIOD_MS,
+            crate::sync_test::DEFAULT_PER_BAR,
+            crate::sync_test::DEFAULT_BLIP_MS,
+            crate::sync_test::DEFAULT_FREQ_HZ,
+            crate::sync_test::DEFAULT_ACCENT_FREQ_HZ,
+            0.5,
+        )
+        .expect("the defaults are generatable");
+        Pattern::sync_test(
+            width,
+            SyncTest::new(signal, width, height, bounce).expect("a drawable geometry"),
+        )
+    }
+
     fn context(tick: u64, moving: bool, overlay: Option<&Overlay>) -> FrameContext<'_> {
         FrameContext {
             tick,
@@ -756,6 +818,13 @@ mod tests {
             ("grid", Pattern::grid(640, 64, 2)),
             ("grid-still", Pattern::grid(640, 64, 0)),
             ("grid-upwards", Pattern::grid(640, 64, -3)),
+            // The sync test is the pattern with the most per-frame
+            // content and the only one whose dirty span moves on two
+            // axes at once, which makes it the one most able to leave a
+            // stale pixel behind. Both forms, because the ball is the
+            // half that moves.
+            ("sync-test", sync_pattern(640, 360, false)),
+            ("sync-test-bounce", sync_pattern(640, 360, true)),
         ];
         for (name, pattern) in &patterns {
             let mut cache = FrameCache::new(pattern, 640, 360);
@@ -899,6 +968,11 @@ mod tests {
             Pattern::bars(100, 1920),
             Pattern::solid(512, 512, 512, 1920),
             Pattern::gradient(1920),
+            // G-03's brief asks for the identity plate to still work over
+            // the sync graphic; the plate is in a corner and the circles
+            // are two thirds down, so the two do not fight, but "they do
+            // not fight" is worth an assertion rather than a hope.
+            sync_pattern(1920, 1080, true),
         ] {
             let bare = render_with(&pattern, 1920, 1080, 0, false, None);
             let overlaid = render_with(&pattern, 1920, 1080, 0, false, Some(&overlay));
