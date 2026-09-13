@@ -44,8 +44,11 @@ use lunalux_timebase::{SystemTimeBase, TimeBase};
 use st2110_core::audio::AudioFormat;
 use st2110_core::format::{Colorimetry, VideoFormat};
 
-/// The brief's acceptance duration, inside the project's 45-second cap on
-/// any run a session starts unattended.
+/// The brief's acceptance duration — and the project's cap on any run a
+/// session starts unattended, which is the same number.
+///
+/// The warm-up is *inside* it, not on top of it: a 45 s measurement after
+/// a 2.5 s warm-up would be a 47.5 s run, and the cap is on the run.
 const ACCEPTANCE_SECS: u64 = 45;
 
 /// How long a measurement ignores before it starts counting.
@@ -573,7 +576,7 @@ fn the_acceptance_run_is_forty_five_seconds_of_measured_sync() {
     let run = run_loopback(
         1920,
         1080,
-        Duration::from_secs(ACCEPTANCE_SECS),
+        Duration::from_secs(ACCEPTANCE_SECS) - ACCEPTANCE_WARMUP,
         ACCEPTANCE_WARMUP,
         lunalux_stream::DEFAULT_RTCP_INTERVAL_NS,
     );
@@ -581,7 +584,7 @@ fn the_acceptance_run_is_forty_five_seconds_of_measured_sync() {
     assert_clean(&run);
     assert_in_sync(&run);
     assert!(
-        run.rtcp.reports_video >= ACCEPTANCE_SECS - 2,
+        run.rtcp.reports_video >= ACCEPTANCE_SECS - 5,
         "Sender Reports are not arriving at the declared interval: {:#?}",
         run.rtcp
     );

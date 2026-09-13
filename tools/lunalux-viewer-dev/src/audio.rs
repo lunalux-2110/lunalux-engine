@@ -51,29 +51,62 @@ use lunalux_stream::{
     RtcpStatsSnapshot, VideoFrame,
 };
 
-/// Audio the ring holds before the device is allowed to start playing.
+/// The floor on how much audio the ring holds before the device is allowed
+/// to start playing, and on how much the pump keeps ahead of it.
 ///
-/// Every millisecond here is a millisecond the audio lags the picture, so
-/// this is deliberately small: 15 ms is under one display frame at 60 Hz,
-/// which keeps the viewer's own contribution below the video path's own
-/// latency rather than on top of it. The device's buffer adds its own on
-/// top, and both are reported rather than assumed — see
-/// [`AudioOutStats::buffered_ms`].
-const PRIME_MS: u64 = 15;
+/// A floor rather than the figure itself, because the figure that actually
+/// matters is a property of the *device*: the callback asks for a whole
+/// block at a time, so a ring holding less than one block underruns on
+/// every callback however fast the packets arrive. The real target is
+/// [`BLOCKS_BUFFERED`] of whatever block the device turns out to use, and
+/// this is the floor under it — see [`buffer_target`].
+const MIN_BUFFER_MS: u64 = 12;
 
-/// The most audio the pump will keep ahead of the device.
+/// How many of the device's callback blocks the pump keeps ready.
 ///
-/// **This is the important number, and leaving it out was a real bug.**
-/// The session's delivery queue holds 128 ms of audio and fills while the
-/// viewer is opening a window and a GPU device; a pump that simply moved
-/// everything it found would inherit that backlog and sit ~100 ms behind
-/// the picture for the rest of the run — measured at 94 ms before this
-/// cap existed. So a packet that would push the ring past this is
-/// **dropped and counted** ([`AudioOutStats::late_samples`]) rather than
-/// buffered, which is the audio reading of the same newest-wins rule the
-/// frame queue has always had: a viewer shows the current picture, and it
-/// should play the current sound.
-const MAX_BUFFER_MS: u64 = 25;
+/// Two is the minimum that means anything (one being played, one ready);
+/// three leaves a whole block of slack for the scheduler to miss and still
+/// not click. **Measured, not assumed**: at two blocks a 28 s loopback run
+/// on an idle M2 produced 896 samples of underrun, and at three it
+/// produces none.
+const BLOCKS_BUFFERED: u64 = 3;
+
+/// The block size to ask the device for, in milliseconds, when it will take
+/// a fixed one.
+///
+/// Every millisecond of block is a millisecond of latency for both of the
+/// buffers above, so this asks for a small one — and a device that will not
+/// take it says so, and [`buffer_target`] sizes itself from what the
+/// callback actually asks for instead.
+const WANTED_BLOCK_MS: u64 = 5;
+
+/// The ceiling on how far ahead of the device the pump will run.
+///
+/// **Leaving this out was a real bug.** The session's delivery queue holds
+/// 128 ms of audio and fills while the viewer is opening a window and a GPU
+/// device; a pump that simply moved everything it found inherited that
+/// backlog and sat ~100 ms behind the picture for the rest of the run —
+/// measured at 94 ms before this existed. So a packet that would push the
+/// ring past the target is **dropped and counted**
+/// ([`AudioOutStats::late_samples`]) rather than buffered, which is the
+/// audio reading of the same newest-wins rule the frame queue has always
+/// had: a viewer shows the current picture, and it should play the current
+/// sound.
+const HEADROOM_MS: u64 = 10;
+
+/// How much audio to keep ready, in samples, given what the device's
+/// callback is actually asking for.
+///
+/// `block_frames` is zero until the first callback has run, which is why
+/// [`MIN_BUFFER_MS`] exists: the pump has to prime *something* before the
+/// device can tell it anything.
+fn buffer_target(sample_rate: u32, channels: usize, block_frames: u32) -> (usize, usize) {
+    let floor = (sample_rate as u64 * MIN_BUFFER_MS / 1000) as usize;
+    let blocks = block_frames as usize * BLOCKS_BUFFERED as usize;
+    let prime_frames = floor.max(blocks);
+    let max_frames = prime_frames + (sample_rate as u64 * HEADROOM_MS / 1000) as usize;
+    (prime_frames * channels, max_frames * channels)
+}
 
 /// How much audio the ring can hold: half a second.
 ///
@@ -233,6 +266,12 @@ pub struct AudioOutStats {
     pub late_samples: u64,
     /// Whether the ring has filled enough for playback to start.
     pub playing: bool,
+    /// Times playback stopped because the ring ran dry and had to be
+    /// filled again. The audible count: one of these is one gap, where a
+    /// thousand underrun samples might be one gap or a hundred.
+    pub reprimes: u64,
+    /// Sample frames the device asks for per callback, once it has asked.
+    pub block_frames: u32,
 }
 
 impl AudioOutStats {
@@ -248,10 +287,10 @@ impl AudioOutStats {
             return format!("audio out: {device} — filling buffer");
         }
         let mut line = format!("audio out: {device}, {:.0} ms buffered", self.buffered_ms);
-        if self.underrun_samples > 0 || self.overrun_samples > 0 || self.late_samples > 0 {
+        if self.reprimes > 0 || self.underrun_samples > 0 || self.overrun_samples > 0 {
             line.push_str(&format!(
-                " ({} underrun / {} overrun / {} late samples)",
-                self.underrun_samples, self.overrun_samples, self.late_samples
+                " ({} gaps, {} underrun / {} overrun samples)",
+                self.reprimes, self.underrun_samples, self.overrun_samples
             ));
         }
         line
@@ -314,6 +353,11 @@ struct OutState {
     channels: AtomicU32,
     playing: AtomicBool,
     late_samples: AtomicU64,
+    /// Times the ring ran dry and playback had to be primed again.
+    reprimes: AtomicU64,
+    /// Sample frames the device's callback asks for at a time, published by
+    /// the callback itself. Zero until it has run once.
+    block_frames: AtomicU32,
 }
 
 impl AudioMonitor {
@@ -428,6 +472,8 @@ impl OutState {
             underrun_samples: ring.as_ref().map(|r| r.underruns()).unwrap_or(0),
             overrun_samples: ring.as_ref().map(|r| r.overruns()).unwrap_or(0),
             late_samples: self.late_samples.load(Ordering::Relaxed),
+            reprimes: self.reprimes.load(Ordering::Relaxed),
+            block_frames: self.block_frames.load(Ordering::Relaxed),
             playing: self.playing.load(Ordering::Relaxed),
         }
     }
@@ -476,11 +522,17 @@ fn pump(
     let mut scratch = vec![0i32; format.channels as usize * MAX_SAMPLE_FRAMES];
     let mut floats = vec![0.0f32; scratch.len()];
     let channels = format.channels.max(1) as usize;
-    let prime_samples = (format.sample_rate as u64 * PRIME_MS / 1000) as usize * channels;
-    let max_samples = (format.sample_rate as u64 * MAX_BUFFER_MS / 1000) as usize * channels;
     let full_scale = format.sample.full_scale() as f32;
 
     while !stop.load(Ordering::Acquire) {
+        // Recomputed every pass rather than once: the device's block size
+        // is not known until it has asked for one, and a device can be
+        // reconfigured under a running stream.
+        let (prime_samples, max_samples) = buffer_target(
+            format.sample_rate,
+            channels,
+            monitor.out.block_frames.load(Ordering::Relaxed),
+        );
         if let (Some(rtcp), Ok(mut sync)) = (rtcp.as_mut(), monitor.sync.lock()) {
             rtcp.drain_into(&mut sync);
         }
@@ -508,7 +560,18 @@ fn pump(
                 break;
             }
         }
-        if !monitor.out.playing.load(Ordering::Relaxed) && ring.len() >= prime_samples {
+        // Priming, with hysteresis. Playback starts once the ring holds
+        // the target and stops the moment it is empty — which turns a
+        // stall into one gap of silence and a re-prime, instead of a
+        // dribble of half-full callbacks clicking all the way back up.
+        // The two thresholds are deliberately far apart for that reason.
+        let buffered = ring.len();
+        if monitor.out.playing.load(Ordering::Relaxed) {
+            if buffered == 0 {
+                monitor.out.playing.store(false, Ordering::Relaxed);
+                monitor.out.reprimes.fetch_add(1, Ordering::Relaxed);
+            }
+        } else if buffered >= prime_samples {
             monitor.out.playing.store(true, Ordering::Relaxed);
         }
 
@@ -622,10 +685,21 @@ mod device {
             return None;
         };
         let device_channels = range.channels();
-        let config = range.with_sample_rate(wanted).config();
+        let mut config = range.with_sample_rate(wanted).config();
+        // A small block if the device will take one: every millisecond of
+        // block costs three in the ring (see `BLOCKS_BUFFERED`), and the
+        // whole point of this path is audio that arrives with its picture.
+        // A device that offers no range keeps its own default, and the
+        // pump sizes itself from what the callback asks for.
+        if let cpal::SupportedBufferSize::Range { min, max } = *range.buffer_size() {
+            let wanted_frames = (sample_rate as u64 * super::WANTED_BLOCK_MS / 1000) as u32;
+            config.buffer_size = cpal::BufferSize::Fixed(wanted_frames.clamp(min, max));
+        }
 
         let ring = Arc::clone(ring);
         let out_for_errors = Arc::clone(out);
+        let out_for_blocks = Arc::clone(out);
+        let playing = Arc::clone(out);
         let essence_channels = channels.max(1) as usize;
         let device_channel_count = device_channels.max(1) as usize;
         // Scratch for the essence's own channel layout, allocated here and
@@ -636,6 +710,21 @@ mod device {
             config,
             move |data: &mut [f32], _: &cpal::OutputCallbackInfo| {
                 let frames = data.len() / device_channel_count;
+                // What the pump sizes its buffer from. One relaxed store
+                // per callback, which is as close to free as a cross-thread
+                // fact gets.
+                out_for_blocks
+                    .block_frames
+                    .store(frames as u32, Ordering::Relaxed);
+                // Not started, or re-priming after a stall. Silence, and
+                // **not** counted as an underrun: an underrun is audio
+                // that should have been there, and during priming none
+                // should. Counting it would have made the one number that
+                // says "this run clicked" say "this run started" instead.
+                if !playing.playing.load(Ordering::Relaxed) {
+                    data.fill(0.0);
+                    return;
+                }
                 let wanted = frames * essence_channels;
                 if wanted > staging.len() {
                     // A callback asking for more than the staging buffer
@@ -716,6 +805,38 @@ mod device {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Before the device has said anything, the floor applies; once it
+    /// has, the target is three of its blocks — whichever is larger, so a
+    /// device asking for big blocks is served and one asking for small
+    /// ones does not shrink the buffer to nothing.
+    #[test]
+    fn the_buffer_target_follows_the_devices_block_size() {
+        // Nothing known yet: MIN_BUFFER_MS of stereo at 48 kHz.
+        let (prime, max) = buffer_target(48_000, 2, 0);
+        assert_eq!(prime, 12 * 48 * 2);
+        assert_eq!(max, (12 + 10) * 48 * 2);
+
+        // A 128-frame block (2.7 ms) is small enough that three of them
+        // are still under the floor, so the floor decides.
+        assert_eq!(buffer_target(48_000, 2, 128), (prime, max));
+
+        // A 256-frame block (5.3 ms) is not — three of them is 16 ms, and
+        // that is what gets buffered.
+        let (prime, max) = buffer_target(48_000, 2, 256);
+        assert_eq!(prime, 256 * 3 * 2);
+        assert_eq!(max, (256 * 3 + 480) * 2);
+
+        // And a device asking for 512-frame blocks gets 32 ms, because a
+        // buffer under one block underruns on every single callback.
+        assert_eq!(buffer_target(48_000, 2, 512).0, 512 * 3 * 2);
+
+        // Mono halves the sample counts and changes nothing else.
+        assert_eq!(buffer_target(48_000, 1, 512).0, 512 * 3);
+
+        // A rate other than 48 kHz scales the floor with it.
+        assert_eq!(buffer_target(96_000, 2, 0).0, 12 * 96 * 2);
+    }
 
     #[test]
     fn a_ring_rounds_its_capacity_up_and_keeps_one_slot_free() {
@@ -941,20 +1062,24 @@ mod tests {
             buffered_ms: 21.4,
             playing: true,
             underrun_samples: 96,
+            reprimes: 2,
             late_samples: 9_600,
             ..Default::default()
         };
         assert_eq!(
             playing.summary(),
-            "audio out: Speakers (2ch 48000 Hz), 21 ms buffered (96 underrun / 0 overrun / 9600 \
-             late samples)"
+            "audio out: Speakers (2ch 48000 Hz), 21 ms buffered (2 gaps, 96 underrun / 0 overrun \
+             samples)"
         );
 
-        // A clean run says only what it is doing.
+        // A clean run says only what it is doing — and a startup backlog
+        // discarded to keep the audio with the picture is not a fault, so
+        // `late_samples` alone does not make the line longer.
         let clean = AudioOutStats {
             device: Some("Speakers (2ch 48000 Hz)".to_string()),
             buffered_ms: 16.0,
             playing: true,
+            late_samples: 6_912,
             ..Default::default()
         };
         assert_eq!(

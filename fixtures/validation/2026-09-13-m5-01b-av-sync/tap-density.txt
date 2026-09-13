@@ -1,0 +1,40 @@
+# A/V skew against the video packet rate — everything else identical
+#
+# probe live on lo0, 10 s each, release binaries, 2026-09-13, prawnstar
+# (M2 MacBook Air). One `lunalux-pattern bars --with-tone` sender, one
+# `probe live`, three geometries, same 60 fps and same 1 kHz L24 stereo
+# tone. Both essences clean (0 lost) in every run.
+#
+# The stream's own A/V skew is the same in all three: one audio packet
+# time, which the description declares as `a=ptime:1` and which every
+# conformant 2110-30 sender pays (an audio packet cannot leave before
+# its last sample exists). What changes is the *measurement*.
+#
+# On the Darwin BPF path an `rx_time` is the timebase read once per
+# read() batch, backdated within the batch (M3-04, packet-model.md).
+# A dense tap fills a batch every read, so its stamps land close to
+# the truth; a sparse one waits out the 1 ms poll cadence, so its
+# stamps land late. Pairing a 1 ms audio flow with a video flow that
+# is 36x denser puts the difference between the two taps' stamping
+# straight into the skew — and it grows with the video packet rate,
+# which is what these three rows show.
+#
+# video packets/s is computed, not measured: w*h*2.5 bytes per frame
+# at YCbCr-4:2:2 10-bit, 1208-byte payloads, 60 fps. The 1920x1080
+# figure was confirmed against probe's own counter (7,779,967 packets
+# in 30.01 s = 259,238/s).
+
+geometry      video pkt/s  audio pkt/s   measured skew  declared  unaccounted
+320x180             7,200        1,000         +0.963      1.000       -0.037
+960x540            64,380        1,000         +1.382      1.000       +0.382
+1920x1080         257,520        1,000         +1.556      1.000       +0.556
+
+(skew and declared and unaccounted are all milliseconds)
+
+The 45 s acceptance run in acceptance-45s.txt is at 1920x1080 and
+measures +1.182 ms rather than the +1.556 ms here, because it runs
+inside a test binary whose sessions name no interface and therefore
+take the socket receive path, where the kernel stamps every packet
+individually and this effect does not exist. That is the cleanest
+statement of the sender's own contribution: 0.182 ms beyond what its
+description declares.
