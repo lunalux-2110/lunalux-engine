@@ -129,13 +129,21 @@ fn the_client_finds_our_node_answering_and_lists_the_sender_it_advertises() {
     );
 
     let senders = client.senders().expect("senders must list");
-    assert_eq!(senders.len(), 2, "{senders:?}");
-    // The one this machine always offers, declared before it is sending so
-    // a controller can route from it in one gesture (M6-07).
-    assert!(
-        senders.iter().any(|sender| sender.label == "Pattern"),
+    assert_eq!(
+        senders.len(),
+        1 + lunalux_bench::pattern_sender::COUNT,
         "{senders:?}"
     );
+    // The ones this machine always offers, declared before they are
+    // sending so a controller can route from one in one gesture (M6-07,
+    // and one per row at G-02).
+    for row in 0..lunalux_bench::pattern_sender::COUNT {
+        let label = lunalux_bench::pattern_sender::label_for(row);
+        assert!(
+            senders.iter().any(|sender| sender.label == label),
+            "{label} is not offered: {senders:?}"
+        );
+    }
     let sender = hosted.started_by_hand(&client);
     let sender = &sender;
     assert_eq!(
@@ -157,21 +165,28 @@ fn the_client_finds_our_node_answering_and_lists_the_sender_it_advertises() {
 fn a_sender_that_stops_stops_being_listed() {
     let hosted = Hosted::start("stops");
     let client = hosted.client();
-    assert_eq!(client.senders().unwrap().len(), 2);
+    assert_eq!(
+        client.senders().unwrap().len(),
+        1 + lunalux_bench::pattern_sender::COUNT
+    );
 
     assert!(hosted.node.remove_sender("demo"));
 
     // The one that existed only while it was on the wire is gone; the
-    // standing Pattern sender stays, because taking it off the network
+    // standing Pattern senders stay, because taking them off the network
     // between runs would take away the thing a controller would use to
-    // start it (M6-07).
-    let left: Vec<String> = client
+    // start them (M6-07).
+    let mut left: Vec<String> = client
         .senders()
         .unwrap()
         .into_iter()
         .map(|sender| sender.label)
         .collect();
-    assert_eq!(left, ["Pattern"]);
+    left.sort();
+    let expected: Vec<String> = (0..lunalux_bench::pattern_sender::COUNT)
+        .map(lunalux_bench::pattern_sender::label_for)
+        .collect();
+    assert_eq!(left, expected);
     assert!(client.is_reachable());
 }
 

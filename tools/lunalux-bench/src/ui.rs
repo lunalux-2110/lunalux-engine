@@ -35,18 +35,11 @@ mod tests {
         }
         // The button Stage C names, by its label.
         assert!(PAGE.contains("Copy for analysis"));
-        // The panel's controls, by the ids its script drives — a sender
-        // that cannot be started or stopped from the page is not this
-        // brief's acceptance criterion.
-        for control in [
-            "demo-pattern",
-            "demo-group",
-            "demo-channel",
-            "demo-start",
-            "demo-stop",
-        ] {
-            assert!(PAGE.contains(control), "the page has no {control} control");
-        }
+        // The Test Pattern Sender panel's own controls are asserted by
+        // `each_sender_gets_its_own_card_and_the_cards_are_not_redrawn_under_the_operator`:
+        // since G-02 they live in a template and there is one set per
+        // sender, so they are checked by the name the template gives them
+        // rather than by an id no longer unique on the page.
         // L-01's run-log switch and the two ways off this machine. The
         // download link is asserted by its href, not just its id: it is
         // the affordance the brief asks for by name, and a button that
@@ -664,13 +657,131 @@ mod tests {
         }
     }
 
+    /// Every field the sender panel's script reaches for must exist in the
+    /// card template, and vice versa.
+    ///
+    /// This is the one way a template-and-clone panel breaks that nothing
+    /// else here would catch: `$f(card, 'demo-with')` against a template
+    /// that spells it `demo-where` is not a compile error, not a parse
+    /// error, and not a failing request — it is a silently blank panel on
+    /// the machine of whoever opens the page. Both directions are checked,
+    /// because a field in the template that nothing drives is a control an
+    /// operator can set that goes nowhere.
+    #[test]
+    fn every_field_the_sender_panel_drives_is_one_its_template_has() {
+        let named = |text: &str, pattern: &str| -> Vec<String> {
+            let mut found: Vec<String> = Vec::new();
+            let mut rest = text;
+            while let Some(at) = rest.find(pattern) {
+                rest = &rest[at + pattern.len()..];
+                let end = rest
+                    .find(['\'', '"'])
+                    .expect("a field name is a quoted string");
+                let name = &rest[..end];
+                if !found.iter().any(|f| f == name) {
+                    found.push(name.to_string());
+                }
+            }
+            found
+        };
+        let driven = named(PAGE, "$f(card, '");
+        assert!(
+            driven.len() > 20,
+            "the panel drives only {driven:?} — this test is no longer finding them"
+        );
+        let template = PAGE
+            .split_once("<template id=\"demo-sender-template\">")
+            .expect("the card template exists")
+            .1
+            .split_once("</template>")
+            .expect("the card template ends")
+            .0;
+        for field in &driven {
+            assert!(
+                template.contains(&format!("data-f=\"{field}\"")),
+                "the script drives {field}, which the card template does not have"
+            );
+        }
+        // Scanned in the template rather than the whole page: `$f`'s own
+        // selector builds `data-f="` out of a variable, and would read as
+        // a field with no name.
+        for field in named(template, "data-f=\"") {
+            assert!(
+                driven.contains(&field),
+                "the card template has {field}, which nothing on the page drives"
+            );
+        }
+    }
+
     /// R-31: the operator who is actually looking at Run output or a Watch
     /// session must not see it get slower because the idle-cost fix
     /// touched the same code path.
+    ///
+    /// The senders' half reads a flag rather than one session's `finished`
+    /// (G-02): *any* row sending is something to watch in real time, and a
+    /// page that slowed down because row 1 had stopped would be showing
+    /// row 2's counters at a quarter of the rate it used to.
     #[test]
     fn a_live_run_or_demo_still_polls_every_second() {
         assert!(PAGE.contains("(RUN && !RUN.finished) ? 1000"));
-        assert!(PAGE.contains("(DEMO && !DEMO.finished) ? 1000"));
+        assert!(PAGE.contains("DEMO_LIVE ? 1000"));
+        assert!(
+            PAGE.contains("if (sender.state && !sender.state.finished) DEMO_LIVE = true;"),
+            "nothing sets DEMO_LIVE from the rows, so the fast cadence can never start"
+        );
+    }
+
+    /// G-02: the panel is a card per sender, and the cards are built once
+    /// rather than redrawn on every poll.
+    ///
+    /// The single panel was static HTML with only its status half
+    /// refreshed, which is what let an operator type a destination while a
+    /// run was going. Cards rebuilt on each tick would wipe whatever was
+    /// half-typed in one — worse than the old behaviour, and invisible in
+    /// any test that only checks the numbers arrive.
+    #[test]
+    fn each_sender_gets_its_own_card_and_the_cards_are_not_redrawn_under_the_operator() {
+        assert!(
+            PAGE.contains("<template id=\"demo-sender-template\">"),
+            "the sender card has no template to be built from"
+        );
+        assert!(
+            PAGE.contains("id=\"demo-senders\""),
+            "there is nowhere to put the sender cards"
+        );
+        // Every control the panel's script drives, by the name the
+        // template gives it — a sender that cannot be started or stopped
+        // from the page is not this brief's acceptance criterion.
+        for control in [
+            "demo-pattern",
+            "demo-group",
+            "demo-channel",
+            "demo-start",
+            "demo-stop",
+        ] {
+            assert!(
+                PAGE.contains(&format!("data-f=\"{control}\"")),
+                "the sender card has no {control} control"
+            );
+        }
+        // The one rebuild there is, guarded by the count rather than run
+        // every tick.
+        assert!(
+            PAGE.contains("if (DEMO_CARDS.length !== senders.length) {"),
+            "the sender cards are rebuilt without checking whether anything changed"
+        );
+        let start = PAGE
+            .find("function renderDemoSender(")
+            .expect("the per-card update exists");
+        let end = start
+            + PAGE[start..]
+                .find("\n}")
+                .expect("renderDemoSender has a closing brace");
+        assert!(
+            !PAGE[start..end].contains("innerHTML"),
+            "updating a live card tears its own form down: {}",
+            &PAGE[start..end]
+        );
     }
 
     /// R-31, found by actually watching a live tab through Chrome's own

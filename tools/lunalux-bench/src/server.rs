@@ -156,10 +156,7 @@ fn handle(app: &Arc<App>, mut request: Request) {
         "/api/watch/stop" => stop_watch(app, &body),
         "/api/demo" => Ok(demo_json(app)),
         "/api/demo/start" => start_demo(app, &body),
-        "/api/demo/stop" => {
-            app.stop_demo();
-            Ok(json!({ "ok": true }))
-        }
+        "/api/demo/stop" => stop_demo(app, &body),
         // The controller (M6-05). Read from a view a worker keeps up to
         // date, so a browser request never waits on a device.
         "/api/nodes/forget" => forget_node(app, &body),
@@ -591,13 +588,35 @@ fn stop_watch(app: &Arc<App>, body: &str) -> Result<Value, String> {
     Ok(json!({ "ok": true }))
 }
 
-/// Reads the Test Pattern Sender panel's request out of the posted body: which pattern
-/// (with the one extra field that pattern needs), geometry, rate, whether
-/// to move, which configured send group, and which of the box's receivers
-/// to patch onto it.
+/// Which sender row a request is about.
+///
+/// Absent means the first, so that anything written against the one-sender
+/// API this panel had before G-02 still means what it meant. The page
+/// always sends it.
+fn sender_row(body: &Value) -> Result<usize, String> {
+    let row = body.get("sender").and_then(Value::as_u64).unwrap_or(0) as usize;
+    if row >= crate::pattern_sender::COUNT {
+        return Err(format!("This machine has no sender {}.", row + 1));
+    }
+    Ok(row)
+}
+
+fn stop_demo(app: &Arc<App>, body: &str) -> Result<Value, String> {
+    // A stop with no body at all is a stop of the first sender, for the
+    // same reason a start with no `sender` is.
+    let body: Value = serde_json::from_str(body).unwrap_or(Value::Null);
+    app.stop_demo(sender_row(&body)?);
+    Ok(json!({ "ok": true }))
+}
+
+/// Reads the Test Pattern Sender panel's request out of the posted body: which
+/// sender row, which pattern (with the one extra field that pattern
+/// needs), geometry, rate, whether to move, which configured send group,
+/// and which of the box's receivers to patch onto it.
 fn start_demo(app: &Arc<App>, body: &str) -> Result<Value, String> {
     let body: Value = serde_json::from_str(body)
         .map_err(|_| "The Test Pattern Sender panel sent something unreadable.".to_string())?;
+    let row = sender_row(&body)?;
     // Blank is a real answer, not a missing one: it means patch nothing,
     // which is how this is started when the stream's destination is
     // somebody else's to decide (M6-07).
@@ -669,7 +688,13 @@ fn start_demo(app: &Arc<App>, body: &str) -> Result<Value, String> {
         height: body.get("height").and_then(Value::as_u64).unwrap_or(1080) as u32,
         rate: body.get("rate").and_then(Value::as_u64).unwrap_or(60) as u32,
         moving: body.get("moving").and_then(Value::as_bool).unwrap_or(false),
-        group_index: body.get("group_index").and_then(Value::as_u64).unwrap_or(0) as u32,
+        // Blank means this row's own group — row 1 to group 1, row 2 to
+        // group 2 — never the first one twice, which would be two
+        // generators interleaving their packets into one stream.
+        group_index: body
+            .get("group_index")
+            .and_then(Value::as_u64)
+            .unwrap_or(row as u64) as u32,
         channel,
         watch: body.get("watch").and_then(Value::as_bool).unwrap_or(false),
         // Absent, null, or zero all mean "don't say anything about it",
@@ -682,7 +707,7 @@ fn start_demo(app: &Arc<App>, body: &str) -> Result<Value, String> {
             .filter(|bytes| *bytes > 0)
             .map(|bytes| bytes as usize),
     };
-    app.start_demo(request)?;
+    app.start_demo(row, request)?;
     Ok(json!({ "ok": true }))
 }
 
@@ -1046,8 +1071,26 @@ fn demo_json(app: &Arc<App>) -> Value {
                 .map(|addr| json!({ "index": index, "address": addr.to_string() }))
         })
         .collect();
+    // One entry per sender row, always all of them and always in order,
+    // whether or not anything has ever been started in it: a row is a
+    // source this machine advertises, so a page that hid the empty ones
+    // would be hiding something a controller can already see.
+    let senders: Vec<Value> = app
+        .demo_states()
+        .iter()
+        .enumerate()
+        .map(|(row, state)| {
+            json!({
+                "index": row,
+                "label": crate::pattern_sender::label_for(row),
+                "group_index": row,
+                "destination": crate::pattern_sender::destination(&config, row).to_string(),
+                "state": state.as_ref().map(demo_state_json),
+            })
+        })
+        .collect();
     json!({
-        "state": app.demo_state().as_ref().map(demo_state_json),
+        "senders": senders,
         "groups": groups,
     })
 }

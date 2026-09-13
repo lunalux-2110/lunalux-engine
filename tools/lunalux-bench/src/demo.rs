@@ -25,26 +25,36 @@
 //! the box is never left locked to a group nothing is feeding any more
 //! (the exact failure mode that prompted this brief).
 //!
+//! # A session owns its processes (G-02, after R-35)
+//!
+//! The generator and the optional viewer window belong to
+//! [`DemoHandle`], not to [`run`]'s stack frame, so any thread can end
+//! them — see [`OwnedProcesses`]. A row's Stop kills on the caller's
+//! thread and waits, which is what makes restarting a row safe: two
+//! `lunalux-pattern` processes on one multicast group interleave their
+//! packets into one another's stream, and a Start that landed while the
+//! previous generator was still winding down would do exactly that.
+//!
 //! Step 3 is skipped entirely when nothing was named to patch, which is
 //! how a controller starts this: it has already decided where the stream
 //! is going, and patching a box on top of that would be this machine
 //! routing on its own account (M6-07).
 //!
-//! # One sender, whichever door it came through
+//! # One sender per row, whichever door it came through
 //!
-//! While this is sending, it *is* this machine's standing NMOS sender
-//! ([`crate::pattern_sender`]) — the same key, the same UUID, the same row
-//! in everybody's controller — rather than a second sender that appears
-//! beside it. So starting from the page tells the node it is transmitting,
-//! and stopping tells it that too; the sender resource itself stands
-//! either way, because a destination nobody can route from between runs is
-//! not a source.
+//! While a session is sending, it *is* one of this machine's standing NMOS
+//! senders ([`crate::pattern_sender`]) — the same key, the same UUID, the
+//! same row in everybody's controller — rather than a second sender that
+//! appears beside it. Which one is [`DemoContext::row`]. So starting from
+//! the page tells the node that row is transmitting, and stopping tells it
+//! that too; the sender resource itself stands either way, because a
+//! destination nobody can route from between runs is not a source.
 
 use std::net::{Ipv4Addr, SocketAddrV4};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use lunalux_config::MulticastRange;
 use lunalux_nmos::{NmosClient, StreamSource, TcpTransport};
@@ -320,10 +330,54 @@ impl DemoState {
     }
 }
 
-/// A demo in flight: shared state plus the flag the UI can set.
+/// How long [`DemoHandle::stop_and_wait`] gives a session to tear itself
+/// down in order — disconnect the box, then stop the sender — before
+/// reaping what is left regardless. Long enough for a device that answers
+/// slowly; the caller is a button press or an IS-05 disable, not a hot
+/// path.
+const STOP_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// The processes one session owns, and whether the session has already
+/// been reaped.
+///
+/// The shape R-35 gave [`crate::watch::WatchHandle`], for the same reason
+/// and now on the sending side. Before, both children lived in [`run`]'s
+/// own stack frame: the only thing on this machine that could stop a
+/// `lunalux-pattern` was the demo thread coming round to noticing a flag,
+/// and anything else could ask and hope. That was survivable while there
+/// was exactly one sender and one Stop button. G-02 gives every sender row
+/// its own process and its own start/stop, so *restarting a row* is now an
+/// ordinary gesture — and a restart that leaves the previous generator
+/// alive puts two `lunalux-pattern` processes on one multicast group, each
+/// interleaving its packets into the other's stream. That is the sending
+/// side's version of R-35's orphan, and it is worse: an orphaned viewer
+/// only wastes a machine, while an orphaned sender corrupts a stream.
+///
+/// So the handle holds the children and any thread can end them.
+/// `reaped` closes the other half of the race — a stop that lands while a
+/// process is still being *spawned*, where there is nothing yet to kill.
+/// The spawner offers its newborn to [`DemoHandle::hold_sender`] (or
+/// [`hold_viewer`](DemoHandle::hold_viewer)), which hands it straight back
+/// if the session is already over, and the spawner kills what it just
+/// started rather than walking away from it.
+#[derive(Default)]
+struct OwnedProcesses {
+    sender: Option<Box<dyn LaunchedProcess>>,
+    /// The viewer window this session was asked to open, if any. Owned
+    /// here too so that reaping a session is one act rather than two.
+    viewer: Option<Box<dyn LaunchedProcess>>,
+    /// Set by [`DemoHandle::reap`] and never cleared: a session that has
+    /// been reaped stays reaped, so nothing spawned afterwards can be
+    /// installed into it.
+    reaped: bool,
+}
+
+/// A demo in flight: shared state, the processes it owns, and the flag the
+/// UI can set.
 pub struct DemoHandle {
     state: Mutex<DemoState>,
     stop: AtomicBool,
+    processes: Mutex<OwnedProcesses>,
 }
 
 impl DemoHandle {
@@ -333,6 +387,109 @@ impl DemoHandle {
 
     pub fn stop(&self) {
         self.stop.store(true, Ordering::Relaxed);
+    }
+
+    /// Ask this session to stop, and do not return until it has.
+    ///
+    /// The wait is what makes a restart safe: when this returns, this
+    /// row's `lunalux-pattern` is gone from this machine and cannot come
+    /// back, so a replacement started a moment later is the only thing
+    /// sending on that group.
+    ///
+    /// The *order* matters as much as the fact, which is why this waits
+    /// for the session's own thread first instead of reaping straight
+    /// away: that thread disconnects the box's receiver before it stops
+    /// the sender, so a box is never left locked to a group nothing is
+    /// feeding any more. The reap afterwards is the backstop for the case
+    /// the wait exists to survive — a thread wedged on a device that has
+    /// been unplugged must not wedge the button that stops it, and must
+    /// not leave a generator running either.
+    pub fn stop_and_wait(&self) {
+        self.stop();
+        let deadline = Instant::now() + STOP_TIMEOUT;
+        while !self.is_finished() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        self.reap();
+    }
+
+    /// Kills this session's processes now, from whichever thread asks, and
+    /// bars any later spawn from installing one.
+    ///
+    /// Idempotent, and safe to call before either process exists or after
+    /// both have gone: the point is that when this returns, this session
+    /// has nothing running on this machine and cannot acquire anything.
+    pub fn reap(&self) {
+        // Set first, so the demo thread reads its processes disappearing
+        // underneath it as the stop it is, rather than as a sender that
+        // died on its own.
+        self.stop();
+        let (mut sender, mut viewer) = {
+            let mut owned = self.processes.lock().unwrap();
+            owned.reaped = true;
+            (owned.sender.take(), owned.viewer.take())
+        };
+        // Killing outside the lock: `kill` waits for the child, and a
+        // spawner arriving meanwhile must be able to read `reaped` and
+        // deal with its own newborn rather than block behind this.
+        if let Some(process) = viewer.as_mut() {
+            process.kill();
+        }
+        if let Some(process) = sender.as_mut() {
+            process.kill();
+        }
+    }
+
+    /// Hands this session's generator to the handle. `Some` back means the
+    /// session was already reaped while this was starting, and the caller
+    /// must kill what it just started.
+    #[must_use]
+    fn hold_sender(&self, process: Box<dyn LaunchedProcess>) -> Option<Box<dyn LaunchedProcess>> {
+        let mut owned = self.processes.lock().unwrap();
+        if owned.reaped {
+            return Some(process);
+        }
+        owned.sender = Some(process);
+        None
+    }
+
+    /// The same, for the viewer window a session was asked to open.
+    #[must_use]
+    fn hold_viewer(&self, process: Box<dyn LaunchedProcess>) -> Option<Box<dyn LaunchedProcess>> {
+        let mut owned = self.processes.lock().unwrap();
+        if owned.reaped {
+            return Some(process);
+        }
+        owned.viewer = Some(process);
+        None
+    }
+
+    /// Non-blocking: what this session's generator is doing. One reaped
+    /// out from under the demo thread reads as exited, which is what it is.
+    fn poll_sender(&self) -> ProcessState {
+        self.processes
+            .lock()
+            .unwrap()
+            .sender
+            .as_mut()
+            .map_or(ProcessState::Exited { code: None }, |p| p.poll())
+    }
+
+    /// The same for the viewer, and `None` when this session never opened
+    /// one — which is different from one that has exited.
+    fn poll_viewer(&self) -> Option<ProcessState> {
+        self.processes
+            .lock()
+            .unwrap()
+            .viewer
+            .as_mut()
+            .map(|p| p.poll())
+    }
+
+    /// Forgets a viewer that closed on its own. The sender keeps going;
+    /// only the window is gone.
+    fn drop_viewer(&self) {
+        self.processes.lock().unwrap().viewer = None;
     }
 
     pub fn is_finished(&self) -> bool {
@@ -355,6 +512,11 @@ impl DemoHandle {
 
 /// What a demo needs from the rest of the tool.
 pub struct DemoContext {
+    /// Which of this machine's pattern sender rows this session *is*
+    /// (G-02). It decides the node resource this session speaks for —
+    /// [`crate::pattern_sender::key_for`] and `label_for` — so a row's
+    /// stream is advertised as that row's source and no other.
+    pub row: usize,
     pub device: NmosClient<TcpTransport>,
     pub interface: String,
     pub interface_address: Option<Ipv4Addr>,
@@ -390,12 +552,12 @@ pub struct DemoContext {
 /// thing they would use to do so.
 struct NodeRegistration {
     node: Arc<Node>,
+    key: String,
 }
 
 impl Drop for NodeRegistration {
     fn drop(&mut self) {
-        self.node
-            .sender_transmitting(crate::pattern_sender::KEY, false);
+        self.node.sender_transmitting(&self.key, false);
     }
 }
 
@@ -404,6 +566,7 @@ pub fn spawn(context: DemoContext, request: DemoRequest) -> Arc<DemoHandle> {
     let handle = Arc::new(DemoHandle {
         state: Mutex::new(DemoState::starting(&request)),
         stop: AtomicBool::new(false),
+        processes: Mutex::new(OwnedProcesses::default()),
     });
     let thread_handle = Arc::clone(&handle);
     std::thread::Builder::new()
@@ -456,7 +619,7 @@ fn run(context: &DemoContext, request: &DemoRequest, handle: &Arc<DemoHandle>) {
     let stderr_handle = Arc::clone(handle);
     let on_stderr = Arc::new(move |line: String| stderr_handle.log(format!("pattern: {line}")));
 
-    let mut process =
+    let process =
         match context
             .launcher
             .spawn(Binary::Pattern, &args, on_stderr, on_stdout)
@@ -466,9 +629,19 @@ fn run(context: &DemoContext, request: &DemoRequest, handle: &Arc<DemoHandle>) {
                 handle,
                 &message,
                 "run `cargo build --release -p lunalux-pattern` by hand to see why, or check the \
-                 log below for what it already said.",
+             log below for what it already said.",
             ),
         };
+    // The handle owns it from here, so this row's Stop — or a restart of
+    // the row from another thread — can reap it without waiting for the
+    // loop below (R-35's rule, on the sending side). A stop that landed
+    // while the spawn was in flight gets the process handed back, and it
+    // goes now: a generator belonging to a session that is already over is
+    // a second process on somebody's multicast group.
+    if let Some(mut late) = handle.hold_sender(process) {
+        late.kill();
+        return stopped(handle);
+    }
     handle.log("Started lunalux-pattern — sending continuously.".to_string());
 
     // The SDP is published before anything can go wrong with *receiving*,
@@ -480,7 +653,7 @@ fn run(context: &DemoContext, request: &DemoRequest, handle: &Arc<DemoHandle>) {
     let sdp_text = match read_sdp_when_written(&sdp_path) {
         Ok(text) => text,
         Err(e) => {
-            process.kill();
+            handle.reap();
             return fail(
                 handle,
                 &format!("lunalux-pattern did not leave an SDP file behind: {e}"),
@@ -497,15 +670,16 @@ fn run(context: &DemoContext, request: &DemoRequest, handle: &Arc<DemoHandle>) {
     // before it: a stream sent to another machine is not expected to come
     // back to this one, and that is exactly the case where being findable
     // matters most.
+    let key = crate::pattern_sender::key_for(context.row);
     let _registration = match context.node.register_sender(&SenderRegistration {
-        key: crate::pattern_sender::KEY.to_string(),
+        key: key.clone(),
         // The label a controller reads stays put across every pattern this
         // ever sends: it is the name of the *source on this machine*, and
         // a source that renamed itself whenever its picture changed would
         // break every saved route pointing at it. What it is sending goes
         // in the description, where a change is information rather than a
         // new identity.
-        label: crate::pattern_sender::LABEL.to_string(),
+        label: crate::pattern_sender::label_for(context.row),
         description: format!(
             "LunaLux test pattern on {destination} — {}",
             request
@@ -519,15 +693,14 @@ fn run(context: &DemoContext, request: &DemoRequest, handle: &Arc<DemoHandle>) {
         Ok(id) => {
             // Whichever door started this, the node now says the same
             // thing as the wire.
-            context
-                .node
-                .sender_transmitting(crate::pattern_sender::KEY, true);
+            context.node.sender_transmitting(&key, true);
             handle.log(format!(
                 "Advertised as NMOS sender {id} on this machine's node — a controller can find \
                  it without being told an address."
             ));
             Some(NodeRegistration {
                 node: Arc::clone(&context.node),
+                key: key.clone(),
             })
         }
         // Not fatal, and deliberately so: the sender is sending, the SDP is
@@ -543,9 +716,9 @@ fn run(context: &DemoContext, request: &DemoRequest, handle: &Arc<DemoHandle>) {
         }
     };
 
-    match wait_for_arrival(context, handle, destination, process.as_mut()) {
+    match wait_for_arrival(context, handle, destination) {
         Arrival::Fatal => {
-            process.kill();
+            handle.reap();
             return;
         }
         Arrival::Seen => {}
@@ -625,7 +798,6 @@ fn run(context: &DemoContext, request: &DemoRequest, handle: &Arc<DemoHandle>) {
         s.resolved = resolved;
     });
 
-    let mut viewer: Option<Box<dyn LaunchedProcess>> = None;
     let mut receiving_guard: Option<ReceivingGuard> = None;
     if request.watch {
         receiving_guard = Some(context.receiving.begin());
@@ -639,10 +811,17 @@ fn run(context: &DemoContext, request: &DemoRequest, handle: &Arc<DemoHandle>) {
         match watch::spawn_viewer(context.launcher.as_ref(), &viewer_args, move |line| {
             progress_handle.log(format!("viewer: {line}"));
         }) {
-            Ok(p) => {
-                handle.log("Opened a viewer window on the pattern stream.".to_string());
-                viewer = Some(p);
-            }
+            Ok(p) => match handle.hold_viewer(p) {
+                None => handle.log("Opened a viewer window on the pattern stream.".to_string()),
+                // Stopped while the window was opening. Kill it here
+                // rather than leave a viewer nothing on this machine knows
+                // about — R-35's orphan, exactly.
+                Some(mut late) => {
+                    late.kill();
+                    drop(receiving_guard.take());
+                    return stopped(handle);
+                }
+            },
             Err(message) => {
                 handle.log(format!(
                     "Could not open a viewer window: {message} — sending anyway."
@@ -658,24 +837,26 @@ fn run(context: &DemoContext, request: &DemoRequest, handle: &Arc<DemoHandle>) {
                 handle.log(outcome);
             }
             handle.log("Stopping lunalux-pattern…".to_string());
-            process.kill();
-            if let Some(mut v) = viewer.take() {
-                v.kill();
-            }
+            handle.reap();
             drop(receiving_guard.take());
             return stopped(handle);
         }
-        if let ProcessState::Exited { code } = process.poll() {
+        if let ProcessState::Exited { code } = handle.poll_sender() {
+            // Reaped from another thread between the check above and this
+            // one: a stop, not a generator that died, and it must not be
+            // reported to the operator as a crash.
+            if handle.stopping() {
+                drop(receiving_guard.take());
+                return stopped(handle);
+            }
             // The sender is gone but the box may still be patched onto its
-            // now-dead group — exactly the silent gap this brief exists to
+            // now-dead group — exactly the silent gap M4-11 exists to
             // close, so this disconnects it rather than leaving the box
             // locked to nothing.
             if let Some(outcome) = disconnect(&context.device, &request.channel) {
                 handle.log(outcome);
             }
-            if let Some(mut v) = viewer.take() {
-                v.kill();
-            }
+            handle.reap();
             drop(receiving_guard.take());
             return fail(
                 handle,
@@ -686,15 +867,13 @@ fn run(context: &DemoContext, request: &DemoRequest, handle: &Arc<DemoHandle>) {
                 "Check the log below for why, and press Start again.",
             );
         }
-        if let Some(v) = viewer.as_mut() {
-            if let ProcessState::Exited { code } = v.poll() {
-                handle.log(format!(
-                    "The viewer window closed on its own ({}) — still sending.",
-                    exit_description(code)
-                ));
-                viewer = None;
-                drop(receiving_guard.take());
-            }
+        if let Some(ProcessState::Exited { code }) = handle.poll_viewer() {
+            handle.log(format!(
+                "The viewer window closed on its own ({}) — still sending.",
+                exit_description(code)
+            ));
+            handle.drop_viewer();
+            drop(receiving_guard.take());
         }
         std::thread::sleep(POLL_INTERVAL);
     }
@@ -718,7 +897,6 @@ fn wait_for_arrival(
     context: &DemoContext,
     handle: &Arc<DemoHandle>,
     destination: SocketAddrV4,
-    process: &mut dyn LaunchedProcess,
 ) -> Arrival {
     handle.update(|s| {
         s.message = format!("Checking that video is arriving on {destination}…");
@@ -740,7 +918,7 @@ fn wait_for_arrival(
             stopped(handle);
             return Arrival::Fatal;
         }
-        if let ProcessState::Exited { code } = process.poll() {
+        if let ProcessState::Exited { code } = handle.poll_sender() {
             fail(
                 handle,
                 &format!(
@@ -1217,6 +1395,168 @@ mod tests {
     fn a_line_that_is_not_stats_is_not_mistaken_for_zeroes() {
         assert!(parse_stats("pattern: sending 1920x1080@60 to 239.20.20.1:6000").is_none());
         assert!(parse_stats("").is_none());
+    }
+
+    // --- G-02: a sender row owns its processes, and reaping is not a
+    // request (R-35's rule, applied to the sending side)
+
+    /// A process whose death is observable from outside it, for asserting
+    /// that something *was* killed rather than merely dropped.
+    struct TrackedProcess {
+        killed: Arc<AtomicBool>,
+    }
+
+    impl LaunchedProcess for TrackedProcess {
+        fn poll(&mut self) -> ProcessState {
+            if self.killed.load(Ordering::Relaxed) {
+                ProcessState::Exited { code: Some(0) }
+            } else {
+                ProcessState::Running
+            }
+        }
+        fn kill(&mut self) {
+            self.killed.store(true, Ordering::Relaxed);
+        }
+    }
+
+    fn handle_for_test() -> Arc<DemoHandle> {
+        let request = DemoRequest {
+            pattern: PatternRequest::Bars { level: 100 },
+            width: 1920,
+            height: 1080,
+            rate: 60,
+            moving: false,
+            group_index: 0,
+            channel: String::new(),
+            watch: false,
+            payload_budget: None,
+        };
+        Arc::new(DemoHandle {
+            state: Mutex::new(DemoState::starting(&request)),
+            stop: AtomicBool::new(false),
+            processes: Mutex::new(OwnedProcesses::default()),
+        })
+    }
+
+    fn tracked() -> (Box<dyn LaunchedProcess>, Arc<AtomicBool>) {
+        let killed = Arc::new(AtomicBool::new(false));
+        (
+            Box::new(TrackedProcess {
+                killed: Arc::clone(&killed),
+            }),
+            killed,
+        )
+    }
+
+    /// The whole point, in one assertion: whoever needs this row's
+    /// generator gone can end it themselves, rather than setting a flag
+    /// and trusting the demo thread to come round to it. Two
+    /// `lunalux-pattern` processes on one multicast group is a corrupted
+    /// stream, not merely a wasted core.
+    #[test]
+    fn reaping_a_session_kills_the_generator_and_the_window_it_holds() {
+        let handle = handle_for_test();
+        let (sender, sender_killed) = tracked();
+        let (viewer, viewer_killed) = tracked();
+        assert!(handle.hold_sender(sender).is_none());
+        assert!(handle.hold_viewer(viewer).is_none());
+
+        handle.reap();
+
+        assert!(
+            sender_killed.load(Ordering::Relaxed),
+            "the generator was not killed"
+        );
+        assert!(
+            viewer_killed.load(Ordering::Relaxed),
+            "the viewer window was not killed"
+        );
+        assert_eq!(
+            handle.poll_sender(),
+            ProcessState::Exited { code: None },
+            "a reaped session must read as having no generator"
+        );
+        assert_eq!(handle.poll_viewer(), None);
+    }
+
+    /// The race the old shape could not close: a row is restarted while
+    /// the generator for its *previous* settings is still being spawned,
+    /// so there is nothing to kill at the moment the stop is asked for.
+    /// The spawner must not walk away from what it then starts.
+    #[test]
+    fn a_generator_that_finishes_starting_after_a_reap_is_handed_back_to_be_killed() {
+        let handle = handle_for_test();
+        handle.reap();
+
+        let (process, killed) = tracked();
+        let mut late = handle
+            .hold_sender(process)
+            .expect("a session that has been reaped must not accept a process");
+        late.kill();
+
+        assert!(killed.load(Ordering::Relaxed));
+        assert_eq!(
+            handle.poll_sender(),
+            ProcessState::Exited { code: None },
+            "the late generator was installed into a session that was already over"
+        );
+
+        // And the same for the window, which is spawned later still and so
+        // has an even wider race to lose.
+        let (process, killed) = tracked();
+        let mut late = handle.hold_viewer(process).expect("still reaped");
+        late.kill();
+        assert!(killed.load(Ordering::Relaxed));
+        assert_eq!(handle.poll_viewer(), None);
+    }
+
+    /// A viewer an operator closed by hand is not a stop: the row keeps
+    /// sending, and only the window is forgotten.
+    #[test]
+    fn forgetting_a_closed_window_leaves_the_generator_alone() {
+        let handle = handle_for_test();
+        let (sender, sender_killed) = tracked();
+        let (viewer, _) = tracked();
+        assert!(handle.hold_sender(sender).is_none());
+        assert!(handle.hold_viewer(viewer).is_none());
+
+        handle.drop_viewer();
+
+        assert_eq!(handle.poll_viewer(), None);
+        assert_eq!(handle.poll_sender(), ProcessState::Running);
+        assert!(!sender_killed.load(Ordering::Relaxed));
+        assert!(!handle.stopping(), "forgetting a window is not a stop");
+    }
+
+    /// Both are ordinary: a row stopped before its generator ever started,
+    /// and a stop that arrives twice because the operator pressed twice.
+    #[test]
+    fn reaping_is_idempotent_and_safe_before_anything_has_been_spawned() {
+        let handle = handle_for_test();
+        handle.reap();
+        handle.reap();
+        assert!(handle.stopping());
+    }
+
+    /// `stop_and_wait` is what a restart depends on, and a session whose
+    /// thread is wedged (a device that has been unplugged mid-disconnect)
+    /// must still come back with nothing running — late, but certain.
+    #[test]
+    fn stop_and_wait_returns_with_the_generator_dead_even_if_nothing_marks_the_session_finished() {
+        let handle = handle_for_test();
+        let (sender, killed) = tracked();
+        assert!(handle.hold_sender(sender).is_none());
+
+        // No demo thread here at all, so nothing will ever set the phase —
+        // the deadline is the only thing that ends this wait.
+        let started = Instant::now();
+        handle.stop_and_wait();
+
+        assert!(killed.load(Ordering::Relaxed), "the generator survived");
+        assert!(
+            started.elapsed() >= STOP_TIMEOUT,
+            "it did not actually wait for the orderly teardown first"
+        );
     }
 
     #[test]

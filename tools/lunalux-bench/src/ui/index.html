@@ -490,17 +490,29 @@
   <section id="section-sender" class="page">
   <section>
     <h2>Test Pattern Sender</h2>
-    <div class="panel">
-      <p class="advice">
-        Sends a test pattern from this Mac, and — if you name one — patches a box's
-        receiver onto it: the whole loop, with nothing typed in a terminal. Runs until
-        you press Stop. This machine offers the same sender to every controller on the
-        network as <strong>Pattern</strong>, so anyone can start it from there instead.
-      </p>
+    <p class="advice">
+      Sends test patterns from this Mac.<br>
+      Each sender below is its own stream, on its own multicast group, with its own
+      Start and Stop.<br>
+      Name a receiver and this machine patches the box onto it too — the whole loop,
+      with nothing typed in a terminal.<br>
+      Every controller on the network sees each of these by name, so anyone can start
+      one from there instead.<br>
+      Two senders at once is more work than one. On a fanless Mac, expect the second
+      one to cost pacing before it costs pictures — watch the <em>late</em> counter.
+    </p>
+    <div id="demo-senders"></div>
+  </section>
+  </section>
+
+  <template id="demo-sender-template">
+    <div class="panel demo-sender">
+      <h2 data-f="demo-title"></h2>
+      <p class="facts" data-f="demo-where"></p>
       <div class="settings">
         <div class="field">
-          <label for="demo-pattern">Pattern</label>
-          <select id="demo-pattern">
+          <label>Pattern</label>
+          <select data-f="demo-pattern">
             <option value="bars">Colour bars</option>
             <option value="grid">Scrolling grid</option>
             <option value="sync-test">A/V sync test (beep and flash)</option>
@@ -509,77 +521,79 @@
             <option value="image">Image file</option>
           </select>
         </div>
-        <div class="field" id="demo-level-field">
-          <label for="demo-level">Bar amplitude</label>
-          <select id="demo-level">
+        <div class="field" data-f="demo-level-field">
+          <label>Bar amplitude</label>
+          <select data-f="demo-level">
             <option value="100">100% (full)</option>
             <option value="75">75% (EBU/SMPTE)</option>
           </select>
         </div>
-        <div class="field hidden" id="demo-color-field">
-          <label for="demo-color">Colour</label>
-          <input id="demo-color" type="text" placeholder="white, or #RRGGBB" value="white">
+        <div class="field hidden" data-f="demo-color-field">
+          <label>Colour</label>
+          <input data-f="demo-color" type="text" placeholder="white, or #RRGGBB" value="white">
         </div>
-        <div class="field hidden" id="demo-image-field">
-          <label for="demo-image-path">Image file on this Mac</label>
-          <input id="demo-image-path" type="text" placeholder="/path/to/image.png">
+        <div class="field hidden" data-f="demo-image-field">
+          <label>Image file on this Mac</label>
+          <input data-f="demo-image-path" type="text" placeholder="/path/to/image.png">
         </div>
-        <div class="field hidden" id="demo-sync-period-field">
-          <label for="demo-sync-period">Blip spacing (ms)</label>
-          <input id="demo-sync-period" type="number" min="50" step="50" value="1000">
+        <div class="field hidden" data-f="demo-sync-period-field">
+          <label>Blip spacing (ms)</label>
+          <input data-f="demo-sync-period" type="number" min="50" step="50" value="1000">
           <span class="hint">Three beeps at one pitch, then a fourth an octave up, with a
             circle lighting on each. This is the only pattern that sends sound as well as
             picture, and the point is the two arriving together — so whatever you watch it
             on has to be playing the audio.</span>
         </div>
-        <div class="field hidden" id="demo-bounce-field">
-          <label for="demo-bounce">Bouncing ball</label>
+        <div class="field hidden" data-f="demo-bounce-field">
+          <label>Bouncing ball</label>
           <label style="font-weight:normal;">
-            <input id="demo-bounce" type="checkbox" checked> land a ball on every blip
+            <input data-f="demo-bounce" type="checkbox" checked> land a ball on every blip
           </label>
           <span class="hint">The eye catches a landing far more sharply than something
             switching on — the same reason a clapperboard works.</span>
         </div>
-        <div class="field hidden" id="demo-pitch-field">
-          <label for="demo-pitch">Grid spacing (px)</label>
-          <input id="demo-pitch" type="number" min="4" step="1" value="64">
+        <div class="field hidden" data-f="demo-pitch-field">
+          <label>Grid spacing (px)</label>
+          <input data-f="demo-pitch" type="number" min="4" step="1" value="64">
         </div>
-        <div class="field hidden" id="demo-scroll-field">
-          <label for="demo-scroll">Scroll (rows/frame)</label>
-          <input id="demo-scroll" type="number" step="1" value="2">
+        <div class="field hidden" data-f="demo-scroll-field">
+          <label>Scroll (rows/frame)</label>
+          <input data-f="demo-scroll" type="number" step="1" value="2">
           <span class="hint">How far the grid moves down each frame. Negative scrolls up;
             0 holds it still. Movement is what makes a repeated or dropped frame visible
             to the eye — a still pattern hides both.</span>
         </div>
       </div>
-      <div class="settings" style="margin-top:14px;" id="demo-geometry-fields">
+      <div class="settings" style="margin-top:14px;" data-f="demo-geometry-fields">
         <div class="field">
-          <label for="demo-width">Width</label>
-          <input id="demo-width" type="number" min="2" value="1920">
+          <label>Width</label>
+          <input data-f="demo-width" type="number" min="2" value="1920">
         </div>
         <div class="field">
-          <label for="demo-height">Height</label>
-          <input id="demo-height" type="number" min="2" value="1080">
+          <label>Height</label>
+          <input data-f="demo-height" type="number" min="2" value="1080">
         </div>
         <div class="field">
-          <label for="demo-rate">Rate (fps)</label>
-          <input id="demo-rate" type="number" min="1" value="60">
-        </div>
-      </div>
-      <div class="settings" style="margin-top:14px;">
-        <div class="field">
-          <label for="demo-group">Destination group</label>
-          <select id="demo-group"></select>
-        </div>
-        <div class="field">
-          <label for="demo-channel">Patch onto this receiver (optional)</label>
-          <input id="demo-channel" type="text" placeholder="leave blank to patch nothing" value="SDI 1">
+          <label>Rate (fps)</label>
+          <input data-f="demo-rate" type="number" min="1" value="60">
         </div>
       </div>
       <div class="settings" style="margin-top:14px;">
         <div class="field">
-          <label for="demo-payload-budget">Payload budget (advanced)</label>
-          <input id="demo-payload-budget" type="number" min="1" step="1" placeholder="leave blank for 1208">
+          <label>Destination group</label>
+          <select data-f="demo-group"></select>
+          <span class="hint">Give each sender its own group. Two senders on one group
+            interleave their packets, and neither stream decodes.</span>
+        </div>
+        <div class="field">
+          <label>Patch onto this receiver (optional)</label>
+          <input data-f="demo-channel" type="text" placeholder="leave blank to patch nothing">
+        </div>
+      </div>
+      <div class="settings" style="margin-top:14px;">
+        <div class="field">
+          <label>Payload budget (advanced)</label>
+          <input data-f="demo-payload-budget" type="number" min="1" step="1" placeholder="leave blank for 1208">
           <span class="hint">Bytes of RTP payload per packet. Blank sends the usual 1208, which
             fits a 1500-byte MTU. Raise it only when both machines <em>and</em> every switch
             between them are on jumbo frames — 8000 needs an MTU of 9000, and cuts a 1080p60
@@ -588,47 +602,46 @@
         </div>
       </div>
       <div class="row">
-        <label><input id="demo-moving" type="checkbox"> moving band (reassembly stress content)</label>
-        <label><input id="demo-watch" type="checkbox"> also open a viewer window on this Mac</label>
+        <label><input data-f="demo-moving" type="checkbox"> moving band (reassembly stress content)</label>
+        <label><input data-f="demo-watch" type="checkbox"> also open a viewer window on this Mac</label>
       </div>
       <div class="row">
-        <button class="primary" id="demo-start">Start</button>
-        <button id="demo-stop" class="hidden">Stop</button>
+        <button class="primary" data-f="demo-start">Start</button>
+        <button data-f="demo-stop" class="hidden">Stop</button>
       </div>
-      <div id="demo-running" class="hidden">
-        <p class="headline" id="demo-message"></p>
-        <p class="advice hidden" id="demo-advice"></p>
-        <p class="facts" id="demo-facts"></p>
-        <table id="demo-stats-table" class="hidden">
+      <div data-f="demo-running" class="hidden">
+        <p class="headline" data-f="demo-message"></p>
+        <p class="advice hidden" data-f="demo-advice"></p>
+        <p class="facts" data-f="demo-facts"></p>
+        <table data-f="demo-stats-table" class="hidden">
           <tr><th>frames</th><th class="num">sent</th><th class="num">dropped</th><th class="num">skipped</th></tr>
           <tr>
             <td></td>
-            <td class="num" id="demo-frames-sent">—</td>
-            <td class="num" id="demo-frames-dropped">—</td>
-            <td class="num" id="demo-slots-skipped">—</td>
+            <td class="num" data-f="demo-frames-sent">—</td>
+            <td class="num" data-f="demo-frames-dropped">—</td>
+            <td class="num" data-f="demo-slots-skipped">—</td>
           </tr>
           <tr><th>packets</th><th class="num">sent</th><th class="num">late</th><th class="num">dropped</th></tr>
           <tr>
             <td></td>
-            <td class="num" id="demo-tx-packets">—</td>
-            <td class="num" id="demo-tx-late">—</td>
-            <td class="num" id="demo-tx-drops">—</td>
+            <td class="num" data-f="demo-tx-packets">—</td>
+            <td class="num" data-f="demo-tx-late">—</td>
+            <td class="num" data-f="demo-tx-drops">—</td>
           </tr>
         </table>
-        <div class="sdp-box hidden" id="demo-sdp-box">
+        <div class="sdp-box hidden" data-f="demo-sdp-box">
           <p class="advice lead">This stream's SDP — paste it into any receiver, or keep it:</p>
-          <textarea id="demo-sdp" readonly spellcheck="false"></textarea>
+          <textarea data-f="demo-sdp" readonly spellcheck="false"></textarea>
           <div class="row">
-            <button id="demo-sdp-copy">Copy SDP</button>
-            <input id="demo-sdp-name" type="text" value="Test pattern" style="flex:1; min-width:10em;">
-            <button id="demo-sdp-save">Save to saved streams</button>
+            <button data-f="demo-sdp-copy">Copy SDP</button>
+            <input data-f="demo-sdp-name" type="text" style="flex:1; min-width:10em;">
+            <button data-f="demo-sdp-save">Save to saved streams</button>
           </div>
         </div>
-        <div class="log" id="demo-log"></div>
+        <div class="log" data-f="demo-log"></div>
       </div>
     </div>
-  </section>
-  </section>
+  </template>
 
   <section id="section-tests" class="page">
   <section id="run-section" class="hidden">
@@ -952,7 +965,7 @@ const DEMO_PHASE_WORDS = {
   'stopped': 'Stopped',
   'failed': 'Could not keep sending',
 };
-let STATUS = null, CATALOG = null, RUN = null, WATCH = {}, DEMO = null, SETTINGS = null, STREAMS = null;
+let STATUS = null, CATALOG = null, RUN = null, WATCH = {}, SETTINGS = null, STREAMS = null;
 // What the last parse of the pasted SDP said, so Patch and Save can act on
 // the same understanding the operator is looking at.
 let UNDERSTOOD = null;
@@ -2099,17 +2112,19 @@ function updateSdpBox(prefix, sdp) {
 // saved-streams list the receiver panel reads from — the same store a
 // pasted stream is kept in.
 async function saveShownSdp(prefix) {
-  const name = $(prefix + '-sdp-name').value.trim();
-  const sdp = $(prefix + '-sdp').value;
+  return saveSdpText($(prefix + '-sdp-name').value.trim(), $(prefix + '-sdp').value);
+}
+
+// The same, for a box that is one of several on the page and so has no id
+// of its own — every sender card has its own SDP to keep (G-02).
+async function saveSdpText(name, sdp) {
   if (!name) { toast('Give the stream a name to save it under.'); return; }
   const answer = await postJSON('/api/streams/save', {name, sdp});
   if (answer && !answer.error) toast(answer.message || 'Saved.');
   refreshStreams();
 }
 
-$('demo-sdp-copy').onclick = () => copy($('demo-sdp').value, 'SDP copied.');
 $('run-sdp-copy').onclick = () => copy($('run-sdp').value, 'SDP copied.');
-$('demo-sdp-save').onclick = () => saveShownSdp('demo');
 $('run-sdp-save').onclick = () => saveShownSdp('run');
 
 // ------------------------------------------------------------ pasted SDP
@@ -2327,27 +2342,42 @@ $('receiver-disconnect').onclick = async () => {
 
 async function refreshStreams() { renderStreams(await getJSON('/api/streams')); }
 
-// -------------------------------------------------------------- demo mode
+// ------------------------------------------------- the test pattern senders
+// One card per sender row this machine offers, built once from the
+// template and then only *updated* — never rebuilt. A poll that redrew the
+// cards would wipe whatever the operator was halfway through typing into
+// one of them, which is the whole reason the old single panel was static
+// HTML with only its status half refreshed (G-02 keeps that property).
+
+// Every card that has been built, by row index.
+const DEMO_CARDS = [];
+// Whether any row is sending — what the poller's cadence asks, now that
+// there is more than one of them.
+let DEMO_LIVE = false;
+
+// A field inside one sender's card, by the name the template gives it.
+// The names are the ids the single-sender panel used, so a reader looking
+// for `demo-start` still finds it.
+function $f(card, name) { return card.querySelector('[data-f="' + name + '"]'); }
+
 // Which fields matter changes with the chosen pattern: bars wants an
 // amplitude, solid wants a colour, the grid wants a spacing and a scroll
 // rate, and image wants a path and takes its own geometry from the file
 // rather than the width/height boxes.
-function updateDemoFields() {
-  const pattern = $('demo-pattern').value;
-  $('demo-level-field').classList.toggle('hidden', pattern !== 'bars');
-  $('demo-color-field').classList.toggle('hidden', pattern !== 'solid');
-  $('demo-image-field').classList.toggle('hidden', pattern !== 'image');
-  $('demo-pitch-field').classList.toggle('hidden', pattern !== 'grid');
-  $('demo-scroll-field').classList.toggle('hidden', pattern !== 'grid');
-  $('demo-sync-period-field').classList.toggle('hidden', pattern !== 'sync-test');
-  $('demo-bounce-field').classList.toggle('hidden', pattern !== 'sync-test');
-  $('demo-geometry-fields').classList.toggle('hidden', pattern === 'image');
+function updateDemoFields(card) {
+  const pattern = $f(card, 'demo-pattern').value;
+  $f(card, 'demo-level-field').classList.toggle('hidden', pattern !== 'bars');
+  $f(card, 'demo-color-field').classList.toggle('hidden', pattern !== 'solid');
+  $f(card, 'demo-image-field').classList.toggle('hidden', pattern !== 'image');
+  $f(card, 'demo-pitch-field').classList.toggle('hidden', pattern !== 'grid');
+  $f(card, 'demo-scroll-field').classList.toggle('hidden', pattern !== 'grid');
+  $f(card, 'demo-sync-period-field').classList.toggle('hidden', pattern !== 'sync-test');
+  $f(card, 'demo-bounce-field').classList.toggle('hidden', pattern !== 'sync-test');
+  $f(card, 'demo-geometry-fields').classList.toggle('hidden', pattern === 'image');
 }
-$('demo-pattern').onchange = updateDemoFields;
-updateDemoFields();
 
-function renderDemoGroups(groups) {
-  const picker = $('demo-group');
+function renderDemoGroups(card, groups) {
+  const picker = $f(card, 'demo-group');
   const chosen = picker.value;
   picker.innerHTML = '';
   for (const group of groups || []) {
@@ -2356,44 +2386,103 @@ function renderDemoGroups(groups) {
     option.textContent = group.address;
     picker.appendChild(option);
   }
-  if (chosen && [...picker.options].some((o) => o.value === chosen)) picker.value = chosen;
+  // Keep what the operator picked; otherwise this row's own group, which
+  // is the one its NMOS sender already advertises.
+  const want = (chosen !== '' && chosen !== null) ? chosen : String(card.dataset.group);
+  if ([...picker.options].some((o) => o.value === want)) picker.value = want;
+}
+
+// Builds one sender's card, wires its buttons, and returns it. Called once
+// per row, the first time the page learns how many rows there are.
+function buildDemoCard(sender) {
+  const row = sender.index;
+  const card = $('demo-sender-template').content.firstElementChild.cloneNode(true);
+  card.dataset.row = row;
+  card.dataset.group = sender.group_index;
+  $f(card, 'demo-title').textContent = sender.label;
+  $f(card, 'demo-sdp-name').value = sender.label;
+  $f(card, 'demo-pattern').onchange = () => updateDemoFields(card);
+  updateDemoFields(card);
+
+  $f(card, 'demo-sdp-copy').onclick = () => copy($f(card, 'demo-sdp').value, 'SDP copied.');
+  $f(card, 'demo-sdp-save').onclick = () => saveSdpText(
+    $f(card, 'demo-sdp-name').value.trim(), $f(card, 'demo-sdp').value,
+  );
+  $f(card, 'demo-start').onclick = () => startDemo(card);
+  $f(card, 'demo-stop').onclick = () => stopDemo(card);
+  return card;
 }
 
 function renderDemo(data) {
-  DEMO = data.state;
-  renderDemoGroups(data.groups);
+  const senders = data.senders || [];
+  const list = $('demo-senders');
+  // Built once. The count is fixed for the life of this Bench (it is how
+  // many NMOS senders the machine is advertising), so this runs on the
+  // first answer and never again.
+  if (DEMO_CARDS.length !== senders.length) {
+    list.innerHTML = '';
+    DEMO_CARDS.length = 0;
+    for (const sender of senders) {
+      const card = buildDemoCard(sender);
+      DEMO_CARDS.push(card);
+      list.appendChild(card);
+    }
+  }
+  DEMO_LIVE = false;
+  for (const sender of senders) {
+    const card = DEMO_CARDS[sender.index];
+    if (!card) continue;
+    renderDemoGroups(card, data.groups);
+    renderDemoSender(card, sender);
+    if (sender.state && !sender.state.finished) DEMO_LIVE = true;
+  }
+}
 
-  const running = $('demo-running');
-  $('demo-start').classList.toggle('hidden', !!(DEMO && !DEMO.finished));
-  $('demo-stop').classList.toggle('hidden', !(DEMO && !DEMO.finished));
-  if (!DEMO) { running.classList.add('hidden'); return; }
+function renderDemoSender(card, sender) {
+  const state = sender.state;
+  const live = !!(state && !state.finished);
+  $f(card, 'demo-where').textContent = live
+    ? 'Sending on ' + (state.destination || sender.destination)
+    : 'Offered to controllers as "' + sender.label + '" on ' + sender.destination;
+  $f(card, 'demo-start').classList.toggle('hidden', live);
+  $f(card, 'demo-stop').classList.toggle('hidden', !live);
+
+  const running = $f(card, 'demo-running');
+  if (!state) { running.classList.add('hidden'); return; }
   running.classList.remove('hidden');
 
-  $('demo-message').textContent =
-    (DEMO_PHASE_WORDS[DEMO.phase] || DEMO.phase) + ' — ' + DEMO.message;
-  show($('demo-advice'), DEMO.advice);
-  $('demo-facts').textContent = [
-    DEMO.pattern, DEMO.destination ? `to ${DEMO.destination}` : null,
-    DEMO.channel ? `patched onto ${DEMO.channel}` : null,
-    DEMO.watch ? 'watching on this Mac too' : null,
+  $f(card, 'demo-message').textContent =
+    (DEMO_PHASE_WORDS[state.phase] || state.phase) + ' — ' + state.message;
+  show($f(card, 'demo-advice'), state.advice);
+  $f(card, 'demo-facts').textContent = [
+    state.pattern, state.destination ? `to ${state.destination}` : null,
+    state.channel ? `patched onto ${state.channel}` : null,
+    state.watch ? 'watching on this Mac too' : null,
   ].filter(Boolean).join(' · ');
 
-  updateSdpBox('demo', DEMO.sdp);
+  const box = $f(card, 'demo-sdp-box');
+  if (!state.sdp) {
+    box.classList.add('hidden');
+  } else {
+    const text = $f(card, 'demo-sdp');
+    if (text.value !== state.sdp) text.value = state.sdp;
+    box.classList.remove('hidden');
+  }
 
-  const table = $('demo-stats-table');
-  if (DEMO.stats) {
+  const table = $f(card, 'demo-stats-table');
+  if (state.stats) {
     table.classList.remove('hidden');
-    $('demo-frames-sent').textContent = number(DEMO.stats.frames_sent);
-    $('demo-frames-dropped').textContent = number(DEMO.stats.frames_dropped);
-    $('demo-slots-skipped').textContent = number(DEMO.stats.slots_skipped);
-    $('demo-tx-packets').textContent = number(DEMO.stats.tx_packets);
-    $('demo-tx-late').textContent = number(DEMO.stats.tx_packets_late);
-    $('demo-tx-drops').textContent = number(DEMO.stats.tx_drops);
+    $f(card, 'demo-frames-sent').textContent = number(state.stats.frames_sent);
+    $f(card, 'demo-frames-dropped').textContent = number(state.stats.frames_dropped);
+    $f(card, 'demo-slots-skipped').textContent = number(state.stats.slots_skipped);
+    $f(card, 'demo-tx-packets').textContent = number(state.stats.tx_packets);
+    $f(card, 'demo-tx-late').textContent = number(state.stats.tx_packets_late);
+    $f(card, 'demo-tx-drops').textContent = number(state.stats.tx_drops);
   } else {
     table.classList.add('hidden');
   }
 
-  renderLog($('demo-log'), DEMO.log);
+  renderLog($f(card, 'demo-log'), state.log);
 }
 
 async function refreshDemo() {
@@ -2401,62 +2490,70 @@ async function refreshDemo() {
   if (changed('demo', data)) renderDemo(data);
 }
 
-$('demo-start').onclick = async () => {
-  const pattern = $('demo-pattern').value;
+async function startDemo(card) {
+  const pattern = $f(card, 'demo-pattern').value;
   // Blank is a real answer — "patch nothing" — and has been since M6-07:
   // the field's own placeholder says so, the server accepts it, and
   // `demo::run` skips the patch step entirely. A guard left over from when
   // a channel was mandatory would block the one case a two-machine bench
   // day is made of, where there is no box on this end to patch.
-  const channel = $('demo-channel').value.trim();
-  if (pattern === 'solid' && !$('demo-color').value.trim()) {
+  const channel = $f(card, 'demo-channel').value.trim();
+  if (pattern === 'solid' && !$f(card, 'demo-color').value.trim()) {
     toast('Solid needs a colour.'); return;
   }
-  if (pattern === 'image' && !$('demo-image-path').value.trim()) {
+  if (pattern === 'image' && !$f(card, 'demo-image-path').value.trim()) {
     toast('Image needs a file path on this machine.'); return;
   }
-  const button = $('demo-start');
+  const button = $f(card, 'demo-start');
   button.disabled = true;
   try {
     const answer = await postJSON('/api/demo/start', {
+      // Which of this machine's senders this card is. Everything else
+      // here is that sender's own settings.
+      sender: Number(card.dataset.row),
       pattern,
-      level: Number($('demo-level').value) || 100,
-      color: $('demo-color').value.trim(),
-      image_path: $('demo-image-path').value.trim(),
+      level: Number($f(card, 'demo-level').value) || 100,
+      color: $f(card, 'demo-color').value.trim(),
+      image_path: $f(card, 'demo-image-path').value.trim(),
       // A blank pitch means "whatever lunalux-pattern's own default is",
       // which is why the server drops a zero one.
-      pitch: Number($('demo-pitch').value) || 0,
+      pitch: Number($f(card, 'demo-pitch').value) || 0,
       // Same blank-means-default rule as pitch: `lunalux-pattern` holds
       // the sync signal's timing and this page does not repeat it.
-      period: Number($('demo-sync-period').value) || 0,
-      bounce: $('demo-bounce').checked,
+      period: Number($f(card, 'demo-sync-period').value) || 0,
+      bounce: $f(card, 'demo-bounce').checked,
       // A scroll of 0 is a real answer — "hold the grid still" — so it
       // cannot use the same blank-means-default trick as pitch. An empty
       // box sends null, which the server reads as "you pick".
-      scroll: $('demo-scroll').value.trim() === '' ? null : Number($('demo-scroll').value),
-      width: Number($('demo-width').value) || 1920,
-      height: Number($('demo-height').value) || 1080,
-      rate: Number($('demo-rate').value) || 60,
-      moving: $('demo-moving').checked,
+      scroll: $f(card, 'demo-scroll').value.trim() === '' ? null : Number($f(card, 'demo-scroll').value),
+      width: Number($f(card, 'demo-width').value) || 1920,
+      height: Number($f(card, 'demo-height').value) || 1080,
+      rate: Number($f(card, 'demo-rate').value) || 60,
+      moving: $f(card, 'demo-moving').checked,
       // Blank is the answer "use the default", not a zero: the server
       // treats a missing or zero budget as "say nothing about it" and
       // lets lunalux-pattern pick.
-      payload_budget: Number($('demo-payload-budget').value) || 0,
-      group_index: Number($('demo-group').value) || 0,
+      payload_budget: Number($f(card, 'demo-payload-budget').value) || 0,
+      group_index: Number($f(card, 'demo-group').value) || 0,
       channel,
-      watch: $('demo-watch').checked,
+      watch: $f(card, 'demo-watch').checked,
     });
     if (!answer || !answer.error) refreshDemo();
   } finally {
     button.disabled = false;
   }
-};
-$('demo-stop').onclick = async () => {
-  $('demo-stop').disabled = true;
-  await postJSON('/api/demo/stop');
+}
+
+async function stopDemo(card) {
+  const button = $f(card, 'demo-stop');
+  button.disabled = true;
+  // Stop answers once this row's generator is actually gone, which is why
+  // it can take a moment: a Start that landed while the old one was still
+  // winding down would put two senders on one group.
+  await postJSON('/api/demo/stop', { sender: Number(card.dataset.row) });
   await refreshDemo();
-  $('demo-stop').disabled = false;
-};
+  button.disabled = false;
+}
 
 // ---------------------------------------------------------------- settings
 // The panel is drawn from the server's answer every time rather than kept
@@ -2935,7 +3032,7 @@ $('settings-section').addEventListener('change', markSettingsDirty);
   // Same cadence as the Watch list: a slot changes when a window opens or
   // closes, and both lists are looking at the same windows.
   poll(refreshSlots, 1500);
-  poll(refreshDemo, () => (DEMO && !DEMO.finished) ? 1000 : 4000);
+  poll(refreshDemo, () => DEMO_LIVE ? 1000 : 4000);
   // Slower than the status poll: routing changes when somebody changes
   // it, and every tick asks each node on the network a dozen questions.
   // An action refreshes it immediately anyway.

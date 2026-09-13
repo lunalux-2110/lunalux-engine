@@ -163,9 +163,9 @@ fn a_second_lunalux_node_shows_up_beside_the_first_with_nothing_configured() {
     assert_eq!(node.api_version.as_deref(), Some("v1.3"));
     assert_eq!(
         node.senders,
-        Some(2),
-        "the sender registered above, beside the standing Pattern sender every LunaLux \
-         machine offers (M6-07)"
+        Some(1 + lunalux_bench::pattern_sender::COUNT),
+        "the sender registered above, beside the standing Pattern senders every LunaLux \
+         machine offers (M6-07, N of them at G-02)"
     );
     assert_eq!(
         node.receivers,
@@ -194,8 +194,8 @@ fn a_second_lunalux_node_shows_up_beside_the_first_with_nothing_configured() {
     assert_eq!(other.port, SECOND_PORT);
     assert_eq!(
         other.senders,
-        Some(1),
-        "nothing registered on that one beyond the Pattern sender it ships with"
+        Some(lunalux_bench::pattern_sender::COUNT),
+        "nothing registered on that one beyond the Pattern senders it ships with"
     );
     assert!(!other.is_self, "the other node is not this one");
     assert_ne!(

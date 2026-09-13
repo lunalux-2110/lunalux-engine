@@ -110,11 +110,21 @@ pub struct App {
     /// exactly the reason above: a row that vanishes when the window
     /// closes takes its snapshot link with it.
     finished_watches: Mutex<HashMap<String, WatchState>>,
-    /// The one standalone Demo session — a continuous `lunalux-pattern`
-    /// sender, patched onto the box's receiver (M4-11). `None` only before
-    /// the first Demo of the session; a finished one stays here for the
-    /// same "keep showing what happened" reason `watch` does.
-    demo: Mutex<Option<Arc<DemoHandle>>>,
+    /// This machine's Test Pattern Sender rows — one continuous
+    /// `lunalux-pattern` session each, optionally patched onto a box's
+    /// receiver (M4-11, N of them at G-02). Exactly
+    /// [`crate::pattern_sender::COUNT`] entries, fixed at startup, because
+    /// a row *is* a standing NMOS sender this machine advertises whether
+    /// or not anything is in it.
+    ///
+    /// `None` in a slot means that row has never been started; a finished
+    /// session stays there for the same "keep showing what happened"
+    /// reason `watch` does.
+    ///
+    /// A lock per row rather than one over the lot: stopping one row waits
+    /// for its generator to actually die, and that must not hold up the
+    /// page asking another row how it is doing.
+    demos: Vec<Mutex<Option<Arc<DemoHandle>>>>,
     /// Spawns `viewer-dev` or `lunalux-pattern`, for a standalone Watch, a
     /// run whose test opens one, and a Demo sender. Shared so every path
     /// shares one "has the binary been built yet" check per binary.
@@ -375,7 +385,9 @@ impl App {
             receiving: Receiving::new(),
             watch: Mutex::new(None),
             finished_watches: Mutex::new(HashMap::new()),
-            demo: Mutex::new(None),
+            demos: (0..crate::pattern_sender::COUNT)
+                .map(|_| Mutex::new(None))
+                .collect(),
             launcher,
             demo_arrival_budget,
             loopback_arrival_budget,
@@ -883,8 +895,8 @@ impl App {
         self.receiver_notes.lock().unwrap().clone()
     }
 
-    /// Carries out one change to this machine's own pattern sender: starts
-    /// the generator, or stops it.
+    /// Carries out one change to one of this machine's own pattern
+    /// senders: starts that row's generator, or stops it.
     ///
     /// M6-07, and the answer to *"shouldn't a patch event start a source
     /// sending as soon as it's needed?"* from the other side of the wire —
@@ -899,29 +911,28 @@ impl App {
         if self.node_service.claim_sender_change(change) {
             return;
         }
-        if change.key != crate::pattern_sender::KEY {
+        // Which row this is about. `None` is a sender on this node that
+        // is not one of ours to start — nothing to do, and certainly
+        // nothing to start on its behalf.
+        let Some(row) = crate::pattern_sender::index_of_key(&change.key) else {
             return;
-        }
+        };
         if !change.transmitting {
-            self.stop_demo();
+            self.stop_demo(row);
             return;
         }
         // Already sending — an operator started it from the page a moment
-        // ago, and a controller has now said the same thing. One sender,
-        // one stream; there is nothing to do but agree.
-        if self
-            .demo
-            .lock()
-            .unwrap()
-            .as_ref()
-            .is_some_and(|demo| !demo.is_finished())
-        {
+        // ago, and a controller has now said the same thing. One row, one
+        // stream; there is nothing to do but agree.
+        if self.demo_sending(row) {
             return;
         }
-        if let Err(problem) = self.start_demo(crate::pattern_sender::request()) {
-            self.node()
-                .sender_transmitting(crate::pattern_sender::KEY, false);
-            eprintln!("lunalux-bench: a controller asked for the test pattern: {problem}");
+        if let Err(problem) = self.start_demo(row, crate::pattern_sender::request(row)) {
+            self.node().sender_transmitting(&change.key, false);
+            eprintln!(
+                "lunalux-bench: a controller asked for {}: {problem}",
+                crate::pattern_sender::label_for(row)
+            );
         }
     }
 
@@ -957,15 +968,11 @@ impl App {
         // has not been spawned yet. What a poll is for is the opposite
         // case: a generator that died leaves the node claiming to send
         // something that is not on the wire.
-        let sending = self
-            .demo
-            .lock()
-            .unwrap()
-            .as_ref()
-            .is_some_and(|demo| !demo.is_finished());
-        if !sending {
-            self.node()
-                .sender_transmitting(crate::pattern_sender::KEY, false);
+        for row in 0..crate::pattern_sender::COUNT {
+            if !self.demo_sending(row) {
+                self.node()
+                    .sender_transmitting(&crate::pattern_sender::key_for(row), false);
+            }
         }
         let watching: Vec<String> = self
             .watch_states()
@@ -1533,14 +1540,39 @@ impl App {
         live.into_iter().chain(stale).collect()
     }
 
-    /// Starts a Demo sender. Refused while one is already going — a second
-    /// `lunalux-pattern` would share the interface and each would be
-    /// sending into the other's measurement, and there is only one Demo
-    /// row for the page to show.
-    pub fn start_demo(&self, request: DemoRequest) -> Result<(), String> {
-        let mut current = self.demo.lock().unwrap();
+    /// Starts the Test Pattern Sender in row `row`.
+    ///
+    /// Refused while *that row* is already going — a row is one sender and
+    /// one process, and starting a second generator into it would put two
+    /// `lunalux-pattern`s on one group. Another row already sending is not
+    /// a refusal: sending two patterns to two boxes at once is what this
+    /// panel is for (G-02).
+    ///
+    /// It is still one machine, though, and the honest note belongs here
+    /// rather than in a refusal: what a machine can sustain is measured
+    /// per role (`goals/app-family.md`), and two 1080p60 senders on the
+    /// fanless M2 is past what P-06 certified for one. The page says so;
+    /// it does not decide for the operator.
+    pub fn start_demo(&self, row: usize, request: DemoRequest) -> Result<(), String> {
+        let slot = self
+            .demos
+            .get(row)
+            .ok_or_else(|| format!("This machine has no sender {}.", row + 1))?;
+        let mut current = slot.lock().unwrap();
         if current.as_ref().is_some_and(|demo| !demo.is_finished()) {
-            return Err("The test pattern is already sending — stop it first.".to_string());
+            return Err(format!(
+                "{} is already sending — stop it first.",
+                crate::pattern_sender::label_for(row)
+            ));
+        }
+        // Whatever was in this slot is finished, but "finished" is a phase
+        // its thread wrote, not proof its process is gone: a generator that
+        // was reported failed a moment ago may still be exiting. Reaping
+        // the outgoing session before starting the new one costs nothing
+        // when there is nothing left, and is the whole of R-35 when there
+        // is.
+        if let Some(previous) = current.take() {
+            previous.reap();
         }
         let (device, interface, results, send_groups, interface_bindings) = {
             let settings = self.settings.lock().unwrap();
@@ -1553,6 +1585,7 @@ impl App {
             )
         };
         let context = demo::DemoContext {
+            row,
             device,
             interface,
             interface_address: self.interface_address(),
@@ -1568,19 +1601,63 @@ impl App {
         Ok(())
     }
 
-    pub fn stop_demo(&self) {
-        if let Some(demo) = self.demo.lock().unwrap().as_ref() {
-            demo.stop();
+    /// Stops the Test Pattern Sender in row `row`, and does not return
+    /// until its generator is gone from this machine.
+    ///
+    /// Synchronous because a restart must be safe (G-02): the next Start
+    /// may land a moment after this returns, and two `lunalux-pattern`
+    /// processes on one multicast group interleave their packets into one
+    /// another's stream. [`DemoHandle::stop_and_wait`] lets the session's
+    /// own thread do the orderly teardown first — the box's receiver is
+    /// disconnected before the sender stops — and reaps whatever is left
+    /// if that thread is wedged on a device that has gone away.
+    ///
+    /// The handle is cloned out from under the lock before any of that, so
+    /// a row taking its three seconds to die never holds up the page.
+    pub fn stop_demo(&self, row: usize) {
+        let handle = self
+            .demos
+            .get(row)
+            .and_then(|slot| slot.lock().unwrap().as_ref().map(Arc::clone));
+        if let Some(demo) = handle {
+            demo.stop_and_wait();
         }
     }
 
-    /// The current or most recent Demo session.
-    pub fn demo_state(&self) -> Option<DemoState> {
-        self.demo
+    /// Whether row `row` is sending right now.
+    pub fn demo_sending(&self, row: usize) -> bool {
+        self.demos.get(row).is_some_and(|slot| {
+            slot.lock()
+                .unwrap()
+                .as_ref()
+                .is_some_and(|demo| !demo.is_finished())
+        })
+    }
+
+    /// Whether any row is sending — what "the test pattern is sending"
+    /// means now that there is more than one of them.
+    pub fn any_demo_sending(&self) -> bool {
+        (0..self.demos.len()).any(|row| self.demo_sending(row))
+    }
+
+    /// The current or most recent session in row `row`.
+    pub fn demo_state(&self, row: usize) -> Option<DemoState> {
+        self.demos
+            .get(row)?
             .lock()
             .unwrap()
             .as_ref()
             .map(|handle| handle.snapshot())
+    }
+
+    /// Every row, in order, so the page can draw one card each. `None` is
+    /// a row that has never been started — which the page shows as an
+    /// empty sender rather than hiding, because it is a source a
+    /// controller can already see.
+    pub fn demo_states(&self) -> Vec<Option<DemoState>> {
+        (0..self.demos.len())
+            .map(|row| self.demo_state(row))
+            .collect()
     }
 
     /// Applies new settings, writes them to the settings file, and says
@@ -1621,15 +1698,9 @@ impl App {
                     .to_string(),
             );
         }
-        if self
-            .demo
-            .lock()
-            .unwrap()
-            .as_ref()
-            .is_some_and(|demo| !demo.is_finished())
-        {
+        if self.any_demo_sending() {
             return Err(
-                "The test pattern is sending — stop it before changing settings, or it would \
+                "A test pattern is sending — stop it before changing settings, or it would \
                  keep sending to a group or device this machine no longer agrees with."
                     .to_string(),
             );
