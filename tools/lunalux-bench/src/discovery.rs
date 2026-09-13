@@ -1021,6 +1021,7 @@ mod tests {
             api_proto: "http".into(),
             api_auth: false,
             counters: counters.then(Default::default),
+            priority: None,
             interface_indices: vec![21],
             changes: 0,
         }

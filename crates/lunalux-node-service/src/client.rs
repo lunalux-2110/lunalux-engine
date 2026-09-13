@@ -36,7 +36,7 @@ use std::time::Duration;
 
 use serde_json::{json, Value};
 
-use lunalux_nmos_node::ReceiverChange;
+use lunalux_nmos_node::{ReceiverChange, SenderChange};
 
 use crate::http::{self, Fault};
 use crate::wire;
@@ -53,12 +53,33 @@ const POLL_SECONDS: u64 = 15;
 /// making a connection a second for ever.
 const RETRY: Duration = Duration::from_secs(2);
 
+/// Which kind of resource a registration is about.
+///
+/// Carried on the registration rather than inferred from the key, because
+/// the two go to different routes and a sender carries two fields a
+/// receiver does not. One `desired` map still holds both: a key is unique
+/// within an attachment whatever kind it names, since the node files them
+/// all under one namespace.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    Receiver,
+    Sender,
+}
+
 /// What an app can say about a resource it has registered.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Desired {
+    kind: Kind,
     label: String,
     description: String,
     interface: Option<String>,
+    /// The transport file a sender is advertised by — what a controller
+    /// reads to route *from* it. `None` for a receiver, and required for a
+    /// sender, which the service refuses without one.
+    sdp: Option<String>,
+    /// Whether a controller may start and stop this sender over IS-05.
+    /// Meaningless for a receiver.
+    controllable: bool,
     /// The attachment generation this registration was last accepted
     /// under. `None` means the service has not been told about it yet —
     /// which is also what every resource becomes after a reattach, and is
@@ -104,9 +125,13 @@ struct State {
     /// yet — edges, unlike registrations, so they queue rather than
     /// collapse into desired state.
     reports: Vec<Report>,
-    /// The newest activation for each resource, waiting for the app to
+    /// The newest activation for each receiver, waiting for the app to
     /// collect it.
     changes: BTreeMap<String, ReceiverChange>,
+    /// The same for each sender. Two maps rather than one of an enum
+    /// because the two sides of the wire already keep them apart, and an
+    /// app asking for one kind must never be handed the other.
+    sender_changes: BTreeMap<String, SenderChange>,
     /// Why there is no presence, when there is none.
     fault: Option<String>,
     stop: bool,
@@ -115,6 +140,8 @@ struct State {
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Report {
     ReceiverClosed(String),
+    /// This sender did (`true`) or did not (`false`) reach the wire.
+    SenderTransmitting(String, bool),
 }
 
 #[derive(Debug, Default)]
@@ -205,23 +232,76 @@ impl Client {
         description: &str,
         interface: Option<&str>,
     ) {
+        self.register(
+            key,
+            Desired {
+                kind: Kind::Receiver,
+                label: label.to_string(),
+                description: description.to_string(),
+                interface: interface.map(str::to_string),
+                sdp: None,
+                controllable: false,
+                accepted: None,
+                gone: false,
+            },
+        );
+    }
+
+    /// Registers a sender — something on this machine a controller can
+    /// route *from* — or updates the one already under `key`.
+    ///
+    /// `sdp` is the sender's transport file and is not optional: a sender
+    /// with no description is one nothing can be routed from, and the
+    /// service refuses it by name rather than advertising a resource a
+    /// controller cannot use. It is the description of what this sender
+    /// *would* send, which is why a standing sender can be advertised
+    /// before it has sent a packet.
+    ///
+    /// `controllable` asks the node to accept IS-05 activations for it —
+    /// a controller enabling it is what starts the transmission (M6-07's
+    /// rule, from the sender's own side). An app that registers a
+    /// controllable sender must carry out every change
+    /// [`Client::take_sender_change`] hands it.
+    pub fn register_sender(
+        &self,
+        key: &str,
+        label: &str,
+        description: &str,
+        sdp: &str,
+        interface: Option<&str>,
+        controllable: bool,
+    ) {
+        self.register(
+            key,
+            Desired {
+                kind: Kind::Sender,
+                label: label.to_string(),
+                description: description.to_string(),
+                interface: interface.map(str::to_string),
+                sdp: Some(sdp.to_string()),
+                controllable,
+                accepted: None,
+                gone: false,
+            },
+        );
+    }
+
+    /// The half both registrations share: write down what is wanted, and
+    /// wake the writer only if it is not already what was wanted before.
+    fn register(&self, key: &str, wanted: Desired) {
         let mut state = self.shared.lock();
-        let wanted = Desired {
-            label: label.to_string(),
-            description: description.to_string(),
-            interface: interface.map(str::to_string),
-            accepted: None,
-            gone: false,
-        };
         match state.desired.get_mut(key) {
             // An unchanged registration is not work: OBS calls `update` for
             // settings that have nothing to do with us, and re-registering
             // on every one of them would be a request per keystroke.
             Some(existing)
                 if !existing.gone
+                    && existing.kind == wanted.kind
                     && existing.label == wanted.label
                     && existing.description == wanted.description
-                    && existing.interface == wanted.interface => {}
+                    && existing.interface == wanted.interface
+                    && existing.sdp == wanted.sdp
+                    && existing.controllable == wanted.controllable => {}
             Some(existing) => {
                 *existing = wanted;
                 drop(state);
@@ -252,6 +332,7 @@ impl Client {
             None => return,
         }
         state.changes.remove(key);
+        state.sender_changes.remove(key);
         drop(state);
         self.shared.work.notify_all();
     }
@@ -263,8 +344,29 @@ impl Client {
     /// it a moment later sees the truth rather than an activation that
     /// claimed to work.
     pub fn receiver_closed(&self, key: &str) {
+        self.report(Report::ReceiverClosed(key.to_string()));
+    }
+
+    /// Reports whether a sender is really on the wire.
+    ///
+    /// The sender-side twin of [`Client::receiver_closed`], and it carries
+    /// both answers rather than only the bad one: an app that starts a
+    /// sender of its own accord — somebody pressed the button in the app
+    /// rather than in a controller — says `true` here, and one whose
+    /// sender stopped or would not start says `false`. Either way a
+    /// controller reading the node a moment later sees what is actually
+    /// happening.
+    pub fn sender_transmitting(&self, key: &str, on: bool) {
+        // Not deduplicated against the *opposite* answer: "started" then
+        // "stopped" are two facts in an order that matters, and collapsing
+        // them would leave the node believing the first.
+        self.report(Report::SenderTransmitting(key.to_string(), on));
+    }
+
+    /// Queues one status fact for the writer, skipping an identical one
+    /// that has not been sent yet.
+    fn report(&self, report: Report) {
         let mut state = self.shared.lock();
-        let report = Report::ReceiverClosed(key.to_string());
         if !state.reports.contains(&report) {
             state.reports.push(report);
         }
@@ -281,6 +383,16 @@ impl Client {
     /// wrong thing by a message it missed.
     pub fn take_change(&self, key: &str) -> Option<ReceiverChange> {
         self.shared.lock().changes.remove(key)
+    }
+
+    /// Takes the newest activation for the sender registered under `key`.
+    ///
+    /// The sender half of [`Client::take_change`], with the same contract:
+    /// never blocks, and what comes back is the state this sender should
+    /// now be in rather than a record of somebody having pressed
+    /// something.
+    pub fn take_sender_change(&self, key: &str) -> Option<SenderChange> {
+        self.shared.lock().sender_changes.remove(key)
     }
 
     /// Whether this app has an NMOS presence, and the sentence to show for
@@ -516,14 +628,25 @@ fn run_task(shared: &Arc<Shared>, port: u16, token: &str, task: Task) -> Result<
             desired,
             generation,
         } => {
-            let body = json!({
+            let mut body = json!({
                 "token": token,
                 "key": key,
                 "label": desired.label,
                 "description": desired.description,
                 "interface": desired.interface,
             });
-            let reply = post(shared, port, wire::RECEIVER, &body)?;
+            let route = match desired.kind {
+                Kind::Receiver => wire::RECEIVER,
+                Kind::Sender => {
+                    // The two fields only a sender has. Written here
+                    // rather than always, so a receiver's registration is
+                    // byte for byte what it was before senders existed.
+                    body["sdp"] = json!(desired.sdp.clone().unwrap_or_default());
+                    body["controllable"] = json!(desired.controllable);
+                    wire::SENDER
+                }
+            };
+            let reply = post(shared, port, route, &body)?;
             let mut state = shared.lock();
             if reply.is_success() {
                 if let Some(existing) = state.desired.get_mut(&key) {
@@ -550,14 +673,20 @@ fn run_task(shared: &Arc<Shared>, port: u16, token: &str, task: Task) -> Result<
             }
             Ok(())
         }
-        Task::Report(Report::ReceiverClosed(key)) => {
-            let body = json!({ "token": token, "key": key });
-            let reply = post(shared, port, wire::RECEIVER_CLOSED, &body)?;
+        Task::Report(report) => {
+            let body = match &report {
+                Report::ReceiverClosed(key) => json!({ "token": token, "key": key }),
+                Report::SenderTransmitting(key, on) => {
+                    json!({ "token": token, "key": key, "on": on })
+                }
+            };
+            let route = match &report {
+                Report::ReceiverClosed(_) => wire::RECEIVER_CLOSED,
+                Report::SenderTransmitting(..) => wire::SENDER_TRANSMITTING,
+            };
+            let reply = post(shared, port, route, &body)?;
             if reply.is_success() {
-                shared
-                    .lock()
-                    .reports
-                    .retain(|report| *report != Report::ReceiverClosed(key.clone()));
+                shared.lock().reports.retain(|queued| *queued != report);
             }
             Ok(())
         }
@@ -581,11 +710,7 @@ fn run_task(shared: &Arc<Shared>, port: u16, token: &str, task: Task) -> Result<
                 return Ok(());
             }
             let namespace = state.namespace.clone();
-            if let Some(receivers) = reply.body.get("receivers").and_then(Value::as_array) {
-                for change in receivers.iter().filter_map(wire::receiver_change_of) {
-                    remember(&mut state, &namespace, change);
-                }
-            }
+            remember_all(&mut state, &namespace, &reply.body);
             state.resynced = true;
             Ok(())
         }
@@ -682,30 +807,42 @@ fn poll_loop(shared: &Arc<Shared>, port: u16) {
         }
         let mut state = shared.lock();
         let namespace = state.namespace.clone();
-        if let Some(receivers) = reply.body.get("receivers").and_then(Value::as_array) {
-            for change in receivers.iter().filter_map(wire::receiver_change_of) {
-                remember(&mut state, &namespace, change);
+        remember_all(&mut state, &namespace, &reply.body);
+    }
+}
+
+/// Files everything one answer carried — from the long poll or from the
+/// resync, which say the same thing in the same shape.
+fn remember_all(state: &mut State, namespace: &str, body: &Value) {
+    if let Some(receivers) = body.get("receivers").and_then(Value::as_array) {
+        for change in receivers.iter().filter_map(wire::receiver_change_of) {
+            if let Some(key) = own_key(state, namespace, &change.key) {
+                state.changes.insert(key, change);
+            }
+        }
+    }
+    if let Some(senders) = body.get("senders").and_then(Value::as_array) {
+        for change in senders.iter().filter_map(wire::sender_change_of) {
+            if let Some(key) = own_key(state, namespace, &change.key) {
+                state.sender_changes.insert(key, change);
             }
         }
     }
 }
 
-/// Files an activation under the app's own key, so an app looks up what it
-/// registered rather than what the node calls it.
-fn remember(state: &mut State, namespace: &str, change: ReceiverChange) {
+/// An activation's node key as the app's own key, so an app looks up what
+/// it registered rather than what the node calls it.
+///
+/// `None` for a change about something this app no longer has: keeping it
+/// would let a resource registered under that key later collect it and act
+/// on it out of nowhere.
+fn own_key(state: &State, namespace: &str, node_key: &str) -> Option<String> {
     let prefix = format!("{namespace}:");
-    let key = change
-        .key
+    let key = node_key
         .strip_prefix(&prefix)
-        .unwrap_or(&change.key)
+        .unwrap_or(node_key)
         .to_string();
-    // A change for something this app no longer has is not worth keeping:
-    // it would be collected by a resource registered under that key later
-    // and acted on out of nowhere.
-    if !state.desired.contains_key(&key) {
-        return;
-    }
-    state.changes.insert(key, change);
+    state.desired.contains_key(&key).then_some(key)
 }
 
 /// Waits on `condvar` unless the client is already stopping, so a shutdown
