@@ -1,4 +1,5 @@
-//! A minimal C ABI over the LunaLux receiver.
+//! A minimal C ABI over the LunaLux receiver, and over this machine's NMOS
+//! node.
 //!
 //! This crate exists so a host application that is not Rust can receive an
 //! ST 2110-20 stream: open a receiver from an SDP string, take the newest
@@ -6,6 +7,15 @@
 //! (`lunalux-obs`, O-02), and the surface is deliberately sized to that one
 //! consumer — the O-01 recon's §2 sketch, receiver half, and nothing else.
 //! Goal doc for the layer beneath it: `../lunalux-meta/goals/lunalux-stream.md`.
+//!
+//! **N-03 added the second half of the door** (ADR 0022): `lunalux_node_*`,
+//! which is how an application puts its own resources on this machine's one
+//! NMOS node and hears what a controller asks of them. It is the same
+//! shape of surface for the same reason — the plugin speaks C to us and we
+//! speak the project's own Rust to the engine — and it is documented in
+//! [`node`]. Nothing there blocks, and an application with no node service
+//! on its machine simply has no NMOS presence, which is a sentence rather
+//! than an error.
 //!
 //! # Why so small
 //!
@@ -87,12 +97,18 @@
 mod engine;
 mod error;
 mod guard;
+mod node;
 mod receiver;
 
 pub use engine::{lunalux_engine_free, lunalux_engine_new, lunalux_string_free, LlEngine};
 pub use error::{
     lunalux_last_error, LL_AGAIN, LL_ERR_CONFIG, LL_ERR_NULL_ARG, LL_ERR_OPEN, LL_ERR_PANIC,
     LL_ERR_SDP, LL_OK,
+};
+pub use node::{
+    lunalux_node_attach, lunalux_node_change_release, lunalux_node_detach, lunalux_node_presence,
+    lunalux_node_receiver_closed, lunalux_node_register_receiver, lunalux_node_remove,
+    lunalux_node_take_change, LlNode, LlNodeChange,
 };
 pub use receiver::{
     lunalux_interface_names, lunalux_receiver_free, lunalux_receiver_info,

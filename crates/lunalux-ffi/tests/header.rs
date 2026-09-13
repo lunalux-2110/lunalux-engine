@@ -151,6 +151,24 @@ fn every_entry_point_stops_a_panic() {
             "copies a `Copy` struct read off the config at open; no allocation and \
              nothing fallible between the null checks and the write",
         ),
+        (
+            "lunalux_node_remove",
+            "its whole body is the `with_key` call that does the guarding — the guard is \
+             one line deeper, not missing",
+        ),
+        (
+            "lunalux_node_receiver_closed",
+            "the same: `with_key` guards, and the entry point is the null checks around it",
+        ),
+        (
+            "lunalux_node_change_release",
+            "guards the drop itself; the pointer handling around it cannot panic",
+        ),
+        (
+            "lunalux_node_detach",
+            "guards the drop — which is where the threads are joined — and the \
+             `Box::from_raw` around it cannot panic",
+        ),
     ];
 
     let mut unguarded = Vec::new();
@@ -207,6 +225,17 @@ fn the_surface_is_the_documented_one() {
         "lunalux_receiver_receive_path",
         "lunalux_receiver_free",
         "lunalux_interface_names",
+        // N-03: the node half of the door (ADR 0022). Deliberate, and
+        // recorded in the brief's SESSION-NOTES, exactly as the assertion
+        // below asks.
+        "lunalux_node_attach",
+        "lunalux_node_detach",
+        "lunalux_node_register_receiver",
+        "lunalux_node_remove",
+        "lunalux_node_receiver_closed",
+        "lunalux_node_take_change",
+        "lunalux_node_change_release",
+        "lunalux_node_presence",
     ];
     let mut actual: Vec<String> = entry_points()
         .into_iter()

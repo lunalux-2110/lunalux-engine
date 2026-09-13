@@ -17,7 +17,13 @@ name = "lunalux_ffi"
 crate-type = ["staticlib", "cdylib", "rlib"]
 
 [dependencies]
+# The machine node service's client half (N-03/ADR 0022) and the settings
+# that say which loopback port it is on. Both are this workspace's own
+# crates under the same permissive licence; neither adds a third-party
+# dependency to what a GPLv2 consumer links.
+lunalux-config.workspace = true
 lunalux-net.workspace = true
+lunalux-node-service.workspace = true
 lunalux-sdp.workspace = true
 lunalux-stream.workspace = true
 lunalux-timebase.workspace = true
@@ -27,3 +33,10 @@ st2110-core.workspace = true
 # The C ABI test drives this crate's own exports against a real sender over
 # multicast loopback — the shape of the O-01 spike's `obs_loop`, kept.
 lunalux-sdp.workspace = true
+# …and the node half of it against a real node with a real service in front
+# of it, so what is tested is the boundary rather than a stand-in for it.
+# Dev-only: nothing in the library links either (the client half comes in
+# through `lunalux-node-service` above), and no third-party dependency is
+# added to what a GPLv2 consumer builds.
+lunalux-nmos-node.workspace = true
+serde_json.workspace = true
