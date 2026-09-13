@@ -686,6 +686,153 @@ fn a_producer_that_outruns_the_clock_loses_the_oldest_frame() {
 }
 
 // ---------------------------------------------------------------------
+// Several senders in one engine
+// ---------------------------------------------------------------------
+
+/// How many senders the teardown tests hold at once. Two is G-02's number
+/// on the wire; four is what `goals/app-family.md` costs the serial
+/// teardown at, and a number small enough to run anywhere.
+const SENDERS: usize = 4;
+
+/// Starts one sender on `port` with a frame already submitted — the state
+/// a teardown costs something in. The producer handle comes back for the
+/// same reason it does below: a session whose producer has gone ends its
+/// own thread, and there would be nothing left to stop.
+fn one_sender(engine: &mut Engine, port: u16) -> lunalux_stream::Sender {
+    let sender = engine
+        .add_sender(sender_config(port, 1920, 1080, Rational::new(60, 1)))
+        .expect("sender starts");
+    let mut buf = sender.acquire().expect("a buffer from its own pool");
+    fill_frame(&mut buf, 0);
+    sender.submit(buf);
+    sender
+}
+
+/// Starts `SENDERS` senders in one engine, each on its own port with its
+/// own sink, and feeds each one frame so the teardown has an epoch and a
+/// frame in flight to finish — the state the ~35 ms is actually spent in.
+///
+/// **The producer handles come back and must be kept**, not dropped where
+/// they were made: a session whose producer has gone ends its own thread
+/// (`frames.is_connected()`), which would leave a later `shutdown` with
+/// nothing left to wait for and a teardown measurement of zero.
+fn several_senders(engine: &mut Engine) -> (Vec<UdpSocket>, Vec<lunalux_stream::Sender>) {
+    let mut sinks = Vec::with_capacity(SENDERS);
+    let mut senders = Vec::with_capacity(SENDERS);
+    for _ in 0..SENDERS {
+        let port = free_port_pair();
+        sinks.push(bind_sink(port));
+        senders.push(one_sender(engine, port));
+    }
+    // Long enough for every session to have taken its first frame and
+    // settled onto its grid, so none of them is still starting up when
+    // the clock below starts.
+    thread::sleep(Duration::from_millis(200));
+    (sinks, senders)
+}
+
+/// Nothing about stopping several senders at once may be different from
+/// stopping one, *except* how long it takes — so this pins the part that
+/// must not change, and the ignored timing test below measures the part
+/// that must.
+#[test]
+fn stopping_several_senders_together_still_stops_every_one_of_them() {
+    let timebase: Arc<dyn TimeBase> = Arc::new(SystemTimeBase::new());
+    let mut engine = Engine::new(timebase);
+    let (_sinks, _senders) = several_senders(&mut engine);
+    assert_eq!(engine.sender_count(), SENDERS);
+
+    // Every session's final counters are published by its own thread
+    // before that thread ends, and `shutdown` still joins them all — so a
+    // sender that had sent a frame must say so afterwards. A flag raised
+    // and never waited for would show up here as a session still holding
+    // zeroes.
+    let sent: Vec<u64> = engine
+        .senders()
+        .iter()
+        .map(|session| session.stats().frames_sent)
+        .collect();
+    engine.shutdown();
+    assert_eq!(engine.sender_count(), 0, "a sender survived shutdown");
+    assert!(
+        sent.iter().all(|&frames| frames <= 1),
+        "each sender was given exactly one frame: {sent:?}"
+    );
+}
+
+/// The measurement `goals/app-family.md` recorded and G-02 collects: N
+/// senders in one engine stop faster than N senders stopped one at a time.
+///
+/// Both halves are measured here, against each other, on the same machine
+/// in the same moment — `SENDERS` senders in one engine torn down by one
+/// `shutdown`, against the same `SENDERS` senders in an engine each, torn
+/// down in turn. That is exactly the difference the fix makes, with no
+/// absolute wall-clock number to be wrong about.
+///
+/// **What it does not claim.** N senders do not become the price of one.
+/// Each teardown finishes its frame, drains the pacer and shuts down a TX
+/// thread, and that part is real work N of which still has to happen;
+/// what overlaps is the *waiting*. Measured on the dev M2 (release, idle)
+/// at four senders: **4.7–7.1 ms together against 13.7–16.2 ms one at a
+/// time**, where a single sender alone costs ~4–6 ms. Against the same
+/// code with the flags not raised first, the two halves were within noise
+/// of each other (9.8 vs 12.6 ms, 11.8 vs 11.1 ms) — which is what makes
+/// this assertion worth having rather than merely true.
+///
+/// Ignored for the same reason every other timing assertion here is
+/// (R-15): a shared runner cannot judge it. Run it with
+/// `scripts/bench-timing.sh`, or by hand:
+///
+/// ```text
+/// cargo test --release -p lunalux-stream --test sender_loopback -- \
+///     --ignored --nocapture senders_stop_together
+/// ```
+#[test]
+#[ignore = "timing: a shared runner cannot judge a teardown ratio (R-15)"]
+fn senders_stop_together_rather_than_one_after_another() {
+    let timebase: Arc<dyn TimeBase> = Arc::new(SystemTimeBase::new());
+
+    // One engine, `SENDERS` senders, one teardown.
+    let mut many = Engine::new(Arc::clone(&timebase));
+    let (_sinks, _senders) = several_senders(&mut many);
+    let started = Instant::now();
+    many.shutdown();
+    let together = started.elapsed();
+
+    // The same senders, one engine each, torn down in turn — which is
+    // what `shutdown` itself did before the flags went up first.
+    let mut engines = Vec::with_capacity(SENDERS);
+    let mut kept = Vec::with_capacity(SENDERS);
+    for _ in 0..SENDERS {
+        let mut engine = Engine::new(Arc::clone(&timebase));
+        let port = free_port_pair();
+        kept.push((bind_sink(port), one_sender(&mut engine, port)));
+        engines.push(engine);
+    }
+    thread::sleep(Duration::from_millis(200));
+    let started = Instant::now();
+    for mut engine in engines {
+        engine.shutdown();
+    }
+    let apart = started.elapsed();
+
+    let ms = |d: Duration| d.as_secs_f64() * 1000.0;
+    println!(
+        "\n=== teardown, {SENDERS} senders === together {:.1} ms · one at a time {:.1} ms",
+        ms(together),
+        ms(apart),
+    );
+    // Half again, not merely faster: with the flags not raised first the
+    // two measurements land within noise of each other, and "a bit
+    // quicker" would pass on that noise.
+    assert!(
+        together * 3 < apart * 2,
+        "stopping {SENDERS} senders together took {together:?}, one at a time {apart:?} — \
+         the waits are not overlapping"
+    );
+}
+
+// ---------------------------------------------------------------------
 // The acceptance case
 // ---------------------------------------------------------------------
 

@@ -1008,11 +1008,34 @@ impl Engine {
     /// added. Senders are stopped too — nothing is left running — but
     /// their counters have a different shape, so read them with
     /// [`stop_sender`](Self::stop_sender) beforehand if you want them.
+    ///
+    /// # Senders stop together, not one after another
+    ///
+    /// Every sender is told to stop **before any of them is waited for**.
+    /// Dropping a [`SenderSession`] raises its flag and then joins its
+    /// thread, so a plain `clear()` charged each session's ~35 ms teardown
+    /// (P-04, 2026-08-31) in turn: four senders cost ~140 ms to stop
+    /// instead of ~35. It cost nothing while Bench ran one process per
+    /// sender, and `goals/app-family.md` recorded it against the day one
+    /// process holds several — *"several senders at once, started and
+    /// stopped during a show"*, which is G-02. That day is here, so the
+    /// flags go up first and the waits overlap.
+    ///
+    /// What overlaps is the *waiting*, not the work: each teardown still
+    /// finishes its frame, drains its pacer and shuts down its TX thread,
+    /// so N senders cost more than one, just not N times one. Measured at
+    /// four senders on the dev M2 (release, idle): **13.7–16.2 ms one at a
+    /// time against 4.7–7.1 ms together** —
+    /// `senders_stop_together_rather_than_one_after_another` in
+    /// `tests/sender_loopback.rs`.
     pub fn shutdown(&mut self) -> Vec<(SessionId, SessionStatsSnapshot)> {
         // Senders first: a sender still emitting into a receiver this
         // engine is about to stop would be teardown noise on the receive
         // side, which frame-model.md's lifecycle rule asks us not to
         // manufacture.
+        for sender in &self.senders {
+            sender.signal_stop();
+        }
         self.senders.clear();
         let stopped: Vec<(SessionId, SessionStatsSnapshot)> = self
             .sessions

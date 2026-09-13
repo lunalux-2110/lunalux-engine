@@ -397,8 +397,30 @@ impl SenderSession {
         self.stats.snapshot()
     }
 
-    fn stop_and_join(&mut self) {
+    /// Tell this session to stop, without waiting for it.
+    ///
+    /// The half of teardown that costs nothing. Dropping a session — or
+    /// [`stop`](Self::stop) — raises this flag and then *waits*, and the
+    /// waiting is the expensive part: the frame in flight is finished,
+    /// [`Core::drain_transmit`] waits for the pacer to hand over
+    /// everything it was given, and the TX thread is shut down. Around
+    /// 35 ms, measured at P-04.
+    ///
+    /// Several senders torn down one at a time therefore cost the sum of
+    /// those waits. Raising every flag first — which is all this does —
+    /// lets them overlap, so N senders cost about what one costs. See
+    /// [`Engine::shutdown`](crate::Engine::shutdown), which is the caller
+    /// this exists for.
+    ///
+    /// Nothing else changes: a session told to stop this way still
+    /// finishes the frame it was sending and still publishes its final
+    /// counters, and the join still happens — later, on drop.
+    pub(crate) fn signal_stop(&self) {
         self.stop.store(true, Ordering::Release);
+    }
+
+    fn stop_and_join(&mut self) {
+        self.signal_stop();
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
         }
