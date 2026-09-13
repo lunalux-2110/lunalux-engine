@@ -1,0 +1,149 @@
+    Finished `release` profile [optimized] target(s) in 0.05s
+     Running tests/audio_loopback.rs (target/release/deps/audio_loopback-cdae8031cad8b2a6)
+
+running 1 test
+test a_sender_emits_both_essences_from_one_description ... 
+=== 64x4p60 + L24 tone, one sender ===
+  video frames 180  audio packets 2997
+  sender SenderStatsSnapshot {
+    frames_submitted: 184,
+    frames_sent: 182,
+    frames_dropped_queue_full: 0,
+    frames_dropped_no_session: 0,
+    frames_dropped_at_teardown: 2,
+    frames_sent_at_teardown: 0,
+    slots_skipped: 0,
+    packets_queued: 3393,
+    payload_bytes: 993928,
+    packets_dropped_queue_full: 0,
+    packets_dropped_no_buffer: 0,
+    packetize_errors: 0,
+    rtcp_reports: 8,
+    rtcp_dropped: 0,
+    tx: TxStatsSnapshot {
+        packets: 3401,
+        bytes: 1035188,
+        packets_late: 0,
+        late_ns_total: 0,
+        late_ns_max: 0,
+        drops_send_blocked: 0,
+        drops_send_error: 0,
+        drops_unknown_flow: 0,
+        drops_shutdown: 0,
+        queue_full: 0,
+        pool_exhausted: 0,
+    },
+}
+  video  SessionStatsSnapshot {
+    packets_placed: 364,
+    packets_ignored_flow: 0,
+    packets_wrong_payload_type: 0,
+    packets_duplicate: 0,
+    packets_too_late: 0,
+    packets_dropped_no_frame: 0,
+    packets_reordered: 0,
+    packets_lost: 0,
+    packets_lost_at_join: 0,
+    loss_events: 0,
+    last_loss: None,
+    parse_errors_rtp: 0,
+    parse_errors_srd: 0,
+    placement_errors: 0,
+    frames_completed: 182,
+    frames_damaged: 0,
+    frames_damaged_at_teardown: 0,
+    frames_damaged_at_join: 0,
+    frames_dropped_consumer: 0,
+    frames_dropped_no_buffer: 0,
+    frames_dropped_partial_start: 0,
+    sequence_resyncs: 0,
+    rx: RxStatsSnapshot {
+        packets: 364,
+        bytes: 125944,
+        drops_pool_exhausted: 0,
+        drops_queue_full: 0,
+        recv_errors: 0,
+        truncated: 0,
+        rx_time_fallbacks: 0,
+        packets_ignored_flow: 0,
+        drops_bad_checksum: 0,
+        drops_bpf_kernel: 0,
+    },
+    rate: RateEstimate {
+        state: Settling,
+        source_period_ns: Some(
+            16666668,
+        ),
+        media_ppb: Some(
+            0,
+        ),
+        drift_ppb: Some(
+            -63,
+        ),
+        baseline_frames: 181,
+        resets: 0,
+    },
+    latency: LatencySnapshot {
+        samples: 182,
+        p50_ns: Some(
+            13215000,
+        ),
+        p99_ns: Some(
+            13215000,
+        ),
+        max_ns: Some(
+            13215000,
+        ),
+        mean_ns: Some(
+            12779503,
+        ),
+    },
+}
+  audio  AudioSessionStatsSnapshot {
+    packets_delivered: 3029,
+    packets_ignored_flow: 0,
+    packets_wrong_payload_type: 0,
+    packets_duplicate: 0,
+    packets_reordered: 0,
+    packets_recovered: 0,
+    packets_lost: 0,
+    packets_lost_at_join: 0,
+    loss_events: 0,
+    parse_errors_rtp: 0,
+    payload_errors: 0,
+    packets_dropped_no_buffer: 0,
+    packets_dropped_consumer: 0,
+    sequence_resyncs: 0,
+    sample_frames_delivered: 145392,
+    rx: RxStatsSnapshot {
+        packets: 3029,
+        bytes: 908700,
+        drops_pool_exhausted: 0,
+        drops_queue_full: 0,
+        recv_errors: 0,
+        truncated: 0,
+        rx_time_fallbacks: 0,
+        packets_ignored_flow: 0,
+        drops_bad_checksum: 0,
+        drops_bpf_kernel: 0,
+    },
+    latency: LatencySnapshot {
+        samples: 3029,
+        p50_ns: Some(
+            167000,
+        ),
+        p99_ns: Some(
+            335000,
+        ),
+        max_ns: Some(
+            23897041,
+        ),
+        mean_ns: Some(
+            263832,
+        ),
+    },
+}
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 3 filtered out; finished in 3.04s
+
