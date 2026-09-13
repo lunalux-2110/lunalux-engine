@@ -36,9 +36,9 @@ use std::sync::Arc;
 use lunalux_net::{FlowId, InterfaceSelector};
 use lunalux_sdp::model::Rational;
 use lunalux_stream::{
-    Engine, Receiver, ReceiverConfig, SessionStatsSnapshot, DEFAULT_FRAME_POOL_FRAMES,
-    DEFAULT_FRAME_QUEUE_CAPACITY, DEFAULT_PACKET_BUFFER_BYTES, DEFAULT_PACKET_POOL_BUFFERS,
-    DEFAULT_PACKET_QUEUE_CAPACITY,
+    AudioReceiverConfig, AvSync, Engine, Receiver, ReceiverConfig, RtcpReceiverConfig,
+    SessionStatsSnapshot, DEFAULT_FRAME_POOL_FRAMES, DEFAULT_FRAME_QUEUE_CAPACITY,
+    DEFAULT_PACKET_BUFFER_BYTES, DEFAULT_PACKET_POOL_BUFFERS, DEFAULT_PACKET_QUEUE_CAPACITY,
 };
 use lunalux_timebase::{SystemTimeBase, TimeBase};
 use st2110_core::format::{Colorimetry, VideoFormat};
@@ -46,6 +46,7 @@ use st2110_core::format::{Colorimetry, VideoFormat};
 use lunalux_pcap as pcap;
 use lunalux_pcap::{Pacing, PcapReplaySource};
 
+use crate::audio::AudioMonitor;
 use crate::synthetic::{self, SyntheticSender};
 
 /// An SDP the viewer was given, and what to call it in a message.
@@ -245,6 +246,15 @@ impl RunningSource {
 pub struct RunningSources {
     engine: Engine,
     streams: Vec<RunningSource>,
+    /// The one stream whose audio is going to the speakers, if any.
+    ///
+    /// **One, not all.** A machine has one pair of speakers, and a
+    /// multiviewer showing four streams cannot play four soundtracks at
+    /// once without a mixer this tool has no business growing. The first
+    /// stream whose description declares an `m=audio` section is the one
+    /// that is heard, and the overlay names it so the choice is visible
+    /// rather than mysterious.
+    audio: Option<Arc<AudioMonitor>>,
     /// Kept alive: dropping these stops the generator threads. Empty
     /// unless [`SourceSpec::Synthetic`] was asked for.
     _generators: Vec<SyntheticSender>,
@@ -253,6 +263,12 @@ pub struct RunningSources {
 impl RunningSources {
     pub fn streams(&self) -> &[RunningSource] {
         &self.streams
+    }
+
+    /// The audio side, if any stream had one. See [`RunningSources::audio`]
+    /// on why there is at most one.
+    pub fn audio(&self) -> Option<&Arc<AudioMonitor>> {
+        self.audio.as_ref()
     }
 
     pub fn len(&self) -> usize {
@@ -329,6 +345,10 @@ pub fn start(specs: &[SourceSpec]) -> Result<RunningSources, String> {
     let mut labels = Vec::with_capacity(specs.len());
     let mut descriptions = Vec::with_capacity(specs.len());
 
+    // At most one stream's audio reaches the speakers — see
+    // `RunningSources::audio` — so this holds the first that offers any.
+    let mut audio_side: Option<(usize, AudioSide)> = None;
+
     for spec in specs {
         let (one, label, description) = match spec {
             SourceSpec::Pcap {
@@ -356,15 +376,28 @@ pub fn start(specs: &[SourceSpec]) -> Result<RunningSources, String> {
                 height,
                 payload_type,
                 iface,
-            } => prepare_live(
-                sdp.as_ref(),
-                *addr,
-                *port,
-                *width,
-                *height,
-                *payload_type,
-                iface.as_deref(),
-            )?,
+            } => {
+                let (one, label, description, audio) = prepare_live(
+                    sdp.as_ref(),
+                    *addr,
+                    *port,
+                    *width,
+                    *height,
+                    *payload_type,
+                    iface.as_deref(),
+                )?;
+                if let Some(audio) = audio {
+                    if audio_side.is_none() {
+                        audio_side = Some((prepared.len(), audio));
+                    } else {
+                        lunalux_log::say!(
+                            "viewer-dev: {label} also carries audio; only the first stream's \
+                             audio is played"
+                        );
+                    }
+                }
+                (one, label, description)
+            }
             SourceSpec::Synthetic {
                 width,
                 height,
@@ -453,14 +486,58 @@ pub fn start(specs: &[SourceSpec]) -> Result<RunningSources, String> {
         });
     }
 
+    let streams: Vec<RunningSource> = streams
+        .into_iter()
+        .map(|stream| stream.expect("every spec was either socket-backed or a replay"))
+        .collect();
+
+    // Started last, after every picture is running: a sound device that
+    // will not open must not be the reason a viewer shows nothing.
+    let audio = audio_side.and_then(|(index, side)| {
+        start_audio(&mut engine, index, streams[index].label().to_string(), side)
+    });
+
     Ok(RunningSources {
         engine,
-        streams: streams
-            .into_iter()
-            .map(|stream| stream.expect("every spec was either socket-backed or a replay"))
-            .collect(),
+        streams,
+        audio,
         _generators: generators,
     })
+}
+
+/// Open the audio session (and the RTCP reader, if the description named
+/// control ports) and hand them to an [`AudioMonitor`].
+///
+/// Every failure here is reported and swallowed. The viewer's job is the
+/// picture; audio that cannot be received is a line in the log and a
+/// missing readout, never a refusal to start.
+fn start_audio(
+    engine: &mut Engine,
+    index: usize,
+    label: String,
+    side: AudioSide,
+) -> Option<Arc<AudioMonitor>> {
+    let audio = match engine.add_audio_receiver(side.config) {
+        Ok(audio) => audio,
+        Err(e) => {
+            lunalux_log::say!("viewer-dev: {label}: the audio essence would not start: {e}");
+            return None;
+        }
+    };
+    let rtcp = side.rtcp.and_then(|config| {
+        match engine.add_rtcp_receiver(config) {
+            Ok(rtcp) => Some(rtcp),
+            Err(e) => {
+                // Without Sender Reports the skew measurement falls back to
+                // the declared `mediaclk`, or says why it cannot — which is
+                // `AvSync`'s business, not a reason to stop.
+                lunalux_log::say!("viewer-dev: {label}: the RTCP ports would not open: {e}");
+                None
+            }
+        }
+    });
+    lunalux_log::say!("viewer-dev: {label}: playing {}", audio.format());
+    Some(AudioMonitor::start(index, label, audio, rtcp, side.sync))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -564,6 +641,54 @@ fn prepare_pcap(
     ))
 }
 
+/// The second essence of one live stream, when its description declares
+/// one: what to receive, where its control ports are, and the measurement
+/// that pairs it with the picture.
+struct AudioSide {
+    config: AudioReceiverConfig,
+    rtcp: Option<RtcpReceiverConfig>,
+    sync: AvSync,
+}
+
+/// Read the audio essence out of a description, or find there is none.
+///
+/// A description with one `m=` section, or one this engine cannot receive
+/// the audio of, is not an error here: the picture is what the viewer is
+/// for, and a refusal to show it because the *sound* was undescribable
+/// would be the wrong trade. What goes wrong is said and then set aside.
+fn audio_side_of(
+    sdp: &lunalux_sdp::model::StreamDescription,
+    iface: Option<&str>,
+) -> Option<AudioSide> {
+    let has_audio = sdp
+        .media
+        .iter()
+        .any(|m| m.media_type == lunalux_sdp::model::MediaType::Audio && m.port != 0);
+    if !has_audio {
+        return None;
+    }
+    let mut config = match AudioReceiverConfig::from_stream_description(sdp) {
+        Ok(config) => config,
+        Err(e) => {
+            lunalux_log::say!("viewer-dev: the audio essence is not receivable: {e}");
+            return None;
+        }
+    };
+    let mut rtcp = match RtcpReceiverConfig::from_stream_description(sdp) {
+        Ok(rtcp) => rtcp,
+        Err(e) => {
+            lunalux_log::say!("viewer-dev: the RTCP ports are not readable: {e}");
+            None
+        }
+    };
+    if let Some(name) = iface {
+        config = config.with_interface(InterfaceSelector::Name(name.to_string()));
+        rtcp = rtcp.map(|c| c.with_interface(InterfaceSelector::Name(name.to_string())));
+    }
+    let sync = AvSync::from_stream_description(sdp)?;
+    Some(AudioSide { config, rtcp, sync })
+}
+
 fn prepare_live(
     sdp: Option<&SdpInput>,
     addr: Option<Ipv4Addr>,
@@ -572,9 +697,15 @@ fn prepare_live(
     height: Option<u32>,
     payload_type: Option<u8>,
     iface: Option<&str>,
-) -> Result<(Prepared, String, String), String> {
+) -> Result<(Prepared, String, String, Option<AudioSide>), String> {
+    let mut audio = None;
     let mut config = match sdp {
-        Some(sdp) => config_from_sdp(sdp)?,
+        Some(sdp) => {
+            let parsed =
+                lunalux_sdp::parse(&sdp.text).map_err(|e| format!("parsing {}: {e}", sdp.what))?;
+            audio = audio_side_of(&parsed.description, iface);
+            config_from_sdp(sdp)?
+        }
         None => {
             // These read as `viewer-dev: <message>` once `main` prefixes
             // them, so they carry no prefix of their own.
@@ -606,7 +737,7 @@ fn prepare_live(
         "{label} — live {} {}x{}",
         config.bind, config.width, config.height
     );
-    Ok((Prepared::Socket { config }, label, description))
+    Ok((Prepared::Socket { config }, label, description, audio))
 }
 
 fn prepare_synthetic(

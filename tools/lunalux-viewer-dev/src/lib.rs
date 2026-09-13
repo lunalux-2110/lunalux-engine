@@ -27,6 +27,9 @@
 //! meant to depend on it.
 
 pub mod app;
+/// M5-01b: the second essence — ST 2110-30 out of the speakers, and the
+/// measured A/V skew beside the picture.
+pub mod audio;
 pub mod autopick;
 pub mod gpu;
 pub mod parent_watch;

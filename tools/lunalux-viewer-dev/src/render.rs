@@ -581,7 +581,7 @@ impl WindowState {
         for (index, (stream, view)) in sources.streams().iter().zip(views.iter_mut()).enumerate() {
             view.stats.record_redraw(now);
             view.pacer.update(&sessions[index].rate);
-            self.advance_picture(index, stream, view, now);
+            self.advance_picture(index, stream, view, now, sources.audio());
         }
 
         // The snapshot renders the same scene into a texture of its own
@@ -774,12 +774,23 @@ impl WindowState {
         stream: &RunningSource,
         view: &mut StreamView,
         now: Instant,
+        audio: Option<&Arc<crate::audio::AudioMonitor>>,
     ) {
         let media_now = stream.timebase().now();
         let Tick::Show(frame) = view.pacer.tick(stream.receiver().frames(), media_now) else {
             return;
         };
         view.stats.record_frame(&frame, now);
+        // The A/V skew's video half, taken here because this is where a
+        // frame is decided on: the measurement pairs the *latest* media of
+        // each essence, and a frame the pacer dropped is a frame that was
+        // superseded. Nothing else on this thread touches the measurement,
+        // and the audio pump owns the other half.
+        if let Some(audio) = audio {
+            if audio.stream_index() == index {
+                audio.note_video(&frame);
+            }
+        }
 
         // Split borrows: the tile is written while the device is read.
         let Self {

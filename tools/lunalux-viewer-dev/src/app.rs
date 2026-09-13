@@ -901,6 +901,42 @@ fn draw_overlay(
                 }
                 stream_block(ui, stream, shown, now, detail);
             }
+            // The second essence, under the stream it belongs to rather
+            // than beside it: the skew is a fact about a *pair*, and a
+            // viewer showing four streams plays one of them (M5-01b).
+            if let Some(audio) = sources.audio() {
+                ui.separator();
+                let snapshot = audio.snapshot();
+                if sources.len() > 1 {
+                    ui.label(
+                        egui::RichText::new(format!("audio: {}", audio.label()))
+                            .small()
+                            .weak(),
+                    );
+                }
+                let verdict = snapshot.sync.within_tolerance();
+                for (i, line) in snapshot.overlay_lines().into_iter().enumerate() {
+                    let text = egui::RichText::new(line);
+                    // Only the skew line is coloured, and only once there
+                    // is a verdict: an uncoloured line means "no
+                    // measurement yet", which is not the same as "fine".
+                    ui.label(match (i, verdict) {
+                        (0, Some(false)) => text.color(egui::Color32::from_rgb(0xE0, 0x6C, 0x4A)),
+                        (0, Some(true)) => text.color(egui::Color32::from_rgb(0x7A, 0xC0, 0x84)),
+                        _ => text.weak(),
+                    });
+                }
+                if snapshot.session.has_unexplained_drops() {
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "audio: {} packets lost, {} payload errors",
+                            snapshot.session.packets_lost_net(),
+                            snapshot.session.payload_errors
+                        ))
+                        .color(egui::Color32::from_rgb(0xE0, 0x6C, 0x4A)),
+                    );
+                }
+            }
             ui.separator();
             ui.label(
                 egui::RichText::new("h hides this  ·  q or esc quits")
