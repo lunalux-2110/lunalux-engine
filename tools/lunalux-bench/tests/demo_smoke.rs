@@ -217,12 +217,60 @@ struct FakeLauncher {
     sends_packets: bool,
     dies_after: Option<Duration>,
     spawned: Arc<AtomicUsize>,
+    /// Every command line this launcher was given, in order — how a test
+    /// asks *where* a generator was pointed, which is the question two
+    /// senders on two groups makes worth asking (G-02).
+    args: Arc<Mutex<Vec<Vec<String>>>>,
+    /// How many of the processes it started are still running. `spawned`
+    /// counts starts; this counts *survivors*, which is the only way to
+    /// ask whether a restart left the previous generator alive.
+    processes_alive: Arc<AtomicUsize>,
+}
+
+impl FakeLauncher {
+    fn new(sends_packets: bool) -> Self {
+        Self {
+            fails_to_build: None,
+            sends_packets,
+            dies_after: None,
+            spawned: Arc::new(AtomicUsize::new(0)),
+            args: Arc::new(Mutex::new(Vec::new())),
+            processes_alive: Arc::new(AtomicUsize::new(0)),
+        }
+    }
+
+    fn failing(message: &str) -> Self {
+        Self {
+            fails_to_build: Some(message.to_string()),
+            ..Self::new(false)
+        }
+    }
+
+    fn dying_after(delay: Duration) -> Self {
+        Self {
+            dies_after: Some(delay),
+            ..Self::new(true)
+        }
+    }
+
+    /// Where each generator was told to send, in spawn order.
+    fn destinations(&self) -> Vec<String> {
+        self.args
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|args| arg_value(args, "--dest").map(str::to_string))
+            .collect()
+    }
 }
 
 struct FakeProcess {
     sending: Arc<AtomicBool>,
     exited: Arc<AtomicBool>,
     exit_code: Arc<Mutex<Option<i32>>>,
+    /// The launcher's survivor count, decremented exactly once however
+    /// this process ends.
+    alive: Arc<AtomicUsize>,
 }
 
 impl LaunchedProcess for FakeProcess {
@@ -237,7 +285,9 @@ impl LaunchedProcess for FakeProcess {
     }
     fn kill(&mut self) {
         self.sending.store(false, Ordering::Relaxed);
-        self.exited.store(true, Ordering::Relaxed);
+        if !self.exited.swap(true, Ordering::Relaxed) {
+            self.alive.fetch_sub(1, Ordering::Relaxed);
+        }
     }
 }
 
@@ -258,6 +308,7 @@ impl ProcessLauncher for FakeLauncher {
             return Err(message.clone());
         }
         self.spawned.fetch_add(1, Ordering::Relaxed);
+        self.args.lock().unwrap().push(args.to_vec());
 
         let sdp_out = arg_value(args, "--sdp-out").expect("no --sdp-out in the args");
         let dest = arg_value(args, "--dest").expect("no --dest in the args");
@@ -267,6 +318,7 @@ impl ProcessLauncher for FakeLauncher {
         let sending = Arc::new(AtomicBool::new(true));
         let exited = Arc::new(AtomicBool::new(false));
         let exit_code = Arc::new(Mutex::new(None));
+        self.processes_alive.fetch_add(1, Ordering::Relaxed);
 
         if self.sends_packets {
             let sending = Arc::clone(&sending);
@@ -312,11 +364,14 @@ impl ProcessLauncher for FakeLauncher {
             let sending = Arc::clone(&sending);
             let exited = Arc::clone(&exited);
             let exit_code = Arc::clone(&exit_code);
+            let alive = Arc::clone(&self.processes_alive);
             std::thread::spawn(move || {
                 std::thread::sleep(delay);
                 sending.store(false, Ordering::Relaxed);
                 *exit_code.lock().unwrap() = Some(1);
-                exited.store(true, Ordering::Relaxed);
+                if !exited.swap(true, Ordering::Relaxed) {
+                    alive.fetch_sub(1, Ordering::Relaxed);
+                }
             });
         }
 
@@ -324,6 +379,7 @@ impl ProcessLauncher for FakeLauncher {
             sending,
             exited,
             exit_code,
+            alive: Arc::clone(&self.processes_alive),
         }))
     }
 }
@@ -373,6 +429,14 @@ fn request(base: &str, path: &str, body: Option<&str>) -> Option<String> {
 
 fn get(base: &str, path: &str) -> Option<Value> {
     serde_json::from_str(&request(base, path, None)?).ok()
+}
+
+/// One sender row's state, out of `/api/demo`'s list of them (G-02).
+/// `Value::Null` for a row nothing has ever been started in, which is how
+/// the page reads it too.
+fn sender_state(page: &str, row: usize) -> Option<Value> {
+    let demo = get(page, "/api/demo")?;
+    Some(demo["senders"][row]["state"].clone())
 }
 
 fn post(base: &str, path: &str, body: &str) -> Option<Value> {
@@ -445,15 +509,24 @@ fn start_demo_body() -> &'static str {
         "moving":false,"group_index":0,"channel":"SDI 1","watch":false}"#
 }
 
+/// A Start for one named sender row, with that row's own pattern and its
+/// own group — the page's shape since G-02.
+fn start_row_body(row: usize, pattern: &str, group: usize) -> String {
+    format!(
+        r#"{{"sender":{row},"pattern":"{pattern}","level":100,"pitch":0,"scroll":null,
+            "width":320,"height":64,"rate":60,"moving":false,"group_index":{group},
+            "channel":"","watch":false}}"#
+    )
+}
+
+fn stop_row_body(row: usize) -> String {
+    format!(r#"{{"sender":{row}}}"#)
+}
+
 #[test]
 fn a_demo_sends_continuously_gets_patched_and_shows_its_own_counters_then_stops_cleanly() {
     let device = ReceiverDevice::start();
-    let launcher = Arc::new(FakeLauncher {
-        fails_to_build: None,
-        sends_packets: true,
-        dies_after: None,
-        spawned: Arc::new(AtomicUsize::new(0)),
-    });
+    let launcher = Arc::new(FakeLauncher::new(true));
     let app = start_app(&device, Arc::clone(&launcher));
     let page = serve_for_test(&app);
 
@@ -463,8 +536,7 @@ fn a_demo_sends_continuously_gets_patched_and_shows_its_own_counters_then_stops_
     let live = expect_phase(
         &page,
         wait_until(Duration::from_secs(20), || {
-            let demo = get(&page, "/api/demo")?;
-            let state = demo["state"].clone();
+            let state = sender_state(&page, 0)?;
             (state["phase"] == "live").then_some(state)
         }),
         "the demo never went live",
@@ -487,8 +559,7 @@ fn a_demo_sends_continuously_gets_patched_and_shows_its_own_counters_then_stops_
     // The sender's own counters — SenderStatsSnapshot's numbers, read back
     // from lunalux-pattern's --json stdout — must reach the page.
     let with_stats = wait_until(Duration::from_secs(8), || {
-        let demo = get(&page, "/api/demo")?;
-        let stats = demo["state"]["stats"].clone();
+        let stats = sender_state(&page, 0)?["stats"].clone();
         stats["frames_sent"]
             .as_u64()
             .filter(|&f| f > 0)
@@ -507,8 +578,7 @@ fn a_demo_sends_continuously_gets_patched_and_shows_its_own_counters_then_stops_
     let stopped_ok = post(&page, "/api/demo/stop", "{}").unwrap();
     assert_eq!(stopped_ok["ok"], Value::Bool(true));
     wait_until(Duration::from_secs(8), || {
-        let demo = get(&page, "/api/demo")?;
-        (demo["state"]["phase"] == "stopped").then_some(())
+        (sender_state(&page, 0)?["phase"] == "stopped").then_some(())
     })
     .expect("the demo never reported stopped");
     assert!(
@@ -520,15 +590,152 @@ fn a_demo_sends_continuously_gets_patched_and_shows_its_own_counters_then_stops_
     let _ = std::fs::remove_dir_all(app.results().root());
 }
 
+/// G-02, from the page: two patterns, two groups, two processes, and each
+/// row's Stop touching only its own.
+///
+/// Only row 0's group (`127.0.0.1`) can be listened to on this machine —
+/// 127.0.0.2 is not an assignable address on macOS, so nothing can bind or
+/// receive there — which is why row 1 is checked by the command line its
+/// generator was actually given. That is the fact that matters anyway: a
+/// second `lunalux-pattern` process, aimed somewhere else.
 #[test]
-fn starting_a_second_demo_while_one_is_live_is_refused() {
+fn two_rows_send_two_patterns_to_two_groups_and_stop_independently() {
     let device = ReceiverDevice::start();
-    let launcher = Arc::new(FakeLauncher {
-        fails_to_build: None,
-        sends_packets: true,
-        dies_after: None,
-        spawned: Arc::new(AtomicUsize::new(0)),
-    });
+    let launcher = Arc::new(FakeLauncher::new(true));
+    let app = start_app(&device, Arc::clone(&launcher));
+    let page = serve_for_test(&app);
+
+    post(&page, "/api/demo/start", &start_row_body(0, "bars", 0)).unwrap();
+    post(&page, "/api/demo/start", &start_row_body(1, "grid", 1)).unwrap();
+
+    for row in 0..2 {
+        expect_phase(
+            &page,
+            wait_until(Duration::from_secs(20), || {
+                (sender_state(&page, row)?["phase"] == "live").then_some(())
+            }),
+            &format!("sender {} never went live", row + 1),
+        );
+    }
+
+    // Two generators, on two groups, generating two different pictures.
+    assert_eq!(
+        launcher.spawned.load(Ordering::Relaxed),
+        2,
+        "two rows must be two processes"
+    );
+    let destinations = launcher.destinations();
+    assert_eq!(destinations.len(), 2);
+    assert_ne!(
+        destinations[0], destinations[1],
+        "both rows were pointed at the same group: {destinations:?}"
+    );
+    let patterns: Vec<String> = launcher
+        .args
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|args| args[0].clone())
+        .collect();
+    assert_eq!(patterns, ["bars", "grid"]);
+
+    // Each row's evidence goes in its own folder, or one sender's SDP
+    // would describe the other's stream.
+    let demo = get(&page, "/api/demo").unwrap();
+    let sdps: Vec<&str> = (0..2)
+        .map(|row| {
+            demo["senders"][row]["state"]["sdp"]
+                .as_str()
+                .expect("each row publishes its own transport file")
+        })
+        .collect();
+    assert_ne!(sdps[0], sdps[1], "both rows published the same SDP");
+
+    // Stop one; the other is undisturbed, and its counters go on moving.
+    let before = sender_state(&page, 1).unwrap()["stats"]["frames_sent"]
+        .as_u64()
+        .expect("sender 2 is reporting frames");
+    post(&page, "/api/demo/stop", &stop_row_body(0)).unwrap();
+    wait_until(Duration::from_secs(8), || {
+        (sender_state(&page, 0)?["phase"] == "stopped").then_some(())
+    })
+    .expect("sender 1 never reported stopped");
+
+    let still_live = expect_phase(
+        &page,
+        wait_until(Duration::from_secs(8), || {
+            let state = sender_state(&page, 1)?;
+            let moved = state["stats"]["frames_sent"].as_u64()? > before;
+            (moved && state["phase"] == "live").then_some(state)
+        }),
+        "stopping sender 1 disturbed sender 2",
+    );
+    assert_eq!(still_live["phase"], "live");
+    assert_eq!(
+        launcher.spawned.load(Ordering::Relaxed),
+        2,
+        "stopping one row must not restart anything"
+    );
+
+    post(&page, "/api/demo/stop", &stop_row_body(1)).unwrap();
+    device.stop();
+    let _ = std::fs::remove_dir_all(app.results().root());
+}
+
+/// A row restarted with different settings must not leave its previous
+/// generator alive: two `lunalux-pattern`s on one group interleave their
+/// packets into one stream, which is the sending side of R-35's orphan.
+#[test]
+fn restarting_a_row_reaps_the_generator_it_had() {
+    let device = ReceiverDevice::start();
+    let launcher = Arc::new(FakeLauncher::new(true));
+    let app = start_app(&device, Arc::clone(&launcher));
+    let page = serve_for_test(&app);
+
+    post(&page, "/api/demo/start", &start_row_body(0, "bars", 0)).unwrap();
+    expect_phase(
+        &page,
+        wait_until(Duration::from_secs(20), || {
+            (sender_state(&page, 0)?["phase"] == "live").then_some(())
+        }),
+        "sender 1 never went live",
+    );
+    let first = Arc::clone(&launcher.processes_alive);
+    assert_eq!(first.load(Ordering::Relaxed), 1);
+
+    post(&page, "/api/demo/stop", &stop_row_body(0)).unwrap();
+    // The whole point: by the time Stop has answered, the generator is
+    // gone — not scheduled to go. Asserted with no waiting at all.
+    assert_eq!(
+        launcher.processes_alive.load(Ordering::Relaxed),
+        0,
+        "Stop answered while the generator was still running"
+    );
+
+    post(&page, "/api/demo/start", &start_row_body(0, "grid", 0)).unwrap();
+    expect_phase(
+        &page,
+        wait_until(Duration::from_secs(20), || {
+            (sender_state(&page, 0)?["phase"] == "live").then_some(())
+        }),
+        "the restarted sender 1 never went live",
+    );
+    assert_eq!(
+        launcher.processes_alive.load(Ordering::Relaxed),
+        1,
+        "a restart left more than one generator on this machine"
+    );
+    assert_eq!(launcher.spawned.load(Ordering::Relaxed), 2);
+
+    post(&page, "/api/demo/stop", &stop_row_body(0)).unwrap();
+    device.stop();
+    let _ = std::fs::remove_dir_all(app.results().root());
+}
+
+#[test]
+fn starting_a_second_demo_in_the_same_row_while_it_is_live_is_refused() {
+    let device = ReceiverDevice::start();
+    let launcher = Arc::new(FakeLauncher::new(true));
     let app = start_app(&device, launcher);
     let page = serve_for_test(&app);
 
@@ -536,8 +743,7 @@ fn starting_a_second_demo_while_one_is_live_is_refused() {
     expect_phase(
         &page,
         wait_until(Duration::from_secs(20), || {
-            let demo = get(&page, "/api/demo")?;
-            (demo["state"]["phase"] == "live").then_some(())
+            (sender_state(&page, 0)?["phase"] == "live").then_some(())
         }),
         "the first demo never went live",
     );
@@ -550,6 +756,21 @@ fn starting_a_second_demo_while_one_is_live_is_refused() {
             .contains("already"),
         "{again}"
     );
+    // A row this machine does not have is refused by name, rather than
+    // silently becoming row 0.
+    let nowhere = post(
+        &page,
+        "/api/demo/start",
+        &start_row_body(lunalux_bench::pattern_sender::COUNT, "bars", 0),
+    )
+    .unwrap();
+    assert!(
+        nowhere["error"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("no sender"),
+        "{nowhere}"
+    );
 
     post(&page, "/api/demo/stop", "{}").unwrap();
     device.stop();
@@ -559,23 +780,16 @@ fn starting_a_second_demo_while_one_is_live_is_refused() {
 #[test]
 fn a_missing_pattern_binary_is_reported_in_one_sentence_and_nothing_is_patched() {
     let device = ReceiverDevice::start();
-    let launcher = Arc::new(FakeLauncher {
-        fails_to_build: Some(
-            "could not start the pattern sender (target/release/lunalux-pattern): No such file \
-             or directory (os error 2)"
-                .to_string(),
-        ),
-        sends_packets: false,
-        dies_after: None,
-        spawned: Arc::new(AtomicUsize::new(0)),
-    });
+    let launcher = Arc::new(FakeLauncher::failing(
+        "could not start the pattern sender (target/release/lunalux-pattern): No such file \
+         or directory (os error 2)",
+    ));
     let app = start_app(&device, launcher);
     let page = serve_for_test(&app);
 
     post(&page, "/api/demo/start", start_demo_body()).unwrap();
     let failed = wait_until(Duration::from_secs(8), || {
-        let demo = get(&page, "/api/demo")?;
-        let state = demo["state"].clone();
+        let state = sender_state(&page, 0)?;
         (state["phase"] == "failed").then_some(state)
     })
     .expect("the demo never reported failed");
@@ -609,13 +823,8 @@ fn a_sender_nothing_arrives_from_still_publishes_its_sdp_and_keeps_sending() {
     // verdict: the SDP is published, the sender keeps sending, and the
     // operator is told plainly that this machine could not see it.
     let device = ReceiverDevice::start();
-    let launcher = Arc::new(FakeLauncher {
-        fails_to_build: None,
-        // Writes the SDP but never puts a packet on the wire.
-        sends_packets: false,
-        dies_after: None,
-        spawned: Arc::new(AtomicUsize::new(0)),
-    });
+    // Writes the SDP but never puts a packet on the wire.
+    let launcher = Arc::new(FakeLauncher::new(false));
     let app = start_app(&device, launcher);
     let page = serve_for_test(&app);
 
@@ -625,8 +834,7 @@ fn a_sender_nothing_arrives_from_still_publishes_its_sdp_and_keeps_sending() {
     // this passes while that check is still running, which is the whole
     // ordering fix.
     let early = wait_until(Duration::from_secs(20), || {
-        let demo = get(&page, "/api/demo")?;
-        let state = demo["state"].clone();
+        let state = sender_state(&page, 0)?;
         state["sdp"]
             .as_str()
             .is_some_and(|s| s.contains("v=0"))
@@ -641,8 +849,7 @@ fn a_sender_nothing_arrives_from_still_publishes_its_sdp_and_keeps_sending() {
     // Then the arrival check gives up (TEST_ARRIVAL_BUDGET, ~5 s) and says
     // so — without failing the run or taking the SDP away again.
     let state = wait_until(Duration::from_secs(25), || {
-        let demo = get(&page, "/api/demo")?;
-        let state = demo["state"].clone();
+        let state = sender_state(&page, 0)?;
         let log = state["log"]
             .as_array()?
             .iter()
@@ -677,12 +884,7 @@ fn an_unreachable_box_does_not_take_the_sender_down_with_it() {
     // other machine. Patching is what Demo offers, not what the sender
     // depends on: it must keep sending, say the patch did not happen, and
     // leave the SDP up.
-    let launcher = Arc::new(FakeLauncher {
-        fails_to_build: None,
-        sends_packets: true,
-        dies_after: None,
-        spawned: Arc::new(AtomicUsize::new(0)),
-    });
+    let launcher = Arc::new(FakeLauncher::new(true));
     // A port with nothing behind it: find_video_receiver will fail fast.
     let results = temp_dir("results-deadbox");
     let app = lunalux_bench::app::App::new_with_launcher_and_demo_arrival_budget(
@@ -696,8 +898,7 @@ fn an_unreachable_box_does_not_take_the_sender_down_with_it() {
     post(&page, "/api/demo/start", start_demo_body()).unwrap();
 
     let state = wait_until(Duration::from_secs(20), || {
-        let demo = get(&page, "/api/demo")?;
-        let state = demo["state"].clone();
+        let state = sender_state(&page, 0)?;
         (state["phase"] == "live").then_some(state)
     })
     .expect("the demo never reached live despite the box being unreachable");
@@ -731,14 +932,9 @@ fn an_unreachable_box_does_not_take_the_sender_down_with_it() {
 #[test]
 fn a_sender_that_dies_on_its_own_is_disconnected_rather_than_left_locked_to_a_dead_group() {
     let device = ReceiverDevice::start();
-    let launcher = Arc::new(FakeLauncher {
-        fails_to_build: None,
-        sends_packets: true,
-        // Comfortably after arrival + the patch's own settle time, so the
-        // demo is genuinely Live before this fires.
-        dies_after: Some(Duration::from_secs(3)),
-        spawned: Arc::new(AtomicUsize::new(0)),
-    });
+    // Dies comfortably after arrival + the patch's own settle time, so
+    // the demo is genuinely Live before this fires.
+    let launcher = Arc::new(FakeLauncher::dying_after(Duration::from_secs(3)));
     let app = start_app(&device, launcher);
     let page = serve_for_test(&app);
 
@@ -746,16 +942,14 @@ fn a_sender_that_dies_on_its_own_is_disconnected_rather_than_left_locked_to_a_de
     expect_phase(
         &page,
         wait_until(Duration::from_secs(20), || {
-            let demo = get(&page, "/api/demo")?;
-            (demo["state"]["phase"] == "live").then_some(())
+            (sender_state(&page, 0)?["phase"] == "live").then_some(())
         }),
         "the demo never went live",
     );
     assert!(device.state.lock().unwrap().enabled);
 
     let failed = wait_until(Duration::from_secs(15), || {
-        let demo = get(&page, "/api/demo")?;
-        let state = demo["state"].clone();
+        let state = sender_state(&page, 0)?;
         (state["phase"] == "failed").then_some(state)
     })
     .expect("the demo never noticed the sender died");
@@ -790,12 +984,7 @@ fn a_sender_that_dies_on_its_own_is_disconnected_rather_than_left_locked_to_a_de
 #[test]
 fn a_controller_enabling_our_pattern_sender_starts_and_stops_real_packets() {
     let device = ReceiverDevice::start();
-    let launcher = Arc::new(FakeLauncher {
-        fails_to_build: None,
-        sends_packets: true,
-        dies_after: None,
-        spawned: Arc::new(AtomicUsize::new(0)),
-    });
+    let launcher = Arc::new(FakeLauncher::new(true));
     let app = start_app(&device, Arc::clone(&launcher));
     let node_port = serve_node_for_test(&app.node(), || {
         let receiving = Arc::clone(&app);
@@ -806,32 +995,57 @@ fn a_controller_enabling_our_pattern_sender_starts_and_stops_real_packets() {
         .with_senders(Arc::new(move |change| sending.apply_sender_change(change)))
     });
 
-    // Found the way a controller finds it: the sender is listed under the
-    // connection API *before* anything is sending, which is what makes
-    // routing from it one gesture rather than two.
+    // Found the way a controller finds it: every sender is listed under
+    // the connection API *before* anything is sending, which is what makes
+    // routing from one of them one gesture rather than two. G-02: there
+    // are [`COUNT`] of them, and a controller sees them all.
     let listed = node_get(node_port, "/x-nmos/connection/v1.1/single/senders");
     let listed = listed.as_array().expect("a list of senders");
-    assert_eq!(listed.len(), 1, "{listed:?}");
-    let id = listed[0]
-        .as_str()
-        .unwrap()
-        .trim_end_matches('/')
-        .to_string();
-
-    // Where it says it will send, read from its own transport file before
-    // it has ever sent anything.
-    let declared = node_get(
-        node_port,
-        &format!("/x-nmos/connection/v1.1/single/senders/{id}/active"),
+    assert_eq!(
+        listed.len(),
+        lunalux_bench::pattern_sender::COUNT,
+        "{listed:?}"
     );
-    assert_eq!(declared["master_enable"], Value::Bool(false));
-    let group = declared["transport_params"][0]["destination_ip"]
-        .as_str()
-        .expect("it says where it will send")
-        .to_string();
-    let port = declared["transport_params"][0]["destination_port"]
-        .as_u64()
-        .expect("and on which port") as u16;
+    let ids: Vec<String> = listed
+        .iter()
+        .map(|id| id.as_str().unwrap().trim_end_matches('/').to_string())
+        .collect();
+
+    // Where each says it will send, read from its own transport file
+    // before either has ever sent anything — and no two of them the same,
+    // or routing them to two boxes would put one stream on both.
+    let declared: Vec<(String, u16)> = ids
+        .iter()
+        .map(|id| {
+            let active = node_get(
+                node_port,
+                &format!("/x-nmos/connection/v1.1/single/senders/{id}/active"),
+            );
+            assert_eq!(active["master_enable"], Value::Bool(false));
+            (
+                active["transport_params"][0]["destination_ip"]
+                    .as_str()
+                    .expect("it says where it will send")
+                    .to_string(),
+                active["transport_params"][0]["destination_port"]
+                    .as_u64()
+                    .expect("and on which port") as u16,
+            )
+        })
+        .collect();
+    let mut unique = declared.clone();
+    unique.sort();
+    unique.dedup();
+    assert_eq!(
+        unique.len(),
+        declared.len(),
+        "two of this machine's senders advertise one destination: {declared:?}"
+    );
+
+    // The rest of this is about the first of them, which is the one whose
+    // group can actually be listened to on loopback.
+    let id = ids[0].clone();
+    let (group, port) = declared[0].clone();
 
     let listening = UdpSocket::bind(("127.0.0.1", port)).expect("a socket to hear the pattern on");
     listening
@@ -861,6 +1075,37 @@ fn a_controller_enabling_our_pattern_sender_starts_and_stops_real_packets() {
             &format!("/x-nmos/connection/v1.1/single/senders/{id}/active")
         )["master_enable"],
         Value::Bool(true)
+    );
+
+    // A second controller enabling a *different* sender starts a second
+    // generator, pointed somewhere else — G-02's "two patterns, two
+    // boxes", driven entirely from IS-05 with no page in it.
+    node_patch(
+        node_port,
+        &format!("/x-nmos/connection/v1.1/single/senders/{}/staged", ids[1]),
+        r#"{"master_enable":true,"activation":{"mode":"activate_immediate"}}"#,
+    );
+    assert!(
+        wait_until(Duration::from_secs(20), || {
+            (launcher.spawned.load(Ordering::Relaxed) == 2).then_some(())
+        })
+        .is_some(),
+        "enabling the second sender started no second generator"
+    );
+    let destinations = launcher.destinations();
+    assert_ne!(
+        destinations[0], destinations[1],
+        "both controller-started senders were aimed at one group: {destinations:?}"
+    );
+    assert_eq!(
+        destinations[1],
+        format!("{}:{}", declared[1].0, declared[1].1),
+        "the second sender did not send where it told the controller it would"
+    );
+    node_patch(
+        node_port,
+        &format!("/x-nmos/connection/v1.1/single/senders/{}/staged", ids[1]),
+        r#"{"master_enable":false,"activation":{"mode":"activate_immediate"}}"#,
     );
 
     node_patch(

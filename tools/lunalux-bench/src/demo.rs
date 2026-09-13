@@ -40,15 +40,15 @@
 //! is going, and patching a box on top of that would be this machine
 //! routing on its own account (M6-07).
 //!
-//! # One sender, whichever door it came through
+//! # One sender per row, whichever door it came through
 //!
-//! While this is sending, it *is* this machine's standing NMOS sender
-//! ([`crate::pattern_sender`]) — the same key, the same UUID, the same row
-//! in everybody's controller — rather than a second sender that appears
-//! beside it. So starting from the page tells the node it is transmitting,
-//! and stopping tells it that too; the sender resource itself stands
-//! either way, because a destination nobody can route from between runs is
-//! not a source.
+//! While a session is sending, it *is* one of this machine's standing NMOS
+//! senders ([`crate::pattern_sender`]) — the same key, the same UUID, the
+//! same row in everybody's controller — rather than a second sender that
+//! appears beside it. Which one is [`DemoContext::row`]. So starting from
+//! the page tells the node that row is transmitting, and stopping tells it
+//! that too; the sender resource itself stands either way, because a
+//! destination nobody can route from between runs is not a source.
 
 use std::net::{Ipv4Addr, SocketAddrV4};
 use std::path::Path;
@@ -512,6 +512,11 @@ impl DemoHandle {
 
 /// What a demo needs from the rest of the tool.
 pub struct DemoContext {
+    /// Which of this machine's pattern sender rows this session *is*
+    /// (G-02). It decides the node resource this session speaks for —
+    /// [`crate::pattern_sender::key_for`] and `label_for` — so a row's
+    /// stream is advertised as that row's source and no other.
+    pub row: usize,
     pub device: NmosClient<TcpTransport>,
     pub interface: String,
     pub interface_address: Option<Ipv4Addr>,
@@ -547,12 +552,12 @@ pub struct DemoContext {
 /// thing they would use to do so.
 struct NodeRegistration {
     node: Arc<Node>,
+    key: String,
 }
 
 impl Drop for NodeRegistration {
     fn drop(&mut self) {
-        self.node
-            .sender_transmitting(crate::pattern_sender::KEY, false);
+        self.node.sender_transmitting(&self.key, false);
     }
 }
 
@@ -665,15 +670,16 @@ fn run(context: &DemoContext, request: &DemoRequest, handle: &Arc<DemoHandle>) {
     // before it: a stream sent to another machine is not expected to come
     // back to this one, and that is exactly the case where being findable
     // matters most.
+    let key = crate::pattern_sender::key_for(context.row);
     let _registration = match context.node.register_sender(&SenderRegistration {
-        key: crate::pattern_sender::KEY.to_string(),
+        key: key.clone(),
         // The label a controller reads stays put across every pattern this
         // ever sends: it is the name of the *source on this machine*, and
         // a source that renamed itself whenever its picture changed would
         // break every saved route pointing at it. What it is sending goes
         // in the description, where a change is information rather than a
         // new identity.
-        label: crate::pattern_sender::LABEL.to_string(),
+        label: crate::pattern_sender::label_for(context.row),
         description: format!(
             "LunaLux test pattern on {destination} — {}",
             request
@@ -687,15 +693,14 @@ fn run(context: &DemoContext, request: &DemoRequest, handle: &Arc<DemoHandle>) {
         Ok(id) => {
             // Whichever door started this, the node now says the same
             // thing as the wire.
-            context
-                .node
-                .sender_transmitting(crate::pattern_sender::KEY, true);
+            context.node.sender_transmitting(&key, true);
             handle.log(format!(
                 "Advertised as NMOS sender {id} on this machine's node — a controller can find \
                  it without being told an address."
             ));
             Some(NodeRegistration {
                 node: Arc::clone(&context.node),
+                key: key.clone(),
             })
         }
         // Not fatal, and deliberately so: the sender is sending, the SDP is
