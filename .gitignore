@@ -6,3 +6,8 @@
 # runs pile up fast (26 folders in a week); commit the ones that prove
 # something, with a README saying what, and let the rest stay local.
 fixtures/validation/bench-*/
+
+# Run logs (L-01) self-rotate into here; they are routine output, not
+# evidence. Same policy as bench-*/ above: commit a run that proves
+# something, with a README saying what, and let the rest stay local.
+fixtures/validation/logs/
