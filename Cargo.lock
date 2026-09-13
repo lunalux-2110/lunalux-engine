@@ -1598,6 +1598,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "lunalux-ffi"
+version = "0.0.1"
+dependencies = [
+ "lunalux-net",
+ "lunalux-sdp",
+ "lunalux-stream",
+ "lunalux-timebase",
+ "st2110-core",
+]
+
+[[package]]
 name = "lunalux-log"
 version = "0.0.1"
 dependencies = [
