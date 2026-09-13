@@ -149,54 +149,15 @@ fn prefix_length(mask: std::net::Ipv4Addr) -> u32 {
 /// One NIC as the picker shows it: never a bare name, because "which of
 /// these is the media network" is exactly the question an operator is
 /// trying to answer.
+///
+/// The sentence itself is `lunalux-net`'s, not Bench's (N-02): the OBS
+/// plugin's properties panel asks the same question of the same machine,
+/// through the C ABI, and the two must not answer it differently.
 fn describe_interface(interface: &Interface) -> Value {
-    let addresses: Vec<String> = interface.ipv4.iter().map(|a| a.to_string()).collect();
-    let mut notes = Vec::new();
-    if addresses.is_empty() {
-        notes.push("no IPv4 address".to_string());
-        // R-28: bridge0 is always in this list, addressed or not, so an
-        // addressless one is easy to pick without meaning to — the other
-        // notes here are transient (plug something in, wait for DHCP);
-        // this one is a standing reason to look elsewhere.
-        if interface.name == "bridge0" {
-            notes.push(
-                "Thunderbolt Bridge — always listed, even with nothing plugged in".to_string(),
-            );
-        }
-    } else {
-        notes.push(addresses.join(", "));
-        // R-30's audit: `primary_ipv4` is `ipv4.first()` — whichever
-        // address `getifaddrs` happened to report first is the one this
-        // machine binds and advertises, silently. An interface with only
-        // one address has nothing to be ambiguous about; one with several
-        // is told which is in play rather than leaving a person to guess
-        // which of the addresses just listed is the one actually used.
-        if addresses.len() > 1 {
-            notes.push(format!(
-                "using {} (the first of {})",
-                addresses[0],
-                addresses.len()
-            ));
-        }
-    }
-    if let Some(mtu) = interface.mtu {
-        notes.push(format!("MTU {mtu}"));
-    }
-    if interface.flags.is_loopback {
-        notes.push("loopback".to_string());
-    }
-    if !interface.flags.is_up {
-        notes.push("switched off".to_string());
-    } else if !interface.flags.is_running {
-        notes.push("nothing plugged in".to_string());
-    }
-    if !interface.flags.supports_multicast {
-        notes.push("no multicast".to_string());
-    }
     json!({
         "name": interface.name,
-        "usable": interface.is_usable_for_multicast() && interface.primary_ipv4().is_some(),
-        "note": notes.join(" · "),
+        "usable": interface.is_usable_for_media(),
+        "note": interface.picker_note(),
     })
 }
 
