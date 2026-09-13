@@ -28,6 +28,7 @@ use crate::drain::DrainSnapshot;
 use crate::error::StreamError;
 use crate::frame::{FrameBuf, FrameIntegrity, FramePool, VideoFrame};
 use crate::queue::{Delivery, FrameReceiver, FrameSender};
+use crate::rtcp_session::{self, RtcpReceiver, RtcpReceiverConfig, RtcpReceiverSession};
 use crate::sender::SenderSession;
 use crate::sender_config::SenderConfig;
 use crate::sender_stats::{SenderStats, SenderStatsSnapshot};
@@ -421,6 +422,7 @@ pub struct Engine {
     timebase: Arc<dyn TimeBase>,
     sessions: Vec<ReceiverSession>,
     audio_sessions: Vec<AudioReceiverSession>,
+    rtcp_sessions: Vec<RtcpReceiverSession>,
     senders: Vec<SenderSession>,
     /// The shared RX threads [`Engine::add_receivers`] started, held for
     /// as long as the sessions reading them. Dropping one stops its
@@ -439,6 +441,7 @@ impl fmt::Debug for Engine {
             .field("clock", &self.timebase.quality().source)
             .field("sessions", &self.sessions.len())
             .field("audio_sessions", &self.audio_sessions.len())
+            .field("rtcp_sessions", &self.rtcp_sessions.len())
             .field("senders", &self.senders.len())
             .field("rx_threads", &self.rx_threads.len())
             .finish()
@@ -456,6 +459,7 @@ impl Engine {
             timebase,
             sessions: Vec::new(),
             audio_sessions: Vec::new(),
+            rtcp_sessions: Vec::new(),
             senders: Vec::new(),
             rx_threads: Vec::new(),
             next_id: 0,
@@ -764,6 +768,76 @@ impl Engine {
         Some(self.audio_sessions.remove(index).stop())
     }
 
+    /// Open the control ports `config` describes and start listening for
+    /// RTCP Sender Reports on them — the input [`AvSync`](crate::AvSync)
+    /// needs to put a sender's two essences on one axis.
+    ///
+    /// One session watches every essence in the config, on one RX thread
+    /// with a socket per control port. That is the one place in this engine
+    /// where flows are deliberately *not* isolated from each other, and the
+    /// reason is in `crate::rtcp_session`'s module docs: the only purpose of
+    /// these packets is to compare two essences, and each contributes one
+    /// datagram a second.
+    ///
+    /// Nothing here is required for media. A sender that emits no RTCP
+    /// produces no reports, the session says so in its counters, and A/V
+    /// sync falls back to `mediaclk` or explains why it cannot.
+    pub fn add_rtcp_receiver(
+        &mut self,
+        config: RtcpReceiverConfig,
+    ) -> Result<RtcpReceiver, StreamError> {
+        if config.streams.is_empty() {
+            return Err(StreamError::NoReceivers);
+        }
+        let mut sockets = Vec::with_capacity(config.streams.len());
+        for stream in &config.streams {
+            sockets.push(RxSocket::bind(&socket_config_of(
+                stream.bind,
+                &config.interface,
+                &config.sources,
+            ))?);
+        }
+        let pool = BufferPool::new(config.packet_pool_buffers, config.packet_buffer_bytes)?;
+        let source = spawn_rx(
+            sockets,
+            pool,
+            Arc::clone(&self.timebase),
+            config.packet_queue_capacity,
+        )?;
+        self.add_rtcp_receiver_with_source(config, source)
+    }
+
+    /// Start an RTCP session fed by a packet source you already have — a
+    /// replayed capture, a test harness.
+    ///
+    /// Flow `n` of the source must carry `config.streams[n]`'s essence,
+    /// which is the same contract [`Engine::add_rtcp_receiver`] satisfies
+    /// by opening the sockets in order.
+    pub fn add_rtcp_receiver_with_source<S: PacketSource + 'static>(
+        &mut self,
+        config: RtcpReceiverConfig,
+        source: S,
+    ) -> Result<RtcpReceiver, StreamError> {
+        let id = SessionId(self.next_id);
+        let session = RtcpReceiverSession::spawn(id, config, source)?;
+        let receiver = rtcp_session::receiver_for(&session);
+        self.next_id += 1;
+        self.rtcp_sessions.push(session);
+        Ok(receiver)
+    }
+
+    /// RTCP sessions currently running.
+    pub fn rtcp_sessions(&self) -> &[RtcpReceiverSession] {
+        &self.rtcp_sessions
+    }
+
+    /// Stop one RTCP session and wait for its thread, returning its final
+    /// counters.
+    pub fn stop_rtcp_session(&mut self, id: SessionId) -> Option<crate::RtcpStatsSnapshot> {
+        let index = self.rtcp_sessions.iter().position(|s| s.id() == id)?;
+        Some(self.rtcp_sessions.remove(index).stop())
+    }
+
     /// Open the sockets `config` describes and start a sender session on
     /// them: frames in, a paced ST 2110-20 flow out, RTCP Sender Reports
     /// on the paired port, and an SDP saying honestly what all of that is.
@@ -949,6 +1023,9 @@ impl Engine {
         // threads, for the same reason: an RX thread going away first
         // would read, in its sessions' counters, as a stream that ended.
         self.audio_sessions.clear();
+        // RTCP last of the sessions: its reports describe the media flows,
+        // so a reader outliving them by a moment is the right order.
+        self.rtcp_sessions.clear();
         // After the sessions, never before: a shared RX thread stopping
         // first would show up in its sessions' counters as a stream that
         // ended, which is teardown noise frame-model.md's lifecycle rule

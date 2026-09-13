@@ -146,6 +146,7 @@ mod audio_frame;
 mod audio_session;
 mod audio_source;
 mod audio_stats;
+mod avsync;
 mod config;
 mod drain;
 mod engine;
@@ -155,6 +156,7 @@ mod latency;
 mod pacing;
 mod queue;
 mod rate;
+mod rtcp_session;
 mod sender;
 mod sender_config;
 mod sender_stats;
@@ -172,6 +174,10 @@ pub use audio_frame::AudioFrame;
 pub use audio_session::{AudioReceiverSession, MAX_JOINING_PACKETS};
 pub use audio_source::{AudioSource, Silence};
 pub use audio_stats::{AudioSessionStats, AudioSessionStatsSnapshot};
+pub use avsync::{
+    AvSync, AvSyncConfig, AvSyncSnapshot, Essence, MediaClkPair, PairingBasis, PairingRefusal,
+    DEFAULT_TOLERANCE_NS, MAX_PLAUSIBLE_MEDIACLK_SKEW_NS,
+};
 pub use config::{
     video_format_from_fmtp, ReceiverConfig, DEFAULT_FRAME_POOL_FRAMES,
     DEFAULT_FRAME_QUEUE_CAPACITY, DEFAULT_PACKET_BUFFER_BYTES, DEFAULT_PACKET_POOL_BUFFERS,
@@ -186,6 +192,11 @@ pub use lunalux_net::{RxLoopSnapshot, ThreadReservation, TxPacerSnapshot};
 pub use pacing::{DisplayPacer, PacingStats, Tick};
 pub use queue::{channel, Delivery, FrameReceiver, FrameSender};
 pub use rate::{RateEstimate, RateEstimator, RateState};
+pub use rtcp_session::{
+    RtcpReceiver, RtcpReceiverConfig, RtcpReceiverSession, RtcpStats, RtcpStatsSnapshot,
+    RtcpStreamConfig, DEFAULT_RTCP_PACKET_BYTES, DEFAULT_RTCP_PACKET_POOL_BUFFERS,
+    DEFAULT_RTCP_PACKET_QUEUE_CAPACITY,
+};
 pub use sender::SenderSession;
 pub use sender_config::{
     total_lines_for_height, AudioConfig, SenderConfig, DEFAULT_AUDIO_PAYLOAD_TYPE,

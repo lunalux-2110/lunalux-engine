@@ -111,7 +111,10 @@ fn a_compound_is_walked_not_assumed() {
 /// none may come back as a report.
 #[test]
 fn malformed_datagrams_are_named_errors_not_panics() {
-    let cases: [(&str, &[u8], fn(RtcpParseError) -> bool); 5] = [
+    /// Name, bytes, and the error the bytes must come back as.
+    type Case = (&'static str, &'static [u8], fn(RtcpParseError) -> bool);
+
+    let cases: [Case; 5] = [
         (
             "bad_version",
             include_bytes!("vectors/rtcp/bad_version.bin"),
