@@ -339,7 +339,7 @@ LlEngine *lunalux_engine_new(void);
 void lunalux_engine_free(LlEngine *engine);
 
 /**
- * Free a string this library returned (`lunalux_interface_names`).
+ * Free a string this library returned (`lunalux_interface_list`).
  *
  * # Safety
  *
@@ -614,19 +614,35 @@ char *lunalux_receiver_receive_path(const LlReceiver *receiver);
 void lunalux_receiver_free(LlReceiver *receiver);
 
 /**
- * The host's interface names, newline-separated, in the kernel's own
+ * Every network interface on this host, one per line, in the kernel's own
  * `getifaddrs` order — what a properties panel puts in its picker.
  *
- * One string rather than a list API because that is the whole of what a
- * picker needs and it keeps the surface to one entry point and one free.
- * Interfaces with no IPv4 address are omitted: they cannot carry a
- * multicast join, so offering them would only produce a confusing failure
- * later.
+ * Each line is six tab-separated fields:
+ *
+ * | # | field | example | meaning |
+ * |---|-------|---------|---------|
+ * | 1 | name | `en5` | the kernel name, and the string to pass back as the interface |
+ * | 2 | usable | `1` | `1` if a media flow could be joined on it right now, else `0` |
+ * | 3 | addresses | `10.0.0.100` | IPv4 addresses, comma-separated; **empty** if it has none |
+ * | 4 | MTU | `9000` | empty if the kernel would not say |
+ * | 5 | link | `up` | `up`, `no-link` (nothing plugged in) or `down` (switched off) |
+ * | 6 | note | `10.0.0.100 · MTU 9000 · up` | the whole of the above as a person reads it |
+ *
+ * A picker that shows what Bench shows needs fields 1, 2 and 6, and the
+ * label is `name — note` with an unusable interface marked as such; the
+ * middle fields are the same facts in a form something can sort or filter
+ * on without parsing prose. The note is guaranteed to contain neither a
+ * tab nor a newline.
+ *
+ * **Every interface is listed, addressed or not** — an addressless NIC
+ * is why somebody is looking at this list, and hiding it only sends them
+ * hunting for a NIC that "isn't there". Field 2 is what says it is not a
+ * media choice.
  *
  * Returns a string to free with `lunalux_string_free`, or null if the
  * interfaces could not be enumerated (reason in `lunalux_last_error()`).
  */
-char *lunalux_interface_names(void);
+char *lunalux_interface_list(void);
 
 #ifdef __cplusplus
 }  // extern "C"

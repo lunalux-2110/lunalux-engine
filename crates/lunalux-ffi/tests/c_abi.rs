@@ -458,28 +458,120 @@ fn an_unknown_interface_fails_by_name() {
     unsafe { lunalux_engine_free(engine) };
 }
 
-/// The picker's list: names only, and only interfaces that could actually
-/// carry a join.
+/// The picker's list: every interface on the machine, each with enough
+/// beside its name for a person to tell which network it is (N-02).
 #[test]
-fn interface_names_are_listed_for_a_picker() {
-    let names = lunalux_interface_names();
-    assert!(!names.is_null(), "interfaces: {}", last_error());
+fn interfaces_are_listed_with_enough_to_choose_by() {
+    let listing = lunalux_interface_list();
+    assert!(!listing.is_null(), "interfaces: {}", last_error());
     // SAFETY: the string this library just returned.
-    let text = unsafe { CStr::from_ptr(names) }
+    let text = unsafe { CStr::from_ptr(listing) }
         .to_string_lossy()
         .into_owned();
     // SAFETY: freed exactly once.
-    unsafe { lunalux_string_free(names) };
+    unsafe { lunalux_string_free(listing) };
 
-    let listed: Vec<&str> = text.lines().collect();
+    let mut loopback = None;
+    for line in text.lines() {
+        let fields: Vec<&str> = line.split('\t').collect();
+        assert_eq!(
+            fields.len(),
+            6,
+            "six tab-separated fields per interface: {line:?}"
+        );
+        let [name, usable, addresses, mtu, link, note] = fields[..] else {
+            unreachable!("the length is asserted above");
+        };
+        assert!(!name.is_empty(), "no blank names: {line:?}");
+        assert!(
+            usable == "0" || usable == "1",
+            "usable is a flag, not {usable:?}"
+        );
+        assert!(
+            ["up", "no-link", "down"].contains(&link),
+            "link state is one of three words, not {link:?}"
+        );
+        assert!(
+            mtu.is_empty() || mtu.parse::<u32>().is_ok(),
+            "MTU is a number or nothing: {mtu:?}"
+        );
+        for address in addresses.split(',').filter(|a| !a.is_empty()) {
+            assert!(
+                address.parse::<std::net::Ipv4Addr>().is_ok(),
+                "not an address: {address:?}"
+            );
+        }
+        // The note is the display half of the same facts, so an address
+        // the structured field reports has to be in it too — otherwise a
+        // picker showing the note is showing something else.
+        for address in addresses.split(',').filter(|a| !a.is_empty()) {
+            assert!(
+                note.contains(address),
+                "{note:?} does not mention {address}"
+            );
+        }
+        if name == "lo0" || name == "lo" {
+            loopback = Some((usable.to_string(), addresses.to_string(), note.to_string()));
+        }
+    }
+
+    let (usable, addresses, note) = loopback.expect("every host has a loopback");
     assert!(
-        listed.contains(&"lo0"),
-        "every host has a loopback with an address: {listed:?}"
+        addresses.split(',').any(|a| a == "127.0.0.1"),
+        "the loopback's address is listed: {addresses:?}"
     );
-    assert!(
-        listed.iter().all(|name| !name.is_empty()),
-        "no blank entries: {listed:?}"
+    assert!(note.contains("127.0.0.1"), "{note}");
+    // Darwin's `lo0` carries multicast and is how the loopback tests run;
+    // Linux's `lo` does not. Either is a correct answer — what matters is
+    // that the flag and the sentence agree with each other.
+    assert_eq!(
+        usable == "1",
+        !note.contains("no multicast"),
+        "the flag and the note disagree about {note:?}"
     );
+}
+
+/// An interface with no address is still offered — and is visibly not a
+/// media choice, which is the whole point of showing it (N-02).
+#[test]
+fn an_addressless_interface_is_listed_and_marked_unusable() {
+    // Built from the same enumeration the ABI serialises, because no
+    // machine is guaranteed to have an addressless NIC to look at: what is
+    // pinned here is that the two agree about every interface this host
+    // *does* have.
+    let interfaces = lunalux_net::list_interfaces().expect("getifaddrs");
+    let listing = lunalux_interface_list();
+    assert!(!listing.is_null(), "interfaces: {}", last_error());
+    // SAFETY: the string this library just returned.
+    let text = unsafe { CStr::from_ptr(listing) }
+        .to_string_lossy()
+        .into_owned();
+    // SAFETY: freed exactly once.
+    unsafe { lunalux_string_free(listing) };
+
+    let lines: Vec<&str> = text.lines().collect();
+    assert_eq!(
+        lines.len(),
+        interfaces.len(),
+        "every interface is listed, addressed or not"
+    );
+    for (interface, line) in interfaces.iter().zip(lines) {
+        let fields: Vec<&str> = line.split('\t').collect();
+        assert_eq!(fields[0], interface.name);
+        if interface.ipv4.is_empty() {
+            assert_eq!(
+                fields[1], "0",
+                "{}: an addressless NIC cannot carry media",
+                interface.name
+            );
+            assert!(
+                fields[5].contains("no IPv4 address"),
+                "{}: and the note has to say why: {:?}",
+                interface.name,
+                fields[5]
+            );
+        }
+    }
 }
 
 // ---------------------------------------------------------------------

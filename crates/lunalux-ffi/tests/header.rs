@@ -224,7 +224,10 @@ fn the_surface_is_the_documented_one() {
         "lunalux_receiver_stats",
         "lunalux_receiver_receive_path",
         "lunalux_receiver_free",
-        "lunalux_interface_names",
+        // N-02: the picker's list, which replaced the bare-names
+        // `lunalux_interface_names` — a name on its own never told anyone
+        // which network it was. Recorded in the brief's SESSION-NOTES.
+        "lunalux_interface_list",
         // N-03: the node half of the door (ADR 0022). Deliberate, and
         // recorded in the brief's SESSION-NOTES, exactly as the assertion
         // below asks.
