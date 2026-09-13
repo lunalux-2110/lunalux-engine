@@ -32,11 +32,12 @@ use std::net::{Ipv4Addr, SocketAddrV4};
 
 use lunalux_net::InterfaceSelector;
 use lunalux_sdp::model::{
-    self, AddrType, ConnectionData, Direction, FilterMode, MediaClk, MediaClkKind,
-    MediaDescription, MediaType, Origin, PackingMode, Rational, Rtcp, RtpMap, Sampling,
-    SourceFilter, StreamDescription, Timing, TpMode, TsRefClk, TsRefClkSource, VideoFmtp,
+    self, AddrType, AudioEncoding, AudioFmtp, ConnectionData, Direction, FilterMode, MediaClk,
+    MediaClkKind, MediaDescription, MediaType, Origin, PackingMode, Rational, Rtcp, RtpMap,
+    Sampling, SourceFilter, StreamDescription, Timing, TpMode, TsRefClk, TsRefClkSource, VideoFmtp,
 };
 use lunalux_timebase::{ClockQuality, ClockState};
+use st2110_core::audio::{AudioFormat, SampleFormat, DEFAULT_PTIME_NS};
 use st2110_core::format::{Colorimetry, PixelFormat, ScanMode, VideoFormat};
 use st2110_core::scanline;
 
@@ -96,6 +97,152 @@ pub const DEFAULT_TX_BUFFER_BYTES: usize = 1500;
 /// have to wait five seconds to learn the RTP↔clock mapping it needs
 /// (ADR 0010 decision 2), so one second it is.
 pub const DEFAULT_RTCP_INTERVAL_NS: u64 = 1_000_000_000;
+
+/// Default RTP payload type for a LunaLux audio essence.
+///
+/// 97 rather than 96 because 96 is the video essence's, and a sender
+/// carrying both has to tell them apart on one description. Both are inside
+/// RFC 3551's dynamic range, where the meaning comes from `a=rtpmap` and
+/// the number itself says nothing.
+pub const DEFAULT_AUDIO_PAYLOAD_TYPE: u8 = 97;
+
+/// How far past the video port an audio essence lands by default.
+///
+/// Two, not one: the video flow's RTCP owns its port plus one (ADR 0010
+/// decision 2), so the next free port for another essence is plus two, and
+/// its own RTCP is plus three. Nothing requires this arrangement — the
+/// description states every port explicitly — but a predictable default is
+/// what makes a hand-typed `--dest` do the obvious thing.
+pub const DEFAULT_AUDIO_PORT_OFFSET: u16 = 2;
+
+/// The audio essence a sender emits beside (or instead of) its video one.
+///
+/// Data only, like the rest of [`SenderConfig`]: the *samples* come from an
+/// [`AudioSource`](crate::AudioSource) handed to
+/// [`Engine::add_sender_with_audio`](crate::Engine::add_sender_with_audio),
+/// because a generator is not a value a configuration can compare or clone.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AudioConfig {
+    /// Multicast group (or unicast destination) and RTP port for this
+    /// essence. A separate port from the video essence, and usually a
+    /// separate group: ST 2110 carries each essence as its own flow so a
+    /// receiver can take the audio without the video's bandwidth.
+    pub destination: SocketAddrV4,
+    /// What the samples are.
+    pub format: AudioFormat,
+    /// Nanoseconds of audio per packet (`a=ptime`). See
+    /// [`DEFAULT_PTIME_NS`].
+    pub ptime_ns: u64,
+    /// The RTP payload type stamped on every audio packet and declared in
+    /// this essence's `a=rtpmap`.
+    pub payload_type: u8,
+    /// RTP SSRC for this essence — necessarily different from the video
+    /// essence's, because they are different synchronisation sources and
+    /// an RTCP Sender Report identifies which one it describes.
+    pub ssrc: u32,
+    /// Where this essence's Sender Reports go, or `None` to emit none.
+    /// Defaults to its RTP port plus one.
+    pub rtcp_port: Option<u16>,
+    /// `a=mediaclk:direct=<offset>`: the RTP timestamp this essence's
+    /// media clock reads at the session epoch. Its own clock and its own
+    /// offset — 48 kHz ticks here against video's 90 kHz — anchored at the
+    /// *same instant*, which is what makes the two essences alignable.
+    pub rtp_offset: u32,
+}
+
+impl AudioConfig {
+    /// An audio essence for `destination`, at the format every ST 2110-30
+    /// device speaks: L24, 48 kHz, stereo, 1 ms packets.
+    pub fn new(destination: SocketAddrV4) -> Self {
+        Self {
+            destination,
+            format: AudioFormat::l24_48k_stereo(),
+            ptime_ns: DEFAULT_PTIME_NS,
+            payload_type: DEFAULT_AUDIO_PAYLOAD_TYPE,
+            ssrc: default_ssrc(destination),
+            rtcp_port: destination.port().checked_add(1),
+            rtp_offset: 0,
+        }
+    }
+
+    /// The audio essence that goes with a video sender on `video`: the
+    /// same address, [`DEFAULT_AUDIO_PORT_OFFSET`] ports along.
+    pub fn beside(video: SocketAddrV4) -> Self {
+        let port = video.port().saturating_add(DEFAULT_AUDIO_PORT_OFFSET);
+        Self::new(SocketAddrV4::new(*video.ip(), port))
+    }
+
+    /// Send these samples.
+    pub fn with_format(mut self, format: AudioFormat) -> Self {
+        self.format = format;
+        self
+    }
+
+    /// Put this much audio in each packet.
+    pub fn with_ptime_ns(mut self, ptime_ns: u64) -> Self {
+        self.ptime_ns = ptime_ns;
+        self
+    }
+
+    /// Stamp this payload type, and declare it.
+    pub fn with_payload_type(mut self, payload_type: u8) -> Self {
+        self.payload_type = payload_type;
+        self
+    }
+
+    /// Use this SSRC rather than the one derived from the destination.
+    pub fn with_ssrc(mut self, ssrc: u32) -> Self {
+        self.ssrc = ssrc;
+        self
+    }
+
+    /// Send this essence's Sender Reports to this port, or `None` for none.
+    pub fn with_rtcp_port(mut self, port: Option<u16>) -> Self {
+        self.rtcp_port = port;
+        self
+    }
+
+    /// The RTP timestamp offset declared as `a=mediaclk:direct=`.
+    pub fn with_rtp_offset(mut self, offset: u32) -> Self {
+        self.rtp_offset = offset;
+        self
+    }
+
+    /// Sample frames in one packet, or why this packet time cannot be
+    /// carried at this rate.
+    pub fn samples_per_packet(&self) -> Result<u32, ConfigError> {
+        self.format
+            .samples_per_ptime(self.ptime_ns)
+            .map_err(|source| ConfigError::UnsendableAudio { source })
+    }
+
+    /// Payload bytes in one packet.
+    pub fn payload_bytes(&self) -> Result<usize, ConfigError> {
+        Ok(self.format.payload_bytes(self.samples_per_packet()?))
+    }
+
+    /// What an audio packet says about itself in SDP.
+    fn audio_fmtp(&self) -> AudioFmtp {
+        AudioFmtp {
+            encoding: match self.format.sample {
+                // Adding a sample format is a compile-visible event here
+                // too: one with no SDP spelling must not be sendable.
+                SampleFormat::L16 => AudioEncoding::L16,
+                SampleFormat::L24 => AudioEncoding::L24,
+            },
+            sample_rate: self.format.sample_rate,
+            channels: self.format.channels,
+            // Milliseconds, because that is `a=ptime`'s unit. Exact for
+            // every packet time this sender will accept: `samples_per_ptime`
+            // has already refused any that is not a whole number of samples.
+            ptime_ms: Some(self.ptime_ns as f64 / 1_000_000.0),
+            // Nothing to say. `channel-order` is the exotica the M5-01
+            // brief puts out of scope, and an empty `a=fmtp` line would be
+            // a line that says nothing.
+            fmtp_params: Vec::new(),
+        }
+    }
+}
 
 /// Total lines per frame for a declared active height, per the SMPTE
 /// raster standards — the denominator of the gapped model's active
@@ -191,6 +338,22 @@ pub struct SenderConfig {
     /// TX burst period, nanoseconds (ADR 0008/0009). `None` takes
     /// `lunalux-net`'s default.
     pub burst_period_ns: Option<u64>,
+    /// The ST 2110-30 essence this sender also emits, or `None` for video
+    /// alone. See [`AudioConfig`] and
+    /// [`with_audio`](SenderConfig::with_audio).
+    pub audio: Option<AudioConfig>,
+    /// Whether the video essence is emitted at all.
+    ///
+    /// `false` is an audio-only sender (`pattern tone`): no video socket is
+    /// opened, no video packet is sent, and the description carries no
+    /// `m=video` section. The geometry and rate this configuration still
+    /// carries are then inert — they size a frame pool nothing fills and a
+    /// grid nothing lands on — which is the price of keeping *one* sender
+    /// session type rather than two nearly identical ones. See
+    /// [`audio_only`](SenderConfig::audio_only), which is how it becomes
+    /// false and which picks a geometry small enough that the waste is
+    /// bytes.
+    pub send_video: bool,
 }
 
 impl SenderConfig {
@@ -257,7 +420,49 @@ impl SenderConfig {
             packet_buffer_bytes: DEFAULT_TX_BUFFER_BYTES,
             packet_queue_capacity: DEFAULT_TX_QUEUE_CAPACITY,
             burst_period_ns: None,
+            audio: None,
+            send_video: true,
         })
+    }
+
+    /// A sender that emits an audio essence and nothing else.
+    ///
+    /// The same session as every other sender — one thread, one media
+    /// clock, one description — with the video half switched off. The
+    /// geometry below is a placeholder chosen to be the smallest legal one
+    /// (a 2x2 frame is 10 bytes), because `send_video: false` means nothing
+    /// is ever packetized from it; the frame rate is a placeholder too, and
+    /// all it still decides is how far ahead of the media clock the session
+    /// thread works.
+    pub fn audio_only(audio: AudioConfig) -> Result<Self, ConfigError> {
+        let destination = audio.destination;
+        audio.samples_per_packet()?;
+        let mut config = Self::new(
+            destination,
+            VideoFormat::ycbcr422_10(Colorimetry::Unspecified),
+            2,
+            2,
+            Rational::new(60, 1),
+        )?;
+        // The RTP port belongs to the audio essence, so the video flow's
+        // reserved RTCP port must not be claimed beside it.
+        config.rtcp_port = None;
+        config.send_video = false;
+        config.audio = Some(audio);
+        Ok(config)
+    }
+
+    /// Also emit this audio essence.
+    pub fn with_audio(mut self, audio: AudioConfig) -> Self {
+        self.audio = Some(audio);
+        self
+    }
+
+    /// Also emit an audio essence at the default format, on the port
+    /// [`DEFAULT_AUDIO_PORT_OFFSET`] past this sender's video port.
+    pub fn with_default_audio(self) -> Self {
+        let audio = AudioConfig::beside(self.destination);
+        self.with_audio(audio)
     }
 
     /// Send on a specific interface.
@@ -412,6 +617,19 @@ impl SenderConfig {
                 budget: self.payload_budget,
                 source,
             })?;
+        if let Some(audio) = &self.audio {
+            // The same question asked of the audio essence: does one
+            // packet of what was asked for fit in a buffer this session
+            // will actually have? A 64-channel essence at 1 ms does not
+            // fit an MTU, and finding that out here names both numbers.
+            let payload = audio.payload_bytes()?;
+            if payload + st2110_core::rtp::FIXED_HEADER_LEN > self.packet_buffer_bytes {
+                return Err(ConfigError::AudioPacketExceedsBuffer {
+                    payload,
+                    buffer: self.packet_buffer_bytes,
+                });
+            }
+        }
         Ok(())
     }
 
@@ -421,66 +639,27 @@ impl SenderConfig {
     /// unicast address and the `a=source-filter` source); `clock` is what
     /// the session's timebase says about itself, which decides
     /// `a=ts-refclk` — see the module docs.
+    ///
+    /// One description, one `m=` section per essence this sender actually
+    /// emits — which is the whole reason `StreamDescription::media` is a
+    /// list. Both sections carry the same `a=ts-refclk`, because both
+    /// essences are timestamped from one timebase, and each carries its own
+    /// `a=mediaclk:direct=` on its own clock rate. Anchoring the two
+    /// offsets at the same instant is what makes the pair alignable by a
+    /// receiver that has only this file.
     pub fn to_stream_description(
         &self,
         origin: Ipv4Addr,
         clock: &ClockQuality,
     ) -> StreamDescription {
-        let group = *self.destination.ip();
-        let ts_refclk = self.ts_refclk(clock).into_iter().collect();
-
-        let media = MediaDescription {
-            media_type: MediaType::Video,
-            port: self.destination.port(),
-            port_count: None,
-            proto: "RTP/AVP".to_string(),
-            fmt: vec![self.payload_type],
-            media_info: None,
-            connection: Some(ConnectionData {
-                addr_type: AddrType::IP4,
-                address: group.to_string(),
-                // The `/<ttl>` suffix is IPv4-multicast-only, per RFC 8866.
-                ttl: group.is_multicast().then(|| self.ttl.min(255) as u8),
-                num_addresses: None,
-            }),
-            // Source-specific by declaration as well as by intent: a
-            // receiver reading this joins (S,G), which is what keeps one
-            // group's senders from being confused for another's.
-            source_filter: group.is_multicast().then(|| SourceFilter {
-                mode: FilterMode::Incl,
-                net_type: "IN".to_string(),
-                addr_type: AddrType::IP4,
-                dest_address: group.to_string(),
-                src_addresses: vec![origin.to_string()],
-            }),
-            rtcp: self.rtcp_port.map(|port| Rtcp {
-                port,
-                address: None,
-            }),
-            mid: None,
-            rtpmap: vec![RtpMap {
-                payload_type: self.payload_type,
-                encoding_name: "raw".to_string(),
-                clock_rate: st2110_core::VIDEO_RTP_CLOCK_HZ,
-                encoding_params: None,
-            }],
-            payload_type: Some(self.payload_type),
-            video_format: Some(self.video_fmtp()),
-            audio_format: None,
-            ts_refclk,
-            mediaclk: Some(MediaClk {
-                kind: MediaClkKind::Direct {
-                    offset: self.rtp_offset,
-                },
-            }),
-            // No `a=ssrc` line: the receivers this project cares about
-            // key on the transport address, and RFC 5576 lines exist in
-            // the model for *reading* other devices' files.
-            ssrc: Vec::new(),
-            direction: Some(Direction::SendOnly),
-            unknown_attributes: Vec::new(),
-            other_lines: Vec::new(),
-        };
+        let ts_refclk: Vec<TsRefClk> = self.ts_refclk(clock).into_iter().collect();
+        let mut media = Vec::with_capacity(2);
+        if self.send_video {
+            media.push(self.video_media(origin, &ts_refclk));
+        }
+        if let Some(audio) = &self.audio {
+            media.push(self.audio_media(audio, origin, &ts_refclk));
+        }
 
         StreamDescription {
             origin: Origin {
@@ -498,8 +677,128 @@ impl SenderConfig {
             group_dup: None,
             session_attributes: Vec::new(),
             other_session_lines: Vec::new(),
-            media: vec![media],
+            media,
         }
+    }
+
+    /// The `m=video` section: the 2110-20 essence, exactly as configured.
+    fn video_media(&self, origin: Ipv4Addr, ts_refclk: &[TsRefClk]) -> MediaDescription {
+        let group = *self.destination.ip();
+        MediaDescription {
+            media_type: MediaType::Video,
+            port: self.destination.port(),
+            port_count: None,
+            proto: "RTP/AVP".to_string(),
+            fmt: vec![self.payload_type],
+            media_info: None,
+            connection: Some(self.connection(group)),
+            // Source-specific by declaration as well as by intent: a
+            // receiver reading this joins (S,G), which is what keeps one
+            // group's senders from being confused for another's.
+            source_filter: self.source_filter(group, origin),
+            rtcp: self.rtcp_port.map(|port| Rtcp {
+                port,
+                address: None,
+            }),
+            mid: None,
+            rtpmap: vec![RtpMap {
+                payload_type: self.payload_type,
+                encoding_name: "raw".to_string(),
+                clock_rate: st2110_core::VIDEO_RTP_CLOCK_HZ,
+                encoding_params: None,
+            }],
+            payload_type: Some(self.payload_type),
+            video_format: Some(self.video_fmtp()),
+            audio_format: None,
+            ts_refclk: ts_refclk.to_vec(),
+            mediaclk: Some(MediaClk {
+                kind: MediaClkKind::Direct {
+                    offset: self.rtp_offset,
+                },
+            }),
+            // No `a=ssrc` line: the receivers this project cares about
+            // key on the transport address, and RFC 5576 lines exist in
+            // the model for *reading* other devices' files.
+            ssrc: Vec::new(),
+            direction: Some(Direction::SendOnly),
+            unknown_attributes: Vec::new(),
+            other_lines: Vec::new(),
+        }
+    }
+
+    /// The `m=audio` section: the 2110-30 essence.
+    ///
+    /// Shorter than its video counterpart because 2110-30 says less. There
+    /// is no `a=fmtp` at all — depth, rate and channel count are what
+    /// `a=rtpmap:<pt> L24/48000/2` means, and `a=ptime` is the packet
+    /// time — so this section is close to the whole of what a receiver
+    /// gets to know before the first packet lands.
+    fn audio_media(
+        &self,
+        audio: &AudioConfig,
+        origin: Ipv4Addr,
+        ts_refclk: &[TsRefClk],
+    ) -> MediaDescription {
+        let group = *audio.destination.ip();
+        MediaDescription {
+            media_type: MediaType::Audio,
+            port: audio.destination.port(),
+            port_count: None,
+            proto: "RTP/AVP".to_string(),
+            fmt: vec![audio.payload_type],
+            media_info: None,
+            connection: Some(self.connection(group)),
+            source_filter: self.source_filter(group, origin),
+            rtcp: audio.rtcp_port.map(|port| Rtcp {
+                port,
+                address: None,
+            }),
+            mid: None,
+            rtpmap: vec![RtpMap {
+                payload_type: audio.payload_type,
+                encoding_name: audio.format.sample.encoding_name().to_string(),
+                // An audio essence's RTP clock *is* its sample rate, which
+                // is why there is nothing else to declare it with.
+                clock_rate: audio.format.sample_rate,
+                encoding_params: Some(audio.format.channels.to_string()),
+            }],
+            payload_type: Some(audio.payload_type),
+            video_format: None,
+            audio_format: Some(audio.audio_fmtp()),
+            ts_refclk: ts_refclk.to_vec(),
+            mediaclk: Some(MediaClk {
+                kind: MediaClkKind::Direct {
+                    offset: audio.rtp_offset,
+                },
+            }),
+            ssrc: Vec::new(),
+            direction: Some(Direction::SendOnly),
+            unknown_attributes: Vec::new(),
+            other_lines: Vec::new(),
+        }
+    }
+
+    /// The `c=` line for one essence's group. The `/<ttl>` suffix is
+    /// IPv4-multicast-only, per RFC 8866.
+    fn connection(&self, group: Ipv4Addr) -> ConnectionData {
+        ConnectionData {
+            addr_type: AddrType::IP4,
+            address: group.to_string(),
+            ttl: group.is_multicast().then(|| self.ttl.min(255) as u8),
+            num_addresses: None,
+        }
+    }
+
+    /// The `a=source-filter` line for one essence's group, or `None` for a
+    /// unicast destination, which has nobody else to be confused with.
+    fn source_filter(&self, group: Ipv4Addr, origin: Ipv4Addr) -> Option<SourceFilter> {
+        group.is_multicast().then(|| SourceFilter {
+            mode: FilterMode::Incl,
+            net_type: "IN".to_string(),
+            addr_type: AddrType::IP4,
+            dest_address: group.to_string(),
+            src_addresses: vec![origin.to_string()],
+        })
     }
 
     /// The same thing as text.
@@ -699,6 +998,123 @@ mod tests {
         assert_eq!(receiver.format, config.format);
         assert_eq!(receiver.payload_type, Some(config.payload_type));
         assert_eq!(receiver.sources, vec![Ipv4Addr::new(10, 0, 0, 100)]);
+    }
+
+    /// The `m=audio` section, all the way round: our own parser must not
+    /// warn on it, generation must be a fixed point, and our own audio
+    /// receiver must be configurable from it alone — including the two
+    /// numbers 2110-30 puts nowhere else, the channel count and the packet
+    /// time.
+    #[test]
+    fn the_audio_section_round_trips_through_our_own_parser_and_receiver_config() {
+        let config = config().with_default_audio();
+        let audio = config.audio.clone().expect("configured");
+        let text = config.to_sdp_string(Ipv4Addr::new(10, 0, 0, 100), &free_running());
+        let outcome = lunalux_sdp::parse(&text).expect("our own SDP parses");
+        assert!(
+            outcome.warnings.is_empty(),
+            "a sender that warns its own parser is not describing itself well: {:?}\n{text}",
+            outcome.warnings
+        );
+        assert_eq!(
+            outcome.description.to_sdp_string(),
+            text,
+            "generate → parse → generate is not a fixed point"
+        );
+        assert_eq!(outcome.description.media.len(), 2, "{text}");
+
+        let receiver = crate::AudioReceiverConfig::from_stream_description(&outcome.description)
+            .expect("what we send, we can receive");
+        assert_eq!(receiver.bind, audio.destination);
+        assert_eq!(receiver.format, audio.format);
+        assert_eq!(receiver.payload_type, Some(audio.payload_type));
+        assert_eq!(receiver.sample_frames_per_packet, 48);
+        assert_eq!(receiver.sources, vec![Ipv4Addr::new(10, 0, 0, 100)]);
+
+        // And the video section is untouched by the audio one's arrival.
+        let video = crate::ReceiverConfig::from_stream_description(&outcome.description)
+            .expect("still receivable");
+        assert_eq!(video.bind, config.destination);
+        assert_eq!(video.width, 1920);
+    }
+
+    /// What the audio section actually says, spelled out — because for
+    /// 2110-30 these two lines are very nearly the whole description, and
+    /// a receiver that never met this sender has nothing else to go on.
+    #[test]
+    fn the_audio_section_declares_the_rate_channels_and_packet_time() {
+        let text = config()
+            .with_default_audio()
+            .to_sdp_string(Ipv4Addr::new(10, 0, 0, 100), &free_running());
+        assert!(text.contains("m=audio 5006 RTP/AVP 97"), "{text}");
+        assert!(text.contains("a=rtpmap:97 L24/48000/2"), "{text}");
+        assert!(text.contains("a=ptime:1"), "{text}");
+        assert!(text.contains("a=rtcp:5007"), "{text}");
+        // Both essences are timestamped from one timebase, so both carry
+        // the same reference clock and each its own media clock.
+        assert_eq!(text.matches("a=ts-refclk:").count(), 2, "{text}");
+        assert_eq!(text.matches("a=mediaclk:direct=0").count(), 2, "{text}");
+        // 2110-30 has no `a=fmtp` to write: depth, rate and channels are
+        // what `a=rtpmap` means. An empty one would say nothing.
+        assert!(!text.contains("a=fmtp:97"), "{text}");
+    }
+
+    /// An audio-only sender describes one essence and claims no raster.
+    #[test]
+    fn an_audio_only_sender_declares_no_video() {
+        let audio = AudioConfig::new(SocketAddrV4::new(Ipv4Addr::new(239, 100, 0, 2), 5006));
+        let config = SenderConfig::audio_only(audio)
+            .expect("an L24 48 kHz stereo essence is sendable")
+            .with_local_mac(Some(MAC))
+            .with_name("tone");
+        let text = config.to_sdp_string(Ipv4Addr::new(10, 0, 0, 100), &free_running());
+        assert!(!text.contains("m=video"), "{text}");
+        assert!(text.contains("m=audio 5006 RTP/AVP 97"), "{text}");
+
+        let outcome = lunalux_sdp::parse(&text).expect("parses");
+        assert!(
+            outcome.warnings.is_empty(),
+            "{:?}\n{text}",
+            outcome.warnings
+        );
+        assert_eq!(outcome.description.media.len(), 1);
+        assert!(
+            crate::ReceiverConfig::from_stream_description(&outcome.description).is_err(),
+            "there is no video here to receive"
+        );
+        crate::AudioReceiverConfig::from_stream_description(&outcome.description)
+            .expect("but there is audio");
+    }
+
+    /// The same refusals the video half makes, asked of the audio one:
+    /// before a socket is opened, naming the field at fault.
+    #[test]
+    fn an_unsendable_audio_essence_is_declined_by_validate() {
+        let audio = AudioConfig::new(SocketAddrV4::new(Ipv4Addr::new(239, 100, 0, 2), 5006))
+            .with_ptime_ns(333_333);
+        let err = config().with_audio(audio).validate().unwrap_err();
+        assert!(
+            matches!(err, ConfigError::UnsendableAudio { .. }),
+            "{err:?}"
+        );
+
+        // A 64-channel essence at 1 ms is a 9228-byte datagram, which does
+        // not fit the default MTU-sized packet buffer. Both numbers in the
+        // sentence.
+        let wide = AudioConfig::new(SocketAddrV4::new(Ipv4Addr::new(239, 100, 0, 2), 5006))
+            .with_format(
+                st2110_core::audio::AudioFormat::new(SampleFormat::L24, 48_000, 64)
+                    .expect("a format"),
+            );
+        let err = config().with_audio(wide).validate().unwrap_err();
+        assert!(
+            matches!(err, ConfigError::AudioPacketExceedsBuffer { .. }),
+            "{err:?}"
+        );
+        assert!(
+            err.to_string().contains("9216") || err.to_string().contains("1500"),
+            "{err}"
+        );
     }
 
     /// An unknown colorimetry is not a guess. The receiver's own rule is

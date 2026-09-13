@@ -52,6 +52,34 @@
 //! packet (ADR 0008), and counts what left late rather than claiming
 //! nothing did.
 //!
+//! # Two essences, one clock, one queue
+//!
+//! A sender with an audio essence emits both from **one thread and one
+//! epoch**. That is the point rather than an economy: video frame `i`
+//! happens at `epoch + i × frame period` and audio packet `j` happens at
+//! `epoch + j × ptime`, so the two RTP timelines are functions of the same
+//! number and cannot drift apart however long the session runs. `pattern
+//! bars --with-tone` is that arrangement, and `a=mediaclk:direct=` on both
+//! `m=` sections is that fact written down.
+//!
+//! The audio samples are *pulled* from an [`AudioSource`] rather than
+//! pushed through a queue, for the same reason — see that module. The
+//! session asks for the samples at absolute sample frame `at`, derived from
+//! the epoch, and a generator that is a pure function of `at` is aligned by
+//! construction.
+//!
+//! Both essences share the TX queue, whose contract is **non-decreasing
+//! departure order** (packet-model.md). So audio is not queued in bulk: it
+//! is emitted up to the departure of whatever this thread is about to
+//! queue next — the next frame's instant while waiting, and each video
+//! packet's own departure while packetizing — which interleaves the two
+//! flows in time order without either waiting on the other. A frame's
+//! packets spread across ~16 ms at 1080p60, and 16 audio packets belong
+//! inside that span; queueing them behind the frame would put a frame
+//! period of jitter on a flow whose whole job is to be evenly spaced.
+//! [`Core::queue`] then clamps departures to be non-decreasing anyway, so
+//! the contract is structurally true and not merely argued.
+//!
 //! # RTCP to a destination nobody is listening on
 //!
 //! The Sender Report socket is `connect`ed like the media one, so on a
@@ -86,15 +114,17 @@ use lunalux_net::{
     TxSender, TxSocket, TxSocketConfig,
 };
 use lunalux_timebase::{MediaTime, TimeBase};
+use st2110_core::audio;
 use st2110_core::rtp::{self, RtpHeader, FIXED_HEADER_LEN, MAX_CSRC};
 use st2110_core::scanline::Packetizer;
 use st2110_core::VIDEO_RTP_CLOCK_HZ;
 
+use crate::audio_source::AudioSource;
 use crate::error::StreamError;
 use crate::frame::{FrameBuf, FramePool};
 use crate::queue::FrameReceiver;
 use crate::rtcp::{self, SenderReport};
-use crate::sender_config::SenderConfig;
+use crate::sender_config::{AudioConfig, SenderConfig};
 use crate::sender_stats::{SenderStats, SenderStatsSnapshot};
 use crate::session::SessionId;
 
@@ -182,28 +212,57 @@ impl SenderSession {
     pub(crate) fn spawn(
         id: SessionId,
         config: SenderConfig,
+        audio_source: Box<dyn AudioSource>,
         timebase: Arc<dyn TimeBase>,
     ) -> Result<(Self, SenderHandles), StreamError> {
         config.validate()?;
 
-        let mut socket_config = TxSocketConfig::unicast(config.destination)
+        let socket_config = TxSocketConfig::unicast(config.destination)
             .with_interface(config.interface.clone())
             .with_ttl(config.ttl)
             .with_multicast_loop(config.multicast_loop);
-        socket_config.destination = config.destination;
-        let media = TxSocket::open(&socket_config)?;
-        let local_addr = media.local_addr();
+        let open_to = |destination: std::net::SocketAddrV4| -> Result<TxSocket, StreamError> {
+            let mut this = socket_config.clone();
+            this.destination = destination;
+            Ok(TxSocket::open(&this)?)
+        };
 
-        // RTCP rides the same TX thread as flow 1 rather than growing a
-        // thread and a socket layer of its own: it is one small datagram a
-        // second, it wants the same interface and TTL, and the pacer's
-        // queue keeps it in departure order with the media it describes.
-        let mut sockets = vec![media];
-        if let Some(port) = config.rtcp_port {
-            let mut rtcp_config = socket_config.clone();
-            rtcp_config.destination = std::net::SocketAddrV4::new(*config.destination.ip(), port);
-            sockets.push(TxSocket::open(&rtcp_config)?);
+        // One socket per flow, in a fixed order: video media, video RTCP,
+        // audio media, audio RTCP — each one present only if that essence
+        // is. RTCP rides the same TX thread rather than growing a thread
+        // and a socket layer of its own: it is one small datagram a second,
+        // it wants the same interface and TTL, and the pacer's queue keeps
+        // it in departure order with the media it describes. The audio
+        // essence rides it for the same reasons, plus one more: sharing the
+        // queue is what keeps the two essences' departures in one order.
+        let mut sockets: Vec<TxSocket> = Vec::with_capacity(4);
+        let mut flows = Flows::default();
+        if config.send_video {
+            flows.video = Some(FlowId(sockets.len() as u16));
+            sockets.push(open_to(config.destination)?);
+            if let Some(port) = config.rtcp_port {
+                flows.video_rtcp = Some(FlowId(sockets.len() as u16));
+                sockets.push(open_to(std::net::SocketAddrV4::new(
+                    *config.destination.ip(),
+                    port,
+                ))?);
+            }
         }
+        if let Some(audio) = &config.audio {
+            flows.audio = Some(FlowId(sockets.len() as u16));
+            sockets.push(open_to(audio.destination)?);
+            if let Some(port) = audio.rtcp_port {
+                flows.audio_rtcp = Some(FlowId(sockets.len() as u16));
+                sockets.push(open_to(std::net::SocketAddrV4::new(
+                    *audio.destination.ip(),
+                    port,
+                ))?);
+            }
+        }
+        let local_addr = sockets
+            .first()
+            .map(TxSocket::local_addr)
+            .ok_or(StreamError::NoEssences)?;
 
         let pool = BufferPool::new(config.packet_pool_buffers, config.packet_buffer_bytes)?;
         let mut tx_config = TxConfig::new(config.packet_queue_capacity);
@@ -227,6 +286,20 @@ impl SenderSession {
         let send_path = tx.send_path();
         let tx_reservation = tx.thread_reservation();
 
+        // Built here, where a failure is still something a caller can be
+        // told about, and where its scratch buffer is allocated once for
+        // the life of the session.
+        let audio = match (&config.audio, flows.audio) {
+            (Some(audio), Some(flow)) => Some(AudioEssence::new(
+                audio.clone(),
+                flow,
+                flows.audio_rtcp,
+                audio_source,
+                rtcp::cname_for(audio.ssrc, *local_addr.ip()),
+            )?),
+            _ => None,
+        };
+
         let core = Core {
             frames: frames_rx,
             tx,
@@ -234,6 +307,8 @@ impl SenderSession {
             stats: Arc::clone(&stats),
             cname,
             schedule: Schedule::new(&config),
+            flows,
+            audio,
             config,
             ext_seq: 0,
             frame_index: 0,
@@ -242,6 +317,7 @@ impl SenderSession {
             offered: 0,
             rtp_packets: 0,
             rtp_octets: 0,
+            last_depart: MediaTime(i64::MIN),
         };
 
         let thread_stop = Arc::clone(&stop);
@@ -345,6 +421,147 @@ pub(crate) struct SenderHandles {
 }
 
 // =====================================================================
+// Essences and flows
+// =====================================================================
+
+/// Which TX flow each essence's media and RTCP go out on.
+///
+/// Assigned in [`SenderSession::spawn`] from what is actually configured,
+/// rather than fixed by convention, because an audio-only sender has no
+/// video flow to number from. A video-only sender still comes out as
+/// flow 0 media, flow 1 RTCP, exactly as M4-02 wired it.
+#[derive(Debug, Clone, Copy, Default)]
+struct Flows {
+    video: Option<FlowId>,
+    video_rtcp: Option<FlowId>,
+    audio: Option<FlowId>,
+    audio_rtcp: Option<FlowId>,
+}
+
+/// Everything the audio essence of one sender session owns.
+///
+/// The audio counterpart of the video path's `Packetizer` + `Schedule` +
+/// report state, in one place because there is much less of it: a 2110-30
+/// packet has no payload header, so "packetizing" is generating samples and
+/// packing them, and the schedule is one multiplication.
+struct AudioEssence {
+    config: AudioConfig,
+    flow: FlowId,
+    rtcp_flow: Option<FlowId>,
+    source: Box<dyn AudioSource>,
+    /// Sample frames per packet, and therefore the RTP timestamp step.
+    samples_per_packet: u32,
+    payload_bytes: usize,
+    /// Interleaved sample scratch, allocated once at session start and
+    /// reused for every packet — the hot-path rule, applied to the one
+    /// buffer this path needs that is not a pool buffer.
+    scratch: Vec<i32>,
+    /// The next packet's index on the audio grid.
+    index: u64,
+    sequence_number: u16,
+    cname: String,
+    next_report: Option<MediaTime>,
+    rtp_packets: u32,
+    rtp_octets: u32,
+}
+
+impl AudioEssence {
+    fn new(
+        config: AudioConfig,
+        flow: FlowId,
+        rtcp_flow: Option<FlowId>,
+        source: Box<dyn AudioSource>,
+        cname: String,
+    ) -> Result<Self, StreamError> {
+        let samples_per_packet = config
+            .format
+            .samples_per_ptime(config.ptime_ns)
+            .map_err(|source| crate::error::ConfigError::UnsendableAudio { source })?;
+        let payload_bytes = config.format.payload_bytes(samples_per_packet);
+        let scratch = vec![0i32; samples_per_packet as usize * config.format.channels as usize];
+        // Where in sequence space this essence starts is arbitrary and
+        // must not be zero-by-default for every session on a host: a
+        // receiver that sees two streams start at 0 within a second of
+        // each other has no way to tell an SSRC collision from a restart.
+        // Derived from the SSRC, which is itself derived from the
+        // destination.
+        let sequence_number = (config.ssrc >> 16) as u16;
+        Ok(Self {
+            config,
+            flow,
+            rtcp_flow,
+            source,
+            samples_per_packet,
+            payload_bytes,
+            scratch,
+            index: 0,
+            sequence_number,
+            cname,
+            next_report: None,
+            rtp_packets: 0,
+            rtp_octets: 0,
+        })
+    }
+
+    /// When packet `index` departs, relative to the session epoch.
+    ///
+    /// The **end** of the sample window it carries, not the start: packet
+    /// `j` holds the samples of `[j·ptime, (j+1)·ptime)`, and a sender
+    /// cannot put a sample on the wire before the instant that sample
+    /// exists. So a 1 ms packet leaves one packet time after the audio it
+    /// describes began — which is also why an audio flow's RTP timestamp
+    /// is always a packet time behind the clock when it is read live.
+    ///
+    /// Computed from the sample count in 128-bit arithmetic rather than
+    /// from `ptime_ns`, so a packet time that does not divide a nanosecond
+    /// evenly still lands exactly where the sample clock says.
+    fn depart_offset_ns(&self, index: u64) -> i64 {
+        let samples = (index + 1) as u128 * u128::from(self.samples_per_packet);
+        ((samples * 1_000_000_000) / u128::from(self.config.format.sample_rate.max(1))) as i64
+    }
+
+    /// The RTP timestamp of packet `index`: this essence's declared offset
+    /// plus the sample frames before it. Wrapping is correct and expected.
+    fn rtp_time(&self, index: u64) -> u32 {
+        let ticks = index.wrapping_mul(u64::from(self.samples_per_packet));
+        self.config.rtp_offset.wrapping_add(ticks as u32)
+    }
+
+    /// The media clock read at an arbitrary instant — what an RTCP Sender
+    /// Report's RTP field needs.
+    fn rtp_time_at(&self, epoch: MediaTime, now: MediaTime) -> u32 {
+        let elapsed = now.0.saturating_sub(epoch.0).max(0) as u128;
+        let ticks = (elapsed * u128::from(self.config.format.sample_rate)) / 1_000_000_000;
+        self.config.rtp_offset.wrapping_add(ticks as u32)
+    }
+
+    /// The first sample frame packet `index` carries, counted from the
+    /// epoch — the position an [`AudioSource`] is asked about.
+    fn first_sample(&self, index: u64) -> u64 {
+        index.wrapping_mul(u64::from(self.samples_per_packet))
+    }
+}
+
+impl AudioEssence {
+    /// Pack this packet's scratch samples into the datagram body.
+    fn pack_into(&self, out: &mut [u8]) -> Result<usize, audio::AudioError> {
+        audio::pack(&self.config.format, &self.scratch, out)
+    }
+}
+
+impl std::fmt::Debug for AudioEssence {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // `dyn AudioSource` is not Debug (a generator is not data).
+        f.debug_struct("AudioEssence")
+            .field("destination", &self.config.destination)
+            .field("format", &self.config.format)
+            .field("samples_per_packet", &self.samples_per_packet)
+            .field("index", &self.index)
+            .finish()
+    }
+}
+
+// =====================================================================
 // The media clock and the departure schedule
 // =====================================================================
 
@@ -417,6 +634,9 @@ struct Core {
     stats: Arc<SenderStats>,
     config: SenderConfig,
     schedule: Schedule,
+    flows: Flows,
+    /// The audio essence, or `None` for a video-only sender.
+    audio: Option<AudioEssence>,
     cname: String,
     /// The 32-bit extended sequence number M3-01 documented: its low half
     /// is the RTP sequence number, its high half the 2110-20 payload's
@@ -433,11 +653,34 @@ struct Core {
     offered: u64,
     rtp_packets: u32,
     rtp_octets: u32,
+    /// The departure of the last packet queued, so the TX queue's
+    /// non-decreasing-order contract holds by construction across two
+    /// interleaved essences. See [`Core::queue`].
+    last_depart: MediaTime,
 }
 
 /// The sender thread body.
 fn run(mut core: Core, stop: Arc<AtomicBool>) {
     while !stop.load(Ordering::Acquire) {
+        // Audio first, every pass: it is due on its own grid and the next
+        // thing this thread queues — a frame's packets, or nothing at all
+        // — is what bounds how far ahead of the clock it may go. See
+        // `audio_horizon`.
+        core.emit_audio_to_horizon();
+
+        // An audio-only sender has no frames and no grid to wait on; the
+        // audio schedule above is its whole schedule.
+        if !core.config.send_video {
+            core.publish_tx_stats();
+            if !core.frames.is_connected() && core.audio.is_none() {
+                break;
+            }
+            if !stop.load(Ordering::Acquire) {
+                thread::sleep(SUBMIT_POLL);
+            }
+            continue;
+        }
+
         // Do not take a frame before it is nearly time to send it. Two
         // things fall out of waiting here rather than after: the media
         // clock, not the queue depth, is what governs the rate; and the
@@ -540,6 +783,9 @@ impl Core {
         self.frame_index = index + 1;
 
         let rtp_time = self.schedule.rtp_time(index);
+        // Everything due before this frame's instant goes out first, so
+        // the merged departure order stays non-decreasing.
+        self.emit_audio_until(epoch, at);
         self.maybe_report(epoch, at, now);
 
         let mut packetizer = match Packetizer::new(
@@ -561,6 +807,13 @@ impl Core {
 
         while !packetizer.is_done() {
             let offset = packetizer.bytes_emitted();
+            // The audio that belongs between the previous video packet and
+            // this one. A frame's packets span most of a frame period, and
+            // sixteen 1 ms audio packets belong *inside* that span at
+            // 1080p60 — queueing them around it would put a frame period
+            // of jitter on a flow whose whole job is to be evenly spaced.
+            let depart = self.schedule.depart(at, offset);
+            self.emit_audio_until(epoch, depart);
             let Some(mut buf) = self.acquire_packet() else {
                 self.stats.packets_dropped_no_buffer(1);
                 return;
@@ -608,8 +861,8 @@ impl Core {
             self.ext_seq = self.ext_seq.wrapping_add(1);
             let packet = TxPacket {
                 data: buf,
-                depart: self.schedule.depart(at, offset),
-                flow: FlowId(0),
+                depart,
+                flow: self.flows.video.unwrap_or(FlowId(0)),
             };
             let bytes = packet.data.len();
             if self.queue(packet) {
@@ -691,10 +944,236 @@ impl Core {
         }
     }
 
-    /// Which TX flow RTCP goes out on, or `None` when it is switched off.
-    /// Flow 1 is the second socket handed to `spawn_tx` — see `spawn`.
+    /// Which TX flow the video essence's RTCP goes out on, or `None` when
+    /// it is switched off. Assigned in `spawn` — see [`Flows`].
     fn rtcp_flow(&self) -> Option<FlowId> {
-        self.config.rtcp_port.map(|_| FlowId(1))
+        self.flows.video_rtcp
+    }
+
+    // -----------------------------------------------------------------
+    // The audio essence
+    // -----------------------------------------------------------------
+
+    /// Queue every audio packet due up to this thread's current horizon.
+    ///
+    /// The horizon is deliberately *not* "one lookahead from now". With a
+    /// video essence it is the next frame's instant, because that frame's
+    /// packets will be queued from there and the TX queue wants
+    /// non-decreasing departures; without one it is the ordinary lookahead.
+    /// Either way it is bounded in *time*, so the session behaves the same
+    /// at every geometry and packet time — the same reasoning as
+    /// [`MIN_LOOKAHEAD_NS`].
+    fn emit_audio_to_horizon(&mut self) {
+        if self.audio.is_none() {
+            return;
+        }
+        let now = self.timebase.now();
+        // An audio-only sender has no first frame to define its epoch, so
+        // the first pass with something to send defines it — a little in
+        // the future, exactly as the first frame does, so the first packet
+        // is not already late.
+        let epoch = match self.epoch {
+            Some(epoch) => epoch,
+            None if !self.config.send_video => *self
+                .epoch
+                .insert(MediaTime(now.0 + STARTUP_LEAD.as_nanos() as i64)),
+            // With a video essence, the first frame defines the epoch and
+            // audio starts from the same one. Until then there is nothing
+            // for either essence to be relative to.
+            None => return,
+        };
+        let horizon = self.audio_horizon(now, epoch);
+        self.emit_audio_until(epoch, horizon);
+        self.maybe_audio_report(epoch, now);
+    }
+
+    /// How far ahead of the media clock audio may be queued right now.
+    fn audio_horizon(&self, now: MediaTime, epoch: MediaTime) -> MediaTime {
+        let far = MediaTime(now.0.saturating_add(self.lookahead_ns()));
+        if !self.config.send_video {
+            return far;
+        }
+        let next_frame = MediaTime(epoch.0 + self.schedule.frame_offset_ns(self.frame_index));
+        if next_frame.0 > now.0 {
+            // Up to the next frame, which is where the video packets will
+            // pick up.
+            MediaTime(far.0.min(next_frame.0))
+        } else {
+            // The grid has slipped behind the clock: the producer is late,
+            // and the slot this frame index names is in the past. Audio
+            // must not stop because video did, so it runs to the ordinary
+            // horizon and `queue` keeps the departure order honest when
+            // the late frame finally arrives.
+            far
+        }
+    }
+
+    /// Queue audio packets whose departure is at or before `until`.
+    fn emit_audio_until(&mut self, epoch: MediaTime, until: MediaTime) {
+        while self.audio.is_some() {
+            let Some(audio) = self.audio.as_ref() else {
+                return;
+            };
+            let depart = MediaTime(epoch.0.saturating_add(audio.depart_offset_ns(audio.index)));
+            if depart.0 > until.0 {
+                return;
+            }
+            if !self.send_audio_packet(depart) {
+                return;
+            }
+        }
+    }
+
+    /// Build and queue one audio packet. Returns false if the session
+    /// should stop trying (no buffer, or the queue would not take it).
+    fn send_audio_packet(&mut self, depart: MediaTime) -> bool {
+        let Some(mut buf) = self.acquire_packet() else {
+            self.stats.packets_dropped_no_buffer(1);
+            return false;
+        };
+        let Some(audio) = self.audio.as_mut() else {
+            return false;
+        };
+
+        // Samples first, into the scratch that was allocated with the
+        // session. The generator is asked about an absolute position, so
+        // it stays in step with the video essence however long this runs.
+        let at = audio.first_sample(audio.index);
+        audio.source.fill(at, &mut audio.scratch);
+
+        let header = RtpHeader {
+            // ST 2110-30 has no frame boundary, so there is nothing for the
+            // marker bit to mean. RFC 3551 reserves it for the first packet
+            // after a silence suppression gap, which this sender never
+            // takes.
+            marker: false,
+            payload_type: audio.config.payload_type,
+            sequence_number: audio.sequence_number,
+            timestamp: audio.rtp_time(audio.index),
+            ssrc: audio.config.ssrc,
+            csrc: [0; MAX_CSRC],
+            csrc_count: 0,
+            extension: None,
+            padding_len: None,
+        };
+        let payload_bytes = audio.payload_bytes;
+        let built = {
+            let bytes = buf.fill_mut();
+            if bytes.len() < FIXED_HEADER_LEN + payload_bytes {
+                // Validated at configuration time, so this is a bug rather
+                // than an input problem — counted, never a panic on a
+                // session thread.
+                self.stats.packetize_errors(1);
+                return false;
+            }
+            let (head, tail) = bytes.split_at_mut(FIXED_HEADER_LEN);
+            // Packed straight into the datagram's body, like the video
+            // path's payload: no second copy.
+            if audio.pack_into(&mut tail[..payload_bytes]).is_err() {
+                self.stats.packetize_errors(1);
+                return false;
+            }
+            if rtp::build_into(head, &header, None, &[]).is_err() {
+                self.stats.packetize_errors(1);
+                return false;
+            }
+            payload_bytes
+        };
+        buf.set_len(FIXED_HEADER_LEN + built);
+
+        audio.index += 1;
+        audio.sequence_number = audio.sequence_number.wrapping_add(1);
+        audio.rtp_packets = audio.rtp_packets.wrapping_add(1);
+        audio.rtp_octets = audio.rtp_octets.wrapping_add(built as u32);
+        let flow = audio.flow;
+
+        if self.queue(TxPacket {
+            data: buf,
+            depart,
+            flow,
+        }) {
+            self.stats.packets_queued(1);
+            self.stats.payload_bytes(built as u64);
+            true
+        } else {
+            self.stats.packets_dropped_queue_full(1);
+            false
+        }
+    }
+
+    /// Emit a Sender Report for the audio essence if one is due.
+    ///
+    /// Its own report, its own SSRC, its own clock: RFC 3550's sender info
+    /// describes one synchronisation source, and the pair of reports is
+    /// precisely what lets a receiver put the two essences on one timeline
+    /// (ADR 0010 decision 2, and M5-01b's input).
+    fn maybe_audio_report(&mut self, epoch: MediaTime, now: MediaTime) {
+        let Some(audio) = self.audio.as_ref() else {
+            return;
+        };
+        let Some(flow) = audio.rtcp_flow else {
+            return;
+        };
+        // A report with nothing sent is a legal RTCP packet and a useless
+        // one — the same judgement the video path makes.
+        if audio.rtp_packets == 0 {
+            if let Some(audio) = self.audio.as_mut() {
+                audio.next_report = Some(now);
+            }
+            return;
+        }
+        let due = audio.next_report.unwrap_or(now);
+        if now.0 < due.0 {
+            if let Some(audio) = self.audio.as_mut() {
+                audio.next_report.get_or_insert(now);
+            }
+            return;
+        }
+        let interval = self.config.rtcp_interval_ns.max(1) as i64;
+        let report = SenderReport {
+            ssrc: audio.config.ssrc,
+            ntp_time: rtcp::ntp_from_media_time(now),
+            rtp_time: audio.rtp_time_at(epoch, now),
+            packet_count: audio.rtp_packets,
+            octet_count: audio.rtp_octets,
+        };
+        if let Some(audio) = self.audio.as_mut() {
+            audio.next_report = Some(MediaTime(due.0.saturating_add(interval).max(now.0)));
+        }
+
+        let Some(mut buf) = self.acquire_packet() else {
+            self.stats.rtcp_dropped(1);
+            return;
+        };
+        let cname = match self.audio.as_ref() {
+            Some(audio) => audio.cname.clone(),
+            None => return,
+        };
+        let len = {
+            let bytes = buf.fill_mut();
+            match rtcp::build_sender_report(bytes, &report, &cname) {
+                Ok(len) => len,
+                Err(_) => {
+                    self.stats.rtcp_dropped(1);
+                    return;
+                }
+            }
+        };
+        buf.set_len(len);
+        // At `last_depart` rather than at `now`: a Sender Report is due
+        // *now*, and the queue's order is what decides when it actually
+        // leaves. Queueing it beside the audio already scheduled keeps it
+        // adjacent to the media it describes.
+        let depart = self.last_depart.max(now);
+        if self.queue(TxPacket {
+            data: buf,
+            depart,
+            flow,
+        }) {
+            self.stats.rtcp_reports(1);
+        } else {
+            self.stats.rtcp_dropped(1);
+        }
     }
 
     /// Take a packet buffer, waiting out a briefly empty pool.
@@ -719,6 +1198,18 @@ impl Core {
     /// exactly the media rate without anything having to time it.
     fn queue(&mut self, packet: TxPacket) -> bool {
         let mut packet = packet;
+        // packet-model.md's departure contract: queue in non-decreasing
+        // `depart` order, because the TX thread stops at the first packet
+        // that is not yet due. Two essences interleaved are merged in time
+        // order by construction above — but a producer stall moves the
+        // video grid forward underneath audio already queued, and a clamp
+        // here makes the contract structurally true instead of an argument
+        // that has to keep being right. The cost when it ever binds is one
+        // packet leaving with the one ahead of it rather than before it.
+        if packet.depart.0 < self.last_depart.0 {
+            packet.depart = self.last_depart;
+        }
+        self.last_depart = packet.depart;
         for _ in 0..BACKPRESSURE_BUDGET {
             match self.tx.try_send(packet) {
                 Ok(()) => {
@@ -778,7 +1269,7 @@ impl Core {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::sender_config::SenderConfig;
+    use crate::sender_config::{AudioConfig, SenderConfig};
     use lunalux_sdp::model::Rational;
     use st2110_core::format::{Colorimetry, VideoFormat};
 
@@ -881,5 +1372,128 @@ mod tests {
     fn a_nonstandard_raster_spreads_across_the_whole_period() {
         let s = schedule(64, 4, Rational::new(60, 1));
         assert_eq!(s.active_window_ns, s.period_ns as u128);
+    }
+
+    // -----------------------------------------------------------------
+    // The audio essence's own clock
+    // -----------------------------------------------------------------
+
+    fn essence(config: AudioConfig) -> AudioEssence {
+        AudioEssence::new(
+            config,
+            FlowId(2),
+            Some(FlowId(3)),
+            Box::new(crate::Silence),
+            "cname".to_string(),
+        )
+        .expect("a sendable audio essence")
+    }
+
+    fn default_essence() -> AudioEssence {
+        essence(AudioConfig::new(std::net::SocketAddrV4::new(
+            std::net::Ipv4Addr::LOCALHOST,
+            5006,
+        )))
+    }
+
+    /// The audio media clock, like the video one: exact, derived from the
+    /// packet index rather than accumulated.
+    #[test]
+    fn the_audio_media_clock_is_exact() {
+        let a = default_essence();
+        assert_eq!(a.samples_per_packet, 48, "1 ms at 48 kHz");
+        assert_eq!(a.rtp_time(0), 0);
+        assert_eq!(a.rtp_time(1), 48);
+        assert_eq!(a.rtp_time(1000), 48_000, "one second, one 48 kHz second");
+
+        // An hour in, still exactly on the sample: nothing accumulated.
+        let hour = 3_600_000u64;
+        assert_eq!(a.rtp_time(hour), (hour * 48) as u32);
+        assert_eq!(a.depart_offset_ns(hour - 1), 3_600 * 1_000_000_000);
+    }
+
+    /// A packet leaves at the *end* of the window it carries, because a
+    /// sender cannot put a sample on the wire before that sample exists.
+    #[test]
+    fn an_audio_packet_departs_after_the_audio_it_carries() {
+        let a = default_essence();
+        assert_eq!(a.depart_offset_ns(0), 1_000_000, "the first ms, one ms in");
+        assert_eq!(a.depart_offset_ns(1), 2_000_000);
+        assert_eq!(a.first_sample(0), 0);
+        assert_eq!(a.first_sample(3), 144);
+    }
+
+    /// The other standard packet time, and a format where the sample count
+    /// per packet is not the round number it usually is.
+    #[test]
+    fn a_125us_packet_time_lands_on_whole_samples() {
+        let a = essence(
+            AudioConfig::new(std::net::SocketAddrV4::new(
+                std::net::Ipv4Addr::LOCALHOST,
+                5006,
+            ))
+            .with_ptime_ns(125_000),
+        );
+        assert_eq!(a.samples_per_packet, 6);
+        assert_eq!(a.rtp_time(8), 48, "eight packets is one millisecond");
+        assert_eq!(a.depart_offset_ns(7), 1_000_000);
+    }
+
+    /// The point of one epoch for two essences, asserted rather than
+    /// asserted-in-prose: a video frame and the audio packet covering the
+    /// same instant have RTP timestamps that map to the same media time.
+    #[test]
+    fn the_two_essences_are_two_readings_of_one_clock() {
+        let video = schedule(1920, 1080, Rational::new(60, 1));
+        let a = default_essence();
+        // One second after the epoch.
+        let second = 1_000_000_000i64;
+        let video_frames = 60u64;
+        let audio_packets = 1000u64;
+        assert_eq!(video.frame_offset_ns(video_frames), second);
+        assert_eq!(a.depart_offset_ns(audio_packets - 1), second);
+        // And each essence's own timestamp is one second of its own clock.
+        assert_eq!(video.rtp_time(video_frames), VIDEO_RTP_CLOCK_HZ);
+        assert_eq!(a.rtp_time(audio_packets), 48_000);
+    }
+
+    /// The report clock and the packet clock have to be the same clock, or
+    /// `a=mediaclk:direct` is a claim about two different ones.
+    #[test]
+    fn the_audio_report_clock_and_the_packet_clock_agree() {
+        let a = default_essence();
+        let epoch = MediaTime(5_000_000_000);
+        for index in [0u64, 1, 999, 1000, 60_001] {
+            let at = MediaTime(epoch.0 + a.depart_offset_ns(index));
+            // Read live at the packet's departure, which is one packet
+            // time after the samples it carries began.
+            let live = a.rtp_time_at(epoch, at);
+            let on_grid = a.rtp_time(index + 1);
+            assert_eq!(
+                live, on_grid,
+                "packet {index}: live {live} vs grid {on_grid}"
+            );
+        }
+    }
+
+    /// Two essences of one sender must not share an SSRC: a Sender Report
+    /// identifies which synchronisation source it describes, and two
+    /// reports with one SSRC describe nothing.
+    #[test]
+    fn the_two_essences_have_different_identities() {
+        let config = SenderConfig::new(
+            std::net::SocketAddrV4::new(std::net::Ipv4Addr::LOCALHOST, 5004),
+            VideoFormat::ycbcr422_10(Colorimetry::Bt709),
+            64,
+            4,
+            Rational::new(60, 1),
+        )
+        .expect("sendable")
+        .with_default_audio();
+        let audio = config.audio.as_ref().expect("configured");
+        assert_ne!(config.ssrc, audio.ssrc);
+        assert_ne!(config.payload_type, audio.payload_type);
+        assert_ne!(config.destination.port(), audio.destination.port());
+        assert_ne!(config.rtcp_port, audio.rtcp_port);
     }
 }

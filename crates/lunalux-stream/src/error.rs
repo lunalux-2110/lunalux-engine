@@ -150,6 +150,11 @@ pub enum StreamError {
     Audio(#[from] AudioError),
     #[error("no receiver configurations: a shared RX thread with no flows would receive nothing")]
     NoReceivers,
+    #[error(
+        "sender configuration emits no essence: `send_video` is false and no audio essence is \
+         configured, so there would be nothing to open a socket for"
+    )]
+    NoEssences,
     #[error("spawning session thread: {source}")]
     SpawnSessionThread {
         #[source]

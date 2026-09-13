@@ -235,6 +235,7 @@ pub struct Sender {
     destination: SocketAddrV4,
     local_addr: SocketAddrV4,
     rtcp_port: Option<u16>,
+    audio: Option<crate::AudioConfig>,
     send_path: SendPath,
     thread_policy: Option<ThreadReservation>,
     tx_thread_policy: Option<ThreadReservation>,
@@ -366,6 +367,13 @@ impl Sender {
     /// is emitting none.
     pub fn rtcp_port(&self) -> Option<u16> {
         self.rtcp_port
+    }
+
+    /// The audio essence this sender is also emitting, or `None` for a
+    /// video-only sender. Its destination, format, packet time and RTCP
+    /// port are the ones the `m=audio` section declares.
+    pub fn audio(&self) -> Option<&crate::AudioConfig> {
+        self.audio.as_ref()
     }
 
     /// Which syscall the TX thread is putting bytes on the wire with.
@@ -771,6 +779,25 @@ impl Engine {
     /// the engine is where the host is visible. See
     /// [`host_clock_identity`].
     pub fn add_sender(&mut self, config: SenderConfig) -> Result<Sender, StreamError> {
+        self.add_sender_with_audio(config, Box::new(crate::Silence))
+    }
+
+    /// The same, with the samples for the configured audio essence coming
+    /// from `audio`.
+    ///
+    /// Separate from [`add_sender`](Self::add_sender) because a generator
+    /// is not a value a `SenderConfig` could hold: it has state, it is not
+    /// comparable, and it is called on the session thread. A sender with an
+    /// audio essence and no source emits digital silence — a real stream,
+    /// deliberately, because a description with an `m=audio` section and
+    /// nothing on the port looks from the far end exactly like a sender
+    /// that failed. `audio` is ignored by a sender configured with no audio
+    /// essence.
+    pub fn add_sender_with_audio(
+        &mut self,
+        config: SenderConfig,
+        audio: Box<dyn crate::AudioSource>,
+    ) -> Result<Sender, StreamError> {
         let mut config = config;
         if config.local_mac.is_none() {
             config.local_mac = host_clock_identity(&config.interface);
@@ -779,7 +806,7 @@ impl Engine {
         let id = SessionId(self.next_id);
         let name = config.name.clone();
         let (session, handles) =
-            SenderSession::spawn(id, config.clone(), Arc::clone(&self.timebase))?;
+            SenderSession::spawn(id, config.clone(), audio, Arc::clone(&self.timebase))?;
 
         // Generated once the sockets are open, because two of its fields
         // are only knowable then: the address the flow actually leaves
@@ -802,6 +829,7 @@ impl Engine {
             destination: config.destination,
             local_addr: handles.local_addr,
             rtcp_port: config.rtcp_port,
+            audio: config.audio.clone(),
             send_path: handles.send_path,
             thread_policy,
             tx_thread_policy: handles.tx_reservation,
