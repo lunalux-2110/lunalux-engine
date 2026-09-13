@@ -1576,6 +1576,7 @@ dependencies = [
  "lunalux-net",
  "lunalux-nmos",
  "lunalux-nmos-node",
+ "lunalux-node-service",
  "lunalux-sdp",
  "lunalux-stream",
  "lunalux-timebase",
@@ -1601,10 +1602,14 @@ dependencies = [
 name = "lunalux-ffi"
 version = "0.0.1"
 dependencies = [
+ "lunalux-config",
  "lunalux-net",
+ "lunalux-nmos-node",
+ "lunalux-node-service",
  "lunalux-sdp",
  "lunalux-stream",
  "lunalux-timebase",
+ "serde_json",
  "st2110-core",
 ]
 
@@ -1646,6 +1651,15 @@ name = "lunalux-nmos-node"
 version = "0.0.1"
 dependencies = [
  "lunalux-sdp",
+ "serde_json",
+ "thiserror 2.0.20",
+]
+
+[[package]]
+name = "lunalux-node-service"
+version = "0.0.1"
+dependencies = [
+ "lunalux-nmos-node",
  "serde_json",
  "thiserror 2.0.20",
 ]

@@ -35,6 +35,7 @@ lunalux-config.workspace = true
 lunalux-net.workspace = true
 lunalux-nmos.workspace = true
 lunalux-nmos-node.workspace = true
+lunalux-node-service.workspace = true
 lunalux-sdp.workspace = true
 lunalux-stream.workspace = true
 lunalux-timebase.workspace = true

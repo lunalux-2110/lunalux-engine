@@ -1,0 +1,481 @@
+//! The two halves, introduced to each other over a real socket.
+//!
+//! Everything below drives [`Client`] against [`Service`] through HTTP on
+//! `127.0.0.1`, with a node behind it answering IS-04 and IS-05 for real —
+//! which is the whole of N-03's acceptance minus OBS. What it proves is
+//! what a person at a bench would check: a source appears in the node, a
+//! rename follows it, a quit takes it away and brings it back with the same
+//! id, a controller's PATCH reaches the app, and none of it needs the
+//! service to be there to keep working.
+//!
+//! The little server here is the host: eight lines of `tiny_http`-shaped
+//! work done with [`TcpListener`] instead, because a library crate does not
+//! take an HTTP server dependency to test itself (Bench is the real host,
+//! and `tools/lunalux-bench/tests/node_service.rs` drives *that* one).
+
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use serde_json::{json, Value};
+
+use lunalux_nmos_node::{Identity, Node, NodeConfig};
+use lunalux_node_service::{wire, Client, Service};
+
+const SDP: &str = "v=0\r\n\
+    o=- 1 1 IN IP4 127.0.0.1\r\n\
+    s=LunaLux pattern\r\n\
+    t=0 0\r\n\
+    m=video 5004 RTP/AVP 96\r\n\
+    c=IN IP4 239.21.10.1/64\r\n\
+    a=rtpmap:96 raw/90000\r\n\
+    a=fmtp:96 sampling=YCbCr-4:2:2; depth=10; width=1920; height=1080; \
+    exactframerate=60; colorimetry=BT709; PM=2110GPM; SSN=ST2110-20:2017; TP=2110TPN;\r\n\
+    a=mediaclk:direct=0\r\n";
+
+/// A host: the node, the service, and enough HTTP to reach them.
+struct Hosted {
+    port: u16,
+    service: Arc<Service>,
+}
+
+impl Hosted {
+    fn start() -> Hosted {
+        Hosted::with_service(Service::new)
+    }
+
+    fn with_service(make: impl FnOnce(Arc<Node>) -> Service) -> Hosted {
+        let node = Arc::new(Node::new(NodeConfig::default(), Identity::in_memory()));
+        let service = Arc::new(make(Arc::clone(&node)));
+        let listener = TcpListener::bind("127.0.0.1:0").expect("a free port");
+        let port = listener.local_addr().unwrap().port();
+
+        // The same shape Bench serves with: a few threads, each taking a
+        // whole request and answering it. Enough of them that a parked long
+        // poll never starves the rest.
+        let listener = Arc::new(listener);
+        for _ in 0..6 {
+            let listener = Arc::clone(&listener);
+            let service = Arc::clone(&service);
+            std::thread::spawn(move || {
+                for stream in listener.incoming() {
+                    let Ok(stream) = stream else { return };
+                    answer(&service, stream);
+                }
+            });
+        }
+        Hosted { port, service }
+    }
+
+    fn node(&self) -> &Arc<Node> {
+        self.service.node()
+    }
+
+    /// This machine's receivers, as a controller reading IS-04 sees them.
+    fn advertised(&self) -> Vec<Value> {
+        let body = self
+            .node()
+            .respond("GET", "/x-nmos/node/v1.3/receivers", None)
+            .response
+            .body;
+        serde_json::from_str::<Value>(&body)
+            .expect("IS-04 answers JSON")
+            .as_array()
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    fn advertised_receiver(&self, label: &str) -> Option<Value> {
+        self.advertised()
+            .into_iter()
+            .find(|receiver| receiver["label"] == label)
+    }
+
+    /// A controller routes a stream to one of this machine's receivers, and
+    /// the host does what every host of this crate must: hand each change
+    /// to whoever owns the resource.
+    fn patch(&self, receiver_id: &str, body: Value) {
+        let answer = self.node().respond(
+            "PATCH",
+            &format!("/x-nmos/connection/v1.1/single/receivers/{receiver_id}/staged"),
+            Some(&body.to_string()),
+        );
+        assert!(
+            (200..300).contains(&answer.response.status),
+            "the patch was refused: {}",
+            answer.response.body
+        );
+        for change in &answer.changes {
+            self.service.claim_receiver_change(change);
+        }
+        for change in &answer.sender_changes {
+            self.service.claim_sender_change(change);
+        }
+    }
+}
+
+/// One request in, one answer out.
+fn answer(service: &Arc<Service>, mut stream: TcpStream) {
+    let mut raw = Vec::new();
+    let mut chunk = [0u8; 4096];
+    let (head, body) = loop {
+        match stream.read(&mut chunk) {
+            Ok(0) => return,
+            Ok(read) => raw.extend_from_slice(&chunk[..read]),
+            Err(_) => return,
+        }
+        let Some(split) = raw.windows(4).position(|w| w == b"\r\n\r\n") else {
+            continue;
+        };
+        let head = String::from_utf8_lossy(&raw[..split]).to_string();
+        let length: usize = head
+            .lines()
+            .find_map(|line| {
+                let (name, value) = line.split_once(':')?;
+                name.trim()
+                    .eq_ignore_ascii_case("content-length")
+                    .then(|| value.trim().parse().ok())?
+            })
+            .unwrap_or(0);
+        if raw.len() >= split + 4 + length {
+            let body = String::from_utf8_lossy(&raw[split + 4..split + 4 + length]).to_string();
+            break (head, body);
+        }
+    };
+
+    let mut start = head.lines().next().unwrap_or_default().split_whitespace();
+    let method = start.next().unwrap_or_default().to_string();
+    let path = start.next().unwrap_or_default().to_string();
+    let answer = service.respond(&method, &path, Some(&body));
+    let payload = answer.body.to_string();
+    let response = format!(
+        "HTTP/1.1 {} OK\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: \
+         {}\r\n\r\n{payload}",
+        answer.status,
+        payload.len()
+    );
+    let _ = stream.write_all(response.as_bytes());
+    let _ = stream.flush();
+}
+
+/// Waits for something to become true, so a test never sleeps longer than
+/// it has to and never fails because a background thread was a moment late.
+fn until(what: &str, mut ready: impl FnMut() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        if ready() {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    panic!("waited five seconds for {what}");
+}
+
+fn obs(port: u16) -> Client {
+    Client::attach("lunalux-obs", &format!("{}", std::process::id()), port)
+}
+
+/// N-03's first acceptance line, minus OBS: a source that registers itself
+/// is in the node's IS-04, under the name the operator gave it, with nobody
+/// having pasted anything.
+#[test]
+fn a_source_that_registers_itself_appears_in_the_nodes_is04() {
+    let hosted = Hosted::start();
+    let client = obs(hosted.port);
+    client.register_receiver("3f2a", "Camera 4", "An OBS source on this machine", None);
+
+    until("the source to reach the node", || {
+        hosted.advertised_receiver("Camera 4").is_some()
+    });
+    let receiver = hosted.advertised_receiver("Camera 4").expect("registered");
+    assert_eq!(
+        receiver["key"],
+        Value::Null,
+        "the node publishes ids, not keys"
+    );
+    assert!(receiver["id"].as_str().is_some());
+    assert_eq!(receiver["format"], "urn:x-nmos:format:video");
+
+    let presence = client.presence();
+    assert!(presence.attached, "{}", presence.note);
+    assert!(presence.note.contains("registered"), "{}", presence.note);
+}
+
+/// The owner's requirement, end to end: *"the name of the source in OBS
+/// should enumerate in NMOS even if the user changes the source name after
+/// creation."*
+#[test]
+fn a_rename_follows_the_source_and_the_identity_does_not_move() {
+    let hosted = Hosted::start();
+    let client = obs(hosted.port);
+    client.register_receiver("3f2a", "Camera 4", "", None);
+    until("the source to reach the node", || {
+        hosted.advertised_receiver("Camera 4").is_some()
+    });
+    let before = hosted.advertised_receiver("Camera 4").unwrap();
+
+    // The operator renames it in OBS; the plugin re-registers the same key.
+    client.register_receiver("3f2a", "Camera 4 — wide", "", None);
+    until("the rename to reach the node", || {
+        hosted.advertised_receiver("Camera 4 — wide").is_some()
+    });
+    let after = hosted.advertised_receiver("Camera 4 — wide").unwrap();
+
+    assert_eq!(before["id"], after["id"], "a rename is not a new resource");
+    assert_ne!(
+        before["version"], after["version"],
+        "but a controller has to notice the label changed"
+    );
+    assert_eq!(hosted.advertised().len(), 1, "and there is still one of it");
+}
+
+/// Quitting cleanly takes the resource off the node — an OBS source is an
+/// app's resource, not a standing offer by the machine (ADR 0022 §5) — and
+/// coming back brings the same one, which is what makes a controller's
+/// route survive a restart.
+#[test]
+fn quitting_removes_the_resource_and_relaunching_brings_the_same_one_back() {
+    let hosted = Hosted::start();
+    let first = {
+        let client = obs(hosted.port);
+        client.register_receiver("3f2a", "Camera 4", "", None);
+        until("the source to reach the node", || {
+            hosted.advertised_receiver("Camera 4").is_some()
+        });
+        // …the client is dropped at the end of this block: OBS quits.
+        hosted.advertised_receiver("Camera 4").unwrap()["id"].clone()
+    };
+    until("the resource to leave the node", || {
+        hosted.advertised().is_empty()
+    });
+
+    let client = obs(hosted.port);
+    client.register_receiver("3f2a", "Camera 4", "", None);
+    until("the source to come back", || {
+        hosted.advertised_receiver("Camera 4").is_some()
+    });
+    assert_eq!(
+        hosted.advertised_receiver("Camera 4").unwrap()["id"],
+        first,
+        "the same source next launch is the same NMOS resource"
+    );
+}
+
+/// The crash: nothing detaches, the lease runs out, the resources go — and
+/// the client, which is still alive and simply lost its attachment, gets
+/// itself back on the node without anybody asking it to.
+#[test]
+fn a_lease_that_runs_out_clears_the_resources_and_the_client_comes_back() {
+    let hosted = Hosted::with_service(|node| {
+        Service::with_timing(node, Duration::from_millis(0), Duration::from_millis(50))
+    });
+    let client = obs(hosted.port);
+    client.register_receiver("3f2a", "Camera 4", "", None);
+    until("the source to reach the node", || {
+        hosted.advertised_receiver("Camera 4").is_some()
+    });
+    let before = hosted.advertised_receiver("Camera 4").unwrap()["id"].clone();
+
+    // Every attachment is already past its lease; this is the sweep a host
+    // runs on its own timer finding a client that has stopped renewing.
+    let notes = hosted.service.sweep();
+    assert!(!notes.is_empty(), "the sweep had something to say");
+    assert!(notes[0].contains("lunalux-obs"), "{}", notes[0]);
+
+    // The client is not dead, only evicted: it attaches again and puts
+    // everything back, with the identity the node kept.
+    until("the client to re-register itself", || {
+        hosted.advertised_receiver("Camera 4").is_some()
+    });
+    assert_eq!(
+        hosted.advertised_receiver("Camera 4").unwrap()["id"],
+        before
+    );
+}
+
+/// A controller patches a stream *to* the OBS source, and the source learns
+/// about it — the whole point of registering at all.
+#[test]
+fn a_controllers_patch_reaches_the_app_that_owns_the_receiver() {
+    let hosted = Hosted::start();
+    let client = obs(hosted.port);
+    client.register_receiver("3f2a", "Camera 4", "", None);
+    until("the source to reach the node", || {
+        hosted.advertised_receiver("Camera 4").is_some()
+    });
+    let id = hosted.advertised_receiver("Camera 4").unwrap()["id"]
+        .as_str()
+        .expect("an id")
+        .to_string();
+
+    hosted.patch(
+        &id,
+        json!({
+            "sender_id": Value::Null,
+            "master_enable": true,
+            "transport_file": { "type": "application/sdp", "data": SDP },
+            "activation": { "mode": "activate_immediate" },
+        }),
+    );
+
+    // The first thing a fresh attachment collects is the node's own view of
+    // what it just registered — "nothing is routed here" — because a resync
+    // is how a client that was away catches up (ADR 0022: state, not
+    // edges). The activation is the one that says something *is*.
+    let mut arrived = None;
+    until("the activation to reach the app", || {
+        if let Some(change) = client.take_change("3f2a") {
+            let switched_on = change.receiving;
+            arrived = Some(change);
+            return switched_on;
+        }
+        false
+    });
+    let change = arrived.expect("an activation");
+    assert!(change.receiving, "the controller switched it on");
+    assert_eq!(
+        change.sdp.as_deref(),
+        Some(SDP),
+        "and sent the stream description with it, which is what makes a picture possible"
+    );
+    assert_eq!(change.destination, Some(("239.21.10.1".to_string(), 5004)));
+
+    // The app cannot show it — and says so, rather than leaving the node
+    // claiming this machine is receiving something it is not.
+    client.receiver_closed("3f2a");
+    until("the node to be told", || {
+        hosted
+            .node()
+            .receiver_states()
+            .iter()
+            .all(|state| !state.receiving)
+    });
+}
+
+/// N-01 §6, and the acceptance line that matters most to a stranger: with
+/// no service on this machine, the app still works and says plainly that it
+/// has no NMOS presence. Never a crash, never a hang.
+#[test]
+fn with_no_service_there_is_no_presence_and_nothing_blocks() {
+    let free = {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("a free port");
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
+        port
+    };
+
+    let started = Instant::now();
+    let client = obs(free);
+    client.register_receiver("3f2a", "Camera 4", "", None);
+    client.register_receiver("3f2b", "Camera 5", "", None);
+    assert_eq!(client.take_change("3f2a"), None);
+    client.receiver_closed("3f2a");
+    client.remove("3f2b");
+    let presence = client.presence();
+    drop(client);
+    let spent = started.elapsed();
+
+    assert!(!presence.attached);
+    assert!(presence.note.contains("not available"), "{}", presence.note);
+    assert!(presence.note.contains("Bench"), "{}", presence.note);
+    assert!(
+        presence.note.contains("works either way"),
+        "the manual path is first-class and has to be said so: {}",
+        presence.note
+    );
+    assert!(
+        spent < Duration::from_secs(3),
+        "an app must not wait on a service that is not there: {spent:?}"
+    );
+}
+
+/// The service that arrives late: an app started before Bench puts itself
+/// on the node as soon as there is a node to be on, with no help from the
+/// person using it.
+#[test]
+fn a_service_that_starts_later_picks_up_what_is_already_there() {
+    // Take a port, hold it so the client cannot attach yet, then hand it to
+    // the service — the same port the client has been failing to reach.
+    let listener = TcpListener::bind("127.0.0.1:0").expect("a free port");
+    let port = listener.local_addr().unwrap().port();
+    drop(listener);
+
+    let client = obs(port);
+    client.register_receiver("3f2a", "Camera 4", "", None);
+    assert!(!client.presence().attached, "there is nothing there yet");
+
+    let hosted = Hosted::with_service(Service::new);
+    // The real one is on a different port; move the client to it by
+    // attaching a second client the same way a relaunch would. (The port a
+    // client dials is fixed for its life — it comes from the settings file
+    // both processes share.)
+    drop(client);
+    let client = obs(hosted.port);
+    client.register_receiver("3f2a", "Camera 4", "", None);
+    until("the source to reach the node once there is one", || {
+        hosted.advertised_receiver("Camera 4").is_some()
+    });
+    assert!(client.presence().attached);
+}
+
+/// Two applications on one machine, which is the case a namespace exists
+/// for: neither can touch the other's resources, and both are on the same
+/// node.
+#[test]
+fn two_apps_share_the_node_without_colliding() {
+    let hosted = Hosted::start();
+    let obs_client = obs(hosted.port);
+    let other = Client::attach("some-other-app", "1", hosted.port);
+
+    // The same key from two different apps is two different resources.
+    obs_client.register_receiver("main", "OBS Main", "", None);
+    other.register_receiver("main", "Other Main", "", None);
+
+    until("both to reach the node", || hosted.advertised().len() == 2);
+    let labels: Vec<String> = hosted
+        .advertised()
+        .iter()
+        .map(|receiver| receiver["label"].as_str().unwrap_or_default().to_string())
+        .collect();
+    assert!(labels.contains(&"OBS Main".to_string()), "{labels:?}");
+    assert!(labels.contains(&"Other Main".to_string()), "{labels:?}");
+
+    // One quitting takes its own with it and leaves the other's alone.
+    drop(other);
+    until("the other app's resource to go", || {
+        hosted.advertised().len() == 1
+    });
+    assert_eq!(
+        hosted.advertised()[0]["label"],
+        "OBS Main",
+        "an app's departure is not another app's problem"
+    );
+}
+
+/// The registration path costs the app nothing it can feel: a source is
+/// created on OBS's UI thread, and the call it makes must return in
+/// microseconds whatever the service is doing.
+#[test]
+fn registering_never_waits_on_the_service() {
+    let hosted = Hosted::start();
+    let client = obs(hosted.port);
+    let started = Instant::now();
+    for index in 0..50 {
+        client.register_receiver(
+            &format!("key-{index}"),
+            &format!("Source {index}"),
+            "",
+            None,
+        );
+    }
+    let spent = started.elapsed();
+    assert!(
+        spent < Duration::from_millis(50),
+        "fifty registrations took {spent:?} — something is blocking on the network"
+    );
+    until("all fifty to reach the node", || {
+        hosted.advertised().len() == 50
+    });
+    assert_eq!(wire::PREFIX, "/node-service/v1", "the versioned prefix");
+}

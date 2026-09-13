@@ -1,0 +1,291 @@
+//! The wire contract: paths, field names, and the JSON both halves agree
+//! on.
+//!
+//! One module rather than two mirrored ones, because the failure this
+//! prevents is the only one a two-process JSON API really has: the server
+//! spelling a field one way and the client the other, discovered at a bench
+//! six weeks later. Both halves of this crate encode and decode through the
+//! functions here, so a renamed field breaks a compile rather than a
+//! registration.
+//!
+//! # Versioning
+//!
+//! Every path begins with [`PREFIX`], which carries the version. A future
+//! daemon serves `/node-service/v1/…` unchanged (ADR 0022); a second
+//! version would be a second prefix served beside it, not a reshaping of
+//! this one.
+
+use serde_json::{json, Map, Value};
+
+use lunalux_nmos_node::{ReceiverChange, SenderChange};
+
+/// Everything this service serves hangs off here.
+pub const PREFIX: &str = "/node-service/v1";
+
+/// `POST` — begin an attachment and take a lease. `{app, instance}` in,
+/// `{token, lease_seconds, node_label}` out.
+pub const ATTACH: &str = "attach";
+
+/// `POST` — register or update a receiver. Idempotent under its key.
+pub const RECEIVER: &str = "receiver";
+
+/// `POST` — register or update a sender. Idempotent under its key.
+pub const SENDER: &str = "sender";
+
+/// `POST` — stop advertising one of this attachment's resources.
+pub const REMOVE: &str = "remove";
+
+/// `POST` — this receiver is not receiving after all (the app could not
+/// show what it was patched to).
+pub const RECEIVER_CLOSED: &str = "receiver-closed";
+
+/// `POST` — this sender did or did not reach the wire.
+pub const SENDER_TRANSMITTING: &str = "sender-transmitting";
+
+/// `GET` — the long poll. `?token=…&wait=<seconds>`.
+pub const CHANGES: &str = "changes";
+
+/// `GET` — every resource this attachment owns and what the node currently
+/// believes about it. The resync half of "state, not edges".
+pub const RESOURCES: &str = "resources";
+
+/// `POST` — give the lease back now rather than letting it expire.
+pub const DETACH: &str = "detach";
+
+/// Whether `path` belongs to this service at all, so a host can route to it
+/// without knowing its routes.
+pub fn owns(path: &str) -> bool {
+    let path = path.split(['?', '#']).next().unwrap_or("");
+    path == PREFIX || path.starts_with(&format!("{PREFIX}/"))
+}
+
+/// The route name out of a full path: `/node-service/v1/attach` → `attach`.
+///
+/// `None` for a path that is not this service's, and for the bare prefix.
+pub fn route(path: &str) -> Option<&str> {
+    let path = path.split(['?', '#']).next().unwrap_or("");
+    let leaf = path.strip_prefix(PREFIX)?.trim_end_matches('/');
+    let leaf = leaf.strip_prefix('/')?;
+    (!leaf.is_empty() && !leaf.contains('/')).then_some(leaf)
+}
+
+/// The URL a client asks one route on, query included.
+pub fn url(route: &str, query: &str) -> String {
+    if query.is_empty() {
+        format!("{PREFIX}/{route}")
+    } else {
+        format!("{PREFIX}/{route}?{query}")
+    }
+}
+
+/// One `name=value` out of a query string, undecoded — every value this
+/// service takes in a query is a token or a number, and neither is ever
+/// escaped.
+pub fn query_value<'a>(query: &'a str, name: &str) -> Option<&'a str> {
+    query.split('&').find_map(|pair| {
+        let (key, value) = pair.split_once('=')?;
+        (key == name).then_some(value)
+    })
+}
+
+/// A string field a request must carry.
+pub fn text(body: &Value, field: &str) -> Option<String> {
+    body.get(field)
+        .and_then(Value::as_str)
+        .map(str::to_string)
+        .filter(|value| !value.is_empty())
+}
+
+/// A string field a request may carry, empty being the same as absent.
+pub fn optional_text(body: &Value, field: &str) -> Option<String> {
+    text(body, field)
+}
+
+/// A boolean field, defaulting rather than failing: every one of them has
+/// an unambiguous "no" and a client that omits it means that.
+pub fn flag(body: &Value, field: &str) -> bool {
+    body.get(field).and_then(Value::as_bool).unwrap_or(false)
+}
+
+/// A receiver activation, as it crosses.
+pub fn receiver_change_json(change: &ReceiverChange) -> Value {
+    json!({
+        "key": change.key,
+        "label": change.label,
+        "receiving": change.receiving,
+        "sdp": change.sdp,
+        "destination": destination_json(change.destination.as_ref()),
+    })
+}
+
+/// A sender activation, as it crosses.
+pub fn sender_change_json(change: &SenderChange) -> Value {
+    json!({
+        "key": change.key,
+        "label": change.label,
+        "transmitting": change.transmitting,
+        "destination": destination_json(change.destination.as_ref()),
+    })
+}
+
+fn destination_json(destination: Option<&(String, u16)>) -> Value {
+    match destination {
+        Some((group, port)) => json!({ "group": group, "port": port }),
+        None => Value::Null,
+    }
+}
+
+fn destination_of(value: &Value) -> Option<(String, u16)> {
+    let destination = value.get("destination")?;
+    let group = destination.get("group")?.as_str()?.to_string();
+    let port = u16::try_from(destination.get("port")?.as_u64()?).ok()?;
+    Some((group, port))
+}
+
+/// Reads back what [`receiver_change_json`] wrote. `None` if a field the
+/// change cannot do without is missing — a change with no key names no
+/// resource, and acting on it would be acting on the wrong one.
+pub fn receiver_change_of(value: &Value) -> Option<ReceiverChange> {
+    Some(ReceiverChange {
+        key: value.get("key")?.as_str()?.to_string(),
+        label: value
+            .get("label")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string(),
+        receiving: value
+            .get("receiving")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+        sdp: value
+            .get("sdp")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+            .filter(|sdp| !sdp.is_empty()),
+        destination: destination_of(value),
+    })
+}
+
+/// Reads back what [`sender_change_json`] wrote.
+pub fn sender_change_of(value: &Value) -> Option<SenderChange> {
+    Some(SenderChange {
+        key: value.get("key")?.as_str()?.to_string(),
+        label: value
+            .get("label")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string(),
+        transmitting: value
+            .get("transmitting")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+        destination: destination_of(value),
+    })
+}
+
+/// The body of a refusal: one sentence, plus the one flag a client
+/// branches on.
+///
+/// `attach_again` is the whole of a client's error handling: a token that
+/// is unknown or has expired is not a failure to report to a person, it is
+/// "attach and register everything again", which the client does by itself.
+pub fn error_json(message: &str, attach_again: bool) -> Value {
+    let mut object = Map::new();
+    object.insert("error".into(), json!(message));
+    if attach_again {
+        object.insert("attach_again".into(), json!(true));
+    }
+    Value::Object(object)
+}
+
+/// Whether a refusal said to attach again.
+pub fn says_attach_again(body: &Value) -> bool {
+    flag(body, "attach_again")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_service_owns_its_prefix_and_nothing_else() {
+        assert!(owns("/node-service/v1/attach"));
+        assert!(owns("/node-service/v1/changes?token=abc"));
+        assert!(owns(PREFIX));
+        assert!(!owns("/api/status"));
+        assert!(!owns("/x-nmos/node/v1.3/self"));
+        // A path that merely starts with the same letters is not ours.
+        assert!(!owns("/node-service/v11/attach"));
+    }
+
+    #[test]
+    fn a_route_is_the_leaf_without_the_query() {
+        assert_eq!(route("/node-service/v1/attach"), Some("attach"));
+        assert_eq!(
+            route("/node-service/v1/changes?token=abc&wait=20"),
+            Some("changes")
+        );
+        assert_eq!(route("/node-service/v1/"), None);
+        assert_eq!(route("/node-service/v1/deeper/path"), None);
+        assert_eq!(route("/api/status"), None);
+    }
+
+    #[test]
+    fn a_url_is_what_route_reads_back() {
+        let url = url(CHANGES, "token=abc&wait=20");
+        assert_eq!(route(&url), Some(CHANGES));
+        assert_eq!(query_value("token=abc&wait=20", "token"), Some("abc"));
+        assert_eq!(query_value("token=abc&wait=20", "wait"), Some("20"));
+        assert_eq!(query_value("token=abc", "wait"), None);
+    }
+
+    /// The field-name check that is the reason this module exists: what the
+    /// service writes is what the client reads, for every field of both
+    /// change types.
+    #[test]
+    fn a_change_survives_the_round_trip_whole() {
+        let receiver = ReceiverChange {
+            key: "lunalux-obs:3f2a".into(),
+            label: "Camera 4".into(),
+            receiving: true,
+            sdp: Some("v=0\r\n".into()),
+            destination: Some(("239.21.10.1".into(), 5004)),
+        };
+        assert_eq!(
+            receiver_change_of(&receiver_change_json(&receiver)),
+            Some(receiver.clone())
+        );
+
+        let staged = ReceiverChange {
+            sdp: None,
+            destination: None,
+            receiving: false,
+            ..receiver
+        };
+        assert_eq!(
+            receiver_change_of(&receiver_change_json(&staged)),
+            Some(staged)
+        );
+
+        let sender = SenderChange {
+            key: "lunalux-obs:program".into(),
+            label: "Program".into(),
+            transmitting: true,
+            destination: Some(("239.21.10.9".into(), 5004)),
+        };
+        assert_eq!(sender_change_of(&sender_change_json(&sender)), Some(sender));
+    }
+
+    #[test]
+    fn a_change_with_no_key_names_nothing_and_is_refused() {
+        assert_eq!(receiver_change_of(&json!({ "label": "x" })), None);
+        assert_eq!(sender_change_of(&json!({ "label": "x" })), None);
+    }
+
+    #[test]
+    fn only_a_refusal_that_says_so_asks_for_a_new_attachment() {
+        assert!(says_attach_again(&error_json("gone", true)));
+        assert!(!says_attach_again(&error_json("no such key", false)));
+        assert_eq!(error_json("no such key", false)["error"], "no such key");
+    }
+}

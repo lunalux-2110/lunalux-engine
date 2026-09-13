@@ -35,7 +35,21 @@ const MAX_DEMO_GROUPS: u32 = 32;
 
 /// Browser requests are handled on a few threads so one slow client cannot
 /// stall the page. Four is plenty for a single operator with one tab.
-const WORKERS: usize = 4;
+const PAGE_WORKERS: usize = 4;
+
+/// …and one more for every long poll the node service may park at once
+/// (ADR 0022).
+///
+/// The service's changes route holds a thread until an application's
+/// resource changes or its patience runs out, which is what makes an IS-05
+/// activation reach an OBS source in milliseconds instead of at the end of
+/// a poll interval. The cost is a thread per attached application, and it
+/// is paid **beside** the page's workers rather than out of them: a
+/// machine running four LunaLux applications must not be a machine whose
+/// Bench page has stopped answering. `Service` caps how many it will park
+/// at the same number, so the arithmetic here cannot be wrong in the
+/// direction that matters.
+const WORKERS: usize = PAGE_WORKERS + lunalux_node_service::DEFAULT_MAX_WAITERS;
 
 /// Serves until the process is stopped.
 pub fn serve(app: Arc<App>, addr: SocketAddr) -> Result<(), String> {
@@ -66,9 +80,24 @@ fn handle(app: &Arc<App>, mut request: Request) {
     let url = request.url().to_string();
     let (path, query) = match url.split_once('?') {
         Some((path, query)) => (path.to_string(), query.to_string()),
-        None => (url, String::new()),
+        // Cloned rather than moved: the node service's routes below take
+        // the whole URL, query and all, because its long poll carries its
+        // token and its patience there.
+        None => (url.clone(), String::new()),
     };
     let body = read_body(&mut request);
+
+    // The machine node service (ADR 0022), under its own versioned prefix
+    // so that the daemon which takes this over one day serves the same
+    // paths and no client notices. Matched before the page's own routes
+    // because it is not one of them: this is the API of the *node*, which
+    // Bench merely hosts.
+    if lunalux_node_service::wire::owns(&path) {
+        let answer = app
+            .node_service()
+            .respond(request.method().as_str(), &url, Some(&body));
+        return respond_json(request, answer.status, &answer.body);
+    }
 
     let response = match path.as_str() {
         "/" | "/index.html" => return respond_html(request, ui::PAGE),

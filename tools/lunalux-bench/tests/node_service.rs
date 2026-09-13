@@ -1,0 +1,341 @@
+//! An application joins this machine's node, through the tool that hosts
+//! it.
+//!
+//! `lunalux-node-service` has its own end-to-end tests against a toy host
+//! (`crates/lunalux-node-service/tests/loopback.rs`). This one is about
+//! **Bench being the host** (ADR 0022): the routes really are on the page's
+//! loopback server under the versioned prefix, a long poll parked there
+//! does not stop the page answering, an activation is routed to the
+//! application that registered the resource instead of to Bench's own
+//! viewer slots, and a lease that runs out is swept by the timer Bench
+//! already had.
+//!
+//! The client here is the real one — the same code the OBS plugin runs
+//! through `lunalux-ffi` — so what is being tested is the seam, not a
+//! stand-in for it.
+
+use std::io::{Read, Write};
+use std::net::TcpStream;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use serde_json::{json, Value};
+
+use lunalux_bench::app::App;
+use lunalux_config::Config;
+use lunalux_node_service::{wire, Client};
+
+mod support;
+use support::serve_for_test;
+
+const SDP: &str = "v=0\r\n\
+    o=- 1 1 IN IP4 127.0.0.1\r\n\
+    s=LunaLux pattern\r\n\
+    t=0 0\r\n\
+    m=video 5004 RTP/AVP 96\r\n\
+    c=IN IP4 239.21.10.1/64\r\n\
+    a=rtpmap:96 raw/90000\r\n\
+    a=fmtp:96 sampling=YCbCr-4:2:2; depth=10; width=1920; height=1080; \
+    exactframerate=60; colorimetry=BT709; PM=2110GPM; SSN=ST2110-20:2017; TP=2110TPN;\r\n\
+    a=mediaclk:direct=0\r\n";
+
+fn scratch(name: &str) -> std::path::PathBuf {
+    let dir = std::env::temp_dir().join(format!(
+        "lunalux-bench-node-service-{}-{name}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&dir).expect("a temp directory");
+    dir
+}
+
+/// Bench with nothing else going on: no device, no results worth keeping,
+/// and its own settings file so this never reads the developer's.
+fn bench(name: &str) -> (Arc<App>, String, std::path::PathBuf) {
+    let dir = scratch(name);
+    let mut config = Config::default();
+    config.bench.results = dir.join("results");
+    let app = App::new(config, dir.join("config.toml"));
+    let page = serve_for_test(&app);
+    (app, page, dir)
+}
+
+fn port_of(page: &str) -> u16 {
+    page.rsplit(':').next().unwrap().parse().expect("a port")
+}
+
+fn until(what: &str, mut ready: impl FnMut() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        if ready() {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    panic!("waited five seconds for {what}");
+}
+
+/// The page's own HTTP, done by hand so this test measures the server
+/// rather than a client library.
+fn get(page: &str, path: &str) -> (u16, String) {
+    let address = page.trim_start_matches("http://");
+    let mut stream = TcpStream::connect(address).expect("the page is listening");
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .expect("a read timeout");
+    let request = format!("GET {path} HTTP/1.1\r\nHost: {address}\r\nConnection: close\r\n\r\n");
+    stream.write_all(request.as_bytes()).expect("the request");
+    let mut answer = String::new();
+    stream.read_to_string(&mut answer).expect("an answer");
+    let status: u16 = answer
+        .lines()
+        .next()
+        .and_then(|line| line.split_whitespace().nth(1))
+        .and_then(|code| code.parse().ok())
+        .expect("a status line");
+    let body = answer.split_once("\r\n\r\n").map(|(_, b)| b).unwrap_or("");
+    (status, body.to_string())
+}
+
+fn labels(app: &Arc<App>) -> Vec<String> {
+    app.node()
+        .receiver_states()
+        .into_iter()
+        .map(|state| state.label)
+        .collect()
+}
+
+fn id_of(app: &Arc<App>, label: &str) -> Option<String> {
+    let body = app
+        .node()
+        .respond("GET", "/x-nmos/node/v1.3/receivers", None)
+        .response
+        .body;
+    serde_json::from_str::<Value>(&body)
+        .ok()?
+        .as_array()?
+        .iter()
+        .find(|receiver| receiver["label"] == label)
+        .and_then(|receiver| receiver["id"].as_str().map(str::to_string))
+}
+
+/// N-03's first acceptance line, through the real host: an application
+/// registers a receiver, and this machine's node advertises it — beside the
+/// viewer slots Bench declared itself, without disturbing them.
+#[test]
+fn an_app_registers_with_the_node_bench_is_hosting() {
+    let (app, page, dir) = bench("registers");
+    let slots = labels(&app).len();
+    assert!(slots > 0, "Bench declares its own viewer slots");
+
+    let client = Client::attach("lunalux-obs", "1", port_of(&page));
+    client.register_receiver("3f2a", "Camera 4", "An OBS source on this machine", None);
+
+    until("the source to reach the node", || {
+        labels(&app).contains(&"Camera 4".to_string())
+    });
+    assert_eq!(
+        labels(&app).len(),
+        slots + 1,
+        "the app's receiver joins this machine's own rather than replacing them"
+    );
+
+    // …and is visible to a controller as one of this machine's receivers,
+    // which is the whole point: Bench's own Connections panel reads its own
+    // node over IS-04 exactly as a controller elsewhere does.
+    assert!(id_of(&app, "Camera 4").is_some());
+
+    drop(client);
+    until("the resource to leave when the app quits", || {
+        !labels(&app).contains(&"Camera 4".to_string())
+    });
+    std::fs::remove_dir_all(dir).ok();
+}
+
+/// The routing split (ADR 0022): an activation for an application's
+/// resource goes to that application, and Bench does not try to open one of
+/// its own viewer windows for it.
+#[test]
+fn an_activation_for_an_apps_receiver_goes_to_the_app_not_to_bench() {
+    let (app, page, dir) = bench("routing");
+    let client = Client::attach("lunalux-obs", "1", port_of(&page));
+    client.register_receiver("3f2a", "Camera 4", "", None);
+    until("the source to reach the node", || {
+        id_of(&app, "Camera 4").is_some()
+    });
+    let id = id_of(&app, "Camera 4").expect("registered");
+
+    // A controller routes a stream to it, through the node's own API — the
+    // same call `crate::node::answer` makes for a real request.
+    let answer = app.node().respond(
+        "PATCH",
+        &format!("/x-nmos/connection/v1.1/single/receivers/{id}/staged"),
+        Some(
+            &json!({
+                "sender_id": Value::Null,
+                "master_enable": true,
+                "transport_file": { "type": "application/sdp", "data": SDP },
+                "activation": { "mode": "activate_immediate" },
+            })
+            .to_string(),
+        ),
+    );
+    assert_eq!(answer.response.status, 200, "{}", answer.response.body);
+    assert_eq!(answer.changes.len(), 1);
+    for change in &answer.changes {
+        app.apply_receiver_change(change);
+    }
+
+    // Bench said nothing to its operator about a viewer slot, because this
+    // is not one: no window was opened and no note was written.
+    assert_eq!(
+        app.receiver_notes(),
+        Vec::new(),
+        "Bench treated another application's receiver as its own"
+    );
+
+    let mut arrived = None;
+    until("the activation to reach the app", || {
+        if let Some(change) = client.take_change("3f2a") {
+            let on = change.receiving;
+            arrived = Some(change);
+            return on;
+        }
+        false
+    });
+    let change = arrived.expect("an activation");
+    assert_eq!(change.sdp.as_deref(), Some(SDP));
+    std::fs::remove_dir_all(dir).ok();
+}
+
+/// The worry a long poll always raises, answered: while an application is
+/// parked on the changes route, the page this server exists for is still
+/// answering, promptly.
+#[test]
+fn a_parked_long_poll_does_not_stall_the_page() {
+    let (app, page, dir) = bench("parked");
+    let client = Client::attach("lunalux-obs", "1", port_of(&page));
+    client.register_receiver("3f2a", "Camera 4", "", None);
+    until("the source to reach the node", || {
+        labels(&app).contains(&"Camera 4".to_string())
+    });
+
+    // The client's poller is now parked on the service's changes route for
+    // fifteen seconds. Ask the page for something in the meantime.
+    let started = Instant::now();
+    let (status, body) = get(&page, "/api/status");
+    let spent = started.elapsed();
+    assert_eq!(status, 200);
+    assert!(body.contains("headline"), "{body}");
+    assert!(
+        spent < Duration::from_secs(2),
+        "the page waited {spent:?} behind a parked long poll"
+    );
+    std::fs::remove_dir_all(dir).ok();
+}
+
+/// The prefix is the contract (ADR 0022): a future daemon serves these
+/// paths unchanged, so they are checked here rather than assumed.
+#[test]
+fn the_service_answers_under_its_versioned_prefix_and_nowhere_else() {
+    let (_app, page, dir) = bench("prefix");
+
+    let (status, body) = get(&page, &wire::url(wire::CHANGES, "token=nobody"));
+    assert_eq!(status, 401, "{body}");
+    let body: Value = serde_json::from_str(&body).expect("JSON");
+    assert!(wire::says_attach_again(&body), "{body}");
+
+    // A route that does not exist under the prefix is the service's 404,
+    // not the page's.
+    let (status, _) = get(&page, "/node-service/v1/nonesuch");
+    assert_eq!(status, 404);
+
+    // And the page's own routes are untouched by any of it.
+    let (status, _) = get(&page, "/api/catalog");
+    assert_eq!(status, 200);
+    std::fs::remove_dir_all(dir).ok();
+}
+
+/// The sweep rides the timer Bench already had, so a crashed application's
+/// resources come off the node with nobody having asked.
+///
+/// Two halves, because the interesting one cannot be hurried here: *what*
+/// expiry does is `lunalux-node-service`'s own tests, which run it with a
+/// lease of zero; that Bench *calls* it, on the loop that already notices
+/// scheduled activations and closed windows, is this. The real thirty
+/// seconds are waited out once, against a real `kill -9`, in
+/// `lunalux-obs/scripts/nmos-acceptance.sh`.
+#[test]
+fn the_timer_bench_already_had_sweeps_the_service() {
+    let (app, page, dir) = bench("sweep");
+    let port = port_of(&page);
+
+    // An application that attaches, registers, and then stops speaking —
+    // which is what a `kill -9` looks like from here. Driven by hand rather
+    // than with `Client`, because a live client renews its lease for ever,
+    // which is exactly what a lease is for.
+    let attach = post(
+        port,
+        wire::ATTACH,
+        json!({ "app": "gone-app", "instance": "1" }),
+    );
+    let token = attach["token"].as_str().expect("a token").to_string();
+    post(
+        port,
+        wire::RECEIVER,
+        json!({ "token": token, "key": "3f2a", "label": "A source that crashed" }),
+    );
+    until("the resource to reach the node", || {
+        labels(&app).contains(&"A source that crashed".to_string())
+    });
+
+    // The poller's own call, made here rather than waited for. A lease that
+    // has not run out survives it, which is the half of the behaviour that
+    // would otherwise only be noticed by an OBS source vanishing mid-show.
+    app.node_service().sweep();
+    assert!(
+        labels(&app).contains(&"A source that crashed".to_string()),
+        "a lease with time left on it was swept"
+    );
+    assert_eq!(app.node_service().attachments().len(), 1);
+
+    // …and that the loop really makes that call. The same guard
+    // `startup.rs` puts on both entry points bringing NMOS up, for the same
+    // reason: this one is a convention until something checks it, and the
+    // cost of it silently not happening is a ghost resource on the node
+    // that no controller can explain.
+    let app_source = include_str!("../src/app.rs");
+    let reconcile = app_source
+        .split("pub fn reconcile_receivers")
+        .nth(1)
+        .expect("the poller's reconcile step");
+    assert!(
+        reconcile
+            .split("\n    pub fn ")
+            .next()
+            .unwrap_or_default()
+            .contains("node_service.sweep()"),
+        "nothing expires a lease: an application that crashed would stay on this machine's node"
+    );
+
+    std::fs::remove_dir_all(dir).ok();
+}
+
+fn post(port: u16, route: &str, body: Value) -> Value {
+    let address = format!("127.0.0.1:{port}");
+    let mut stream = TcpStream::connect(&address).expect("the page is listening");
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .expect("a read timeout");
+    let payload = body.to_string();
+    let request = format!(
+        "POST {} HTTP/1.1\r\nHost: {address}\r\nConnection: close\r\nContent-Type: \
+         application/json\r\nContent-Length: {}\r\n\r\n{payload}",
+        wire::url(route, ""),
+        payload.len()
+    );
+    stream.write_all(request.as_bytes()).expect("the request");
+    let mut answer = String::new();
+    stream.read_to_string(&mut answer).expect("an answer");
+    let body = answer.split_once("\r\n\r\n").map(|(_, b)| b).unwrap_or("");
+    serde_json::from_str(body).unwrap_or(Value::Null)
+}

@@ -1,0 +1,1355 @@
+//! The host half: attachments, leases, and the routes a client speaks.
+//!
+//! Everything here is a function of a request and the node. There is no
+//! HTTP server and no thread, for the same reason [`lunalux_nmos_node`] has
+//! neither (ADR 0018): a library that brings its own threading model makes
+//! every future host inherit it, and this one is explicitly meant to be
+//! re-hosted — Bench today, a daemon later, with the client never learning
+//! which (ADR 0022).
+//!
+//! The one thing a host must know is that [`Service::respond`] **can
+//! block**: the changes route is a long poll, and it parks the calling
+//! thread until something happens for that client or its patience runs out.
+//! That is a deliberate trade — an IS-05 "start sending now" deserves
+//! prompt delivery rather than a poll interval's delay — and it is bounded
+//! twice: by [`Service::max_wait`], and by a cap on how many requests may
+//! be parked at once ([`Service::max_waiters`]), past which the route
+//! degrades to an immediate empty answer and the client simply asks again.
+//! A host sizes its worker pool for that cap and its page stays responsive
+//! however many apps are listening.
+
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
+
+use serde_json::{json, Value};
+
+use lunalux_nmos_node::{
+    Node, ReceiverChange, ReceiverRegistration, SenderChange, SenderRegistration,
+};
+
+use crate::wire;
+
+/// How long an attachment lives without being heard from.
+///
+/// Long enough that an app busy elsewhere is not evicted mid-frame, short
+/// enough that a crashed one's resources do not haunt a controller's list
+/// for a noticeable time. The client renews on every call it makes, and it
+/// is long-polling almost always, so in practice this only ever runs out
+/// when the app has actually gone.
+pub const DEFAULT_LEASE: Duration = Duration::from_secs(30);
+
+/// The longest a long poll is parked before it answers with nothing.
+///
+/// Shorter than the lease, so a parked client is never a client whose lease
+/// expired while it was waiting, and short enough that a client which has
+/// silently lost its connection notices.
+pub const DEFAULT_MAX_WAIT: Duration = Duration::from_secs(20);
+
+/// How many long polls may be parked at once.
+///
+/// One per attached app, not per resource — an app attaches once and
+/// registers whatever it has — so this is "how many LunaLux-using
+/// applications are running on this machine", and four is already generous.
+/// Past it the route answers immediately with nothing rather than taking
+/// another of the host's threads.
+pub const DEFAULT_MAX_WAITERS: usize = 4;
+
+/// One answer, for a host to write back.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ServiceResponse {
+    /// The HTTP status a host writes back.
+    pub status: u16,
+    /// The JSON body, which every answer has — including refusals, whose
+    /// body is one sentence and the one flag a client branches on.
+    pub body: Value,
+}
+
+impl ServiceResponse {
+    fn ok(body: Value) -> Self {
+        Self { status: 200, body }
+    }
+
+    /// A refusal an app caused and can do something about.
+    fn refused(message: impl AsRef<str>) -> Self {
+        Self {
+            status: 400,
+            body: wire::error_json(message.as_ref(), false),
+        }
+    }
+
+    /// A token that is unknown or has run out. Not an error to show a
+    /// person: the client attaches again and re-registers, which is the
+    /// whole of its error handling.
+    fn attach_again(message: impl AsRef<str>) -> Self {
+        Self {
+            status: 401,
+            body: wire::error_json(message.as_ref(), true),
+        }
+    }
+}
+
+/// Which half of the node a registered resource is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    Receiver,
+    Sender,
+}
+
+/// A change waiting to be collected by the client that owns the resource.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Pending {
+    Receiver(ReceiverChange),
+    Sender(SenderChange),
+}
+
+impl Pending {
+    fn key(&self) -> &str {
+        match self {
+            Pending::Receiver(change) => &change.key,
+            Pending::Sender(change) => &change.key,
+        }
+    }
+
+    fn is_same_resource(&self, other: &Pending) -> bool {
+        std::mem::discriminant(self) == std::mem::discriminant(other) && self.key() == other.key()
+    }
+}
+
+/// One app, holding a lease, owning some of this node's resources.
+#[derive(Debug)]
+struct Attachment {
+    token: String,
+    app: String,
+    /// What this app's resource keys are prefixed with in the node, so two
+    /// apps — and Bench's own `viewer:`/`sender:` keys — cannot collide.
+    namespace: String,
+    instance: String,
+    expires: Instant,
+    resources: Vec<(String, Kind)>,
+    /// Activations this client has not collected yet, newest per resource.
+    pending: Vec<Pending>,
+}
+
+impl Attachment {
+    fn owns(&self, node_key: &str) -> Option<Kind> {
+        self.resources
+            .iter()
+            .find(|(key, _)| key == node_key)
+            .map(|(_, kind)| *kind)
+    }
+
+    fn queue(&mut self, change: Pending) {
+        // State, not edges (ADR 0022): two activations of the same resource
+        // in one poll interval are one desired state, and the later one is
+        // it. Collapsing here is what makes a slow client cheap rather than
+        // a growing queue.
+        self.pending
+            .retain(|waiting| !waiting.is_same_resource(&change));
+        self.pending.push(change);
+    }
+}
+
+#[derive(Debug, Default)]
+struct Inner {
+    attachments: Vec<Attachment>,
+    parked: usize,
+    minted: u64,
+}
+
+impl Inner {
+    fn find(&mut self, token: &str) -> Option<usize> {
+        self.attachments
+            .iter()
+            .position(|attachment| attachment.token == token)
+    }
+}
+
+/// This machine's node, as the apps on this machine reach it.
+///
+/// Held by whichever process hosts the node — [`Service::new`] takes the
+/// same `Arc<Node>` the host is already serving IS-04 and IS-05 from, so a
+/// resource an app registers here is a resource a controller reads there,
+/// with no copy in between.
+#[derive(Debug)]
+pub struct Service {
+    node: Arc<Node>,
+    inner: Mutex<Inner>,
+    /// Signalled whenever a parked long poll might have something to
+    /// collect — a change arrived, or its attachment went away.
+    changed: Condvar,
+    lease: Duration,
+    max_wait: Duration,
+    max_waiters: usize,
+}
+
+impl Service {
+    /// The service over `node`, with the shipping timings.
+    pub fn new(node: Arc<Node>) -> Self {
+        Self {
+            node,
+            inner: Mutex::new(Inner::default()),
+            changed: Condvar::new(),
+            lease: DEFAULT_LEASE,
+            max_wait: DEFAULT_MAX_WAIT,
+            max_waiters: DEFAULT_MAX_WAITERS,
+        }
+    }
+
+    /// The same service with a shorter lease and patience, so a test can
+    /// watch an attachment expire without waiting half a minute for it.
+    pub fn with_timing(node: Arc<Node>, lease: Duration, max_wait: Duration) -> Self {
+        Self {
+            lease,
+            max_wait,
+            ..Self::new(node)
+        }
+    }
+
+    /// How long an attachment lives unheard-from.
+    pub fn lease(&self) -> Duration {
+        self.lease
+    }
+
+    /// The node this service registers into — the host's own.
+    pub fn node(&self) -> &Arc<Node> {
+        &self.node
+    }
+
+    /// Answers one request.
+    ///
+    /// `path` is the request's URL, query and all. **This can block** for up
+    /// to [`Service::max_wait`] on the changes route; see the module docs.
+    pub fn respond(&self, method: &str, path: &str, body: Option<&str>) -> ServiceResponse {
+        let query = path.split_once('?').map(|(_, q)| q).unwrap_or("");
+        let Some(route) = wire::route(path) else {
+            return ServiceResponse {
+                status: 404,
+                body: wire::error_json("no such route on this machine's node service", false),
+            };
+        };
+        let method = method.to_ascii_uppercase();
+        let parsed: Value = serde_json::from_str(body.unwrap_or("")).unwrap_or(Value::Null);
+
+        // A route that does not exist is a 404 whatever method asked for
+        // it, and a route that exists asked for the wrong way is a 405.
+        // Telling those apart is what lets a client — or a person with
+        // `curl` — see the difference between "this service has moved on"
+        // and "you typed GET".
+        let known = [
+            wire::ATTACH,
+            wire::RECEIVER,
+            wire::SENDER,
+            wire::REMOVE,
+            wire::RECEIVER_CLOSED,
+            wire::SENDER_TRANSMITTING,
+            wire::DETACH,
+            wire::CHANGES,
+            wire::RESOURCES,
+        ]
+        .contains(&route);
+        if !known {
+            return ServiceResponse {
+                status: 404,
+                body: wire::error_json("no such route on this machine's node service", false),
+            };
+        }
+
+        match (method.as_str(), route) {
+            ("POST", wire::ATTACH) => self.attach(&parsed),
+            ("POST", wire::RECEIVER) => self.register_receiver(&parsed),
+            ("POST", wire::SENDER) => self.register_sender(&parsed),
+            ("POST", wire::REMOVE) => self.remove(&parsed),
+            ("POST", wire::RECEIVER_CLOSED) => self.receiver_closed(&parsed),
+            ("POST", wire::SENDER_TRANSMITTING) => self.sender_transmitting(&parsed),
+            ("POST", wire::DETACH) => self.detach(&parsed),
+            ("GET", wire::CHANGES) => self.changes(query),
+            ("GET", wire::RESOURCES) => self.resources(query),
+            (_, wire::CHANGES | wire::RESOURCES) => ServiceResponse {
+                status: 405,
+                body: wire::error_json("read this one with GET", false),
+            },
+            _ => ServiceResponse {
+                status: 405,
+                body: wire::error_json("this one is a POST", false),
+            },
+        }
+    }
+
+    // ------------------------------------------------------------- routes
+
+    fn attach(&self, body: &Value) -> ServiceResponse {
+        let Some(app) = wire::text(body, "app") else {
+            return ServiceResponse::refused("say which application is attaching (`app`)");
+        };
+        let instance = wire::optional_text(body, "instance").unwrap_or_else(|| "-".to_string());
+        let namespace = namespace_of(&app);
+        let announced = namespace.clone();
+
+        let mut inner = self.lock();
+        inner.minted += 1;
+        // Unique, not secret: the trust model here is the loopback
+        // interface (ADR 0020 §4 — interface binding is the security model
+        // at this stage), so what a token must do is tell two attachments
+        // apart across restarts, which a pid, a counter and the clock do.
+        let token = format!(
+            "{}-{}-{}",
+            std::process::id(),
+            inner.minted,
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|since| since.as_nanos())
+                .unwrap_or_default()
+        );
+        let expires = Instant::now() + self.lease;
+        inner.attachments.push(Attachment {
+            token: token.clone(),
+            app,
+            namespace,
+            instance,
+            expires,
+            resources: Vec::new(),
+            pending: Vec::new(),
+        });
+        drop(inner);
+
+        ServiceResponse::ok(json!({
+            "token": token,
+            "lease_seconds": self.lease.as_secs(),
+            "node_label": self.node_label(),
+            // What this app's keys are prefixed with in the node, so a
+            // client can read its own resources back out of an activation
+            // under the key it registered rather than the node's.
+            "namespace": announced,
+        }))
+    }
+
+    fn register_receiver(&self, body: &Value) -> ServiceResponse {
+        self.with_attachment(body, |service, inner, index| {
+            let Some(key) = wire::text(body, "key") else {
+                return ServiceResponse::refused("say which resource this is (`key`)");
+            };
+            if let Err(problem) = check_key(&key) {
+                return ServiceResponse::refused(problem);
+            }
+            let node_key = format!("{}:{}", inner.attachments[index].namespace, key);
+            take_ownership(inner, index, &node_key, Kind::Receiver);
+
+            let (bindings, note) = service.bindings_for(wire::optional_text(body, "interface"));
+            let registration = ReceiverRegistration {
+                key: node_key.clone(),
+                label: wire::optional_text(body, "label").unwrap_or_else(|| key.clone()),
+                description: wire::optional_text(body, "description").unwrap_or_default(),
+                interface_bindings: bindings.clone(),
+            };
+            match service.node.register_receiver(&registration) {
+                Ok(uuid) => ServiceResponse::ok(registered_json(&node_key, &uuid, &bindings, note)),
+                Err(problem) => {
+                    release_ownership(inner, index, &node_key);
+                    ServiceResponse::refused(problem.to_string())
+                }
+            }
+        })
+    }
+
+    fn register_sender(&self, body: &Value) -> ServiceResponse {
+        self.with_attachment(body, |service, inner, index| {
+            let Some(key) = wire::text(body, "key") else {
+                return ServiceResponse::refused("say which resource this is (`key`)");
+            };
+            if let Err(problem) = check_key(&key) {
+                return ServiceResponse::refused(problem);
+            }
+            let Some(sdp) = wire::text(body, "sdp") else {
+                return ServiceResponse::refused(
+                    "a sender is advertised by its stream description (`sdp`), which is what a \
+                     controller reads to route from it",
+                );
+            };
+            let node_key = format!("{}:{}", inner.attachments[index].namespace, key);
+            take_ownership(inner, index, &node_key, Kind::Sender);
+
+            let (bindings, note) = service.bindings_for(wire::optional_text(body, "interface"));
+            let registration = SenderRegistration {
+                key: node_key.clone(),
+                label: wire::optional_text(body, "label").unwrap_or_else(|| key.clone()),
+                description: wire::optional_text(body, "description").unwrap_or_default(),
+                sdp,
+                interface_bindings: bindings.clone(),
+                controllable: wire::flag(body, "controllable"),
+            };
+            match service.node.register_sender(&registration) {
+                Ok(uuid) => ServiceResponse::ok(registered_json(&node_key, &uuid, &bindings, note)),
+                Err(problem) => {
+                    release_ownership(inner, index, &node_key);
+                    ServiceResponse::refused(problem.to_string())
+                }
+            }
+        })
+    }
+
+    fn remove(&self, body: &Value) -> ServiceResponse {
+        self.with_attachment(body, |service, inner, index| {
+            let Some(node_key) = service.owned_key(body, inner, index) else {
+                return ServiceResponse::refused(
+                    "this attachment did not register a resource under that key",
+                );
+            };
+            let removed = service.forget(inner, index, &node_key);
+            ServiceResponse::ok(json!({ "removed": removed }))
+        })
+    }
+
+    fn receiver_closed(&self, body: &Value) -> ServiceResponse {
+        self.with_attachment(body, |service, inner, index| {
+            match service.owned_key(body, inner, index) {
+                Some(node_key) => {
+                    let changed = service.node.receiver_closed(&node_key);
+                    ServiceResponse::ok(json!({ "changed": changed }))
+                }
+                None => ServiceResponse::refused(
+                    "this attachment did not register a receiver under that key",
+                ),
+            }
+        })
+    }
+
+    fn sender_transmitting(&self, body: &Value) -> ServiceResponse {
+        self.with_attachment(body, |service, inner, index| {
+            match service.owned_key(body, inner, index) {
+                Some(node_key) => {
+                    let on = wire::flag(body, "on");
+                    let changed = service.node.sender_transmitting(&node_key, on);
+                    ServiceResponse::ok(json!({ "changed": changed }))
+                }
+                None => ServiceResponse::refused(
+                    "this attachment did not register a sender under that key",
+                ),
+            }
+        })
+    }
+
+    fn detach(&self, body: &Value) -> ServiceResponse {
+        let Some(token) = wire::text(body, "token") else {
+            return ServiceResponse::refused("say which attachment (`token`)");
+        };
+        let mut inner = self.lock();
+        // A detach for a token that has already expired is not a failure:
+        // the client asked for exactly the state it is now in.
+        let Some(index) = inner.find(&token) else {
+            return ServiceResponse::ok(json!({ "detached": true }));
+        };
+        let attachment = inner.attachments.remove(index);
+        drop(inner);
+        self.tear_down(&attachment);
+        self.changed.notify_all();
+        ServiceResponse::ok(json!({ "detached": true }))
+    }
+
+    fn changes(&self, query: &str) -> ServiceResponse {
+        let Some(token) = wire::query_value(query, "token") else {
+            return ServiceResponse::refused("say which attachment (`token`)");
+        };
+        // Capped by this host's patience, and never longer than a lease:
+        // a client that parks for longer than its lease would have to be
+        // renewed *for* the wait, and that is what makes a crashed one
+        // linger — N-03's acceptance measured 48 s to notice a `kill -9`
+        // with a 30 s lease, because the renewal had covered the poll too.
+        let asked = wire::query_value(query, "wait")
+            .and_then(|seconds| seconds.parse::<u64>().ok())
+            .map(Duration::from_secs)
+            .unwrap_or(self.max_wait)
+            .min(self.max_wait)
+            .min(self.lease);
+        let deadline = Instant::now() + asked;
+
+        let mut inner = self.lock();
+        loop {
+            let Some(index) = inner.find(token) else {
+                return ServiceResponse::attach_again(
+                    "this attachment is not on this machine's node service any more — attach \
+                     again and register your resources",
+                );
+            };
+            // Parked or working, a client that is listening is a client
+            // that is alive. Renewed on every trip round this loop — the
+            // wake as well as the entry — so a parked client cannot expire
+            // underneath itself, and a client that has *stopped* polling
+            // has exactly one lease left to run, not a lease and a poll.
+            inner.attachments[index].expires = Instant::now() + self.lease;
+
+            let waiting = std::mem::take(&mut inner.attachments[index].pending);
+            if !waiting.is_empty() {
+                return ServiceResponse::ok(changes_json(&waiting));
+            }
+
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() || inner.parked >= self.max_waiters {
+                // Either patience ran out, or this host is holding as many
+                // threads as it agreed to. Both are "nothing for you";
+                // the client asks again.
+                return ServiceResponse::ok(changes_json(&[]));
+            }
+
+            inner.parked += 1;
+            let (guard, _) = self
+                .changed
+                .wait_timeout(inner, left)
+                .unwrap_or_else(PoisonError::into_inner);
+            inner = guard;
+            inner.parked -= 1;
+        }
+    }
+
+    fn resources(&self, query: &str) -> ServiceResponse {
+        let Some(token) = wire::query_value(query, "token") else {
+            return ServiceResponse::refused("say which attachment (`token`)");
+        };
+        let mut inner = self.lock();
+        let Some(index) = inner.find(token) else {
+            return ServiceResponse::attach_again(
+                "this attachment is not on this machine's node service any more — attach again \
+                 and register your resources",
+            );
+        };
+        inner.attachments[index].expires = Instant::now() + self.lease;
+        let owned: Vec<(String, Kind)> = inner.attachments[index].resources.clone();
+        drop(inner);
+
+        let receivers: Vec<Value> = self
+            .node
+            .receiver_states()
+            .iter()
+            .filter(|state| owned.iter().any(|(key, _)| *key == state.key))
+            .map(wire::receiver_change_json)
+            .collect();
+        let senders: Vec<Value> = self
+            .node
+            .sender_states()
+            .iter()
+            .filter(|state| owned.iter().any(|(key, _)| *key == state.key))
+            .map(wire::sender_change_json)
+            .collect();
+        ServiceResponse::ok(json!({ "receivers": receivers, "senders": senders }))
+    }
+
+    // ------------------------------------------------- the host's own half
+
+    /// Hands a receiver activation to the client that registered it.
+    ///
+    /// `true` means this change belonged to an attached app and the host
+    /// must do nothing further about it; `false` means it is the host's
+    /// own, and the host's own actions apply. That is the routing split
+    /// ADR 0022 asks for, in one call.
+    pub fn claim_receiver_change(&self, change: &ReceiverChange) -> bool {
+        self.claim(&change.key, Kind::Receiver, || {
+            Pending::Receiver(change.clone())
+        })
+    }
+
+    /// The sender half of [`Service::claim_receiver_change`].
+    pub fn claim_sender_change(&self, change: &SenderChange) -> bool {
+        self.claim(&change.key, Kind::Sender, || {
+            Pending::Sender(change.clone())
+        })
+    }
+
+    fn claim(&self, node_key: &str, kind: Kind, change: impl FnOnce() -> Pending) -> bool {
+        let mut inner = self.lock();
+        let Some(index) = inner
+            .attachments
+            .iter()
+            .position(|attachment| attachment.owns(node_key) == Some(kind))
+        else {
+            return false;
+        };
+        inner.attachments[index].queue(change());
+        drop(inner);
+        self.changed.notify_all();
+        true
+    }
+
+    /// Removes every attachment whose lease has run out, and says what
+    /// went.
+    ///
+    /// A host calls this on whatever timer it already has — the same place
+    /// it calls [`Node::due_activations`]. A crash and a clean quit differ
+    /// only in which of the two teardown paths runs, which is the point of
+    /// a lease: a killed process and a half-open socket look identical.
+    pub fn sweep(&self) -> Vec<String> {
+        let now = Instant::now();
+        let mut inner = self.lock();
+        let expired: Vec<Attachment> = {
+            let mut expired = Vec::new();
+            let mut index = 0;
+            while index < inner.attachments.len() {
+                if inner.attachments[index].expires <= now {
+                    expired.push(inner.attachments.remove(index));
+                } else {
+                    index += 1;
+                }
+            }
+            expired
+        };
+        drop(inner);
+
+        let mut notes = Vec::new();
+        for attachment in &expired {
+            self.tear_down(attachment);
+            notes.push(format!(
+                "{} ({}) stopped renewing its lease on this machine's node service, so its {} \
+                 resource(s) have been taken off the node. Its identities are kept, so the same \
+                 resources come back with the same ids when it returns.",
+                attachment.app,
+                attachment.instance,
+                attachment.resources.len()
+            ));
+        }
+        if !expired.is_empty() {
+            self.changed.notify_all();
+        }
+        notes
+    }
+
+    /// Every attachment, for a host that wants to say who is using its
+    /// node.
+    pub fn attachments(&self) -> Vec<AttachmentSummary> {
+        let now = Instant::now();
+        self.lock()
+            .attachments
+            .iter()
+            .map(|attachment| AttachmentSummary {
+                app: attachment.app.clone(),
+                instance: attachment.instance.clone(),
+                resources: attachment
+                    .resources
+                    .iter()
+                    .map(|(key, _)| key.clone())
+                    .collect(),
+                expires_in: attachment.expires.saturating_duration_since(now),
+            })
+            .collect()
+    }
+
+    // ------------------------------------------------------------ internals
+
+    /// Off the wire first, then off the node (ADR 0022 §5). A controller
+    /// reading the moment in between sees a sender that is not sending,
+    /// which is true, rather than one that is sending into a process that
+    /// has gone.
+    fn tear_down(&self, attachment: &Attachment) {
+        for (key, kind) in &attachment.resources {
+            match kind {
+                Kind::Sender => {
+                    self.node.sender_transmitting(key, false);
+                    self.node.remove_sender(key);
+                }
+                Kind::Receiver => {
+                    self.node.receiver_closed(key);
+                    self.node.remove_receiver(key);
+                }
+            }
+        }
+    }
+
+    fn forget(&self, inner: &mut Inner, index: usize, node_key: &str) -> bool {
+        let kind = inner.attachments[index].owns(node_key);
+        release_ownership(inner, index, node_key);
+        match kind {
+            Some(Kind::Sender) => {
+                self.node.sender_transmitting(node_key, false);
+                self.node.remove_sender(node_key)
+            }
+            Some(Kind::Receiver) => {
+                self.node.receiver_closed(node_key);
+                self.node.remove_receiver(node_key)
+            }
+            None => false,
+        }
+    }
+
+    /// The interfaces a contributed resource may honestly claim.
+    ///
+    /// IS-04 requires a resource's `interface_bindings` to be interfaces
+    /// the node advertises, and the node crate refuses to advertise one it
+    /// has no hardware address for. So an app that names an interface this
+    /// node does not advertise gets **no binding and a sentence**, rather
+    /// than a binding a controller would line up with a switch port that
+    /// has nothing to do with this stream.
+    ///
+    /// Naming none means "wherever this node is" — the same answer Bench's
+    /// own viewer slots take.
+    fn bindings_for(&self, asked: Option<String>) -> (Vec<String>, Option<String>) {
+        let advertised = self.node.interface_names();
+        let Some(asked) = asked else {
+            return (advertised, None);
+        };
+        if advertised.contains(&asked) {
+            return (vec![asked], None);
+        }
+        let note = if advertised.is_empty() {
+            format!(
+                "This machine's node advertises no interface, so this resource is registered \
+                 without an interface binding. {asked} is still what the stream itself uses."
+            )
+        } else {
+            format!(
+                "This machine's node advertises {}, not {asked}, so this resource is registered \
+                 without an interface binding. The stream still uses {asked}; a controller just \
+                 cannot line it up with a switch port.",
+                advertised.join(", ")
+            )
+        };
+        (Vec::new(), Some(note))
+    }
+
+    fn node_label(&self) -> String {
+        let answer = self.node.respond("GET", "/x-nmos/node/v1.3/self", None);
+        serde_json::from_str::<Value>(&answer.response.body)
+            .ok()
+            .and_then(|value| {
+                value
+                    .get("label")
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+            })
+            .unwrap_or_else(|| "this machine".to_string())
+    }
+
+    /// The node key for a `key` field, but only if this attachment
+    /// registered it — an app may only ever speak about its own resources.
+    fn owned_key(&self, body: &Value, inner: &Inner, index: usize) -> Option<String> {
+        let key = wire::text(body, "key")?;
+        let node_key = format!("{}:{}", inner.attachments[index].namespace, key);
+        inner.attachments[index].owns(&node_key).map(|_| node_key)
+    }
+
+    /// Runs `f` with the attachment named by the body's token, renewing its
+    /// lease first — every call a client makes says it is alive.
+    fn with_attachment(
+        &self,
+        body: &Value,
+        f: impl FnOnce(&Self, &mut Inner, usize) -> ServiceResponse,
+    ) -> ServiceResponse {
+        let Some(token) = wire::text(body, "token") else {
+            return ServiceResponse::refused("say which attachment (`token`)");
+        };
+        let mut inner = self.lock();
+        let Some(index) = inner.find(&token) else {
+            return ServiceResponse::attach_again(
+                "this attachment is not on this machine's node service any more — attach again \
+                 and register your resources",
+            );
+        };
+        inner.attachments[index].expires = Instant::now() + self.lease;
+        f(self, &mut inner, index)
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Inner> {
+        self.inner.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// One attached app, as a host describes it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AttachmentSummary {
+    /// What the app called itself when it attached.
+    pub app: String,
+    /// Which instance of it — a pid or a uuid, the app's own choice.
+    pub instance: String,
+    /// The node keys this app registered, prefix and all.
+    pub resources: Vec<String>,
+    /// How long it has left before its lease runs out, if it says nothing
+    /// more.
+    pub expires_in: Duration,
+}
+
+/// Gives `index` this key, taking it off any other attachment that still
+/// claims it.
+///
+/// The case this exists for is an app that crashed and came back inside its
+/// own lease: the process is new, its keys are the same, and the resources
+/// must follow the live process rather than wait for a dead one's lease to
+/// run out. Newest registrant wins, and the resource itself never moves —
+/// same key, same identity, a restamped label.
+fn take_ownership(inner: &mut Inner, index: usize, node_key: &str, kind: Kind) {
+    for (other, attachment) in inner.attachments.iter_mut().enumerate() {
+        if other != index {
+            attachment.resources.retain(|(key, _)| key != node_key);
+            attachment.pending.retain(|change| change.key() != node_key);
+        }
+    }
+    let resources = &mut inner.attachments[index].resources;
+    if !resources.iter().any(|(key, _)| key == node_key) {
+        resources.push((node_key.to_string(), kind));
+    }
+}
+
+fn release_ownership(inner: &mut Inner, index: usize, node_key: &str) {
+    let attachment = &mut inner.attachments[index];
+    attachment.resources.retain(|(key, _)| key != node_key);
+    attachment.pending.retain(|change| change.key() != node_key);
+}
+
+fn registered_json(
+    node_key: &str,
+    uuid: &lunalux_nmos_node::Uuid,
+    bindings: &[String],
+    note: Option<String>,
+) -> Value {
+    let mut body = json!({
+        "key": node_key,
+        "uuid": uuid.to_string(),
+        "interface_bindings": bindings,
+    });
+    if let Some(note) = note {
+        body["note"] = json!(note);
+    }
+    body
+}
+
+fn changes_json(pending: &[Pending]) -> Value {
+    let receivers: Vec<Value> = pending
+        .iter()
+        .filter_map(|change| match change {
+            Pending::Receiver(change) => Some(wire::receiver_change_json(change)),
+            Pending::Sender(_) => None,
+        })
+        .collect();
+    let senders: Vec<Value> = pending
+        .iter()
+        .filter_map(|change| match change {
+            Pending::Sender(change) => Some(wire::sender_change_json(change)),
+            Pending::Receiver(_) => None,
+        })
+        .collect();
+    json!({ "receivers": receivers, "senders": senders })
+}
+
+/// What an app's own resource keys are prefixed with in the node.
+///
+/// The prefix is the service's, not the app's: an app cannot register
+/// `viewer:Program` and quietly become one of this machine's viewer slots,
+/// and two apps cannot collide on a key they both thought was theirs. It is
+/// derived from the app name so a person reading the identity file can see
+/// whose resource a line is.
+fn namespace_of(app: &str) -> String {
+    let cleaned: String = app
+        .chars()
+        .map(|c| {
+            let c = c.to_ascii_lowercase();
+            if c.is_ascii_alphanumeric() || c == '-' {
+                c
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    let trimmed = cleaned.trim_matches('-');
+    let short: String = trimmed.chars().take(32).collect();
+    if short.is_empty() {
+        "app".to_string()
+    } else {
+        short
+    }
+}
+
+/// Keys come off a wire here, unlike Bench's own, so they are checked
+/// before they can reach a file.
+///
+/// The node crate checks this too and would refuse — this is the same rule
+/// said earlier and in words about the app's key rather than the prefixed
+/// one, so an app is told what *it* passed in.
+fn check_key(key: &str) -> Result<(), String> {
+    if key.len() > 128 {
+        return Err(format!(
+            "{key:?} is too long to be a resource key: 128 characters is the limit."
+        ));
+    }
+    if key.contains(['=', '\n', '\r', '#', ':']) {
+        return Err(format!(
+            "{key:?} cannot be a resource key: keys must be free of `=`, `#`, `:` and line \
+             breaks, because they name a line in this node's identity file."
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use lunalux_nmos_node::{Identity, NodeConfig};
+
+    const SDP: &str = "v=0\r\n\
+        o=- 1 1 IN IP4 127.0.0.1\r\n\
+        s=LunaLux demo\r\n\
+        t=0 0\r\n\
+        m=video 5004 RTP/AVP 96\r\n\
+        c=IN IP4 239.21.10.1/64\r\n\
+        a=rtpmap:96 raw/90000\r\n\
+        a=fmtp:96 sampling=YCbCr-4:2:2; depth=10; width=1920; height=1080; \
+        exactframerate=60; colorimetry=BT709; PM=2110GPM; SSN=ST2110-20:2017; TP=2110TPN;\r\n\
+        a=mediaclk:direct=0\r\n";
+
+    fn service() -> Service {
+        Service::new(Arc::new(Node::new(
+            NodeConfig::default(),
+            Identity::in_memory(),
+        )))
+    }
+
+    fn post(service: &Service, route: &str, body: Value) -> ServiceResponse {
+        service.respond("POST", &wire::url(route, ""), Some(&body.to_string()))
+    }
+
+    fn attach(service: &Service, instance: &str) -> String {
+        let answer = post(
+            service,
+            wire::ATTACH,
+            json!({ "app": "lunalux-obs", "instance": instance }),
+        );
+        assert_eq!(answer.status, 200, "{:?}", answer.body);
+        assert_eq!(answer.body["namespace"], "lunalux-obs");
+        answer.body["token"].as_str().expect("a token").to_string()
+    }
+
+    fn register(service: &Service, token: &str, key: &str, label: &str) -> ServiceResponse {
+        post(
+            service,
+            wire::RECEIVER,
+            json!({ "token": token, "key": key, "label": label }),
+        )
+    }
+
+    fn receivers(service: &Service) -> Vec<(String, String)> {
+        service
+            .node
+            .receiver_states()
+            .into_iter()
+            .map(|state| (state.key, state.label))
+            .collect()
+    }
+
+    #[test]
+    fn an_app_registers_a_receiver_and_the_node_advertises_it() {
+        let service = service();
+        let token = attach(&service, "1");
+        let answer = register(&service, &token, "3f2a", "Camera 4");
+        assert_eq!(answer.status, 200, "{:?}", answer.body);
+        assert_eq!(answer.body["key"], "lunalux-obs:3f2a");
+        assert!(answer.body["uuid"].as_str().is_some());
+        assert_eq!(
+            receivers(&service),
+            [("lunalux-obs:3f2a".to_string(), "Camera 4".to_string())]
+        );
+    }
+
+    /// The owner's requirement, at the service layer: *"the name of the
+    /// source in OBS should enumerate in NMOS even if the user changes the
+    /// source name after creation."* Same key, new label, same UUID.
+    #[test]
+    fn a_rename_keeps_the_identity_and_restamps_the_label() {
+        let service = service();
+        let token = attach(&service, "1");
+        let first = register(&service, &token, "3f2a", "Camera 4");
+        let renamed = register(&service, &token, "3f2a", "Camera 4 — wide");
+        assert_eq!(first.body["uuid"], renamed.body["uuid"]);
+        assert_eq!(
+            receivers(&service),
+            [(
+                "lunalux-obs:3f2a".to_string(),
+                "Camera 4 — wide".to_string()
+            )]
+        );
+    }
+
+    /// And the same key registered by a *later* attachment — the app quit
+    /// and came back — is the same resource with the same id, which is what
+    /// makes a controller's route survive an OBS restart.
+    #[test]
+    fn the_same_key_next_launch_is_the_same_resource() {
+        let service = service();
+        let first = attach(&service, "1");
+        let before = register(&service, &first, "3f2a", "Camera 4");
+        post(&service, wire::DETACH, json!({ "token": first }));
+        assert_eq!(
+            receivers(&service),
+            [],
+            "a clean quit takes it off the node"
+        );
+
+        let second = attach(&service, "2");
+        let after = register(&service, &second, "3f2a", "Camera 4");
+        assert_eq!(before.body["uuid"], after.body["uuid"]);
+    }
+
+    #[test]
+    fn an_expired_lease_takes_the_resources_off_the_node() {
+        let service = Service::with_timing(
+            Arc::new(Node::new(NodeConfig::default(), Identity::in_memory())),
+            Duration::from_millis(0),
+            Duration::from_millis(10),
+        );
+        let token = attach(&service, "1");
+        let registered = register(&service, &token, "3f2a", "Camera 4");
+        assert_eq!(registered.status, 200);
+
+        let notes = service.sweep();
+        assert_eq!(notes.len(), 1, "{notes:?}");
+        assert!(notes[0].contains("lunalux-obs"), "{}", notes[0]);
+        assert_eq!(receivers(&service), []);
+
+        // …and the client learns it must start again rather than being left
+        // to poll a token nothing will ever answer.
+        let answer = service.respond(
+            "GET",
+            &wire::url(wire::CHANGES, &format!("token={token}")),
+            None,
+        );
+        assert_eq!(answer.status, 401);
+        assert!(wire::says_attach_again(&answer.body));
+    }
+
+    /// Identity survives removal by construction (ADR 0022 §5): the same
+    /// key after a crash comes back as the same resource.
+    #[test]
+    fn a_crash_removes_the_resource_and_keeps_its_identity() {
+        let service = Service::with_timing(
+            Arc::new(Node::new(NodeConfig::default(), Identity::in_memory())),
+            Duration::from_millis(0),
+            Duration::from_millis(10),
+        );
+        let first = attach(&service, "1");
+        let before = register(&service, &first, "3f2a", "Camera 4");
+        service.sweep();
+        assert_eq!(receivers(&service), []);
+
+        let second = attach(&service, "2");
+        let after = register(&service, &second, "3f2a", "Camera 4");
+        assert_eq!(before.body["uuid"], after.body["uuid"]);
+    }
+
+    #[test]
+    fn an_activation_goes_to_the_app_that_registered_the_resource() {
+        let service = service();
+        let token = attach(&service, "1");
+        register(&service, &token, "3f2a", "Camera 4");
+
+        let change = ReceiverChange {
+            key: "lunalux-obs:3f2a".into(),
+            label: "Camera 4".into(),
+            receiving: true,
+            sdp: Some(SDP.to_string()),
+            destination: Some(("239.21.10.1".into(), 5004)),
+        };
+        assert!(
+            service.claim_receiver_change(&change),
+            "a registered resource's change belongs to its app"
+        );
+
+        let answer = service.respond(
+            "GET",
+            &wire::url(wire::CHANGES, &format!("token={token}&wait=0")),
+            None,
+        );
+        assert_eq!(answer.status, 200);
+        let carried = answer.body["receivers"]
+            .as_array()
+            .expect("an array")
+            .iter()
+            .filter_map(wire::receiver_change_of)
+            .collect::<Vec<_>>();
+        assert_eq!(carried, [change]);
+
+        // Collected once. A second poll has nothing, rather than the same
+        // activation again.
+        let again = service.respond(
+            "GET",
+            &wire::url(wire::CHANGES, &format!("token={token}&wait=0")),
+            None,
+        );
+        assert_eq!(again.body["receivers"].as_array().map(Vec::len), Some(0));
+    }
+
+    /// The other half of the routing split: a change for a resource no app
+    /// registered is the host's own, and the host must still act on it.
+    #[test]
+    fn the_hosts_own_resources_are_not_claimed() {
+        let service = service();
+        attach(&service, "1");
+        let change = ReceiverChange {
+            key: "viewer:Program".into(),
+            label: "Program".into(),
+            receiving: true,
+            sdp: None,
+            destination: None,
+        };
+        assert!(!service.claim_receiver_change(&change));
+    }
+
+    #[test]
+    fn two_activations_of_one_resource_collapse_to_the_newest() {
+        let service = service();
+        let token = attach(&service, "1");
+        register(&service, &token, "3f2a", "Camera 4");
+        for receiving in [true, false] {
+            service.claim_receiver_change(&ReceiverChange {
+                key: "lunalux-obs:3f2a".into(),
+                label: "Camera 4".into(),
+                receiving,
+                sdp: None,
+                destination: None,
+            });
+        }
+        let answer = service.respond(
+            "GET",
+            &wire::url(wire::CHANGES, &format!("token={token}&wait=0")),
+            None,
+        );
+        let carried = answer.body["receivers"].as_array().expect("an array");
+        assert_eq!(carried.len(), 1, "state, not edges");
+        assert_eq!(carried[0]["receiving"], false);
+    }
+
+    #[test]
+    fn a_long_poll_returns_as_soon_as_something_happens() {
+        let service = Arc::new(service());
+        let token = attach(&service, "1");
+        register(&service, &token, "3f2a", "Camera 4");
+
+        let waking = Arc::clone(&service);
+        let pusher = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(50));
+            waking.claim_receiver_change(&ReceiverChange {
+                key: "lunalux-obs:3f2a".into(),
+                label: "Camera 4".into(),
+                receiving: true,
+                sdp: None,
+                destination: None,
+            });
+        });
+
+        let started = Instant::now();
+        let answer = service.respond(
+            "GET",
+            &wire::url(wire::CHANGES, &format!("token={token}&wait=10")),
+            None,
+        );
+        let waited = started.elapsed();
+        pusher.join().unwrap();
+        assert_eq!(answer.body["receivers"].as_array().map(Vec::len), Some(1));
+        assert!(
+            waited < Duration::from_secs(5),
+            "the poll should have woken on the change, not run out its patience: {waited:?}"
+        );
+    }
+
+    #[test]
+    fn a_long_poll_gives_the_thread_back_when_its_patience_runs_out() {
+        let service = service();
+        let token = attach(&service, "1");
+        let started = Instant::now();
+        let answer = service.respond(
+            "GET",
+            &wire::url(wire::CHANGES, &format!("token={token}&wait=1")),
+            None,
+        );
+        assert_eq!(answer.status, 200);
+        assert_eq!(answer.body["receivers"].as_array().map(Vec::len), Some(0));
+        assert!(started.elapsed() >= Duration::from_millis(900));
+    }
+
+    /// A long poll must not buy a client time it has not earned.
+    ///
+    /// N-03's acceptance measured this from the outside: a `kill -9` on OBS
+    /// took 48 seconds to clear its resources off the node against a 30
+    /// second lease, because a parked poll had been renewed for the lease
+    /// *and* the poll. A crash should cost one lease and no more, so what
+    /// is pinned here is that a poll which has just come back leaves
+    /// exactly one lease on the clock.
+    #[test]
+    fn a_parked_poll_leaves_exactly_one_lease_on_the_clock() {
+        let lease = Duration::from_secs(30);
+        let service = Service::with_timing(
+            Arc::new(Node::new(NodeConfig::default(), Identity::in_memory())),
+            lease,
+            Duration::from_millis(200),
+        );
+        let token = attach(&service, "1");
+
+        // Asks for twenty seconds, is held for this host's two hundred
+        // milliseconds, and comes back with nothing — the ordinary case.
+        let answer = service.respond(
+            "GET",
+            &wire::url(wire::CHANGES, &format!("token={token}&wait=20")),
+            None,
+        );
+        assert_eq!(answer.status, 200);
+
+        let left = service.attachments()[0].expires_in;
+        assert!(
+            left <= lease,
+            "a parked poll extended the lease past itself: {left:?} left of a {lease:?} lease"
+        );
+        assert!(left > lease - Duration::from_secs(1), "{left:?}");
+    }
+
+    #[test]
+    fn an_app_may_only_speak_about_its_own_resources() {
+        let service = service();
+        let mine = attach(&service, "1");
+        let theirs = attach(&service, "2");
+        register(&service, &mine, "3f2a", "Camera 4");
+
+        // Same namespace, someone else's key: refused rather than silently
+        // removing a resource another process is showing.
+        let answer = post(
+            &service,
+            wire::REMOVE,
+            json!({ "token": theirs, "key": "3f2a" }),
+        );
+        assert_eq!(answer.status, 400, "{:?}", answer.body);
+        assert_eq!(receivers(&service).len(), 1);
+    }
+
+    #[test]
+    fn an_app_cannot_register_under_the_hosts_own_keys() {
+        let service = service();
+        let token = attach(&service, "1");
+        // The namespace is the service's to apply, and a key that tries to
+        // escape it is refused outright.
+        let answer = register(&service, &token, "viewer:Program", "Not a viewer slot");
+        assert_eq!(answer.status, 400, "{:?}", answer.body);
+
+        // Even a plausible one lands inside the app's own namespace.
+        register(&service, &token, "Program", "Program");
+        assert_eq!(receivers(&service)[0].0, "lunalux-obs:Program");
+    }
+
+    #[test]
+    fn a_key_that_would_corrupt_the_identity_file_is_refused() {
+        let service = service();
+        let token = attach(&service, "1");
+        for bad in ["with = equals", "with\nnewline", "with#hash", ""] {
+            let answer = register(&service, &token, bad, "x");
+            assert_eq!(answer.status, 400, "{bad:?} was accepted");
+        }
+    }
+
+    #[test]
+    fn an_unknown_token_is_told_to_attach_again_and_nothing_else() {
+        let service = service();
+        let answer = register(&service, "not-a-token", "3f2a", "Camera 4");
+        assert_eq!(answer.status, 401);
+        assert!(wire::says_attach_again(&answer.body));
+        assert_eq!(receivers(&service), []);
+    }
+
+    #[test]
+    fn a_sender_is_advertised_from_its_transport_file() {
+        let service = service();
+        let token = attach(&service, "1");
+        let answer = post(
+            &service,
+            wire::SENDER,
+            json!({
+                "token": token,
+                "key": "program",
+                "label": "Program",
+                "sdp": SDP,
+                "controllable": true,
+            }),
+        );
+        assert_eq!(answer.status, 200, "{:?}", answer.body);
+        assert_eq!(
+            service
+                .node
+                .sender_states()
+                .iter()
+                .map(|state| state.key.clone())
+                .collect::<Vec<_>>(),
+            ["lunalux-obs:program"]
+        );
+
+        // Off the wire first, then off the node.
+        post(
+            &service,
+            wire::REMOVE,
+            json!({ "token": token, "key": "program" }),
+        );
+        assert!(service.node.sender_states().is_empty());
+    }
+
+    #[test]
+    fn a_sender_without_a_transport_file_is_refused_with_a_reason() {
+        let service = service();
+        let token = attach(&service, "1");
+        let answer = post(
+            &service,
+            wire::SENDER,
+            json!({ "token": token, "key": "program", "label": "Program" }),
+        );
+        assert_eq!(answer.status, 400);
+        assert!(
+            answer.body["error"].as_str().unwrap().contains("sdp"),
+            "{:?}",
+            answer.body
+        );
+    }
+
+    /// A resync asks the node what it currently believes, which is what
+    /// makes a dropped long poll cost a reconnect rather than a wrong
+    /// state.
+    #[test]
+    fn resources_answers_with_what_the_node_believes_now() {
+        let service = service();
+        let token = attach(&service, "1");
+        register(&service, &token, "3f2a", "Camera 4");
+        let answer = service.respond(
+            "GET",
+            &wire::url(wire::RESOURCES, &format!("token={token}")),
+            None,
+        );
+        assert_eq!(answer.status, 200);
+        let receivers: Vec<ReceiverChange> = answer.body["receivers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(wire::receiver_change_of)
+            .collect();
+        assert_eq!(receivers.len(), 1);
+        assert_eq!(receivers[0].key, "lunalux-obs:3f2a");
+        assert!(!receivers[0].receiving, "nothing has been routed to it yet");
+    }
+
+    /// An interface the node cannot honestly advertise is not claimed —
+    /// the lesson `Node::interface_names` records, applied to a resource
+    /// that arrived over a wire.
+    #[test]
+    fn a_resource_never_claims_an_interface_the_node_does_not_advertise() {
+        let service = service();
+        let token = attach(&service, "1");
+        let answer = post(
+            &service,
+            wire::RECEIVER,
+            json!({
+                "token": token,
+                "key": "3f2a",
+                "label": "Camera 4",
+                "interface": "en5",
+            }),
+        );
+        assert_eq!(answer.status, 200, "{:?}", answer.body);
+        assert_eq!(answer.body["interface_bindings"], json!([]));
+        let note = answer.body["note"].as_str().expect("a sentence about why");
+        assert!(note.contains("en5"), "{note}");
+    }
+
+    #[test]
+    fn an_app_name_becomes_a_namespace_that_cannot_collide() {
+        assert_eq!(namespace_of("lunalux-obs"), "lunalux-obs");
+        assert_eq!(namespace_of("LunaLux OBS"), "lunalux-obs");
+        assert_eq!(namespace_of("../../etc"), "etc");
+        assert_eq!(namespace_of(""), "app");
+        assert_eq!(namespace_of("!!!"), "app");
+    }
+}

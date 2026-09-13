@@ -1,0 +1,528 @@
+//! The node half of the C ABI: put this app's sources on the machine's
+//! NMOS node, and hear what a controller asks of them.
+//!
+//! The receiver half of this crate is about *pixels* and is entirely
+//! local. This half is about **being findable**: an application registers
+//! what it has under a stable key, this machine's node advertises it, a
+//! controller anywhere on the plant sees it and can route a stream to it,
+//! and the activation comes back here. ADR 0022 and
+//! `research/nmos-shared-node.md` are the design; `lunalux-node-service` is
+//! the implementation, and this is the door C reaches it through.
+//!
+//! # The three rules a consumer must know
+//!
+//! 1. **Nothing here blocks.** Every call writes down what the app wants
+//!    and returns; two background threads talk to the service. With no
+//!    service running there is no NMOS presence and *no error* — the app
+//!    keeps working from its own manual configuration, which is permanent
+//!    and first-class in this project (N-01 §6).
+//! 2. **The key is identity; the label is not.** The same `key` is the same
+//!    NMOS resource with the same UUID across renames, restarts and
+//!    crashes. For OBS that key is `obs_source_get_uuid`, which is stable
+//!    across both and saved in the scene collection.
+//! 3. **A change is a desired state, not an event.** Act on it by
+//!    reconciling — show this, stop showing that — and a message lost to a
+//!    dropped connection cannot leave the app doing the wrong thing. Every
+//!    [`LL_OK`] from [`lunalux_node_take_change`] owes exactly one
+//!    [`lunalux_node_change_release`], the same contract a video frame has.
+//!
+//! ```c
+//! LlNode *node = lunalux_node_attach("lunalux-obs", instance_id, 0);
+//!
+//! /* On create, and again on every rename: same key, new label. */
+//! lunalux_node_register_receiver(node, obs_source_get_uuid(source),
+//!                                obs_source_get_name(source),
+//!                                "A LunaLux source in OBS", "en7");
+//!
+//! for (;;) {                                  /* the host's tick */
+//!         LlNodeChange change;
+//!         if (lunalux_node_take_change(node, key, &change) == LL_OK) {
+//!                 if (change.receiving && change.sdp)
+//!                         open_this_stream(change.sdp);
+//!                 lunalux_node_change_release(&change);
+//!         }
+//! }
+//!
+//! lunalux_node_remove(node, key);             /* on destroy */
+//! lunalux_node_detach(node);                  /* on unload */
+//! ```
+
+use std::ffi::{c_char, c_void, CStr, CString};
+
+use lunalux_node_service::Client;
+
+use crate::engine::{into_token, null_arg};
+use crate::error::{clear_error, set_error, LL_AGAIN, LL_ERR_PANIC, LL_OK};
+use crate::guard;
+
+/// An opaque attachment handle, as C sees it.
+///
+/// Not `repr(C)`, for the same reason `LlEngine` is not: C holds the
+/// pointer and hands it back.
+pub struct LlNode {
+    client: Client,
+}
+
+/// What a controller has asked of one of this app's receivers.
+///
+/// A **desired state**: what this resource should be doing now, not a log
+/// of what changed. Its strings are owned by [`token`](Self::token) and are
+/// valid until [`lunalux_node_change_release`].
+#[repr(C)]
+#[derive(Debug)]
+pub struct LlNodeChange {
+    /// The key this app registered the resource under. Never null on an
+    /// [`LL_OK`] return.
+    pub key: *const c_char,
+    /// The label the node is advertising it by — this app's own name for
+    /// it, as it last registered it.
+    pub label: *const c_char,
+    /// Non-zero if a controller has switched this receiver on.
+    pub receiving: i32,
+    /// The stream to show, when a controller sent one. **Null is not a
+    /// failure**: it means transport parameters were staged with no stream
+    /// description, which is enough to join a group and not enough to
+    /// decode a picture. An app that cannot show it says so with
+    /// [`lunalux_node_receiver_closed`].
+    pub sdp: *const c_char,
+    /// The group this receiver has settled on, or null — for a sentence to
+    /// a person, not for joining: the SDP is what a receiver is opened
+    /// from.
+    pub group: *const c_char,
+    /// The port that goes with `group`; zero when there is none.
+    pub port: u16,
+    /// Opaque; hand it back to [`lunalux_node_change_release`] exactly
+    /// once.
+    pub token: *mut c_void,
+}
+
+impl LlNodeChange {
+    /// The all-null value, so a caller that ignores the return code cannot
+    /// read a stale pointer.
+    fn empty() -> Self {
+        Self {
+            key: std::ptr::null(),
+            label: std::ptr::null(),
+            receiving: 0,
+            sdp: std::ptr::null(),
+            group: std::ptr::null(),
+            port: 0,
+            token: std::ptr::null_mut(),
+        }
+    }
+}
+
+/// The strings behind one [`LlNodeChange`], kept alive for exactly as long
+/// as C holds the change.
+struct ChangeStrings {
+    key: CString,
+    label: CString,
+    sdp: Option<CString>,
+    group: Option<CString>,
+}
+
+/// Attach this application to the machine's NMOS node service.
+///
+/// `app` names the application and is part of resource identity — the
+/// service derives the namespace this app's keys live in from it, so
+/// changing it between releases renames every resource. `instance` tells
+/// two runs apart; a process id will do. `port` is the loopback port the
+/// service is on, or **0 to read this machine's settings**, which is what
+/// every real consumer passes.
+///
+/// Returns null only if the attachment could not be started at all (a
+/// panic, or a string that is not UTF-8). **It does not return null because
+/// nothing is listening**: with no service on this machine the app simply
+/// has no NMOS presence, which [`lunalux_node_presence`] says in a sentence
+/// and which is not an error.
+///
+/// # Safety
+///
+/// `app` and `instance` must be null or NUL-terminated C strings.
+#[no_mangle]
+pub unsafe extern "C" fn lunalux_node_attach(
+    app: *const c_char,
+    instance: *const c_char,
+    port: u16,
+) -> *mut LlNode {
+    // SAFETY: the caller contract — both are null or NUL-terminated, and
+    // the borrows end inside this call.
+    let app = match unsafe { text_or(app, "lunalux-app") } {
+        Ok(text) => text,
+        Err(code) => {
+            set_error(code, "the application name is not valid UTF-8");
+            return std::ptr::null_mut();
+        }
+    };
+    let instance = unsafe { text_or(instance, "-") }.unwrap_or_else(|_| "-".to_string());
+
+    let made = guard::catch(|| {
+        let port = if port == 0 { settings_port() } else { port };
+        Box::into_raw(Box::new(LlNode {
+            client: Client::attach(&app, &instance, port),
+        }))
+    });
+    match made {
+        Ok(handle) => {
+            clear_error();
+            handle
+        }
+        Err(message) => {
+            set_error(LL_ERR_PANIC, message);
+            std::ptr::null_mut()
+        }
+    }
+}
+
+/// Give the lease back and stop this app's threads.
+///
+/// The app's resources come off the node immediately rather than waiting
+/// out a lease, and their identities are kept — the same keys next launch
+/// are the same NMOS resources. Null is a no-op.
+///
+/// # Safety
+///
+/// `node` must be a pointer from [`lunalux_node_attach`] that has not
+/// already been detached, and must not be used afterwards.
+#[no_mangle]
+pub unsafe extern "C" fn lunalux_node_detach(node: *mut LlNode) {
+    if node.is_null() {
+        return;
+    }
+    // SAFETY: the caller contract above — this is the pointer
+    // `lunalux_node_attach` boxed, handed back exactly once. Dropping the
+    // `Client` detaches and joins its threads, which is what must happen
+    // before a host unloads the module this code lives in.
+    let owned = unsafe { Box::from_raw(node) };
+    let _ = guard::catch(move || drop(owned));
+    clear_error();
+}
+
+/// Register one of this app's receivers with the machine's node, or update
+/// the one already under `key`.
+///
+/// Call it on create **and on every rename**: the same key keeps the
+/// resource's identity and restamps its label, which is what makes a source
+/// renamed in the host follow its own name onto the network.
+///
+/// `interface` names the interface the stream arrives on, or null for
+/// wherever this machine's node is. An interface the node does not
+/// advertise is not claimed — the resource registers without a binding, and
+/// [`lunalux_node_presence`] carries the sentence saying why.
+///
+/// # Safety
+///
+/// `node` must be a live handle. `key` and `label` must be NUL-terminated C
+/// strings; `description` and `interface` must be null or NUL-terminated.
+#[no_mangle]
+pub unsafe extern "C" fn lunalux_node_register_receiver(
+    node: *const LlNode,
+    key: *const c_char,
+    label: *const c_char,
+    description: *const c_char,
+    interface: *const c_char,
+) -> i32 {
+    if node.is_null() {
+        return null_arg("node");
+    }
+    if key.is_null() {
+        return null_arg("key");
+    }
+    // SAFETY: the caller contract — a live handle and NUL-terminated (or
+    // null) strings; every borrow ends before this returns.
+    let client = unsafe { &(*node).client };
+    let key = match unsafe { text_or(key, "") } {
+        Ok(key) if !key.is_empty() => key,
+        Ok(_) => return null_arg("key"),
+        Err(code) => return set_error(code, "the resource key is not valid UTF-8"),
+    };
+    let label = unsafe { text_or(label, "") }.unwrap_or_default();
+    let description = unsafe { text_or(description, "") }.unwrap_or_default();
+    let interface = unsafe { text_or(interface, "") }.unwrap_or_default();
+
+    let done = guard::catch(|| {
+        client.register_receiver(
+            &key,
+            &label,
+            &description,
+            (!interface.is_empty()).then_some(interface.as_str()),
+        );
+    });
+    finish(done)
+}
+
+/// Stop advertising the resource registered under `key`.
+///
+/// The node keeps its identity, so registering the same key again brings
+/// back the same resource with the UUID a controller already has.
+///
+/// # Safety
+///
+/// `node` must be a live handle; `key` must be a NUL-terminated C string.
+#[no_mangle]
+pub unsafe extern "C" fn lunalux_node_remove(node: *const LlNode, key: *const c_char) -> i32 {
+    // SAFETY: the caller contract, checked and borrowed as above.
+    unsafe { with_key(node, key, |client, key| client.remove(key)) }
+}
+
+/// Report that a receiver is not receiving after all — the app could not
+/// show what it was patched to.
+///
+/// The node puts the receiver back to inactive, so a controller reading it
+/// a moment later sees the truth rather than an activation that claimed to
+/// have worked.
+///
+/// # Safety
+///
+/// `node` must be a live handle; `key` must be a NUL-terminated C string.
+#[no_mangle]
+pub unsafe extern "C" fn lunalux_node_receiver_closed(
+    node: *const LlNode,
+    key: *const c_char,
+) -> i32 {
+    // SAFETY: the caller contract, checked and borrowed as above.
+    unsafe { with_key(node, key, |client, key| client.receiver_closed(key)) }
+}
+
+/// Take what a controller is now asking of the resource under `key`.
+///
+/// [`LL_OK`] fills `out` and owes exactly one
+/// [`lunalux_node_change_release`]. [`LL_AGAIN`] means nothing has been
+/// asked since the last call and is the ordinary case on almost every tick
+/// — not an error. Never blocks, so a host's video thread may call it every
+/// frame.
+///
+/// # Safety
+///
+/// `node` must be a live handle; `key` must be a NUL-terminated C string;
+/// `out` must point to writable storage for one [`LlNodeChange`].
+#[no_mangle]
+pub unsafe extern "C" fn lunalux_node_take_change(
+    node: *const LlNode,
+    key: *const c_char,
+    out: *mut LlNodeChange,
+) -> i32 {
+    if out.is_null() {
+        return null_arg("out");
+    }
+    // Cleared first, so a caller that ignores the return code cannot read a
+    // pointer left by an earlier call.
+    // SAFETY: checked non-null immediately above.
+    unsafe { *out = LlNodeChange::empty() };
+    if node.is_null() {
+        return null_arg("node");
+    }
+    if key.is_null() {
+        return null_arg("key");
+    }
+    // SAFETY: the caller contract — a live handle and a NUL-terminated
+    // string, borrowed only for this call.
+    let client = unsafe { &(*node).client };
+    let key = match unsafe { text_or(key, "") } {
+        Ok(key) if !key.is_empty() => key,
+        Ok(_) => return null_arg("key"),
+        Err(code) => return set_error(code, "the resource key is not valid UTF-8"),
+    };
+
+    let taken = guard::catch(|| client.take_change(&key));
+    let change = match taken {
+        Ok(Some(change)) => change,
+        Ok(None) => {
+            clear_error();
+            return LL_AGAIN;
+        }
+        Err(message) => return set_error(LL_ERR_PANIC, message),
+    };
+
+    // A NUL inside a label or an SDP would truncate rather than fail: the
+    // text came off a controller's wire, and half a label beats no
+    // activation.
+    let strings = ChangeStrings {
+        key: c_string(&key),
+        label: c_string(&change.label),
+        sdp: change.sdp.as_deref().map(c_string),
+        group: change
+            .destination
+            .as_ref()
+            .map(|(group, _)| c_string(group)),
+    };
+    let filled = LlNodeChange {
+        key: strings.key.as_ptr(),
+        label: strings.label.as_ptr(),
+        receiving: i32::from(change.receiving),
+        sdp: strings
+            .sdp
+            .as_ref()
+            .map_or(std::ptr::null(), |sdp| sdp.as_ptr()),
+        group: strings
+            .group
+            .as_ref()
+            .map_or(std::ptr::null(), |group| group.as_ptr()),
+        port: change.destination.map_or(0, |(_, port)| port),
+        token: into_token(strings),
+    };
+    clear_error();
+    // SAFETY: `out` was checked non-null at the top of this function.
+    unsafe { *out = filled };
+    LL_OK
+}
+
+/// Release a change's strings.
+///
+/// Idempotent against a zeroed change (a null token is a no-op), so the
+/// natural C shape — release on every path out of a tick — is safe even
+/// when the tick took nothing.
+///
+/// # Safety
+///
+/// `change` must be null, or point to an [`LlNodeChange`] filled by
+/// [`lunalux_node_take_change`] and not already released. None of its
+/// strings may be read afterwards.
+#[no_mangle]
+pub unsafe extern "C" fn lunalux_node_change_release(change: *mut LlNodeChange) {
+    if change.is_null() {
+        return;
+    }
+    // SAFETY: checked non-null; the caller guarantees this is a change this
+    // library filled.
+    let token = unsafe { (*change).token };
+    if token.is_null() {
+        return;
+    }
+    // Cleared before the drop, so a double release is a no-op rather than a
+    // double free: the second call sees a null token and returns.
+    // SAFETY: as above.
+    unsafe { *change = LlNodeChange::empty() };
+    let _ = guard::catch(|| {
+        // SAFETY: `token` is the `Box::into_raw` from
+        // `lunalux_node_take_change`, handed back exactly once — the clear
+        // above makes "exactly once" true even if C calls twice.
+        drop(unsafe { Box::from_raw(token.cast::<ChangeStrings>()) });
+    });
+}
+
+/// Whether this app has an NMOS presence on this machine, and the sentence
+/// to show a person about it.
+///
+/// Returns an owned string to free with `lunalux_string_free`, never null
+/// except after a panic, and writes non-zero to `attached` (when it is not
+/// null) if this app is registered with a node right now. The sentence is
+/// short lines of plain language, ready to put in a properties panel: what
+/// is true, what still works, and what to do about it.
+///
+/// # Safety
+///
+/// `node` must be a live handle. `attached` must be null or point to
+/// writable storage for one `int32_t`.
+#[no_mangle]
+pub unsafe extern "C" fn lunalux_node_presence(
+    node: *const LlNode,
+    attached: *mut i32,
+) -> *mut c_char {
+    if !attached.is_null() {
+        // SAFETY: checked non-null; the caller guarantees it is writable.
+        unsafe { *attached = 0 };
+    }
+    if node.is_null() {
+        null_arg("node");
+        return std::ptr::null_mut();
+    }
+    // SAFETY: the caller contract — a live handle, borrowed for this call.
+    let client = unsafe { &(*node).client };
+    match guard::catch(|| client.presence()) {
+        Ok(presence) => {
+            if !attached.is_null() {
+                // SAFETY: checked non-null above.
+                unsafe { *attached = i32::from(presence.attached) };
+            }
+            clear_error();
+            c_string(&presence.note).into_raw()
+        }
+        Err(message) => {
+            set_error(LL_ERR_PANIC, message);
+            std::ptr::null_mut()
+        }
+    }
+}
+
+// ------------------------------------------------------------------ helpers
+
+/// The loopback port this machine's node service is on, from the settings
+/// both processes share.
+///
+/// Read rather than compiled in because it is an operator's choice
+/// (`interfaces/configuration.md`), and read *here* rather than asked of
+/// the consumer because a plugin has no business knowing which port a tool
+/// on this machine serves. When the day comes that a daemon hosts the
+/// service instead of Bench, this is the line that changes and the C
+/// surface does not.
+fn settings_port() -> u16 {
+    let config = lunalux_config::Config::open(None)
+        .map(|loaded| loaded.config)
+        .unwrap_or_default();
+    config.bench_port(None)
+}
+
+/// Runs `what` with a checked key, for the two entry points that take
+/// nothing else.
+///
+/// # Safety
+///
+/// As the callers': `node` a live handle, `key` null or NUL-terminated.
+unsafe fn with_key(
+    node: *const LlNode,
+    key: *const c_char,
+    what: impl FnOnce(&Client, &str),
+) -> i32 {
+    if node.is_null() {
+        return null_arg("node");
+    }
+    if key.is_null() {
+        return null_arg("key");
+    }
+    // SAFETY: the caller contract, checked immediately above.
+    let client = unsafe { &(*node).client };
+    let key = match unsafe { text_or(key, "") } {
+        Ok(key) if !key.is_empty() => key,
+        Ok(_) => return null_arg("key"),
+        Err(code) => return set_error(code, "the resource key is not valid UTF-8"),
+    };
+    finish(guard::catch(|| what(client, &key)))
+}
+
+/// `LL_OK`, or the panic that stopped it.
+fn finish(done: Result<(), String>) -> i32 {
+    match done {
+        Ok(()) => {
+            clear_error();
+            LL_OK
+        }
+        Err(message) => set_error(LL_ERR_PANIC, message),
+    }
+}
+
+/// A borrowed C string as Rust text, with a stand-in for null.
+///
+/// # Safety
+///
+/// `text` must be null or a NUL-terminated C string that outlives the call.
+unsafe fn text_or(text: *const c_char, absent: &str) -> Result<String, i32> {
+    if text.is_null() {
+        return Ok(absent.to_string());
+    }
+    // SAFETY: the caller contract above.
+    match unsafe { CStr::from_ptr(text) }.to_str() {
+        Ok(text) => Ok(text.to_string()),
+        Err(_) => Err(crate::error::LL_ERR_CONFIG),
+    }
+}
+
+/// Rust text as a C string, keeping everything up to any interior NUL
+/// rather than losing the whole string over one.
+fn c_string(text: &str) -> CString {
+    let kept = match text.find('\0') {
+        Some(nul) => &text[..nul],
+        None => text,
+    };
+    CString::new(kept).unwrap_or_default()
+}
