@@ -746,10 +746,25 @@ fn every_kind_of_glitch_lands_in_the_run_log_with_the_moment_it_happened() {
     assert!(!damaged.is_empty(), "no damage was recorded:\n{file}");
     let first = damaged[0];
     assert!(first.contains("\"subject\":\"live self-test\""), "{first}");
+    // Each gap this sender leaves is exactly one packet wide, so the
+    // event's own account of the gap is exact — and `through_ext_seq`
+    // lands on `at_ext_seq`, which is the arithmetic a reader does when
+    // they read "a gap of M sequence numbers from N".
     assert_eq!(json_u64(first, "loss_packets"), 1, "{first}");
-    assert_eq!(json_u64(first, "packets_lost"), 1, "{first}");
-    assert!(first.contains("\"at_ext_seq\":"), "{first}");
-    assert!(first.contains("\"through_ext_seq\":"), "{first}");
+    assert_eq!(
+        json_u64(first, "through_ext_seq"),
+        json_u64(first, "at_ext_seq"),
+        "{first}"
+    );
+    // How *many* frames the first event covers is the scheduler's call,
+    // not the design's: a poll that lands between two damaged frames
+    // reports one, and a poll that lands after both reports two, folded.
+    // What must hold either way is that the packets and the frames agree
+    // — one packet withheld per damaged frame is what was sent.
+    let frames = json_u64(first, "frames");
+    assert!(frames >= 1, "{first}");
+    assert_eq!(json_u64(first, "packets_lost"), frames, "{first}");
+    assert_eq!(json_u64(first, "loss_events"), frames, "{first}");
     // Stamped to the millisecond, like every line — this is the "when"
     // the whole brief is about.
     assert!(
