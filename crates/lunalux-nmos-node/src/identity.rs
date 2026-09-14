@@ -422,10 +422,7 @@ mod tests {
         let _ = std::fs::remove_file(&path);
         let (sender, flow) = {
             let mut identity = Identity::open(&path);
-            (
-                identity.id_for("sender:old"),
-                identity.id_for("flow:old"),
-            )
+            (identity.id_for("sender:old"), identity.id_for("flow:old"))
         };
 
         let mut identity = Identity::open(&path);

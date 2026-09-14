@@ -1059,10 +1059,7 @@ fn a_row_list_that_could_not_work_is_refused_by_sentence() {
 /// names are, so the two lists trim identically.
 #[test]
 fn row_names_are_trimmed_so_a_stray_space_is_not_a_different_row() {
-    assert_eq!(
-        parse_row_list("  Bars ,Grid  ").unwrap(),
-        ["Bars", "Grid"]
-    );
+    assert_eq!(parse_row_list("  Bars ,Grid  ").unwrap(), ["Bars", "Grid"]);
     assert!(parse_row_list("   ").unwrap().is_empty());
 }
 
