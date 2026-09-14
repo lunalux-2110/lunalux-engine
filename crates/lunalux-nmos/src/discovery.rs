@@ -134,6 +134,27 @@ pub const NODE_SERVICE: &str = "_nmos-node._tcp";
 /// leak as advertising onto one.
 pub const REGISTRATION_SERVICE: &str = "_nmos-registration._tcp";
 
+/// The *other* service type the same Registration API is advertised
+/// under, and the one IS-04 v1.3 specifies.
+///
+/// **RFC 6763 caps a DNS-SD service name at 15 characters, and
+/// `nmos-registration` is 17.** IS-04 renamed it at v1.3 for exactly that
+/// reason, so a registry advertises the long spelling for controllers
+/// speaking v1.0–v1.2 and the short one for v1.3 — the AMWA reference
+/// registry publishes *both*, which is how N-04 found this at the bench
+/// rather than in the specification.
+///
+/// A node that browsed only [`REGISTRATION_SERVICE`] would be invisible to
+/// a v1.3-only registry, which is precisely the corner ADR 0021 exists to
+/// keep us out of, so [`crate::registration::RegistryBrowser`] browses
+/// both and treats one registry answering to two names as one registry.
+///
+/// (macOS's `mDNSResponder` accepts the over-long spelling in practice —
+/// measured, both registering and browsing — so this is about what a
+/// *registry* chooses to advertise, not about what this machine can ask
+/// for.)
+pub const REGISTER_SERVICE: &str = "_nmos-register._tcp";
+
 /// How long to wait for one instance to resolve to a host and port.
 ///
 /// The answer comes off the local link, so this is not a latency budget

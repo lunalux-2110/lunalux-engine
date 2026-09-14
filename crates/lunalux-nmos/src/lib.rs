@@ -66,7 +66,8 @@ pub mod registration;
 
 pub use client::{NmosClient, StreamSource, DEFAULT_NODE_API, DEFAULT_TIMEOUT};
 pub use discovery::{
-    ApiVersion, DiscoveredNode, NodeBrowser, NodeCounters, NODE_SERVICE, REGISTRATION_SERVICE,
+    ApiVersion, DiscoveredNode, NodeBrowser, NodeCounters, NODE_SERVICE, REGISTER_SERVICE,
+    REGISTRATION_SERVICE,
 };
 pub use dnssd::{DnsSdError, Txt};
 pub use error::{Explained, NmosError};
@@ -78,5 +79,6 @@ pub use model::{
 };
 pub use registration::{
     Registrar, RegistrarConfig, RegistrationApi, RegistrationError, RegistrationState,
-    RegistrationStatus, RegistryAddress, RegistrySource, ResourceKind, ResourceSet, Resources,
+    RegistrationStatus, RegistryAddress, RegistryBrowser, RegistrySource, ResourceKind,
+    ResourceSet, Resources,
 };

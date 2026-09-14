@@ -75,7 +75,8 @@ use std::time::{Duration, Instant};
 use serde_json::Value;
 
 use crate::discovery::{
-    ApiVersion, DiscoveredNode, NodeBrowser, REGISTRATION_SERVICE, SUPPORTED_API_VERSIONS,
+    ApiVersion, DiscoveredNode, NodeBrowser, REGISTER_SERVICE, REGISTRATION_SERVICE,
+    SUPPORTED_API_VERSIONS,
 };
 use crate::dnssd::{DnsSdError, InterfaceIndex};
 use crate::http::{HttpTransport, Method, TcpTransport, TransportError};
@@ -732,6 +733,60 @@ pub struct RegistrarConfig {
     pub interface: Option<InterfaceIndex>,
 }
 
+/// Browses this network for registries, under both names one answers to.
+///
+/// A registry advertises its Registration API as `_nmos-registration._tcp`
+/// for IS-04 v1.0–v1.2 and as `_nmos-register._tcp` for v1.3 — the AMWA
+/// reference registry publishes both. So this is two browses whose results
+/// are one list: a registry reachable at the same address under two names
+/// is **one registry**, not two candidates to fail over between.
+///
+/// Both browses are pinned to the NMOS link and nowhere else, for the
+/// reason [`crate::discovery`]'s own docs give at length.
+#[derive(Debug)]
+pub struct RegistryBrowser {
+    browsers: Vec<NodeBrowser>,
+}
+
+impl RegistryBrowser {
+    /// Starts looking on `interface`.
+    ///
+    /// Fails only when the machine has no DNS-SD at all. A network with no
+    /// registry on it is an empty list, which is a first-class answer.
+    pub fn start(interface: InterfaceIndex) -> Result<RegistryBrowser, DnsSdError> {
+        let browsers = [REGISTRATION_SERVICE, REGISTER_SERVICE]
+            .into_iter()
+            .map(|service| NodeBrowser::start_service(service, interface))
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(RegistryBrowser { browsers })
+    }
+
+    /// Every registry found, best first, each appearing once.
+    pub fn registries(&self) -> Vec<RegistryAddress> {
+        let mut found: Vec<RegistryAddress> = self
+            .browsers
+            .iter()
+            .flat_map(NodeBrowser::nodes)
+            .filter_map(|node| RegistryAddress::discovered(&node))
+            .collect();
+        found.sort_by_key(RegistryAddress::rank);
+        // Same address, same registry — whichever name it was found
+        // under. Deduplicating *after* the sort keeps the better-ranked
+        // of two records for one endpoint, which is what a registry that
+        // advertises a `pri` under one name and not the other leaves us.
+        let mut seen = Vec::new();
+        found.retain(|registry| {
+            let endpoint = registry.endpoint();
+            if seen.contains(&endpoint) {
+                return false;
+            }
+            seen.push(endpoint);
+            true
+        });
+        found
+    }
+}
+
 /// Everything the registrar thread publishes and everything that stops it.
 #[derive(Debug, Default)]
 struct Shared {
@@ -792,9 +847,7 @@ impl Registrar {
         // A typed address is authoritative, so a browse would only be work
         // whose answer is thrown away (ADR 0021 §3).
         let browser = match (&config.manual, config.interface) {
-            (None, Some(interface)) => {
-                Some(NodeBrowser::start_service(REGISTRATION_SERVICE, interface)?)
-            }
+            (None, Some(interface)) => Some(RegistryBrowser::start(interface)?),
             _ => None,
         };
 
@@ -853,7 +906,7 @@ struct Session<T: HttpTransport> {
 
 fn run(
     config: &RegistrarConfig,
-    browser: Option<&NodeBrowser>,
+    browser: Option<&RegistryBrowser>,
     resources: &impl Resources,
     shared: &Arc<Shared>,
 ) {
@@ -949,7 +1002,7 @@ fn run(
 /// Every registry worth considering, best first.
 fn candidates(
     config: &RegistrarConfig,
-    browser: Option<&NodeBrowser>,
+    browser: Option<&RegistryBrowser>,
     now: Instant,
     first_seen: &mut BTreeMap<String, Instant>,
 ) -> Vec<RegistryAddress> {
@@ -962,13 +1015,7 @@ fn candidates(
         return vec![manual.clone()];
     }
 
-    let mut found: Vec<RegistryAddress> = browser
-        .map(NodeBrowser::nodes)
-        .unwrap_or_default()
-        .iter()
-        .filter_map(RegistryAddress::discovered)
-        .collect();
-    found.sort_by_key(RegistryAddress::rank);
+    let found = browser.map(RegistryBrowser::registries).unwrap_or_default();
 
     let live: Vec<String> = found.iter().map(RegistryAddress::endpoint).collect();
     for endpoint in &live {
