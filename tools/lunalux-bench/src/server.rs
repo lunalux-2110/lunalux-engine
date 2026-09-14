@@ -124,6 +124,15 @@ fn handle(app: &Arc<App>, mut request: Request) {
         // response written after would race the socket closing.
         "/api/shutdown" => {
             respond_json(request, 200, &json!({ "ok": true }));
+            // Off the registry before the process goes (N-04). `exit` runs
+            // no destructors, so without this the registrar's own `Drop`
+            // never fires and a deliberate quit is indistinguishable to
+            // every controller from this machine crashing — still listed,
+            // still offering routes to an API that has gone, until the
+            // registry's garbage collection catches up. Bounded inside the
+            // registrar, so a registry that has itself gone away cannot
+            // hold up the quit.
+            app.leave_registry();
             std::process::exit(0);
         }
         "/api/channel" => set_channel(app, &body),

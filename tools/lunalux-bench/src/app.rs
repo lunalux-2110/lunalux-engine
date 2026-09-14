@@ -467,6 +467,24 @@ impl App {
         *self.registrar.lock().unwrap() = Some(Arc::new(registrar));
     }
 
+    /// Takes this machine off its registry now, and waits for that to
+    /// happen.
+    ///
+    /// A **planned** exit calls this. It exists because the process leaves
+    /// by `std::process::exit`, which runs no destructors — so the
+    /// registrar's own `Drop`, which is what deregisters, would never
+    /// fire, and a deliberate quit would look to every controller exactly
+    /// like this machine crashing: present for another garbage-collection
+    /// window, offering routes to an API that has gone.
+    ///
+    /// Bounded inside the registrar (its deregistration gives up rather
+    /// than hanging on a registry that has itself gone away), so a quit
+    /// cannot be held up by the network. Doing nothing is correct when
+    /// there was no registrar: there is nothing to leave.
+    pub fn leave_registry(&self) {
+        drop(self.registrar.lock().unwrap().take());
+    }
+
     /// What to tell the operator about this machine's registration.
     ///
     /// The default — [`RegistrationState::NoRegistry`] — is what an `App`
