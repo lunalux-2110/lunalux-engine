@@ -36,7 +36,8 @@ use std::sync::Arc;
 
 use lunalux_config::Config;
 use lunalux_nmos::dnssd::InterfaceIndex;
-use lunalux_nmos_node::{Identity, Node, NodeConfig, NodeInterface, STATE_FILE_NAME};
+use lunalux_nmos::registration::ResourceSet;
+use lunalux_nmos_node::{Identity, Node, NodeConfig, NodeInterface, API_VERSION, STATE_FILE_NAME};
 use lunalux_nmos_node::{ReceiverChange, SenderChange};
 use tiny_http::{Header, Response, Server};
 
@@ -256,6 +257,44 @@ pub fn build(config: &Config, config_path: &Path, port: u16) -> Arc<Node> {
     // anything so a controller can route from it in one gesture (M6-07).
     crate::pattern_sender::declare(&node, config);
     node
+}
+
+/// This machine's node as a registry wants to read it: the same documents
+/// it serves over IS-04, in the order a registry must be told about them.
+///
+/// Read **out of the node's own API** rather than assembled from its
+/// internals, and that is the point. A registry's copy of this machine and
+/// a controller's direct read of it are then the same documents by
+/// construction, with no second serialiser to drift. It also keeps
+/// `lunalux-nmos` — which owns the registration client — free of any
+/// dependency on `lunalux-nmos-node`, a separation both crates' own docs
+/// are explicit about.
+///
+/// A node that cannot answer its own `self` route has nothing worth
+/// registering, and the set comes back with a null node rather than a
+/// guess; `lunalux_nmos::registration` refuses that by name instead of
+/// posting it.
+pub fn resource_set(node: &Node) -> ResourceSet {
+    let read = |path: &str| -> Option<serde_json::Value> {
+        let answer = node.respond("GET", path, None);
+        (answer.response.status == 200)
+            .then(|| serde_json::from_str(&answer.response.body).ok())
+            .flatten()
+    };
+    let list = |path: &str| match read(path) {
+        Some(serde_json::Value::Array(items)) => items,
+        _ => Vec::new(),
+    };
+    let base = format!("/x-nmos/node/{API_VERSION}");
+
+    ResourceSet {
+        node: read(&format!("{base}/self")).unwrap_or(serde_json::Value::Null),
+        devices: list(&format!("{base}/devices")),
+        sources: list(&format!("{base}/sources")),
+        flows: list(&format!("{base}/flows")),
+        senders: list(&format!("{base}/senders")),
+        receivers: list(&format!("{base}/receivers")),
+    }
 }
 
 /// What a host does when one of its receivers changes.

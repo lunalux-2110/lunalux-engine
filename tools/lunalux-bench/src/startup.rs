@@ -17,6 +17,7 @@ use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 
 use lunalux_config::Config;
+use lunalux_nmos::registration::{Registrar, RegistrarConfig, RegistryAddress};
 
 use crate::advertise::Advertisement;
 use crate::app::App;
@@ -121,6 +122,59 @@ pub fn clear_leftovers() -> Vec<String> {
     notes
 }
 
+/// Puts this machine's node on a registry, and keeps it there (N-04).
+///
+/// Three situations, all of them normal (ADR 0021): an operator has typed
+/// a registry into `[registry]`, which wins outright; nobody has, so the
+/// NMOS link is browsed for one; or there is no registry anywhere, which
+/// is the peer-to-peer path this project started from and needs no
+/// sentence at all — the node is already advertised and already findable.
+///
+/// Never fatal, like everything else here. The only failure this can
+/// report is the machine having no DNS-SD to browse with, which costs the
+/// *discovered* half and leaves a typed registry working.
+fn join_a_registry(
+    app: &Arc<App>,
+    config: &Config,
+    interface: lunalux_nmos::dnssd::InterfaceIndex,
+) -> Vec<String> {
+    let manual = config
+        .registry
+        .address
+        .as_deref()
+        .map(str::trim)
+        .filter(|address| !address.is_empty())
+        .map(|address| RegistryAddress::typed(address, config.registry.port));
+
+    let registrar = Registrar::start(
+        RegistrarConfig {
+            manual,
+            interface: Some(interface),
+        },
+        {
+            // The node's own API is what gets registered, so a registry's
+            // copy of this machine and a controller's direct read of it
+            // cannot disagree (`crate::node::resource_set`). Re-read every
+            // tick, which is how a sender starting or an OBS source
+            // arriving reaches the registry without anything having to
+            // announce it.
+            let node = Arc::clone(&app.node());
+            move || crate::node::resource_set(&node)
+        },
+    );
+
+    match registrar {
+        Ok(registrar) => {
+            app.spawn_registrar(registrar);
+            Vec::new()
+        }
+        Err(error) => vec![format!(
+            "this machine is not looking for an NMOS registry: {error} — {}",
+            error.what_to_do()
+        )],
+    }
+}
+
 /// Serves this machine's node on the NMOS link, advertises it there if the
 /// network can reach it, and looks for other nodes on the same link.
 ///
@@ -198,6 +252,14 @@ pub fn bring_up_nmos(app: &Arc<App>, config: &Config) -> Nmos {
     // machine's node is not announced is a node video could not be routed
     // to (ADR 0020).
     app.spawn_discovery(NodeDirectory::start(advertisement.clone(), link.index));
+
+    // …and on the same interface again, look for a registry to join
+    // (N-04, ADR 0021). Only when the node is actually serving: a registry
+    // entry pointing at an API that is not answering is worse than no
+    // entry at all, because a controller will offer to route to it.
+    if serving {
+        notes.extend(join_a_registry(app, config, link.index));
+    }
 
     // Every one of these means "this node's resources may come back with
     // different ids next time", which is exactly the sort of thing that is

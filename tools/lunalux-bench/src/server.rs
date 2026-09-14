@@ -11,6 +11,7 @@
 use std::net::SocketAddr;
 use std::sync::Arc;
 
+use lunalux_nmos::registration::RegistrationState;
 use serde_json::{json, Value};
 use tiny_http::{Header, Request, Response, Server};
 
@@ -712,6 +713,9 @@ fn start_demo(app: &Arc<App>, body: &str) -> Result<Value, String> {
 }
 
 fn status_json(status: &BenchStatus, discovered: &Directory, app: &Arc<App>) -> Value {
+    // One reading of it, so every field below describes the same moment —
+    // and one pass over the registrar's lock rather than seven.
+    let registration = app.registration_status();
     json!({
         "checked_at": status.checked_at_unix_ms,
         // The running build, not the crate version: two builds a week
@@ -749,6 +753,39 @@ fn status_json(status: &BenchStatus, discovered: &Directory, app: &Arc<App>) -> 
             "label": label,
             "note": note,
         })).collect::<Vec<_>>(),
+        // Whether this machine is on an NMOS registry, and which one
+        // (N-04). Said rather than left to be inferred from the node list:
+        // a registered machine and a peer-to-peer one look identical from
+        // here, and which of the two it is decides whether a controller
+        // that cannot browse can find it at all.
+        "registry": {
+            "state": match registration.state {
+                RegistrationState::NoRegistry => "no-registry",
+                RegistrationState::Registering => "registering",
+                RegistrationState::Registered => "registered",
+                RegistrationState::FailingOver => "failing-over",
+            },
+            "line": registration.line(),
+            "active": registration.active.as_ref().map(|registry| json!({
+                "name": registry.name,
+                "endpoint": registry.endpoint(),
+                // Discovered or configured: the operator's own question
+                // when a machine is on a registry they did not expect.
+                "source": registry.source.to_string(),
+                "priority": registry.priority,
+                "api_version": registry.api_version.to_string(),
+            })),
+            // Every registry this machine can see, in failover order, so
+            // the panel can say what it would move to.
+            "known": registration.known.iter().map(|registry| json!({
+                "name": registry.name,
+                "endpoint": registry.endpoint(),
+                "source": registry.source.to_string(),
+                "priority": registry.priority,
+            })).collect::<Vec<_>>(),
+            "resources": registration.registered,
+            "fault": registration.fault,
+        },
         // Everything on this network that answers to NMOS, found rather
         // than configured (M6-03). `supported` is the difference between
         // "nothing is there" and "this machine cannot look", which are
