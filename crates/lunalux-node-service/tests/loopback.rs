@@ -92,13 +92,38 @@ impl Hosted {
             .find(|receiver| receiver["label"] == label)
     }
 
+    /// This machine's senders, as a controller reading IS-04 sees them.
+    fn advertised_sender(&self, label: &str) -> Option<Value> {
+        let body = self
+            .node()
+            .respond("GET", "/x-nmos/node/v1.3/senders", None)
+            .response
+            .body;
+        serde_json::from_str::<Value>(&body)
+            .expect("IS-04 answers JSON")
+            .as_array()
+            .cloned()
+            .unwrap_or_default()
+            .into_iter()
+            .find(|sender| sender["label"] == label)
+    }
+
+    /// A controller enables or disables one of this machine's senders.
+    fn patch_sender(&self, sender_id: &str, body: Value) {
+        self.patch_resource("senders", sender_id, body)
+    }
+
     /// A controller routes a stream to one of this machine's receivers, and
     /// the host does what every host of this crate must: hand each change
     /// to whoever owns the resource.
     fn patch(&self, receiver_id: &str, body: Value) {
+        self.patch_resource("receivers", receiver_id, body)
+    }
+
+    fn patch_resource(&self, kind: &str, id: &str, body: Value) {
         let answer = self.node().respond(
             "PATCH",
-            &format!("/x-nmos/connection/v1.1/single/receivers/{receiver_id}/staged"),
+            &format!("/x-nmos/connection/v1.1/single/{kind}/{id}/staged"),
             Some(&body.to_string()),
         );
         assert!(
@@ -350,6 +375,103 @@ fn a_controllers_patch_reaches_the_app_that_owns_the_receiver() {
             .receiver_states()
             .iter()
             .all(|state| !state.receiving)
+    });
+}
+
+/// O-03's half of the same loop, from the other direction: an app
+/// registers a **sender** — something a controller can route *from* — and a
+/// controller enabling it is what starts the transmission.
+///
+/// The standing-sender shape (M6-07, and `SenderRegistration::controllable`):
+/// the sender is advertised before it has sent a packet, described by the
+/// SDP it *would* send, and the activation is what makes it real. That is
+/// what lets the OBS output appear in a controller's routing grid without
+/// OBS already transmitting into a network nobody asked it to.
+#[test]
+fn a_controller_can_start_and_stop_an_apps_sender() {
+    let hosted = Hosted::start();
+    let client = obs(hosted.port);
+    client.register_sender(
+        "program",
+        "OBS Program",
+        "What OBS is showing on this machine",
+        SDP,
+        None,
+        true,
+    );
+
+    until("the sender to reach the node", || {
+        hosted.advertised_sender("OBS Program").is_some()
+    });
+    let id = hosted.advertised_sender("OBS Program").unwrap()["id"]
+        .as_str()
+        .expect("an id")
+        .to_string();
+
+    hosted.patch_sender(
+        &id,
+        json!({
+            "master_enable": true,
+            "activation": { "mode": "activate_immediate" },
+        }),
+    );
+
+    // As with a receiver, the first thing a fresh attachment collects is
+    // the node's own view — "not transmitting" — because a resync is how a
+    // client that was away catches up. The activation is the one that says
+    // otherwise.
+    let mut arrived = None;
+    until("the activation to reach the app", || {
+        if let Some(change) = client.take_sender_change("program") {
+            let switched_on = change.transmitting;
+            arrived = Some(change);
+            return switched_on;
+        }
+        false
+    });
+    let change = arrived.expect("an activation");
+    assert!(change.transmitting, "the controller switched it on");
+    assert_eq!(
+        change.destination,
+        Some(("239.21.10.1".to_string(), 5004)),
+        "and said where it goes, read from the sender's own transport file"
+    );
+
+    // A receiver's change must never be collected by the sender half, or an
+    // app would act on the wrong resource's state.
+    assert!(client.take_change("program").is_none());
+
+    // The app confirms it really reached the wire — the sender-side twin of
+    // `receiver_closed`, and what stops the node claiming a stream nobody
+    // is sending.
+    client.sender_transmitting("program", true);
+    until("the node to be told it is on the wire", || {
+        hosted
+            .node()
+            .sender_states()
+            .iter()
+            .any(|state| state.transmitting)
+    });
+
+    hosted.patch_sender(
+        &id,
+        json!({
+            "master_enable": false,
+            "activation": { "mode": "activate_immediate" },
+        }),
+    );
+    until("the controller's stop to reach the app", || {
+        client
+            .take_sender_change("program")
+            .is_some_and(|change| !change.transmitting)
+    });
+    client.sender_transmitting("program", false);
+    until("the node to be told it has stopped", || {
+        hosted
+            .node()
+            .sender_states()
+            .iter()
+            .all(|state| !state.transmitting)
     });
 }
 

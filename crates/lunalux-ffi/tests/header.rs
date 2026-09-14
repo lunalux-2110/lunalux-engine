@@ -169,6 +169,24 @@ fn every_entry_point_stops_a_panic() {
             "guards the drop — which is where the threads are joined — and the \
              `Box::from_raw` around it cannot panic",
         ),
+        (
+            "lunalux_node_sender_transmitting",
+            "its whole body is the `with_key` call that does the guarding — the guard is \
+             one line deeper, not missing",
+        ),
+        (
+            "lunalux_sender_info",
+            "copies a `Copy` struct read off the config at open; no allocation and \
+             nothing fallible between the null checks and the write",
+        ),
+        (
+            "lunalux_sender_frame_release",
+            "guards the drop itself; the pointer handling around it cannot panic",
+        ),
+        (
+            "lunalux_sender_free",
+            "guards the session stop; the `Box::from_raw` around it cannot panic",
+        ),
     ];
 
     let mut unguarded = Vec::new();
@@ -239,6 +257,21 @@ fn the_surface_is_the_documented_one() {
         "lunalux_node_take_change",
         "lunalux_node_change_release",
         "lunalux_node_presence",
+        // O-03: the sender half of the door, for the OBS *output*. The
+        // same deliberate widening as N-03's, recorded in that brief's
+        // SESSION-NOTES — a second consumer, not a speculative surface.
+        "lunalux_sender_describe",
+        "lunalux_sender_open",
+        "lunalux_sender_info",
+        "lunalux_sender_sdp",
+        "lunalux_sender_acquire",
+        "lunalux_sender_submit",
+        "lunalux_sender_frame_release",
+        "lunalux_sender_stats",
+        "lunalux_sender_free",
+        "lunalux_node_register_sender",
+        "lunalux_node_sender_transmitting",
+        "lunalux_node_take_sender_change",
     ];
     let mut actual: Vec<String> = entry_points()
         .into_iter()

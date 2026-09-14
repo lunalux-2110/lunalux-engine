@@ -77,8 +77,20 @@ pub struct LlNodeChange {
     /// The label the node is advertising it by — this app's own name for
     /// it, as it last registered it.
     pub label: *const c_char,
-    /// Non-zero if a controller has switched this receiver on.
+    /// Non-zero if a controller has switched this **receiver** on. Read
+    /// it for a change from [`lunalux_node_take_change`]; it is always
+    /// zero on a sender's change, which says the same thing in
+    /// [`transmitting`](Self::transmitting).
     pub receiving: i32,
+    /// Non-zero if a controller has switched this **sender** on — the one
+    /// field of a change from [`lunalux_node_take_sender_change`] that an
+    /// app has to act on. Always zero on a receiver's change.
+    ///
+    /// One struct for both kinds because a change is the same thing either
+    /// way — what a controller now wants of one resource — and two nearly
+    /// identical structs with two nearly identical release calls would be
+    /// two chances to release the wrong one.
+    pub transmitting: i32,
     /// The stream to show, when a controller sent one. **Null is not a
     /// failure**: it means transport parameters were staged with no stream
     /// description, which is enough to join a group and not enough to
@@ -104,6 +116,7 @@ impl LlNodeChange {
             key: std::ptr::null(),
             label: std::ptr::null(),
             receiving: 0,
+            transmitting: 0,
             sdp: std::ptr::null(),
             group: std::ptr::null(),
             port: 0,
@@ -251,6 +264,104 @@ pub unsafe extern "C" fn lunalux_node_register_receiver(
     finish(done)
 }
 
+/// Register one of this app's senders with the machine's node, or update
+/// the one already under `key`.
+///
+/// The sender half of [`lunalux_node_register_receiver`], with one field
+/// it does not have and cannot do without: `sdp` is the transport file a
+/// controller reads to route *from* this sender, and the node refuses a
+/// sender that has none. It is the description of what this sender
+/// **would** send — `lunalux_sender_describe` writes exactly that — which
+/// is what lets an application be routable before it is transmitting.
+///
+/// `controllable` non-zero asks the node to accept IS-05 activations for
+/// it, which is what makes a controller's "enable" start the transmission.
+/// An app that registers one must act on every change
+/// [`lunalux_node_take_sender_change`] hands it; an app that starts and
+/// stops its own sender by hand should pass zero, because a control a
+/// controller can press and watch do nothing is worse than an honest
+/// refusal.
+///
+/// # Safety
+///
+/// `node` must be a live handle. `key` and `sdp` must be NUL-terminated C
+/// strings; `label`, `description` and `interface` must be null or
+/// NUL-terminated.
+#[no_mangle]
+pub unsafe extern "C" fn lunalux_node_register_sender(
+    node: *const LlNode,
+    key: *const c_char,
+    label: *const c_char,
+    description: *const c_char,
+    sdp: *const c_char,
+    interface: *const c_char,
+    controllable: i32,
+) -> i32 {
+    if node.is_null() {
+        return null_arg("node");
+    }
+    if key.is_null() {
+        return null_arg("key");
+    }
+    if sdp.is_null() {
+        return null_arg("sdp");
+    }
+    // SAFETY: the caller contract — a live handle and NUL-terminated (or
+    // null) strings; every borrow ends before this returns.
+    let client = unsafe { &(*node).client };
+    let key = match unsafe { text_or(key, "") } {
+        Ok(key) if !key.is_empty() => key,
+        Ok(_) => return null_arg("key"),
+        Err(code) => return set_error(code, "the resource key is not valid UTF-8"),
+    };
+    let sdp = match unsafe { text_or(sdp, "") } {
+        Ok(sdp) if !sdp.is_empty() => sdp,
+        Ok(_) => return null_arg("sdp"),
+        Err(code) => return set_error(code, "the stream description is not valid UTF-8"),
+    };
+    let label = unsafe { text_or(label, "") }.unwrap_or_default();
+    let description = unsafe { text_or(description, "") }.unwrap_or_default();
+    let interface = unsafe { text_or(interface, "") }.unwrap_or_default();
+
+    let done = guard::catch(|| {
+        client.register_sender(
+            &key,
+            &label,
+            &description,
+            &sdp,
+            (!interface.is_empty()).then_some(interface.as_str()),
+            controllable != 0,
+        );
+    });
+    finish(done)
+}
+
+/// Report whether a sender is really on the wire.
+///
+/// The sender-side twin of [`lunalux_node_receiver_closed`], and it carries
+/// both answers: `on` non-zero for a sender that has started — including
+/// one a person started in the app rather than from a controller — and zero
+/// for one that stopped or would not start. Either way a controller reading
+/// the node a moment later sees what is actually happening rather than what
+/// an activation claimed.
+///
+/// # Safety
+///
+/// `node` must be a live handle; `key` must be a NUL-terminated C string.
+#[no_mangle]
+pub unsafe extern "C" fn lunalux_node_sender_transmitting(
+    node: *const LlNode,
+    key: *const c_char,
+    on: i32,
+) -> i32 {
+    // SAFETY: the caller contract, checked and borrowed inside `with_key`.
+    unsafe {
+        with_key(node, key, |client, key| {
+            client.sender_transmitting(key, on != 0)
+        })
+    }
+}
+
 /// Stop advertising the resource registered under `key`.
 ///
 /// The node keeps its identity, so registering the same key again brings
@@ -350,10 +461,94 @@ pub unsafe extern "C" fn lunalux_node_take_change(
         key: strings.key.as_ptr(),
         label: strings.label.as_ptr(),
         receiving: i32::from(change.receiving),
+        transmitting: 0,
         sdp: strings
             .sdp
             .as_ref()
             .map_or(std::ptr::null(), |sdp| sdp.as_ptr()),
+        group: strings
+            .group
+            .as_ref()
+            .map_or(std::ptr::null(), |group| group.as_ptr()),
+        port: change.destination.map_or(0, |(_, port)| port),
+        token: into_token(strings),
+    };
+    clear_error();
+    // SAFETY: `out` was checked non-null at the top of this function.
+    unsafe { *out = filled };
+    LL_OK
+}
+
+/// Take what a controller is now asking of the **sender** under `key`.
+///
+/// The sender half of [`lunalux_node_take_change`], with the same
+/// contract: [`LL_OK`] fills `out` and owes exactly one
+/// [`lunalux_node_change_release`], [`LL_AGAIN`] means nothing has been
+/// asked since the last call, and it never blocks.
+///
+/// Read [`LlNodeChange::transmitting`], not `receiving`: a sender's change
+/// says whether it should be on the wire. `sdp` is always null — a sender
+/// is described by the transport file the app registered it with, not by
+/// one a controller sends — and `group`/`port` are that same description's
+/// destination, for a sentence to a person.
+///
+/// # Safety
+///
+/// `node` must be a live handle; `key` must be a NUL-terminated C string;
+/// `out` must point to writable storage for one [`LlNodeChange`].
+#[no_mangle]
+pub unsafe extern "C" fn lunalux_node_take_sender_change(
+    node: *const LlNode,
+    key: *const c_char,
+    out: *mut LlNodeChange,
+) -> i32 {
+    if out.is_null() {
+        return null_arg("out");
+    }
+    // Cleared first, so a caller that ignores the return code cannot read a
+    // pointer left by an earlier call.
+    // SAFETY: checked non-null immediately above.
+    unsafe { *out = LlNodeChange::empty() };
+    if node.is_null() {
+        return null_arg("node");
+    }
+    if key.is_null() {
+        return null_arg("key");
+    }
+    // SAFETY: the caller contract — a live handle and a NUL-terminated
+    // string, borrowed only for this call.
+    let client = unsafe { &(*node).client };
+    let key = match unsafe { text_or(key, "") } {
+        Ok(key) if !key.is_empty() => key,
+        Ok(_) => return null_arg("key"),
+        Err(code) => return set_error(code, "the resource key is not valid UTF-8"),
+    };
+
+    let taken = guard::catch(|| client.take_sender_change(&key));
+    let change = match taken {
+        Ok(Some(change)) => change,
+        Ok(None) => {
+            clear_error();
+            return LL_AGAIN;
+        }
+        Err(message) => return set_error(LL_ERR_PANIC, message),
+    };
+
+    let strings = ChangeStrings {
+        key: c_string(&key),
+        label: c_string(&change.label),
+        sdp: None,
+        group: change
+            .destination
+            .as_ref()
+            .map(|(group, _)| c_string(group)),
+    };
+    let filled = LlNodeChange {
+        key: strings.key.as_ptr(),
+        label: strings.label.as_ptr(),
+        receiving: 0,
+        transmitting: i32::from(change.transmitting),
+        sdp: std::ptr::null(),
         group: strings
             .group
             .as_ref()

@@ -321,7 +321,7 @@ fn open(
 /// # Safety
 ///
 /// `iface` must be null or a NUL-terminated C string.
-unsafe fn interface_selector(iface: *const c_char) -> Result<InterfaceSelector, i32> {
+pub(crate) unsafe fn interface_selector(iface: *const c_char) -> Result<InterfaceSelector, i32> {
     if iface.is_null() {
         return Ok(InterfaceSelector::Default);
     }
@@ -677,7 +677,7 @@ fn one_field(text: &str) -> String {
 }
 
 /// Hand a Rust string to C as an owned `char *`.
-fn into_c_string(text: String) -> *mut c_char {
+pub(crate) fn into_c_string(text: String) -> *mut c_char {
     match CString::new(text) {
         Ok(owned) => owned.into_raw(),
         // Unreachable for the strings this crate builds, and not worth a

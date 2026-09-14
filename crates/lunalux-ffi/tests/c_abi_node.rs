@@ -59,10 +59,19 @@ impl Machine {
     /// This machine's receivers, as a controller reading IS-04 sees them:
     /// label and id.
     fn advertised(&self) -> Vec<(String, String)> {
+        self.listed("receivers")
+    }
+
+    /// The same for its senders.
+    fn advertised_senders(&self) -> Vec<(String, String)> {
+        self.listed("senders")
+    }
+
+    fn listed(&self, kind: &str) -> Vec<(String, String)> {
         let body = self
             .service
             .node()
-            .respond("GET", "/x-nmos/node/v1.3/receivers", None)
+            .respond("GET", &format!("/x-nmos/node/v1.3/{kind}"), None)
             .response
             .body;
         serde_json::from_str::<Value>(&body)
@@ -83,6 +92,13 @@ impl Machine {
         self.advertised()
             .into_iter()
             .find(|(advertised, _)| advertised == label)
+            .map(|(_, id)| id)
+    }
+
+    fn sender_id_of(&self, label: &str) -> Option<String> {
+        self.advertised_senders()
+            .into_iter()
+            .find(|(name, _)| name == label)
             .map(|(_, id)| id)
     }
 }
@@ -162,6 +178,7 @@ fn empty_change() -> LlNodeChange {
         key: ptr::null(),
         label: ptr::null(),
         receiving: 0,
+        transmitting: 0,
         sdp: ptr::null(),
         group: ptr::null(),
         port: 0,
@@ -498,4 +515,118 @@ fn with_a_service_the_sentence_names_the_node() {
     assert_eq!(attached, 1, "{note}");
     assert!(note.contains("registered"), "{note}");
     assert!(note.contains("LunaLux"), "the node's own label: {note}");
+}
+
+/// The sender half of the same lifecycle, which is what the OBS *output*
+/// does: register what this machine would send, be advertised as routable
+/// before a packet exists, be started by a controller, and say honestly
+/// whether it reached the wire.
+///
+/// The standing-sender shape (ADR 0022, `SenderRegistration::controllable`).
+/// The point of testing it here rather than only in `lunalux-node-service`
+/// is the door: an app registers a sender by handing C strings across the
+/// wall, and reads the activation back out of an [`LlNodeChange`] whose
+/// `transmitting` — not `receiving` — is the field that means anything.
+#[test]
+fn a_sender_registers_and_a_controller_starts_it_through_the_c_abi() {
+    let machine = Machine::start();
+    let node = attach(machine.port);
+
+    let key = CString::new("program").unwrap();
+    let label = CString::new("OBS Program").unwrap();
+    let description = CString::new("What OBS is showing on this machine").unwrap();
+    let sdp = CString::new(SDP).unwrap();
+    // SAFETY: a live handle and NUL-terminated strings that outlive the
+    // call; `interface` is documented as nullable.
+    let code = unsafe {
+        lunalux_node_register_sender(
+            node,
+            key.as_ptr(),
+            label.as_ptr(),
+            description.as_ptr(),
+            sdp.as_ptr(),
+            ptr::null(),
+            1,
+        )
+    };
+    assert_eq!(code, LL_OK, "register_sender: {}", last_error());
+
+    until("the sender to reach the node", || {
+        machine.sender_id_of("OBS Program").is_some()
+    });
+    let id = machine.sender_id_of("OBS Program").expect("registered");
+    assert!(
+        machine.advertised().is_empty(),
+        "a sender must not appear among this machine's receivers"
+    );
+
+    // A controller enables it. There is no transport file to send: a sender
+    // is described by the one its app registered.
+    let answer = machine.service.node().respond(
+        "PATCH",
+        &format!("/x-nmos/connection/v1.1/single/senders/{id}/staged"),
+        Some(
+            &serde_json::json!({
+                "master_enable": true,
+                "activation": { "mode": "activate_immediate" },
+            })
+            .to_string(),
+        ),
+    );
+    assert_eq!(answer.response.status, 200, "{}", answer.response.body);
+    for change in &answer.sender_changes {
+        machine.service.claim_sender_change(change);
+    }
+
+    let mut change = empty_change();
+    until("the activation to cross the C ABI", || {
+        // SAFETY: a live handle, a NUL-terminated key, and writable storage
+        // for one change — released on every path below.
+        let code = unsafe { lunalux_node_take_sender_change(node, key.as_ptr(), &mut change) };
+        if code == LL_OK && change.transmitting != 0 {
+            return true;
+        }
+        if code == LL_OK {
+            // SAFETY: filled by the call above, released exactly once.
+            unsafe { lunalux_node_change_release(&mut change) };
+        }
+        false
+    });
+    assert_eq!(text(change.key), "program", "the app's own key");
+    assert_eq!(text(change.label), "OBS Program");
+    assert_eq!(change.receiving, 0, "a sender's change is not a receiver's");
+    assert_eq!(text(change.group), "239.21.10.1");
+    assert_eq!(change.port, 5004);
+    assert!(
+        change.sdp.is_null(),
+        "a sender carries the description it registered, not one sent to it"
+    );
+    // SAFETY: filled above, released exactly once.
+    unsafe { lunalux_node_change_release(&mut change) };
+
+    // The app started sending and says so, which is what stops the node
+    // claiming a stream nobody is emitting.
+    // SAFETY: a live handle and a NUL-terminated key.
+    assert_eq!(
+        unsafe { lunalux_node_sender_transmitting(node, key.as_ptr(), 1) },
+        LL_OK
+    );
+    until("the node to be told it is on the wire", || {
+        machine
+            .service
+            .node()
+            .sender_states()
+            .iter()
+            .any(|state| state.transmitting)
+    });
+
+    // Destroying the output takes it off the node, identity kept.
+    // SAFETY: a live handle and a NUL-terminated key.
+    assert_eq!(unsafe { lunalux_node_remove(node, key.as_ptr()) }, LL_OK);
+    until("the sender to leave the node", || {
+        machine.advertised_senders().is_empty()
+    });
+
+    // SAFETY: the handle from `attach`, detached exactly once.
+    unsafe { lunalux_node_detach(node) };
 }
