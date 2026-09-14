@@ -81,6 +81,7 @@ use winit::window::{Window, WindowId};
 use lunalux_stream::{DisplayPacer, PacingStats, SessionStatsSnapshot};
 
 use crate::gpu::GpuContext;
+use crate::layout::{Composition, Layout};
 use crate::render::{FromRender, RenderSetup, RenderThread, Textures, ToRender};
 use crate::responsiveness::{self, InputLatency, LatencyReport, Probe};
 use crate::snapshot::Snapshot;
@@ -92,14 +93,14 @@ use crate::viewstats::{UploadCost, ViewStats};
 /// starting at a size no stream has keeps that path honest from the first
 /// redraw. A one-stream window is one cell, which is the size this viewer
 /// has always opened at.
-const INITIAL_CELL: (u32, u32) = (960, 540);
+pub(crate) const INITIAL_CELL: (u32, u32) = (960, 540);
 
 /// The largest window the viewer opens on its own, in logical pixels. A
 /// four-cell grid at [`INITIAL_CELL`] would be 1920x1080 of window
 /// furniture on a laptop screen; the grid is scaled down to fit inside
 /// this instead, and the operator can resize to whatever they actually
 /// have.
-const MAX_INITIAL_WINDOW: (u32, u32) = (1440, 900);
+pub(crate) const MAX_INITIAL_WINDOW: (u32, u32) = (1440, 900);
 
 /// How long this thread will go without laying the overlay out again when
 /// the render thread has stopped asking it to.
@@ -188,6 +189,26 @@ pub struct RunOptions {
     /// Resize the window on a timer, this often, for as long as the run
     /// lasts (P-02's `--resize-stress`).
     pub resize_stress: Option<Duration>,
+    /// Where each stream's picture goes, and what else the layout has
+    /// room for (MV-01). `None` is the grid the viewer has always drawn,
+    /// with one cell per stream and no cell for anything else.
+    ///
+    /// Supplying one also changes the chrome: a layout is a set of named
+    /// places, so the labels and the no-signal cards are drawn **in their
+    /// own tile** rather than stacked in the middle of the window. That is
+    /// right for a multiviewer and wrong for a one-stream viewer, which is
+    /// why it follows the layout instead of being its own flag.
+    pub composition: Option<Composition>,
+    /// What to call the window. `None` is the dev viewer's own title.
+    pub title: Option<String>,
+    /// Called once, on this thread, just before the event loop starts —
+    /// with the handle that patches this window while it runs.
+    ///
+    /// A callback rather than a return value because [`run`] does not
+    /// return until the window closes, and a multiviewer needs the handle
+    /// while it is open. The closure should hand it to a thread and come
+    /// straight back: it runs on the thread that owes the mouse an answer.
+    pub on_start: Option<Box<dyn FnOnce(Patcher) + Send>>,
     /// Act as if the window's close button had been clicked, this long
     /// into the run (V-02's `--close-as-if-clicked`).
     ///
@@ -238,12 +259,62 @@ impl ResizeStress {
 }
 
 /// What reaches the event loop from a thread that is not it.
-#[derive(Debug, Clone, Copy)]
 enum UserEvent {
     /// A wake-up posted by the input-latency probe at this instant.
     Probe(Instant),
     /// Something the render thread wants this thread to know.
     Render(FromRender),
+    /// A [`Patcher`] has a new set of streams for this window. Boxed
+    /// because it is much larger than the other two and every event is as
+    /// big as the biggest.
+    Patch(Box<Rebind>),
+}
+
+/// A new set of streams for a window that is already open, and where they
+/// go (MV-01).
+pub struct Rebind {
+    pub sources: RunningSources,
+    pub composition: Composition,
+}
+
+/// Hands a window that is already open a different set of streams.
+///
+/// This exists because a multiviewer is patched while it is running, and
+/// a window cannot simply be closed and reopened to take a new stream:
+/// winit allows one event loop per process, so "reopen it" is not a thing
+/// a second call to [`run`] could do. It is also the wrong behaviour —
+/// routing one stream onto one tile should not blank the other eight.
+///
+/// What it does instead is replace the whole engine: a patch builds a new
+/// [`RunningSources`] with every tile's current stream in it, the window
+/// swaps to it between two passes, and the old one is shut down afterwards
+/// on a thread of its own. Replacing the engine whole rather than adding
+/// one receiver to the live one is deliberate, and it is invariant 3's
+/// doing: one engine is one RX thread and one BPF tap, and a tap per
+/// patched tile is the configuration M4-08 measured at 37.6% loss.
+///
+/// The cost, stated honestly: the tiles that were already showing a
+/// picture go dark for as long as the new engine takes to receive a first
+/// frame, and for that moment both engines exist. MV-01's SESSION-NOTES
+/// propose the follow-up that would make a patch touch only its own tile.
+#[derive(Clone)]
+pub struct Patcher {
+    proxy: EventLoopProxy<UserEvent>,
+}
+
+impl Patcher {
+    /// Show these streams, in these tiles, from now on.
+    ///
+    /// Never blocks. Returns `false` once the window has gone, which is a
+    /// caller's cue to stop rather than an error.
+    pub fn patch(&self, sources: RunningSources, composition: Composition) -> bool {
+        self.proxy
+            .send_event(UserEvent::Patch(Box::new(Rebind {
+                sources,
+                composition,
+            })))
+            .is_ok()
+    }
 }
 
 /// Run the viewer until the window closes, or until `options.duration`
@@ -256,6 +327,9 @@ pub fn run(sources: RunningSources, options: RunOptions) -> Result<RunReport, St
         who,
         measure_input_latency,
         resize_stress,
+        composition,
+        title,
+        on_start,
         close_as_if_clicked,
     } = options;
     if sources.is_empty() {
@@ -303,10 +377,64 @@ pub fn run(sources: RunningSources, options: RunOptions) -> Result<RunReport, St
         let proxy = proxy.clone();
         Probe::start(move |at| proxy.send_event(UserEvent::Probe(at)).is_ok())
     });
+    // A window with no layout of its own is the grid this viewer has
+    // always drawn, expressed as one: from here down there is a single
+    // placement path rather than a special case.
+    // Retired stream sets are shut down here rather than on the window
+    // thread or the render thread: `RunningSources::shutdown` stops every
+    // session and joins its receive threads, which is tens of milliseconds
+    // neither of those threads has to give (V-02 is the record of what a
+    // blocked window thread costs).
+    let (retire_tx, retire_rx) = std::sync::mpsc::channel::<Arc<RunningSources>>();
+    let retirement = std::thread::Builder::new()
+        .name("lunalux-retire".into())
+        .spawn(move || {
+            for retired in retire_rx {
+                let Some(retired) = Arc::into_inner(retired) else {
+                    // Only reachable if a reference outlived the handshake
+                    // that exists to prevent exactly that. Say so rather
+                    // than tear down something still being drawn.
+                    lunalux_log::say!(
+                        "multiview: a retired stream set was still in use; leaving it alone"
+                    );
+                    continue;
+                };
+                let labels: Vec<String> = retired
+                    .streams()
+                    .iter()
+                    .map(|stream| stream.label().to_string())
+                    .collect();
+                // Counters are said out loud rather than dropped: a stream
+                // that was patched away still measured something, and a
+                // run's evidence should not depend on which tile happened
+                // to be showing at the end.
+                for (label, stats) in labels.iter().zip(retired.shutdown()) {
+                    lunalux_log::say!(
+                        "multiview: {label} unpatched — {} packets, {} lost, {} damaged frames",
+                        stats.packets_placed,
+                        stats.packets_lost,
+                        stats.frames_damaged
+                    );
+                }
+            }
+        })
+        .map_err(|e| format!("starting the retirement thread: {e}"))?;
+
+    let streams = sources.len();
+    let tile_chrome = composition.is_some();
+    let composition = Arc::new(
+        composition.unwrap_or_else(|| Composition::in_order(Layout::grid(streams), streams)),
+    );
     let mut app = Viewer {
         views,
         proxy,
         who,
+        composition,
+        tile_chrome,
+        title,
+        retiring: None,
+        pending_patch: None,
+        retire: retire_tx,
         sources: Some(sources),
         display,
         window: None,
@@ -325,17 +453,31 @@ pub fn run(sources: RunningSources, options: RunOptions) -> Result<RunReport, St
         stop_by: None,
         final_report: None,
     };
-    event_loop
+    if let Some(on_start) = on_start {
+        on_start(Patcher {
+            proxy: app.proxy.clone(),
+        });
+    }
+    let outcome = event_loop
         .run_app(&mut app)
-        .map_err(|e| format!("the event loop stopped: {e}"))?;
+        .map_err(|e| format!("the event loop stopped: {e}"));
+    let startup_error = app.startup_error.take();
+    let final_report = app.final_report.take();
+    // The whole `Viewer` goes before the join: it holds the last sender on
+    // the retirement channel, and that thread's loop ends when the channel
+    // closes. The wait is bounded by one shutdown, which is the same wait
+    // the teardown below would have done anyway.
+    drop(app);
+    let _ = retirement.join();
+    outcome?;
 
-    if let Some(error) = app.startup_error {
+    if let Some(error) = startup_error {
         return Err(error);
     }
     // Every path that stops the loop (`Viewer::shutdown`) already built
     // this; the fallback is only for the startup-error exit above, which
     // returns before reaching here, and is otherwise dead but harmless.
-    Ok(app.final_report.take().unwrap_or_default())
+    Ok(final_report.unwrap_or_default())
 }
 
 /// The per-stream state that outlives the window: what this display did
@@ -387,6 +529,27 @@ struct Viewer {
     sources: Option<Arc<RunningSources>>,
     /// V-01: whose destination this window is, for the no-signal card.
     who: WindowIdentity,
+    /// Where each stream's picture goes (MV-01).
+    composition: Arc<Composition>,
+    /// Whether to draw the labels and no-signal cards tile by tile rather
+    /// than stacked in the middle of the window. Set when the caller
+    /// supplied a layout; see [`RunOptions::composition`].
+    tile_chrome: bool,
+    /// What the window is called, when the caller wanted something other
+    /// than the dev viewer's own title.
+    title: Option<String>,
+    /// The set of streams the render thread has been asked to stop using,
+    /// held until it confirms it has ([`FromRender::Rebound`]) so that
+    /// this thread — which then holds the only reference — can hand it to
+    /// [`Viewer::retire`] rather than shut it down here.
+    retiring: Option<Arc<RunningSources>>,
+    /// A patch that arrived while the previous one was still being
+    /// applied. One slot, not a queue: patches are desired state, so the
+    /// newest is the only one worth keeping.
+    pending_patch: Option<Box<Rebind>>,
+    /// Where retired stream sets go to be shut down — off this thread,
+    /// because stopping N sessions joins N receive threads.
+    retire: std::sync::mpsc::Sender<Arc<RunningSources>>,
     /// One per stream, parallel to `sources.streams()`. Empty while the
     /// render thread has them; taken back by [`Viewer::shutdown`].
     views: Vec<StreamView>,
@@ -444,14 +607,11 @@ impl Viewer {
     /// `winit` window, and the `wgpu` surface that wraps its layer — so
     /// that a failure a person can act on is still reported synchronously,
     /// as the message `run` returns.
-    fn open(
-        &mut self,
-        event_loop: &ActiveEventLoop,
-        title: &str,
-        streams: usize,
-    ) -> Result<(), String> {
-        let (columns, rows) = grid(streams);
-        let (window_width, window_height) = initial_window_size(columns, rows);
+    fn open(&mut self, event_loop: &ActiveEventLoop, title: &str) -> Result<(), String> {
+        // The window opens at the size the layout asks for: one cell per
+        // tile for a grid, capped to a laptop screen (MV-01 moved this
+        // arithmetic onto `Composition` so a custom layout can answer too).
+        let (window_width, window_height) = self.composition.initial_window_size();
         let attributes = Window::default_attributes()
             .with_title(title)
             .with_inner_size(winit::dpi::LogicalSize::new(window_width, window_height));
@@ -522,6 +682,7 @@ impl Viewer {
                     .as_ref()
                     .ok_or("the streams were shut down before the window opened")?,
             ),
+            composition: Arc::clone(&self.composition),
             views: std::mem::take(&mut self.views),
             snapshot: self.snapshot.take(),
             deadline: self.deadline,
@@ -563,6 +724,8 @@ impl Viewer {
             sources,
             who,
             show_overlay,
+            composition,
+            tile_chrome,
             ..
         } = self;
         let (Some(ui), Some(render), Some(sources)) =
@@ -586,14 +749,30 @@ impl Viewer {
         // The no-signal card is state, not statistics: it draws whether or
         // not the overlay is hidden, because a silent black window is the
         // exact thing V-01 exists to remove. (Live streams draw nothing.)
-        draw_no_signal(
-            &ui.egui_context,
-            sources,
-            &shown,
-            who.identity.as_deref(),
-            who.iface.as_deref(),
-            now,
-        );
+        //
+        // A window with a layout says the same things tile by tile: a
+        // multiviewer's whole job is telling an operator *which* picture
+        // is missing, and a stack of four identical cards in the middle of
+        // the window cannot (MV-01).
+        if *tile_chrome {
+            draw_tiles(
+                &ui.egui_context,
+                sources,
+                &shown,
+                composition,
+                who.iface.as_deref(),
+                now,
+            );
+        } else {
+            draw_no_signal(
+                &ui.egui_context,
+                sources,
+                &shown,
+                who.identity.as_deref(),
+                who.iface.as_deref(),
+                now,
+            );
+        }
         let output = ui.egui_context.end_pass();
         ui.egui_state
             .handle_platform_output(&ui.window, output.platform_output);
@@ -607,6 +786,62 @@ impl Viewer {
             // here, and dropping one unapplied is exactly the M3-05 abort.
             textures: Textures(output.textures_delta),
         });
+    }
+
+    /// Take a new set of streams for a window that is already open.
+    ///
+    /// Nothing here blocks. The old set is not shut down yet — it is held
+    /// in [`Viewer::retiring`] until the render thread confirms it has
+    /// stopped drawing from it, because stopping sessions joins threads
+    /// and this is the thread that owes the mouse an answer (V-02).
+    fn apply_patch(&mut self, rebind: Box<Rebind>) {
+        if self.final_report.is_some() || self.stop_by.is_some() {
+            // On the way out. A patch now would install streams nothing
+            // will draw and that the teardown has already walked past.
+            return;
+        }
+        if self.retiring.is_some() {
+            // The previous patch is still being applied. Keep the newest
+            // and let the handshake carry it — a patch is desired state,
+            // so an older one it overtook was never worth applying.
+            self.pending_patch = Some(rebind);
+            return;
+        }
+        let Some(render) = self.render.as_ref() else {
+            // The window has not opened yet (or has gone). Dropping the
+            // set here would shut it down on this thread, so it goes to
+            // the retirement thread like any other.
+            let _ = self.retire.send(Arc::new(rebind.sources));
+            return;
+        };
+        let Rebind {
+            sources,
+            composition,
+        } = *rebind;
+        // Fresh counters and a fresh pacer per stream: a pacer's schedule
+        // is a claim about one sender's clock, and the stream that just
+        // arrived is not the one that left.
+        let views: Vec<StreamView> = sources
+            .streams()
+            .iter()
+            .map(|stream| StreamView {
+                pacer: DisplayPacer::new(stream.frame_rate()),
+                stats: ViewStats::new(),
+            })
+            .collect();
+        let sources = Arc::new(sources);
+        let composition = Arc::new(composition);
+        self.composition = Arc::clone(&composition);
+        self.retiring = self.sources.replace(Arc::clone(&sources));
+        render.send(ToRender::Rebind {
+            sources,
+            composition,
+            views,
+        });
+        // The overlay is laid out from `self.sources`, which has just
+        // changed; redraw it now rather than at the fallback interval so
+        // the labels and the pictures change together.
+        self.overlay_due = true;
     }
 
     /// Start closing: ask the render thread to stop, and **return to the
@@ -755,6 +990,18 @@ impl ApplicationHandler<UserEvent> for Viewer {
                 }
             }
             UserEvent::Render(FromRender::WantOverlay) => self.overlay_due = true,
+            UserEvent::Patch(rebind) => self.apply_patch(rebind),
+            // The render thread has swapped to the new streams and let go
+            // of the old ones, so this thread now holds the only reference
+            // and can send them to be shut down somewhere that may block.
+            UserEvent::Render(FromRender::Rebound) => {
+                if let Some(retired) = self.retiring.take() {
+                    let _ = self.retire.send(retired);
+                }
+                if let Some(pending) = self.pending_patch.take() {
+                    self.apply_patch(pending);
+                }
+            }
             // The render thread has let go of everything: teardown can
             // run, and the counters are on the channel waiting.
             UserEvent::Render(FromRender::Stopped) => self.finish(event_loop),
@@ -765,12 +1012,13 @@ impl ApplicationHandler<UserEvent> for Viewer {
         if self.window.is_some() {
             return;
         }
-        let (title, streams) = self
+        let title = self
             .sources
             .as_ref()
-            .map(|s| (format!("LunaLux dev viewer — {}", s.description()), s.len()))
-            .unwrap_or_else(|| ("LunaLux dev viewer".to_string(), 1));
-        if let Err(error) = self.open(event_loop, &title, streams) {
+            .map(|s| format!("LunaLux dev viewer — {}", s.description()))
+            .unwrap_or_else(|| "LunaLux dev viewer".to_string());
+        let title = self.title.clone().unwrap_or(title);
+        if let Err(error) = self.open(event_loop, &title) {
             self.startup_error = Some(error);
             event_loop.exit();
         }
@@ -944,6 +1192,137 @@ fn draw_overlay(
                     .weak(),
             );
         });
+}
+
+/// The chrome of a window that has a layout: a label on every tile, and
+/// an honest empty where there is no picture (MV-01).
+///
+/// Two things are drawn per tile, and both of them are about *which* tile:
+///
+/// - **The label strip**, bottom-left of the tile, always. A broadcast
+///   multiviewer calls this the UMD, and it is the reason the wall is
+///   readable at all — an operator glancing at nine pictures needs the
+///   name under the one that is wrong. It carries the tile's own name, and
+///   the stream's too when a patched stream goes by a different one, so
+///   "what is in PGM" and "what is PGM called" are both answered.
+/// - **A card**, centred in the tile, whenever there is no picture in it.
+///   A tile with a stream that has not arrived (or has stopped) gets
+///   V-01's wording, unchanged, because the questions an operator has
+///   about a dark tile do not depend on how many other tiles there are. A
+///   tile with *nothing patched to it* gets a shorter card saying exactly
+///   that: an unfed tile is an honest empty, never a frozen frame, and
+///   never the same message as a stream that has failed.
+fn draw_tiles(
+    ctx: &egui::Context,
+    sources: &RunningSources,
+    display: &[StreamDisplay],
+    composition: &Composition,
+    iface: Option<&str>,
+    now: Instant,
+) {
+    use crate::viewstats::SignalState;
+
+    // The full window, matching what the render pass divides — not
+    // `content_rect`, which would shrink away from a notch the video is
+    // already being drawn behind.
+    let screen = ctx.viewport_rect();
+    let (width, height) = (screen.width().max(1.0), screen.height().max(1.0));
+    let layout = composition.layout();
+
+    for (index, tile) in layout.tiles().iter().enumerate() {
+        // The layout divides the window in whatever unit it is handed;
+        // egui works in points, so it gets points and the render pass gets
+        // physical pixels, and the two agree because the fractions do.
+        let (x, y, w, h) = layout.cell(index, width as u32, height as u32);
+        if w < 1.0 || h < 1.0 {
+            continue;
+        }
+        let rect = egui::Rect::from_min_size(
+            egui::pos2(screen.min.x + x, screen.min.y + y),
+            egui::vec2(w, h),
+        );
+        let stream = composition
+            .stream_in_tile(index)
+            .and_then(|s| Some((sources.streams().get(s)?, display.get(s)?)));
+
+        let state = stream.map(|(_, shown)| shown.stats.signal(now));
+        let card = match (stream, state) {
+            // Nothing was ever patched here. Say so in its own words.
+            (None, _) => Some(vec![
+                format!("{} — empty", tile.label()),
+                "no stream patched to this tile".to_string(),
+            ]),
+            (Some((stream, shown)), Some(state)) if state != SignalState::Live => {
+                Some(no_signal_lines(
+                    stream.label(),
+                    stream.description(),
+                    iface,
+                    state,
+                    now.saturating_duration_since(shown.stats.started()),
+                    shown
+                        .stats
+                        .last_frame_at()
+                        .map(|at| now.saturating_duration_since(at)),
+                    shown.session.packets_placed,
+                    stream.receiver().link().and_then(|link| link.note()),
+                ))
+            }
+            _ => None,
+        };
+
+        if let Some(lines) = card {
+            egui::Area::new(egui::Id::new(("tile-card", index)))
+                .fixed_pos(rect.center())
+                .pivot(egui::Align2::CENTER_CENTER)
+                .constrain_to(rect)
+                .show(ctx, |ui| {
+                    ui.set_max_width((w - 16.0).max(80.0));
+                    egui::Frame::window(ui.style()).show(ui, |ui| {
+                        let mut lines = lines.iter();
+                        if let Some(head) = lines.next() {
+                            ui.label(egui::RichText::new(head).strong().size(15.0));
+                        }
+                        for line in lines {
+                            ui.label(egui::RichText::new(line.as_str()).small());
+                        }
+                    });
+                });
+        }
+
+        egui::Area::new(egui::Id::new(("tile-umd", index)))
+            .fixed_pos(egui::pos2(rect.min.x + 4.0, rect.max.y - 4.0))
+            .pivot(egui::Align2::LEFT_BOTTOM)
+            .constrain_to(rect)
+            .show(ctx, |ui| {
+                ui.set_max_width((w - 8.0).max(40.0));
+                egui::Frame::NONE
+                    .fill(egui::Color32::from_black_alpha(0xB0))
+                    .inner_margin(egui::Margin::symmetric(5, 2))
+                    .corner_radius(3.0)
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            ui.label(
+                                egui::RichText::new(tile.label())
+                                    .color(egui::Color32::from_gray(0xF0))
+                                    .strong(),
+                            );
+                            // Only when it adds something: a tile called
+                            // `Camera 1` showing `Camera 1` does not need
+                            // to say it twice.
+                            if let Some((stream, _)) = stream {
+                                if stream.label() != tile.label() {
+                                    ui.label(
+                                        egui::RichText::new(stream.label())
+                                            .color(egui::Color32::from_gray(0xB0))
+                                            .small(),
+                                    );
+                                }
+                            }
+                        });
+                    });
+            });
+    }
 }
 
 /// A centered card for every stream with no signal, over whatever is (or

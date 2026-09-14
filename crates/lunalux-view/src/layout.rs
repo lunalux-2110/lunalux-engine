@@ -273,6 +273,24 @@ impl Layout {
         }
     }
 
+    /// The size a window showing this layout should open at.
+    ///
+    /// A grid opens at one cell per tile, capped to something that fits on
+    /// a laptop screen — the arithmetic the viewer has always used. A
+    /// custom layout has no cell size to multiply out, so it opens at the
+    /// cap in 16:9, which is the shape every raster this project carries
+    /// is closest to.
+    pub fn initial_window_size(&self) -> (u32, u32) {
+        match self.placement {
+            Placement::Grid { columns, rows } => crate::app::initial_window_size(columns, rows),
+            Placement::Free => {
+                let (max_w, max_h) = crate::app::MAX_INITIAL_WINDOW;
+                let height = (max_w * 9 / 16).min(max_h);
+                ((height * 16 / 9).min(max_w).max(1), height.max(1))
+            }
+        }
+    }
+
     /// Read a layout file.
     ///
     /// The path is named in the error, because "this file is wrong" is
@@ -460,6 +478,87 @@ fn next_field<'a>(cursor: &mut &'a str) -> Option<&'a str> {
             *cursor = "";
             Some(trimmed)
         }
+    }
+}
+
+/// A [`Layout`] and which stream is showing in each of its tiles.
+///
+/// The mapping is explicit rather than positional because the interesting
+/// case is the one the brief's acceptance names: a 2x2 layout with three
+/// streams in it and the fourth tile honestly empty. Positional indexing
+/// covers that only while the gap is at the end — patch a controller's
+/// stream onto the *second* tile of an empty wall and the pictures would
+/// walk. So a stream carries the tile it belongs to, a tile with no stream
+/// draws its own emptiness, and neither count has to match the other.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Composition {
+    layout: Layout,
+    /// One entry per stream, in the order `RunningSources` holds them.
+    tile_of_stream: Vec<usize>,
+}
+
+impl Composition {
+    /// Streams fill the layout's tiles in order, which is what a tool that
+    /// was given N sources on a command line wants.
+    pub fn in_order(layout: Layout, streams: usize) -> Self {
+        let tile_of_stream = (0..streams.min(layout.len())).collect();
+        Self {
+            layout,
+            tile_of_stream,
+        }
+    }
+
+    /// Streams land on the tiles named here — `tile_of_stream[i]` is where
+    /// stream `i` draws.
+    ///
+    /// Refuses an index past the end of the layout, and refuses two
+    /// streams in one tile: both would draw one picture over another and
+    /// leave no way to tell which won.
+    pub fn new(layout: Layout, tile_of_stream: Vec<usize>) -> Result<Self, String> {
+        let mut seen = vec![false; layout.len()];
+        for (stream, &tile) in tile_of_stream.iter().enumerate() {
+            if tile >= layout.len() {
+                return Err(format!(
+                    "stream {stream} was put in tile {tile}, and this layout has {} of them",
+                    layout.len()
+                ));
+            }
+            if std::mem::replace(&mut seen[tile], true) {
+                return Err(format!(
+                    "two streams were put in tile `{}`",
+                    layout.tiles()[tile].label()
+                ));
+            }
+        }
+        Ok(Self {
+            layout,
+            tile_of_stream,
+        })
+    }
+
+    pub fn layout(&self) -> &Layout {
+        &self.layout
+    }
+
+    /// Where stream `stream` draws, if it is on screen at all.
+    pub fn tile_of_stream(&self, stream: usize) -> Option<usize> {
+        self.tile_of_stream.get(stream).copied()
+    }
+
+    /// Which stream is showing in tile `tile`, if any.
+    pub fn stream_in_tile(&self, tile: usize) -> Option<usize> {
+        self.tile_of_stream.iter().position(|&t| t == tile)
+    }
+
+    /// The rectangle stream `stream` draws into, in physical pixels.
+    pub fn cell(&self, stream: usize, width: u32, height: u32) -> Option<(f32, f32, f32, f32)> {
+        self.tile_of_stream(stream)
+            .map(|tile| self.layout.cell(tile, width, height))
+    }
+
+    /// The size this composition's window should open at.
+    pub fn initial_window_size(&self) -> (u32, u32) {
+        self.layout.initial_window_size()
     }
 }
 
