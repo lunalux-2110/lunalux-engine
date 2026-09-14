@@ -282,18 +282,23 @@ fn bring_up_registry(
             ..lunalux_nmos_registry::RegistryConfig::default()
         },
     ));
-    let address = SocketAddr::new(IpAddr::V4(link.address), port);
-    if let Err(message) = crate::registry::serve(Arc::clone(&registry), address) {
-        notes.push(message);
-        return (None, None, None);
-    }
+    let address = match crate::registry::serve(
+        Arc::clone(&registry),
+        SocketAddr::new(IpAddr::V4(link.address), port),
+    ) {
+        Ok(address) => address,
+        Err(message) => {
+            notes.push(message);
+            return (None, None, None);
+        }
+    };
     notes.push(format!(
         "this machine is hosting an NMOS registry on {address} — nodes with no registry          configured will find it by DNS-SD"
     ));
 
     let advertisement = advertisable
         .then(|| {
-            crate::registry::Advertisement::start(&registry, port, link.index)
+            crate::registry::Advertisement::start(&registry, address.port(), link.index)
                 .map(Arc::new)
                 .map_err(|error| {
                     notes.push(format!(

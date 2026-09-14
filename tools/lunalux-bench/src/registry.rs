@@ -55,11 +55,21 @@ const TICK: Duration = Duration::from_millis(250);
 /// watching rather than only to a controller that polls.
 const SWEEP: Duration = Duration::from_millis(500);
 
-/// Serves the Registration and Query APIs until the process stops.
-pub fn serve(registry: Arc<Registry>, addr: SocketAddr) -> Result<(), String> {
+/// Serves the Registration and Query APIs until the process stops, and
+/// reports the address it is actually on.
+///
+/// Actually, rather than as asked: a caller may hand in port 0 and let the
+/// kernel choose, and everything downstream — the sentence an operator
+/// reads, the DNS-SD advertisement — has to name the port a node will
+/// really find.
+pub fn serve(registry: Arc<Registry>, addr: SocketAddr) -> Result<SocketAddr, String> {
     let server = Arc::new(
         Server::http(addr).map_err(|e| format!("cannot serve the NMOS registry on {addr}: {e}"))?,
     );
+    let bound = server
+        .server_addr()
+        .to_ip()
+        .ok_or_else(|| format!("the NMOS registry did not bind an IP address on {addr}"))?;
     for _ in 0..WORKERS {
         let server = Arc::clone(&server);
         let registry = Arc::clone(&registry);
@@ -86,7 +96,7 @@ pub fn serve(registry: Arc<Registry>, addr: SocketAddr) -> Result<(), String> {
             }
         })
         .map_err(|e| format!("cannot start the registry's collector: {e}"))?;
-    Ok(())
+    Ok(bound)
 }
 
 /// Hands one request to the registry and writes back what it answered.
@@ -254,6 +264,58 @@ fn run(
 mod tests {
     use super::*;
     use lunalux_nmos_registry::RegistryConfig;
+
+    /// The hosting itself, over a real socket: what the crate answers is
+    /// what a client reads, headers and all.
+    ///
+    /// The `Link` header is the one worth a socket. Its URLs are absolute
+    /// and are built from the **`Host` header of the request**, so a
+    /// controller that reached this registry by one address is handed
+    /// cursors on that address and not on whatever the server thinks it is
+    /// called. Nothing below the HTTP layer can prove that.
+    #[test]
+    fn what_the_registry_answers_is_what_a_client_over_a_socket_reads() {
+        let registry = Arc::new(Registry::new(RegistryConfig::default()));
+        let bound = serve(Arc::clone(&registry), SocketAddr::from(([127, 0, 0, 1], 0)))
+            .expect("the registry serves on loopback");
+
+        let listed = fetch(bound, "GET /x-nmos/query/v1.3/nodes");
+        assert!(listed.starts_with("HTTP/1.1 200"), "{listed}");
+        assert!(
+            listed.contains("Access-Control-Allow-Origin: *"),
+            "{listed}"
+        );
+        assert!(
+            listed.contains(&format!("<http://{bound}/x-nmos/query/v1.3/nodes?")),
+            "the cursors name the address the client used: {listed}"
+        );
+        assert!(listed.trim_end().ends_with("[]"), "{listed}");
+
+        // …and the browser view is served at the root, for the person who
+        // switched the registry on.
+        let page = fetch(bound, "GET /");
+        assert!(page.contains("text/html"), "{page}");
+        assert!(page.contains("No nodes are registered."), "{page}");
+    }
+
+    /// One request, one answer, in the smallest HTTP that will do — this
+    /// crate has a client for talking to devices and no business growing
+    /// one for talking to itself.
+    fn fetch(addr: SocketAddr, request_line: &str) -> String {
+        use std::io::{Read, Write};
+        let mut stream = std::net::TcpStream::connect(addr).expect("nothing is listening");
+        stream
+            .write_all(
+                format!("{request_line} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n")
+                    .as_bytes(),
+            )
+            .expect("the request goes out");
+        let mut answer = String::new();
+        stream
+            .read_to_string(&mut answer)
+            .expect("an answer comes back");
+        answer
+    }
 
     /// The reason there are three of them, asserted where a future
     /// simplification would have to read it.
