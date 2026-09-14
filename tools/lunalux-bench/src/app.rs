@@ -19,7 +19,7 @@
 //! would be a bench measuring one machine and reporting another.
 
 use std::collections::HashMap;
-use std::net::Ipv4Addr;
+use std::net::{Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -219,6 +219,15 @@ pub struct App {
     /// which is what R-33's `App::nmos_would_start_now` compares against
     /// the same settings read live.
     node_address: String,
+    /// The address this machine is serving its *own* registry on, when it
+    /// is (ADR 0023), so the page can say so.
+    ///
+    /// Set once at startup and never again: hosting is decided before
+    /// anything is served and a machine that started one keeps it for the
+    /// process's life, exactly as the node does. A `Mutex` rather than a
+    /// constructor argument only because `bring_up_nmos` runs after the
+    /// `App` exists — the node it hosts is the `App`'s own.
+    hosted_registry: Mutex<Option<SocketAddr>>,
 }
 
 /// Which door filled a slot — or that nothing has.
@@ -389,6 +398,7 @@ impl App {
             node_service,
             machine_label,
             node_address,
+            hosted_registry: Mutex::new(None),
             discovery: Mutex::new(None),
             registrar: Mutex::new(None),
             connections: Mutex::new(None),
@@ -465,6 +475,23 @@ impl App {
     /// whatever registry happens to be on it.
     pub fn spawn_registrar(self: &Arc<Self>, registrar: Registrar) {
         *self.registrar.lock().unwrap() = Some(Arc::new(registrar));
+    }
+
+    /// Records that this machine is serving its own registry, and where.
+    ///
+    /// Called once by `bring_up_nmos`. The page reads it to say so plainly:
+    /// a machine that hosts the registry and a machine that merely found
+    /// one look identical in every other field, and an operator should not
+    /// have to infer which they are looking at from a port number.
+    pub fn set_hosted_registry(&self, address: Option<SocketAddr>) {
+        *self.hosted_registry.lock().unwrap() = address;
+    }
+
+    /// Where this machine is serving its own registry, or `None` — which is
+    /// the ordinary answer, because hosting one is off by default
+    /// (ADR 0023).
+    pub fn hosted_registry(&self) -> Option<SocketAddr> {
+        *self.hosted_registry.lock().unwrap()
     }
 
     /// Takes this machine off its registry now, and waits for that to

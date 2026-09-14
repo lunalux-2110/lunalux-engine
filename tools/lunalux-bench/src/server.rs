@@ -794,6 +794,15 @@ fn status_json(status: &BenchStatus, discovered: &Directory, app: &Arc<App>) -> 
             })).collect::<Vec<_>>(),
             "resources": registration.registered,
             "fault": registration.fault,
+            // Whether the registry this machine talks about is this
+            // machine's own (ADR 0023). An operator reading the page should
+            // not have to work that out from a port number, and the two
+            // cases need different things done about them: a registry that
+            // has gone quiet is somebody else's problem unless it is yours.
+            "hosted": app.hosted_registry().map(|address| json!({
+                "endpoint": address.to_string(),
+                "page": format!("http://{address}/"),
+            })),
         },
         // Everything on this network that answers to NMOS, found rather
         // than configured (M6-03). `supported` is the difference between

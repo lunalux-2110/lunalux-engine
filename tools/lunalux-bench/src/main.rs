@@ -50,9 +50,12 @@ struct Cli {
     node_port: Option<u16>,
 
     /// Host an NMOS registry on this machine, on this port — for a plant
-    /// that has no registry of its own (ADR 0021). Off unless given: a
-    /// second registry on a network that already has one is not a
-    /// kindness. `8235` is the port most deployments expect.
+    /// that has no registry of its own (ADR 0021). Overrides the
+    /// `[registry] serve` setting, which is the saved way to ask for the
+    /// same thing and the only way the app has (ADR 0023); this flag turns
+    /// hosting on for one run and cannot turn it off. Off unless one of
+    /// them asks: a second registry on a network that already has one is
+    /// not a kindness. `8235` is the port most deployments expect.
     #[arg(long, value_name = "PORT")]
     registry_port: Option<u16>,
 
