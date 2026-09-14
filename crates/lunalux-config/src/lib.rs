@@ -278,13 +278,28 @@ impl DeviceSettings {
     }
 }
 
-/// Where the NMOS registry is, for a plant that has one.
+/// Where the NMOS registry is, for a plant that has one — and whether this
+/// machine is the one hosting it.
+///
+/// The two halves are independent, which is ADR 0023's own wording and not
+/// a convenience: a machine may host a registry while its node is told to
+/// register with somebody else's. Reading [`serve`](Self::serve) as "and
+/// therefore use it" would decide that for an operator.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RegistrySettings {
     /// Hostname or IP, or `None` for "there is no registry here" — the
     /// normal answer on a bench, where devices are talked to directly.
     pub address: Option<String>,
     pub port: u16,
+    /// Whether this machine hosts the LunaLux registry (ADR 0023).
+    ///
+    /// **Off by default, and that is the decision rather than a
+    /// convenience**: a bench that started a registry by itself would put
+    /// a second one on every plant that already has one, which is the
+    /// corner ADR 0021 exists to avoid.
+    pub serve: bool,
+    /// The port this machine serves its registry on, when it does.
+    pub serve_port: u16,
 }
 
 impl Default for RegistrySettings {
@@ -294,6 +309,13 @@ impl Default for RegistrySettings {
             // The port the NMOS reference registry serves its
             // registration API on, and the one most deployments keep.
             port: 8235,
+            serve: false,
+            // The same number, and deliberately: a machine hosting the
+            // registry everyone else is told to find should be found at
+            // the port they would look at first. It is a separate key
+            // because the two are separate facts, not because they should
+            // usually differ.
+            serve_port: 8235,
         }
     }
 }
@@ -306,6 +328,20 @@ impl RegistrySettings {
             .map(str::trim)
             .filter(|a| !a.is_empty())
             .map(|address| format!("{address}:{}", self.port))
+    }
+
+    /// The port to host a registry on, or `None` for a machine that hosts
+    /// none.
+    ///
+    /// `flag` is the command line's stateless override
+    /// (`lunalux-bench --registry-port`), and it **wins** — a flag is
+    /// something somebody typed just now, and the file is what the machine
+    /// was left set to. A flag can therefore host a registry on a machine
+    /// whose settings say not to, which is what makes it useful for a
+    /// one-off, and it cannot switch one *off*: there is nothing to type
+    /// that means "no" (say `serve = false` and restart).
+    pub fn serve_on(&self, flag: Option<u16>) -> Option<u16> {
+        flag.or_else(|| self.serve.then_some(self.serve_port))
     }
 }
 
@@ -1014,6 +1050,13 @@ impl Config {
             .comment("Leave the address empty for a bench where devices are talked to\ndirectly.")
             .string("address", self.registry.address.as_deref().unwrap_or(""))
             .integer("port", i64::from(self.registry.port))
+            .comment(
+                "Whether this machine hosts the registry itself, and on which port.\n\
+                 Leave this off if the facility already has a registry: a second one\n\
+                 is how two halves of a plant stop seeing each other.",
+            )
+            .boolean("serve", self.registry.serve)
+            .integer("serve_port", i64::from(self.registry.serve_port))
             .blank();
 
         w.comment(
@@ -1118,6 +1161,12 @@ impl Config {
         if let Some(port) = port(&doc, "registry", "port")? {
             config.registry.port = port;
         }
+        if let Some(serve) = boolean(&doc, "registry", "serve")? {
+            config.registry.serve = serve;
+        }
+        if let Some(port) = port(&doc, "registry", "serve_port")? {
+            config.registry.serve_port = port;
+        }
 
         if let Some(port) = port(&doc, "node", "port")? {
             config.node.port = port;
@@ -1190,6 +1239,8 @@ const KNOWN_KEYS: &[&str] = &[
     "device.port",
     "registry.address",
     "registry.port",
+    "registry.serve",
+    "registry.serve_port",
     "node.port",
     "node.label",
     "node.interface",
