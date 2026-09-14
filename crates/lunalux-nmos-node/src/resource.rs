@@ -414,6 +414,109 @@ impl AudioFlowFormat {
     }
 }
 
+/// A **compressed** video flow, as IS-04 describes one.
+///
+/// ADR 0026 decision 5: the node's flow model grows its third kind. It is
+/// the video flow minus one thing and plus two: no `components` — a coded
+/// bitstream has no component grid, and publishing one would be a claim
+/// about a layout that does not exist until something decodes it — plus
+/// the media type that names the essence, and the bit rate where the
+/// sender knows it.
+///
+/// **IS-05 works on it unchanged**, which is the point of putting it here
+/// rather than inventing a parallel resource: connection management moves
+/// transport files around and has no opinion about what is inside them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CodedVideoFlowFormat {
+    pub frame_width: u32,
+    pub frame_height: u32,
+    pub grain_rate: Rational,
+    pub interlace_mode: &'static str,
+    pub colorspace: String,
+    /// The IANA media type IS-04 wants spelled out: `video/pyrowave`.
+    ///
+    /// ADR 0026 decision 3 makes this a **private mapping**, and
+    /// publishing it truthfully is how that is said to a controller: a
+    /// device that does not know the type sees a type it does not know,
+    /// rather than a raw flow it would route and get nothing from.
+    pub media_type: String,
+    /// Kilobits per second, where the description says. IS-04's
+    /// `bit_rate` is optional and this engine's own transport files do not
+    /// carry a bandwidth line, so it is usually `None` — absent being an
+    /// honest "not stated" rather than a zero that would read as a fact.
+    pub bit_rate_kbps: Option<u32>,
+}
+
+impl CodedVideoFlowFormat {
+    /// Reads a compressed transport file's `m=video` section.
+    ///
+    /// The same judgement calls as [`VideoFlowFormat::from_description`],
+    /// for the same reasons — missing colorimetry is a refusal, not a
+    /// default — because every one of them is about the *picture*, and the
+    /// picture parameters of a -22 description mean exactly what they mean
+    /// for -20. That is ADR 0026 decision 1 paying off in one more place.
+    pub fn from_description(name: &str, parsed: &StreamDescription) -> Result<Self, NodeError> {
+        let media = parsed
+            .media
+            .iter()
+            .find(|m| m.media_type == MediaType::Video)
+            .ok_or_else(|| NodeError::NoVideo {
+                name: name.to_string(),
+            })?;
+        let fmtp = media
+            .video_format
+            .as_ref()
+            .ok_or_else(|| NodeError::UnusableFormat {
+                name: name.to_string(),
+                detail: "its video has no fmtp line, so its size and rate are unknown".to_string(),
+            })?;
+
+        let colorspace = fmtp
+            .colorimetry
+            .as_ref()
+            .map(ToString::to_string)
+            .ok_or_else(|| NodeError::UnusableFormat {
+                name: name.to_string(),
+                detail: "the fmtp line has no `colorimetry`, and IS-04 requires a flow to state \
+                         its colourspace"
+                    .to_string(),
+            })?;
+
+        if fmtp.exactframerate.den == 0 {
+            return Err(NodeError::UnusableFormat {
+                name: name.to_string(),
+                detail: format!(
+                    "its frame rate is written {}, which is not a rate",
+                    fmtp.exactframerate
+                ),
+            });
+        }
+
+        Ok(Self {
+            frame_width: fmtp.width,
+            frame_height: fmtp.height,
+            grain_rate: fmtp.exactframerate,
+            interlace_mode: match (fmtp.interlace, fmtp.segmented) {
+                (false, _) => "progressive",
+                (true, true) => "interlaced_psf",
+                (true, false) => "interlaced_tff",
+            },
+            colorspace,
+            media_type: format!("video/{}", fmtp.encoding.encoding_name()),
+            // `b=AS:<kbps>` is where SDP puts a bandwidth, and this crate
+            // keeps `b=` lines verbatim rather than typing them. Reading
+            // one here is the whole of what would be needed to fill this
+            // in for a sender that states it.
+            bit_rate_kbps: media.other_lines.iter().find_map(|line| {
+                (line.kind == 'b')
+                    .then(|| line.value.strip_prefix("AS:"))
+                    .flatten()
+                    .and_then(|kbps| kbps.trim().parse().ok())
+            }),
+        })
+    }
+}
+
 /// What a flow carries — which is what decides every IS-04 attribute of it
 /// and of the source above it.
 ///
@@ -426,6 +529,8 @@ impl AudioFlowFormat {
 pub enum FlowFormat {
     Video(VideoFlowFormat),
     Audio(AudioFlowFormat),
+    /// ADR 0026 decision 5's third kind: a compressed video essence.
+    CodedVideo(CodedVideoFlowFormat),
 }
 
 impl FlowFormat {
@@ -440,12 +545,25 @@ impl FlowFormat {
     /// and the refusal a host would rather have is the one it gets when it
     /// asks for the essence that is not there.
     pub fn from_description(name: &str, parsed: &StreamDescription) -> Result<Self, NodeError> {
-        if parsed
+        if let Some(video) = parsed
             .media
             .iter()
-            .any(|m| m.media_type == MediaType::Video)
+            .find(|m| m.media_type == MediaType::Video)
         {
-            return VideoFlowFormat::from_description(name, parsed).map(FlowFormat::Video);
+            // Which of the two video kinds, decided by what `a=rtpmap`
+            // says the essence is rather than by anything this crate
+            // guesses. A description whose fmtp did not parse has no typed
+            // encoding to read, and falls to the uncompressed arm, which
+            // refuses it by name — the same refusal it has always given.
+            let compressed = video
+                .video_format
+                .as_ref()
+                .is_some_and(|fmtp| fmtp.encoding.needs_codec());
+            return if compressed {
+                CodedVideoFlowFormat::from_description(name, parsed).map(FlowFormat::CodedVideo)
+            } else {
+                VideoFlowFormat::from_description(name, parsed).map(FlowFormat::Video)
+            };
         }
         AudioFlowFormat::from_description(name, parsed).map(FlowFormat::Audio)
     }
@@ -453,7 +571,11 @@ impl FlowFormat {
     /// The `urn:x-nmos:format:` this flow and its source are.
     fn urn(&self) -> &'static str {
         match self {
-            FlowFormat::Video(_) => "urn:x-nmos:format:video",
+            // A compressed video flow is still video. IS-04's `format`
+            // says what the essence *is*; `media_type` says how it is
+            // coded, and conflating the two would hide a compressed
+            // stream from every controller filtering on format.
+            FlowFormat::Video(_) | FlowFormat::CodedVideo(_) => "urn:x-nmos:format:video",
             FlowFormat::Audio(_) => "urn:x-nmos:format:audio",
         }
     }
@@ -468,6 +590,7 @@ impl FlowFormat {
     fn grain_rate(&self) -> Option<Rational> {
         match self {
             FlowFormat::Video(video) => Some(video.grain_rate),
+            FlowFormat::CodedVideo(video) => Some(video.grain_rate),
             FlowFormat::Audio(_) => None,
         }
     }
@@ -486,6 +609,10 @@ impl FlowFormat {
     pub(crate) fn source_facts(&self) -> (&'static str, Option<Rational>, u16) {
         match self {
             FlowFormat::Video(video) => (self.urn(), Some(video.grain_rate), 0),
+            // A source makes the same kind of thing at the same rate
+            // whether or not the flow below it compresses: a sender that
+            // switches essence restamps its flow, not its source.
+            FlowFormat::CodedVideo(video) => (self.urn(), Some(video.grain_rate), 0),
             FlowFormat::Audio(audio) => (self.urn(), None, audio.channels),
         }
     }
@@ -742,6 +869,23 @@ impl FlowResource {
                     "components".into(),
                     Value::Array(video.components.iter().map(Component::to_json).collect()),
                 );
+            }
+            FlowFormat::CodedVideo(video) => {
+                object.insert("grain_rate".into(), grain_rate(video.grain_rate));
+                object.insert("frame_width".into(), json!(video.frame_width));
+                object.insert("frame_height".into(), json!(video.frame_height));
+                object.insert("interlace_mode".into(), json!(video.interlace_mode));
+                object.insert("colorspace".into(), json!(video.colorspace));
+                object.insert("transfer_characteristic".into(), json!("SDR"));
+                object.insert("media_type".into(), json!(video.media_type));
+                // **No `components`.** IS-04 puts them on `flow_video_raw`
+                // and not on `flow_video_coded`, and rightly: a coded
+                // bitstream has no component grid until something decodes
+                // it, so publishing one would be a claim about a layout
+                // that does not exist.
+                if let Some(kbps) = video.bit_rate_kbps {
+                    object.insert("bit_rate".into(), json!(kbps));
+                }
             }
             FlowFormat::Audio(audio) => {
                 // `flow_audio` requires the sample rate as a rational, and
@@ -1158,5 +1302,140 @@ mod tests {
         assert_eq!(interface.port_id, "7c-2e-0d-1b-a4-74");
         assert_eq!(interface.chassis_id, "7c-2e-0d-1b-a4-74");
         assert_eq!(interface.name, "en7");
+    }
+}
+
+#[cfg(test)]
+mod coded_flow_tests {
+    use super::*;
+
+    /// A compressed sender's transport file, in the shape
+    /// `CodedSenderConfig` writes one.
+    fn pyrowave_sdp() -> &'static str {
+        "\
+v=0
+o=- 1 0 IN IP4 10.0.0.12
+s=bars compressed
+t=0 0
+m=video 5004 RTP/AVP 97
+c=IN IP4 239.100.0.5/64
+b=AS:1240
+a=rtpmap:97 pyrowave/90000
+a=fmtp:97 sampling=YCbCr-4:4:4; width=1920; height=1080; exactframerate=60; depth=10; \
+colorimetry=BT709; SSN=ST2110-22:2019; TP=2110TPW
+a=mediaclk:direct=0
+a=sendonly
+"
+    }
+
+    fn parse(text: &str) -> StreamDescription {
+        lunalux_sdp::parse(text).expect("parses").description
+    }
+
+    fn core(label: &str) -> Core {
+        Core {
+            id: Uuid::new_v4(),
+            version: ResourceVersion::now(),
+            label: label.into(),
+            description: String::new(),
+        }
+    }
+
+    fn flow(format: FlowFormat) -> Value {
+        FlowResource {
+            core: core("Bars"),
+            source_id: Uuid::new_v4(),
+            device_id: Uuid::new_v4(),
+            format,
+        }
+        .to_json()
+    }
+
+    /// ADR 0026 decision 5: the third flow kind, chosen off `a=rtpmap`
+    /// rather than guessed.
+    #[test]
+    fn a_compressed_description_becomes_a_coded_video_flow() {
+        let format = FlowFormat::from_description("bars", &parse(pyrowave_sdp()))
+            .expect("a compressed description is registrable");
+        let FlowFormat::CodedVideo(coded) = &format else {
+            panic!("expected a coded video flow, got {format:?}");
+        };
+        assert_eq!(coded.media_type, "video/pyrowave");
+        assert_eq!(coded.frame_width, 1920);
+        assert_eq!(coded.frame_height, 1080);
+        assert_eq!(coded.grain_rate, Rational::new(60, 1));
+        assert_eq!(coded.colorspace, "BT709");
+        assert_eq!(coded.interlace_mode, "progressive");
+        assert_eq!(coded.bit_rate_kbps, Some(1240), "read from `b=AS:`");
+    }
+
+    /// It is still video, and IS-04's `format` is what a controller
+    /// filters on — so conflating "compressed" with "not video" would hide
+    /// the stream from everything that looks for pictures.
+    #[test]
+    fn a_coded_flow_publishes_as_video_without_a_component_grid() {
+        let format = FlowFormat::from_description("bars", &parse(pyrowave_sdp())).expect("a flow");
+        let json = flow(format);
+        assert_eq!(json["format"], "urn:x-nmos:format:video");
+        assert_eq!(json["media_type"], "video/pyrowave");
+        assert_eq!(json["frame_width"], 1920);
+        assert_eq!(json["transfer_characteristic"], "SDR");
+        assert_eq!(json["bit_rate"], 1240);
+        assert!(
+            json.get("components").is_none(),
+            "a coded bitstream has no component grid until something decodes it"
+        );
+    }
+
+    /// The uncompressed arm is untouched: `raw` still produces a raw video
+    /// flow, components and all.
+    #[test]
+    fn an_uncompressed_description_is_still_a_raw_video_flow() {
+        let text = pyrowave_sdp()
+            .replace("pyrowave/90000", "raw/90000")
+            .replace("YCbCr-4:4:4", "YCbCr-4:2:2")
+            .replace("ST2110-22:2019", "ST2110-20:2017");
+        let format = FlowFormat::from_description("bars", &parse(&text)).expect("a flow");
+        assert!(matches!(format, FlowFormat::Video(_)), "{format:?}");
+        let json = flow(format);
+        assert_eq!(json["media_type"], "video/raw");
+        assert!(json.get("components").is_some());
+    }
+
+    /// An essence this engine has no table row for still registers. ADR
+    /// 0026 decision 1: LunaLux carries and describes any conformant -22
+    /// stream, and only pixels need a plugin.
+    #[test]
+    fn an_essence_we_have_no_codec_for_still_registers_honestly() {
+        let text = pyrowave_sdp().replace("pyrowave/90000", "jxsv/90000");
+        let format = FlowFormat::from_description("someone elses", &parse(&text)).expect("a flow");
+        let FlowFormat::CodedVideo(coded) = &format else {
+            panic!("expected a coded video flow, got {format:?}");
+        };
+        assert_eq!(coded.media_type, "video/jxsv");
+    }
+
+    /// Missing colorimetry is a refusal, not a default — the same rule the
+    /// uncompressed arm has always had, for the same reason: filling in
+    /// BT709 would publish a guess as a fact a controller would route on.
+    #[test]
+    fn a_coded_flow_without_colorimetry_is_refused_by_name() {
+        let text = pyrowave_sdp().replace("colorimetry=BT709; ", "");
+        let err = FlowFormat::from_description("bars", &parse(&text)).unwrap_err();
+        assert!(err.to_string().contains("colourspace"), "{err}");
+    }
+
+    /// A sender that states no bandwidth says nothing about it, and the
+    /// flow reports nothing rather than zero.
+    #[test]
+    fn a_missing_bandwidth_line_is_absent_not_zero() {
+        let text = pyrowave_sdp().replace("b=AS:1240\n", "");
+        let format = FlowFormat::from_description("bars", &parse(&text)).expect("a flow");
+        let FlowFormat::CodedVideo(coded) = &format else {
+            panic!("expected a coded video flow");
+        };
+        assert_eq!(coded.bit_rate_kbps, None);
+
+        assert!(flow(format).get("bit_rate").is_none());
     }
 }
