@@ -708,8 +708,15 @@ impl RegistrationStatus {
                 registry.endpoint(),
                 self.registered
             ),
+            // Deliberately not "lost": this is also what a typed address
+            // with a typo in it looks like, where the registry was never
+            // had in the first place. The *reason* rides beside this in
+            // [`RegistrationStatus::fault`], which names the failure; the
+            // one thing this must do is name the registry, or an operator
+            // reading it has nothing to check.
             (RegistrationState::FailingOver, Some(registry)) => format!(
-                "Lost the registry at {}. Looking for another one.",
+                "Not registered with the {} registry at {} — still trying.",
+                registry.source,
                 registry.endpoint()
             ),
             // A state that names no registry can only be one we have just
@@ -983,9 +990,15 @@ fn run(
             // sentence to an operator.
             (None, false) => RegistrationState::FailingOver,
         };
+        // The registry we are on — or, when we are on none, the one we
+        // just failed to get onto. Naming it either way is what turns
+        // "Looking for an NMOS registry" into a sentence an operator can
+        // act on: a typed address with a typo in it is the case this
+        // exists for, and it is invisible if the only thing the panel can
+        // say is that nothing was found.
         let (active, count) = match &session {
             Some(active) => (Some(active.address.clone()), active.posted.len()),
-            None => (None, 0),
+            None => (choose(&known, &BTreeMap::new(), now), 0),
         };
         publish(shared, state, active.as_ref(), &known, count, &fault);
 
@@ -1804,6 +1817,27 @@ mod tests {
             "{}",
             discovered.line()
         );
+    }
+
+    /// A typed address with a typo in it is the case that must never read
+    /// as "this bench has no registry": that is the silent no-op, and it
+    /// sends an operator looking anywhere except at what they typed. The
+    /// line names the registry and the fault says what went wrong with it.
+    #[test]
+    fn a_registry_we_could_not_join_is_still_named() {
+        let status = RegistrationStatus {
+            state: RegistrationState::FailingOver,
+            active: Some(RegistryAddress::typed("127.0.0.1", 1)),
+            known: Vec::new(),
+            registered: 0,
+            fault: Some("no NMOS registry answered at 127.0.0.1:1".to_string()),
+        };
+        let line = status.line();
+        assert!(line.contains("127.0.0.1:1"), "{line}");
+        assert!(line.contains("configured"), "{line}");
+        // "Lost" would be a lie about a registry we never had.
+        assert!(!line.contains("Lost"), "{line}");
+        assert_ne!(status.state, RegistrationState::NoRegistry);
     }
 
     #[test]
