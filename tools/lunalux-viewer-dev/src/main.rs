@@ -375,6 +375,10 @@ fn run(cli: Cli) -> Result<(), String> {
             close_as_if_clicked: cli
                 .close_as_if_clicked
                 .map(|secs| std::time::Duration::from_secs_f64(secs.max(0.0))),
+            // The dev viewer has no layout of its own and is not patched
+            // while it runs: it gets the grid it has always drawn, and the
+            // chrome that goes with it (MV-01).
+            ..Default::default()
         },
     )?;
     let several = report.streams.len() > 1;

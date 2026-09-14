@@ -125,7 +125,7 @@ set -u
 # `lunalux-bench-app` shows in `ps` as `lunalux-bench-ap`, but pgrep/pkill
 # match against the untruncated name and find it (checked on this machine
 # against a running Bench).
-LUNALUX_EXES=(lunalux-bench-app lunalux-viewer-dev lunalux-bench lunalux-probe lunalux-pattern)
+LUNALUX_EXES=(lunalux-bench-app lunalux-viewer-dev lunalux-multiview lunalux-bench lunalux-probe lunalux-pattern)
 was_running=""
 for exe in "${LUNALUX_EXES[@]}"; do
     if pkill -x "$exe" 2>/dev/null; then

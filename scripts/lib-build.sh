@@ -47,9 +47,9 @@ export MACOSX_DEPLOYMENT_TARGET="11.0"
 # viewer-dev's crate and binary names differ (see
 # tools/lunalux-viewer-dev/Cargo.toml's explicit [[bin]]); everything else
 # ships under its own package name already.
-LUNALUX_PACKAGES=(lunalux-probe lunalux-pattern lunalux-viewer-dev lunalux-bench)
-LUNALUX_BUILT_NAMES=(lunalux-probe lunalux-pattern viewer-dev lunalux-bench)
-LUNALUX_SHIP_NAMES=(lunalux-probe lunalux-pattern lunalux-viewer-dev lunalux-bench)
+LUNALUX_PACKAGES=(lunalux-probe lunalux-pattern lunalux-viewer-dev lunalux-multiview lunalux-bench)
+LUNALUX_BUILT_NAMES=(lunalux-probe lunalux-pattern viewer-dev lunalux-multiview lunalux-bench)
+LUNALUX_SHIP_NAMES=(lunalux-probe lunalux-pattern lunalux-viewer-dev lunalux-multiview lunalux-bench)
 
 # lunalux_build_stage <stage-dir>
 #

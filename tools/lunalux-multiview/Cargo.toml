@@ -24,3 +24,8 @@ lunalux-log.workspace = true
 # source goes through (N-03), so the multiviewer needs no node of its own.
 lunalux-node-service.workspace = true
 clap.workspace = true
+
+[dev-dependencies]
+# The layout-file tests parse the shipped example layouts with the same
+# parser the tool uses, rather than asserting against a copy of them.
+lunalux-view.workspace = true
