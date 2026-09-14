@@ -66,6 +66,7 @@ fn free_port_pair() -> u16 {
 /// would.
 struct Plan {
     destination: CString,
+    audio_destination: Option<CString>,
     name: CString,
     interface: Option<CString>,
 }
@@ -74,9 +75,19 @@ impl Plan {
     fn on(port: u16) -> Plan {
         Plan {
             destination: CString::new(format!("127.0.0.1:{port}")).expect("no interior NUL"),
+            audio_destination: None,
             name: CString::new("c-abi-sender").expect("no interior NUL"),
             interface: None,
         }
+    }
+
+    /// The same sender with a 2110-30 essence beside its video, two ports
+    /// along — the project's own default spacing, which leaves the video
+    /// flow's RTCP the port in between.
+    fn with_audio(mut self, port: u16) -> Plan {
+        self.audio_destination =
+            Some(CString::new(format!("127.0.0.1:{}", port + 2)).expect("no interior NUL"));
+        self
     }
 
     fn config(&self) -> LlSenderConfig {
@@ -91,6 +102,11 @@ impl Plan {
             colorimetry: LlColorimetry::Bt709,
             ttl: 0,
             multicast_loop: 0,
+            audio_destination: self
+                .audio_destination
+                .as_ref()
+                .map_or(ptr::null(), |d| d.as_ptr()),
+            audio_channels: 0,
         }
     }
 }
@@ -208,7 +224,7 @@ fn frames_packed_through_the_c_abi_arrive_intact() {
     // What it *would* send, asked before it exists — the transport file a
     // controller is offered for a sender nobody has started yet.
     // SAFETY: one readable config whose strings outlive the call.
-    let predicted = unsafe { lunalux_sender_describe(&config) };
+    let predicted = unsafe { lunalux_sender_describe(&config, LlEssence::All) };
     assert!(!predicted.is_null(), "describe: {}", last_error());
     // SAFETY: the string this library just returned, not yet freed.
     let predicted_text = unsafe { CStr::from_ptr(predicted) }
@@ -238,6 +254,8 @@ fn frames_packed_through_the_c_abi_arrive_intact() {
         frame_bytes: 0,
         row_bytes: 0,
         rtcp_port: 0,
+        audio_channels: 0,
+        audio_sample_rate: 0,
     };
     // SAFETY: a live handle and writable storage for one `LlSenderInfo`.
     assert_eq!(unsafe { lunalux_sender_info(sender, &mut info) }, LL_OK);
@@ -258,7 +276,7 @@ fn frames_packed_through_the_c_abi_arrive_intact() {
     });
 
     // SAFETY: a live handle.
-    let sdp = unsafe { lunalux_sender_sdp(sender) };
+    let sdp = unsafe { lunalux_sender_sdp(sender, LlEssence::All) };
     assert!(!sdp.is_null(), "sdp: {}", last_error());
     // SAFETY: the string this library just returned, not yet freed.
     let sdp_owned = CString::new(
@@ -431,7 +449,7 @@ fn the_sender_abi_refuses_the_c_mistakes() {
     // SAFETY: every pointer here is deliberately null, which is exactly
     // what these calls must survive.
     unsafe {
-        assert!(lunalux_sender_describe(ptr::null()).is_null());
+        assert!(lunalux_sender_describe(ptr::null(), LlEssence::All).is_null());
         assert_eq!(
             lunalux_sender_open(ptr::null_mut(), ptr::null(), ptr::null_mut()),
             LL_ERR_NULL_ARG
@@ -452,7 +470,11 @@ fn the_sender_abi_refuses_the_c_mistakes() {
             lunalux_sender_stats(ptr::null(), ptr::null_mut()),
             LL_ERR_NULL_ARG
         );
-        assert!(lunalux_sender_sdp(ptr::null()).is_null());
+        assert!(lunalux_sender_sdp(ptr::null(), LlEssence::All).is_null());
+        assert_eq!(
+            lunalux_sender_audio_push(ptr::null_mut(), ptr::null(), 0),
+            LL_ERR_NULL_ARG
+        );
         // Freeing nothing is not an error.
         lunalux_sender_free(ptr::null_mut());
         lunalux_sender_frame_release(ptr::null_mut());
@@ -478,6 +500,8 @@ fn the_sender_abi_refuses_the_c_mistakes() {
         colorimetry: LlColorimetry::Bt709,
         ttl: 0,
         multicast_loop: 0,
+        audio_destination: ptr::null(),
+        audio_channels: 0,
     };
     let mut sender: *mut LlSender = ptr::null_mut();
     // SAFETY: a live engine and a readable config whose strings outlive the
@@ -556,5 +580,353 @@ fn the_sender_abi_refuses_the_c_mistakes() {
         // rule is stated in the header rather than defended here. What is
         // defended is null, which C reaches by zeroing its own pointer.
         lunalux_sender_free(ptr::null_mut());
+    }
+}
+
+// ---------------------------------------------------------------------
+// The audio essence (O-04)
+// ---------------------------------------------------------------------
+
+/// A known, non-repeating block of host audio: every sample says which
+/// sample it is, so nothing can pass by coincidence.
+///
+/// Deliberately never zero — a receiver recognises audio it was not given
+/// by its silence, so a legitimate zero would be indistinguishable from a
+/// gap.
+fn host_block(from: u32, frames: usize, channels: usize) -> Vec<f32> {
+    let mut block = Vec::with_capacity(frames * channels);
+    for frame in 0..frames {
+        let value = ((from as usize + frame) % 4001 + 1) as f32 / 8192.0;
+        for channel in 0..channels {
+            // The two channels differ, so a swapped pair is a failure and
+            // not a coincidence.
+            block.push(if channel == 0 { value } else { -value });
+        }
+    }
+    block
+}
+
+/// The whole audio loop across the ABI: a sender with a 2110-30 essence
+/// opened through C, fed host floats through C, received by the engine's
+/// own audio session, and the samples checked against what went in.
+///
+/// The receive side is Rust because there is no audio *receiver* in this
+/// ABI and this brief did not add one — the plugin sends only. What is
+/// being tested is the boundary the plugin crosses, which is the send half.
+#[test]
+fn host_audio_crosses_the_c_abi_and_reaches_the_wire() {
+    let port = free_port_pair();
+    let plan = Plan::on(port).with_audio(port);
+    let config = plan.config();
+    let engine = lunalux_engine_new();
+
+    let mut sender: *mut LlSender = ptr::null_mut();
+    // SAFETY: a live engine, one readable config, writable storage.
+    assert_eq!(
+        unsafe { lunalux_sender_open(engine, &config, &mut sender) },
+        LL_OK,
+        "open: {}",
+        last_error()
+    );
+
+    let mut info = LlSenderInfo {
+        width: 0,
+        height: 0,
+        fps_num: 0,
+        fps_den: 0,
+        frame_bytes: 0,
+        row_bytes: 0,
+        rtcp_port: 0,
+        audio_channels: 0,
+        audio_sample_rate: 0,
+    };
+    // SAFETY: a live handle and writable storage for one info struct.
+    assert_eq!(unsafe { lunalux_sender_info(sender, &mut info) }, LL_OK);
+    assert_eq!(info.audio_channels, 2, "stereo is the default");
+    assert_eq!(info.audio_sample_rate, 48_000, "2110-30 level A");
+
+    // The audio-only view of the description is what an NMOS audio sender
+    // is registered with, and it is what the receiver below is opened from.
+    // SAFETY: a live handle.
+    let audio_sdp = unsafe { lunalux_sender_sdp(sender, LlEssence::Audio) };
+    assert!(!audio_sdp.is_null(), "audio sdp: {}", last_error());
+    // SAFETY: the string this library just returned, not yet freed.
+    let audio_text = unsafe { CStr::from_ptr(audio_sdp) }
+        .to_string_lossy()
+        .into_owned();
+    // SAFETY: freeing the string this library returned, exactly once.
+    unsafe { lunalux_string_free(audio_sdp) };
+    assert!(audio_text.contains("m=audio"), "{audio_text}");
+    assert!(
+        !audio_text.contains("m=video"),
+        "an audio sender's transport file describes audio and nothing else:\n{audio_text}"
+    );
+    assert!(audio_text.contains("L24/48000/2"), "{audio_text}");
+
+    // The engine's own receiver, opened from that description.
+    let parsed = lunalux_sdp::parse(&audio_text).expect("the ABI writes a parsable SDP");
+    let receiver_config =
+        lunalux_stream::AudioReceiverConfig::from_stream_description(&parsed.description)
+            .expect("an L24 description is receivable");
+    let timebase: std::sync::Arc<dyn lunalux_timebase::TimeBase> =
+        std::sync::Arc::new(lunalux_timebase::SystemTimeBase::new());
+    let mut rx_engine = lunalux_stream::Engine::new(timebase);
+    let receiver = rx_engine
+        .add_audio_receiver(receiver_config)
+        .expect("the audio receiver starts");
+
+    // Something on the RTCP ports, so a closed one does not answer this
+    // sender's own Sender Reports with ICMP — the same reason the video
+    // test binds one.
+    let _sinks: Vec<UdpSocket> = [port + 1, port + 3]
+        .iter()
+        .filter_map(|p| UdpSocket::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, *p)).ok())
+        .collect();
+
+    // Video frames as well as audio, because **the video essence defines
+    // the epoch**: with a video essence configured, `lunalux-stream` starts
+    // no media clock until the first frame is submitted, and audio is
+    // relative to that same epoch. That is the mechanism the A/V alignment
+    // rests on, and it means an OBS output sending sound is always an OBS
+    // output sending pictures too.
+    // Pushed at the rate a host produces it, which is the only rate that
+    // proves anything: a test that shovelled audio in as fast as the loop
+    // ran would fill the buffer and be measuring the drop rule instead of
+    // the sample path. (That rule has a test of its own, below.)
+    let channels = info.audio_channels as usize;
+    const BLOCK: u32 = 480; // 10 ms at 48 kHz
+    let mut pushed_from = 0u32;
+    let mut video_number = 0u64;
+    let mut heard: Vec<i32> = Vec::new();
+    let started = Instant::now();
+    let deadline = started + PATIENCE;
+    while heard.len() < 3000 * channels && Instant::now() < deadline {
+        if send_one(sender, video_number) {
+            video_number += 1;
+        }
+        // Two blocks ahead of real time, which is what a host actually
+        // does: a callback hands over audio it has already captured, so
+        // the buffer is never empty when the media clock asks. Pushing
+        // exactly at real time would underrun on the first jitter and the
+        // test would be measuring the silence rule instead.
+        let due = (started.elapsed().as_secs_f64() * 48_000.0) as u32 + 2 * BLOCK;
+        while pushed_from + BLOCK <= due {
+            let block = host_block(pushed_from, BLOCK as usize, channels);
+            // SAFETY: a live handle and `BLOCK × channels` readable floats.
+            let code = unsafe { lunalux_sender_audio_push(sender, block.as_ptr(), BLOCK) };
+            assert_eq!(
+                code,
+                LL_OK,
+                "a host-rate push was refused: {}",
+                last_error()
+            );
+            pushed_from += BLOCK;
+        }
+        while let Some(frame) = receiver.audio().try_recv() {
+            let mut samples = vec![0i32; frame.sample_frames as usize * channels];
+            frame
+                .unpack_into(&mut samples)
+                .expect("the packet is a whole number of sample frames");
+            heard.extend(samples);
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+
+    let stats = {
+        let mut stats = LlSenderStats::default();
+        // SAFETY: a live handle and writable storage.
+        assert_eq!(unsafe { lunalux_sender_stats(sender, &mut stats) }, LL_OK);
+        stats
+    };
+    println!(
+        "audio: pushed {}, dropped {}, silence {}, clipped {}, buffered {} (peak {})",
+        stats.audio_frames_pushed,
+        stats.audio_frames_dropped,
+        stats.audio_frames_silence,
+        stats.audio_samples_clipped,
+        stats.audio_buffer_frames,
+        stats.audio_buffer_peak_frames
+    );
+    assert!(stats.audio_frames_pushed > 0, "nothing was pushed");
+    assert_eq!(stats.audio_samples_clipped, 0, "nothing here is past ±1.0");
+
+    // What arrived must be a contiguous run of what was sent. The stream
+    // opens with silence — the sender emits from its first packet and the
+    // host's audio has not arrived yet — which is the documented behaviour
+    // and not a gap.
+    let scale = 8_388_608.0f32;
+    let received = receiver.stats();
+    println!(
+        "audio received: {} packets, {} sample frames, {} lost",
+        received.packets_delivered, received.sample_frames_delivered, received.packets_lost
+    );
+    assert_eq!(received.packets_lost, 0, "audio was lost on loopback");
+    assert_eq!(
+        received.payload_errors, 0,
+        "a payload that is not a whole number of sample frames"
+    );
+    let first = heard
+        .iter()
+        .position(|s| *s != 0)
+        .expect("some host audio arrived");
+    let mut expected = 0u32;
+    // Find where in the sent sequence the first heard sample sits.
+    for candidate in 0..4001u32 {
+        let want = ((candidate % 4001 + 1) as f32 / 8192.0 * scale).round() as i32;
+        if want == heard[first] {
+            expected = candidate;
+            break;
+        }
+    }
+    let mut checked = 0usize;
+    for frame in heard[first..].chunks(channels).take(2000) {
+        let want = ((expected % 4001 + 1) as f32 / 8192.0 * scale).round() as i32;
+        if frame[0] == 0 && frame[1] == 0 {
+            break; // the run ended; whatever follows is another question
+        }
+        assert_eq!(frame[0], want, "left channel at sample {expected}");
+        assert_eq!(frame[1], -want, "right channel at sample {expected}");
+        expected += 1;
+        checked += 1;
+    }
+    assert!(
+        checked > 480,
+        "only {checked} sample frames of host audio came back whole"
+    );
+    assert_eq!(
+        stats.audio_frames_dropped, 0,
+        "audio pushed at the rate a host produces it must not be dropped"
+    );
+
+    // SAFETY: live handles, each freed exactly once.
+    unsafe {
+        lunalux_sender_free(sender);
+        lunalux_engine_free(engine);
+    }
+}
+
+/// **The backpressure landmine, by name.** A host whose audio cannot leave
+/// — a stalled consumer, a wedged network — must never have its audio
+/// callback wait. Pushing far faster than the media clock fills the buffer;
+/// what a host gets then is an immediate `LL_AGAIN` and a counter, for ever,
+/// and never a pause.
+#[test]
+fn a_full_audio_buffer_refuses_the_block_and_never_makes_the_host_wait() {
+    let port = free_port_pair();
+    let plan = Plan::on(port).with_audio(port);
+    let config = plan.config();
+    let engine = lunalux_engine_new();
+    let mut sender: *mut LlSender = ptr::null_mut();
+    // SAFETY: a live engine, one readable config, writable storage.
+    assert_eq!(
+        unsafe { lunalux_sender_open(engine, &config, &mut sender) },
+        LL_OK,
+        "open: {}",
+        last_error()
+    );
+
+    // A second of audio pushed as fast as the loop can run, against a
+    // sender draining it in real time: the buffer is 100 ms, so most of
+    // this has nowhere to go.
+    let block = host_block(0, 1024, 2);
+    let mut refused = 0;
+    let mut accepted = 0;
+    let worst = {
+        let mut worst = Duration::ZERO;
+        for _ in 0..48 {
+            let before = Instant::now();
+            // SAFETY: a live handle and `1024 × 2` readable floats.
+            let code = unsafe { lunalux_sender_audio_push(sender, block.as_ptr(), 1024) };
+            worst = worst.max(before.elapsed());
+            match code {
+                LL_OK => accepted += 1,
+                LL_AGAIN => refused += 1,
+                other => panic!("unexpected {other}: {}", last_error()),
+            }
+        }
+        worst
+    };
+    assert!(
+        refused > 0,
+        "the buffer never filled; the test proves nothing"
+    );
+    assert!(accepted > 0, "nothing was ever taken");
+    // One packet of audio is a millisecond. A push that took even that long
+    // would be a push that waited.
+    assert!(
+        worst < Duration::from_millis(1),
+        "a push took {worst:?} — the host's audio thread was made to wait"
+    );
+
+    let mut stats = LlSenderStats::default();
+    // SAFETY: a live handle and writable storage.
+    assert_eq!(unsafe { lunalux_sender_stats(sender, &mut stats) }, LL_OK);
+    assert_eq!(
+        stats.audio_frames_dropped,
+        refused * 1024,
+        "the drop counter says exactly what was lost"
+    );
+    assert_eq!(
+        stats.audio_frames_pushed,
+        accepted * 1024,
+        "and the push counter exactly what was taken"
+    );
+
+    // SAFETY: live handles, each freed exactly once.
+    unsafe {
+        lunalux_sender_free(sender);
+        lunalux_engine_free(engine);
+    }
+}
+
+/// Asking a video-only sender for sound, and asking a sender for an
+/// essence it does not carry. Both are refusals with a sentence, not
+/// crashes and not silence.
+#[test]
+fn an_essence_a_sender_does_not_carry_is_refused_by_name() {
+    let plan = Plan::on(free_port_pair());
+    let config = plan.config();
+    let engine = lunalux_engine_new();
+    let mut sender: *mut LlSender = ptr::null_mut();
+    // SAFETY: a live engine, one readable config, writable storage.
+    assert_eq!(
+        unsafe { lunalux_sender_open(engine, &config, &mut sender) },
+        LL_OK
+    );
+
+    let block = [0.0f32; 64];
+    // SAFETY: a live handle and 64 readable floats.
+    assert_eq!(
+        unsafe { lunalux_sender_audio_push(sender, block.as_ptr(), 32) },
+        LL_ERR_CONFIG
+    );
+    assert!(
+        last_error().contains("audio_destination"),
+        "the refusal says what to do about it: {}",
+        last_error()
+    );
+
+    // SAFETY: a live handle.
+    assert!(unsafe { lunalux_sender_sdp(sender, LlEssence::Audio) }.is_null());
+    assert!(
+        last_error().contains("no audio"),
+        "the refusal names the missing essence: {}",
+        last_error()
+    );
+    // SAFETY: a live handle; the video essence is there.
+    let video = unsafe { lunalux_sender_sdp(sender, LlEssence::Video) };
+    assert!(!video.is_null());
+    // SAFETY: freeing the string this library returned, exactly once.
+    unsafe { lunalux_string_free(video) };
+
+    // And the same question asked of a configuration rather than a running
+    // sender, which is how a standing NMOS sender is described.
+    // SAFETY: one readable config whose strings outlive the call.
+    assert!(unsafe { lunalux_sender_describe(&config, LlEssence::Audio) }.is_null());
+
+    // SAFETY: live handles, each freed exactly once.
+    unsafe {
+        lunalux_sender_free(sender);
+        lunalux_engine_free(engine);
     }
 }

@@ -272,6 +272,10 @@ fn the_surface_is_the_documented_one() {
         "lunalux_node_register_sender",
         "lunalux_node_sender_transmitting",
         "lunalux_node_take_sender_change",
+        // O-04: the audio essence. One entry point, because a continuous
+        // sample stream needs a buffer and not a token — the contract is
+        // in `crate::audio`, not in the number of calls.
+        "lunalux_sender_audio_push",
     ];
     let mut actual: Vec<String> = entry_points()
         .into_iter()
