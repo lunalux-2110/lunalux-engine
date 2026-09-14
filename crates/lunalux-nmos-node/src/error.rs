@@ -19,6 +19,13 @@ pub enum NodeError {
     #[error("{name}'s stream description contains no video")]
     NoVideo { name: String },
 
+    /// The transport file parsed but has no audio media section, and the
+    /// caller asked for the audio essence. The audio twin of
+    /// [`NodeError::NoVideo`], and what a host gets when it registers a
+    /// video-only description as a sound sender.
+    #[error("{name}'s stream description contains no audio")]
+    NoAudio { name: String },
+
     /// The video is there but a parameter IS-04 requires of a flow is not,
     /// or is one this crate cannot map to the IS-04 model. Naming the
     /// parameter is the point: the alternative is inventing a plausible
@@ -44,6 +51,10 @@ impl NodeError {
             NodeError::NoVideo { .. } => {
                 "The sender wrote a transport file with no video in it; check that it actually \
                  started."
+            }
+            NodeError::NoAudio { .. } => {
+                "The sender wrote a transport file with no audio in it; check that its audio \
+                 essence is switched on."
             }
             NodeError::UnusableFormat { .. } => {
                 "This stream can still be sent and received — it just cannot be advertised over \
