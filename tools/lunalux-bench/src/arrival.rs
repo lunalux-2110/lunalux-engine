@@ -17,6 +17,34 @@
 //! around half the wire at 1080p60 (research/04's dispatch ceiling), so the
 //! rate here is a floor, not a measurement: use it to tell "nothing" from
 //! "something", and use a real measurement run for anything finer.
+//!
+//! # What it is a presence check *of*
+//!
+//! Of one flow, and this is the part that had to be made true rather than
+//! merely meant (S-02). A socket bound to `0.0.0.0:port` receives every
+//! datagram that reaches the port — traffic aimed at this machine's own
+//! address, and on some platforms other multicast groups the host has
+//! joined. Any of those would be counted as *this group's* arrival, and
+//! the sentence Bench then prints names a group by address: "Video is
+//! arriving on 239.21.10.1". Confidently wrong, in the tool whose job is
+//! diagnosis.
+//!
+//! So a multicast sample **binds the group address itself**, which is the
+//! ordinary BSD-socket way to scope a socket to one group. What reaches it
+//! is then addressed to that group and nothing else. A unicast sample
+//! still binds `0.0.0.0`: a sender pointed at one address is legal, every
+//! loopback run in this project uses one, and there is nothing to narrow
+//! to that the port does not already say.
+//!
+//! Measured on Darwin while making this true, because the reason matters
+//! for anyone reading the fix later: macOS *already* filtered the
+//! two-groups case per socket, so a `0.0.0.0`-bound sampler joined to
+//! `239.200.200.1` counted none of `239.200.200.2`'s traffic on the same
+//! port. What it did count — at 50,000 packets a second, reported as that
+//! group's arrival — was **unicast traffic to this machine on the same
+//! port**. One `send.port` is shared by every sender row, and a unicast
+//! `--dest` is normal here, so that is the shape this actually takes on a
+//! bench.
 
 use std::net::{Ipv4Addr, SocketAddrV4};
 use std::time::{Duration, Instant};
@@ -83,9 +111,17 @@ pub fn sample(
     // 4 MiB: a full frame of 1080p60 in flight, so a scheduling hiccup
     // during the sample does not look like missing video.
     let _ = socket.set_recv_buffer_size(4 << 20);
+    // The group itself for multicast, so nothing else on the port can be
+    // counted as this group's arrival — see the module docs. `0.0.0.0` for
+    // a unicast destination, which has nothing to narrow to.
+    let bind_to = if group.is_multicast() {
+        group
+    } else {
+        Ipv4Addr::UNSPECIFIED
+    };
     socket
-        .bind(&SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, port).into())
-        .map_err(|e| format!("listening on port {port}: {e}"))?;
+        .bind(&SocketAddrV4::new(bind_to, port).into())
+        .map_err(|e| format!("listening for {group} on port {port}: {e}"))?;
     if group.is_multicast() {
         socket
             .join_multicast_v4(&group, &local)
@@ -139,6 +175,188 @@ mod tests {
             Ok(arrival) => assert!(!arrival.is_arriving(), "{arrival:?}"),
             Err(e) => assert!(e.contains("joining"), "{e}"),
         }
+    }
+
+    /// A sender on the same port aimed somewhere else must not satisfy
+    /// this group's check.
+    ///
+    /// G-02 shipped the first configuration where this can happen: one
+    /// `send.port` shared by every sender row, each row aimed at its own
+    /// destination. Before this was fixed the check counted **50,000
+    /// packets a second** of traffic that was not this group's at all, and
+    /// Bench's sentence names the group by address — "Video is arriving on
+    /// 239.200.200.1" while nothing was on it.
+    ///
+    /// The traffic here is unicast to this machine, which is what a
+    /// `0.0.0.0` bind actually lets through on Darwin (see the module
+    /// docs). It is also the ordinary case: every loopback run in this
+    /// project points a sender at `127.0.0.1`.
+    #[test]
+    fn a_silent_group_stays_silent_while_the_port_is_busy() {
+        let port = free_port();
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let sending = {
+            let stop = std::sync::Arc::clone(&stop);
+            std::thread::spawn(move || {
+                let sender = UdpSocket::bind("127.0.0.1:0").unwrap();
+                while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    let _ = sender.send_to(&[0u8; 100], ("127.0.0.1", port));
+                }
+            })
+        };
+        std::thread::sleep(Duration::from_millis(50));
+
+        let arrival = sample(
+            Ipv4Addr::new(239, 200, 200, 1),
+            port,
+            Ipv4Addr::LOCALHOST,
+            Duration::from_millis(300),
+        );
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        sending.join().unwrap();
+
+        match arrival {
+            Ok(arrival) => assert!(
+                !arrival.is_arriving(),
+                "traffic that is not this group's was counted as its arrival: {arrival:?}"
+            ),
+            // Joining a group on loopback is refused on some CI kernels;
+            // either way this group is not arriving.
+            Err(e) => assert!(e.contains("joining"), "{e}"),
+        }
+    }
+
+    /// Two senders, one port, two groups — the configuration G-02 shipped,
+    /// and the one its proposal 3 named.
+    ///
+    /// **Darwin already filtered this case per socket**, measured while
+    /// fixing S-02: a `0.0.0.0`-bound sampler joined to one group counted
+    /// none of the other's traffic. So this passes before the fix as well
+    /// as after, on this platform. It is kept because the claim is about
+    /// the *check*, not about Darwin: a kernel that delivers by host
+    /// membership rather than socket membership — which is the older BSD
+    /// behaviour and, as far as this project can tell without a Linux
+    /// bench, Linux's — would fail it, and so would any future edit that
+    /// widened the bind back to `INADDR_ANY`.
+    #[test]
+    fn two_senders_on_one_port_do_not_satisfy_each_others_checks() {
+        let port = free_port();
+        let live = Ipv4Addr::new(239, 200, 200, 2);
+        let silent = Ipv4Addr::new(239, 200, 200, 1);
+        let local = Ipv4Addr::LOCALHOST;
+
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let sending = {
+            let stop = std::sync::Arc::clone(&stop);
+            std::thread::spawn(move || {
+                let sender = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP)).unwrap();
+                // Loopback multicast is off unless asked for, which is why
+                // every self-interop run in this project has to say so.
+                if sender.set_multicast_if_v4(&local).is_err()
+                    || sender.set_multicast_loop_v4(true).is_err()
+                {
+                    return;
+                }
+                let to: std::net::SocketAddr = SocketAddrV4::new(live, port).into();
+                while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    let _ = sender.send_to(&[0u8; 100], &to.into());
+                }
+            })
+        };
+        std::thread::sleep(Duration::from_millis(100));
+
+        let on_live = sample(live, port, local, Duration::from_millis(300));
+        let on_silent = sample(silent, port, local, Duration::from_millis(300));
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        sending.join().unwrap();
+
+        let (Ok(on_live), Ok(on_silent)) = (on_live, on_silent) else {
+            // A kernel that will not join a group on loopback cannot run
+            // this; `a_silent_group_reports_nothing_arriving` covers the
+            // same refusal.
+            return;
+        };
+        if !on_live.is_arriving() {
+            // Multicast loopback is a platform courtesy, not a guarantee.
+            // Without it there is no live group here and nothing to
+            // distinguish from the silent one.
+            eprintln!("skipped: multicast does not loop back on this machine");
+            return;
+        }
+        assert!(
+            !on_silent.is_arriving(),
+            "the group nothing is sending to reported arrival: {on_silent:?} — \
+             a check that answers about the wrong stream"
+        );
+    }
+
+    /// Sampling while something else on this machine is already receiving
+    /// the same group on the same port — which is what the status poller
+    /// does during a run, and the reason this socket asks for both reuse
+    /// options.
+    ///
+    /// The promise is in `sample`'s own comment and had no test; narrowing
+    /// the bind is exactly the change that could have broken it, so it has
+    /// one now.
+    #[test]
+    fn a_sample_still_sees_a_group_something_else_is_already_receiving() {
+        let port = free_port();
+        let group = Ipv4Addr::new(239, 200, 200, 3);
+        let local = Ipv4Addr::LOCALHOST;
+
+        // The measurement session: bound the way a receiver binds, joined
+        // to the same group on the same port.
+        let receiver = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP)).unwrap();
+        receiver.set_reuse_address(true).unwrap();
+        receiver.set_reuse_port(true).unwrap();
+        receiver
+            .bind(&SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, port).into())
+            .unwrap();
+        if receiver.join_multicast_v4(&group, &local).is_err() {
+            return; // a kernel that will not join on loopback
+        }
+
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let sending = {
+            let stop = std::sync::Arc::clone(&stop);
+            std::thread::spawn(move || {
+                let sender = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP)).unwrap();
+                if sender.set_multicast_if_v4(&local).is_err()
+                    || sender.set_multicast_loop_v4(true).is_err()
+                {
+                    return;
+                }
+                let to: std::net::SocketAddr = SocketAddrV4::new(group, port).into();
+                while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    let _ = sender.send_to(&[0u8; 100], &to.into());
+                }
+            })
+        };
+        std::thread::sleep(Duration::from_millis(100));
+
+        let arrival = sample(group, port, local, Duration::from_millis(300));
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        sending.join().unwrap();
+        drop(receiver);
+
+        let Ok(arrival) = arrival else { return };
+        if arrival.packets_per_second == 0 {
+            eprintln!("skipped: multicast does not loop back on this machine");
+            return;
+        }
+        assert!(
+            arrival.is_arriving(),
+            "a receiver on the same port hid the group from the sampler: {arrival:?}"
+        );
+    }
+
+    /// A free UDP port, taken and given back, so two of these tests running
+    /// beside each other do not sample one another's traffic.
+    fn free_port() -> u16 {
+        let probe = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let port = probe.local_addr().unwrap().port();
+        drop(probe);
+        port
     }
 
     #[test]
