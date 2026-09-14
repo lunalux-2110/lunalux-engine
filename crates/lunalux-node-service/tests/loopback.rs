@@ -15,6 +15,7 @@
 
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -22,6 +23,18 @@ use serde_json::{json, Value};
 
 use lunalux_nmos_node::{Identity, Node, NodeConfig};
 use lunalux_node_service::{wire, Client, Service};
+
+/// The audio essence's own transport file, as an app registering a
+/// 2110-30 sender hands it over.
+const AUDIO_SDP: &str = "v=0\r\n\
+    o=- 1 1 IN IP4 127.0.0.1\r\n\
+    s=LunaLux pattern\r\n\
+    t=0 0\r\n\
+    m=audio 5006 RTP/AVP 97\r\n\
+    c=IN IP4 239.21.10.2/64\r\n\
+    a=rtpmap:97 L24/48000/2\r\n\
+    a=ptime:1\r\n\
+    a=mediaclk:direct=0\r\n";
 
 const SDP: &str = "v=0\r\n\
     o=- 1 1 IN IP4 127.0.0.1\r\n\
@@ -38,6 +51,11 @@ const SDP: &str = "v=0\r\n\
 struct Hosted {
     port: u16,
     service: Arc<Service>,
+    /// Requests this host has answered. Counted here rather than in the
+    /// service, because what it is for is a test about a *client* that will
+    /// not stop asking, and a production counter for that would be surface
+    /// nothing else reads.
+    served: Arc<AtomicUsize>,
 }
 
 impl Hosted {
@@ -55,17 +73,29 @@ impl Hosted {
         // whole request and answering it. Enough of them that a parked long
         // poll never starves the rest.
         let listener = Arc::new(listener);
+        let served = Arc::new(AtomicUsize::new(0));
         for _ in 0..6 {
             let listener = Arc::clone(&listener);
             let service = Arc::clone(&service);
+            let served = Arc::clone(&served);
             std::thread::spawn(move || {
                 for stream in listener.incoming() {
                     let Ok(stream) = stream else { return };
+                    served.fetch_add(1, Ordering::Relaxed);
                     answer(&service, stream);
                 }
             });
         }
-        Hosted { port, service }
+        Hosted {
+            port,
+            service,
+            served,
+        }
+    }
+
+    /// How many requests this host has answered.
+    fn requests(&self) -> usize {
+        self.served.load(Ordering::Relaxed)
     }
 
     fn node(&self) -> &Arc<Node> {
@@ -473,6 +503,132 @@ fn a_controller_can_start_and_stop_an_apps_sender() {
             .iter()
             .all(|state| !state.transmitting)
     });
+}
+
+/// O-04: one app, two senders, and a controller that means exactly one of
+/// them.
+///
+/// The OBS output registers a video sender and an audio sender under two
+/// keys, because IS-04 cannot say "one sender, two flows". A controller
+/// disabling the audio one must reach the app **as the audio one** and must
+/// not produce a change for the video one — an app that acted on the wrong
+/// key would take a program feed off the air for a request about its sound.
+#[test]
+fn two_senders_of_one_app_are_controlled_separately() {
+    let hosted = Hosted::start();
+    let client = obs(hosted.port);
+    client.register_sender("prog", "OBS — video", "", SDP, None, true);
+    client.register_sender("prog-audio", "OBS — audio", "", AUDIO_SDP, None, true);
+
+    until("both senders to reach the node", || {
+        hosted.advertised_sender("OBS — video").is_some()
+            && hosted.advertised_sender("OBS — audio").is_some()
+    });
+    let video_id = hosted.advertised_sender("OBS — video").unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let audio_id = hosted.advertised_sender("OBS — audio").unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_ne!(video_id, audio_id, "two keys are two resources");
+
+    // Drain the resync — the node's own view of two senders nobody has
+    // routed, which is "not transmitting" for both and is not an event.
+    // Accumulated rather than polled destructively: `take` removes what it
+    // returns, so a closure that asked for both at once would throw away
+    // whichever arrived first.
+    let (mut video_seen, mut audio_seen) = (false, false);
+    until("the resync to arrive", || {
+        video_seen |= client.take_sender_change("prog").is_some();
+        audio_seen |= client.take_sender_change("prog-audio").is_some();
+        video_seen && audio_seen
+    });
+
+    // A controller enables both, then disables the audio one alone.
+    for id in [&video_id, &audio_id] {
+        hosted.patch_sender(
+            id,
+            json!({
+                "master_enable": true,
+                "activation": { "mode": "activate_immediate" },
+            }),
+        );
+    }
+    let (mut video_on, mut audio_on) = (false, false);
+    until("both activations to reach the app", || {
+        video_on |= client
+            .take_sender_change("prog")
+            .is_some_and(|c| c.transmitting);
+        audio_on |= client
+            .take_sender_change("prog-audio")
+            .is_some_and(|c| c.transmitting);
+        video_on && audio_on
+    });
+
+    hosted.patch_sender(
+        &audio_id,
+        json!({
+            "master_enable": false,
+            "activation": { "mode": "activate_immediate" },
+        }),
+    );
+    let mut audio_off = None;
+    until("the audio deactivation to reach the app", || {
+        if let Some(change) = client.take_sender_change("prog-audio") {
+            let off = !change.transmitting;
+            audio_off = Some(change);
+            return off;
+        }
+        false
+    });
+    assert_eq!(audio_off.expect("a change").key, "prog-audio");
+    assert!(
+        client.take_sender_change("prog").is_none(),
+        "the video sender must not be told anything about a request for the audio one"
+    );
+}
+
+/// An ask the service refuses must cost one request, not one per
+/// microsecond for ever.
+///
+/// Found by O-04's acceptance rather than by reasoning: a plugin that
+/// removed a resource conditionally could ask about a key the service had
+/// never been told of, the refusal left the request queued, and the writer
+/// thread asked again immediately — sixteen thousand loopback sockets in
+/// TIME_WAIT inside a couple of minutes, after which nothing on the machine
+/// could dial anything. A refusal is an answer; the retry has to stop.
+#[test]
+fn a_refused_ask_is_answered_once_and_not_retried_for_ever() {
+    let hosted = Hosted::start();
+    let client = obs(hosted.port);
+    client.register_receiver("3f2a", "Camera 4", "", None);
+    until("the receiver to reach the node", || {
+        hosted.advertised_receiver("Camera 4").is_some()
+    });
+
+    let before = hosted.requests();
+    // A *report* about a key this attachment does not own. This is the one
+    // an app reaches by accident: it reports that an essence stopped
+    // sending just after taking that essence off the node, and the service
+    // refuses because there is nothing of ours under that key any more.
+    client.sender_transmitting("never-registered", false);
+    client.receiver_closed("also-never-registered");
+    client.remove("gone-already");
+    // Long enough that a spinning writer would make thousands of requests:
+    // each one is a loopback round trip of well under a millisecond.
+    std::thread::sleep(Duration::from_millis(400));
+    let after = hosted.requests();
+
+    assert!(
+        after - before < 20,
+        "the writer made {} requests for three refused asks — it is spinning",
+        after - before
+    );
+    // …and the app is still working: a refusal about one resource must not
+    // cost it the others.
+    assert!(hosted.advertised_receiver("Camera 4").is_some());
 }
 
 /// N-01 §6, and the acceptance line that matters most to a stranger: with
