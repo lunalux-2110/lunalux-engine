@@ -191,7 +191,8 @@ int main(int argc, char **argv)
 	{
 		printf("label,chroma,depth,encode_path,target_bytes,frames,"
 		       "encode_ms_med,encode_ms_min,decode_ms_med,decode_ms_min,readback_ms_med,"
-		       "bitstream_bytes,bpp,mbps_at_60,packets_b_a,packets_b_b\n");
+		       "bitstream_bytes,bpp,mbps_at_60,packets_b_a,packets_b_b,"
+	       "max_packet_bytes,oversized_packets\n");
 		return 0;
 	}
 	if (!input) { fprintf(stderr, "--input is required\n"); return 1; }
@@ -308,6 +309,7 @@ int main(int argc, char **argv)
 	double *rb_ms = calloc((size_t)frames, sizeof(double));
 
 	size_t last_bitstream_bytes = 0, packets_a = 0, packets_b = 0;
+	size_t max_packet_bytes = 0, oversized_packets = 0;
 
 	for (int f = 0; f < frames; f++)
 	{
@@ -351,7 +353,17 @@ int main(int argc, char **argv)
 
 		size_t total = 0;
 		for (size_t p = 0; p < out_packets; p++)
+		{
 			total += packets[p].size;
+			// The boundary is a request, not a cap: a coded 32x32 block that is
+			// on its own larger than it comes back as one oversized packet. A
+			// sender sizing datagrams to an MTU has to know how often that
+			// happens, so the harness reports the worst one it ever saw.
+			if (packets[p].size > max_packet_bytes)
+				max_packet_bytes = packets[p].size;
+			if (packets[p].size > boundary_a)
+				oversized_packets++;
+		}
 		last_bitstream_bytes = total;
 
 		// ---- decode ----
@@ -428,10 +440,11 @@ int main(int argc, char **argv)
 	double bpp = 8.0 * (double)last_bitstream_bytes / ((double)width * height);
 	double mbps60 = (double)last_bitstream_bytes * 8.0 * 60.0 / 1e6;
 
-	printf("%s,%s,%d,%s,%zu,%d,%.4f,%.4f,%.4f,%.4f,%.4f,%zu,%.4f,%.2f,%zu,%zu\n",
+	printf("%s,%s,%d,%s,%zu,%d,%.4f,%.4f,%.4f,%.4f,%.4f,%zu,%.4f,%.2f,%zu,%zu,%zu,%zu\n",
 	       label, is444 ? "444" : "420", depth, use_gpu_path ? "gpu" : "cpu",
 	       target, frames, e_med, e_min, d_med, d_min, rbm,
-	       last_bitstream_bytes, bpp, mbps60, packets_a, packets_b);
+	       last_bitstream_bytes, bpp, mbps60, packets_a, packets_b,
+	       max_packet_bytes, oversized_packets);
 
 	pyrowave_decoder_destroy(dec);
 	pyrowave_encoder_destroy(enc);
