@@ -147,6 +147,21 @@ extern "C" {
  * `strides[i]` bytes. For IOSURFACE: `surface` is an `IOSurfaceRef`,
  * borrowed for the duration of the call — a plugin that wants it longer
  * calls `CFRetain` itself.
+ *
+ * `planes` is `uint8_t *` and not `const uint8_t *` because one struct
+ * serves both directions and `decode_finish` writes through it. **An
+ * encode input is read-only**: a plugin that writes into the frame it was
+ * given for `encode_begin` is breaking this contract, not using it.
+ *
+ * OPEN (codec-plugin.md, "Open until STABLE"): `chroma` here is one of
+ * the CHROMA_* values, and v1 has only 4:4:4 and 4:2:0 — which is what
+ * PyroWave's bitstream carries. **LunaLux's wire format is 4:2:2**, so
+ * there is currently no way to label a wire-native frame, and the two
+ * readings of this field (the frame's own sampling, or what the codec is
+ * configured to produce) give different behaviour with no error in
+ * between. C-02 raised this rather than choosing; see its SESSION-NOTES.
+ * Until it is settled, a plugin should not compute a frame's size from
+ * `chroma` alone.
  */
 typedef struct lunalux_codec_frame {
     uint32_t kind;            /* LUNALUX_CODEC_FRAME_* */
