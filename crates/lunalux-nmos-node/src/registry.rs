@@ -19,9 +19,8 @@ use crate::connection::{self, ConnectionState, SenderConnectionState, SenderWire
 use crate::error::NodeError;
 use crate::identity::Identity;
 use crate::resource::{
-    Core, DeviceResource, FlowResource, NodeConfig, NodeResource, ReceiverRegistration,
-    ReceiverResource, SenderRegistration, SenderResource, SourceResource, VideoFlowFormat,
-    CONNECTION_API_VERSION,
+    Core, DeviceResource, FlowFormat, FlowResource, NodeConfig, NodeResource, ReceiverRegistration,
+    ReceiverResource, SenderRegistration, SenderResource, SourceResource, CONNECTION_API_VERSION,
 };
 use crate::uuid::Uuid;
 use crate::version::{Counters, ResourceVersion, VersionClock};
@@ -175,7 +174,7 @@ impl NodeRegistry {
                 name: registration.label.clone(),
                 detail: e.to_string(),
             })?;
-        let format = VideoFlowFormat::from_description(&registration.label, &parsed.description)?;
+        let format = FlowFormat::from_description(&registration.label, &parsed.description)?;
 
         // One write of the identity file for the three resources a sender
         // brings with it, not three.
@@ -200,7 +199,7 @@ impl NodeRegistry {
             let current = &self.senders[index];
             source_changed = current.source.core.label != registration.label
                 || current.source.core.description != registration.description
-                || current.source.grain_rate != format.grain_rate;
+                || current.source.format.source_facts() != format.source_facts();
             flow_changed = current.flow.core.label != registration.label
                 || current.flow.core.description != registration.description
                 || current.flow.format != format;
@@ -232,7 +231,7 @@ impl NodeRegistry {
                 },
             ),
             device_id,
-            grain_rate: format.grain_rate,
+            format: format.clone(),
         };
         let flow = FlowResource {
             core: core(
@@ -759,7 +758,10 @@ mod tests {
         smaller.sdp = SDP.replace("width=1920; height=1080;", "width=1280; height=720;");
         registry.register_sender(&smaller).unwrap();
 
-        assert_eq!(registry.senders[0].flow.format.frame_width, 1280);
+        let FlowFormat::Video(format) = &registry.senders[0].flow.format else {
+            panic!("a 2110-20 description is a video flow");
+        };
+        assert_eq!(format.frame_width, 1280);
         assert_eq!(registry.counters().flow, before.flow.wrapping_add(1));
         assert_eq!(registry.counters().sender, before.sender.wrapping_add(1));
         // The source generates pictures at the same rate as before, so it

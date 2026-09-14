@@ -668,8 +668,19 @@ fn run_task(shared: &Arc<Shared>, port: u16, token: &str, task: Task) -> Result<
         Task::Remove { key } => {
             let body = json!({ "token": token, "key": key });
             let reply = post(shared, port, wire::REMOVE, &body)?;
-            if reply.is_success() {
-                shared.lock().desired.remove(&key);
+            let mut state = shared.lock();
+            // Forgotten either way. A refusal here means the service has no
+            // such resource of ours — it was never registered under this
+            // attachment, or the node has already let it go — and in every
+            // one of those cases the app has what it asked for. Keeping it
+            // to try again would be asking the same question for ever at
+            // the speed of a loopback socket, which is a spin with no
+            // backoff and exhausts the machine's ephemeral ports in
+            // seconds. (It did: O-04's acceptance found it, 16k sockets in
+            // TIME_WAIT and a node that could no longer be dialled.)
+            state.desired.remove(&key);
+            if !reply.is_success() {
+                state.fault = Some(reply.message());
             }
             Ok(())
         }
@@ -685,8 +696,19 @@ fn run_task(shared: &Arc<Shared>, port: u16, token: &str, task: Task) -> Result<
                 Report::SenderTransmitting(..) => wire::SENDER_TRANSMITTING,
             };
             let reply = post(shared, port, route, &body)?;
-            if reply.is_success() {
-                shared.lock().reports.retain(|queued| *queued != report);
+            // Dropped either way, and this is the one that bit. A report is
+            // a fact about a resource — "this receiver is not receiving",
+            // "this sender reached the wire" — and the service refuses one
+            // about a key this attachment does not own, which an app
+            // reaches simply by reporting on an essence it has since taken
+            // off the node. Keeping a refused report meant asking again
+            // with no backoff: O-04's acceptance measured sixteen thousand
+            // loopback sockets in TIME_WAIT and a machine that could no
+            // longer dial its own node.
+            let mut state = shared.lock();
+            state.reports.retain(|queued| *queued != report);
+            if !reply.is_success() {
+                state.fault = Some(reply.message());
             }
             Ok(())
         }
@@ -701,6 +723,16 @@ fn run_task(shared: &Arc<Shared>, port: u16, token: &str, task: Task) -> Result<
             );
             let reply = handled(shared, reply)?;
             if !reply.is_success() {
+                // Asked and answered, even though the answer was a refusal:
+                // a resync that stayed pending would be retried without a
+                // backoff for as long as the attachment lived. What it
+                // costs is one stale view until the next reattach, which is
+                // exactly what a resync is for.
+                let mut state = shared.lock();
+                if state.generation == generation {
+                    state.resynced = true;
+                    state.fault = Some(reply.message());
+                }
                 return Ok(());
             }
             let mut state = shared.lock();
@@ -815,15 +847,21 @@ fn poll_loop(shared: &Arc<Shared>, port: u16) {
 /// resync, which say the same thing in the same shape.
 fn remember_all(state: &mut State, namespace: &str, body: &Value) {
     if let Some(receivers) = body.get("receivers").and_then(Value::as_array) {
-        for change in receivers.iter().filter_map(wire::receiver_change_of) {
+        for mut change in receivers.iter().filter_map(wire::receiver_change_of) {
             if let Some(key) = own_key(state, namespace, &change.key) {
+                // The key an app reads is the key an app registered. The
+                // node's own `<app>:<key>` spelling is the node's business,
+                // and a change carrying it would be a change an app could
+                // not match against anything it knows.
+                change.key = key.clone();
                 state.changes.insert(key, change);
             }
         }
     }
     if let Some(senders) = body.get("senders").and_then(Value::as_array) {
-        for change in senders.iter().filter_map(wire::sender_change_of) {
+        for mut change in senders.iter().filter_map(wire::sender_change_of) {
             if let Some(key) = own_key(state, namespace, &change.key) {
+                change.key = key.clone();
                 state.sender_changes.insert(key, change);
             }
         }

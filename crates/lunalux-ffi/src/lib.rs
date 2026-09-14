@@ -122,6 +122,7 @@
 // `lunalux-timebase/src/sys/darwin.rs`) is the precedent it follows.
 #![deny(missing_docs)]
 
+mod audio;
 mod engine;
 mod error;
 mod guard;
@@ -141,10 +142,10 @@ pub use node::{
     lunalux_node_take_sender_change, LlNode, LlNodeChange,
 };
 pub use sender::{
-    lunalux_sender_acquire, lunalux_sender_describe, lunalux_sender_frame_release,
-    lunalux_sender_free, lunalux_sender_info, lunalux_sender_open, lunalux_sender_sdp,
-    lunalux_sender_stats, lunalux_sender_submit, LlSender, LlSenderConfig, LlSenderFrame,
-    LlSenderInfo, LlSenderStats,
+    lunalux_sender_acquire, lunalux_sender_audio_push, lunalux_sender_describe,
+    lunalux_sender_frame_release, lunalux_sender_free, lunalux_sender_info, lunalux_sender_open,
+    lunalux_sender_sdp, lunalux_sender_stats, lunalux_sender_submit, LlEssence, LlSender,
+    LlSenderConfig, LlSenderFrame, LlSenderInfo, LlSenderStats,
 };
 
 pub use receiver::{

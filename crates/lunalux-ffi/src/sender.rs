@@ -53,19 +53,30 @@
 use std::ffi::{c_char, c_void, CStr};
 use std::net::{Ipv4Addr, SocketAddrV4};
 use std::str::FromStr;
+use std::sync::Arc;
 
 use lunalux_net::InterfaceSelector;
-use lunalux_sdp::model::Rational;
-use lunalux_stream::{FrameBuf, SenderConfig, SessionId};
+use lunalux_sdp::model::{MediaType, Rational};
+use lunalux_stream::{AudioConfig, FrameBuf, SenderConfig, SessionId};
 use lunalux_timebase::{SystemTimeBase, TimeBase};
+use st2110_core::audio::{AudioFormat, SampleFormat};
 use st2110_core::format::{Colorimetry, VideoFormat};
 
+use crate::audio::{AudioRing, RingSource};
 use crate::engine::{into_token, lock, null_arg, LlEngine, SharedEngine};
 use crate::error::{
     clear_error, set_error, LL_AGAIN, LL_ERR_CONFIG, LL_ERR_OPEN, LL_ERR_PANIC, LL_OK,
 };
 use crate::guard;
 use crate::receiver::{interface_selector, into_c_string, LlColorimetry};
+
+/// The sampling frequency this ABI sends audio at.
+///
+/// ST 2110-30's conformance level A, and what every 2110 device on a plant
+/// speaks. Not configurable for the reason `LlSenderConfig::audio_channels`
+/// gives: a format matrix nobody has interoperated against would be surface
+/// without evidence behind it.
+const AUDIO_SAMPLE_RATE: u32 = 48_000;
 
 /// An opaque sender handle, as C sees it.
 ///
@@ -78,6 +89,29 @@ pub struct LlSender {
     session: SessionId,
     sender: lunalux_stream::Sender,
     info: LlSenderInfo,
+    /// The buffer between the host's audio callback and this sender's
+    /// audio essence, or `None` for a video-only sender. See
+    /// [`crate::audio`] for the whole of its contract.
+    audio: Option<Arc<AudioRing>>,
+}
+
+/// Which essence of a sender a description should describe.
+///
+/// A sender carrying both video and audio has one description with two
+/// media sections, which is what a receiver wants and what
+/// [`lunalux_sender_sdp`] hands out by default. NMOS wants something
+/// different: IS-04 has no way to say "one sender, two flows", so a host
+/// that wants both essences routable registers **two senders, each with a
+/// single-essence description**. This is how it asks for one.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LlEssence {
+    /// Every essence this sender carries — the file to hand a receiver.
+    All = 0,
+    /// The `m=video` section alone.
+    Video = 1,
+    /// The `m=audio` section alone.
+    Audio = 2,
 }
 
 /// Everything a sender needs to be told, with nothing left to interpret.
@@ -126,6 +160,26 @@ pub struct LlSenderConfig {
     /// to sockets on the same machine. Off is right for every real flow;
     /// a self-interop test on one box is the reason it exists.
     pub multicast_loop: i32,
+    /// Where the ST 2110-30 audio essence goes: `"239.21.10.9:5006"`.
+    /// **Null or empty is a video-only sender** — no audio socket, no
+    /// `m=audio` section, and [`lunalux_sender_audio_push`] refuses by
+    /// name.
+    ///
+    /// A separate address and port from the video, because 2110 carries
+    /// each essence as its own flow so a receiver can take the sound
+    /// without the picture's bandwidth. Two past the video port is the
+    /// project's own default and what `lunalux-pattern` uses; the video
+    /// flow's RTCP owns the port in between.
+    pub audio_destination: *const c_char,
+    /// Channels in one sample frame. Zero means two, which is what almost
+    /// every plant carries and what a host that has not thought about it
+    /// wants.
+    ///
+    /// The format itself is not a field: this ABI sends **L24 at 48 kHz**,
+    /// ST 2110-30's conformance level A, because that is what every 2110
+    /// device speaks and a format matrix nobody has interoperated against
+    /// would be surface without evidence.
+    pub audio_channels: u16,
 }
 
 /// What a sender is, read once at open.
@@ -155,6 +209,13 @@ pub struct LlSenderInfo {
     /// The RTP port this flow's Sender Reports go to, or zero if it is
     /// emitting none.
     pub rtcp_port: u16,
+    /// Channels this sender's audio essence carries, or **zero for a
+    /// video-only sender** — which is the flag to read before calling
+    /// [`lunalux_sender_audio_push`].
+    pub audio_channels: u16,
+    /// The audio essence's sampling frequency, which is also its RTP clock
+    /// rate. Zero on a video-only sender.
+    pub audio_sample_rate: u32,
 }
 
 /// One frame buffer on loan from a sender's pool, and the token that owns
@@ -229,6 +290,30 @@ pub struct LlSenderStats {
     pub late_ns_max: u64,
     /// Packets the kernel had no room for — a real drop, not a delay.
     pub drops_send_blocked: u64,
+
+    /// Sample frames of audio the host handed over and this sender took.
+    pub audio_frames_pushed: u64,
+    /// Sample frames refused because the buffer was full — the host is
+    /// ahead of the media clock. A block that would not fit is refused
+    /// whole rather than half-written; see [`crate::audio`].
+    pub audio_frames_dropped: u64,
+    /// Sample frames of silence sent because the buffer was empty — the
+    /// host is behind. Never a repeat of the last packet: concealment is a
+    /// decision for whoever plays the audio.
+    pub audio_frames_silence: u64,
+    /// Samples outside the wire format's range, clamped to it. A host
+    /// mixer's float legitimately exceeds ±1.0, and this is how often it
+    /// did.
+    pub audio_samples_clipped: u64,
+    /// Sample frames waiting to be sent right now. **This is the delay
+    /// between the host's audio and this sender's video**, in frames —
+    /// divide by [`LlSenderInfo::audio_sample_rate`] for seconds. It is
+    /// reported rather than left to be guessed at, because nothing else
+    /// measures it: the two essences' RTP timestamps are stamped at send
+    /// time, so a receiver's A/V skew figure cannot see this at all.
+    pub audio_buffer_frames: u32,
+    /// The fullest the buffer has been, in sample frames.
+    pub audio_buffer_peak_frames: u32,
 }
 
 /// The SDP a sender with this configuration **would** emit, without
@@ -251,7 +336,10 @@ pub struct LlSenderStats {
 /// `config` must point to one readable [`LlSenderConfig`] whose strings are
 /// null or NUL-terminated.
 #[no_mangle]
-pub unsafe extern "C" fn lunalux_sender_describe(config: *const LlSenderConfig) -> *mut c_char {
+pub unsafe extern "C" fn lunalux_sender_describe(
+    config: *const LlSenderConfig,
+    essence: LlEssence,
+) -> *mut c_char {
     if config.is_null() {
         null_arg("config");
         return std::ptr::null_mut();
@@ -268,13 +356,19 @@ pub unsafe extern "C" fn lunalux_sender_describe(config: *const LlSenderConfig) 
 
     let described = guard::catch(|| {
         let origin = origin_address(&read.interface);
-        read.config
-            .to_sdp_string(origin, &SystemTimeBase::new().quality())
+        let description = read
+            .config
+            .to_stream_description(origin, &SystemTimeBase::new().quality());
+        only(description, essence)
     });
     match described {
-        Ok(text) => {
+        Ok(Ok(text)) => {
             clear_error();
             into_c_string(text)
+        }
+        Ok(Err((code, message))) => {
+            set_error(code, message);
+            std::ptr::null_mut()
         }
         Err(message) => {
             set_error(LL_ERR_PANIC, message);
@@ -380,17 +474,24 @@ pub unsafe extern "C" fn lunalux_sender_info(
 ///
 /// `sender` must be null or a live handle.
 #[no_mangle]
-pub unsafe extern "C" fn lunalux_sender_sdp(sender: *const LlSender) -> *mut c_char {
+pub unsafe extern "C" fn lunalux_sender_sdp(
+    sender: *const LlSender,
+    essence: LlEssence,
+) -> *mut c_char {
     if sender.is_null() {
         null_arg("sender");
         return std::ptr::null_mut();
     }
     // SAFETY: checked non-null; the caller guarantees the handle is live.
     let handle = unsafe { &*sender };
-    match guard::catch(|| handle.sender.sdp()) {
-        Ok(text) => {
+    match guard::catch(|| only(handle.sender.stream_description().clone(), essence)) {
+        Ok(Ok(text)) => {
             clear_error();
             into_c_string(text)
+        }
+        Ok(Err((code, message))) => {
+            set_error(code, message);
+            std::ptr::null_mut()
         }
         Err(message) => {
             set_error(LL_ERR_PANIC, message);
@@ -576,6 +677,14 @@ pub unsafe extern "C" fn lunalux_sender_stats(
     let handle = unsafe { &*sender };
     let stats = match guard::catch(|| {
         let snapshot = handle.sender.stats();
+        let audio = handle
+            .audio
+            .as_ref()
+            .map_or((0, 0, 0, 0, 0), |ring| ring.counters());
+        let buffered = handle
+            .audio
+            .as_ref()
+            .map_or(0, |ring| ring.buffered_frames() as u32);
         LlSenderStats {
             frames_submitted: snapshot.frames_submitted,
             frames_sent: snapshot.frames_sent,
@@ -587,6 +696,12 @@ pub unsafe extern "C" fn lunalux_sender_stats(
             packets_late: snapshot.tx.packets_late,
             late_ns_max: snapshot.tx.late_ns_max,
             drops_send_blocked: snapshot.tx.drops_send_blocked,
+            audio_frames_pushed: audio.0,
+            audio_frames_dropped: audio.1,
+            audio_frames_silence: audio.2,
+            audio_samples_clipped: audio.3,
+            audio_buffer_frames: buffered,
+            audio_buffer_peak_frames: audio.4 as u32,
         }
     }) {
         Ok(stats) => stats,
@@ -624,7 +739,107 @@ pub unsafe extern "C" fn lunalux_sender_free(sender: *mut LlSender) {
     clear_error();
 }
 
+/// Hand this sender a block of the host's audio.
+///
+/// `samples` is **channel-interleaved 32-bit float**, `frames ×
+/// LlSenderInfo::audio_channels` values long, nominally in ±1.0. A host
+/// with planar audio interleaves it first, or asks its own pipeline for
+/// interleaved — which is one call in OBS and is what the plugin does.
+///
+/// Returns [`LL_OK`] when the block was taken, [`LL_AGAIN`] when the
+/// buffer had no room for the whole of it and it was **refused whole**
+/// (half a block is a click in the middle of somebody's sentence), and
+/// [`LL_ERR_CONFIG`] on a sender with no audio essence.
+///
+/// **Never blocks**, which is what makes it safe to call from a host's
+/// audio callback — a callback that waits stalls the host's whole audio
+/// pipeline. Nothing here allocates or takes a lock either.
+///
+/// Samples outside the wire format's range are clamped to it and counted
+/// in [`LlSenderStats::audio_samples_clipped`]. That decision is made here
+/// rather than deeper down, deliberately: see the crate's `audio` module
+/// docs.
+///
+/// # Safety
+///
+/// `sender` must be a live handle; `samples` must point to at least
+/// `frames × channels` readable `float`s.
+#[no_mangle]
+pub unsafe extern "C" fn lunalux_sender_audio_push(
+    sender: *mut LlSender,
+    samples: *const f32,
+    frames: u32,
+) -> i32 {
+    if sender.is_null() {
+        return null_arg("sender");
+    }
+    if samples.is_null() {
+        return null_arg("samples");
+    }
+    // SAFETY: the caller contract — a live handle, borrowed for this call.
+    let handle = unsafe { &*sender };
+    let Some(ring) = handle.audio.as_ref() else {
+        return set_error(
+            LL_ERR_CONFIG,
+            "this sender has no audio essence — give it an `audio_destination` to open one",
+        );
+    };
+    if frames == 0 {
+        clear_error();
+        return LL_OK;
+    }
+
+    let count = frames as usize * ring.channels();
+    // SAFETY: the caller contract above — `frames × channels` readable
+    // floats, borrowed only for this call.
+    let block = unsafe { std::slice::from_raw_parts(samples, count) };
+    match guard::catch(|| ring.push(block, frames as usize)) {
+        Ok(true) => {
+            clear_error();
+            LL_OK
+        }
+        Ok(false) => {
+            clear_error();
+            LL_AGAIN
+        }
+        Err(message) => set_error(LL_ERR_PANIC, message),
+    }
+}
+
 // ------------------------------------------------------------------ helpers
+
+/// One essence's description as SDP text.
+///
+/// [`LlEssence::All`] is the description as it stands. The other two keep
+/// only their own `m=` section — which is a complete and valid description
+/// on its own, because every LunaLux sender writes its `c=`,
+/// `a=source-filter`, `a=rtcp`, `a=ts-refclk` and `a=mediaclk` at the
+/// *media* level rather than the session level. Nothing is rewritten; a
+/// section is either there or it is not.
+fn only(
+    mut description: lunalux_sdp::model::StreamDescription,
+    essence: LlEssence,
+) -> Result<String, (i32, String)> {
+    let wanted = match essence {
+        LlEssence::All => return Ok(description.to_sdp_string()),
+        LlEssence::Video => MediaType::Video,
+        LlEssence::Audio => MediaType::Audio,
+    };
+    description.media.retain(|media| media.media_type == wanted);
+    if description.media.is_empty() {
+        return Err((
+            LL_ERR_CONFIG,
+            format!(
+                "this sender carries no {} essence",
+                match essence {
+                    LlEssence::Audio => "audio",
+                    _ => "video",
+                }
+            ),
+        ));
+    }
+    Ok(description.to_sdp_string())
+}
 
 /// A configuration read across the wall, with the interface kept beside it
 /// because both the SDP's origin address and the session need it.
@@ -697,6 +912,44 @@ unsafe fn plan(config: &LlSenderConfig) -> Result<Planned, (i32, String)> {
             planned = planned.with_name(name);
         }
     }
+    // The audio essence, when one is asked for. Everything about it is
+    // fixed except where it goes and how wide it is — see
+    // `LlSenderConfig::audio_channels` on why there is no format field.
+    if !config.audio_destination.is_null() {
+        // SAFETY: the caller contract — null or NUL-terminated.
+        let text = unsafe { CStr::from_ptr(config.audio_destination) }
+            .to_str()
+            .map_err(|_| {
+                (
+                    LL_ERR_CONFIG,
+                    "the audio destination is not valid UTF-8".to_string(),
+                )
+            })?
+            .trim();
+        if !text.is_empty() {
+            let destination = SocketAddrV4::from_str(text).map_err(|_| {
+                (
+                    LL_ERR_CONFIG,
+                    format!("`{text}` is not an audio address:port — try 239.21.10.9:5006"),
+                )
+            })?;
+            let channels = if config.audio_channels == 0 {
+                2
+            } else {
+                config.audio_channels
+            };
+            let format = AudioFormat::new(SampleFormat::L24, AUDIO_SAMPLE_RATE, channels)
+                .map_err(|e| (LL_ERR_CONFIG, e.to_string()))?;
+            let audio = AudioConfig::new(destination).with_format(format);
+            // Refused here rather than at session start, so a bad channel
+            // count names itself instead of arriving as a packetize error.
+            audio
+                .samples_per_packet()
+                .map_err(|e| (LL_ERR_CONFIG, e.to_string()))?;
+            planned = planned.with_audio(audio);
+        }
+    }
+
     Ok(Planned {
         config: planned,
         interface,
@@ -705,6 +958,7 @@ unsafe fn plan(config: &LlSenderConfig) -> Result<Planned, (i32, String)> {
 
 /// The fallible body of [`lunalux_sender_open`], in ordinary Rust.
 fn open(shared: &SharedEngine, read: Planned) -> Result<LlSender, (i32, String)> {
+    let audio_format = read.config.audio.as_ref().map(|audio| audio.format);
     let info = LlSenderInfo {
         width: read.config.width,
         height: read.config.height,
@@ -717,15 +971,29 @@ fn open(shared: &SharedEngine, read: Planned) -> Result<LlSender, (i32, String)>
             .row_bytes(read.config.width)
             .map_err(|e| (LL_ERR_CONFIG, e.to_string()))?,
         rtcp_port: read.config.rtcp_port.unwrap_or(0),
+        audio_channels: audio_format.map_or(0, |format| format.channels),
+        audio_sample_rate: audio_format.map_or(0, |format| format.sample_rate),
+    };
+
+    // The ring is created before the session, and the session is handed the
+    // other end of it: a sender with an audio essence emits from the first
+    // packet, and what it emits until the host pushes anything is silence —
+    // `lunalux-stream`'s own rule, deliberately a real stream rather than an
+    // absent one.
+    let ring = audio_format.map(|format| AudioRing::new(&format));
+    let source: Box<dyn lunalux_stream::AudioSource> = match &ring {
+        Some(ring) => Box::new(RingSource::new(Arc::clone(ring))),
+        None => Box::new(lunalux_stream::Silence),
     };
     let sender = lock(shared)
-        .add_sender(read.config)
+        .add_sender_with_audio(read.config, source)
         .map_err(|e| (LL_ERR_OPEN, e.to_string()))?;
     Ok(LlSender {
         engine: shared.clone(),
         session: sender.id(),
         sender,
         info,
+        audio: ring,
     })
 }
 

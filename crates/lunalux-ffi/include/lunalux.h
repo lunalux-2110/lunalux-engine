@@ -18,6 +18,22 @@
 #include <stdlib.h>
 
 /**
+ * How much audio the ring holds.
+ *
+ * Sized against what a host actually delivers rather than against a
+ * latency target: OBS hands an output 1024 sample frames at a time, which
+ * is 21.3 ms at 48 kHz, so anything under about 25 ms would refuse part of
+ * every block it was given. A hundred milliseconds leaves room for a host
+ * that hesitates for three or four blocks without losing a sample.
+ *
+ * It is **not** the delay: the delay is how full the ring actually is,
+ * which is set by how far ahead of the media clock the host is running and
+ * is typically one of its blocks. Capacity only decides how much jitter is
+ * absorbed before something is dropped.
+ */
+#define AUDIO_RING_MS 100
+
+/**
  * Success.
  */
 #define LL_OK 0
@@ -84,6 +100,31 @@ typedef enum {
    */
   LlColorimetry_Bt2100 = 4,
 } LlColorimetry;
+
+/**
+ * Which essence of a sender a description should describe.
+ *
+ * A sender carrying both video and audio has one description with two
+ * media sections, which is what a receiver wants and what
+ * [`lunalux_sender_sdp`] hands out by default. NMOS wants something
+ * different: IS-04 has no way to say "one sender, two flows", so a host
+ * that wants both essences routable registers **two senders, each with a
+ * single-essence description**. This is how it asks for one.
+ */
+typedef enum {
+  /**
+   * Every essence this sender carries — the file to hand a receiver.
+   */
+  LlEssence_All = 0,
+  /**
+   * The `m=video` section alone.
+   */
+  LlEssence_Video = 1,
+  /**
+   * The `m=audio` section alone.
+   */
+  LlEssence_Audio = 2,
+} LlEssence;
 
 /**
  * An opaque engine handle, as C sees it.
@@ -400,6 +441,30 @@ typedef struct {
    * a self-interop test on one box is the reason it exists.
    */
   int32_t multicast_loop;
+  /**
+   * Where the ST 2110-30 audio essence goes: `"239.21.10.9:5006"`.
+   * **Null or empty is a video-only sender** — no audio socket, no
+   * `m=audio` section, and [`lunalux_sender_audio_push`] refuses by
+   * name.
+   *
+   * A separate address and port from the video, because 2110 carries
+   * each essence as its own flow so a receiver can take the sound
+   * without the picture's bandwidth. Two past the video port is the
+   * project's own default and what `lunalux-pattern` uses; the video
+   * flow's RTCP owns the port in between.
+   */
+  const char *audio_destination;
+  /**
+   * Channels in one sample frame. Zero means two, which is what almost
+   * every plant carries and what a host that has not thought about it
+   * wants.
+   *
+   * The format itself is not a field: this ABI sends **L24 at 48 kHz**,
+   * ST 2110-30's conformance level A, because that is what every 2110
+   * device speaks and a format matrix nobody has interoperated against
+   * would be surface without evidence.
+   */
+  uint16_t audio_channels;
 } LlSenderConfig;
 
 /**
@@ -443,6 +508,17 @@ typedef struct {
    * emitting none.
    */
   uint16_t rtcp_port;
+  /**
+   * Channels this sender's audio essence carries, or **zero for a
+   * video-only sender** — which is the flag to read before calling
+   * [`lunalux_sender_audio_push`].
+   */
+  uint16_t audio_channels;
+  /**
+   * The audio essence's sampling frequency, which is also its RTP clock
+   * rate. Zero on a video-only sender.
+   */
+  uint32_t audio_sample_rate;
 } LlSenderInfo;
 
 /**
@@ -531,6 +607,41 @@ typedef struct {
    * Packets the kernel had no room for — a real drop, not a delay.
    */
   uint64_t drops_send_blocked;
+  /**
+   * Sample frames of audio the host handed over and this sender took.
+   */
+  uint64_t audio_frames_pushed;
+  /**
+   * Sample frames refused because the buffer was full — the host is
+   * ahead of the media clock. A block that would not fit is refused
+   * whole rather than half-written; see [`crate::audio`].
+   */
+  uint64_t audio_frames_dropped;
+  /**
+   * Sample frames of silence sent because the buffer was empty — the
+   * host is behind. Never a repeat of the last packet: concealment is a
+   * decision for whoever plays the audio.
+   */
+  uint64_t audio_frames_silence;
+  /**
+   * Samples outside the wire format's range, clamped to it. A host
+   * mixer's float legitimately exceeds ±1.0, and this is how often it
+   * did.
+   */
+  uint64_t audio_samples_clipped;
+  /**
+   * Sample frames waiting to be sent right now. **This is the delay
+   * between the host's audio and this sender's video**, in frames —
+   * divide by [`LlSenderInfo::audio_sample_rate`] for seconds. It is
+   * reported rather than left to be guessed at, because nothing else
+   * measures it: the two essences' RTP timestamps are stamped at send
+   * time, so a receiver's A/V skew figure cannot see this at all.
+   */
+  uint32_t audio_buffer_frames;
+  /**
+   * The fullest the buffer has been, in sample frames.
+   */
+  uint32_t audio_buffer_peak_frames;
 } LlSenderStats;
 
 #ifdef __cplusplus
@@ -956,7 +1067,7 @@ char *lunalux_interface_list(void);
  * `config` must point to one readable [`LlSenderConfig`] whose strings are
  * null or NUL-terminated.
  */
-char *lunalux_sender_describe(const LlSenderConfig *config);
+char *lunalux_sender_describe(const LlSenderConfig *config, LlEssence essence);
 
 /**
  * Open a sender and start its session.
@@ -1004,7 +1115,7 @@ int32_t lunalux_sender_info(const LlSender *sender, LlSenderInfo *out);
  *
  * `sender` must be null or a live handle.
  */
-char *lunalux_sender_sdp(const LlSender *sender);
+char *lunalux_sender_sdp(const LlSender *sender, LlEssence essence);
 
 /**
  * Take a frame buffer to fill.
@@ -1089,6 +1200,35 @@ int32_t lunalux_sender_stats(const LlSender *sender, LlSenderStats *out);
  * from it must have been submitted or released first.
  */
 void lunalux_sender_free(LlSender *sender);
+
+/**
+ * Hand this sender a block of the host's audio.
+ *
+ * `samples` is **channel-interleaved 32-bit float**, `frames ×
+ * LlSenderInfo::audio_channels` values long, nominally in ±1.0. A host
+ * with planar audio interleaves it first, or asks its own pipeline for
+ * interleaved — which is one call in OBS and is what the plugin does.
+ *
+ * Returns [`LL_OK`] when the block was taken, [`LL_AGAIN`] when the
+ * buffer had no room for the whole of it and it was **refused whole**
+ * (half a block is a click in the middle of somebody's sentence), and
+ * [`LL_ERR_CONFIG`] on a sender with no audio essence.
+ *
+ * **Never blocks**, which is what makes it safe to call from a host's
+ * audio callback — a callback that waits stalls the host's whole audio
+ * pipeline. Nothing here allocates or takes a lock either.
+ *
+ * Samples outside the wire format's range are clamped to it and counted
+ * in [`LlSenderStats::audio_samples_clipped`]. That decision is made here
+ * rather than deeper down, deliberately: see the crate's `audio` module
+ * docs.
+ *
+ * # Safety
+ *
+ * `sender` must be a live handle; `samples` must point to at least
+ * `frames × channels` readable `float`s.
+ */
+int32_t lunalux_sender_audio_push(LlSender *sender, const float *samples, uint32_t frames);
 
 #ifdef __cplusplus
 }  // extern "C"

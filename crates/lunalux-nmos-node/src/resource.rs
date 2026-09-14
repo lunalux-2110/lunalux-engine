@@ -313,6 +313,184 @@ impl VideoFlowFormat {
     }
 }
 
+/// The sound a sender is carrying, as IS-04 describes it.
+///
+/// Much shorter than its video counterpart because ST 2110-30 declares
+/// much less: `a=rtpmap:<pt> L24/48000/2` *is* the format, and there is no
+/// `a=fmtp` to read. Every field here comes off that one line.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AudioFlowFormat {
+    /// Sampling frequency, which is also this essence's RTP clock rate.
+    pub sample_rate: u32,
+    /// Channels interleaved into one sample frame.
+    pub channels: u16,
+    /// Bits per sample — 24 for L24, the 2110-30 conformance-level-A
+    /// default, and 16 for L16.
+    pub bit_depth: u8,
+    /// The IANA media type IS-04 wants spelled out: `audio/L24`.
+    pub media_type: String,
+}
+
+impl AudioFlowFormat {
+    /// Reads a parsed transport file's `m=audio` section into the flow
+    /// attributes IS-04 wants.
+    ///
+    /// One judgement call, made in the open: **a missing channel count is
+    /// read as mono, not refused.** RFC 4566 makes `a=rtpmap`'s encoding
+    /// parameter optional for audio and defines its absence as one
+    /// channel, so this is reading the specification rather than filling
+    /// in a blank — unlike the video side's colorimetry, where the
+    /// parameter is *required* by ST 2110-20 and its absence means the
+    /// description is incomplete.
+    pub fn from_description(name: &str, parsed: &StreamDescription) -> Result<Self, NodeError> {
+        let media = parsed
+            .media
+            .iter()
+            .find(|m| m.media_type == MediaType::Audio)
+            .ok_or_else(|| NodeError::NoAudio {
+                name: name.to_string(),
+            })?;
+        // The one line that carries the whole format. A section with
+        // several is a description of several payload types, and which one
+        // a sender actually emits is `a=fmtp`'s payload type or, failing
+        // that, the first on the `m=` line — the same order the rest of
+        // this project reads them in.
+        let rtpmap = media
+            .payload_type
+            .and_then(|pt| media.rtpmap.iter().find(|map| map.payload_type == pt))
+            .or_else(|| media.rtpmap.first())
+            .ok_or_else(|| NodeError::UnusableFormat {
+                name: name.to_string(),
+                detail: "its audio has no rtpmap line, so its depth, rate and channel count are \
+                         unknown"
+                    .to_string(),
+            })?;
+
+        let bit_depth = match rtpmap.encoding_name.as_str() {
+            "L16" => 16,
+            "L24" => 24,
+            other => {
+                return Err(NodeError::UnusableFormat {
+                    name: name.to_string(),
+                    detail: format!(
+                        "its audio is encoded {other}, and this node advertises linear PCM \
+                         (L16 or L24) only"
+                    ),
+                })
+            }
+        };
+        if rtpmap.clock_rate == 0 {
+            return Err(NodeError::UnusableFormat {
+                name: name.to_string(),
+                detail: "its audio declares a clock rate of zero, which is not a sample rate"
+                    .to_string(),
+            });
+        }
+        // RFC 4566: for audio, the encoding parameter is the channel count
+        // and its absence means one.
+        let channels = match rtpmap.encoding_params.as_deref() {
+            None => 1,
+            Some(text) => text
+                .trim()
+                .parse::<u16>()
+                .map_err(|_| NodeError::UnusableFormat {
+                    name: name.to_string(),
+                    detail: format!("`{text}` is not a channel count"),
+                })?,
+        };
+        if channels == 0 {
+            return Err(NodeError::UnusableFormat {
+                name: name.to_string(),
+                detail: "its audio declares zero channels".to_string(),
+            });
+        }
+
+        Ok(Self {
+            sample_rate: rtpmap.clock_rate,
+            channels,
+            bit_depth,
+            media_type: format!("audio/{}", rtpmap.encoding_name),
+        })
+    }
+}
+
+/// What a flow carries — which is what decides every IS-04 attribute of it
+/// and of the source above it.
+///
+/// One enum rather than two parallel resource types because a sender is a
+/// sender: it has a key, a label, a transport file and an IS-05 document
+/// whatever essence it carries, and the only thing that differs is the
+/// handful of attributes describing the content. O-04 added the audio arm
+/// for the OBS output; the video arm is O-02's, unchanged.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FlowFormat {
+    Video(VideoFlowFormat),
+    Audio(AudioFlowFormat),
+}
+
+impl FlowFormat {
+    /// Reads whichever essence a transport file describes.
+    ///
+    /// **Video wins when a description carries both.** A multi-essence SDP
+    /// describes one stream with two flows in it, and IS-04 has no way to
+    /// say that about a single sender — so a host that wants both
+    /// advertised registers two senders with one single-essence
+    /// description each, which is what the OBS output does. Choosing video
+    /// here rather than refusing keeps a combined file registrable at all,
+    /// and the refusal a host would rather have is the one it gets when it
+    /// asks for the essence that is not there.
+    pub fn from_description(name: &str, parsed: &StreamDescription) -> Result<Self, NodeError> {
+        if parsed
+            .media
+            .iter()
+            .any(|m| m.media_type == MediaType::Video)
+        {
+            return VideoFlowFormat::from_description(name, parsed).map(FlowFormat::Video);
+        }
+        AudioFlowFormat::from_description(name, parsed).map(FlowFormat::Audio)
+    }
+
+    /// The `urn:x-nmos:format:` this flow and its source are.
+    fn urn(&self) -> &'static str {
+        match self {
+            FlowFormat::Video(_) => "urn:x-nmos:format:video",
+            FlowFormat::Audio(_) => "urn:x-nmos:format:audio",
+        }
+    }
+
+    /// The rate a *source* declares, which IS-04 makes optional and which
+    /// only video has a meaningful answer for.
+    ///
+    /// An audio source's grains are sample frames, and publishing 48000/1
+    /// as a grain rate would be publishing the sample rate under a name
+    /// that means something else — the flow's `sample_rate` is where that
+    /// belongs and is where a controller reads it.
+    fn grain_rate(&self) -> Option<Rational> {
+        match self {
+            FlowFormat::Video(video) => Some(video.grain_rate),
+            FlowFormat::Audio(_) => None,
+        }
+    }
+
+    /// Everything about this format that a *source* publishes, and nothing
+    /// else.
+    ///
+    /// The registry restamps a resource only when what it publishes
+    /// actually changed, so this is the comparison a source is judged by.
+    /// It is narrower than the whole format on purpose: a sender that
+    /// changes geometry restamps its flow and not its source, because the
+    /// source is still making the same kind of thing at the same rate —
+    /// which is what `changing_only_the_stream_restamps_the_sender_and_the_flow`
+    /// has asserted since M6-02 and what stops a controller seeing an
+    /// event for something it cannot observe.
+    pub(crate) fn source_facts(&self) -> (&'static str, Option<Rational>, u16) {
+        match self {
+            FlowFormat::Video(video) => (self.urn(), Some(video.grain_rate), 0),
+            FlowFormat::Audio(audio) => (self.urn(), None, audio.channels),
+        }
+    }
+}
+
 /// The component grid a sampling structure implies, at `depth` bits.
 ///
 /// Refuses a sampling this crate has no layout for rather than assuming
@@ -490,7 +668,10 @@ impl DeviceResource {
 pub struct SourceResource {
     pub core: Core,
     pub device_id: Uuid,
-    pub grain_rate: Rational,
+    /// What this source produces. The source itself carries little of it —
+    /// IS-04 puts the detail on the flow — but which `urn:x-nmos:format:`
+    /// it is, and whether a grain rate means anything, both come from here.
+    pub format: FlowFormat,
 }
 
 impl SourceResource {
@@ -501,8 +682,28 @@ impl SourceResource {
         object.insert("device_id".into(), json!(self.device_id.to_string()));
         object.insert("parents".into(), json!([]));
         object.insert("clock_name".into(), json!(CLOCK_NAME));
-        object.insert("grain_rate".into(), grain_rate(self.grain_rate));
-        object.insert("format".into(), json!("urn:x-nmos:format:video"));
+        // Optional in IS-04, and written only where it means something:
+        // see `FlowFormat::grain_rate`.
+        if let Some(rate) = self.format.grain_rate() {
+            object.insert("grain_rate".into(), grain_rate(rate));
+        }
+        object.insert("format".into(), json!(self.format.urn()));
+        // `source_audio` requires a channel list, and it is the one place
+        // IS-04 lets a controller see how wide the essence is without
+        // reading the flow. No symbols: RFC 4566 gives a channel *count*
+        // and nothing about what is in each one, and inventing "L"/"R" for
+        // a pair that might be two mono feeds would be a claim about
+        // somebody's audio.
+        if let FlowFormat::Audio(audio) = &self.format {
+            object.insert(
+                "channels".into(),
+                Value::Array(
+                    (1..=audio.channels)
+                        .map(|index| json!({ "label": format!("Channel {index}") }))
+                        .collect(),
+                ),
+            );
+        }
         Value::Object(object)
     }
 }
@@ -513,7 +714,7 @@ pub struct FlowResource {
     pub core: Core,
     pub source_id: Uuid,
     pub device_id: Uuid,
-    pub format: VideoFlowFormat,
+    pub format: FlowFormat,
 }
 
 impl FlowResource {
@@ -523,27 +724,38 @@ impl FlowResource {
         object.insert("source_id".into(), json!(self.source_id.to_string()));
         object.insert("device_id".into(), json!(self.device_id.to_string()));
         object.insert("parents".into(), json!([]));
-        object.insert("grain_rate".into(), grain_rate(self.format.grain_rate));
-        object.insert("format".into(), json!("urn:x-nmos:format:video"));
-        object.insert("frame_width".into(), json!(self.format.frame_width));
-        object.insert("frame_height".into(), json!(self.format.frame_height));
-        object.insert("interlace_mode".into(), json!(self.format.interlace_mode));
-        object.insert("colorspace".into(), json!(self.format.colorspace));
-        // ST 2110-20's fmtp has no transfer characteristic parameter, so
-        // there is nothing to read one from; SDR is IS-04's own default and
-        // is what every format this project has sent or received is.
-        object.insert("transfer_characteristic".into(), json!("SDR"));
-        object.insert("media_type".into(), json!("video/raw"));
-        object.insert(
-            "components".into(),
-            Value::Array(
-                self.format
-                    .components
-                    .iter()
-                    .map(Component::to_json)
-                    .collect(),
-            ),
-        );
+        object.insert("format".into(), json!(self.format.urn()));
+        match &self.format {
+            FlowFormat::Video(video) => {
+                object.insert("grain_rate".into(), grain_rate(video.grain_rate));
+                object.insert("frame_width".into(), json!(video.frame_width));
+                object.insert("frame_height".into(), json!(video.frame_height));
+                object.insert("interlace_mode".into(), json!(video.interlace_mode));
+                object.insert("colorspace".into(), json!(video.colorspace));
+                // ST 2110-20's fmtp has no transfer characteristic
+                // parameter, so there is nothing to read one from; SDR is
+                // IS-04's own default and is what every format this project
+                // has sent or received is.
+                object.insert("transfer_characteristic".into(), json!("SDR"));
+                object.insert("media_type".into(), json!("video/raw"));
+                object.insert(
+                    "components".into(),
+                    Value::Array(video.components.iter().map(Component::to_json).collect()),
+                );
+            }
+            FlowFormat::Audio(audio) => {
+                // `flow_audio` requires the sample rate as a rational, and
+                // `flow_audio_raw` adds the depth and the media type. That
+                // is the whole of what 2110-30 declares, so it is the whole
+                // of what is published.
+                object.insert(
+                    "sample_rate".into(),
+                    json!({ "numerator": audio.sample_rate, "denominator": 1 }),
+                );
+                object.insert("bit_depth".into(), json!(audio.bit_depth));
+                object.insert("media_type".into(), json!(audio.media_type));
+            }
+        }
         Value::Object(object)
     }
 }
@@ -798,15 +1010,120 @@ mod tests {
 
     #[test]
     fn an_sdp_with_no_video_names_the_sender_rather_than_the_parser() {
-        let audio_only = "v=0\r\no=- 1 1 IN IP4 10.0.0.2\r\ns=x\r\nt=0 0\r\n\
-                          m=audio 5004 RTP/AVP 97\r\nc=IN IP4 239.10.10.1/255\r\n\
-                          a=rtpmap:97 L24/48000/2\r\n";
-        let error = describe(audio_only).unwrap_err();
+        let error = VideoFlowFormat::from_description(
+            "SDI 1",
+            &lunalux_sdp::parse(AUDIO_ONLY_SDP).unwrap().description,
+        )
+        .unwrap_err();
         assert_eq!(
             error,
             NodeError::NoVideo {
                 name: "SDI 1".into()
             }
+        );
+    }
+
+    /// O-04's opening fact, kept as a test: the same description the video
+    /// side refuses is the one the audio side reads.
+    const AUDIO_ONLY_SDP: &str = "v=0\r\no=- 1 1 IN IP4 10.0.0.2\r\ns=x\r\nt=0 0\r\n\
+                                  m=audio 5004 RTP/AVP 97\r\nc=IN IP4 239.10.10.1/255\r\n\
+                                  a=rtpmap:97 L24/48000/2\r\na=ptime:1\r\n";
+
+    fn describe_audio(sdp: &str) -> Result<AudioFlowFormat, NodeError> {
+        let parsed = lunalux_sdp::parse(sdp).expect("the test SDPs parse");
+        AudioFlowFormat::from_description("Program audio", &parsed.description)
+    }
+
+    #[test]
+    fn an_audio_description_reads_as_an_audio_flow() {
+        let format = describe_audio(AUDIO_ONLY_SDP).expect("L24/48000/2 is describable");
+        assert_eq!(
+            format,
+            AudioFlowFormat {
+                sample_rate: 48_000,
+                channels: 2,
+                bit_depth: 24,
+                media_type: "audio/L24".to_string(),
+            }
+        );
+    }
+
+    #[test]
+    fn the_flow_format_picks_the_essence_the_description_carries() {
+        let audio = lunalux_sdp::parse(AUDIO_ONLY_SDP).unwrap();
+        assert!(matches!(
+            FlowFormat::from_description("x", &audio.description),
+            Ok(FlowFormat::Audio(_))
+        ));
+        let video = lunalux_sdp::parse(BENCH_SDP).unwrap();
+        assert!(matches!(
+            FlowFormat::from_description("x", &video.description),
+            Ok(FlowFormat::Video(_))
+        ));
+    }
+
+    /// RFC 4566 defines a missing encoding parameter on an audio rtpmap as
+    /// one channel. Reading the specification is not the same as filling in
+    /// a blank, which is why this is accepted where the video side's
+    /// missing colorimetry is refused.
+    #[test]
+    fn an_rtpmap_with_no_channel_count_is_mono_by_the_rfc() {
+        let mono = AUDIO_ONLY_SDP.replace("L24/48000/2", "L24/48000");
+        assert_eq!(describe_audio(&mono).unwrap().channels, 1);
+    }
+
+    #[test]
+    fn an_encoding_this_node_cannot_advertise_is_refused_by_name() {
+        let opus = AUDIO_ONLY_SDP.replace("L24/48000/2", "opus/48000/2");
+        let error = describe_audio(&opus).unwrap_err();
+        assert!(
+            matches!(&error, NodeError::UnusableFormat { detail, .. } if detail.contains("opus")),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn an_audio_flow_publishes_what_is_04_asks_of_one() {
+        let format = describe_audio(AUDIO_ONLY_SDP).unwrap();
+        let flow = FlowResource {
+            core: Core {
+                id: Uuid::new_v4(),
+                version: ResourceVersion::now(),
+                label: "Program audio".into(),
+                description: String::new(),
+            },
+            source_id: Uuid::new_v4(),
+            device_id: Uuid::new_v4(),
+            format: FlowFormat::Audio(format.clone()),
+        }
+        .to_json();
+        assert_eq!(flow["format"], "urn:x-nmos:format:audio");
+        assert_eq!(flow["media_type"], "audio/L24");
+        assert_eq!(flow["bit_depth"], 24);
+        assert_eq!(flow["sample_rate"]["numerator"], 48_000);
+        assert_eq!(flow["sample_rate"]["denominator"], 1);
+        assert!(
+            flow.get("frame_width").is_none(),
+            "an audio flow has no picture to describe"
+        );
+
+        let source = SourceResource {
+            core: Core {
+                id: Uuid::new_v4(),
+                version: ResourceVersion::now(),
+                label: "Program audio".into(),
+                description: String::new(),
+            },
+            device_id: Uuid::new_v4(),
+            format: FlowFormat::Audio(format),
+        }
+        .to_json();
+        assert_eq!(source["format"], "urn:x-nmos:format:audio");
+        assert_eq!(source["channels"].as_array().unwrap().len(), 2);
+        assert!(
+            source.get("grain_rate").is_none(),
+            "an audio source's grains are sample frames, and 48000/1 under a name that means \
+             something else would be worse than silence"
         );
     }
 

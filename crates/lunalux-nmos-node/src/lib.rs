@@ -124,8 +124,8 @@ pub use error::NodeError;
 pub use identity::{Identity, STATE_FILE_NAME};
 pub use is05::{ReceiverChange, SenderChange};
 pub use resource::{
-    Component, NodeConfig, NodeInterface, ReceiverRegistration, SenderRegistration,
-    VideoFlowFormat, API_VERSION, CONNECTION_API_VERSION,
+    AudioFlowFormat, Component, FlowFormat, NodeConfig, NodeInterface, ReceiverRegistration,
+    SenderRegistration, VideoFlowFormat, API_VERSION, CONNECTION_API_VERSION,
 };
 pub use uuid::Uuid;
 pub use version::{Counters, ResourceVersion};
