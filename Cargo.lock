@@ -1576,6 +1576,7 @@ dependencies = [
  "lunalux-net",
  "lunalux-nmos",
  "lunalux-nmos-node",
+ "lunalux-nmos-registry",
  "lunalux-node-service",
  "lunalux-sdp",
  "lunalux-stream",
@@ -1652,6 +1653,14 @@ name = "lunalux-nmos-node"
 version = "0.0.1"
 dependencies = [
  "lunalux-sdp",
+ "serde_json",
+ "thiserror 2.0.20",
+]
+
+[[package]]
+name = "lunalux-nmos-registry"
+version = "0.0.1"
+dependencies = [
  "serde_json",
  "thiserror 2.0.20",
 ]

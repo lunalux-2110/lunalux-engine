@@ -1,0 +1,14 @@
+[package]
+name = "lunalux-nmos-registry"
+description = "An IS-04 registry: the Registration and Query APIs, over a store of resources any conformant node may register."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[dependencies]
+# The resources this stores arrive as JSON written by nodes we did not
+# write, and go back out the same way. Nothing here is ever in a hot path.
+serde_json.workspace = true
+thiserror.workspace = true
