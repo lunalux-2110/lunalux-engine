@@ -137,9 +137,14 @@ struct Cli {
     #[arg(long)]
     no_nmos: bool,
 
-    /// Port of this machine's node registration service.
+    /// Port the machine's node registration service answers on.
+    ///
+    /// That is **LunaLux Bench's page port**, not the NMOS node's: ADR
+    /// 0022 put the registration service on the host's existing loopback
+    /// server, and Bench is the host today. Defaults to the settings
+    /// file's `[bench] port`, which is where the OBS source looks too.
     #[arg(long, value_name = "PORT")]
-    node_port: Option<u16>,
+    node_service_port: Option<u16>,
 
     /// Interface to join multicast on, overriding the settings file.
     #[arg(long, value_name = "NAME")]
@@ -216,7 +221,7 @@ fn run(cli: Cli) -> Result<(), String> {
     let node = (!cli.no_nmos).then(|| {
         tiles::Node::attach(
             wall.clone(),
-            cli.node_port.unwrap_or(lunalux_config::DEFAULT_NODE_PORT),
+            settings.config.bench_port(cli.node_service_port),
             filled.clone(),
         )
     });
@@ -282,8 +287,8 @@ fn resolve_layout(what: &str) -> Result<Layout, String> {
 ///
 /// `--tile` is placed first, because it named where it wanted to go;
 /// `--sdp` then fills whatever is left, in layout order.
-fn initial_tiles(cli: &Cli, wall: &tiles::Wall) -> Result<Vec<Option<SourceSpec>>, String> {
-    let mut filled: Vec<Option<SourceSpec>> = vec![None; wall.layout().len()];
+fn initial_tiles(cli: &Cli, wall: &tiles::Wall) -> Result<Vec<Option<tiles::Tenant>>, String> {
+    let mut filled: Vec<Option<tiles::Tenant>> = vec![None; wall.layout().len()];
 
     for assignment in &cli.tile {
         let (key, path) = assignment.split_once('=').ok_or_else(|| {
@@ -298,10 +303,10 @@ fn initial_tiles(cli: &Cli, wall: &tiles::Wall) -> Result<Vec<Option<SourceSpec>
         if filled[index].is_some() {
             return Err(format!("two streams were given for tile `{key}`"));
         }
-        filled[index] = Some(live_spec(
+        filled[index] = Some(tiles::Tenant::by_hand(live_spec(
             SdpInput::from_file(std::path::Path::new(path))?,
             cli,
-        ));
+        )));
     }
 
     // Collected up front rather than as a live filter, so that filling a
@@ -321,7 +326,10 @@ fn initial_tiles(cli: &Cli, wall: &tiles::Wall) -> Result<Vec<Option<SourceSpec>
                 wall.layout().len()
             )
         })?;
-        filled[index] = Some(live_spec(SdpInput::from_file(path)?, cli));
+        filled[index] = Some(tiles::Tenant::by_hand(live_spec(
+            SdpInput::from_file(path)?,
+            cli,
+        )));
     }
 
     if let Some(count) = cli.synthetic {
@@ -336,12 +344,12 @@ fn initial_tiles(cli: &Cli, wall: &tiles::Wall) -> Result<Vec<Option<SourceSpec>
                     wall.layout().len()
                 )
             })?;
-            filled[index] = Some(SourceSpec::Synthetic {
+            filled[index] = Some(tiles::Tenant::by_hand(SourceSpec::Synthetic {
                 width,
                 height,
                 fps: cli.synthetic_fps,
                 drift_ppm: 0.0,
-            });
+            }));
         }
     }
 
@@ -381,7 +389,7 @@ fn start_log(
     dest: Option<&std::path::Path>,
     settings: &lunalux_config::Loaded,
     wall: &tiles::Wall,
-    filled: &[Option<SourceSpec>],
+    filled: &[Option<tiles::Tenant>],
 ) {
     let results = settings.config.results_dir(None);
     let mut options = lunalux_log::LogOptions::new(
@@ -398,7 +406,7 @@ fn start_log(
         options = options.setting(
             format!("tile_{}", tile.key()),
             match spec {
-                Some(spec) => spec.describe(),
+                Some(tenant) => tenant.describe(),
                 None => "empty".to_string(),
             },
         );

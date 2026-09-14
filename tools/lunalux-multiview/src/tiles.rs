@@ -50,6 +50,40 @@ const POLL: Duration = Duration::from_millis(250);
 /// must not change between releases.
 const APP: &str = "lunalux-multiview";
 
+/// What is in one tile, and which door it came through.
+///
+/// The door matters, and this is the whole reason it is recorded: a
+/// controller's *desired* state for a tile it has never routed to is "not
+/// receiving", and acting on that would tear down a stream an operator
+/// pasted in by hand. The manual path is permanent and first-class in this
+/// project, so NMOS may **fill** a tile that was filled by hand — routing
+/// wins, as M6-08 decided — but it may not **empty** one.
+#[derive(Clone)]
+pub struct Tenant {
+    spec: SourceSpec,
+    /// True when a controller put this here, so a later deactivation is
+    /// this stream's own and may take it away again.
+    routed: bool,
+}
+
+impl Tenant {
+    /// Something an operator put in this tile from the command line.
+    pub fn by_hand(spec: SourceSpec) -> Self {
+        Self {
+            spec,
+            routed: false,
+        }
+    }
+
+    /// One line naming what is in the tile, for a run log's header.
+    pub fn describe(&self) -> String {
+        match self.routed {
+            true => format!("{} (routed here)", self.spec.describe()),
+            false => self.spec.describe(),
+        }
+    }
+}
+
 /// A layout, and what it takes to turn tile contents into a window.
 #[derive(Clone)]
 pub struct Wall {
@@ -90,13 +124,13 @@ impl Wall {
     /// not receive from nowhere.
     pub fn compose(
         &self,
-        filled: &[Option<SourceSpec>],
+        filled: &[Option<Tenant>],
     ) -> Result<(Vec<SourceSpec>, Composition), String> {
         let mut specs = Vec::new();
         let mut tile_of_stream = Vec::new();
-        for (index, spec) in filled.iter().enumerate() {
-            if let Some(spec) = spec {
-                specs.push(spec.clone());
+        for (index, tenant) in filled.iter().enumerate() {
+            if let Some(tenant) = tenant {
+                specs.push(tenant.spec.clone());
                 tile_of_stream.push(index);
             }
         }
@@ -134,7 +168,7 @@ impl Node {
     /// a wall with no NMOS presence and a sentence saying so — and the
     /// manual door still works, which is the whole of ADR 0022's "with no
     /// host present, an app has no NMOS presence but still works".
-    pub fn attach(wall: Wall, port: u16, filled: Vec<Option<SourceSpec>>) -> Self {
+    pub fn attach(wall: Wall, port: u16, filled: Vec<Option<Tenant>>) -> Self {
         let client = Arc::new(Client::attach(APP, &std::process::id().to_string(), port));
         for tile in wall.layout().tiles() {
             client.register_receiver(
@@ -147,14 +181,11 @@ impl Node {
                 wall.iface.as_deref(),
             );
         }
-        // Tiles that started with a stream in them are already receiving;
-        // say so, so a controller's view of this machine matches the wall
-        // an operator is looking at.
-        for (tile, spec) in wall.layout().tiles().iter().zip(&filled) {
-            if spec.is_none() {
-                client.receiver_closed(tile.key());
-            }
-        }
+        // Deliberately nothing else is reported here. A receiver that has
+        // just been registered is already not receiving, and saying so
+        // before the registration has reached the service is a race that
+        // can only produce a fault message about a key the node does not
+        // know yet.
 
         let stop = Arc::new(AtomicBool::new(false));
         let (patcher_tx, patcher_rx) = mpsc::channel::<Patcher>();
@@ -222,15 +253,24 @@ fn patch_loop(
     client: &Client,
     stop: &AtomicBool,
     patcher: &Patcher,
-    mut filled: Vec<Option<SourceSpec>>,
+    mut filled: Vec<Option<Tenant>>,
 ) {
+    // Said once, attached or not. "This machine has no node service
+    // running, so nothing can route to these tiles" is exactly as
+    // important to an operator as the good news, and ADR 0022 asks for it
+    // to be stated plainly rather than left to be discovered from the
+    // other end.
     let mut said_presence = false;
+    let said_by = std::time::Instant::now() + Duration::from_secs(3);
     while !stop.load(Ordering::Relaxed) {
         std::thread::sleep(POLL);
         if !said_presence {
             let presence = client.presence();
-            if presence.attached {
-                lunalux_log::say!("lunalux-multiview: {}", presence.note.replace('\n', " · "));
+            if presence.attached || std::time::Instant::now() >= said_by {
+                lunalux_log::say!(
+                    "lunalux-multiview: {}",
+                    presence.note.replace('\n', " · ")
+                );
                 said_presence = true;
             }
         }
@@ -247,8 +287,10 @@ fn patch_loop(
                         tile.label(),
                         change.label
                     );
-                    filled[index] =
-                        Some(wall.spec_for_sdp(format!("routed to {}", tile.key()), sdp));
+                    filled[index] = Some(Tenant {
+                        spec: wall.spec_for_sdp(format!("routed to {}", tile.key()), sdp),
+                        routed: true,
+                    });
                     changed = true;
                 }
                 (true, None) => {
@@ -264,10 +306,24 @@ fn patch_loop(
                     client.receiver_closed(tile.key());
                 }
                 (false, _) => {
-                    if filled[index].take().is_some() {
-                        lunalux_log::say!("lunalux-multiview: tile {} cleared", tile.label());
-                        client.receiver_closed(tile.key());
-                        changed = true;
+                    // Only a stream a controller put here may be taken away
+                    // by one. A tile filled from the command line stays
+                    // filled: the node's desired state for a tile it has
+                    // never routed to is "not receiving", and obeying that
+                    // would empty a wall an operator had just set up.
+                    match filled[index].as_ref().map(|tenant| tenant.routed) {
+                        Some(true) => {
+                            filled[index] = None;
+                            lunalux_log::say!("lunalux-multiview: tile {} cleared", tile.label());
+                            client.receiver_closed(tile.key());
+                            changed = true;
+                        }
+                        Some(false) => lunalux_log::say!(
+                            "lunalux-multiview: tile {} was deactivated over NMOS, but what is in \
+                             it was put there by hand, so it stays; route a stream here to replace it",
+                            tile.label()
+                        ),
+                        None => client.receiver_closed(tile.key()),
                     }
                 }
             }
@@ -301,7 +357,7 @@ fn patch_loop(
 /// loss. See `lunalux_view::app::Patcher` for what it costs.
 fn rebuild(
     wall: &Wall,
-    filled: &[Option<SourceSpec>],
+    filled: &[Option<Tenant>],
 ) -> Result<(source::RunningSources, Composition), String> {
     let (specs, composition) = wall.compose(filled)?;
     if specs.is_empty() {
