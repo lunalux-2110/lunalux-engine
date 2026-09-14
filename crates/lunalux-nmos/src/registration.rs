@@ -1291,7 +1291,7 @@ mod tests {
             if method == Method::Delete {
                 let id = path.rsplit('/').next().unwrap_or_default().to_string();
                 let mut known = self.known.lock().unwrap();
-                let had = known.iter().any(|k| *k == id);
+                let had = known.contains(&id);
                 known.retain(|k| *k != id);
                 // What the reference registry answers: 204 for one it
                 // held, 404 for one it never had.
