@@ -122,6 +122,39 @@ use crate::http::TcpTransport;
 /// The DNS-SD service type every IS-04 node advertises itself under.
 pub const NODE_SERVICE: &str = "_nmos-node._tcp";
 
+/// The DNS-SD service type an IS-04 **Registration API** advertises itself
+/// under — what a node browses to find a registry to join (ADR 0021).
+///
+/// The same browse machinery as [`NODE_SERVICE`]: a registry is one more
+/// thing announcing itself in `local.` with an `api_ver` list and an
+/// `api_proto`, plus the `pri` this module reads into
+/// [`DiscoveredNode::priority`]. It is browsed on the NMOS link and
+/// nowhere else, for exactly the reasons the module docs give above —
+/// registering this machine onto a network nobody nominated is the same
+/// leak as advertising onto one.
+pub const REGISTRATION_SERVICE: &str = "_nmos-registration._tcp";
+
+/// The *other* service type the same Registration API is advertised
+/// under, and the one IS-04 v1.3 specifies.
+///
+/// **RFC 6763 caps a DNS-SD service name at 15 characters, and
+/// `nmos-registration` is 17.** IS-04 renamed it at v1.3 for exactly that
+/// reason, so a registry advertises the long spelling for controllers
+/// speaking v1.0–v1.2 and the short one for v1.3 — the AMWA reference
+/// registry publishes *both*, which is how N-04 found this at the bench
+/// rather than in the specification.
+///
+/// A node that browsed only [`REGISTRATION_SERVICE`] would be invisible to
+/// a v1.3-only registry, which is precisely the corner ADR 0021 exists to
+/// keep us out of, so [`crate::registration::RegistryBrowser`] browses
+/// both and treats one registry answering to two names as one registry.
+///
+/// (macOS's `mDNSResponder` accepts the over-long spelling in practice —
+/// measured, both registering and browsing — so this is about what a
+/// *registry* chooses to advertise, not about what this machine can ask
+/// for.)
+pub const REGISTER_SERVICE: &str = "_nmos-register._tcp";
+
 /// How long to wait for one instance to resolve to a host and port.
 ///
 /// The answer comes off the local link, so this is not a latency budget
@@ -272,6 +305,17 @@ pub struct DiscoveredNode {
     pub api_auth: bool,
     /// The `ver_*` counters, or `None` for a node that publishes none.
     pub counters: Option<NodeCounters>,
+    /// The advertised priority (`pri`), **lower being preferred**, or
+    /// `None` when the instance publishes none.
+    ///
+    /// This is how IS-04 orders several registries for high availability
+    /// (ADR 0021 §4): a node joins the lowest-numbered reachable one and
+    /// fails over to the next when it goes away. Values of 100 and above
+    /// mark a passive backup that is not to be used while any active
+    /// registry is reachable. `_nmos-node._tcp` advertisements do not
+    /// carry it, so it is `None` for an ordinary node and meaningful only
+    /// on a [`REGISTRATION_SERVICE`] browse.
+    pub priority: Option<u32>,
     /// Which of this machine's interfaces the node was seen on. More than
     /// one means the same node is reachable two ways, not two nodes.
     pub interface_indices: Vec<u32>,
@@ -372,6 +416,7 @@ impl DiscoveredNode {
             api_proto: "http".to_string(),
             api_auth: false,
             counters: None,
+            priority: None,
             interface_indices: vec![interface_index],
             changes: 0,
         };
@@ -401,15 +446,21 @@ impl DiscoveredNode {
             .map(|value| value.trim().eq_ignore_ascii_case("true"))
             .unwrap_or(false);
         let counters = NodeCounters::from_txt(txt);
+        // A registry that stops advertising `pri`, or changes it, has
+        // changed where it sits in the failover order — which is a change
+        // a consumer has to see, so it counts like any other.
+        let priority = txt.get("pri").and_then(|v| v.trim().parse::<u32>().ok());
 
         let changed = versions != self.api_versions
             || proto != self.api_proto
             || auth != self.api_auth
-            || counters != self.counters;
+            || counters != self.counters
+            || priority != self.priority;
         self.api_versions = versions;
         self.api_proto = proto;
         self.api_auth = auth;
         self.counters = counters;
+        self.priority = priority;
         if changed {
             self.changes += 1;
         }
@@ -482,10 +533,14 @@ impl NodeBrowser {
         Self::start_service(NODE_SERVICE, interface)
     }
 
-    /// [`NodeBrowser::start`] for a named service type — the seam this
-    /// crate's own tests use to browse a type no real device answers, so a
+    /// [`NodeBrowser::start`] for a named service type.
+    ///
+    /// Two callers: [`REGISTRATION_SERVICE`], which is how
+    /// [`crate::registration::RegistryBrowser`] finds registries over the
+    /// same machinery rather than a second one; and this crate's own
+    /// tests, which browse a type no real device answers so that a
     /// developer's bench (or a CI machine on somebody else's network)
-    /// cannot make the tests pass or fail by what is plugged into it.
+    /// cannot make them pass or fail by what is plugged into it.
     pub fn start_service(
         service_type: &str,
         interface: InterfaceIndex,
@@ -969,6 +1024,7 @@ mod tests {
             api_proto: "http".into(),
             api_auth: false,
             counters: None,
+            priority: None,
             interface_indices: vec![21],
             changes: 0,
         };
@@ -1138,6 +1194,7 @@ mod tests {
             Watched {
                 node: DiscoveredNode {
                     name: "box".into(),
+                    priority: None,
                     interface_indices: vec![4],
                     ..converter()
                 },
@@ -1262,6 +1319,7 @@ mod tests {
             name.clone(),
             Watched {
                 node: DiscoveredNode {
+                    priority: None,
                     interface_indices: vec![4],
                     ..converter()
                 },

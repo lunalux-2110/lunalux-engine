@@ -367,6 +367,13 @@
           switches the source on, and unpatching switches it off again if this was the only
           thing routed from it.
         </p>
+        <!-- N-04. How this machine is found, which is invisible from the
+             list below: a registered machine and a peer-to-peer one look
+             identical here, and which of the two it is decides whether a
+             controller that cannot browse can see this machine at all.
+             Never hidden — "no registry" is a real answer and the one an
+             operator most often needs to read. -->
+        <p class="advice" id="registry-line"></p>
         <p class="advice hidden" id="connections-message"></p>
         <!-- R-34: the source, chosen once, travels with the operator down the
              page — this is what turns "patch this to five destinations" into
@@ -1431,8 +1438,27 @@ $('patch-from-chip-clear').onclick = () => {
   renderConnections(CONNECTIONS);
 };
 
+// Whether this machine is on an NMOS registry, in one sentence (N-04).
+// The sentence itself is written on the Rust side, where the state lives,
+// so the page and a log say the same thing; what is added here is the
+// failover order, which only matters when there is more than one.
+function renderRegistry(registry) {
+  const line = $('registry-line');
+  if (!registry) { line.textContent = ''; return; }
+  let said = registry.line;
+  if (registry.fault) said += ' ' + registry.fault;
+  // Only worth saying when there is a choice to be made between them.
+  const others = (registry.known || []).filter(
+    r => !registry.active || r.endpoint !== registry.active.endpoint);
+  if (others.length) {
+    said += ' Also on this network: ' + others.map(r => r.endpoint).join(', ') + '.';
+  }
+  line.textContent = said;
+}
+
 function renderStatus(status) {
   STATUS = status;
+  renderRegistry(status.registry);
   $('where').textContent =
     `device ${status.endpoint} · interface ${status.interface.name}` +
     (status.interface.address ? ` (${status.interface.address})` : ' (no address)');

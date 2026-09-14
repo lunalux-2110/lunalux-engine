@@ -2,9 +2,10 @@
 //!
 //! # Why this is hand-rolled rather than a crate
 //!
-//! This client makes exactly four request shapes (`GET` two JSON documents,
-//! `GET` one text document, `PATCH` one small JSON body) against one device
-//! on a directly-attached LAN, over plain HTTP — NMOS node APIs are
+//! This client makes a handful of request shapes (`GET` two JSON documents,
+//! `GET` one text document, `PATCH` one small JSON body, and since N-04
+//! `POST` and `DELETE` of registration documents) against one device or
+//! registry on a directly-attached LAN, over plain HTTP — NMOS node APIs are
 //! unencrypted by default and the bench link has no third party on it. What
 //! an HTTP client crate would add on top of that is a TLS stack, connection
 //! pooling, redirects, proxies and compression, none of which this uses,
@@ -33,12 +34,19 @@ use std::time::Duration;
 /// already a device fault, and this stops a broken one from filling memory.
 const MAX_BODY_BYTES: usize = 8 * 1024 * 1024;
 
-/// The HTTP methods the NMOS client uses. IS-05 activations are `PATCH`;
-/// everything else is a read.
+/// The HTTP methods this crate uses.
+///
+/// IS-05 activations are `PATCH` and reads are `GET`. `POST` and `DELETE`
+/// arrived with the registration client (N-04), which is the first half of
+/// this crate that *writes* to somebody else's API rather than reading it:
+/// a registration is a POST of a resource document, a heartbeat is a POST
+/// with no body at all, and a clean shutdown is a DELETE.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Method {
     Get,
     Patch,
+    Post,
+    Delete,
 }
 
 impl Method {
@@ -46,6 +54,8 @@ impl Method {
         match self {
             Method::Get => "GET",
             Method::Patch => "PATCH",
+            Method::Post => "POST",
+            Method::Delete => "DELETE",
         }
     }
 }
@@ -380,6 +390,14 @@ fn render_request(method: Method, path: &str, endpoint: &str, json_body: Option<
             request.push_str("Content-Type: application/json\r\n");
             request.push_str(&format!("Content-Length: {}\r\n\r\n", body.len()));
             request.push_str(body);
+        }
+        // A method that *may* carry a body and does not says so explicitly.
+        // An IS-04 heartbeat is a `POST` with nothing in it, and a server
+        // reading a bodiless POST that never says `Content-Length: 0` is
+        // entitled to wait for one; saying zero costs a header and removes
+        // the question.
+        None if matches!(method, Method::Post | Method::Patch) => {
+            request.push_str("Content-Length: 0\r\n\r\n");
         }
         None => request.push_str("\r\n"),
     }

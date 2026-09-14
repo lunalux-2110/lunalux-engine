@@ -26,6 +26,7 @@ use std::time::Duration;
 
 use lunalux_config::{Config, SavedStream, StreamLibrary};
 use lunalux_net::find_interface;
+use lunalux_nmos::registration::{Registrar, RegistrationState, RegistrationStatus};
 use lunalux_nmos::{Destination, NmosClient, Receiver, StreamSource, TcpTransport};
 use lunalux_nmos_node::{Node, ReceiverChange, SenderChange};
 use lunalux_node_service::Service;
@@ -166,6 +167,19 @@ pub struct App {
     /// start browsing the developer's network (the same reason
     /// [`App::spawn_status_poller`] is separate from construction).
     discovery: Mutex<Option<Arc<NodeDirectory>>>,
+    /// What keeps this machine's node registered with an NMOS registry,
+    /// once there is one to keep it on (N-04, ADR 0021).
+    ///
+    /// `None` in two very different situations, which is why the *status*
+    /// rather than this is what the page reads: a test's `App`, which
+    /// never started one, and a machine with no NMOS link, which has no
+    /// network to look for a registry on. Neither is a fault — a bench
+    /// with no registry anywhere is the peer-to-peer path this project
+    /// started from, and it is the floor rather than a degradation.
+    ///
+    /// Held for the life of the process: dropping it deregisters this
+    /// machine and stops the heartbeat.
+    registrar: Mutex<Option<Arc<Registrar>>>,
     /// The controller's view of what is routed where, and the two actions
     /// that change it (M6-05). Starts with discovery, since a controller
     /// with nothing to control is not worth a thread.
@@ -376,6 +390,7 @@ impl App {
             machine_label,
             node_address,
             discovery: Mutex::new(None),
+            registrar: Mutex::new(None),
             connections: Mutex::new(None),
             receiver_notes: Mutex::new(Vec::new()),
             settings: Mutex::new(settings),
@@ -439,6 +454,49 @@ impl App {
         *self.connections.lock().unwrap() =
             Some(Arc::new(Connections::start(Arc::clone(&directory))));
         *self.discovery.lock().unwrap() = Some(directory);
+    }
+
+    /// Keeps this machine's node on a registry, for as long as this `App`
+    /// lives (N-04).
+    ///
+    /// Separate from construction for the same reason
+    /// [`App::spawn_discovery`] is: a test that builds an `App` must not
+    /// start browsing the developer's network or posting this machine to
+    /// whatever registry happens to be on it.
+    pub fn spawn_registrar(self: &Arc<Self>, registrar: Registrar) {
+        *self.registrar.lock().unwrap() = Some(Arc::new(registrar));
+    }
+
+    /// Takes this machine off its registry now, and waits for that to
+    /// happen.
+    ///
+    /// A **planned** exit calls this. It exists because the process leaves
+    /// by `std::process::exit`, which runs no destructors — so the
+    /// registrar's own `Drop`, which is what deregisters, would never
+    /// fire, and a deliberate quit would look to every controller exactly
+    /// like this machine crashing: present for another garbage-collection
+    /// window, offering routes to an API that has gone.
+    ///
+    /// Bounded inside the registrar (its deregistration gives up rather
+    /// than hanging on a registry that has itself gone away), so a quit
+    /// cannot be held up by the network. Doing nothing is correct when
+    /// there was no registrar: there is nothing to leave.
+    pub fn leave_registry(&self) {
+        drop(self.registrar.lock().unwrap().take());
+    }
+
+    /// What to tell the operator about this machine's registration.
+    ///
+    /// The default — [`RegistrationState::NoRegistry`] — is what an `App`
+    /// with no registrar reports, and it is the honest answer for both
+    /// cases that produce one: nothing is looking, and nothing is
+    /// registered. It reads as "this machine is discoverable directly",
+    /// which is true whether or not a registrar was ever started.
+    pub fn registration_status(&self) -> RegistrationStatus {
+        match self.registrar.lock().unwrap().as_ref() {
+            Some(registrar) => registrar.status(),
+            None => RegistrationStatus::default(),
+        }
     }
 
     /// The NMOS nodes on this network, as the page shows them. Empty and
@@ -1137,6 +1195,7 @@ impl App {
         let config = self.config();
         Mode {
             registry_configured: config.registry.endpoint(),
+            registration: self.registration_status(),
             saved_streams: self.streams().list().len(),
         }
     }
@@ -2009,18 +2068,35 @@ fn quoted(what: &str) -> String {
 /// that will be the registry that is not there.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Mode {
-    /// The registry this machine's settings name, if any. Stored since
-    /// R-01 and **not yet consulted by anything** (M6-01 is the client),
-    /// which is a fact the label has to state rather than imply.
+    /// The registry this machine's settings name, if any.
+    ///
+    /// Stored since R-01 and, since N-04, **actually consulted**: it is
+    /// the manual half of ADR 0021's find-a-registry, and it is
+    /// authoritative when set. What it is not is proof that the registry
+    /// answered — that is [`Mode::registration`], and the difference
+    /// between the two is the whole reason a wrong address must fail with
+    /// a name rather than silently.
     pub registry_configured: Option<String>,
+    /// What this machine's registration is actually doing (N-04).
+    pub registration: RegistrationStatus,
     /// How many streams have been saved by hand.
     pub saved_streams: usize,
 }
 
 impl Mode {
     /// The short word for the mode, for a badge.
+    ///
+    /// Registered is a genuinely different mode and not a decoration on
+    /// the manual one: when a registry holds this machine, a controller
+    /// finds it without browsing and without anybody typing its address.
+    /// Being on the way to a registry is still Manual, because until the
+    /// registry has us nothing about where these values came from has
+    /// changed.
     pub fn name(&self) -> &'static str {
-        "Manual"
+        match self.registration.state {
+            RegistrationState::Registered => "Registered",
+            _ => "Manual",
+        }
     }
 
     /// The sentence under the badge: what that means, and what would
@@ -2030,15 +2106,27 @@ impl Mode {
             "Every address on this page comes from this machine's settings file and the streams \
              you have pasted in — nothing is discovered.",
         );
-        match &self.registry_configured {
-            Some(endpoint) => said.push_str(&format!(
-                " An NMOS registry is written down ({endpoint}), but no version of LunaLux asks \
-                 it anything yet, so it is not where any of this came from."
-            )),
-            None => said.push_str(
-                " An NMOS registry would answer most of it instead; none is configured, and the \
-                 client that would ask one is still to come.",
-            ),
+        // What the registry is doing is a fact about this machine, not a
+        // promise about the page, so it is said as its own sentence rather
+        // than folded into the one above. Before N-04 this slot said the
+        // registry setting was never consulted by anything; it is now, and
+        // a label that kept saying otherwise would be the one thing an
+        // operator cannot check for themselves.
+        said.push(' ');
+        said.push_str(&self.registration.line());
+        if let (Some(endpoint), RegistrationState::NoRegistry) =
+            (&self.registry_configured, self.registration.state)
+        {
+            // Written down and not joined: either nothing has tried yet
+            // (no NMOS link) or it is not answering. Saying the address
+            // back is what lets an operator spot a typo in it.
+            said.push_str(&format!(
+                " A registry is written down ({endpoint}) and this machine is not on it."
+            ));
+        }
+        if let Some(fault) = &self.registration.fault {
+            said.push(' ');
+            said.push_str(fault);
         }
         if self.saved_streams > 0 {
             said.push_str(&format!(

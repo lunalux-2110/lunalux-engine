@@ -14,8 +14,12 @@
 //! client half of M6's scope, so M6 inherits a client already proven
 //! against real hardware instead of starting cold.
 //!
-//! The **node** half — registering LunaLux's own senders and receivers with
-//! a registry and answering IS-05 for them — is M6 and not written yet.
+//! The **registration** half — putting LunaLux's own node on a registry
+//! and keeping it there ([`registration`], N-04). It is the node's client
+//! of somebody else's Registration API, which is why it lives beside the
+//! controller client rather than in `lunalux-nmos-node`: both halves of
+//! this crate are things LunaLux says *to* another machine. Answering
+//! IS-04/IS-05 for our own resources is `lunalux-nmos-node`'s job.
 //!
 //! ```no_run
 //! use lunalux_nmos::NmosClient;
@@ -58,9 +62,13 @@ pub mod error;
 pub mod health;
 pub mod http;
 pub mod model;
+pub mod registration;
 
 pub use client::{NmosClient, StreamSource, DEFAULT_NODE_API, DEFAULT_TIMEOUT};
-pub use discovery::{ApiVersion, DiscoveredNode, NodeBrowser, NodeCounters, NODE_SERVICE};
+pub use discovery::{
+    ApiVersion, DiscoveredNode, NodeBrowser, NodeCounters, NODE_SERVICE, REGISTER_SERVICE,
+    REGISTRATION_SERVICE,
+};
 pub use dnssd::{DnsSdError, Txt};
 pub use error::{Explained, NmosError};
 pub use health::{look, NodeCondition};
@@ -68,4 +76,9 @@ pub use http::{HttpResponse, HttpTransport, Method, TcpTransport, TransportError
 pub use model::{
     ConnectionApi, ConnectionState, Control, Destination, Device, Essence, Receiver, ReceiverState,
     Sender, StreamFormat, SUPPORTED_CONNECTION_VERSIONS,
+};
+pub use registration::{
+    Registrar, RegistrarConfig, RegistrationApi, RegistrationError, RegistrationState,
+    RegistrationStatus, RegistryAddress, RegistryBrowser, RegistrySource, ResourceKind,
+    ResourceSet, Resources,
 };
