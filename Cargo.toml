@@ -5,6 +5,8 @@ members = [
     "crates/lunalux-sdp",
     "crates/lunalux-timebase",
     "crates/lunalux-net",
+    "crates/lunalux-codec-host",
+    "crates/lunalux-codec-null",
     "crates/lunalux-config",
     "crates/lunalux-stream",
     "crates/lunalux-surface",
@@ -37,6 +39,8 @@ st2110-core = { path = "crates/st2110-core" }
 lunalux-sdp = { path = "crates/lunalux-sdp" }
 lunalux-timebase = { path = "crates/lunalux-timebase" }
 lunalux-net = { path = "crates/lunalux-net" }
+lunalux-codec-host = { path = "crates/lunalux-codec-host" }
+lunalux-codec-null = { path = "crates/lunalux-codec-null" }
 lunalux-config = { path = "crates/lunalux-config" }
 lunalux-stream = { path = "crates/lunalux-stream" }
 lunalux-surface = { path = "crates/lunalux-surface" }

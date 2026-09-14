@@ -1592,6 +1592,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "lunalux-codec-host"
+version = "0.0.1"
+dependencies = [
+ "libc",
+ "lunalux-codec-null",
+ "lunalux-surface",
+ "thiserror 2.0.20",
+]
+
+[[package]]
+name = "lunalux-codec-null"
+version = "0.0.1"
+dependencies = [
+ "lunalux-surface",
+]
+
+[[package]]
 name = "lunalux-config"
 version = "0.0.1"
 dependencies = [

@@ -1,0 +1,24 @@
+[package]
+name = "lunalux-codec-null"
+description = "The null codec: an identity 'codec' that moves bytes, and the codec ABI's conformance fixture."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[lib]
+# `cdylib` because it is a real plugin, loaded through the real loader
+# with `dlopen` — testing the ABI against anything less would be testing
+# a mock of the thing that matters. `rlib` beside it so `lunalux-codec-host`
+# can name it as a dev-dependency, which is what makes cargo build the
+# dylib before the tests that load it run.
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+# Only to read an IOSurface the host hands over, which is the whole of
+# what exercising the ADR 0025 path requires. A third-party plugin would
+# call IOSurface directly; this one is in-tree, so it uses the wrapper
+# that already exists rather than writing the FFI twice.
+[target.'cfg(target_os = "macos")'.dependencies]
+lunalux-surface.workspace = true

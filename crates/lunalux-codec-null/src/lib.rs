@@ -1,0 +1,633 @@
+//! The null codec: an identity "codec" that compresses nothing.
+//!
+//! It exists so that the codec plugin host can be finished, proved and
+//! merged **before any real codec exists** — and it stays afterwards as
+//! the ABI's permanent conformance fixture. That second job is the more
+//! important one: a host tested only against the one plugin somebody wrote
+//! alongside it proves that the two agree, not that either is right. A
+//! second, independent implementation of the same contract is the only
+//! thing that can tell those apart, and this is it.
+//!
+//! It is a real `.dylib`, exporting the real symbol, loaded through the
+//! real loader with a real `dlopen`. Nothing about the path this takes
+//! through the host is a test double.
+//!
+//! # What it does
+//!
+//! Encoding copies the frame's bytes and cuts them into packets of
+//! [`PACKET_BYTES`]; decoding writes those bytes back where they came
+//! from. So a frame that goes out and comes back with no loss is
+//! **bit-identical**, which makes it the one codec an end-to-end test can
+//! assert exact equality against.
+//!
+//! ## Two deliberate properties, each testing something real
+//!
+//! 1. **[`PACKET_BYTES`] is 1500 — deliberately larger than the payload a
+//!    1200-byte RTP packet can carry.** C-01 measured PyroWave emitting
+//!    1592-byte coded blocks against a 1200-byte request, and ADR 0026
+//!    made block continuation mandatory because of it. A fixture whose
+//!    packets always fitted would exercise none of that, so this one's
+//!    never do.
+//! 2. **Missing bytes decode to [`FILL`], every time.** The ABI requires a
+//!    decoder to fill what no packet covered *deterministically* — the
+//!    same input always giving the same output, never a torn frame and
+//!    never whatever the buffer held before. The null codec's version of
+//!    "the deterministic fill" is one constant byte, which is the simplest
+//!    thing that is checkable: a test can assert the exact bytes a lost
+//!    packet produces.
+//!
+//! # The one test seam
+//!
+//! [`ABI_VERSION_ENV`] makes `describe` report a different ABI version, so
+//! the host's "a version I do not speak is skipped and named" behaviour
+//! can be tested against a real library instead of a hypothetical one.
+//! It is read once per `describe` call and does nothing else; a plugin
+//! that was not a test fixture would not have it.
+
+use std::cell::RefCell;
+use std::ffi::{c_char, c_void};
+
+// ---------------------------------------------------------------------
+// The ABI, as a plugin author writes it.
+//
+// Mirrored here from `lunalux_codec.h` rather than imported from the host:
+// a plugin must not depend on the host, which is the entire point of
+// ADR 0015's boundary. `lunalux-codec-host` has its own mirror, and
+// `tests/header_sync.rs` over there proves both agree with the header.
+// ---------------------------------------------------------------------
+
+const ABI_VERSION: u32 = 1;
+const MAX_PLANES: usize = 4;
+
+const CAP_ENCODE: u32 = 1 << 0;
+const CAP_DECODE: u32 = 1 << 1;
+const CAP_SURFACE: u32 = 1 << 2;
+const CAP_HOST_PLANES: u32 = 1 << 3;
+
+const CHROMA_444: u32 = 1 << 0;
+const CHROMA_420: u32 = 1 << 1;
+
+const DEPTH_8: u32 = 1 << 0;
+const DEPTH_10: u32 = 1 << 1;
+const DEPTH_12: u32 = 1 << 2;
+
+const ERR_ARGUMENT: i32 = -1;
+const ERR_BUFFER: i32 = -3;
+const ERR_STATE: i32 = -4;
+const ERR_INTERNAL: i32 = -5;
+
+const FRAME_HOST_PLANES: u32 = 0;
+const FRAME_IOSURFACE: u32 = 1;
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct Frame {
+    pub kind: u32,
+    pub width: u32,
+    pub height: u32,
+    pub chroma: u32,
+    pub depth: u32,
+    pub plane_count: u32,
+    pub planes: [*mut u8; MAX_PLANES],
+    pub strides: [usize; MAX_PLANES],
+    pub surface: *mut c_void,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct Config {
+    pub width: u32,
+    pub height: u32,
+    pub chroma: u32,
+    pub depth: u32,
+    pub bpp_x1000: u32,
+    pub frame_rate_num: u32,
+    pub frame_rate_den: u32,
+    pub reserved: u32,
+}
+
+#[repr(C)]
+pub struct CodecV1 {
+    pub abi_version: u32,
+    pub capabilities: u32,
+    pub chroma_mask: u32,
+    pub depth_mask: u32,
+    pub codec_id: *const c_char,
+    pub media_subtype: *const c_char,
+    pub display_name: *const c_char,
+    pub plugin_version: *const c_char,
+
+    pub encoder_create: Option<unsafe extern "C" fn(*const Config) -> *mut c_void>,
+    pub encoder_destroy: Option<unsafe extern "C" fn(*mut c_void)>,
+    pub encode_begin: Option<unsafe extern "C" fn(*mut c_void, *const Frame) -> i32>,
+    pub encode_take: Option<unsafe extern "C" fn(*mut c_void, u32, *mut u8, usize) -> i32>,
+
+    pub decoder_create: Option<unsafe extern "C" fn(*const Config) -> *mut c_void>,
+    pub decoder_destroy: Option<unsafe extern "C" fn(*mut c_void)>,
+    pub decode_packet: Option<unsafe extern "C" fn(*mut c_void, *const u8, usize) -> i32>,
+    pub decode_finish: Option<unsafe extern "C" fn(*mut c_void, *mut Frame) -> i32>,
+
+    pub last_error: Option<unsafe extern "C" fn(*mut c_void) -> *const c_char>,
+}
+
+// SAFETY: a bag of function pointers and pointers to string literals in
+// this library's own read-only data. Nothing is ever mutated through it.
+unsafe impl Sync for CodecV1 {}
+
+// ---------------------------------------------------------------------
+// Behaviour
+// ---------------------------------------------------------------------
+
+/// Bytes of frame data in one null-codec packet.
+///
+/// 1500 on purpose: bigger than the ~1192 bytes a 1200-byte RTP packet has
+/// room for once the -22 payload header is in front of it, so every packet
+/// this codec emits exercises block continuation. See the module docs.
+pub const PACKET_BYTES: usize = 1500;
+
+/// What a byte no packet covered decodes to.
+///
+/// 0x80 — mid-scale, and a value that is obviously not real picture data
+/// when it shows up in a test failure.
+pub const FILL: u8 = 0x80;
+
+/// Bytes of null-codec packet header: a 32-bit offset and a 32-bit
+/// length, little-endian.
+///
+/// A packet has to say where its bytes belong, because the ABI's whole
+/// decode contract is that packets may arrive in any order and may not
+/// arrive at all. A codec with no such header could not tolerate loss at
+/// all, which would make this a fixture for the wrong thing.
+pub const PACKET_HEADER_BYTES: usize = 8;
+
+/// Environment variable that overrides the ABI version `describe`
+/// reports. The one test seam; see the module docs.
+pub const ABI_VERSION_ENV: &str = "LUNALUX_NULL_CODEC_ABI_VERSION";
+
+thread_local! {
+    /// The reason the last create failed, for `last_error(NULL)`.
+    static GLOBAL_ERROR: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+}
+
+fn set_global_error(text: &str) {
+    GLOBAL_ERROR.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        slot.clear();
+        slot.extend_from_slice(text.as_bytes());
+        slot.push(0);
+    });
+}
+
+/// State common to both instance kinds: somewhere to put an error string
+/// that stays valid until the next call.
+struct Instance {
+    frame_bytes: usize,
+    /// The whole frame, encoder-side after `encode_begin`, decoder-side
+    /// as packets arrive.
+    buffer: Vec<u8>,
+    /// Packets the last `encode_begin` produced.
+    packets: usize,
+    /// True when the decoder's buffer needs clearing to [`FILL`] before
+    /// the next packet lands in it.
+    needs_clear: bool,
+    /// NUL-terminated, so `last_error` can hand out a pointer into it.
+    error: Vec<u8>,
+}
+
+impl Instance {
+    fn new(config: &Config) -> Option<Self> {
+        // Bytes per component, rounded up: 8-bit is one, 10- and 12-bit
+        // are two. An identity codec does not care what the bits mean, but
+        // it does have to agree with the caller about how many there are.
+        let component_bytes = if config.depth == DEPTH_8 { 1 } else { 2 };
+        // 4:4:4 is three components per pixel; 4:2:0 is one and a half,
+        // which is three halves — computed in halves to stay integral.
+        let halves = if config.chroma == CHROMA_420 { 3 } else { 6 };
+        let pixels = (config.width as usize).checked_mul(config.height as usize)?;
+        let frame_bytes = pixels
+            .checked_mul(component_bytes)?
+            .checked_mul(halves)?
+            .checked_div(2)?;
+        if frame_bytes == 0 {
+            return None;
+        }
+        Some(Self {
+            frame_bytes,
+            buffer: vec![FILL; frame_bytes],
+            packets: 0,
+            needs_clear: true,
+            error: b"no error\0".to_vec(),
+        })
+    }
+
+    fn fail(&mut self, text: &str, code: i32) -> i32 {
+        self.error.clear();
+        self.error.extend_from_slice(text.as_bytes());
+        self.error.push(0);
+        code
+    }
+
+    fn ok(&mut self) {
+        self.error.clear();
+        self.error.extend_from_slice(b"no error\0");
+    }
+}
+
+/// Bytes a frame's planes cover: `stride × height` each, concatenated.
+///
+/// # Safety
+///
+/// `frame` must be a valid `Frame` whose plane pointers address at least
+/// that many bytes.
+unsafe fn plane_bytes(frame: &Frame) -> usize {
+    let mut total = 0usize;
+    for i in 0..(frame.plane_count as usize).min(MAX_PLANES) {
+        total = total.saturating_add(frame.strides[i].saturating_mul(frame.height as usize));
+    }
+    total
+}
+
+/// Copies a frame's pixels out, into `out`, from whichever storage it is
+/// in. Returns false if the frame is unusable.
+///
+/// # Safety
+///
+/// `frame` must be valid per the ABI.
+unsafe fn read_frame(frame: &Frame, out: &mut [u8]) -> bool {
+    match frame.kind {
+        FRAME_HOST_PLANES => {
+            if frame.plane_count == 0 || frame.plane_count as usize > MAX_PLANES {
+                return false;
+            }
+            let mut written = 0usize;
+            for i in 0..frame.plane_count as usize {
+                let bytes = frame.strides[i].saturating_mul(frame.height as usize);
+                if frame.planes[i].is_null() || written + bytes > out.len() {
+                    return false;
+                }
+                // SAFETY: the caller's contract — a valid plane pointer
+                // over `stride × height` bytes.
+                let plane = unsafe { std::slice::from_raw_parts(frame.planes[i], bytes) };
+                out[written..written + bytes].copy_from_slice(plane);
+                written += bytes;
+            }
+            true
+        }
+        #[cfg(target_os = "macos")]
+        FRAME_IOSURFACE => {
+            let Some(ptr) = std::ptr::NonNull::new(frame.surface) else {
+                return false;
+            };
+            // SAFETY: the ABI says this is a live IOSurfaceRef borrowed
+            // for the call; `from_raw` retains, and the `Surface` releases
+            // when it drops at the end of this block.
+            let surface = unsafe { lunalux_surface::Surface::from_raw(ptr) };
+            let Ok(map) = surface.map() else {
+                return false;
+            };
+            let take = map.len().min(out.len());
+            out[..take].copy_from_slice(&map[..take]);
+            true
+        }
+        _ => false,
+    }
+}
+
+/// Writes decoded pixels into a host frame.
+///
+/// # Safety
+///
+/// `frame` must be valid per the ABI and writable.
+unsafe fn write_frame(frame: &mut Frame, src: &[u8]) -> bool {
+    match frame.kind {
+        FRAME_HOST_PLANES => {
+            if frame.plane_count == 0 || frame.plane_count as usize > MAX_PLANES {
+                return false;
+            }
+            let mut read = 0usize;
+            for i in 0..frame.plane_count as usize {
+                let bytes = frame.strides[i].saturating_mul(frame.height as usize);
+                if frame.planes[i].is_null() || read + bytes > src.len() {
+                    return false;
+                }
+                // SAFETY: the caller's contract — a valid, writable plane
+                // over `stride × height` bytes.
+                let plane = unsafe { std::slice::from_raw_parts_mut(frame.planes[i], bytes) };
+                plane.copy_from_slice(&src[read..read + bytes]);
+                read += bytes;
+            }
+            true
+        }
+        #[cfg(target_os = "macos")]
+        FRAME_IOSURFACE => {
+            let Some(ptr) = std::ptr::NonNull::new(frame.surface) else {
+                return false;
+            };
+            // SAFETY: as in `read_frame`.
+            let mut surface = unsafe { lunalux_surface::Surface::from_raw(ptr) };
+            let Ok(mut map) = surface.map_mut() else {
+                return false;
+            };
+            let take = map.len().min(src.len());
+            map[..take].copy_from_slice(&src[..take]);
+            true
+        }
+        _ => false,
+    }
+}
+
+// ---------------------------------------------------------------------
+// Entry points
+// ---------------------------------------------------------------------
+
+/// # Safety
+///
+/// `config` must be a valid pointer to a `Config`, or null.
+unsafe extern "C" fn create(config: *const Config) -> *mut c_void {
+    let Some(config) = (unsafe { config.as_ref() }) else {
+        set_global_error("null config");
+        return std::ptr::null_mut();
+    };
+    match Instance::new(config) {
+        Some(instance) => Box::into_raw(Box::new(instance)).cast(),
+        None => {
+            set_global_error("a frame of no bytes, or a geometry that overflows");
+            std::ptr::null_mut()
+        }
+    }
+}
+
+/// # Safety
+///
+/// `instance` must be null, or a pointer from [`create`] not yet
+/// destroyed.
+unsafe extern "C" fn destroy(instance: *mut c_void) {
+    if instance.is_null() {
+        // The ABI requires destroy to tolerate null as a no-op.
+        return;
+    }
+    // SAFETY: the caller's contract — our own `Box`, handed back once.
+    drop(unsafe { Box::from_raw(instance.cast::<Instance>()) });
+}
+
+/// # Safety
+///
+/// `instance` must be a live instance; `frame` a valid frame.
+unsafe extern "C" fn encode_begin(instance: *mut c_void, frame: *const Frame) -> i32 {
+    let Some(state) = (unsafe { instance.cast::<Instance>().as_mut() }) else {
+        return ERR_ARGUMENT;
+    };
+    let Some(frame) = (unsafe { frame.as_ref() }) else {
+        return state.fail("null frame", ERR_ARGUMENT);
+    };
+    if frame.kind == FRAME_HOST_PLANES {
+        // SAFETY: a valid frame per the caller's contract.
+        let covered = unsafe { plane_bytes(frame) };
+        if covered < state.frame_bytes {
+            let text = format!(
+                "frame planes cover {covered} bytes; this configuration is {} bytes",
+                state.frame_bytes
+            );
+            return state.fail(&text, ERR_ARGUMENT);
+        }
+    }
+    let frame_bytes = state.frame_bytes;
+    state.buffer.resize(frame_bytes, FILL);
+    // SAFETY: a valid frame; `buffer` is exactly `frame_bytes` long.
+    if !unsafe { read_frame(frame, &mut state.buffer) } {
+        return state.fail(
+            "could not read the frame this codec was handed",
+            ERR_ARGUMENT,
+        );
+    }
+    state.packets = frame_bytes.div_ceil(PACKET_BYTES);
+    state.ok();
+    state.packets as i32
+}
+
+/// # Safety
+///
+/// `instance` must be a live instance; `buf` must address `cap` bytes.
+unsafe extern "C" fn encode_take(
+    instance: *mut c_void,
+    index: u32,
+    buf: *mut u8,
+    cap: usize,
+) -> i32 {
+    let Some(state) = (unsafe { instance.cast::<Instance>().as_mut() }) else {
+        return ERR_ARGUMENT;
+    };
+    if buf.is_null() {
+        return state.fail("null packet buffer", ERR_ARGUMENT);
+    }
+    if state.packets == 0 {
+        return state.fail("encode_take before encode_begin", ERR_STATE);
+    }
+    if index as usize >= state.packets {
+        let text = format!("packet {index} of {}", state.packets);
+        return state.fail(&text, ERR_STATE);
+    }
+
+    let offset = index as usize * PACKET_BYTES;
+    let len = PACKET_BYTES.min(state.frame_bytes - offset);
+    let needed = PACKET_HEADER_BYTES + len;
+    if cap < needed {
+        // The host may retry the same index with a bigger buffer, which
+        // is exactly what the ABI says ERR_BUFFER means.
+        let text = format!("packet {index} is {needed} bytes and the buffer holds {cap}");
+        return state.fail(&text, ERR_BUFFER);
+    }
+
+    // SAFETY: `buf` addresses `cap` bytes and `needed <= cap`.
+    let out = unsafe { std::slice::from_raw_parts_mut(buf, needed) };
+    out[0..4].copy_from_slice(&(offset as u32).to_le_bytes());
+    out[4..8].copy_from_slice(&(len as u32).to_le_bytes());
+    out[PACKET_HEADER_BYTES..].copy_from_slice(&state.buffer[offset..offset + len]);
+    state.ok();
+    needed as i32
+}
+
+/// # Safety
+///
+/// `instance` must be a live instance; `buf` must address `len` bytes.
+unsafe extern "C" fn decode_packet(instance: *mut c_void, buf: *const u8, len: usize) -> i32 {
+    let Some(state) = (unsafe { instance.cast::<Instance>().as_mut() }) else {
+        return ERR_ARGUMENT;
+    };
+    if buf.is_null() {
+        return state.fail("null packet", ERR_ARGUMENT);
+    }
+    if len < PACKET_HEADER_BYTES {
+        let text =
+            format!("a packet of {len} bytes cannot carry an {PACKET_HEADER_BYTES}-byte header");
+        return state.fail(&text, ERR_ARGUMENT);
+    }
+    // SAFETY: the caller's contract — `buf` addresses `len` bytes.
+    let packet = unsafe { std::slice::from_raw_parts(buf, len) };
+    let offset = u32::from_le_bytes([packet[0], packet[1], packet[2], packet[3]]) as usize;
+    let declared = u32::from_le_bytes([packet[4], packet[5], packet[6], packet[7]]) as usize;
+    let body = &packet[PACKET_HEADER_BYTES..];
+    if declared != body.len() {
+        let text = format!(
+            "packet declares {declared} bytes and carries {}",
+            body.len()
+        );
+        return state.fail(&text, ERR_ARGUMENT);
+    }
+    if offset + declared > state.frame_bytes {
+        let text = format!(
+            "packet covers bytes {offset}..{} of a {}-byte frame",
+            offset + declared,
+            state.frame_bytes
+        );
+        return state.fail(&text, ERR_ARGUMENT);
+    }
+
+    // The deterministic fill: everything starts as FILL, and only what
+    // actually arrived overwrites it. A byte no packet covered is FILL, on
+    // every run, whatever the buffer held before.
+    if state.needs_clear {
+        state.buffer.clear();
+        state.buffer.resize(state.frame_bytes, FILL);
+        state.needs_clear = false;
+    }
+    state.buffer[offset..offset + declared].copy_from_slice(body);
+    state.ok();
+    0
+}
+
+/// # Safety
+///
+/// `instance` must be a live instance; `frame_out` a valid writable frame.
+unsafe extern "C" fn decode_finish(instance: *mut c_void, frame_out: *mut Frame) -> i32 {
+    let Some(state) = (unsafe { instance.cast::<Instance>().as_mut() }) else {
+        return ERR_ARGUMENT;
+    };
+    let Some(frame) = (unsafe { frame_out.as_mut() }) else {
+        return state.fail("null output frame", ERR_ARGUMENT);
+    };
+    if state.needs_clear {
+        // Not one packet arrived. The contract still holds: a whole frame
+        // of the deterministic fill, not a stall and not the last frame
+        // showing through.
+        state.buffer.clear();
+        state.buffer.resize(state.frame_bytes, FILL);
+    }
+    if frame.kind == FRAME_HOST_PLANES {
+        // SAFETY: a valid frame per the caller's contract.
+        let covered = unsafe { plane_bytes(frame) };
+        if covered < state.frame_bytes {
+            let text = format!(
+                "output frame planes cover {covered} bytes; this configuration is {} bytes",
+                state.frame_bytes
+            );
+            return state.fail(&text, ERR_ARGUMENT);
+        }
+    }
+    // SAFETY: a valid writable frame; `buffer` is `frame_bytes` long.
+    if !unsafe { write_frame(frame, &state.buffer) } {
+        return state.fail(
+            "could not write the frame this codec was handed",
+            ERR_INTERNAL,
+        );
+    }
+    state.needs_clear = true;
+    state.ok();
+    0
+}
+
+/// # Safety
+///
+/// `instance` must be null or a live instance.
+unsafe extern "C" fn last_error(instance: *mut c_void) -> *const c_char {
+    if instance.is_null() {
+        return GLOBAL_ERROR.with(|slot| {
+            let mut slot = slot.borrow_mut();
+            if slot.is_empty() {
+                slot.extend_from_slice(b"no error\0");
+            }
+            slot.as_ptr().cast()
+        });
+    }
+    // SAFETY: the caller's contract — a live instance.
+    let state = unsafe { &*instance.cast::<Instance>() };
+    state.error.as_ptr().cast()
+}
+
+const CODEC_ID: &[u8] = b"null\0";
+const MEDIA_SUBTYPE: &[u8] = b"lunalux-null\0";
+const DISPLAY_NAME: &[u8] = b"LunaLux null codec (identity)\0";
+const PLUGIN_VERSION: &[u8] = b"1.0.0\0";
+
+/// The struct `describe` hands back, in this library's static data exactly
+/// as the ABI requires.
+static DESCRIPTION: CodecV1 = CodecV1 {
+    abi_version: ABI_VERSION,
+    capabilities: CAP_ENCODE | CAP_DECODE | CAP_SURFACE | CAP_HOST_PLANES,
+    // An identity codec genuinely does not care what the bytes mean, so
+    // declaring everything is honest rather than generous.
+    chroma_mask: CHROMA_444 | CHROMA_420,
+    depth_mask: DEPTH_8 | DEPTH_10 | DEPTH_12,
+    codec_id: CODEC_ID.as_ptr().cast(),
+    media_subtype: MEDIA_SUBTYPE.as_ptr().cast(),
+    display_name: DISPLAY_NAME.as_ptr().cast(),
+    plugin_version: PLUGIN_VERSION.as_ptr().cast(),
+
+    encoder_create: Some(create),
+    encoder_destroy: Some(destroy),
+    encode_begin: Some(encode_begin),
+    encode_take: Some(encode_take),
+
+    decoder_create: Some(create),
+    decoder_destroy: Some(destroy),
+    decode_packet: Some(decode_packet),
+    decode_finish: Some(decode_finish),
+
+    last_error: Some(last_error),
+};
+
+/// The same description with a version this host does not speak, for the
+/// test seam. See [`ABI_VERSION_ENV`].
+static WRONG_VERSION: CodecV1 = CodecV1 {
+    abi_version: 0xDEAD,
+    ..copy_of_description()
+};
+
+/// `Clone` is not const, and `CodecV1` holds raw pointers, so the second
+/// static is built by a const fn rather than by `..DESCRIPTION`.
+const fn copy_of_description() -> CodecV1 {
+    CodecV1 {
+        abi_version: ABI_VERSION,
+        capabilities: CAP_ENCODE | CAP_DECODE | CAP_SURFACE | CAP_HOST_PLANES,
+        chroma_mask: CHROMA_444 | CHROMA_420,
+        depth_mask: DEPTH_8 | DEPTH_10 | DEPTH_12,
+        codec_id: CODEC_ID.as_ptr().cast(),
+        media_subtype: MEDIA_SUBTYPE.as_ptr().cast(),
+        display_name: DISPLAY_NAME.as_ptr().cast(),
+        plugin_version: PLUGIN_VERSION.as_ptr().cast(),
+        encoder_create: Some(create),
+        encoder_destroy: Some(destroy),
+        encode_begin: Some(encode_begin),
+        encode_take: Some(encode_take),
+        decoder_create: Some(create),
+        decoder_destroy: Some(destroy),
+        decode_packet: Some(decode_packet),
+        decode_finish: Some(decode_finish),
+        last_error: Some(last_error),
+    }
+}
+
+/// The one exported symbol, per `lunalux_codec.h`.
+///
+/// # Safety
+///
+/// Takes nothing and returns a pointer to static data that lives as long
+/// as this library is loaded, which is the whole of the ABI's contract for
+/// it.
+#[no_mangle]
+pub unsafe extern "C" fn lunalux_codec_describe_v1() -> *const CodecV1 {
+    if std::env::var_os(ABI_VERSION_ENV).is_some() {
+        return &WRONG_VERSION;
+    }
+    &DESCRIPTION
+}
