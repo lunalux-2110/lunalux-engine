@@ -1576,6 +1576,7 @@ dependencies = [
  "lunalux-net",
  "lunalux-nmos",
  "lunalux-nmos-node",
+ "lunalux-nmos-registry",
  "lunalux-node-service",
  "lunalux-sdp",
  "lunalux-stream",

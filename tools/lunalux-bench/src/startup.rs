@@ -32,6 +32,15 @@ pub struct Nmos {
     /// Held for the life of the process — dropping it withdraws the
     /// service, so the caller must keep it.
     pub advertisement: Option<Arc<Advertisement>>,
+    /// This machine's own registry, when one was asked for (ADR 0021
+    /// situation 2). `None` — the default — means this machine hosts no
+    /// registry, which is the right answer on a plant that has one.
+    pub registry: Option<Arc<lunalux_nmos_registry::Registry>>,
+    /// Where that registry is served, when it is.
+    pub registry_address: Option<SocketAddr>,
+    /// Held for the life of the process, like the node's: dropping it
+    /// withdraws the registry from DNS-SD.
+    pub registry_advertisement: Option<Arc<crate::registry::Advertisement>>,
     /// Sentences for a log or a console, in the order they happened.
     /// Never fatal: a bench with no NMOS is still a measurement tool.
     pub notes: Vec<String>,
@@ -131,7 +140,7 @@ pub fn clear_leftovers() -> Vec<String> {
 /// not come up beats one that announces itself, its API endpoint and its
 /// resource list on every network this machine happens to be attached to.
 /// So there is no fallback here, only a sentence.
-pub fn bring_up_nmos(app: &Arc<App>, config: &Config) -> Nmos {
+pub fn bring_up_nmos(app: &Arc<App>, config: &Config, registry_port: Option<u16>) -> Nmos {
     let mut notes = Vec::new();
 
     let link = match crate::node::nmos_link(config) {
@@ -146,6 +155,9 @@ pub fn bring_up_nmos(app: &Arc<App>, config: &Config) -> Nmos {
                 serving: false,
                 address: None,
                 advertisement: None,
+                registry: None,
+                registry_address: None,
+                registry_advertisement: None,
                 notes,
             };
         }
@@ -224,12 +236,94 @@ pub fn bring_up_nmos(app: &Arc<App>, config: &Config) -> Nmos {
             .emit();
     }
 
+    // ADR 0021 situation 2, and only on request: a registry nobody asked
+    // for is a second registry on a plant that already has one.
+    let (registry, registry_address, registry_advertisement) = registry_port
+        .map(|port| bring_up_registry(config, &link, port, advertisable, &mut notes))
+        .unwrap_or_default();
+
     Nmos {
         serving,
         address: serving.then_some(node_addr),
         advertisement,
+        registry,
+        registry_address,
+        registry_advertisement,
         notes,
     }
+}
+
+/// Starts this machine's registry on the NMOS link, and advertises it
+/// there if the network can reach it.
+///
+/// Same shape as the node above it and for the same reasons: one named
+/// interface, never `0.0.0.0`, and a loopback machine serves but does not
+/// announce. Nothing here is fatal — a bench whose registry could not
+/// start is still a bench, and a plant whose registry did not start needs
+/// to be told in a sentence rather than left to wonder.
+#[allow(clippy::type_complexity)]
+fn bring_up_registry(
+    config: &Config,
+    link: &crate::node::NmosLink,
+    port: u16,
+    advertisable: bool,
+    notes: &mut Vec<String>,
+) -> (
+    Option<Arc<lunalux_nmos_registry::Registry>>,
+    Option<SocketAddr>,
+    Option<Arc<crate::registry::Advertisement>>,
+) {
+    let host = link.address.to_string();
+    let registry = Arc::new(lunalux_nmos_registry::Registry::new(
+        lunalux_nmos_registry::RegistryConfig {
+            // Two Macs on one plant must not both be "LunaLux Registry",
+            // for exactly the reason two nodes must not both be "LunaLux".
+            label: format!("{} registry", config.node_label(&host)),
+            ..lunalux_nmos_registry::RegistryConfig::default()
+        },
+    ));
+    let address = SocketAddr::new(IpAddr::V4(link.address), port);
+    if let Err(message) = crate::registry::serve(Arc::clone(&registry), address) {
+        notes.push(message);
+        return (None, None, None);
+    }
+    notes.push(format!(
+        "this machine is hosting an NMOS registry on {address} — nodes with no registry          configured will find it by DNS-SD"
+    ));
+
+    let advertisement = advertisable
+        .then(|| {
+            crate::registry::Advertisement::start(&registry, port, link.index)
+                .map(Arc::new)
+                .map_err(|error| {
+                    notes.push(format!(
+                        "this machine's registry is not being advertised: {error} — {}",
+                        error.what_to_do()
+                    ));
+                })
+                .ok()
+        })
+        .flatten();
+    if !advertisable {
+        notes.push(
+            "This machine is set up for loopback, so its registry is not announcing itself to \
+             the network. Nodes on other machines cannot find it until the NMOS link names a \
+             real interface."
+                .to_string(),
+        );
+    }
+
+    if lunalux_log::is_on() {
+        lunalux_log::event("nmos_registry")
+            .about(&host)
+            .message(format!("this machine's registry is serving on {address}"))
+            .field("address", address.to_string())
+            .field("advertised", advertisement.is_some())
+            .field("interface", link.name.clone())
+            .emit();
+    }
+
+    (Some(registry), Some(address), advertisement)
 }
 
 #[cfg(test)]
@@ -265,7 +359,7 @@ mod tests {
         config.node.interface = Some("en99-not-here".into());
         let app = App::new(config.clone(), path.clone());
 
-        let nmos = bring_up_nmos(&app, &config);
+        let nmos = bring_up_nmos(&app, &config, None);
         assert!(!nmos.serving, "a node with no link must not serve");
         assert_eq!(
             nmos.address, None,
@@ -313,7 +407,7 @@ mod tests {
         broken.node.interface = Some("en99-not-here".into());
         broken.bench.results = dir.join("results");
         let app = App::new(broken.clone(), path.clone());
-        let nmos = bring_up_nmos(&app, &broken);
+        let nmos = bring_up_nmos(&app, &broken, None);
         assert!(
             !nmos.serving,
             "starts broken, exactly like the owner's machine"

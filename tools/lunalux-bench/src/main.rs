@@ -49,6 +49,13 @@ struct Cli {
     #[arg(long)]
     node_port: Option<u16>,
 
+    /// Host an NMOS registry on this machine, on this port — for a plant
+    /// that has no registry of its own (ADR 0021). Off unless given: a
+    /// second registry on a network that already has one is not a
+    /// kindness. `8235` is the port most deployments expect.
+    #[arg(long, value_name = "PORT")]
+    registry_port: Option<u16>,
+
     /// Where to write results.
     #[arg(long, value_name = "DIR")]
     results: Option<PathBuf>,
@@ -128,11 +135,14 @@ fn main() -> ExitCode {
     for note in lunalux_bench::startup::clear_leftovers() {
         lunalux_log::say!("lunalux-bench: {note}");
     }
-    let nmos = lunalux_bench::startup::bring_up_nmos(&app, &config);
+    let nmos = lunalux_bench::startup::bring_up_nmos(&app, &config, cli.registry_port);
     for note in &nmos.notes {
         lunalux_log::say!("lunalux-bench: {note}");
     }
     let advertisement = nmos.advertisement.clone();
+    // Held for the life of the process: dropping either withdraws the
+    // service from DNS-SD.
+    let registry_advertisement = nmos.registry_advertisement.clone();
 
     println!("LunaLux Bench");
     if loaded.created {
@@ -165,12 +175,17 @@ fn main() -> ExitCode {
         },
         None => println!("  nmos node not serving — see the message above"),
     }
+    if let Some(registry_addr) = nmos.registry_address {
+        println!("  registry  {registry_addr} — this machine is hosting one (see it at http://{registry_addr}/)");
+    }
     println!();
     println!("  open http://{addr}");
     println!();
     println!("{}", app.status().headline);
 
-    match serve(app, addr) {
+    let outcome = serve(app, addr);
+    drop(registry_advertisement);
+    match outcome {
         Ok(()) => ExitCode::SUCCESS,
         Err(message) => {
             eprintln!("lunalux-bench: {message}");
@@ -257,6 +272,7 @@ mod tests {
             iface: None,
             port: None,
             node_port: None,
+            registry_port: None,
             results: None,
             check: false,
             print_settings: false,

@@ -132,7 +132,13 @@ mod macos {
                 // looking", nothing could route here, and nothing on the
                 // network could see this machine. Held for the process's
                 // life — dropping the advertisement withdraws it.
-                let nmos = lunalux_bench::startup::bring_up_nmos(&app, &config);
+                // No registry from the .app: hosting one is a deliberate act and
+                // the only way to ask for it today is `lunalux-bench
+                // --registry-port`, the settings file having no switch for it
+                // yet (see `registry.rs`, and N-05's SESSION-NOTES). When that
+                // setting is ratified this reads it and the two entry points
+                // agree again.
+                let nmos = lunalux_bench::startup::bring_up_nmos(&app, &config, None);
                 for note in &nmos.notes {
                     lunalux_log::say!("lunalux-bench-app: {note}");
                 }

@@ -77,15 +77,22 @@ pub(crate) fn respond(store: &Store, request: &ApiRequest<'_>, rest: &str) -> Ap
     let segments: Vec<&str> = path.split('/').filter(|part| !part.is_empty()).collect();
 
     if method == "OPTIONS" {
-        return preflight();
+        // The pre-flight advertises what the *path* accepts, not what
+        // this implementation has built: a browser-based controller has
+        // to be allowed to POST a subscription in order to be told 501.
+        return preflight(match segments.as_slice() {
+            ["subscriptions"] => "GET, POST, OPTIONS",
+            ["subscriptions", _] => "GET, DELETE, OPTIONS",
+            _ => "GET, OPTIONS",
+        });
     }
-    if method != "GET" {
-        // Every route here is a read. `POST /subscriptions` is the one
-        // exception the specification defines, and it is 501 below rather
-        // than 405, because the path is real and the feature is not.
-        if segments.first() != Some(&"subscriptions") {
-            return ApiResponse::method_not_allowed("GET, OPTIONS");
-        }
+    if method != "GET"
+        && !matches!(
+            segments.as_slice(),
+            ["subscriptions"] | ["subscriptions", _]
+        )
+    {
+        return ApiResponse::method_not_allowed("GET, OPTIONS");
     }
 
     match segments.as_slice() {
@@ -99,10 +106,21 @@ pub(crate) fn respond(store: &Store, request: &ApiRequest<'_>, rest: &str) -> Ap
             "subscriptions/",
         ])),
 
-        ["subscriptions"] | ["subscriptions", _] => ApiResponse::not_implemented(
-            "this registry does not implement Query API WebSocket subscriptions; read the \
+        // There are none, and there never will be while this registry has
+        // no WebSocket half — so listing them is an empty list rather
+        // than a refusal, and asking for one by id is a 404. **Creating**
+        // one is the only thing here that is not implemented, and it says
+        // so with the code IS-04 defines for exactly that.
+        ["subscriptions"] if method == "GET" => {
+            empty_page(request, "subscriptions", &Parameters::read(query))
+        }
+        ["subscriptions"] => ApiResponse::not_implemented(
+            "this registry does not implement Query API WebSocket subscriptions; poll the \
              resource collections instead",
         ),
+        ["subscriptions", id] => {
+            ApiResponse::not_found(format!("no subscription is registered with id {id}"))
+        }
 
         [plural] => match Kind::from_plural(plural) {
             Some(kind) => collection(store, request, kind, query),
@@ -138,47 +156,19 @@ fn collection(store: &Store, request: &ApiRequest<'_>, kind: Kind, query: &str) 
         Err(why) => return ApiResponse::bad_request(why),
     };
 
-    // The floor of `until` is the present, not the newest resource: a
-    // client that pages to the end and comes back later must be handed a
-    // cursor that has not moved backwards under it.
-    let now = Timestamp::now().max(store.most_recent_update());
-    let since = paging.since.unwrap_or(Timestamp::EPOCH);
-    let until = paging.until.unwrap_or(now);
-    if since > until {
-        return ApiResponse::bad_request(format!(
-            "paging.since ({since}) is after paging.until ({until})"
-        ));
-    }
+    let window = match Window::of(&paging, store.most_recent_update()) {
+        Ok(window) => window,
+        Err(why) => return ApiResponse::bad_request(why),
+    };
 
     let matching: Vec<&Entry> = store
         .list(kind)
         .into_iter()
         .filter(|entry| parameters.matches(&entry.data))
-        .filter(|entry| entry.updated > since && entry.updated <= until)
+        .filter(|entry| entry.updated > window.since && entry.updated <= window.until)
         .collect();
 
-    let (page, since, until) = if matching.len() > paging.limit {
-        if paging.since.is_some() {
-            // Reading forwards from a cursor the client pinned: keep the
-            // oldest, and bring the far end of the window down to them.
-            let page = &matching[..paging.limit];
-            let until = page.last().map(|entry| entry.updated).unwrap_or(since);
-            (page, since, until)
-        } else {
-            // Reading backwards from the present: keep the newest, and
-            // raise the near end of the window to just below them.
-            let first = matching.len() - paging.limit;
-            let page = &matching[first..];
-            // `first` is at least one, because there are more matches
-            // than the limit, so there is always a resource below the
-            // page to take the new `since` from.
-            let since = matching[first - 1].updated;
-            (page, since, until)
-        }
-    } else {
-        (&matching[..], since, until)
-    };
-
+    let (page, since, until) = window.page(&matching, &paging);
     let body: Vec<&Value> = page.iter().rev().map(|entry| &entry.data).collect();
     ApiResponse::json(&json!(body))
         .with_header("X-Paging-Limit", paging.limit.to_string())
@@ -186,8 +176,118 @@ fn collection(store: &Store, request: &ApiRequest<'_>, kind: Kind, query: &str) 
         .with_header("X-Paging-Until", until.to_string())
         .with_header(
             "Link",
-            links(request.host, kind, &parameters, paging.limit, since, until),
+            links(
+                request.host,
+                kind.plural(),
+                &parameters,
+                paging.limit,
+                since,
+                until,
+            ),
         )
+}
+
+/// A paged answer over a collection this registry holds nothing in.
+///
+/// `subscriptions/` is the only one: the path is real and paged, and the
+/// honest answer to "list them" is an empty list with the window it was
+/// asked for — not a refusal, which would be a statement about the path
+/// rather than about its contents.
+fn empty_page(request: &ApiRequest<'_>, collection: &str, parameters: &Parameters) -> ApiResponse {
+    let paging = match Paging::read(parameters) {
+        Ok(paging) => paging,
+        Err(why) => return ApiResponse::bad_request(why),
+    };
+    let window = match Window::of(&paging, Timestamp::EPOCH) {
+        Ok(window) => window,
+        Err(why) => return ApiResponse::bad_request(why),
+    };
+    let (_, since, until) = window.page(&[], &paging);
+    ApiResponse::json(&json!([]))
+        .with_header("X-Paging-Limit", paging.limit.to_string())
+        .with_header("X-Paging-Since", since.to_string())
+        .with_header("X-Paging-Until", until.to_string())
+        .with_header(
+            "Link",
+            links(
+                request.host,
+                collection,
+                parameters,
+                paging.limit,
+                since,
+                until,
+            ),
+        )
+}
+
+/// The half-open span of update times a page is cut from: `(since,
+/// until]`.
+#[derive(Debug, Clone, Copy)]
+struct Window {
+    since: Timestamp,
+    until: Timestamp,
+}
+
+impl Window {
+    /// The window a client's cursors describe, with the ends it left open
+    /// filled in.
+    ///
+    /// An unspecified `until` means **now** — and never less than the
+    /// client's own `since`, because a cursor pointing at a moment this
+    /// registry has not reached yet is an ordinary thing for a client that
+    /// has paged to the end to be holding, not a bad request. Only a
+    /// client that pinned *both* ends the wrong way round has asked for
+    /// something impossible.
+    fn of(paging: &Paging, most_recent: Timestamp) -> Result<Window, String> {
+        let since = paging.since.unwrap_or(Timestamp::EPOCH);
+        match (paging.since, paging.until) {
+            (Some(since), Some(until)) if since > until => Err(format!(
+                "paging.since ({since}) is after paging.until ({until})"
+            )),
+            (_, Some(until)) => Ok(Window { since, until }),
+            // The floor of the present is the newest resource: a client
+            // that pages to the end must not be handed a cursor that has
+            // moved backwards under it.
+            (_, None) => Ok(Window {
+                since,
+                until: Timestamp::now().max(most_recent).max(since),
+            }),
+        }
+    }
+
+    /// Cuts one page out of `matching`, and reports the window that page
+    /// actually covers.
+    ///
+    /// Which end is cut depends on which end the client pinned — see this
+    /// module's header. When nothing survives the cut the window has
+    /// collapsed to a point, and both ends report the end the client
+    /// asked for: there is no resource left to name a boundary with.
+    fn page<'a>(
+        &self,
+        matching: &'a [&'a Entry],
+        paging: &Paging,
+    ) -> (&'a [&'a Entry], Timestamp, Timestamp) {
+        if matching.len() <= paging.limit {
+            return (matching, self.since, self.until);
+        }
+        if paging.since.is_some() {
+            // Reading forwards from a cursor the client pinned: keep the
+            // oldest, and bring the far end of the window down to them.
+            let page = &matching[..paging.limit];
+            let until = page.last().map_or(self.since, |entry| entry.updated);
+            (page, self.since, until)
+        } else {
+            // Reading backwards from the present: keep the newest, and
+            // raise the near end of the window to just below them.
+            let first = matching.len() - paging.limit;
+            let page = &matching[first..];
+            let since = match first.checked_sub(1) {
+                Some(below) if !page.is_empty() => matching[below].updated,
+                _ => self.until,
+            };
+            (page, since, self.until)
+        }
+    }
 }
 
 /// The four cursors a client pages by, as one `Link` header.
@@ -199,13 +299,13 @@ fn collection(store: &Store, request: &ApiRequest<'_>, kind: Kind, query: &str) 
 /// at it.
 fn links(
     host: &str,
-    kind: Kind,
+    collection: &str,
     parameters: &Parameters,
     limit: usize,
     since: Timestamp,
     until: Timestamp,
 ) -> String {
-    let base = format!("http://{host}{PREFIX}/{}", kind.plural());
+    let base = format!("http://{host}{PREFIX}/{collection}");
     let carried = parameters.carried_forward();
     let url = |cursor: String| {
         let mut url = format!("{base}?paging.order=update&paging.limit={limit}");
@@ -437,11 +537,11 @@ fn percent_decode(text: &str) -> String {
 }
 
 /// The CORS pre-flight a browser-based controller sends first.
-fn preflight() -> ApiResponse {
+fn preflight(allowed: &'static str) -> ApiResponse {
     ApiResponse::new(200, crate::api::JSON, String::new())
-        .with_header("Access-Control-Allow-Methods", "GET, OPTIONS")
+        .with_header("Access-Control-Allow-Methods", allowed)
         .with_header("Access-Control-Allow-Headers", "Content-Type")
-        .with_header("Allow", "GET, OPTIONS")
+        .with_header("Allow", allowed)
 }
 
 #[cfg(test)]
@@ -518,7 +618,7 @@ mod tests {
         let parameters = Parameters::read("label=foo%26bar&paging.limit=5");
         let header = links(
             "10.0.0.5:8235",
-            Kind::Node,
+            "nodes",
             &parameters,
             5,
             Timestamp::parse("100:0").unwrap(),

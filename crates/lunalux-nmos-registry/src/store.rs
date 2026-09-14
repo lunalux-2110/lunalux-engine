@@ -228,10 +228,14 @@ impl Store {
                 .unwrap_or_default(),
         };
 
+        // Registering a node is a statement that it is here, so it
+        // refreshes health exactly as a heartbeat does. A node that
+        // re-registers rather than heartbeating — which a node coming
+        // back after a restart does — must not be collected out from
+        // under itself twelve seconds later.
         if kind == Kind::Node {
             self.health
-                .entry(id.to_string())
-                .or_insert_with(|| Timestamp::now().seconds());
+                .insert(id.to_string(), Timestamp::now().seconds());
         }
 
         self.resources.insert(
@@ -493,6 +497,22 @@ mod tests {
         assert!(!store.remove(Kind::Node, SENDER));
         assert!(store.remove(Kind::Node, NODE));
         assert!(!store.remove(Kind::Node, NODE), "already gone");
+    }
+
+    /// IS-04 counts a registration as a sign of life. Without this, a
+    /// node that re-registers instead of heartbeating is collected
+    /// mid-conversation.
+    #[test]
+    fn re_registering_a_node_refreshes_its_health_the_way_a_heartbeat_does() {
+        let mut store = a_registered_node_with_a_device_and_a_sender();
+        // Pretend the node registered long enough ago to be lapsing.
+        store.health.insert(NODE.to_string(), 0);
+        store.register(Kind::Node, NODE, node(NODE)).unwrap();
+        assert!(
+            store.collect_garbage(12).is_empty(),
+            "a node that just registered is not a node that has gone quiet"
+        );
+        assert_eq!(store.list(Kind::Sender).len(), 1);
     }
 
     #[test]

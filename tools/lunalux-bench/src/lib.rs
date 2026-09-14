@@ -57,6 +57,9 @@ pub mod node;
 pub mod pattern_sender;
 pub mod procs;
 pub mod receiving;
+// N-05 / ADR 0021: a registry this machine can host for a plant that
+// has none. Off unless `--registry-port` names a port.
+pub mod registry;
 pub mod results;
 pub mod run;
 // L-01: the Settings toggle that turns this launch's run log on, and
