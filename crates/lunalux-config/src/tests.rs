@@ -152,6 +152,89 @@ fn the_registry_is_absent_until_something_names_one() {
     );
 }
 
+/// ADR 0023's first sentence, as a test: **off by default**. A bench that
+/// started a registry by itself would put a second one on every plant that
+/// already has one.
+#[test]
+fn this_machine_hosts_no_registry_until_it_is_told_to() {
+    let config = Config::default();
+    assert!(!config.registry.serve);
+    assert_eq!(config.registry.serve_on(None), None);
+    assert_eq!(config.registry.serve_port, 8235);
+}
+
+#[test]
+fn hosting_a_registry_is_two_keys_and_they_round_trip() {
+    let (config, warnings) = Config::from_toml(
+        "[registry]\n\
+         serve = true\n\
+         serve_port = 9000\n",
+    )
+    .expect("both keys parse");
+    assert!(warnings.is_empty(), "{warnings:?}");
+    assert!(config.registry.serve);
+    assert_eq!(config.registry.serve_on(None), Some(9000));
+
+    let (again, warnings) = Config::from_toml(&config.to_toml()).expect("it reads back");
+    assert!(warnings.is_empty(), "{warnings:?}");
+    assert_eq!(again.registry, config.registry);
+}
+
+/// Hosting a registry and using one are separate facts (ADR 0023), so a
+/// machine may serve its own and still be told to register with another.
+/// Reading `serve` as "and therefore use it" would decide that for an
+/// operator.
+#[test]
+fn hosting_a_registry_does_not_decide_which_one_to_use() {
+    let (config, warnings) = Config::from_toml(
+        "[registry]\n\
+         address = \"master.example\"\n\
+         port = 80\n\
+         serve = true\n\
+         serve_port = 8235\n",
+    )
+    .expect("all four keys parse");
+    assert!(warnings.is_empty(), "{warnings:?}");
+    assert_eq!(config.registry.serve_on(None), Some(8235));
+    assert_eq!(
+        config.registry_endpoint(None, None).as_deref(),
+        Some("master.example:80"),
+        "the node still registers where it was told to"
+    );
+}
+
+/// The flag is the command line's stateless override and wins, because a
+/// flag is something somebody typed just now and the file is what the
+/// machine was left set to.
+#[test]
+fn the_registry_port_flag_beats_the_file() {
+    let mut config = Config::default();
+    assert_eq!(
+        config.registry.serve_on(Some(9999)),
+        Some(9999),
+        "a flag hosts one on a machine whose settings say not to"
+    );
+    config.registry.serve = true;
+    config.registry.serve_port = 8235;
+    assert_eq!(config.registry.serve_on(Some(9999)), Some(9999));
+    assert_eq!(config.registry.serve_on(None), Some(8235));
+}
+
+#[test]
+fn a_serve_port_that_is_not_a_port_is_a_named_problem() {
+    let error =
+        Config::from_toml("[registry]\nserve_port = 70000\n").expect_err("70000 is not a port");
+    let said = error.to_string();
+    assert!(said.contains("registry.serve_port"), "{said}");
+    assert!(said.contains("70000"), "{said}");
+
+    let error =
+        Config::from_toml("[registry]\nserve = \"yes\"\n").expect_err("a switch is true or false");
+    let said = error.to_string();
+    assert!(said.contains("registry.serve"), "{said}");
+    assert!(said.contains("true or false"), "{said}");
+}
+
 #[test]
 fn this_machines_node_is_a_setting_rather_than_a_constant() {
     let (config, warnings) = Config::from_toml(

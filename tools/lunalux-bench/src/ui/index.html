@@ -782,6 +782,27 @@
               <input id="set-registry-port" type="number" min="1" max="65535">
             </div>
           </div>
+          <p class="hint">
+            Where to find the registry this machine registers with.<br>
+            Leave it empty on a bench, where devices are talked to directly.
+          </p>
+          <div class="trio" style="grid-template-columns:2fr 1fr;">
+            <div class="field">
+              <label><input id="set-registry-serve" type="checkbox">
+                Host the LunaLux registry on this machine</label>
+            </div>
+            <div class="field">
+              <label for="set-registry-serve-port">Hosting port</label>
+              <input id="set-registry-serve-port" type="number" min="1" max="65535">
+            </div>
+          </div>
+          <p class="hint">
+            Turn this on only for a facility that has no registry of its own.<br>
+            If there is already one, leave it off: a second registry is how two
+            halves of a plant stop seeing each other.<br>
+            Hosting one and using one are separate — this machine can host a
+            registry and still register with another.
+          </p>
         </fieldset>
       </div>
 
@@ -1447,6 +1468,12 @@ function renderRegistry(registry) {
   if (!registry) { line.textContent = ''; return; }
   let said = registry.line;
   if (registry.fault) said += ' ' + registry.fault;
+  // A machine hosting the registry and a machine that merely found one
+  // look identical in every other field, and only one of them is yours to
+  // fix when it goes quiet (ADR 0023).
+  if (registry.hosted) {
+    said += ' This machine is hosting a registry, at ' + registry.hosted.endpoint + '.';
+  }
   // Only worth saying when there is a choice to be made between them.
   const others = (registry.known || []).filter(
     r => !registry.active || r.endpoint !== registry.active.endpoint);
@@ -2618,6 +2645,8 @@ function renderSettings(data) {
   $('set-device-port').value = data.settings.device.port;
   $('set-registry-address').value = data.settings.registry.address;
   $('set-registry-port').value = data.settings.registry.port;
+  $('set-registry-serve').checked = data.settings.registry.serve;
+  $('set-registry-serve-port').value = data.settings.registry.serve_port;
   $('set-send-group').value = data.settings.send.first_group;
   $('set-send-count').value = data.settings.send.group_count;
   $('set-send-port').value = data.settings.send.port;
@@ -2878,6 +2907,8 @@ function settingsFromForm() {
     registry: {
       address: $('set-registry-address').value,
       port: $('set-registry-port').value,
+      serve: $('set-registry-serve').checked,
+      serve_port: $('set-registry-serve-port').value,
     },
     send: {
       first_group: $('set-send-group').value,

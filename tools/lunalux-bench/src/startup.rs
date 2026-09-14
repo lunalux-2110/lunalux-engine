@@ -185,7 +185,13 @@ fn join_a_registry(
 }
 
 /// Serves this machine's node on the NMOS link, advertises it there if the
-/// network can reach it, and looks for other nodes on the same link.
+/// network can reach it, looks for other nodes on the same link, and hosts
+/// this machine's registry if it is set to.
+///
+/// `registry_port` is the command line's stateless override
+/// (`--registry-port`). With none given, `[registry] serve` decides and
+/// `serve_port` says where — which is what makes the double-clicked `.app`
+/// able to host one at all (ADR 0023).
 ///
 /// Nothing here is fatal to the *bench* — a port already taken, or a link
 /// that cannot be advertised on, costs the NMOS features and leaves the
@@ -298,11 +304,20 @@ pub fn bring_up_nmos(app: &Arc<App>, config: &Config, registry_port: Option<u16>
             .emit();
     }
 
-    // ADR 0021 situation 2, and only on request: a registry nobody asked
-    // for is a second registry on a plant that already has one.
-    let (registry, registry_address, registry_advertisement) = registry_port
+    // ADR 0021 situation 2, and only when something asked: a registry
+    // nobody asked for is a second registry on a plant that already has
+    // one. Who may ask is ADR 0023 — the saved setting, or the flag that
+    // overrides it — and `serve_on` is the one place that decides between
+    // them, so the two entry points cannot answer it differently.
+    let (registry, registry_address, registry_advertisement) = config
+        .registry
+        .serve_on(registry_port)
         .map(|port| bring_up_registry(config, &link, port, advertisable, &mut notes))
         .unwrap_or_default();
+    // Told to the `App` rather than only printed, because the page has to
+    // say it too: a machine hosting the registry and a machine that merely
+    // found one look identical in every other field.
+    app.set_hosted_registry(registry_address);
 
     Nmos {
         serving,
@@ -449,6 +464,152 @@ mod tests {
         std::fs::remove_file(&path).ok();
     }
 
+    /// A machine that hosts a registry answers on it — with **no command
+    /// line anywhere**, which is the whole of N-06 and the gap ADR 0023
+    /// was raised to close.
+    ///
+    /// The `.app` entry point has no flag to pass and never will; what it
+    /// has is this function and the settings file. So this drives the
+    /// function the way the `.app` does — `registry_port: None` — and asks
+    /// the registry's own APIs, rather than asserting that a field was set.
+    #[test]
+    fn a_saved_setting_hosts_a_registry_with_no_flag_anywhere() {
+        let Some(real) = lunalux_net::list_interfaces()
+            .unwrap_or_default()
+            .into_iter()
+            .find(|i| i.is_usable_for_multicast() && i.primary_ipv4().is_some())
+        else {
+            eprintln!("skipped: this machine has no usable interface to resolve");
+            return;
+        };
+
+        let path = scratch("serve-from-settings");
+        let mut config = Config::default();
+        config.node.interface = Some(real.name.clone());
+        config.bench.results = path.parent().unwrap().join("results");
+        config.registry.serve = true;
+        config.registry.serve_port = free_port();
+        // The node's own port has to be free too, and the default may be
+        // taken by a Bench somebody is running.
+        config.node.port = free_port();
+
+        let app = App::new(config.clone(), path.clone());
+        // `None` is what `app_macos.rs` passes, because a double click has
+        // no command line to carry a flag on.
+        let nmos = bring_up_nmos(&app, &config, None);
+
+        let address = nmos
+            .registry_address
+            .unwrap_or_else(|| panic!("no registry came up: {}", nmos.notes.join(" ")));
+        assert_eq!(address.port(), config.registry.serve_port);
+        assert_eq!(
+            app.hosted_registry(),
+            Some(address),
+            "and the page is told, so an operator does not have to infer it"
+        );
+
+        // The three surfaces N-05 built, asked as a controller and a
+        // browser ask them.
+        let registry = nmos.registry.expect("a hosted registry");
+        let host = address.to_string();
+        for (path, what) in [
+            ("/x-nmos/registration/v1.3", "the registration API"),
+            ("/x-nmos/query/v1.3/nodes", "the query API"),
+            ("/", "the browser view"),
+        ] {
+            let answer = registry.respond(&lunalux_nmos_registry::ApiRequest {
+                method: "GET",
+                url: path,
+                body: None,
+                host: &host,
+            });
+            assert!(
+                (200..300).contains(&answer.status),
+                "{what} answered {} — {}",
+                answer.status,
+                answer.body
+            );
+        }
+
+        std::fs::remove_file(&path).ok();
+    }
+
+    /// The off-by-default of ADR 0023, which is the decision rather than a
+    /// convenience: a bench that started a registry by itself would put a
+    /// second one on every plant that already has one.
+    #[test]
+    fn no_setting_and_no_flag_hosts_nothing() {
+        let Some(real) = lunalux_net::list_interfaces()
+            .unwrap_or_default()
+            .into_iter()
+            .find(|i| i.is_usable_for_multicast() && i.primary_ipv4().is_some())
+        else {
+            eprintln!("skipped: this machine has no usable interface to resolve");
+            return;
+        };
+
+        let path = scratch("serve-off-by-default");
+        let mut config = Config::default();
+        config.node.interface = Some(real.name.clone());
+        config.bench.results = path.parent().unwrap().join("results");
+        config.node.port = free_port();
+        assert!(!config.registry.serve, "the default is off");
+
+        let app = App::new(config.clone(), path.clone());
+        let nmos = bring_up_nmos(&app, &config, None);
+        assert!(nmos.registry.is_none(), "nothing asked for a registry");
+        assert!(nmos.registry_address.is_none());
+        assert_eq!(app.hosted_registry(), None);
+
+        std::fs::remove_file(&path).ok();
+    }
+
+    /// Flag beats file, by name. A flag is something somebody typed just
+    /// now; the file is what the machine was left set to.
+    #[test]
+    fn the_flag_beats_the_saved_setting() {
+        let Some(real) = lunalux_net::list_interfaces()
+            .unwrap_or_default()
+            .into_iter()
+            .find(|i| i.is_usable_for_multicast() && i.primary_ipv4().is_some())
+        else {
+            eprintln!("skipped: this machine has no usable interface to resolve");
+            return;
+        };
+
+        let path = scratch("flag-beats-file");
+        let mut config = Config::default();
+        config.node.interface = Some(real.name.clone());
+        config.bench.results = path.parent().unwrap().join("results");
+        config.node.port = free_port();
+        config.registry.serve = true;
+        config.registry.serve_port = free_port();
+        let flag = free_port();
+
+        let app = App::new(config.clone(), path.clone());
+        let nmos = bring_up_nmos(&app, &config, Some(flag));
+        let address = nmos
+            .registry_address
+            .unwrap_or_else(|| panic!("no registry came up: {}", nmos.notes.join(" ")));
+        assert_eq!(
+            address.port(),
+            flag,
+            "the flag decides where, not the saved port"
+        );
+
+        std::fs::remove_file(&path).ok();
+    }
+
+    /// A free TCP port, taken and given back. The registry and the node
+    /// both bind for real in these tests, so a hardcoded number would make
+    /// them fail on a machine that happens to be running Bench.
+    fn free_port() -> u16 {
+        let probe = std::net::TcpListener::bind("127.0.0.1:0").expect("a free port");
+        let port = probe.local_addr().expect("it has an address").port();
+        drop(probe);
+        port
+    }
+
     /// R-33's reproduction, end to end: the owner's exact sequence, driven
     /// through the same function both entry points call. A launch with a
     /// link that cannot resolve, fixed by a Settings save while the
@@ -541,6 +702,17 @@ mod tests {
                  absent from it"
             );
         }
+        // And both must reach the registry switch through it rather than
+        // around it. The `.app` passes `None` because a double click has no
+        // command line — that is the *flag*, not the setting, and the
+        // setting is read inside `bring_up_nmos` (ADR 0023). A second
+        // reading of the config here would be a second place for the two
+        // entry points to disagree, which is what N-06 existed to end.
+        assert!(
+            !include_str!("bin/app_macos.rs").contains("registry_port"),
+            "the .app has grown its own idea of registry hosting; there is one \
+             decision and `RegistrySettings::serve_on` is where it lives"
+        );
     }
 
     /// The same guard for L-01's switch, and for the same reason: an

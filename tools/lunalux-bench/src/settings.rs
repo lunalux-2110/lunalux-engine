@@ -179,6 +179,12 @@ fn settings_json(config: &Config) -> Value {
         "registry": {
             "address": config.registry.address.clone().unwrap_or_default(),
             "port": config.registry.port,
+            // Hosting one is a different question from finding one
+            // (ADR 0023), and the panel asks both in the same place
+            // because an operator thinking about registries is thinking
+            // about both at once.
+            "serve": config.registry.serve,
+            "serve_port": config.registry.serve_port,
         },
         // What this machine looks like to everything else on the network
         // (M6-03). The label is shown as the page's placeholder when it is
@@ -272,6 +278,12 @@ pub fn parse(body: &Value, current: &Config) -> Result<Config, String> {
         }
         if let Some(port) = port_field(registry, "registry port")? {
             config.registry.port = port;
+        }
+        if let Some(serve) = bool_field(registry, "serve")? {
+            config.registry.serve = serve;
+        }
+        if let Some(port) = named_port_field(registry, "serve_port", "registry hosting port")? {
+            config.registry.serve_port = port;
         }
     }
     if let Some(node) = body.get("node") {
@@ -384,7 +396,12 @@ fn number_field(body: &Value, key: &str, what: &str) -> Result<Option<i64>, Stri
 }
 
 fn port_field(body: &Value, what: &str) -> Result<Option<u16>, String> {
-    let Some(value) = number_field(body, "port", what)? else {
+    named_port_field(body, "port", what)
+}
+
+/// The same, for a section with more than one port in it.
+fn named_port_field(body: &Value, key: &str, what: &str) -> Result<Option<u16>, String> {
+    let Some(value) = number_field(body, key, what)? else {
         return Ok(None);
     };
     u16::try_from(value)
@@ -392,6 +409,17 @@ fn port_field(body: &Value, what: &str) -> Result<Option<u16>, String> {
         .filter(|port| *port != 0)
         .map(Some)
         .ok_or_else(|| format!("The {what} has to be between 1 and 65535, not {value}."))
+}
+
+/// A switch. The page's `<input type=checkbox>` sends a JSON boolean;
+/// anything else is a page and a server that disagree about a field, which
+/// is worth saying rather than reading as "off".
+fn bool_field(body: &Value, key: &str) -> Result<Option<bool>, String> {
+    match body.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Bool(value)) => Ok(Some(*value)),
+        Some(_) => Err(format!("The {key} field should be a switch.")),
+    }
 }
 
 /// Whether the device answers on its control port, as a sentence or
@@ -450,7 +478,12 @@ mod tests {
         let sent = json!({
             "interface": "en9",
             "device": { "address": "box.local", "port": 80 },
-            "registry": { "address": "10.9.9.1", "port": 8235 },
+            "registry": {
+                "address": "10.9.9.1",
+                "port": 8235,
+                "serve": true,
+                "serve_port": 9235,
+            },
             "send": { "first_group": "239.20.20.1", "group_count": 4, "port": 6000, "ttl": 8 },
             "receive": { "first_group": "239.30.30.1", "group_count": 2, "port": 5006 },
             "streams": { "directory": "/tmp/streams" },
@@ -464,6 +497,8 @@ mod tests {
             changed.registry.endpoint().as_deref(),
             Some("10.9.9.1:8235")
         );
+        assert!(changed.registry.serve);
+        assert_eq!(changed.registry.serve_port, 9235);
         assert_eq!(
             changed.send.groups.first_group,
             Ipv4Addr::new(239, 20, 20, 1)
@@ -748,5 +783,67 @@ mod tests {
     #[test]
     fn no_device_named_means_nothing_to_say() {
         assert_eq!(reachability(None), None);
+    }
+
+    /// ADR 0023's switch, through the panel and back — including the part
+    /// an operator most needs to work, which is turning it *off* again.
+    #[test]
+    fn the_registry_switch_goes_both_ways() {
+        let mut current = a_config();
+        current.registry.serve = true;
+        current.registry.serve_port = 9235;
+
+        let settings = settings_json(&current);
+        assert_eq!(settings["registry"]["serve"], json!(true));
+        assert_eq!(settings["registry"]["serve_port"], json!(9235));
+
+        let off = parse(&json!({ "registry": { "serve": false } }), &current).unwrap();
+        assert!(!off.registry.serve);
+        assert_eq!(
+            off.registry.serve_port, 9235,
+            "switching hosting off must not forget which port it was on"
+        );
+    }
+
+    /// An invalid hosting port is a named problem rather than a silent
+    /// default, which is the whole reason the panel validates at all (R-01).
+    #[test]
+    fn a_hosting_port_that_is_not_a_port_is_refused_by_name() {
+        let current = a_config();
+        let problem = parse(
+            &json!({ "registry": { "serve": true, "serve_port": 70000 } }),
+            &current,
+        )
+        .expect_err("70000 is not a port");
+        assert!(problem.contains("registry hosting port"), "{problem}");
+        assert!(problem.contains("70000"), "{problem}");
+
+        let problem = parse(&json!({ "registry": { "serve": "yes" } }), &current)
+            .expect_err("a switch is not text");
+        assert!(problem.contains("serve"), "{problem}");
+    }
+
+    /// The two halves of the section are independent (ADR 0023): a machine
+    /// may host a registry and still be told to register with another.
+    #[test]
+    fn hosting_and_finding_are_set_separately() {
+        let current = a_config();
+        let changed = parse(
+            &json!({
+                "registry": {
+                    "address": "master.example",
+                    "port": 80,
+                    "serve": true,
+                    "serve_port": 8235,
+                },
+            }),
+            &current,
+        )
+        .unwrap();
+        assert_eq!(
+            changed.registry.endpoint().as_deref(),
+            Some("master.example:80")
+        );
+        assert_eq!(changed.registry.serve_on(None), Some(8235));
     }
 }

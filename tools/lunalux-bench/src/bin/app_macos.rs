@@ -132,12 +132,12 @@ mod macos {
                 // looking", nothing could route here, and nothing on the
                 // network could see this machine. Held for the process's
                 // life — dropping the advertisement withdraws it.
-                // No registry from the .app: hosting one is a deliberate act and
-                // the only way to ask for it today is `lunalux-bench
-                // --registry-port`, the settings file having no switch for it
-                // yet (see `registry.rs`, and N-05's SESSION-NOTES). When that
-                // setting is ratified this reads it and the two entry points
-                // agree again.
+                // No flag here, and none possible: there is no command line
+                // behind a double click. Hosting a registry is still a
+                // deliberate act — it is `[registry] serve` in the settings
+                // file, which `bring_up_nmos` reads (ADR 0023). That is the
+                // whole of what makes this entry point able to host one, and
+                // it is why the two entry points now agree.
                 let nmos = lunalux_bench::startup::bring_up_nmos(&app, &config, None);
                 for note in &nmos.notes {
                     lunalux_log::say!("lunalux-bench-app: {note}");
