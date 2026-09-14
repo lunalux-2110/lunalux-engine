@@ -217,6 +217,24 @@ fn settings_json(config: &Config) -> Value {
                 .map(|name| crate::slots::label_for(&config.node_label(&node_address(config)), name))
                 .collect::<Vec<_>>(),
         },
+        // The sources this machine offers (ADR 0024), sent exactly as the
+        // destinations above are — the one comma-separated line the file
+        // holds, plus the qualified labels the rest of the network will
+        // see. The same reason: a reshape's effect is on other people's
+        // screens, so the panel shows what those screens will say.
+        "sender": {
+            "rows": config.sender.to_setting(),
+            "labels": config
+                .sender_rows()
+                .iter()
+                .map(|name| {
+                    crate::pattern_sender::label_for(
+                        &config.node_label(&node_address(config)),
+                        name,
+                    )
+                })
+                .collect::<Vec<_>>(),
+        },
         "send": range_json(&config.send.groups, Some(config.send.ttl)),
         "receive": range_json(&config.receive.groups, None),
         "streams": {
@@ -307,6 +325,12 @@ pub fn parse(body: &Value, current: &Config) -> Result<Config, String> {
             // accepts and the file refuses (or the reverse) would be a
             // machine that cannot reopen its own settings.
             config.viewer.slots = lunalux_config::parse_slot_list(&slots)?;
+        }
+    }
+    if let Some(sender) = body.get("sender") {
+        if let Some(rows) = string_field(sender, "rows")? {
+            // One parser for the file and the panel, for the reason above.
+            config.sender.rows = lunalux_config::parse_row_list(&rows)?;
         }
     }
     if let Some(send) = body.get("send") {

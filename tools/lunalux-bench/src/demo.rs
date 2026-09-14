@@ -513,10 +513,12 @@ impl DemoHandle {
 /// What a demo needs from the rest of the tool.
 pub struct DemoContext {
     /// Which of this machine's pattern sender rows this session *is*
-    /// (G-02). It decides the node resource this session speaks for —
-    /// [`crate::pattern_sender::key_for`] and `label_for` — so a row's
-    /// stream is advertised as that row's source and no other.
-    pub row: usize,
+    /// (G-02, named at ADR 0024). It carries the row's key and label
+    /// rather than only its position, so a row's stream is advertised as
+    /// that row's source and no other — and so a session already running
+    /// keeps speaking for the row it started as even if the operator
+    /// reshapes the list underneath it.
+    pub row: crate::pattern_sender::Row,
     pub device: NmosClient<TcpTransport>,
     pub interface: String,
     pub interface_address: Option<Ipv4Addr>,
@@ -670,7 +672,7 @@ fn run(context: &DemoContext, request: &DemoRequest, handle: &Arc<DemoHandle>) {
     // before it: a stream sent to another machine is not expected to come
     // back to this one, and that is exactly the case where being findable
     // matters most.
-    let key = crate::pattern_sender::key_for(context.row);
+    let key = context.row.key.clone();
     let _registration = match context.node.register_sender(&SenderRegistration {
         key: key.clone(),
         // The label a controller reads stays put across every pattern this
@@ -679,7 +681,7 @@ fn run(context: &DemoContext, request: &DemoRequest, handle: &Arc<DemoHandle>) {
         // break every saved route pointing at it. What it is sending goes
         // in the description, where a change is information rather than a
         // new identity.
-        label: crate::pattern_sender::label_for(context.row),
+        label: context.row.label.clone(),
         description: format!(
             "LunaLux test pattern on {destination} — {}",
             request

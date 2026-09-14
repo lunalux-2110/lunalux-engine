@@ -764,11 +764,18 @@ mod tests {
                 "the sender card has no {control} control"
             );
         }
-        // The one rebuild there is, guarded by the count rather than run
-        // every tick.
+        // The one rebuild there is, guarded by the row list rather than run
+        // every tick — and guarded by the *names*, not by how many there
+        // are: ADR 0024 lets an operator rename a row without changing the
+        // count, and a card still showing the old name would be offering
+        // something this machine no longer advertises.
         assert!(
-            PAGE.contains("if (DEMO_CARDS.length !== senders.length) {"),
+            PAGE.contains("if (shape !== DEMO_SHAPE) {"),
             "the sender cards are rebuilt without checking whether anything changed"
+        );
+        assert!(
+            PAGE.contains("const shape = senders.map((s) => s.label).join("),
+            "the rebuild is guarded by a count, which a rename would slip past"
         );
         let start = PAGE
             .find("function renderDemoSender(")

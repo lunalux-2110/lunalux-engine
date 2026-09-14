@@ -79,6 +79,14 @@ impl Settings {
     }
 }
 
+/// One row's generator, or the absence of one: the lock a Start, a Stop
+/// and a poll of that row all queue on.
+///
+/// Shared rather than owned by the map, so the outer lock is held only
+/// long enough to clone this out — a row taking its three seconds to die
+/// must not hold up the page asking another row how it is doing.
+type DemoRow = Arc<Mutex<Option<Arc<DemoHandle>>>>;
+
 pub struct App {
     settings: Mutex<Settings>,
     /// The file the Settings panel writes to. Fixed for the life of the
@@ -113,19 +121,28 @@ pub struct App {
     finished_watches: Mutex<HashMap<String, WatchState>>,
     /// This machine's Test Pattern Sender rows — one continuous
     /// `lunalux-pattern` session each, optionally patched onto a box's
-    /// receiver (M4-11, N of them at G-02). Exactly
-    /// [`crate::pattern_sender::COUNT`] entries, fixed at startup, because
-    /// a row *is* a standing NMOS sender this machine advertises whether
-    /// or not anything is in it.
+    /// receiver (M4-11, N of them at G-02, named at ADR 0024).
     ///
-    /// `None` in a slot means that row has never been started; a finished
-    /// session stays there for the same "keep showing what happened"
-    /// reason `watch` does.
+    /// **Keyed by row name, not by position.** A row *is* its name now:
+    /// the name is what its NMOS identity hangs off, so it is also what a
+    /// running generator has to be filed under. Keyed by position, an
+    /// operator who reordered the list in Settings would find a running
+    /// stream answering to a different row's Stop button.
+    ///
+    /// Rows arrive lazily — an entry appears the first time something asks
+    /// about that row — because the list is an operator setting that can
+    /// change under a running Bench, and a fixed-size vector built at
+    /// startup could not follow it. An absent entry and a `None` entry
+    /// mean the same thing: that row has never been started. A finished
+    /// session stays for the same "keep showing what happened" reason
+    /// `watch` does, including for a row that has since been renamed away
+    /// — it is the only record of what that stream did.
     ///
     /// A lock per row rather than one over the lot: stopping one row waits
     /// for its generator to actually die, and that must not hold up the
-    /// page asking another row how it is doing.
-    demos: Vec<Mutex<Option<Arc<DemoHandle>>>>,
+    /// page asking another row how it is doing. The outer lock is held
+    /// only long enough to clone the inner one out.
+    demos: Mutex<HashMap<String, DemoRow>>,
     /// Spawns `viewer-dev` or `lunalux-pattern`, for a standalone Watch, a
     /// run whose test opens one, and a Demo sender. Shared so every path
     /// shares one "has the binary been built yet" check per binary.
@@ -410,9 +427,7 @@ impl App {
             receiving: Receiving::new(),
             watch: Mutex::new(None),
             finished_watches: Mutex::new(HashMap::new()),
-            demos: (0..crate::pattern_sender::COUNT)
-                .map(|_| Mutex::new(None))
-                .collect(),
+            demos: Mutex::new(HashMap::new()),
             launcher,
             demo_arrival_budget,
             loopback_arrival_budget,
@@ -867,10 +882,28 @@ impl App {
             self.note_receiver(&name, None);
         }
         crate::node::declare_slots(&self.node(), config, &self.machine_label);
+
+        // The same reshape on the sending side (ADR 0024). A row the
+        // operator has just deleted takes its NMOS sender with it, and its
+        // generator has to go too: a `lunalux-pattern` still running for a
+        // row with no card and no advertised sender is packets on the wire
+        // that nothing on this machine admits to sending.
+        let kept: Vec<String> = config.sender_rows();
+        let gone: Vec<String> = self
+            .node()
+            .sender_states()
+            .iter()
+            .filter_map(|state| crate::pattern_sender::name_of_key(&state.key))
+            .filter(|name| !kept.iter().any(|k| k == name))
+            .map(str::to_string)
+            .collect();
+        for name in gone {
+            self.stop_demo_named(&name);
+        }
         // The group this machine sends on may have moved, and the sender's
         // declared transport file has to move with it or a controller
         // routes from an address nothing will ever arrive at.
-        crate::pattern_sender::declare(&self.node(), config);
+        crate::pattern_sender::declare(&self.node(), config, &self.machine_label);
     }
 
     /// Carries out one change to one of this machine's own receivers: opens
@@ -999,24 +1032,26 @@ impl App {
         // Which row this is about. `None` is a sender on this node that
         // is not one of ours to start — nothing to do, and certainly
         // nothing to start on its behalf.
-        let Some(row) = crate::pattern_sender::index_of_key(&change.key) else {
+        let rows = self.sender_rows();
+        let Some(row) = crate::pattern_sender::row_of_key(&rows, &change.key) else {
             return;
         };
         if !change.transmitting {
-            self.stop_demo(row);
+            self.stop_demo_named(&row.name);
             return;
         }
         // Already sending — an operator started it from the page a moment
         // ago, and a controller has now said the same thing. One row, one
         // stream; there is nothing to do but agree.
-        if self.demo_sending(row) {
+        if self.demo_sending_named(&row.name) {
             return;
         }
-        if let Err(problem) = self.start_demo(row, crate::pattern_sender::request(row)) {
+        if let Err(problem) = self.start_demo(row.index, crate::pattern_sender::request(row.index))
+        {
             self.node().sender_transmitting(&change.key, false);
             eprintln!(
                 "lunalux-bench: a controller asked for {}: {problem}",
-                crate::pattern_sender::label_for(row)
+                row.label
             );
         }
     }
@@ -1053,10 +1088,9 @@ impl App {
         // has not been spawned yet. What a poll is for is the opposite
         // case: a generator that died leaves the node claiming to send
         // something that is not on the wire.
-        for row in 0..crate::pattern_sender::COUNT {
-            if !self.demo_sending(row) {
-                self.node()
-                    .sender_transmitting(&crate::pattern_sender::key_for(row), false);
+        for row in self.sender_rows() {
+            if !self.demo_sending_named(&row.name) {
+                self.node().sender_transmitting(&row.key, false);
             }
         }
         let watching: Vec<String> = self
@@ -1640,16 +1674,13 @@ impl App {
     /// fanless M2 is past what P-06 certified for one. The page says so;
     /// it does not decide for the operator.
     pub fn start_demo(&self, row: usize, request: DemoRequest) -> Result<(), String> {
-        let slot = self
-            .demos
-            .get(row)
+        let row = self
+            .sender_row(row)
             .ok_or_else(|| format!("This machine has no sender {}.", row + 1))?;
+        let slot = self.demo_slot(&row.name);
         let mut current = slot.lock().unwrap();
         if current.as_ref().is_some_and(|demo| !demo.is_finished()) {
-            return Err(format!(
-                "{} is already sending — stop it first.",
-                crate::pattern_sender::label_for(row)
-            ));
+            return Err(format!("{} is already sending — stop it first.", row.name));
         }
         // Whatever was in this slot is finished, but "finished" is a phase
         // its thread wrote, not proof its process is gone: a generator that
@@ -1701,9 +1732,21 @@ impl App {
     /// The handle is cloned out from under the lock before any of that, so
     /// a row taking its three seconds to die never holds up the page.
     pub fn stop_demo(&self, row: usize) {
+        let Some(row) = self.sender_row(row) else {
+            return;
+        };
+        self.stop_demo_named(&row.name);
+    }
+
+    /// [`App::stop_demo`] for a row named rather than numbered — what a
+    /// reshape uses to stop a generator whose row the operator has just
+    /// deleted, and which therefore has no position left to name it by.
+    fn stop_demo_named(&self, name: &str) {
         let handle = self
             .demos
-            .get(row)
+            .lock()
+            .unwrap()
+            .get(name)
             .and_then(|slot| slot.lock().unwrap().as_ref().map(Arc::clone));
         if let Some(demo) = handle {
             demo.stop_and_wait();
@@ -1712,7 +1755,12 @@ impl App {
 
     /// Whether row `row` is sending right now.
     pub fn demo_sending(&self, row: usize) -> bool {
-        self.demos.get(row).is_some_and(|slot| {
+        self.sender_row(row)
+            .is_some_and(|row| self.demo_sending_named(&row.name))
+    }
+
+    fn demo_sending_named(&self, name: &str) -> bool {
+        self.demos.lock().unwrap().get(name).is_some_and(|slot| {
             slot.lock()
                 .unwrap()
                 .as_ref()
@@ -1722,28 +1770,68 @@ impl App {
 
     /// Whether any row is sending — what "the test pattern is sending"
     /// means now that there is more than one of them.
+    ///
+    /// Asked of every session on file rather than of the configured rows,
+    /// because a generator belonging to a row the operator deleted a
+    /// moment ago is still a `lunalux-pattern` putting packets on the
+    /// wire, and anything that refuses to run while this machine is
+    /// sending has to count it.
     pub fn any_demo_sending(&self) -> bool {
-        (0..self.demos.len()).any(|row| self.demo_sending(row))
+        let slots: Vec<_> = self.demos.lock().unwrap().values().cloned().collect();
+        slots.iter().any(|slot| {
+            slot.lock()
+                .unwrap()
+                .as_ref()
+                .is_some_and(|demo| !demo.is_finished())
+        })
     }
 
     /// The current or most recent session in row `row`.
     pub fn demo_state(&self, row: usize) -> Option<DemoState> {
-        self.demos
-            .get(row)?
-            .lock()
-            .unwrap()
-            .as_ref()
-            .map(|handle| handle.snapshot())
+        self.demo_state_named(&self.sender_row(row)?.name)
     }
 
-    /// Every row, in order, so the page can draw one card each. `None` is
-    /// a row that has never been started — which the page shows as an
-    /// empty sender rather than hiding, because it is a source a
-    /// controller can already see.
+    fn demo_state_named(&self, name: &str) -> Option<DemoState> {
+        let slot = self.demos.lock().unwrap().get(name).cloned()?;
+        let handle = slot.lock().unwrap().as_ref().map(Arc::clone);
+        handle.map(|handle| handle.snapshot())
+    }
+
+    /// Every row this machine currently offers, in order, so the page can
+    /// draw one card each. `None` is a row that has never been started —
+    /// which the page shows as an empty sender rather than hiding, because
+    /// it is a source a controller can already see.
     pub fn demo_states(&self) -> Vec<Option<DemoState>> {
-        (0..self.demos.len())
-            .map(|row| self.demo_state(row))
+        self.sender_rows()
+            .iter()
+            .map(|row| self.demo_state_named(&row.name))
             .collect()
+    }
+
+    /// The rows this machine offers right now, named and labelled (ADR
+    /// 0024). Read from the settings every time rather than cached: the
+    /// list is an operator setting, and the page has to follow a Save
+    /// without a restart.
+    pub fn sender_rows(&self) -> Vec<crate::pattern_sender::Row> {
+        crate::pattern_sender::declared(&self.config(), &self.machine_label)
+    }
+
+    /// The row in position `index`, or `None` when this machine does not
+    /// offer that many — which is what a request naming a row that has
+    /// been deleted since the page last polled looks like.
+    pub fn sender_row(&self, index: usize) -> Option<crate::pattern_sender::Row> {
+        self.sender_rows().into_iter().nth(index)
+    }
+
+    /// The one lock behind row `name`'s generator, made on first use.
+    fn demo_slot(&self, name: &str) -> DemoRow {
+        Arc::clone(
+            self.demos
+                .lock()
+                .unwrap()
+                .entry(name.to_string())
+                .or_default(),
+        )
     }
 
     /// Applies new settings, writes them to the settings file, and says

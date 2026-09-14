@@ -58,6 +58,15 @@ fn scratch(name: &str) -> PathBuf {
     dir
 }
 
+/// The Test Pattern Sender rows an unconfigured machine advertises, with
+/// the labels a controller reads — the default `[sender] rows` qualified
+/// by this machine's node label (ADR 0024). Composed the way `node::build`
+/// composes it, so the test asks the same question the node answered.
+fn standing_rows() -> Vec<lunalux_bench::pattern_sender::Row> {
+    let config = Config::default();
+    lunalux_bench::pattern_sender::declared(&config, &node::machine_label(&config))
+}
+
 /// Bench's own node, hosted the way `main` hosts it, with one sender
 /// registered beside the standing Pattern sender every LunaLux machine
 /// offers (M6-07) — the state the machine is in while something started by
@@ -129,19 +138,16 @@ fn the_client_finds_our_node_answering_and_lists_the_sender_it_advertises() {
     );
 
     let senders = client.senders().expect("senders must list");
-    assert_eq!(
-        senders.len(),
-        1 + lunalux_bench::pattern_sender::COUNT,
-        "{senders:?}"
-    );
+    let rows = standing_rows();
+    assert_eq!(senders.len(), 1 + rows.len(), "{senders:?}");
     // The ones this machine always offers, declared before they are
     // sending so a controller can route from one in one gesture (M6-07,
-    // and one per row at G-02).
-    for row in 0..lunalux_bench::pattern_sender::COUNT {
-        let label = lunalux_bench::pattern_sender::label_for(row);
+    // one per row at G-02, named and machine-qualified at ADR 0024).
+    for row in &rows {
         assert!(
-            senders.iter().any(|sender| sender.label == label),
-            "{label} is not offered: {senders:?}"
+            senders.iter().any(|sender| sender.label == row.label),
+            "{} is not offered: {senders:?}",
+            row.label
         );
     }
     let sender = hosted.started_by_hand(&client);
@@ -165,10 +171,7 @@ fn the_client_finds_our_node_answering_and_lists_the_sender_it_advertises() {
 fn a_sender_that_stops_stops_being_listed() {
     let hosted = Hosted::start("stops");
     let client = hosted.client();
-    assert_eq!(
-        client.senders().unwrap().len(),
-        1 + lunalux_bench::pattern_sender::COUNT
-    );
+    assert_eq!(client.senders().unwrap().len(), 1 + standing_rows().len());
 
     assert!(hosted.node.remove_sender("demo"));
 
@@ -183,9 +186,8 @@ fn a_sender_that_stops_stops_being_listed() {
         .map(|sender| sender.label)
         .collect();
     left.sort();
-    let expected: Vec<String> = (0..lunalux_bench::pattern_sender::COUNT)
-        .map(lunalux_bench::pattern_sender::label_for)
-        .collect();
+    let mut expected: Vec<String> = standing_rows().into_iter().map(|row| row.label).collect();
+    expected.sort();
     assert_eq!(left, expected);
     assert!(client.is_reachable());
 }

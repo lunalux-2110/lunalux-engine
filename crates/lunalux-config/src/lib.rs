@@ -150,7 +150,27 @@ pub const DEFAULT_VIEWER_SLOTS: [&str; 2] = ["Viewer 1", "Viewer 2"];
 /// 4x4 multiviewer, which is the largest layout anyone has asked for.
 pub const MAX_VIEWER_SLOTS: usize = 16;
 
-/// The character that separates slot names in the settings file.
+/// The Test Pattern Sender rows a machine offers when nobody has said
+/// otherwise (ADR 0024).
+///
+/// Exactly what G-02 compiled in, so an existing machine that has never
+/// opened Settings keeps the two senders it already had under the two
+/// names it already used. The default is a zero-change upgrade on
+/// purpose: the count only moves when an operator moves it.
+pub const DEFAULT_SENDER_ROWS: [&str; 2] = ["Pattern 1", "Pattern 2"];
+
+/// How many sender rows one machine may declare.
+///
+/// The same typo guard [`MAX_VIEWER_SLOTS`] is, for the same reason and
+/// against the same flat controller list — and the same number, because a
+/// machine's two lists are read side by side and a different ceiling on
+/// each would be a rule nobody could remember. What actually limits rows
+/// is this machine's encoder and its NIC, which is a measurement
+/// (`goals/app-family.md`), not a constant.
+pub const MAX_SENDER_ROWS: usize = 16;
+
+/// The character that separates names in either of the two name lists
+/// this file holds — `[viewer] slots` and `[sender] rows`.
 ///
 /// The configuration format is scalars only (`toml`'s module docs say why
 /// there is no array type), and R-03's precedent — "when the schema wants
@@ -158,7 +178,7 @@ pub const MAX_VIEWER_SLOTS: usize = 16;
 /// the config" — does not apply: these are short names, not documents.
 /// One comma-separated scalar is the smallest honest shape, and it is one
 /// an operator can read and edit in place.
-const SLOT_SEPARATOR: char = ',';
+const NAME_SEPARATOR: char = ',';
 
 /// A run of consecutive multicast groups on one port — the addresses this
 /// machine may send on, or expects to receive on.
@@ -410,10 +430,94 @@ impl Default for ViewerSettings {
 
 impl ViewerSettings {
     /// The slots as the settings file spells them: one comma-separated
-    /// scalar (see [`SLOT_SEPARATOR`]).
+    /// scalar (see [`NAME_SEPARATOR`]).
     pub fn to_setting(&self) -> String {
         self.slots.join(", ")
     }
+}
+
+/// The sources this machine offers: how many Test Pattern Sender rows
+/// there are, and what each one is called (ADR 0024).
+///
+/// [`ViewerSettings`] in the other direction, deliberately to the letter —
+/// machine tier (ADR 0017), one comma-separated scalar, the count is how
+/// many names are written, and the node advertises exactly one IS-04
+/// sender per row named here. Rename a row and it becomes a different
+/// source; keep the name and its UUID survives restarts, so a
+/// controller's saved routes stay valid.
+///
+/// Empty is a real answer — a receive-only machine that offers no test
+/// patterns at all.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SenderSettings {
+    /// The rows, in the order they were written, which is the order the
+    /// page lists them in and the order they take their default groups
+    /// in: row *n* defaults to group *n* of `send.groups`.
+    pub rows: Vec<String>,
+}
+
+impl Default for SenderSettings {
+    fn default() -> Self {
+        Self {
+            rows: DEFAULT_SENDER_ROWS.iter().map(|s| s.to_string()).collect(),
+        }
+    }
+}
+
+impl SenderSettings {
+    /// The rows as the settings file spells them: one comma-separated
+    /// scalar (see [`NAME_SEPARATOR`]).
+    pub fn to_setting(&self) -> String {
+        self.rows.join(", ")
+    }
+}
+
+/// One of the two name lists this file holds, and everything that differs
+/// between them.
+///
+/// The parser below is shared rather than copied because the two lists are
+/// the same shape by decision, not by coincidence: ADR 0024 chose
+/// `[sender] rows` to be *exactly* `[viewer] slots` so that an operator who
+/// has learned one has learned the other. Two parsers would be two chances
+/// for that to stop being true.
+///
+/// What is not shared is the sentences. A refusal an operator reads has to
+/// name the thing they were typing — "Slot 2 has no name" when they were
+/// naming slots, "Row 2 has no name" when they were naming rows — and has
+/// to say why *that* kind of name matters, which is a different sentence
+/// for a destination than for a source. So the mechanism generalises and
+/// the prose does not.
+struct NameList {
+    /// The noun, mid-sentence and lowercase: `slot`.
+    noun: &'static str,
+    /// The noun capitalised, for the start of a sentence: `Slot`.
+    capitalised: &'static str,
+    /// How many of them one machine may declare.
+    max: usize,
+    /// Why two of them may not share a name, finishing "Every {noun} needs
+    /// its own name — ".
+    duplicate_reason: &'static str,
+    /// How to say there are too many, finishing "{n} {noun}s is more than
+    /// one machine ".
+    too_many_verb: &'static str,
+}
+
+impl NameList {
+    const VIEWER_SLOTS: Self = Self {
+        noun: "slot",
+        capitalised: "Slot",
+        max: MAX_VIEWER_SLOTS,
+        duplicate_reason: "it is what a controller on another machine routes to.",
+        too_many_verb: "advertises",
+    };
+
+    const SENDER_ROWS: Self = Self {
+        noun: "row",
+        capitalised: "Row",
+        max: MAX_SENDER_ROWS,
+        duplicate_reason: "it is what a controller on another machine routes from.",
+        too_many_verb: "offers",
+    };
 }
 
 /// Reads a slot list as it is written in the settings file or typed into
@@ -440,41 +544,62 @@ impl ViewerSettings {
 /// offers no destinations, which is a legitimate thing for a send-only
 /// machine to say.
 pub fn parse_slot_list(text: &str) -> Result<Vec<String>, String> {
+    parse_name_list(text, &NameList::VIEWER_SLOTS)
+}
+
+/// [`parse_slot_list`] for `[sender] rows` (ADR 0024) — the same list in
+/// the other direction, refused for the same four reasons and capped at
+/// [`MAX_SENDER_ROWS`].
+///
+/// An empty string is again not an error: a machine that offers no test
+/// pattern rows is a receive-only machine, which is a legitimate thing to
+/// be.
+pub fn parse_row_list(text: &str) -> Result<Vec<String>, String> {
+    parse_name_list(text, &NameList::SENDER_ROWS)
+}
+
+fn parse_name_list(text: &str, kind: &NameList) -> Result<Vec<String>, String> {
     if text.trim().is_empty() {
         return Ok(Vec::new());
     }
-    let mut slots: Vec<String> = Vec::new();
-    for (index, raw) in text.split(SLOT_SEPARATOR).enumerate() {
+    let mut names: Vec<String> = Vec::new();
+    for (index, raw) in text.split(NAME_SEPARATOR).enumerate() {
         let name = raw.trim();
         if name.is_empty() {
             return Err(format!(
-                "Slot {} has no name. Separate slot names with commas, and give every one of \
+                "{} {} has no name. Separate {} names with commas, and give every one of \
                  them a name.",
-                index + 1
+                kind.capitalised,
+                index + 1,
+                kind.noun,
             ));
         }
         if name.contains(['=', '#', '\n', '\r']) {
             return Err(format!(
-                "\"{name}\" cannot be a slot name: `=`, `#` and line breaks are not allowed, \
-                 because a slot's name is what LunaLux writes down to remember its identity \
-                 across restarts."
+                "\"{name}\" cannot be a {} name: `=`, `#` and line breaks are not allowed, \
+                 because a {}'s name is what LunaLux writes down to remember its identity \
+                 across restarts.",
+                kind.noun, kind.noun,
             ));
         }
-        if slots.iter().any(|existing| existing == name) {
+        if names.iter().any(|existing| existing == name) {
             return Err(format!(
-                "There is more than one slot called \"{name}\". Every slot needs its own name — \
-                 it is what a controller on another machine routes to."
+                "There is more than one {} called \"{name}\". Every {} needs its own name — {}",
+                kind.noun, kind.noun, kind.duplicate_reason,
             ));
         }
-        slots.push(name.to_string());
+        names.push(name.to_string());
     }
-    if slots.len() > MAX_VIEWER_SLOTS {
+    if names.len() > kind.max {
         return Err(format!(
-            "{} slots is more than one machine advertises: the most is {MAX_VIEWER_SLOTS}.",
-            slots.len()
+            "{} {}s is more than one machine {}: the most is {}.",
+            names.len(),
+            kind.noun,
+            kind.too_many_verb,
+            kind.max,
         ));
     }
-    Ok(slots)
+    Ok(names)
 }
 
 /// The groups and ports this machine sends on.
@@ -550,6 +675,7 @@ pub struct Config {
     pub registry: RegistrySettings,
     pub node: NodeSettings,
     pub viewer: ViewerSettings,
+    pub sender: SenderSettings,
     pub send: SendSettings,
     pub receive: ReceiveSettings,
     pub bench: BenchSettings,
@@ -691,6 +817,19 @@ impl Config {
     /// so what comes back here is always usable as a resource key.
     pub fn viewer_slots(&self) -> Vec<String> {
         self.viewer.slots.clone()
+    }
+
+    /// The Test Pattern Sender rows this machine offers, in the order they
+    /// are listed (ADR 0024).
+    ///
+    /// [`Config::viewer_slots`] in the other direction, and the one place
+    /// anything asks "how many sources does this machine have, and what
+    /// are they called" — so that the node, the page and the Settings
+    /// panel cannot answer it differently. Names are trimmed and
+    /// de-duplicated on the way in ([`parse_row_list`]), so what comes
+    /// back here is always usable as a resource key.
+    pub fn sender_rows(&self) -> Vec<String> {
+        self.sender.rows.clone()
     }
 
     /// The port LunaLux Bench serves its page on.
@@ -1089,6 +1228,25 @@ impl Config {
         .string("slots", &self.viewer.to_setting())
         .blank();
 
+        w.comment(
+            "The test patterns this machine offers — one sender each (ADR 0024).\n\
+             \n\
+             Every name here becomes a source a controller anywhere on the\n\
+             network can find and switch on, whether or not anybody has opened\n\
+             Bench's page. Name them for what they are (\"Bars\", \"Slate 2\"):\n\
+             another machine sees this list flat, next to every other\n\
+             machine's, with this machine's name in front.\n\
+             \n\
+             Comma-separated, and in order: the first row sends on the first\n\
+             group of [send] below, the second on the second, and so on.\n\
+             Rename a row and controllers see a new source; leave a name alone\n\
+             and it keeps its identity across restarts. Empty means this\n\
+             machine offers no test patterns at all.",
+        )
+        .table("sender")
+        .string("rows", &self.sender.to_setting())
+        .blank();
+
         w.comment("Multicast groups this machine sends on.")
             .table("send")
             .comment("The range runs from first_group upwards for group_count\naddresses, all on the same port.")
@@ -1183,6 +1341,11 @@ impl Config {
                 .map_err(|message| ConfigError::setting("viewer.slots", message))?;
         }
 
+        if let Some(rows) = string(&doc, "sender", "rows")? {
+            config.sender.rows = parse_row_list(&rows)
+                .map_err(|message| ConfigError::setting("sender.rows", message))?;
+        }
+
         read_range(&doc, "send", &mut config.send.groups)?;
         if let Some(ttl) = integer(&doc, "send", "ttl")? {
             config.send.ttl = u32::try_from(ttl).map_err(|_| {
@@ -1245,6 +1408,7 @@ const KNOWN_KEYS: &[&str] = &[
     "node.label",
     "node.interface",
     "viewer.slots",
+    "sender.rows",
     "send.first_group",
     "send.group_count",
     "send.port",
@@ -1527,6 +1691,14 @@ impl Config {
                 "viewer.slots",
                 "This machine offers no viewer slots, so nothing on the network can route video \
                  to it. Name at least one slot to make this machine a destination.",
+            ));
+        }
+
+        if self.sender.rows.is_empty() {
+            problems.push(Problem::advisory(
+                "sender.rows",
+                "This machine offers no test pattern senders, so nothing on the network can \
+                 route video from it. Name at least one row to make this machine a source.",
             ));
         }
 

@@ -195,6 +195,16 @@ pub fn host(config: &Config) -> String {
         .unwrap_or_else(|_| "localhost".to_string())
 }
 
+/// What this machine goes by on the network: `node.label` if the operator
+/// set one, and the generated `LunaLux (<address>)` otherwise (M6-02).
+///
+/// The one place that composes it, so that the node's own name and the
+/// machine half of every sender and slot label (ADR 0024, `slots.rs`)
+/// cannot be computed two different ways.
+pub fn machine_label(config: &Config) -> String {
+    config.node_label(&host(config))
+}
+
 /// Builds this machine's node from its settings.
 ///
 /// `config_path` is only used to place the identity state file *beside* the
@@ -228,7 +238,19 @@ pub fn build(config: &Config, config_path: &Path, port: u16) -> Arc<Node> {
         .collect();
 
     let host_for_label = host.clone();
-    let identity = Identity::open(config_path.with_file_name(STATE_FILE_NAME));
+    let mut identity = Identity::open(config_path.with_file_name(STATE_FILE_NAME));
+    // Before the node reads a single id: G-02's positional sender keys
+    // become ADR 0024's named ones, once, so that a machine upgrading into
+    // named rows keeps the UUIDs every controller's saved routes point at
+    // (`pattern_sender::legacy_migrations`). A no-op on every machine that
+    // never ran that release, and on every start after the first.
+    let migrated = crate::pattern_sender::migrate_identity(&mut identity);
+    if migrated > 0 {
+        lunalux_log::say!(
+            "lunalux-bench: this machine's test pattern senders are now named rows; {migrated} \
+             saved identities were carried over, so controllers keep the routes they have."
+        );
+    }
     let node = Arc::new(Node::new(
         NodeConfig {
             // Two Macs on one bench must not both be called "LunaLux",
@@ -255,7 +277,7 @@ pub fn build(config: &Config, config_path: &Path, port: u16) -> Arc<Node> {
     declare_slots(&node, config, &machine_label);
     // …and the one source it offers, declared before it is sending
     // anything so a controller can route from it in one gesture (M6-07).
-    crate::pattern_sender::declare(&node, config);
+    crate::pattern_sender::declare(&node, config, &machine_label);
     node
 }
 

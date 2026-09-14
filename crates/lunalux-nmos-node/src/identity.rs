@@ -131,6 +131,68 @@ impl Identity {
         ids
     }
 
+    /// Moves ids from keys a previous release wrote to the keys this one
+    /// uses, so a resource that was renamed *in the code* is still the
+    /// same resource to every controller watching.
+    ///
+    /// This is the one sanctioned way around the rule in this module's
+    /// docs — "a host that renames its keys between releases renames its
+    /// resources". A host that has changed its key scheme knows the
+    /// mapping; nothing else does, and without a way to say it the only
+    /// alternative is for every saved route on the network to break on
+    /// upgrade. So the host says it once, here, and the file comes out
+    /// the other side spelled the new way.
+    ///
+    /// Three rules, and each of them is the conservative half of a choice:
+    ///
+    /// - **A `from` that is not on file does nothing.** A machine that
+    ///   never had the old key, or has already migrated, must come out
+    ///   unchanged — this is called on every start.
+    /// - **A `to` that is *already* on file wins**, and `from` is left
+    ///   alone. The new key having an id means this release has already
+    ///   run and minted one; overwriting it would hand a resource its
+    ///   *predecessor's* identity after controllers have already seen the
+    ///   new one.
+    /// - **A migrated `from` is removed**, not kept. The docs above keep
+    ///   unregistered keys on purpose — a resource that comes back should
+    ///   come back as itself — but a migrated key is not coming back
+    ///   under that spelling ever again, and leaving it would be an orphan
+    ///   holding a UUID that is now in use under another name.
+    ///
+    /// Written **once** for the whole batch, like [`Identity::ids_for`]:
+    /// a key scheme changes in families (a sender brings its source and
+    /// its flow), and a file caught halfway through describes a sender
+    /// whose flow has a different name.
+    ///
+    /// Returns how many keys actually moved, which is what a host needs to
+    /// decide whether the migration is worth mentioning to the operator.
+    pub fn migrate_keys(&mut self, moves: &[(String, String)]) -> usize {
+        let mut moved = 0;
+        for (from, to) in moves {
+            if from == to || self.ids.contains_key(to.as_str()) {
+                continue;
+            }
+            if let Some(id) = self.ids.remove(from.as_str()) {
+                self.ids.insert(to.clone(), id);
+                moved += 1;
+            }
+        }
+        if moved > 0 {
+            self.save();
+        }
+        moved
+    }
+
+    /// The id on file for `key`, without minting one if there is none.
+    ///
+    /// [`Identity::id_for`] answers "what is this resource's id", which is
+    /// a question that always has an answer. This answers "does this file
+    /// already know about this key", which is what a migration and a test
+    /// both need, and which minting would destroy the meaning of.
+    pub fn peek(&self, key: &str) -> Option<Uuid> {
+        self.ids.get(key).copied()
+    }
+
     /// How many identities are on file — including keys nothing is
     /// currently registered under.
     pub fn len(&self) -> usize {
@@ -349,6 +411,87 @@ mod tests {
         // is still has to run.
         assert_ne!(identity.id_for("node"), identity.id_for("device"));
         std::fs::remove_file(&blocker).ok();
+    }
+
+    /// A key scheme that changed in the code must not change who the
+    /// resources are on the network: the ids move to the new spellings and
+    /// the old spellings do not survive to hold a duplicate.
+    #[test]
+    fn a_renamed_key_keeps_its_id_and_leaves_no_orphan_behind() {
+        let path = scratch("migrated").join(STATE_FILE_NAME);
+        let _ = std::fs::remove_file(&path);
+        let (sender, flow) = {
+            let mut identity = Identity::open(&path);
+            (identity.id_for("sender:old"), identity.id_for("flow:old"))
+        };
+
+        let mut identity = Identity::open(&path);
+        let moved = identity.migrate_keys(&[
+            ("sender:old".to_string(), "sender:new".to_string()),
+            ("flow:old".to_string(), "flow:new".to_string()),
+        ]);
+        assert_eq!(moved, 2);
+
+        // On file, under the new names, and gone from the old ones — both
+        // halves, read back from disk rather than from this instance.
+        let reopened = Identity::open(&path);
+        assert_eq!(reopened.peek("sender:new"), Some(sender));
+        assert_eq!(reopened.peek("flow:new"), Some(flow));
+        assert_eq!(reopened.peek("sender:old"), None);
+        assert_eq!(reopened.peek("flow:old"), None);
+        assert_eq!(reopened.len(), 2, "a migration must not double the file");
+        std::fs::remove_file(&path).ok();
+    }
+
+    /// Called on every start, so the second start — and every one after —
+    /// has to be a no-op that rewrites nothing and, above all, does not
+    /// hand the new key its predecessor's id after controllers have seen
+    /// the one it minted.
+    #[test]
+    fn migrating_twice_changes_nothing_and_never_overwrites_a_live_id() {
+        let mut identity = Identity::in_memory();
+        let old = identity.id_for("sender:old");
+        assert_eq!(
+            identity.migrate_keys(&[("sender:old".into(), "sender:new".into())]),
+            1
+        );
+        let new = identity.peek("sender:new").expect("it moved");
+        assert_eq!(new, old);
+        // Nothing left to move.
+        assert_eq!(
+            identity.migrate_keys(&[("sender:old".into(), "sender:new".into())]),
+            0
+        );
+
+        // And the case that matters: the old key comes *back* — a file
+        // restored from a backup, say — while the new one is already in
+        // use. The id controllers have seen must win.
+        let resurrected = identity.id_for("sender:old");
+        assert_ne!(resurrected, new);
+        assert_eq!(
+            identity.migrate_keys(&[("sender:old".into(), "sender:new".into())]),
+            0,
+            "a live id must not be overwritten by its predecessor"
+        );
+        assert_eq!(identity.peek("sender:new"), Some(new));
+    }
+
+    /// A migration nothing matches is the ordinary case on every machine
+    /// that never ran the old release, and it must cost nothing.
+    #[test]
+    fn a_migration_with_nothing_to_move_leaves_the_file_alone() {
+        let path = scratch("nothing-to-move").join(STATE_FILE_NAME);
+        let _ = std::fs::remove_file(&path);
+        let node = Identity::open(&path).id_for("node");
+
+        let mut identity = Identity::open(&path);
+        assert_eq!(
+            identity.migrate_keys(&[("sender:old".into(), "sender:new".into())]),
+            0
+        );
+        assert_eq!(identity.peek("sender:new"), None);
+        assert_eq!(Identity::open(&path).peek("node"), Some(node));
+        std::fs::remove_file(&path).ok();
     }
 
     #[test]
