@@ -1,0 +1,145 @@
+diff --git a/metal/pyrowave_encoder.mm b/metal/pyrowave_encoder.mm
+index 37f8164..3cf55df 100644
+--- a/metal/pyrowave_encoder.mm
++++ b/metal/pyrowave_encoder.mm
+@@ -532,6 +532,21 @@ bool make_interleaved_chroma_views(pyrowave_device device, InputTextures &input,
+ 	return true;
+ }
+ 
++// 10-bit support: the wavelet stages sample normalized floats and never see the
++// source's element size, so widening the input is entirely a question of which
++// pixel format the input textures carry.
++bool format_is_16bit(pyrowave_cpu_buffer_format format)
++{
++	return format == PYROWAVE_CPU_BUFFER_FORMAT_YUV420P16 ||
++	       format == PYROWAVE_CPU_BUFFER_FORMAT_YUV444P16;
++}
++
++bool format_is_444(pyrowave_cpu_buffer_format format)
++{
++	return format == PYROWAVE_CPU_BUFFER_FORMAT_YUV444P ||
++	       format == PYROWAVE_CPU_BUFFER_FORMAT_YUV444P16;
++}
++
+ bool ensure_cpu_input(pyrowave_encoder encoder, pyrowave_cpu_buffer_format format)
+ {
+ 	if (encoder->cpu_input_format == format && encoder->cpu_input.sampled[0])
+@@ -547,14 +562,18 @@ bool ensure_cpu_input(pyrowave_encoder encoder, pyrowave_cpu_buffer_format forma
+ 	const int chroma_width = chroma_420 ? layout.width / 2 : layout.width;
+ 	const int chroma_height = chroma_420 ? layout.height / 2 : layout.height;
+ 
+-	input.sampled[0] = input.adopt(create_input_texture(device, MTLPixelFormatR8Unorm,
++	const bool wide = format_is_16bit(format);
++	const MTLPixelFormat single = wide ? MTLPixelFormatR16Unorm : MTLPixelFormatR8Unorm;
++	const MTLPixelFormat pair = wide ? MTLPixelFormatRG16Unorm : MTLPixelFormatRG8Unorm;
++
++	input.sampled[0] = input.adopt(create_input_texture(device, single,
+ 	                                                    layout.width, layout.height, false));
+ 	if (!input.sampled[0])
+ 		return false;
+ 
+ 	if (format == PYROWAVE_CPU_BUFFER_FORMAT_NV12)
+ 	{
+-		auto *chroma = input.adopt(create_input_texture(device, MTLPixelFormatRG8Unorm,
++		auto *chroma = input.adopt(create_input_texture(device, pair,
+ 		                                                chroma_width, chroma_height, true));
+ 		if (!chroma || !make_interleaved_chroma_views(device, input, chroma))
+ 			return false;
+@@ -563,7 +582,7 @@ bool ensure_cpu_input(pyrowave_encoder encoder, pyrowave_cpu_buffer_format forma
+ 	{
+ 		for (int i = 1; i < NumComponents; i++)
+ 		{
+-			input.sampled[i] = input.adopt(create_input_texture(device, MTLPixelFormatR8Unorm,
++			input.sampled[i] = input.adopt(create_input_texture(device, single,
+ 			                                                    chroma_width, chroma_height, false));
+ 			if (!input.sampled[i])
+ 				return false;
+@@ -941,7 +960,7 @@ pyrowave_result upload_cpu_input(pyrowave_encoder encoder, const pyrowave_cpu_bu
+ 		return PYROWAVE_ERROR_INVALID_ARGUMENT;
+ 	}
+ 
+-	if (chroma_420 == (input->format == PYROWAVE_CPU_BUFFER_FORMAT_YUV444P))
++	if (chroma_420 == format_is_444(input->format))
+ 	{
+ 		device->log("Input format %d does not match the encoder's chroma subsampling.",
+ 		            int(input->format));
+@@ -952,8 +971,9 @@ pyrowave_result upload_cpu_input(pyrowave_encoder encoder, const pyrowave_cpu_bu
+ 	{
+ 		const int plane_width = plane != 0 && chroma_420 ? layout.width / 2 : layout.width;
+ 		const int plane_height = plane != 0 && chroma_420 ? layout.height / 2 : layout.height;
+-		// NV12 packs Cb and Cr into one 16bpp plane.
+-		const size_t bytes_per_pixel = num_planes == 2 && plane == 1 ? 2 : 1;
++		// NV12 packs Cb and Cr into one plane of two components.
++		const size_t components = num_planes == 2 && plane == 1 ? 2 : 1;
++		const size_t bytes_per_pixel = components * (format_is_16bit(input->format) ? 2 : 1);
+ 
+ 		if (!input->data[plane] ||
+ 		    input->row_stride_in_bytes[plane] < size_t(plane_width) * bytes_per_pixel ||
+@@ -1056,11 +1076,15 @@ pyrowave_result wrap_gpu_input(pyrowave_encoder encoder, const pyrowave_gpu_inpu
+ 		    !plane_matches(surface(0), 1, chroma_width, chroma_height))
+ 			return PYROWAVE_ERROR_INVALID_ARGUMENT;
+ 
++		const bool wide = IOSurfaceGetBytesPerElementOfPlane(surface(0), 0) == 2;
++
+ 		wrapped.sampled[0] = wrapped.adopt(wrap_surface_plane(
+-				device, surface(0), 0, MTLPixelFormatR8Unorm, layout.width, layout.height, false));
++				device, surface(0), 0, wide ? MTLPixelFormatR16Unorm : MTLPixelFormatR8Unorm,
++				layout.width, layout.height, false));
+ 
+ 		auto *chroma = wrapped.adopt(wrap_surface_plane(
+-				device, surface(0), 1, MTLPixelFormatRG8Unorm, chroma_width, chroma_height, true));
++				device, surface(0), 1, wide ? MTLPixelFormatRG16Unorm : MTLPixelFormatRG8Unorm,
++				chroma_width, chroma_height, true));
+ 
+ 		if (!wrapped.sampled[0] || !chroma)
+ 			return PYROWAVE_ERROR_OUT_OF_DEVICE_MEMORY;
+@@ -1078,8 +1102,11 @@ pyrowave_result wrap_gpu_input(pyrowave_encoder encoder, const pyrowave_gpu_inpu
+ 			if (!plane_matches(surface(i), 0, width, height))
+ 				return PYROWAVE_ERROR_INVALID_ARGUMENT;
+ 
++			const bool wide = IOSurfaceGetBytesPerElementOfPlane(surface(i), 0) == 2;
++
+ 			wrapped.sampled[i] = wrapped.adopt(wrap_surface_plane(
+-					device, surface(i), 0, MTLPixelFormatR8Unorm, width, height, false));
++					device, surface(i), 0, wide ? MTLPixelFormatR16Unorm : MTLPixelFormatR8Unorm,
++					width, height, false));
+ 
+ 			if (!wrapped.sampled[i])
+ 				return PYROWAVE_ERROR_OUT_OF_DEVICE_MEMORY;
+@@ -1172,7 +1199,9 @@ pyrowave_result pyrowave_encoder_encode_cpu_synchronous(pyrowave_encoder encoder
+ 
+ 	if (input->format != PYROWAVE_CPU_BUFFER_FORMAT_NV12 &&
+ 	    input->format != PYROWAVE_CPU_BUFFER_FORMAT_YUV420P &&
+-	    input->format != PYROWAVE_CPU_BUFFER_FORMAT_YUV444P)
++	    input->format != PYROWAVE_CPU_BUFFER_FORMAT_YUV444P &&
++	    input->format != PYROWAVE_CPU_BUFFER_FORMAT_YUV420P16 &&
++	    input->format != PYROWAVE_CPU_BUFFER_FORMAT_YUV444P16)
+ 		return PYROWAVE_ERROR_INVALID_ARGUMENT;
+ 
+ 
+diff --git a/metal/pyrowave_metal.h b/metal/pyrowave_metal.h
+index 7e7c10b..8220083 100644
+--- a/metal/pyrowave_metal.h
++++ b/metal/pyrowave_metal.h
+@@ -147,6 +147,11 @@ typedef enum pyrowave_cpu_buffer_format
+ 	PYROWAVE_CPU_BUFFER_FORMAT_NV12 = 0,    // 2 planes. Y in 8bpp, then CbCr interleaved in 16bpp.
+ 	PYROWAVE_CPU_BUFFER_FORMAT_YUV420P = 1, // 3 planes, half resolution chroma.
+ 	PYROWAVE_CPU_BUFFER_FORMAT_YUV444P = 2, // 3 planes, full resolution chroma.
++	// The same two layouts with 16-bit samples per component, little endian,
++	// normalized over the full 16-bit range. A 10-bit source must therefore be
++	// scaled to 16 bits by the caller, not merely right-justified.
++	PYROWAVE_CPU_BUFFER_FORMAT_YUV420P16 = 3,
++	PYROWAVE_CPU_BUFFER_FORMAT_YUV444P16 = 4,
+ 	PYROWAVE_CPU_BUFFER_FORMAT_INT_MAX = 0x7fffffff
+ } pyrowave_cpu_buffer_format;
+ 
+@@ -167,7 +172,8 @@ typedef struct pyrowave_cpu_buffer
+ 
+ // IOSurface input for the encoder. Two layouts are accepted:
+ //   - one biplanar NV12 surface in planes[0], with planes[1] and planes[2] NULL
+-//   - three single plane R8 surfaces, one per YUV component
++//   - three single plane R8 or R16 surfaces, one per YUV component
++//     (the element size of the surface selects which)
+ // The library wraps these in MTLTextures itself, so the caller does not have to
+ // match any particular pixel format or usage. For the NV12 case the chroma plane
+ // is bound twice with different channel swizzles rather than being deinterleaved,

@@ -1,0 +1,18 @@
+# C-01 recon harness. Deliberately its own workspace: spike code is
+# evidence, not product, and must not join the engine's Cargo workspace
+# (the brief's rule, and it keeps `cargo test --workspace` untouched).
+[workspace]
+
+[package]
+name = "c01-frames"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+st2110-core = { path = "../../../crates/st2110-core" }
+lunalux-stream = { path = "../../../crates/lunalux-stream" }
+png = "0.17"
+
+[profile.release]
+opt-level = 3
