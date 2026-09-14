@@ -523,6 +523,26 @@ fn stop_row_body(row: usize) -> String {
     format!(r#"{{"sender":{row}}}"#)
 }
 
+/// A machine configured the way the owner asked for — "configuring
+/// multiple test patterns from a generator" — with as many groups as it
+/// has rows to put on them.
+fn start_app_with_rows(
+    device: &ReceiverDevice,
+    launcher: Arc<FakeLauncher>,
+    rows: &[&str],
+) -> Arc<lunalux_bench::app::App> {
+    let results = temp_dir("results");
+    let mut config = test_config(device.port, &results);
+    config.sender.rows = rows.iter().map(|name| name.to_string()).collect();
+    config.send.groups.group_count = rows.len() as u32;
+    lunalux_bench::app::App::new_with_launcher_and_demo_arrival_budget(
+        config,
+        results.join("config.toml"),
+        launcher,
+        TEST_ARRIVAL_BUDGET,
+    )
+}
+
 #[test]
 fn a_demo_sends_continuously_gets_patched_and_shows_its_own_counters_then_stops_cleanly() {
     let device = ReceiverDevice::start();
@@ -630,6 +650,15 @@ fn two_rows_send_two_patterns_to_two_groups_and_stop_independently() {
         destinations[0], destinations[1],
         "both rows were pointed at the same group: {destinations:?}"
     );
+    // Each row got *its own* picture on *its own* group. Paired and
+    // sorted rather than compared in spawn order: two rows started a
+    // moment apart are two threads racing to reach the launcher, so which
+    // one gets there first is not a claim this test has any business
+    // making — and under load it is not even stable.
+    let groups = app.config().send.groups.clone();
+    // `destinations` takes the same lock, so it is read first rather than
+    // zipped into a live guard.
+    let where_to = launcher.destinations();
     let patterns: Vec<String> = launcher
         .args
         .lock()
@@ -637,7 +666,14 @@ fn two_rows_send_two_patterns_to_two_groups_and_stop_independently() {
         .iter()
         .map(|args| args[0].clone())
         .collect();
-    assert_eq!(patterns, ["bars", "grid"]);
+    let mut started: Vec<(String, String)> = patterns.into_iter().zip(where_to).collect();
+    started.sort();
+    let mut expected = vec![
+        ("bars".to_string(), groups.socket(0).unwrap().to_string()),
+        ("grid".to_string(), groups.socket(1).unwrap().to_string()),
+    ];
+    expected.sort();
+    assert_eq!(started, expected);
 
     // Each row's evidence goes in its own folder, or one sender's SDP
     // would describe the other's stream.
@@ -761,7 +797,7 @@ fn starting_a_second_demo_in_the_same_row_while_it_is_live_is_refused() {
     let nowhere = post(
         &page,
         "/api/demo/start",
-        &start_row_body(lunalux_bench::pattern_sender::COUNT, "bars", 0),
+        &start_row_body(lunalux_config::DEFAULT_SENDER_ROWS.len(), "bars", 0),
     )
     .unwrap();
     assert!(
@@ -997,13 +1033,13 @@ fn a_controller_enabling_our_pattern_sender_starts_and_stops_real_packets() {
 
     // Found the way a controller finds it: every sender is listed under
     // the connection API *before* anything is sending, which is what makes
-    // routing from one of them one gesture rather than two. G-02: there
-    // are [`COUNT`] of them, and a controller sees them all.
+    // routing from one of them one gesture rather than two. G-02: there is
+    // one per named row, and a controller sees them all.
     let listed = node_get(node_port, "/x-nmos/connection/v1.1/single/senders");
     let listed = listed.as_array().expect("a list of senders");
     assert_eq!(
         listed.len(),
-        lunalux_bench::pattern_sender::COUNT,
+        lunalux_config::DEFAULT_SENDER_ROWS.len(),
         "{listed:?}"
     );
     let ids: Vec<String> = listed
@@ -1170,4 +1206,171 @@ fn node_patch(port: u16, path: &str, body: &str) {
         parsed.get("error").is_none(),
         "{path} refused the change: {answered}"
     );
+}
+
+/// G-04's acceptance, and the owner's ask end to end: a machine whose
+/// `[sender] rows` names four patterns offers four of them, under the
+/// names the operator chose, to the page and to the network alike — and
+/// two of them run at once on their own groups with their own counters,
+/// which is G-02's two-senders proof at N > 2.
+///
+/// Everything here is the fake launcher on loopback and finishes in
+/// seconds; the hardware half of this criterion is the owner's to run.
+#[test]
+fn four_named_rows_are_four_sources_the_page_and_a_controller_both_see() {
+    let device = ReceiverDevice::start();
+    let launcher = Arc::new(FakeLauncher::new(true));
+    let rows = ["Bars", "Slate", "Grid", "Sync test"];
+    let app = start_app_with_rows(&device, Arc::clone(&launcher), &rows);
+    let page = serve_for_test(&app);
+    let node_port = serve_node_for_test(&app.node(), || {
+        let receiving = Arc::clone(&app);
+        let sending = Arc::clone(&app);
+        lunalux_bench::node::Actions::receivers(Arc::new(move |change| {
+            receiving.apply_receiver_change(change)
+        }))
+        .with_senders(Arc::new(move |change| sending.apply_sender_change(change)))
+    });
+
+    // --- what this machine's own page shows -------------------------------
+    // One card per row, in the operator's order, named what they named
+    // them. The page gets the count from the list, not from a constant.
+    let demo = get(&page, "/api/demo").unwrap();
+    let senders = demo["senders"].as_array().expect("a list of senders");
+    assert_eq!(senders.len(), 4, "{senders:?}");
+    let names: Vec<&str> = senders
+        .iter()
+        .map(|s| s["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, rows);
+
+    // Each on its own group, which is what keeps four rows from
+    // interleaving their packets into one another's streams.
+    let mut destinations: Vec<&str> = senders
+        .iter()
+        .map(|s| s["destination"].as_str().unwrap())
+        .collect();
+    let offered = destinations.len();
+    destinations.sort_unstable();
+    destinations.dedup();
+    assert_eq!(destinations.len(), offered, "two rows share a group");
+
+    // --- what the rest of the network sees --------------------------------
+    // Four IS-04 senders, labelled with this machine in front (ADR 0024
+    // §3) so that a controller showing every machine's sources in one flat
+    // list can still tell whose `Bars` is whose.
+    let machine = lunalux_bench::node::machine_label(&app.config());
+    let listed = node_get(node_port, "/x-nmos/connection/v1.1/single/senders");
+    let ids: Vec<String> = listed
+        .as_array()
+        .expect("a list of senders")
+        .iter()
+        .map(|id| id.as_str().unwrap().trim_end_matches('/').to_string())
+        .collect();
+    assert_eq!(ids.len(), 4, "{listed:?}");
+
+    let advertised = node_get(node_port, "/x-nmos/node/v1.3/senders");
+    let labels: Vec<&str> = advertised
+        .as_array()
+        .expect("a list of senders")
+        .iter()
+        .map(|sender| sender["label"].as_str().unwrap())
+        .collect();
+    for name in rows {
+        let expected = format!("{machine}.{name}");
+        assert!(
+            labels.contains(&expected.as_str()),
+            "{expected} is not advertised: {labels:?}"
+        );
+    }
+
+    // --- two of them at once, which is the proof G-02 left at two ---------
+    // Deliberately not rows 0 and 1: a machine that only ever worked for
+    // the first two rows would pass that.
+    post(&page, "/api/demo/start", &start_row_body(2, "grid", 2)).unwrap();
+    post(&page, "/api/demo/start", &start_row_body(3, "bars", 3)).unwrap();
+    for row in [2, 3] {
+        expect_phase(
+            &page,
+            wait_until(Duration::from_secs(20), || {
+                (sender_state(&page, row)?["phase"] == "live").then_some(())
+            }),
+            &format!("row {} never went live", row + 1),
+        );
+    }
+    assert_eq!(
+        launcher.spawned.load(Ordering::Relaxed),
+        2,
+        "two rows must be two processes, and the other two must not have started"
+    );
+    let running = launcher.destinations();
+    assert_ne!(
+        running[0], running[1],
+        "both rows were pointed at one group: {running:?}"
+    );
+
+    // Per-row stats, and per-row transport files: one row's evidence must
+    // never describe another row's stream.
+    let demo = get(&page, "/api/demo").unwrap();
+    let sdps: Vec<&str> = [2, 3]
+        .iter()
+        .map(|&row| {
+            demo["senders"][row]["state"]["sdp"]
+                .as_str()
+                .expect("each row publishes its own transport file")
+        })
+        .collect();
+    assert_ne!(sdps[0], sdps[1], "both rows published the same SDP");
+    for row in [2, 3] {
+        assert!(
+            sender_state(&page, row).unwrap()["stats"]["frames_sent"]
+                .as_u64()
+                .is_some(),
+            "row {} reports no frames of its own",
+            row + 1
+        );
+    }
+    // The rows nobody started are still offered, and still empty — a row
+    // is a standing source whether or not anything is in it.
+    for row in [0, 1] {
+        assert!(
+            sender_state(&page, row).unwrap().is_null(),
+            "row {} started itself",
+            row + 1
+        );
+    }
+
+    // --- four independent start/stops -------------------------------------
+    let before = sender_state(&page, 3).unwrap()["stats"]["frames_sent"]
+        .as_u64()
+        .expect("row 4 is reporting frames");
+    post(&page, "/api/demo/stop", &stop_row_body(2)).unwrap();
+    wait_until(Duration::from_secs(8), || {
+        (sender_state(&page, 2)?["phase"] == "stopped").then_some(())
+    })
+    .expect("row 3 never reported stopped");
+    expect_phase(
+        &page,
+        wait_until(Duration::from_secs(8), || {
+            let state = sender_state(&page, 3)?;
+            (state["stats"]["frames_sent"].as_u64()? > before && state["phase"] == "live")
+                .then_some(state)
+        }),
+        "stopping row 3 disturbed row 4",
+    );
+    post(&page, "/api/demo/stop", &stop_row_body(3)).unwrap();
+
+    // And a row this machine does not have is refused by name rather than
+    // silently becoming row 0.
+    let nowhere = post(&page, "/api/demo/start", &start_row_body(4, "bars", 0)).unwrap();
+    assert!(
+        nowhere["error"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("no sender"),
+        "{nowhere}"
+    );
+
+    device.stop();
+    let _ = std::fs::remove_dir_all(app.results().root());
 }

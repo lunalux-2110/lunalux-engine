@@ -22,24 +22,66 @@
 //!
 //! # How many, and what they are called
 //!
-//! [`COUNT`] of them (G-02: *"the ability to send both of those to the
-//! different boxes"*), each on its **own multicast group** — row `n`
-//! defaults to group `n` of `send.groups`, so two rows started with the
-//! page's defaults cannot land on one address and interleave their
-//! packets.
+//! Whatever the operator said, and whatever they called them. `[sender]
+//! rows` is one comma-separated scalar of row names (ADR 0024) — exactly
+//! the shape `[viewer] slots` has for the receiving side, the count being
+//! how many names are written. Each row sends on its **own multicast
+//! group** — row `n` defaults to group `n` of `send.groups` — so two rows
+//! started with the page's defaults cannot land on one address and
+//! interleave their packets.
 //!
-//! The first row keeps the key `pattern`, which is the key this machine's
-//! single sender has always had: keys are what the identity file remembers
-//! UUIDs against (ADR 0018), so a controller that has a saved route from
-//! this machine still has it. Later rows are `pattern-2`, `pattern-3`, …
-//! Labels are `Pattern 1`, `Pattern 2`, … — the first row's label does
-//! change, from `Pattern`, because two sources called the same thing in a
-//! controller's list is the problem this brief exists to not have.
+//! G-02 compiled the number in at two and deliberately wrote nothing
+//! against it; this is the day it reads the list from `Config` instead.
+//! The default list is `Pattern 1, Pattern 2`, which is what G-02 shipped,
+//! so an existing machine upgrades and notices nothing.
 //!
-//! [`COUNT`] is compiled in, the way `Viewer 1`–`Viewer 4` were until
-//! M6-08 made the slots an operator setting. Everything here is written
-//! over `0..COUNT` rather than over the number two, so the day it becomes
-//! a setting is a day this file reads it from `Config` instead.
+//! # Three names for one row, and which is which
+//!
+//! The same three [`crate::slots`] gives a receiver, for the same reasons,
+//! in the other direction:
+//!
+//! | | Example | Who reads it |
+//! |---|---|---|
+//! | **name** | `Bars` | the operator, in Settings and on this machine's own page |
+//! | **key** | `pattern:Bars` | nobody — it is what the node's identity file remembers the row's UUID against |
+//! | **label** | `Rack 3 Mac.Bars` | a controller on another machine, in a flat list of every source on the network |
+//!
+//! **The key is the name**, which is the whole of ADR 0024 §2: a name is
+//! what keeps a UUID across a restart. Keep the name and a controller's
+//! saved route survives; rename the row and it is a *different source*,
+//! exactly as renaming a viewer slot makes a different destination. That
+//! is a property to be stated rather than apologised for — the alternative
+//! is a row whose identity drifts silently when the list is reordered.
+//!
+//! The machine in front of the label is ADR 0024 §3, and it is the receive
+//! side's rule applied here: `Pattern 1` on two LunaLux machines reads
+//! identically in a controller's flat list, and the node label is already
+//! the one place an operator says which machine this is. An unnamed
+//! machine gets `LunaLux (10.0.0.5).Pattern 1`, which is ugly and
+//! unambiguous.
+//!
+//! A sender label carries no middle component where [`crate::slots`]
+//! writes `.viewer.` — `<machine>.<row>` is the spelling ADR 0024
+//! ratified, and both it and G-02's review write it out longhand as
+//! `Rack 3 Mac.Pattern 1`.
+//!
+//! # The row that used to be called `pattern`
+//!
+//! G-02's keys were `pattern` and `pattern-2`, positional and compiled in.
+//! Rekeying them on their names would renumber every sender on every
+//! machine that already has one and break every saved route pointing at
+//! it. So [`legacy_migrations`] moves those two ids onto the first two
+//! *default* names once, on the first start after the upgrade, and the
+//! identity file comes out the other side spelled the new way with no
+//! orphans and no doubles.
+//!
+//! The mapping is against [`DEFAULT_SENDER_ROWS`] rather than against
+//! whatever is configured now, deliberately: the file being migrated was
+//! written by a release that had no `[sender]` table at all, so the two
+//! rows it describes are the two default ones by construction. Reading
+//! the current list here would let a machine that was renamed before its
+//! first start hand row 1's identity to whatever now happens to sit in
+//! position one.
 //!
 //! # The transport file before there is a stream
 //!
@@ -59,63 +101,132 @@
 
 use std::net::Ipv4Addr;
 
-use lunalux_config::Config;
+use lunalux_config::{Config, DEFAULT_SENDER_ROWS};
 use lunalux_net::InterfaceSelector;
-use lunalux_nmos_node::{Node, SenderRegistration};
+use lunalux_nmos_node::{Identity, Node, SenderRegistration};
 use lunalux_stream::SenderConfig;
 use lunalux_timebase::{SystemTimeBase, TimeBase};
 use st2110_core::format::{Colorimetry, VideoFormat};
 
 use crate::demo::{DemoRequest, PatternRequest};
 
-/// How many test-pattern senders this machine offers.
+/// What a row's identity is filed under, and the prefix that tells this
+/// machine's pattern rows apart from any other kind of sender a later
+/// feature registers on the same node.
 ///
-/// Two is the bench that exists — two converters, a pattern each (G-02).
-/// Nothing here is written against the number itself, so raising it is a
-/// one-line change plus as many groups in `send.groups` (16 by default).
-pub const COUNT: usize = 2;
+/// The colon and the word are [`crate::slots`]'s `viewer:` convention, and
+/// the word is the one the old positional keys already used, so a line in
+/// the identity file still reads as the same family of thing it did
+/// before.
+const KEY_PREFIX: &str = "pattern:";
 
-/// The key this machine's node knows its first pattern sender by.
-///
-/// Fixed rather than per-run: it is what makes the sender keep one UUID
-/// across restarts and across being stopped and started, so a controller
-/// that has routed something from it does not have to be told about a new
-/// sender every time (ADR 0018). Unchanged from when there was only one,
-/// for that reason exactly.
-pub const KEY: &str = "pattern";
+/// The key this machine's *first* pattern sender was known by before ADR
+/// 0024, back when there was only one of them. Kept only so
+/// [`legacy_migrations`] can find it; nothing mints it any more.
+const LEGACY_KEY: &str = "pattern";
 
-/// What this machine's senders are called in a controller's list.
-const LABEL_PREFIX: &str = "Pattern";
+/// The parts of the identity file one sender occupies. A rekeying has to
+/// move all three or the file describes a sender whose flow has a
+/// different name — see `lunalux_nmos_node::registry::register_sender`,
+/// which is where these spellings come from.
+const IDENTITY_FAMILIES: [&str; 3] = ["sender:", "source:", "flow:"];
 
-/// The node resource key row `index` is remembered under.
-///
-/// Row 0 is [`KEY`] — see there. The rest are suffixed with the number a
-/// person sees, not with the index, so `pattern-2` and `Pattern 2` are
-/// obviously the same thing when one turns up in a log and the other on a
-/// screen.
-pub fn key_for(index: usize) -> String {
-    match index {
-        0 => KEY.to_string(),
-        n => format!("{KEY}-{}", n + 1),
-    }
+/// One of the sources this machine offers, in all three of its names.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Row {
+    /// Where this row sits in the operator's list, which is the group it
+    /// takes by default and the index the page's API speaks in.
+    pub index: usize,
+    /// What the operator called it: `Bars`.
+    pub name: String,
+    /// The node resource key, which is also the line in the identity file
+    /// that remembers this row's UUID.
+    pub key: String,
+    /// What a controller elsewhere sees: `Rack 3 Mac.Bars`.
+    pub label: String,
 }
 
-/// Which row a node resource key belongs to, or `None` for a key this
-/// module did not write — a sender some other feature registers on the
-/// same node is not a pattern row and must never be started as one.
-pub fn index_of_key(key: &str) -> Option<usize> {
-    if key == KEY {
-        return Some(0);
-    }
-    let number: usize = key.strip_prefix(KEY)?.strip_prefix('-')?.parse().ok()?;
-    // `pattern-1` is not a spelling of row 0: one key, one row, or the
-    // identity file could end up with two UUIDs for one sender.
-    (number >= 2 && number <= COUNT).then_some(number - 1)
+/// The rows this machine offers, in the order the operator listed them.
+///
+/// `machine` is the node's label, passed in rather than read from `config`
+/// for the reason [`crate::slots::declared`] gives: the node binds its own
+/// name at startup and does not follow a later settings change, so a row
+/// must not quietly re-qualify itself against a machine name nothing else
+/// is using yet.
+pub fn declared(config: &Config, machine: &str) -> Vec<Row> {
+    config
+        .sender_rows()
+        .into_iter()
+        .enumerate()
+        .map(|(index, name)| Row {
+            index,
+            key: key_for(&name),
+            label: label_for(machine, &name),
+            name,
+        })
+        .collect()
 }
 
-/// What a person sees in a controller for row `index`.
-pub fn label_for(index: usize) -> String {
-    format!("{LABEL_PREFIX} {}", index + 1)
+/// The resource key a row of this name is remembered under.
+pub fn key_for(name: &str) -> String {
+    format!("{KEY_PREFIX}{name}")
+}
+
+/// The name back out of a key, for turning an IS-05 change into something
+/// to say to the operator whose page says `Bars`, not `pattern:Bars`.
+///
+/// `None` for a key this module did not write — a sender some later
+/// feature registers on the same node is not a pattern row and must never
+/// be started as one.
+pub fn name_of_key(key: &str) -> Option<&str> {
+    key.strip_prefix(KEY_PREFIX)
+}
+
+/// Which of this machine's rows a node resource key belongs to.
+///
+/// [`name_of_key`] says whether a key is one of ours at all; this says
+/// whether it is one we are *currently offering*, which is the question a
+/// controller's enable has to answer before it starts anything. A key for
+/// a row the operator has since deleted is not a row.
+pub fn row_of_key<'a>(rows: &'a [Row], key: &str) -> Option<&'a Row> {
+    rows.iter().find(|row| row.key == key)
+}
+
+/// What a controller elsewhere calls this machine's row `name`.
+pub fn label_for(machine: &str, name: &str) -> String {
+    format!("{machine}.{name}")
+}
+
+/// Moving G-02's positional keys onto ADR 0024's named ones: the whole
+/// mapping, as pairs `lunalux_nmos_node::Identity::migrate_keys` takes.
+///
+/// `pattern` and `pattern-2` — every key G-02 ever wrote, since it shipped
+/// with two rows — become the keys of the first two [`DEFAULT_SENDER_ROWS`],
+/// each in all three of the [`IDENTITY_FAMILIES`] a sender occupies. See
+/// the module docs for why the mapping is against the defaults rather than
+/// against the configured list.
+pub fn legacy_migrations() -> Vec<(String, String)> {
+    let mut moves = Vec::new();
+    for (index, name) in DEFAULT_SENDER_ROWS.iter().enumerate() {
+        let legacy = match index {
+            0 => LEGACY_KEY.to_string(),
+            n => format!("{LEGACY_KEY}-{}", n + 1),
+        };
+        let current = key_for(name);
+        for family in IDENTITY_FAMILIES {
+            moves.push((format!("{family}{legacy}"), format!("{family}{current}")));
+        }
+    }
+    moves
+}
+
+/// Rekeys this machine's identity file in place, before its node reads it.
+///
+/// Safe on every start and cheap when there is nothing to do, which is the
+/// ordinary case on every machine that never ran G-02's release. Returns
+/// how many ids moved.
+pub fn migrate_identity(identity: &mut Identity) -> usize {
+    identity.migrate_keys(&legacy_migrations())
 }
 
 /// The picture a controller gets when it switches a sender on without
@@ -170,12 +281,8 @@ pub fn destination(config: &Config, index: usize) -> std::net::SocketAddrV4 {
 /// `Err` is a configuration this machine could not send at all — no group,
 /// or a geometry `lunalux-stream` declines — which is worth saying rather
 /// than advertising a sender that could never start.
-pub fn registration(
-    config: &Config,
-    node: &Node,
-    index: usize,
-) -> Result<SenderRegistration, String> {
-    let destination = destination(config, index);
+pub fn registration(config: &Config, node: &Node, row: &Row) -> Result<SenderRegistration, String> {
+    let destination = destination(config, row.index);
     let interface = config.interface(None);
     let found = interface
         .as_deref()
@@ -185,7 +292,6 @@ pub fn registration(
         .and_then(|interface| interface.primary_ipv4())
         .unwrap_or(Ipv4Addr::UNSPECIFIED);
 
-    let label = label_for(index);
     let mut sender = SenderConfig::new(
         destination,
         VideoFormat::ycbcr422_10(Colorimetry::Bt709),
@@ -194,7 +300,10 @@ pub fn registration(
         lunalux_sdp::model::Rational::new(DEFAULT_RATE, 1),
     )
     .map_err(|e| e.to_string())?
-    .with_name(&label)
+    // The stream's own name is the operator's, unqualified: inside one
+    // machine's transport file there is only one machine, and `o=`/`s=`
+    // carry the address already.
+    .with_name(&row.name)
     .with_ttl(config.send_ttl(None))
     .with_local_mac(found.as_ref().and_then(|interface| interface.mac));
     if let Some(name) = interface {
@@ -207,8 +316,8 @@ pub fn registration(
     // does not guess at.
     let clock = SystemTimeBase::new().quality();
     Ok(SenderRegistration {
-        key: key_for(index),
-        label: label.clone(),
+        key: row.key.clone(),
+        label: row.label.clone(),
         description: format!(
             "LunaLux test pattern from this machine, on {destination} — \
              {DEFAULT_WIDTH}x{DEFAULT_HEIGHT}@{DEFAULT_RATE} unless started from the page"
@@ -230,17 +339,31 @@ pub fn registration(
 /// pattern sender is still a bench, and every manual path still works.
 /// Reported per row, too — one row with an impossible group must not take
 /// the others off the network with it.
-pub fn declare(node: &Node, config: &Config) {
-    for index in 0..COUNT {
-        let label = label_for(index);
-        match registration(config, node, index) {
+pub fn declare(node: &Node, config: &Config, machine: &str) {
+    let rows = declared(config, machine);
+
+    // Anything this node is advertising as a pattern row that the operator
+    // has not named goes, so the machine offers exactly what they asked
+    // for and no more — `crate::node::declare_slots` does the same on the
+    // receiving side, and for the same reason. Its identity stays in the
+    // state file, so naming it again brings back the same resource.
+    let wanted: Vec<&str> = rows.iter().map(|row| row.key.as_str()).collect();
+    for state in node.sender_states() {
+        let ours = name_of_key(&state.key).is_some();
+        if ours && !wanted.contains(&state.key.as_str()) {
+            node.remove_sender(&state.key);
+        }
+    }
+
+    for row in rows {
+        match registration(config, node, &row) {
             Ok(registration) => {
                 if let Err(e) = node.register_sender(&registration) {
-                    eprintln!("lunalux-bench: cannot offer {label}: {e}");
+                    eprintln!("lunalux-bench: cannot offer {}: {e}", row.label);
                 }
             }
             Err(problem) => {
-                eprintln!("lunalux-bench: cannot offer {label}: {problem}");
+                eprintln!("lunalux-bench: cannot offer {}: {problem}", row.label);
             }
         }
     }
@@ -249,7 +372,7 @@ pub fn declare(node: &Node, config: &Config) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use lunalux_nmos_node::{Identity, NodeConfig};
+    use lunalux_nmos_node::{Identity, NodeConfig, STATE_FILE_NAME};
 
     fn node() -> Node {
         Node::new(
@@ -263,16 +386,27 @@ mod tests {
         )
     }
 
+    /// A scratch directory of this test's own, so tests never share state.
+    fn scratch(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "lunalux-bench-pattern-sender-{}-{name}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
     /// A controller has to be able to read what a sender will put on the
     /// wire before it has put anything there — that is what makes routing
     /// from it one gesture.
     #[test]
     fn a_sender_that_is_not_sending_yet_still_says_what_it_will_send() {
         let config = Config::default();
+        let rows = declared(&config, "Test Mac");
         let registration =
-            registration(&config, &node(), 0).expect("the default settings can send");
-        assert_eq!(registration.key, KEY);
-        assert_eq!(registration.label, "Pattern 1");
+            registration(&config, &node(), &rows[0]).expect("the default settings can send");
+        assert_eq!(registration.key, "pattern:Pattern 1");
+        assert_eq!(registration.label, "Test Mac.Pattern 1");
         assert!(registration.controllable);
 
         let parsed = lunalux_sdp::parse(&registration.sdp).expect("a readable transport file");
@@ -296,17 +430,43 @@ mod tests {
         );
     }
 
-    /// G-02's acceptance, at the level this file is responsible for: two
-    /// sources, two names, two addresses. Two senders sharing a group
-    /// would interleave their packets into one stream, and two sharing a
-    /// name would be indistinguishable in the list an operator routes
-    /// from.
+    /// The default machine is G-02's machine: two rows, the same two
+    /// names, so an install that upgrades into ADR 0024 sees no change it
+    /// did not ask for. The one thing that *does* change is the machine in
+    /// front of the label, which is the point of ADR 0024 §3.
+    #[test]
+    fn a_fresh_install_offers_exactly_what_it_offered_before_only_qualified() {
+        let config = Config::default();
+        let rows = declared(&config, "Rack 3 Mac");
+        assert_eq!(
+            rows.iter().map(|r| r.name.as_str()).collect::<Vec<_>>(),
+            ["Pattern 1", "Pattern 2"]
+        );
+        assert_eq!(
+            rows.iter().map(|r| r.label.as_str()).collect::<Vec<_>>(),
+            ["Rack 3 Mac.Pattern 1", "Rack 3 Mac.Pattern 2"]
+        );
+    }
+
+    /// The owner's ask — "configuring multiple test patterns from a
+    /// generator" — at the level this file is responsible for: four named
+    /// rows are four sources, four names, four addresses. G-02's
+    /// two-senders proof, at N > 2.
     #[test]
     fn every_row_is_its_own_source_with_its_own_name_and_its_own_group() {
-        let config = Config::default();
+        let mut config = Config::default();
+        config.sender.rows = vec![
+            "Bars".into(),
+            "Slate".into(),
+            "Grid".into(),
+            "Sync test".into(),
+        ];
         let node = node();
-        let registrations: Vec<_> = (0..COUNT)
-            .map(|index| registration(&config, &node, index).expect("the defaults can send"))
+        let rows = declared(&config, "Studio Mac");
+        assert_eq!(rows.len(), 4);
+        let registrations: Vec<_> = rows
+            .iter()
+            .map(|row| registration(&config, &node, row).expect("the defaults can send"))
             .collect();
 
         let mut keys: Vec<&str> = registrations.iter().map(|r| r.key.as_str()).collect();
@@ -351,26 +511,64 @@ mod tests {
         );
     }
 
-    /// Keys are what the identity file remembers UUIDs against, so the
-    /// first row's key must be exactly what it always was — and the
-    /// round trip has to be exact in both directions, because a key read
-    /// back as the wrong row starts the wrong generator.
+    /// Two machines with the same row list are still two sets of sources
+    /// in a controller's flat list — the receive side's rule (ADR 0018,
+    /// `slots.rs`) applied to the sending side by ADR 0024 §3.
     #[test]
-    fn a_key_round_trips_to_the_row_it_names_and_nothing_else_does() {
-        assert_eq!(key_for(0), "pattern", "row 0 keeps the original key");
-        for index in 0..COUNT {
-            assert_eq!(index_of_key(&key_for(index)), Some(index));
+    fn a_row_says_whose_it_is_and_which_it_is() {
+        assert_eq!(label_for("Rack 3 Mac", "Pattern 1"), "Rack 3 Mac.Pattern 1");
+        assert_ne!(
+            label_for("Rack 3 Mac", "Pattern 1"),
+            label_for("Rack 4 Mac", "Pattern 1")
+        );
+    }
+
+    /// An unnamed machine is still distinguishable, because the generated
+    /// node label already carries this machine's address (M6-02).
+    #[test]
+    fn a_machine_nobody_named_still_qualifies_its_rows() {
+        let config = Config::default();
+        let rows = declared(&config, &config.node_label("10.0.0.5"));
+        assert_eq!(
+            rows.iter().map(|r| r.label.as_str()).collect::<Vec<_>>(),
+            [
+                "LunaLux (10.0.0.5).Pattern 1",
+                "LunaLux (10.0.0.5).Pattern 2"
+            ]
+        );
+    }
+
+    /// Keys are what the identity file remembers UUIDs against, so the
+    /// round trip has to be exact in both directions: a key read back as
+    /// the wrong row starts the wrong generator.
+    #[test]
+    fn a_key_round_trips_to_the_name_the_operator_typed() {
+        for name in ["Bars", "Pattern 1", "SDI 3/Ancillary", "pattern"] {
+            assert_eq!(name_of_key(&key_for(name)), Some(name));
         }
-        // Not everything on this node is a pattern sender, and nothing
-        // else may be started as one.
-        assert_eq!(index_of_key("viewer:Left"), None);
-        assert_eq!(index_of_key("pattern-"), None);
-        assert_eq!(index_of_key("patternish"), None);
-        // One row, one key: `pattern-1` would be a second spelling of row
-        // 0, and a second spelling is a second UUID.
-        assert_eq!(index_of_key("pattern-1"), None);
-        // A row this machine does not offer is not a row.
-        assert_eq!(index_of_key(&format!("pattern-{}", COUNT + 1)), None);
+        // Not everything on this node is a pattern row, and nothing else
+        // may be started as one.
+        assert_eq!(name_of_key("viewer:Left"), None);
+        assert_eq!(name_of_key("patternish"), None);
+        // Nor is G-02's own old spelling, which nothing mints any more:
+        // a file still carrying it has not been migrated, and reading it
+        // as a row would be reading an un-migrated id as a live one.
+        assert_eq!(name_of_key("pattern"), None);
+        assert_eq!(name_of_key("pattern-2"), None);
+    }
+
+    /// A key for a row the operator has since deleted is not a row, and a
+    /// controller's enable on it must find nothing to start.
+    #[test]
+    fn only_the_rows_this_machine_currently_offers_answer_to_their_keys() {
+        let mut config = Config::default();
+        config.sender.rows = vec!["Bars".into(), "Grid".into()];
+        let rows = declared(&config, "Studio Mac");
+
+        assert_eq!(row_of_key(&rows, "pattern:Bars").map(|r| r.index), Some(0));
+        assert_eq!(row_of_key(&rows, "pattern:Grid").map(|r| r.index), Some(1));
+        assert!(row_of_key(&rows, "pattern:Slate").is_none());
+        assert!(row_of_key(&rows, "viewer:Bars").is_none());
     }
 
     /// A controller's enable starts a stream and patches nothing: where it
@@ -379,19 +577,155 @@ mod tests {
     #[test]
     fn a_controllers_enable_starts_a_stream_on_that_rows_group_and_patches_no_box() {
         let config = Config::default();
-        for index in 0..COUNT {
-            let request = request(index);
+        for row in declared(&config, "Studio Mac") {
+            let request = request(row.index);
             assert!(
                 request.channel.is_empty(),
                 "a controller-started pattern must not patch a box behind its back"
             );
             assert!(!request.watch);
-            assert_eq!(request.group_index, index as u32);
+            assert_eq!(request.group_index, row.index as u32);
             assert_eq!(
                 config.send.groups.socket(request.group_index),
-                Some(destination(&config, index)),
-                "row {index} would send somewhere other than where it said it would"
+                Some(destination(&config, row.index)),
+                "row {} would send somewhere other than where it said it would",
+                row.index
             );
         }
+    }
+
+    /// The migration this brief exists to not skip: a machine that has
+    /// been running G-02's release has `pattern`/`pattern-2` ids on file
+    /// and controllers holding routes to them. After the upgrade those
+    /// same UUIDs must be the first two default rows' — no new ids, no
+    /// orphans, no doubles.
+    #[test]
+    fn g02s_positional_ids_come_through_attached_to_the_first_two_default_rows() {
+        let path = scratch("migration").join(STATE_FILE_NAME);
+        // A fixture identity file exactly as G-02's release left one: two
+        // rows, three resources each, plus the node's own two.
+        std::fs::write(
+            &path,
+            "node = 6ba7b810-9dad-41d1-80b4-00c04fd430c8\n\
+             device = 6ba7b811-9dad-41d1-80b4-00c04fd430c8\n\
+             sender:pattern = 11111111-1111-4111-8111-111111111111\n\
+             source:pattern = 22222222-2222-4222-8222-222222222222\n\
+             flow:pattern = 33333333-3333-4333-8333-333333333333\n\
+             sender:pattern-2 = 44444444-4444-4444-8444-444444444444\n\
+             source:pattern-2 = 55555555-5555-4555-8555-555555555555\n\
+             flow:pattern-2 = 66666666-6666-4666-8666-666666666666\n",
+        )
+        .unwrap();
+
+        let mut identity = Identity::open(&path);
+        assert!(identity.warnings().is_empty(), "{:?}", identity.warnings());
+        let before = identity.len();
+        let moved = migrate_identity(&mut identity);
+        assert_eq!(moved, 6, "two rows, three resources each");
+
+        // The same UUIDs, now under the names — which is what makes a
+        // controller's saved route still resolve.
+        let reopened = Identity::open(&path);
+        for (key, expected) in [
+            (
+                "sender:pattern:Pattern 1",
+                "11111111-1111-4111-8111-111111111111",
+            ),
+            (
+                "source:pattern:Pattern 1",
+                "22222222-2222-4222-8222-222222222222",
+            ),
+            (
+                "flow:pattern:Pattern 1",
+                "33333333-3333-4333-8333-333333333333",
+            ),
+            (
+                "sender:pattern:Pattern 2",
+                "44444444-4444-4444-8444-444444444444",
+            ),
+            (
+                "source:pattern:Pattern 2",
+                "55555555-5555-4555-8555-555555555555",
+            ),
+            (
+                "flow:pattern:Pattern 2",
+                "66666666-6666-4666-8666-666666666666",
+            ),
+        ] {
+            assert_eq!(
+                reopened.peek(key).map(|id| id.to_string()).as_deref(),
+                Some(expected),
+                "{key} did not come through the migration"
+            );
+        }
+
+        // No orphans: the old spellings are gone, and the file is exactly
+        // as big as it was rather than twice as big.
+        for key in [
+            "sender:pattern",
+            "source:pattern",
+            "flow:pattern",
+            "sender:pattern-2",
+            "source:pattern-2",
+            "flow:pattern-2",
+        ] {
+            assert_eq!(reopened.peek(key), None, "{key} was left behind");
+        }
+        assert_eq!(reopened.len(), before, "the migration doubled the file");
+        // And the node's own identity is untouched — this machine is still
+        // the same machine.
+        assert_eq!(
+            reopened.peek("node").map(|id| id.to_string()).as_deref(),
+            Some("6ba7b810-9dad-41d1-80b4-00c04fd430c8")
+        );
+        std::fs::remove_file(&path).ok();
+    }
+
+    /// The ordinary case on every machine that never ran G-02's release,
+    /// and on every start after the first: nothing to move, nothing moved.
+    #[test]
+    fn a_machine_with_nothing_to_migrate_is_left_alone() {
+        let mut identity = Identity::in_memory();
+        assert_eq!(migrate_identity(&mut identity), 0);
+
+        // And migrating is idempotent: the second start finds the ids
+        // already under their new names and leaves them there.
+        let mut migrated = Identity::in_memory();
+        let original = migrated.id_for("sender:pattern");
+        assert_eq!(migrate_identity(&mut migrated), 1);
+        assert_eq!(migrate_identity(&mut migrated), 0);
+        assert_eq!(migrated.peek("sender:pattern:Pattern 1"), Some(original));
+    }
+
+    /// Renaming the *machine* re-labels every row and moves no identity —
+    /// the N-03 rename semantics, on the sending side. The key is the row
+    /// name, and the machine is not part of it.
+    ///
+    /// Renaming a *row* is the other case and is deliberately not this:
+    /// ADR 0024 §2 keys a row on its name, so a renamed row is a new
+    /// source, exactly as a renamed viewer slot is a new destination.
+    #[test]
+    fn renaming_the_machine_moves_every_label_and_no_identity() {
+        let config = Config::default();
+        let before = declared(&config, "Rack 3 Mac");
+        let after = declared(&config, "Studio Mac");
+
+        assert_ne!(
+            before.iter().map(|r| &r.label).collect::<Vec<_>>(),
+            after.iter().map(|r| &r.label).collect::<Vec<_>>(),
+            "the label is what carries the machine's name"
+        );
+        assert_eq!(
+            before.iter().map(|r| &r.key).collect::<Vec<_>>(),
+            after.iter().map(|r| &r.key).collect::<Vec<_>>(),
+            "and the key, which is the identity, is not"
+        );
+
+        // Proven through the identity file rather than only by inspection:
+        // the same ids come back under both machine names.
+        let mut identity = Identity::in_memory();
+        let ids: Vec<_> = before.iter().map(|r| identity.id_for(&r.key)).collect();
+        let again: Vec<_> = after.iter().map(|r| identity.id_for(&r.key)).collect();
+        assert_eq!(ids, again);
     }
 }

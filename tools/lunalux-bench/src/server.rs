@@ -603,9 +603,14 @@ fn stop_watch(app: &Arc<App>, body: &str) -> Result<Value, String> {
 /// Absent means the first, so that anything written against the one-sender
 /// API this panel had before G-02 still means what it meant. The page
 /// always sends it.
-fn sender_row(body: &Value) -> Result<usize, String> {
+///
+/// Checked against the rows this machine offers *now* (ADR 0024) rather
+/// than against a constant: the list is an operator setting, so a page
+/// that has not polled since the last Save can name a row that no longer
+/// exists, and it should be told so in a sentence.
+fn sender_row(app: &Arc<App>, body: &Value) -> Result<usize, String> {
     let row = body.get("sender").and_then(Value::as_u64).unwrap_or(0) as usize;
-    if row >= crate::pattern_sender::COUNT {
+    if app.sender_row(row).is_none() {
         return Err(format!("This machine has no sender {}.", row + 1));
     }
     Ok(row)
@@ -615,7 +620,7 @@ fn stop_demo(app: &Arc<App>, body: &str) -> Result<Value, String> {
     // A stop with no body at all is a stop of the first sender, for the
     // same reason a start with no `sender` is.
     let body: Value = serde_json::from_str(body).unwrap_or(Value::Null);
-    app.stop_demo(sender_row(&body)?);
+    app.stop_demo(sender_row(app, &body)?);
     Ok(json!({ "ok": true }))
 }
 
@@ -626,7 +631,7 @@ fn stop_demo(app: &Arc<App>, body: &str) -> Result<Value, String> {
 fn start_demo(app: &Arc<App>, body: &str) -> Result<Value, String> {
     let body: Value = serde_json::from_str(body)
         .map_err(|_| "The Test Pattern Sender panel sent something unreadable.".to_string())?;
-    let row = sender_row(&body)?;
+    let row = sender_row(app, &body)?;
     // Blank is a real answer, not a missing one: it means patch nothing,
     // which is how this is started when the stream's destination is
     // somebody else's to decide (M6-07).
@@ -1131,15 +1136,19 @@ fn demo_json(app: &Arc<App>) -> Value {
     // source this machine advertises, so a page that hid the empty ones
     // would be hiding something a controller can already see.
     let senders: Vec<Value> = app
-        .demo_states()
+        .sender_rows()
         .iter()
-        .enumerate()
+        .zip(app.demo_states())
         .map(|(row, state)| {
             json!({
-                "index": row,
-                "label": crate::pattern_sender::label_for(row),
-                "group_index": row,
-                "destination": crate::pattern_sender::destination(&config, row).to_string(),
+                "index": row.index,
+                // What the operator called it, for this machine's own page,
+                // and what the rest of the network calls it, for the line
+                // that tells them what a controller will show (ADR 0024).
+                "name": row.name,
+                "label": row.label,
+                "group_index": row.index,
+                "destination": crate::pattern_sender::destination(&config, row.index).to_string(),
                 "state": state.as_ref().map(demo_state_json),
             })
         })

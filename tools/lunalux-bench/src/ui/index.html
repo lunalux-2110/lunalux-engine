@@ -505,8 +505,10 @@
       with nothing typed in a terminal.<br>
       Every controller on the network sees each of these by name, so anyone can start
       one from there instead.<br>
-      Two senders at once is more work than one. On a fanless Mac, expect the second
-      one to cost pacing before it costs pictures — watch the <em>late</em> counter.
+      Name them in Settings — one sender per name, in group order.<br>
+      Each sender at once is more work than the last. On a fanless Mac, expect the
+      second one to cost pacing before it costs pictures — watch the <em>late</em>
+      counter.
     </p>
     <div id="demo-senders"></div>
   </section>
@@ -743,6 +745,13 @@
           <span class="hint" id="set-slots-hint">Comma-separated. This machine advertises
             one destination per name, and nothing else on the network can send video here
             without one.</span>
+        </div>
+        <div class="field">
+          <label for="set-rows">Test pattern senders</label>
+          <input id="set-rows" type="text" placeholder="Pattern 1, Pattern 2">
+          <span class="hint" id="set-rows-hint">Comma-separated. This machine offers
+            one sender per name, each on its own group, and a controller can switch any
+            of them on.</span>
         </div>
         <div class="field">
           <label for="set-streams">Saved streams folder</label>
@@ -2452,8 +2461,11 @@ function buildDemoCard(sender) {
   const card = $('demo-sender-template').content.firstElementChild.cloneNode(true);
   card.dataset.row = row;
   card.dataset.group = sender.group_index;
-  $f(card, 'demo-title').textContent = sender.label;
-  $f(card, 'demo-sdp-name').value = sender.label;
+  // The operator's own name on this machine's own page: the machine in
+  // front of it (ADR 0024's `<machine>.<row>`) is for somebody reading a
+  // flat list of every machine's sources, which this is not.
+  $f(card, 'demo-title').textContent = sender.name;
+  $f(card, 'demo-sdp-name').value = sender.name;
   $f(card, 'demo-pattern').onchange = () => updateDemoFields(card);
   updateDemoFields(card);
 
@@ -2466,13 +2478,22 @@ function buildDemoCard(sender) {
   return card;
 }
 
+// The row list the cards were built from, so a reshape is noticed. Names,
+// not a count: renaming a row in Settings changes what this machine offers
+// just as surely as adding one does (ADR 0024), and a card still showing
+// the old name would be offering something nothing advertises.
+let DEMO_SHAPE = null;
+
 function renderDemo(data) {
   const senders = data.senders || [];
   const list = $('demo-senders');
-  // Built once. The count is fixed for the life of this Bench (it is how
-  // many NMOS senders the machine is advertising), so this runs on the
-  // first answer and never again.
-  if (DEMO_CARDS.length !== senders.length) {
+  // Built once per shape. The rows are an operator setting now, so this
+  // runs on the first answer and again after any Save that reshapes them —
+  // and not otherwise, because a redraw would wipe whatever the operator
+  // was halfway through typing into a card.
+  const shape = senders.map((s) => s.label).join('\u0000');
+  if (shape !== DEMO_SHAPE) {
+    DEMO_SHAPE = shape;
     list.innerHTML = '';
     DEMO_CARDS.length = 0;
     for (const sender of senders) {
@@ -2640,6 +2661,15 @@ function renderSettings(data) {
   $('set-slots-hint').textContent = labels.length
     ? 'Comma-separated. Other machines see these as: ' + labels.join(', ') + '.'
     : 'Comma-separated. With none named, nothing on the network can send video here.';
+  $('set-rows').value = data.settings.sender.rows;
+  // The same, for the sources. Naming rows is how the owner gets "multiple
+  // test patterns from a generator" (ADR 0024), and the names are what a
+  // controller elsewhere will be routing from.
+  const rowLabels = data.settings.sender.labels || [];
+  $('set-rows-hint').textContent = rowLabels.length
+    ? 'Comma-separated, in group order. Other machines see these as: '
+      + rowLabels.join(', ') + '.'
+    : 'Comma-separated. With none named, this machine offers no test patterns at all.';
   $('set-streams').value = data.settings.streams.directory;
   $('set-device-address').value = data.settings.device.address;
   $('set-device-port').value = data.settings.device.port;
@@ -2926,6 +2956,9 @@ function settingsFromForm() {
     },
     viewer: {
       slots: $('set-slots').value,
+    },
+    sender: {
+      rows: $('set-rows').value,
     },
     streams: {
       directory: $('set-streams').value,
