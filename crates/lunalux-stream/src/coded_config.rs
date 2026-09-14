@@ -1,0 +1,489 @@
+//! Configuring the compressed sender and receiver.
+//!
+//! ST 2110-22's carriage, in two configs. Neither knows what codec it is
+//! carrying — that is the point of ADR 0026 decision 1 — so the only thing
+//! either says about the essence is the SDP media subtype it answers to,
+//! which is what a [`CodecRegistry`](lunalux_codec_host::CodecRegistry)
+//! resolves into a plugin.
+//!
+//! The configurations reuse [`SenderConfig`]'s vocabulary deliberately: a
+//! compressed sender is an ordinary 2110 sender with one difference, and
+//! the difference is where the packets come from. Destination, interface,
+//! TTL, payload type, SSRC, the media clock and the pacer's grid are all
+//! exactly what they were.
+
+use std::net::SocketAddrV4;
+
+use lunalux_codec_host::{Chroma, CodecConfig, Depth};
+use lunalux_net::InterfaceSelector;
+use lunalux_sdp::model::{
+    self, AddrType, ConnectionData, Direction, FilterMode, MediaClk, MediaClkKind,
+    MediaDescription, MediaType, Origin, Rational, RtpMap, Sampling, SourceFilter,
+    StreamDescription, Timing, TpMode, TsRefClk, TsRefClkSource, VideoEncoding, VideoFmtp,
+};
+use lunalux_timebase::ClockQuality;
+use st2110_core::coded::{self, MAX_CODED_UNIT_BYTES};
+use st2110_core::format::VideoFormat;
+
+use crate::error::{ConfigError, StreamError};
+use crate::sender_config::{
+    DEFAULT_PAYLOAD_BUDGET, DEFAULT_SEND_POOL_FRAMES, DEFAULT_SEND_QUEUE_CAPACITY,
+};
+
+/// The SMPTE standard number a compressed essence declares.
+pub const CODED_SMPTE_STANDARD_NUMBER: &str = "ST2110-22:2019";
+
+/// Default bytes of scratch a receiver keeps for rebuilding one coded
+/// unit.
+///
+/// C-01's worst measured coded block is 1592 bytes and a jumbo packet is
+/// 8000, so 16 KiB is an order above anything observed while staying far
+/// under [`MAX_CODED_UNIT_BYTES`]. It is allocated once per session and
+/// never grown (packet-model.md rule 1), and a unit that exceeds it is
+/// refused by name rather than truncated — the precedent being
+/// frame-model.md's `MAX_DECLARED_PACKET_BUFFER_BYTES`: a number that
+/// arrives from the network sizes an allocation only within a ceiling we
+/// chose.
+pub const DEFAULT_MAX_CODED_UNIT_BYTES: usize = 16 * 1024;
+
+/// What a compressed sender is.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CodedSenderConfig {
+    /// A name for logs, and the SDP session name (`s=`).
+    pub name: String,
+    pub destination: SocketAddrV4,
+    pub interface: InterfaceSelector,
+    pub ttl: u32,
+    pub multicast_loop: bool,
+    pub payload_type: u8,
+    pub ssrc: u32,
+    /// The SDP media subtype this stream declares — `"pyrowave"` for
+    /// `video/pyrowave`. It is also the key a receiver resolves a plugin
+    /// by, which is why the sender declares it rather than naming a
+    /// codec id: the wire carries a media type, not an implementation.
+    pub media_subtype: String,
+    /// The raster underneath the compression: what the frames a producer
+    /// submits are, and what a decoder produces at the far end.
+    pub format: VideoFormat,
+    pub width: u32,
+    pub height: u32,
+    pub frame_rate: Rational,
+    /// Total lines per frame, active plus blanking — the gapped departure
+    /// model's denominator, unchanged from -20.
+    pub total_lines: u32,
+    /// What the codec is configured to produce, in chroma and depth.
+    ///
+    /// ADR 0026 decision 4 settles the value: **4:4:4, never 4:2:0.** The
+    /// 4:2:2 wire format converts to 4:4:4 exactly — C-01 measured
+    /// infinite PSNR both ways — and 4:2:0 costs real chroma for nothing.
+    pub chroma: Chroma,
+    pub depth: Depth,
+    /// Target bits per pixel × 1000. 400 is the 0.4 bpp C-01 measured a
+    /// luma ramp going transparent at; 4000 is camera content's working
+    /// figure. Zero asks the codec for its own default.
+    pub bpp_x1000: u32,
+    /// Bytes of RTP payload per datagram, the ST 2110-22 payload header
+    /// included.
+    pub payload_budget: usize,
+    pub rtp_offset: u32,
+    pub sdp_version: u64,
+    pub local_mac: Option<[u8; 6]>,
+    pub frame_pool_frames: usize,
+    pub frame_queue_capacity: usize,
+    pub packet_pool_buffers: usize,
+    pub packet_buffer_bytes: usize,
+    pub packet_queue_capacity: usize,
+    pub burst_period_ns: Option<u64>,
+}
+
+impl CodedSenderConfig {
+    /// A compressed sender with this engine's defaults.
+    pub fn new(
+        destination: SocketAddrV4,
+        media_subtype: impl Into<String>,
+        format: VideoFormat,
+        width: u32,
+        height: u32,
+        frame_rate: Rational,
+    ) -> Result<Self, StreamError> {
+        let this = Self {
+            name: "lunalux compressed".to_string(),
+            destination,
+            interface: InterfaceSelector::Default,
+            ttl: 64,
+            multicast_loop: false,
+            payload_type: 97,
+            ssrc: 0x4C55_4E41,
+            media_subtype: media_subtype.into(),
+            format,
+            width,
+            height,
+            frame_rate,
+            total_lines: crate::sender_config::total_lines_for_height(height).unwrap_or(height),
+            // ADR 0026 decision 4, as the default rather than as advice.
+            chroma: Chroma::Yuv444,
+            depth: Depth::Ten,
+            bpp_x1000: 4000,
+            payload_budget: DEFAULT_PAYLOAD_BUDGET,
+            rtp_offset: 0,
+            sdp_version: 0,
+            local_mac: None,
+            frame_pool_frames: DEFAULT_SEND_POOL_FRAMES,
+            frame_queue_capacity: DEFAULT_SEND_QUEUE_CAPACITY,
+            packet_pool_buffers: 2048,
+            packet_buffer_bytes: 1500,
+            packet_queue_capacity: 4096,
+            burst_period_ns: None,
+        };
+        this.validate()?;
+        Ok(this)
+    }
+
+    /// Everything that can be refused before a thread is spawned.
+    pub fn validate(&self) -> Result<(), StreamError> {
+        if self.width == 0 || self.height == 0 {
+            return Err(StreamError::InvalidFramePool {
+                reason: "a frame of no pixels",
+            });
+        }
+        if self.frame_rate.num == 0 || self.frame_rate.den == 0 {
+            return Err(StreamError::InvalidFramePool {
+                reason: "a frame rate with a zero term is not a rate",
+            });
+        }
+        if self.media_subtype.trim().is_empty() {
+            return Err(StreamError::InvalidFramePool {
+                reason: "a compressed stream must declare the media subtype it carries",
+            });
+        }
+        // The payload budget has to leave room for coded bytes after the
+        // -22 header, and the packet buffer has to hold an RTP header in
+        // front of that. Both are caller mistakes, caught here rather than
+        // once a second on a session thread.
+        if self.payload_budget <= coded::HEADER_LEN {
+            return Err(StreamError::InvalidFramePool {
+                reason: "the payload budget leaves no room for coded bytes",
+            });
+        }
+        if self.packet_buffer_bytes < st2110_core::rtp::FIXED_HEADER_LEN + self.payload_budget {
+            return Err(StreamError::InvalidFramePool {
+                reason: "packet buffers are too small for an RTP header plus the payload budget",
+            });
+        }
+        // The raster has to be a geometry this engine can make frames of.
+        self.format.frame_bytes(self.width, self.height)?;
+        Ok(())
+    }
+
+    /// Bytes in one uncompressed frame of this raster.
+    pub fn frame_bytes(&self) -> usize {
+        self.format
+            .frame_bytes(self.width, self.height)
+            .unwrap_or(0)
+    }
+
+    /// What the codec instance is configured with.
+    pub fn codec_config(&self) -> CodecConfig {
+        CodecConfig {
+            width: self.width,
+            height: self.height,
+            chroma: self.chroma,
+            depth: self.depth,
+            bpp_x1000: self.bpp_x1000,
+            frame_rate_num: self.frame_rate.num,
+            frame_rate_den: self.frame_rate.den,
+        }
+    }
+
+    /// Nanoseconds in one frame period.
+    pub fn frame_period_ns(&self) -> u64 {
+        (1_000_000_000u128 * self.frame_rate.den.max(1) as u128
+            / self.frame_rate.num.max(1) as u128) as u64
+    }
+
+    /// Nanoseconds of the frame period this sender puts packets in — the
+    /// active part of the raster, exactly as for an uncompressed sender.
+    pub fn active_window_ns(&self) -> u64 {
+        let total = self.total_lines.max(self.height).max(1) as u128;
+        (self.frame_period_ns() as u128 * self.height as u128 / total) as u64
+    }
+
+    /// The SDP a receiver is handed.
+    pub fn to_stream_description(
+        &self,
+        origin: std::net::Ipv4Addr,
+        clock: &ClockQuality,
+    ) -> StreamDescription {
+        let group = *self.destination.ip();
+        let ts_refclk: Vec<TsRefClk> = self
+            .local_mac
+            .map(|mac| TsRefClk {
+                source: TsRefClkSource::LocalMac {
+                    mac: mac
+                        .iter()
+                        .map(|b| format!("{b:02x}"))
+                        .collect::<Vec<_>>()
+                        .join("-"),
+                },
+            })
+            .into_iter()
+            .collect();
+        let _ = clock;
+
+        let media = MediaDescription {
+            media_type: MediaType::Video,
+            port: self.destination.port(),
+            port_count: None,
+            proto: "RTP/AVP".to_string(),
+            fmt: vec![self.payload_type],
+            media_info: None,
+            connection: Some(ConnectionData {
+                addr_type: AddrType::IP4,
+                address: group.to_string(),
+                ttl: group.is_multicast().then(|| self.ttl.min(255) as u8),
+                num_addresses: None,
+            }),
+            source_filter: group.is_multicast().then(|| SourceFilter {
+                mode: FilterMode::Incl,
+                net_type: "IN".to_string(),
+                addr_type: AddrType::IP4,
+                dest_address: group.to_string(),
+                src_addresses: vec![origin.to_string()],
+            }),
+            rtcp: None,
+            mid: None,
+            // The private mapping, written down: `a=rtpmap:<pt>
+            // pyrowave/90000`. ADR 0026 decision 3 asks for it to be said
+            // plainly, and this line is where it is said.
+            rtpmap: vec![RtpMap {
+                payload_type: self.payload_type,
+                encoding_name: self.media_subtype.clone(),
+                clock_rate: st2110_core::VIDEO_RTP_CLOCK_HZ,
+                encoding_params: None,
+            }],
+            payload_type: Some(self.payload_type),
+            video_format: Some(self.video_fmtp()),
+            audio_format: None,
+            ts_refclk,
+            mediaclk: Some(MediaClk {
+                kind: MediaClkKind::Direct {
+                    offset: self.rtp_offset,
+                },
+            }),
+            ssrc: Vec::new(),
+            direction: Some(Direction::SendOnly),
+            unknown_attributes: Vec::new(),
+            other_lines: Vec::new(),
+        };
+
+        StreamDescription {
+            origin: Origin {
+                username: "-".to_string(),
+                sess_id: u64::from(self.ssrc).to_string(),
+                sess_version: self.sdp_version.to_string(),
+                net_type: "IN".to_string(),
+                addr_type: AddrType::IP4,
+                unicast_address: origin.to_string(),
+            },
+            session_name: self.name.clone(),
+            session_info: None,
+            timing: vec![Timing { start: 0, stop: 0 }],
+            connection: None,
+            group_dup: None,
+            session_attributes: Vec::new(),
+            other_session_lines: Vec::new(),
+            media: vec![media],
+        }
+    }
+
+    /// The `a=fmtp` parameters, which describe the *picture* and mean the
+    /// same thing they do for an uncompressed essence.
+    fn video_fmtp(&self) -> VideoFmtp {
+        VideoFmtp {
+            encoding: VideoEncoding::from_encoding_name(&self.media_subtype),
+            // The sampling a *decoder* produces, which is the raster this
+            // stream is of.
+            sampling: match self.chroma {
+                Chroma::Yuv444 => Sampling::YCbCr444,
+                Chroma::Yuv420 => Sampling::YCbCr420,
+            },
+            depth: self.depth.bits(),
+            width: self.width,
+            height: self.height,
+            exactframerate: self.frame_rate,
+            colorimetry: sdp_colorimetry(self.format.colorimetry),
+            // No `PM`: general packing mode is an ST 2110-20 pixel-layout
+            // parameter and says nothing about a coded bitstream.
+            packing_mode: None,
+            smpte_standard_number: Some(CODED_SMPTE_STANDARD_NUMBER.to_string()),
+            tp_mode: Some(TpMode::Wide),
+            troff: None,
+            cmax: None,
+            max_udp: None,
+            interlace: false,
+            segmented: false,
+            unrecognized: Vec::new(),
+        }
+    }
+}
+
+fn sdp_colorimetry(colorimetry: st2110_core::format::Colorimetry) -> Option<model::Colorimetry> {
+    use st2110_core::format::Colorimetry as C;
+    match colorimetry {
+        C::Bt601 => Some(model::Colorimetry::Bt601),
+        C::Bt709 => Some(model::Colorimetry::Bt709),
+        C::Bt2020 => Some(model::Colorimetry::Bt2020),
+        C::Bt2100 => Some(model::Colorimetry::Bt2100),
+        C::Unspecified => None,
+    }
+}
+
+/// What a compressed receiver is.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CodedReceiverConfig {
+    pub name: String,
+    pub group: SocketAddrV4,
+    pub source: Option<std::net::Ipv4Addr>,
+    pub interface: InterfaceSelector,
+    /// The RTP payload type to accept, or `None` to accept any.
+    pub payload_type: Option<u8>,
+    /// The SDP media subtype the stream declares — what a plugin is
+    /// resolved by.
+    pub media_subtype: String,
+    pub format: VideoFormat,
+    pub width: u32,
+    pub height: u32,
+    pub frame_rate: Rational,
+    pub chroma: Chroma,
+    pub depth: Depth,
+    /// Largest coded unit this session will rebuild. See
+    /// [`DEFAULT_MAX_CODED_UNIT_BYTES`].
+    pub max_coded_unit_bytes: usize,
+    pub frame_pool_frames: usize,
+    pub frame_queue_capacity: usize,
+    pub packet_pool_buffers: usize,
+    pub packet_buffer_bytes: usize,
+    pub packet_queue_capacity: usize,
+}
+
+impl CodedReceiverConfig {
+    /// Read a compressed stream's description into a receiver
+    /// configuration.
+    ///
+    /// Declines clearly rather than guessing (frame-model.md): a
+    /// description that is not video, has no typed format, or declares an
+    /// *uncompressed* essence comes back as a named [`ConfigError`]. The
+    /// last of those matters — `a=rtpmap:96 raw/90000` is a perfectly good
+    /// stream and this is simply not the session for it.
+    pub fn from_stream_description(description: &StreamDescription) -> Result<Self, ConfigError> {
+        let (index, media) = description
+            .media
+            .iter()
+            .enumerate()
+            .find(|(_, m)| m.media_type == MediaType::Video)
+            .ok_or(ConfigError::NoMediaSection)?;
+
+        let fmtp = media
+            .video_format
+            .as_ref()
+            .ok_or(ConfigError::MissingVideoFormat { index })?;
+
+        if !fmtp.encoding.needs_codec() {
+            return Err(ConfigError::NotCompressed {
+                index,
+                encoding: fmtp.encoding.to_string(),
+            });
+        }
+        let chroma = match fmtp.sampling {
+            Sampling::YCbCr444 => Chroma::Yuv444,
+            Sampling::YCbCr420 => Chroma::Yuv420,
+            ref other => {
+                return Err(ConfigError::UnsupportedSampling {
+                    value: other.to_string(),
+                })
+            }
+        };
+        let depth = match fmtp.depth {
+            8 => Depth::Eight,
+            10 => Depth::Ten,
+            12 => Depth::Twelve,
+            value => return Err(ConfigError::UnsupportedDepth { value }),
+        };
+
+        let group = SocketAddrV4::new(
+            media
+                .connection
+                .as_ref()
+                .or(description.connection.as_ref())
+                .and_then(|c| c.address.parse().ok())
+                .ok_or(ConfigError::MissingConnection { index })?,
+            media.port,
+        );
+
+        Ok(Self {
+            name: description.session_name.clone(),
+            group,
+            source: media
+                .source_filter
+                .as_ref()
+                .and_then(|f| f.src_addresses.first())
+                .and_then(|a| a.parse().ok()),
+            interface: InterfaceSelector::Default,
+            payload_type: media.payload_type,
+            media_subtype: fmtp.encoding.encoding_name().to_string(),
+            // The raster a decoder produces. Wire-native pixel formats are
+            // `st2110-core`'s business and a compressed stream's decoded
+            // output is whatever the plugin writes, so this is the
+            // geometry and colorimetry the description declared.
+            format: VideoFormat::ycbcr422_10(match fmtp.colorimetry {
+                Some(model::Colorimetry::Bt601) => st2110_core::format::Colorimetry::Bt601,
+                Some(model::Colorimetry::Bt2020) => st2110_core::format::Colorimetry::Bt2020,
+                Some(model::Colorimetry::Bt2100) => st2110_core::format::Colorimetry::Bt2100,
+                Some(model::Colorimetry::Bt709) => st2110_core::format::Colorimetry::Bt709,
+                _ => st2110_core::format::Colorimetry::Unspecified,
+            }),
+            width: fmtp.width,
+            height: fmtp.height,
+            frame_rate: fmtp.exactframerate,
+            chroma,
+            depth,
+            max_coded_unit_bytes: DEFAULT_MAX_CODED_UNIT_BYTES,
+            frame_pool_frames: crate::DEFAULT_FRAME_POOL_FRAMES,
+            frame_queue_capacity: crate::DEFAULT_FRAME_QUEUE_CAPACITY,
+            packet_pool_buffers: crate::DEFAULT_PACKET_POOL_BUFFERS,
+            packet_buffer_bytes: crate::DEFAULT_PACKET_BUFFER_BYTES,
+            packet_queue_capacity: crate::DEFAULT_PACKET_QUEUE_CAPACITY,
+        })
+    }
+
+    /// What the decoder instance is configured with.
+    pub fn codec_config(&self) -> CodecConfig {
+        CodecConfig {
+            width: self.width,
+            height: self.height,
+            chroma: self.chroma,
+            depth: self.depth,
+            bpp_x1000: 0,
+            frame_rate_num: self.frame_rate.num,
+            frame_rate_den: self.frame_rate.den,
+        }
+    }
+
+    /// Bytes in one decoded frame.
+    pub fn frame_bytes(&self) -> usize {
+        self.format
+            .frame_bytes(self.width, self.height)
+            .unwrap_or(0)
+    }
+
+    /// Everything that can be refused before a thread is spawned.
+    pub fn validate(&self) -> Result<(), StreamError> {
+        if self.max_coded_unit_bytes == 0 || self.max_coded_unit_bytes > MAX_CODED_UNIT_BYTES {
+            return Err(StreamError::InvalidFramePool {
+                reason: "the coded-unit scratch must be between one byte and the format's ceiling",
+            });
+        }
+        self.format.frame_bytes(self.width, self.height)?;
+        Ok(())
+    }
+}

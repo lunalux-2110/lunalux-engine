@@ -1759,6 +1759,8 @@ dependencies = [
 name = "lunalux-stream"
 version = "0.0.1"
 dependencies = [
+ "lunalux-codec-host",
+ "lunalux-codec-null",
  "lunalux-net",
  "lunalux-pcap",
  "lunalux-sdp",

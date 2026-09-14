@@ -55,6 +55,13 @@ pub enum ConfigError {
          is always 90000 Hz"
     )]
     UnsupportedClockRate { payload_type: u8, clock_rate: u32 },
+    /// ADR 0026's compressed path declining an uncompressed stream. Not a
+    /// complaint about the description — `raw` is a perfectly good essence
+    /// — but a statement that `ReceiverConfig` is the session for it.
+    #[error(
+        "SDP media section {index} declares `{encoding}`, which is not a compressed essence: an          ST 2110-20 stream is ReceiverConfig's business, not the -22 path's"
+    )]
+    NotCompressed { index: usize, encoding: String },
     #[error("SDP has no connection address for media section {index} (no c= line at media or session level)")]
     MissingConnection { index: usize },
     #[error("SDP connection address `{address}` is not an IPv4 address: {reason}")]
@@ -164,6 +171,14 @@ pub enum StreamError {
     /// fallible step in a surface-backed frame's life, and it happens
     /// before the frame exists rather than somewhere in the middle of a
     /// session.
+    /// A codec plugin refused something. ADR 0015's boundary reporting
+    /// through: the codec's own words reach the operator rather than
+    /// being flattened into "encode failed".
+    #[error("codec: {source}")]
+    Codec {
+        #[source]
+        source: lunalux_codec_host::CodecError,
+    },
     #[cfg(target_os = "macos")]
     #[error("a {bytes}-byte GPU-shareable frame buffer: {source}")]
     MapSurface {

@@ -23,6 +23,12 @@ use crate::audio_config::AudioReceiverConfig;
 use crate::audio_frame::AudioFrame;
 use crate::audio_session::AudioReceiverSession;
 use crate::audio_stats::{AudioSessionStats, AudioSessionStatsSnapshot};
+use crate::coded_config::{CodedReceiverConfig, CodedSenderConfig};
+use crate::coded_sender::CodedSenderSession;
+use crate::coded_session::CodedReceiverSession;
+use crate::coded_stats::{
+    CodedSenderStats, CodedSenderStatsSnapshot, CodedSessionStats, CodedSessionStatsSnapshot,
+};
 use crate::config::ReceiverConfig;
 use crate::drain::DrainSnapshot;
 use crate::error::StreamError;
@@ -396,6 +402,170 @@ impl Sender {
     }
 }
 
+/// A producer's handle on one **compressed** sender session.
+///
+/// The same shape as [`Sender`], deliberately: a producer that fills
+/// frames does not learn anything new because the essence is compressed,
+/// which is app-family invariant 2 surviving ADR 0026 intact.
+#[derive(Debug)]
+pub struct CodedSender {
+    id: SessionId,
+    name: String,
+    frames: FrameSender,
+    pool: FramePool,
+    stats: Arc<CodedSenderStats>,
+    description: StreamDescription,
+    destination: SocketAddrV4,
+    local_addr: SocketAddrV4,
+    thread_policy: Option<ThreadReservation>,
+    format: st2110_core::format::VideoFormat,
+    width: u32,
+    height: u32,
+    submitted: AtomicU64,
+}
+
+impl CodedSender {
+    /// Which session this belongs to.
+    pub fn id(&self) -> SessionId {
+        self.id
+    }
+
+    /// The session's name, which is also its SDP session name.
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// Take a frame buffer to fill, or `None` if every one is in flight.
+    ///
+    /// Identical to [`Sender::acquire`] — including that the buffer's
+    /// storage may be host bytes or a surface (ADR 0025) without the
+    /// producer being told which.
+    pub fn acquire(&self) -> Option<FrameBuf> {
+        self.pool.acquire()
+    }
+
+    /// Hand a filled frame buffer to the sender. Never blocks, never
+    /// fails; newest-wins, and both outcomes are counted.
+    pub fn submit(&self, data: FrameBuf) -> Delivery {
+        let index = self.submitted.fetch_add(1, Ordering::Relaxed);
+        let delivery = self.frames.send(VideoFrame {
+            format: self.format,
+            width: self.width,
+            height: self.height,
+            data,
+            // Assigned by the session from its own media clock: a producer
+            // does not get to choose when a frame happens.
+            rtp_time: 0,
+            arrival: MediaTime(0),
+            integrity: FrameIntegrity::Complete,
+            index,
+        });
+        if delivery == Delivery::EvictedOldest {
+            self.stats.frames_dropped_queue_full(1);
+        }
+        delivery
+    }
+
+    /// What this sender is telling the world it is: the SDP a receiver is
+    /// handed, carrying `a=rtpmap:<pt> <subtype>/90000` — ADR 0026
+    /// decision 3's private mapping, said plainly.
+    pub fn sdp(&self) -> String {
+        self.description.to_sdp_string()
+    }
+
+    /// The typed twin of [`sdp`](Self::sdp).
+    pub fn description(&self) -> &StreamDescription {
+        &self.description
+    }
+
+    /// Where this flow is going.
+    pub fn destination(&self) -> SocketAddrV4 {
+        self.destination
+    }
+
+    /// The address the flow actually leaves from.
+    pub fn local_addr(&self) -> SocketAddrV4 {
+        self.local_addr
+    }
+
+    /// Counters as of now — including the three a compressed essence owes
+    /// the panel: bits, packets and encode milliseconds.
+    pub fn stats(&self) -> CodedSenderStatsSnapshot {
+        self.stats.snapshot()
+    }
+
+    /// Frames waiting in the submit queue. A producer watches this to
+    /// keep from evicting its own older frames.
+    pub fn queued(&self) -> usize {
+        self.frames.queued()
+    }
+
+    /// The real-time reservation in force on the session thread.
+    pub fn thread_policy(&self) -> Option<ThreadReservation> {
+        self.thread_policy
+    }
+}
+
+/// A consumer's handle on one **compressed** receiver session.
+#[derive(Debug)]
+pub struct CodedReceiver {
+    id: SessionId,
+    name: String,
+    frames: FrameReceiver,
+    stats: Arc<CodedSessionStats>,
+    receive_path: Option<ReceivePath>,
+    thread_policy: Option<ThreadReservation>,
+}
+
+impl CodedReceiver {
+    /// Which session this belongs to.
+    pub fn id(&self) -> SessionId {
+        self.id
+    }
+
+    /// The session's name, for diagnostics.
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// The decoded frames: `try_recv`, `recv`, `recv_timeout`,
+    /// `try_recv_latest`. The same delivery contract every other video
+    /// session in this engine has — a consumer cannot tell from this
+    /// queue that the stream was compressed, which is the point.
+    pub fn frames(&self) -> &FrameReceiver {
+        &self.frames
+    }
+
+    /// Counters as of now — including decode milliseconds and the
+    /// separate accounts of what the network lost and what the codec
+    /// refused.
+    pub fn stats(&self) -> CodedSessionStatsSnapshot {
+        self.stats.snapshot()
+    }
+
+    /// A handle on the counters that keeps working after this handle is
+    /// consumed by [`into_frames`](Self::into_frames) — which a consumer
+    /// running on its own thread needs, since the queue goes with it.
+    pub fn stats_handle(&self) -> Arc<CodedSessionStats> {
+        Arc::clone(&self.stats)
+    }
+
+    /// Which receive backend this session's packets arrive over.
+    pub fn receive_path(&self) -> Option<ReceivePath> {
+        self.receive_path
+    }
+
+    /// The real-time reservation in force on the session thread.
+    pub fn thread_policy(&self) -> Option<ThreadReservation> {
+        self.thread_policy
+    }
+
+    /// Drop the handle but keep the frame queue.
+    pub fn into_frames(self) -> FrameReceiver {
+        self.frames
+    }
+}
+
 /// Owns the running sessions and the clock they share.
 ///
 /// ```no_run
@@ -424,6 +594,12 @@ pub struct Engine {
     audio_sessions: Vec<AudioReceiverSession>,
     rtcp_sessions: Vec<RtcpReceiverSession>,
     senders: Vec<SenderSession>,
+    /// ST 2110-22's sessions. Separate vectors rather than a common trait
+    /// object: a compressed session is a different kind of thing with
+    /// different counters, and flattening the two would cost every reader
+    /// of `stats()` a match it does not want.
+    coded_senders: Vec<CodedSenderSession>,
+    coded_sessions: Vec<CodedReceiverSession>,
     /// The shared RX threads [`Engine::add_receivers`] started, held for
     /// as long as the sessions reading them. Dropping one stops its
     /// thread, so the engine owns them rather than any single session —
@@ -443,6 +619,8 @@ impl fmt::Debug for Engine {
             .field("audio_sessions", &self.audio_sessions.len())
             .field("rtcp_sessions", &self.rtcp_sessions.len())
             .field("senders", &self.senders.len())
+            .field("coded_senders", &self.coded_senders.len())
+            .field("coded_sessions", &self.coded_sessions.len())
             .field("rx_threads", &self.rx_threads.len())
             .finish()
     }
@@ -461,6 +639,8 @@ impl Engine {
             audio_sessions: Vec::new(),
             rtcp_sessions: Vec::new(),
             senders: Vec::new(),
+            coded_senders: Vec::new(),
+            coded_sessions: Vec::new(),
             rx_threads: Vec::new(),
             next_id: 0,
         }
@@ -838,6 +1018,126 @@ impl Engine {
         Some(self.rtcp_sessions.remove(index).stop())
     }
 
+    /// Open the socket `config` describes and start an **ST 2110-22
+    /// compressed sender** on it, encoding with `plugin`.
+    ///
+    /// The engine ships no codec (ADR 0015), so the plugin is an argument
+    /// rather than a setting: a caller resolves one out of a
+    /// [`CodecRegistry`](lunalux_codec_host::CodecRegistry) by the media
+    /// subtype it wants to send, and a machine with no codecs installed
+    /// simply cannot call this — which is the boundary working, not a
+    /// failure.
+    ///
+    /// Everything a human can fix comes back here, synchronously: a bad
+    /// configuration, a socket that will not open, and a codec that
+    /// refuses this geometry, reported in the codec's own words.
+    pub fn add_coded_sender(
+        &mut self,
+        config: CodedSenderConfig,
+        plugin: &lunalux_codec_host::CodecPlugin,
+    ) -> Result<CodedSender, StreamError> {
+        let mut config = config;
+        if config.local_mac.is_none() {
+            config.local_mac = host_clock_identity(&config.interface);
+        }
+
+        let id = SessionId(self.next_id);
+        let name = config.name.clone();
+        let (session, handles) = crate::coded_sender::CodedSenderSession::spawn(
+            id,
+            config.clone(),
+            plugin,
+            Arc::clone(&self.timebase),
+        )?;
+        // Generated once the socket is open, because the address the flow
+        // actually leaves from is only knowable then.
+        let description =
+            config.to_stream_description(*handles.local_addr.ip(), &self.timebase.quality());
+
+        let stats = session.stats_handle();
+        let thread_policy = session.thread_policy();
+        self.next_id += 1;
+        self.coded_senders.push(session);
+
+        Ok(CodedSender {
+            id,
+            name,
+            frames: handles.frames,
+            pool: handles.pool,
+            stats,
+            description,
+            destination: config.destination,
+            local_addr: handles.local_addr,
+            thread_policy,
+            format: config.format,
+            width: config.width,
+            height: config.height,
+            submitted: AtomicU64::new(0),
+        })
+    }
+
+    /// Open the socket `config` describes and start an **ST 2110-22
+    /// compressed receiver** on it, decoding with `plugin`.
+    ///
+    /// The compressed twin of [`add_receiver`](Self::add_receiver), with
+    /// the same isolation story: its own RX thread, its own buffer pool,
+    /// its own counters.
+    pub fn add_coded_receiver(
+        &mut self,
+        config: CodedReceiverConfig,
+        plugin: &lunalux_codec_host::CodecPlugin,
+    ) -> Result<CodedReceiver, StreamError> {
+        let socket = RxSocket::bind(&coded_socket_config_for(&config))?;
+        let pool = BufferPool::new(config.packet_pool_buffers, config.packet_buffer_bytes)?;
+        let source = spawn_rx(
+            vec![socket],
+            pool,
+            Arc::clone(&self.timebase),
+            config.packet_queue_capacity,
+        )?;
+        let receive_path = Some(source.receive_path());
+        self.add_coded_receiver_with_source(config, source, FlowId(0), plugin)
+            .map(|mut receiver| {
+                receiver.receive_path = receive_path;
+                receiver
+            })
+    }
+
+    /// The same, reading `source` instead of a socket this engine opened.
+    ///
+    /// The seam the acceptance tests drive: a compressed stream replayed
+    /// through the real session code with no network involved at all.
+    pub fn add_coded_receiver_with_source<S: PacketSource + 'static>(
+        &mut self,
+        config: CodedReceiverConfig,
+        source: S,
+        flow: FlowId,
+        plugin: &lunalux_codec_host::CodecPlugin,
+    ) -> Result<CodedReceiver, StreamError> {
+        let id = SessionId(self.next_id);
+        let name = config.name.clone();
+        let (session, frames) = crate::coded_session::CodedReceiverSession::spawn(
+            id,
+            config,
+            source,
+            flow,
+            plugin,
+            Arc::clone(&self.timebase),
+        )?;
+        let stats = session.stats_handle();
+        let thread_policy = session.thread_policy();
+        self.next_id += 1;
+        self.coded_sessions.push(session);
+        Ok(CodedReceiver {
+            id,
+            name,
+            frames,
+            stats,
+            receive_path: None,
+            thread_policy,
+        })
+    }
+
     /// Open the sockets `config` describes and start a sender session on
     /// them: frames in, a paced ST 2110-20 flow out, RTCP Sender Reports
     /// on the paired port, and an SDP saying honestly what all of that is.
@@ -1037,6 +1337,11 @@ impl Engine {
             sender.signal_stop();
         }
         self.senders.clear();
+        // The compressed sender is a sender: stopped first, for the reason
+        // above. Each drops its encoder instance as it goes, which is what
+        // returns the plugin's per-instance resources.
+        self.coded_senders.clear();
+        self.coded_sessions.clear();
         let stopped: Vec<(SessionId, SessionStatsSnapshot)> = self
             .sessions
             .drain(..)
@@ -1072,6 +1377,13 @@ fn socket_config_for(config: &ReceiverConfig) -> RxSocketConfig {
 /// the two configs merely hand it their fields.
 fn audio_socket_config_for(config: &AudioReceiverConfig) -> RxSocketConfig {
     socket_config_of(config.bind, &config.interface, &config.sources)
+}
+
+/// The same, for a compressed receiver. A compressed essence binds a
+/// socket exactly the way an uncompressed one does — the difference
+/// between the two is entirely above the transport.
+fn coded_socket_config_for(config: &CodedReceiverConfig) -> RxSocketConfig {
+    socket_config_of(config.group, &config.interface, config.source.as_slice())
 }
 
 fn socket_config_of(

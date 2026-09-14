@@ -20,6 +20,11 @@ thiserror.workspace = true
 # neither layer is below the other).
 lunalux-surface.workspace = true
 
+# ADR 0015's plugin boundary. The compressed sessions hold an encoder or
+# decoder instance; this crate never links a codec, only the host that can
+# load one. A workspace crate, not new third-party code.
+lunalux-codec-host.workspace = true
+
 [dev-dependencies]
 # The manual-advance clock timebase-trait.md rule 4 promises: replaying a
 # capture through a session must not depend on real time.
@@ -39,3 +44,8 @@ lunalux-pcap = { workspace = true, features = ["mock"] }
 # `lunalux-net` (ADR 0003 permissive, MIT/Apache-2.0); no new third-party
 # code enters the build.
 socket2.workspace = true
+# C-02's end-to-end acceptance: the null codec, loaded as a real dylib
+# through the real loader, so the compressed path is proved against a
+# second implementation of the ABI rather than against a mock.
+lunalux-codec-null.workspace = true
+lunalux-codec-host.workspace = true

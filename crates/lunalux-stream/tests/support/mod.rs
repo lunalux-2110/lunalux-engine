@@ -69,3 +69,28 @@ impl FrameFacts {
         }
     }
 }
+
+/// The `lunalux-codec-null` dynamic library cargo built for this run.
+///
+/// A dev-dependency of this crate, which is what makes cargo build it
+/// before these tests run; the `cdylib` artifact lands beside the test
+/// binaries rather than being reachable by any `env!`, so it is found by
+/// walking up from the test executable.
+#[allow(dead_code)]
+pub fn null_codec_path() -> std::path::PathBuf {
+    let exe = std::env::current_exe().expect("a test executable path");
+    let mut dir = exe.parent().expect("deps directory").to_path_buf();
+    let name = format!(
+        "liblunalux_codec_null.{}",
+        lunalux_codec_host::PLUGIN_EXTENSION
+    );
+    for _ in 0..3 {
+        let candidate = dir.join(&name);
+        if candidate.is_file() {
+            return candidate;
+        }
+        let Some(parent) = dir.parent() else { break };
+        dir = parent.to_path_buf();
+    }
+    panic!("{name} was not built beside {}", exe.display());
+}

@@ -167,14 +167,19 @@ fn a_frame_with_no_planes_is_refused_before_it_reaches_the_plugin() {
     assert!(err.to_string().contains("neither"), "{err}");
 }
 
+/// A frame bigger than the configuration could ever describe is refused
+/// by the plugin, in the plugin's own words, and those words reach the
+/// operator with the codec named.
 #[test]
-fn a_frame_too_small_for_its_geometry_is_refused_by_the_plugin_and_reported() {
+fn a_frame_beyond_the_codecs_ceiling_is_refused_and_the_reason_reaches_us() {
     let plugin = load_null();
     let mut encoder = plugin.encoder(config()).expect("an encoder");
-    let pixels = vec![0u8; 16];
+    // Six bytes a pixel is the most v1's chroma and depth can describe,
+    // so a frame at ten is past any ceiling this configuration has.
+    let pixels = vec![0u8; 64 * 32 * 10];
     let planes = [Plane {
         data: &pixels,
-        stride: 4,
+        stride: 64 * 10,
     }];
     let err = encoder
         .begin(&CodecFrame::packed(
@@ -185,9 +190,11 @@ fn a_frame_too_small_for_its_geometry_is_refused_by_the_plugin_and_reported() {
             &planes,
         ))
         .unwrap_err();
-    // The plugin's own words reach the operator.
-    assert!(err.to_string().contains("bytes"), "{err}");
-    assert!(err.to_string().contains("null"), "{err}");
+    assert!(err.to_string().contains("ceiling"), "{err}");
+    assert!(
+        err.to_string().contains("null"),
+        "the codec is named: {err}"
+    );
 }
 
 #[test]

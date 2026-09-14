@@ -1,0 +1,462 @@
+//! Counters for the compressed paths.
+//!
+//! The same discipline as [`crate::stats`] and [`crate::sender_stats`]:
+//! every reason a frame or a packet did not make it has a name, nothing is
+//! discarded silently, and the numbers are atomics a sampling thread reads
+//! rather than anything the hot path locks.
+//!
+//! Three numbers exist here that the uncompressed paths have no use for,
+//! and they are the ones C-01 promised the panel: **bits**, **packets**,
+//! and **encode/decode milliseconds**. A compressed essence's whole
+//! argument is a trade — bandwidth and syscalls against GPU time — and a
+//! session that could not report both halves of it would be asking to be
+//! believed instead of measured.
+
+use std::sync::atomic::{AtomicU64, Ordering};
+
+/// Take a counter's value.
+fn get(counter: &AtomicU64) -> u64 {
+    counter.load(Ordering::Relaxed)
+}
+
+/// Add to a counter.
+fn add(counter: &AtomicU64, n: u64) {
+    counter.fetch_add(n, Ordering::Relaxed);
+}
+
+/// Raise a high-water mark.
+fn raise(counter: &AtomicU64, value: u64) {
+    let mut current = counter.load(Ordering::Relaxed);
+    while value > current {
+        match counter.compare_exchange_weak(current, value, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(_) => return,
+            Err(seen) => current = seen,
+        }
+    }
+}
+
+/// A duration's total, count and worst case, in nanoseconds.
+///
+/// Mean *and* worst, because they answer different questions: the mean
+/// says whether a machine can sustain the rate at all, and the worst says
+/// whether a frame will be late. C-01's table is means; a show floor cares
+/// about the other one.
+#[derive(Debug, Default)]
+pub struct Durations {
+    total_ns: AtomicU64,
+    count: AtomicU64,
+    worst_ns: AtomicU64,
+}
+
+impl Durations {
+    fn record(&self, ns: u64) {
+        add(&self.total_ns, ns);
+        add(&self.count, 1);
+        raise(&self.worst_ns, ns);
+    }
+
+    fn snapshot(&self) -> DurationSnapshot {
+        let count = get(&self.count);
+        let total_ns = get(&self.total_ns);
+        DurationSnapshot {
+            count,
+            total_ns,
+            worst_ns: get(&self.worst_ns),
+            mean_ns: total_ns.checked_div(count).unwrap_or(0),
+        }
+    }
+}
+
+/// What [`Durations`] looked like at one instant.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct DurationSnapshot {
+    /// How many were measured.
+    pub count: u64,
+    pub total_ns: u64,
+    pub mean_ns: u64,
+    /// The worst single one since the session started.
+    pub worst_ns: u64,
+}
+
+impl DurationSnapshot {
+    /// The mean, in milliseconds — the unit C-01's table is in.
+    pub fn mean_ms(&self) -> f64 {
+        self.mean_ns as f64 / 1e6
+    }
+
+    /// The worst, in milliseconds.
+    pub fn worst_ms(&self) -> f64 {
+        self.worst_ns as f64 / 1e6
+    }
+}
+
+/// A compressed sender's counters.
+#[derive(Debug, Default)]
+pub struct CodedSenderStats {
+    frames_sent: AtomicU64,
+    frames_dropped_encode: AtomicU64,
+    frames_dropped_queue_full: AtomicU64,
+    frames_dropped_at_teardown: AtomicU64,
+    frames_sent_at_teardown: AtomicU64,
+    slots_skipped: AtomicU64,
+    packets_queued: AtomicU64,
+    packets_dropped_no_buffer: AtomicU64,
+    packets_dropped_queue_full: AtomicU64,
+    coded_bytes: AtomicU64,
+    coded_units: AtomicU64,
+    units_split: AtomicU64,
+    worst_unit_bytes: AtomicU64,
+    packetize_errors: AtomicU64,
+    encode: Durations,
+}
+
+impl CodedSenderStats {
+    pub(crate) fn frame_sent(&self) {
+        add(&self.frames_sent, 1);
+    }
+    pub(crate) fn frame_dropped_encode(&self) {
+        add(&self.frames_dropped_encode, 1);
+    }
+    pub(crate) fn frames_dropped_queue_full(&self, n: u64) {
+        add(&self.frames_dropped_queue_full, n);
+    }
+    pub(crate) fn frames_dropped_at_teardown(&self, n: u64) {
+        add(&self.frames_dropped_at_teardown, n);
+    }
+    pub(crate) fn frames_sent_at_teardown(&self, n: u64) {
+        add(&self.frames_sent_at_teardown, n);
+    }
+    pub(crate) fn slots_skipped(&self, n: u64) {
+        add(&self.slots_skipped, n);
+    }
+    pub(crate) fn packet_queued(&self, coded_len: usize) {
+        add(&self.packets_queued, 1);
+        add(&self.coded_bytes, coded_len as u64);
+    }
+    pub(crate) fn packet_dropped_no_buffer(&self) {
+        add(&self.packets_dropped_no_buffer, 1);
+    }
+    pub(crate) fn packet_dropped_queue_full(&self) {
+        add(&self.packets_dropped_queue_full, 1);
+    }
+    pub(crate) fn coded_unit(&self, bytes: usize, split_across: usize) {
+        add(&self.coded_units, 1);
+        raise(&self.worst_unit_bytes, bytes as u64);
+        if split_across > 1 {
+            add(&self.units_split, 1);
+        }
+    }
+    pub(crate) fn packetize_error(&self) {
+        add(&self.packetize_errors, 1);
+    }
+    pub(crate) fn encoded(&self, ns: u64) {
+        self.encode.record(ns);
+    }
+
+    /// Every counter, as of now.
+    pub fn snapshot(&self) -> CodedSenderStatsSnapshot {
+        CodedSenderStatsSnapshot {
+            frames_sent: get(&self.frames_sent),
+            frames_dropped_encode: get(&self.frames_dropped_encode),
+            frames_dropped_queue_full: get(&self.frames_dropped_queue_full),
+            frames_dropped_at_teardown: get(&self.frames_dropped_at_teardown),
+            frames_sent_at_teardown: get(&self.frames_sent_at_teardown),
+            slots_skipped: get(&self.slots_skipped),
+            packets_queued: get(&self.packets_queued),
+            packets_dropped_no_buffer: get(&self.packets_dropped_no_buffer),
+            packets_dropped_queue_full: get(&self.packets_dropped_queue_full),
+            coded_bytes: get(&self.coded_bytes),
+            coded_units: get(&self.coded_units),
+            units_split: get(&self.units_split),
+            worst_unit_bytes: get(&self.worst_unit_bytes),
+            packetize_errors: get(&self.packetize_errors),
+            encode: self.encode.snapshot(),
+        }
+    }
+}
+
+/// A compressed sender's counters at one instant.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct CodedSenderStatsSnapshot {
+    /// Frames put on the wire whole.
+    pub frames_sent: u64,
+    /// Frames the encoder refused. A health signal: something is wrong
+    /// with the frame, the codec or the configuration.
+    pub frames_dropped_encode: u64,
+    /// Frames evicted from the submit queue because the producer outran
+    /// the media clock. Newest-wins, exactly as for an uncompressed
+    /// sender.
+    pub frames_dropped_queue_full: u64,
+    /// Lifecycle artifact, not a health signal (frame-model.md).
+    pub frames_dropped_at_teardown: u64,
+    /// Lifecycle artifact: the frame that was in flight when the session
+    /// was told to stop, finished rather than truncated.
+    pub frames_sent_at_teardown: u64,
+    /// Frame periods with nothing to send — the *producer* being late,
+    /// never a fault of this session.
+    pub slots_skipped: u64,
+    pub packets_queued: u64,
+    pub packets_dropped_no_buffer: u64,
+    pub packets_dropped_queue_full: u64,
+    /// **Bits on the wire**, in bytes: coded payload only, headers
+    /// excluded. Divide by the run's seconds for the Mbps figure C-01's
+    /// table is in.
+    pub coded_bytes: u64,
+    /// Coded units the encoder produced.
+    pub coded_units: u64,
+    /// Coded units that did not fit one packet and were split — C-01's
+    /// 1592-byte finding, counted rather than assumed away. A nonzero
+    /// value here is the block-continuation path being exercised in
+    /// production, which is exactly what ADR 0026 decision 2 expected.
+    pub units_split: u64,
+    /// The largest coded unit this session has seen. The number to compare
+    /// against the path's MTU when a stream misbehaves.
+    pub worst_unit_bytes: u64,
+    /// Payloads that could not be built. A bug, not an input problem.
+    pub packetize_errors: u64,
+    /// **Encode milliseconds**: mean and worst.
+    pub encode: DurationSnapshot,
+}
+
+impl CodedSenderStatsSnapshot {
+    /// Mean coded bits per frame sent, or zero before the first frame.
+    pub fn bits_per_frame(&self) -> u64 {
+        (self.coded_bytes * 8)
+            .checked_div(self.frames_sent)
+            .unwrap_or(0)
+    }
+
+    /// Mean packets per frame sent — the number the ST 2110-21 grid is
+    /// built from, after the fact.
+    pub fn packets_per_frame(&self) -> u64 {
+        self.packets_queued
+            .checked_div(self.frames_sent)
+            .unwrap_or(0)
+    }
+
+    /// Whether anything happened that a stream's health depends on.
+    /// Lifecycle artifacts and `slots_skipped` are excluded, per
+    /// frame-model.md's ratified reading.
+    pub fn has_unexplained_drops(&self) -> bool {
+        self.frames_dropped_encode > 0
+            || self.frames_dropped_queue_full > 0
+            || self.packets_dropped_no_buffer > 0
+            || self.packets_dropped_queue_full > 0
+            || self.packetize_errors > 0
+    }
+}
+
+/// A compressed receiver's counters.
+#[derive(Debug, Default)]
+pub struct CodedSessionStats {
+    frames_delivered: AtomicU64,
+    frames_damaged: AtomicU64,
+    frames_dropped_no_buffer: AtomicU64,
+    frames_dropped_consumer: AtomicU64,
+    frames_dropped_decode: AtomicU64,
+    packets_placed: AtomicU64,
+    packets_lost: AtomicU64,
+    packets_ignored_flow: AtomicU64,
+    packets_wrong_payload_type: AtomicU64,
+    parse_errors_rtp: AtomicU64,
+    parse_errors_payload: AtomicU64,
+    units_decoded: AtomicU64,
+    units_lost: AtomicU64,
+    units_refused: AtomicU64,
+    coded_bytes: AtomicU64,
+    decode: Durations,
+}
+
+impl CodedSessionStats {
+    pub(crate) fn frame_delivered(&self) {
+        add(&self.frames_delivered, 1);
+    }
+    pub(crate) fn frame_damaged(&self) {
+        add(&self.frames_damaged, 1);
+    }
+    pub(crate) fn frame_dropped_no_buffer(&self) {
+        add(&self.frames_dropped_no_buffer, 1);
+    }
+    pub(crate) fn frame_dropped_consumer(&self) {
+        add(&self.frames_dropped_consumer, 1);
+    }
+    pub(crate) fn frame_dropped_decode(&self) {
+        add(&self.frames_dropped_decode, 1);
+    }
+    pub(crate) fn packet_placed(&self, coded_len: usize) {
+        add(&self.packets_placed, 1);
+        add(&self.coded_bytes, coded_len as u64);
+    }
+    pub(crate) fn packets_lost(&self, n: u64) {
+        add(&self.packets_lost, n);
+    }
+    pub(crate) fn packet_ignored_flow(&self) {
+        add(&self.packets_ignored_flow, 1);
+    }
+    pub(crate) fn packet_wrong_payload_type(&self) {
+        add(&self.packets_wrong_payload_type, 1);
+    }
+    pub(crate) fn parse_error_rtp(&self) {
+        add(&self.parse_errors_rtp, 1);
+    }
+    pub(crate) fn parse_error_payload(&self) {
+        add(&self.parse_errors_payload, 1);
+    }
+    pub(crate) fn unit_decoded(&self) {
+        add(&self.units_decoded, 1);
+    }
+    pub(crate) fn units_lost(&self, n: u64) {
+        add(&self.units_lost, n);
+    }
+    pub(crate) fn unit_refused(&self) {
+        add(&self.units_refused, 1);
+    }
+    pub(crate) fn decoded(&self, ns: u64) {
+        self.decode.record(ns);
+    }
+
+    /// Every counter, as of now.
+    pub fn snapshot(&self) -> CodedSessionStatsSnapshot {
+        CodedSessionStatsSnapshot {
+            frames_delivered: get(&self.frames_delivered),
+            frames_damaged: get(&self.frames_damaged),
+            frames_dropped_no_buffer: get(&self.frames_dropped_no_buffer),
+            frames_dropped_consumer: get(&self.frames_dropped_consumer),
+            frames_dropped_decode: get(&self.frames_dropped_decode),
+            packets_placed: get(&self.packets_placed),
+            packets_lost: get(&self.packets_lost),
+            packets_ignored_flow: get(&self.packets_ignored_flow),
+            packets_wrong_payload_type: get(&self.packets_wrong_payload_type),
+            parse_errors_rtp: get(&self.parse_errors_rtp),
+            parse_errors_payload: get(&self.parse_errors_payload),
+            units_decoded: get(&self.units_decoded),
+            units_lost: get(&self.units_lost),
+            units_refused: get(&self.units_refused),
+            coded_bytes: get(&self.coded_bytes),
+            decode: self.decode.snapshot(),
+        }
+    }
+}
+
+/// A compressed receiver's counters at one instant.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct CodedSessionStatsSnapshot {
+    pub frames_delivered: u64,
+    /// Frames delivered with something missing — flagged, not withheld
+    /// (frame-model.md).
+    pub frames_damaged: u64,
+    pub frames_dropped_no_buffer: u64,
+    pub frames_dropped_consumer: u64,
+    /// Frames the decoder refused outright. Distinct from a *damaged*
+    /// frame: damage is the contracted outcome of loss, and this is the
+    /// codec saying it could not produce a picture at all.
+    pub frames_dropped_decode: u64,
+    pub packets_placed: u64,
+    /// Packets the sequence numbers prove never arrived.
+    pub packets_lost: u64,
+    pub packets_ignored_flow: u64,
+    pub packets_wrong_payload_type: u64,
+    pub parse_errors_rtp: u64,
+    /// Payloads that were not readable as ST 2110-22.
+    pub parse_errors_payload: u64,
+    /// Whole coded units handed to the decoder.
+    pub units_decoded: u64,
+    /// Coded units abandoned because a packet of theirs was lost. Each
+    /// one becomes the decoder's deterministic fill — a defined picture,
+    /// never a torn frame.
+    pub units_lost: u64,
+    /// Coded units the decoder itself refused. Counted apart from
+    /// `units_lost`, which is the network's doing, because this one is
+    /// the codec's.
+    pub units_refused: u64,
+    /// Coded bytes received, payload headers excluded.
+    pub coded_bytes: u64,
+    /// **Decode milliseconds**: mean and worst.
+    pub decode: DurationSnapshot,
+}
+
+impl CodedSessionStatsSnapshot {
+    /// Whether anything happened that a stream's health depends on.
+    pub fn has_unexplained_drops(&self) -> bool {
+        self.packets_lost > 0
+            || self.frames_damaged > 0
+            || self.frames_dropped_no_buffer > 0
+            || self.frames_dropped_decode > 0
+            || self.parse_errors_rtp > 0
+            || self.parse_errors_payload > 0
+            || self.units_lost > 0
+            || self.units_refused > 0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn durations_report_mean_and_worst_separately() {
+        let d = Durations::default();
+        assert_eq!(d.snapshot(), DurationSnapshot::default());
+        d.record(1_000_000);
+        d.record(3_000_000);
+        d.record(2_000_000);
+        let snap = d.snapshot();
+        assert_eq!(snap.count, 3);
+        assert_eq!(snap.mean_ns, 2_000_000);
+        assert_eq!(snap.worst_ns, 3_000_000);
+        assert!((snap.mean_ms() - 2.0).abs() < 1e-9);
+        assert!((snap.worst_ms() - 3.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn a_sender_reports_bits_and_packets_per_frame() {
+        let stats = CodedSenderStats::default();
+        for _ in 0..4 {
+            stats.packet_queued(1000);
+        }
+        stats.frame_sent();
+        stats.frame_sent();
+        let snap = stats.snapshot();
+        assert_eq!(snap.coded_bytes, 4000);
+        assert_eq!(snap.bits_per_frame(), 16_000);
+        assert_eq!(snap.packets_per_frame(), 2);
+        assert!(!snap.has_unexplained_drops());
+    }
+
+    #[test]
+    fn a_split_unit_is_counted_and_the_worst_one_is_remembered() {
+        let stats = CodedSenderStats::default();
+        stats.coded_unit(900, 1);
+        stats.coded_unit(1592, 2);
+        stats.coded_unit(1200, 1);
+        let snap = stats.snapshot();
+        assert_eq!(snap.coded_units, 3);
+        assert_eq!(snap.units_split, 1, "only the oversized one was split");
+        assert_eq!(snap.worst_unit_bytes, 1592, "C-01's number, observed");
+    }
+
+    /// The ratified reading of frame-model.md: lifecycle artifacts and a
+    /// late producer are not health signals.
+    #[test]
+    fn lifecycle_artifacts_are_not_unexplained_drops() {
+        let stats = CodedSenderStats::default();
+        stats.frames_sent_at_teardown(1);
+        stats.frames_dropped_at_teardown(3);
+        stats.slots_skipped(10);
+        assert!(!stats.snapshot().has_unexplained_drops());
+
+        stats.frame_dropped_encode();
+        assert!(stats.snapshot().has_unexplained_drops());
+    }
+
+    #[test]
+    fn a_receivers_counters_separate_the_networks_loss_from_the_codecs() {
+        let stats = CodedSessionStats::default();
+        stats.units_lost(2);
+        stats.unit_refused();
+        let snap = stats.snapshot();
+        assert_eq!(snap.units_lost, 2);
+        assert_eq!(snap.units_refused, 1);
+        assert!(snap.has_unexplained_drops());
+    }
+}

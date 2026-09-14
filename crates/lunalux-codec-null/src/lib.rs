@@ -181,6 +181,11 @@ fn set_global_error(text: &str) {
 /// State common to both instance kinds: somewhere to put an error string
 /// that stays valid until the next call.
 struct Instance {
+    /// The most bytes a frame of this configuration could be, which is
+    /// what the buffer is allocated at. See [`Instance::new`].
+    capacity: usize,
+    /// Bytes in the frame actually being carried, learned from the frame
+    /// the host hands over.
     frame_bytes: usize,
     /// The whole frame, encoder-side after `encode_begin`, decoder-side
     /// as packets arrive.
@@ -195,25 +200,33 @@ struct Instance {
 }
 
 impl Instance {
+    /// Allocate for the largest frame this configuration's geometry could
+    /// produce.
+    ///
+    /// **An identity codec sizes its frame from the frame it is handed,
+    /// not from its configuration**, and that is a deliberate choice worth
+    /// stating because it exposes a real gap in the v1 ABI: `chroma` is
+    /// one bit, 4:4:4 or 4:2:0, which is what PyroWave's bitstream
+    /// carries — but this engine's wire format is **4:2:2**, and there is
+    /// no way in v1 to label a frame as that. A codec that computed frame
+    /// bytes from `config.chroma` would refuse every wire-native frame
+    /// this engine has. This one does not have to care, and does not: it
+    /// copies whatever the planes cover.
+    ///
+    /// The configuration still bounds it. Six bytes a pixel is 4:4:4 at
+    /// twelve bits, the largest thing v1 can describe, so a frame larger
+    /// than that is refused rather than grown into — the ceiling is
+    /// chosen, not discovered.
     fn new(config: &Config) -> Option<Self> {
-        // Bytes per component, rounded up: 8-bit is one, 10- and 12-bit
-        // are two. An identity codec does not care what the bits mean, but
-        // it does have to agree with the caller about how many there are.
-        let component_bytes = if config.depth == DEPTH_8 { 1 } else { 2 };
-        // 4:4:4 is three components per pixel; 4:2:0 is one and a half,
-        // which is three halves — computed in halves to stay integral.
-        let halves = if config.chroma == CHROMA_420 { 3 } else { 6 };
         let pixels = (config.width as usize).checked_mul(config.height as usize)?;
-        let frame_bytes = pixels
-            .checked_mul(component_bytes)?
-            .checked_mul(halves)?
-            .checked_div(2)?;
-        if frame_bytes == 0 {
+        let capacity = pixels.checked_mul(6)?;
+        if capacity == 0 {
             return None;
         }
         Some(Self {
-            frame_bytes,
-            buffer: vec![FILL; frame_bytes],
+            capacity,
+            frame_bytes: 0,
+            buffer: vec![FILL; capacity],
             packets: 0,
             needs_clear: true,
             error: b"no error\0".to_vec(),
@@ -245,6 +258,34 @@ unsafe fn plane_bytes(frame: &Frame) -> usize {
         total = total.saturating_add(frame.strides[i].saturating_mul(frame.height as usize));
     }
     total
+}
+
+/// Bytes a frame covers, in whichever storage it is.
+///
+/// # Safety
+///
+/// `frame` must be valid per the ABI.
+unsafe fn frame_bytes_of(frame: &Frame) -> Option<usize> {
+    let bytes = match frame.kind {
+        FRAME_HOST_PLANES => {
+            if frame.plane_count == 0 || frame.plane_count as usize > MAX_PLANES {
+                return None;
+            }
+            // SAFETY: the caller's contract.
+            unsafe { plane_bytes(frame) }
+        }
+        #[cfg(target_os = "macos")]
+        FRAME_IOSURFACE => {
+            let ptr = std::ptr::NonNull::new(frame.surface)?;
+            // SAFETY: the ABI says this is a live IOSurfaceRef borrowed
+            // for the call; `from_raw` retains and the handle releases
+            // when it drops at the end of this block.
+            let surface = unsafe { lunalux_surface::Surface::from_raw(ptr) };
+            surface.len()
+        }
+        _ => return None,
+    };
+    (bytes > 0).then_some(bytes)
 }
 
 /// Copies a frame's pixels out, into `out`, from whichever storage it is
@@ -285,8 +326,10 @@ unsafe fn read_frame(frame: &Frame, out: &mut [u8]) -> bool {
             let Ok(map) = surface.map() else {
                 return false;
             };
-            let take = map.len().min(out.len());
-            out[..take].copy_from_slice(&map[..take]);
+            if map.len() < out.len() {
+                return false;
+            }
+            out.copy_from_slice(&map[..out.len()]);
             true
         }
         _ => false,
@@ -328,8 +371,10 @@ unsafe fn write_frame(frame: &mut Frame, src: &[u8]) -> bool {
             let Ok(mut map) = surface.map_mut() else {
                 return false;
             };
-            let take = map.len().min(src.len());
-            map[..take].copy_from_slice(&src[..take]);
+            if map.len() < src.len() {
+                return false;
+            }
+            map[..src.len()].copy_from_slice(src);
             true
         }
         _ => false,
@@ -380,27 +425,27 @@ unsafe extern "C" fn encode_begin(instance: *mut c_void, frame: *const Frame) ->
     let Some(frame) = (unsafe { frame.as_ref() }) else {
         return state.fail("null frame", ERR_ARGUMENT);
     };
-    if frame.kind == FRAME_HOST_PLANES {
-        // SAFETY: a valid frame per the caller's contract.
-        let covered = unsafe { plane_bytes(frame) };
-        if covered < state.frame_bytes {
-            let text = format!(
-                "frame planes cover {covered} bytes; this configuration is {} bytes",
-                state.frame_bytes
-            );
-            return state.fail(&text, ERR_ARGUMENT);
-        }
+    // SAFETY: a valid frame per the caller's contract.
+    let bytes = match unsafe { frame_bytes_of(frame) } {
+        Some(bytes) => bytes,
+        None => return state.fail("a frame with no readable bytes", ERR_ARGUMENT),
+    };
+    if bytes > state.capacity {
+        let text = format!(
+            "frame is {bytes} bytes; this configuration's ceiling is {}",
+            state.capacity
+        );
+        return state.fail(&text, ERR_ARGUMENT);
     }
-    let frame_bytes = state.frame_bytes;
-    state.buffer.resize(frame_bytes, FILL);
-    // SAFETY: a valid frame; `buffer` is exactly `frame_bytes` long.
-    if !unsafe { read_frame(frame, &mut state.buffer) } {
+    state.frame_bytes = bytes;
+    // SAFETY: a valid frame; the slice is exactly `bytes` long.
+    if !unsafe { read_frame(frame, &mut state.buffer[..bytes]) } {
         return state.fail(
             "could not read the frame this codec was handed",
             ERR_ARGUMENT,
         );
     }
-    state.packets = frame_bytes.div_ceil(PACKET_BYTES);
+    state.packets = bytes.div_ceil(PACKET_BYTES);
     state.ok();
     state.packets as i32
 }
@@ -474,11 +519,11 @@ unsafe extern "C" fn decode_packet(instance: *mut c_void, buf: *const u8, len: u
         );
         return state.fail(&text, ERR_ARGUMENT);
     }
-    if offset + declared > state.frame_bytes {
+    if offset + declared > state.capacity {
         let text = format!(
-            "packet covers bytes {offset}..{} of a {}-byte frame",
+            "packet covers bytes {offset}..{} of a frame whose ceiling is {}",
             offset + declared,
-            state.frame_bytes
+            state.capacity
         );
         return state.fail(&text, ERR_ARGUMENT);
     }
@@ -487,8 +532,7 @@ unsafe extern "C" fn decode_packet(instance: *mut c_void, buf: *const u8, len: u
     // actually arrived overwrites it. A byte no packet covered is FILL, on
     // every run, whatever the buffer held before.
     if state.needs_clear {
-        state.buffer.clear();
-        state.buffer.resize(state.frame_bytes, FILL);
+        state.buffer.fill(FILL);
         state.needs_clear = false;
     }
     state.buffer[offset..offset + declared].copy_from_slice(body);
@@ -510,22 +554,23 @@ unsafe extern "C" fn decode_finish(instance: *mut c_void, frame_out: *mut Frame)
         // Not one packet arrived. The contract still holds: a whole frame
         // of the deterministic fill, not a stall and not the last frame
         // showing through.
-        state.buffer.clear();
-        state.buffer.resize(state.frame_bytes, FILL);
+        state.buffer.fill(FILL);
     }
-    if frame.kind == FRAME_HOST_PLANES {
-        // SAFETY: a valid frame per the caller's contract.
-        let covered = unsafe { plane_bytes(frame) };
-        if covered < state.frame_bytes {
-            let text = format!(
-                "output frame planes cover {covered} bytes; this configuration is {} bytes",
-                state.frame_bytes
-            );
-            return state.fail(&text, ERR_ARGUMENT);
-        }
+    // SAFETY: a valid frame per the caller's contract.
+    let bytes = match unsafe { frame_bytes_of(frame) } {
+        Some(bytes) => bytes,
+        None => return state.fail("an output frame with no writable bytes", ERR_ARGUMENT),
+    };
+    if bytes > state.capacity {
+        let text = format!(
+            "output frame is {bytes} bytes; this configuration's ceiling is {}",
+            state.capacity
+        );
+        return state.fail(&text, ERR_ARGUMENT);
     }
-    // SAFETY: a valid writable frame; `buffer` is `frame_bytes` long.
-    if !unsafe { write_frame(frame, &state.buffer) } {
+    state.frame_bytes = bytes;
+    // SAFETY: a valid writable frame; the slice is exactly `bytes` long.
+    if !unsafe { write_frame(frame, &state.buffer[..bytes]) } {
         return state.fail(
             "could not write the frame this codec was handed",
             ERR_INTERNAL,

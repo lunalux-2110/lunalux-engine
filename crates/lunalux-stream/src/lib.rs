@@ -147,6 +147,10 @@ mod audio_session;
 mod audio_source;
 mod audio_stats;
 mod avsync;
+mod coded_config;
+mod coded_sender;
+mod coded_session;
+mod coded_stats;
 mod config;
 mod drain;
 mod engine;
@@ -178,13 +182,25 @@ pub use avsync::{
     AvSync, AvSyncConfig, AvSyncSnapshot, Essence, MediaClkPair, PairingBasis, PairingRefusal,
     DEFAULT_TOLERANCE_NS, MAX_PLAUSIBLE_MEDIACLK_SKEW_NS,
 };
+pub use coded_config::{
+    CodedReceiverConfig, CodedSenderConfig, CODED_SMPTE_STANDARD_NUMBER,
+    DEFAULT_MAX_CODED_UNIT_BYTES,
+};
+pub use coded_sender::CodedSenderSession;
+pub use coded_session::CodedReceiverSession;
+pub use coded_stats::{
+    CodedSenderStats, CodedSenderStatsSnapshot, CodedSessionStats, CodedSessionStatsSnapshot,
+    DurationSnapshot,
+};
 pub use config::{
     video_format_from_fmtp, ReceiverConfig, DEFAULT_FRAME_POOL_FRAMES,
     DEFAULT_FRAME_QUEUE_CAPACITY, DEFAULT_PACKET_BUFFER_BYTES, DEFAULT_PACKET_POOL_BUFFERS,
     DEFAULT_PACKET_QUEUE_CAPACITY,
 };
 pub use drain::{DrainSnapshot, STALL_THRESHOLD};
-pub use engine::{host_clock_identity, AudioReceiver, Engine, Receiver, Sender};
+pub use engine::{
+    host_clock_identity, AudioReceiver, CodedReceiver, CodedSender, Engine, Receiver, Sender,
+};
 pub use error::{ConfigError, StreamError};
 pub use frame::{FrameBuf, FrameIntegrity, FramePool, FrameStorageKind, VideoFrame};
 pub use latency::LatencySnapshot;
