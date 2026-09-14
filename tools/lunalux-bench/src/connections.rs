@@ -1241,6 +1241,7 @@ mod tests {
                 api_proto: "http".into(),
                 api_auth: false,
                 counters: None,
+                priority: None,
                 interface_indices: vec![1],
                 changes: 0,
             }
@@ -2071,6 +2072,7 @@ mod tests {
             api_proto: "http".into(),
             api_auth: false,
             counters: None,
+            priority: None,
             interface_indices: vec![1],
             changes: 0,
         };
