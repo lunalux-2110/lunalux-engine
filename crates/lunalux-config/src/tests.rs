@@ -970,3 +970,136 @@ fn the_slot_list_survives_being_written_and_read_back() {
     assert!(warnings.is_empty(), "{warnings:?}");
     assert_eq!(again.viewer_slots(), ["Confidence", "Program"]);
 }
+
+// ------------------------------------------------------------- sender rows
+
+/// A machine nobody has configured offers exactly what G-02 compiled in,
+/// under exactly the names G-02 used: the point of ADR 0024's default is
+/// that an existing install upgrades and notices nothing.
+#[test]
+fn a_fresh_install_offers_the_two_rows_it_always_had() {
+    let config = Config::default();
+    assert_eq!(config.sender_rows(), ["Pattern 1", "Pattern 2"]);
+    assert!(
+        !config
+            .problems(&[])
+            .iter()
+            .any(|p| p.setting == "sender.rows"),
+        "the default shape of this machine is not something to complain about"
+    );
+}
+
+/// The owner's ask, read back from the file the way they would have typed
+/// it: "configuring multiple test patterns from a generator" is four rows
+/// named for what is on them.
+#[test]
+fn the_rows_are_whatever_the_operator_named_in_whatever_order() {
+    let (config, warnings) = Config::from_toml(
+        "[sender]\n\
+         rows = \"Bars, Slate, Grid, Sync test\"\n",
+    )
+    .unwrap();
+    assert!(warnings.is_empty(), "{warnings:?}");
+    assert_eq!(
+        config.sender_rows(),
+        ["Bars", "Slate", "Grid", "Sync test"],
+        "the order written is the order shown, and the order groups are taken in"
+    );
+}
+
+/// A receive-only machine offering nothing is a real answer, not a syntax
+/// error — the mirror of the same rule for slots, and worth saying for the
+/// same reason.
+#[test]
+fn a_machine_may_declare_no_rows_at_all_and_is_told_what_that_means() {
+    let (config, _) = Config::from_toml("[sender]\nrows = \"\"\n").unwrap();
+    assert!(config.sender_rows().is_empty());
+    let problem = config
+        .problems(&[])
+        .into_iter()
+        .find(|p| p.setting == "sender.rows")
+        .expect("a machine nothing can route from should say so");
+    assert!(!problem.blocking, "it is a choice, not a fault");
+    assert!(
+        problem.message.contains("route video from it"),
+        "{problem:?}"
+    );
+}
+
+/// The same four refusals as a slot list, in the operator's own noun: a
+/// person naming rows must not be told about slots.
+#[test]
+fn a_row_list_that_could_not_work_is_refused_by_sentence() {
+    for (typed, needle) in [
+        ("Bars,,Grid", "Row 2 has no name"),
+        ("Bars, Bars", "more than one row called"),
+        ("a = b", "identity across restarts"),
+        ("no#hash", "identity across restarts"),
+    ] {
+        let error = parse_row_list(typed).unwrap_err();
+        assert!(
+            error.contains(needle),
+            "{typed:?} said {error:?}, expected it to mention {needle:?}"
+        );
+        assert!(
+            !error.contains("slot"),
+            "a row refusal must not talk about slots: {error:?}"
+        );
+    }
+    let too_many: Vec<String> = (0..=MAX_SENDER_ROWS).map(|n| format!("Row {n}")).collect();
+    let error = parse_row_list(&too_many.join(",")).unwrap_err();
+    assert!(error.contains("the most is 16"), "{error}");
+
+    // And the file refuses it the same way, naming the setting.
+    let error = Config::from_toml("[sender]\nrows = \"Bars, Bars\"\n").unwrap_err();
+    assert!(error.to_string().contains("sender.rows"), "{error}");
+}
+
+/// Row names are half a line in the node's identity file, exactly as slot
+/// names are, so the two lists trim identically.
+#[test]
+fn row_names_are_trimmed_so_a_stray_space_is_not_a_different_row() {
+    assert_eq!(
+        parse_row_list("  Bars ,Grid  ").unwrap(),
+        ["Bars", "Grid"]
+    );
+    assert!(parse_row_list("   ").unwrap().is_empty());
+}
+
+#[test]
+fn the_row_list_survives_being_written_and_read_back() {
+    let mut config = Config::default();
+    config.sender.rows = vec!["Slate".into(), "Bars".into(), "Grid".into()];
+    let (again, warnings) = Config::from_toml(&config.to_toml()).unwrap();
+    assert!(warnings.is_empty(), "{warnings:?}");
+    assert_eq!(again.sender_rows(), ["Slate", "Bars", "Grid"]);
+}
+
+/// ADR 0024 chose `[sender] rows` to be *exactly* `[viewer] slots` so that
+/// an operator who has learned one has learned the other. That is a
+/// property worth a test, because the two parsers share a mechanism and
+/// could drift apart in what they accept while both still passing their
+/// own tests.
+#[test]
+fn the_two_name_lists_accept_and_refuse_exactly_the_same_strings() {
+    for typed in [
+        "",
+        "   ",
+        "One",
+        "  One , Two  ",
+        "One,,Two",
+        "One, One",
+        "a = b",
+        "no#hash",
+        "SDI 3/Ancillary, Confidence",
+    ] {
+        assert_eq!(
+            parse_slot_list(typed).is_ok(),
+            parse_row_list(typed).is_ok(),
+            "the two lists disagree about {typed:?}"
+        );
+        if let (Ok(slots), Ok(rows)) = (parse_slot_list(typed), parse_row_list(typed)) {
+            assert_eq!(slots, rows, "the two lists read {typed:?} differently");
+        }
+    }
+}
