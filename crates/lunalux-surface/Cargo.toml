@@ -1,0 +1,14 @@
+[package]
+name = "lunalux-surface"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+description = "A GPU-shareable image buffer: IOSurface on Darwin, nothing yet elsewhere."
+
+[dependencies]
+thiserror.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+libc.workspace = true

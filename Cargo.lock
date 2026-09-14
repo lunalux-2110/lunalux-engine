@@ -1592,6 +1592,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "lunalux-codec-host"
+version = "0.0.1"
+dependencies = [
+ "libc",
+ "lunalux-codec-null",
+ "lunalux-surface",
+ "thiserror 2.0.20",
+]
+
+[[package]]
+name = "lunalux-codec-null"
+version = "0.0.1"
+dependencies = [
+ "lunalux-surface",
+]
+
+[[package]]
 name = "lunalux-config"
 version = "0.0.1"
 dependencies = [
@@ -1742,12 +1759,23 @@ dependencies = [
 name = "lunalux-stream"
 version = "0.0.1"
 dependencies = [
+ "lunalux-codec-host",
+ "lunalux-codec-null",
  "lunalux-net",
  "lunalux-pcap",
  "lunalux-sdp",
+ "lunalux-surface",
  "lunalux-timebase",
  "socket2",
  "st2110-core",
+ "thiserror 2.0.20",
+]
+
+[[package]]
+name = "lunalux-surface"
+version = "0.0.1"
+dependencies = [
+ "libc",
  "thiserror 2.0.20",
 ]
 

@@ -1,0 +1,638 @@
+//! One compressed sender session: a thread that turns frames into a paced
+//! ST 2110-22 flow.
+//!
+//! ```text
+//!   producer ──submit──▶ FrameSender ─▶ sender thread ─▶ TxSender ─▶ wire
+//!                        (bounded,          │             (lunalux-net:
+//!                         newest-wins)      │              burst pacer)
+//!                                           ├─ media clock      (RTP timestamps)
+//!                                           ├─ Encoder          (the plugin)
+//!                                           ├─ coded::UnitPacketizer
+//!                                           ├─ rtp::build_into  (headers, marker)
+//!                                           └─ CodedSenderStats
+//! ```
+//!
+//! # What is different from a 2110-20 sender, and what is not
+//!
+//! **Not different:** the media clock, the grid, the gapped departure
+//! model, newest-wins submission, the skip-a-slot policy when a producer
+//! is late, finishing the in-flight frame at teardown. ADR 0026 decision 2
+//! says "-21 shaping is unchanged in kind", and this module is what that
+//! sentence means in code.
+//!
+//! **Different, and only this:** the number of packets in a frame is not a
+//! constant. An uncompressed 1080p frame is always 4147 packets; a
+//! compressed one is however many the picture cost this time. So the grid
+//! is built per frame, from a count the encoder reports *before* any
+//! packet goes out — which is exactly why the ABI's encode is two calls
+//! (`encode_begin` → count, then `encode_take` per packet) rather than
+//! one.
+//!
+//! # And one thing C-01 measured that the format has to survive
+//!
+//! A codec's packet may be **larger than the packet boundary anybody asked
+//! for** — 1592 bytes against a 1200-byte request, on a test pattern. So
+//! the count that matters for the grid is not the encoder's packet count
+//! but the number of *datagrams* those packets become, which this session
+//! works out by asking [`UnitPacketizer`] before it sends any of them.
+//! `units_split` in the counters is that path being exercised.
+
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+use lunalux_codec_host::{CodecFrame, CodecPlugin, Encoder, FrameStorage, Plane};
+use lunalux_net::{
+    reserve_realtime, spawn_tx, BufferPool, FlowId, PoolBuf, ThreadReservation, TxConfig, TxPacket,
+    TxSender, TxSocket, TxSocketConfig,
+};
+use lunalux_timebase::{MediaTime, TimeBase};
+use st2110_core::coded::{self, UnitPacketizer};
+use st2110_core::rtp::{self, RtpHeader, FIXED_HEADER_LEN, MAX_CSRC};
+use st2110_core::VIDEO_RTP_CLOCK_HZ;
+
+use crate::coded_config::CodedSenderConfig;
+use crate::coded_stats::{CodedSenderStats, CodedSenderStatsSnapshot};
+use crate::error::StreamError;
+use crate::frame::{FrameBuf, FramePool};
+use crate::queue::FrameReceiver;
+use crate::session::SessionId;
+
+/// How long the thread waits for a frame before looking at the clock and
+/// the stop flag again. The same value the uncompressed sender uses, for
+/// the same reason.
+const SUBMIT_POLL: Duration = Duration::from_millis(2);
+
+/// How long to back off when the TX queue is full or the packet pool is
+/// empty. A sleep rather than a spin (ADR 0009 clause 2).
+const BACKOFF: Duration = Duration::from_micros(200);
+
+/// How far into the future the first frame's grid is placed, so its own
+/// first packet is not already late.
+const STARTUP_LEAD: Duration = Duration::from_millis(2);
+
+const RESERVATION_PERIOD: Duration = Duration::from_micros(500);
+/// More than the uncompressed sender's 100 µs: this thread also runs an
+/// encoder, and C-01 measured that at 1.45–2.31 ms per 1080p frame. A
+/// reservation is a floor on CPU share and declaring less than is used
+/// takes capacity from every other real-time thread (ADR 0009 clause 2),
+/// so it is declared at what an encoding sender actually costs.
+const RESERVATION_COMPUTATION: Duration = Duration::from_micros(400);
+
+/// A running compressed sender session. Dropping it stops the session and
+/// joins its thread.
+#[derive(Debug)]
+pub struct CodedSenderSession {
+    id: SessionId,
+    name: String,
+    stats: Arc<CodedSenderStats>,
+    stop: Arc<AtomicBool>,
+    thread: Option<JoinHandle<()>>,
+    thread_policy: Option<ThreadReservation>,
+}
+
+/// What [`CodedSenderSession::spawn`] hands back to the engine.
+pub(crate) struct CodedSenderHandles {
+    pub(crate) frames: crate::queue::FrameSender,
+    pub(crate) pool: FramePool,
+    pub(crate) local_addr: std::net::SocketAddrV4,
+}
+
+impl CodedSenderSession {
+    /// Open the socket `config` describes and start a compressed sender
+    /// on it, encoding with `plugin`.
+    ///
+    /// Everything a human can fix comes back here, synchronously, before
+    /// any thread is spawned: a bad configuration, a socket that will not
+    /// open, and — the one that is new — a codec that will not take this
+    /// configuration, reported in the codec's own words.
+    pub(crate) fn spawn(
+        id: SessionId,
+        config: CodedSenderConfig,
+        plugin: &CodecPlugin,
+        timebase: Arc<dyn TimeBase>,
+    ) -> Result<(Self, CodedSenderHandles), StreamError> {
+        config.validate()?;
+
+        // The encoder first: a codec that refuses this geometry should be
+        // heard before a socket is opened, not after.
+        let encoder = plugin
+            .encoder(config.codec_config())
+            .map_err(|source| StreamError::Codec { source })?;
+
+        let socket = TxSocket::open(
+            &TxSocketConfig::unicast(config.destination)
+                .with_interface(config.interface.clone())
+                .with_ttl(config.ttl)
+                .with_multicast_loop(config.multicast_loop),
+        )?;
+        let local_addr = socket.local_addr();
+
+        let pool = BufferPool::new(config.packet_pool_buffers, config.packet_buffer_bytes)?;
+        let mut tx_config = TxConfig::new(config.packet_queue_capacity);
+        if let Some(ns) = config.burst_period_ns {
+            tx_config = tx_config.with_burst_period_ns(ns);
+        }
+        let tx = spawn_tx(vec![socket], pool, Arc::clone(&timebase), &tx_config)?;
+
+        let frame_pool = FramePool::for_geometry(
+            &config.format,
+            config.width,
+            config.height,
+            config.frame_pool_frames,
+        )?;
+        let (frames_tx, frames_rx) = crate::queue::channel(config.frame_queue_capacity)?;
+
+        let stats = Arc::new(CodedSenderStats::default());
+        let stop = Arc::new(AtomicBool::new(false));
+        let name = config.name.clone();
+
+        let core = Core {
+            frames: frames_rx,
+            tx,
+            timebase,
+            stats: Arc::clone(&stats),
+            encoder,
+            coded: vec![0u8; coded_scratch_bytes(config.frame_bytes())],
+            units: Vec::with_capacity(4096),
+            schedule: Schedule::new(&config),
+            config,
+            ext_seq: 0,
+            frame_index: 0,
+            epoch: None,
+        };
+
+        let thread_stop = Arc::clone(&stop);
+        let (policy_tx, policy_rx) = mpsc::sync_channel::<Option<ThreadReservation>>(1);
+        let thread = thread::Builder::new()
+            .name(format!("lunalux-coded-sender-{}", id.0))
+            .spawn(move || {
+                let _ = policy_tx.send(reserve_realtime(
+                    RESERVATION_PERIOD.as_nanos() as u64,
+                    RESERVATION_COMPUTATION.as_nanos() as u64,
+                ));
+                run(core, thread_stop);
+            })
+            .map_err(|source| StreamError::SpawnSessionThread { source })?;
+        let thread_policy = policy_rx.recv().unwrap_or(None);
+
+        Ok((
+            Self {
+                id,
+                name,
+                stats,
+                stop,
+                thread: Some(thread),
+                thread_policy,
+            },
+            CodedSenderHandles {
+                frames: frames_tx,
+                pool: frame_pool,
+                local_addr,
+            },
+        ))
+    }
+
+    /// This session's identity within its engine.
+    pub fn id(&self) -> SessionId {
+        self.id
+    }
+
+    /// The session's name, which is also its SDP session name.
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// Counters as of now.
+    pub fn stats(&self) -> CodedSenderStatsSnapshot {
+        self.stats.snapshot()
+    }
+
+    /// A handle on the counters that keeps working after the session is
+    /// torn down.
+    pub fn stats_handle(&self) -> Arc<CodedSenderStats> {
+        Arc::clone(&self.stats)
+    }
+
+    /// The real-time reservation in force on this session's thread.
+    pub fn thread_policy(&self) -> Option<ThreadReservation> {
+        self.thread_policy
+    }
+
+    /// Whether the session thread is still running.
+    pub fn is_running(&self) -> bool {
+        self.thread.as_ref().is_some_and(|t| !t.is_finished())
+    }
+
+    /// Stop the session and take its final counters.
+    pub fn stop(mut self) -> CodedSenderStatsSnapshot {
+        self.stop_and_join();
+        self.stats.snapshot()
+    }
+
+    fn stop_and_join(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+impl Drop for CodedSenderSession {
+    fn drop(&mut self) {
+        self.stop_and_join();
+    }
+}
+
+/// Bytes of scratch for one frame's whole coded output.
+///
+/// Sized for the worst codec this engine can be asked to carry, which is
+/// the **null codec** — an identity codec whose "compressed" frame is the
+/// frame plus a header per packet. So the ceiling is the uncompressed
+/// frame with room to spare rather than anything a real codec would use;
+/// a 1080p PyroWave frame at 4 bpp is about a twentieth of it. One
+/// allocation per session, never grown (packet-model.md rule 1).
+fn coded_scratch_bytes(frame_bytes: usize) -> usize {
+    frame_bytes + frame_bytes / 4 + 64 * 1024
+}
+
+/// The exact rational arithmetic behind frame instants, RTP timestamps and
+/// departure times. Nothing accumulates: every value is a function of the
+/// frame index.
+#[derive(Debug, Clone, Copy)]
+struct Schedule {
+    num: u128,
+    den: u128,
+    active_window_ns: u128,
+    period_ns: u64,
+    rtp_offset: u32,
+}
+
+impl Schedule {
+    fn new(config: &CodedSenderConfig) -> Self {
+        Self {
+            num: config.frame_rate.num.max(1) as u128,
+            den: config.frame_rate.den.max(1) as u128,
+            active_window_ns: config.active_window_ns() as u128,
+            period_ns: config.frame_period_ns(),
+            rtp_offset: config.rtp_offset,
+        }
+    }
+
+    fn frame_offset_ns(&self, index: u64) -> i64 {
+        ((index as u128 * 1_000_000_000 * self.den) / self.num) as i64
+    }
+
+    fn rtp_time(&self, index: u64) -> u32 {
+        let ticks = (index as u128 * u128::from(VIDEO_RTP_CLOCK_HZ) * self.den) / self.num;
+        self.rtp_offset.wrapping_add(ticks as u32)
+    }
+
+    /// When packet `n` of `total` departs, given the frame's instant.
+    ///
+    /// The gapped model, with the one change a compressed essence forces:
+    /// an uncompressed sender maps a packet's position *in the image* onto
+    /// the active window, because bytes and rows are the same thing there.
+    /// Coded bytes have no position in the image, so a compressed sender
+    /// spreads its packets evenly across the same window — which is what
+    /// makes `total` have to be known before the first one leaves.
+    fn depart(&self, frame_at: MediaTime, n: usize, total: usize) -> MediaTime {
+        let total = total.max(1) as u128;
+        let within = (self.active_window_ns * n as u128) / total;
+        MediaTime(frame_at.0.saturating_add(within as i64))
+    }
+}
+
+/// Everything one compressed sender thread owns.
+struct Core {
+    frames: FrameReceiver,
+    tx: TxSender,
+    timebase: Arc<dyn TimeBase>,
+    stats: Arc<CodedSenderStats>,
+    config: CodedSenderConfig,
+    schedule: Schedule,
+    encoder: Encoder,
+    /// One frame's whole coded output, allocated once.
+    coded: Vec<u8>,
+    /// `(offset, len)` of each coded unit within `coded`, allocated once.
+    units: Vec<(usize, usize)>,
+    ext_seq: u32,
+    frame_index: u64,
+    epoch: Option<MediaTime>,
+}
+
+/// The sender thread body.
+fn run(mut core: Core, stop: Arc<AtomicBool>) {
+    while !stop.load(Ordering::Acquire) {
+        if core.wait_for_slot(&stop) {
+            continue;
+        }
+        let Some(frame) = core.frames.recv_timeout(SUBMIT_POLL) else {
+            if !core.frames.is_connected() {
+                break;
+            }
+            continue;
+        };
+        core.send_frame(frame.data);
+        // Policy: a frame in flight when the stop flag went up is
+        // finished, not truncated, and counted as the lifecycle artifact
+        // it is (frame-model.md).
+        if stop.load(Ordering::Acquire) {
+            core.stats.frames_sent_at_teardown(1);
+            break;
+        }
+    }
+
+    while core.frames.try_recv().is_some() {
+        core.stats.frames_dropped_at_teardown(1);
+    }
+    core.drain_transmit();
+    let Core { tx, .. } = core;
+    tx.shutdown();
+}
+
+impl Core {
+    fn lookahead_ns(&self) -> i64 {
+        self.schedule.period_ns.max(1_000_000) as i64
+    }
+
+    /// Sleep until the next frame's slot is within the lookahead.
+    fn wait_for_slot(&mut self, stop: &AtomicBool) -> bool {
+        let Some(epoch) = self.epoch else {
+            return false;
+        };
+        let at = epoch.0 + self.schedule.frame_offset_ns(self.frame_index);
+        let ahead = at - self.timebase.now().0 - self.lookahead_ns();
+        if ahead <= 0 {
+            return false;
+        }
+        let nap = (ahead as u64).min(SUBMIT_POLL.as_nanos() as u64);
+        if !stop.load(Ordering::Acquire) {
+            thread::sleep(Duration::from_nanos(nap));
+        }
+        true
+    }
+
+    /// Encode one frame, packetize it onto the grid, hand it to the pacer.
+    fn send_frame(&mut self, data: FrameBuf) {
+        let now = self.timebase.now();
+        let epoch = *self
+            .epoch
+            .get_or_insert_with(|| MediaTime(now.0 + STARTUP_LEAD.as_nanos() as i64));
+
+        // Which slot this frame belongs in: normally the next, and after a
+        // producer stall the first one still ahead of us. The grid does
+        // not slide — a receiver sees missing frames, which is true,
+        // rather than a rate change, which is not.
+        let mut index = self.frame_index;
+        let mut at = MediaTime(epoch.0 + self.schedule.frame_offset_ns(index));
+        if at.0 < now.0 {
+            let behind = (now.0 - at.0) as u128;
+            let period = self.schedule.period_ns.max(1) as u128;
+            let skip = behind.div_ceil(period) as u64;
+            self.stats.slots_skipped(skip);
+            index += skip;
+            at = MediaTime(epoch.0 + self.schedule.frame_offset_ns(index));
+        }
+        self.frame_index = index + 1;
+        let rtp_time = self.schedule.rtp_time(index);
+
+        if !self.encode(&data) {
+            self.stats.frame_dropped_encode();
+            return;
+        }
+
+        // The number the ST 2110-21 grid is built from, known before a
+        // single packet leaves — ADR 0026 decision 2. It is the count of
+        // *datagrams*, not of coded units, because a unit bigger than the
+        // payload budget becomes more than one (C-01's 1592 bytes).
+        let per_packet = self.config.payload_budget - coded::HEADER_LEN;
+        let total_packets: usize = self
+            .units
+            .iter()
+            .map(|(_, len)| len.div_ceil(per_packet))
+            .sum();
+        if total_packets == 0 {
+            self.stats.frame_dropped_encode();
+            return;
+        }
+
+        let mut packet_index = 0usize;
+        let unit_count = self.units.len();
+        for unit_ordinal in 0..unit_count {
+            let (offset, len) = self.units[unit_ordinal];
+            let last_unit = unit_ordinal + 1 == unit_count;
+            let fragments = len.div_ceil(per_packet);
+            self.stats.coded_unit(len, fragments);
+
+            // The borrow has to end before `queue` takes `&mut self`, so
+            // each fragment is built into a pooled buffer inside this
+            // scope and queued outside it.
+            let mut packetizer = match UnitPacketizer::new(
+                unit_ordinal as u16,
+                &self.coded[offset..offset + len],
+                self.config.payload_budget,
+            ) {
+                Ok(p) => p,
+                Err(_) => {
+                    self.stats.packetize_error();
+                    return;
+                }
+            };
+
+            while !packetizer.is_done() {
+                // `self.tx` and `self.coded` are disjoint fields, so the
+                // packetizer's borrow of the latter can stand while the
+                // former is used. Free functions rather than methods for
+                // exactly that reason: `&mut self` here would borrow the
+                // buffer the packetizer is reading.
+                let Some(mut buf) = acquire_packet(&self.tx) else {
+                    self.stats.packet_dropped_no_buffer();
+                    return;
+                };
+                let ext_seq = self.ext_seq;
+                let built = {
+                    let bytes = buf.fill_mut();
+                    let (head, tail) = bytes.split_at_mut(FIXED_HEADER_LEN);
+                    let budget = self.config.payload_budget.min(tail.len());
+                    // Payload straight into the datagram's body, so the
+                    // coded bytes are copied once out of the encoder and
+                    // never again.
+                    let built = match packetizer.next_into(
+                        (ext_seq >> 16) as u16,
+                        last_unit,
+                        &mut tail[..budget],
+                    ) {
+                        Ok(Some(built)) => built,
+                        Ok(None) => break,
+                        Err(_) => {
+                            self.stats.packetize_error();
+                            return;
+                        }
+                    };
+                    let header = RtpHeader {
+                        // The frame's last packet carries the marker, the
+                        // same statement its payload's F flag makes.
+                        marker: last_unit && packetizer.is_done(),
+                        payload_type: self.config.payload_type,
+                        sequence_number: ext_seq as u16,
+                        timestamp: rtp_time,
+                        ssrc: self.config.ssrc,
+                        csrc: [0; MAX_CSRC],
+                        csrc_count: 0,
+                        extension: None,
+                        padding_len: None,
+                    };
+                    if rtp::build_into(head, &header, None, &[]).is_err() {
+                        self.stats.packetize_error();
+                        return;
+                    }
+                    built
+                };
+                buf.set_len(FIXED_HEADER_LEN + built.len);
+
+                self.ext_seq = self.ext_seq.wrapping_add(1);
+                let depart = self.schedule.depart(at, packet_index, total_packets);
+                packet_index += 1;
+                let coded_len = built.coded_len;
+                if queue(
+                    &mut self.tx,
+                    TxPacket {
+                        data: buf,
+                        depart,
+                        flow: FlowId(0),
+                    },
+                ) {
+                    self.stats.packet_queued(coded_len);
+                } else {
+                    self.stats.packet_dropped_queue_full();
+                    return;
+                }
+            }
+        }
+        self.stats.frame_sent();
+    }
+
+    /// Run the encoder over one frame, filling `coded` and `units`.
+    ///
+    /// Returns false when the frame could not be encoded, which the caller
+    /// counts. Never panics and never allocates: a coded unit that will
+    /// not fit the scratch is a counted refusal, because the scratch is a
+    /// ceiling this engine chose and a codec exceeding it is something an
+    /// operator has to hear about rather than something to grow into.
+    fn encode(&mut self, data: &FrameBuf) -> bool {
+        // Read out of `self.config` before the encoder is borrowed
+        // mutably; all four are `Copy`.
+        let (width, height, chroma, depth) = (
+            self.config.width,
+            self.config.height,
+            self.config.chroma,
+            self.config.depth,
+        );
+        let began = Instant::now();
+        let count = {
+            // ADR 0025, at the plugin boundary: a frame that lives on the
+            // GPU is handed over *as a surface*, and nothing copies its
+            // 12.4 MB through host memory to get it there. A frame in host
+            // bytes goes as one packed plane, which is what this engine's
+            // wire-native buffers are.
+            let planes = [Plane {
+                data,
+                stride: data.len() / height.max(1) as usize,
+            }];
+            let frame = CodecFrame {
+                width,
+                height,
+                chroma,
+                depth,
+                storage: host_or_surface(data, &planes),
+            };
+            match self.encoder.begin(&frame) {
+                Ok(count) => count,
+                Err(_) => return false,
+            }
+        };
+        self.stats.encoded(began.elapsed().as_nanos() as u64);
+
+        self.units.clear();
+        let mut end = 0usize;
+        for i in 0..count {
+            if end >= self.coded.len() {
+                return false;
+            }
+            let len = match self.encoder.take(i, &mut self.coded[end..]) {
+                Ok(len) => len,
+                // Includes the "buffer too small" case: the remaining
+                // scratch could not hold this packet. Counted as a frame
+                // the encoder refused rather than silently short.
+                Err(_) => return false,
+            };
+            if len == 0 {
+                continue;
+            }
+            self.units.push((end, len));
+            end += len;
+        }
+        !self.units.is_empty()
+    }
+
+    /// Wait for the packets already queued to reach the wire.
+    fn drain_transmit(&mut self) {
+        let deadline = Instant::now() + Duration::from_millis(200);
+        while Instant::now() < deadline && self.tx.queued() > 0 {
+            thread::sleep(BACKOFF);
+        }
+    }
+}
+
+/// Take a packet buffer, backing off a few times before giving up.
+///
+/// A free function rather than a method so that it borrows only the TX
+/// sender: the caller is mid-packetization with an immutable borrow of the
+/// session's coded scratch alive, and `&mut self` would collide with it.
+fn acquire_packet(tx: &TxSender) -> Option<PoolBuf> {
+    for _ in 0..8 {
+        if let Some(buf) = tx.acquire() {
+            return Some(buf);
+        }
+        thread::sleep(BACKOFF);
+    }
+    None
+}
+
+/// Hand one packet to the pacer, backing off a few times before giving up.
+/// A free function for the reason [`acquire_packet`] is.
+fn queue(tx: &mut TxSender, packet: TxPacket) -> bool {
+    let mut packet = packet;
+    for _ in 0..8 {
+        match tx.try_send(packet) {
+            Ok(()) => return true,
+            Err(returned) => {
+                packet = returned;
+                thread::sleep(BACKOFF);
+            }
+        }
+    }
+    false
+}
+
+/// A frame's storage as the plugin sees it: the surface itself when there
+/// is one, the packed plane otherwise.
+///
+/// This is the whole of ADR 0025 at the codec boundary, and it is three
+/// lines because the surface is handed over rather than read. A GPU
+/// producer pays nothing; a CPU producer is exactly where it was.
+#[cfg(target_os = "macos")]
+fn host_or_surface<'a>(data: &'a FrameBuf, planes: &'a [Plane<'a>]) -> FrameStorage<'a> {
+    match data.surface() {
+        Some(surface) => FrameStorage::Surface(surface),
+        None => FrameStorage::HostPlanes(planes),
+    }
+}
+
+/// The same, on a platform with no surface kind.
+#[cfg(not(target_os = "macos"))]
+fn host_or_surface<'a>(_data: &'a FrameBuf, planes: &'a [Plane<'a>]) -> FrameStorage<'a> {
+    FrameStorage::HostPlanes(planes)
+}

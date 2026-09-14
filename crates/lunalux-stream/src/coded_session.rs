@@ -1,0 +1,493 @@
+//! One compressed receiver session: a thread that turns ST 2110-22 packets
+//! into decoded frames.
+//!
+//! ```text
+//!   PacketSource ─▶ session thread ─▶ FrameSender ─▶ FrameReceiver (consumer)
+//!                        │
+//!                        ├─ st2110_core::rtp          (parse)
+//!                        ├─ st2110_core::reassemble   (frame lifecycle — unchanged)
+//!                        ├─ st2110_core::coded        (payload, unit reassembly)
+//!                        ├─ Decoder                   (the plugin)
+//!                        ├─ FramePool                 (buffers)
+//!                        └─ CodedSessionStats         (counters)
+//! ```
+//!
+//! # The frame lifecycle is not re-implemented
+//!
+//! [`FrameAssembler`](st2110_core::reassemble::FrameAssembler) reads
+//! sequence numbers, timestamps and the marker bit and nothing else, which
+//! makes it codec-agnostic already — so a -22 stream runs it unchanged,
+//! with the same seven ratified reassembly policies, the same resync
+//! behaviour and the same honest loss accounting the -20 path has had
+//! since M2-02. What is new is one layer under it: turning payload
+//! fragments back into the codec's own packets
+//! ([`UnitAssembler`](st2110_core::coded::UnitAssembler)), and handing
+//! those to a decoder.
+//!
+//! # What loss does here
+//!
+//! Three things, at three levels, and keeping them apart is the whole of
+//! the honesty story:
+//!
+//! - **A packet is lost.** The assembler sees the gap in the sequence
+//!   numbers and counts it (`packets_lost`), exactly as for -20.
+//! - **A coded unit is therefore incomplete.** It is dropped whole and
+//!   counted (`units_lost`), and the decoder is never told it existed —
+//!   coded bytes with a hole in them are not slightly-worse coded bytes.
+//! - **The frame is decoded anyway**, from the units that did arrive. The
+//!   ABI requires the missing regions to come back filled
+//!   deterministically, so the result is a defined picture rather than a
+//!   torn one, and the frame is delivered flagged `Damaged` rather than
+//!   withheld (frame-model.md).
+//!
+//! A decoder that refuses outright is a fourth thing
+//! (`frames_dropped_decode`) and is counted apart from all of them,
+//! because that one is the codec's doing and not the network's.
+
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+use lunalux_codec_host::{Chroma, CodecFrameMut, CodecPlugin, Decoder, Depth, PlaneMut};
+use lunalux_net::{reserve_realtime, FlowId, RxPacket, ThreadReservation};
+use lunalux_timebase::{MediaTime, TimeBase};
+use st2110_core::coded::{self, UnitAssembler};
+use st2110_core::reassemble::{
+    DiscardReason, FrameAssembler, FrameReport, PacketMeta, PacketOutcome,
+};
+use st2110_core::rtp;
+
+use crate::coded_config::CodedReceiverConfig;
+use crate::coded_stats::{CodedSessionStats, CodedSessionStatsSnapshot};
+use crate::error::StreamError;
+use crate::frame::{FrameBuf, FrameIntegrity, FramePool, VideoFrame};
+use crate::queue::{self, FrameReceiver, FrameSender};
+use crate::session::SessionId;
+use crate::source::PacketSource;
+
+/// Packets processed before the loop comes up for air.
+const DRAIN_BURST: usize = 1024;
+
+/// How long the thread sleeps when its source has nothing.
+const IDLE_SLEEP: Duration = Duration::from_micros(200);
+
+const RESERVATION_PERIOD: Duration = Duration::from_micros(500);
+/// As for the compressed sender: this thread runs a decoder, which C-01
+/// measured at ~1 ms per 1080p frame, so it declares what it uses.
+const RESERVATION_COMPUTATION: Duration = Duration::from_micros(400);
+
+/// A running compressed receiver session.
+#[derive(Debug)]
+pub struct CodedReceiverSession {
+    id: SessionId,
+    name: String,
+    stats: Arc<CodedSessionStats>,
+    stop: Arc<AtomicBool>,
+    thread: Option<JoinHandle<()>>,
+    thread_policy: Option<ThreadReservation>,
+}
+
+impl CodedReceiverSession {
+    /// Start a compressed receiver reading `source`, decoding with
+    /// `plugin`.
+    pub(crate) fn spawn<S: PacketSource + 'static>(
+        id: SessionId,
+        config: CodedReceiverConfig,
+        source: S,
+        flow: FlowId,
+        plugin: &CodecPlugin,
+        timebase: Arc<dyn TimeBase>,
+    ) -> Result<(Self, FrameReceiver), StreamError> {
+        config.validate()?;
+
+        // The decoder before anything else, so a codec that refuses this
+        // geometry is heard synchronously and in its own words.
+        let decoder = plugin
+            .decoder(config.codec_config())
+            .map_err(|source| StreamError::Codec { source })?;
+
+        let pool = FramePool::for_geometry(
+            &config.format,
+            config.width,
+            config.height,
+            config.frame_pool_frames,
+        )?;
+        let (frames_tx, frames_rx) = queue::channel(config.frame_queue_capacity)?;
+
+        let stats = Arc::new(CodedSessionStats::default());
+        let stop = Arc::new(AtomicBool::new(false));
+        let name = config.name.clone();
+
+        let core = Core {
+            source,
+            flow,
+            payload_type: config.payload_type,
+            timebase,
+            decoder,
+            assembler: FrameAssembler::new(),
+            units: UnitAssembler::new(config.max_coded_unit_bytes),
+            pool,
+            tx: frames_tx,
+            stats: Arc::clone(&stats),
+            config,
+            open: None,
+            frame_index: 0,
+            units_this_frame: 0,
+        };
+
+        let thread_stop = Arc::clone(&stop);
+        let (policy_tx, policy_rx) = mpsc::sync_channel::<Option<ThreadReservation>>(1);
+        let thread = thread::Builder::new()
+            .name(format!("lunalux-coded-rx-{}", id.0))
+            .spawn(move || {
+                let _ = policy_tx.send(reserve_realtime(
+                    RESERVATION_PERIOD.as_nanos() as u64,
+                    RESERVATION_COMPUTATION.as_nanos() as u64,
+                ));
+                run(core, thread_stop);
+            })
+            .map_err(|source| StreamError::SpawnSessionThread { source })?;
+        let thread_policy = policy_rx.recv().unwrap_or(None);
+
+        Ok((
+            Self {
+                id,
+                name,
+                stats,
+                stop,
+                thread: Some(thread),
+                thread_policy,
+            },
+            frames_rx,
+        ))
+    }
+
+    /// Which session this belongs to.
+    pub fn id(&self) -> SessionId {
+        self.id
+    }
+
+    /// The session's name, for diagnostics.
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// Counters as of now.
+    pub fn stats(&self) -> CodedSessionStatsSnapshot {
+        self.stats.snapshot()
+    }
+
+    /// A handle on the counters that outlives the session.
+    pub fn stats_handle(&self) -> Arc<CodedSessionStats> {
+        Arc::clone(&self.stats)
+    }
+
+    /// The real-time reservation in force on this session's thread.
+    pub fn thread_policy(&self) -> Option<ThreadReservation> {
+        self.thread_policy
+    }
+
+    /// Whether the session thread is still running.
+    pub fn is_running(&self) -> bool {
+        self.thread.as_ref().is_some_and(|t| !t.is_finished())
+    }
+
+    /// Stop the session and take its final counters.
+    pub fn stop(mut self) -> CodedSessionStatsSnapshot {
+        self.stop_and_join();
+        self.stats.snapshot()
+    }
+
+    fn stop_and_join(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+impl Drop for CodedReceiverSession {
+    fn drop(&mut self) {
+        self.stop_and_join();
+    }
+}
+
+/// The frame currently being received.
+enum Open {
+    /// A frame is open and its arrival instant is known. Coded units go to
+    /// the decoder as they complete; the pixels appear at `finish`.
+    Filling { arrival: MediaTime },
+}
+
+/// Everything one compressed receiver thread owns.
+struct Core<S: PacketSource> {
+    source: S,
+    flow: FlowId,
+    payload_type: Option<u8>,
+    timebase: Arc<dyn TimeBase>,
+    decoder: Decoder,
+    assembler: FrameAssembler,
+    units: UnitAssembler,
+    pool: FramePool,
+    tx: FrameSender,
+    stats: Arc<CodedSessionStats>,
+    config: CodedReceiverConfig,
+    open: Option<Open>,
+    frame_index: u64,
+    /// Coded units handed to the decoder for the frame currently open, so
+    /// a frame that received nothing at all is distinguishable from one
+    /// that received everything.
+    units_this_frame: u32,
+}
+
+/// The session thread body.
+fn run<S: PacketSource>(mut core: Core<S>, stop: Arc<AtomicBool>) {
+    while !stop.load(Ordering::Acquire) {
+        let mut received = 0usize;
+        while received < DRAIN_BURST {
+            match core.source.try_recv() {
+                Some(packet) => {
+                    core.on_packet(&packet);
+                    received += 1;
+                }
+                None => break,
+            }
+        }
+        if received == 0 {
+            if !core.source.is_running() {
+                break;
+            }
+            thread::sleep(IDLE_SLEEP);
+        }
+    }
+    // Whatever was in flight is reported as it stands: a partial frame at
+    // teardown is delivered flagged, not silently dropped.
+    if let Some(report) = core.assembler.flush() {
+        core.finish_frame(report);
+    }
+}
+
+impl<S: PacketSource> Core<S> {
+    fn on_packet(&mut self, packet: &RxPacket) {
+        if packet.flow != self.flow {
+            self.stats.packet_ignored_flow();
+            return;
+        }
+        let Ok(parsed_rtp) = rtp::parse(&packet.data) else {
+            self.stats.parse_error_rtp();
+            return;
+        };
+        if let Some(expected) = self.payload_type {
+            if parsed_rtp.header.payload_type != expected {
+                self.stats.packet_wrong_payload_type();
+                return;
+            }
+        }
+        let Ok(payload) = coded::parse(parsed_rtp.payload) else {
+            self.stats.parse_error_payload();
+            return;
+        };
+
+        // The frame lifecycle, unchanged: the -22 payload carries the same
+        // extended sequence number -20's does, and the same marker bit
+        // closes the frame.
+        let meta = PacketMeta::new(
+            payload.header.ext_seq_num,
+            parsed_rtp.header.sequence_number,
+            parsed_rtp.header.timestamp,
+            parsed_rtp.header.marker,
+        );
+        let step = self.assembler.push(meta);
+
+        if let Some(report) = step.finished_before {
+            self.finish_frame(report);
+        }
+        match step.packet {
+            PacketOutcome::Place { starts_frame } => {
+                if starts_frame {
+                    self.start_frame(packet.rx_time);
+                }
+                self.place(&payload);
+            }
+            PacketOutcome::Discard(DiscardReason::Duplicate)
+            | PacketOutcome::Discard(DiscardReason::TooLate) => {}
+        }
+        if let Some(report) = step.finished_with {
+            self.finish_frame(report);
+        }
+    }
+
+    fn start_frame(&mut self, arrival: MediaTime) {
+        // Any unit still open belonged to the frame that just ended.
+        self.stats.units_lost(u64::from(self.units.start_frame()));
+        self.units_this_frame = 0;
+        self.open = Some(Open::Filling { arrival });
+    }
+
+    /// Rebuild coded units out of this payload and hand the complete ones
+    /// to the decoder.
+    fn place(&mut self, payload: &coded::CodedPayload<'_>) {
+        if self.open.is_none() {
+            // A payload for a frame the assembler has not opened. The
+            // lifecycle owns that judgement; nothing to do but not
+            // corrupt the unit assembler's state with it.
+            return;
+        }
+        self.stats.packet_placed(payload.data.len());
+        let step = self.units.push(payload);
+        if step.units_lost > 0 {
+            self.stats.units_lost(u64::from(step.units_lost));
+        }
+        if !step.complete {
+            return;
+        }
+        match self.decoder.packet(self.units.completed()) {
+            Ok(()) => {
+                self.stats.unit_decoded();
+                self.units_this_frame += 1;
+            }
+            // The decoder refusing a *whole* unit is the codec's doing,
+            // not the network's, and is counted apart from `units_lost`.
+            Err(_) => self.stats.unit_refused(),
+        }
+    }
+
+    /// A frame is finished: decode it and hand it to the consumer.
+    fn finish_frame(&mut self, report: FrameReport) {
+        let Some(Open::Filling { arrival }) = self.open.take() else {
+            return;
+        };
+        // A unit still open when the frame closed never finished.
+        self.stats.units_lost(u64::from(self.units.start_frame()));
+
+        let missing = report.missing_packets;
+        if missing > 0 {
+            self.stats.packets_lost(u64::from(missing));
+        }
+
+        let Some(mut buf) = self.pool.acquire() else {
+            // Every frame buffer is still held by the consumer or the
+            // queue. Honest failure: count it, keep receiving — and still
+            // finish the decoder's frame, so the next one does not begin
+            // with this one's packets in it.
+            self.stats.frame_dropped_no_buffer();
+            self.discard_decoder_frame();
+            self.frame_index += 1;
+            return;
+        };
+
+        let began = Instant::now();
+        let decoded = self.decode_into(&mut buf);
+        self.stats.decoded(began.elapsed().as_nanos() as u64);
+        if !decoded {
+            self.stats.frame_dropped_decode();
+            self.frame_index += 1;
+            return;
+        }
+
+        let integrity = if report.is_complete() && self.units_this_frame > 0 {
+            FrameIntegrity::Complete
+        } else {
+            self.stats.frame_damaged();
+            FrameIntegrity::Damaged {
+                missing_packets: missing,
+            }
+        };
+        let frame = VideoFrame {
+            format: self.config.format,
+            width: self.config.width,
+            height: self.config.height,
+            data: buf,
+            rtp_time: report.rtp_timestamp,
+            arrival,
+            integrity,
+            index: self.frame_index,
+        };
+        self.frame_index += 1;
+
+        match self.tx.send(frame) {
+            queue::Delivery::Queued => self.stats.frame_delivered(),
+            queue::Delivery::EvictedOldest => {
+                self.stats.frame_delivered();
+                self.stats.frame_dropped_consumer();
+            }
+            queue::Delivery::NoConsumer => self.stats.frame_dropped_consumer(),
+        }
+        let _ = self.timebase.now();
+    }
+
+    /// Ask the decoder for the frame, into `buf`.
+    fn decode_into(&mut self, buf: &mut FrameBuf) -> bool {
+        let (width, height, chroma, depth) = (
+            self.config.width,
+            self.config.height,
+            self.config.chroma,
+            self.config.depth,
+        );
+        decode_frame(&mut self.decoder, buf, width, height, chroma, depth)
+    }
+
+    /// Close the decoder's frame and throw the picture away, for the path
+    /// where there is nowhere to put it.
+    ///
+    /// The `finish` still has to happen: the ABI's decode is per frame,
+    /// and skipping it would carry this frame's packets into the next
+    /// one's picture.
+    fn discard_decoder_frame(&mut self) {
+        let Some(mut scratch) = self.pool.acquire() else {
+            // No buffer anywhere — including for the throwaway. The
+            // decoder keeps this frame's state, which the next
+            // `decode_finish` resolves; nothing is corrupted, one more
+            // frame is lost, and it is already counted.
+            return;
+        };
+        self.decode_into(&mut scratch);
+    }
+}
+
+/// Run one `decode_finish` into a frame buffer.
+///
+/// ADR 0025 again: a surface-backed frame is handed to the plugin as the
+/// surface, and a host-bytes frame as one packed plane. Nothing about the
+/// decode path cares which, which is the claim the storage change makes.
+fn decode_frame(
+    decoder: &mut Decoder,
+    buf: &mut FrameBuf,
+    width: u32,
+    height: u32,
+    chroma: Chroma,
+    depth: Depth,
+) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        // Checked before the buffer is borrowed mutably as bytes.
+        let is_surface = buf.storage_kind() == crate::frame::FrameStorageKind::Surface;
+        if is_surface {
+            use lunalux_codec_host::FrameStorageMut;
+            // A surface-backed frame: the decoder writes into the surface
+            // itself. The `Surface` handle is cloned — a retain, not a
+            // copy of a single pixel — because `FrameStorageMut` wants an
+            // exclusive borrow and the frame buffer owns the original.
+            let Some(surface) = buf.surface().cloned() else {
+                return false;
+            };
+            let mut surface = surface;
+            let mut out = CodecFrameMut {
+                width,
+                height,
+                chroma,
+                depth,
+                storage: FrameStorageMut::Surface(&mut surface),
+            };
+            return decoder.finish(&mut out).is_ok();
+        }
+    }
+    let stride = buf.len() / height.max(1) as usize;
+    let mut planes = [PlaneMut {
+        data: &mut buf[..],
+        stride,
+    }];
+    let mut out = CodecFrameMut::packed(width, height, chroma, depth, &mut planes);
+    decoder.finish(&mut out).is_ok()
+}

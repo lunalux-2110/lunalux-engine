@@ -5,7 +5,7 @@
 use crate::error::SdpWarning;
 use crate::model::{
     AudioEncoding, AudioFmtp, Colorimetry, PackingMode, Rational, RtpMap, Sampling, TpMode,
-    VideoFmtp,
+    VideoEncoding, VideoFmtp,
 };
 
 /// Splits an `fmtp` attribute value into its payload type and parameter
@@ -166,6 +166,11 @@ pub(crate) fn parse_video_fmtp(
     match (sampling, depth, width, height, exactframerate) {
         (Some(sampling), Some(depth), Some(width), Some(height), Some(exactframerate)) => {
             Ok(VideoFmtp {
+                // `a=fmtp` cannot say what the essence is — that is
+                // `a=rtpmap`'s job — so this parses as the uncompressed
+                // default and the caller, which has both lines in front of
+                // it, corrects it. See `parser::finish_media`.
+                encoding: VideoEncoding::Raw,
                 sampling,
                 depth,
                 width,

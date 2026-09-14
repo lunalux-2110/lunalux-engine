@@ -69,9 +69,22 @@ fn tp_mode() -> impl Strategy<Value = TpMode> {
     ]
 }
 
+/// `raw`, the compressed essences the table knows, and something the
+/// table does not — so the round trip is asserted over every arm of
+/// `VideoEncoding` and not just the uncompressed one.
+fn video_encoding() -> impl Strategy<Value = VideoEncoding> {
+    prop_oneof![
+        Just(VideoEncoding::Raw),
+        Just(VideoEncoding::Compressed(CompressedVideo::Pyrowave)),
+        lower_token(3, 10).prop_map(VideoEncoding::Other),
+    ]
+}
+
 fn video_fmtp() -> impl Strategy<Value = VideoFmtp> {
     (
-        sampling(),
+        // Paired because proptest's tuple strategies stop at twelve
+        // elements and this is the thirteenth.
+        (video_encoding(), sampling()),
         1u8..=16,
         (2u32..=4096, 2u32..=2160),
         rational(),
@@ -86,7 +99,7 @@ fn video_fmtp() -> impl Strategy<Value = VideoFmtp> {
     )
         .prop_map(
             |(
-                sampling,
+                (encoding, sampling),
                 depth,
                 (width, height),
                 exactframerate,
@@ -99,6 +112,7 @@ fn video_fmtp() -> impl Strategy<Value = VideoFmtp> {
                 interlace,
                 segmented,
             )| VideoFmtp {
+                encoding,
                 sampling,
                 depth,
                 width,
@@ -248,8 +262,11 @@ fn media_description() -> impl Strategy<Value = MediaDescription> {
                     Essence::Video(v) => (
                         MediaType::Video,
                         vec![RtpMap {
+                            // The rtpmap and the typed encoding are the
+                            // same fact written twice, which is exactly
+                            // what the parser has to reconcile.
                             payload_type: pt,
-                            encoding_name: "raw".to_string(),
+                            encoding_name: v.encoding.encoding_name().to_string(),
                             clock_rate: 90000,
                             encoding_params: None,
                         }],

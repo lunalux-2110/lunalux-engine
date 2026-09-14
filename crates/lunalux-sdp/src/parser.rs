@@ -13,7 +13,7 @@ use crate::fmtp;
 use crate::model::{
     AddrType, ConnectionData, Direction, GroupDup, MediaClk, MediaClkKind, MediaDescription,
     MediaType, Origin, RawAttribute, RawLine, Rtcp, RtpMap, SourceFilter, SsrcAttribute,
-    StreamDescription, Timing, TsRefClk, TsRefClkSource, VideoFmtp,
+    StreamDescription, Timing, TsRefClk, TsRefClkSource, VideoEncoding, VideoFmtp,
 };
 
 struct SourceLine<'a> {
@@ -448,7 +448,26 @@ fn finish_media(b: MediaBuilder, warnings: &mut Vec<SdpWarning>) -> MediaDescrip
         MediaType::Video => {
             if let Some((line, pt, params)) = &fmtp_raw {
                 match fmtp::parse_video_fmtp(params, *line, warnings) {
-                    Ok(v) => {
+                    Ok(mut v) => {
+                        // What the essence *is* comes off `a=rtpmap`, not
+                        // off `a=fmtp` — `raw` for ST 2110-20, `pyrowave`
+                        // and friends for the compressed essences ST
+                        // 2110-22 carries (ADR 0026). The fmtp parameters
+                        // describe the picture and mean the same thing
+                        // either way, which is the whole reason the -22
+                        // framing is codec-agnostic.
+                        //
+                        // The rtpmap for this fmtp's payload type, or the
+                        // first one: the same order the audio arm below
+                        // reads them in, and the same order the rest of
+                        // the project does.
+                        if let Some(map) = rtpmap
+                            .iter()
+                            .find(|m| m.payload_type == *pt)
+                            .or_else(|| rtpmap.first())
+                        {
+                            v.encoding = VideoEncoding::from_encoding_name(&map.encoding_name);
+                        }
                         video_format = Some(v);
                         payload_type = Some(*pt);
                     }

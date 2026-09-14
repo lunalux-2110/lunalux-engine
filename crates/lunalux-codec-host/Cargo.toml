@@ -1,0 +1,30 @@
+[package]
+name = "lunalux-codec-host"
+description = "Loads codec plugins across the stable C ABI (ADR 0015); the engine ships no codec."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[dependencies]
+thiserror.workspace = true
+# ADR 0025's surface, which is one of the two frame kinds a plugin may
+# declare it accepts. A workspace crate, not new third-party code.
+lunalux-surface.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+# `dlopen`/`dlsym`/`dlclose`/`dlerror` and nothing else. There is no std
+# equivalent and no way to hand-roll one: dynamic loading is FFI by
+# definition. `libc` is the rust-lang-owned binding crate every
+# alternative would wrap anyway, is already a workspace dependency, and is
+# already in this tree via lunalux-net and lunalux-timebase. No new
+# third-party code enters the build (ADR 0003: MIT OR Apache-2.0).
+libc.workspace = true
+
+[dev-dependencies]
+# The conformance fixture, built as a real dylib and loaded through the
+# real loader. Declared as a dev-dependency so cargo guarantees it is
+# built before these tests run; the tests then find the `cdylib` artifact
+# beside the test binary and `dlopen` it like any other plugin.
+lunalux-codec-null.workspace = true

@@ -12,19 +12,227 @@
 //! implementation in the engine to reason about.
 
 use std::fmt;
+use std::ops::{Deref, DerefMut};
 
 use lunalux_net::{BufferPool, PoolBuf};
+#[cfg(target_os = "macos")]
+use lunalux_surface::{MappedSurface, Surface, SurfaceDesc};
 use lunalux_timebase::MediaTime;
 use st2110_core::format::VideoFormat;
 
 use crate::error::StreamError;
 
-/// An owned, pooled frame buffer. Dropping it returns the buffer to its
-/// [`FramePool`], so a consumer holds a frame only as long as it needs it.
+/// An owned frame buffer, in one of two storages (ADR 0025).
 ///
-/// Derefs to the frame's bytes: `height` rows of
-/// [`VideoFormat::row_bytes`], row-major.
-pub type FrameBuf = PoolBuf;
+/// Derefs to the frame's bytes either way: `height` rows of
+/// [`VideoFormat::row_bytes`], row-major. What differs is where those bytes
+/// live.
+///
+/// - **Host bytes** — a buffer from a [`FramePool`], which is everything
+///   this engine did before 2026-09-14 and everything a CPU producer still
+///   does. Dropping it returns the buffer to its pool, so a consumer holds
+///   a frame only as long as it needs it.
+/// - **A platform surface** — an `IOSurface` on Darwin, mapped for CPU
+///   access. A producer whose pixels are already on the GPU submits the
+///   surface it owns instead of paying the 1.5 ms/frame staging copy that
+///   pushing 12.4 MB through host memory costs (C-01 measured it), and a
+///   codec plugin that declared `ACCEPTS_SURFACE` is handed the surface
+///   itself rather than a copy of its bytes.
+///
+/// **The seam does not move.** `acquire()`/`submit()` are unchanged, a
+/// producer that never heard of a surface is unaffected in code and in
+/// behaviour, and nothing in this type makes a producer aware of storage it
+/// did not choose. That is the whole of ADR 0025's claim, and the fact that
+/// no producer file changed when this type did is its acceptance test.
+///
+/// # Why `Deref` cannot fail
+///
+/// A surface has to be locked before the CPU may read it, and locking is a
+/// system call that can in principle fail — but a [`FrameBuf`] takes that
+/// lock once, when it is constructed, and holds it until it drops. So by
+/// the time anything can deref one, the mapping is already established and
+/// the bytes are already there. [`FrameBuf::from_surface`] is where the
+/// fallibility lives, and it is the only place it lives.
+pub struct FrameBuf {
+    storage: FrameStorage,
+}
+
+/// Where a [`FrameBuf`]'s bytes are.
+///
+/// The enum, not a trait object: there are exactly two answers today, a
+/// third (some other platform's surface) is the reason ADR 0025 chose an
+/// enum at all, and dispatching a `Deref` through a vtable on the frame
+/// path would be a cost paid per access for a shape nothing needs.
+enum FrameStorage {
+    /// A pooled host-memory buffer.
+    Host(PoolBuf),
+    /// A platform surface, mapped for CPU access for this frame's lifetime.
+    #[cfg(target_os = "macos")]
+    Surface(MappedSurface),
+}
+
+impl FrameBuf {
+    /// Wrap host bytes that came from a pool.
+    ///
+    /// `pub` because [`FramePool::acquire`] is not the only source of a
+    /// pooled buffer in this engine — the send path takes frame buffers
+    /// from a pool the *engine* owns — but this is plumbing, not a producer
+    /// API.
+    pub fn from_host(buf: PoolBuf) -> Self {
+        Self {
+            storage: FrameStorage::Host(buf),
+        }
+    }
+
+    /// Take a surface and map it, producing a frame backed by it.
+    ///
+    /// The one fallible step in a surface frame's life: after this returns
+    /// `Ok`, the mapping is established and every later access is
+    /// infallible. Mapping failure is a real system refusal, reported
+    /// rather than swallowed — a caller that gets one has a surface it
+    /// cannot use, and turning that into an empty frame would be exactly
+    /// the kind of silent lie this engine counts instead of telling.
+    #[cfg(target_os = "macos")]
+    pub fn from_surface(surface: Surface) -> Result<Self, StreamError> {
+        let bytes = surface.len();
+        let mapped = MappedSurface::new(surface)
+            .map_err(|source| StreamError::MapSurface { bytes, source })?;
+        Ok(Self {
+            storage: FrameStorage::Surface(mapped),
+        })
+    }
+
+    /// Allocate a surface of `bytes` and map it, producing a frame backed
+    /// by it.
+    ///
+    /// The shape a test wants, and the shape a GPU producer that has not
+    /// got a surface from somewhere else yet wants.
+    #[cfg(target_os = "macos")]
+    pub fn new_surface(bytes: usize) -> Result<Self, StreamError> {
+        let surface = Surface::new(SurfaceDesc::linear(bytes))
+            .map_err(|source| StreamError::MapSurface { bytes, source })?;
+        Self::from_surface(surface)
+    }
+
+    /// Which storage this frame is in.
+    pub fn storage_kind(&self) -> FrameStorageKind {
+        match &self.storage {
+            FrameStorage::Host(_) => FrameStorageKind::Host,
+            #[cfg(target_os = "macos")]
+            FrameStorage::Surface(_) => FrameStorageKind::Surface,
+        }
+    }
+
+    /// The platform surface behind this frame, or `None` for host bytes.
+    ///
+    /// What a codec plugin that declared `ACCEPTS_SURFACE` is given, and
+    /// the reason a GPU producer pays nothing: the surface goes to the
+    /// encoder as itself, never as a copy of its bytes.
+    #[cfg(target_os = "macos")]
+    pub fn surface(&self) -> Option<&Surface> {
+        match &self.storage {
+            FrameStorage::Host(_) => None,
+            FrameStorage::Surface(mapped) => Some(mapped.surface()),
+        }
+    }
+
+    /// Bytes this buffer could hold, whatever its current length.
+    pub fn capacity(&self) -> usize {
+        match &self.storage {
+            FrameStorage::Host(buf) => buf.capacity(),
+            #[cfg(target_os = "macos")]
+            FrameStorage::Surface(mapped) => mapped.len(),
+        }
+    }
+
+    /// The whole buffer as writable bytes, for a producer filling a frame.
+    pub fn fill_mut(&mut self) -> &mut [u8] {
+        match &mut self.storage {
+            FrameStorage::Host(buf) => buf.fill_mut(),
+            #[cfg(target_os = "macos")]
+            FrameStorage::Surface(mapped) => &mut mapped[..],
+        }
+    }
+
+    /// Declare how many of the buffer's bytes are valid.
+    ///
+    /// A no-op on surface storage, whose length is the allocation the
+    /// system made and is not ours to shorten: the surface is the unit of
+    /// sharing, and a consumer that reads its length is asking the kernel,
+    /// not us.
+    pub fn set_len(&mut self, len: usize) {
+        match &mut self.storage {
+            FrameStorage::Host(buf) => buf.set_len(len),
+            #[cfg(target_os = "macos")]
+            FrameStorage::Surface(_) => {}
+        }
+    }
+
+    /// Shorten the valid bytes to `len`, keeping the buffer.
+    ///
+    /// A no-op on surface storage, for the reason [`set_len`](Self::set_len)
+    /// gives.
+    pub fn truncate(&mut self, len: usize) {
+        match &mut self.storage {
+            FrameStorage::Host(buf) => buf.truncate(len),
+            #[cfg(target_os = "macos")]
+            FrameStorage::Surface(_) => {}
+        }
+    }
+}
+
+/// Which of [`FrameBuf`]'s storages a frame is in.
+///
+/// Exposed so a consumer, a probe or a log line can say which path a frame
+/// took without guessing — "0 staging copies" is a claim worth being able
+/// to check.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FrameStorageKind {
+    /// Pooled host memory.
+    Host,
+    /// A platform surface (`IOSurface` on Darwin).
+    Surface,
+}
+
+impl fmt::Display for FrameStorageKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            FrameStorageKind::Host => "host",
+            FrameStorageKind::Surface => "surface",
+        })
+    }
+}
+
+impl Deref for FrameBuf {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        match &self.storage {
+            FrameStorage::Host(buf) => buf,
+            #[cfg(target_os = "macos")]
+            FrameStorage::Surface(mapped) => mapped,
+        }
+    }
+}
+
+impl DerefMut for FrameBuf {
+    fn deref_mut(&mut self) -> &mut [u8] {
+        match &mut self.storage {
+            FrameStorage::Host(buf) => buf,
+            #[cfg(target_os = "macos")]
+            FrameStorage::Surface(mapped) => mapped,
+        }
+    }
+}
+
+impl fmt::Debug for FrameBuf {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("FrameBuf")
+            .field("storage", &self.storage_kind())
+            .field("len", &self.len())
+            .finish()
+    }
+}
 
 /// Reassembly honesty: was every packet of this frame accounted for?
 ///
@@ -170,7 +378,7 @@ impl FramePool {
     pub fn acquire(&self) -> Option<FrameBuf> {
         let mut buf = self.pool.acquire()?;
         buf.set_len(self.frame_bytes);
-        Some(buf)
+        Some(FrameBuf::from_host(buf))
     }
 
     /// Bytes per frame buffer.
@@ -251,6 +459,115 @@ mod tests {
         assert!(frame.row(3).is_none());
         assert!(frame.is_complete());
         assert_eq!(frame.missing_packets(), 0);
+    }
+
+    #[test]
+    fn a_pooled_frame_is_host_storage_and_says_so() {
+        let pool = FramePool::for_geometry(&format(), 64, 4, 1).unwrap();
+        let buf = pool.acquire().unwrap();
+        assert_eq!(buf.storage_kind(), FrameStorageKind::Host);
+        assert_eq!(buf.storage_kind().to_string(), "host");
+        #[cfg(target_os = "macos")]
+        assert!(buf.surface().is_none(), "host bytes are not a surface");
+    }
+
+    /// ADR 0025's claim, as a test: the two storages are interchangeable
+    /// everywhere a producer touches a frame. Same calls, same bytes, same
+    /// answers — the only difference is where the memory came from.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_surface_frame_answers_every_question_a_pooled_one_does() {
+        let pool = FramePool::for_geometry(&format(), 64, 4, 1).unwrap();
+        let bytes = pool.frame_bytes();
+
+        let mut host = pool.acquire().unwrap();
+        let mut surface = FrameBuf::new_surface(bytes).expect("a surface frame");
+
+        assert_eq!(surface.storage_kind(), FrameStorageKind::Surface);
+        assert_eq!(surface.storage_kind().to_string(), "surface");
+        assert_eq!(surface.len(), host.len());
+        assert_eq!(surface.capacity(), host.capacity());
+        assert!(
+            surface.surface().is_some(),
+            "the handle a plugin that accepts surfaces is given"
+        );
+
+        // The producer-side calls, run against both storages unchanged.
+        host.fill_mut().fill(0xA5);
+        surface.fill_mut().fill(0xA5);
+        assert_eq!(&host[..], &surface[..]);
+        host[3] = 7;
+        surface[3] = 7;
+        assert_eq!(&host[..], &surface[..], "DerefMut reaches both the same");
+    }
+
+    /// A surface's length is the allocation the system made, and shortening
+    /// it is not ours to do — stated here so the no-op is a decision on the
+    /// record rather than something a caller discovers.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn set_len_shortens_host_bytes_and_leaves_a_surface_whole() {
+        let pool = FramePool::for_geometry(&format(), 64, 4, 1).unwrap();
+        let mut host = pool.acquire().unwrap();
+        let mut surface = FrameBuf::new_surface(pool.frame_bytes()).expect("a surface frame");
+        let full = surface.len();
+
+        host.set_len(10);
+        surface.set_len(10);
+        assert_eq!(host.len(), 10);
+        assert_eq!(surface.len(), full, "a surface is the unit of sharing");
+
+        host.truncate(4);
+        surface.truncate(4);
+        assert_eq!(host.len(), 4);
+        assert_eq!(surface.len(), full);
+    }
+
+    /// A GPU producer submits the surface it already owns: no staging copy,
+    /// and the surface that comes out the other side is the same object,
+    /// which is the whole of what "pays nothing" means.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_frame_made_from_someone_elses_surface_hands_back_that_same_surface() {
+        use lunalux_surface::{Surface, SurfaceDesc};
+
+        let produced = Surface::new(SurfaceDesc::linear(1024)).expect("a surface");
+        let ptr = produced.as_ptr();
+        let mut frame = FrameBuf::from_surface(produced.clone()).expect("a surface frame");
+        frame.fill_mut()[100] = 0x5A;
+
+        assert_eq!(
+            frame.surface().expect("a surface").as_ptr(),
+            ptr,
+            "the same surface, not a copy of it"
+        );
+        // And the producer, still holding its own reference, sees the write.
+        assert_eq!(produced.map().expect("mappable")[100], 0x5A);
+    }
+
+    /// Whatever storage a frame is in, a `VideoFrame` built on it addresses
+    /// rows identically — the consumer side of "the seam does not move".
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn rows_read_the_same_out_of_either_storage() {
+        let mut surface = FrameBuf::new_surface(4 * 3 * 10).expect("a surface frame");
+        for (i, b) in surface.fill_mut().iter_mut().enumerate() {
+            *b = i as u8;
+        }
+        let frame = VideoFrame {
+            format: format(),
+            width: 4,
+            height: 3,
+            data: surface,
+            rtp_time: 1234,
+            arrival: MediaTime(9),
+            integrity: FrameIntegrity::Complete,
+            index: 7,
+        };
+        assert_eq!(frame.row_bytes(), 40);
+        assert_eq!(frame.row(0).unwrap()[0..4], [0, 1, 2, 3]);
+        assert_eq!(frame.row(2).unwrap()[0], 80);
+        assert!(frame.row(3).is_none());
     }
 
     #[test]
