@@ -1745,9 +1745,18 @@ dependencies = [
  "lunalux-net",
  "lunalux-pcap",
  "lunalux-sdp",
+ "lunalux-surface",
  "lunalux-timebase",
  "socket2",
  "st2110-core",
+ "thiserror 2.0.20",
+]
+
+[[package]]
+name = "lunalux-surface"
+version = "0.0.1"
+dependencies = [
+ "libc",
  "thiserror 2.0.20",
 ]
 

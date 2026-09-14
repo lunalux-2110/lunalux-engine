@@ -186,7 +186,7 @@ pub use config::{
 pub use drain::{DrainSnapshot, STALL_THRESHOLD};
 pub use engine::{host_clock_identity, AudioReceiver, Engine, Receiver, Sender};
 pub use error::{ConfigError, StreamError};
-pub use frame::{FrameBuf, FrameIntegrity, FramePool, VideoFrame};
+pub use frame::{FrameBuf, FrameIntegrity, FramePool, FrameStorageKind, VideoFrame};
 pub use latency::LatencySnapshot;
 pub use lunalux_net::{RxLoopSnapshot, ThreadReservation, TxPacerSnapshot};
 pub use pacing::{DisplayPacer, PacingStats, Tick};

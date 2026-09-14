@@ -382,7 +382,11 @@ mod tests {
             format: VideoFormat::ycbcr422_10(Colorimetry::Bt709),
             width: 4,
             height: 2,
-            data,
+            // ADR 0025: a frame's bytes are host memory *or* a surface, so
+            // a pooled buffer says which it is. The real paths get this
+            // from `FramePool::acquire`; this helper skips the frame pool
+            // because all it needs is twenty bytes with a length.
+            data: lunalux_stream::FrameBuf::from_host(data),
             rtp_time,
             arrival: MediaTime(0),
             integrity,

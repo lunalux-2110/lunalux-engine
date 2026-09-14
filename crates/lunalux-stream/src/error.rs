@@ -160,6 +160,17 @@ pub enum StreamError {
         #[source]
         source: io::Error,
     },
+    /// ADR 0025's surface storage refused to be made or mapped. The one
+    /// fallible step in a surface-backed frame's life, and it happens
+    /// before the frame exists rather than somewhere in the middle of a
+    /// session.
+    #[cfg(target_os = "macos")]
+    #[error("a {bytes}-byte GPU-shareable frame buffer: {source}")]
+    MapSurface {
+        bytes: usize,
+        #[source]
+        source: lunalux_surface::SurfaceError,
+    },
 }
 
 #[cfg(test)]

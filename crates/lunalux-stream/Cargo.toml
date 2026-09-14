@@ -14,6 +14,12 @@ lunalux-net.workspace = true
 lunalux-timebase.workspace = true
 thiserror.workspace = true
 
+# ADR 0025: `FrameBuf`'s second storage kind. A workspace crate, not a new
+# third-party dependency — see `../lunalux-surface` for why it is its own
+# crate rather than a module here (the codec host needs the same type, and
+# neither layer is below the other).
+lunalux-surface.workspace = true
+
 [dev-dependencies]
 # The manual-advance clock timebase-trait.md rule 4 promises: replaying a
 # capture through a session must not depend on real time.
