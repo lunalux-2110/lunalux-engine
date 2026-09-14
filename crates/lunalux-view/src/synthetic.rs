@@ -29,6 +29,17 @@
 //! `st2110_core::scanline::Packetizer`, wrapped in RTP headers by
 //! `st2110_core::rtp`. Nothing here is a shortcut around the wire format —
 //! if it were, it would not test anything.
+//!
+//! # What a `--synthetic` arm does and does not measure
+//!
+//! **The senders are in this process, on `lo0`, so an arm here measures
+//! one machine doing every job at once.** M4-08 established that Darwin
+//! charges a `lo0` capture tap to the thread handing the frame to
+//! `bpf_tap` — the *sender* — so a loopback arm slows its own generators
+//! in a way a network-fed receiver never is. Read stream counts and frame
+//! rates from these arms as a lower bound on frame *supply*, never as the
+//! receive or compose path's capacity; the network-fed number needs the
+//! senders on another box.
 
 use std::io;
 use std::net::{Ipv4Addr, SocketAddrV4, UdpSocket};
@@ -199,6 +210,59 @@ fn draw(frame: &mut [u8], width: u32, height: u32, tick: u64, groups: &mut Vec<P
     }
 }
 
+/// Packetize one frame and hand every datagram to `send`, advancing the
+/// 32-bit extended sequence counter one packet at a time. Returns `false`
+/// when `send` reports the destination has gone away.
+///
+/// **The counter is 32 bits and both of its halves go on the wire.** RFC
+/// 4175 splits one sequence space across two fields — the RTP header's
+/// 16-bit sequence number carries the low half, the 2110-20 payload
+/// header's Extended Sequence Number the high half — and a receiver
+/// rebuilds the 32-bit number from the pair. Writing a constant into the
+/// high half makes the reconstructed number saw back to zero every 65,536
+/// packets, which a receiver correctly reads as the sequence space having
+/// restarted: it resynchronises, closes whatever frame was open as
+/// damaged, and charges no loss because a restart's gap is unknowable.
+/// At 1080p60 that is a damaged frame roughly every 18 frames with the
+/// loss counters reading a perfect zero (S-03).
+#[allow(clippy::too_many_arguments)]
+fn emit_frame(
+    frame: &[u8],
+    width: u32,
+    height: u32,
+    timestamp: u32,
+    ext_seq: &mut u32,
+    packet: &mut [u8],
+    payload: &mut [u8],
+    send: &mut impl FnMut(&[u8]) -> bool,
+) -> bool {
+    let mut packetizer =
+        Packetizer::new(width, height, false, frame, payload.len()).expect("valid geometry");
+    while let Some(built) = packetizer
+        .next_into((*ext_seq >> 16) as u16, payload)
+        .expect("the payload fits its budget")
+    {
+        let header = RtpHeader {
+            marker: built.is_last,
+            payload_type: PAYLOAD_TYPE,
+            sequence_number: *ext_seq as u16,
+            timestamp,
+            ssrc: SSRC,
+            csrc: [0; MAX_CSRC],
+            csrc_count: 0,
+            extension: None,
+            padding_len: None,
+        };
+        let len = st2110_core::rtp::build_into(packet, &header, None, &payload[..built.len])
+            .expect("the RTP packet fits");
+        if !send(&packet[..len]) {
+            return false;
+        }
+        *ext_seq = ext_seq.wrapping_add(1);
+    }
+    true
+}
+
 #[allow(clippy::too_many_arguments)]
 fn send_loop(
     socket: UdpSocket,
@@ -221,7 +285,7 @@ fn send_loop(
     // `period` is how fast its clock actually runs.
     let period = Duration::from_secs_f64(1.0 / (f64::from(fps) * (1.0 + drift_ppm / 1e6)));
     let ticks_per_frame = VIDEO_RTP_CLOCK_HZ / fps;
-    let mut sequence: u16 = 0;
+    let mut ext_seq: u32 = 0;
     let mut tick: u64 = 0;
     let started = Instant::now();
 
@@ -229,32 +293,19 @@ fn send_loop(
         draw(&mut frame, width, height, tick, &mut groups);
 
         let timestamp = (tick as u32).wrapping_mul(ticks_per_frame);
-        let mut packetizer =
-            Packetizer::new(width, height, false, &frame, PAYLOAD_BUDGET).expect("valid geometry");
-        while let Some(built) = packetizer
-            .next_into(0, &mut payload)
-            .expect("the payload fits its budget")
-        {
-            let header = RtpHeader {
-                marker: built.is_last,
-                payload_type: PAYLOAD_TYPE,
-                sequence_number: sequence,
-                timestamp,
-                ssrc: SSRC,
-                csrc: [0; MAX_CSRC],
-                csrc_count: 0,
-                extension: None,
-                padding_len: None,
-            };
-            let len =
-                st2110_core::rtp::build_into(&mut packet, &header, None, &payload[..built.len])
-                    .expect("the RTP packet fits");
-            // A loopback send can fail if the receiver has gone away; that
-            // is the viewer shutting down, not something to shout about.
-            if socket.send_to(&packet[..len], target).is_err() {
-                return;
-            }
-            sequence = sequence.wrapping_add(1);
+        // A loopback send can fail if the receiver has gone away; that is
+        // the viewer shutting down, not something to shout about.
+        if !emit_frame(
+            &frame,
+            width,
+            height,
+            timestamp,
+            &mut ext_seq,
+            &mut packet,
+            &mut payload,
+            &mut |bytes| socket.send_to(bytes, target).is_ok(),
+        ) {
+            return;
         }
 
         tick += 1;
@@ -328,6 +379,109 @@ mod tests {
         let mut wrapped = vec![0u8; len];
         draw(&mut wrapped, width, height, BARS.len() as u64, &mut groups);
         assert_eq!(first, wrapped);
+    }
+
+    /// Drive `emit_frame` across the 16-bit RTP sequence wrap and read the
+    /// stream back the way a receiver does.
+    ///
+    /// **This is S-03's regression test.** The generator used to write a
+    /// constant `0` into the 2110-20 payload header's Extended Sequence
+    /// Number while the RTP header's 16-bit sequence number wrapped
+    /// underneath it, so the 32-bit number a receiver rebuilds from the
+    /// pair (RFC 4175) sawed back to zero every 65,536 packets. A backward
+    /// jump of 65,535 is far outside any reorder window, so the assembler
+    /// read it as the sequence space restarting: one resync, the open
+    /// frame closed damaged, and — because a restart's gap is unknowable
+    /// and charging it would be fiction — **zero packets counted lost**.
+    /// At 1080p60 that was a damaged frame every ~18 frames with every
+    /// loss counter reading a perfect zero.
+    ///
+    /// Starting the counter just short of the wrap keeps this a handful of
+    /// packets rather than the 65,536 it would take to get there honestly.
+    #[test]
+    fn the_extended_sequence_number_carries_the_wrap_so_a_receiver_never_resyncs() {
+        use st2110_core::reassemble::{FrameAssembler, PacketMeta};
+        use st2110_core::{rtp, srd};
+
+        let (width, height) = (64u32, 36u32);
+        let mut frame = vec![0u8; scanline::frame_bytes(width, height).unwrap()];
+        let mut groups = Vec::new();
+        let mut packet = [0u8; 1500];
+        let mut payload = [0u8; PAYLOAD_BUDGET];
+
+        // Six packets short of the wrap, so it lands inside the first
+        // frame rather than tidily on its boundary — the case that
+        // actually damaged a picture.
+        let mut ext_seq: u32 = u32::from(u16::MAX) - 5;
+        let first = ext_seq;
+
+        let mut assembler = FrameAssembler::new();
+        let mut reports = Vec::new();
+        let mut seen = Vec::new();
+
+        for tick in 0..4u64 {
+            draw(&mut frame, width, height, tick, &mut groups);
+            let timestamp = (tick as u32).wrapping_mul(1500);
+            let sent = emit_frame(
+                &frame,
+                width,
+                height,
+                timestamp,
+                &mut ext_seq,
+                &mut packet,
+                &mut payload,
+                &mut |bytes| {
+                    // Read the datagram back off the "wire": the receiver
+                    // has only the two header fields to work from.
+                    let rtp = rtp::parse(bytes).expect("a well-formed RTP packet");
+                    let srd = srd::parse(rtp.payload).expect("a well-formed 2110-20 payload");
+                    let meta = PacketMeta::new(
+                        srd.ext_seq_num,
+                        rtp.header.sequence_number,
+                        rtp.header.timestamp,
+                        rtp.header.marker,
+                    );
+                    seen.push(meta.ext_seq);
+                    let step = assembler.push(meta);
+                    reports.extend(step.finished_before);
+                    reports.extend(step.finished_with);
+                    true
+                },
+            );
+            assert!(sent, "nothing here refuses a packet");
+        }
+
+        // The wrap really was crossed, or this test proves nothing. Asked
+        // of the *generator's* counter, not the reconstructed one: it is
+        // precisely the reconstructed one that used to stop at 65,535.
+        assert!(
+            ext_seq > u32::from(u16::MAX) && seen.len() > 6,
+            "the run must cross the 16-bit wrap: {first} → {ext_seq}"
+        );
+        // Reconstructed on the receiving side, the sequence is one counter
+        // going up by one — no restart, no gap, no fiction.
+        for (index, pair) in seen.windows(2).enumerate() {
+            assert_eq!(
+                pair[1],
+                pair[0] + 1,
+                "packet {index} → {index} + 1 is not contiguous: {:?}",
+                &seen[index.saturating_sub(2)..(index + 3).min(seen.len())]
+            );
+        }
+        assert_eq!(
+            assembler.resyncs(),
+            0,
+            "a wrap is not a sender restart, and must not read as one"
+        );
+        assert!(reports.len() >= 3, "frames closed: {}", reports.len());
+        for report in &reports {
+            assert!(
+                report.is_complete(),
+                "frame {} came out damaged: {report:?}",
+                report.index
+            );
+            assert_eq!(report.missing_packets, 0, "frame {}", report.index);
+        }
     }
 
     #[test]

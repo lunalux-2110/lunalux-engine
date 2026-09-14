@@ -1,0 +1,6 @@
+viewer: logging this run to /tmp/claude-501/-Users-engineer-Desktop-Project-2110/98eb01ac-3f5e-4a5c-b4ec-e7da6ddf7d9e/scratchpad/after/rx1.jsonl
+viewer-dev: synthetic 1920x1080@60 — loopback 127.0.0.1:50284
+viewer-dev: rendering on Apple M2 (IntegratedGpu, metal backend, driver unreported)
+viewer-dev: 903 frames ok, 0 damaged, 6 dropped (6 consumer, 0 no buffer, 0 partial start); 3372815 packets placed, 0 lost in 0 events; rx 3372884 packets, 0 drops, 0 kernel-tap drops, 0 resyncs
+viewer-dev: sender 60.0760 fps, drift +1266.1 ppm, media +0.0 ppm vs the SDP (settling state, 903 baseline frames, 0 estimator resets); display 888 shown / 3 repeated / 8 skipped / 0 resyncs; latency p50 13.8ms p99 17.4ms max 36.1ms over 904 frames
+viewer-dev: upload 0.82 ms copy + 0.07 ms submit (worst 1.82 / 1.84) over 888 frames
