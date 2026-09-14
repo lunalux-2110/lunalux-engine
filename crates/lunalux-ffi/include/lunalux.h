@@ -113,6 +113,14 @@ typedef struct LlNode LlNode;
 typedef struct LlReceiver LlReceiver;
 
 /**
+ * An opaque sender handle, as C sees it.
+ *
+ * Not `repr(C)`, for the same reason [`LlEngine`] is not: C holds the
+ * pointer and hands it back.
+ */
+typedef struct LlSender LlSender;
+
+/**
  * What a controller has asked of one of this app's receivers.
  *
  * A **desired state**: what this resource should be doing now, not a log
@@ -131,9 +139,23 @@ typedef struct {
    */
   const char *label;
   /**
-   * Non-zero if a controller has switched this receiver on.
+   * Non-zero if a controller has switched this **receiver** on. Read
+   * it for a change from [`lunalux_node_take_change`]; it is always
+   * zero on a sender's change, which says the same thing in
+   * [`transmitting`](Self::transmitting).
    */
   int32_t receiving;
+  /**
+   * Non-zero if a controller has switched this **sender** on — the one
+   * field of a change from [`lunalux_node_take_sender_change`] that an
+   * app has to act on. Always zero on a receiver's change.
+   *
+   * One struct for both kinds because a change is the same thing either
+   * way — what a controller now wants of one resource — and two nearly
+   * identical structs with two nearly identical release calls would be
+   * two chances to release the wrong one.
+   */
+  int32_t transmitting;
   /**
    * The stream to show, when a controller sent one. **Null is not a
    * failure**: it means transport parameters were staged with no stream
@@ -312,6 +334,205 @@ typedef struct {
   uint64_t loss_events;
 } LlReceiverStats;
 
+/**
+ * Everything a sender needs to be told, with nothing left to interpret.
+ *
+ * Only the pixel format is missing, and deliberately: this ABI sends
+ * YCbCr 4:2:2 10-bit progressive and nothing else, which is what
+ * `lunalux-stream` packetizes and what the receive half already unpacks.
+ * A field offering a choice that does not exist would be a lie in a
+ * header.
+ */
+typedef struct {
+  /**
+   * The SDP session name (`s=`) and the name in logs. Null or empty
+   * takes `<address>:<port>`, which is what `lunalux-stream` defaults
+   * to.
+   */
+  const char *name;
+  /**
+   * Where the RTP goes: `"239.21.10.9:5004"`, or a unicast address for
+   * a loopback or point-to-point flow. Required.
+   */
+  const char *destination;
+  /**
+   * Which interface to leave by — a kernel name (`"en7"`) or an IPv4
+   * address. Null or empty leaves the choice to the kernel, which is
+   * right on a single-homed host and wrong on any machine with a media
+   * network and a management network. It is also where the `localmac`
+   * clock identity in the SDP comes from.
+   */
+  const char *interface;
+  /**
+   * Picture width in pixels. Must be even: a 4:2:2 pixel group carries
+   * two.
+   */
+  uint32_t width;
+  /**
+   * Picture height in pixels.
+   */
+  uint32_t height;
+  /**
+   * Frame rate numerator, exact — `60000` with `fps_den` `1001`, never
+   * a rounded `59.94`.
+   */
+  uint32_t fps_num;
+  /**
+   * Frame rate denominator; `1` for the integer rates.
+   */
+  uint32_t fps_den;
+  /**
+   * The colorimetry to **declare**. Nothing is converted: this says
+   * what the pixels handed to [`lunalux_sender_submit`] already are, so
+   * a host must pass what its own compositor produced rather than a
+   * preference. Zero (`LlColorimetry_Unspecified`) declares none, which
+   * leaves a receiver to guess — say BT.709 if that is what it is.
+   */
+  LlColorimetry colorimetry;
+  /**
+   * Multicast TTL, and the `/<ttl>` suffix on the SDP's `c=` line. Zero
+   * takes this project's default.
+   */
+  uint32_t ttl;
+  /**
+   * Non-zero asks the IP stack to loop this host's own multicast back
+   * to sockets on the same machine. Off is right for every real flow;
+   * a self-interop test on one box is the reason it exists.
+   */
+  int32_t multicast_loop;
+} LlSenderConfig;
+
+/**
+ * What a sender is, read once at open.
+ *
+ * [`frame_bytes`](Self::frame_bytes) and [`row_bytes`](Self::row_bytes)
+ * are the two a host has to have and must not derive: they are the size of
+ * the buffer [`lunalux_sender_acquire`] hands out and the stride the pixel
+ * groups are packed at.
+ */
+typedef struct {
+  /**
+   * Picture width in pixels, as configured.
+   */
+  uint32_t width;
+  /**
+   * Picture height in pixels.
+   */
+  uint32_t height;
+  /**
+   * Frame rate numerator, exact.
+   */
+  uint32_t fps_num;
+  /**
+   * Frame rate denominator.
+   */
+  uint32_t fps_den;
+  /**
+   * Bytes in one whole wire-native frame — the length of every buffer
+   * [`lunalux_sender_acquire`] hands out.
+   */
+  size_t frame_bytes;
+  /**
+   * Bytes per packed scan row, which is `(width / 2) * 5` for this
+   * format. Read it rather than recomputing it, the same rule the
+   * receive half states.
+   */
+  size_t row_bytes;
+  /**
+   * The RTP port this flow's Sender Reports go to, or zero if it is
+   * emitting none.
+   */
+  uint16_t rtcp_port;
+} LlSenderInfo;
+
+/**
+ * One frame buffer on loan from a sender's pool, and the token that owns
+ * it.
+ *
+ * `data` is **writable** and is `len` bytes of wire-native ST 2110-20
+ * pixel groups — the exact bytes the packetizer will read. It is valid
+ * until [`lunalux_sender_submit`] or [`lunalux_sender_frame_release`],
+ * and never afterwards.
+ */
+typedef struct {
+  /**
+   * The buffer to fill. Never null on an [`LL_OK`] return.
+   */
+  uint8_t *data;
+  /**
+   * Bytes behind `data` — one whole frame, always.
+   */
+  size_t len;
+  /**
+   * Bytes per packed scan row, repeated here so a fill loop needs only
+   * the frame it is holding.
+   */
+  size_t row_bytes;
+  /**
+   * Opaque; hand it back exactly once, to `submit` or to `release`.
+   */
+  void *token;
+} LlSenderFrame;
+
+/**
+ * A sender session's counters, flattened for C.
+ *
+ * Chosen for the two questions a host's status line has to answer. *Is it
+ * sending?* — `frames_sent`, `packets_sent`. *If something is wrong, whose
+ * fault is it?* — the host's own producer (`frames_dropped_queue_full`,
+ * `slots_skipped`), or this machine's ability to hold the pacing
+ * (`packets_late`, `late_ns_max`, `drops_send_blocked`). The last three
+ * are the sender-side honesty counters ADR 0008/0009 exist for, and P-06
+ * is the reason they are worth a plugin printing rather than hiding: a
+ * fanless Mac holds a 1080p60 flow for a while and then does not.
+ */
+typedef struct {
+  /**
+   * Frames a producer handed over and this sender accepted.
+   */
+  uint64_t frames_submitted;
+  /**
+   * Frames fully packetized and handed to the TX thread.
+   */
+  uint64_t frames_sent;
+  /**
+   * Frames evicted from the submit queue to make room for a newer one:
+   * the producer is outrunning the media clock. Newest-wins.
+   */
+  uint64_t frames_dropped_queue_full;
+  /**
+   * Frame periods that went by with no frame to send. The media clock
+   * keeps its grid across one of these, so a receiver sees a missing
+   * frame rather than a rate change.
+   */
+  uint64_t slots_skipped;
+  /**
+   * Media datagrams handed to the TX thread.
+   */
+  uint64_t packets_queued;
+  /**
+   * Datagrams the TX thread actually handed to the kernel.
+   */
+  uint64_t packets_sent;
+  /**
+   * RTP payload bytes in those datagrams, headers excluded.
+   */
+  uint64_t payload_bytes;
+  /**
+   * Packets whose burst departed later than the pacing allows. The
+   * honesty counter: non-zero means this machine did not hold the grid.
+   */
+  uint64_t packets_late;
+  /**
+   * The worst single lateness seen, nanoseconds.
+   */
+  uint64_t late_ns_max;
+  /**
+   * Packets the kernel had no room for — a real drop, not a delay.
+   */
+  uint64_t drops_send_blocked;
+} LlSenderStats;
+
 #ifdef __cplusplus
 extern "C" {
 #endif // __cplusplus
@@ -421,6 +642,55 @@ int32_t lunalux_node_register_receiver(const LlNode *node,
                                        const char *interface);
 
 /**
+ * Register one of this app's senders with the machine's node, or update
+ * the one already under `key`.
+ *
+ * The sender half of [`lunalux_node_register_receiver`], with one field
+ * it does not have and cannot do without: `sdp` is the transport file a
+ * controller reads to route *from* this sender, and the node refuses a
+ * sender that has none. It is the description of what this sender
+ * **would** send — `lunalux_sender_describe` writes exactly that — which
+ * is what lets an application be routable before it is transmitting.
+ *
+ * `controllable` non-zero asks the node to accept IS-05 activations for
+ * it, which is what makes a controller's "enable" start the transmission.
+ * An app that registers one must act on every change
+ * [`lunalux_node_take_sender_change`] hands it; an app that starts and
+ * stops its own sender by hand should pass zero, because a control a
+ * controller can press and watch do nothing is worse than an honest
+ * refusal.
+ *
+ * # Safety
+ *
+ * `node` must be a live handle. `key` and `sdp` must be NUL-terminated C
+ * strings; `label`, `description` and `interface` must be null or
+ * NUL-terminated.
+ */
+int32_t lunalux_node_register_sender(const LlNode *node,
+                                     const char *key,
+                                     const char *label,
+                                     const char *description,
+                                     const char *sdp,
+                                     const char *interface,
+                                     int32_t controllable);
+
+/**
+ * Report whether a sender is really on the wire.
+ *
+ * The sender-side twin of [`lunalux_node_receiver_closed`], and it carries
+ * both answers: `on` non-zero for a sender that has started — including
+ * one a person started in the app rather than from a controller — and zero
+ * for one that stopped or would not start. Either way a controller reading
+ * the node a moment later sees what is actually happening rather than what
+ * an activation claimed.
+ *
+ * # Safety
+ *
+ * `node` must be a live handle; `key` must be a NUL-terminated C string.
+ */
+int32_t lunalux_node_sender_transmitting(const LlNode *node, const char *key, int32_t on);
+
+/**
  * Stop advertising the resource registered under `key`.
  *
  * The node keeps its identity, so registering the same key again brings
@@ -461,6 +731,27 @@ int32_t lunalux_node_receiver_closed(const LlNode *node, const char *key);
  * `out` must point to writable storage for one [`LlNodeChange`].
  */
 int32_t lunalux_node_take_change(const LlNode *node, const char *key, LlNodeChange *out);
+
+/**
+ * Take what a controller is now asking of the **sender** under `key`.
+ *
+ * The sender half of [`lunalux_node_take_change`], with the same
+ * contract: [`LL_OK`] fills `out` and owes exactly one
+ * [`lunalux_node_change_release`], [`LL_AGAIN`] means nothing has been
+ * asked since the last call, and it never blocks.
+ *
+ * Read [`LlNodeChange::transmitting`], not `receiving`: a sender's change
+ * says whether it should be on the wire. `sdp` is always null — a sender
+ * is described by the transport file the app registered it with, not by
+ * one a controller sends — and `group`/`port` are that same description's
+ * destination, for a sentence to a person.
+ *
+ * # Safety
+ *
+ * `node` must be a live handle; `key` must be a NUL-terminated C string;
+ * `out` must point to writable storage for one [`LlNodeChange`].
+ */
+int32_t lunalux_node_take_sender_change(const LlNode *node, const char *key, LlNodeChange *out);
 
 /**
  * Release a change's strings.
@@ -643,6 +934,161 @@ void lunalux_receiver_free(LlReceiver *receiver);
  * interfaces could not be enumerated (reason in `lunalux_last_error()`).
  */
 char *lunalux_interface_list(void);
+
+/**
+ * The SDP a sender with this configuration **would** emit, without
+ * opening a socket.
+ *
+ * This is how a standing sender is advertised before anything has started
+ * it: NMOS wants a transport file at registration, and a controller reads
+ * it to decide what to route (ADR 0022). Two of the description's facts
+ * are predictions rather than measurements — the address the flow will
+ * leave from, read off the named interface, and what this machine's clock
+ * says about itself right now — which is exactly why
+ * [`lunalux_sender_sdp`] exists for a running sender and why that one is
+ * the authority.
+ *
+ * Returns a string to free with `lunalux_string_free`, or null with the
+ * reason in `lunalux_last_error()`.
+ *
+ * # Safety
+ *
+ * `config` must point to one readable [`LlSenderConfig`] whose strings are
+ * null or NUL-terminated.
+ */
+char *lunalux_sender_describe(const LlSenderConfig *config);
+
+/**
+ * Open a sender and start its session.
+ *
+ * The session begins on its media clock immediately and sends nothing
+ * until frames arrive — a starved sender skips slots rather than slowing
+ * down, which is what keeps its grid true while a host gets going.
+ *
+ * On success writes a handle to `*out` and returns [`LL_OK`]; on failure
+ * leaves `*out` null, returns [`LL_ERR_CONFIG`] (a geometry, rate or
+ * address this sender cannot take) or [`LL_ERR_OPEN`] (the sockets would
+ * not open: no such interface, the group was refused, permission denied),
+ * and leaves the reason in `lunalux_last_error()`.
+ *
+ * # Safety
+ *
+ * `engine` must be a live handle from `lunalux_engine_new`; `config` must
+ * point to one readable [`LlSenderConfig`] whose strings are null or
+ * NUL-terminated; `out` must point to writable storage for one pointer.
+ */
+int32_t lunalux_sender_open(LlEngine *engine, const LlSenderConfig *config, LlSender **out);
+
+/**
+ * What this sender is. Cannot fail on a live handle.
+ *
+ * # Safety
+ *
+ * `sender` must be a live handle from [`lunalux_sender_open`]; `out` must
+ * point to writable storage for one [`LlSenderInfo`].
+ */
+int32_t lunalux_sender_info(const LlSender *sender, LlSenderInfo *out);
+
+/**
+ * The SDP this running sender is emitting — the one to hand a receiver,
+ * and the one to advertise.
+ *
+ * The authority, as [`lunalux_sender_describe`] is not: the `o=` line
+ * carries the address the flow really leaves from and the `ts-refclk`
+ * what the clock really said when the session started.
+ *
+ * Returns a string to free with `lunalux_string_free`, or null if the
+ * handle is null.
+ *
+ * # Safety
+ *
+ * `sender` must be null or a live handle.
+ */
+char *lunalux_sender_sdp(const LlSender *sender);
+
+/**
+ * Take a frame buffer to fill.
+ *
+ * Returns [`LL_OK`] with `frame` filled, or [`LL_AGAIN`] with `frame`
+ * zeroed when every buffer is still in flight. **`LL_AGAIN` is not an
+ * error**: it is the producer running ahead of the media clock, and the
+ * answer is to skip that frame rather than wait. Never blocks.
+ *
+ * The buffer's contents are whatever the last frame left in it — the pool
+ * recycles, it does not clear — so fill all `len` bytes.
+ *
+ * Every [`LL_OK`] must be matched by exactly one [`lunalux_sender_submit`]
+ * or one [`lunalux_sender_frame_release`].
+ *
+ * # Safety
+ *
+ * `sender` must be a live handle; `frame` must point to writable storage
+ * for one [`LlSenderFrame`].
+ */
+int32_t lunalux_sender_acquire(LlSender *sender, LlSenderFrame *frame);
+
+/**
+ * Hand a filled frame to the sender, and take the token back.
+ *
+ * Never blocks and never fails on a live handle. [`LL_AGAIN`] means the
+ * submit queue was full and the **oldest** queued frame was dropped to
+ * make room for this one — newest-wins, because a live source that falls
+ * behind should send the current picture rather than crawl through a
+ * backlog. The frame was still accepted; the code is there so a host can
+ * count what its own producer cost.
+ *
+ * The frame is zeroed on return either way, so the natural C shape — one
+ * exit path that submits — cannot submit twice.
+ *
+ * # Safety
+ *
+ * `sender` must be a live handle; `frame` must point to an
+ * [`LlSenderFrame`] filled by [`lunalux_sender_acquire`] and not already
+ * submitted or released.
+ */
+int32_t lunalux_sender_submit(LlSender *sender, LlSenderFrame *frame);
+
+/**
+ * Give a frame buffer back unsent.
+ *
+ * For the path where a host acquired a buffer and then could not fill it.
+ * Idempotent against a zeroed frame (a null token is a no-op), so the
+ * natural C shape — release on every path out that did not submit — is
+ * safe even when there was nothing to release.
+ *
+ * # Safety
+ *
+ * `frame` must be null, or point to an [`LlSenderFrame`] filled by
+ * [`lunalux_sender_acquire`] and not already submitted or released. Its
+ * `data` must not be written afterwards.
+ */
+void lunalux_sender_frame_release(LlSenderFrame *frame);
+
+/**
+ * This session's counters as of now.
+ *
+ * # Safety
+ *
+ * `sender` must be a live handle; `out` must point to writable storage for
+ * one [`LlSenderStats`].
+ */
+int32_t lunalux_sender_stats(const LlSender *sender, LlSenderStats *out);
+
+/**
+ * Stop this sender and release it.
+ *
+ * The frame in flight is finished rather than truncated and the packets
+ * already queued are given time to depart, so this can take up to a frame
+ * period — a stream that ends mid-frame is a damaged frame at the far end,
+ * and ending cleanly is worth the millisecond. Null is a no-op.
+ *
+ * # Safety
+ *
+ * `sender` must be a handle from [`lunalux_sender_open`] that has not
+ * already been freed, and must not be used afterwards. Any frame acquired
+ * from it must have been submitted or released first.
+ */
+void lunalux_sender_free(LlSender *sender);
 
 #ifdef __cplusplus
 }  // extern "C"

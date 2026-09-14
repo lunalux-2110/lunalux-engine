@@ -1,11 +1,12 @@
 //! A minimal C ABI over the LunaLux receiver, and over this machine's NMOS
 //! node.
 //!
-//! This crate exists so a host application that is not Rust can receive an
-//! ST 2110-20 stream: open a receiver from an SDP string, take the newest
-//! frame, close. Its first and only consumer is the OBS source plugin
-//! (`lunalux-obs`, O-02), and the surface is deliberately sized to that one
-//! consumer — the O-01 recon's §2 sketch, receiver half, and nothing else.
+//! This crate exists so a host application that is not Rust can carry ST
+//! 2110-20 video in either direction: receive a stream (open a receiver
+//! from an SDP string, take the newest frame, close) and send one (describe
+//! it, open it, fill frames, close). Its consumer is the `lunalux-obs`
+//! plugin — the source (O-02) and the output (O-03) — and the surface is
+//! deliberately sized to it.
 //! Goal doc for the layer beneath it: `../lunalux-meta/goals/lunalux-stream.md`.
 //!
 //! **N-03 added the second half of the door** (ADR 0022): `lunalux_node_*`,
@@ -28,9 +29,12 @@
 //! blocks, which is exactly what a display's tick wants and is what makes
 //! this ABI safe to call from a host's video thread.
 //!
-//! The sender half of the recon's sketch is **not** here. O-02 builds the
-//! source plugin only; adding an ABI nobody calls would be surface to
-//! maintain and review for no consumer.
+//! **O-03 added the sender half**, on the same terms: the OBS *output* is
+//! a second real consumer, so the surface is sized to it and no further.
+//! It is not the receiver's mirror image, because the two are not
+//! symmetrical facts — a receiver is configured by an SDP it is given, a
+//! sender generates one — but the *rules* are the same, and that is the
+//! part a consumer has to learn only once. See [`sender`].
 //!
 //! # What crosses, and how
 //!
@@ -59,6 +63,28 @@
 //! lunalux_engine_free(engine);
 //! ```
 //!
+//! and the send path is the same picture backwards — `acquire` a buffer,
+//! fill it with wire-native pixels, `submit` it:
+//!
+//! ```c
+//! LlSenderConfig config = { .destination = "239.21.10.9:5004", .interface = "en7",
+//!                           .width = 1920, .height = 1080,
+//!                           .fps_num = 60, .fps_den = 1,
+//!                           .colorimetry = LlColorimetry_Bt709 };
+//!
+//! LlSender *tx = NULL;
+//! if (lunalux_sender_open(engine, &config, &tx) != LL_OK)
+//!         return;                              /* lunalux_last_error() says why */
+//!
+//! LlSenderFrame frame;                         /* the host's every frame */
+//! if (lunalux_sender_acquire(tx, &frame) == LL_OK) {
+//!         pack_pixels(frame.data, frame.len, frame.row_bytes);
+//!         lunalux_sender_submit(tx, &frame);   /* takes the token back */
+//! }                                            /* LL_AGAIN: skip this one */
+//!
+//! lunalux_sender_free(tx);
+//! ```
+//!
 //! Four rules hold across the whole surface, and they are the whole
 //! contract:
 //!
@@ -67,9 +93,11 @@
 //! 2. **Every failure leaves a sentence, not just a code.**
 //!    [`lunalux_last_error`](error::lunalux_last_error) is thread-local and
 //!    valid until the next call on that thread.
-//! 3. **Every `LL_OK` from `try_recv_latest` owes exactly one
-//!    `lunalux_video_frame_release`.** The token owns a pooled buffer; a
-//!    lost token is a buffer the pool never gets back.
+//! 3. **Every frame token is handed back exactly once.** An `LL_OK` from
+//!    `try_recv_latest` owes one `lunalux_video_frame_release`; an `LL_OK`
+//!    from `lunalux_sender_acquire` owes one `lunalux_sender_submit` or
+//!    one `lunalux_sender_frame_release`. The token owns a pooled buffer;
+//!    a lost token is a buffer the pool never gets back.
 //! 4. **Nothing on the frame path takes the engine lock**, so a host's
 //!    video thread cannot block behind its UI thread.
 //!
@@ -99,6 +127,7 @@ mod error;
 mod guard;
 mod node;
 mod receiver;
+mod sender;
 
 pub use engine::{lunalux_engine_free, lunalux_engine_new, lunalux_string_free, LlEngine};
 pub use error::{
@@ -107,9 +136,17 @@ pub use error::{
 };
 pub use node::{
     lunalux_node_attach, lunalux_node_change_release, lunalux_node_detach, lunalux_node_presence,
-    lunalux_node_receiver_closed, lunalux_node_register_receiver, lunalux_node_remove,
-    lunalux_node_take_change, LlNode, LlNodeChange,
+    lunalux_node_receiver_closed, lunalux_node_register_receiver, lunalux_node_register_sender,
+    lunalux_node_remove, lunalux_node_sender_transmitting, lunalux_node_take_change,
+    lunalux_node_take_sender_change, LlNode, LlNodeChange,
 };
+pub use sender::{
+    lunalux_sender_acquire, lunalux_sender_describe, lunalux_sender_frame_release,
+    lunalux_sender_free, lunalux_sender_info, lunalux_sender_open, lunalux_sender_sdp,
+    lunalux_sender_stats, lunalux_sender_submit, LlSender, LlSenderConfig, LlSenderFrame,
+    LlSenderInfo, LlSenderStats,
+};
+
 pub use receiver::{
     lunalux_interface_list, lunalux_receiver_free, lunalux_receiver_info,
     lunalux_receiver_open_sdp, lunalux_receiver_receive_path, lunalux_receiver_stats,
