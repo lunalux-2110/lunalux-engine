@@ -65,8 +65,9 @@ use winit::window::Window;
 
 use lunalux_stream::{SessionStatsSnapshot, Tick};
 
-use crate::app::{cell, grid, letterbox, StreamDisplay, StreamView};
+use crate::app::{letterbox, StreamDisplay, StreamView};
 use crate::gpu::GpuContext;
+use crate::layout::Composition;
 use crate::snapshot::Snapshot;
 use crate::source::{RunningSource, RunningSources};
 use crate::unpack::{Unpacker, OUTPUT_FORMAT};
@@ -95,6 +96,19 @@ pub enum ToRender {
     },
     /// The window's new size in physical pixels.
     Resized { width: u32, height: u32 },
+    /// A new set of streams, and where they now go (MV-01).
+    ///
+    /// Sent when a controller patches a tile: the window stays open, the
+    /// pictures already on screen keep being drawn until the swap, and the
+    /// engine behind them is replaced whole. Replacing it whole is what
+    /// keeps invariant 3 true through a patch — one engine means one RX
+    /// thread and one tap, and a tap acquired per patched tile is exactly
+    /// the shape M4-08 measured at 37.6% loss.
+    Rebind {
+        sources: Arc<RunningSources>,
+        composition: Arc<Composition>,
+        views: Vec<StreamView>,
+    },
     /// The `s` key: write another snapshot.
     Snapshot,
     /// Finish the pass in flight and stop.
@@ -108,6 +122,10 @@ pub enum ToRender {
 pub enum FromRender {
     /// A pass is starting: the overlay it draws should be the current one.
     WantOverlay,
+    /// A [`ToRender::Rebind`] has been applied, and this thread has let go
+    /// of the streams it replaced. The window thread's cue that the old
+    /// set can now be shut down — it holds the last reference to it.
+    Rebound,
     /// The render thread has stopped and let go of everything it borrowed
     /// — the device, the surface, the window, the sessions — and its
     /// counters are waiting on the channel. Sent once, as the last thing
@@ -149,6 +167,10 @@ pub struct RenderSetup {
     pub surface: wgpu::Surface<'static>,
     pub surface_config: wgpu::SurfaceConfiguration,
     pub sources: Arc<RunningSources>,
+    /// Where each stream's picture goes (MV-01). A window with no layout
+    /// of its own gets `Composition::in_order(Layout::grid(n), n)`, which
+    /// is the grid the viewer has always drawn.
+    pub composition: Arc<Composition>,
     /// One per stream, in the order the streams were given. Handed over
     /// here and handed back down a channel just before
     /// [`FromRender::Stopped`]: these counters are the run's report, so
@@ -258,7 +280,8 @@ fn render_thread(
         gpu,
         surface,
         surface_config,
-        sources,
+        mut sources,
+        composition,
         mut views,
         mut snapshot,
         deadline,
@@ -266,7 +289,14 @@ fn render_thread(
         notify,
     } = setup;
 
-    let mut state = match WindowState::new(window, gpu, surface, surface_config, views.len()) {
+    let mut state = match WindowState::new(
+        window,
+        gpu,
+        surface,
+        surface_config,
+        composition,
+        views.len(),
+    ) {
         Ok(state) => state,
         Err(error) => {
             lunalux_log::say!("viewer-dev: {error}");
@@ -282,7 +312,7 @@ fn render_thread(
     notify(FromRender::WantOverlay);
 
     loop {
-        let stop = state.drain(&messages, &mut snapshot);
+        let stop = state.drain(&messages, &mut snapshot, &mut sources, &mut views, &notify);
         if stop {
             break;
         }
@@ -438,8 +468,10 @@ struct WindowState {
     gpu: GpuContext,
     surface: wgpu::Surface<'static>,
     surface_config: wgpu::SurfaceConfiguration,
-    /// One per stream, in the same order — the grid, cell by cell.
+    /// One per stream, in the same order.
     tiles: Vec<Tile>,
+    /// Which tile of the layout each stream draws into (MV-01).
+    composition: Arc<Composition>,
     blit: Blit,
     egui_renderer: egui_wgpu::Renderer,
     /// The most recent overlay geometry, redrawn as-is on any pass the
@@ -461,6 +493,7 @@ impl WindowState {
         gpu: GpuContext,
         surface: wgpu::Surface<'static>,
         surface_config: wgpu::SurfaceConfiguration,
+        composition: Arc<Composition>,
         streams: usize,
     ) -> Result<Self, String> {
         let format = surface_config.format;
@@ -473,6 +506,7 @@ impl WindowState {
             surface,
             surface_config,
             tiles: (0..streams.max(1)).map(|_| Tile::new()).collect(),
+            composition,
             blit,
             egui_renderer,
             overlay: Vec::new(),
@@ -484,7 +518,19 @@ impl WindowState {
 
     /// Take everything the window thread has said since the last pass.
     /// Returns whether it asked us to stop.
-    fn drain(&mut self, messages: &Receiver<ToRender>, snapshot: &mut Option<Snapshot>) -> bool {
+    ///
+    /// `sources` and `views` are the run's, not this struct's, because
+    /// they outlive the window state; a [`ToRender::Rebind`] swaps them
+    /// here so that the change lands between two passes rather than
+    /// halfway through one.
+    fn drain(
+        &mut self,
+        messages: &Receiver<ToRender>,
+        snapshot: &mut Option<Snapshot>,
+        sources: &mut Arc<RunningSources>,
+        views: &mut Vec<StreamView>,
+        notify: &impl Fn(FromRender) -> bool,
+    ) -> bool {
         loop {
             match messages.try_recv() {
                 Ok(ToRender::Overlay {
@@ -502,6 +548,26 @@ impl WindowState {
                     self.pixels_per_point = pixels_per_point;
                 }
                 Ok(ToRender::Resized { width, height }) => self.resize(width, height),
+                Ok(ToRender::Rebind {
+                    sources: fresh,
+                    composition,
+                    views: fresh_views,
+                }) => {
+                    // Tiles are per stream and hold GPU textures sized to
+                    // the picture that was in them; a rebind is a different
+                    // set of pictures, so they start again rather than
+                    // inheriting a texture from whatever used to be there.
+                    self.tiles = (0..fresh_views.len().max(1)).map(|_| Tile::new()).collect();
+                    self.composition = composition;
+                    *views = fresh_views;
+                    // The old engine's last reference on this thread goes
+                    // here. The window thread still holds one, so nothing
+                    // is torn down on the render thread — the destructor
+                    // joins receive threads, and a pass is not the place
+                    // to do that.
+                    *sources = fresh;
+                    notify(FromRender::Rebound);
+                }
                 Ok(ToRender::Snapshot) => {
                     if let Some(snapshot) = snapshot.as_mut() {
                         snapshot.retrigger();
@@ -684,7 +750,6 @@ impl WindowState {
             .forget_lifetime();
 
         let (width, height) = (self.surface_config.width, self.surface_config.height);
-        let (columns, rows) = grid(self.tiles.len());
         let mut drew = false;
         for (index, tile) in self.tiles.iter().enumerate() {
             let (Some(bind_group), Some(unpacker), true) = (
@@ -694,7 +759,12 @@ impl WindowState {
             ) else {
                 continue;
             };
-            let cell = cell(index, columns, rows, width, height);
+            // A stream the composition has no tile for is not on screen —
+            // which is a legitimate state, not an error: a layout may have
+            // fewer tiles than the window was handed streams.
+            let Some(cell) = self.composition.cell(index, width, height) else {
+                continue;
+            };
             let (x, y, w, h) = letterbox(unpacker.width(), unpacker.height(), cell);
             // A viewport of zero extent is a validation error, and a
             // window dragged down to nothing produces one.

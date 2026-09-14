@@ -1,0 +1,11 @@
+# A 2x2 with a picture-in-picture over the bottom-right corner.
+#
+# Tiles may overlap: a layout that asks for a PiP should get one, and the
+# tiles are drawn in the order they are written, so later lines sit on top.
+name Quad with PiP
+
+tile 0     0     0.5   0.5   a   Camera 1
+tile 0.5   0     0.5   0.5   b   Camera 2
+tile 0     0.5   0.5   0.5   c   Camera 3
+tile 0.5   0.5   0.5   0.5   d   Camera 4
+tile 0.78  0.72  0.2   0.25  pip Return

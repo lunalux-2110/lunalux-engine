@@ -1,0 +1,72 @@
+//! LunaLux's window: received ST 2110 streams, unpacked to RGB on the GPU
+//! and composed into one surface.
+//!
+//! Goal doc: ADR 0004 (`../lunalux-meta/decisions/0004-graphics-and-gui.md`),
+//! which carves the dev viewer out as the "internal dev tool" egui is
+//! allowed in and calls it explicitly throwaway-adjacent: **its value is
+//! proving the wgpu video path, not its chrome.** So the parts worth
+//! reading twice are [`unpack`] (the shader and its CPU-parity contract),
+//! [`gpu`] (how a device is obtained, with and without a window) and
+//! [`layout`] (where each stream's picture lands); the window itself is
+//! deliberately plain.
+//!
+//! ```text
+//!   pcap fixture ──┐
+//!                  ├─▶ PacketSource ─▶ lunalux-stream session ─▶ VideoFrame
+//!   live socket ───┘                                              │
+//!                                                   wire-native pgroups
+//!                                                                 ▼
+//!                            unpack_ycbcr422_10.wgsl  (compute, on the GPU)
+//!                                                                 ▼
+//!                       RGBA8 texture ─▶ blit into this stream's tile ─▶ window
+//! ```
+//!
+//! # Why this is a crate and not a tool
+//!
+//! It was `lunalux-viewer-dev`'s library target until MV-01, when the
+//! multiviewer became its second caller — the same rule that made
+//! `lunalux-pcap` a crate once a third tool wanted to read a capture
+//! (M2-02's rule). Two binaries now sit on it:
+//!
+//! | Binary | What it adds |
+//! |---|---|
+//! | `viewer-dev` | argument handling for one window of N streams |
+//! | `lunalux-multiview` | a [`layout`], a layout *file*, and tiles a controller can patch |
+//!
+//! The split is deliberately at the *window*, not below it: invariant 4 of
+//! `goals/app-family.md` says windows are composition surfaces and
+//! one-stream-one-window is policy rather than architecture, so everything
+//! here takes N streams and the binaries differ only in where the pictures
+//! go and what is written over them.
+//!
+//! # One process, one tap
+//!
+//! Whatever is on top, the sharing stops at the process boundary: N
+//! streams in one process ride one RX thread and one BPF tap
+//! ([`source::start`] → `Engine::add_receivers`), and two processes are
+//! two taps however they were started. M4-08 measured three separate taps
+//! on one interface at 37.6% loss where one shared tap lost nothing.
+
+pub mod app;
+/// M5-01b: the second essence — ST 2110-30 out of the speakers, and the
+/// measured A/V skew beside the picture.
+pub mod audio;
+pub mod autopick;
+pub mod gpu;
+/// MV-01: where each stream's picture lands in the window — grid presets
+/// and the fractional rectangles a custom layout file names.
+pub mod layout;
+pub mod parent_watch;
+pub mod profile;
+// The GPU thread P-02 moved the frame path onto. Internal: nothing
+// outside this crate should be reaching for it.
+pub(crate) mod render;
+pub mod responsiveness;
+// L-01: what a run puts in its log file, and how often. Internal for the
+// same reason `render` is.
+pub(crate) mod runlog;
+pub mod snapshot;
+pub mod source;
+pub mod synthetic;
+pub mod unpack;
+pub mod viewstats;

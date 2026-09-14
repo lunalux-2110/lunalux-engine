@@ -1,0 +1,378 @@
+//! The wall: a layout's tiles, and the two doors a stream reaches one by.
+//!
+//! [`Wall`] is the layout plus the arithmetic that turns "what is in each
+//! tile" into the pair `lunalux_view` wants — a list of sources and a
+//! [`Composition`] saying where each of them draws.
+//!
+//! [`Node`] is the NMOS door. Every tile is registered as a receiver on
+//! this machine's node through the loopback registration service (ADR
+//! 0022), which is the same door the OBS source goes through (N-03) and
+//! the reason this tool hosts no node of its own — ADR 0018 allows exactly
+//! one per machine. A controller routing a stream onto a tile arrives here
+//! as a desired state to reconcile, never as an edge to catch: a message
+//! lost to a dropped connection costs a resync, not a wall showing the
+//! wrong picture.
+//!
+//! # Identity
+//!
+//! A tile is registered under its **key**, and labelled with its **label**.
+//! That split is the whole of this brief's identity criterion:
+//!
+//! - Keep the key, keep the NMOS UUID — across a relabel, a restart, and a
+//!   crash. A controller's saved route to `pgm` still lands tomorrow.
+//! - Rename the label and the label moves, the UUID does not (N-03's
+//!   semantics, on a tile instead of an OBS source).
+//! - Change the key and it is a different tile, which is M6-08's rule and
+//!   is what makes "a slot exists before anything is routed to it" true of
+//!   a layout file as well.
+
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Sender};
+use std::sync::Arc;
+use std::thread::JoinHandle;
+use std::time::Duration;
+
+use lunalux_node_service::Client;
+use lunalux_view::app::Patcher;
+use lunalux_view::layout::{Composition, Layout};
+use lunalux_view::source::{self, SdpInput, SourceSpec};
+
+/// How often the patch thread asks the node service what it has been told.
+///
+/// The service's own long poll is what makes an activation prompt; this is
+/// only the cadence of collecting what it has already delivered, so it is
+/// a cheap lock and a `BTreeMap` lookup per tile. A quarter of a second is
+/// below what an operator notices and far above what it costs.
+const POLL: Duration = Duration::from_millis(250);
+
+/// The name this app registers under. Part of resource identity — the
+/// service derives the namespace a tile's key lives in from it — so it
+/// must not change between releases.
+const APP: &str = "lunalux-multiview";
+
+/// What is in one tile, and which door it came through.
+///
+/// The door matters, and this is the whole reason it is recorded: a
+/// controller's *desired* state for a tile it has never routed to is "not
+/// receiving", and acting on that would tear down a stream an operator
+/// pasted in by hand. The manual path is permanent and first-class in this
+/// project, so NMOS may **fill** a tile that was filled by hand — routing
+/// wins, as M6-08 decided — but it may not **empty** one.
+#[derive(Clone)]
+pub struct Tenant {
+    spec: SourceSpec,
+    /// True when a controller put this here, so a later deactivation is
+    /// this stream's own and may take it away again.
+    routed: bool,
+}
+
+impl Tenant {
+    /// Something an operator put in this tile from the command line.
+    pub fn by_hand(spec: SourceSpec) -> Self {
+        Self {
+            spec,
+            routed: false,
+        }
+    }
+
+    /// One line naming what is in the tile, for a run log's header.
+    pub fn describe(&self) -> String {
+        match self.routed {
+            true => format!("{} (routed here)", self.spec.describe()),
+            false => self.spec.describe(),
+        }
+    }
+}
+
+/// A layout, and what it takes to turn tile contents into a window.
+#[derive(Clone)]
+pub struct Wall {
+    layout: Arc<Layout>,
+    iface: Option<String>,
+}
+
+impl Wall {
+    pub fn new(layout: Layout, iface: Option<String>) -> Self {
+        Self {
+            layout: Arc::new(layout),
+            iface,
+        }
+    }
+
+    pub fn layout(&self) -> &Layout {
+        &self.layout
+    }
+
+    pub fn tile_keys(&self) -> Vec<&str> {
+        self.layout.tiles().iter().map(|tile| tile.key()).collect()
+    }
+
+    /// What the window is called.
+    pub fn title(&self) -> String {
+        match self.layout.name() {
+            Some(name) => format!("LunaLux Multiviewer — {name}"),
+            None => format!("LunaLux Multiviewer — {} tiles", self.layout.len()),
+        }
+    }
+
+    /// Turn "what is in each tile" into the sources to start and the
+    /// composition that says where each one draws.
+    ///
+    /// `filled` is one entry per tile, in layout order. An empty tile
+    /// contributes no source at all — which is the honest thing, because a
+    /// tile nothing has been routed to should cost no receive capacity,
+    /// not receive from nowhere.
+    pub fn compose(
+        &self,
+        filled: &[Option<Tenant>],
+    ) -> Result<(Vec<SourceSpec>, Composition), String> {
+        let mut specs = Vec::new();
+        let mut tile_of_stream = Vec::new();
+        for (index, tenant) in filled.iter().enumerate() {
+            if let Some(tenant) = tenant {
+                specs.push(tenant.spec.clone());
+                tile_of_stream.push(index);
+            }
+        }
+        let composition = Composition::new((*self.layout).clone(), tile_of_stream)?;
+        Ok((specs, composition))
+    }
+
+    /// The spec for a stream a controller described with an SDP.
+    fn spec_for_sdp(&self, what: String, text: String) -> SourceSpec {
+        SourceSpec::Live {
+            sdp: Some(SdpInput { what, text }),
+            addr: None,
+            port: None,
+            width: None,
+            height: None,
+            payload_type: None,
+            iface: self.iface.clone(),
+        }
+    }
+}
+
+/// This wall's tiles, advertised on the machine's node.
+pub struct Node {
+    client: Arc<Client>,
+    stop: Arc<AtomicBool>,
+    patcher: Sender<Patcher>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl Node {
+    /// Register every tile and start the thread that reconciles what
+    /// controllers ask for.
+    ///
+    /// Never fails and never blocks. With no node service running this is
+    /// a wall with no NMOS presence and a sentence saying so — and the
+    /// manual door still works, which is the whole of ADR 0022's "with no
+    /// host present, an app has no NMOS presence but still works".
+    pub fn attach(wall: Wall, port: u16, filled: Vec<Option<Tenant>>) -> Self {
+        let client = Arc::new(Client::attach(APP, &std::process::id().to_string(), port));
+        for tile in wall.layout().tiles() {
+            client.register_receiver(
+                tile.key(),
+                &label_for(tile.label()),
+                &format!(
+                    "A tile of the LunaLux multiviewer on this machine ({})",
+                    wall.title()
+                ),
+                wall.iface.as_deref(),
+            );
+        }
+        // Deliberately nothing else is reported here. A receiver that has
+        // just been registered is already not receiving, and saying so
+        // before the registration has reached the service is a race that
+        // can only produce a fault message about a key the node does not
+        // know yet.
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let (patcher_tx, patcher_rx) = mpsc::channel::<Patcher>();
+        let thread = {
+            let client = Arc::clone(&client);
+            let stop = Arc::clone(&stop);
+            std::thread::Builder::new()
+                .name("lunalux-multiview-patch".into())
+                .spawn(move || {
+                    // Parked until the window exists. A patch before there
+                    // is a window to patch would be applied to nothing.
+                    let Ok(patcher) = patcher_rx.recv() else {
+                        return;
+                    };
+                    patch_loop(&wall, &client, &stop, &patcher, filled);
+                })
+                .ok()
+        };
+        Self {
+            client,
+            stop,
+            patcher: patcher_tx,
+            thread,
+        }
+    }
+
+    /// The line the no-signal card shows about this machine's NMOS
+    /// presence — V-01's identity line, filled in from the node.
+    pub fn identity(&self) -> Option<String> {
+        let presence = self.client.presence();
+        Some(match presence.node_label {
+            Some(label) => format!("{label} · multiviewer tiles are routable over NMOS"),
+            None => presence.note.lines().next()?.to_string(),
+        })
+    }
+
+    /// How the window, once it exists, reaches the patch thread.
+    ///
+    /// A sender rather than a method that takes `self`, because the caller
+    /// keeps the [`Node`]: dropping it is what takes the tiles off the
+    /// machine's node at the end of a run, and a handle moved into the
+    /// window's start-up closure could not be dropped at the right moment.
+    pub fn patcher_sender(&self) -> Sender<Patcher> {
+        self.patcher.clone()
+    }
+}
+
+impl Drop for Node {
+    /// Ends the patch thread and gives the lease back, so a wall that was
+    /// quit leaves no tiles behind on the machine's node. A wall that was
+    /// killed leaves them until the lease expires, which is the same
+    /// promise every other client of the service makes (R-35).
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+/// A controller's activations, reconciled onto the wall until the window
+/// goes away.
+fn patch_loop(
+    wall: &Wall,
+    client: &Client,
+    stop: &AtomicBool,
+    patcher: &Patcher,
+    mut filled: Vec<Option<Tenant>>,
+) {
+    // Said once, attached or not. "This machine has no node service
+    // running, so nothing can route to these tiles" is exactly as
+    // important to an operator as the good news, and ADR 0022 asks for it
+    // to be stated plainly rather than left to be discovered from the
+    // other end.
+    let mut said_presence = false;
+    let said_by = std::time::Instant::now() + Duration::from_secs(3);
+    while !stop.load(Ordering::Relaxed) {
+        std::thread::sleep(POLL);
+        if !said_presence {
+            let presence = client.presence();
+            if presence.attached || std::time::Instant::now() >= said_by {
+                lunalux_log::say!("lunalux-multiview: {}", presence.note.replace('\n', " · "));
+                said_presence = true;
+            }
+        }
+
+        let mut changed = false;
+        for (index, tile) in wall.layout().tiles().iter().enumerate() {
+            let Some(change) = client.take_change(tile.key()) else {
+                continue;
+            };
+            match (change.receiving, change.sdp) {
+                (true, Some(sdp)) => {
+                    lunalux_log::say!(
+                        "lunalux-multiview: tile {} ← {}",
+                        tile.label(),
+                        change.label
+                    );
+                    filled[index] = Some(Tenant {
+                        spec: wall.spec_for_sdp(format!("routed to {}", tile.key()), sdp),
+                        routed: true,
+                    });
+                    changed = true;
+                }
+                (true, None) => {
+                    // IS-05 allows staging transport parameters with no
+                    // description. That is enough to join a group and not
+                    // enough to decode a picture, so the tile says what is
+                    // missing rather than going black with no explanation.
+                    lunalux_log::say!(
+                        "lunalux-multiview: tile {} was activated with transport parameters but no \
+                         SDP, so there is nothing to decode; the tile stays as it was",
+                        tile.label()
+                    );
+                    client.receiver_closed(tile.key());
+                }
+                (false, _) => {
+                    // Only a stream a controller put here may be taken away
+                    // by one. A tile filled from the command line stays
+                    // filled: the node's desired state for a tile it has
+                    // never routed to is "not receiving", and obeying that
+                    // would empty a wall an operator had just set up.
+                    match filled[index].as_ref().map(|tenant| tenant.routed) {
+                        Some(true) => {
+                            filled[index] = None;
+                            lunalux_log::say!("lunalux-multiview: tile {} cleared", tile.label());
+                            client.receiver_closed(tile.key());
+                            changed = true;
+                        }
+                        Some(false) => lunalux_log::say!(
+                            "lunalux-multiview: tile {} was deactivated over NMOS, but what is in \
+                             it was put there by hand, so it stays; route a stream here to replace it",
+                            tile.label()
+                        ),
+                        None => client.receiver_closed(tile.key()),
+                    }
+                }
+            }
+        }
+        if !changed {
+            continue;
+        }
+
+        match rebuild(wall, &filled) {
+            Ok((sources, composition)) => {
+                if !patcher.patch(sources, composition) {
+                    // The window has gone. Nothing left to patch.
+                    return;
+                }
+            }
+            Err(problem) => {
+                // A stream a controller described that this machine cannot
+                // actually receive. Say which, and leave the wall alone
+                // rather than tearing down the tiles that are working.
+                lunalux_log::say!("lunalux-multiview: cannot show that — {problem}");
+            }
+        }
+    }
+}
+
+/// Build the whole wall again: one engine, one RX thread, one tap.
+///
+/// A tile is patched by replacing the engine rather than by adding a
+/// receiver to the live one, and that is invariant 3's doing — a tap
+/// acquired per patched tile is the configuration M4-08 measured at 37.6%
+/// loss. See `lunalux_view::app::Patcher` for what it costs.
+fn rebuild(
+    wall: &Wall,
+    filled: &[Option<Tenant>],
+) -> Result<(source::RunningSources, Composition), String> {
+    let (specs, composition) = wall.compose(filled)?;
+    if specs.is_empty() {
+        // Every tile is empty. There is still a wall to draw — the tiles
+        // say so themselves — but `source::start` refuses an empty set,
+        // and rightly: nothing else in this project ever wants one.
+        return Err("every tile is empty".to_string());
+    }
+    Ok((source::start(&specs)?, composition))
+}
+
+/// What a controller calls this tile.
+///
+/// The literal middle word is M6-08's argument, carried over: a controller
+/// shows every node's receivers in one flat list, and `multiview.PGM` says
+/// what kind of destination it is without anyone having to know what `PGM`
+/// means on this machine. The machine's own name is prefixed by the node
+/// itself, so it is not repeated here.
+fn label_for(label: &str) -> String {
+    format!("multiview.{label}")
+}

@@ -1,0 +1,13 @@
+# One large tile with three small ones down the right-hand side — the
+# shape a gallery multiviewer opens with: programme big, sources beside it.
+#
+# x, y, w and h are fractions of the window. The fifth field is the tile's
+# key, which is what a controller routes to and what its NMOS identity is
+# remembered by; everything after it is the label, which is what a person
+# reads and may be changed freely without moving the identity.
+name Programme and three
+
+tile 0      0       0.75  1        pgm   Programme
+tile 0.75   0       0.25  0.3333   cam1  Camera 1
+tile 0.75   0.3333  0.25  0.3333   cam2  Camera 2
+tile 0.75   0.6666  0.25  0.3334   cam3  Camera 3

@@ -1,0 +1,16 @@
+lunalux-multiview: synthetic 1920x1080@60 — loopback 127.0.0.1:60444
+lunalux-multiview: synthetic 1920x1080@60 — loopback 127.0.0.1:50226
+lunalux-multiview: synthetic 1920x1080@60 — loopback 127.0.0.1:53576
+lunalux-multiview: synthetic 1920x1080@60 — loopback 127.0.0.1:50860
+lunalux-multiview: synthetic 1920x1080@60 — loopback 127.0.0.1:63576
+viewer-dev: rendering on Apple M2 (IntegratedGpu, metal backend, driver unreported)
+lunalux-multiview: [synthetic :60444] 296 frames ok, 16 damaged, 0 dropped (0 consumer, 0 no buffer); 1107943 packets placed, 0 lost in 0 events; rx 1107974 packets, 0 drops, 0 kernel-tap drops
+lunalux-multiview: [synthetic :60444] shown 305 / repeated 584 / skipped 7; upload 2.19 ms copy + 0.21 ms submit (worst 5.65 / 1.70) over 305 frames
+lunalux-multiview: [synthetic :50226] 298 frames ok, 16 damaged, 0 dropped (0 consumer, 0 no buffer); 1112732 packets placed, 0 lost in 0 events; rx 1112732 packets, 0 drops, 0 kernel-tap drops
+lunalux-multiview: [synthetic :50226] shown 305 / repeated 584 / skipped 8; upload 1.98 ms copy + 0.18 ms submit (worst 5.02 / 1.30) over 305 frames
+lunalux-multiview: [synthetic :53576] 296 frames ok, 16 damaged, 0 dropped (0 consumer, 0 no buffer); 1105264 packets placed, 0 lost in 0 events; rx 1105264 packets, 0 drops, 0 kernel-tap drops
+lunalux-multiview: [synthetic :53576] shown 304 / repeated 585 / skipped 7; upload 1.86 ms copy + 0.17 ms submit (worst 5.08 / 1.08) over 304 frames
+lunalux-multiview: [synthetic :50860] 298 frames ok, 17 damaged, 0 dropped (0 consumer, 0 no buffer); 1114153 packets placed, 0 lost in 0 events; rx 1114201 packets, 0 drops, 0 kernel-tap drops
+lunalux-multiview: [synthetic :50860] shown 304 / repeated 585 / skipped 9; upload 1.73 ms copy + 0.15 ms submit (worst 4.79 / 1.48) over 304 frames
+lunalux-multiview: [synthetic :63576] 298 frames ok, 16 damaged, 0 dropped (0 consumer, 0 no buffer); 1112732 packets placed, 0 lost in 0 events; rx 1112732 packets, 0 drops, 0 kernel-tap drops
+lunalux-multiview: [synthetic :63576] shown 305 / repeated 584 / skipped 8; upload 1.71 ms copy + 0.16 ms submit (worst 5.51 / 1.32) over 305 frames

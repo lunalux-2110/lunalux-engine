@@ -1,0 +1,12 @@
+lunalux-multiview: /private/tmp/claude-501/-Users-engineer-Desktop-Project-2110/70118414-61a2-47d2-b83d-7357a219ab63/scratchpad/mvtest/config.toml — `schema` is not a setting this version of LunaLux knows about; it was ignored.
+lunalux-multiview: synthetic 1280x720@30 — loopback 127.0.0.1:50313
+viewer-dev: rendering on Apple M2 (IntegratedGpu, metal backend, driver unreported)
+lunalux-multiview: NMOS: registered with this machine's node. · It is advertised as MV-01 test machine.
+lunalux-multiview: tile Tile 1 was deactivated over NMOS, but what is in it was put there by hand, so it stays; route a stream here to replace it
+lunalux-multiview: tile Tile 2 ← multiview.Tile 2
+multiview: synthetic :50313 unpatched — 385352 packets, 0 lost, 5 damaged frames
+viewer-dev: wrote fixtures/validation/mv-01-multiview/acceptance-nmos-patch.png
+lunalux-multiview: [synthetic :57648] 970 frames ok, 24 damaged, 0 dropped (0 consumer, 0 no buffer); 1611170 packets placed, 0 lost in 0 events; rx 1611170 packets, 0 drops, 0 kernel-tap drops
+lunalux-multiview: [synthetic :57648] shown 970 / repeated 966 / skipped 24; upload 0.41 ms copy + 0.04 ms submit (worst 1.29 / 0.25) over 970 frames
+lunalux-multiview: [lunalux-pattern] 969 frames ok, 0 damaged, 1 dropped (0 consumer, 0 no buffer); 1867477 packets placed, 0 lost in 0 events; rx 1868266 packets, 0 drops, 0 kernel-tap drops
+lunalux-multiview: [lunalux-pattern] shown 967 / repeated 968 / skipped 0; upload 0.44 ms copy + 0.04 ms submit (worst 0.90 / 0.22) over 967 frames
