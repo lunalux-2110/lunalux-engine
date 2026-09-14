@@ -739,6 +739,51 @@ mod tests {
     }
 
     #[test]
+    fn three_streams_in_a_two_by_two_leave_the_fourth_tile_empty() {
+        let layout = Layout::preset("2x2").unwrap();
+        let composition = Composition::in_order(layout, 3);
+        assert_eq!(composition.stream_in_tile(0), Some(0));
+        assert_eq!(composition.stream_in_tile(2), Some(2));
+        assert_eq!(
+            composition.stream_in_tile(3),
+            None,
+            "the fourth tile has nothing in it"
+        );
+        // And the three that are fed draw in their own quadrants.
+        assert_eq!(
+            composition.cell(0, 960, 540),
+            Some((0.0, 0.0, 480.0, 270.0))
+        );
+        assert_eq!(composition.cell(3, 960, 540), None);
+    }
+
+    #[test]
+    fn a_stream_can_sit_in_a_tile_that_is_not_its_own_index() {
+        // The case positional indexing gets wrong: the gap is in the
+        // middle, not at the end.
+        let layout = Layout::preset("2x2").unwrap();
+        let composition = Composition::new(layout, vec![0, 3]).expect("two tiles, two streams");
+        assert_eq!(composition.stream_in_tile(0), Some(0));
+        assert_eq!(composition.stream_in_tile(1), None);
+        assert_eq!(composition.stream_in_tile(3), Some(1));
+        assert_eq!(
+            composition.cell(1, 960, 540),
+            Some((480.0, 270.0, 480.0, 270.0)),
+            "the second stream draws bottom-right, not top-right"
+        );
+    }
+
+    #[test]
+    fn two_streams_cannot_be_put_in_one_tile() {
+        let layout = Layout::parse("tile 0 0 0.5 1 left\ntile 0.5 0 0.5 1 right\n").unwrap();
+        let error =
+            Composition::new(layout.clone(), vec![1, 1]).expect_err("one tile, two streams");
+        assert!(error.contains("right"), "{error}");
+        let error = Composition::new(layout, vec![0, 5]).expect_err("no such tile");
+        assert!(error.contains("tile 5"), "{error}");
+    }
+
+    #[test]
     fn an_unknown_preset_is_none_rather_than_a_guess() {
         assert!(Layout::preset("2x3").is_none());
         for name in Layout::preset_names() {

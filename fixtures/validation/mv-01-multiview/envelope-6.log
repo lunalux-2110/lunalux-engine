@@ -1,0 +1,19 @@
+lunalux-multiview: synthetic 1920x1080@60 — loopback 127.0.0.1:57225
+lunalux-multiview: synthetic 1920x1080@60 — loopback 127.0.0.1:53357
+lunalux-multiview: synthetic 1920x1080@60 — loopback 127.0.0.1:64756
+lunalux-multiview: synthetic 1920x1080@60 — loopback 127.0.0.1:54880
+lunalux-multiview: synthetic 1920x1080@60 — loopback 127.0.0.1:49539
+lunalux-multiview: synthetic 1920x1080@60 — loopback 127.0.0.1:59220
+viewer-dev: rendering on Apple M2 (IntegratedGpu, metal backend, driver unreported)
+lunalux-multiview: [synthetic :57225] 251 frames ok, 14 damaged, 0 dropped (0 consumer, 0 no buffer); 939075 packets placed, 0 lost in 0 events; rx 939094 packets, 0 drops, 0 kernel-tap drops
+lunalux-multiview: [synthetic :57225] shown 259 / repeated 628 / skipped 6; upload 2.12 ms copy + 0.19 ms submit (worst 7.43 / 3.71) over 259 frames
+lunalux-multiview: [synthetic :53357] 250 frames ok, 14 damaged, 0 dropped (0 consumer, 0 no buffer); 937033 packets placed, 0 lost in 0 events; rx 937047 packets, 0 drops, 0 kernel-tap drops
+lunalux-multiview: [synthetic :53357] shown 259 / repeated 628 / skipped 5; upload 1.99 ms copy + 0.19 ms submit (worst 4.98 / 1.50) over 259 frames
+lunalux-multiview: [synthetic :64756] 249 frames ok, 14 damaged, 0 dropped (0 consumer, 0 no buffer); 933006 packets placed, 0 lost in 0 events; rx 933011 packets, 0 drops, 0 kernel-tap drops
+lunalux-multiview: [synthetic :64756] shown 260 / repeated 627 / skipped 3; upload 1.79 ms copy + 0.16 ms submit (worst 5.39 / 0.98) over 260 frames
+lunalux-multiview: [synthetic :54880] 247 frames ok, 14 damaged, 0 dropped (0 consumer, 0 no buffer); 925832 packets placed, 0 lost in 0 events; rx 925850 packets, 0 drops, 0 kernel-tap drops
+lunalux-multiview: [synthetic :54880] shown 256 / repeated 631 / skipped 5; upload 1.80 ms copy + 0.16 ms submit (worst 8.72 / 1.39) over 256 frames
+lunalux-multiview: [synthetic :49539] 250 frames ok, 14 damaged, 0 dropped (0 consumer, 0 no buffer); 935741 packets placed, 0 lost in 0 events; rx 935754 packets, 0 drops, 0 kernel-tap drops
+lunalux-multiview: [synthetic :49539] shown 257 / repeated 630 / skipped 7; upload 1.72 ms copy + 0.15 ms submit (worst 4.45 / 1.11) over 257 frames
+lunalux-multiview: [synthetic :59220] 251 frames ok, 14 damaged, 0 dropped (0 consumer, 0 no buffer); 937652 packets placed, 0 lost in 0 events; rx 937663 packets, 0 drops, 0 kernel-tap drops
+lunalux-multiview: [synthetic :59220] shown 258 / repeated 629 / skipped 6; upload 1.69 ms copy + 0.15 ms submit (worst 8.37 / 1.33) over 258 frames

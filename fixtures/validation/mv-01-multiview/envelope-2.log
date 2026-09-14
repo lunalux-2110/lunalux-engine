@@ -1,0 +1,7 @@
+lunalux-multiview: synthetic 1920x1080@60 — loopback 127.0.0.1:61426
+lunalux-multiview: synthetic 1920x1080@60 — loopback 127.0.0.1:54809
+viewer-dev: rendering on Apple M2 (IntegratedGpu, metal backend, driver unreported)
+lunalux-multiview: [synthetic :61426] 811 frames ok, 46 damaged, 2 dropped (2 consumer, 0 no buffer); 3029442 packets placed, 0 lost in 0 events; rx 3029455 packets, 0 drops, 0 kernel-tap drops
+lunalux-multiview: [synthetic :61426] shown 806 / repeated 85 / skipped 48; upload 1.24 ms copy + 0.09 ms submit (worst 25.18 / 1.05) over 806 frames
+lunalux-multiview: [synthetic :54809] 810 frames ok, 46 damaged, 2 dropped (2 consumer, 0 no buffer); 3025955 packets placed, 0 lost in 0 events; rx 3026002 packets, 0 drops, 0 kernel-tap drops
+lunalux-multiview: [synthetic :54809] shown 794 / repeated 97 / skipped 59; upload 1.15 ms copy + 0.08 ms submit (worst 2.39 / 0.34) over 794 frames

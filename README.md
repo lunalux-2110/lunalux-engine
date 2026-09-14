@@ -16,6 +16,7 @@ One Cargo workspace, layered bottom-up:
 | `crates/lunalux-stream` | Sessions: streams in ⇄ frames out, multi-stream engine. |
 | `crates/lunalux-nmos` | NMOS IS-04/IS-05, controller side: the client that drives a device, and DNS-SD discovery — finding nodes on the network instead of typing their addresses. |
 | `crates/lunalux-nmos-node` | The other side: LunaLux's own IS-04 Node API, over this machine's senders and receivers (ADR 0018). |
+| `crates/lunalux-view` | The window: received streams unpacked on the GPU and composed into one surface, and the layouts that say where each picture goes. `viewer-dev` and `lunalux-multiview` are both binaries over it. |
 | `crates/lunalux-pcap` | Classic pcap reading + fixture-replay `PacketSource`s. Dev/tool concern, not engine-core — apps must not need it. |
 | `crates/lunalux-log` | Opt-in run logs: one process lifetime, one self-contained JSON Lines file you can hand to someone on another machine. Off by default, and off costs the hot paths one atomic load. |
 | `tools/lunalux-bench` | LunaLux Bench: the local web app that runs the hardware bench. |
@@ -23,6 +24,7 @@ One Cargo workspace, layered bottom-up:
 | `tools/lunalux-pattern` | Test pattern / static image sender, and the 2110-30 tone. |
 | `tools/lunalux-timelab` | Rerunnable measurements of macOS clock, timer, socket-timestamp and PTP behaviour. |
 | `tools/lunalux-viewer-dev` | Dev viewer: one or more streams in a window, pgroups → RGB on the GPU. |
+| `tools/lunalux-multiview` | LunaLux Multiviewer: N streams into a layout in one window, with labelled tiles a controller can route to. |
 
 Plus one directory that belongs to no crate:
 
@@ -193,7 +195,7 @@ tests as `cargo test --workspace --all-features`, run through
 cargo-nextest`) for per-test process parallelism, falling back to plain
 `cargo test` otherwise — see CLAUDE.md for the measured difference.
 
-The GPU tests (`tools/lunalux-viewer-dev`) need a wgpu adapter — Metal on
+The GPU tests (`crates/lunalux-view`) need a wgpu adapter — Metal on
 macOS, Vulkan or DX12 elsewhere. Where there is none they skip with a
 message saying the shader was **not** validated in that run, rather than
 passing quietly.

@@ -267,10 +267,7 @@ fn patch_loop(
         if !said_presence {
             let presence = client.presence();
             if presence.attached || std::time::Instant::now() >= said_by {
-                lunalux_log::say!(
-                    "lunalux-multiview: {}",
-                    presence.note.replace('\n', " · ")
-                );
+                lunalux_log::say!("lunalux-multiview: {}", presence.note.replace('\n', " · "));
                 said_presence = true;
             }
         }
