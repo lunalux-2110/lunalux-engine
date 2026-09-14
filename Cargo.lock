@@ -1625,6 +1625,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "lunalux-multiview"
+version = "0.0.1"
+dependencies = [
+ "clap",
+ "lunalux-config",
+ "lunalux-log",
+ "lunalux-node-service",
+ "lunalux-sdp",
+ "lunalux-view",
+]
+
+[[package]]
 name = "lunalux-net"
 version = "0.0.1"
 dependencies = [
@@ -1757,16 +1769,14 @@ dependencies = [
 ]
 
 [[package]]
-name = "lunalux-viewer-dev"
+name = "lunalux-view"
 version = "0.0.1"
 dependencies = [
- "clap",
  "cpal",
  "egui",
  "egui-wgpu",
  "egui-winit",
  "libc",
- "lunalux-config",
  "lunalux-log",
  "lunalux-net",
  "lunalux-nmos",
@@ -1780,6 +1790,19 @@ dependencies = [
  "thiserror 2.0.20",
  "wgpu",
  "winit",
+]
+
+[[package]]
+name = "lunalux-viewer-dev"
+version = "0.0.1"
+dependencies = [
+ "clap",
+ "lunalux-config",
+ "lunalux-log",
+ "lunalux-nmos",
+ "lunalux-pcap",
+ "lunalux-stream",
+ "lunalux-view",
 ]
 
 [[package]]

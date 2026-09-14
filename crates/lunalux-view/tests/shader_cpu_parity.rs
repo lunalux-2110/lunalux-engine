@@ -45,8 +45,8 @@ use lunalux_pcap as pcap;
 use lunalux_pcap::{Pacing, PcapReplaySource};
 use lunalux_stream::{Engine, ReceiverConfig, VideoFrame};
 use lunalux_timebase::{SystemTimeBase, TimeBase};
-use lunalux_viewer_dev::gpu::{GpuContext, GpuError};
-use lunalux_viewer_dev::unpack::Unpacker;
+use lunalux_view::gpu::{GpuContext, GpuError};
+use lunalux_view::unpack::Unpacker;
 use st2110_core::pgroup::PixelGroup;
 use support::{
     assert_is_rounding_tie, cpu_reference_rgba, fixture, origin_of, pack_frame, Mismatch,

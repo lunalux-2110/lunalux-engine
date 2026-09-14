@@ -1,0 +1,71 @@
+[package]
+name = "lunalux-view"
+description = "LunaLux's window: received ST 2110 streams unpacked on the GPU and composed into one surface."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[dependencies]
+st2110-core.workspace = true
+lunalux-sdp.workspace = true
+lunalux-net.workspace = true
+lunalux-stream.workspace = true
+lunalux-timebase.workspace = true
+# R-02: launching with no arguments (LunaLux Viewer.app double-clicked)
+# picks the configured device's one live channel automatically, the same
+# NMOS control-plane calls `lunalux-bench` already makes.
+lunalux-nmos.workspace = true
+# M3-03: the pcap reader and PcapReplaySource (with the loop-seam RTP
+# rewrite) live in a shared dev crate (M2-02's rule).
+lunalux-pcap.workspace = true
+thiserror.workspace = true
+# P-03: `--watch-parent`'s kqueue/EVFILT_PROC watch on the process that
+# launched this one. Used the same way by lunalux-net and lunalux-pattern.
+libc.workspace = true
+# `--snapshot` writes what the window is showing to a PNG. Already a
+# workspace dependency (lunalux-probe's frame dumps).
+png.workspace = true
+wgpu.workspace = true
+winit.workspace = true
+egui.workspace = true
+egui-wgpu.workspace = true
+egui-winit.workspace = true
+pollster.workspace = true
+# L-01: `--log` writes a run's overlay counters, session counters and
+# transitions to one JSON Lines file. Off unless the flag asks for it.
+lunalux-log.workspace = true
+
+# M5-01b: ST 2110-30 audio out of the speakers (`src/audio.rs`).
+#
+# What for: handing interleaved f32 samples to the machine's default sound
+# device, and nothing else — no mixing, no resampling, no format
+# negotiation beyond "does this device take the stream's own rate".
+#
+# Why not std: there is no audio output in std, and the alternative is
+# per-platform FFI (CoreAudio/AudioUnit here, WASAPI and ALSA elsewhere)
+# plus the callback-thread lifetime rules that go with it. That is the same
+# argument ADR 0004 made for wgpu, and cpal is the same kind of crate: the
+# rust-audio working group's, the one every Rust audio program uses,
+# callback-based with no runtime and no allocation on the audio thread.
+#
+# License: Apache-2.0 (permissive, ADR 0003). Its macOS dependency set is
+# coreaudio-rs (MIT/Apache-2.0), dasp_sample (MIT OR Apache-2.0), mach2
+# (BSD-2-Clause OR MIT OR Apache-2.0) and the objc2-* family
+# (MIT), which winit's own macOS backend already resolves at these
+# versions.
+#
+# Maintenance health: 4.x on crates.io, the ecosystem default since 2017,
+# actively released (0.18 in 2025).
+#
+# **macOS only, deliberately.** cpal's Linux backend links ALSA through
+# `alsa-sys`, which would put `libasound2-dev` in the way of `cargo test
+# --workspace` on a workspace that today builds with no system libraries at
+# all, and in the way of this repo's Linux CI leg. The project's first
+# target is an ARM Mac, so the audio *output* is built here only;
+# everything else in `src/audio.rs` — the session, the counters, the A/V
+# skew measurement — is cross-platform. Making it universal is one target
+# line here and one `cfg` in that module.
+[target.'cfg(target_os = "macos")'.dependencies]
+cpal = "0.18"

@@ -49,11 +49,11 @@ use clap::Parser;
 use lunalux_config::Config;
 use lunalux_nmos::{NmosClient, TcpTransport};
 use lunalux_pcap as pcap;
-use lunalux_viewer_dev::app::{self, upload_line};
-use lunalux_viewer_dev::autopick::{self, AutoSource};
-use lunalux_viewer_dev::profile;
-use lunalux_viewer_dev::snapshot::Snapshot;
-use lunalux_viewer_dev::source::{self, SdpInput, SourceSpec};
+use lunalux_view::app::{self, upload_line};
+use lunalux_view::autopick::{self, AutoSource};
+use lunalux_view::profile;
+use lunalux_view::snapshot::Snapshot;
+use lunalux_view::source::{self, SdpInput, SourceSpec};
 
 /// Default synthetic geometry: 64x36. Small and non-broadcast on purpose —
 /// resolution independence is a manifesto point, and the cheapest way to
@@ -258,7 +258,7 @@ const SNAPSHOT_WARMUP: std::time::Duration = std::time::Duration::from_millis(25
 fn main() -> ExitCode {
     let cli = Cli::parse();
     if let Some(parent_pid) = cli.watch_parent {
-        lunalux_viewer_dev::parent_watch::watch(parent_pid);
+        lunalux_view::parent_watch::watch(parent_pid);
     }
     let outcome = run(cli);
     // Closed here rather than left to the process exiting, so the file an

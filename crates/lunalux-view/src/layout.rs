@@ -1,0 +1,649 @@
+//! Where each stream's picture lands in the window.
+//!
+//! A [`Layout`] is an ordered list of named tiles. The window is divided
+//! by it and nothing else: the render pass walks the tiles in order, asks
+//! each one for its rectangle in the current window, and letterboxes that
+//! stream's picture inside it. Invariant 4 of `goals/app-family.md` — "windows
+//! are composition surfaces" — is this module and the six lines of
+//! [`crate::render`] that call it.
+//!
+//! # Two kinds of placement, on purpose
+//!
+//! A preset grid divides the window with **integer arithmetic**: each
+//! cell's edges come from the window's own dimensions, so rounding never
+//! leaves a seam of unpainted pixels or overruns the last column. That is
+//! how the viewer has always drawn its grid and it is not worth losing.
+//!
+//! A custom layout cannot work that way, because its edges are fractions
+//! somebody typed. Those are rounded to whole pixels, which gives the same
+//! guarantee for the case that matters: two tiles that share an edge share
+//! the *number* on that edge, so they round identically and meet exactly.
+//! Tiles that do not share an edge are free to leave a gap, because a
+//! layout that asks for a gap should get one.
+//!
+//! # The file
+//!
+//! Custom layouts are an **instance** setting (ADR 0017): they belong to
+//! the app that opened the window, not to the machine, so they live in a
+//! file the operator names rather than in `lunalux-config`. The format is
+//! [`Layout::parse`]'s, and it is small on purpose — a person writes one
+//! of these in a text editor, and they will.
+//!
+//! ```text
+//! # a large tile with three small ones down the right
+//! name Studio A
+//!
+//! tile 0     0     0.75  1      pgm    Programme
+//! tile 0.75  0     0.25  0.3333 cam1   Camera 1
+//! tile 0.75  0.3333 0.25 0.3333 cam2   Camera 2
+//! tile 0.75  0.6666 0.25 0.3334 cam3   Camera 3
+//! ```
+//!
+//! # Key and label are different things
+//!
+//! Each tile has a **key** — one word, the fifth field — and a **label**,
+//! which is the rest of the line and defaults to the key. The key is what
+//! the machine's NMOS node remembers a tile by, so it is what makes a
+//! saved route survive a restart (M6-08's rule: identity persists per
+//! name, and a *new* name is a new destination). The label is the human
+//! name, and renaming it moves the label without moving the UUID — which
+//! is ADR 0022's ratified split, and N-03's rename semantics, applied to a
+//! tile instead of to an OBS source.
+//!
+//! So: rename the **label** freely, and a controller's route to that tile
+//! still lands. Change the **key** and you have made a different tile, and
+//! the layout file says so by construction.
+
+use std::fmt;
+use std::path::Path;
+
+/// The most tiles a layout file may name.
+///
+/// A typo guard rather than a rendering limit — it covers an 8x8 wall,
+/// which is well past what any machine in this project can decode (MV-01
+/// measured the envelope near three 1080p60 on 10G uncompressed). The
+/// ceiling that actually binds is bandwidth, and it is measured, not
+/// declared here.
+pub const MAX_TILES: usize = 64;
+
+/// How far outside 0..1 a rectangle may stray before it is refused.
+///
+/// Thirds are the commonest thing a person writes by hand, and
+/// `0.3333 * 3` is not 1. Half a pixel on a 4K window is ~0.00013, so this
+/// tolerance cannot move a visible edge; it only stops the parser from
+/// rejecting arithmetic a human did correctly.
+const SLOP: f32 = 0.001;
+
+/// A rectangle of the window, in fractions of it: `0,0` is the top-left
+/// corner and `1,1` the bottom-right.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FracRect {
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+}
+
+/// One named place in a layout.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LayoutTile {
+    key: String,
+    label: String,
+    rect: FracRect,
+}
+
+impl LayoutTile {
+    /// What the machine's node remembers this tile by. Stable across
+    /// relabelling; changing it makes a different tile.
+    pub fn key(&self) -> &str {
+        &self.key
+    }
+
+    /// The human name — what is written on the tile and advertised as the
+    /// receiver's label.
+    pub fn label(&self) -> &str {
+        &self.label
+    }
+
+    /// Where it sits, in fractions of the window.
+    pub fn rect(&self) -> FracRect {
+        self.rect
+    }
+}
+
+/// How a layout divides the window.
+#[derive(Debug, Clone, PartialEq)]
+enum Placement {
+    /// A uniform `columns` x `rows` grid, divided by integer arithmetic.
+    Grid { columns: u32, rows: u32 },
+    /// Rectangles somebody wrote down, rounded to whole pixels.
+    Free,
+}
+
+/// An ordered list of named tiles that divides one window.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Layout {
+    name: Option<String>,
+    tiles: Vec<LayoutTile>,
+    placement: Placement,
+}
+
+impl Layout {
+    /// The layout a window of `count` streams gets when nobody asked for
+    /// one: the smallest square-ish grid that holds them, which is what
+    /// the viewer has always drawn (M4-14).
+    pub fn grid(count: usize) -> Self {
+        let (columns, rows) = crate::app::grid(count);
+        Self::uniform(None, columns, rows, count.max(1))
+    }
+
+    /// A named grid preset: `2x2`, `3x3`, `4x4`, or `1+5` — one large tile
+    /// with five small ones around it, the arrangement a broadcast
+    /// multiviewer opens with.
+    ///
+    /// Returns `None` for a name this does not know, so the caller can say
+    /// what it does know rather than guess.
+    pub fn preset(name: &str) -> Option<Self> {
+        match name.trim().to_ascii_lowercase().as_str() {
+            "2x2" => Some(Self::uniform(Some("2x2"), 2, 2, 4)),
+            "3x3" => Some(Self::uniform(Some("3x3"), 3, 3, 9)),
+            "4x4" => Some(Self::uniform(Some("4x4"), 4, 4, 16)),
+            "1+5" => Some(Self::one_plus_five()),
+            _ => None,
+        }
+    }
+
+    /// Every preset name, in the order a `--help` should list them.
+    pub fn preset_names() -> &'static [&'static str] {
+        &["2x2", "3x3", "4x4", "1+5"]
+    }
+
+    /// `count` tiles of a `columns` x `rows` grid, keyed `1`..`count` in
+    /// reading order.
+    ///
+    /// The keys are numbers because a preset genuinely does not know what
+    /// is going to be in each tile; a layout with opinions about that is a
+    /// file, and writing one is how an operator says `PGM` instead of `1`.
+    fn uniform(name: Option<&str>, columns: u32, rows: u32, count: usize) -> Self {
+        let (fw, fh) = (1.0 / columns as f32, 1.0 / rows as f32);
+        let tiles = (0..count)
+            .map(|index| {
+                let column = index as u32 % columns;
+                let row = (index as u32 / columns).min(rows.saturating_sub(1));
+                LayoutTile {
+                    key: (index + 1).to_string(),
+                    label: format!("Tile {}", index + 1),
+                    rect: FracRect {
+                        x: column as f32 * fw,
+                        y: row as f32 * fh,
+                        w: fw,
+                        h: fh,
+                    },
+                }
+            })
+            .collect();
+        Self {
+            name: name.map(str::to_string),
+            tiles,
+            placement: Placement::Grid { columns, rows },
+        }
+    }
+
+    /// One large tile over the top-left two thirds, three down the right
+    /// edge and two along the bottom.
+    fn one_plus_five() -> Self {
+        let t = 1.0 / 3.0;
+        let rects = [
+            (0.0, 0.0, 2.0 * t, 2.0 * t),
+            (2.0 * t, 0.0, t, t),
+            (2.0 * t, t, t, t),
+            (2.0 * t, 2.0 * t, t, t),
+            (0.0, 2.0 * t, t, t),
+            (t, 2.0 * t, t, t),
+        ];
+        let tiles = rects
+            .iter()
+            .enumerate()
+            .map(|(index, &(x, y, w, h))| LayoutTile {
+                key: (index + 1).to_string(),
+                label: if index == 0 {
+                    "Main".to_string()
+                } else {
+                    format!("Tile {}", index + 1)
+                },
+                rect: FracRect { x, y, w, h },
+            })
+            .collect();
+        Self {
+            name: Some("1+5".to_string()),
+            tiles,
+            placement: Placement::Free,
+        }
+    }
+
+    /// The layout's own name, when it has one.
+    pub fn name(&self) -> Option<&str> {
+        self.name.as_deref()
+    }
+
+    pub fn tiles(&self) -> &[LayoutTile] {
+        &self.tiles
+    }
+
+    pub fn len(&self) -> usize {
+        self.tiles.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.tiles.is_empty()
+    }
+
+    /// The tile with this key, and where it sits in the order.
+    pub fn index_of(&self, key: &str) -> Option<usize> {
+        self.tiles.iter().position(|tile| tile.key == key)
+    }
+
+    /// The rectangle of a `width` x `height` window that the `index`th
+    /// tile gets, in physical pixels.
+    ///
+    /// An index past the last tile is clamped into the window rather than
+    /// walking off it: a layout always has a tile for every stream, but
+    /// arithmetic that cannot overrun is cheaper than arithmetic that is
+    /// merely never asked to.
+    pub fn cell(&self, index: usize, width: u32, height: u32) -> (f32, f32, f32, f32) {
+        match self.placement {
+            Placement::Grid { columns, rows } => {
+                crate::app::cell(index, columns, rows, width, height)
+            }
+            Placement::Free => {
+                let Some(tile) = self.tiles.get(index) else {
+                    return (0.0, 0.0, width as f32, height as f32);
+                };
+                let rect = tile.rect;
+                let (w, h) = (width as f32, height as f32);
+                // Edges, not origin-plus-size: two tiles that share an edge
+                // share its fraction, so they round to the same pixel and
+                // meet with no seam and no overlap.
+                let left = (rect.x * w).round();
+                let top = (rect.y * h).round();
+                let right = ((rect.x + rect.w) * w).round().min(w);
+                let bottom = ((rect.y + rect.h) * h).round().min(h);
+                (left, top, (right - left).max(0.0), (bottom - top).max(0.0))
+            }
+        }
+    }
+
+    /// Read a layout file.
+    ///
+    /// The path is named in the error, because "this file is wrong" is
+    /// only useful to someone who has several.
+    pub fn read(path: &Path) -> Result<Self, LayoutError> {
+        let text = std::fs::read_to_string(path).map_err(|e| LayoutError {
+            file: Some(path.display().to_string()),
+            line: 0,
+            message: format!("cannot read it: {e}"),
+        })?;
+        Self::parse(&text).map_err(|e| LayoutError {
+            file: Some(path.display().to_string()),
+            ..e
+        })
+    }
+
+    /// Parse the layout format described in this module's docs.
+    ///
+    /// Every refusal names the line and says what was expected, because
+    /// the file is hand-written and a blank window is the worst possible
+    /// way to be told about a typo.
+    pub fn parse(text: &str) -> Result<Self, LayoutError> {
+        let mut name: Option<String> = None;
+        let mut tiles: Vec<LayoutTile> = Vec::new();
+
+        for (index, raw) in text.lines().enumerate() {
+            let line = index + 1;
+            let content = match raw.split_once('#') {
+                Some((before, _)) => before.trim(),
+                None => raw.trim(),
+            };
+            if content.is_empty() {
+                continue;
+            }
+            let (keyword, rest) = match content.split_once(char::is_whitespace) {
+                Some((keyword, rest)) => (keyword, rest.trim()),
+                None => (content, ""),
+            };
+            match keyword {
+                "name" => {
+                    if rest.is_empty() {
+                        return Err(LayoutError::at(line, "`name` needs a name after it"));
+                    }
+                    if name.is_some() {
+                        return Err(LayoutError::at(
+                            line,
+                            "a second `name` line; there is one layout in a file",
+                        ));
+                    }
+                    name = Some(rest.to_string());
+                }
+                "tile" => {
+                    let tile = parse_tile(line, rest)?;
+                    if tiles.iter().any(|existing| existing.key == tile.key) {
+                        return Err(LayoutError::at(
+                            line,
+                            format!(
+                                "a second tile keyed `{}`; keys are what a controller routes to, \
+                                 so they have to be different",
+                                tile.key
+                            ),
+                        ));
+                    }
+                    if tiles.len() == MAX_TILES {
+                        return Err(LayoutError::at(
+                            line,
+                            format!(
+                                "more than {MAX_TILES} tiles; that is past anything this can draw"
+                            ),
+                        ));
+                    }
+                    tiles.push(tile);
+                }
+                other => {
+                    return Err(LayoutError::at(
+                        line,
+                        format!("`{other}` is not something a layout file says; expected `tile` or `name`"),
+                    ));
+                }
+            }
+        }
+
+        if tiles.is_empty() {
+            return Err(LayoutError::at(
+                0,
+                "no tiles: a layout needs at least one `tile x y w h key [label]` line",
+            ));
+        }
+        Ok(Self {
+            name,
+            tiles,
+            placement: Placement::Free,
+        })
+    }
+}
+
+/// `tile <x> <y> <w> <h> <key> [label...]`
+///
+/// Fields are split on runs of whitespace so the columns can be lined up
+/// in the file, and the label is *everything left on the line* rather than
+/// one more field — which is what lets a label be `Camera 1 — wide` with
+/// no quoting for a person to get wrong.
+fn parse_tile(line: usize, rest: &str) -> Result<LayoutTile, LayoutError> {
+    let mut cursor = rest;
+    let number = |what: &str, cursor: &mut &str| -> Result<f32, LayoutError> {
+        let field = next_field(cursor).ok_or_else(|| {
+            LayoutError::at(
+                line,
+                format!("a tile needs `x y w h key`, and {what} is missing"),
+            )
+        })?;
+        field.parse::<f32>().map_err(|_| {
+            LayoutError::at(
+                line,
+                format!("{what} should be a fraction of the window between 0 and 1, not `{field}`"),
+            )
+        })
+    };
+    let rect = FracRect {
+        x: number("x", &mut cursor)?,
+        y: number("y", &mut cursor)?,
+        w: number("w", &mut cursor)?,
+        h: number("h", &mut cursor)?,
+    };
+    let key = next_field(&mut cursor)
+        .ok_or_else(|| {
+            LayoutError::at(
+                line,
+                "a tile needs a key after its rectangle — one word, and what a controller routes to",
+            )
+        })?
+        .to_string();
+    let label = match cursor.trim() {
+        "" => key.clone(),
+        rest => rest.to_string(),
+    };
+
+    if !(rect.x.is_finite() && rect.y.is_finite() && rect.w.is_finite() && rect.h.is_finite()) {
+        return Err(LayoutError::at(
+            line,
+            "a tile's rectangle has to be real numbers",
+        ));
+    }
+    if rect.w <= 0.0 || rect.h <= 0.0 {
+        return Err(LayoutError::at(
+            line,
+            format!(
+                "tile `{key}` has no area: w and h are fractions of the window and must be above 0"
+            ),
+        ));
+    }
+    if rect.x < -SLOP
+        || rect.y < -SLOP
+        || rect.x + rect.w > 1.0 + SLOP
+        || rect.y + rect.h > 1.0 + SLOP
+    {
+        return Err(LayoutError::at(
+            line,
+            format!(
+                "tile `{key}` falls outside the window: x+w is {:.4} and y+h is {:.4}, and both have to \
+                 land within 0..1",
+                rect.x + rect.w,
+                rect.y + rect.h
+            ),
+        ));
+    }
+    Ok(LayoutTile { key, label, rect })
+}
+
+/// Take the next whitespace-separated field, leaving the rest of the line
+/// in `cursor`.
+fn next_field<'a>(cursor: &mut &'a str) -> Option<&'a str> {
+    let trimmed = cursor.trim_start();
+    if trimmed.is_empty() {
+        *cursor = trimmed;
+        return None;
+    }
+    match trimmed.find(char::is_whitespace) {
+        Some(at) => {
+            let (field, remainder) = trimmed.split_at(at);
+            *cursor = remainder;
+            Some(field)
+        }
+        None => {
+            *cursor = "";
+            Some(trimmed)
+        }
+    }
+}
+
+/// What was wrong with a layout file, and where.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LayoutError {
+    /// The file it came from, once one is known.
+    pub file: Option<String>,
+    /// 1-based, so it matches what an editor shows. Zero means the
+    /// complaint is about the file as a whole rather than a line in it.
+    pub line: usize,
+    pub message: String,
+}
+
+impl LayoutError {
+    fn at(line: usize, message: impl Into<String>) -> Self {
+        Self {
+            file: None,
+            line,
+            message: message.into(),
+        }
+    }
+}
+
+impl fmt::Display for LayoutError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match (&self.file, self.line) {
+            (Some(file), 0) => write!(f, "{file}: {}", self.message),
+            (Some(file), line) => write!(f, "{file} line {line}: {}", self.message),
+            (None, 0) => write!(f, "{}", self.message),
+            (None, line) => write!(f, "line {line}: {}", self.message),
+        }
+    }
+}
+
+impl std::error::Error for LayoutError {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_grid_preset_divides_the_window_exactly() {
+        let layout = Layout::preset("2x2").expect("2x2 is a preset");
+        assert_eq!(layout.len(), 4);
+        assert_eq!(layout.cell(0, 960, 540), (0.0, 0.0, 480.0, 270.0));
+        assert_eq!(layout.cell(3, 960, 540), (480.0, 270.0, 480.0, 270.0));
+    }
+
+    #[test]
+    fn the_default_grid_is_the_one_the_viewer_has_always_drawn() {
+        for count in 1..=9usize {
+            let layout = Layout::grid(count);
+            let (columns, rows) = crate::app::grid(count);
+            for index in 0..count {
+                assert_eq!(
+                    layout.cell(index, 1440, 900),
+                    crate::app::cell(index, columns, rows, 1440, 900),
+                    "{count} streams, tile {index}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_custom_layout_renders_as_written() {
+        let layout = Layout::parse(
+            "# one large, three small\n\
+             name Studio A\n\
+             \n\
+             tile 0    0    0.75 1      pgm  Programme\n\
+             tile 0.75 0    0.25 0.3333 cam1 Camera 1\n\
+             tile 0.75 0.3333 0.25 0.3333 cam2 Camera 2\n\
+             tile 0.75 0.6666 0.25 0.3334 cam3 Camera 3\n",
+        )
+        .expect("a well-formed layout");
+        assert_eq!(layout.name(), Some("Studio A"));
+        assert_eq!(layout.len(), 4);
+        assert_eq!(layout.tiles()[0].key(), "pgm");
+        assert_eq!(layout.tiles()[0].label(), "Programme");
+        assert_eq!(layout.cell(0, 1600, 900), (0.0, 0.0, 1200.0, 900.0));
+        // The three down the right edge start where the large one ends and
+        // stack without a seam: each one's bottom is the next one's top.
+        let (x1, y1, w1, h1) = layout.cell(1, 1600, 900);
+        let (x2, y2, _, h2) = layout.cell(2, 1600, 900);
+        let (_, y3, _, h3) = layout.cell(3, 1600, 900);
+        assert_eq!((x1, y1, w1), (1200.0, 0.0, 400.0));
+        assert_eq!(x2, 1200.0);
+        assert_eq!(y2, y1 + h1, "tile 2 starts where tile 1 ends");
+        assert_eq!(y3, y2 + h2, "tile 3 starts where tile 2 ends");
+        assert_eq!(
+            y3 + h3,
+            900.0,
+            "the column reaches the bottom of the window"
+        );
+    }
+
+    #[test]
+    fn a_label_defaults_to_the_key_and_may_contain_spaces() {
+        let layout = Layout::parse("tile 0 0 0.5 1 pgm\ntile 0.5 0 0.5 1 cam1 Camera 1 — wide\n")
+            .expect("well-formed");
+        assert_eq!(layout.tiles()[0].label(), "pgm");
+        assert_eq!(layout.tiles()[1].key(), "cam1");
+        assert_eq!(layout.tiles()[1].label(), "Camera 1 — wide");
+    }
+
+    #[test]
+    fn keys_find_their_tile_so_a_route_lands_where_it_was_sent() {
+        let layout = Layout::parse("tile 0 0 0.5 1 left\ntile 0.5 0 0.5 1 right\n").unwrap();
+        assert_eq!(layout.index_of("right"), Some(1));
+        assert_eq!(layout.index_of("middle"), None);
+    }
+
+    /// Every one of these is a blank window if it is not caught here.
+    #[test]
+    fn a_malformed_file_is_a_named_error() {
+        let cases = [
+            ("", "no tiles"),
+            ("tile 0 0 0.5\n", "is missing"),
+            ("tile 0 0 half 1 pgm\n", "not `half`"),
+            ("tile 0 0 0 1 pgm\n", "no area"),
+            ("tile 0.5 0 0.75 1 pgm\n", "outside the window"),
+            ("tile 0 0 1 1\n", "needs a key"),
+            (
+                "tile 0 0 0.5 1 pgm\ntile 0.5 0 0.5 1 pgm\n",
+                "second tile keyed",
+            ),
+            ("grid 2x2\n", "not something a layout file says"),
+            ("name\n", "needs a name"),
+            ("name A\nname B\n", "second `name`"),
+        ];
+        for (text, expected) in cases {
+            let error = Layout::parse(text).expect_err(&format!("{text:?} should be refused"));
+            assert!(
+                error.message.contains(expected),
+                "{text:?} said {:?}, which does not mention {expected:?}",
+                error.message
+            );
+        }
+    }
+
+    #[test]
+    fn an_error_names_the_line_the_way_an_editor_numbers_it() {
+        let error = Layout::parse("# a comment\n\ntile 0 0 1 1 pgm\ntile nope 0 1 1 cam\n")
+            .expect_err("line 4 is wrong");
+        assert_eq!(error.line, 4);
+        assert_eq!(error.to_string(), format!("line 4: {}", error.message));
+    }
+
+    #[test]
+    fn hand_written_thirds_are_accepted() {
+        // 0.3333 * 3 is not 1, and refusing arithmetic a person did
+        // correctly would make the format unusable.
+        Layout::parse("tile 0 0 1 0.3333 a\ntile 0 0.3333 1 0.3333 b\ntile 0 0.6666 1 0.3334 c\n")
+            .expect("thirds are fine");
+    }
+
+    #[test]
+    fn a_tile_never_leaves_the_window() {
+        let layout = Layout::parse("tile 0 0 1 1 whole\n").unwrap();
+        let (x, y, w, h) = layout.cell(0, 1366, 768);
+        assert_eq!((x, y, w, h), (0.0, 0.0, 1366.0, 768.0));
+        // Past the last tile, which the render pass never asks for.
+        let (x, y, w, h) = layout.cell(7, 1366, 768);
+        assert!(x + w <= 1366.0 && y + h <= 768.0);
+    }
+
+    #[test]
+    fn one_plus_five_is_one_large_tile_and_five_small_ones() {
+        let layout = Layout::preset("1+5").expect("a preset");
+        assert_eq!(layout.len(), 6);
+        let (_, _, w, h) = layout.cell(0, 900, 900);
+        assert_eq!((w, h), (600.0, 600.0));
+        for index in 1..6 {
+            let (_, _, w, h) = layout.cell(index, 900, 900);
+            assert_eq!((w, h), (300.0, 300.0), "tile {index}");
+        }
+    }
+
+    #[test]
+    fn an_unknown_preset_is_none_rather_than_a_guess() {
+        assert!(Layout::preset("2x3").is_none());
+        for name in Layout::preset_names() {
+            assert!(Layout::preset(name).is_some(), "{name} is advertised");
+        }
+    }
+}
