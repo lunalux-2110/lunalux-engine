@@ -372,6 +372,131 @@ impl fmt::Display for TpMode {
     }
 }
 
+/// What an `m=video` section's `a=rtpmap` encoding name says the essence
+/// is: uncompressed, or one of the compressed essences ST 2110-22 carries.
+///
+/// ADR 0026 decision 1 — **the -22 framing is ours and codec-agnostic** —
+/// is why this is a table and not a special case. LunaLux can receive,
+/// identify and measure any conformant compressed stream; only turning its
+/// bits into pixels needs a plugin. So the parse side's job is to *name*
+/// the essence, and nothing here has any opinion about whether a codec for
+/// it is installed.
+///
+/// [`VideoEncoding::Other`] is not a failure. A `video/h264` description
+/// parses, round-trips and reports its encoding honestly; what this engine
+/// will not do with it is claim it can show it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum VideoEncoding {
+    /// `raw` — ST 2110-20 uncompressed, the engine's own default.
+    Raw,
+    /// An ST 2110-22 compressed essence this crate knows by name.
+    Compressed(CompressedVideo),
+    /// An encoding name with no table entry here, kept verbatim.
+    Other(String),
+}
+
+/// The compressed video essences this crate has a table entry for.
+///
+/// **Adding one is a row, not a rewrite** — which is the shape ADR 0026
+/// decision 3 asks for. JPEG XS (`jxsv`, RFC 9134) is the row that would
+/// come next if interop ever demanded it, and it would cost this enum one
+/// variant, [`COMPRESSED_VIDEO_ENCODINGS`] one line, and nothing else:
+/// the payload framing, the session code and the pacer are all
+/// codec-agnostic already. **LunaLux would still ship no encoder for it**
+/// — the Vectis patent pool against ADR 0003 is settled in C-01's notes
+/// and is not re-litigated here.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CompressedVideo {
+    /// `video/pyrowave` — ADR 0026 decision 3's **private mapping**, said
+    /// plainly: LunaLux-to-LunaLux only, like MAXUDP jumbo, and never on a
+    /// converter path. Exactly right for generator→multiviewer and
+    /// machine-to-machine monitoring, which is what it is for.
+    Pyrowave,
+}
+
+/// The table. One row per compressed essence this crate can name.
+pub const COMPRESSED_VIDEO_ENCODINGS: &[(&str, CompressedVideo)] =
+    &[("pyrowave", CompressedVideo::Pyrowave)];
+
+impl CompressedVideo {
+    /// The SDP media subtype, without the `video/`.
+    pub fn subtype(self) -> &'static str {
+        COMPRESSED_VIDEO_ENCODINGS
+            .iter()
+            .find(|(_, v)| *v == self)
+            .map(|(name, _)| *name)
+            // The table is exhaustive over this enum by construction, and
+            // a test asserts it; the fallback exists so that adding a
+            // variant and forgetting the row is a wrong *name*, not a
+            // panic in a library.
+            .unwrap_or("unknown")
+    }
+
+    /// Whether this essence is LunaLux-only rather than something a third
+    /// party's device could be expected to receive.
+    ///
+    /// ADR 0026 decision 3 requires this to be said rather than implied,
+    /// and a typed answer is how an operator-facing tool says it without
+    /// re-deriving the reasoning.
+    pub fn is_private_mapping(self) -> bool {
+        match self {
+            CompressedVideo::Pyrowave => true,
+        }
+    }
+}
+
+impl fmt::Display for CompressedVideo {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.subtype())
+    }
+}
+
+impl VideoEncoding {
+    /// Reads an `a=rtpmap` encoding name. Matched case-insensitively,
+    /// because SDP's tokens are.
+    pub fn from_encoding_name(name: &str) -> Self {
+        if name.eq_ignore_ascii_case("raw") {
+            return VideoEncoding::Raw;
+        }
+        for (subtype, essence) in COMPRESSED_VIDEO_ENCODINGS {
+            if name.eq_ignore_ascii_case(subtype) {
+                return VideoEncoding::Compressed(*essence);
+            }
+        }
+        VideoEncoding::Other(name.to_string())
+    }
+
+    /// The encoding name this belongs on an `a=rtpmap` line as.
+    pub fn encoding_name(&self) -> &str {
+        match self {
+            VideoEncoding::Raw => "raw",
+            VideoEncoding::Compressed(essence) => essence.subtype(),
+            VideoEncoding::Other(name) => name,
+        }
+    }
+
+    /// The compressed essence this is, if it is one.
+    pub fn compressed(&self) -> Option<CompressedVideo> {
+        match self {
+            VideoEncoding::Compressed(essence) => Some(*essence),
+            _ => None,
+        }
+    }
+
+    /// Whether this essence needs a codec plugin before it can become
+    /// pixels. Framing is not the codec (ADR 0015 §1): everything else
+    /// about such a stream works without one.
+    pub fn needs_codec(&self) -> bool {
+        !matches!(self, VideoEncoding::Raw)
+    }
+}
+
+impl fmt::Display for VideoEncoding {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.encoding_name())
+    }
+}
+
 /// Typed ST 2110-20 video `fmtp` parameters.
 ///
 /// `sampling`, `depth`, `width`, `height`, and `exactframerate` are the
@@ -380,6 +505,16 @@ impl fmt::Display for TpMode {
 /// know about is kept in `unrecognized` verbatim, with a parse warning.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VideoFmtp {
+    /// What `a=rtpmap`'s encoding name says this essence is: `raw` for
+    /// ST 2110-20, or a compressed essence carried per ST 2110-22.
+    ///
+    /// It comes from the `a=rtpmap` line rather than from `a=fmtp`, the
+    /// same way [`AudioFmtp::encoding`] does — the fmtp parameters
+    /// describe the *picture* (size, rate, sampling, depth), and every one
+    /// of them means the same thing whether the bits are compressed or
+    /// not, which is exactly why the -22 framing could be codec-agnostic
+    /// in the first place.
+    pub encoding: VideoEncoding,
     pub sampling: Sampling,
     pub depth: u8,
     pub width: u32,

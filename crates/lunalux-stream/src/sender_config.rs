@@ -34,7 +34,8 @@ use lunalux_net::InterfaceSelector;
 use lunalux_sdp::model::{
     self, AddrType, AudioEncoding, AudioFmtp, ConnectionData, Direction, FilterMode, MediaClk,
     MediaClkKind, MediaDescription, MediaType, Origin, PackingMode, Rational, Rtcp, RtpMap,
-    Sampling, SourceFilter, StreamDescription, Timing, TpMode, TsRefClk, TsRefClkSource, VideoFmtp,
+    Sampling, SourceFilter, StreamDescription, Timing, TpMode, TsRefClk, TsRefClkSource,
+    VideoEncoding, VideoFmtp,
 };
 use lunalux_timebase::{ClockQuality, ClockState};
 use st2110_core::audio::{AudioFormat, SampleFormat, DEFAULT_PTIME_NS};
@@ -814,6 +815,10 @@ impl SenderConfig {
             PixelFormat::YCbCr422_10 => (Sampling::YCbCr422, 10),
         };
         VideoFmtp {
+            // A 2110-20 sender: uncompressed, and `a=rtpmap:<pt> raw/90000`
+            // beside this says the same thing. The compressed sender
+            // (`CodedSenderConfig`) is the one that writes anything else.
+            encoding: VideoEncoding::Raw,
             sampling,
             depth,
             width: self.width,
