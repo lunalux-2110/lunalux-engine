@@ -339,7 +339,7 @@ fn patch_loop(
             continue;
         }
 
-        match rebuild(wall, &filled) {
+        match rebuild(wall, patcher.showing().as_ref(), &filled) {
             Ok((sources, composition)) => {
                 if !patcher.patch(sources, composition) {
                     // The window has gone. Nothing left to patch.
@@ -356,22 +356,34 @@ fn patch_loop(
     }
 }
 
-/// Build the whole wall again: one engine, one RX thread, one tap.
+/// Work out what the wall should now be showing, and **change only the
+/// tiles that changed** (MV-03).
 ///
-/// A tile is patched by replacing the engine rather than by adding a
-/// receiver to the live one, and that is invariant 3's doing — a tap
-/// acquired per patched tile is the configuration M4-08 measured at 37.6%
-/// loss. See `lunalux_view::app::Patcher` for what it costs.
+/// This is where MV-01's deviation was, and what replaced it. That version
+/// built a second engine and swapped, because `lunalux-net` had no way to
+/// add a flow to a running tap — so every tile that was already showing
+/// something went dark for a moment, and for that moment two engines and
+/// two taps existed. On a nine-tile wall routed during a show, that is
+/// every other camera blinking because one was patched.
+///
+/// Now the engine persists for the run and the patch joins one flow and
+/// drops another. A tile whose source did not change keeps the very same
+/// session — see `RunningSources::patch` — so its delivery is not
+/// interrupted, its counters do not restart, and its pacer does not
+/// resynchronise.
+///
+/// Runs on the patch thread, never the window's: joining opens a socket
+/// and leaving joins a session's thread, and V-02 forbids either on the
+/// thread that owes the mouse an answer.
 fn rebuild(
     wall: &Wall,
+    showing: &source::RunningSources,
     filled: &[Option<Tenant>],
 ) -> Result<(source::RunningSources, Composition), String> {
     let (specs, composition) = wall.compose(filled)?;
-    // An empty set is fine now (MV-01's review authorised it, and MV-02
-    // needs it): every tile empty is a wall waiting to be routed to, which
-    // a controller clearing the last tile produces and which used to cost
-    // the whole patch.
-    Ok((source::start(&specs)?, composition))
+    // An empty set is fine: every tile empty is a wall waiting to be
+    // routed to, which a controller clearing the last tile produces.
+    Ok((showing.patch(&specs)?, composition))
 }
 
 /// What a controller calls this tile.

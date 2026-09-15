@@ -690,7 +690,7 @@ impl WindowState {
         // One snapshot of each session per pass, shared by that stream's
         // pacer and by what gets published for the overlay.
         let sessions: Vec<SessionStatsSnapshot> =
-            sources.streams().iter().map(RunningSource::stats).collect();
+            sources.streams().iter().map(|s| s.stats()).collect();
         for (index, (stream, view)) in sources.streams().iter().zip(views.iter_mut()).enumerate() {
             view.stats.record_redraw(now);
             view.pacer.update(&sessions[index].rate);

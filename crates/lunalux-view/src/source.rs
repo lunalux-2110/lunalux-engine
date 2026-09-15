@@ -31,13 +31,13 @@
 
 use std::net::{Ipv4Addr, SocketAddrV4};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use lunalux_net::{FlowId, InterfaceSelector};
 use lunalux_sdp::model::Rational;
 use lunalux_stream::{
     AudioReceiverConfig, AvSync, CodedReceiver, CodedReceiverConfig, Engine, Receiver,
-    ReceiverConfig, RtcpReceiverConfig, SessionStatsSnapshot, DEFAULT_FRAME_POOL_FRAMES,
+    ReceiverConfig, RtcpReceiverConfig, RxGroup, SessionStatsSnapshot, DEFAULT_FRAME_POOL_FRAMES,
     DEFAULT_FRAME_QUEUE_CAPACITY, DEFAULT_PACKET_BUFFER_BYTES, DEFAULT_PACKET_POOL_BUFFERS,
     DEFAULT_PACKET_QUEUE_CAPACITY,
 };
@@ -57,7 +57,7 @@ use crate::synthetic::{self, SyntheticSender};
 /// of an email, and none of those should be a different code path (R-03).
 /// `what` is how a refusal names it — `stream.sdp`, `the SDP on standard
 /// input`, `the saved stream "Camera 1"`.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct SdpInput {
     pub what: String,
     pub text: String,
@@ -76,7 +76,11 @@ impl SdpInput {
 }
 
 /// Where the viewer should get one stream's frames.
-#[derive(Debug, Clone)]
+///
+/// `PartialEq` since MV-03: a patch compares what a tile is showing with
+/// what it should show, and equal specs mean the running session can stay
+/// exactly as it is rather than being torn down and rebuilt identically.
+#[derive(Debug, Clone, PartialEq)]
 pub enum SourceSpec {
     /// Replay a capture file.
     Pcap {
@@ -229,6 +233,17 @@ pub struct RunningSource {
     /// The engine's clock, cloned per stream so a window can reach it
     /// without reaching back through the set.
     timebase: Arc<dyn TimeBase>,
+    /// What this tile was asked for, so a patch can tell "the same stream
+    /// is still wanted here" from "a different one is" without comparing
+    /// pictures (MV-03). Two tiles showing the same source have equal
+    /// specs and are two consumers of one flow, which is V-05's shape and
+    /// is why this is a *match* rather than an identity.
+    spec: SourceSpec,
+    /// A synthetic tile's generator, kept alive exactly as long as the
+    /// tile is. Per stream rather than per set since MV-03: a patch that
+    /// removes a synthetic tile must stop its generator, and a set-wide
+    /// list would have kept it running until the whole wall closed.
+    _generator: Option<SyntheticSender>,
 }
 
 impl RunningSource {
@@ -238,6 +253,11 @@ impl RunningSource {
     /// [`frames`](Self::frames), [`drain`](Self::drain) and
     /// [`link`](Self::link), which answer for both kinds. This is for a
     /// caller that genuinely wants the -20 session itself.
+    /// What this tile was asked to show.
+    pub fn spec(&self) -> &SourceSpec {
+        &self.spec
+    }
+
     pub fn receiver(&self) -> Option<&Receiver> {
         match &self.feed {
             Feed::Raw(receiver) => Some(receiver),
@@ -356,9 +376,31 @@ impl RunningSource {
 /// The engine is owned here rather than per stream because that is the
 /// whole point: one engine, one shared RX thread, one tap. Dropping the
 /// set stops everything.
+/// Cloning one names the **same wall**, not a copy of it: the engine is
+/// shared and so is every running session. That is what lets the patch
+/// thread hold the current snapshot while the window draws from it, and
+/// what makes `patch` able to hand the tiles that did not change straight
+/// through.
+#[derive(Clone)]
 pub struct RunningSources {
-    engine: Engine,
-    streams: Vec<RunningSource>,
+    /// The engine, the growable RX thread on it, and everything whose
+    /// lifetime is the *run's* rather than any one tile's — shared by
+    /// every snapshot of the wall (MV-03).
+    ///
+    /// Before MV-03 a patch replaced this whole struct, engine and all,
+    /// which is why every tile went dark for a moment and why two taps
+    /// existed while it happened. Now a patch produces a new snapshot
+    /// over the same `Shared`: the tiles that did not change are the same
+    /// sessions, still delivering, and only the tile that was patched
+    /// joins or leaves.
+    shared: Arc<Shared>,
+    /// **`Arc` per stream, and that is the mechanism.** A patch builds a
+    /// new snapshot by cloning the handles of the tiles that stayed, so
+    /// "this tile did not change" is expressed as the very same session
+    /// rather than as a new one configured identically. A session ends
+    /// when [`Engine::leave_receiver`] is told to end it, never merely
+    /// because a snapshot was dropped.
+    streams: Vec<Arc<RunningSource>>,
     /// The one stream whose audio is going to the speakers, if any.
     ///
     /// **One, not all.** A machine has one pair of speakers, and a
@@ -368,9 +410,20 @@ pub struct RunningSources {
     /// that is heard, and the overlay names it so the choice is visible
     /// rather than mysterious.
     audio: Option<Arc<AudioMonitor>>,
-    /// Kept alive: dropping these stops the generator threads. Empty
-    /// unless [`SourceSpec::Synthetic`] was asked for.
-    _generators: Vec<SyntheticSender>,
+}
+
+/// What belongs to the run rather than to any one tile.
+struct Shared {
+    /// Behind a mutex because a patch mutates it and a patch arrives on
+    /// whatever thread the node service answered a controller on. **Never
+    /// taken by the render thread**, which touches only `streams` — the
+    /// hot path's no-lock rule is untouched by this, because this lock is
+    /// on the control plane and is taken once per patch.
+    engine: Mutex<Engine>,
+    /// The shared RX thread flows join and leave, when the set was opened
+    /// growable. `None` for a replay-only or single-shot set, where a
+    /// patch has nothing to join.
+    group: Option<RxGroup>,
     /// Kept alive: a decoder plugin lives in a dylib the registry owns,
     /// and unloading one while a session is still decoding through it
     /// would be a crash with no message. Empty unless a compressed stream
@@ -379,7 +432,12 @@ pub struct RunningSources {
 }
 
 impl RunningSources {
-    pub fn streams(&self) -> &[RunningSource] {
+    /// Every stream this snapshot of the wall is showing.
+    ///
+    /// `Arc` per stream since MV-03 — see the field's docs. Callers read
+    /// through it exactly as before; what changed is that two snapshots
+    /// can name the same running session.
+    pub fn streams(&self) -> &[Arc<RunningSource>] {
         &self.streams
     }
 
@@ -405,7 +463,7 @@ impl RunningSources {
                 "{} streams — {}",
                 many.len(),
                 many.iter()
-                    .map(RunningSource::label)
+                    .map(|stream| stream.label())
                     .collect::<Vec<_>>()
                     .join(", ")
             ),
@@ -414,15 +472,20 @@ impl RunningSources {
 
     /// Stop every session and wait for their threads, returning each
     /// stream's final counters in the order the streams were given.
-    pub fn shutdown(mut self) -> Vec<SessionStatsSnapshot> {
+    ///
+    /// **Ends the run**, not a patch: it shuts the engine down. A patch
+    /// uses [`RunningSources::patch`], which stops only the sessions whose
+    /// tiles changed and leaves the engine — and therefore every other
+    /// tile — running.
+    pub fn shutdown(self) -> Vec<SessionStatsSnapshot> {
+        let mut engine = self.lock_engine();
         let finals: Vec<SessionStatsSnapshot> = self
             .streams
             .iter()
             .map(|stream| match &stream.feed {
                 // Stopped by id so its counters are final rather than a
                 // snapshot of a session still running.
-                Feed::Raw(receiver) => self
-                    .engine
+                Feed::Raw(receiver) => engine
                     .stop_session(receiver.id())
                     .unwrap_or_else(|| receiver.stats()),
                 // A coded session has no `stop_session` of its own; it
@@ -431,8 +494,110 @@ impl RunningSources {
                 Feed::Coded(_) => stream.stats(),
             })
             .collect();
-        self.engine.shutdown();
+        engine.shutdown();
         finals
+    }
+
+    /// The engine, for the control plane only.
+    ///
+    /// Poisoning is ignored for the reason the frame queue's is: what is
+    /// behind the lock is an engine handle, and a patch thread that
+    /// panicked mid-patch has left no invariant half-applied that another
+    /// patch could not correct.
+    fn lock_engine(&self) -> std::sync::MutexGuard<'_, Engine> {
+        self.shared
+            .engine
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// **The patch** (MV-03): show `wanted` from now on, changing only the
+    /// tiles that actually changed.
+    ///
+    /// Returns a new snapshot over the *same* engine and the same RX
+    /// thread. A tile whose spec is unchanged keeps its running session —
+    /// the very same one, cloned by handle — so its delivery is not
+    /// interrupted, its counters do not restart, and its pacer does not
+    /// resynchronise. Only the tiles that changed join or leave, and both
+    /// happen on the caller's thread.
+    ///
+    /// This is what replaced MV-01's engine-for-an-engine swap. That path
+    /// is gone rather than kept beside this one: there is one way to patch
+    /// a wall, and a second way would be a second set of behaviour under
+    /// load that nobody measures.
+    ///
+    /// Never called from the window or render thread — stopping a session
+    /// joins its thread, and V-02 is the rule that neither of those may
+    /// wait for anything.
+    pub fn patch(&self, wanted: &[SourceSpec]) -> Result<RunningSources, String> {
+        let Some(group) = self.shared.group.clone() else {
+            return Err(
+                "this stream set cannot be patched: it was not opened with room for flows to                  join (a replayed capture, or a window opened before MV-03's live join)"
+                    .to_string(),
+            );
+        };
+
+        // Match what is running against what is wanted, by spec. Taken
+        // greedily and marked, so two tiles showing one source keep both
+        // of their consumers rather than one matching twice.
+        let mut kept: Vec<Option<Arc<RunningSource>>> = vec![None; wanted.len()];
+        let mut reused = vec![false; self.streams.len()];
+        for (slot, spec) in wanted.iter().enumerate() {
+            if let Some(index) = self
+                .streams
+                .iter()
+                .enumerate()
+                .position(|(index, stream)| !reused[index] && stream.spec() == spec)
+            {
+                reused[index] = true;
+                kept[slot] = Some(Arc::clone(&self.streams[index]));
+            }
+        }
+
+        let mut engine = self.lock_engine();
+
+        // Leave first, then join: a wall at its headroom has to give a
+        // slot back before it can take one, and a patch that swapped one
+        // tile for another would otherwise be refused for want of a slot
+        // it was about to free.
+        let mut retired = Vec::new();
+        for (index, stream) in self.streams.iter().enumerate() {
+            if reused[index] {
+                continue;
+            }
+            if let Some(receiver) = stream.receiver() {
+                match engine.leave_receiver(&group, receiver) {
+                    Ok(_) => retired.push(stream.label().to_string()),
+                    Err(e) => {
+                        lunalux_log::say!("multiview: {}: {e}", stream.label());
+                    }
+                }
+            }
+        }
+
+        let mut streams: Vec<Arc<RunningSource>> = Vec::with_capacity(wanted.len());
+        for (slot, spec) in wanted.iter().enumerate() {
+            if let Some(existing) = kept[slot].take() {
+                streams.push(existing);
+                continue;
+            }
+            streams.push(Arc::new(join_one(&mut engine, &group, spec)?));
+        }
+        drop(engine);
+
+        if !retired.is_empty() {
+            lunalux_log::say!("multiview: took off the wall — {}", retired.join(", "));
+        }
+
+        Ok(RunningSources {
+            shared: Arc::clone(&self.shared),
+            streams,
+            // The audio monitor follows the stream it was opened for; a
+            // patch that removed that stream leaves the wall silent until
+            // one is opened again, which is the honest behaviour while
+            // "what does a wall sound like" is still undecided (MV-01).
+            audio: self.audio.clone(),
+        })
     }
 }
 
@@ -479,6 +644,18 @@ enum Prepared {
 /// here as a message naming what to do about it, before any thread is
 /// spawned.
 pub fn start(specs: &[SourceSpec]) -> Result<RunningSources, String> {
+    // No room to grow: the shape every caller before MV-03 has. A window
+    // that means to be patched opens with `start_growable`.
+    start_growable(specs, 0)
+}
+
+/// [`start`], with room for `headroom` more tiles to be routed onto the
+/// same RX thread while the window is open (MV-03).
+///
+/// A multiviewer passes its layout's tile count. That is what makes a
+/// patch a *join* rather than a new engine — one thread, one tap, and the
+/// tiles that did not change never notice.
+pub fn start_growable(specs: &[SourceSpec], headroom: usize) -> Result<RunningSources, String> {
     // **An empty set is legal.** It used to be refused, on the reasonable
     // ground that nothing in this project ever wanted one — until MV-01
     // found the case that does: a multiviewer with every tile empty is a
@@ -492,7 +669,11 @@ pub fn start(specs: &[SourceSpec]) -> Result<RunningSources, String> {
 
     let clock: Arc<dyn TimeBase> = Arc::new(SystemTimeBase::new());
     let mut engine = Engine::new(Arc::clone(&clock));
-    let mut generators = Vec::new();
+    // One slot per spec, so a stream's generator can be moved into the
+    // stream itself — since MV-03 a generator's life is its tile's, not
+    // the whole set's, and unpatching a synthetic tile must stop it.
+    let mut generators: Vec<Option<SyntheticSender>> = (0..specs.len()).map(|_| None).collect();
+    let mut group: Option<RxGroup> = None;
     let mut prepared: Vec<Prepared> = Vec::with_capacity(specs.len());
     let mut labels = Vec::with_capacity(specs.len());
     let mut descriptions = Vec::with_capacity(specs.len());
@@ -560,7 +741,7 @@ pub fn start(specs: &[SourceSpec]) -> Result<RunningSources, String> {
             } => {
                 let (generator, one, label, description) =
                     prepare_synthetic(*width, *height, *fps, *drift_ppm)?;
-                generators.push(generator);
+                generators[prepared.len()] = Some(generator);
                 (one, label, description)
             }
         };
@@ -596,16 +777,24 @@ pub fn start(specs: &[SourceSpec]) -> Result<RunningSources, String> {
             })
             .collect();
         let frame_rates: Vec<Rational> = configs.iter().map(|c| c.frame_rate).collect();
-        let joined = engine.add_receivers(configs).map_err(|e| {
-            format!(
-                "joining {}: {e}",
-                socket_indices
-                    .iter()
-                    .map(|index| labels[*index].as_str())
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            )
-        })?;
+        // **Growable** (MV-03): the wall's tiles join and leave this one
+        // thread for the rest of the run, so the headroom it is opened
+        // with is what a patch later spends. `headroom` is the caller's
+        // ceiling rather than the number of tiles filled today, because a
+        // wall opens on two tiles and gets routed to on nine.
+        let (rx_group, joined) = engine
+            .add_receivers_growable(configs, headroom)
+            .map_err(|e| {
+                format!(
+                    "joining {}: {e}",
+                    socket_indices
+                        .iter()
+                        .map(|index| labels[*index].as_str())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                )
+            })?;
+        group = Some(rx_group);
         for ((index, receiver), frame_rate) in socket_indices.iter().zip(joined).zip(frame_rates) {
             streams[*index] = Some(RunningSource {
                 feed: Feed::Raw(Box::new(receiver)),
@@ -613,6 +802,8 @@ pub fn start(specs: &[SourceSpec]) -> Result<RunningSources, String> {
                 description: descriptions[*index].clone(),
                 label: labels[*index].clone(),
                 timebase: Arc::clone(&clock),
+                spec: specs[*index].clone(),
+                _generator: generators[*index].take(),
             });
         }
     }
@@ -665,6 +856,8 @@ pub fn start(specs: &[SourceSpec]) -> Result<RunningSources, String> {
             description: descriptions[index].clone(),
             label: labels[index].clone(),
             timebase: Arc::clone(&clock),
+            spec: specs[index].clone(),
+            _generator: generators[index].take(),
         });
         registries.push(registry);
         prepared[index] = Prepared::Done;
@@ -696,6 +889,8 @@ pub fn start(specs: &[SourceSpec]) -> Result<RunningSources, String> {
             description: descriptions[index].clone(),
             label: labels[index].clone(),
             timebase: Arc::clone(&clock),
+            spec: specs[index].clone(),
+            _generator: generators[index].take(),
         });
     }
 
@@ -711,12 +906,103 @@ pub fn start(specs: &[SourceSpec]) -> Result<RunningSources, String> {
     });
 
     Ok(RunningSources {
-        engine,
-        streams,
+        shared: Arc::new(Shared {
+            engine: Mutex::new(engine),
+            group,
+            _codecs: registries,
+        }),
+        streams: streams.into_iter().map(Arc::new).collect(),
         audio,
-        _generators: generators,
-        _codecs: registries,
     })
+}
+
+/// Start one tile's stream on a thread that is already running (MV-03).
+///
+/// Only the live kinds can join: a replayed capture is its own packet
+/// source and has no flow to put on a shared tap, and a synthetic tile
+/// starts a generator of its own. Both are refused by name rather than
+/// silently producing an empty tile.
+fn join_one(
+    engine: &mut Engine,
+    group: &RxGroup,
+    spec: &SourceSpec,
+) -> Result<RunningSource, String> {
+    let timebase = Arc::clone(engine.timebase());
+    match spec {
+        SourceSpec::Live {
+            sdp,
+            addr,
+            port,
+            width,
+            height,
+            payload_type,
+            iface,
+            codec_dir,
+        } => {
+            let (prepared, label, description, _audio) = prepare_live(
+                sdp.as_ref(),
+                *addr,
+                *port,
+                *width,
+                *height,
+                *payload_type,
+                iface.as_deref(),
+                codec_dir.as_deref(),
+            )?;
+            let Prepared::Socket { config } = prepared else {
+                return Err(format!(
+                    "{label}: a compressed stream cannot join a live tap yet — it needs a \
+                     session of its own, which is the follow-up MV-03's notes name"
+                ));
+            };
+            let frame_rate = config.frame_rate;
+            let receiver = engine
+                .join_receiver(group, config)
+                .map_err(|e| format!("{label}: {e}"))?;
+            Ok(RunningSource {
+                feed: Feed::Raw(Box::new(receiver)),
+                frame_rate,
+                description,
+                label,
+                timebase,
+                spec: spec.clone(),
+                _generator: None,
+            })
+        }
+        SourceSpec::Synthetic {
+            width,
+            height,
+            fps,
+            drift_ppm,
+        } => {
+            let (generator, prepared, label, description) =
+                prepare_synthetic(*width, *height, *fps, *drift_ppm)?;
+            let Prepared::Socket { config } = prepared else {
+                return Err(format!(
+                    "{label}: a synthetic source is always socket-backed"
+                ));
+            };
+            let frame_rate = config.frame_rate;
+            let receiver = engine
+                .join_receiver(group, config)
+                .map_err(|e| format!("{label}: {e}"))?;
+            Ok(RunningSource {
+                feed: Feed::Raw(Box::new(receiver)),
+                frame_rate,
+                description,
+                label,
+                timebase,
+                spec: spec.clone(),
+                // Held by the tile, so unpatching it stops the generator.
+                _generator: Some(generator),
+            })
+        }
+        SourceSpec::Pcap { path, .. } => Err(format!(
+            "{}: a replayed capture cannot be patched onto a live wall — it is its own packet \
+             source, with no flow to join a tap with",
+            path.display()
+        )),
+    }
 }
 
 /// Open the audio session (and the RTCP reader, if the description named

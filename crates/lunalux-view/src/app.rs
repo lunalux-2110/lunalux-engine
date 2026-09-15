@@ -309,14 +309,34 @@ pub struct Rebind {
 #[derive(Clone)]
 pub struct Patcher {
     proxy: EventLoopProxy<UserEvent>,
+    /// What the wall is showing right now, so a patch can be computed
+    /// against it (MV-03).
+    ///
+    /// Held by the patch thread and updated by it — the only thread that
+    /// patches — so no lock is needed and the window thread never reads
+    /// it. Before MV-03 a patch needed nothing of the kind, because it
+    /// built a whole new engine from the tile list alone; now it needs to
+    /// know which tiles are already showing what, because those are the
+    /// ones it must leave alone.
+    showing: std::cell::RefCell<Arc<RunningSources>>,
 }
 
 impl Patcher {
+    /// The wall as it stands. A patch is computed from this and replaces
+    /// it.
+    pub fn showing(&self) -> Arc<RunningSources> {
+        Arc::clone(&self.showing.borrow())
+    }
+
     /// Show these streams, in these tiles, from now on.
     ///
     /// Never blocks. Returns `false` once the window has gone, which is a
     /// caller's cue to stop rather than an error.
     pub fn patch(&self, sources: RunningSources, composition: Composition) -> bool {
+        // Recorded before it is sent: the next patch is computed against
+        // this one, and a send that fails means the window has gone —
+        // at which point nothing will be computed again anyway.
+        *self.showing.borrow_mut() = Arc::new(sources.clone());
         self.proxy
             .send_event(UserEvent::Patch(Box::new(Rebind {
                 sources,
@@ -451,7 +471,18 @@ pub fn run(sources: RunningSources, options: RunOptions) -> Result<RunReport, St
         display,
         window: None,
         render: None,
-        show_overlay: true,
+        // **Hidden on a wall, shown on a viewer** (MV-01's review
+        // authorised this; MV-03 takes it). The stats overlay is
+        // `viewer-dev`'s, sized for a window showing one picture: on a 2x2
+        // it covers most of two tiles, which is the opposite of what a
+        // multiviewer is for. `h` brings it back, and the key's meaning is
+        // unchanged — only which way round it starts.
+        //
+        // It follows the layout rather than being its own flag, for the
+        // same reason `tile_chrome` does: supplying a composition is what
+        // says "this is a wall", and a wall and a viewer want different
+        // chrome.
+        show_overlay: !tile_chrome,
         startup_error: None,
         deadline: duration.map(|d| Instant::now() + d),
         snapshot,
@@ -469,6 +500,11 @@ pub fn run(sources: RunningSources, options: RunOptions) -> Result<RunReport, St
     if let Some(on_start) = on_start {
         on_start(Patcher {
             proxy: app.proxy.clone(),
+            showing: std::cell::RefCell::new(Arc::clone(
+                app.sources
+                    .as_ref()
+                    .expect("the sources were just installed"),
+            )),
         });
     }
     let outcome = event_loop

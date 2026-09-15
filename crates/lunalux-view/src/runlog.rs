@@ -86,7 +86,12 @@ impl RunLog {
     }
 
     /// Records this pass, if it is time to. Cheap to call every pass.
-    pub fn tick(&mut self, streams: &[RunningSource], views: &[StreamView], now: Instant) {
+    pub fn tick(
+        &mut self,
+        streams: &[std::sync::Arc<RunningSource>],
+        views: &[StreamView],
+        now: Instant,
+    ) {
         if !lunalux_log::is_on() {
             return;
         }
