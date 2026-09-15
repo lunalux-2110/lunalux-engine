@@ -176,19 +176,20 @@ pub fn runs_for_tile<'a>(
 
     // The no-signal line: centred in the tile, bigger, because it is read
     // from further away than a label is.
-    let scale = scale * NO_SIGNAL_SCALE;
-    let chars = chars_that_fit(
-        NO_SIGNAL_TEXT,
-        cell_w.saturating_sub(2 * INSET * scale),
-        scale,
-    );
-    if chars == 0 {
+    //
+    // **Never truncated.** A label cut short is still the tile's name and
+    // an operator can work out the rest; `NO SIGNAL` cut short is `NO S`,
+    // which reads as a bug rather than as a state. So the words drop to
+    // whatever scale fits them whole, and a tile too small even at 1x
+    // says nothing at all — an empty tile is its own honest answer.
+    let chars = NO_SIGNAL_TEXT.chars().count() as u32;
+    let Some((scale, w, h)) = (1..=scale * NO_SIGNAL_SCALE).rev().find_map(|scale| {
+        let (w, h) = plate_size(chars, scale);
+        let fits = w + 2 * INSET * scale <= cell_w && h + 2 * INSET * scale <= cell_h;
+        fits.then_some((scale, w, h))
+    }) else {
         return;
-    }
-    let (w, h) = plate_size(chars, scale);
-    if w > cell_w || h > cell_h {
-        return;
-    }
+    };
     let x = cell_x + (cell_w - w) / 2;
     let y = cell_y + (cell_h - h) / 2;
     if let Some(rect) = clamp(x, y, w, h, wall) {
@@ -290,6 +291,34 @@ mod tests {
         assert!(run.chars < 28, "truncated to {}", run.chars);
         assert!(run.chars > 0);
         assert!(run.rect.0 + run.rect.2 <= cell.2, "stays inside the cell");
+    }
+
+    /// `NO S` reads as a bug; `NO SIGNAL` smaller reads as a state.
+    #[test]
+    fn the_no_signal_line_shrinks_rather_than_truncating() {
+        let wanted = NO_SIGNAL_TEXT.chars().count() as u32;
+        // Wide enough for the words at 1x and nowhere near 2x.
+        let out = runs("CAM", false, (0, 0, 70, 40));
+        let no_signal = out
+            .iter()
+            .find(|run| run.text == NO_SIGNAL_TEXT)
+            .expect("an unfed tile says so");
+        assert_eq!(
+            no_signal.chars, wanted,
+            "the no-signal line was cut to {} of {wanted} characters",
+            no_signal.chars
+        );
+    }
+
+    /// And when even 1x will not fit, it says nothing rather than
+    /// something misleading.
+    #[test]
+    fn a_tile_too_small_for_the_whole_no_signal_line_omits_it() {
+        let out = runs("C", false, (0, 0, 40, 30));
+        assert!(
+            out.iter().all(|run| run.text != NO_SIGNAL_TEXT),
+            "a tile too narrow for the words drew some of them anyway"
+        );
     }
 
     #[test]

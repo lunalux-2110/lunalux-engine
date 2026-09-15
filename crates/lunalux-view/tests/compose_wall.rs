@@ -476,6 +476,23 @@ fn a_label_is_burnt_into_the_luma_plane_and_leaves_the_rest_of_the_wall_alone() 
         "the label region is unchanged from the bare wall, so nothing was drawn"
     );
 
+    // The plate, printed. Presence and placement are what the assertions
+    // claim, but a glyph can be *present* and upside down, mirrored or
+    // shifted a column — and the cheapest check for that is a person
+    // reading the run's own output once.
+    eprintln!("MV-04: the label plate at {rect:?}, as it reached the plane:");
+    for y in y0..y0 + h {
+        let row: String = (x0..x0 + w)
+            .map(|x| {
+                match code_to_sample_inverse(labelled[(y * WIDTH + x) as usize]) == LUMA_WHITE {
+                    true => '#',
+                    false => '.',
+                }
+            })
+            .collect();
+        eprintln!("  {row}");
+    }
+
     // And the chroma planes: a label must be grey, not tinted by whatever
     // it was drawn over.
     let cb = read_plane(&mut frame, 1, WIDTH, HEIGHT);
@@ -532,6 +549,25 @@ fn an_unfed_tile_says_no_signal_into_the_plane() {
             "\"{}\" is not on the wall: {codes:?}",
             run.text
         );
+        // Printed for the same reason the label test prints its plate:
+        // an assertion cannot tell a person the words are the right way
+        // up.
+        eprintln!(
+            "MV-04: {:?} at {:?}, as it reached the plane:",
+            run.text, run.rect
+        );
+        let (x0, y0, w, h) = run.rect;
+        for y in y0..y0 + h {
+            let row: String = (x0..x0 + w)
+                .map(|x| {
+                    match code_to_sample_inverse(plane[(y * WIDTH + x) as usize]) == LUMA_WHITE {
+                        true => '#',
+                        false => '.',
+                    }
+                })
+                .collect();
+            eprintln!("  {row}");
+        }
     }
 
     // The rest of the empty wall is still the legal black the clear pass
