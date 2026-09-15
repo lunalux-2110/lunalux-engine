@@ -127,6 +127,18 @@ pub enum NetError {
     #[error("the RX thread has stopped, so no flow can join or leave it")]
     FlowJoinAfterShutdown,
 
+    /// More joins and leaves are in flight than the RX thread has had a
+    /// chance to apply.
+    ///
+    /// The control channel is bounded deliberately (see
+    /// [`crate::RxConfig::flow_headroom`]): the RX thread drains it every
+    /// poll pass, so filling it means a caller issued more patches in a
+    /// millisecond than the thread has slots for. Refused rather than
+    /// queued, because a patch nobody can apply yet is better retried by
+    /// whoever asked than remembered forever.
+    #[error("the RX thread has not yet applied the patches already sent to it; retry")]
+    FlowControlBusy,
+
     /// A leave named a flow this thread does not have.
     #[error("this RX thread has no flow {flow}")]
     NoSuchFlow { flow: u16 },

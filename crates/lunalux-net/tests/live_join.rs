@@ -320,3 +320,128 @@ fn a_thread_with_no_headroom_refuses_a_join_by_name() {
         "the refusal should name the thing to change: {message}"
     );
 }
+
+// ---------------------------------------------------------------------
+// The same contract on the backend the multiviewer actually uses
+// ---------------------------------------------------------------------
+
+/// The BPF path's live join, which is the one MV-03 exists for.
+///
+/// The socket tests above prove the seam; this proves the thing that was
+/// in doubt. On the BPF backend a join has to change the tap's **kernel
+/// filter** while it is running, and doing that with `BIOCSETF` would
+/// reset the descriptor and throw away whatever the other flows had
+/// buffered — the same "every tile blinks" failure MV-01 documented, just
+/// smaller. `BIOCSETFNR` does not, and `bpf::live_filter_swap` measures
+/// that in isolation; this measures it through the whole receive path,
+/// per flow, by sequence number.
+///
+/// Skips loudly without a BPF device, in `bpf_rx.rs`'s style: a host that
+/// has not run `setup-macos-bpf-capture.sh` is not a bug in this crate,
+/// but a skip that reads like a pass is how a platform assumption rots.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_bpf_tap_takes_a_new_flow_without_the_running_ones_missing_a_packet() {
+    let interface = match lunalux_net::list_interfaces()
+        .expect("enumerate interfaces")
+        .into_iter()
+        .find(|iface| iface.name == "lo0")
+    {
+        Some(iface) => iface.name,
+        None => {
+            eprintln!("SKIP: no lo0 on this host");
+            return;
+        }
+    };
+
+    let ports = [free_port(), free_port()];
+    let timebase: Arc<dyn TimeBase> = Arc::new(SystemTimeBase::new());
+    let config = RxConfig::new(4096)
+        .with_path(ReceivePathPreference::Bpf)
+        .with_flow_headroom(2);
+    let named = |port: u16| RxSocketConfig {
+        bind: SocketAddrV4::new(HOST, port),
+        interface: InterfaceSelector::Name(interface.clone()),
+        sources: Vec::new(),
+        recv_buffer_bytes: 1 << 20,
+        reuse_port: true,
+    };
+
+    let sockets = vec![RxSocket::bind(&named(ports[0])).expect("flow 0 binds")];
+    let pool = BufferPool::new(4096, 2048).expect("a pool");
+    let (mut thread, mut flows) =
+        match lunalux_net::spawn_rx_flows(sockets, pool, Arc::clone(&timebase), &config) {
+            Ok(started) => started,
+            Err(lunalux_net::NetError::BpfUnavailable { reason }) => {
+                eprintln!(
+                    "SKIP: this host cannot open a BPF device ({reason}). MV-03's live join \
+                     was NOT checked on the backend the multiviewer uses — run \
+                     lunalux-meta/workflow/setup-macos-bpf-capture.sh once."
+                );
+                return;
+            }
+            Err(other) => panic!("unexpected failure: {other}"),
+        };
+    assert_eq!(
+        thread.receive_path(),
+        lunalux_net::ReceivePath::Bpf,
+        "asked for BPF and got something else, so this proves nothing about the tap"
+    );
+    let first = flows.pop().expect("flow 0");
+
+    // The tap has to be in `poll` before anything is sent, or startup is
+    // measured as loss.
+    std::thread::sleep(Duration::from_millis(150));
+    let blast_a = Blast::start(ports[0]);
+
+    let mut seen = vec![Vec::new(), Vec::new()];
+    pump(&[&first], &mut seen, Duration::from_millis(400));
+    let before = seen[0].len();
+    assert!(
+        before > 0,
+        "the established flow was not arriving over the tap"
+    );
+
+    // **The filter swap, through the whole path.**
+    let joined_at = Instant::now();
+    let second = thread
+        .join_flow(&FlowJoin {
+            bind: SocketAddrV4::new(HOST, ports[1]),
+            interface: InterfaceSelector::Name(interface.clone()),
+            sources: Vec::new(),
+        })
+        .expect("a flow joins a running tap");
+    let join_took = joined_at.elapsed();
+    let blast_b = Blast::start(ports[1]);
+
+    pump(&[&first, &second], &mut seen, Duration::from_millis(400));
+    let sent = [blast_a.finish(), blast_b.finish()];
+    pump(&[&first, &second], &mut seen, Duration::from_millis(200));
+
+    eprintln!(
+        "  live join over BPF: established flow {} datagrams ({} before the join, {} sent); \
+         joined flow {} of {} sent, in {:.3} ms",
+        seen[0].len(),
+        before,
+        sent[0],
+        seen[1].len(),
+        sent[1],
+        join_took.as_secs_f64() * 1000.0,
+    );
+
+    let holes = gaps(&seen[0]);
+    assert!(
+        holes.is_empty(),
+        "the established flow lost datagrams when a second flow joined its tap: {holes:?}. \
+         That is the failure MV-03 exists to remove — if it fires, the filter was installed \
+         with something that resets the descriptor."
+    );
+    assert!(
+        seen[0].len() > before,
+        "the established flow stopped arriving after the swap"
+    );
+    assert!(
+        !seen[1].is_empty(),
+        "the joined flow received nothing, so the tap's filter never widened"
+    );
+}

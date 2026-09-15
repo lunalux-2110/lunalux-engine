@@ -1455,7 +1455,7 @@ pub struct RxThread {
 /// the expensive half of a patch happens here rather than on the RX
 /// thread.
 struct FlowControl {
-    to_thread: mpsc::Sender<Control>,
+    to_thread: mpsc::SyncSender<Control>,
     /// Flow slots retired by [`RxThread::leave_flow`], oldest first.
     /// Reused before any new slot is taken, which is what makes ten
     /// patches in a row cost nothing.
@@ -1677,8 +1677,11 @@ impl RxThread {
 
         control
             .to_thread
-            .send(Control::Join(Box::new(request)))
-            .map_err(|_| NetError::FlowJoinAfterShutdown)?;
+            .try_send(Control::Join(Box::new(request)))
+            .map_err(|err| match err {
+                mpsc::TrySendError::Full(_) => NetError::FlowControlBusy,
+                mpsc::TrySendError::Disconnected(_) => NetError::FlowJoinAfterShutdown,
+            })?;
         // The thread may be parked in `poll` with nothing arriving; the
         // waker is what makes a patch land in milliseconds rather than at
         // the next packet of some other flow.
@@ -1738,8 +1741,11 @@ impl RxThread {
         remove_from_filter(control, flow);
         control
             .to_thread
-            .send(Control::Leave(flow))
-            .map_err(|_| NetError::FlowJoinAfterShutdown)?;
+            .try_send(Control::Leave(flow))
+            .map_err(|err| match err {
+                mpsc::TrySendError::Full(_) => NetError::FlowControlBusy,
+                mpsc::TrySendError::Disconnected(_) => NetError::FlowJoinAfterShutdown,
+            })?;
         self.waker.nudge();
         control.free.push(flow);
         Ok(())
@@ -2203,7 +2209,7 @@ struct StartedThread {
     /// even when no headroom was asked for — a channel with no sender
     /// reaching it costs one `Receiver` on the thread and keeps the loop
     /// shape identical either way.
-    to_thread: mpsc::Sender<Control>,
+    to_thread: mpsc::SyncSender<Control>,
     thread: JoinHandle<()>,
     waker: Arc<Waker>,
     thread_policy: Option<ThreadReservation>,
@@ -2224,11 +2230,19 @@ fn start_rx_thread(
 ) -> Result<StartedThread, NetError> {
     let waker = Arc::new(Waker::new()?);
     let thread_waker = Arc::clone(&waker);
-    // MV-03's seam. Unbounded because a patch must never block the thread
-    // that asked for it — a controller's activation arrives on the node
-    // service's thread, and V-02's rule about not blocking generalises:
-    // the control plane never waits on the data plane.
-    let (to_thread, control_rx) = mpsc::channel::<Control>();
+    // MV-03's seam, **bounded and pre-allocated**, for two reasons that
+    // point the same way. An unbounded channel allocates a block on the
+    // path that receives it, and the thread that receives it is the one
+    // the no-alloc rule covers; a `sync_channel` allocates its whole
+    // buffer here, at spawn, and never again. And a bound is the honest
+    // shape for a control plane anyway: more patches in flight than the
+    // thread has slots to apply them to is a caller mistake, refused by
+    // name rather than queued forever.
+    //
+    // Depth is two per reservable slot — a join and a leave for every
+    // flow that could be in flight at once — with a floor so a
+    // no-headroom thread still has a valid channel.
+    let (to_thread, control_rx) = mpsc::sync_channel::<Control>((config.flow_headroom * 2).max(1));
     let loop_stats = Arc::new(RxLoopStats::default());
     let thread_loop_stats = Arc::clone(&loop_stats);
     // The RX thread reports its own scheduling back before it starts
