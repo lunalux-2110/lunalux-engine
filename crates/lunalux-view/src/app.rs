@@ -342,9 +342,11 @@ pub fn run(sources: RunningSources, options: RunOptions) -> Result<RunReport, St
         close_as_if_clicked,
         wall,
     } = options;
-    if sources.is_empty() {
-        return Err("nothing to show: no stream was started".to_string());
-    }
+    // No streams is a legal window (MV-01's review): a multiviewer whose
+    // tiles are all empty draws its layout's no-signal cards and waits to
+    // be routed to — and, since MV-02, re-sends the honest empty wall
+    // while it waits. What used to happen instead was a refusal, which
+    // made "every tile empty" the one wall state this tool could not show.
     let event_loop = EventLoop::<UserEvent>::with_user_event()
         .build()
         .map_err(|e| format!("creating the event loop: {e}"))?;
@@ -1281,7 +1283,7 @@ fn draw_tiles(
                         .last_frame_at()
                         .map(|at| now.saturating_duration_since(at)),
                     shown.session.packets_placed,
-                    stream.receiver().link().and_then(|link| link.note()),
+                    stream.link().and_then(|link| link.note()),
                 ))
             }
             _ => None,
@@ -1373,7 +1375,7 @@ fn draw_no_signal(
             // V-03: read straight off the session's own atomics rather
             // than through the render thread, because it is state about
             // the wire and not a number this display measured.
-            stream.receiver().link().and_then(|link| link.note()),
+            stream.link().and_then(|link| link.note()),
         ));
     }
     if cards.is_empty() {

@@ -185,8 +185,8 @@ pub use avsync::{
     DEFAULT_TOLERANCE_NS, MAX_PLAUSIBLE_MEDIACLK_SKEW_NS,
 };
 pub use coded_config::{
-    frame_chroma, frame_depth, CodedReceiverConfig, CodedSenderConfig, CODED_SMPTE_STANDARD_NUMBER,
-    DEFAULT_MAX_CODED_UNIT_BYTES,
+    frame_chroma, frame_depth, planar_chroma, CodedReceiverConfig, CodedSenderConfig,
+    ProducerFrames, CODED_SMPTE_STANDARD_NUMBER, DEFAULT_MAX_CODED_UNIT_BYTES,
 };
 pub use coded_sender::CodedSenderSession;
 pub use coded_session::CodedReceiverSession;

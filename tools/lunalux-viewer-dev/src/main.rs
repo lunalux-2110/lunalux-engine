@@ -171,6 +171,17 @@ struct Cli {
     #[arg(long)]
     iface: Option<String>,
 
+    /// Where to look for codec plugins, instead of
+    /// `~/Library/Application Support/LunaLux/codecs`.
+    ///
+    /// Only consulted for a **compressed** stream (MV-02): an SDP whose
+    /// encoding needs a codec — `video/pyrowave` — opens a compressed
+    /// session, and anything else takes the uncompressed path this viewer
+    /// has always taken. Which kind a stream is, is the stream's to say,
+    /// not a flag's.
+    #[arg(long, value_name = "DIR")]
+    codec_dir: Option<PathBuf>,
+
     /// Whose destination this window is — shown on the no-signal card so a
     /// black window can introduce itself ("Viewer 1 · LunaLux (10.0.0.100)").
     /// Set by LunaLux Bench when a controller routes to one of this
@@ -600,6 +611,7 @@ fn resolve(
                 height: cli.height,
                 payload_type: cli.payload_type,
                 iface: settings.interface(cli.iface.as_deref()),
+                codec_dir: cli.codec_dir.clone(),
             })
             .collect());
     }
@@ -619,15 +631,20 @@ fn resolve(
             height: cli.height,
             payload_type: cli.payload_type,
             iface: settings.interface(cli.iface.as_deref()),
+            codec_dir: cli.codec_dir.clone(),
         }]);
     }
-    resolve_from_device(settings, bundle_launch)
+    resolve_from_device(settings, bundle_launch, cli.codec_dir.as_deref())
 }
 
 /// No source was named at all — R-02's "opens on the configured source, or
 /// a picker if there is none," the whole reason a double-clicked
 /// `LunaLux Viewer.app` with zero arguments can show anything.
-fn resolve_from_device(settings: &Config, bundle_launch: bool) -> Result<Vec<SourceSpec>, String> {
+fn resolve_from_device(
+    settings: &Config,
+    bundle_launch: bool,
+    codec_dir: Option<&std::path::Path>,
+) -> Result<Vec<SourceSpec>, String> {
     if settings.device.address.trim().is_empty() {
         let message = "No device control address is set, so there is nothing to auto-pick a \
                         source from. Pass --synthetic for a loopback test picture, or --sdp/\
@@ -646,7 +663,7 @@ fn resolve_from_device(settings: &Config, bundle_launch: bool) -> Result<Vec<Sou
     match autopick::discover(&device) {
         AutoSource::Found { sdp, label } => {
             lunalux_log::say!("viewer-dev: opening the configured source — {label}");
-            live_spec_from_sdp(&sdp, &label, settings)
+            live_spec_from_sdp(&sdp, &label, settings, codec_dir)
         }
         AutoSource::NothingLive => {
             let message = format!(
@@ -684,7 +701,7 @@ fn resolve_from_device(settings: &Config, bundle_launch: bool) -> Result<Vec<Sou
             let sdp = device
                 .transport_file(sender)
                 .map_err(|e| format!("{e} {}", e.what_to_do()))?;
-            live_spec_from_sdp(&sdp, sender.display_name(), settings)
+            live_spec_from_sdp(&sdp, sender.display_name(), settings, codec_dir)
         }
         AutoSource::Unreachable(reason) => {
             let message = format!("Could not reach the configured device: {reason}");
@@ -705,6 +722,7 @@ fn live_spec_from_sdp(
     sdp: &str,
     label: &str,
     settings: &Config,
+    codec_dir: Option<&std::path::Path>,
 ) -> Result<Vec<SourceSpec>, String> {
     Ok(vec![SourceSpec::Live {
         sdp: Some(SdpInput {
@@ -717,6 +735,7 @@ fn live_spec_from_sdp(
         height: None,
         payload_type: None,
         iface: settings.interface(None),
+        codec_dir: codec_dir.map(std::path::Path::to_path_buf),
     }])
 }
 

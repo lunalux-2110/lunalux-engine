@@ -1646,11 +1646,19 @@ name = "lunalux-multiview"
 version = "0.0.1"
 dependencies = [
  "clap",
+ "lunalux-codec-host",
+ "lunalux-codec-null",
  "lunalux-config",
  "lunalux-log",
+ "lunalux-net",
+ "lunalux-nmos-node",
  "lunalux-node-service",
  "lunalux-sdp",
+ "lunalux-stream",
+ "lunalux-timebase",
  "lunalux-view",
+ "serde_json",
+ "st2110-core",
 ]
 
 [[package]]
@@ -1805,6 +1813,8 @@ dependencies = [
  "egui-wgpu",
  "egui-winit",
  "libc",
+ "lunalux-codec-host",
+ "lunalux-codec-null",
  "lunalux-log",
  "lunalux-net",
  "lunalux-nmos",

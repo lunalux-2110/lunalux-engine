@@ -342,7 +342,7 @@ fn render_thread(
         let sources_ended = sources
             .streams()
             .iter()
-            .all(|stream| !stream.receiver().frames().is_connected())
+            .all(|stream| !stream.frames().is_connected())
             && views.iter().any(|view| view.stats.frames_shown() > 0);
         let time_up = deadline.is_some_and(|at| Instant::now() >= at);
         if sources_ended || time_up {
@@ -951,7 +951,7 @@ impl WindowState {
         audio: Option<&Arc<crate::audio::AudioMonitor>>,
     ) {
         let media_now = stream.timebase().now();
-        let Tick::Show(frame) = view.pacer.tick(stream.receiver().frames(), media_now) else {
+        let Tick::Show(frame) = view.pacer.tick(stream.frames(), media_now) else {
             return;
         };
         view.stats.record_frame(&frame, now);

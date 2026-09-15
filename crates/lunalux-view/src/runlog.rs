@@ -144,7 +144,9 @@ impl RunLog {
                 name: label,
                 elapsed_ms,
                 stats: stream.stats(),
-                drain: stream.receiver().drain(),
+                // A compressed stream keeps no drain meter; the run log
+                // gets the default rather than a number nothing measured.
+                drain: stream.drain().unwrap_or_default(),
             });
 
             if seen.signal != Some(signal) {
@@ -165,7 +167,7 @@ impl RunLog {
 
             // V-03: the card's own wording, so the file and the screen say
             // the same thing about the same cable.
-            let note = stream.receiver().link().and_then(|link| link.note());
+            let note = stream.link().and_then(|link| link.note());
             if note != seen.link_note {
                 lunalux_log::event("link_watch")
                     .about(stream.label())
