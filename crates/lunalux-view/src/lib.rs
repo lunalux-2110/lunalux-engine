@@ -69,6 +69,9 @@ pub mod profile;
 // The GPU thread P-02 moved the frame path onto. Internal: nothing
 // outside this crate should be reaching for it.
 pub(crate) mod render;
+/// MV-02: the composed wall on its way out as its own ST 2110-22 stream —
+/// the render thread's half, which knows nothing about codecs.
+pub mod resend;
 pub mod responsiveness;
 // L-01: what a run puts in its log file, and how often. Internal for the
 // same reason `render` is.
