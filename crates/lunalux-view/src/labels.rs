@@ -76,9 +76,10 @@ pub const RUNS_PER_TILE: usize = 2;
 /// One run of text to burn into the wall: a tile's label, or the
 /// no-signal line of a tile with nothing feeding it.
 ///
-/// Borrowed for the duration of a [`crate::compose::WallCompositor`] call
-/// — the text belongs to the layout, and nothing here should own a second
-/// copy of it.
+/// Borrowed for the duration of a `compose::WallCompositor` call — the
+/// text belongs to the layout, and nothing here should own a second copy
+/// of it. Not an intra-doc link: that module is Darwin-only and this one
+/// is not, so the link would dangle on the other leg.
 pub struct LabelRun<'a> {
     /// Cache index, stable per (tile, line): what the compositor keys this
     /// run's glyph buffer and bind groups under.
