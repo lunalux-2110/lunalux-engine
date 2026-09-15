@@ -55,6 +55,8 @@ use std::time::{Duration, Instant};
 use lunalux_stream::PlanarFrame;
 
 use crate::compose::{ComposeError, TileSource, WallCompositor};
+#[cfg(target_os = "macos")]
+use crate::labels::LabelRun;
 
 /// Where a composed wall goes, and whether it wants one right now.
 ///
@@ -68,6 +70,18 @@ pub trait WallSink: Send {
     /// How many distinct frame-pool slots exist, so the compositor can
     /// size its table of imported textures once.
     fn slots(&self) -> usize;
+
+    /// Whether the wall carries its tiles' words (MV-04).
+    ///
+    /// **True by default, and that default is the product choice**: a
+    /// multiviewer output without UMD text is unfinished, so labels are
+    /// what a wall does unless a tool's operator has said otherwise
+    /// (`--resend-labels off`). The bare picture is the special case — it
+    /// is for a downstream that burns in its own text, or for comparing
+    /// against what MV-02 sent.
+    fn labels(&self) -> bool {
+        true
+    }
 
     /// Per-plane samples and rows of a frame, for the texture import.
     fn plane_geometry(&self) -> ([usize; 3], [u32; 3]);
@@ -193,14 +207,18 @@ pub struct Resend {
 
 impl Resend {
     /// Build the compositor this sink needs.
+    ///
+    /// `label_tiles` is the layout's tile count, which is not `streams`:
+    /// an unfed tile has no stream and still carries words (MV-04).
     pub fn new(
         device: &wgpu::Device,
         sink: Box<dyn WallSink>,
         streams: usize,
+        label_tiles: usize,
     ) -> Result<Self, ComposeError> {
         let (width, height) = sink.raster();
         let slots = sink.slots();
-        let compositor = WallCompositor::new(device, width, height, slots, streams)?;
+        let compositor = WallCompositor::new(device, width, height, slots, streams, label_tiles)?;
         Ok(Self {
             sink,
             compositor,
@@ -216,6 +234,11 @@ impl Resend {
         self.sink.raster()
     }
 
+    /// Whether this wall carries its tiles' words.
+    pub fn labels(&self) -> bool {
+        self.sink.labels()
+    }
+
     /// Counters as of now.
     pub fn stats(&self) -> ComposeStats {
         self.stats
@@ -227,8 +250,8 @@ impl Resend {
     }
 
     /// A different set of streams is being shown.
-    pub fn rebind(&mut self, device: &wgpu::Device, streams: usize) {
-        self.compositor.invalidate_all(device, streams);
+    pub fn rebind(&mut self, device: &wgpu::Device, streams: usize, label_tiles: usize) {
+        self.compositor.invalidate_all(device, streams, label_tiles);
     }
 
     /// Compose one wall and, if an earlier one has finished on the GPU,
@@ -238,7 +261,13 @@ impl Resend {
     /// the compose is at the head of the queue rather than behind a
     /// present.
     #[cfg(target_os = "macos")]
-    pub fn pass(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, tiles: &[TileSource<'_>]) {
+    pub fn pass(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        tiles: &[TileSource<'_>],
+        labels: &[LabelRun<'_>],
+    ) {
         // Deliver first: a frame that finished during the last pass should
         // reach the encoder now rather than waiting for this one's work.
         self.deliver();
@@ -297,7 +326,7 @@ impl Resend {
         });
         if let Err(e) = self
             .compositor
-            .record(device, queue, &mut encoder, slot, tiles)
+            .record(device, queue, &mut encoder, slot, tiles, labels)
         {
             self.complain(&format!("the wall could not be composed: {e}"));
             self.stats.failed += 1;

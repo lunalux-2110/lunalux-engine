@@ -5,8 +5,11 @@
 //! useful for spotting a reassembly bug but silent about *which* stream
 //! you're looking at or whether it's still alive to the eye. This grows
 //! that font to a full 5x7 alphanumeric set (the extra two columns and two
-//! rows are what make `B` distinguishable from `R` at a glance — 3x5 can't)
-//! and uses it for four static facts (name, host/source IP, destination,
+//! rows are what make `B` distinguishable from `R` at a glance — 3x5 can't).
+//! The glyphs themselves moved to `st2110_core::font` when MV-04 gave the
+//! multiviewer's wall labels a second caller for them; this file owns the
+//! plate — its geometry, its clock line and its sweep — and not the
+//! letterforms. It uses them for four static facts (name, host/source IP, destination,
 //! format/essence) plus one line that changes every frame: an elapsed
 //! `HH:MM:SS.mmm` clock, the frame number, and a small sweeping segment for
 //! when the text itself is too far away to read.
@@ -21,11 +24,9 @@ use std::ops::Range;
 use std::time::Duration;
 
 use st2110_core::convert::{LUMA_BLACK, LUMA_WHITE};
+use st2110_core::font::{glyph, GLYPH_COLS, GLYPH_ROWS};
 use st2110_core::pgroup::PixelGroup;
 
-/// Glyph cell: 5 columns (bit 4 leftmost, bit 0 rightmost), 7 scanline rows.
-const GLYPH_COLS: u32 = 5;
-const GLYPH_ROWS: u32 = 7;
 /// One column of gap between characters, one row of gap... times two,
 /// between lines (a single row of gap reads as one glyph running into the
 /// next when scaled up).
@@ -201,8 +202,8 @@ impl Overlay {
             } else {
                 clock_char(elapsed, tick, char_index)
             };
-            let glyph = glyph_for(ch);
-            return glyph[row_in_line as usize] & (1 << (GLYPH_COLS - 1 - col_in_char)) != 0;
+            let bits = glyph(ch);
+            return bits[row_in_line as usize] & (1 << (GLYPH_COLS - 1 - col_in_char)) != 0;
         }
 
         let sweep_y = content_y - TEXT_HEIGHT;
@@ -262,148 +263,9 @@ fn clock_char(elapsed: Duration, tick: u64, index: usize) -> char {
     }
 }
 
-/// A 5x7 bitmap for `ch`, or blank for anything the font doesn't cover
-/// (lowercase is upper-cased before this is called; punctuation and
-/// non-ASCII text a hostname or `--name` might contain just renders as a
-/// gap rather than panicking).
-fn glyph_for(ch: char) -> [u8; GLYPH_ROWS as usize] {
-    match ch {
-        '0' => [
-            0b01110, 0b10001, 0b10011, 0b10101, 0b11001, 0b10001, 0b01110,
-        ],
-        '1' => [
-            0b00100, 0b01100, 0b00100, 0b00100, 0b00100, 0b00100, 0b01110,
-        ],
-        '2' => [
-            0b01110, 0b10001, 0b00001, 0b00010, 0b00100, 0b01000, 0b11111,
-        ],
-        '3' => [
-            0b01110, 0b10001, 0b00001, 0b00110, 0b00001, 0b10001, 0b01110,
-        ],
-        '4' => [
-            0b00010, 0b00110, 0b01010, 0b10010, 0b11111, 0b00010, 0b00010,
-        ],
-        '5' => [
-            0b11111, 0b10000, 0b11110, 0b00001, 0b00001, 0b10001, 0b01110,
-        ],
-        '6' => [
-            0b00110, 0b01000, 0b10000, 0b11110, 0b10001, 0b10001, 0b01110,
-        ],
-        '7' => [
-            0b11111, 0b00001, 0b00010, 0b00100, 0b01000, 0b01000, 0b01000,
-        ],
-        '8' => [
-            0b01110, 0b10001, 0b10001, 0b01110, 0b10001, 0b10001, 0b01110,
-        ],
-        '9' => [
-            0b01110, 0b10001, 0b10001, 0b01111, 0b00001, 0b00010, 0b01100,
-        ],
-        'A' => [
-            0b01110, 0b10001, 0b10001, 0b11111, 0b10001, 0b10001, 0b10001,
-        ],
-        'B' => [
-            0b11110, 0b10001, 0b10001, 0b11110, 0b10001, 0b10001, 0b11110,
-        ],
-        'C' => [
-            0b01110, 0b10001, 0b10000, 0b10000, 0b10000, 0b10001, 0b01110,
-        ],
-        'D' => [
-            0b11110, 0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b11110,
-        ],
-        'E' => [
-            0b11111, 0b10000, 0b10000, 0b11110, 0b10000, 0b10000, 0b11111,
-        ],
-        'F' => [
-            0b11111, 0b10000, 0b10000, 0b11110, 0b10000, 0b10000, 0b10000,
-        ],
-        'G' => [
-            0b01110, 0b10001, 0b10000, 0b10111, 0b10001, 0b10001, 0b01110,
-        ],
-        'H' => [
-            0b10001, 0b10001, 0b10001, 0b11111, 0b10001, 0b10001, 0b10001,
-        ],
-        'I' => [
-            0b01110, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0b01110,
-        ],
-        'J' => [
-            0b00001, 0b00001, 0b00001, 0b00001, 0b00001, 0b10001, 0b01110,
-        ],
-        'K' => [
-            0b10001, 0b10010, 0b10100, 0b11000, 0b10100, 0b10010, 0b10001,
-        ],
-        'L' => [
-            0b10000, 0b10000, 0b10000, 0b10000, 0b10000, 0b10000, 0b11111,
-        ],
-        'M' => [
-            0b10001, 0b11011, 0b10101, 0b10001, 0b10001, 0b10001, 0b10001,
-        ],
-        'N' => [
-            0b10001, 0b11001, 0b10101, 0b10011, 0b10001, 0b10001, 0b10001,
-        ],
-        'O' => [
-            0b01110, 0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b01110,
-        ],
-        'P' => [
-            0b11110, 0b10001, 0b10001, 0b11110, 0b10000, 0b10000, 0b10000,
-        ],
-        'Q' => [
-            0b01110, 0b10001, 0b10001, 0b10001, 0b10101, 0b10010, 0b01101,
-        ],
-        'R' => [
-            0b11110, 0b10001, 0b10001, 0b11110, 0b10100, 0b10010, 0b10001,
-        ],
-        'S' => [
-            0b01111, 0b10000, 0b10000, 0b01110, 0b00001, 0b00001, 0b11110,
-        ],
-        'T' => [
-            0b11111, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100,
-        ],
-        'U' => [
-            0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b01110,
-        ],
-        'V' => [
-            0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b01010, 0b00100,
-        ],
-        'W' => [
-            0b10001, 0b10001, 0b10001, 0b10101, 0b10101, 0b11011, 0b10001,
-        ],
-        'X' => [
-            0b10001, 0b10001, 0b01010, 0b00100, 0b01010, 0b10001, 0b10001,
-        ],
-        'Y' => [
-            0b10001, 0b10001, 0b01010, 0b00100, 0b00100, 0b00100, 0b00100,
-        ],
-        'Z' => [
-            0b11111, 0b00001, 0b00010, 0b00100, 0b01000, 0b10000, 0b11111,
-        ],
-        ':' => [0, 0b00100, 0, 0, 0b00100, 0, 0],
-        '.' => [0, 0, 0, 0, 0, 0, 0b00100],
-        '-' => [0, 0, 0, 0b01110, 0, 0, 0],
-        '@' => [
-            0b01110, 0b10001, 0b10110, 0b10101, 0b10110, 0b10000, 0b01110,
-        ],
-        '/' => [0b00001, 0b00010, 0b00100, 0b00100, 0b01000, 0b10000, 0],
-        '_' => [0, 0, 0, 0, 0, 0, 0b11111],
-        _ => [0, 0, 0, 0, 0, 0, 0], // space, and anything the font doesn't cover.
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn unsupported_characters_render_as_blank() {
-        assert_eq!(glyph_for('\u{2605}'), [0, 0, 0, 0, 0, 0, 0]); // ★
-        assert_eq!(glyph_for(' '), [0, 0, 0, 0, 0, 0, 0]);
-    }
-
-    #[test]
-    fn every_supported_letter_and_digit_lights_at_least_one_pixel() {
-        for ch in ('A'..='Z').chain('0'..='9') {
-            assert_ne!(glyph_for(ch), [0, 0, 0, 0, 0, 0, 0], "{ch} is blank");
-        }
-    }
 
     #[test]
     fn clock_line_is_a_fixed_width_regardless_of_value() {

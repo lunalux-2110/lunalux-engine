@@ -70,7 +70,9 @@ use lunalux_stream::{CodedReceiverConfig, CodedSenderConfig, Engine, ProducerFra
 use lunalux_timebase::{SystemTimeBase, TimeBase};
 use lunalux_view::compose::{TileSource, WallCompositor};
 use lunalux_view::gpu::{self, GpuContext, GpuError};
+use lunalux_view::labels::plate_luma;
 use lunalux_view::unpack::Unpacker;
+use st2110_core::convert::LUMA_WHITE;
 use st2110_core::format::{Colorimetry, VideoFormat};
 use st2110_core::pgroup::{self, PixelGroup, PGROUP_BYTES};
 use st2110_core::planar::sample_to_code;
@@ -82,6 +84,10 @@ const RATE: u32 = 30;
 /// textures were wrapped once and reused is exercised rather than a fresh
 /// one each frame.
 const FRAMES: usize = 12;
+
+/// What the wall's one tile is called. Short, and every character is in
+/// the font — a label is not the place to discover a missing glyph.
+const LABEL: &str = "PGM";
 
 fn gpu(what: &str) -> Option<GpuContext> {
     match GpuContext::headless() {
@@ -212,13 +218,29 @@ fn a_composed_wall_survives_the_whole_re_send_and_comes_back_matching() {
         .expect("a compressed receiver starts");
 
     // The compositor, over the sender's own pool.
-    let mut compositor = WallCompositor::new(&context.device, WIDTH, HEIGHT, slots, 1)
+    let mut compositor = WallCompositor::new(&context.device, WIDTH, HEIGHT, slots, 1, 1)
         .expect("the wall compositor builds");
     let packed = source_frame(WIDTH, HEIGHT);
     let mut unpacker = Unpacker::new(&context.device, WIDTH, HEIGHT).expect("valid geometry");
     unpacker
         .upload(&context.queue, &packed)
         .expect("the frame matches the geometry");
+
+    // MV-04: the wall carries its tile's name. The reference planes are
+    // read back *after* the text pass, so the pixel comparison below
+    // covers the label too — a label that failed to survive encode, the
+    // wire or decode is a mismatch like any other.
+    let mut labels = Vec::new();
+    lunalux_view::labels::runs_for_tile(
+        0,
+        LABEL,
+        true,
+        (0, 0, WIDTH, HEIGHT),
+        (WIDTH, HEIGHT),
+        &mut labels,
+    );
+    assert_eq!(labels.len(), 1, "a fed tile draws one run");
+    let label_rect = labels[0].rect;
 
     // One reference, because every frame composes the same source — and
     // read out of the surface rather than predicted, so what is compared
@@ -265,6 +287,7 @@ fn a_composed_wall_survives_the_whole_re_send_and_comes_back_matching() {
                     src_height: HEIGHT,
                     dst: (0, 0, WIDTH, HEIGHT),
                 }],
+                &labels,
             )
             .expect("the wall composes");
         context.queue.submit([encoder.finish()]);
@@ -350,6 +373,11 @@ fn a_composed_wall_survives_the_whole_re_send_and_comes_back_matching() {
         sample_to_code(reference[plane * (WIDTH * HEIGHT) as usize + (y * WIDTH + x) as usize])
     };
     let mut chroma_seen = std::collections::BTreeSet::new();
+    // MV-04's acceptance: what the *delivered* frame has in the label's
+    // rectangle. Collected from the round trip's own bytes rather than
+    // from the reference, because the claim is that the words survived
+    // encode, the wire and decode — not that they were composed.
+    let mut label_luma = std::collections::BTreeSet::new();
     for row in 0..HEIGHT {
         let start = row as usize * per_row * PGROUP_BYTES;
         pgroup::unpack(
@@ -370,8 +398,43 @@ fn a_composed_wall_survives_the_whole_re_send_and_comes_back_matching() {
                 (got.y0, got.y1)
             );
             chroma_seen.insert((got.cb, got.cr));
+
+            let (x0, y0, w, h) = label_rect;
+            if (y0..y0 + h).contains(&row) {
+                if (x0..x0 + w).contains(&x) {
+                    label_luma.insert(got.y0);
+                }
+                if (x0..x0 + w).contains(&(x + 1)) {
+                    label_luma.insert(got.y1);
+                }
+            }
         }
     }
+
+    // **The words came back.** Not a glyph comparison — exact letterforms
+    // are the font's business and are tested where the font lives. What
+    // this asserts is that the label's rectangle in the *received*
+    // picture is text-shaped: lit pixels at reference white, on the legal
+    // black plate they were drawn on. A label that had been lost anywhere
+    // on the path would leave the gradient's own codes here instead, and
+    // a plate drawn with nothing in it would give one code, not two.
+    assert!(
+        label_luma.contains(&LUMA_WHITE),
+        "the label's lit pixels are not in the delivered frame; the {:?} rectangle came back \
+         holding {label_luma:?}",
+        label_rect
+    );
+    assert!(
+        label_luma.contains(&(plate_luma() as u16)),
+        "the label's plate is not in the delivered frame: {label_luma:?}"
+    );
+    eprintln!(
+        "MV-04: the label {LABEL:?} survived the round trip — {} distinct luma codes in its \
+         {}x{} plate",
+        label_luma.len(),
+        label_rect.2,
+        label_rect.3,
+    );
 
     // Chroma, as far as an identity codec lets this arm go: it has to be
     // *there* and it has to *vary*. A decoder that never wrote the chroma

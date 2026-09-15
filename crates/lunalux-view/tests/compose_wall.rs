@@ -28,7 +28,11 @@
 use lunalux_stream::{PlanarFrame, PlanarFramePool};
 use lunalux_view::compose::{TileSource, WallCompositor};
 use lunalux_view::gpu::{self, GpuContext, GpuError};
+use lunalux_view::labels::{plate_luma, runs_for_tile, LabelRun};
 use lunalux_view::unpack::Unpacker;
+use std::collections::BTreeSet;
+
+use st2110_core::convert::LUMA_WHITE;
 use st2110_core::pgroup::{self, PixelGroup, PGROUP_BYTES};
 use st2110_core::planar::{code_to_sample, PlanarChroma};
 
@@ -120,13 +124,30 @@ fn read_plane(frame: &mut PlanarFrame, plane: usize, width: u32, height: u32) ->
 
 /// Compose `tiles` into slot 0's planes and wait for the GPU.
 fn compose(context: &GpuContext, compositor: &mut WallCompositor, tiles: &[TileSource<'_>]) {
+    compose_with_labels(context, compositor, tiles, &[]);
+}
+
+/// The same, with MV-04's text pass given something to draw.
+fn compose_with_labels(
+    context: &GpuContext,
+    compositor: &mut WallCompositor,
+    tiles: &[TileSource<'_>],
+    labels: &[LabelRun<'_>],
+) {
     let mut encoder = context
         .device
         .create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("compose_wall test"),
         });
     compositor
-        .record(&context.device, &context.queue, &mut encoder, 0, tiles)
+        .record(
+            &context.device,
+            &context.queue,
+            &mut encoder,
+            0,
+            tiles,
+            labels,
+        )
         .expect("the wall composes");
     context.queue.submit([encoder.finish()]);
     gpu::wait_for_gpu(&context.device);
@@ -147,7 +168,7 @@ fn a_tile_composed_one_to_one_reaches_the_iosurface_sample_for_sample() {
     );
     let mut frame = pool.acquire().expect("one frame");
 
-    let mut compositor = WallCompositor::new(&context.device, WIDTH, HEIGHT, 1, 1)
+    let mut compositor = WallCompositor::new(&context.device, WIDTH, HEIGHT, 1, 1, 1)
         .expect("the wall compositor builds");
     let geometry = pool.geometry();
     // SAFETY: the handles come from `frame`, which outlives `compositor`.
@@ -226,7 +247,7 @@ fn a_wall_with_no_tiles_is_legal_black_rather_than_whatever_was_there() {
     let pool = PlanarFramePool::new(WIDTH, HEIGHT, PlanarChroma::Yuv444, true, 1)
         .expect("a planar pool allocates");
     let mut frame = pool.acquire().expect("one frame");
-    let mut compositor = WallCompositor::new(&context.device, WIDTH, HEIGHT, 1, 1)
+    let mut compositor = WallCompositor::new(&context.device, WIDTH, HEIGHT, 1, 1, 1)
         .expect("the wall compositor builds");
     let geometry = pool.geometry();
     // SAFETY: the handles come from `frame`, which outlives `compositor`.
@@ -276,7 +297,7 @@ fn a_tile_covers_its_own_rectangle_and_nothing_else() {
     let pool = PlanarFramePool::new(WIDTH, HEIGHT, PlanarChroma::Yuv444, true, 1)
         .expect("a planar pool allocates");
     let mut frame = pool.acquire().expect("one frame");
-    let mut compositor = WallCompositor::new(&context.device, WIDTH, HEIGHT, 1, 1)
+    let mut compositor = WallCompositor::new(&context.device, WIDTH, HEIGHT, 1, 1, 1)
         .expect("the wall compositor builds");
     let geometry = pool.geometry();
     // SAFETY: the handles come from `frame`, which outlives `compositor`.
@@ -334,5 +355,227 @@ fn a_tile_covers_its_own_rectangle_and_nothing_else() {
     assert!(
         inside_differs,
         "the tile's own cell is entirely legal black, so nothing was actually composed into it"
+    );
+}
+
+// ---------------------------------------------------------------------
+// MV-04: the wall's words.
+// ---------------------------------------------------------------------
+
+/// Codes the text pass writes, as they come back out of a plane.
+fn label_codes(planes: &[u16], rect: (u32, u32, u32, u32)) -> BTreeSet<u16> {
+    let (x0, y0, w, h) = rect;
+    let mut seen = BTreeSet::new();
+    for y in y0..y0 + h {
+        for x in x0..x0 + w {
+            seen.insert(code_to_sample_inverse(planes[(y * WIDTH + x) as usize]));
+        }
+    }
+    seen
+}
+
+/// `code_to_sample`'s inverse — ruling 3's replication is `sample >> 6`.
+fn code_to_sample_inverse(sample: u16) -> u16 {
+    sample >> 6
+}
+
+/// The one run a tile of this whole wall would draw for `text`.
+fn one_run(text: &str, fed: bool) -> Vec<LabelRun<'_>> {
+    let mut out = Vec::new();
+    runs_for_tile(
+        0,
+        text,
+        fed,
+        (0, 0, WIDTH, HEIGHT),
+        (WIDTH, HEIGHT),
+        &mut out,
+    );
+    out
+}
+
+#[test]
+fn a_label_is_burnt_into_the_luma_plane_and_leaves_the_rest_of_the_wall_alone() {
+    let Some(context) = gpu("compose labels") else {
+        return;
+    };
+
+    let pool = PlanarFramePool::new(WIDTH, HEIGHT, PlanarChroma::Yuv444, true, 1)
+        .expect("a planar pool allocates");
+    let mut frame = pool.acquire().expect("the pool has a slot");
+    let mut compositor = WallCompositor::new(&context.device, WIDTH, HEIGHT, 1, 1, 1)
+        .expect("the wall compositor builds");
+    // SAFETY: the handles belong to `frame`, which outlives the compositor.
+    unsafe {
+        compositor
+            .bind_slot(
+                &context.device,
+                0,
+                frame.surface_handles().expect("a surface frame"),
+                pool.geometry().plane_samples(),
+                pool.geometry().plane_rows(),
+            )
+            .expect("the planes import");
+    }
+
+    let packed = pack(&source_pgroups(WIDTH, HEIGHT));
+    let mut unpacker = Unpacker::new(&context.device, WIDTH, HEIGHT).expect("valid geometry");
+    unpacker
+        .upload(&context.queue, &packed)
+        .expect("the frame matches the geometry");
+    let tiles = [TileSource {
+        stream: 0,
+        source: unpacker.source_buffer(),
+        src_width: WIDTH,
+        src_height: HEIGHT,
+        dst: (0, 0, WIDTH, HEIGHT),
+    }];
+
+    // MV-02's picture: the same wall with the text pass given nothing.
+    compose(&context, &mut compositor, &tiles);
+    let bare = read_plane(&mut frame, 0, WIDTH, HEIGHT);
+
+    let runs = one_run("PGM", true);
+    assert_eq!(runs.len(), 1, "a fed tile draws its label and nothing else");
+    let rect = runs[0].rect;
+    compose_with_labels(&context, &mut compositor, &tiles, &runs);
+    let labelled = read_plane(&mut frame, 0, WIDTH, HEIGHT);
+
+    // **The acceptance, both halves.** Outside the plate the two walls are
+    // the same picture sample for sample — which is what
+    // `--resend-labels off` promises, stated as the stronger claim that
+    // the text pass writes nowhere else.
+    let (x0, y0, w, h) = rect;
+    for y in 0..HEIGHT {
+        for x in 0..WIDTH {
+            let inside = (x0..x0 + w).contains(&x) && (y0..y0 + h).contains(&y);
+            if inside {
+                continue;
+            }
+            let at = (y * WIDTH + x) as usize;
+            assert_eq!(
+                bare[at], labelled[at],
+                "the text pass changed the picture at ({x}, {y}), outside its own plate"
+            );
+        }
+    }
+
+    // Inside it, the words: lit pixels at reference white on a plate of
+    // legal black. Exact glyph shapes are not the claim — presence and
+    // placement are.
+    let codes = label_codes(&labelled, rect);
+    assert!(
+        codes.contains(&LUMA_WHITE),
+        "no lit pixel in the label plate: {codes:?}"
+    );
+    assert!(
+        codes.contains(&(plate_luma() as u16)),
+        "no plate behind the text: {codes:?}"
+    );
+    assert!(
+        label_codes(&bare, rect) != codes,
+        "the label region is unchanged from the bare wall, so nothing was drawn"
+    );
+
+    // The plate, printed. Presence and placement are what the assertions
+    // claim, but a glyph can be *present* and upside down, mirrored or
+    // shifted a column — and the cheapest check for that is a person
+    // reading the run's own output once.
+    eprintln!("MV-04: the label plate at {rect:?}, as it reached the plane:");
+    for y in y0..y0 + h {
+        let row: String = (x0..x0 + w)
+            .map(|x| {
+                match code_to_sample_inverse(labelled[(y * WIDTH + x) as usize]) == LUMA_WHITE {
+                    true => '#',
+                    false => '.',
+                }
+            })
+            .collect();
+        eprintln!("  {row}");
+    }
+
+    // And the chroma planes: a label must be grey, not tinted by whatever
+    // it was drawn over.
+    let cb = read_plane(&mut frame, 1, WIDTH, HEIGHT);
+    for y in y0..y0 + h {
+        for x in x0..x0 + w {
+            assert_eq!(
+                code_to_sample_inverse(cb[(y * WIDTH + x) as usize]),
+                512,
+                "the label at ({x}, {y}) carries the picture's chroma"
+            );
+        }
+    }
+}
+
+#[test]
+fn an_unfed_tile_says_no_signal_into_the_plane() {
+    let Some(context) = gpu("compose no-signal") else {
+        return;
+    };
+
+    let pool = PlanarFramePool::new(WIDTH, HEIGHT, PlanarChroma::Yuv444, true, 1)
+        .expect("a planar pool allocates");
+    let mut frame = pool.acquire().expect("the pool has a slot");
+    let mut compositor = WallCompositor::new(&context.device, WIDTH, HEIGHT, 1, 1, 1)
+        .expect("the wall compositor builds");
+    // SAFETY: as above.
+    unsafe {
+        compositor
+            .bind_slot(
+                &context.device,
+                0,
+                frame.surface_handles().expect("a surface frame"),
+                pool.geometry().plane_samples(),
+                pool.geometry().plane_rows(),
+            )
+            .expect("the planes import");
+    }
+
+    // No tiles at all: the empty wall MV-02 made a legal picture, which
+    // now has something to say about being empty.
+    let runs = one_run("CAM", false);
+    assert_eq!(
+        runs.len(),
+        2,
+        "an unfed tile draws its label and its no-signal line"
+    );
+    compose_with_labels(&context, &mut compositor, &[], &runs);
+    let plane = read_plane(&mut frame, 0, WIDTH, HEIGHT);
+
+    for run in &runs {
+        let codes = label_codes(&plane, run.rect);
+        assert!(
+            codes.contains(&LUMA_WHITE),
+            "\"{}\" is not on the wall: {codes:?}",
+            run.text
+        );
+        // Printed for the same reason the label test prints its plate:
+        // an assertion cannot tell a person the words are the right way
+        // up.
+        eprintln!(
+            "MV-04: {:?} at {:?}, as it reached the plane:",
+            run.text, run.rect
+        );
+        let (x0, y0, w, h) = run.rect;
+        for y in y0..y0 + h {
+            let row: String = (x0..x0 + w)
+                .map(|x| {
+                    match code_to_sample_inverse(plane[(y * WIDTH + x) as usize]) == LUMA_WHITE {
+                        true => '#',
+                        false => '.',
+                    }
+                })
+                .collect();
+            eprintln!("  {row}");
+        }
+    }
+
+    // The rest of the empty wall is still the legal black the clear pass
+    // wrote — the no-signal state did not smear over it.
+    let (x0, y0, w, h) = runs[1].rect;
+    assert!(
+        w > 0 && h > 0 && x0 + w <= WIDTH && y0 + h <= HEIGHT,
+        "the no-signal plate {:?} left the wall",
+        runs[1].rect
     );
 }

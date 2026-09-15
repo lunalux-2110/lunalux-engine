@@ -90,6 +90,7 @@ fn options(port: u16, dest: u16, enabled: bool) -> resend::ReSendOptions {
         codec: "null".to_string(),
         key: "wall".to_string(),
         label: "multiview.PGM".to_string(),
+        labels: true,
         no_nmos: false,
         node_service_port: port,
         start_enabled: enabled,

@@ -517,7 +517,8 @@ impl WindowState {
         // asked for a re-send and got a window with no re-send in it would
         // look like it was working.
         let resend = match wall {
-            Some(sink) => match Resend::new(&gpu.device, sink, streams) {
+            Some(sink) => match Resend::new(&gpu.device, sink, streams, composition.layout().len())
+            {
                 Ok(resend) => {
                     let (width, height) = resend.raster();
                     lunalux_log::say!(
@@ -599,7 +600,11 @@ impl WindowState {
                     // network while it happens — and simply composes the
                     // new tiles once they have pictures.
                     if let Some(resend) = self.resend.as_mut() {
-                        resend.rebind(&self.gpu.device, fresh_views.len().max(1));
+                        resend.rebind(
+                            &self.gpu.device,
+                            fresh_views.len().max(1),
+                            composition.layout().len(),
+                        );
                     }
                     self.composition = composition;
                     *views = fresh_views;
@@ -813,7 +818,34 @@ impl WindowState {
                 })
             })
             .collect();
-        resend.pass(&self.gpu.device, &self.gpu.queue, &tiles);
+
+        // The words, placed by *tile* rather than by stream: a tile with
+        // nothing routed to it has no stream and still has a name to say
+        // and a no-signal line to show.
+        let mut labels = Vec::new();
+        if resend.labels() {
+            let layout = self.composition.layout();
+            for (tile, placed) in layout.tiles().iter().enumerate() {
+                let (x, y, w, h) = layout.cell(tile, width, height);
+                if w < 1.0 || h < 1.0 {
+                    continue;
+                }
+                let fed = self
+                    .composition
+                    .stream_in_tile(tile)
+                    .and_then(|stream| self.tiles.get(stream))
+                    .is_some_and(|tile| tile.has_picture);
+                crate::labels::runs_for_tile(
+                    tile,
+                    placed.label(),
+                    fed,
+                    (x as u32, y as u32, w as u32, h as u32),
+                    (width, height),
+                    &mut labels,
+                );
+            }
+        }
+        resend.pass(&self.gpu.device, &self.gpu.queue, &tiles, &labels);
     }
 
     /// The other platforms' re-send: there is not one. ADR 0025 puts
