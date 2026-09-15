@@ -338,3 +338,129 @@ fn with_no_node_service_the_wall_still_sends_where_it_was_told() {
         resend.stats().frames_sent > 0
     });
 }
+
+/// **R-35, on the wall's sender: `kill -9` clears it within the lease
+/// window.** Ignored by default — it takes about as long as the lease
+/// does, which is past this project's 45-second cap on an unattended run,
+/// so it is a measurement a person starts:
+///
+/// ```text
+/// cargo test --release -p lunalux-multiview --test resend_nmos -- \
+///     --ignored --nocapture kill_9
+/// ```
+///
+/// # Why this is a child process and not a dropped struct
+///
+/// The graceful path — quitting, which deregisters — is already covered
+/// above, and it exercises `Drop`. This is the *other* path, and the only
+/// honest way to test it is to have something that cannot run a destructor:
+/// a real process, holding a real lease, sent a real `SIGKILL`. A test that
+/// simulated the crash by leaking the client would be testing the
+/// simulation.
+///
+/// # Why the host's timing is production's
+///
+/// `Service::with_timing` exists so a test can watch an attachment expire
+/// without waiting half a minute, and using it here would measure a number
+/// that answers nothing: the question is how long an operator's controller
+/// shows a ghost, and that is the real 30-second lease
+/// (`service::DEFAULT_LEASE`) swept on Bench's real 3-second cadence
+/// (`app::POLL_INTERVAL`). So this harness is Bench's timing, and the
+/// figure it prints is comparable with N-03's 43 s and O-03's 46 s.
+///
+/// **Measured on prawnstar, 2026-09-15: 47.7 s.**
+///
+/// One incidental thing the run shows, worth not being surprised by: the
+/// codec directory here is cargo's own `deps/`, so the registry walks a
+/// dozen proc-macro dylibs on the way to the null codec and skips each by
+/// name ("exports no `lunalux_codec_describe_v1`"). That is the loader
+/// holding up its end of ADR 0015's containment rule in the noisiest
+/// possible way, and it is a fair thing to watch it do.
+#[test]
+#[ignore = "takes about a lease (~35s) — past the 45s unattended cap, so a person starts it"]
+fn kill_9_clears_the_wall_from_the_node_within_the_lease_window() {
+    let hosted = Hosted::start();
+    // Bench's own reconcile loop, at Bench's own cadence: a lease does not
+    // expire on its own, it expires when the host next looks.
+    {
+        let service = Arc::clone(&hosted.service);
+        std::thread::spawn(move || loop {
+            for note in service.sweep() {
+                eprintln!("  host: {note}");
+            }
+            std::thread::sleep(Duration::from_secs(3));
+        });
+    }
+
+    let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_lunalux-multiview"))
+        .args([
+            "--layout",
+            "2x2",
+            "--no-nmos",
+            "--resend",
+            "--resend-dest",
+            &format!("127.0.0.1:{}", free_port()),
+            "--resend-size",
+            "320x180",
+            "--codec",
+            "null",
+            "--codec-dir",
+            &codec_dir().display().to_string(),
+            "--node-service-port",
+            &hosted.port.to_string(),
+            "--duration",
+            // Far longer than this test needs: the run must still be alive
+            // when it is killed, or what is measured is a clean exit.
+            "300",
+        ])
+        // So the child reads built-in defaults rather than this developer's
+        // own settings, which no other machine could reproduce.
+        .env(
+            "LUNALUX_CONFIG",
+            "/tmp/lunalux-tests-deliberately-absent-settings.toml",
+        )
+        .spawn()
+        .expect("the multiviewer binary runs");
+
+    // It advertises itself before it has sent a packet — nothing typed.
+    until("the wall to appear in the node's IS-04", || {
+        hosted.advertised_sender("multiview.PGM").is_some()
+    });
+    eprintln!("the wall is on the node; killing it with SIGKILL");
+
+    // SIGKILL: no destructor, no deregistration, no goodbye. Exactly what
+    // a crash looks like to a host, which is the point of a lease
+    // (ADR 0022 §5).
+    let killed = Instant::now();
+    child.kill().expect("SIGKILL reaches the child");
+    let _ = child.wait();
+
+    // The lease is 30 s and the host sweeps every 3 s, so this waits
+    // rather more than either. A generous ceiling on purpose: what is
+    // being measured is the elapsed time, and a deadline tight enough to
+    // be a second assertion would make the test flaky on a busy machine
+    // without saying anything the number does not.
+    let deadline = killed + Duration::from_secs(90);
+    while hosted.advertised_sender("multiview.PGM").is_some() {
+        assert!(
+            Instant::now() < deadline,
+            "90 seconds after kill -9 the node is still advertising the wall — a controller \
+             would show a sender that nothing is behind"
+        );
+        std::thread::sleep(Duration::from_millis(250));
+    }
+    let took = killed.elapsed();
+
+    eprintln!(
+        "\n  R-35, the wall's sender: kill -9 cleared it in {:.1} s \
+         (lease {} s, host sweeping every 3 s)\n",
+        took.as_secs_f64(),
+        lunalux_node_service::DEFAULT_LEASE.as_secs(),
+    );
+    assert!(
+        took <= Duration::from_secs(60),
+        "the sender took {:.1} s to come off the node, which is well past a 30 s lease plus a \
+         3 s sweep — something is renewing a lease for a process that is gone",
+        took.as_secs_f64()
+    );
+}
