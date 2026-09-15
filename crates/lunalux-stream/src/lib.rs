@@ -158,6 +158,7 @@ mod error;
 mod frame;
 mod latency;
 mod pacing;
+mod planar_stage;
 mod queue;
 mod rate;
 mod rtcp_session;

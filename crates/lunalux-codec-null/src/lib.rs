@@ -178,6 +178,21 @@ pub const ABI_VERSION_ENV: &str = "LUNALUX_NULL_CODEC_ABI_VERSION";
 /// that cannot produce the failure it is meant to prove is not a fixture.
 pub const CHROMA_MASK_ENV: &str = "LUNALUX_NULL_CODEC_CHROMA_444_ONLY";
 
+/// Environment variable that makes this codec refuse any frame that is not
+/// planar — three host planes, or three per-plane surfaces.
+///
+/// The third test seam, and it exists for **ruling 8**: RFC 4175 pgroups
+/// never cross this boundary, so a frame arriving as one packed plane is a
+/// contract violation. An identity codec cannot notice — it copies whatever
+/// bytes it is given and would round-trip a packed frame perfectly — which
+/// is precisely why the seam is needed: without it, nothing in the gate
+/// would fail if the coded sender went back to handing packed frames over.
+///
+/// Off by default, because a plugin refusing a frame it can in fact handle
+/// is not the behaviour to ship; on in the loopback test that asserts the
+/// engine's own sender never produces one.
+pub const REQUIRE_PLANAR_ENV: &str = "LUNALUX_NULL_CODEC_REQUIRE_PLANAR";
+
 thread_local! {
     /// The reason the last create failed, for `last_error(NULL)`.
     static GLOBAL_ERROR: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
@@ -274,6 +289,24 @@ unsafe fn plane_bytes(frame: &Frame) -> usize {
     total
 }
 
+/// Whether a frame is planar: three host planes, or three surfaces.
+///
+/// See [`REQUIRE_PLANAR_ENV`]. Ruling 8's shape, checked by the fixture so
+/// that a regression in the host is a failing test rather than a silently
+/// successful round trip.
+fn is_planar(frame: &Frame) -> bool {
+    match frame.kind {
+        FRAME_HOST_PLANES => frame.plane_count == 3,
+        #[cfg(target_os = "macos")]
+        FRAME_IOSURFACE => frame.surfaces.iter().all(|s| !s.is_null()),
+        _ => false,
+    }
+}
+
+fn planar_required() -> bool {
+    std::env::var_os(REQUIRE_PLANAR_ENV).is_some()
+}
+
 /// Bytes a frame covers, in whichever storage it is.
 ///
 /// # Safety
@@ -290,12 +323,24 @@ unsafe fn frame_bytes_of(frame: &Frame) -> Option<usize> {
         }
         #[cfg(target_os = "macos")]
         FRAME_IOSURFACE => {
-            let ptr = std::ptr::NonNull::new(frame.surfaces[0])?;
-            // SAFETY: the ABI says this is a live IOSurfaceRef borrowed
-            // for the call; `from_raw` retains and the handle releases
-            // when it drops at the end of this block.
-            let surface = unsafe { lunalux_surface::Surface::from_raw(ptr) };
-            surface.len()
+            // **Every** surface, not just the first. Ruling 5 made
+            // platform surfaces per-plane, and since ruling 8 the coded
+            // path actually hands over three: reading `surfaces[0]` alone
+            // would size a frame from its Y plane and silently drop
+            // chroma. That is what this fixture exists to catch in a
+            // plugin, so it had better not do it itself.
+            let mut total = 0usize;
+            for handle in frame.surfaces {
+                let Some(ptr) = std::ptr::NonNull::new(handle) else {
+                    continue;
+                };
+                // SAFETY: the ABI says this is a live IOSurfaceRef
+                // borrowed for the call; `from_raw` retains and the
+                // handle releases when it drops.
+                let surface = unsafe { lunalux_surface::Surface::from_raw(ptr) };
+                total = total.saturating_add(surface.len());
+            }
+            total
         }
         _ => return None,
     };
@@ -330,21 +375,28 @@ unsafe fn read_frame(frame: &Frame, out: &mut [u8]) -> bool {
         }
         #[cfg(target_os = "macos")]
         FRAME_IOSURFACE => {
-            let Some(ptr) = std::ptr::NonNull::new(frame.surfaces[0]) else {
-                return false;
-            };
-            // SAFETY: the ABI says this is a live IOSurfaceRef borrowed
-            // for the call; `from_raw` retains, and the `Surface` releases
-            // when it drops at the end of this block.
-            let surface = unsafe { lunalux_surface::Surface::from_raw(ptr) };
-            let Ok(map) = surface.map() else {
-                return false;
-            };
-            if map.len() < out.len() {
-                return false;
+            // Plane after plane, in order, exactly as the host-planes arm
+            // above concatenates them — so a frame that arrives as three
+            // surfaces and leaves as three host planes is the same bytes.
+            let mut written = 0usize;
+            for handle in frame.surfaces {
+                let Some(ptr) = std::ptr::NonNull::new(handle) else {
+                    continue;
+                };
+                // SAFETY: the ABI says this is a live IOSurfaceRef
+                // borrowed for the call; `from_raw` retains, and the
+                // `Surface` releases when it drops.
+                let surface = unsafe { lunalux_surface::Surface::from_raw(ptr) };
+                let Ok(map) = surface.map() else {
+                    return false;
+                };
+                if written + map.len() > out.len() {
+                    return false;
+                }
+                out[written..written + map.len()].copy_from_slice(&map);
+                written += map.len();
             }
-            out.copy_from_slice(&map[..out.len()]);
-            true
+            written == out.len()
         }
         _ => false,
     }
@@ -377,19 +429,25 @@ unsafe fn write_frame(frame: &mut Frame, src: &[u8]) -> bool {
         }
         #[cfg(target_os = "macos")]
         FRAME_IOSURFACE => {
-            let Some(ptr) = std::ptr::NonNull::new(frame.surfaces[0]) else {
-                return false;
-            };
-            // SAFETY: as in `read_frame`.
-            let mut surface = unsafe { lunalux_surface::Surface::from_raw(ptr) };
-            let Ok(mut map) = surface.map_mut() else {
-                return false;
-            };
-            if map.len() < src.len() {
-                return false;
+            // The inverse of `read_frame`'s arm, plane for plane.
+            let mut read = 0usize;
+            for handle in frame.surfaces {
+                let Some(ptr) = std::ptr::NonNull::new(handle) else {
+                    continue;
+                };
+                // SAFETY: as in `read_frame`.
+                let mut surface = unsafe { lunalux_surface::Surface::from_raw(ptr) };
+                let Ok(mut map) = surface.map_mut() else {
+                    return false;
+                };
+                if read + map.len() > src.len() {
+                    return false;
+                }
+                let len = map.len();
+                map.copy_from_slice(&src[read..read + len]);
+                read += len;
             }
-            map[..src.len()].copy_from_slice(src);
-            true
+            read == src.len()
         }
         _ => false,
     }
@@ -439,6 +497,14 @@ unsafe extern "C" fn encode_begin(instance: *mut c_void, frame: *const Frame) ->
     let Some(frame) = (unsafe { frame.as_ref() }) else {
         return state.fail("null frame", ERR_NULL_ARG);
     };
+    if planar_required() && !is_planar(frame) {
+        let text = format!(
+            "frame is not planar: kind {} with {} host planes. Ruling 8 says pgroups never \
+             cross this boundary",
+            frame.kind, frame.plane_count
+        );
+        return state.fail(&text, ERR_NULL_ARG);
+    }
     // SAFETY: a valid frame per the caller's contract.
     let bytes = match unsafe { frame_bytes_of(frame) } {
         Some(bytes) => bytes,
@@ -564,6 +630,14 @@ unsafe extern "C" fn decode_finish(instance: *mut c_void, frame_out: *mut Frame)
     let Some(frame) = (unsafe { frame_out.as_mut() }) else {
         return state.fail("null output frame", ERR_NULL_ARG);
     };
+    if planar_required() && !is_planar(frame) {
+        let text = format!(
+            "output frame is not planar: kind {} with {} host planes. Ruling 8 says pgroups \
+             never cross this boundary",
+            frame.kind, frame.plane_count
+        );
+        return state.fail(&text, ERR_NULL_ARG);
+    }
     if state.needs_clear {
         // Not one packet arrived. The contract still holds: a whole frame
         // of the deterministic fill, not a stall and not the last frame

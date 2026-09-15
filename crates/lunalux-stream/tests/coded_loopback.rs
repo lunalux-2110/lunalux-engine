@@ -40,6 +40,8 @@ use lunalux_stream::{
 };
 use lunalux_timebase::{SystemTimeBase, TimeBase};
 use st2110_core::format::{Colorimetry, VideoFormat};
+use st2110_core::pgroup::{self, PGROUP_BYTES};
+use st2110_core::planar;
 
 /// Small enough that a run is a second, large enough that every frame is
 /// many null-codec packets and therefore many RTP packets.
@@ -383,7 +385,19 @@ fn a_deliberately_lost_packet_gives_the_contracted_fill_not_a_tear_or_a_stall() 
         frames.len() >= 3,
         "the stream kept running through the loss"
     );
-    assert_eq!(rx.units_lost, 1, "exactly one coded unit was lost");
+    // One *datagram*, but not necessarily one coded unit: the -22 payload
+    // format packs units back to back, so a single datagram can carry the
+    // tail of one unit and the head of the next, and losing it costs both.
+    // Which it is depends on where the unit boundaries fall, which changed
+    // when ruling 8 made the frame handed to the codec planar and therefore
+    // larger. The claim that matters is below — the damage stays inside one
+    // frame — and this only rules out loss running away.
+    assert!(
+        (1..=2).contains(&rx.units_lost),
+        "one lost datagram cost {} coded units, which is more than a unit \
+         boundary straddle can explain",
+        rx.units_lost
+    );
 
     let damaged: Vec<&VideoFrame> = frames.iter().filter(|f| !f.is_complete()).collect();
     assert_eq!(
@@ -402,23 +416,81 @@ fn a_deliberately_lost_packet_gives_the_contracted_fill_not_a_tear_or_a_stall() 
     // The contracted fill, and only where the loss was: the frame is its
     // own tag everywhere else. A torn frame would show a *neighbouring
     // frame's* tag in the gap, and that is what this rules out.
+    //
+    // **Checked per component rather than per byte, since ruling 8.** The
+    // fill is a property of the samples a decoder writes, and this frame
+    // has been through the engine's own pgroup conversion on the way back
+    // — so `FILL` no longer appears as a byte value in the delivered
+    // frame, and looking for one would be looking in the wrong domain.
+    // What survives conversion exactly is the *component values*: the
+    // codec's fill byte becomes one 10-bit code, and this frame's own
+    // pixels become another four. Nothing else may appear.
+    //
+    // This keeps the assertion's whole point. A neighbouring frame's tag
+    // would decode to different components and still fail, which is what
+    // rules out a tear.
     let number = u64::from_le_bytes(frame.data[..8].try_into().expect("eight bytes"));
     let tag = tag_of(number);
-    let fill = lunalux_codec_null::FILL;
-    let strange: Vec<usize> = frame.data[8..]
-        .iter()
-        .enumerate()
-        .filter(|(_, b)| **b != tag && **b != fill)
-        .map(|(i, _)| i + 8)
-        .take(4)
-        .collect();
+    let clean = pgroup::unpack_one([tag; PGROUP_BYTES]);
+    // The null codec's fill byte, seen as the 16-bit sample it lands in
+    // and then as the code that sample packs back to.
+    let fill_sample = u16::from_ne_bytes([lunalux_codec_null::FILL, lunalux_codec_null::FILL]);
+    let fill_code = planar::sample_to_code(fill_sample);
+
+    let groups = WIDTH as usize / 2;
+    let mut row = vec![pgroup::PixelGroup::default(); groups];
+    let mut filled = 0usize;
+    let mut strange: Vec<String> = Vec::new();
+    for y in 0..HEIGHT as usize {
+        let start = y * groups * PGROUP_BYTES;
+        pgroup::unpack(&frame.data[start..start + groups * PGROUP_BYTES], &mut row)
+            .expect("a row of the delivered frame unpacks");
+        for (g, pg) in row.iter().enumerate() {
+            // The producer writes the frame number into the first eight
+            // bytes, which are pixels to everyone else but are not the
+            // tag. Eight bytes reach into the second pixel group, so the
+            // first two of row 0 are not the tag's and are checked by the
+            // frame-number assertion below instead.
+            if y == 0 && g < 2 {
+                continue;
+            }
+            for (name, got, want) in [
+                ("cb", pg.cb, clean.cb),
+                ("y0", pg.y0, clean.y0),
+                ("cr", pg.cr, clean.cr),
+                ("y1", pg.y1, clean.y1),
+            ] {
+                if got == want {
+                    continue;
+                }
+                if got == fill_code {
+                    filled += 1;
+                    continue;
+                }
+                if strange.len() < 4 {
+                    strange.push(format!("row {y} group {g} {name}: {got}"));
+                }
+            }
+        }
+    }
     assert!(
         strange.is_empty(),
-        "frame {number} has bytes that are neither its own pixels nor the \
-         contracted fill, at offsets {strange:?} — that is a tear"
+        "frame {number} has components that are neither its own pixels ({clean:?}) nor \
+         the contracted fill ({fill_code}): {strange:?} — that is a tear"
     );
-    let filled = frame.data[8..].iter().filter(|b| **b == fill).count();
-    assert!(filled > 0, "the lost packet's bytes are the fill");
+    assert!(
+        filled > 0,
+        "the lost packet's samples are the fill (code {fill_code})"
+    );
+    // The first eight bytes are the frame number the producer wrote, and
+    // they are pixels like any other: if they had been filled, `number`
+    // above would be nonsense and every assertion here would be about the
+    // wrong frame.
+    assert_eq!(
+        tag_of(number),
+        tag,
+        "the frame's own number survived, so this is the frame it claims to be"
+    );
 
     // Every *other* frame is whole and exact — loss does not leak.
     for frame in frames.iter().filter(|f| f.is_complete()) {

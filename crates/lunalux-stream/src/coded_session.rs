@@ -49,7 +49,9 @@ use std::sync::{mpsc, Arc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use lunalux_codec_host::{Chroma, CodecFrameMut, CodecPlugin, Decoder, Depth, PlaneMut};
+use lunalux_codec_host::{CodecFrameMut, CodecPlugin, Decoder};
+
+use crate::planar_stage::PlanarStage;
 use lunalux_net::{reserve_realtime, FlowId, RxPacket, ThreadReservation};
 use lunalux_timebase::{MediaTime, TimeBase};
 use st2110_core::coded::{self, UnitAssembler};
@@ -125,6 +127,17 @@ impl CodedReceiverSession {
             payload_type: config.payload_type,
             timebase,
             decoder,
+            // Allocated here, where a failure is a session that does not
+            // start rather than a stream that stops.
+            stage: PlanarStage::new(
+                config.width,
+                config.height,
+                // Surfaces only when the codec is configured for the chroma
+                // these frames are in; otherwise it would have to convert one,
+                // which on a surface costs the staging copy the surface path
+                // exists to avoid. See `planar_stage`'s module docs.
+                config.frame_chroma() == config.chroma,
+            )?,
             assembler: FrameAssembler::new(),
             units: UnitAssembler::new(config.max_coded_unit_bytes),
             pool,
@@ -227,6 +240,12 @@ struct Core<S: PacketSource> {
     payload_type: Option<u8>,
     timebase: Arc<dyn TimeBase>,
     decoder: Decoder,
+    /// The planar frame the decoder writes into, allocated once.
+    ///
+    /// **Ruling 8**: pgroups never cross the codec boundary, so a decoder
+    /// produces planar samples and this session packs them into the -20
+    /// wire bytes every consumer downstream expects.
+    stage: PlanarStage,
     assembler: FrameAssembler,
     units: UnitAssembler,
     pool: FramePool,
@@ -417,18 +436,52 @@ impl<S: PacketSource> Core<S> {
         let _ = self.timebase.now();
     }
 
-    /// Ask the decoder for the frame, into `buf`.
+    /// Ask the decoder for the frame, then hand back -20 wire bytes.
+    ///
+    /// **Ruling 8 in the receive direction.** The decoder fills the planar
+    /// stage — pgroups never cross the codec boundary in either direction
+    /// — and this session packs those samples into `buf`, because
+    /// everything downstream of it speaks the engine's wire format. The
+    /// session is that edge, and converting here rather than pushing
+    /// planar frames outward keeps `VideoFrame` meaning exactly what it
+    /// means on the -20 path.
     fn decode_into(&mut self, buf: &mut FrameBuf) -> bool {
         // The frame's own structure, not the decoder's configuration
-        // (ruling 1): this buffer is wire-native, and that is what the
-        // plugin is being asked to write into it.
+        // (ruling 1). Still 4:2:2 — ruling 8 changed the layout the codec
+        // sees, not the chroma.
         let (width, height, chroma, depth) = (
             self.config.width,
             self.config.height,
             self.config.frame_chroma(),
             self.config.frame_depth(),
         );
-        decode_frame(&mut self.decoder, buf, width, height, chroma, depth)
+
+        let began = Instant::now();
+        let decoded = {
+            let Self { decoder, stage, .. } = self;
+            let mut view = stage.write_view();
+            let mut out = CodecFrameMut {
+                width,
+                height,
+                chroma,
+                depth,
+                storage: view.storage(),
+            };
+            decoder.finish(&mut out).is_ok()
+        };
+        self.stats.decoded(began.elapsed().as_nanos() as u64);
+        if !decoded {
+            return false;
+        }
+
+        // The mirror of the sender's unpack, timed on its own for the same
+        // reason: it is the engine's pixel format being paid for, not the
+        // codec's work, and it is what disappears for a consumer that can
+        // take planar frames.
+        let began_pack = Instant::now();
+        let packed = self.stage.pack_into(&mut buf[..]);
+        self.stats.packed(began_pack.elapsed().as_nanos() as u64);
+        packed
     }
 
     /// Close the decoder's frame and throw the picture away, for the path
@@ -436,67 +489,25 @@ impl<S: PacketSource> Core<S> {
     ///
     /// The `finish` still has to happen: the ABI's decode is per frame,
     /// and skipping it would carry this frame's packets into the next
-    /// one's picture.
+    /// one's picture. The stage is this session's own, so the throwaway
+    /// needs no buffer from the pool at all — it decodes into the stage
+    /// and simply does not pack it out.
     fn discard_decoder_frame(&mut self) {
-        let Some(mut scratch) = self.pool.acquire() else {
-            // No buffer anywhere — including for the throwaway. The
-            // decoder keeps this frame's state, which the next
-            // `decode_finish` resolves; nothing is corrupted, one more
-            // frame is lost, and it is already counted.
-            return;
+        let (width, height, chroma, depth) = (
+            self.config.width,
+            self.config.height,
+            self.config.frame_chroma(),
+            self.config.frame_depth(),
+        );
+        let Self { decoder, stage, .. } = self;
+        let mut view = stage.write_view();
+        let mut out = CodecFrameMut {
+            width,
+            height,
+            chroma,
+            depth,
+            storage: view.storage(),
         };
-        self.decode_into(&mut scratch);
+        let _ = decoder.finish(&mut out);
     }
-}
-
-/// Run one `decode_finish` into a frame buffer.
-///
-/// ADR 0025 again: a surface-backed frame is handed to the plugin as the
-/// surface, and a host-bytes frame as one packed plane. Nothing about the
-/// decode path cares which, which is the claim the storage change makes.
-fn decode_frame(
-    decoder: &mut Decoder,
-    buf: &mut FrameBuf,
-    width: u32,
-    height: u32,
-    chroma: Chroma,
-    depth: Depth,
-) -> bool {
-    #[cfg(target_os = "macos")]
-    {
-        // Checked before the buffer is borrowed mutably as bytes.
-        let is_surface = buf.storage_kind() == crate::frame::FrameStorageKind::Surface;
-        if is_surface {
-            use lunalux_codec_host::FrameStorageMut;
-            // A surface-backed frame: the decoder writes into the surface
-            // itself. The `Surface` handle is cloned — a retain, not a
-            // copy of a single pixel — because `FrameStorageMut` wants an
-            // exclusive borrow and the frame buffer owns the original.
-            let Some(surface) = buf.surface().cloned() else {
-                return false;
-            };
-            let mut surface = surface;
-            // One surface, because a wire-native frame is one linear run
-            // of packed bytes — `lunalux_surface::SurfaceDesc::linear`.
-            // Ruling 5's `surfaces[3]` is per *plane*, so a one-plane
-            // frame offers one entry and a planar codec will say by name
-            // that it needs three.
-            let mut surfaces = [&mut surface];
-            let mut out = CodecFrameMut {
-                width,
-                height,
-                chroma,
-                depth,
-                storage: FrameStorageMut::Surfaces(&mut surfaces),
-            };
-            return decoder.finish(&mut out).is_ok();
-        }
-    }
-    let stride = buf.len() / height.max(1) as usize;
-    let mut planes = [PlaneMut {
-        data: &mut buf[..],
-        stride,
-    }];
-    let mut out = CodecFrameMut::packed(width, height, chroma, depth, &mut planes);
-    decoder.finish(&mut out).is_ok()
 }

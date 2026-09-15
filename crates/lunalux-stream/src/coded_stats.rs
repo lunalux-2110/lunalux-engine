@@ -12,7 +12,7 @@
 //! session that could not report both halves of it would be asking to be
 //! believed instead of measured.
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 /// Take a counter's value.
 fn get(counter: &AtomicU64) -> u64 {
@@ -107,6 +107,10 @@ pub struct CodedSenderStats {
     units_split: AtomicU64,
     worst_unit_bytes: AtomicU64,
     packetize_errors: AtomicU64,
+    /// Whether the planar stage handed to the codec is platform surfaces.
+    /// Set once when the session starts; see the snapshot field.
+    stage_is_surface: AtomicBool,
+    unpack: Durations,
     encode: Durations,
 }
 
@@ -149,6 +153,12 @@ impl CodedSenderStats {
     pub(crate) fn packetize_error(&self) {
         add(&self.packetize_errors, 1);
     }
+    pub(crate) fn stage_is_surface(&self, yes: bool) {
+        self.stage_is_surface.store(yes, Ordering::Relaxed);
+    }
+    pub(crate) fn unpacked(&self, ns: u64) {
+        self.unpack.record(ns);
+    }
     pub(crate) fn encoded(&self, ns: u64) {
         self.encode.record(ns);
     }
@@ -170,6 +180,8 @@ impl CodedSenderStats {
             units_split: get(&self.units_split),
             worst_unit_bytes: get(&self.worst_unit_bytes),
             packetize_errors: get(&self.packetize_errors),
+            stage_is_surface: self.stage_is_surface.load(Ordering::Relaxed),
+            unpack: self.unpack.snapshot(),
             encode: self.encode.snapshot(),
         }
     }
@@ -214,6 +226,27 @@ pub struct CodedSenderStatsSnapshot {
     pub worst_unit_bytes: u64,
     /// Payloads that could not be built. A bug, not an input problem.
     pub packetize_errors: u64,
+    /// Whether the planar frame handed to the codec is platform surfaces
+    /// rather than host planes.
+    ///
+    /// ADR 0025's addendum made the coded path allocate per-plane
+    /// surfaces so a plugin takes the frame with no upload of its own —
+    /// C-04 measured 1.77 ms against 3.25 for that difference. Whether it
+    /// actually engaged is a property of the machine (the system can
+    /// refuse a surface allocation), so it is reported rather than
+    /// assumed: "no staging copy" is a claim worth being able to check.
+    pub stage_is_surface: bool,
+    /// **Unpack milliseconds**: mean and worst, for the ruling-8 pass that
+    /// turns a packed pgroup frame into planar samples.
+    ///
+    /// Reported **beside** [`encode`](Self::encode) and never folded into
+    /// it, which is a deliberate accounting choice: this is the engine's
+    /// own pixel format being paid for, not the codec's work, and an
+    /// operator comparing two codecs on the same path must be able to see
+    /// which number is whose. It is also the number that goes to zero
+    /// when a producer hands over planar pixels already (MV-02), so
+    /// keeping it separate is what will make that improvement visible.
+    pub unpack: DurationSnapshot,
     /// **Encode milliseconds**: mean and worst.
     pub encode: DurationSnapshot,
 }
@@ -265,6 +298,7 @@ pub struct CodedSessionStats {
     units_refused: AtomicU64,
     coded_bytes: AtomicU64,
     decode: Durations,
+    pack: Durations,
 }
 
 impl CodedSessionStats {
@@ -311,6 +345,9 @@ impl CodedSessionStats {
     pub(crate) fn unit_refused(&self) {
         add(&self.units_refused, 1);
     }
+    pub(crate) fn packed(&self, ns: u64) {
+        self.pack.record(ns);
+    }
     pub(crate) fn decoded(&self, ns: u64) {
         self.decode.record(ns);
     }
@@ -334,6 +371,7 @@ impl CodedSessionStats {
             units_refused: get(&self.units_refused),
             coded_bytes: get(&self.coded_bytes),
             decode: self.decode.snapshot(),
+            pack: self.pack.snapshot(),
         }
     }
 }
@@ -373,6 +411,11 @@ pub struct CodedSessionStatsSnapshot {
     pub coded_bytes: u64,
     /// **Decode milliseconds**: mean and worst.
     pub decode: DurationSnapshot,
+    /// **Pack milliseconds**: the mirror of the sender's unpack — turning
+    /// the planar samples a decoder produced back into the -20 wire bytes
+    /// every consumer of this engine speaks. Separate from `decode` for
+    /// the same reason, and it disappears for the same consumers.
+    pub pack: DurationSnapshot,
 }
 
 impl CodedSessionStatsSnapshot {
