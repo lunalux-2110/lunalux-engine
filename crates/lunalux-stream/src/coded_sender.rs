@@ -42,7 +42,9 @@ use std::sync::{mpsc, Arc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use lunalux_codec_host::{CodecFrame, CodecPlugin, Encoder, FrameStorage, Plane};
+use lunalux_codec_host::{CodecFrame, CodecPlugin, Encoder};
+
+use crate::planar_stage::PlanarStage;
 use lunalux_net::{
     reserve_realtime, spawn_tx, BufferPool, FlowId, PoolBuf, ThreadReservation, TxConfig, TxPacket,
     TxSender, TxSocket, TxSocketConfig,
@@ -148,13 +150,34 @@ impl CodedSenderSession {
         let stop = Arc::new(AtomicBool::new(false));
         let name = config.name.clone();
 
+        // Allocated here, where a failure is a session that does not start,
+        // rather than on the frame path where it would be a stream that
+        // stops. Whether it got surfaces is recorded rather than assumed —
+        // the system can refuse the allocation.
+        let stage = PlanarStage::new(
+            config.width,
+            config.height,
+            // Surfaces only when the codec is configured for the chroma
+            // these frames are in; otherwise it would have to convert one,
+            // which on a surface costs the staging copy the surface path
+            // exists to avoid. See `planar_stage`'s module docs.
+            config.frame_chroma() == config.chroma,
+        )?;
+        let planar_bytes = stage.total_bytes();
+
+        stats.stage_is_surface(stage.is_surface());
+
         let core = Core {
             frames: frames_rx,
             tx,
             timebase,
             stats: Arc::clone(&stats),
             encoder,
-            coded: vec![0u8; coded_scratch_bytes(config.frame_bytes())],
+            // Allocated here, where a failure is a session that does not
+            // start, rather than on the frame path where it would be a
+            // stream that stops.
+            stage,
+            coded: vec![0u8; coded_scratch_bytes(planar_bytes)],
             units: Vec::with_capacity(4096),
             schedule: Schedule::new(&config),
             config,
@@ -251,10 +274,19 @@ impl Drop for CodedSenderSession {
 /// the **null codec** — an identity codec whose "compressed" frame is the
 /// frame plus a header per packet. So the ceiling is the uncompressed
 /// frame with room to spare rather than anything a real codec would use;
-/// a 1080p PyroWave frame at 4 bpp is about a twentieth of it. One
+/// a 1080p PyroWave frame at 4 bpp is about a fortieth of it. One
 /// allocation per session, never grown (packet-model.md rule 1).
-fn coded_scratch_bytes(frame_bytes: usize) -> usize {
-    frame_bytes + frame_bytes / 4 + 64 * 1024
+///
+/// **The frame in question is the PLANAR one** (ruling 8), not the packed
+/// one a producer submits. Those are different sizes — 1080p 4:2:2 is
+/// 5,184,000 bytes packed and 8,294,400 planar, because 10-bit samples
+/// cross the codec boundary in 16 bits (ruling 3) — and an identity codec
+/// handed the planar frame emits the planar size. Sizing this from the
+/// packed frame left the scratch a third short, which showed up as every
+/// frame being refused with the counters reading zero rather than as
+/// anything naming a buffer.
+fn coded_scratch_bytes(planar_bytes: usize) -> usize {
+    planar_bytes + planar_bytes / 4 + 64 * 1024
 }
 
 /// The exact rational arithmetic behind frame instants, RTP timestamps and
@@ -313,6 +345,13 @@ struct Core {
     config: CodedSenderConfig,
     schedule: Schedule,
     encoder: Encoder,
+    /// The planar frame handed to the codec, allocated once.
+    ///
+    /// **Ruling 8**: pgroups never cross the codec boundary, so every
+    /// packed frame a producer submits is unpacked into this before
+    /// `encode_begin` and the codec is handed planar samples. See
+    /// [`crate::planar_stage`].
+    stage: PlanarStage,
     /// One frame's whole coded output, allocated once.
     coded: Vec<u8>,
     /// `(offset, len)` of each coded unit within `coded`, allocated once.
@@ -522,45 +561,59 @@ impl Core {
     /// ceiling this engine chose and a codec exceeding it is something an
     /// operator has to hear about rather than something to grow into.
     fn encode(&mut self, data: &FrameBuf) -> bool {
-        // Read out of `self.config` before the encoder is borrowed
-        // mutably; all four are `Copy`.
+        // Read out of `self.config` before anything is borrowed mutably;
+        // all four are `Copy`.
         //
         // **`chroma` and `depth` here are the FRAME's, not the codec's**
         // (ruling 1): what a codec was configured to produce says nothing
-        // about what the bytes in this buffer are, and the buffer is
-        // wire-native. Handing over `config.chroma` was the reading that
-        // produced wrong pixels with no error, which is why the ruling
-        // exists and why these come from the format.
+        // about what the samples handed over are. Since ruling 8 those
+        // samples are planar, and this is still 4:2:2 — the chroma
+        // structure did not change, only the layout.
         let (width, height, chroma, depth) = (
             self.config.width,
             self.config.height,
             self.config.frame_chroma(),
             self.config.frame_depth(),
         );
+
+        // **Ruling 8's pass.** A producer submits packed pgroups, because
+        // that is `FrameBuf`'s internal currency on the -20 path this
+        // engine grew from; a codec is handed planar samples, because
+        // pixel packing is -20 wire framing and never the codec's problem.
+        // The conversion happens here, once, and is timed on its own — an
+        // operator comparing codecs must not be charged the engine's pixel
+        // format against the codec's work.
+        //
+        // The frame's own bytes are read exactly once, sequentially. A
+        // producer that already had planar pixels would skip this entirely;
+        // that is MV-02's path and the reason this number is reported
+        // rather than hidden.
+        let began_unpack = Instant::now();
+        if !self.stage.unpack_from(data) {
+            return false;
+        }
+        self.stats
+            .unpacked(began_unpack.elapsed().as_nanos() as u64);
+
         let began = Instant::now();
         let count = {
-            // ADR 0025, at the plugin boundary: a frame that lives on the
-            // GPU is handed over *as a surface*, and nothing copies its
-            // 12.4 MB through host memory to get it there. A frame in host
-            // bytes goes as one packed plane, which is what this engine's
-            // wire-native buffers are.
-            let planes = [Plane {
-                data,
-                stride: data.len() / height.max(1) as usize,
-            }];
-            // A wire-native frame is one linear run of packed bytes, so
-            // it offers one surface. Ruling 5's `surfaces[3]` is per
-            // plane; a planar codec handed one entry refuses by name
-            // rather than reading two null handles.
-            let surfaces = surfaces_of(data);
+            // Split borrows: the view borrows the stage, `begin` borrows
+            // the encoder, and they are different fields.
+            let Self { stage, encoder, .. } = self;
+            // ADR 0025 at the plugin boundary, in its addendum's shape: on
+            // Darwin the stage is three IOSurfaces, so the codec takes the
+            // frame with no upload of its own — C-04 measured 1.77 ms
+            // against 3.25 for exactly that difference. Elsewhere it is
+            // three host planes and the same samples.
+            let view = stage.read_view();
             let frame = CodecFrame {
                 width,
                 height,
                 chroma,
                 depth,
-                storage: host_or_surface(&surfaces, &planes),
+                storage: view.storage(),
             };
-            match self.encoder.begin(&frame) {
+            match encoder.begin(&frame) {
                 Ok(count) => count,
                 Err(_) => return false,
             }
@@ -627,41 +680,4 @@ fn queue(tx: &mut TxSender, packet: TxPacket) -> bool {
         }
     }
     false
-}
-
-/// A frame's storage as the plugin sees it: the surface itself when there
-/// is one, the packed plane otherwise.
-///
-/// This is the whole of ADR 0025 at the codec boundary, and it is three
-/// lines because the surface is handed over rather than read. A GPU
-/// producer pays nothing; a CPU producer is exactly where it was.
-#[cfg(target_os = "macos")]
-fn surfaces_of(data: &FrameBuf) -> Option<[&lunalux_surface::Surface; 1]> {
-    data.surface().map(|surface| [surface])
-}
-
-#[cfg(target_os = "macos")]
-fn host_or_surface<'a>(
-    surfaces: &'a Option<[&'a lunalux_surface::Surface; 1]>,
-    planes: &'a [Plane<'a>],
-) -> FrameStorage<'a> {
-    match surfaces {
-        Some(surfaces) => FrameStorage::Surfaces(surfaces),
-        None => FrameStorage::HostPlanes(planes),
-    }
-}
-
-/// The same, on a platform with no surface kind.
-#[cfg(not(target_os = "macos"))]
-fn surfaces_of(_data: &FrameBuf) -> Option<[&(); 1]> {
-    None
-}
-
-/// The same, on a platform with no surface kind.
-#[cfg(not(target_os = "macos"))]
-fn host_or_surface<'a>(
-    _surfaces: &'a Option<[&'a (); 1]>,
-    planes: &'a [Plane<'a>],
-) -> FrameStorage<'a> {
-    FrameStorage::HostPlanes(planes)
 }

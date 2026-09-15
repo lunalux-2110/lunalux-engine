@@ -83,10 +83,22 @@ export LUNALUX_CONFIG=/tmp/lunalux-tests-deliberately-absent-settings.toml
 echo
 echo "=== the compressed path, through ${CODEC:-the null codec} ==="
 
+# `--release`, because the panel is the point and a debug panel is not
+# comparable to anything. C-01's numbers are release-build numbers, and the
+# gap is not a detail: the ruling-8 unpack pass measures **0.95 ms** at 720p
+# in release and **86 ms** in debug, a ~90x difference on a per-sample loop
+# whose bounds checks dominate when they are not elided. Reporting the debug
+# figure beside C-01's would not be a slower number, it would be a
+# meaningless one.
+#
+# The correctness assertions hold either way; it is only the timings that
+# need this. The gate still runs the same test in debug, where it proves the
+# path works and says nothing about speed.
+#
 # `--test-threads 1` because the run binds a loopback port and paces to a
 # media clock: a second test sharing the machine would be measuring
 # contention. `--nocapture` because the panel is the point.
-cargo test -p lunalux-stream --test codec_acceptance -- \
+cargo test --release -p lunalux-stream --test codec_acceptance -- \
     --nocapture --test-threads 1
 
 echo

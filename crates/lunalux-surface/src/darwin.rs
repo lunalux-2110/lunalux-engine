@@ -523,6 +523,79 @@ mod owned_mapping_tests {
 }
 
 #[cfg(test)]
+mod planar_tests {
+    use crate::{PlanarSurfaces, SurfaceDesc};
+
+    /// The three descriptions a 1080p 4:2:2 16-bit frame implies. Written
+    /// out rather than computed from `st2110-core`, because this crate is
+    /// below it and must not learn what 4:2:2 means to use it.
+    fn descs_1080p() -> [SurfaceDesc; 3] {
+        [
+            SurfaceDesc::plane(1920, 1080, 2),
+            SurfaceDesc::plane(960, 1080, 2),
+            SurfaceDesc::plane(960, 1080, 2),
+        ]
+    }
+
+    #[test]
+    fn three_planes_allocate_and_hand_back_three_distinct_handles() {
+        let planar = PlanarSurfaces::new(descs_1080p()).expect("three planes allocate");
+        let handles = planar.handles();
+
+        // Three handles, and three *different* ones: `surfaces[3]` with the
+        // same pointer repeated would decode all three components into one
+        // plane and look like a colour bug rather than an allocation bug.
+        assert!(handles.iter().all(|h| !h.is_null()));
+        assert_ne!(handles[0], handles[1]);
+        assert_ne!(handles[1], handles[2]);
+        assert_ne!(handles[0], handles[2]);
+    }
+
+    #[test]
+    fn each_plane_reports_the_stride_the_system_chose() {
+        let planar = PlanarSurfaces::new(descs_1080p()).expect("three planes allocate");
+        let strides = planar.strides();
+
+        // At least the unpadded row, and the system is free to give more.
+        // A converter must write at *these* numbers, not at the ideal ones.
+        assert!(strides[0] >= 1920 * 2, "Y stride {}", strides[0]);
+        assert!(strides[1] >= 960 * 2, "Cb stride {}", strides[1]);
+        assert!(strides[2] >= 960 * 2, "Cr stride {}", strides[2]);
+        for (i, stride) in strides.iter().enumerate() {
+            assert!(
+                planar.plane(i).len() >= stride * 1080,
+                "plane {i} holds its rows"
+            );
+        }
+    }
+
+    #[test]
+    fn a_plane_is_writable_and_reads_back_what_was_written() {
+        let mut planar = PlanarSurfaces::new([
+            SurfaceDesc::plane(8, 4, 2),
+            SurfaceDesc::plane(4, 4, 2),
+            SurfaceDesc::plane(4, 4, 2),
+        ])
+        .expect("three small planes allocate");
+
+        let stride = planar.strides()[1];
+        {
+            let plane = &mut planar.planes_mut()[1];
+            let mut map = plane.map_mut().expect("mappable");
+            // Row 2, sample 1 — through the stride, so a mistake there
+            // shows up as reading the wrong row rather than as a shift.
+            map[stride * 2 + 2..stride * 2 + 4].copy_from_slice(&0xBEEFu16.to_ne_bytes());
+        }
+
+        let map = planar.plane(1).map().expect("mappable");
+        assert_eq!(
+            u16::from_ne_bytes([map[stride * 2 + 2], map[stride * 2 + 3]]),
+            0xBEEF
+        );
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 

@@ -1,0 +1,656 @@
+//! Packed ST 2110-20 pgroups ↔ planar full-range 16-bit samples.
+//!
+//! **Ruling 8 (`codec-plugin.md`): RFC 4175 pgroups never cross the codec
+//! boundary.** Pixel packing is ST 2110-20's wire framing and therefore
+//! this engine's domain (ADR 0015 §1, ADR 0026 §1) — no codec author
+//! implements RFC 4175, and a codec that was handed packed bytes would
+//! either refuse them or, worse, read them as samples. This module is
+//! where the engine holds up its end of that.
+//!
+//! It lives beside [`crate::pgroup`] because that is what its callers
+//! force: `lunalux-stream`'s coded sender unpacks on the way in and its
+//! coded receiver packs on the way out, and both already depend on this
+//! crate for the pgroup code itself. Nothing above `st2110-core` should
+//! have to know how a pixel group is laid out.
+//!
+//! # The two formats
+//!
+//! **Packed** is RFC 4175 §4.3, which [`crate::pgroup`] documents: two
+//! horizontally adjacent pixels sharing one chroma pair in five octets,
+//! `cb y0 cr y1` concatenated MSB-first, 10 bits each. Rows are
+//! `width / 2 * 5` bytes. This is what a -20 receiver puts in a frame
+//! buffer and what a -20 sender takes out of one.
+//!
+//! **Planar** is three separate planes of `u16` samples in native byte
+//! order — Y at full width, Cb and Cr at half width, all at full height
+//! (4:2:2 keeps every line). Each plane has its own stride in *bytes*,
+//! because that is what the codec ABI's `strides[]` carries and what a
+//! platform surface reports.
+//!
+//! # Full-range 16 bits, and why the shift is not a scale
+//!
+//! Ruling 3: a 10-bit sample crosses the codec boundary normalized over
+//! the **full** 16-bit range, `c << 6 | c >> 4` out and `>> 6` back. That
+//! is bit replication, and it matters that it is replication rather than
+//! arithmetic: the top 10 bits are the code and the bottom 6 are the
+//! code's own high bits repeated, so `1023` maps to `65535` exactly and
+//! not to `65472`. An `R16Unorm` texture normalizes over the full range,
+//! so this is the layout that costs a GPU codec nothing; a host that sent
+//! right-justified codes instead would produce a picture at 1/64
+//! amplitude, which is loud rather than subtle — that being the point.
+//!
+//! The inverse is exact for every one of the 1024 codes, which
+//! [`tests::the_full_range_round_trip_is_exact_for_every_code`] checks by
+//! enumeration rather than by sampling.
+
+use crate::pgroup::{self, PixelGroup, MAX_COMPONENT, PGROUP_BYTES, PGROUP_PIXELS};
+use thiserror::Error;
+
+/// Bytes in one planar sample. Ruling 3: 10-bit samples cross as 16 bits.
+pub const PLANAR_BYTES_PER_SAMPLE: usize = 2;
+
+/// What can be wrong with a conversion's geometry.
+///
+/// Every variant carries the numbers, because "planar conversion failed"
+/// tells whoever reads the log nothing they can act on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
+pub enum PlanarError {
+    #[error("width {width} must be even and non-zero for 4:2:2")]
+    InvalidWidth { width: u32 },
+    #[error("height {height} must be non-zero")]
+    InvalidHeight { height: u32 },
+    #[error("packed buffer holds {actual} bytes, and {width}x{height} of pgroups is {expected}")]
+    PackedLength {
+        width: u32,
+        height: u32,
+        expected: usize,
+        actual: usize,
+    },
+    #[error(
+        "the {plane} plane's stride is {stride} bytes, and a row of {samples} 16-bit samples \
+         needs at least {needed}"
+    )]
+    PlaneStride {
+        plane: &'static str,
+        stride: usize,
+        samples: usize,
+        needed: usize,
+    },
+    #[error(
+        "the {plane} plane holds {actual} bytes, and {rows} rows of {stride} bytes needs \
+         {needed}"
+    )]
+    PlaneLength {
+        plane: &'static str,
+        rows: u32,
+        stride: usize,
+        needed: usize,
+        actual: usize,
+    },
+}
+
+/// The plane geometry a 4:2:2 planar frame of this raster has.
+///
+/// One place that answers "how big are the three planes", so an allocator,
+/// a converter and the frame handed to a codec cannot disagree — a
+/// disagreement there is read past the end of a plane, which is the worst
+/// failure this conversion can have.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PlanarGeometry {
+    pub width: u32,
+    pub height: u32,
+}
+
+impl PlanarGeometry {
+    /// Validate a raster and describe its planes.
+    pub fn new(width: u32, height: u32) -> Result<Self, PlanarError> {
+        if width == 0 || !width.is_multiple_of(2) {
+            return Err(PlanarError::InvalidWidth { width });
+        }
+        if height == 0 {
+            return Err(PlanarError::InvalidHeight { height });
+        }
+        Ok(Self { width, height })
+    }
+
+    /// Samples per row, per plane: Y at full width, chroma at half.
+    pub fn plane_samples(&self) -> [usize; 3] {
+        let chroma = (self.width / 2) as usize;
+        [self.width as usize, chroma, chroma]
+    }
+
+    /// Bytes in one row of each plane, with no padding.
+    ///
+    /// A caller is free to use a larger stride — a surface may report one —
+    /// and the converters honour whatever stride they are given. This is
+    /// the minimum.
+    pub fn plane_strides(&self) -> [usize; 3] {
+        self.plane_samples()
+            .map(|samples| samples * PLANAR_BYTES_PER_SAMPLE)
+    }
+
+    /// Rows in each plane. 4:2:2 subsamples horizontally only, so all
+    /// three planes are full height — the difference from 4:2:0, and the
+    /// reason the conversion to 4:4:4 is lossless where 4:2:0's is not.
+    pub fn plane_rows(&self) -> [u32; 3] {
+        [self.height; 3]
+    }
+
+    /// Bytes in each plane at the minimum stride.
+    pub fn plane_bytes(&self) -> [usize; 3] {
+        let strides = self.plane_strides();
+        [
+            strides[0] * self.height as usize,
+            strides[1] * self.height as usize,
+            strides[2] * self.height as usize,
+        ]
+    }
+
+    /// Bytes in all three planes together.
+    pub fn total_bytes(&self) -> usize {
+        self.plane_bytes().iter().sum()
+    }
+
+    /// Bytes the packed form of this raster occupies.
+    pub fn packed_bytes(&self) -> usize {
+        (self.width / 2) as usize * PGROUP_BYTES * self.height as usize
+    }
+}
+
+/// One plane being read.
+#[derive(Debug, Clone, Copy)]
+pub struct PlanarPlane<'a> {
+    pub data: &'a [u8],
+    /// Bytes between the starts of consecutive rows.
+    pub stride: usize,
+}
+
+/// One plane being written.
+#[derive(Debug)]
+pub struct PlanarPlaneMut<'a> {
+    pub data: &'a mut [u8],
+    pub stride: usize,
+}
+
+/// Names for error messages, in plane order.
+const PLANE_NAMES: [&str; 3] = ["Y", "Cb", "Cr"];
+
+/// A 10-bit code as the full-range 16-bit sample the codec boundary wants.
+///
+/// Bit replication: the code in the top 10 bits, its own high 6 repeated
+/// underneath, so the mapping reaches both ends of the 16-bit range
+/// exactly. See the module docs.
+#[inline]
+pub fn code_to_sample(code: u16) -> u16 {
+    (code << 6) | (code >> 4)
+}
+
+/// The inverse, exact for every code [`code_to_sample`] can produce.
+#[inline]
+pub fn sample_to_code(sample: u16) -> u16 {
+    sample >> 6
+}
+
+fn check_plane(
+    index: usize,
+    plane_len: usize,
+    stride: usize,
+    geometry: &PlanarGeometry,
+) -> Result<(), PlanarError> {
+    let samples = geometry.plane_samples()[index];
+    let needed_stride = samples * PLANAR_BYTES_PER_SAMPLE;
+    if stride < needed_stride {
+        return Err(PlanarError::PlaneStride {
+            plane: PLANE_NAMES[index],
+            stride,
+            samples,
+            needed: needed_stride,
+        });
+    }
+    let rows = geometry.plane_rows()[index];
+    // The last row needs only its own samples, not a whole stride — a
+    // plane sized exactly `rows * stride` is the common case, but one
+    // sized to end at the last real sample is equally valid and refusing
+    // it would reject a legal tightly-packed allocation.
+    let needed = stride * (rows as usize - 1) + needed_stride;
+    if plane_len < needed {
+        return Err(PlanarError::PlaneLength {
+            plane: PLANE_NAMES[index],
+            rows,
+            stride,
+            needed,
+            actual: plane_len,
+        });
+    }
+    Ok(())
+}
+
+fn check_packed(packed_len: usize, geometry: &PlanarGeometry) -> Result<(), PlanarError> {
+    let expected = geometry.packed_bytes();
+    if packed_len != expected {
+        return Err(PlanarError::PackedLength {
+            width: geometry.width,
+            height: geometry.height,
+            expected,
+            actual: packed_len,
+        });
+    }
+    Ok(())
+}
+
+/// Unpack a packed 4:2:2 10-bit frame into three planes of full-range
+/// 16-bit samples.
+///
+/// This is the pass ruling 8 puts on the host. It is one sequential read
+/// of the packed frame and three sequential writes, no allocation, and no
+/// per-pixel branch — the cost is honest and it is reported separately in
+/// the coded sender's stats rather than folded into encode time, because
+/// an operator comparing codecs should not be charged this against the
+/// codec.
+pub fn unpack_to_planar(
+    packed: &[u8],
+    width: u32,
+    height: u32,
+    planes: &mut [PlanarPlaneMut<'_>; 3],
+) -> Result<(), PlanarError> {
+    let geometry = PlanarGeometry::new(width, height)?;
+    check_packed(packed.len(), &geometry)?;
+    for (i, plane) in planes.iter().enumerate() {
+        check_plane(i, plane.data.len(), plane.stride, &geometry)?;
+    }
+
+    let groups_per_row = (width / 2) as usize;
+    let packed_row_bytes = groups_per_row * PGROUP_BYTES;
+    let (y_stride, cb_stride, cr_stride) = (planes[0].stride, planes[1].stride, planes[2].stride);
+    let [y_plane, cb_plane, cr_plane] = planes;
+
+    for row in 0..height as usize {
+        let src = &packed[row * packed_row_bytes..][..packed_row_bytes];
+        let y_row = &mut y_plane.data[row * y_stride..];
+        let cb_row = &mut cb_plane.data[row * cb_stride..];
+        let cr_row = &mut cr_plane.data[row * cr_stride..];
+
+        for g in 0..groups_per_row {
+            let bytes: [u8; PGROUP_BYTES] = src[g * PGROUP_BYTES..][..PGROUP_BYTES]
+                .try_into()
+                .expect("a pgroup is PGROUP_BYTES long");
+            let pg = pgroup::unpack_one(bytes);
+
+            let y0 = code_to_sample(pg.y0).to_ne_bytes();
+            let y1 = code_to_sample(pg.y1).to_ne_bytes();
+            let cb = code_to_sample(pg.cb).to_ne_bytes();
+            let cr = code_to_sample(pg.cr).to_ne_bytes();
+
+            let yi = g * PGROUP_PIXELS * PLANAR_BYTES_PER_SAMPLE;
+            y_row[yi..yi + 2].copy_from_slice(&y0);
+            y_row[yi + 2..yi + 4].copy_from_slice(&y1);
+
+            let ci = g * PLANAR_BYTES_PER_SAMPLE;
+            cb_row[ci..ci + 2].copy_from_slice(&cb);
+            cr_row[ci..ci + 2].copy_from_slice(&cr);
+        }
+    }
+    Ok(())
+}
+
+/// Pack three planes of full-range 16-bit samples back into a packed
+/// 4:2:2 10-bit frame.
+///
+/// The exact inverse of [`unpack_to_planar`] for any frame that came from
+/// it. Samples that did not — a decoder's output, which is a real picture
+/// and not a round trip — are truncated to 10 bits by the documented
+/// `>> 6`, which is the whole of the conversion in that direction.
+pub fn pack_from_planar(
+    planes: &[PlanarPlane<'_>; 3],
+    width: u32,
+    height: u32,
+    packed: &mut [u8],
+) -> Result<(), PlanarError> {
+    let geometry = PlanarGeometry::new(width, height)?;
+    check_packed(packed.len(), &geometry)?;
+    for (i, plane) in planes.iter().enumerate() {
+        check_plane(i, plane.data.len(), plane.stride, &geometry)?;
+    }
+
+    let groups_per_row = (width / 2) as usize;
+    let packed_row_bytes = groups_per_row * PGROUP_BYTES;
+
+    for row in 0..height as usize {
+        let dst = &mut packed[row * packed_row_bytes..][..packed_row_bytes];
+        let y_row = &planes[0].data[row * planes[0].stride..];
+        let cb_row = &planes[1].data[row * planes[1].stride..];
+        let cr_row = &planes[2].data[row * planes[2].stride..];
+
+        for g in 0..groups_per_row {
+            let yi = g * PGROUP_PIXELS * PLANAR_BYTES_PER_SAMPLE;
+            let ci = g * PLANAR_BYTES_PER_SAMPLE;
+
+            let pg = PixelGroup {
+                cb: sample_to_code(read_sample(cb_row, ci)),
+                y0: sample_to_code(read_sample(y_row, yi)),
+                cr: sample_to_code(read_sample(cr_row, ci)),
+                y1: sample_to_code(read_sample(y_row, yi + 2)),
+            };
+            // Every field is a `>> 6` of a `u16`, so it is 10 bits by
+            // construction and cannot be out of range. `pack_one` would
+            // re-check all four per pixel group on the frame path; this
+            // asserts the invariant once, in a debug build, instead.
+            debug_assert!(
+                pg.cb <= MAX_COMPONENT
+                    && pg.y0 <= MAX_COMPONENT
+                    && pg.cr <= MAX_COMPONENT
+                    && pg.y1 <= MAX_COMPONENT
+            );
+            dst[g * PGROUP_BYTES..][..PGROUP_BYTES]
+                .copy_from_slice(&pgroup::pack_one(pg).expect("a >> 6 of a u16 is always 10 bits"));
+        }
+    }
+    Ok(())
+}
+
+#[inline]
+fn read_sample(row: &[u8], offset: usize) -> u16 {
+    u16::from_ne_bytes([row[offset], row[offset + 1]])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A planar frame's three planes, owned, at the minimum stride.
+    struct Planes {
+        data: [Vec<u8>; 3],
+        strides: [usize; 3],
+    }
+
+    impl Planes {
+        fn new(geometry: PlanarGeometry) -> Self {
+            let strides = geometry.plane_strides();
+            let bytes = geometry.plane_bytes();
+            Self {
+                data: [
+                    vec![0u8; bytes[0]],
+                    vec![0u8; bytes[1]],
+                    vec![0u8; bytes[2]],
+                ],
+                strides,
+            }
+        }
+
+        fn as_mut(&mut self) -> [PlanarPlaneMut<'_>; 3] {
+            let [a, b, c] = &mut self.data;
+            [
+                PlanarPlaneMut {
+                    data: a,
+                    stride: self.strides[0],
+                },
+                PlanarPlaneMut {
+                    data: b,
+                    stride: self.strides[1],
+                },
+                PlanarPlaneMut {
+                    data: c,
+                    stride: self.strides[2],
+                },
+            ]
+        }
+
+        fn as_ref(&self) -> [PlanarPlane<'_>; 3] {
+            [
+                PlanarPlane {
+                    data: &self.data[0],
+                    stride: self.strides[0],
+                },
+                PlanarPlane {
+                    data: &self.data[1],
+                    stride: self.strides[1],
+                },
+                PlanarPlane {
+                    data: &self.data[2],
+                    stride: self.strides[2],
+                },
+            ]
+        }
+    }
+
+    /// A packed frame whose every component is a stated function of its
+    /// position, so a failure names the sample rather than a byte offset.
+    fn packed_frame(width: u32, height: u32) -> Vec<u8> {
+        let groups = (width / 2) as usize;
+        let mut out = vec![0u8; groups * PGROUP_BYTES * height as usize];
+        let mut row_groups = vec![PixelGroup::default(); groups];
+        for y in 0..height as usize {
+            for (g, pg) in row_groups.iter_mut().enumerate() {
+                *pg = PixelGroup {
+                    cb: ((g * 7 + y * 3) % 1024) as u16,
+                    y0: ((g * 11 + y * 5) % 1024) as u16,
+                    cr: ((g * 13 + y * 17) % 1024) as u16,
+                    y1: ((g * 19 + y * 23) % 1024) as u16,
+                };
+            }
+            let row = y * groups * PGROUP_BYTES;
+            pgroup::pack(&row_groups, &mut out[row..row + groups * PGROUP_BYTES])
+                .expect("a row packs");
+        }
+        out
+    }
+
+    #[test]
+    fn the_full_range_round_trip_is_exact_for_every_code() {
+        // Enumerated, not sampled: there are only 1024 of them, and "the
+        // conversion is exact" is the claim ruling 3 rests on.
+        for code in 0..=MAX_COMPONENT {
+            assert_eq!(sample_to_code(code_to_sample(code)), code, "code {code}");
+        }
+        // And it reaches both ends of the 16-bit range, which is what
+        // makes it a full-range normalization rather than a shift.
+        assert_eq!(code_to_sample(0), 0);
+        assert_eq!(code_to_sample(MAX_COMPONENT), u16::MAX);
+        // A left shift alone would stop 63 short of the top, and an
+        // R16Unorm texture would read white as very slightly grey.
+        assert_ne!(code_to_sample(MAX_COMPONENT), MAX_COMPONENT << 6);
+    }
+
+    #[test]
+    fn unpack_then_pack_returns_the_original_bytes() {
+        for (width, height) in [(2, 1), (16, 4), (64, 8), (1920, 4), (1280, 3)] {
+            let geometry = PlanarGeometry::new(width, height).expect("a valid raster");
+            let packed = packed_frame(width, height);
+            let mut planes = Planes::new(geometry);
+            unpack_to_planar(&packed, width, height, &mut planes.as_mut()).expect("unpacks");
+
+            let mut back = vec![0u8; packed.len()];
+            pack_from_planar(&planes.as_ref(), width, height, &mut back).expect("packs");
+
+            assert_eq!(back, packed, "{width}x{height} round trip");
+        }
+    }
+
+    /// The golden vector, both ways, asserted sample by sample.
+    ///
+    /// One pixel group with four deliberately awkward codes: zero, the
+    /// maximum, and two that straddle byte boundaries in the packed form
+    /// (`0x2AA` and `0x155` are alternating bit patterns, so a shift off
+    /// by one shows as a wildly wrong value rather than a near miss).
+    #[test]
+    fn the_golden_pgroup_converts_to_the_golden_samples_and_back() {
+        let pg = PixelGroup {
+            cb: 0,
+            y0: MAX_COMPONENT,
+            cr: 0x2AA,
+            y1: 0x155,
+        };
+        let packed = pgroup::pack_one(pg).expect("in range").to_vec();
+
+        let geometry = PlanarGeometry::new(2, 1).expect("a valid raster");
+        let mut planes = Planes::new(geometry);
+        unpack_to_planar(&packed, 2, 1, &mut planes.as_mut()).expect("unpacks");
+
+        // Y: two samples, the two luma codes, full-range.
+        assert_eq!(
+            read_sample(&planes.data[0], 0),
+            0xFFFF,
+            "y0 = 1023 -> 65535"
+        );
+        assert_eq!(read_sample(&planes.data[0], 2), code_to_sample(0x155));
+        assert_eq!(read_sample(&planes.data[0], 2), 0x5555, "0x155 replicated");
+        // Chroma: one sample each, at half width.
+        assert_eq!(read_sample(&planes.data[1], 0), 0x0000, "cb = 0 -> 0");
+        assert_eq!(read_sample(&planes.data[2], 0), code_to_sample(0x2AA));
+        assert_eq!(read_sample(&planes.data[2], 0), 0xAAAA, "0x2AA replicated");
+
+        // And back to the exact five wire bytes.
+        let mut back = vec![0u8; PGROUP_BYTES];
+        pack_from_planar(&planes.as_ref(), 2, 1, &mut back).expect("packs");
+        assert_eq!(back, packed, "the golden pgroup survives the round trip");
+    }
+
+    #[test]
+    fn chroma_is_half_width_and_full_height_because_422_subsamples_horizontally() {
+        let geometry = PlanarGeometry::new(1920, 1080).expect("a valid raster");
+        assert_eq!(geometry.plane_samples(), [1920, 960, 960]);
+        assert_eq!(geometry.plane_rows(), [1080, 1080, 1080]);
+        assert_eq!(geometry.plane_strides(), [3840, 1920, 1920]);
+        // The number C-04's SESSION-NOTES quoted against the packed form's
+        // 5,184,000: a planar 4:2:2 16-bit 1080p frame is 8,294,400 bytes.
+        assert_eq!(geometry.total_bytes(), 8_294_400);
+        assert_eq!(geometry.packed_bytes(), 5_184_000);
+    }
+
+    #[test]
+    fn a_larger_stride_than_the_minimum_is_honoured() {
+        // A surface may report a padded stride, and the converters have to
+        // write where the rows actually start rather than where a tightly
+        // packed plane would put them.
+        let (width, height) = (16u32, 4u32);
+        let geometry = PlanarGeometry::new(width, height).expect("a valid raster");
+        let packed = packed_frame(width, height);
+
+        let strides = geometry.plane_strides().map(|s| s + 64);
+        let mut data: [Vec<u8>; 3] = [
+            vec![0xAA; strides[0] * height as usize],
+            vec![0xAA; strides[1] * height as usize],
+            vec![0xAA; strides[2] * height as usize],
+        ];
+        {
+            let [a, b, c] = &mut data;
+            let mut planes = [
+                PlanarPlaneMut {
+                    data: a,
+                    stride: strides[0],
+                },
+                PlanarPlaneMut {
+                    data: b,
+                    stride: strides[1],
+                },
+                PlanarPlaneMut {
+                    data: c,
+                    stride: strides[2],
+                },
+            ];
+            unpack_to_planar(&packed, width, height, &mut planes).expect("unpacks");
+        }
+
+        let planes = [
+            PlanarPlane {
+                data: &data[0],
+                stride: strides[0],
+            },
+            PlanarPlane {
+                data: &data[1],
+                stride: strides[1],
+            },
+            PlanarPlane {
+                data: &data[2],
+                stride: strides[2],
+            },
+        ];
+        let mut back = vec![0u8; packed.len()];
+        pack_from_planar(&planes, width, height, &mut back).expect("packs");
+        assert_eq!(back, packed, "padded strides round trip");
+
+        // The padding is untouched: the converter wrote rows, not a blob.
+        let row_bytes = geometry.plane_strides()[0];
+        assert_eq!(
+            &data[0][row_bytes..strides[0]],
+            &vec![0xAA; strides[0] - row_bytes][..],
+            "the Y plane's row padding was not written through"
+        );
+    }
+
+    #[test]
+    fn a_geometry_or_buffer_that_cannot_work_is_refused_by_name() {
+        let geometry = PlanarGeometry::new(16, 4).expect("a valid raster");
+        let packed = packed_frame(16, 4);
+        let mut planes = Planes::new(geometry);
+
+        assert!(matches!(
+            PlanarGeometry::new(15, 4),
+            Err(PlanarError::InvalidWidth { width: 15 })
+        ));
+        assert!(matches!(
+            PlanarGeometry::new(16, 0),
+            Err(PlanarError::InvalidHeight { height: 0 })
+        ));
+
+        // A packed buffer of the wrong size names both numbers.
+        let err = unpack_to_planar(&packed[..packed.len() - 1], 16, 4, &mut planes.as_mut())
+            .expect_err("a short packed frame is refused");
+        assert!(matches!(err, PlanarError::PackedLength { .. }), "{err}");
+        assert!(err.to_string().contains("16x4"), "{err}");
+
+        // A stride too small for its row names the plane.
+        let mut short = Planes::new(geometry);
+        short.strides[1] = 4;
+        let err = unpack_to_planar(&packed, 16, 4, &mut short.as_mut())
+            .expect_err("a short chroma stride is refused");
+        assert!(
+            err.to_string().contains("Cb"),
+            "it names which plane: {err}"
+        );
+    }
+
+    #[test]
+    fn every_sample_of_a_frame_survives_both_directions() {
+        // Not just the bytes: the *codes*, read back through the pgroup
+        // decoder, so a conversion that happened to be self-consistent but
+        // wrong would still fail.
+        let (width, height) = (64u32, 6u32);
+        let geometry = PlanarGeometry::new(width, height).expect("a valid raster");
+        let packed = packed_frame(width, height);
+        let mut planes = Planes::new(geometry);
+        unpack_to_planar(&packed, width, height, &mut planes.as_mut()).expect("unpacks");
+
+        let groups = (width / 2) as usize;
+        let mut row = vec![PixelGroup::default(); groups];
+        for y in 0..height as usize {
+            let start = y * groups * PGROUP_BYTES;
+            pgroup::unpack(&packed[start..start + groups * PGROUP_BYTES], &mut row)
+                .expect("a row unpacks");
+            for (g, pg) in row.iter().enumerate() {
+                let yi = y * planes.strides[0] + g * 4 * PLANAR_BYTES_PER_SAMPLE / 2;
+                let ci = y * planes.strides[1] + g * PLANAR_BYTES_PER_SAMPLE;
+                assert_eq!(
+                    sample_to_code(read_sample(&planes.data[0], yi)),
+                    pg.y0,
+                    "row {y} group {g} y0"
+                );
+                assert_eq!(
+                    sample_to_code(read_sample(&planes.data[0], yi + 2)),
+                    pg.y1,
+                    "row {y} group {g} y1"
+                );
+                assert_eq!(
+                    sample_to_code(read_sample(&planes.data[1], ci)),
+                    pg.cb,
+                    "row {y} group {g} cb"
+                );
+                assert_eq!(
+                    sample_to_code(read_sample(&planes.data[2], ci)),
+                    pg.cr,
+                    "row {y} group {g} cr"
+                );
+            }
+        }
+    }
+}

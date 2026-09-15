@@ -366,14 +366,25 @@ fn run(
     (received, tx, rx)
 }
 
-/// Hand the codec exactly one wire-native frame, and say what happened.
+/// Hand the codec exactly one frame of the shape the sender hands, and say
+/// what happened.
 ///
-/// This is the shortest path between "the acceptance failed" and the reason,
-/// and the reason is the thing a session after this one needs.
+/// A `CodedSender` counts an encode failure and carries on — right for a
+/// running stream, useless for an acceptance run, because the codec's own
+/// explanation never reaches anyone and the run fails as "no frames
+/// arrived". So one frame goes through the host directly first.
+///
+/// **The frame is planar** (ruling 8), built with the same public
+/// converter the sender uses. Before C-05 this handed over one packed
+/// pgroup plane and PyroWave refused it by name, which is the transcript
+/// C-04's SESSION-NOTES carries; the refusal machinery is unchanged and
+/// still refuses a chroma a plugin did not advertise — this case simply
+/// cannot arise any more, because the engine no longer produces it.
 fn probe_one_frame(plugin: &CodecPlugin) {
     use lunalux_codec_host::{CodecConfig, CodecFrame, Plane};
     use lunalux_stream::frame_chroma;
     use st2110_core::format::PixelFormat;
+    use st2110_core::planar::{self, PlanarGeometry, PlanarPlaneMut};
 
     let config = CodecConfig {
         width: WIDTH,
@@ -397,24 +408,58 @@ fn probe_one_frame(plugin: &CodecPlugin) {
         }
     };
 
+    let geometry = PlanarGeometry::new(WIDTH, HEIGHT).expect("a valid raster");
     let picture = pattern_frame(WIDTH, HEIGHT, 0);
-    let planes = [Plane {
-        data: &picture,
-        stride: picture.len() / HEIGHT as usize,
-    }];
-    let frame = CodecFrame::packed(
-        WIDTH,
-        HEIGHT,
-        frame_chroma(PixelFormat::YCbCr422_10),
-        lunalux_codec_host::Depth::Ten,
-        &planes,
-    );
+    let strides = geometry.plane_strides();
+    let bytes = geometry.plane_bytes();
+    let mut y = vec![0u8; bytes[0]];
+    let mut cb = vec![0u8; bytes[1]];
+    let mut cr = vec![0u8; bytes[2]];
+    {
+        let mut out = [
+            PlanarPlaneMut {
+                data: &mut y,
+                stride: strides[0],
+            },
+            PlanarPlaneMut {
+                data: &mut cb,
+                stride: strides[1],
+            },
+            PlanarPlaneMut {
+                data: &mut cr,
+                stride: strides[2],
+            },
+        ];
+        planar::unpack_to_planar(&picture, WIDTH, HEIGHT, &mut out).expect("unpacks");
+    }
+
+    let planes = [
+        Plane {
+            data: &y,
+            stride: strides[0],
+        },
+        Plane {
+            data: &cb,
+            stride: strides[1],
+        },
+        Plane {
+            data: &cr,
+            stride: strides[2],
+        },
+    ];
+    let frame = CodecFrame {
+        width: WIDTH,
+        height: HEIGHT,
+        chroma: frame_chroma(PixelFormat::YCbCr422_10),
+        depth: lunalux_codec_host::Depth::Ten,
+        storage: lunalux_codec_host::FrameStorage::HostPlanes(&planes),
+    };
 
     println!("\n=== the first frame ===");
     println!(
-        "  handing over {} bytes as {} plane(s), {} — wire-native, which is what \n  this engine's buffers are",
+        "  {} bytes packed -> {} bytes as 3 planar planes, {} full-range 16-bit",
         picture.len(),
-        planes.len(),
+        geometry.total_bytes(),
         frame_chroma(PixelFormat::YCbCr422_10),
     );
     match encoder.begin(&frame) {
@@ -477,6 +522,22 @@ fn the_compressed_path_carries_a_pattern_through_the_named_codec() {
         tx.coded_units, tx.units_split, tx.worst_unit_bytes
     );
     println!(
+        "  staged into            {}",
+        if tx.stage_is_surface {
+            "platform surfaces (no upload inside the codec)"
+        } else {
+            "host planes"
+        }
+    );
+    // Ruling 8's cost, reported beside the codec's work and never inside
+    // it. This is the engine's pixel format being paid for; it is what
+    // goes to zero when a producer hands over planar pixels already.
+    println!(
+        "  unpack ms (host)       mean {:.3}  worst {:.3}",
+        tx.unpack.mean_ms(),
+        tx.unpack.worst_ms()
+    );
+    println!(
         "  encode ms              mean {:.3}  worst {:.3}",
         tx.encode.mean_ms(),
         tx.encode.worst_ms()
@@ -485,6 +546,11 @@ fn the_compressed_path_carries_a_pattern_through_the_named_codec() {
         "  decode ms              mean {:.3}  worst {:.3}",
         rx.decode.mean_ms(),
         rx.decode.worst_ms()
+    );
+    println!(
+        "  pack ms (host)         mean {:.3}  worst {:.3}",
+        rx.pack.mean_ms(),
+        rx.pack.worst_ms()
     );
     println!(
         "  packets lost           {}  (units lost {}, refused {})",

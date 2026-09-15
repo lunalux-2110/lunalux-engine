@@ -88,6 +88,10 @@ pub struct SurfaceDesc {
 impl SurfaceDesc {
     /// A flat run of `bytes`: one row, one byte per element, no pixel
     /// format. What a wire-native frame or a coded bitstream is.
+    ///
+    /// **This is the ST 2110-20 path's shape and it is unchanged.** The
+    /// coded path takes [`plane`](Self::plane) instead — see
+    /// [`PlanarSurfaces`].
     pub fn linear(bytes: usize) -> Self {
         Self {
             width: bytes,
@@ -97,12 +101,127 @@ impl SurfaceDesc {
         }
     }
 
+    /// One plane of a planar frame: `samples` per row, `rows` of them,
+    /// each sample `bytes_per_sample` wide.
+    ///
+    /// ADR 0025's 2026-09-14 addendum. A planar codec behind
+    /// `codec-plugin.md` takes per-plane surfaces (`surfaces[3]`, ruling
+    /// 5), and it wraps each one as a texture — so unlike a linear
+    /// surface, a plane surface has to describe itself as an *image*:
+    /// width in samples rather than bytes, and an element size the wrap
+    /// can match a pixel format to.
+    ///
+    /// The four-character code follows the element size, because that is
+    /// what the Metal wrapper keys on: `L016` for 16-bit samples (which
+    /// is what ruling 3's full-range 16-bit layout means, and what an
+    /// `R16Unorm` texture reads), `L008` for 8-bit. C-01's harness
+    /// established this recipe and C-03's probe has driven a real codec
+    /// with it since.
+    pub fn plane(samples: usize, rows: usize, bytes_per_sample: usize) -> Self {
+        Self {
+            width: samples,
+            height: rows,
+            bytes_per_element: bytes_per_sample,
+            pixel_format: if bytes_per_sample == 2 {
+                u32::from_be_bytes(*b"L016")
+            } else {
+                u32::from_be_bytes(*b"L008")
+            },
+        }
+    }
+
     /// Bytes this description implies, ignoring any row padding the system
     /// adds (which [`Surface::len`] reports instead).
     pub fn bytes(&self) -> usize {
         self.width
             .saturating_mul(self.height)
             .saturating_mul(self.bytes_per_element)
+    }
+}
+
+/// Three per-plane surfaces — a planar frame on the GPU.
+///
+/// **ADR 0025's addendum, and the reason it was written.** The surface
+/// that ADR shipped is one linear buffer of packed wire bytes, which is
+/// right for the -20 path it generalized and which a planar codec can
+/// never take: `codec-plugin.md` ruling 5 makes platform surfaces
+/// per-plane, and one packed blob cannot fill three handles. So the coded
+/// path allocates this instead, and [`handles`](Self::handles) is exactly
+/// what `surfaces[3]` wants.
+///
+/// Three separate `IOSurface`s rather than one surface with three planes —
+/// the addendum leaves the choice to the implementer and says the ABI sees
+/// three handles either way. Three separates because the ABI hands over
+/// three independent handles regardless, a plane's texture wrap is the
+/// same call either way, and the multi-plane form would add a plane-index
+/// convention to every site that touches one for no property this path
+/// needs. Nothing here forecloses the other choice: it is behind
+/// [`handles`](Self::handles).
+#[cfg(target_os = "macos")]
+#[derive(Debug)]
+pub struct PlanarSurfaces {
+    planes: [Surface; 3],
+}
+
+#[cfg(target_os = "macos")]
+impl PlanarSurfaces {
+    /// Allocate three planes, each described by its own [`SurfaceDesc`].
+    ///
+    /// Per-plane descriptions rather than a raster and a chroma structure,
+    /// because this crate is the platform layer: what makes three planes a
+    /// 4:2:2 frame is `st2110-core`'s business, and a surface crate that
+    /// knew about chroma siting would be the wrong shape.
+    pub fn new(descs: [SurfaceDesc; 3]) -> Result<Self, SurfaceError> {
+        let planes = [
+            Surface::new(descs[0])?,
+            Surface::new(descs[1])?,
+            Surface::new(descs[2])?,
+        ];
+        Ok(Self { planes })
+    }
+
+    /// The three planes.
+    pub fn planes(&self) -> &[Surface; 3] {
+        &self.planes
+    }
+
+    /// The three planes, mutably — what a host filling them needs.
+    pub fn planes_mut(&mut self) -> &mut [Surface; 3] {
+        &mut self.planes
+    }
+
+    /// One plane.
+    pub fn plane(&self, index: usize) -> &Surface {
+        &self.planes[index]
+    }
+
+    /// The three `IOSurfaceRef`s, borrowed — what goes into the codec
+    /// ABI's `surfaces[3]`.
+    ///
+    /// Borrowed and not retained, which is the ABI's own rule: a surface
+    /// is lent for the duration of a call, and a plugin that wants one
+    /// longer retains it itself.
+    pub fn handles(&self) -> [*mut std::ffi::c_void; 3] {
+        [
+            self.planes[0].as_ptr(),
+            self.planes[1].as_ptr(),
+            self.planes[2].as_ptr(),
+        ]
+    }
+
+    /// Bytes per row the system actually gave each plane.
+    ///
+    /// Asked rather than assumed: `IOSurface` may pad a row beyond
+    /// `samples * bytes_per_sample`, and a converter writing at the
+    /// unpadded stride into a padded surface would shear the picture one
+    /// row at a time. `st2110-core`'s converters take a stride per plane
+    /// for exactly this reason.
+    pub fn strides(&self) -> [usize; 3] {
+        [
+            self.planes[0].bytes_per_row(),
+            self.planes[1].bytes_per_row(),
+            self.planes[2].bytes_per_row(),
+        ]
     }
 }
 
@@ -137,6 +256,27 @@ mod tests {
             pixel_format: u32::from_be_bytes(*b"BGRA"),
         };
         assert_eq!(desc.bytes(), 1920 * 1080 * 4);
+    }
+
+    #[test]
+    fn a_plane_description_is_an_image_not_a_blob() {
+        // The difference from `linear`, and the reason the addendum exists:
+        // a plane is wrapped as a texture, so it has to say how wide it is
+        // in *samples* and how big an element is.
+        let desc = SurfaceDesc::plane(960, 1080, 2);
+        assert_eq!(desc.width, 960, "samples, not bytes");
+        assert_eq!(desc.height, 1080);
+        assert_eq!(desc.bytes_per_element, 2);
+        assert_eq!(desc.bytes(), 960 * 1080 * 2);
+        assert_eq!(
+            desc.pixel_format,
+            u32::from_be_bytes(*b"L016"),
+            "16-bit samples are L016, which is what an R16Unorm wrap reads"
+        );
+        assert_eq!(
+            SurfaceDesc::plane(1920, 1080, 1).pixel_format,
+            u32::from_be_bytes(*b"L008")
+        );
     }
 
     #[test]

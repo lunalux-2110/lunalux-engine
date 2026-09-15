@@ -10,6 +10,7 @@ pub mod coded;
 pub mod convert;
 pub mod format;
 pub mod pgroup;
+pub mod planar;
 pub mod reassemble;
 pub mod rtp;
 pub mod scanline;

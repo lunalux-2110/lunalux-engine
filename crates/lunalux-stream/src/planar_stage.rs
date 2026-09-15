@@ -1,0 +1,469 @@
+//! The planar frame the coded path hands a codec, and the pgroup pass that
+//! fills it.
+//!
+//! **Ruling 8: RFC 4175 pgroups never cross the codec boundary.** A frame
+//! at that boundary is always planar samples, so something between
+//! `FrameBuf` — whose internal currency is -20 wire bytes — and
+//! `encode_begin` has to do the conversion. This is that something, and it
+//! is deliberately one type used by both directions: the sender unpacks
+//! into it and hands it over, the receiver hands it over and packs out of
+//! it. One staging shape means one place where a stride can be wrong.
+//!
+//! # Why this is allocated once per session
+//!
+//! `packet-model.md`'s rule is no per-frame heap allocation in steady
+//! state, and a planar 1080p frame is 8.3 MB — allocating one per frame
+//! would be the single largest thing this path does. A stage is built when
+//! a session starts, refused there if it cannot be, and reused for every
+//! frame after.
+//!
+//! # Surfaces, and the one condition they need
+//!
+//! On Darwin the stage *can* be three `IOSurface`s (ADR 0025's addendum,
+//! `lunalux_surface::PlanarSurfaces`), which is what lets a plugin take the
+//! frame with no upload of its own: C-04 measured PyroWave encoding 1080p
+//! at **1.77 ms through surfaces against 3.25 ms through host planes**.
+//!
+//! **It needs the codec to be configured for the chroma the frames are
+//! in**, and today it is not. ADR 0026 decision 4 configures the codec
+//! 4:4:4 and this engine's frames are 4:2:2, so ruling 1 has the plugin
+//! converting internally — and a plugin handed a *surface* cannot do that
+//! conversion without mapping it and passing over the pixels, which is
+//! exactly the staging copy the surface path exists to avoid. PyroWave
+//! says so by name rather than doing it, which is the right refusal and is
+//! why this module asks before handing surfaces over.
+//!
+//! So the rule is: surfaces when `frame chroma == codec chroma`, host
+//! planes otherwise. Today that means host planes on every path this
+//! engine has, and the surface arm waits for a caller whose frames and
+//! codec agree — MV-02's composed frames against a codec configured to
+//! match them, or any future codec whose bitstream carries 4:2:2. The
+//! condition is checked rather than assumed because getting it wrong is a
+//! refused frame on every frame, which is what it looked like before this
+//! rule existed.
+//!
+//! Off Darwin it is three host buffers and the same converter. Nothing
+//! above this module knows which, which is the point.
+//!
+//! # What this is not
+//!
+//! It is not a GPU unpack. The conversion is a CPU pass and it is timed and
+//! reported as its own number, never folded into encode time — an operator
+//! comparing codecs should not be charged the engine's pixel format against
+//! the codec's work. The producers this path exists for (MV-02's composed
+//! frames, screen capture) have planar pixels already and will hand
+//! surfaces straight through without ever entering this module.
+
+use lunalux_codec_host::{FrameStorage, FrameStorageMut, Plane, PlaneMut};
+use st2110_core::planar::{
+    self, PlanarGeometry, PlanarPlane, PlanarPlaneMut, PLANAR_BYTES_PER_SAMPLE,
+};
+
+use crate::error::StreamError;
+
+#[cfg(target_os = "macos")]
+use lunalux_surface::{PlanarSurfaces, Surface, SurfaceDesc};
+
+/// Three planes of full-range 16-bit samples, allocated once.
+pub(crate) struct PlanarStage {
+    geometry: PlanarGeometry,
+    storage: Storage,
+    /// Bytes between rows, per plane. On a surface these are what the
+    /// system chose, which may exceed the unpadded row — asked rather than
+    /// assumed, because writing at the ideal stride into a padded surface
+    /// shears the picture one row at a time.
+    strides: [usize; 3],
+}
+
+enum Storage {
+    Host([Vec<u8>; 3]),
+    #[cfg(target_os = "macos")]
+    Surfaces(Box<PlanarSurfaces>),
+}
+
+impl PlanarStage {
+    /// Allocate a stage for this raster.
+    ///
+    /// `codec_takes_this_chroma` says whether the codec is configured for
+    /// the same chroma structure the frames are in. Only then are platform
+    /// surfaces usable — see the module docs — and only then are they
+    /// asked for.
+    ///
+    /// A system that refuses the surface allocation falls back to host
+    /// buffers rather than failing the session: a machine under memory
+    /// pressure should carry a stream more slowly, not refuse to carry it,
+    /// and the fallback is the same converter writing the same samples.
+    pub(crate) fn new(
+        width: u32,
+        height: u32,
+        codec_takes_this_chroma: bool,
+    ) -> Result<Self, StreamError> {
+        let geometry =
+            PlanarGeometry::new(width, height).map_err(|_| StreamError::InvalidFramePool {
+                reason: "a raster that cannot be a 4:2:2 planar frame",
+            })?;
+
+        #[cfg(target_os = "macos")]
+        if codec_takes_this_chroma {
+            let samples = geometry.plane_samples();
+            let rows = geometry.plane_rows();
+            let descs = [
+                SurfaceDesc::plane(samples[0], rows[0] as usize, PLANAR_BYTES_PER_SAMPLE),
+                SurfaceDesc::plane(samples[1], rows[1] as usize, PLANAR_BYTES_PER_SAMPLE),
+                SurfaceDesc::plane(samples[2], rows[2] as usize, PLANAR_BYTES_PER_SAMPLE),
+            ];
+            if let Ok(surfaces) = PlanarSurfaces::new(descs) {
+                let strides = surfaces.strides();
+                return Ok(Self {
+                    geometry,
+                    storage: Storage::Surfaces(Box::new(surfaces)),
+                    strides,
+                });
+            }
+        }
+
+        #[cfg(not(target_os = "macos"))]
+        let _ = codec_takes_this_chroma;
+
+        let bytes = geometry.plane_bytes();
+        Ok(Self {
+            geometry,
+            storage: Storage::Host([
+                vec![0u8; bytes[0]],
+                vec![0u8; bytes[1]],
+                vec![0u8; bytes[2]],
+            ]),
+            strides: geometry.plane_strides(),
+        })
+    }
+
+    /// Bytes in all three planes at the strides this stage actually has.
+    ///
+    /// What a codec handed this frame could emit at worst, which is what
+    /// the sender's coded scratch is sized from. Computed from the real
+    /// strides rather than the ideal ones, because a padded surface is
+    /// bigger than the arithmetic says.
+    pub(crate) fn total_bytes(&self) -> usize {
+        let rows = self.geometry.plane_rows();
+        self.strides
+            .iter()
+            .zip(rows)
+            .map(|(stride, rows)| stride * rows as usize)
+            .sum()
+    }
+
+    /// Whether this stage's planes are platform surfaces.
+    ///
+    /// Reported in stats and asserted in tests: "the codec got surfaces" is
+    /// a claim worth being able to check rather than assume.
+    pub(crate) fn is_surface(&self) -> bool {
+        match &self.storage {
+            Storage::Host(_) => false,
+            #[cfg(target_os = "macos")]
+            Storage::Surfaces(_) => true,
+        }
+    }
+
+    /// Fill the stage from a packed pgroup frame.
+    ///
+    /// The ruling-8 pass. Returns false when the packed frame is not the
+    /// size this stage's raster implies, which is a caller mistake rather
+    /// than a stream condition and is counted as an encode refusal.
+    pub(crate) fn unpack_from(&mut self, packed: &[u8]) -> bool {
+        let (width, height) = (self.geometry.width, self.geometry.height);
+        let strides = self.strides;
+
+        match &mut self.storage {
+            Storage::Host(planes) => {
+                let [y, cb, cr] = planes;
+                let mut out = [
+                    PlanarPlaneMut {
+                        data: y,
+                        stride: strides[0],
+                    },
+                    PlanarPlaneMut {
+                        data: cb,
+                        stride: strides[1],
+                    },
+                    PlanarPlaneMut {
+                        data: cr,
+                        stride: strides[2],
+                    },
+                ];
+                planar::unpack_to_planar(packed, width, height, &mut out).is_ok()
+            }
+            #[cfg(target_os = "macos")]
+            Storage::Surfaces(surfaces) => {
+                // Mapped for the conversion and unmapped before the frame
+                // goes anywhere: the CPU lock is for this write only, and a
+                // plugin reading the surface on the GPU must not find it
+                // held. The maps drop at the end of this block, which is
+                // before `storage()` can be called.
+                let [y, cb, cr] = surfaces.planes_mut();
+                let (Ok(mut y), Ok(mut cb), Ok(mut cr)) = (y.map_mut(), cb.map_mut(), cr.map_mut())
+                else {
+                    return false;
+                };
+                let mut out = [
+                    PlanarPlaneMut {
+                        data: &mut y,
+                        stride: strides[0],
+                    },
+                    PlanarPlaneMut {
+                        data: &mut cb,
+                        stride: strides[1],
+                    },
+                    PlanarPlaneMut {
+                        data: &mut cr,
+                        stride: strides[2],
+                    },
+                ];
+                planar::unpack_to_planar(packed, width, height, &mut out).is_ok()
+            }
+        }
+    }
+
+    /// Write the stage back out as a packed pgroup frame.
+    ///
+    /// The receiver's edge: a decoder fills this stage with samples, and
+    /// everything downstream of the coded session speaks -20 wire bytes.
+    pub(crate) fn pack_into(&self, packed: &mut [u8]) -> bool {
+        let (width, height) = (self.geometry.width, self.geometry.height);
+        let strides = self.strides;
+
+        match &self.storage {
+            Storage::Host(planes) => {
+                let planes = [
+                    PlanarPlane {
+                        data: &planes[0],
+                        stride: strides[0],
+                    },
+                    PlanarPlane {
+                        data: &planes[1],
+                        stride: strides[1],
+                    },
+                    PlanarPlane {
+                        data: &planes[2],
+                        stride: strides[2],
+                    },
+                ];
+                planar::pack_from_planar(&planes, width, height, packed).is_ok()
+            }
+            #[cfg(target_os = "macos")]
+            Storage::Surfaces(surfaces) => {
+                let [y, cb, cr] = surfaces.planes();
+                let (Ok(y), Ok(cb), Ok(cr)) = (y.map(), cb.map(), cr.map()) else {
+                    return false;
+                };
+                let planes = [
+                    PlanarPlane {
+                        data: &y,
+                        stride: strides[0],
+                    },
+                    PlanarPlane {
+                        data: &cb,
+                        stride: strides[1],
+                    },
+                    PlanarPlane {
+                        data: &cr,
+                        stride: strides[2],
+                    },
+                ];
+                planar::pack_from_planar(&planes, width, height, packed).is_ok()
+            }
+        }
+    }
+
+    /// The three planes as the codec sees them, for reading.
+    ///
+    /// The borrow is the whole reason this returns a helper rather than a
+    /// `FrameStorage` directly: `FrameStorage::Surfaces` holds a slice of
+    /// references, which has to live somewhere the caller owns for as long
+    /// as the frame does.
+    pub(crate) fn read_view(&self) -> StageView<'_> {
+        match &self.storage {
+            Storage::Host(planes) => StageView::Host([
+                Plane {
+                    data: &planes[0],
+                    stride: self.strides[0],
+                },
+                Plane {
+                    data: &planes[1],
+                    stride: self.strides[1],
+                },
+                Plane {
+                    data: &planes[2],
+                    stride: self.strides[2],
+                },
+            ]),
+            #[cfg(target_os = "macos")]
+            Storage::Surfaces(surfaces) => {
+                let [y, cb, cr] = surfaces.planes();
+                StageView::Surfaces([y, cb, cr])
+            }
+        }
+    }
+
+    /// The three planes as the codec sees them, for writing.
+    pub(crate) fn write_view(&mut self) -> StageViewMut<'_> {
+        let strides = self.strides;
+        match &mut self.storage {
+            Storage::Host(planes) => {
+                let [y, cb, cr] = planes;
+                StageViewMut::Host([
+                    PlaneMut {
+                        data: y,
+                        stride: strides[0],
+                    },
+                    PlaneMut {
+                        data: cb,
+                        stride: strides[1],
+                    },
+                    PlaneMut {
+                        data: cr,
+                        stride: strides[2],
+                    },
+                ])
+            }
+            #[cfg(target_os = "macos")]
+            Storage::Surfaces(surfaces) => {
+                let [y, cb, cr] = surfaces.planes_mut();
+                StageViewMut::Surfaces([y, cb, cr])
+            }
+        }
+    }
+}
+
+/// A stage borrowed for reading, holding whatever the frame needs to borrow.
+pub(crate) enum StageView<'a> {
+    Host([Plane<'a>; 3]),
+    #[cfg(target_os = "macos")]
+    Surfaces([&'a Surface; 3]),
+}
+
+impl<'a> StageView<'a> {
+    /// The frame storage a codec is handed.
+    pub(crate) fn storage(&'a self) -> FrameStorage<'a> {
+        match self {
+            StageView::Host(planes) => FrameStorage::HostPlanes(planes),
+            #[cfg(target_os = "macos")]
+            StageView::Surfaces(surfaces) => FrameStorage::Surfaces(surfaces),
+        }
+    }
+}
+
+/// A stage borrowed for writing.
+pub(crate) enum StageViewMut<'a> {
+    Host([PlaneMut<'a>; 3]),
+    #[cfg(target_os = "macos")]
+    Surfaces([&'a mut Surface; 3]),
+}
+
+impl<'a> StageViewMut<'a> {
+    /// The frame storage a decoder writes into.
+    pub(crate) fn storage(&'a mut self) -> FrameStorageMut<'a> {
+        match self {
+            StageViewMut::Host(planes) => FrameStorageMut::HostPlanes(planes),
+            #[cfg(target_os = "macos")]
+            StageViewMut::Surfaces(surfaces) => FrameStorageMut::Surfaces(surfaces),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use st2110_core::pgroup::{self, PixelGroup, PGROUP_BYTES};
+
+    fn packed_frame(width: u32, height: u32) -> Vec<u8> {
+        let groups = (width / 2) as usize;
+        let mut out = vec![0u8; groups * PGROUP_BYTES * height as usize];
+        let mut row = vec![PixelGroup::default(); groups];
+        for y in 0..height as usize {
+            for (g, pg) in row.iter_mut().enumerate() {
+                *pg = PixelGroup {
+                    cb: ((g * 3 + y) % 1024) as u16,
+                    y0: ((g * 5 + y * 7) % 1024) as u16,
+                    cr: ((g * 11 + y * 2) % 1024) as u16,
+                    y1: ((g * 13 + y * 3) % 1024) as u16,
+                };
+            }
+            let start = y * groups * PGROUP_BYTES;
+            pgroup::pack(&row, &mut out[start..start + groups * PGROUP_BYTES]).expect("packs");
+        }
+        out
+    }
+
+    #[test]
+    fn a_frame_survives_the_stage_in_both_directions() {
+        // The property the whole coded path rests on: the engine's own
+        // conversion is lossless, so any error the meet reports is the
+        // codec's and not the pixel format's.
+        let (width, height) = (64u32, 8u32);
+        let packed = packed_frame(width, height);
+        let mut stage = PlanarStage::new(width, height, true).expect("a stage allocates");
+
+        assert!(stage.unpack_from(&packed), "unpacks");
+        let mut back = vec![0u8; packed.len()];
+        assert!(stage.pack_into(&mut back), "packs");
+        assert_eq!(back, packed, "the stage round trips exactly");
+    }
+
+    #[test]
+    fn a_packed_frame_of_the_wrong_size_is_refused_rather_than_read_past() {
+        let mut stage = PlanarStage::new(64, 8, true).expect("a stage allocates");
+        let short = vec![0u8; 10];
+        assert!(!stage.unpack_from(&short), "a short frame is refused");
+    }
+
+    #[test]
+    fn the_view_a_codec_gets_is_three_planes_never_one() {
+        // Ruling 8's actual claim, asserted on the type the codec sees: it
+        // is never handed a single packed plane again, because the stage
+        // has no way to express one.
+        let stage = PlanarStage::new(64, 8, false).expect("a stage allocates");
+        let view = stage.read_view();
+        match view.storage() {
+            FrameStorage::HostPlanes(planes) => assert_eq!(planes.len(), 3),
+            #[cfg(target_os = "macos")]
+            FrameStorage::Surfaces(surfaces) => assert_eq!(surfaces.len(), 3),
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn surfaces_only_when_the_codec_takes_the_chroma_the_frames_are_in() {
+        // The condition the module docs give, asserted both ways. Handing
+        // a 4:2:2 surface to a codec configured 4:4:4 is refused by the
+        // plugin — correctly, because converting one would cost the very
+        // staging copy the surface path exists to avoid — and that refusal
+        // arrives once per frame, forever, if this rule is wrong.
+        let matched = PlanarStage::new(1920, 1080, true).expect("a stage allocates");
+        assert!(
+            matched.is_surface(),
+            "a codec that takes these frames gets IOSurfaces (ADR 0025's addendum)"
+        );
+
+        let converting = PlanarStage::new(1920, 1080, false).expect("a stage allocates");
+        assert!(
+            !converting.is_surface(),
+            "a codec that must convert gets host planes it can convert from"
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_padded_surface_stride_still_round_trips() {
+        // A raster whose row is unlikely to be the system's preferred
+        // alignment, so the surface's own stride is what the converter has
+        // to honour. If it wrote at the ideal stride instead, the picture
+        // would shear and this comparison would catch it.
+        let (width, height) = (66u32, 5u32);
+        let packed = packed_frame(width, height);
+        let mut stage = PlanarStage::new(width, height, true).expect("a stage allocates");
+        assert!(stage.unpack_from(&packed));
+        let mut back = vec![0u8; packed.len()];
+        assert!(stage.pack_into(&mut back));
+        assert_eq!(back, packed);
+    }
+}
