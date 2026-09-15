@@ -45,6 +45,9 @@ use thiserror::Error;
 
 #[cfg(target_os = "macos")]
 use crate::interop::{InteropError, PlaneTextures, PLANE_FORMAT};
+// Used by `record` and `prepare_labels`, both of which are the Darwin
+// path — the same gate the plane imports above carry.
+#[cfg(target_os = "macos")]
 use crate::labels::LabelRun;
 
 /// The shared WGSL, compiled in rather than loaded at runtime — ADR

@@ -55,6 +55,7 @@ use std::time::{Duration, Instant};
 use lunalux_stream::PlanarFrame;
 
 use crate::compose::{ComposeError, TileSource, WallCompositor};
+#[cfg(target_os = "macos")]
 use crate::labels::LabelRun;
 
 /// Where a composed wall goes, and whether it wants one right now.
