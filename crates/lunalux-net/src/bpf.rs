@@ -397,13 +397,31 @@ impl BpfTap {
     /// The new program is built here — an allocation, on the caller's
     /// thread — which is why the RX thread is handed a finished program
     /// rather than a flow list to compile.
+    /// Compile and install in one step — the simple form, used by the
+    /// measurement that proves the swap is lossless. The live-join path
+    /// splits the two so the compile happens on the caller's thread.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn set_filter(&mut self, flows: &[FlowFilter]) -> io::Result<()> {
-        let program = filter::build(self.link, flows, self.config.snaplen).ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!("{} flows do not fit one BPF filter program", flows.len()),
-            )
-        })?;
+        let program = compile_filter(self.link, flows, self.config.snaplen)?;
+        self.install_filter(program, flows.to_vec().into_boxed_slice())
+    }
+
+    /// Install a program compiled elsewhere.
+    ///
+    /// The live-join path (MV-03): the compile is an allocation and
+    /// happens on the *caller's* thread, so all the RX thread does is the
+    /// `ioctl`. `flows` is what the program accepts, recorded so a V-03
+    /// `reopen` after a cable event comes back with the filter this tap is
+    /// running rather than the one it was born with.
+    /// `flows` is taken **already boxed**, because this runs on the RX
+    /// thread during a live join and building it here would be a heap
+    /// allocation on the thread the no-alloc rule is about. The caller
+    /// compiled the program; it may as well have built the record too.
+    pub fn install_filter(
+        &mut self,
+        program: Vec<BpfInsn>,
+        flows: Box<[FlowFilter]>,
+    ) -> io::Result<()> {
         let mut bf = BpfProgram {
             bf_len: program.len() as libc::c_uint,
             bf_insns: program.as_ptr() as *mut BpfInsn,
@@ -414,16 +432,18 @@ impl BpfTap {
             &mut bf as *mut _ as *mut libc::c_void,
         )
         .map_err(context("BIOCSETFNR"))?;
-        // Kept so a V-03 `reopen` after a cable event comes back with the
-        // filter this tap is actually running, not the one it was born
-        // with.
-        self.flows = flows.to_vec().into_boxed_slice();
+        self.flows = flows;
         Ok(())
     }
 
     /// The flows this tap's kernel filter currently accepts.
     pub fn flows(&self) -> &[FlowFilter] {
         &self.flows
+    }
+
+    /// The snaplen a filter program for this tap must be compiled against.
+    pub fn snaplen(&self) -> usize {
+        self.config.snaplen
     }
 
     /// The batching trade this tap is running under, for the record in a
@@ -1153,6 +1173,25 @@ mod filter {
             }
         }
     }
+}
+
+/// Compile a filter program for `flows`, without installing it.
+///
+/// Separated from [`BpfTap::install_filter`] so MV-03's live join can do
+/// the expensive half on the caller's thread and hand the RX thread a
+/// finished program — the brief's rule that joining is control-plane work
+/// while the RX thread's steady state stays no-alloc.
+pub(crate) fn compile_filter(
+    link: LinkType,
+    flows: &[FlowFilter],
+    snaplen: usize,
+) -> io::Result<Vec<BpfInsn>> {
+    filter::build(link, flows, snaplen).ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("{} flows do not fit one BPF filter program", flows.len()),
+        )
+    })
 }
 
 #[cfg(test)]
