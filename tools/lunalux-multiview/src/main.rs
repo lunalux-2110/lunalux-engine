@@ -66,6 +66,23 @@
 //! The wall's raster is its own (`--resend-size`), not the window's, so
 //! resizing the window does not disturb the stream.
 //!
+//! # The wall's words (MV-04), and why the window differs from the wire
+//!
+//! The re-send carries each tile's **label**, and `NO SIGNAL` where
+//! nothing is feeding one, burnt into the picture — UMD text is most of
+//! what makes a wall useful to an operator, and `--resend-labels off`
+//! turns it back into MV-02's bare picture for a downstream that burns in
+//! its own.
+//!
+//! The text on the wire is **not** the text in the window, and that is
+//! deliberate rather than a bug to file. The window's labels are egui's:
+//! anti-aliased, styled, laid out in RGBA8 in *window* coordinates, and
+//! free to move when somebody drags a corner. The wire's are a 5x7 bitmap
+//! font rasterised straight into the Y/Cb/Cr planes at the wall's own
+//! fixed raster, because this path keeps 10 bits end to end and a detour
+//! through the window's RGBA8 would spend them. Same words, two
+//! rasterisers, two sets of constraints — see `lunalux_view::labels`.
+//!
 //! ```text
 //!   lunalux-multiview --synthetic 3 --resend --resend-dest 239.20.2.1:20000
 //!   lunalux-multiview --sdp a.sdp --resend --codec pyrowave --codec-dir /tmp/codecs
@@ -241,6 +258,18 @@ struct Cli {
     #[arg(long)]
     resend_idle: bool,
 
+    /// Burn each tile's name — and `NO SIGNAL` where nothing is feeding
+    /// one — into the re-sent picture (MV-04).
+    ///
+    /// **On, because a multiviewer output without UMD text is
+    /// unfinished**; the bare wall is the special case, for a downstream
+    /// that burns in its own text. The window's labels are egui's and are
+    /// unaffected either way: the window and the wire are allowed to
+    /// differ, and here they do.
+    #[arg(long, value_name = "on|off", default_value_t = true,
+          action = clap::ArgAction::Set, value_parser = on_or_off)]
+    resend_labels: bool,
+
     /// Which codec to compress the wall with, by id or media subtype.
     #[arg(long, value_name = "ID", default_value = "pyrowave")]
     codec: String,
@@ -407,6 +436,7 @@ fn start_resend(cli: &Cli, settings: &lunalux_config::Loaded) -> Result<resend::
         codec: cli.codec.clone(),
         key: cli.resend_key.clone(),
         label: cli.resend_label.clone(),
+        labels: cli.resend_labels,
         no_nmos: cli.no_resend_nmos,
         node_service_port: settings.config.bench_port(cli.node_service_port),
         start_enabled: !cli.resend_idle,
@@ -583,6 +613,21 @@ fn live_spec(sdp: SdpInput, cli: &Cli) -> SourceSpec {
         // SDP says which, and the codec directory is where a decoder is
         // looked for if it turns out to need one (MV-02).
         codec_dir: cli.codec_dir.clone(),
+    }
+}
+
+/// `on`/`off` as clap's value parser wants it.
+///
+/// Spelled rather than left as a bare `--resend-labels` switch because the
+/// default is *on*: a bare switch can only ever turn something on, and the
+/// flag an operator actually reaches for here is the one that turns text
+/// off. `true`/`false` and `yes`/`no` are accepted too — nobody should
+/// have to remember which spelling this tool chose.
+fn on_or_off(text: &str) -> Result<bool, String> {
+    match text.trim().to_ascii_lowercase().as_str() {
+        "on" | "true" | "yes" | "1" => Ok(true),
+        "off" | "false" | "no" | "0" => Ok(false),
+        other => Err(format!("expected `on` or `off`, not `{other}`")),
     }
 }
 

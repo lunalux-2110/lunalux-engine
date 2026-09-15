@@ -97,6 +97,9 @@ pub struct ReSendOptions {
     /// Whether the transmission starts on, for a run with no controller
     /// in it. A controller's activation still wins afterwards.
     pub start_enabled: bool,
+    /// Whether the wall carries its tiles' names and no-signal lines
+    /// (MV-04's `--resend-labels`). On unless an operator said otherwise.
+    pub labels: bool,
 }
 
 /// The running re-send: an engine, a compressed sender, and its NMOS
@@ -115,6 +118,7 @@ pub struct Resend {
     compose: Arc<Mutex<ComposeStats>>,
     node: Option<NodePresence>,
     raster: (u32, u32),
+    labels: bool,
     /// Kept alive for the plugin's sake: a `CodecPlugin` borrows its
     /// dylib's lifetime from the registry that loaded it.
     _registry: CodecRegistry,
@@ -183,6 +187,7 @@ impl Resend {
             compose: Arc::new(Mutex::new(ComposeStats::default())),
             node,
             raster: (options.width, options.height),
+            labels: options.labels,
             _registry: registry,
         })
     }
@@ -201,6 +206,7 @@ impl Resend {
             submitted: Arc::clone(&self.submitted),
             compose: Arc::clone(&self.compose),
             raster: self.raster,
+            labels: self.labels,
         })
     }
 
@@ -247,11 +253,20 @@ struct Sink {
     submitted: Arc<AtomicU64>,
     compose: Arc<Mutex<ComposeStats>>,
     raster: (u32, u32),
+    /// Fixed for the sink's life, like the raster: a flow whose burnt-in
+    /// text came and went mid-stream is not something a downstream
+    /// recorder should have to cope with. `--resend-labels` is a start-up
+    /// choice, not a control-plane one.
+    labels: bool,
 }
 
 impl WallSink for Sink {
     fn raster(&self) -> (u32, u32) {
         self.raster
+    }
+
+    fn labels(&self) -> bool {
+        self.labels
     }
 
     fn slots(&self) -> usize {
