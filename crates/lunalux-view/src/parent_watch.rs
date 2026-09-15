@@ -50,8 +50,20 @@ const HAVE_EVFILT_PROC: bool = false;
 /// everywhere, it simply enforces nothing on that platform yet.
 pub fn watch(parent_pid: u32) {
     if !HAVE_EVFILT_PROC {
+        // No kqueue: the flag is accepted but enforces nothing here (see
+        // the doc comment above). `run` does not exist on these
+        // platforms, so the spawn below is compiled out with it.
+        let _ = parent_pid;
         return;
     }
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "netbsd",
+        target_os = "openbsd",
+        target_os = "dragonfly"
+    ))]
     std::thread::Builder::new()
         .name("watch-parent".into())
         .spawn(move || run(parent_pid))

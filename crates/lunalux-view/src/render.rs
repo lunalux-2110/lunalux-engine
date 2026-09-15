@@ -66,6 +66,7 @@ use winit::window::Window;
 use lunalux_stream::{SessionStatsSnapshot, Tick};
 
 use crate::app::{letterbox, StreamDisplay, StreamView};
+#[cfg(target_os = "macos")]
 use crate::compose::TileSource;
 use crate::gpu::GpuContext;
 use crate::layout::Composition;

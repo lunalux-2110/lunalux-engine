@@ -1,0 +1,22 @@
+# Test scheduling: the load-sensitive tests.
+#
+# A small set of tests assert real-time behaviour - two threads keeping
+# pace with each other, a media clock hitting its slots, real packets
+# offered and consumed at rate. They are correct tests of real
+# properties, but under a 16-way parallel gate beside the bench smoke
+# tests (which spawn servers and windows) they fail for machine reasons:
+# documented on C-02 (ffi audio ring), MV-03's merge (av_sync mediaclk),
+# and twice more since. Every one passes in isolation, every time.
+#
+# `threads-required` makes nextest reserve most of the run's slots while
+# one of these executes, so it runs with little beside it - the same
+# effect as isolation without a second test phase. This is scheduling,
+# not weakening: no assertion changed.
+[[profile.default.overrides]]
+filter = '''
+test(=audio::tests::a_producer_and_a_consumer_on_two_threads_keep_the_order)
++ test(=the_mediaclk_fallback_measures_the_same_stream_the_same_way)
++ binary(codec_acceptance)
++ test(~dies_with_parent)
+'''
+threads-required = 8
