@@ -428,6 +428,12 @@ fn start_resend(cli: &Cli, settings: &lunalux_config::Loaded) -> Result<resend::
 /// number this brief exists to be able to print.
 fn report_resend(resend: &resend::Resend) {
     let stats = resend.stats();
+    // **The per-frame bill, in its two halves.** Compose is the wall being
+    // drawn into the codec's own surfaces; encode is the codec. They are
+    // reported apart for the reason C-05 reported the unpack pass apart
+    // from encode: an operator comparing codecs must not be charged this
+    // engine's compositor against the codec's work.
+    lunalux_log::say!("lunalux-multiview: re-send — {}", resend.compose().line());
     lunalux_log::say!(
         "lunalux-multiview: re-send — {} frames sent, {} packets, {} coded bits ({} bits/frame, \
          {} packets/frame); encode {:.3} ms mean / {:.3} worst",

@@ -53,7 +53,7 @@ use lunalux_stream::{
     CodedSender, CodedSenderConfig, CodedSenderStatsSnapshot, Engine, PlanarFrame, ProducerFrames,
 };
 use lunalux_timebase::{SystemTimeBase, TimeBase};
-use lunalux_view::resend::WallSink;
+use lunalux_view::resend::{ComposeStats, WallSink};
 use st2110_core::format::{Colorimetry, VideoFormat};
 use st2110_core::planar::PlanarChroma;
 
@@ -109,6 +109,10 @@ pub struct Resend {
     /// Frames the render thread handed over, so a run can report what the
     /// producer did as well as what the sender did.
     submitted: Arc<AtomicU64>,
+    /// What composing the wall cost, pushed here by the render thread each
+    /// pass so the end-of-run panel has it without reaching across a
+    /// thread boundary.
+    compose: Arc<Mutex<ComposeStats>>,
     node: Option<NodePresence>,
     raster: (u32, u32),
     /// Kept alive for the plugin's sake: a `CodecPlugin` borrows its
@@ -176,6 +180,7 @@ impl Resend {
             sender,
             enabled,
             submitted: Arc::new(AtomicU64::new(0)),
+            compose: Arc::new(Mutex::new(ComposeStats::default())),
             node,
             raster: (options.width, options.height),
             _registry: registry,
@@ -194,6 +199,7 @@ impl Resend {
             sender: Arc::clone(&self.sender),
             enabled: Arc::clone(&self.enabled),
             submitted: Arc::clone(&self.submitted),
+            compose: Arc::clone(&self.compose),
             raster: self.raster,
         })
     }
@@ -206,6 +212,15 @@ impl Resend {
     /// Frames the window handed over.
     pub fn submitted(&self) -> u64 {
         self.submitted.load(Ordering::Relaxed)
+    }
+
+    /// What composing the wall cost — the other half of the per-frame
+    /// bill, beside the codec's encode time.
+    pub fn compose(&self) -> ComposeStats {
+        *self
+            .compose
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
     /// Whether the transmission is on right now.
@@ -230,6 +245,7 @@ struct Sink {
     sender: Arc<CodedSender>,
     enabled: Arc<AtomicBool>,
     submitted: Arc<AtomicU64>,
+    compose: Arc<Mutex<ComposeStats>>,
     raster: (u32, u32),
 }
 
@@ -265,6 +281,13 @@ impl WallSink for Sink {
     fn submit(&self, frame: PlanarFrame) {
         self.submitted.fetch_add(1, Ordering::Relaxed);
         self.sender.submit_planar(frame);
+    }
+
+    fn report_compose(&self, stats: ComposeStats) {
+        *self
+            .compose
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = stats;
     }
 
     fn wants_frames(&self) -> bool {

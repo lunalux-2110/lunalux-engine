@@ -23,15 +23,29 @@
 //! would stall the picture to save that frame, which on this thread is
 //! precisely the trade P-02 was written to refuse.
 //!
-//! # What "compose ms" means here
+//! # The two compose numbers, and what neither of them is
 //!
-//! The compose pass is submitted in a command buffer of its own, ahead of
-//! the window's draw, and timed from submission to completion. That is an
-//! honest end-to-end number for "how long from asking for the wall to
-//! having it" and it is *not* pure shader time: a GPU already busy with
-//! the previous pass shows up in it. Naming what it measures is the point
-//! — a figure labelled "compose" that quietly excluded queue time would
-//! be the more flattering number and the less useful one.
+//! **`cpu`** is the render thread's own cost: building the bind groups,
+//! writing the uniforms, recording the pass and submitting it. That is the
+//! figure that says whether composing steals time from the window, which
+//! is the question P-02 made this thread's first concern.
+//!
+//! **`ready`** is submission to completion — how long from asking for the
+//! wall to having one to hand over. It is **not** shader time and it has a
+//! floor nothing can go under: the completion flag is set from a
+//! callback, callbacks fire when the device is polled, and the device is
+//! polled once a pass. So on a 60 Hz window `ready` sits at about one
+//! frame period whatever the GPU actually did, and the honest reading is
+//! "the wall is ready within a pass", not "composing costs 16 ms".
+//!
+//! **Pure GPU time for the compose pass is not measured here.** It would
+//! want `TIMESTAMP_QUERY`, a query set and a readback, which is a real
+//! amount of machinery for a number nothing yet has to act on. What the
+//! run reports instead is the evidence that matters: `skipped` counts the
+//! passes that found no free frame, i.e. the times the encoder and the
+//! compositor together could not keep up with the window. A run whose
+//! `skipped` is zero composed every pass it was asked to, and that is the
+//! claim an operator needs.
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -66,6 +80,16 @@ pub trait WallSink: Send {
     /// Hand a finished wall over.
     fn submit(&self, frame: PlanarFrame);
 
+    /// What composing cost, handed back each pass.
+    ///
+    /// A push rather than a pull because of where the numbers live: the
+    /// compositor is the render thread's and the panel is the tool's, and
+    /// the render thread hands its counters back through a channel only at
+    /// the very end of a run. Pushing them keeps the figure live — a panel
+    /// can show it while the wall is up — for the cost of copying six
+    /// fields sixty times a second.
+    fn report_compose(&self, _stats: ComposeStats) {}
+
     /// Whether the sink wants frames at all.
     ///
     /// **This is where IS-05 lands.** A controller disabling the sender
@@ -90,34 +114,62 @@ pub struct ComposeStats {
     /// Walls composed and handed over.
     pub frames: u64,
     /// Passes that found no free frame — the encoder was behind.
+    ///
+    /// **The number that says whether the wall kept up.** Zero means every
+    /// pass the window ran composed a frame; anything else is the
+    /// compositor and the encoder together falling behind the display
+    /// rate, and it is the first thing to look at before any timing.
     pub skipped_no_frame: u64,
     /// Passes where composing itself failed. Any non-zero value here is
     /// news; it means the wall stopped and the reason is in the log.
     pub failed: u64,
+    /// Command buffers recorded — what `cpu` is a mean over. Distinct from
+    /// `frames`, which counts the ones that came back.
+    recorded: u64,
+    cpu_total: Duration,
+    cpu_worst: Duration,
     total: Duration,
     worst: Duration,
 }
 
 impl ComposeStats {
-    /// Mean compose time over the run, in milliseconds.
-    pub fn mean_ms(&self) -> f64 {
+    /// Mean render-thread cost of one compose, in milliseconds: bind
+    /// groups, uniforms, recording and submission.
+    pub fn cpu_mean_ms(&self) -> f64 {
+        match self.recorded {
+            0 => 0.0,
+            n => self.cpu_total.as_secs_f64() * 1000.0 / n as f64,
+        }
+    }
+
+    /// Worst single render-thread cost, in milliseconds.
+    pub fn cpu_worst_ms(&self) -> f64 {
+        self.cpu_worst.as_secs_f64() * 1000.0
+    }
+
+    /// Mean submission-to-ready time, in milliseconds. See the module
+    /// docs: this has a floor of about one pass and is not shader time.
+    pub fn ready_mean_ms(&self) -> f64 {
         match self.frames {
             0 => 0.0,
             n => self.total.as_secs_f64() * 1000.0 / n as f64,
         }
     }
 
-    /// Worst single compose, in milliseconds.
-    pub fn worst_ms(&self) -> f64 {
+    /// Worst single submission-to-ready time, in milliseconds.
+    pub fn ready_worst_ms(&self) -> f64 {
         self.worst.as_secs_f64() * 1000.0
     }
 
-    /// The panel line: what composing the wall cost.
+    /// The panel line: what composing the wall cost, in both senses.
     pub fn line(&self) -> String {
         format!(
-            "compose {:.3} ms mean / {:.3} worst over {} frames ({} skipped, {} failed)",
-            self.mean_ms(),
-            self.worst_ms(),
+            "compose cpu {:.3} ms mean / {:.3} worst, ready {:.3} / {:.3} (a pass is the floor) \
+             over {} frames; {} skipped for want of a frame, {} failed",
+            self.cpu_mean_ms(),
+            self.cpu_worst_ms(),
+            self.ready_mean_ms(),
+            self.ready_worst_ms(),
             self.frames,
             self.skipped_no_frame,
             self.failed
@@ -200,6 +252,7 @@ impl Resend {
 
         let Some(frame) = self.sink.acquire() else {
             self.stats.skipped_no_frame += 1;
+            self.sink.report_compose(self.stats);
             return;
         };
         let slot = frame.slot();
@@ -238,6 +291,7 @@ impl Resend {
             }
         }
 
+        let began = Instant::now();
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("compose wall"),
         });
@@ -253,12 +307,19 @@ impl Resend {
         let done = Arc::new(AtomicBool::new(false));
         let flag = Arc::clone(&done);
         queue.submit([encoder.finish()]);
+        // Timed to here: everything above is this thread's own work, and
+        // everything below is waiting for somebody else's.
+        let cpu = began.elapsed();
+        self.stats.recorded += 1;
+        self.stats.cpu_total += cpu;
+        self.stats.cpu_worst = self.stats.cpu_worst.max(cpu);
         queue.on_submitted_work_done(move || flag.store(true, Ordering::Release));
         self.in_flight.push_back(InFlight {
             frame: Some(frame),
             done,
             submitted: Instant::now(),
         });
+        self.sink.report_compose(self.stats);
     }
 
     /// Hand over every wall the GPU has finished with, oldest first.
@@ -303,7 +364,8 @@ mod tests {
         // that it composed nothing rather than printing NaN at an
         // operator.
         let stats = ComposeStats::default();
-        assert_eq!(stats.mean_ms(), 0.0);
+        assert_eq!(stats.cpu_mean_ms(), 0.0);
+        assert_eq!(stats.ready_mean_ms(), 0.0);
         assert!(stats.line().contains("over 0 frames"), "{}", stats.line());
     }
 
@@ -315,7 +377,15 @@ mod tests {
         };
         stats.total = Duration::from_micros(3000);
         stats.worst = Duration::from_micros(2500);
-        assert!((stats.mean_ms() - 1.5).abs() < 1e-9);
-        assert!((stats.worst_ms() - 2.5).abs() < 1e-9);
+        stats.recorded = 4;
+        stats.cpu_total = Duration::from_micros(800);
+        stats.cpu_worst = Duration::from_micros(500);
+        assert!((stats.ready_mean_ms() - 1.5).abs() < 1e-9);
+        assert!((stats.ready_worst_ms() - 2.5).abs() < 1e-9);
+        // The two are means over different counts on purpose: a frame is
+        // recorded before it is ready, so at any moment there are more of
+        // the first than the second.
+        assert!((stats.cpu_mean_ms() - 0.2).abs() < 1e-9);
+        assert!((stats.cpu_worst_ms() - 0.5).abs() < 1e-9);
     }
 }
