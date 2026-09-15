@@ -524,11 +524,18 @@ impl Core {
     fn encode(&mut self, data: &FrameBuf) -> bool {
         // Read out of `self.config` before the encoder is borrowed
         // mutably; all four are `Copy`.
+        //
+        // **`chroma` and `depth` here are the FRAME's, not the codec's**
+        // (ruling 1): what a codec was configured to produce says nothing
+        // about what the bytes in this buffer are, and the buffer is
+        // wire-native. Handing over `config.chroma` was the reading that
+        // produced wrong pixels with no error, which is why the ruling
+        // exists and why these come from the format.
         let (width, height, chroma, depth) = (
             self.config.width,
             self.config.height,
-            self.config.chroma,
-            self.config.depth,
+            self.config.frame_chroma(),
+            self.config.frame_depth(),
         );
         let began = Instant::now();
         let count = {
@@ -541,12 +548,17 @@ impl Core {
                 data,
                 stride: data.len() / height.max(1) as usize,
             }];
+            // A wire-native frame is one linear run of packed bytes, so
+            // it offers one surface. Ruling 5's `surfaces[3]` is per
+            // plane; a planar codec handed one entry refuses by name
+            // rather than reading two null handles.
+            let surfaces = surfaces_of(data);
             let frame = CodecFrame {
                 width,
                 height,
                 chroma,
                 depth,
-                storage: host_or_surface(data, &planes),
+                storage: host_or_surface(&surfaces, &planes),
             };
             match self.encoder.begin(&frame) {
                 Ok(count) => count,
@@ -624,15 +636,32 @@ fn queue(tx: &mut TxSender, packet: TxPacket) -> bool {
 /// lines because the surface is handed over rather than read. A GPU
 /// producer pays nothing; a CPU producer is exactly where it was.
 #[cfg(target_os = "macos")]
-fn host_or_surface<'a>(data: &'a FrameBuf, planes: &'a [Plane<'a>]) -> FrameStorage<'a> {
-    match data.surface() {
-        Some(surface) => FrameStorage::Surface(surface),
+fn surfaces_of(data: &FrameBuf) -> Option<[&lunalux_surface::Surface; 1]> {
+    data.surface().map(|surface| [surface])
+}
+
+#[cfg(target_os = "macos")]
+fn host_or_surface<'a>(
+    surfaces: &'a Option<[&'a lunalux_surface::Surface; 1]>,
+    planes: &'a [Plane<'a>],
+) -> FrameStorage<'a> {
+    match surfaces {
+        Some(surfaces) => FrameStorage::Surfaces(surfaces),
         None => FrameStorage::HostPlanes(planes),
     }
 }
 
 /// The same, on a platform with no surface kind.
 #[cfg(not(target_os = "macos"))]
-fn host_or_surface<'a>(_data: &'a FrameBuf, planes: &'a [Plane<'a>]) -> FrameStorage<'a> {
+fn surfaces_of(_data: &FrameBuf) -> Option<[&(); 1]> {
+    None
+}
+
+/// The same, on a platform with no surface kind.
+#[cfg(not(target_os = "macos"))]
+fn host_or_surface<'a>(
+    _surfaces: &'a Option<[&'a (); 1]>,
+    planes: &'a [Plane<'a>],
+) -> FrameStorage<'a> {
     FrameStorage::HostPlanes(planes)
 }

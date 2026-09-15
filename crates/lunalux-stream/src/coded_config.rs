@@ -23,7 +23,7 @@ use lunalux_sdp::model::{
 };
 use lunalux_timebase::ClockQuality;
 use st2110_core::coded::{self, MAX_CODED_UNIT_BYTES};
-use st2110_core::format::VideoFormat;
+use st2110_core::format::{PixelFormat, VideoFormat};
 
 use crate::error::{ConfigError, StreamError};
 use crate::sender_config::{
@@ -32,6 +32,28 @@ use crate::sender_config::{
 
 /// The SMPTE standard number a compressed essence declares.
 pub const CODED_SMPTE_STANDARD_NUMBER: &str = "ST2110-22:2019";
+
+/// The chroma structure a frame in `pixel` **actually is**.
+///
+/// Ruling 1 (`codec-plugin.md`): `frame.chroma` is what the bytes are,
+/// never what the codec was configured to produce. This engine's frame
+/// buffers are wire-native, and every pixel format it has is 4:2:2 — so
+/// this function is the one place that answers the question, and it
+/// answers it from the buffer's own format rather than from any codec
+/// setting. When a second pixel format arrives, this match stops
+/// compiling, which is the point of writing it this way.
+pub fn frame_chroma(pixel: PixelFormat) -> Chroma {
+    match pixel {
+        PixelFormat::YCbCr422_10 => Chroma::Yuv422,
+    }
+}
+
+/// The bit depth a frame in `pixel` actually carries.
+pub fn frame_depth(pixel: PixelFormat) -> Depth {
+    match pixel {
+        PixelFormat::YCbCr422_10 => Depth::Ten,
+    }
+}
 
 /// Default bytes of scratch a receiver keeps for rebuilding one coded
 /// unit.
@@ -76,6 +98,12 @@ pub struct CodedSenderConfig {
     /// ADR 0026 decision 4 settles the value: **4:4:4, never 4:2:0.** The
     /// 4:2:2 wire format converts to 4:4:4 exactly — C-01 measured
     /// infinite PSNR both ways — and 4:2:0 costs real chroma for nothing.
+    ///
+    /// **This is not the chroma of the frames this sender hands over.**
+    /// Ruling 1 makes those two different questions: a frame says what its
+    /// bytes are ([`frame_chroma`], from [`Self::format`]), and this field
+    /// says what the codec's bitstream carries. A codec is asked to accept
+    /// the first and produce the second.
     pub chroma: Chroma,
     pub depth: Depth,
     /// Target bits per pixel × 1000. 400 is the 0.4 bpp C-01 measured a
@@ -192,7 +220,30 @@ impl CodedSenderConfig {
             bpp_x1000: self.bpp_x1000,
             frame_rate_num: self.frame_rate.num,
             frame_rate_den: self.frame_rate.den,
+            packet_boundary: self.codec_packet_boundary(),
         }
+    }
+
+    /// The packet boundary the encoder is asked for — **the same number
+    /// the packetizer uses** (ruling 4).
+    ///
+    /// Coded bytes ride behind the -22 payload header, so the bytes
+    /// available to the codec are the payload budget less that header.
+    /// Asking for the whole budget would produce packets that are one
+    /// header too big for every datagram, which the payload format would
+    /// then split — legal, and pointless.
+    pub fn codec_packet_boundary(&self) -> u32 {
+        self.payload_budget.saturating_sub(coded::HEADER_LEN) as u32
+    }
+
+    /// What the frames this sender hands a codec **are** (ruling 1).
+    pub fn frame_chroma(&self) -> Chroma {
+        frame_chroma(self.format.pixel)
+    }
+
+    /// The depth those frames carry.
+    pub fn frame_depth(&self) -> Depth {
+        frame_depth(self.format.pixel)
     }
 
     /// Nanoseconds in one frame period.
@@ -306,6 +357,7 @@ impl CodedSenderConfig {
             sampling: match self.chroma {
                 Chroma::Yuv444 => Sampling::YCbCr444,
                 Chroma::Yuv420 => Sampling::YCbCr420,
+                Chroma::Yuv422 => Sampling::YCbCr422,
             },
             depth: self.depth.bits(),
             width: self.width,
@@ -354,6 +406,8 @@ pub struct CodedReceiverConfig {
     pub width: u32,
     pub height: u32,
     pub frame_rate: Rational,
+    /// What the codec is configured to produce — not what the frames this
+    /// receiver asks it to write are. See [`CodedSenderConfig::chroma`].
     pub chroma: Chroma,
     pub depth: Depth,
     /// Largest coded unit this session will rebuild. See
@@ -394,9 +448,14 @@ impl CodedReceiverConfig {
                 encoding: fmtp.encoding.to_string(),
             });
         }
+        // `a=fmtp`'s sampling describes the *essence* — what a decoder
+        // produces — which is what the codec is configured for. A 4:2:2
+        // stream is a codec configured 4:2:2 where one exists, and this
+        // is where a sender's declaration is read back symmetrically.
         let chroma = match fmtp.sampling {
             Sampling::YCbCr444 => Chroma::Yuv444,
             Sampling::YCbCr420 => Chroma::Yuv420,
+            Sampling::YCbCr422 => Chroma::Yuv422,
             ref other => {
                 return Err(ConfigError::UnsupportedSampling {
                     value: other.to_string(),
@@ -466,7 +525,22 @@ impl CodedReceiverConfig {
             bpp_x1000: 0,
             frame_rate_num: self.frame_rate.num,
             frame_rate_den: self.frame_rate.den,
+            // A decoder is not packetizing anything, so it has no use for
+            // a boundary and the ABI says so. Zero is "the codec's own
+            // default", which for a decoder means nothing at all.
+            packet_boundary: 0,
         }
+    }
+
+    /// What the frames this receiver asks a codec to write **are**
+    /// (ruling 1).
+    pub fn frame_chroma(&self) -> Chroma {
+        frame_chroma(self.format.pixel)
+    }
+
+    /// The depth those frames carry.
+    pub fn frame_depth(&self) -> Depth {
+        frame_depth(self.format.pixel)
     }
 
     /// Bytes in one decoded frame.

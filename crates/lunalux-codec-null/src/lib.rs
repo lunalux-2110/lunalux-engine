@@ -58,6 +58,7 @@ use std::ffi::{c_char, c_void};
 
 const ABI_VERSION: u32 = 1;
 const MAX_PLANES: usize = 4;
+const MAX_SURFACES: usize = 3;
 
 const CAP_ENCODE: u32 = 1 << 0;
 const CAP_DECODE: u32 = 1 << 1;
@@ -66,15 +67,16 @@ const CAP_HOST_PLANES: u32 = 1 << 3;
 
 const CHROMA_444: u32 = 1 << 0;
 const CHROMA_420: u32 = 1 << 1;
+const CHROMA_422: u32 = 1 << 2;
 
 const DEPTH_8: u32 = 1 << 0;
 const DEPTH_10: u32 = 1 << 1;
 const DEPTH_12: u32 = 1 << 2;
 
-const ERR_ARGUMENT: i32 = -1;
-const ERR_BUFFER: i32 = -3;
-const ERR_STATE: i32 = -4;
-const ERR_INTERNAL: i32 = -5;
+const ERR_NULL_ARG: i32 = -1;
+const ERR_SHORT_BUFFER: i32 = -4;
+const ERR_SEQUENCE: i32 = -6;
+const ERR_BACKEND: i32 = -9;
 
 const FRAME_HOST_PLANES: u32 = 0;
 const FRAME_IOSURFACE: u32 = 1;
@@ -90,7 +92,7 @@ pub struct Frame {
     pub plane_count: u32,
     pub planes: [*mut u8; MAX_PLANES],
     pub strides: [usize; MAX_PLANES],
-    pub surface: *mut c_void,
+    pub surfaces: [*mut c_void; MAX_SURFACES],
 }
 
 #[repr(C)]
@@ -103,7 +105,7 @@ pub struct Config {
     pub bpp_x1000: u32,
     pub frame_rate_num: u32,
     pub frame_rate_den: u32,
-    pub reserved: u32,
+    pub packet_boundary: u32,
 }
 
 #[repr(C)]
@@ -127,7 +129,9 @@ pub struct CodecV1 {
     pub decode_packet: Option<unsafe extern "C" fn(*mut c_void, *const u8, usize) -> i32>,
     pub decode_finish: Option<unsafe extern "C" fn(*mut c_void, *mut Frame) -> i32>,
 
-    pub last_error: Option<unsafe extern "C" fn(*mut c_void) -> *const c_char>,
+    pub encoder_last_error: Option<unsafe extern "C" fn(*mut c_void) -> *const c_char>,
+    pub decoder_last_error: Option<unsafe extern "C" fn(*mut c_void) -> *const c_char>,
+    pub create_error: Option<unsafe extern "C" fn() -> *const c_char>,
 }
 
 // SAFETY: a bag of function pointers and pointers to string literals in
@@ -161,8 +165,18 @@ pub const FILL: u8 = 0x80;
 pub const PACKET_HEADER_BYTES: usize = 8;
 
 /// Environment variable that overrides the ABI version `describe`
-/// reports. The one test seam; see the module docs.
+/// reports. A test seam; see the module docs.
 pub const ABI_VERSION_ENV: &str = "LUNALUX_NULL_CODEC_ABI_VERSION";
+
+/// Environment variable that narrows the chroma mask `describe` reports to
+/// 4:4:4 alone.
+///
+/// The second test seam, and it exists for **ruling 1's refusal**. The
+/// host must decline, by name, a frame whose chroma a plugin did not
+/// advertise — and this codec honestly advertises all three, so without a
+/// seam there is no way to stand up the one case that matters. A fixture
+/// that cannot produce the failure it is meant to prove is not a fixture.
+pub const CHROMA_MASK_ENV: &str = "LUNALUX_NULL_CODEC_CHROMA_444_ONLY";
 
 thread_local! {
     /// The reason the last create failed, for `last_error(NULL)`.
@@ -276,7 +290,7 @@ unsafe fn frame_bytes_of(frame: &Frame) -> Option<usize> {
         }
         #[cfg(target_os = "macos")]
         FRAME_IOSURFACE => {
-            let ptr = std::ptr::NonNull::new(frame.surface)?;
+            let ptr = std::ptr::NonNull::new(frame.surfaces[0])?;
             // SAFETY: the ABI says this is a live IOSurfaceRef borrowed
             // for the call; `from_raw` retains and the handle releases
             // when it drops at the end of this block.
@@ -316,7 +330,7 @@ unsafe fn read_frame(frame: &Frame, out: &mut [u8]) -> bool {
         }
         #[cfg(target_os = "macos")]
         FRAME_IOSURFACE => {
-            let Some(ptr) = std::ptr::NonNull::new(frame.surface) else {
+            let Some(ptr) = std::ptr::NonNull::new(frame.surfaces[0]) else {
                 return false;
             };
             // SAFETY: the ABI says this is a live IOSurfaceRef borrowed
@@ -363,7 +377,7 @@ unsafe fn write_frame(frame: &mut Frame, src: &[u8]) -> bool {
         }
         #[cfg(target_os = "macos")]
         FRAME_IOSURFACE => {
-            let Some(ptr) = std::ptr::NonNull::new(frame.surface) else {
+            let Some(ptr) = std::ptr::NonNull::new(frame.surfaces[0]) else {
                 return false;
             };
             // SAFETY: as in `read_frame`.
@@ -420,29 +434,29 @@ unsafe extern "C" fn destroy(instance: *mut c_void) {
 /// `instance` must be a live instance; `frame` a valid frame.
 unsafe extern "C" fn encode_begin(instance: *mut c_void, frame: *const Frame) -> i32 {
     let Some(state) = (unsafe { instance.cast::<Instance>().as_mut() }) else {
-        return ERR_ARGUMENT;
+        return ERR_NULL_ARG;
     };
     let Some(frame) = (unsafe { frame.as_ref() }) else {
-        return state.fail("null frame", ERR_ARGUMENT);
+        return state.fail("null frame", ERR_NULL_ARG);
     };
     // SAFETY: a valid frame per the caller's contract.
     let bytes = match unsafe { frame_bytes_of(frame) } {
         Some(bytes) => bytes,
-        None => return state.fail("a frame with no readable bytes", ERR_ARGUMENT),
+        None => return state.fail("a frame with no readable bytes", ERR_NULL_ARG),
     };
     if bytes > state.capacity {
         let text = format!(
             "frame is {bytes} bytes; this configuration's ceiling is {}",
             state.capacity
         );
-        return state.fail(&text, ERR_ARGUMENT);
+        return state.fail(&text, ERR_NULL_ARG);
     }
     state.frame_bytes = bytes;
     // SAFETY: a valid frame; the slice is exactly `bytes` long.
     if !unsafe { read_frame(frame, &mut state.buffer[..bytes]) } {
         return state.fail(
             "could not read the frame this codec was handed",
-            ERR_ARGUMENT,
+            ERR_NULL_ARG,
         );
     }
     state.packets = bytes.div_ceil(PACKET_BYTES);
@@ -460,17 +474,17 @@ unsafe extern "C" fn encode_take(
     cap: usize,
 ) -> i32 {
     let Some(state) = (unsafe { instance.cast::<Instance>().as_mut() }) else {
-        return ERR_ARGUMENT;
+        return ERR_NULL_ARG;
     };
     if buf.is_null() {
-        return state.fail("null packet buffer", ERR_ARGUMENT);
+        return state.fail("null packet buffer", ERR_NULL_ARG);
     }
     if state.packets == 0 {
-        return state.fail("encode_take before encode_begin", ERR_STATE);
+        return state.fail("encode_take before encode_begin", ERR_SEQUENCE);
     }
     if index as usize >= state.packets {
         let text = format!("packet {index} of {}", state.packets);
-        return state.fail(&text, ERR_STATE);
+        return state.fail(&text, ERR_SEQUENCE);
     }
 
     let offset = index as usize * PACKET_BYTES;
@@ -478,9 +492,9 @@ unsafe extern "C" fn encode_take(
     let needed = PACKET_HEADER_BYTES + len;
     if cap < needed {
         // The host may retry the same index with a bigger buffer, which
-        // is exactly what the ABI says ERR_BUFFER means.
+        // is exactly what the ABI says ERR_SHORT_BUFFER means.
         let text = format!("packet {index} is {needed} bytes and the buffer holds {cap}");
-        return state.fail(&text, ERR_BUFFER);
+        return state.fail(&text, ERR_SHORT_BUFFER);
     }
 
     // SAFETY: `buf` addresses `cap` bytes and `needed <= cap`.
@@ -497,15 +511,15 @@ unsafe extern "C" fn encode_take(
 /// `instance` must be a live instance; `buf` must address `len` bytes.
 unsafe extern "C" fn decode_packet(instance: *mut c_void, buf: *const u8, len: usize) -> i32 {
     let Some(state) = (unsafe { instance.cast::<Instance>().as_mut() }) else {
-        return ERR_ARGUMENT;
+        return ERR_NULL_ARG;
     };
     if buf.is_null() {
-        return state.fail("null packet", ERR_ARGUMENT);
+        return state.fail("null packet", ERR_NULL_ARG);
     }
     if len < PACKET_HEADER_BYTES {
         let text =
             format!("a packet of {len} bytes cannot carry an {PACKET_HEADER_BYTES}-byte header");
-        return state.fail(&text, ERR_ARGUMENT);
+        return state.fail(&text, ERR_NULL_ARG);
     }
     // SAFETY: the caller's contract — `buf` addresses `len` bytes.
     let packet = unsafe { std::slice::from_raw_parts(buf, len) };
@@ -517,7 +531,7 @@ unsafe extern "C" fn decode_packet(instance: *mut c_void, buf: *const u8, len: u
             "packet declares {declared} bytes and carries {}",
             body.len()
         );
-        return state.fail(&text, ERR_ARGUMENT);
+        return state.fail(&text, ERR_NULL_ARG);
     }
     if offset + declared > state.capacity {
         let text = format!(
@@ -525,7 +539,7 @@ unsafe extern "C" fn decode_packet(instance: *mut c_void, buf: *const u8, len: u
             offset + declared,
             state.capacity
         );
-        return state.fail(&text, ERR_ARGUMENT);
+        return state.fail(&text, ERR_NULL_ARG);
     }
 
     // The deterministic fill: everything starts as FILL, and only what
@@ -545,10 +559,10 @@ unsafe extern "C" fn decode_packet(instance: *mut c_void, buf: *const u8, len: u
 /// `instance` must be a live instance; `frame_out` a valid writable frame.
 unsafe extern "C" fn decode_finish(instance: *mut c_void, frame_out: *mut Frame) -> i32 {
     let Some(state) = (unsafe { instance.cast::<Instance>().as_mut() }) else {
-        return ERR_ARGUMENT;
+        return ERR_NULL_ARG;
     };
     let Some(frame) = (unsafe { frame_out.as_mut() }) else {
-        return state.fail("null output frame", ERR_ARGUMENT);
+        return state.fail("null output frame", ERR_NULL_ARG);
     };
     if state.needs_clear {
         // Not one packet arrived. The contract still holds: a whole frame
@@ -559,21 +573,21 @@ unsafe extern "C" fn decode_finish(instance: *mut c_void, frame_out: *mut Frame)
     // SAFETY: a valid frame per the caller's contract.
     let bytes = match unsafe { frame_bytes_of(frame) } {
         Some(bytes) => bytes,
-        None => return state.fail("an output frame with no writable bytes", ERR_ARGUMENT),
+        None => return state.fail("an output frame with no writable bytes", ERR_NULL_ARG),
     };
     if bytes > state.capacity {
         let text = format!(
             "output frame is {bytes} bytes; this configuration's ceiling is {}",
             state.capacity
         );
-        return state.fail(&text, ERR_ARGUMENT);
+        return state.fail(&text, ERR_NULL_ARG);
     }
     state.frame_bytes = bytes;
     // SAFETY: a valid writable frame; the slice is exactly `bytes` long.
     if !unsafe { write_frame(frame, &state.buffer[..bytes]) } {
         return state.fail(
             "could not write the frame this codec was handed",
-            ERR_INTERNAL,
+            ERR_BACKEND,
         );
     }
     state.needs_clear = true;
@@ -584,19 +598,40 @@ unsafe extern "C" fn decode_finish(instance: *mut c_void, frame_out: *mut Frame)
 /// # Safety
 ///
 /// `instance` must be null or a live instance.
+///
+/// Ruling 6 splits this into two typed calls on the C side. Both kinds of
+/// instance are the same `Instance` here — an identity codec's encoder and
+/// decoder differ only in which direction bytes move — so both function
+/// pointers address this one body, which is honest rather than lazy: the
+/// typing exists so a *caller* cannot pass the wrong instance kind, and
+/// this codec has only one.
 unsafe extern "C" fn last_error(instance: *mut c_void) -> *const c_char {
     if instance.is_null() {
-        return GLOBAL_ERROR.with(|slot| {
-            let mut slot = slot.borrow_mut();
-            if slot.is_empty() {
-                slot.extend_from_slice(b"no error\0");
-            }
-            slot.as_ptr().cast()
-        });
+        // Not the create failure path any more (that is `create_error`),
+        // but a null instance still has to answer with a string rather
+        // than a null pointer: the ABI says `last_error` never returns
+        // NULL, and a host that got one here would be reading address
+        // zero while trying to report someone else's bug.
+        return c"not a live instance handle".as_ptr();
     }
     // SAFETY: the caller's contract — a live instance.
     let state = unsafe { &*instance.cast::<Instance>() };
     state.error.as_ptr().cast()
+}
+
+/// Why the last `create` returned NULL (ruling 6).
+///
+/// # Safety
+///
+/// Takes nothing; returns a pointer valid until the next create.
+unsafe extern "C" fn create_error() -> *const c_char {
+    GLOBAL_ERROR.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        if slot.is_empty() {
+            slot.extend_from_slice(b"no error\0");
+        }
+        slot.as_ptr().cast()
+    })
 }
 
 const CODEC_ID: &[u8] = b"null\0";
@@ -610,8 +645,12 @@ static DESCRIPTION: CodecV1 = CodecV1 {
     abi_version: ABI_VERSION,
     capabilities: CAP_ENCODE | CAP_DECODE | CAP_SURFACE | CAP_HOST_PLANES,
     // An identity codec genuinely does not care what the bytes mean, so
-    // declaring everything is honest rather than generous.
-    chroma_mask: CHROMA_444 | CHROMA_420,
+    // declaring everything is honest rather than generous — and since
+    // ruling 1 that includes **4:2:2**, which is what this engine's frames
+    // actually are. Without the 422 bit the host's ruled per-frame refusal
+    // would decline every wire-native frame, and the conformance suite
+    // would be testing the refusal rather than the path.
+    chroma_mask: CHROMA_444 | CHROMA_420 | CHROMA_422,
     depth_mask: DEPTH_8 | DEPTH_10 | DEPTH_12,
     codec_id: CODEC_ID.as_ptr().cast(),
     media_subtype: MEDIA_SUBTYPE.as_ptr().cast(),
@@ -628,7 +667,9 @@ static DESCRIPTION: CodecV1 = CodecV1 {
     decode_packet: Some(decode_packet),
     decode_finish: Some(decode_finish),
 
-    last_error: Some(last_error),
+    encoder_last_error: Some(last_error),
+    decoder_last_error: Some(last_error),
+    create_error: Some(create_error),
 };
 
 /// The same description with a version this host does not speak, for the
@@ -638,13 +679,20 @@ static WRONG_VERSION: CodecV1 = CodecV1 {
     ..copy_of_description()
 };
 
+/// The same description claiming 4:4:4 and nothing else, for the refusal
+/// seam. See [`CHROMA_MASK_ENV`].
+static CHROMA_444_ONLY: CodecV1 = CodecV1 {
+    chroma_mask: CHROMA_444,
+    ..copy_of_description()
+};
+
 /// `Clone` is not const, and `CodecV1` holds raw pointers, so the second
 /// static is built by a const fn rather than by `..DESCRIPTION`.
 const fn copy_of_description() -> CodecV1 {
     CodecV1 {
         abi_version: ABI_VERSION,
         capabilities: CAP_ENCODE | CAP_DECODE | CAP_SURFACE | CAP_HOST_PLANES,
-        chroma_mask: CHROMA_444 | CHROMA_420,
+        chroma_mask: CHROMA_444 | CHROMA_420 | CHROMA_422,
         depth_mask: DEPTH_8 | DEPTH_10 | DEPTH_12,
         codec_id: CODEC_ID.as_ptr().cast(),
         media_subtype: MEDIA_SUBTYPE.as_ptr().cast(),
@@ -658,7 +706,9 @@ const fn copy_of_description() -> CodecV1 {
         decoder_destroy: Some(destroy),
         decode_packet: Some(decode_packet),
         decode_finish: Some(decode_finish),
-        last_error: Some(last_error),
+        encoder_last_error: Some(last_error),
+        decoder_last_error: Some(last_error),
+        create_error: Some(create_error),
     }
 }
 
@@ -673,6 +723,9 @@ const fn copy_of_description() -> CodecV1 {
 pub unsafe extern "C" fn lunalux_codec_describe_v1() -> *const CodecV1 {
     if std::env::var_os(ABI_VERSION_ENV).is_some() {
         return &WRONG_VERSION;
+    }
+    if std::env::var_os(CHROMA_MASK_ENV).is_some() {
+        return &CHROMA_444_ONLY;
     }
     &DESCRIPTION
 }

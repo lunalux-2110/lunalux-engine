@@ -90,4 +90,23 @@ pub enum CodecError {
         found: usize,
         max: usize,
     },
+    #[error(
+        "codec `{codec}`: handed a {found} frame, which it did not advertise — it accepts \
+         {advertised}. A frame's chroma is what its bytes are, so this is a configuration to \
+         fix, not a picture to convert"
+    )]
+    FrameChroma {
+        codec: String,
+        found: String,
+        advertised: String,
+    },
+    #[error(
+        "codec `{codec}`: a frame in a platform surface may carry at most {max} surfaces, and \
+         this one needs {found}"
+    )]
+    TooManySurfaces {
+        codec: String,
+        found: usize,
+        max: usize,
+    },
 }

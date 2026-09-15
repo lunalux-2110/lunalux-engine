@@ -31,7 +31,7 @@
 //! short of a separate process does, and ADR 0015 budgeted that as a later
 //! version's question.
 
-use std::ffi::{c_void, CStr};
+use std::ffi::{c_char, c_void, CStr};
 use std::path::{Path, PathBuf};
 use std::ptr::NonNull;
 use std::sync::Arc;
@@ -43,14 +43,23 @@ use crate::library::Library;
 
 /// Chroma structure, as the ABI spells it.
 ///
-/// Two values, because the bitstream C-01 measured has exactly one bit for
-/// this. ADR 0026 decision 4 settles which we use — **4:4:4, never 4:2:0**
-/// — and [`Chroma::Yuv420`] exists so a plugin that supports it can say so,
-/// not because this engine will ask for it.
+/// Three values since ruling 1. Which one a given number means depends on
+/// where it is read, and the distinction is the whole point of the ruling:
+///
+/// - on a [`CodecConfig`], it is **what the codec is configured to
+///   produce** — the structure its bitstream carries. ADR 0026 decision 4
+///   settles that for this engine: 4:4:4, never 4:2:0.
+/// - on a frame, it is **what the bytes are**. This engine's frames are
+///   wire-native, so that is [`Chroma::Yuv422`].
+///
+/// A plugin advertises, in `chroma_mask`, every chroma a *frame* handed to
+/// it may be in — so PyroWave, whose bitstream has no 4:2:2 at all, still
+/// advertises 422 and converts internally.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Chroma {
     Yuv444,
     Yuv420,
+    Yuv422,
 }
 
 impl Chroma {
@@ -59,6 +68,7 @@ impl Chroma {
         match self {
             Chroma::Yuv444 => abi::CHROMA_444,
             Chroma::Yuv420 => abi::CHROMA_420,
+            Chroma::Yuv422 => abi::CHROMA_422,
         }
     }
 }
@@ -68,6 +78,7 @@ impl std::fmt::Display for Chroma {
         f.write_str(match self {
             Chroma::Yuv444 => "4:4:4",
             Chroma::Yuv420 => "4:2:0",
+            Chroma::Yuv422 => "4:2:2",
         })
     }
 }
@@ -119,6 +130,10 @@ pub struct CodecConfig {
     pub bpp_x1000: u32,
     pub frame_rate_num: u32,
     pub frame_rate_den: u32,
+    /// Bytes to aim to fit one coded packet into — the session's payload
+    /// boundary, which the host knows and the codec cannot (ruling 4).
+    /// Zero asks for the codec's own default.
+    pub packet_boundary: u32,
 }
 
 impl CodecConfig {
@@ -131,7 +146,7 @@ impl CodecConfig {
             bpp_x1000: self.bpp_x1000,
             frame_rate_num: self.frame_rate_num,
             frame_rate_den: self.frame_rate_den,
-            reserved: 0,
+            packet_boundary: self.packet_boundary,
         }
     }
 
@@ -216,6 +231,11 @@ impl std::fmt::Display for CodecInfo {
 pub(crate) struct PluginInner {
     api: CodecV1,
     codec_id: String,
+    /// Every chroma a *frame* handed to this plugin may be in — the
+    /// `chroma_mask` it advertised (ruling 1). Held here so an instance
+    /// can refuse a frame by name without a second trip through
+    /// `describe`.
+    accepted_chroma: Vec<Chroma>,
     _library: Library,
 }
 
@@ -228,15 +248,74 @@ pub(crate) struct PluginInner {
 unsafe impl Send for PluginInner {}
 unsafe impl Sync for PluginInner {}
 
+/// Which of the two typed `last_error` calls a failure should be read
+/// from (ruling 6).
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum ErrorSource {
+    Encoder,
+    Decoder,
+}
+
 impl PluginInner {
-    /// The plugin's `last_error`, copied out immediately.
-    fn last_error(&self, instance: *mut c_void) -> String {
-        let Some(f) = self.api.last_error else {
+    /// The plugin's `last_error` for a live instance, copied out
+    /// immediately.
+    fn last_error(&self, which: ErrorSource, instance: *mut c_void) -> String {
+        let f = match which {
+            ErrorSource::Encoder => self.api.encoder_last_error,
+            ErrorSource::Decoder => self.api.decoder_last_error,
+        };
+        let Some(f) = f else {
             return "the plugin offers no error text".to_string();
         };
-        // SAFETY: validated non-null at load; `instance` is either a live
-        // instance from this plugin or null, both of which the ABI allows.
-        let raw = unsafe { f(instance) };
+        // SAFETY: validated non-null at load, and `instance` is a live
+        // instance of the matching kind from this plugin — which is what
+        // makes the two typed calls safe to pick between here.
+        Self::text(unsafe { f(instance) })
+    }
+
+    /// Why a create returned NULL. The one failure with no instance to
+    /// hang an error off (ruling 6).
+    fn create_error(&self) -> String {
+        let Some(f) = self.api.create_error else {
+            return "the plugin offers no error text".to_string();
+        };
+        // SAFETY: validated non-null at load and taking no arguments.
+        Self::text(unsafe { f() })
+    }
+
+    /// Refuse, by name, a frame whose chroma this plugin did not
+    /// advertise — **ruling 1's first-run refusal**.
+    ///
+    /// This is the check that turns the worst failure this boundary can
+    /// have into the mildest one. `frame.chroma` says what the bytes are;
+    /// a plugin that never advertised that structure would read them as
+    /// something else and produce a picture that is wrong but not
+    /// obviously wrong. Refusing here means a plugin author, or an
+    /// operator with a codec that does not suit the path, finds out on the
+    /// first frame with a message naming both sides of the disagreement.
+    ///
+    /// Checked on our side rather than left to the plugin for the reason
+    /// `check_config` gives: a plugin is entitled to answer "unsupported"
+    /// and this host would report that faithfully, but the message from
+    /// *here* names what the codec does accept, which is what the reader
+    /// needs in order to change something.
+    fn check_frame_chroma(&self, chroma: Chroma) -> Result<(), CodecError> {
+        if self.accepted_chroma.contains(&chroma) {
+            return Ok(());
+        }
+        Err(CodecError::FrameChroma {
+            codec: self.codec_id.clone(),
+            found: chroma.to_string(),
+            advertised: self
+                .accepted_chroma
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(" and "),
+        })
+    }
+
+    fn text(raw: *const c_char) -> String {
         if raw.is_null() {
             // The ABI says never null. A plugin that breaks that promise
             // is reported for breaking it rather than followed into a
@@ -308,6 +387,7 @@ impl CodecPlugin {
             inner: Arc::new(PluginInner {
                 api,
                 codec_id: info.codec_id.clone(),
+                accepted_chroma: info.chroma.clone(),
                 _library: library,
             }),
             info,
@@ -335,7 +415,7 @@ impl CodecPlugin {
         let instance = NonNull::new(raw).ok_or_else(|| CodecError::Configure {
             codec: self.info.codec_id.clone(),
             geometry: config.geometry(),
-            reason: self.inner.last_error(std::ptr::null_mut()),
+            reason: self.inner.create_error(),
         })?;
         Ok(Encoder {
             inner: Arc::clone(&self.inner),
@@ -359,7 +439,7 @@ impl CodecPlugin {
         let instance = NonNull::new(raw).ok_or_else(|| CodecError::Configure {
             codec: self.info.codec_id.clone(),
             geometry: config.geometry(),
-            reason: self.inner.last_error(std::ptr::null_mut()),
+            reason: self.inner.create_error(),
         })?;
         Ok(Decoder {
             inner: Arc::clone(&self.inner),
@@ -464,6 +544,9 @@ impl Encoder {
     /// compressed essence where it was constant for an uncompressed one.
     pub fn begin(&mut self, frame: &CodecFrame<'_>) -> Result<u32, CodecError> {
         self.packet_count = None;
+        // Ruling 1, before anything is handed over: this frame's bytes are
+        // in a structure the plugin said it could read, or it does not go.
+        self.inner.check_frame_chroma(frame.chroma)?;
         let begin = self
             .inner
             .api
@@ -526,7 +609,7 @@ impl Encoder {
         // plugin itself reported, and a buffer whose real length travels
         // with it.
         let result = unsafe { take(self.instance.as_ptr(), index, buf.as_mut_ptr(), buf.len()) };
-        if result == abi::ERR_BUFFER {
+        if result == abi::ERR_SHORT_BUFFER {
             return Err(CodecError::PacketBuffer {
                 codec: self.inner.codec_id.clone(),
                 index,
@@ -556,7 +639,9 @@ impl Encoder {
             codec: self.inner.codec_id.clone(),
             call,
             detail: abi::error_name(code),
-            reason: self.inner.last_error(self.instance.as_ptr()),
+            reason: self
+                .inner
+                .last_error(ErrorSource::Encoder, self.instance.as_ptr()),
         }
     }
 }
@@ -626,6 +711,10 @@ impl Decoder {
     /// plugin's contract — so the outcome of loss is a defined picture,
     /// never a torn one and never whatever the buffer held before.
     pub fn finish(&mut self, out: &mut CodecFrameMut<'_>) -> Result<(), CodecError> {
+        // Ruling 1 applies in this direction too: the host is asking the
+        // plugin to *write* bytes in a particular structure, and a plugin
+        // that never advertised it cannot.
+        self.inner.check_frame_chroma(out.chroma)?;
         let finish = self
             .inner
             .api
@@ -649,7 +738,9 @@ impl Decoder {
             codec: self.inner.codec_id.clone(),
             call,
             detail: abi::error_name(code),
-            reason: self.inner.last_error(self.instance.as_ptr()),
+            reason: self
+                .inner
+                .last_error(ErrorSource::Decoder, self.instance.as_ptr()),
         }
     }
 }
@@ -750,8 +841,14 @@ fn validate(path: &Path, api: &CodecV1, library_path: &Path) -> Result<CodecInfo
             return Err(missing("decode", "decode_finish"));
         }
     }
-    if api.last_error.is_none() {
-        return Err(missing("any capability", "last_error"));
+    if api.capabilities & abi::CAP_ENCODE != 0 && api.encoder_last_error.is_none() {
+        return Err(missing("encode", "encoder_last_error"));
+    }
+    if api.capabilities & abi::CAP_DECODE != 0 && api.decoder_last_error.is_none() {
+        return Err(missing("decode", "decoder_last_error"));
+    }
+    if api.create_error.is_none() {
+        return Err(missing("any capability", "create_error"));
     }
     if api.capabilities & (abi::CAP_ENCODE | abi::CAP_DECODE) == 0 {
         return Err(CodecError::NoCapabilities {
@@ -770,6 +867,9 @@ fn validate(path: &Path, api: &CodecV1, library_path: &Path) -> Result<CodecInfo
     }
     if api.chroma_mask & abi::CHROMA_420 != 0 {
         chroma.push(Chroma::Yuv420);
+    }
+    if api.chroma_mask & abi::CHROMA_422 != 0 {
+        chroma.push(Chroma::Yuv422);
     }
     let mut depths = Vec::new();
     if api.depth_mask & abi::DEPTH_8 != 0 {

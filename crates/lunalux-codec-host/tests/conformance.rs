@@ -34,7 +34,29 @@ fn config() -> CodecConfig {
         bpp_x1000: 4000,
         frame_rate_num: 60,
         frame_rate_den: 1,
+        // The boundary a 1200-byte payload leaves for coded bytes. The
+        // null codec ignores it — its packets are a fixed 1500 on purpose
+        // — which is itself worth having in the fixture: ruling 4 makes
+        // this a *request*, and a codec is allowed to exceed it.
+        packet_boundary: 1192,
     }
+}
+
+/// The fixture must accept the frames this engine actually has.
+///
+/// Ruling 1: `chroma_mask` is the set a *frame* may be in, not the set a
+/// codec can be configured to produce. This engine's buffers are
+/// wire-native 4:2:2, so a conformance fixture without the 422 bit would
+/// be refused every frame in this file — and the suite would be testing
+/// the refusal rather than the path it is meant to cover.
+#[test]
+fn the_fixture_advertises_the_chroma_this_engines_frames_are_in() {
+    let plugin = load_null();
+    assert!(
+        plugin.info().chroma.contains(&Chroma::Yuv422),
+        "the null codec advertises 4:2:2: {:?}",
+        plugin.info().chroma
+    );
 }
 
 /// Picture bytes from a stated rule, so a failure is readable: byte `i` is
@@ -278,12 +300,13 @@ fn a_frame_may_be_handed_over_as_a_gpu_surface() {
     source.map_mut().expect("mappable").copy_from_slice(&pixels);
 
     let mut encoder = plugin.encoder(config()).expect("an encoder");
+    let surfaces = [&source];
     let frame = CodecFrame {
         width: WIDTH,
         height: HEIGHT,
         chroma: Chroma::Yuv444,
         depth: Depth::Eight,
-        storage: FrameStorage::Surface(&source),
+        storage: FrameStorage::Surfaces(&surfaces),
     };
     let count = encoder.begin(&frame).expect("encodes from a surface");
     let mut buf = vec![0u8; 16_384];
@@ -300,14 +323,19 @@ fn a_frame_may_be_handed_over_as_a_gpu_surface() {
     for packet in &packets {
         decoder.packet(packet).expect("decodes");
     }
-    let mut out = CodecFrameMut {
-        width: WIDTH,
-        height: HEIGHT,
-        chroma: Chroma::Yuv444,
-        depth: Depth::Eight,
-        storage: FrameStorageMut::Surface(&mut sink),
-    };
-    decoder.finish(&mut out).expect("finishes into a surface");
+    // Scoped, because the frame borrows the surface array which borrows
+    // the surface: reading the surface back needs both borrows over.
+    {
+        let mut sinks = [&mut sink];
+        let mut out = CodecFrameMut {
+            width: WIDTH,
+            height: HEIGHT,
+            chroma: Chroma::Yuv444,
+            depth: Depth::Eight,
+            storage: FrameStorageMut::Surfaces(&mut sinks),
+        };
+        decoder.finish(&mut out).expect("finishes into a surface");
+    }
 
     assert_eq!(&sink.map().expect("mappable")[..], &pixels[..]);
 }
@@ -327,13 +355,14 @@ fn the_two_frame_storages_interoperate_in_both_directions() {
     source.map_mut().expect("mappable").copy_from_slice(&pixels);
 
     let mut encoder = plugin.encoder(config()).expect("an encoder");
+    let surfaces = [&source];
     let count = encoder
         .begin(&CodecFrame {
             width: WIDTH,
             height: HEIGHT,
             chroma: Chroma::Yuv444,
             depth: Depth::Eight,
-            storage: FrameStorage::Surface(&source),
+            storage: FrameStorage::Surfaces(&surfaces),
         })
         .expect("encodes");
     let mut buf = vec![0u8; 16_384];
