@@ -70,6 +70,7 @@ use crate::app::{letterbox, StreamDisplay, StreamView};
 use crate::compose::TileSource;
 use crate::gpu::GpuContext;
 use crate::layout::Composition;
+#[cfg(target_os = "macos")]
 use crate::resend::Resend;
 use crate::snapshot::Snapshot;
 use crate::source::{RunningSource, RunningSources};
@@ -499,6 +500,11 @@ struct WindowState {
     /// MV-02: the wall on its way out as its own stream, when the tool
     /// asked for one. `None` is every caller before this brief and
     /// `lunalux-multiview` without `--resend`, and costs nothing.
+    ///
+    /// Darwin-only, like `compose_wall` below and for the same reason: off
+    /// Darwin there is no re-send to hold, and `new` refuses the sink
+    /// rather than storing one nothing will ever read.
+    #[cfg(target_os = "macos")]
     resend: Option<Resend>,
 }
 
@@ -517,6 +523,7 @@ impl WindowState {
         // device, and refused loudly rather than silently: a tool that
         // asked for a re-send and got a window with no re-send in it would
         // look like it was working.
+        #[cfg(target_os = "macos")]
         let resend = match wall {
             Some(sink) => match Resend::new(&gpu.device, sink, streams, composition.layout().len())
             {
@@ -532,6 +539,19 @@ impl WindowState {
             },
             None => None,
         };
+        // The same refusal, for the platform that has no compositor at all
+        // (ADR 0025). A caller that asked for a re-send and got a window
+        // without one would look like it was working — which is the thing
+        // the Darwin branch above is careful not to do, and it would be a
+        // strange kind of portability to be honest on one leg only.
+        #[cfg(not(target_os = "macos"))]
+        if wall.is_some() {
+            return Err(
+                "the wall cannot be composed: re-send needs the IOSurface compositor, which is \
+                 built on macOS only (ADR 0025)"
+                    .to_string(),
+            );
+        }
         let blit = Blit::new(&gpu.device, format);
         let egui_renderer =
             egui_wgpu::Renderer::new(&gpu.device, format, egui_wgpu::RendererOptions::default());
@@ -548,6 +568,7 @@ impl WindowState {
             pixels_per_point: 1.0,
             freed: Vec::new(),
             no_drawable: false,
+            #[cfg(target_os = "macos")]
             resend,
         })
     }
@@ -600,6 +621,7 @@ impl WindowState {
                     // multiviewer being routed to must not drop off the
                     // network while it happens — and simply composes the
                     // new tiles once they have pictures.
+                    #[cfg(target_os = "macos")]
                     if let Some(resend) = self.resend.as_mut() {
                         resend.rebind(
                             &self.gpu.device,
@@ -1004,6 +1026,7 @@ impl WindowState {
             gpu,
             tiles,
             blit,
+            #[cfg(target_os = "macos")]
             resend,
             ..
         } = self;
@@ -1050,6 +1073,7 @@ impl WindowState {
             // The compose pass binds this tile's *source* buffer, which a
             // resize replaces along with the texture. A stale bind group
             // there would point at a freed buffer.
+            #[cfg(target_os = "macos")]
             if let Some(resend) = resend.as_mut() {
                 resend.invalidate(index);
             }

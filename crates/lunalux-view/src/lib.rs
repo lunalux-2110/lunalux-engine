@@ -53,7 +53,11 @@ pub mod app;
 pub mod audio;
 pub mod autopick;
 /// MV-02: the composed wall as three 10-bit planes, written on the GPU
-/// straight into the frames the codec encodes.
+/// straight into the frames the codec encodes. Darwin-only for the reason
+/// `interop` below is: every entry point that does work writes into plane
+/// textures imported from an `IOSurface` (ADR 0025), and the compositor
+/// without them is a pipeline nothing can bind.
+#[cfg(target_os = "macos")]
 pub mod compose;
 pub mod gpu;
 /// MV-02: an `IOSurface` plane imported into `wgpu` as a writable texture,
