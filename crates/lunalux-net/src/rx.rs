@@ -49,7 +49,11 @@ use crate::error::NetError;
 use crate::iface::{InterfaceSelector, ResolvedInterface};
 use crate::packet::{FlowId, RxPacket};
 use crate::pool::{BufferPool, PoolBuf};
-use crate::rejoin::{rejoin_group, InterfaceSource, LinkTarget, LinkWatch, Membership, RxLink};
+use crate::rejoin::{rejoin_group, InterfaceSource, LinkTarget, LinkWatch, RxLink};
+// Only `open_membership_sockets` builds one, and only the BPF backend needs
+// one built — see the type's own gate in `rejoin.rs`.
+#[cfg(target_os = "macos")]
+use crate::rejoin::Membership;
 use crate::spsc;
 use crate::sys::ThreadReservation;
 
@@ -2075,15 +2079,23 @@ fn spawn_rx_fanout_inner(
     let control_plan = (config.flow_headroom > 0).then(|| control_plan_for(&backend));
     let started = start_rx_thread(backend, pool, timebase, sink, config, watch)?;
 
-    let control = control_plan.map(|plan| FlowControl {
-        to_thread: started.to_thread,
-        free: Vec::with_capacity(config.flow_headroom),
-        slots: flow_count,
-        headroom: config.flow_headroom,
-        #[cfg(target_os = "macos")]
-        taps: plan,
-        queue_capacity: config.queue_capacity,
-        recv_buffer_bytes: recv_buffer,
+    let control = control_plan.map(|plan| {
+        // Off Darwin the plan is `()`: there is no tap filter to mirror
+        // (see `control_plan_for`), and `FlowControl` has no `taps` field
+        // to hold one. Binding it to the unit pattern consumes it and says
+        // which of the two shapes this leg compiled.
+        #[cfg(not(target_os = "macos"))]
+        let () = plan;
+        FlowControl {
+            to_thread: started.to_thread,
+            free: Vec::with_capacity(config.flow_headroom),
+            slots: flow_count,
+            headroom: config.flow_headroom,
+            #[cfg(target_os = "macos")]
+            taps: plan,
+            queue_capacity: config.queue_capacity,
+            recv_buffer_bytes: recv_buffer,
+        }
     });
 
     Ok((
@@ -2738,6 +2750,11 @@ enum PollOutcome {
 }
 
 impl Poller {
+    /// Every source live and no headroom — the BPF loop's shape, where the
+    /// taps are fixed at open and MV-03's retired slots cannot arise. The
+    /// socket loop calls [`Poller::with_slots`] directly, which is why this
+    /// one is gated with its caller rather than compiled everywhere.
+    #[cfg(target_os = "macos")]
     fn new(sources: impl Iterator<Item = RawFd>, waker: &Waker) -> Self {
         Self::with_slots(sources.map(Some), waker, 0)
     }
