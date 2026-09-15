@@ -366,6 +366,66 @@ fn run(
     (received, tx, rx)
 }
 
+/// Hand the codec exactly one wire-native frame, and say what happened.
+///
+/// This is the shortest path between "the acceptance failed" and the reason,
+/// and the reason is the thing a session after this one needs.
+fn probe_one_frame(plugin: &CodecPlugin) {
+    use lunalux_codec_host::{CodecConfig, CodecFrame, Plane};
+    use lunalux_stream::frame_chroma;
+    use st2110_core::format::PixelFormat;
+
+    let config = CodecConfig {
+        width: WIDTH,
+        height: HEIGHT,
+        // ADR 0026 decision 4: the codec produces 4:4:4.
+        chroma: lunalux_codec_host::Chroma::Yuv444,
+        depth: lunalux_codec_host::Depth::Ten,
+        bpp_x1000: 4000,
+        frame_rate_num: RATE,
+        frame_rate_den: 1,
+        packet_boundary: 1192,
+    };
+
+    let mut encoder = match plugin.encoder(config) {
+        Ok(encoder) => encoder,
+        Err(e) => {
+            println!("\n=== the first frame ===");
+            println!("  the codec refused this configuration:");
+            println!("  {e}");
+            return;
+        }
+    };
+
+    let picture = pattern_frame(WIDTH, HEIGHT, 0);
+    let planes = [Plane {
+        data: &picture,
+        stride: picture.len() / HEIGHT as usize,
+    }];
+    let frame = CodecFrame::packed(
+        WIDTH,
+        HEIGHT,
+        frame_chroma(PixelFormat::YCbCr422_10),
+        lunalux_codec_host::Depth::Ten,
+        &planes,
+    );
+
+    println!("\n=== the first frame ===");
+    println!(
+        "  handing over {} bytes as {} plane(s), {} — wire-native, which is what \n  this engine's buffers are",
+        picture.len(),
+        planes.len(),
+        frame_chroma(PixelFormat::YCbCr422_10),
+    );
+    match encoder.begin(&frame) {
+        Ok(count) => println!("  accepted: {count} packets"),
+        Err(e) => {
+            println!("  REFUSED, and the codec's own words are:");
+            println!("  {e}");
+        }
+    }
+}
+
 // ---------------------------------------------------------------------
 // The run
 // ---------------------------------------------------------------------
@@ -393,6 +453,16 @@ fn the_compressed_path_carries_a_pattern_through_the_named_codec() {
         }
     );
     println!("  loaded from:       {}", info.path.display());
+
+    // Before a session is built: can this codec take a frame of the shape
+    // this engine actually has?
+    //
+    // A `CodedSender` counts an encode failure and carries on — which is
+    // right for a running stream and useless for an acceptance run, because
+    // the codec's own explanation never reaches anyone. So one frame goes
+    // through the host directly first, and if it is refused, the refusal is
+    // reported in the plugin's words rather than as "no frames arrived".
+    probe_one_frame(&plugin);
 
     let (frames, tx, rx) = run(&plugin, &subtype);
 
