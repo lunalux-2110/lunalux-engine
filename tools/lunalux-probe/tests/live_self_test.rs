@@ -78,7 +78,7 @@ fn write_sdp(dir: &std::path::Path, port: u16) -> PathBuf {
 fn send_frames(port: u16) {
     let sender = UdpSocket::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)).expect("bind sender");
     let target = SocketAddrV4::new(Ipv4Addr::LOCALHOST, port);
-    let mut sequence: u16 = 0;
+    let mut sequence: u32 = 0;
     let mut packet = [0u8; 1500];
     let mut payload = [0u8; PAYLOAD_BUDGET];
     for frame in 0..FRAME_COUNT {
@@ -86,13 +86,13 @@ fn send_frames(port: u16) {
         let mut packetizer =
             Packetizer::new(WIDTH, HEIGHT, false, &bytes, PAYLOAD_BUDGET).expect("packetizer");
         while let Some(built) = packetizer
-            .next_into(0, &mut payload)
+            .next_into(sequence, &mut payload)
             .expect("payload fits its budget")
         {
             let header = RtpHeader {
                 marker: built.is_last,
                 payload_type: PAYLOAD_TYPE,
-                sequence_number: sequence,
+                sequence_number: sequence as u16,
                 timestamp: FIRST_TIMESTAMP + frame * TICKS_PER_FRAME,
                 ssrc: SSRC,
                 csrc: [0; MAX_CSRC],
@@ -119,7 +119,7 @@ fn send_frames(port: u16) {
 fn send_frames_until_stopped(port: u16, stop: &Arc<AtomicBool>) {
     let sender = UdpSocket::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)).expect("bind sender");
     let target = SocketAddrV4::new(Ipv4Addr::LOCALHOST, port);
-    let mut sequence: u16 = 0;
+    let mut sequence: u32 = 0;
     let mut packet = [0u8; 1500];
     let mut payload = [0u8; PAYLOAD_BUDGET];
     let mut frame = 0u32;
@@ -128,13 +128,13 @@ fn send_frames_until_stopped(port: u16, stop: &Arc<AtomicBool>) {
         let mut packetizer =
             Packetizer::new(WIDTH, HEIGHT, false, &bytes, PAYLOAD_BUDGET).expect("packetizer");
         while let Some(built) = packetizer
-            .next_into(0, &mut payload)
+            .next_into(sequence, &mut payload)
             .expect("payload fits its budget")
         {
             let header = RtpHeader {
                 marker: built.is_last,
                 payload_type: PAYLOAD_TYPE,
-                sequence_number: sequence,
+                sequence_number: sequence as u16,
                 timestamp: FIRST_TIMESTAMP.wrapping_add(frame.wrapping_mul(TICKS_PER_FRAME)),
                 ssrc: SSRC,
                 csrc: [0; MAX_CSRC],
@@ -589,14 +589,19 @@ const S01_SILENCE: Duration = Duration::from_millis(2_600);
 /// Frames sent after the silence, from a restarted sequence space.
 const S01_RESUMED_FRAMES: u32 = 6;
 
-/// How far the extended sequence number jumps when the sender "restarts".
+/// How far the sequence number jumps when the sender "restarts".
 ///
 /// `st2110_core::reassemble::MAX_FORWARD_GAP` is 2^22 packets: past that,
 /// the assembler stops believing in the gap and resynchronises instead of
-/// charging four million lost packets. The extended sequence number's high
-/// word is 16 bits, so a jump of 65 is 65 × 65536 = 4,259,840 — clear of
-/// the threshold, and nothing a conformant sender ever does by accident.
-const S01_RESYNC_EXT_JUMP: u16 = 65;
+/// charging four million lost packets. A jump of 65 whole 16-bit periods
+/// is 65 × 65536 = 4,259,840 — clear of the threshold, and nothing a
+/// conformant sender ever does by accident.
+///
+/// Expressed as a step of the one 32-bit counter rather than as a
+/// separate high word: since S-03's hardening the packetizer owns the
+/// split, and a restart is a discontinuity in the number, not in one of
+/// its halves.
+const S01_RESYNC_EXT_JUMP: u32 = 65 << 16;
 
 /// One frame on the wire, optionally with its `withhold`th packet never
 /// sent.
@@ -604,8 +609,7 @@ fn send_one_frame(
     sock: &UdpSocket,
     target: SocketAddrV4,
     frame: u32,
-    sequence: &mut u16,
-    ext_high: u16,
+    sequence: &mut u32,
     withhold: Option<usize>,
 ) {
     let bytes = frame_bytes(frame);
@@ -615,13 +619,13 @@ fn send_one_frame(
     let mut payload = [0u8; PAYLOAD_BUDGET];
     let mut index = 0usize;
     while let Some(built) = packetizer
-        .next_into(ext_high, &mut payload)
+        .next_into(*sequence, &mut payload)
         .expect("payload fits its budget")
     {
         let header = RtpHeader {
             marker: built.is_last,
             payload_type: PAYLOAD_TYPE,
-            sequence_number: *sequence,
+            sequence_number: *sequence as u16,
             timestamp: FIRST_TIMESTAMP.wrapping_add(frame.wrapping_mul(TICKS_PER_FRAME)),
             ssrc: SSRC,
             csrc: [0; MAX_CSRC],
@@ -648,11 +652,11 @@ fn send_one_frame(
 fn send_a_stream_that_glitches(port: u16) {
     let sock = UdpSocket::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)).expect("bind sender");
     let target = SocketAddrV4::new(Ipv4Addr::LOCALHOST, port);
-    let mut sequence: u16 = 0;
+    let mut sequence: u32 = 0;
     let mut frame = 0u32;
 
     for _ in 0..S01_CLEAN_FRAMES {
-        send_one_frame(&sock, target, frame, &mut sequence, 0, None);
+        send_one_frame(&sock, target, frame, &mut sequence, None);
         frame += 1;
         std::thread::sleep(FRAME_PERIOD);
     }
@@ -660,22 +664,19 @@ fn send_a_stream_that_glitches(port: u16) {
         // The second of this geometry's four packets: not the first (which
         // would look like joining mid-frame) and not the marker (which
         // would be a frame that never ended).
-        send_one_frame(&sock, target, frame, &mut sequence, 0, Some(1));
+        send_one_frame(&sock, target, frame, &mut sequence, Some(1));
         frame += 1;
         std::thread::sleep(FRAME_PERIOD);
     }
 
     std::thread::sleep(S01_SILENCE);
 
+    // The restart itself: one discontinuity, applied once, and the
+    // counter runs on contiguously from there exactly as a restarted
+    // sender's would.
+    sequence = sequence.wrapping_add(S01_RESYNC_EXT_JUMP);
     for _ in 0..S01_RESUMED_FRAMES {
-        send_one_frame(
-            &sock,
-            target,
-            frame,
-            &mut sequence,
-            S01_RESYNC_EXT_JUMP,
-            None,
-        );
+        send_one_frame(&sock, target, frame, &mut sequence, None);
         frame += 1;
         std::thread::sleep(FRAME_PERIOD);
     }

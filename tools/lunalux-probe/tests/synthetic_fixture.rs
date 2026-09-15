@@ -118,20 +118,21 @@ fn build_udp_frame(payload: &[u8]) -> Vec<u8> {
 fn build_records() -> Vec<(u64, Vec<u8>)> {
     let frame = gradient_frame();
     let mut records = Vec::new();
-    let mut rtp_seq: u16 = 0;
+    let mut rtp_seq: u32 = 0;
     let mut capture_ns: u64 = 0;
 
     for frame_idx in 0..FRAME_COUNT {
         let rtp_ts = frame_idx * RTP_TS_STEP;
         let mut packetizer = Packetizer::new(WIDTH, HEIGHT, false, &frame, PAYLOAD_BUDGET).unwrap();
         let mut payload_buf = vec![0u8; PAYLOAD_BUDGET];
-        // ext_seq_num (the 2110-20 payload header field) only increments on
-        // 16-bit rtp_seq wraparound; this capture is far too small to wrap.
-        while let Some(p) = packetizer.next_into(0, &mut payload_buf).unwrap() {
+        // One counter for both halves: the packetizer takes the 32-bit
+        // number and writes the payload header's ext_seq_num from its high
+        // word, which this capture is far too small to ever carry off zero.
+        while let Some(p) = packetizer.next_into(rtp_seq, &mut payload_buf).unwrap() {
             let header = RtpHeader {
                 marker: p.is_last,
                 payload_type: PAYLOAD_TYPE,
-                sequence_number: rtp_seq,
+                sequence_number: rtp_seq as u16,
                 timestamp: rtp_ts,
                 ssrc: SSRC,
                 csrc: [0; MAX_CSRC],
