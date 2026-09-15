@@ -441,6 +441,27 @@ impl RunningSources {
         &self.streams
     }
 
+    /// How many more tiles may still join this wall's RX thread, or
+    /// `None` if it was not opened growable (MV-03).
+    ///
+    /// The number a "ten patches leak nothing" check watches: a wall
+    /// routed all afternoon must come back to where it started, because a
+    /// patch that consumed a slot every time would run out during a show.
+    pub fn join_headroom(&self) -> Option<usize> {
+        let group = self.shared.group.as_ref()?;
+        self.lock_engine().join_headroom(group)
+    }
+
+    /// How many receiver sessions this wall's engine is running.
+    ///
+    /// The other half of the same check: ten patches of one tile must
+    /// leave three sessions, not thirteen. A session that was left running
+    /// after its tile went away would keep a socket, a thread and a queue,
+    /// and would keep counting packets nobody reads.
+    pub fn session_count(&self) -> usize {
+        self.lock_engine().session_count()
+    }
+
     /// The audio side, if any stream had one. See [`RunningSources::audio`]
     /// on why there is at most one.
     pub fn audio(&self) -> Option<&Arc<AudioMonitor>> {
@@ -537,12 +558,38 @@ impl RunningSources {
             );
         };
 
-        // Match what is running against what is wanted, by spec. Taken
-        // greedily and marked, so two tiles showing one source keep both
-        // of their consumers rather than one matching twice.
+        // Match what is running against what is wanted, by spec — **the
+        // stream already in this slot first**.
+        //
+        // Position matters even though spec equality does not distinguish
+        // the candidates: two tiles showing the same source are two
+        // consumers of one flow (V-05) and are interchangeable as
+        // pictures, but they are not interchangeable as *sessions*. Taking
+        // whichever equal spec came first would retire a session belonging
+        // to a tile nobody patched, and the counters of the tile that did
+        // not change would restart — which is precisely the disturbance
+        // this brief exists to remove, reintroduced by the matcher rather
+        // than by the receive path.
+        //
+        // So: a positional pass, then a fallback pass for the slots it
+        // could not fill. The fallback is what keeps a *reordered* wall
+        // cheap — moving a camera from tile 3 to tile 1 rejoins nothing.
         let mut kept: Vec<Option<Arc<RunningSource>>> = vec![None; wanted.len()];
         let mut reused = vec![false; self.streams.len()];
         for (slot, spec) in wanted.iter().enumerate() {
+            if self
+                .streams
+                .get(slot)
+                .is_some_and(|stream| !reused[slot] && stream.spec() == spec)
+            {
+                reused[slot] = true;
+                kept[slot] = Some(Arc::clone(&self.streams[slot]));
+            }
+        }
+        for (slot, spec) in wanted.iter().enumerate() {
+            if kept[slot].is_some() {
+                continue;
+            }
             if let Some(index) = self
                 .streams
                 .iter()

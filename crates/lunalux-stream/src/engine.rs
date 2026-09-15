@@ -62,14 +62,17 @@ pub struct Receiver {
     /// packet source was still in the engine's hands — the same moment,
     /// and for the same reason, as `receive_path`.
     link: Option<RxLink>,
-    /// Which flow slot this session occupies on its shared RX thread, for
-    /// a receiver that **joined one while it was running** (MV-03).
+    /// Which flow slot this session occupies on its shared RX thread
+    /// (MV-03), for every receiver on a **growable** thread — whether it
+    /// was there at startup or joined later.
     ///
-    /// `None` for every other receiver, which is what
-    /// [`Engine::leave_receiver`] keys on: a session that was there at
-    /// startup has no slot to give back, because its slot is part of the
-    /// thread's original set and giving it back would renumber the flows
-    /// above it.
+    /// Both kinds have a slot and both slots are reusable. Retiring one
+    /// does not renumber anything: `leave_flow` marks it free and the next
+    /// join takes it, which is what makes a wall routed all afternoon come
+    /// back to the headroom it started with.
+    ///
+    /// `None` on a thread that was not opened growable, where there is no
+    /// slot machinery to take part in.
     flow: Option<FlowId>,
 }
 
@@ -996,6 +999,10 @@ impl Engine {
             receiver.receive_path = receive_path;
             receiver.receive_path_note = receive_path_note.clone();
             receiver.link = link;
+            // Recorded only for a growable thread: elsewhere there is no
+            // slot to give back and claiming one would be a lie a later
+            // `leave_receiver` would act on.
+            receiver.flow = (headroom > 0).then_some(id);
             receivers.push(receiver);
         }
         Ok((group, receivers))
@@ -1056,9 +1063,8 @@ impl Engine {
     ) -> Result<Option<SessionStatsSnapshot>, StreamError> {
         let final_stats = self.stop_session(receiver.id());
         let Some(flow) = receiver.flow else {
-            // A receiver that was there at startup has no recorded flow
-            // slot to give back — it was never joined, and its slot is
-            // the thread's original set.
+            // Not on a growable thread, so there is no slot machinery to
+            // take part in. Stopping the session is the whole of it.
             return Ok(final_stats);
         };
         let rx_thread = self
