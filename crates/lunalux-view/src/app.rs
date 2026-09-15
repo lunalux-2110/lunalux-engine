@@ -412,11 +412,18 @@ pub fn run(sources: RunningSources, options: RunOptions) -> Result<RunReport, St
     // A window with no layout of its own is the grid this viewer has
     // always drawn, expressed as one: from here down there is a single
     // placement path rather than a special case.
-    // Retired stream sets are shut down here rather than on the window
-    // thread or the render thread: `RunningSources::shutdown` stops every
-    // session and joins its receive threads, which is tens of milliseconds
-    // neither of those threads has to give (V-02 is the record of what a
-    // blocked window thread costs).
+    // Retired snapshots are let go of here rather than on the window
+    // thread or the render thread, which is V-02's rule: neither of those
+    // may wait for anything.
+    //
+    // **It must not shut anything down.** Before MV-03 a retired set *was*
+    // the old wall — its own engine, its own tap — and shutting it down
+    // was the point. Now a snapshot shares the engine with the wall that
+    // replaced it, and `RunningSources::shutdown` would take the whole
+    // wall off the air on the first patch. The sessions whose tiles went
+    // away were already stopped by `RunningSources::patch`, on the patch
+    // thread, one at a time; all that is left here is to say what they
+    // measured and drop the handles.
     let (retire_tx, retire_rx) = std::sync::mpsc::channel::<Arc<RunningSources>>();
     let retirement = std::thread::Builder::new()
         .name("lunalux-retire".into())
@@ -424,25 +431,23 @@ pub fn run(sources: RunningSources, options: RunOptions) -> Result<RunReport, St
             for retired in retire_rx {
                 let Some(retired) = Arc::into_inner(retired) else {
                     // Only reachable if a reference outlived the handshake
-                    // that exists to prevent exactly that. Say so rather
-                    // than tear down something still being drawn.
+                    // that exists to prevent exactly that. Harmless now —
+                    // nothing is torn down here — but still worth saying.
                     lunalux_log::say!(
-                        "multiview: a retired stream set was still in use; leaving it alone"
+                        "multiview: a retired snapshot was still in use; leaving it alone"
                     );
                     continue;
                 };
-                let labels: Vec<String> = retired
-                    .streams()
-                    .iter()
-                    .map(|stream| stream.label().to_string())
-                    .collect();
                 // Counters are said out loud rather than dropped: a stream
                 // that was patched away still measured something, and a
                 // run's evidence should not depend on which tile happened
-                // to be showing at the end.
-                for (label, stats) in labels.iter().zip(retired.shutdown()) {
+                // to be showing at the end. Read from the stopped
+                // sessions' own counters, which outlive the session.
+                for stream in retired.streams() {
+                    let stats = stream.stats();
                     lunalux_log::say!(
-                        "multiview: {label} unpatched — {} packets, {} lost, {} damaged frames",
+                        "multiview: {} left the wall — {} packets, {} lost, {} damaged frames",
+                        stream.label(),
                         stats.packets_placed,
                         stats.packets_lost,
                         stats.frames_damaged
@@ -993,19 +998,14 @@ impl Viewer {
                     .collect()
             })
             .unwrap_or_default();
+        // Shut down through the shared engine rather than by becoming the
+        // sole owner of a snapshot. Since MV-03 the patch thread holds one
+        // too — it is still alive at this point, because the tool drops
+        // its node *after* `run` returns — so waiting to be the last
+        // reference would mean never shutting down, and every session
+        // would be left to the process exit.
         let sessions = match self.sources.take() {
-            // The render thread has been joined above, so this is the last
-            // reference and the sessions can be stopped for good.
-            Some(sources) => match Arc::into_inner(sources) {
-                Some(sources) => sources.shutdown(),
-                None => {
-                    lunalux_log::say!(
-                        "viewer-dev: something still holds the streams at shutdown; \
-                         their sessions were left to stop on their own"
-                    );
-                    Vec::new()
-                }
-            },
+            Some(sources) => sources.shutdown(),
             None => Vec::new(),
         };
         self.final_report = Some(RunReport {

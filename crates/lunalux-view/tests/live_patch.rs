@@ -286,3 +286,49 @@ fn ten_patches_in_a_row_leak_nothing() {
     wait_until_running(&showing, "after ten patches");
     showing.shutdown();
 }
+
+#[test]
+fn dropping_the_snapshot_a_patch_replaced_does_not_take_the_wall_off_the_air() {
+    // The bug this exists for, found by reading the teardown after the
+    // patch path landed: before MV-03 a retired stream set *was* the old
+    // wall — its own engine, its own tap — so the retirement thread shut
+    // it down, and that was the point. Now a snapshot shares its engine
+    // with the wall that replaced it, and shutting one down would take
+    // every tile off the air on the first patch.
+    //
+    // The sessions whose tiles went away are stopped by `patch` itself,
+    // on the patch thread, one at a time. A retired snapshot is only a
+    // handful of handles, and letting go of it must do nothing at all.
+    let wall =
+        source::start_growable(&[synthetic(0), synthetic(1)], 4).expect("a two-tile wall starts");
+    wait_until_running(&wall, "before the patch");
+
+    let patched = wall.patch(&[synthetic(0), synthetic(9)]).expect("a patch");
+    // Exactly what the retirement thread does with the set it is handed.
+    drop(wall);
+    run_for(&patched, Duration::from_millis(300));
+
+    let before = frames(&patched.streams()[0]);
+    run_for(&patched, Duration::from_millis(300));
+    assert!(
+        frames(&patched.streams()[0]) > before,
+        "the wall stopped delivering when the snapshot it replaced was dropped — a retired \
+         snapshot shares the engine and must not shut anything down"
+    );
+    assert_eq!(
+        patched.session_count(),
+        2,
+        "dropping a retired snapshot stopped sessions the wall is still using"
+    );
+
+    // And the real teardown still works with another snapshot alive,
+    // which is the case the tool is always in: the patch thread outlives
+    // the window, so `shutdown` cannot wait to be the sole owner.
+    let still_held = patched.clone();
+    patched.shutdown();
+    assert_eq!(
+        still_held.session_count(),
+        0,
+        "shutdown left sessions running because another snapshot was alive"
+    );
+}

@@ -498,7 +498,15 @@ impl RunningSources {
     /// uses [`RunningSources::patch`], which stops only the sessions whose
     /// tiles changed and leaves the engine — and therefore every other
     /// tile — running.
-    pub fn shutdown(self) -> Vec<SessionStatsSnapshot> {
+    ///
+    /// Takes `&self` rather than consuming, because since MV-03 a
+    /// `RunningSources` is a *snapshot* and several can name one wall: the
+    /// patch thread holds one while the window draws from another. Waiting
+    /// to be the sole owner before shutting down would mean never shutting
+    /// down at all, and the sessions would be left to the process exit.
+    /// Shutting an engine down twice is harmless — the second call finds
+    /// nothing left to stop.
+    pub fn shutdown(&self) -> Vec<SessionStatsSnapshot> {
         let mut engine = self.lock_engine();
         let finals: Vec<SessionStatsSnapshot> = self
             .streams
