@@ -173,7 +173,10 @@ mod tests {
     /// than the pitch allows.
     #[test]
     fn no_glyph_sets_a_bit_outside_the_cell() {
-        for ch in ('A'..='Z').chain('0'..='9').chain([':', '.', '-', '@', '/', '_']) {
+        for ch in ('A'..='Z')
+            .chain('0'..='9')
+            .chain([':', '.', '-', '@', '/', '_'])
+        {
             for (row, bits) in glyph(ch).iter().enumerate() {
                 assert_eq!(
                     bits & !0b11111,
