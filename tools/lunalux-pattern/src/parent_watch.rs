@@ -46,10 +46,15 @@
 //!   its own event loop). Chosen for exactly that: no extra process, no
 //!   signal cooperation required of the thing that might be crashing.
 
-/// Platforms `kqueue`/`EVFILT_PROC` exists on — BSD-family kernels, which
-/// is every target this project's `sys/darwin.rs`-style code already
-/// special-cases macOS for (`rust-toolchain.toml`, CLAUDE.md: "ARM Mac
-/// first").
+/// Spawns the watcher thread on the BSD-family kernels `kqueue`'s
+/// `EVFILT_PROC` exists on — which is every target this project's
+/// `sys/darwin.rs`-style code already special-cases macOS for.
+///
+/// Written as a pair rather than as a runtime flag around one body: the
+/// spawn names [`run`], which does not exist off these platforms, so the
+/// two halves genuinely are two functions and saying so is clearer than a
+/// `cfg` in the middle of one (the same reason `lunalux-net`'s
+/// `build_join_request` is a pair).
 #[cfg(any(
     target_os = "macos",
     target_os = "ios",
@@ -58,7 +63,18 @@
     target_os = "openbsd",
     target_os = "dragonfly"
 ))]
-const HAVE_EVFILT_PROC: bool = true;
+pub fn watch(parent_pid: u32) {
+    std::thread::Builder::new()
+        .name("watch-parent".into())
+        .spawn(move || run(parent_pid))
+        .expect("a thread to watch the parent process");
+}
+
+/// The other platforms' parent watch: there is not one (Linux CI, which
+/// this workspace still builds and tests on —
+/// `../lunalux-meta/interfaces/conventions.md`). The flag is still
+/// accepted so the same command line `launcher.rs` sends works
+/// everywhere; it simply enforces nothing here yet.
 #[cfg(not(any(
     target_os = "macos",
     target_os = "ios",
@@ -67,22 +83,7 @@ const HAVE_EVFILT_PROC: bool = true;
     target_os = "openbsd",
     target_os = "dragonfly"
 )))]
-const HAVE_EVFILT_PROC: bool = false;
-
-/// Spawns the watcher thread. A no-op on a platform `kqueue` does not
-/// exist on (Linux CI, which this workspace still builds and tests on —
-/// `../lunalux-meta/interfaces/conventions.md`): the flag is still
-/// accepted there so the same command line launcher.rs sends works
-/// everywhere, it simply enforces nothing on that platform yet.
-pub fn watch(parent_pid: u32) {
-    if !HAVE_EVFILT_PROC {
-        return;
-    }
-    std::thread::Builder::new()
-        .name("watch-parent".into())
-        .spawn(move || run(parent_pid))
-        .expect("a thread to watch the parent process");
-}
+pub fn watch(_parent_pid: u32) {}
 
 /// Says one line on stderr, through `write(2)` directly, and cannot fail.
 ///
