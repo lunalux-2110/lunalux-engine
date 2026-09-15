@@ -52,7 +52,15 @@ pub mod app;
 /// measured A/V skew beside the picture.
 pub mod audio;
 pub mod autopick;
+/// MV-02: the composed wall as three 10-bit planes, written on the GPU
+/// straight into the frames the codec encodes.
+pub mod compose;
 pub mod gpu;
+/// MV-02: an `IOSurface` plane imported into `wgpu` as a writable texture,
+/// so the composed wall is written straight into the frames the codec
+/// reads. Darwin-only, like the surfaces themselves (ADR 0025).
+#[cfg(target_os = "macos")]
+pub mod interop;
 /// MV-01: where each stream's picture lands in the window — grid presets
 /// and the fractional rectangles a custom layout file names.
 pub mod layout;
@@ -61,6 +69,9 @@ pub mod profile;
 // The GPU thread P-02 moved the frame path onto. Internal: nothing
 // outside this crate should be reaching for it.
 pub(crate) mod render;
+/// MV-02: the composed wall on its way out as its own ST 2110-22 stream —
+/// the render thread's half, which knows nothing about codecs.
+pub mod resend;
 pub mod responsiveness;
 // L-01: what a run puts in its log file, and how often. Internal for the
 // same reason `render` is.

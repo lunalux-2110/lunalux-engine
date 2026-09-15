@@ -24,6 +24,7 @@ use lunalux_sdp::model::{
 use lunalux_timebase::ClockQuality;
 use st2110_core::coded::{self, MAX_CODED_UNIT_BYTES};
 use st2110_core::format::{PixelFormat, VideoFormat};
+use st2110_core::planar::PlanarChroma;
 
 use crate::error::{ConfigError, StreamError};
 use crate::sender_config::{
@@ -32,6 +33,37 @@ use crate::sender_config::{
 
 /// The SMPTE standard number a compressed essence declares.
 pub const CODED_SMPTE_STANDARD_NUMBER: &str = "ST2110-22:2019";
+
+/// What shape of frames a producer hands a compressed sender.
+///
+/// **Ruling 8 has two honest answers and this is which one applies.** A
+/// producer whose pixels are ST 2110-20 wire bytes submits a packed
+/// `FrameBuf`, and the session unpacks it into planar samples once per
+/// frame before `encode_begin` — that is every producer this engine had
+/// before MV-02, and the pass is timed and reported on its own. A producer
+/// whose pixels are planar already (a GPU compositor, screen capture)
+/// submits the planes, and nothing converts anywhere.
+///
+/// The two are not a mode switch on one queue: a sender is one or the
+/// other for its whole life, because the pool it allocates and the frames
+/// it hands out are different shapes. [`ProducerFrames::Packed`] is the
+/// default, so every existing caller keeps the behaviour it had — ADR
+/// 0025's "a CPU producer is completely unaffected" rule, restated for the
+/// producer entry this adds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProducerFrames {
+    /// Packed RFC 4175 pgroups, unpacked by the session (ruling 8).
+    Packed,
+    /// Planar full-range 16-bit samples the producer wrote itself, in this
+    /// chroma structure.
+    ///
+    /// The chroma is the *frame's*, never the codec's — ruling 1 again —
+    /// and it is what decides whether platform surfaces are usable: they
+    /// are exactly when this equals [`CodedSenderConfig::chroma`]. MV-02
+    /// composes 4:4:4 against a codec configured 4:4:4, which is the first
+    /// configuration in this engine where they agree.
+    Planar { chroma: Chroma },
+}
 
 /// The chroma structure a frame in `pixel` **actually is**.
 ///
@@ -52,6 +84,21 @@ pub fn frame_chroma(pixel: PixelFormat) -> Chroma {
 pub fn frame_depth(pixel: PixelFormat) -> Depth {
     match pixel {
         PixelFormat::YCbCr422_10 => Depth::Ten,
+    }
+}
+
+/// How `st2110-core`'s plane arithmetic spells a chroma structure the
+/// codec ABI names.
+///
+/// `None` for 4:2:0, which nothing in this engine produces and ADR 0026
+/// decision 4 rules out: it costs real chroma and buys nothing. A caller
+/// that gets `None` has asked for a frame shape this engine cannot make,
+/// and is refused by name rather than given a plane of the wrong size.
+pub fn planar_chroma(chroma: Chroma) -> Option<PlanarChroma> {
+    match chroma {
+        Chroma::Yuv422 => Some(PlanarChroma::Yuv422),
+        Chroma::Yuv444 => Some(PlanarChroma::Yuv444),
+        Chroma::Yuv420 => None,
     }
 }
 
@@ -93,6 +140,13 @@ pub struct CodedSenderConfig {
     /// Total lines per frame, active plus blanking — the gapped departure
     /// model's denominator, unchanged from -20.
     pub total_lines: u32,
+    /// What shape of frames a producer hands this sender, and therefore
+    /// whether the session converts anything at all.
+    ///
+    /// Defaults to [`ProducerFrames::Packed`], which is what every
+    /// producer before MV-02 submits and what keeps this field from
+    /// changing any existing caller's behaviour.
+    pub producer: ProducerFrames,
     /// What the codec is configured to produce, in chroma and depth.
     ///
     /// ADR 0026 decision 4 settles the value: **4:4:4, never 4:2:0.** The
@@ -148,6 +202,7 @@ impl CodedSenderConfig {
             height,
             frame_rate,
             total_lines: crate::sender_config::total_lines_for_height(height).unwrap_or(height),
+            producer: ProducerFrames::Packed,
             // ADR 0026 decision 4, as the default rather than as advice.
             chroma: Chroma::Yuv444,
             depth: Depth::Ten,
@@ -200,6 +255,15 @@ impl CodedSenderConfig {
         }
         // The raster has to be a geometry this engine can make frames of.
         self.format.frame_bytes(self.width, self.height)?;
+        // ...and, for a planar producer, a plane structure it can allocate.
+        // 4:2:0 is the only one it cannot, and ADR 0026 decision 4 rules it
+        // out on purpose; saying so here means a caller hears it before a
+        // session thread exists rather than as frames going nowhere.
+        if self.frame_planar_chroma().is_none() {
+            return Err(StreamError::InvalidFramePool {
+                reason: "4:2:0 frames: ADR 0026 decision 4 carries 4:4:4, never 4:2:0",
+            });
+        }
         Ok(())
     }
 
@@ -237,13 +301,38 @@ impl CodedSenderConfig {
     }
 
     /// What the frames this sender hands a codec **are** (ruling 1).
+    ///
+    /// For a packed producer that is the wire format's chroma, read from
+    /// [`Self::format`]; for a planar producer it is what the producer
+    /// says it wrote. Neither is [`Self::chroma`], which is what the codec
+    /// was configured to *produce* — the two being different questions is
+    /// the whole of ruling 1, and this is the method that keeps them
+    /// apart.
     pub fn frame_chroma(&self) -> Chroma {
-        frame_chroma(self.format.pixel)
+        match self.producer {
+            ProducerFrames::Packed => frame_chroma(self.format.pixel),
+            ProducerFrames::Planar { chroma } => chroma,
+        }
     }
 
     /// The depth those frames carry.
     pub fn frame_depth(&self) -> Depth {
         frame_depth(self.format.pixel)
+    }
+
+    /// Whether this sender's frames can be platform surfaces.
+    ///
+    /// The `planar_stage` rule as one sentence: a plugin handed a surface
+    /// whose chroma it must convert would have to map it and pass over the
+    /// pixels, which is the staging copy the surface path exists to avoid,
+    /// so surfaces are asked for only when nothing needs converting.
+    pub fn codec_takes_frame_chroma(&self) -> bool {
+        self.frame_chroma() == self.chroma
+    }
+
+    /// The plane structure this sender's frames have.
+    pub fn frame_planar_chroma(&self) -> Option<PlanarChroma> {
+        planar_chroma(self.frame_chroma())
     }
 
     /// Nanoseconds in one frame period.

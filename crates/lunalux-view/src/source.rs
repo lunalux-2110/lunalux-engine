@@ -36,9 +36,10 @@ use std::sync::Arc;
 use lunalux_net::{FlowId, InterfaceSelector};
 use lunalux_sdp::model::Rational;
 use lunalux_stream::{
-    AudioReceiverConfig, AvSync, Engine, Receiver, ReceiverConfig, RtcpReceiverConfig,
-    SessionStatsSnapshot, DEFAULT_FRAME_POOL_FRAMES, DEFAULT_FRAME_QUEUE_CAPACITY,
-    DEFAULT_PACKET_BUFFER_BYTES, DEFAULT_PACKET_POOL_BUFFERS, DEFAULT_PACKET_QUEUE_CAPACITY,
+    AudioReceiverConfig, AvSync, CodedReceiver, CodedReceiverConfig, Engine, Receiver,
+    ReceiverConfig, RtcpReceiverConfig, SessionStatsSnapshot, DEFAULT_FRAME_POOL_FRAMES,
+    DEFAULT_FRAME_QUEUE_CAPACITY, DEFAULT_PACKET_BUFFER_BYTES, DEFAULT_PACKET_POOL_BUFFERS,
+    DEFAULT_PACKET_QUEUE_CAPACITY,
 };
 use lunalux_timebase::{SystemTimeBase, TimeBase};
 use st2110_core::format::{Colorimetry, VideoFormat};
@@ -101,6 +102,17 @@ pub enum SourceSpec {
         height: Option<u32>,
         payload_type: Option<u8>,
         iface: Option<String>,
+        /// Where to find codec plugins, for a **compressed** stream
+        /// (MV-02). `None` is the operator's own codec directory.
+        ///
+        /// Nothing here chooses compression: the *stream* says what it
+        /// is. An SDP whose `a=rtpmap` names an encoding that needs a
+        /// codec (`video/pyrowave`) gets a compressed session; `raw` gets
+        /// the uncompressed one this viewer has always opened. A window
+        /// that had to be told which kind of stream it was about to
+        /// receive would be a window an operator could point at the wrong
+        /// thing.
+        codec_dir: Option<PathBuf>,
     },
     /// Generate a stream on loopback and receive it — live path, no
     /// hardware.
@@ -189,8 +201,22 @@ fn geometry(width: Option<u32>, height: Option<u32>) -> String {
 
 /// One stream that is running: the session delivering its frames, and what
 /// a window needs to label it.
+/// Where one stream's frames come from.
+///
+/// **What comes out of either is the same `VideoFrame`**, and that is
+/// C-05's interpretation 1 paying off here: the coded session decodes into
+/// planar samples and packs at its own edge, so `VideoFrame` keeps meaning
+/// exactly what it means on the uncompressed path. Everything downstream
+/// of this enum — the pacer, the upload, the unpack shader, the window —
+/// is untouched by compression and does not know which arm it is looking
+/// at.
+enum Feed {
+    Raw(Box<Receiver>),
+    Coded(Box<CodedReceiver>),
+}
+
 pub struct RunningSource {
-    receiver: Receiver,
+    feed: Feed,
     /// The stream's declared frame rate, for the pacer's schedule until
     /// the estimator has measured a real one. `0/1` when nothing declared
     /// it (a manually-configured live stream or a capture with no SDP).
@@ -206,8 +232,67 @@ pub struct RunningSource {
 }
 
 impl RunningSource {
-    pub fn receiver(&self) -> &Receiver {
-        &self.receiver
+    /// The uncompressed receiver, or `None` for a compressed stream.
+    ///
+    /// Narrower than it looks: everything the window needs is on
+    /// [`frames`](Self::frames), [`drain`](Self::drain) and
+    /// [`link`](Self::link), which answer for both kinds. This is for a
+    /// caller that genuinely wants the -20 session itself.
+    pub fn receiver(&self) -> Option<&Receiver> {
+        match &self.feed {
+            Feed::Raw(receiver) => Some(receiver),
+            Feed::Coded(_) => None,
+        }
+    }
+
+    /// The frames this stream is delivering. The same queue and the same
+    /// `VideoFrame` either way.
+    pub fn frames(&self) -> &lunalux_stream::FrameReceiver {
+        match &self.feed {
+            Feed::Raw(receiver) => receiver.frames(),
+            Feed::Coded(receiver) => receiver.frames(),
+        }
+    }
+
+    /// Whether this stream arrives compressed.
+    pub fn is_coded(&self) -> bool {
+        matches!(self.feed, Feed::Coded(_))
+    }
+
+    /// How long since a packet arrived, for the no-signal card.
+    ///
+    /// `None` on a compressed stream: the coded session keeps no drain
+    /// meter, and inventing one from its frame counter would be a
+    /// different measurement wearing the same name. A compressed tile
+    /// therefore shows no "last packet" line rather than a made-up one.
+    pub fn drain(&self) -> Option<lunalux_stream::DrainSnapshot> {
+        match &self.feed {
+            Feed::Raw(receiver) => Some(receiver.drain()),
+            Feed::Coded(_) => None,
+        }
+    }
+
+    /// What has happened to the interface this stream arrives on (V-03).
+    ///
+    /// `None` on a compressed stream: the coded session keeps no link
+    /// watcher. Worth a line in SESSION-NOTES rather than a shrug — a
+    /// compressed tile losing its cable would say less than an
+    /// uncompressed one does — but it is the -22 session's to grow, not
+    /// this crate's to fake.
+    pub fn link(&self) -> Option<lunalux_net::RxLinkSnapshot> {
+        match &self.feed {
+            Feed::Raw(receiver) => receiver.link(),
+            Feed::Coded(_) => None,
+        }
+    }
+
+    /// A compressed stream's own counters — decode and pack milliseconds,
+    /// coded units, the numbers [`stats`](Self::stats) has no field for.
+    pub fn coded_stats(&self) -> Option<lunalux_stream::CodedSessionStatsSnapshot> {
+        match &self.feed {
+            Feed::Raw(_) => None,
+            Feed::Coded(receiver) => Some(receiver.stats()),
+        }
     }
 
     pub fn description(&self) -> &str {
@@ -220,8 +305,36 @@ impl RunningSource {
         &self.label
     }
 
+    /// The session counters, in the one shape every consumer of this crate
+    /// already reads.
+    ///
+    /// A compressed session's counters are **mapped**, not invented: every
+    /// field below has the same meaning on both paths, and the ones a
+    /// coded session genuinely does not have (duplicates, reordering, SRD
+    /// parse errors — all properties of RFC 4175 scan-line placement,
+    /// which a compressed essence has none of) stay at their defaults
+    /// rather than being filled with something that looks like a
+    /// measurement. [`coded_stats`](Self::coded_stats) is where the
+    /// numbers only a compressed stream has live.
     pub fn stats(&self) -> SessionStatsSnapshot {
-        self.receiver.stats()
+        match &self.feed {
+            Feed::Raw(receiver) => receiver.stats(),
+            Feed::Coded(receiver) => {
+                let coded = receiver.stats();
+                SessionStatsSnapshot {
+                    packets_placed: coded.packets_placed,
+                    packets_lost: coded.packets_lost,
+                    packets_ignored_flow: coded.packets_ignored_flow,
+                    packets_wrong_payload_type: coded.packets_wrong_payload_type,
+                    parse_errors_rtp: coded.parse_errors_rtp,
+                    frames_completed: coded.frames_delivered,
+                    frames_damaged: coded.frames_damaged,
+                    frames_dropped_consumer: coded.frames_dropped_consumer,
+                    frames_dropped_no_buffer: coded.frames_dropped_no_buffer,
+                    ..Default::default()
+                }
+            }
+        }
     }
 
     /// The rate the stream's description declared.
@@ -258,6 +371,11 @@ pub struct RunningSources {
     /// Kept alive: dropping these stops the generator threads. Empty
     /// unless [`SourceSpec::Synthetic`] was asked for.
     _generators: Vec<SyntheticSender>,
+    /// Kept alive: a decoder plugin lives in a dylib the registry owns,
+    /// and unloading one while a session is still decoding through it
+    /// would be a crash with no message. Empty unless a compressed stream
+    /// was opened.
+    _codecs: Vec<lunalux_codec_host::CodecRegistry>,
 }
 
 impl RunningSources {
@@ -300,10 +418,17 @@ impl RunningSources {
         let finals: Vec<SessionStatsSnapshot> = self
             .streams
             .iter()
-            .map(|stream| {
-                self.engine
-                    .stop_session(stream.receiver.id())
-                    .unwrap_or_else(|| stream.receiver.stats())
+            .map(|stream| match &stream.feed {
+                // Stopped by id so its counters are final rather than a
+                // snapshot of a session still running.
+                Feed::Raw(receiver) => self
+                    .engine
+                    .stop_session(receiver.id())
+                    .unwrap_or_else(|| receiver.stats()),
+                // A coded session has no `stop_session` of its own; it
+                // stops with the engine below, and its counters are read
+                // here in the shape every consumer expects.
+                Feed::Coded(_) => stream.stats(),
             })
             .collect();
         self.engine.shutdown();
@@ -317,6 +442,26 @@ enum Prepared {
     /// A live or synthetic stream: a config wanting a socket, which is
     /// what [`Engine::add_receivers`] takes a whole set of.
     Socket { config: ReceiverConfig },
+    /// A **compressed** live stream (MV-02): its own socket and its own
+    /// session, because `add_receivers` is the uncompressed path's
+    /// shared-tap call and a coded session is not one of those.
+    ///
+    /// Not sharing the tap is a real cost and is worth naming: a wall of
+    /// nine compressed tiles would be nine taps, which is the shape M4-08
+    /// measured at 37.6% loss. It does not bite yet — the caller this
+    /// arrives for receives *one* compressed stream, the re-send, to
+    /// prove the round trip — and joining a coded flow onto the shared
+    /// tap is the same `lunalux-net` contract change MV-01's review
+    /// already queued for the patch path. Said here so that whoever
+    /// builds the compressed multiviewer finds it written down rather
+    /// than measured.
+    Coded {
+        config: Box<CodedReceiverConfig>,
+        codec_dir: Option<PathBuf>,
+    },
+    /// Already started. The slot is left rather than removed so that every
+    /// index below still names the stream it named above.
+    Done,
     /// A replayed capture: no socket, so it cannot share a tap with
     /// anything and is added on its own.
     Replay {
@@ -334,14 +479,21 @@ enum Prepared {
 /// here as a message naming what to do about it, before any thread is
 /// spawned.
 pub fn start(specs: &[SourceSpec]) -> Result<RunningSources, String> {
-    if specs.is_empty() {
-        return Err("nothing to show: no source was given".to_string());
-    }
+    // **An empty set is legal.** It used to be refused, on the reasonable
+    // ground that nothing in this project ever wanted one — until MV-01
+    // found the case that does: a multiviewer with every tile empty is a
+    // wall waiting to be routed to, and MV-02 makes it a wall that is
+    // *re-sending* an honest empty picture, which is a legal program
+    // output. Authorised in MV-01's architect review ("the empty-wall case
+    // runs the window with no sources instead of refusing").
+    //
+    // The engine is still built, so a patch can fill it later without the
+    // window having to restart.
 
     let clock: Arc<dyn TimeBase> = Arc::new(SystemTimeBase::new());
     let mut engine = Engine::new(Arc::clone(&clock));
     let mut generators = Vec::new();
-    let mut prepared = Vec::with_capacity(specs.len());
+    let mut prepared: Vec<Prepared> = Vec::with_capacity(specs.len());
     let mut labels = Vec::with_capacity(specs.len());
     let mut descriptions = Vec::with_capacity(specs.len());
 
@@ -376,6 +528,7 @@ pub fn start(specs: &[SourceSpec]) -> Result<RunningSources, String> {
                 height,
                 payload_type,
                 iface,
+                codec_dir,
             } => {
                 let (one, label, description, audio) = prepare_live(
                     sdp.as_ref(),
@@ -385,6 +538,7 @@ pub fn start(specs: &[SourceSpec]) -> Result<RunningSources, String> {
                     *height,
                     *payload_type,
                     iface.as_deref(),
+                    codec_dir.as_deref(),
                 )?;
                 if let Some(audio) = audio {
                     if audio_side.is_none() {
@@ -426,13 +580,19 @@ pub fn start(specs: &[SourceSpec]) -> Result<RunningSources, String> {
         .collect();
 
     let mut streams: Vec<Option<RunningSource>> = (0..prepared.len()).map(|_| None).collect();
+    // Held for as long as the sessions are: a `CodecPlugin` borrows its
+    // dylib's lifetime from the registry that loaded it, so dropping one
+    // here would unload a decoder mid-stream.
+    let mut registries = Vec::new();
 
     if !socket_indices.is_empty() {
         let configs: Vec<ReceiverConfig> = socket_indices
             .iter()
             .map(|index| match &prepared[*index] {
                 Prepared::Socket { config } => config.clone(),
-                Prepared::Replay { .. } => unreachable!("filtered to socket-backed streams"),
+                Prepared::Replay { .. } | Prepared::Coded { .. } | Prepared::Done => {
+                    unreachable!("filtered to uncompressed socket-backed streams")
+                }
             })
             .collect();
         let frame_rates: Vec<Rational> = configs.iter().map(|c| c.frame_rate).collect();
@@ -448,13 +608,66 @@ pub fn start(specs: &[SourceSpec]) -> Result<RunningSources, String> {
         })?;
         for ((index, receiver), frame_rate) in socket_indices.iter().zip(joined).zip(frame_rates) {
             streams[*index] = Some(RunningSource {
-                receiver,
+                feed: Feed::Raw(Box::new(receiver)),
                 frame_rate,
                 description: descriptions[*index].clone(),
                 label: labels[*index].clone(),
                 timebase: Arc::clone(&clock),
             });
         }
+    }
+
+    // The compressed streams, each on its own session. See
+    // `Prepared::Coded` for why they do not share the tap and what it
+    // will take for them to.
+    for index in 0..prepared.len() {
+        let Prepared::Coded { config, codec_dir } = &prepared[index] else {
+            continue;
+        };
+        let registry = lunalux_codec_host::CodecRegistry::load(codec_dir.as_deref())
+            .map_err(|e| format!("{}: looking for codec plugins: {e}", labels[index]))?;
+        for note in registry.notes() {
+            lunalux_log::say!("viewer-dev: {note}");
+        }
+        // Resolved by the **media subtype the stream declares**, not by a
+        // codec id someone typed: the wire carries a media type, and a
+        // plugin answers for one. A stream nothing can decode is refused
+        // by name here, before a window opens, rather than showing as a
+        // tile that never gets a picture.
+        let plugin = registry
+            .find_by_subtype(&config.media_subtype)
+            .ok_or_else(|| {
+                format!(
+                    "{}: this stream is `video/{}` and no plugin here decodes it. Loaded: {}. \
+                     A plugin is a dylib in the codec directory; --codec-dir points at another \
+                     one.",
+                    labels[index],
+                    config.media_subtype,
+                    match registry.plugins().len() {
+                        0 => "nothing".to_string(),
+                        _ => registry
+                            .plugins()
+                            .iter()
+                            .map(|p| p.info().media_subtype.clone())
+                            .collect::<Vec<_>>()
+                            .join(", "),
+                    }
+                )
+            })?
+            .clone();
+        let frame_rate = config.frame_rate;
+        let receiver = engine
+            .add_coded_receiver((**config).clone(), &plugin)
+            .map_err(|e| format!("{}: {e}", labels[index]))?;
+        streams[index] = Some(RunningSource {
+            feed: Feed::Coded(Box::new(receiver)),
+            frame_rate,
+            description: descriptions[index].clone(),
+            label: labels[index].clone(),
+            timebase: Arc::clone(&clock),
+        });
+        registries.push(registry);
+        prepared[index] = Prepared::Done;
     }
 
     for (index, one) in prepared.into_iter().enumerate() {
@@ -478,7 +691,7 @@ pub fn start(specs: &[SourceSpec]) -> Result<RunningSources, String> {
             .add_receiver_with_source(config, source, FlowId(0))
             .map_err(|e| format!("{}: {e}", labels[index]))?;
         streams[index] = Some(RunningSource {
-            receiver,
+            feed: Feed::Raw(Box::new(receiver)),
             frame_rate,
             description: descriptions[index].clone(),
             label: labels[index].clone(),
@@ -488,7 +701,7 @@ pub fn start(specs: &[SourceSpec]) -> Result<RunningSources, String> {
 
     let streams: Vec<RunningSource> = streams
         .into_iter()
-        .map(|stream| stream.expect("every spec was either socket-backed or a replay"))
+        .map(|stream| stream.expect("every spec was socket-backed, compressed, or a replay"))
         .collect();
 
     // Started last, after every picture is running: a sound device that
@@ -502,6 +715,7 @@ pub fn start(specs: &[SourceSpec]) -> Result<RunningSources, String> {
         streams,
         audio,
         _generators: generators,
+        _codecs: registries,
     })
 }
 
@@ -689,6 +903,7 @@ fn audio_side_of(
     Some(AudioSide { config, rtcp, sync })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn prepare_live(
     sdp: Option<&SdpInput>,
     addr: Option<Ipv4Addr>,
@@ -697,6 +912,7 @@ fn prepare_live(
     height: Option<u32>,
     payload_type: Option<u8>,
     iface: Option<&str>,
+    codec_dir: Option<&Path>,
 ) -> Result<(Prepared, String, String, Option<AudioSide>), String> {
     let mut audio = None;
     let mut config = match sdp {
@@ -704,6 +920,32 @@ fn prepare_live(
             let parsed =
                 lunalux_sdp::parse(&sdp.text).map_err(|e| format!("parsing {}: {e}", sdp.what))?;
             audio = audio_side_of(&parsed.description, iface);
+            // **The stream says what it is** (MV-02). A description whose
+            // video encoding needs a codec is a compressed flow and gets a
+            // compressed session; anything else takes the path this viewer
+            // has always taken. Nothing a person typed decides it, which is
+            // what stops a window from being pointed at the wrong kind of
+            // stream and showing nothing without saying why.
+            if let Ok(mut coded) = CodedReceiverConfig::from_stream_description(&parsed.description)
+            {
+                if let Some(name) = iface {
+                    coded.interface = InterfaceSelector::Name(name.to_string());
+                }
+                let label = coded.name.clone();
+                let description = format!(
+                    "{label} — live {} {}x{} compressed ({})",
+                    coded.group, coded.width, coded.height, coded.media_subtype
+                );
+                return Ok((
+                    Prepared::Coded {
+                        config: Box::new(coded),
+                        codec_dir: codec_dir.map(Path::to_path_buf),
+                    },
+                    label,
+                    description,
+                    audio,
+                ));
+            }
             config_from_sdp(sdp)?
         }
         None => {

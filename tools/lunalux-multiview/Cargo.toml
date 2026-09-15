@@ -23,9 +23,28 @@ lunalux-log.workspace = true
 # loopback registration service ADR 0022 ratified — the same door the OBS
 # source goes through (N-03), so the multiviewer needs no node of its own.
 lunalux-node-service.workspace = true
+# MV-02: the wall leaves as its own ST 2110-22 flow. The compressed sender
+# and its planar producer entry are `lunalux-stream`'s; the codec is a
+# plugin found at runtime through `lunalux-codec-host`'s registry (ADR
+# 0015 — the engine ships no codec); `st2110-core` names the raster the
+# flow declares and `lunalux-timebase` is the media clock the pacer runs
+# on. `lunalux-net` is here for one enum, the interface selector.
+lunalux-stream.workspace = true
+lunalux-codec-host.workspace = true
+lunalux-net.workspace = true
+lunalux-timebase.workspace = true
+st2110-core.workspace = true
 clap.workspace = true
 
 [dev-dependencies]
 # The layout-file tests parse the shipped example layouts with the same
 # parser the tool uses, rather than asserting against a copy of them.
 lunalux-view.workspace = true
+# MV-02's IS-05 test hosts a real node and registration service on
+# loopback, and drives the wall's sender against it — the shape
+# `lunalux-node-service`'s own `loopback.rs` uses. The null codec is the
+# identity plugin it encodes through, so the test is about control rather
+# than about pixels.
+lunalux-nmos-node.workspace = true
+lunalux-codec-null.workspace = true
+serde_json.workspace = true

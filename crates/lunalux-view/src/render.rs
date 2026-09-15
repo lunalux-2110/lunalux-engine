@@ -66,8 +66,10 @@ use winit::window::Window;
 use lunalux_stream::{SessionStatsSnapshot, Tick};
 
 use crate::app::{letterbox, StreamDisplay, StreamView};
+use crate::compose::TileSource;
 use crate::gpu::GpuContext;
 use crate::layout::Composition;
+use crate::resend::Resend;
 use crate::snapshot::Snapshot;
 use crate::source::{RunningSource, RunningSources};
 use crate::unpack::{Unpacker, OUTPUT_FORMAT};
@@ -186,6 +188,12 @@ pub struct RenderSetup {
     /// How to reach the window thread. Returns `false` once the event loop
     /// has gone away.
     pub notify: Box<dyn Fn(FromRender) -> bool + Send>,
+    /// MV-02: where the composed wall goes, if anywhere.
+    ///
+    /// `None` for every window before this brief. The sink is built by the
+    /// tool — it owns the codec, the SDP and the NMOS registration — and
+    /// this thread only composes into the frames it hands out.
+    pub wall: Option<Box<dyn crate::resend::WallSink>>,
 }
 
 /// A running render thread, and the channels to and from it.
@@ -287,6 +295,7 @@ fn render_thread(
         deadline,
         display,
         notify,
+        wall,
     } = setup;
 
     let mut state = match WindowState::new(
@@ -296,6 +305,7 @@ fn render_thread(
         surface_config,
         composition,
         views.len(),
+        wall,
     ) {
         Ok(state) => state,
         Err(error) => {
@@ -332,7 +342,7 @@ fn render_thread(
         let sources_ended = sources
             .streams()
             .iter()
-            .all(|stream| !stream.receiver().frames().is_connected())
+            .all(|stream| !stream.frames().is_connected())
             && views.iter().any(|view| view.stats.frames_shown() > 0);
         let time_up = deadline.is_some_and(|at| Instant::now() >= at);
         if sources_ended || time_up {
@@ -485,6 +495,10 @@ struct WindowState {
     /// occluded by another, minimised, or the surface timed out. Cleared on
     /// the next successful acquire.
     no_drawable: bool,
+    /// MV-02: the wall on its way out as its own stream, when the tool
+    /// asked for one. `None` is every caller before this brief and
+    /// `lunalux-multiview` without `--resend`, and costs nothing.
+    resend: Option<Resend>,
 }
 
 impl WindowState {
@@ -495,8 +509,27 @@ impl WindowState {
         surface_config: wgpu::SurfaceConfiguration,
         composition: Arc<Composition>,
         streams: usize,
+        wall: Option<Box<dyn crate::resend::WallSink>>,
     ) -> Result<Self, String> {
         let format = surface_config.format;
+        // Built here rather than on the window thread because it wants the
+        // device, and refused loudly rather than silently: a tool that
+        // asked for a re-send and got a window with no re-send in it would
+        // look like it was working.
+        let resend = match wall {
+            Some(sink) => match Resend::new(&gpu.device, sink, streams) {
+                Ok(resend) => {
+                    let (width, height) = resend.raster();
+                    lunalux_log::say!(
+                        "lunalux-multiview: composing the wall at {width}x{height}, 4:4:4 10-bit \
+                         planar, straight into the codec's surfaces"
+                    );
+                    Some(resend)
+                }
+                Err(e) => return Err(format!("the wall cannot be composed: {e}")),
+            },
+            None => None,
+        };
         let blit = Blit::new(&gpu.device, format);
         let egui_renderer =
             egui_wgpu::Renderer::new(&gpu.device, format, egui_wgpu::RendererOptions::default());
@@ -513,6 +546,7 @@ impl WindowState {
             pixels_per_point: 1.0,
             freed: Vec::new(),
             no_drawable: false,
+            resend,
         })
     }
 
@@ -558,6 +592,15 @@ impl WindowState {
                     // set of pictures, so they start again rather than
                     // inheriting a texture from whatever used to be there.
                     self.tiles = (0..fresh_views.len().max(1)).map(|_| Tile::new()).collect();
+                    // Every compose bind group names a source buffer that
+                    // belonged to the retired engine, so they all go with
+                    // it. The wall keeps re-sending across a patch — a
+                    // multiviewer being routed to must not drop off the
+                    // network while it happens — and simply composes the
+                    // new tiles once they have pictures.
+                    if let Some(resend) = self.resend.as_mut() {
+                        resend.rebind(&self.gpu.device, fresh_views.len().max(1));
+                    }
                     self.composition = composition;
                     *views = fresh_views;
                     // The old engine's last reference on this thread goes
@@ -654,6 +697,13 @@ impl WindowState {
             self.advance_picture(index, stream, view, now, sources.audio());
         }
 
+        // MV-02: the wall goes out before the window's own draw is
+        // queued, so the compose sits at the head of the queue rather
+        // than behind a present that is waiting on vsync. The re-send's
+        // rate is the window's pass rate, which is what "at the wall's
+        // rate" means for a wall.
+        self.compose_wall();
+
         // The snapshot renders the same scene into a texture of its own
         // rather than copying the swapchain. That costs one extra pass on
         // the rare frames it happens, and buys a `--snapshot` that works
@@ -721,6 +771,56 @@ impl WindowState {
             self.egui_renderer.free_texture(&id);
         }
     }
+
+    /// Compose the wall into the re-send's next frame, if there is one.
+    ///
+    /// The tiles handed over are the ones with a picture, placed by the
+    /// **wall's** raster rather than the window's — see `compose`'s module
+    /// docs for why those are different — and letterboxed by the same
+    /// function `draw_scene` uses, so what leaves the machine is framed
+    /// exactly like what is on screen.
+    #[cfg(target_os = "macos")]
+    fn compose_wall(&mut self) {
+        let Some(resend) = self.resend.as_mut() else {
+            return;
+        };
+        let (width, height) = resend.raster();
+        let tiles: Vec<TileSource<'_>> = self
+            .tiles
+            .iter()
+            .enumerate()
+            .filter_map(|(index, tile)| {
+                let unpacker = tile.unpacker.as_ref()?;
+                if !tile.has_picture {
+                    return None;
+                }
+                // A stream the composition has no tile for is not on the
+                // wall either — the same legitimate state `draw_scene`
+                // allows, and for the same reason.
+                let cell = self.composition.cell(index, width, height)?;
+                let (x, y, w, h) = letterbox(unpacker.width(), unpacker.height(), cell);
+                // A cell rounded down to nothing contributes nothing; a
+                // zero-extent dispatch is a validation error.
+                if w < 1.0 || h < 1.0 {
+                    return None;
+                }
+                Some(TileSource {
+                    stream: index,
+                    source: unpacker.source_buffer(),
+                    src_width: unpacker.width(),
+                    src_height: unpacker.height(),
+                    dst: (x as u32, y as u32, w as u32, h as u32),
+                })
+            })
+            .collect();
+        resend.pass(&self.gpu.device, &self.gpu.queue, &tiles);
+    }
+
+    /// The other platforms' re-send: there is not one. ADR 0025 puts
+    /// platform surfaces on Darwin, and a wall composed through host
+    /// memory would be the staging this path exists to avoid.
+    #[cfg(not(target_os = "macos"))]
+    fn compose_wall(&mut self) {}
 
     /// Draw every stream's picture into its cell, and the overlay on top.
     ///
@@ -851,7 +951,7 @@ impl WindowState {
         audio: Option<&Arc<crate::audio::AudioMonitor>>,
     ) {
         let media_now = stream.timebase().now();
-        let Tick::Show(frame) = view.pacer.tick(stream.receiver().frames(), media_now) else {
+        let Tick::Show(frame) = view.pacer.tick(stream.frames(), media_now) else {
             return;
         };
         view.stats.record_frame(&frame, now);
@@ -868,7 +968,11 @@ impl WindowState {
 
         // Split borrows: the tile is written while the device is read.
         let Self {
-            gpu, tiles, blit, ..
+            gpu,
+            tiles,
+            blit,
+            resend,
+            ..
         } = self;
         let tile = &mut tiles[index];
 
@@ -910,6 +1014,12 @@ impl WindowState {
         let unpacker = tile.unpacker.as_mut().expect("just created or resized");
         if needs_bind_group {
             tile.bind_group = Some(blit.bind_group(&gpu.device, unpacker.texture_view()));
+            // The compose pass binds this tile's *source* buffer, which a
+            // resize replaces along with the texture. A stale bind group
+            // there would point at a freed buffer.
+            if let Some(resend) = resend.as_mut() {
+                resend.invalidate(index);
+            }
         }
         // Timed in two halves rather than through `Unpacker::run`, because
         // the two halves answer different questions and research 06 item 3

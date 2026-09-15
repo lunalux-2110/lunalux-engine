@@ -84,14 +84,25 @@ impl GpuContext {
             backends: format!("{:?}", wgpu::Instance::enabled_backend_features()),
         })?;
 
-        // Default features and default limits on purpose: everything this
-        // tool does (a compute pass writing an rgba8unorm storage texture,
-        // a fullscreen blit) is core WebGPU, so it runs on the weakest
-        // adapter wgpu will hand out, and asking for more would only
-        // narrow where the shader is provably correct.
+        // Default limits on purpose: everything the *display* path does (a
+        // compute pass writing an rgba8unorm storage texture, a fullscreen
+        // blit) is core WebGPU, so it runs on the weakest adapter wgpu
+        // will hand out, and asking for more would only narrow where the
+        // shader is provably correct.
+        //
+        // One optional feature on top, and only when the adapter already
+        // has it: `TEXTURE_FORMAT_16BIT_NORM` is what makes an `R16Unorm`
+        // storage texture legal, which is how MV-02's compositor writes a
+        // 10-bit plane (see `interop`). **Asked for, never required** — a
+        // machine without it renders every window exactly as before and
+        // only the re-send is unavailable, which it says by name rather
+        // than by failing to open a window. Metal has it, so on this
+        // project's first target it is always there.
+        let wanted = wgpu::Features::TEXTURE_FORMAT_16BIT_NORM;
+        let required_features = adapter.features() & wanted;
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             label: Some("lunalux-viewer-dev"),
-            required_features: wgpu::Features::empty(),
+            required_features,
             required_limits: wgpu::Limits::default(),
             memory_hints: wgpu::MemoryHints::default(),
             experimental_features: wgpu::ExperimentalFeatures::disabled(),

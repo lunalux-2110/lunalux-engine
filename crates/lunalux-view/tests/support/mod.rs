@@ -209,3 +209,74 @@ pub fn assert_is_rounding_tie(m: Mismatch, what: &str, where_: &str) -> f64 {
     );
     distance
 }
+
+// ---------------------------------------------------------------------
+// MV-02: a codec directory for the round-trip test
+// ---------------------------------------------------------------------
+
+/// Where `cargo` put the null codec's dylib for this test run.
+///
+/// The same walk `lunalux-stream`'s own support module does, for the same
+/// reason: the artifact's directory depends on the profile and on whether
+/// the run is under `cargo test` or `cargo nextest`, so it is found rather
+/// than assumed.
+#[allow(dead_code)]
+pub fn null_codec_path() -> std::path::PathBuf {
+    let exe = std::env::current_exe().expect("a test executable path");
+    let mut dir = exe.parent().expect("deps directory").to_path_buf();
+    let name = format!(
+        "liblunalux_codec_null.{}",
+        lunalux_codec_host::PLUGIN_EXTENSION
+    );
+    for _ in 0..3 {
+        let candidate = dir.join(&name);
+        if candidate.is_file() {
+            return candidate;
+        }
+        let Some(parent) = dir.parent() else { break };
+        dir = parent.to_path_buf();
+    }
+    panic!("{name} was not built beside {}", exe.display());
+}
+
+/// A scratch directory holding a copy of the null codec, as a codec
+/// directory `--codec-dir` would point at. Removed when it drops.
+///
+/// Staged rather than loaded in place so the test goes through
+/// `CodecRegistry::load_dir` — the loader a real plugin takes — instead of
+/// a shortcut only a fixture can use.
+#[allow(dead_code)]
+pub struct CodecDir {
+    path: std::path::PathBuf,
+}
+
+#[allow(dead_code)]
+impl CodecDir {
+    pub fn with_null(name: &str) -> Self {
+        let path = std::env::temp_dir().join(format!(
+            "lunalux-mv02-round-trip-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&path).expect("a scratch codec directory");
+        std::fs::copy(
+            null_codec_path(),
+            path.join(format!("{name}.{}", lunalux_codec_host::PLUGIN_EXTENSION)),
+        )
+        .expect("the null codec copies");
+        Self { path }
+    }
+
+    pub fn path(&self) -> &std::path::Path {
+        &self.path
+    }
+}
+
+impl Drop for CodecDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.path);
+    }
+}

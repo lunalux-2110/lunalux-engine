@@ -12,6 +12,10 @@ st2110-core.workspace = true
 lunalux-sdp.workspace = true
 lunalux-net.workspace = true
 lunalux-stream.workspace = true
+# MV-02: a window can show a *compressed* stream. The decoder is a plugin
+# found at runtime (ADR 0015 — the engine ships no codec), and the stream's
+# own SDP says which one it needs.
+lunalux-codec-host.workspace = true
 lunalux-timebase.workspace = true
 # R-02: launching with no arguments (LunaLux Viewer.app double-clicked)
 # picks the configured device's one live channel automatically, the same
@@ -67,5 +71,20 @@ lunalux-log.workspace = true
 # everything else in `src/audio.rs` — the session, the counters, the A/V
 # skew measurement — is cross-platform. Making it universal is one target
 # line here and one `cfg` in that module.
+[dev-dependencies]
+# MV-02's round trip drives a real compressed sender and receiver over a
+# loopback socket. The null codec is an identity plugin loaded through the
+# real registry, so the comparison is exact and the loader is the one
+# production uses.
+lunalux-codec-null.workspace = true
+
 [target.'cfg(target_os = "macos")'.dependencies]
 cpal = "0.18"
+
+# MV-02's wgpu <-> IOSurface import (`src/interop.rs`). Darwin-only for the
+# reason ADR 0025 gives about surfaces themselves: there is no IOSurface
+# anywhere else, and this module compiles out with them. See the workspace
+# manifest for the dependency justification.
+objc2.workspace = true
+objc2-io-surface.workspace = true
+objc2-metal.workspace = true

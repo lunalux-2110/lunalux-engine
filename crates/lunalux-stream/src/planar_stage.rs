@@ -34,13 +34,14 @@
 //! why this module asks before handing surfaces over.
 //!
 //! So the rule is: surfaces when `frame chroma == codec chroma`, host
-//! planes otherwise. Today that means host planes on every path this
-//! engine has, and the surface arm waits for a caller whose frames and
-//! codec agree — MV-02's composed frames against a codec configured to
-//! match them, or any future codec whose bitstream carries 4:2:2. The
-//! condition is checked rather than assumed because getting it wrong is a
-//! refused frame on every frame, which is what it looked like before this
-//! rule existed.
+//! planes otherwise. On the packed path that still means host planes —
+//! this engine's `FrameBuf` frames are 4:2:2 and the codec is configured
+//! 4:4:4 (ADR 0026 decision 4). **MV-02 is the caller that makes the
+//! surface arm reachable**: its compositor renders 4:4:4 10-bit planar
+//! directly into these surfaces, so frame chroma and codec chroma agree
+//! and nothing converts anywhere. The condition is checked rather than
+//! assumed because getting it wrong is a refused frame on every frame,
+//! which is what it looked like before this rule existed.
 //!
 //! Off Darwin it is three host buffers and the same converter. Nothing
 //! above this module knows which, which is the point.
@@ -51,12 +52,14 @@
 //! reported as its own number, never folded into encode time — an operator
 //! comparing codecs should not be charged the engine's pixel format against
 //! the codec's work. The producers this path exists for (MV-02's composed
-//! frames, screen capture) have planar pixels already and will hand
-//! surfaces straight through without ever entering this module.
+//! frames, screen capture) have planar pixels already and hand surfaces
+//! straight through: they take a stage from a [`crate::PlanarFramePool`],
+//! write it themselves, and [`PlanarStage::unpack_from`] is never called on
+//! it. That is the whole difference between the two producer entries.
 
 use lunalux_codec_host::{FrameStorage, FrameStorageMut, Plane, PlaneMut};
 use st2110_core::planar::{
-    self, PlanarGeometry, PlanarPlane, PlanarPlaneMut, PLANAR_BYTES_PER_SAMPLE,
+    self, PlanarChroma, PlanarGeometry, PlanarPlane, PlanarPlaneMut, PLANAR_BYTES_PER_SAMPLE,
 };
 
 use crate::error::StreamError;
@@ -68,6 +71,10 @@ use lunalux_surface::{PlanarSurfaces, Surface, SurfaceDesc};
 pub(crate) struct PlanarStage {
     geometry: PlanarGeometry,
     storage: Storage,
+    /// Which of its pool's frames this is, or 0 for a stage that belongs
+    /// to no pool (the coded sender's own staging frame). See
+    /// [`crate::PlanarFrame::slot`] for what a producer does with it.
+    slot: usize,
     /// Bytes between rows, per plane. On a surface these are what the
     /// system chose, which may exceed the unpadded row — asked rather than
     /// assumed, because writing at the ideal stride into a padded surface
@@ -82,26 +89,32 @@ enum Storage {
 }
 
 impl PlanarStage {
-    /// Allocate a stage for this raster.
+    /// Allocate a stage for this raster in this chroma structure.
     ///
-    /// `codec_takes_this_chroma` says whether the codec is configured for
-    /// the same chroma structure the frames are in. Only then are platform
-    /// surfaces usable — see the module docs — and only then are they
-    /// asked for.
+    /// `chroma` is what the *samples in the stage* are — 4:2:2 for the
+    /// pgroup path that unpacks into it, 4:4:4 for a producer that writes
+    /// it directly. `codec_takes_this_chroma` says whether the codec is
+    /// configured for that same structure. Only then are platform surfaces
+    /// usable — see the module docs — and only then are they asked for.
     ///
     /// A system that refuses the surface allocation falls back to host
     /// buffers rather than failing the session: a machine under memory
     /// pressure should carry a stream more slowly, not refuse to carry it,
-    /// and the fallback is the same converter writing the same samples.
+    /// and the fallback is the same converter writing the same samples. A
+    /// caller for whom host planes would be a *lie* rather than a slower
+    /// truth — MV-02, whose whole claim is that nothing stages — asks
+    /// [`Self::is_surface`] and refuses for itself.
     pub(crate) fn new(
         width: u32,
         height: u32,
+        chroma: PlanarChroma,
         codec_takes_this_chroma: bool,
     ) -> Result<Self, StreamError> {
-        let geometry =
-            PlanarGeometry::new(width, height).map_err(|_| StreamError::InvalidFramePool {
-                reason: "a raster that cannot be a 4:2:2 planar frame",
-            })?;
+        let geometry = PlanarGeometry::new(width, height, chroma).map_err(|_| {
+            StreamError::InvalidFramePool {
+                reason: "a raster that cannot be a planar frame",
+            }
+        })?;
 
         #[cfg(target_os = "macos")]
         if codec_takes_this_chroma {
@@ -117,6 +130,7 @@ impl PlanarStage {
                 return Ok(Self {
                     geometry,
                     storage: Storage::Surfaces(Box::new(surfaces)),
+                    slot: 0,
                     strides,
                 });
             }
@@ -133,6 +147,7 @@ impl PlanarStage {
                 vec![0u8; bytes[1]],
                 vec![0u8; bytes[2]],
             ]),
+            slot: 0,
             strides: geometry.plane_strides(),
         })
     }
@@ -150,6 +165,71 @@ impl PlanarStage {
             .zip(rows)
             .map(|(stride, rows)| stride * rows as usize)
             .sum()
+    }
+
+    /// This stage's raster and chroma structure.
+    pub(crate) fn geometry(&self) -> PlanarGeometry {
+        self.geometry
+    }
+
+    /// Which of its pool's frames this is.
+    pub(crate) fn slot(&self) -> usize {
+        self.slot
+    }
+
+    /// Told once, by the pool that allocated it.
+    pub(crate) fn set_slot(&mut self, slot: usize) {
+        self.slot = slot;
+    }
+
+    /// Hand the three planes to `fill` as byte slices, with their strides.
+    ///
+    /// The CPU door onto a planar frame — what a test uses, what a
+    /// host-buffer pool off Darwin is written through, and deliberately
+    /// **not** what the GPU producer this entry exists for uses: mapping a
+    /// surface for CPU access is precisely the staging the surface path
+    /// avoids, so MV-02 never calls this. A surface is mapped for the
+    /// duration of the call and unmapped before it returns, so nothing
+    /// holds the CPU lock while a plugin reads the surface on the GPU.
+    pub(crate) fn write_bytes(&mut self, fill: impl FnOnce(&mut [&mut [u8]; 3], [usize; 3])) {
+        let strides = self.strides;
+        match &mut self.storage {
+            Storage::Host(planes) => {
+                let [y, cb, cr] = planes;
+                let mut views: [&mut [u8]; 3] = [y, cb, cr];
+                fill(&mut views, strides);
+            }
+            #[cfg(target_os = "macos")]
+            Storage::Surfaces(surfaces) => {
+                let [y, cb, cr] = surfaces.planes_mut();
+                let (Ok(mut y), Ok(mut cb), Ok(mut cr)) = (y.map_mut(), cb.map_mut(), cr.map_mut())
+                else {
+                    return;
+                };
+                let mut views: [&mut [u8]; 3] = [&mut y, &mut cb, &mut cr];
+                fill(&mut views, strides);
+            }
+        }
+    }
+
+    /// Bytes between rows, per plane — what the system actually gave, not
+    /// what the arithmetic wanted. A producer writing these planes on the
+    /// GPU needs them for the same reason the CPU converter does.
+    pub(crate) fn strides(&self) -> [usize; 3] {
+        self.strides
+    }
+
+    /// The three platform surfaces behind this stage, or `None` when it is
+    /// host buffers.
+    ///
+    /// What a GPU producer wraps as textures. Borrowed, never retained —
+    /// the same rule the codec ABI states for `surfaces[3]`.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn surfaces(&self) -> Option<&PlanarSurfaces> {
+        match &self.storage {
+            Storage::Host(_) => None,
+            Storage::Surfaces(surfaces) => Some(surfaces),
+        }
     }
 
     /// Whether this stage's planes are platform surfaces.
@@ -170,6 +250,13 @@ impl PlanarStage {
     /// size this stage's raster implies, which is a caller mistake rather
     /// than a stream condition and is counted as an encode refusal.
     pub(crate) fn unpack_from(&mut self, packed: &[u8]) -> bool {
+        // Pgroups are 4:2:2 and nothing else. A 4:4:4 stage belongs to a
+        // producer that writes its own samples, and filling one from the
+        // wire would mean inventing chroma this module has no business
+        // inventing — so it is refused here rather than half-written.
+        if self.geometry.chroma != PlanarChroma::Yuv422 {
+            return false;
+        }
         let (width, height) = (self.geometry.width, self.geometry.height);
         let strides = self.strides;
 
@@ -228,6 +315,9 @@ impl PlanarStage {
     /// The receiver's edge: a decoder fills this stage with samples, and
     /// everything downstream of the coded session speaks -20 wire bytes.
     pub(crate) fn pack_into(&self, packed: &mut [u8]) -> bool {
+        if self.geometry.chroma != PlanarChroma::Yuv422 {
+            return false;
+        }
         let (width, height) = (self.geometry.width, self.geometry.height);
         let strides = self.strides;
 
@@ -401,7 +491,8 @@ mod tests {
         // codec's and not the pixel format's.
         let (width, height) = (64u32, 8u32);
         let packed = packed_frame(width, height);
-        let mut stage = PlanarStage::new(width, height, true).expect("a stage allocates");
+        let mut stage =
+            PlanarStage::new(width, height, PlanarChroma::Yuv422, true).expect("a stage allocates");
 
         assert!(stage.unpack_from(&packed), "unpacks");
         let mut back = vec![0u8; packed.len()];
@@ -411,7 +502,8 @@ mod tests {
 
     #[test]
     fn a_packed_frame_of_the_wrong_size_is_refused_rather_than_read_past() {
-        let mut stage = PlanarStage::new(64, 8, true).expect("a stage allocates");
+        let mut stage =
+            PlanarStage::new(64, 8, PlanarChroma::Yuv422, true).expect("a stage allocates");
         let short = vec![0u8; 10];
         assert!(!stage.unpack_from(&short), "a short frame is refused");
     }
@@ -421,7 +513,8 @@ mod tests {
         // Ruling 8's actual claim, asserted on the type the codec sees: it
         // is never handed a single packed plane again, because the stage
         // has no way to express one.
-        let stage = PlanarStage::new(64, 8, false).expect("a stage allocates");
+        let stage =
+            PlanarStage::new(64, 8, PlanarChroma::Yuv422, false).expect("a stage allocates");
         let view = stage.read_view();
         match view.storage() {
             FrameStorage::HostPlanes(planes) => assert_eq!(planes.len(), 3),
@@ -438,13 +531,15 @@ mod tests {
         // plugin — correctly, because converting one would cost the very
         // staging copy the surface path exists to avoid — and that refusal
         // arrives once per frame, forever, if this rule is wrong.
-        let matched = PlanarStage::new(1920, 1080, true).expect("a stage allocates");
+        let matched =
+            PlanarStage::new(1920, 1080, PlanarChroma::Yuv422, true).expect("a stage allocates");
         assert!(
             matched.is_surface(),
             "a codec that takes these frames gets IOSurfaces (ADR 0025's addendum)"
         );
 
-        let converting = PlanarStage::new(1920, 1080, false).expect("a stage allocates");
+        let converting =
+            PlanarStage::new(1920, 1080, PlanarChroma::Yuv422, false).expect("a stage allocates");
         assert!(
             !converting.is_surface(),
             "a codec that must convert gets host planes it can convert from"
@@ -460,7 +555,8 @@ mod tests {
         // would shear and this comparison would catch it.
         let (width, height) = (66u32, 5u32);
         let packed = packed_frame(width, height);
-        let mut stage = PlanarStage::new(width, height, true).expect("a stage allocates");
+        let mut stage =
+            PlanarStage::new(width, height, PlanarChroma::Yuv422, true).expect("a stage allocates");
         assert!(stage.unpack_from(&packed));
         let mut back = vec![0u8; packed.len()];
         assert!(stage.pack_into(&mut back));

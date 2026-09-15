@@ -89,13 +89,22 @@ impl Tenant {
 pub struct Wall {
     layout: Arc<Layout>,
     iface: Option<String>,
+    /// Where a tile looks for a decoder when a controller routes a
+    /// *compressed* stream to it (MV-02). `None` is the operator's own
+    /// codec directory.
+    codec_dir: Option<std::path::PathBuf>,
 }
 
 impl Wall {
-    pub fn new(layout: Layout, iface: Option<String>) -> Self {
+    pub fn new(
+        layout: Layout,
+        iface: Option<String>,
+        codec_dir: Option<std::path::PathBuf>,
+    ) -> Self {
         Self {
             layout: Arc::new(layout),
             iface,
+            codec_dir,
         }
     }
 
@@ -148,6 +157,7 @@ impl Wall {
             height: None,
             payload_type: None,
             iface: self.iface.clone(),
+            codec_dir: self.codec_dir.clone(),
         }
     }
 }
@@ -357,12 +367,10 @@ fn rebuild(
     filled: &[Option<Tenant>],
 ) -> Result<(source::RunningSources, Composition), String> {
     let (specs, composition) = wall.compose(filled)?;
-    if specs.is_empty() {
-        // Every tile is empty. There is still a wall to draw — the tiles
-        // say so themselves — but `source::start` refuses an empty set,
-        // and rightly: nothing else in this project ever wants one.
-        return Err("every tile is empty".to_string());
-    }
+    // An empty set is fine now (MV-01's review authorised it, and MV-02
+    // needs it): every tile empty is a wall waiting to be routed to, which
+    // a controller clearing the last tile produces and which used to cost
+    // the whole patch.
     Ok((source::start(&specs)?, composition))
 }
 

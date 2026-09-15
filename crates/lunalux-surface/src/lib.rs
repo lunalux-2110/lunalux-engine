@@ -258,6 +258,34 @@ mod tests {
         assert_eq!(desc.bytes(), 1920 * 1080 * 4);
     }
 
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_plane_pads_its_rows_for_metal_and_a_linear_blob_does_not() {
+        // The distinction MV-02 found on hardware: Metal asserts (and
+        // aborts — there is no error to return) unless an IOSurface
+        // texture's bytesPerRow is a multiple of 16, and a 66-sample
+        // plane of 16-bit samples is 132 bytes. A plane exists to be
+        // wrapped as a texture, so it pads; a linear blob is the -20
+        // path's frame and must stay exactly its own size.
+        let plane = Surface::new(SurfaceDesc::plane(66, 20, 2)).expect("a plane allocates");
+        assert_eq!(plane.bytes_per_row(), 144, "132 rounded up to 16 bytes");
+        assert!(plane.bytes_per_row().is_multiple_of(16));
+        assert_eq!(plane.len(), 144 * 20);
+
+        // A raster that was already aligned is not moved: 1920 samples of
+        // 16 bits is 3840 bytes, which is why broadcast geometries never
+        // found this.
+        let broadcast = Surface::new(SurfaceDesc::plane(1920, 4, 2)).expect("a plane allocates");
+        assert_eq!(broadcast.bytes_per_row(), 3840);
+
+        let linear = Surface::new(SurfaceDesc::linear(1001)).expect("a blob allocates");
+        assert_eq!(
+            linear.len(),
+            1001,
+            "a -20 frame's surface is the frame's own size, unpadded"
+        );
+    }
+
     #[test]
     fn a_plane_description_is_an_image_not_a_blob() {
         // The difference from `linear`, and the reason the addendum exists:

@@ -153,6 +153,28 @@ objc2 = "0.6"
 objc2-app-kit = "0.3"
 objc2-foundation = "0.3"
 
+# MV-02: importing an IOSurface plane into wgpu as a texture, so the
+# multiviewer's compositor writes the very surfaces the codec plugin
+# reads and no pixels are copied between them
+# (`lunalux-view/src/interop.rs`). Same licence and the same
+# already-resolved versions as the three above: **neither crate is new to
+# this tree** — wgpu-hal itself depends on objc2-metal 0.3 to be the Metal
+# backend, and objc2-io-surface 0.3 arrives through objc2-core-graphics in
+# the same closure (Cargo.lock). This only promotes them to direct
+# dependencies so one file can spell `newTextureWithDescriptor:iosurface:
+# plane:` with real types, instead of hand-rolling a message send at the
+# join where getting a type wrong is undefined behaviour rather than a
+# compile error. MIT OR Apache-2.0; maintained by the objc2 project on the
+# same release train as winit's and wgpu's own bindings.
+objc2-io-surface = { version = "0.3", features = ["IOSurfaceRef"] }
+objc2-metal = { version = "0.3", features = [
+    "MTLDevice",
+    "MTLPixelFormat",
+    "MTLResource",
+    "MTLTexture",
+    "objc2-io-surface",
+] }
+
 [profile.release]
 lto = "thin"
 codegen-units = 1

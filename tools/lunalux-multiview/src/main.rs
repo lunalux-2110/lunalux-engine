@@ -47,13 +47,32 @@
 //!   typed. `--no-nmos` turns that off; with no node service running the
 //!   tool says so once and carries on with the manual door.
 //!
-//! # The re-send is not here
+//! # The re-send (MV-02)
 //!
-//! Sending the composed wall back out as its own 2110 stream is MV-02. It
-//! needs GPU readback and an RGB → YCbCr 4:2:2 conversion whose cost is
-//! the open question C-01 exists to answer, and nothing in this tool's
-//! shape has to change to gain it: the composite already happens on the
-//! GPU, and a sender takes frames rather than patterns (invariant 2).
+//! `--resend` makes the wall its own **ST 2110-22** stream, compressed by
+//! a codec plugin, advertised on this machine's node and started and
+//! stopped over IS-05 like any other sender.
+//!
+//! What MV-01 predicted it would need — GPU readback and an RGB → YCbCr
+//! conversion — is not what it needed, and the difference is the whole
+//! compression arc's payoff. The compositor emits **4:4:4 10-bit planar
+//! directly into IOSurfaces** (a GPU compositor emits whatever format it
+//! is asked for), the codec is configured 4:4:4 (ADR 0026 decision 4), so
+//! `codec-plugin.md`'s surface rule engages and the plugin encodes the
+//! very memory the compositor wrote. **No readback, no conversion, no
+//! staging and no pgroups anywhere on the path** — and the tool refuses to
+//! start a re-send that would stage rather than run one quietly.
+//!
+//! The wall's raster is its own (`--resend-size`), not the window's, so
+//! resizing the window does not disturb the stream.
+//!
+//! ```text
+//!   lunalux-multiview --synthetic 3 --resend --resend-dest 239.20.2.1:20000
+//!   lunalux-multiview --sdp a.sdp --resend --codec pyrowave --codec-dir /tmp/codecs
+//! ```
+//!
+//! Audio and the uncompressed (-20) re-send are deliberately not here;
+//! both have their own briefs waiting.
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -65,6 +84,7 @@ use lunalux_view::layout::Layout;
 use lunalux_view::snapshot::Snapshot;
 use lunalux_view::source::{self, SdpInput, SourceSpec};
 
+mod resend;
 mod tiles;
 
 /// Synthetic streams default to 1080p60 here, unlike `viewer-dev`'s
@@ -163,6 +183,77 @@ struct Cli {
     /// (L-01). With no path, one is named inside the results folder.
     #[arg(long, value_name = "PATH", num_args = 0..=1, default_missing_value = "")]
     log: Option<Option<PathBuf>>,
+
+    // ---------------------------------------------------------------
+    // MV-02: the wall as its own stream.
+    //
+    // Every flag in this block is prefixed `--resend-` so that it cannot
+    // collide with the patch side's, which MV-03 owns and which is being
+    // written beside this.
+    // ---------------------------------------------------------------
+    /// Send the composed wall out as its own compressed ST 2110-22 stream.
+    #[arg(long)]
+    resend: bool,
+
+    /// Where the re-send goes: `group:port` or `address:port`. Multicast
+    /// turns loopback on, so a receiver on this machine can see it.
+    #[arg(long, value_name = "ADDR:PORT", default_value = "239.20.2.1:20000")]
+    resend_dest: String,
+
+    /// The raster the wall is composed and sent at. Independent of the
+    /// window: a 2110 flow's raster does not change because somebody
+    /// dragged a corner.
+    #[arg(long, value_name = "WxH", default_value = "1920x1080")]
+    resend_size: String,
+
+    /// The re-send's frame rate.
+    #[arg(long, value_name = "FPS", default_value_t = 60)]
+    resend_fps: u32,
+
+    /// Target bits per pixel for the codec. C-01 measured generator
+    /// content transparent at 0.4–1.1 and camera content usable at 4–6.
+    #[arg(long, value_name = "BPP", default_value_t = 4.0)]
+    resend_bpp: f64,
+
+    /// Interface to send the wall from, overriding `--iface` and the
+    /// settings file. A multiviewer whose inputs and output are on
+    /// different networks is an ordinary topology, not a fault.
+    #[arg(long, value_name = "NAME")]
+    resend_iface: Option<String>,
+
+    /// The key the node remembers this sender by. Keep it and the sender
+    /// keeps its NMOS identity across restarts; change it and it is a new
+    /// sender (ADR 0022).
+    #[arg(long, value_name = "KEY", default_value = "wall")]
+    resend_key: String,
+
+    /// What a controller calls the re-send.
+    #[arg(long, value_name = "LABEL", default_value = "multiview.PGM")]
+    resend_label: String,
+
+    /// Do not advertise the re-send over NMOS. It still sends where
+    /// `--resend-dest` says — the manual path is permanent.
+    #[arg(long)]
+    no_resend_nmos: bool,
+
+    /// Start with the transmission off, waiting for a controller to
+    /// enable it over IS-05.
+    #[arg(long)]
+    resend_idle: bool,
+
+    /// Which codec to compress the wall with, by id or media subtype.
+    #[arg(long, value_name = "ID", default_value = "pyrowave")]
+    codec: String,
+
+    /// Where to look for codec plugins, instead of
+    /// `~/Library/Application Support/LunaLux/codecs`.
+    #[arg(long, value_name = "DIR")]
+    codec_dir: Option<PathBuf>,
+
+    /// Write the re-send's SDP here, so a second process can receive it
+    /// with nothing typed. `-` writes it to stdout.
+    #[arg(long, value_name = "PATH")]
+    resend_sdp: Option<PathBuf>,
 }
 
 fn main() -> ExitCode {
@@ -202,7 +293,7 @@ fn run(cli: Cli) -> Result<(), String> {
 
     let layout = resolve_layout(&cli.layout)?;
     let iface = settings.config.interface(cli.iface.as_deref());
-    let wall = tiles::Wall::new(layout, iface.clone());
+    let wall = tiles::Wall::new(layout, iface.clone(), cli.codec_dir.clone());
     let filled = initial_tiles(&cli, &wall)?;
 
     if let Some(dest) = &cli.log {
@@ -234,13 +325,24 @@ fn run(cli: Cli) -> Result<(), String> {
         .map(|secs| std::time::Duration::from_secs_f64(secs.max(0.0)))
         .unwrap_or(SNAPSHOT_WARMUP);
 
+    // Started before the window, so that a codec that is missing or a
+    // socket that will not open is a sentence on the terminal rather than
+    // a window that opens and quietly sends nothing.
+    let resend = match cli.resend {
+        true => Some(start_resend(&cli, &settings)?),
+        false => None,
+    };
+
     let report = app::run(
         sources,
         app::RunOptions {
             duration,
             snapshot: cli.snapshot.clone().map(|path| Snapshot::new(path, warmup)),
             who: app::WindowIdentity {
-                identity: node.as_ref().and_then(|node| node.identity()),
+                identity: node
+                    .as_ref()
+                    .and_then(|node| node.identity())
+                    .or_else(|| resend.as_ref().and_then(resend::Resend::identity)),
                 iface,
             },
             composition: Some(composition),
@@ -251,6 +353,7 @@ fn run(cli: Cli) -> Result<(), String> {
                     let _ = to_patch_thread.send(patcher);
                 }) as Box<dyn FnOnce(app::Patcher) + Send>
             }),
+            wall: resend.as_ref().map(resend::Resend::sink),
             ..Default::default()
         },
     )?;
@@ -259,7 +362,104 @@ fn run(cli: Cli) -> Result<(), String> {
     // the machine's node by the time this process says it is finished.
     drop(node);
     report_run(&report);
+    if let Some(resend) = &resend {
+        report_resend(resend);
+    }
+    // Dropped after its numbers are printed, and before the process ends,
+    // so the sender comes off the node rather than waiting for its lease.
+    drop(resend);
     Ok(())
+}
+
+/// Configure the wall's own sender from the command line, and start it.
+fn start_resend(cli: &Cli, settings: &lunalux_config::Loaded) -> Result<resend::Resend, String> {
+    let (width, height) = parse_geometry(&cli.resend_size)?;
+    let destination = cli
+        .resend_dest
+        .parse::<std::net::SocketAddrV4>()
+        .map_err(|_| {
+            format!(
+                "`{}` should be a destination like 239.20.2.1:20000",
+                cli.resend_dest
+            )
+        })?;
+    if cli.resend_bpp <= 0.0 {
+        return Err(format!(
+            "--resend-bpp {} is not a bit rate; C-01 measured generator content transparent at              0.4–1.1 and camera content usable at 4–6",
+            cli.resend_bpp
+        ));
+    }
+
+    let resend = resend::Resend::start(&resend::ReSendOptions {
+        destination,
+        // `--resend-iface` first: a multiviewer whose inputs arrive on one
+        // network and whose output leaves on another is an ordinary
+        // topology, and nothing here should force them together.
+        interface: cli
+            .resend_iface
+            .clone()
+            .or_else(|| settings.config.interface(cli.iface.as_deref())),
+        width,
+        height,
+        fps: cli.resend_fps.max(1),
+        bpp_x1000: (cli.resend_bpp * 1000.0).round() as u32,
+        codec_dir: cli.codec_dir.clone(),
+        codec: cli.codec.clone(),
+        key: cli.resend_key.clone(),
+        label: cli.resend_label.clone(),
+        no_nmos: cli.no_resend_nmos,
+        node_service_port: settings.config.bench_port(cli.node_service_port),
+        start_enabled: !cli.resend_idle,
+    })?;
+
+    if let Some(path) = &cli.resend_sdp {
+        let sdp = resend.sdp();
+        if path.as_os_str() == "-" {
+            println!("{sdp}");
+        } else {
+            std::fs::write(path, &sdp).map_err(|e| format!("writing {}: {e}", path.display()))?;
+            lunalux_log::say!("lunalux-multiview: wrote {}", path.display());
+        }
+    }
+    Ok(resend)
+}
+
+/// What the re-send did — the C-01 panel for this sender, plus the one
+/// number this brief exists to be able to print.
+fn report_resend(resend: &resend::Resend) {
+    let stats = resend.stats();
+    // **The per-frame bill, in its two halves.** Compose is the wall being
+    // drawn into the codec's own surfaces; encode is the codec. They are
+    // reported apart for the reason C-05 reported the unpack pass apart
+    // from encode: an operator comparing codecs must not be charged this
+    // engine's compositor against the codec's work.
+    lunalux_log::say!("lunalux-multiview: re-send — {}", resend.compose().line());
+    lunalux_log::say!(
+        "lunalux-multiview: re-send — {} frames sent, {} packets, {} coded bits ({} bits/frame, \
+         {} packets/frame); encode {:.3} ms mean / {:.3} worst",
+        stats.frames_sent,
+        stats.packets_queued,
+        stats.coded_bytes * 8,
+        stats.bits_per_frame(),
+        stats.packets_per_frame(),
+        stats.encode.mean_ms(),
+        stats.encode.worst_ms(),
+    );
+    // **The claim, printed rather than implied.** `unpack ms` is the
+    // ruling-8 pgroup pass a *packed* producer pays; a wall composed
+    // planar never runs it, so a zero here is the run saying it took the
+    // surface path. A non-zero would mean frames arrived packed after
+    // all, which is the failure this line exists to make visible.
+    lunalux_log::say!(
+        "lunalux-multiview: re-send — surface path taken: {}; unpack {:.3} ms (zero means no \
+         conversion happened anywhere); {} frames submitted by the window, {} dropped by the \
+         queue, {} refused by the encoder",
+        if stats.stage_is_surface { "yes" } else { "NO" },
+        stats.unpack.mean_ms(),
+        resend.submitted(),
+        stats.frames_dropped_queue_full,
+        stats.frames_dropped_encode,
+    );
 }
 
 /// A preset by name, or a file by path.
@@ -353,10 +553,17 @@ fn initial_tiles(cli: &Cli, wall: &tiles::Wall) -> Result<Vec<Option<tiles::Tena
         }
     }
 
-    if filled.iter().all(Option::is_none) && cli.no_nmos {
+    // An empty wall is a legal thing to open — a fresh multiviewer waiting
+    // to be routed to, and since MV-02 one that is re-sending the honest
+    // empty picture while it waits. What is *not* legal is an empty wall
+    // with no way for anything to ever arrive in it and no output either:
+    // that is a window that can only ever be black, which is a typo rather
+    // than an intention.
+    if filled.iter().all(Option::is_none) && cli.no_nmos && !cli.resend {
         return Err(
-            "nothing to show and nothing that could route anything here: give --sdp, --tile or \
-             --synthetic, or drop --no-nmos so a controller can fill the tiles"
+            "nothing to show, nothing that could route anything here, and nothing being sent \
+             out: give --sdp, --tile or --synthetic, drop --no-nmos so a controller can fill \
+             the tiles, or add --resend if an empty wall is the output you meant"
                 .to_string(),
         );
     }
@@ -372,6 +579,10 @@ fn live_spec(sdp: SdpInput, cli: &Cli) -> SourceSpec {
         height: None,
         payload_type: None,
         iface: cli.iface.clone(),
+        // A tile shows whatever it is pointed at, compressed or not: the
+        // SDP says which, and the codec directory is where a decoder is
+        // looked for if it turns out to need one (MV-02).
+        codec_dir: cli.codec_dir.clone(),
     }
 }
 

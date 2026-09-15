@@ -158,6 +158,7 @@ mod error;
 mod frame;
 mod latency;
 mod pacing;
+mod planar_frame;
 mod planar_stage;
 mod queue;
 mod rate;
@@ -184,8 +185,8 @@ pub use avsync::{
     DEFAULT_TOLERANCE_NS, MAX_PLAUSIBLE_MEDIACLK_SKEW_NS,
 };
 pub use coded_config::{
-    frame_chroma, frame_depth, CodedReceiverConfig, CodedSenderConfig, CODED_SMPTE_STANDARD_NUMBER,
-    DEFAULT_MAX_CODED_UNIT_BYTES,
+    frame_chroma, frame_depth, planar_chroma, CodedReceiverConfig, CodedSenderConfig,
+    ProducerFrames, CODED_SMPTE_STANDARD_NUMBER, DEFAULT_MAX_CODED_UNIT_BYTES,
 };
 pub use coded_sender::CodedSenderSession;
 pub use coded_session::CodedReceiverSession;
@@ -207,6 +208,7 @@ pub use frame::{FrameBuf, FrameIntegrity, FramePool, FrameStorageKind, VideoFram
 pub use latency::LatencySnapshot;
 pub use lunalux_net::{RxLoopSnapshot, ThreadReservation, TxPacerSnapshot};
 pub use pacing::{DisplayPacer, PacingStats, Tick};
+pub use planar_frame::{PlanarFrame, PlanarFramePool, DEFAULT_PLANAR_POOL_FRAMES};
 pub use queue::{channel, Delivery, FrameReceiver, FrameSender};
 pub use rate::{RateEstimate, RateEstimator, RateState};
 pub use rtcp_session::{
