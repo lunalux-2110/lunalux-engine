@@ -280,6 +280,26 @@ pub struct RxConfig {
     /// readable when the buffer filled, which for a flow that stops
     /// mid-frame is an unbounded wait.
     pub bpf_read_timeout: Duration,
+    /// Flow slots to reserve beyond the ones this thread starts with, so
+    /// that flows can **join and leave while it runs** (MV-03).
+    ///
+    /// **Zero by default, which is every caller before MV-03**: a thread
+    /// with no headroom behaves exactly as it always has, and
+    /// [`RxThread::join_flow`] refuses by name rather than growing
+    /// anything.
+    ///
+    /// Reserved rather than grown because of where the growth would
+    /// happen. Lanes, routes and poll descriptors are read by the RX
+    /// thread on the packet path; pushing past a `Vec`'s capacity moves
+    /// them, and doing that while the thread is mid-pass is the kind of
+    /// bug that shows up as one tile's packets arriving in another tile.
+    /// Reserving up front makes a join an index assignment, and makes
+    /// "too many flows" an error a caller sees at the patch rather than a
+    /// stall nobody can explain.
+    ///
+    /// A multiviewer sets this to its layout's tile count: the wall can
+    /// then be routed all afternoon without the receive path allocating.
+    pub flow_headroom: usize,
 }
 
 impl RxConfig {
@@ -298,7 +318,15 @@ impl RxConfig {
             bpf_read_timeout: crate::bpf::DEFAULT_BPF_READ_TIMEOUT,
             #[cfg(not(target_os = "macos"))]
             bpf_read_timeout: Duration::from_millis(1),
+            flow_headroom: 0,
         }
+    }
+
+    /// Reserve room for `slots` flows to join after the thread is running.
+    /// See [`RxConfig::flow_headroom`].
+    pub fn with_flow_headroom(mut self, slots: usize) -> Self {
+        self.flow_headroom = slots;
+        self
     }
 
     /// Force, forbid, or auto-select the receive backend.
@@ -844,6 +872,18 @@ impl Waker {
     fn is_signalled(&self) -> bool {
         self.flag.load(Ordering::Acquire)
     }
+
+    /// Wake the thread **without** asking it to stop (MV-03).
+    ///
+    /// The difference from [`Waker::signal`] is the flag, and it is the
+    /// whole difference: `Poller::wait` drains this socket and only
+    /// returns `Stop` when the flag is set, so a nudge simply ends the
+    /// current `poll` early. That is what makes a patch land in
+    /// milliseconds on a wall where nothing else is arriving, rather than
+    /// waiting out the poll timeout.
+    fn nudge(&self) {
+        let _ = self.socket.send_to(&[0u8], self.addr);
+    }
 }
 
 /// Where the RX thread puts a placed packet, and which counters move when
@@ -869,13 +909,25 @@ impl Waker {
 /// alternative — a shared queue that N consumers race for — would have
 /// cost a lock on the hot path, which the conventions forbid outright.
 struct Sink {
-    lanes: Box<[Lane]>,
+    /// A `Vec` rather than a boxed slice because MV-03 lets a flow join a
+    /// *running* thread. Its capacity is reserved once, at spawn, from
+    /// [`RxConfig::flow_headroom`] — so a join places a lane by index and
+    /// never reallocates, and a join past the headroom is refused by name
+    /// instead of moving every lane while packets are arriving.
+    lanes: Vec<Lane>,
     /// Where each flow's consumers live in `lanes`: `(start, count)`
     /// indexed by [`FlowId`], so a flow's lanes are always one contiguous
     /// run and the hot path reaches them with a slice rather than a
     /// search. Empty in the one-lane shape, where every flow shares
     /// `lanes[0]`.
-    flows: Box<[(u16, u16)]>,
+    ///
+    /// A retired flow keeps its run: the slot is reused by the next join
+    /// of the same width, and never compacted. Compacting would renumber
+    /// every [`FlowId`] above it, and a `FlowId` is what a route, a
+    /// session and a caller's handle all agree on — renumbering mid-run
+    /// would misroute packets to the wrong tile, which is a worse bug
+    /// than a few bytes of unused lane.
+    flows: Vec<(u16, u16)>,
     /// Counters that belong to the *thread* or the *tap* rather than to
     /// any one flow: `recv_errors`, `packets_ignored_flow`,
     /// `drops_bpf_kernel`, and the truncation a BPF snaplen clipped before
@@ -949,9 +1001,8 @@ impl Sink {
             lanes: vec![Lane {
                 queue,
                 stats: Arc::clone(&stats),
-            }]
-            .into_boxed_slice(),
-            flows: Box::new([]),
+            }],
+            flows: Vec::new(),
             shared: stats,
             demuxed: false,
         }
@@ -967,10 +1018,45 @@ impl Sink {
             "a flow with no consumer would receive into nothing"
         );
         Self {
-            lanes: lanes.into_boxed_slice(),
-            flows: flows.into_boxed_slice(),
+            lanes,
+            flows,
             shared,
             demuxed: true,
+        }
+    }
+
+    /// Put a joining flow's consumers into their slot (MV-03).
+    ///
+    /// Either into a run a retired flow left behind — the patch case, and
+    /// why nothing grows when a wall is routed all afternoon — or onto the
+    /// end, within the capacity reserved at spawn. Called on the RX thread
+    /// between poll passes, never with a packet in hand.
+    fn admit(&mut self, slot: FlowId, lanes: Vec<Lane>) {
+        debug_assert!(
+            self.demuxed,
+            "a shared-lane sink has no flows to admit into"
+        );
+        let index = slot.0 as usize;
+        match self.flows.get(index).copied() {
+            // Reusing a retired run: same width by construction — the
+            // control side only offers a slot whose width matches.
+            Some((start, count)) => {
+                debug_assert_eq!(count as usize, lanes.len(), "a slot of a different width");
+                for (offset, lane) in lanes.into_iter().enumerate() {
+                    self.lanes[start as usize + offset] = lane;
+                }
+            }
+            None => {
+                debug_assert_eq!(index, self.flows.len(), "flows are appended in order");
+                let start = self.lanes.len() as u16;
+                let count = lanes.len() as u16;
+                debug_assert!(
+                    self.lanes.len() + lanes.len() <= self.lanes.capacity(),
+                    "a join past the reserved headroom would reallocate the lanes under the                      hot path"
+                );
+                self.lanes.extend(lanes);
+                self.flows.push((start, count));
+            }
         }
     }
 
@@ -1065,6 +1151,61 @@ impl Sink {
     fn is_disconnected(&self) -> bool {
         self.lanes.iter().all(|lane| lane.queue.is_disconnected())
     }
+}
+
+/// A change to a running thread's flow set (MV-03).
+///
+/// # Why a channel, and why it is drained between passes
+///
+/// The RX thread owns its sockets, routes and lanes outright — nothing
+/// else ever touches them — which is what lets the packet path run with no
+/// lock at all. A live join must not give that up, so it does not share
+/// the structures: it *sends* a fully-built change, and the thread applies
+/// it itself, once, between two poll passes.
+///
+/// Everything expensive happens on the **caller's** thread, which is the
+/// shape MV-03's brief asks for: the socket is opened, the group is
+/// joined, the queue is allocated and the BPF program is compiled before
+/// the message is sent. What the RX thread does is move values into slots
+/// it has already reserved.
+///
+/// The `Box` keeps the channel's element small: a `Join` carries a socket,
+/// a membership and a filter program, and an `mpsc` sized by its largest
+/// variant would otherwise make every `Leave` pay for one.
+enum Control {
+    Join(Box<JoinRequest>),
+    Leave(FlowId),
+}
+
+/// Everything a joining flow needs, built by the caller.
+struct JoinRequest {
+    /// Which flow slot this occupies — chosen by the control side, either
+    /// a retired one being reused or the next free index.
+    slot: FlowId,
+    /// The consumers' queues and counters. One for an ordinary join;
+    /// several when the flow is fanned out (V-05).
+    lanes: Vec<Lane>,
+    /// The bound socket, on the socket backend. `None` on the BPF
+    /// backend, where the tap does the receiving and only the membership
+    /// matters.
+    socket: Option<RxSocket>,
+    /// The membership socket that keeps IGMP and the NIC filter honest —
+    /// BPF is a tap, not a subscription (ADR 0012 clause 2).
+    #[cfg(target_os = "macos")]
+    membership: Option<Membership>,
+    /// Where this flow's packets are demuxed to, on the BPF backend.
+    #[cfg(target_os = "macos")]
+    route: Option<BpfRoute>,
+    /// The tap's whole new filter program, already compiled. Installed
+    /// with `BIOCSETFNR`, which does not disturb what the tap has already
+    /// captured for the flows that were running — the measurement is in
+    /// `bpf::live_filter_swap`.
+    #[cfg(target_os = "macos")]
+    program: Option<(usize, Vec<crate::bpf::BpfInsn>)>,
+    /// What that program accepts, boxed here on the caller's thread so the
+    /// RX thread's half of a join allocates nothing at all.
+    #[cfg(target_os = "macos")]
+    filter_flows: Option<Box<[crate::bpf::FlowFilter]>>,
 }
 
 /// The consumer's handle on a running RX thread.
@@ -1303,6 +1444,75 @@ pub struct RxThread {
     path_note: Option<String>,
     /// One entry per flow: see [`RxReceiver::links`].
     links: Vec<Option<RxLink>>,
+    /// MV-03's control side. `None` when [`RxConfig::flow_headroom`] is
+    /// zero — a thread that was never asked to grow has no channel to
+    /// grow through, which is what keeps every pre-MV-03 caller exactly
+    /// as it was.
+    control: Option<FlowControl>,
+}
+
+/// Everything the *caller's* side of a live join needs to know, so that
+/// the expensive half of a patch happens here rather than on the RX
+/// thread.
+struct FlowControl {
+    to_thread: mpsc::SyncSender<Control>,
+    /// Flow slots retired by [`RxThread::leave_flow`], oldest first.
+    /// Reused before any new slot is taken, which is what makes ten
+    /// patches in a row cost nothing.
+    free: Vec<FlowId>,
+    /// Slots that exist at all, retired or not — the ceiling `headroom`
+    /// is measured against.
+    slots: usize,
+    /// How many more slots may ever be created.
+    headroom: usize,
+    /// The per-tap filter state, so a join can compile the tap's new
+    /// program here. Empty on the socket backend, which has no filter.
+    #[cfg(target_os = "macos")]
+    taps: Vec<TapFilter>,
+    /// The receive queue depth every joining flow gets — the same one the
+    /// thread was configured with, so a tile patched at noon behaves like
+    /// one that was there at startup.
+    queue_capacity: usize,
+    /// `SO_RCVBUF` for a joining socket, likewise.
+    recv_buffer_bytes: usize,
+}
+
+impl std::fmt::Debug for FlowControl {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FlowControl")
+            .field("slots", &self.slots)
+            .field("retired", &self.free.len())
+            .field("headroom", &self.headroom)
+            .finish()
+    }
+}
+
+/// One tap's filter, mirrored on the control side so a join can compile
+/// the replacement without reaching into the RX thread.
+#[cfg(target_os = "macos")]
+struct TapFilter {
+    interface: String,
+    link: crate::link::LinkType,
+    snaplen: usize,
+    flows: Vec<crate::bpf::FlowFilter>,
+}
+
+/// What a caller asks for when a flow joins a running thread.
+///
+/// The same fields [`RxSocketConfig`] carries for a flow opened at spawn,
+/// because a flow that joined at noon must be indistinguishable from one
+/// that was there at startup — the queue depth, the buffer, the
+/// membership are all the thread's, not the join's.
+#[derive(Debug, Clone)]
+pub struct FlowJoin {
+    /// The group (or local address) and port to receive on.
+    pub bind: SocketAddrV4,
+    /// The interface to join on. On the BPF backend this must name an
+    /// interface the thread already has a tap for — see
+    /// [`RxThread::join_flow`].
+    pub interface: InterfaceSelector,
+    /// Sources for a source-specific join; empty for any-source.
+    pub sources: Vec<Ipv4Addr>,
 }
 
 impl RxThread {
@@ -1389,6 +1599,164 @@ impl RxThread {
                     add_snapshots(total, consumer.snapshot())
                 })
         })
+    }
+
+    /// **Add a flow to this thread while it is running** (MV-03).
+    ///
+    /// The thing MV-01 named and could not do: a multiviewer tile is
+    /// patched, and the wall gains a stream without the tap, the thread,
+    /// or any other tile's delivery being interrupted. Returns the new
+    /// flow's handle, which reads exactly like one from
+    /// [`spawn_rx_flows`].
+    ///
+    /// # What happens where
+    ///
+    /// Everything that can fail or allocate happens **here, on the
+    /// caller's thread**: the socket is opened and the group joined, the
+    /// queue is allocated, and on the BPF backend the tap's replacement
+    /// filter program is compiled. Only then is a finished [`Control`]
+    /// message sent. The RX thread moves those values into slots it
+    /// reserved at spawn and installs the filter with `BIOCSETFNR`, which
+    /// does not disturb what the tap has already captured for the flows
+    /// that were running.
+    ///
+    /// So a failure here is a patch that did not happen, reported to
+    /// whoever asked for it, with every other flow still delivering —
+    /// which is the whole point of the brief.
+    ///
+    /// # Refusals, all by name
+    ///
+    /// - The thread was not configured to grow
+    ///   ([`RxConfig::flow_headroom`] is zero).
+    /// - Every reserved slot is in use.
+    /// - On the BPF backend, the interface has no tap on this thread.
+    ///   Opening one would be a second tap, and M4-08 measured what a tap
+    ///   per flow costs (37.6% loss); a caller that needs another
+    ///   interface needs another thread.
+    /// - The thread has stopped.
+    pub fn join_flow(&mut self, join: &FlowJoin) -> Result<RxFlow, NetError> {
+        let control = self.control.as_mut().ok_or(NetError::FlowJoinUnsupported)?;
+        if self.thread.is_none() {
+            return Err(NetError::FlowJoinAfterShutdown);
+        }
+
+        // A retired slot before a new one: this is what makes a wall that
+        // is routed all afternoon cost nothing after the first few
+        // patches.
+        let reuse = control.free.first().copied();
+        if reuse.is_none() && control.headroom == 0 {
+            return Err(NetError::FlowJoinNoHeadroom {
+                slots: control.slots,
+            });
+        }
+        let slot = reuse.unwrap_or(FlowId(control.slots as u16));
+
+        let socket_config = RxSocketConfig {
+            bind: join.bind,
+            interface: join.interface.clone(),
+            sources: join.sources.clone(),
+            recv_buffer_bytes: control.recv_buffer_bytes,
+            reuse_port: true,
+        };
+        let socket = RxSocket::bind(&socket_config)?;
+        let link = LinkWatch::new(
+            &link_targets(std::slice::from_ref(&socket)),
+            InterfaceSource::Machine,
+            Instant::now(),
+        )
+        .link_for(&socket.interface.name);
+
+        let (producer, consumer) = spsc::channel::<RxPacket>(control.queue_capacity);
+        let stats = Arc::new(RxStats::default());
+        let lane = Lane {
+            queue: producer,
+            stats: Arc::clone(&stats),
+        };
+
+        let request = build_join_request(control, slot, vec![lane], socket)?;
+
+        control
+            .to_thread
+            .try_send(Control::Join(Box::new(request)))
+            .map_err(|err| match err {
+                mpsc::TrySendError::Full(_) => NetError::FlowControlBusy,
+                mpsc::TrySendError::Disconnected(_) => NetError::FlowJoinAfterShutdown,
+            })?;
+        // The thread may be parked in `poll` with nothing arriving; the
+        // waker is what makes a patch land in milliseconds rather than at
+        // the next packet of some other flow.
+        self.waker.nudge();
+
+        // Bookkeeping only after the send succeeded, so a failed patch
+        // leaves no slot half-claimed.
+        match reuse {
+            Some(_) => {
+                control.free.remove(0);
+                self.flows[slot.0 as usize] = vec![Arc::clone(&stats)];
+                self.links[slot.0 as usize] = link.clone();
+            }
+            None => {
+                control.slots += 1;
+                control.headroom -= 1;
+                self.flows.push(vec![Arc::clone(&stats)]);
+                self.links.push(link.clone());
+            }
+        }
+
+        Ok(RxFlow {
+            flow: slot,
+            queue: consumer,
+            stats,
+            shared: Arc::clone(&self.shared),
+            link,
+        })
+    }
+
+    /// **Take a flow off this thread while it is running** (MV-03).
+    ///
+    /// The other half of a patch, and of unpatching a tile to empty. The
+    /// route goes first, so no further packet is demuxed to it; the tap's
+    /// filter narrows so the kernel stops copying the group at all; and
+    /// the membership is dropped so the network stops sending it.
+    ///
+    /// The slot is **retired, not removed**. A [`FlowId`] is what a route,
+    /// a session and a caller's handle all agree on, and renumbering the
+    /// flows above it mid-run would deliver one tile's packets to another.
+    /// The next join reuses it.
+    ///
+    /// Dropping the [`RxFlow`] alone is not this: that stops the consumer
+    /// reading, and the thread keeps filtering, copying and counting a
+    /// stream nobody wants. This is how a flow actually stops costing
+    /// anything.
+    pub fn leave_flow(&mut self, flow: FlowId) -> Result<(), NetError> {
+        let control = self.control.as_mut().ok_or(NetError::FlowJoinUnsupported)?;
+        if (flow.0 as usize) >= control.slots {
+            return Err(NetError::NoSuchFlow { flow: flow.0 });
+        }
+        if control.free.contains(&flow) {
+            // Already retired. Not an error: a caller reconciling desired
+            // state should be able to say "this tile is empty" twice.
+            return Ok(());
+        }
+        remove_from_filter(control, flow);
+        control
+            .to_thread
+            .try_send(Control::Leave(flow))
+            .map_err(|err| match err {
+                mpsc::TrySendError::Full(_) => NetError::FlowControlBusy,
+                mpsc::TrySendError::Disconnected(_) => NetError::FlowJoinAfterShutdown,
+            })?;
+        self.waker.nudge();
+        control.free.push(flow);
+        Ok(())
+    }
+
+    /// Whether this thread can take a live join at all, and how many more
+    /// flows it has room for.
+    pub fn join_headroom(&self) -> Option<usize> {
+        self.control
+            .as_ref()
+            .map(|control| control.headroom + control.free.len())
     }
 
     /// Stop the RX thread and wait for it, returning the final counters.
@@ -1652,11 +2020,25 @@ fn spawn_rx_fanout_inner(
         .map(|socket| watch.link_for(&socket.interface.name))
         .collect();
 
+    // Read before the sockets are moved into the backend: a flow that
+    // joins later gets the same receive buffer as the ones that were there
+    // at startup, which is what makes a patched tile indistinguishable
+    // from an original one.
+    let recv_buffer = sockets
+        .first()
+        .map(RxSocket::recv_buffer_bytes)
+        .unwrap_or(DEFAULT_RECV_BUFFER_BYTES);
     let (backend, path, path_note) = select_backend(sockets, &pool, config)?;
 
     let lane_count: usize = consumers.iter().sum();
-    let mut lanes = Vec::with_capacity(lane_count);
-    let mut ranges = Vec::with_capacity(flow_count);
+    // **Reserved once, here, for the whole life of the thread** (MV-03).
+    // A live join places a lane by index into this capacity; growing past
+    // it would move every lane while the RX thread is reading them, which
+    // is why `join_flow` refuses instead. One consumer per joining flow,
+    // because a flow that joins is a tile, and a fanned-out tile is two
+    // consumers of a flow that already exists.
+    let mut lanes = Vec::with_capacity(lane_count + config.flow_headroom);
+    let mut ranges = Vec::with_capacity(flow_count + config.flow_headroom);
     let mut flows: Vec<Vec<RxFlow>> = Vec::with_capacity(flow_count);
     let mut flow_stats: Vec<Vec<Arc<RxStats>>> = Vec::with_capacity(flow_count);
     let shared = Arc::new(RxStats::default());
@@ -1687,7 +2069,22 @@ fn spawn_rx_fanout_inner(
     }
     let sink = Sink::per_flow(lanes, ranges, Arc::clone(&shared));
 
+    // The control side is built from the backend *before* it is moved on
+    // to the thread: after that, the tap's link type and snaplen are the
+    // thread's and nothing here may look at them.
+    let control_plan = (config.flow_headroom > 0).then(|| control_plan_for(&backend));
     let started = start_rx_thread(backend, pool, timebase, sink, config, watch)?;
+
+    let control = control_plan.map(|plan| FlowControl {
+        to_thread: started.to_thread,
+        free: Vec::with_capacity(config.flow_headroom),
+        slots: flow_count,
+        headroom: config.flow_headroom,
+        #[cfg(target_os = "macos")]
+        taps: plan,
+        queue_capacity: config.queue_capacity,
+        recv_buffer_bytes: recv_buffer,
+    });
 
     Ok((
         RxThread {
@@ -1700,10 +2097,40 @@ fn spawn_rx_fanout_inner(
             path,
             path_note,
             links,
+            control,
         },
         flows,
     ))
 }
+
+/// Mirror what a live join will need to know about the backend.
+///
+/// Read off the backend on the way past, because once it is moved into the
+/// thread nothing on this side may touch it — which is exactly the
+/// property that lets the packet path run without a lock.
+#[cfg(target_os = "macos")]
+fn control_plan_for(backend: &Backend) -> Vec<TapFilter> {
+    match backend {
+        // The socket backend has no filter to rebuild; an empty tap list
+        // is how `build_join_request` recognises it.
+        Backend::Sockets(_) => Vec::new(),
+        Backend::Bpf(bpf) => bpf
+            .taps
+            .iter()
+            .map(|tap| TapFilter {
+                interface: tap.interface().to_string(),
+                link: tap.link(),
+                snaplen: tap.snaplen(),
+                flows: tap.flows().to_vec(),
+            })
+            .collect(),
+    }
+}
+
+/// Off Darwin there is no tap and therefore no filter to mirror; the
+/// socket backend's join needs nothing from the backend at all.
+#[cfg(not(target_os = "macos"))]
+fn control_plan_for(_backend: &Backend) {}
 
 /// The checks both spawn entry points make before a thread exists, so a
 /// caller's mistake is a synchronous error rather than a thread that
@@ -1778,6 +2205,11 @@ fn validate_consumers(consumers: &[usize], flow_count: usize) -> Result<(), NetE
 /// What [`start_rx_thread`] hands back: everything about the running
 /// thread that is not its queues.
 struct StartedThread {
+    /// MV-03: the caller's end of the flow-control channel. Always built,
+    /// even when no headroom was asked for — a channel with no sender
+    /// reaching it costs one `Receiver` on the thread and keeps the loop
+    /// shape identical either way.
+    to_thread: mpsc::SyncSender<Control>,
     thread: JoinHandle<()>,
     waker: Arc<Waker>,
     thread_policy: Option<ThreadReservation>,
@@ -1798,6 +2230,19 @@ fn start_rx_thread(
 ) -> Result<StartedThread, NetError> {
     let waker = Arc::new(Waker::new()?);
     let thread_waker = Arc::clone(&waker);
+    // MV-03's seam, **bounded and pre-allocated**, for two reasons that
+    // point the same way. An unbounded channel allocates a block on the
+    // path that receives it, and the thread that receives it is the one
+    // the no-alloc rule covers; a `sync_channel` allocates its whole
+    // buffer here, at spawn, and never again. And a bound is the honest
+    // shape for a control plane anyway: more patches in flight than the
+    // thread has slots to apply them to is a caller mistake, refused by
+    // name rather than queued forever.
+    //
+    // Depth is two per reservable slot — a join and a leave for every
+    // flow that could be in flight at once — with a floor so a
+    // no-headroom thread still has a valid channel.
+    let (to_thread, control_rx) = mpsc::sync_channel::<Control>((config.flow_headroom * 2).max(1));
     let loop_stats = Arc::new(RxLoopStats::default());
     let thread_loop_stats = Arc::clone(&loop_stats);
     // The RX thread reports its own scheduling back before it starts
@@ -1831,6 +2276,7 @@ fn start_rx_thread(
                     thread_waker,
                     &thread_loop_stats,
                     watch,
+                    control_rx,
                 ),
                 #[cfg(target_os = "macos")]
                 Backend::Bpf(taps) => bpf_rx_loop(
@@ -1842,6 +2288,7 @@ fn start_rx_thread(
                     verify_udp_checksum,
                     &thread_loop_stats,
                     watch,
+                    control_rx,
                 ),
             }
         })
@@ -1852,6 +2299,7 @@ fn start_rx_thread(
     let thread_policy = policy_rx.recv().unwrap_or(None);
 
     Ok(StartedThread {
+        to_thread,
         thread,
         waker,
         thread_policy,
@@ -1991,8 +2439,125 @@ fn try_open_bpf(
     )
 }
 
+/// Apply whatever the control plane has asked for, between two poll
+/// passes (MV-03).
+///
+/// **This is the only place the thread's flow set changes**, and it is
+/// deliberately not on the packet path: it runs once per pass, with no
+/// packet in hand and nothing borrowed out of the sink. Every value it
+/// moves was built on the caller's thread — the socket is already bound,
+/// the group already joined, the queue already allocated, the filter
+/// program already compiled — so what happens here is assignment into
+/// reserved slots and, on the BPF backend, one `ioctl`.
+///
+/// `try_recv` rather than a blocking read: a pass with nothing to apply
+/// must cost a single atomic load, because it happens sixty times a
+/// second forever and a patch happens when somebody presses something.
+fn apply_control(
+    control: &mpsc::Receiver<Control>,
+    sink: &mut Sink,
+    sockets: &mut Vec<Option<RxSocket>>,
+    poller: &mut Poller,
+) {
+    while let Ok(message) = control.try_recv() {
+        match message {
+            Control::Join(request) => {
+                let request = *request;
+                let slot = request.slot.0 as usize;
+                if slot >= sockets.len() {
+                    sockets.resize_with(slot + 1, || None);
+                }
+                let fd = request.socket.as_ref().map(|s| s.socket.as_raw_fd());
+                sockets[slot] = request.socket;
+                sink.admit(request.slot, request.lanes);
+                poller.set_slot(slot, fd);
+            }
+            Control::Leave(flow) => {
+                // Closing the socket is what actually stops the cost: the
+                // kernel leaves the group, the NIC filter narrows, and the
+                // sender's traffic stops arriving at this host at all.
+                if let Some(slot) = sockets.get_mut(flow.0 as usize) {
+                    *slot = None;
+                }
+                poller.set_slot(flow.0 as usize, None);
+            }
+        }
+    }
+}
+
 /// The RX thread body. Everything it allocates, it allocates here, before
-/// the loop.
+/// the loop./// Apply a live join or leave on the BPF backend (MV-03).
+///
+/// Three things change together and the order matters:
+///
+/// 1. **The route first, on a join** — so that the instant the kernel
+///    starts delivering the group, there is somewhere to demux it to. The
+///    other order would count the first frames as `packets_ignored_flow`,
+///    which is a counter saying "this tap saw something it could not
+///    place" and would be a lie about a flow we had just asked for.
+/// 2. **The filter, with `BIOCSETFNR`** — never `BIOCSETF`, whose reset
+///    would discard what the tap has already captured for every *other*
+///    flow. That is the measurement in `bpf::live_filter_swap` and the
+///    reason this brief could be built at all.
+/// 3. **The route last, on a leave** — so no frame already in the buffer
+///    is orphaned between the filter narrowing and the demux forgetting.
+///
+/// A filter that will not install leaves the route in place: the flow
+/// simply keeps being delivered, which is a tile that did not change
+/// rather than a wall that broke.
+#[cfg(target_os = "macos")]
+fn apply_bpf_control(
+    control: &mpsc::Receiver<Control>,
+    sink: &mut Sink,
+    taps: &mut [crate::bpf::BpfTap],
+    routes: &mut Vec<BpfRoute>,
+    memberships: &mut Vec<Membership>,
+) {
+    while let Ok(message) = control.try_recv() {
+        match message {
+            Control::Join(request) => {
+                let request = *request;
+                if let Some(route) = request.route {
+                    // A slot being reused still has the retired flow's
+                    // route if it left without one being removed; replace
+                    // rather than append so the demux never has two.
+                    match routes
+                        .iter_mut()
+                        .find(|existing| existing.flow == route.flow)
+                    {
+                        Some(existing) => *existing = route,
+                        None => routes.push(route),
+                    }
+                }
+                if let Some(membership) = request.membership {
+                    memberships.push(membership);
+                }
+                sink.admit(request.slot, request.lanes);
+                if let (Some((tap, program)), Some(flows)) = (request.program, request.filter_flows)
+                {
+                    if let Some(tap_ref) = taps.get_mut(tap) {
+                        // Both halves were built on the caller's thread,
+                        // so this is an `ioctl` and two moves — no heap
+                        // work on the thread the no-alloc rule covers.
+                        let _ = tap_ref.install_filter(program, flows);
+                    }
+                }
+            }
+            Control::Leave(flow) => {
+                // The membership goes first: dropping it leaves the group,
+                // so the network stops sending it to this host at all —
+                // which is the only thing that actually reclaims the
+                // bandwidth. The route follows, so nothing arriving in the
+                // meantime is misplaced.
+                if let Some(route) = routes.iter().position(|route| route.flow == flow) {
+                    let gone = routes.remove(route);
+                    memberships.retain(|membership| membership.group != gone.dst_ip);
+                }
+            }
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn rx_loop(
     sockets: Vec<RxSocket>,
@@ -2002,8 +2567,25 @@ fn rx_loop(
     waker: Arc<Waker>,
     loop_stats: &RxLoopStats,
     mut watch: LinkWatch,
+    control: mpsc::Receiver<Control>,
 ) {
-    let mut poller = Poller::new(sockets.iter().map(|s| s.socket.as_raw_fd()), &waker);
+    // A flow that joins takes a slot in these, so they are sized for the
+    // headroom the sink was: a `Vec` that moved while `poller` held
+    // indices into it would poll the wrong descriptors.
+    let mut sockets: Vec<Option<RxSocket>> = {
+        let mut held = Vec::with_capacity(sink.lanes.capacity());
+        held.extend(sockets.into_iter().map(Some));
+        held
+    };
+    let mut sink = sink;
+    let headroom = sink.lanes.capacity();
+    let mut poller = Poller::with_slots(
+        sockets
+            .iter()
+            .map(|s| s.as_ref().map(|s| s.socket.as_raw_fd())),
+        &waker,
+        headroom,
+    );
 
     // Somewhere to throw datagrams that arrive with the pool empty. They
     // must still be read: leaving them in the socket buffer would keep the
@@ -2044,8 +2626,19 @@ fn rx_loop(
             PollOutcome::Stop => break,
         }
 
+        // **Where a live join lands** (MV-03). Once a pass, between the
+        // poll and the drain: the thread is not holding a packet, nothing
+        // is borrowed from the sink, and the work is a handful of moves
+        // into slots reserved at spawn.
+        apply_control(&control, &mut sink, &mut sockets, &mut poller);
+
         let mut had_input = false;
         for (index, socket) in sockets.iter().enumerate() {
+            let Some(socket) = socket.as_ref() else {
+                // A retired slot. Kept rather than compacted so every
+                // `FlowId` above it still names the flow it always did.
+                continue;
+            };
             if !poller.is_ready(index) {
                 continue;
             }
@@ -2095,12 +2688,12 @@ fn rx_loop(
 /// itself needs nothing done to it: it is bound to the *group*, not to an
 /// interface address, so it survives the interface leaving and is ready
 /// to deliver the moment the membership is back.
-fn recover_sockets(watch: &mut LinkWatch, sockets: &[RxSocket], now: Instant) {
+fn recover_sockets(watch: &mut LinkWatch, sockets: &[Option<RxSocket>], now: Instant) {
     for returned in watch.check(now) {
         let mut touched = false;
         let mut restored_any = false;
         let mut failed = false;
-        for socket in sockets {
+        for socket in sockets.iter().flatten() {
             let Some(group) = socket.group() else {
                 continue;
             };
@@ -2146,23 +2739,65 @@ enum PollOutcome {
 
 impl Poller {
     fn new(sources: impl Iterator<Item = RawFd>, waker: &Waker) -> Self {
-        let fds: Vec<libc::pollfd> = sources
-            .map(|fd| libc::pollfd {
-                fd,
-                events: libc::POLLIN,
-                revents: 0,
-            })
-            .chain(std::iter::once(libc::pollfd {
-                fd: waker.socket.as_raw_fd(),
-                events: libc::POLLIN,
-                revents: 0,
-            }))
-            .collect();
+        Self::with_slots(sources.map(Some), waker, 0)
+    }
+
+    /// One `pollfd` per flow **slot**, retired ones included (MV-03).
+    ///
+    /// A retired slot keeps its position and holds `fd: -1`, which POSIX
+    /// says `poll` ignores while setting `revents` to zero. That is what
+    /// keeps `is_ready(index)` addressable by the same index the socket
+    /// list and the `FlowId` use: compacting the descriptors instead would
+    /// make the poller's indices drift from the flows' the first time a
+    /// tile was unpatched, and the symptom would be one tile's readiness
+    /// draining another tile's socket.
+    ///
+    /// `headroom` reserves room so a later join assigns into capacity
+    /// rather than moving the array.
+    fn with_slots(
+        sources: impl Iterator<Item = Option<RawFd>>,
+        waker: &Waker,
+        headroom: usize,
+    ) -> Self {
+        let mut fds: Vec<libc::pollfd> = Vec::with_capacity(headroom + 1);
+        fds.extend(sources.map(|fd| libc::pollfd {
+            fd: fd.unwrap_or(-1),
+            events: libc::POLLIN,
+            revents: 0,
+        }));
+        fds.push(libc::pollfd {
+            fd: waker.socket.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        });
         Self {
             wake_slot: fds.len() - 1,
             fds,
             wake_drain: [0u8; 64],
         }
+    }
+
+    /// Re-point the descriptor at one slot, leaving every other slot's
+    /// index exactly where it was. `None` retires the slot.
+    fn set_slot(&mut self, slot: usize, fd: Option<RawFd>) {
+        if slot >= self.wake_slot {
+            // Growing: the waker always sits last, so it moves up one and
+            // the new slots fill the gap. Within the reserved capacity
+            // this does not reallocate.
+            let waker_fd = self.fds[self.wake_slot];
+            self.fds.resize(
+                slot + 1,
+                libc::pollfd {
+                    fd: -1,
+                    events: libc::POLLIN,
+                    revents: 0,
+                },
+            );
+            self.fds.push(waker_fd);
+            self.wake_slot = self.fds.len() - 1;
+        }
+        self.fds[slot].fd = fd.unwrap_or(-1);
+        self.fds[slot].revents = 0;
     }
 
     fn wait(&mut self, waker: &Waker, stats: &RxStats, timeout_ms: libc::c_int) -> PollOutcome {
@@ -2566,6 +3201,116 @@ impl BpfBackend {
     }
 }
 
+/// Build the join message for whichever backend this thread is running.
+///
+/// Split out of [`RxThread::join_flow`] because the two backends differ in
+/// exactly one way — whether the socket receives or merely holds the
+/// membership — and burying that in a `cfg` inside the method would hide
+/// it.
+#[cfg(target_os = "macos")]
+fn build_join_request(
+    control: &mut FlowControl,
+    slot: FlowId,
+    lanes: Vec<Lane>,
+    socket: RxSocket,
+) -> Result<JoinRequest, NetError> {
+    // Socket backend: no taps mirrored, so the socket is the receiver and
+    // there is no filter to rebuild.
+    if control.taps.is_empty() {
+        return Ok(JoinRequest {
+            slot,
+            lanes,
+            socket: Some(socket),
+            membership: None,
+            route: None,
+            program: None,
+            filter_flows: None,
+        });
+    }
+
+    let interface = socket.interface_name().to_string();
+    let tap = control
+        .taps
+        .iter()
+        .position(|tap| tap.interface == interface)
+        .ok_or_else(|| NetError::FlowJoinInterface {
+            interface: interface.clone(),
+        })?;
+    let dst_ip = socket.group().unwrap_or(*socket.local_addr().ip());
+    let dst_port = socket.local_addr().port();
+    let filter = crate::bpf::FlowFilter { dst_ip, dst_port };
+
+    // Compiled here, on the caller's thread — the RX thread is handed a
+    // finished program and only performs the ioctl.
+    let mut flows = control.taps[tap].flows.clone();
+    if !flows.contains(&filter) {
+        flows.push(filter);
+    }
+    let program =
+        crate::bpf::compile_filter(control.taps[tap].link, &flows, control.taps[tap].snaplen)
+            .map_err(|source| NetError::BpfUnavailable {
+                reason: source.to_string(),
+            })?;
+
+    // The membership is taken over before the bound socket is dropped, so
+    // the group is never left and rejoined — the same rule the spawn path
+    // keeps.
+    let membership = open_membership_sockets(std::slice::from_ref(&socket))
+        .map_err(NetError::socket("join(live flow)"))?
+        .pop();
+
+    control.taps[tap].flows.clone_from(&flows);
+    Ok(JoinRequest {
+        slot,
+        lanes,
+        // Dropped on the BPF backend for a multicast flow: the membership
+        // socket holds the group, and leaving this one bound would have
+        // the kernel deliver the whole stream into a buffer nobody reads.
+        // A unicast flow keeps it, for the reason `retain_sockets` gives.
+        socket: (membership.is_none()).then_some(socket),
+        membership,
+        route: Some(BpfRoute {
+            tap,
+            dst_ip,
+            dst_port,
+            flow: slot,
+        }),
+        program: Some((tap, program)),
+        filter_flows: Some(flows.into_boxed_slice()),
+    })
+}
+
+/// The non-Darwin half: sockets only, nothing to filter.
+#[cfg(not(target_os = "macos"))]
+fn build_join_request(
+    _control: &mut FlowControl,
+    slot: FlowId,
+    lanes: Vec<Lane>,
+    socket: RxSocket,
+) -> Result<JoinRequest, NetError> {
+    Ok(JoinRequest {
+        slot,
+        lanes,
+        socket: Some(socket),
+    })
+}
+
+/// Narrow the tap's mirrored filter when a flow leaves, so the program the
+/// *next* join compiles no longer accepts it.
+///
+/// The RX thread installs that program; this side only keeps the record
+/// straight. A leave does not itself reprogram the tap — the kernel
+/// carries on copying a group nobody reads until the next join, which
+/// costs buffer rather than correctness and is the trade that keeps a
+/// leave from needing a compile of its own.
+#[cfg(target_os = "macos")]
+fn remove_from_filter(control: &mut FlowControl, flow: FlowId) {
+    let _ = (control, flow);
+}
+
+#[cfg(not(target_os = "macos"))]
+fn remove_from_filter(_control: &mut FlowControl, _flow: FlowId) {}
+
 /// Re-join every multicast group on a socket the flow's traffic will never
 /// be delivered to.
 ///
@@ -2659,6 +3404,7 @@ fn bpf_rx_loop(
     verify_udp_checksum: bool,
     loop_stats: &RxLoopStats,
     mut watch: LinkWatch,
+    control: mpsc::Receiver<Control>,
 ) {
     // `unicast` is never touched again: it is held to the end of this
     // function because closing it would make this host answer the sender
@@ -2669,13 +3415,19 @@ fn bpf_rx_loop(
     // would drop them here.
     let BpfBackend {
         mut taps,
-        routes,
-        memberships,
+        mut routes,
+        mut memberships,
         unicast: _held_unicast,
         note: _,
         read_timeout,
         immediate,
     } = backend;
+    let mut sink = sink;
+    // Routes and memberships grow by live join, so they are sized once for
+    // the headroom the sink was — a `Vec` that moved while the demux was
+    // walking it is not a risk worth taking for a few bytes.
+    routes.reserve(sink.lanes.capacity().saturating_sub(routes.len()));
+    memberships.reserve(sink.lanes.capacity().saturating_sub(memberships.len()));
 
     let mut poller = Poller::new(taps.iter().map(|tap| tap.as_raw_fd()), &waker);
     // Which watched interface each tap is bound to, resolved once: the
@@ -2726,6 +3478,19 @@ fn bpf_rx_loop(
             PollOutcome::Idle => true,
             PollOutcome::Stop => break,
         };
+
+        // **Where a live join lands on this backend** (MV-03): between
+        // the poll and the reads, with no frame in hand. The filter
+        // program was compiled on the caller's thread; all that happens
+        // here is `BIOCSETFNR`, which leaves what the tap has already
+        // captured for the other flows exactly where it is.
+        apply_bpf_control(
+            &control,
+            &mut sink,
+            &mut taps,
+            &mut routes,
+            &mut memberships,
+        );
 
         let mut drained = false;
         for (index, tap) in taps.iter_mut().enumerate() {

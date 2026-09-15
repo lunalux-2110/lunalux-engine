@@ -372,6 +372,80 @@ impl BpfTap {
         Ok(())
     }
 
+    /// Replace this tap's kernel filter **while it is running**, without
+    /// losing a frame of what it has already captured.
+    ///
+    /// MV-03's live join: a tile is patched, so the tap must start
+    /// delivering a group it was not delivering before, and every other
+    /// tile must not notice. Three things make that true, and all three
+    /// matter:
+    ///
+    /// 1. **`BIOCSETFNR`, never `BIOCSETF`** — see that constant. The
+    ///    reset the latter performs would throw away the buffered frames
+    ///    of the flows that were already running.
+    /// 2. **No `BIOCFLUSH`.** [`Self::open`] flushes after setting its
+    ///    filter, because anything captured between `BIOCSETIF` and
+    ///    `BIOCSETF` got through unfiltered and is not ours. Here there is
+    ///    no such window: the tap has been filtered since it opened, so
+    ///    everything in the buffer belongs to a flow we asked for, and
+    ///    flushing would discard exactly the packets this method exists to
+    ///    preserve.
+    /// 3. **The mirror buffer is untouched.** `read_chunk` may have
+    ///    already copied frames out of the kernel and not yet handed them
+    ///    on; replacing the filter must not disturb `filled`.
+    ///
+    /// The new program is built here — an allocation, on the caller's
+    /// thread — which is why the RX thread is handed a finished program
+    /// rather than a flow list to compile.
+    /// Compile and install in one step — the simple form, used by the
+    /// measurement that proves the swap is lossless. The live-join path
+    /// splits the two so the compile happens on the caller's thread.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn set_filter(&mut self, flows: &[FlowFilter]) -> io::Result<()> {
+        let program = compile_filter(self.link, flows, self.config.snaplen)?;
+        self.install_filter(program, flows.to_vec().into_boxed_slice())
+    }
+
+    /// Install a program compiled elsewhere.
+    ///
+    /// The live-join path (MV-03): the compile is an allocation and
+    /// happens on the *caller's* thread, so all the RX thread does is the
+    /// `ioctl`. `flows` is what the program accepts, recorded so a V-03
+    /// `reopen` after a cable event comes back with the filter this tap is
+    /// running rather than the one it was born with.
+    /// `flows` is taken **already boxed**, because this runs on the RX
+    /// thread during a live join and building it here would be a heap
+    /// allocation on the thread the no-alloc rule is about. The caller
+    /// compiled the program; it may as well have built the record too.
+    pub fn install_filter(
+        &mut self,
+        program: Vec<BpfInsn>,
+        flows: Box<[FlowFilter]>,
+    ) -> io::Result<()> {
+        let mut bf = BpfProgram {
+            bf_len: program.len() as libc::c_uint,
+            bf_insns: program.as_ptr() as *mut BpfInsn,
+        };
+        ioctl(
+            self.fd.as_raw_fd(),
+            BIOCSETFNR,
+            &mut bf as *mut _ as *mut libc::c_void,
+        )
+        .map_err(context("BIOCSETFNR"))?;
+        self.flows = flows;
+        Ok(())
+    }
+
+    /// The flows this tap's kernel filter currently accepts.
+    pub fn flows(&self) -> &[FlowFilter] {
+        &self.flows
+    }
+
+    /// The snaplen a filter program for this tap must be compiled against.
+    pub fn snaplen(&self) -> usize {
+        self.config.snaplen
+    }
+
     /// The batching trade this tap is running under, for the record in a
     /// bench artifact: a throughput or latency figure whose read mode was
     /// left to chance cannot be compared with any other.
@@ -643,6 +717,25 @@ const fn iowr(group: u8, num: u8, len: usize) -> libc::c_ulong {
 
 /// `BIOCSBLEN` — `_IOWR('B', 102, u_int)`.
 const BIOCSBLEN: libc::c_ulong = iowr(b'B', 102, std::mem::size_of::<libc::c_uint>());
+/// `BIOCSETFNR` — `_IOW('B', 126, struct bpf_program)`: install a filter
+/// **without resetting the descriptor**.
+///
+/// The whole of MV-03's live join rests on this one number. `BIOCSETF`
+/// calls XNU's `reset_d()`, which throws away everything already captured
+/// and zeroes the drop counters — so using it to add a flow to a running
+/// tap would discard, on every patch, whatever the *other* flows had in
+/// the buffer. That is MV-01's "a patch darkens every tile" failure made
+/// smaller rather than fixed, which is what MV-03's brief says not to
+/// ship.
+///
+/// `BIOCSETFNR` skips the reset: XNU's `bpf_setf` takes the command and
+/// only calls `reset_d` when it is `BIOCSETF`. The buffered frames of
+/// existing flows survive the swap, and the measurement in
+/// [`tests::a_live_filter_swap_does_not_lose_the_flow_that_was_already_running`]
+/// is what turns that reading of the source into a fact about this
+/// machine.
+const BIOCSETFNR: libc::c_ulong = iow(b'B', 126, std::mem::size_of::<BpfProgram>());
+
 /// `BIOCSETF` — `_IOW('B', 103, struct bpf_program)`.
 const BIOCSETF: libc::c_ulong = iow(b'B', 103, std::mem::size_of::<BpfProgram>());
 /// `BIOCFLUSH` — `_IO('B', 104)`.
@@ -1082,6 +1175,25 @@ mod filter {
     }
 }
 
+/// Compile a filter program for `flows`, without installing it.
+///
+/// Separated from [`BpfTap::install_filter`] so MV-03's live join can do
+/// the expensive half on the caller's thread and hand the RX thread a
+/// finished program — the brief's rule that joining is control-plane work
+/// while the RX thread's steady state stays no-alloc.
+pub(crate) fn compile_filter(
+    link: LinkType,
+    flows: &[FlowFilter],
+    snaplen: usize,
+) -> io::Result<Vec<BpfInsn>> {
+    filter::build(link, flows, snaplen).ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("{} flows do not fit one BPF filter program", flows.len()),
+        )
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1496,5 +1608,204 @@ mod tests {
         }
         let stranger = ethernet_frame(false, Ipv4Addr::new(239, 99, 99, 99), 20000, 16);
         assert_eq!(filter::simulate(&program, &stranger), 0);
+    }
+}
+
+/// **MV-03's gate: does a live filter swap cost the flows already
+/// running?**
+///
+/// Everything in MV-03 depends on the answer being no. If adding a group
+/// to a running tap discards what the other groups had in the kernel
+/// buffer, then "a patch touches only its own tile" is unachievable on
+/// this platform by this route, and the brief says to stop and bring the
+/// measurement rather than ship a smaller version of the same failure.
+///
+/// Reading XNU's `bpf_setf` says `BIOCSETFNR` skips the `reset_d()` that
+/// `BIOCSETF` performs. Reading source is not measuring a machine, so this
+/// does the thing itself: real traffic on `lo0`, a real tap, a real swap
+/// in the middle of it, and every datagram accounted for by a sequence
+/// number carried in its payload.
+///
+/// Needs a BPF device, so it skips loudly where there is none (CI, or a
+/// developer who has not run `scripts/setup-macos-bpf-capture.sh`). A skip
+/// that reads like a pass is how a platform assumption rots.
+#[cfg(all(test, target_os = "macos"))]
+mod live_filter_swap {
+    use super::*;
+    use crate::link::unwrap_frame;
+    use std::net::UdpSocket;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    const SNAP: usize = 2048;
+    /// Loopback carries DLT_NULL, and the filter and parser both handle
+    /// it — which is the point of testing here rather than on a NIC: no
+    /// hardware, no cabling, and the same code path.
+    const HOST: &str = "127.0.0.1";
+
+    fn tap_config() -> TapConfig {
+        TapConfig {
+            snaplen: SNAP,
+            buffer_bytes: 1 << 20,
+            immediate: true,
+            read_timeout: Duration::from_millis(10),
+        }
+    }
+
+    /// A thread blasting sequence-numbered datagrams at `port` until told
+    /// to stop. The sequence number is the first four bytes, which is what
+    /// makes a gap detectable rather than merely a count being short.
+    fn blast(port: u16, stop: Arc<AtomicBool>) -> std::thread::JoinHandle<u32> {
+        std::thread::spawn(move || {
+            let socket = UdpSocket::bind((HOST, 0)).expect("a sender socket");
+            let target = format!("{HOST}:{port}");
+            let mut seq: u32 = 0;
+            let mut payload = [0u8; 200];
+            while !stop.load(Ordering::Relaxed) {
+                payload[..4].copy_from_slice(&seq.to_be_bytes());
+                if socket.send_to(&payload, &target).is_ok() {
+                    seq = seq.wrapping_add(1);
+                }
+                // Gently: this test is about a filter swap, not about how
+                // fast loopback goes, and a full-rate blast would measure
+                // the kernel buffer instead.
+                std::thread::sleep(Duration::from_micros(200));
+            }
+            seq
+        })
+    }
+
+    /// Drain whatever the tap has, recording the sequence numbers seen on
+    /// `port`.
+    fn drain(tap: &mut BpfTap, port: u16, seen: &mut Vec<u32>) {
+        let Ok(filled) = tap.read_chunk() else {
+            return;
+        };
+        if filled == 0 {
+            return;
+        }
+        let link = tap.link();
+        for frame in tap.frames() {
+            let Ok(packet) = unwrap_frame(link, frame.bytes) else {
+                continue;
+            };
+            if packet.dst_port != port || packet.payload.len() < 4 {
+                continue;
+            }
+            seen.push(u32::from_be_bytes([
+                packet.payload[0],
+                packet.payload[1],
+                packet.payload[2],
+                packet.payload[3],
+            ]));
+        }
+    }
+
+    #[test]
+    fn a_live_filter_swap_does_not_lose_the_flow_that_was_already_running() {
+        let established = 45_001u16;
+        let joining = 45_002u16;
+        let local: std::net::Ipv4Addr = HOST.parse().expect("a literal address");
+
+        let mut tap = match BpfTap::open(
+            "lo0",
+            &[FlowFilter {
+                dst_ip: local,
+                dst_port: established,
+            }],
+            &tap_config(),
+        ) {
+            Ok(tap) => tap,
+            Err(e) => {
+                eprintln!(
+                    "SKIPPING the live filter swap measurement: no usable BPF device ({e}). \
+                     MV-03's central platform assumption was NOT checked in this run — see \
+                     scripts/setup-macos-bpf-capture.sh."
+                );
+                return;
+            }
+        };
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let sender = blast(established, Arc::clone(&stop));
+
+        let mut seen = Vec::new();
+        // Settle: let the flow actually be arriving before anything is
+        // changed, or the swap would land on an idle tap and prove
+        // nothing.
+        let until = Instant::now() + Duration::from_millis(400);
+        while Instant::now() < until {
+            drain(&mut tap, established, &mut seen);
+        }
+        let before = seen.len();
+        assert!(
+            before > 0,
+            "no traffic reached the tap before the swap, so this measures nothing"
+        );
+
+        // **The swap, mid-flight.** A second flow joins; the first must
+        // not notice.
+        let swapped_at = seen.last().copied().unwrap_or(0);
+        tap.set_filter(&[
+            FlowFilter {
+                dst_ip: local,
+                dst_port: established,
+            },
+            FlowFilter {
+                dst_ip: local,
+                dst_port: joining,
+            },
+        ])
+        .expect("a live filter swap");
+
+        let until = Instant::now() + Duration::from_millis(400);
+        while Instant::now() < until {
+            drain(&mut tap, established, &mut seen);
+        }
+        stop.store(true, Ordering::Relaxed);
+        let sent = sender.join().expect("the sender thread ends");
+
+        let after = seen.len() - before;
+        assert!(
+            after > 0,
+            "the established flow stopped arriving after the swap: {before} datagrams before \
+             it and none after, out of {sent} sent"
+        );
+
+        // The claim, stated as a gap check rather than a count: a missing
+        // sequence number anywhere across the swap boundary is the
+        // failure this whole brief turns on.
+        let mut gaps = Vec::new();
+        for pair in seen.windows(2) {
+            if pair[1] != pair[0].wrapping_add(1) {
+                gaps.push((pair[0], pair[1]));
+            }
+        }
+        let across: Vec<_> = gaps
+            .iter()
+            .filter(|(from, _)| *from >= swapped_at.saturating_sub(2))
+            .collect();
+
+        eprintln!(
+            "  live filter swap: {before} datagrams before, {after} after, {} sent; \
+             {} gap(s) total, {} at the swap (seq {swapped_at})",
+            sent,
+            gaps.len(),
+            across.len()
+        );
+
+        assert!(
+            across.is_empty(),
+            "the established flow lost datagrams at the moment a second flow joined its tap: \
+             {across:?}. BIOCSETFNR was supposed to install the filter without resetting the \
+             descriptor; if this fires, MV-03's live join cannot preserve delivery by this \
+             route and the brief says to stop and bring the measurement."
+        );
+        assert!(
+            gaps.is_empty(),
+            "the established flow lost datagrams away from the swap too ({gaps:?}), so this \
+             run cannot say anything about the swap itself — loopback was dropping."
+        );
     }
 }

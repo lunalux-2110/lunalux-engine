@@ -22,7 +22,8 @@
 //! invariants it rests on were all proven before it was written:
 //!
 //! - **Receive-many is a library property** (invariant 3). The streams come
-//!   from `lunalux_view::source::start`, which is `Engine::add_receivers`:
+//!   from `lunalux_view::source::start_growable`, which is
+//!   `Engine::add_receivers_growable`:
 //!   one RX thread, one BPF tap, N flows. This tool has no receive
 //!   machinery of its own and must never grow any.
 //! - **Windows are composition surfaces** (invariant 4). M4-14 already drew
@@ -301,7 +302,12 @@ fn run(cli: Cli) -> Result<(), String> {
     }
 
     let (specs, composition) = wall.compose(&filled)?;
-    let sources = source::start(&specs)?;
+    // **Room for every tile the layout has** (MV-03): the wall is routed
+    // to while it is running, and each patch joins a flow onto this one
+    // RX thread rather than building a second engine. Sized from the
+    // layout rather than from the tiles filled today, because a wall
+    // opens on two and gets routed to on nine.
+    let sources = source::start_growable(&specs, wall.layout().len())?;
     for stream in sources.streams() {
         lunalux_log::say!("lunalux-multiview: {}", stream.description());
     }

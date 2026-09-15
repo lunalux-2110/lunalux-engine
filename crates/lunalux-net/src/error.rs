@@ -97,6 +97,51 @@ pub enum NetError {
         #[source]
         source: io::Error,
     },
+
+    /// A flow was asked to join a thread that was never set up to grow
+    /// (MV-03). [`crate::RxConfig::flow_headroom`] defaults to zero, so
+    /// this is what every pre-MV-03 caller gets if it tries — a refusal
+    /// rather than a silent reallocation under the packet path.
+    #[error(
+        "this RX thread was not configured to take live joins: set RxConfig::flow_headroom to          the number of flows it may grow by"
+    )]
+    FlowJoinUnsupported,
+
+    /// Every reserved flow slot is in use.
+    #[error(
+        "this RX thread has no free flow slots ({slots} in use): raise          RxConfig::flow_headroom, or take a flow off it first"
+    )]
+    FlowJoinNoHeadroom { slots: usize },
+
+    /// A live join named an interface this thread has no BPF tap on.
+    ///
+    /// Opening a second tap would be the configuration M4-08 measured at
+    /// 37.6% loss, so it is refused rather than done quietly: a caller
+    /// that needs another interface needs another RX thread.
+    #[error(
+        "this RX thread has no tap on '{interface}', and opening a second tap is the          per-flow-tap configuration M4-08 measured at 37.6% loss — receive that interface on          its own RX thread"
+    )]
+    FlowJoinInterface { interface: String },
+
+    /// A live join or leave reached a thread that has already stopped.
+    #[error("the RX thread has stopped, so no flow can join or leave it")]
+    FlowJoinAfterShutdown,
+
+    /// More joins and leaves are in flight than the RX thread has had a
+    /// chance to apply.
+    ///
+    /// The control channel is bounded deliberately (see
+    /// [`crate::RxConfig::flow_headroom`]): the RX thread drains it every
+    /// poll pass, so filling it means a caller issued more patches in a
+    /// millisecond than the thread has slots for. Refused rather than
+    /// queued, because a patch nobody can apply yet is better retried by
+    /// whoever asked than remembered forever.
+    #[error("the RX thread has not yet applied the patches already sent to it; retry")]
+    FlowControlBusy,
+
+    /// A leave named a flow this thread does not have.
+    #[error("this RX thread has no flow {flow}")]
+    NoSuchFlow { flow: u16 },
 }
 
 impl NetError {
