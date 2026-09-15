@@ -384,7 +384,7 @@ fn probe_one_frame(plugin: &CodecPlugin) {
     use lunalux_codec_host::{CodecConfig, CodecFrame, Plane};
     use lunalux_stream::frame_chroma;
     use st2110_core::format::PixelFormat;
-    use st2110_core::planar::{self, PlanarGeometry, PlanarPlaneMut};
+    use st2110_core::planar::{self, PlanarChroma, PlanarGeometry, PlanarPlaneMut};
 
     let config = CodecConfig {
         width: WIDTH,
@@ -408,7 +408,8 @@ fn probe_one_frame(plugin: &CodecPlugin) {
         }
     };
 
-    let geometry = PlanarGeometry::new(WIDTH, HEIGHT).expect("a valid raster");
+    let geometry =
+        PlanarGeometry::new(WIDTH, HEIGHT, PlanarChroma::Yuv422).expect("a valid raster");
     let picture = pattern_frame(WIDTH, HEIGHT, 0);
     let strides = geometry.plane_strides();
     let bytes = geometry.plane_bytes();

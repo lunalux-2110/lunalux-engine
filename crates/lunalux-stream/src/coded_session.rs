@@ -132,6 +132,10 @@ impl CodedReceiverSession {
             stage: PlanarStage::new(
                 config.width,
                 config.height,
+                // A decoder fills these planes and the session packs them
+                // back into wire bytes at its own edge (C-05's
+                // interpretation 1), so they are the wire's structure.
+                st2110_core::planar::PlanarChroma::Yuv422,
                 // Surfaces only when the codec is configured for the chroma
                 // these frames are in; otherwise it would have to convert one,
                 // which on a surface costs the staging copy the surface path

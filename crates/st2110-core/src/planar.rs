@@ -22,10 +22,15 @@
 //! buffer and what a -20 sender takes out of one.
 //!
 //! **Planar** is three separate planes of `u16` samples in native byte
-//! order — Y at full width, Cb and Cr at half width, all at full height
-//! (4:2:2 keeps every line). Each plane has its own stride in *bytes*,
-//! because that is what the codec ABI's `strides[]` carries and what a
-//! platform surface reports.
+//! order. In **4:2:2** — what the pgroup converters below deal in — Y is
+//! full width, Cb and Cr are half width, and all three are full height
+//! (4:2:2 keeps every line). In **4:4:4** all three planes are full width
+//! as well; nothing here converts *to* it, because the only producer of a
+//! 4:4:4 frame is a GPU compositor that writes its planes directly
+//! (MV-02), and this module's job for that producer is only to say how big
+//! the planes are. Each plane has its own stride in *bytes*, because that
+//! is what the codec ABI's `strides[]` carries and what a platform surface
+//! reports.
 //!
 //! # Full-range 16 bits, and why the shift is not a scale
 //!
@@ -89,7 +94,25 @@ pub enum PlanarError {
     },
 }
 
-/// The plane geometry a 4:2:2 planar frame of this raster has.
+/// How the three planes of a planar frame are sized relative to each
+/// other.
+///
+/// Named rather than assumed, which is ruling 1's lesson applied one layer
+/// down: every bug this conversion can have is two pieces of code
+/// disagreeing about how wide a chroma plane is, and a geometry that
+/// carries the answer is a geometry they cannot disagree about.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PlanarChroma {
+    /// Chroma at half width, full height — the ST 2110-20 wire format's
+    /// own structure, and the only one the pgroup converters below speak.
+    Yuv422,
+    /// Every plane full size. No conversion produces this; a producer that
+    /// has 4:4:4 pixels already writes them (MV-02's compositor), and ADR
+    /// 0026 decision 4 is why the codec is configured for it.
+    Yuv444,
+}
+
+/// The plane geometry a planar frame of this raster has.
 ///
 /// One place that answers "how big are the three planes", so an allocator,
 /// a converter and the frame handed to a codec cannot disagree — a
@@ -99,23 +122,37 @@ pub enum PlanarError {
 pub struct PlanarGeometry {
     pub width: u32,
     pub height: u32,
+    pub chroma: PlanarChroma,
 }
 
 impl PlanarGeometry {
     /// Validate a raster and describe its planes.
-    pub fn new(width: u32, height: u32) -> Result<Self, PlanarError> {
+    ///
+    /// `chroma` is spelled at every call site on purpose. The alternative
+    /// — a default of 4:2:2 because that is what the engine had first —
+    /// is exactly the assumption `codec-plugin.md` ruling 1 exists to
+    /// forbid, one layer further down.
+    pub fn new(width: u32, height: u32, chroma: PlanarChroma) -> Result<Self, PlanarError> {
         if width == 0 || !width.is_multiple_of(2) {
             return Err(PlanarError::InvalidWidth { width });
         }
         if height == 0 {
             return Err(PlanarError::InvalidHeight { height });
         }
-        Ok(Self { width, height })
+        Ok(Self {
+            width,
+            height,
+            chroma,
+        })
     }
 
-    /// Samples per row, per plane: Y at full width, chroma at half.
+    /// Samples per row, per plane: Y at full width, chroma at half in
+    /// 4:2:2 and at full width in 4:4:4.
     pub fn plane_samples(&self) -> [usize; 3] {
-        let chroma = (self.width / 2) as usize;
+        let chroma = match self.chroma {
+            PlanarChroma::Yuv422 => (self.width / 2) as usize,
+            PlanarChroma::Yuv444 => self.width as usize,
+        };
         [self.width as usize, chroma, chroma]
     }
 
@@ -129,9 +166,10 @@ impl PlanarGeometry {
             .map(|samples| samples * PLANAR_BYTES_PER_SAMPLE)
     }
 
-    /// Rows in each plane. 4:2:2 subsamples horizontally only, so all
-    /// three planes are full height — the difference from 4:2:0, and the
-    /// reason the conversion to 4:4:4 is lossless where 4:2:0's is not.
+    /// Rows in each plane. Neither structure here subsamples vertically —
+    /// 4:2:2 subsamples horizontally only, which is the difference from
+    /// 4:2:0 and the reason the conversion to 4:4:4 is lossless where
+    /// 4:2:0's is not — so all three planes are full height either way.
     pub fn plane_rows(&self) -> [u32; 3] {
         [self.height; 3]
     }
@@ -152,6 +190,12 @@ impl PlanarGeometry {
     }
 
     /// Bytes the packed form of this raster occupies.
+    ///
+    /// A packed frame is RFC 4175 pgroups and therefore always 4:2:2 —
+    /// this is the wire format's size, not this geometry's, and it is the
+    /// same number whatever [`Self::chroma`] says. Only the pgroup
+    /// converters below use it, and they refuse a geometry that is not
+    /// 4:2:2 before they get here.
     pub fn packed_bytes(&self) -> usize {
         (self.width / 2) as usize * PGROUP_BYTES * self.height as usize
     }
@@ -253,7 +297,9 @@ pub fn unpack_to_planar(
     height: u32,
     planes: &mut [PlanarPlaneMut<'_>; 3],
 ) -> Result<(), PlanarError> {
-    let geometry = PlanarGeometry::new(width, height)?;
+    // A packed frame is pgroups, so the geometry these two converters
+    // check against is 4:2:2 by definition — never the caller's choice.
+    let geometry = PlanarGeometry::new(width, height, PlanarChroma::Yuv422)?;
     check_packed(packed.len(), &geometry)?;
     for (i, plane) in planes.iter().enumerate() {
         check_plane(i, plane.data.len(), plane.stride, &geometry)?;
@@ -306,7 +352,9 @@ pub fn pack_from_planar(
     height: u32,
     packed: &mut [u8],
 ) -> Result<(), PlanarError> {
-    let geometry = PlanarGeometry::new(width, height)?;
+    // A packed frame is pgroups, so the geometry these two converters
+    // check against is 4:2:2 by definition — never the caller's choice.
+    let geometry = PlanarGeometry::new(width, height, PlanarChroma::Yuv422)?;
     check_packed(packed.len(), &geometry)?;
     for (i, plane) in planes.iter().enumerate() {
         check_plane(i, plane.data.len(), plane.stride, &geometry)?;
@@ -454,7 +502,8 @@ mod tests {
     #[test]
     fn unpack_then_pack_returns_the_original_bytes() {
         for (width, height) in [(2, 1), (16, 4), (64, 8), (1920, 4), (1280, 3)] {
-            let geometry = PlanarGeometry::new(width, height).expect("a valid raster");
+            let geometry =
+                PlanarGeometry::new(width, height, PlanarChroma::Yuv422).expect("a valid raster");
             let packed = packed_frame(width, height);
             let mut planes = Planes::new(geometry);
             unpack_to_planar(&packed, width, height, &mut planes.as_mut()).expect("unpacks");
@@ -482,7 +531,7 @@ mod tests {
         };
         let packed = pgroup::pack_one(pg).expect("in range").to_vec();
 
-        let geometry = PlanarGeometry::new(2, 1).expect("a valid raster");
+        let geometry = PlanarGeometry::new(2, 1, PlanarChroma::Yuv422).expect("a valid raster");
         let mut planes = Planes::new(geometry);
         unpack_to_planar(&packed, 2, 1, &mut planes.as_mut()).expect("unpacks");
 
@@ -507,7 +556,8 @@ mod tests {
 
     #[test]
     fn chroma_is_half_width_and_full_height_because_422_subsamples_horizontally() {
-        let geometry = PlanarGeometry::new(1920, 1080).expect("a valid raster");
+        let geometry =
+            PlanarGeometry::new(1920, 1080, PlanarChroma::Yuv422).expect("a valid raster");
         assert_eq!(geometry.plane_samples(), [1920, 960, 960]);
         assert_eq!(geometry.plane_rows(), [1080, 1080, 1080]);
         assert_eq!(geometry.plane_strides(), [3840, 1920, 1920]);
@@ -523,7 +573,8 @@ mod tests {
         // write where the rows actually start rather than where a tightly
         // packed plane would put them.
         let (width, height) = (16u32, 4u32);
-        let geometry = PlanarGeometry::new(width, height).expect("a valid raster");
+        let geometry =
+            PlanarGeometry::new(width, height, PlanarChroma::Yuv422).expect("a valid raster");
         let packed = packed_frame(width, height);
 
         let strides = geometry.plane_strides().map(|s| s + 64);
@@ -579,17 +630,43 @@ mod tests {
     }
 
     #[test]
+    fn four_four_four_is_three_full_size_planes() {
+        // MV-02's shape. The Y plane is identical either way; what makes a
+        // geometry 4:4:4 is the chroma planes, and getting that wrong is
+        // a half-width write into a full-width plane — a picture with its
+        // right half black, discovered on a bench rather than here.
+        let wide = PlanarGeometry::new(1920, 1080, PlanarChroma::Yuv444).expect("a valid raster");
+        assert_eq!(wide.plane_samples(), [1920, 1920, 1920]);
+        assert_eq!(wide.plane_rows(), [1080; 3]);
+        assert_eq!(wide.plane_strides(), [3840; 3]);
+        assert_eq!(wide.total_bytes(), 1920 * 1080 * 2 * 3);
+
+        let narrow = PlanarGeometry::new(1920, 1080, PlanarChroma::Yuv422).expect("a valid raster");
+        assert_eq!(narrow.plane_samples(), [1920, 960, 960]);
+        assert_eq!(
+            narrow.plane_samples()[0],
+            wide.plane_samples()[0],
+            "the luma plane does not depend on chroma structure"
+        );
+
+        // The packed form is the wire's, which is 4:2:2 whatever a planar
+        // geometry says — so the two agree on it and neither converter can
+        // be talked into sizing a pgroup frame from a 4:4:4 raster.
+        assert_eq!(wide.packed_bytes(), narrow.packed_bytes());
+    }
+
+    #[test]
     fn a_geometry_or_buffer_that_cannot_work_is_refused_by_name() {
-        let geometry = PlanarGeometry::new(16, 4).expect("a valid raster");
+        let geometry = PlanarGeometry::new(16, 4, PlanarChroma::Yuv422).expect("a valid raster");
         let packed = packed_frame(16, 4);
         let mut planes = Planes::new(geometry);
 
         assert!(matches!(
-            PlanarGeometry::new(15, 4),
+            PlanarGeometry::new(15, 4, PlanarChroma::Yuv422),
             Err(PlanarError::InvalidWidth { width: 15 })
         ));
         assert!(matches!(
-            PlanarGeometry::new(16, 0),
+            PlanarGeometry::new(16, 0, PlanarChroma::Yuv422),
             Err(PlanarError::InvalidHeight { height: 0 })
         ));
 
@@ -616,7 +693,8 @@ mod tests {
         // decoder, so a conversion that happened to be self-consistent but
         // wrong would still fail.
         let (width, height) = (64u32, 6u32);
-        let geometry = PlanarGeometry::new(width, height).expect("a valid raster");
+        let geometry =
+            PlanarGeometry::new(width, height, PlanarChroma::Yuv422).expect("a valid raster");
         let packed = packed_frame(width, height);
         let mut planes = Planes::new(geometry);
         unpack_to_planar(&packed, width, height, &mut planes.as_mut()).expect("unpacks");

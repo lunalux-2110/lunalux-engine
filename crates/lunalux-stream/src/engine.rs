@@ -24,7 +24,7 @@ use crate::audio_frame::AudioFrame;
 use crate::audio_session::AudioReceiverSession;
 use crate::audio_stats::{AudioSessionStats, AudioSessionStatsSnapshot};
 use crate::coded_config::{CodedReceiverConfig, CodedSenderConfig};
-use crate::coded_sender::CodedSenderSession;
+use crate::coded_sender::{CodedSenderSession, ProducerSide};
 use crate::coded_session::CodedReceiverSession;
 use crate::coded_stats::{
     CodedSenderStats, CodedSenderStatsSnapshot, CodedSessionStats, CodedSessionStatsSnapshot,
@@ -33,6 +33,7 @@ use crate::config::ReceiverConfig;
 use crate::drain::DrainSnapshot;
 use crate::error::StreamError;
 use crate::frame::{FrameBuf, FrameIntegrity, FramePool, VideoFrame};
+use crate::planar_frame::{PlanarFrame, PlanarFramePool};
 use crate::queue::{Delivery, FrameReceiver, FrameSender};
 use crate::rtcp_session::{self, RtcpReceiver, RtcpReceiverConfig, RtcpReceiverSession};
 use crate::sender::SenderSession;
@@ -411,8 +412,10 @@ impl Sender {
 pub struct CodedSender {
     id: SessionId,
     name: String,
-    frames: FrameSender,
-    pool: FramePool,
+    /// Whichever producer door this session was configured with. Exactly
+    /// one is ever built, and the other's methods say so rather than
+    /// failing silently.
+    frames: crate::coded_sender::ProducerSide,
     stats: Arc<CodedSenderStats>,
     description: StreamDescription,
     destination: SocketAddrV4,
@@ -440,15 +443,26 @@ impl CodedSender {
     /// Identical to [`Sender::acquire`] — including that the buffer's
     /// storage may be host bytes or a surface (ADR 0025) without the
     /// producer being told which.
+    ///
+    /// `None` also on a sender configured for planar frames, whose
+    /// producer door is [`Self::acquire_planar`]: the two shapes are not
+    /// interchangeable, and handing back a packed buffer a planar session
+    /// would never read would be worse than saying nothing.
     pub fn acquire(&self) -> Option<FrameBuf> {
-        self.pool.acquire()
+        match &self.frames {
+            ProducerSide::Packed { pool, .. } => pool.acquire(),
+            ProducerSide::Planar { .. } => None,
+        }
     }
 
     /// Hand a filled frame buffer to the sender. Never blocks, never
     /// fails; newest-wins, and both outcomes are counted.
     pub fn submit(&self, data: FrameBuf) -> Delivery {
+        let ProducerSide::Packed { frames, .. } = &self.frames else {
+            return Delivery::NoConsumer;
+        };
         let index = self.submitted.fetch_add(1, Ordering::Relaxed);
-        let delivery = self.frames.send(VideoFrame {
+        let delivery = frames.send(VideoFrame {
             format: self.format,
             width: self.width,
             height: self.height,
@@ -464,6 +478,66 @@ impl CodedSender {
             self.stats.frames_dropped_queue_full(1);
         }
         delivery
+    }
+
+    /// Take a **planar** frame to fill, or `None` if every one is out.
+    ///
+    /// The producer entry of `ProducerFrames::Planar`, and the same
+    /// contract as [`Self::acquire`] one shape along: never blocks, and a
+    /// producer that gets `None` is ahead of the encoder and should skip
+    /// this frame rather than wait.
+    ///
+    /// `None` on a packed sender, for the reason [`Self::acquire`] gives.
+    pub fn acquire_planar(&self) -> Option<PlanarFrame> {
+        match &self.frames {
+            ProducerSide::Planar { pool, .. } => pool.acquire(),
+            ProducerSide::Packed { .. } => None,
+        }
+    }
+
+    /// Hand a filled planar frame to the sender. Never blocks, never
+    /// fails; newest-wins, and both outcomes are counted.
+    ///
+    /// The frame goes to `encode_begin` as it is — no conversion, no
+    /// staging, and when its planes are platform surfaces no copy of any
+    /// kind. That is the whole point of this door.
+    pub fn submit_planar(&self, frame: PlanarFrame) -> Delivery {
+        let ProducerSide::Planar { frames, .. } = &self.frames else {
+            return Delivery::NoConsumer;
+        };
+        self.submitted.fetch_add(1, Ordering::Relaxed);
+        let delivery = frames.send(frame);
+        if delivery == Delivery::EvictedOldest {
+            self.stats.frames_dropped_queue_full(1);
+        }
+        delivery
+    }
+
+    /// The planar frame pool this sender hands out of, or `None` on a
+    /// packed one.
+    ///
+    /// A GPU producer needs it for one thing the frames themselves cannot
+    /// answer: how many distinct [`PlanarFrame::slot`] values exist, so it
+    /// can size the table of textures it wraps them in once rather than
+    /// growing one per frame.
+    pub fn planar_pool(&self) -> Option<&PlanarFramePool> {
+        match &self.frames {
+            ProducerSide::Planar { pool, .. } => Some(pool),
+            ProducerSide::Packed { .. } => None,
+        }
+    }
+
+    /// Whether the frames this sender hands the codec are platform
+    /// surfaces — **the surface path, asserted rather than assumed**.
+    ///
+    /// `codec-plugin.md`'s surface rule engages only when the frames'
+    /// chroma matches the codec's configuration, and a machine can refuse
+    /// a surface allocation besides. A caller for which host planes would
+    /// be a failure rather than a slower success (MV-02: a wall that
+    /// staged is a wall that did not do the thing) asks here and refuses
+    /// for itself.
+    pub fn surface_path(&self) -> bool {
+        self.stats.snapshot().stage_is_surface
     }
 
     /// What this sender is telling the world it is: the SDP a receiver is
@@ -497,7 +571,10 @@ impl CodedSender {
     /// Frames waiting in the submit queue. A producer watches this to
     /// keep from evicting its own older frames.
     pub fn queued(&self) -> usize {
-        self.frames.queued()
+        match &self.frames {
+            ProducerSide::Packed { frames, .. } => frames.queued(),
+            ProducerSide::Planar { frames, .. } => frames.queued(),
+        }
     }
 
     /// The real-time reservation in force on the session thread.
@@ -1063,7 +1140,6 @@ impl Engine {
             id,
             name,
             frames: handles.frames,
-            pool: handles.pool,
             stats,
             description,
             destination: config.destination,

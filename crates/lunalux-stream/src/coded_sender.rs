@@ -12,6 +12,23 @@
 //!                                           └─ CodedSenderStats
 //! ```
 //!
+//! # Two producer entries, one session
+//!
+//! `acquire()` → fill → `submit()` is unchanged (app-family invariant 2),
+//! but what a producer fills is now one of two shapes, chosen once when
+//! the session is configured ([`crate::ProducerFrames`]):
+//!
+//! - **Packed** — a `FrameBuf` of ST 2110-20 wire bytes, which the session
+//!   unpacks into planar samples before `encode_begin` because ruling 8
+//!   says pgroups never cross the codec boundary. The pass is timed and
+//!   reported on its own, never folded into encode time.
+//! - **Planar** — three planes the producer wrote itself, handed to
+//!   `encode_begin` as they are. **Nothing converts and nothing stages**:
+//!   when the producer's chroma matches the codec's configuration (MV-02
+//!   composes 4:4:4 against a 4:4:4 codec) the planes are `IOSurface`s and
+//!   the plugin reads them on the GPU. The unpack counter stays at zero,
+//!   which is how an operator can tell which path a run actually took.
+//!
 //! # What is different from a 2110-20 sender, and what is not
 //!
 //! **Not different:** the media clock, the grid, the gapped departure
@@ -44,7 +61,8 @@ use std::time::{Duration, Instant};
 
 use lunalux_codec_host::{CodecFrame, CodecPlugin, Encoder};
 
-use crate::planar_stage::PlanarStage;
+use crate::planar_frame::{PlanarFrame, PlanarFramePool};
+use crate::planar_stage::{PlanarStage, StageView};
 use lunalux_net::{
     reserve_realtime, spawn_tx, BufferPool, FlowId, PoolBuf, ThreadReservation, TxConfig, TxPacket,
     TxSender, TxSocket, TxSocketConfig,
@@ -54,11 +72,11 @@ use st2110_core::coded::{self, UnitPacketizer};
 use st2110_core::rtp::{self, RtpHeader, FIXED_HEADER_LEN, MAX_CSRC};
 use st2110_core::VIDEO_RTP_CLOCK_HZ;
 
-use crate::coded_config::CodedSenderConfig;
+use crate::coded_config::{CodedSenderConfig, ProducerFrames};
 use crate::coded_stats::{CodedSenderStats, CodedSenderStatsSnapshot};
 use crate::error::StreamError;
 use crate::frame::{FrameBuf, FramePool};
-use crate::queue::FrameReceiver;
+use crate::queue::{FrameReceiver, FrameSender};
 use crate::session::SessionId;
 
 /// How long the thread waits for a frame before looking at the clock and
@@ -96,9 +114,23 @@ pub struct CodedSenderSession {
 
 /// What [`CodedSenderSession::spawn`] hands back to the engine.
 pub(crate) struct CodedSenderHandles {
-    pub(crate) frames: crate::queue::FrameSender,
-    pub(crate) pool: FramePool,
+    /// The producer's end, in whichever shape this session was configured
+    /// for. Exactly one arm is ever built.
+    pub(crate) frames: ProducerSide,
     pub(crate) local_addr: std::net::SocketAddrV4,
+}
+
+/// The producer's half of a session's frame handoff.
+#[derive(Debug)]
+pub(crate) enum ProducerSide {
+    Packed {
+        frames: FrameSender,
+        pool: FramePool,
+    },
+    Planar {
+        frames: FrameSender<PlanarFrame>,
+        pool: PlanarFramePool,
+    },
 }
 
 impl CodedSenderSession {
@@ -138,37 +170,78 @@ impl CodedSenderSession {
         }
         let tx = spawn_tx(vec![socket], pool, Arc::clone(&timebase), &tx_config)?;
 
-        let frame_pool = FramePool::for_geometry(
-            &config.format,
-            config.width,
-            config.height,
-            config.frame_pool_frames,
-        )?;
-        let (frames_tx, frames_rx) = crate::queue::channel(config.frame_queue_capacity)?;
-
         let stats = Arc::new(CodedSenderStats::default());
         let stop = Arc::new(AtomicBool::new(false));
         let name = config.name.clone();
 
+        // The chroma the frames a producer submits are in, and whether the
+        // codec was configured for it. Every allocation below turns on
+        // these two, and both are asked of the config rather than assumed
+        // — which is ruling 1 in the one place getting it wrong costs a
+        // refused frame on every frame.
+        let planar_chroma = config
+            .frame_planar_chroma()
+            .ok_or(StreamError::InvalidFramePool {
+                reason: "4:2:0 frames: ADR 0026 decision 4 carries 4:4:4, never 4:2:0",
+            })?;
+        let matched = config.codec_takes_frame_chroma();
+
         // Allocated here, where a failure is a session that does not start,
         // rather than on the frame path where it would be a stream that
-        // stops. Whether it got surfaces is recorded rather than assumed —
-        // the system can refuse the allocation.
-        let stage = PlanarStage::new(
-            config.width,
-            config.height,
-            // Surfaces only when the codec is configured for the chroma
-            // these frames are in; otherwise it would have to convert one,
-            // which on a surface costs the staging copy the surface path
-            // exists to avoid. See `planar_stage`'s module docs.
-            config.frame_chroma() == config.chroma,
-        )?;
-        let planar_bytes = stage.total_bytes();
-
-        stats.stage_is_surface(stage.is_surface());
+        // stops. Whether the planes got surfaces is recorded rather than
+        // assumed — the system can refuse the allocation.
+        let (intake, producer, planar_bytes) = match config.producer {
+            ProducerFrames::Packed => {
+                let pool = FramePool::for_geometry(
+                    &config.format,
+                    config.width,
+                    config.height,
+                    config.frame_pool_frames,
+                )?;
+                let (frames_tx, frames_rx) = crate::queue::channel(config.frame_queue_capacity)?;
+                let stage = PlanarStage::new(config.width, config.height, planar_chroma, matched)?;
+                let bytes = stage.total_bytes();
+                stats.stage_is_surface(stage.is_surface());
+                (
+                    Intake::Packed {
+                        frames: frames_rx,
+                        stage,
+                    },
+                    ProducerSide::Packed {
+                        frames: frames_tx,
+                        pool,
+                    },
+                    bytes,
+                )
+            }
+            ProducerFrames::Planar { .. } => {
+                let pool = PlanarFramePool::new(
+                    config.width,
+                    config.height,
+                    planar_chroma,
+                    matched,
+                    config.frame_pool_frames,
+                )?;
+                let (frames_tx, frames_rx) =
+                    crate::queue::channel::<PlanarFrame>(config.frame_queue_capacity)?;
+                let bytes = pool
+                    .acquire()
+                    .map(|frame| frame.total_bytes())
+                    .unwrap_or_else(|| pool.geometry().total_bytes());
+                stats.stage_is_surface(pool.is_surface());
+                (
+                    Intake::Planar { frames: frames_rx },
+                    ProducerSide::Planar {
+                        frames: frames_tx,
+                        pool,
+                    },
+                    bytes,
+                )
+            }
+        };
 
         let core = Core {
-            frames: frames_rx,
+            intake,
             tx,
             timebase,
             stats: Arc::clone(&stats),
@@ -176,7 +249,6 @@ impl CodedSenderSession {
             // Allocated here, where a failure is a session that does not
             // start, rather than on the frame path where it would be a
             // stream that stops.
-            stage,
             coded: vec![0u8; coded_scratch_bytes(planar_bytes)],
             units: Vec::with_capacity(4096),
             schedule: Schedule::new(&config),
@@ -210,8 +282,7 @@ impl CodedSenderSession {
                 thread_policy,
             },
             CodedSenderHandles {
-                frames: frames_tx,
-                pool: frame_pool,
+                frames: producer,
                 local_addr,
             },
         ))
@@ -336,22 +407,44 @@ impl Schedule {
     }
 }
 
+/// Where this session's frames come from, and what it has to do to one
+/// before the encoder sees it.
+///
+/// Fixed for the session's whole life: the two arms allocate different
+/// pools and hand out different frames, so a session that could be either
+/// would be two sessions wearing one name.
+enum Intake {
+    /// Packed wire bytes, unpacked into `stage` once per frame.
+    ///
+    /// **Ruling 8**: pgroups never cross the codec boundary, so every
+    /// packed frame a producer submits is unpacked before `encode_begin`
+    /// and the codec is handed planar samples. See
+    /// [`crate::planar_stage`].
+    Packed {
+        frames: FrameReceiver,
+        stage: PlanarStage,
+    },
+    /// Planar samples the producer wrote itself. There is no stage here
+    /// because the frame *is* one — the producer filled it in place, and
+    /// the encoder reads the same planes it wrote.
+    Planar { frames: FrameReceiver<PlanarFrame> },
+}
+
+/// One frame, as it arrived.
+enum Arrived {
+    Packed(FrameBuf),
+    Planar(PlanarFrame),
+}
+
 /// Everything one compressed sender thread owns.
 struct Core {
-    frames: FrameReceiver,
+    intake: Intake,
     tx: TxSender,
     timebase: Arc<dyn TimeBase>,
     stats: Arc<CodedSenderStats>,
     config: CodedSenderConfig,
     schedule: Schedule,
     encoder: Encoder,
-    /// The planar frame handed to the codec, allocated once.
-    ///
-    /// **Ruling 8**: pgroups never cross the codec boundary, so every
-    /// packed frame a producer submits is unpacked into this before
-    /// `encode_begin` and the codec is handed planar samples. See
-    /// [`crate::planar_stage`].
-    stage: PlanarStage,
     /// One frame's whole coded output, allocated once.
     coded: Vec<u8>,
     /// `(offset, len)` of each coded unit within `coded`, allocated once.
@@ -367,13 +460,11 @@ fn run(mut core: Core, stop: Arc<AtomicBool>) {
         if core.wait_for_slot(&stop) {
             continue;
         }
-        let Some(frame) = core.frames.recv_timeout(SUBMIT_POLL) else {
-            if !core.frames.is_connected() {
-                break;
-            }
-            continue;
-        };
-        core.send_frame(frame.data);
+        match core.intake.recv(SUBMIT_POLL) {
+            Waited::Frame(frame) => core.send_frame(frame),
+            Waited::Nothing => continue,
+            Waited::Disconnected => break,
+        }
         // Policy: a frame in flight when the stop flag went up is
         // finished, not truncated, and counted as the lifecycle artifact
         // it is (frame-model.md).
@@ -383,12 +474,55 @@ fn run(mut core: Core, stop: Arc<AtomicBool>) {
         }
     }
 
-    while core.frames.try_recv().is_some() {
-        core.stats.frames_dropped_at_teardown(1);
-    }
+    core.stats
+        .frames_dropped_at_teardown(core.intake.discard_queued());
     core.drain_transmit();
     let Core { tx, .. } = core;
     tx.shutdown();
+}
+
+/// What one wait on the frame queue produced.
+enum Waited {
+    Frame(Arrived),
+    /// The poll timed out with the producer still attached.
+    Nothing,
+    /// The producer is gone and nothing more will arrive.
+    Disconnected,
+}
+
+impl Intake {
+    fn recv(&mut self, timeout: Duration) -> Waited {
+        match self {
+            Intake::Packed { frames, .. } => match frames.recv_timeout(timeout) {
+                Some(frame) => Waited::Frame(Arrived::Packed(frame.data)),
+                None if !frames.is_connected() => Waited::Disconnected,
+                None => Waited::Nothing,
+            },
+            Intake::Planar { frames } => match frames.recv_timeout(timeout) {
+                Some(frame) => Waited::Frame(Arrived::Planar(frame)),
+                None if !frames.is_connected() => Waited::Disconnected,
+                None => Waited::Nothing,
+            },
+        }
+    }
+
+    /// Throw away whatever is still queued at teardown, and say how much.
+    fn discard_queued(&mut self) -> u64 {
+        let mut dropped = 0;
+        match self {
+            Intake::Packed { frames, .. } => {
+                while frames.try_recv().is_some() {
+                    dropped += 1;
+                }
+            }
+            Intake::Planar { frames } => {
+                while frames.try_recv().is_some() {
+                    dropped += 1;
+                }
+            }
+        }
+        dropped
+    }
 }
 
 impl Core {
@@ -414,7 +548,7 @@ impl Core {
     }
 
     /// Encode one frame, packetize it onto the grid, hand it to the pacer.
-    fn send_frame(&mut self, data: FrameBuf) {
+    fn send_frame(&mut self, arrived: Arrived) {
         let now = self.timebase.now();
         let epoch = *self
             .epoch
@@ -437,7 +571,7 @@ impl Core {
         self.frame_index = index + 1;
         let rtp_time = self.schedule.rtp_time(index);
 
-        if !self.encode(&data) {
+        if !self.encode(&arrived) {
             self.stats.frame_dropped_encode();
             return;
         }
@@ -560,15 +694,15 @@ impl Core {
     /// not fit the scratch is a counted refusal, because the scratch is a
     /// ceiling this engine chose and a codec exceeding it is something an
     /// operator has to hear about rather than something to grow into.
-    fn encode(&mut self, data: &FrameBuf) -> bool {
+    fn encode(&mut self, arrived: &Arrived) -> bool {
         // Read out of `self.config` before anything is borrowed mutably;
         // all four are `Copy`.
         //
         // **`chroma` and `depth` here are the FRAME's, not the codec's**
         // (ruling 1): what a codec was configured to produce says nothing
         // about what the samples handed over are. Since ruling 8 those
-        // samples are planar, and this is still 4:2:2 — the chroma
-        // structure did not change, only the layout.
+        // samples are planar either way; what differs between the two
+        // producer entries is only who wrote them and in what structure.
         let (width, height, chroma, depth) = (
             self.config.width,
             self.config.height,
@@ -576,36 +710,54 @@ impl Core {
             self.config.frame_depth(),
         );
 
-        // **Ruling 8's pass.** A producer submits packed pgroups, because
-        // that is `FrameBuf`'s internal currency on the -20 path this
-        // engine grew from; a codec is handed planar samples, because
-        // pixel packing is -20 wire framing and never the codec's problem.
-        // The conversion happens here, once, and is timed on its own — an
-        // operator comparing codecs must not be charged the engine's pixel
-        // format against the codec's work.
+        // **Ruling 8's pass, on the one path that needs it.** A packed
+        // producer submits pgroups, because that is `FrameBuf`'s internal
+        // currency on the -20 path this engine grew from, and a codec is
+        // handed planar samples because pixel packing is -20 wire framing
+        // and never the codec's problem. The conversion happens here,
+        // once, and is timed on its own — an operator comparing codecs
+        // must not be charged the engine's pixel format against the
+        // codec's work.
         //
-        // The frame's own bytes are read exactly once, sequentially. A
-        // producer that already had planar pixels would skip this entirely;
-        // that is MV-02's path and the reason this number is reported
-        // rather than hidden.
-        let began_unpack = Instant::now();
-        if !self.stage.unpack_from(data) {
-            return false;
+        // A **planar** producer skips all of it: it wrote these planes
+        // itself, so there is nothing to convert and the unpack counter
+        // stays at zero for the run. That zero is not cosmetic — it is how
+        // a panel proves which path a run took, and MV-02's acceptance
+        // asserts it rather than assuming it.
+        if let Arrived::Packed(data) = arrived {
+            let Intake::Packed { stage, .. } = &mut self.intake else {
+                return false;
+            };
+            let began_unpack = Instant::now();
+            if !stage.unpack_from(data) {
+                return false;
+            }
+            self.stats
+                .unpacked(began_unpack.elapsed().as_nanos() as u64);
         }
-        self.stats
-            .unpacked(began_unpack.elapsed().as_nanos() as u64);
 
         let began = Instant::now();
         let count = {
-            // Split borrows: the view borrows the stage, `begin` borrows
-            // the encoder, and they are different fields.
-            let Self { stage, encoder, .. } = self;
+            // Split borrows: the view borrows whichever planes this frame
+            // has, `begin` borrows the encoder, and they are different
+            // fields (or, for a planar frame, not a field at all).
+            let Self {
+                intake, encoder, ..
+            } = self;
             // ADR 0025 at the plugin boundary, in its addendum's shape: on
-            // Darwin the stage is three IOSurfaces, so the codec takes the
-            // frame with no upload of its own — C-04 measured 1.77 ms
-            // against 3.25 for exactly that difference. Elsewhere it is
+            // Darwin these planes are three IOSurfaces, so the codec takes
+            // the frame with no upload of its own — C-04 measured 1.77 ms
+            // against 3.25 for exactly that difference. Elsewhere they are
             // three host planes and the same samples.
-            let view = stage.read_view();
+            let view: StageView<'_> = match (arrived, intake) {
+                (Arrived::Packed(_), Intake::Packed { stage, .. }) => stage.read_view(),
+                (Arrived::Planar(frame), _) => frame.stage().read_view(),
+                // A packed frame on a planar session, or the reverse. The
+                // queue's type makes this unconstructible; refusing by
+                // name rather than panicking is the house style for a
+                // state the types already rule out.
+                _ => return false,
+            };
             let frame = CodecFrame {
                 width,
                 height,
