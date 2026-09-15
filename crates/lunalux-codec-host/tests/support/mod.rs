@@ -34,10 +34,16 @@ pub fn null_codec_path() -> PathBuf {
 
 /// A scratch directory holding a copy of the null codec, as a codec
 /// directory `--codec-dir` would point at. Removed when it drops.
+///
+/// Not every test binary in this crate stages a directory — the refusal
+/// test loads the fixture straight off disk — so this is allowed to be
+/// unused in some of them.
+#[allow(dead_code)]
 pub struct CodecDir {
     path: PathBuf,
 }
 
+#[allow(dead_code)]
 impl CodecDir {
     /// Stage the null codec under `name.dylib`.
     pub fn with_null(name: &str) -> Self {

@@ -94,3 +94,45 @@ pub fn null_codec_path() -> std::path::PathBuf {
     }
     panic!("{name} was not built beside {}", exe.display());
 }
+
+/// A scratch directory holding a copy of the null codec, as a codec
+/// directory `--codec-dir` would point at. Removed when it drops.
+///
+/// Staged rather than loaded in place so that the default acceptance run
+/// goes through `CodecRegistry::load_dir` — the same loader a real plugin
+/// takes — instead of a shortcut only the fixture can use.
+#[allow(dead_code)]
+pub struct CodecDir {
+    path: std::path::PathBuf,
+}
+
+#[allow(dead_code)]
+impl CodecDir {
+    pub fn with_null(name: &str) -> Self {
+        let path = std::env::temp_dir().join(format!(
+            "lunalux-codec-acceptance-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&path).expect("a scratch codec directory");
+        std::fs::copy(
+            null_codec_path(),
+            path.join(format!("{name}.{}", lunalux_codec_host::PLUGIN_EXTENSION)),
+        )
+        .expect("the null codec copies");
+        Self { path }
+    }
+
+    pub fn path(&self) -> &std::path::Path {
+        &self.path
+    }
+}
+
+impl Drop for CodecDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.path);
+    }
+}

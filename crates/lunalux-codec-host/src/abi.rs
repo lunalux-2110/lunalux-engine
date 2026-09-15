@@ -19,8 +19,15 @@ pub const ABI_VERSION: u32 = 1;
 /// The one symbol a plugin exports.
 pub const DESCRIBE_SYMBOL: &[u8] = b"lunalux_codec_describe_v1\0";
 
-/// Planes a frame may carry (`LUNALUX_CODEC_MAX_PLANES`).
+/// Planes a frame may carry in host memory (`LUNALUX_CODEC_MAX_PLANES`).
 pub const MAX_PLANES: usize = 4;
+
+/// Platform surfaces a frame may carry (`LUNALUX_CODEC_MAX_SURFACES`).
+///
+/// Three, not [`MAX_PLANES`]: ruling 5 says `void *surfaces[3]`, because a
+/// planar codec takes planar surfaces. The asymmetry with `planes` is the
+/// ruling's and is kept rather than tidied.
+pub const MAX_SURFACES: usize = 3;
 
 // Capability flags.
 pub const CAP_ENCODE: u32 = 1 << 0;
@@ -28,21 +35,36 @@ pub const CAP_DECODE: u32 = 1 << 1;
 pub const CAP_SURFACE: u32 = 1 << 2;
 pub const CAP_HOST_PLANES: u32 = 1 << 3;
 
-// Chroma: a mask in `describe`, a single value in a config.
+// Chroma: a mask in `describe`, a single value in a config and on a frame.
+//
+// Ruling 1: `CHROMA_422` is a third mask bit — additive, which is what rule
+// 4 protects. On a *config* the value is what the codec is configured to
+// produce; on a *frame* it is what the bytes are. They are not the same
+// question, and conflating them is the wrong-pixels failure the ruling
+// exists to prevent.
 pub const CHROMA_444: u32 = 1 << 0;
 pub const CHROMA_420: u32 = 1 << 1;
+pub const CHROMA_422: u32 = 1 << 2;
 
 // Depth: likewise.
 pub const DEPTH_8: u32 = 1 << 0;
 pub const DEPTH_10: u32 = 1 << 1;
 pub const DEPTH_12: u32 = 1 << 2;
 
-// Errors a plugin returns.
-pub const ERR_ARGUMENT: i32 = -1;
-pub const ERR_UNSUPPORTED: i32 = -2;
-pub const ERR_BUFFER: i32 = -3;
-pub const ERR_STATE: i32 = -4;
-pub const ERR_INTERNAL: i32 = -5;
+// Results a plugin returns (ruling 6 — the convention C-03 built).
+//
+// Zero is success; every error is negative; calls that count or measure
+// return a non-negative number in the same slot.
+pub const OK: i32 = 0;
+pub const ERR_NULL_ARG: i32 = -1;
+pub const ERR_BAD_HANDLE: i32 = -2;
+pub const ERR_UNSUPPORTED: i32 = -3;
+pub const ERR_SHORT_BUFFER: i32 = -4;
+pub const ERR_RANGE: i32 = -5;
+pub const ERR_SEQUENCE: i32 = -6;
+pub const ERR_CORRUPT_PACKET: i32 = -7;
+pub const ERR_NO_MEMORY: i32 = -8;
+pub const ERR_BACKEND: i32 = -9;
 
 // Frame storage kinds.
 pub const FRAME_HOST_PLANES: u32 = 0;
@@ -60,7 +82,7 @@ pub struct Frame {
     pub plane_count: u32,
     pub planes: [*mut u8; MAX_PLANES],
     pub strides: [usize; MAX_PLANES],
-    pub surface: *mut c_void,
+    pub surfaces: [*mut c_void; MAX_SURFACES],
 }
 
 impl Default for Frame {
@@ -74,7 +96,7 @@ impl Default for Frame {
             plane_count: 0,
             planes: [std::ptr::null_mut(); MAX_PLANES],
             strides: [0; MAX_PLANES],
-            surface: std::ptr::null_mut(),
+            surfaces: [std::ptr::null_mut(); MAX_SURFACES],
         }
     }
 }
@@ -90,7 +112,10 @@ pub struct Config {
     pub bpp_x1000: u32,
     pub frame_rate_num: u32,
     pub frame_rate_den: u32,
-    pub reserved: u32,
+    /// Bytes the encoder should aim to fit one coded packet into — the
+    /// session's payload boundary, which is a property of the path and not
+    /// of the codec (ruling 4). A request, not a guarantee.
+    pub packet_boundary: u32,
 }
 
 /// `lunalux_codec_v1` — what the one exported symbol returns.
@@ -121,7 +146,15 @@ pub struct CodecV1 {
     pub decode_packet: Option<unsafe extern "C" fn(*mut c_void, *const u8, usize) -> i32>,
     pub decode_finish: Option<unsafe extern "C" fn(*mut c_void, *mut Frame) -> i32>,
 
-    pub last_error: Option<unsafe extern "C" fn(*mut c_void) -> *const c_char>,
+    /// Ruling 6: two typed calls, because C has no common type over two
+    /// opaque instance kinds. Rust mirrors both as `*mut c_void` — the
+    /// typing is the C side's discipline, and a mirror that invented two
+    /// Rust types would only be able to check that it agreed with itself.
+    pub encoder_last_error: Option<unsafe extern "C" fn(*mut c_void) -> *const c_char>,
+    pub decoder_last_error: Option<unsafe extern "C" fn(*mut c_void) -> *const c_char>,
+    /// Why a create returned NULL — the one failure with no instance to
+    /// hang an error off (ruling 6).
+    pub create_error: Option<unsafe extern "C" fn() -> *const c_char>,
 }
 
 /// The signature of `lunalux_codec_describe_v1`.
@@ -134,11 +167,15 @@ pub type DescribeFn = unsafe extern "C" fn() -> *const CodecV1;
 /// something specific deserves to have that something reach a log.
 pub fn error_name(code: i32) -> &'static str {
     match code {
-        ERR_ARGUMENT => "a null or nonsensical argument",
-        ERR_UNSUPPORTED => "a configuration this codec cannot do",
-        ERR_BUFFER => "the buffer offered was too small",
-        ERR_STATE => "called out of order",
-        ERR_INTERNAL => "the codec itself failed",
+        ERR_NULL_ARG => "a null argument",
+        ERR_BAD_HANDLE => "not a live instance handle",
+        ERR_UNSUPPORTED => "something this codec did not declare it could do",
+        ERR_SHORT_BUFFER => "the buffer offered was too small",
+        ERR_RANGE => "an index past the count the plugin reported",
+        ERR_SEQUENCE => "called out of order",
+        ERR_CORRUPT_PACKET => "a packet that did not parse",
+        ERR_NO_MEMORY => "out of memory",
+        ERR_BACKEND => "the codec backend refused",
         _ => "an error code this host does not know",
     }
 }
@@ -153,13 +190,26 @@ mod tests {
             CAP_ENCODE | CAP_DECODE | CAP_SURFACE | CAP_HOST_PLANES,
             0b1111
         );
-        assert_eq!(CHROMA_444 | CHROMA_420, 0b11);
+        assert_eq!(CHROMA_444 | CHROMA_420 | CHROMA_422, 0b111);
         assert_eq!(DEPTH_8 | DEPTH_10 | DEPTH_12, 0b111);
     }
 
     #[test]
+    fn chroma_422_is_a_third_bit_and_does_not_disturb_the_other_two() {
+        // Ruling 1 is additive: a plugin built against the two-value
+        // header still reads its own bits correctly out of a mask that
+        // now carries three.
+        assert_eq!(CHROMA_444, 1);
+        assert_eq!(CHROMA_420, 2);
+        assert_eq!(CHROMA_422, 4);
+    }
+
+    #[test]
     fn an_unknown_error_code_is_reported_as_unknown_not_as_internal() {
-        assert_eq!(error_name(ERR_BUFFER), "the buffer offered was too small");
+        assert_eq!(
+            error_name(ERR_SHORT_BUFFER),
+            "the buffer offered was too small"
+        );
         assert_eq!(error_name(-99), "an error code this host does not know");
     }
 

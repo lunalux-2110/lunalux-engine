@@ -419,11 +419,14 @@ impl<S: PacketSource> Core<S> {
 
     /// Ask the decoder for the frame, into `buf`.
     fn decode_into(&mut self, buf: &mut FrameBuf) -> bool {
+        // The frame's own structure, not the decoder's configuration
+        // (ruling 1): this buffer is wire-native, and that is what the
+        // plugin is being asked to write into it.
         let (width, height, chroma, depth) = (
             self.config.width,
             self.config.height,
-            self.config.chroma,
-            self.config.depth,
+            self.config.frame_chroma(),
+            self.config.frame_depth(),
         );
         decode_frame(&mut self.decoder, buf, width, height, chroma, depth)
     }
@@ -473,12 +476,18 @@ fn decode_frame(
                 return false;
             };
             let mut surface = surface;
+            // One surface, because a wire-native frame is one linear run
+            // of packed bytes — `lunalux_surface::SurfaceDesc::linear`.
+            // Ruling 5's `surfaces[3]` is per *plane*, so a one-plane
+            // frame offers one entry and a planar codec will say by name
+            // that it needs three.
+            let mut surfaces = [&mut surface];
             let mut out = CodecFrameMut {
                 width,
                 height,
                 chroma,
                 depth,
-                storage: FrameStorageMut::Surface(&mut surface),
+                storage: FrameStorageMut::Surfaces(&mut surfaces),
             };
             return decoder.finish(&mut out).is_ok();
         }

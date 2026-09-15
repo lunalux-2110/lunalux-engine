@@ -27,6 +27,7 @@ fn config() -> CodecConfig {
         bpp_x1000: 1000,
         frame_rate_num: 60,
         frame_rate_den: 1,
+        packet_boundary: 1192,
     }
 }
 

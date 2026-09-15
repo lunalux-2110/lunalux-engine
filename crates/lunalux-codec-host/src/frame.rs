@@ -11,11 +11,16 @@
 //! # Two storages, which is ADR 0025 at the plugin boundary
 //!
 //! [`FrameStorage::HostPlanes`] is pointers and strides, and it is what a
-//! CPU producer's frame is. [`FrameStorage::Surface`] is an `IOSurface`,
-//! handed over as itself — a producer whose pixels are already on the GPU
-//! pays no staging copy, and C-01 measured what that saves: 2.24 ms/frame
-//! through the surface against 3.77 through host memory, on the same
-//! content, with the same codec.
+//! CPU producer's frame is. [`FrameStorage::Surfaces`] is one `IOSurface`
+//! **per plane**, handed over as themselves — a producer whose pixels are
+//! already on the GPU pays no staging copy, and C-01 measured what that
+//! saves: 2.24 ms/frame through the surface against 3.77 through host
+//! memory, on the same content, with the same codec.
+//!
+//! Per-plane and not one surface is ruling 5: a planar codec takes planar
+//! surfaces, and PyroWave's GPU entry point takes three `IOSurfaceRef`s.
+//! A host whose frame lives in a single surface has one plane's worth of
+//! surface to offer and says so by handing over a one-entry slice.
 //!
 //! A plugin declares which kinds it accepts in `describe`, and this module
 //! refuses to hand over one it did not — the alternative being a plugin
@@ -50,9 +55,10 @@ pub struct PlaneMut<'a> {
 pub enum FrameStorage<'a> {
     /// Pointers and strides into host memory.
     HostPlanes(&'a [Plane<'a>]),
-    /// A platform surface, handed over as itself.
+    /// One platform surface per plane, handed over as themselves
+    /// (ruling 5).
     #[cfg(target_os = "macos")]
-    Surface(&'a Surface),
+    Surfaces(&'a [&'a Surface]),
 }
 
 /// Where a frame being written is.
@@ -60,7 +66,7 @@ pub enum FrameStorage<'a> {
 pub enum FrameStorageMut<'a> {
     HostPlanes(&'a mut [PlaneMut<'a>]),
     #[cfg(target_os = "macos")]
-    Surface(&'a mut Surface),
+    Surfaces(&'a mut [&'a mut Surface]),
 }
 
 /// A frame handed to an encoder.
@@ -137,9 +143,23 @@ impl<'a> CodecFrame<'a> {
                 }
             }
             #[cfg(target_os = "macos")]
-            FrameStorage::Surface(surface) => {
+            FrameStorage::Surfaces(surfaces) => {
+                if surfaces.is_empty() {
+                    return Err(CodecError::EmptyFrame {
+                        codec: codec.to_string(),
+                    });
+                }
+                if surfaces.len() > abi::MAX_SURFACES {
+                    return Err(CodecError::TooManySurfaces {
+                        codec: codec.to_string(),
+                        found: surfaces.len(),
+                        max: abi::MAX_SURFACES,
+                    });
+                }
                 frame.kind = abi::FRAME_IOSURFACE;
-                frame.surface = surface.as_ptr();
+                for (i, surface) in surfaces.iter().enumerate() {
+                    frame.surfaces[i] = surface.as_ptr();
+                }
             }
         }
         Ok(frame)
@@ -194,9 +214,23 @@ impl<'a> CodecFrameMut<'a> {
                 }
             }
             #[cfg(target_os = "macos")]
-            FrameStorageMut::Surface(surface) => {
+            FrameStorageMut::Surfaces(surfaces) => {
+                if surfaces.is_empty() {
+                    return Err(CodecError::EmptyFrame {
+                        codec: codec.to_string(),
+                    });
+                }
+                if surfaces.len() > abi::MAX_SURFACES {
+                    return Err(CodecError::TooManySurfaces {
+                        codec: codec.to_string(),
+                        found: surfaces.len(),
+                        max: abi::MAX_SURFACES,
+                    });
+                }
                 frame.kind = abi::FRAME_IOSURFACE;
-                frame.surface = surface.as_ptr();
+                for (i, surface) in surfaces.iter().enumerate() {
+                    frame.surfaces[i] = surface.as_ptr();
+                }
             }
         }
         Ok(frame)

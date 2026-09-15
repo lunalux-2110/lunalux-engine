@@ -34,6 +34,18 @@ const PROBE: &str = r#"
 int main(void) {
     printf("abi_version=%u\n", (unsigned)LUNALUX_CODEC_ABI_VERSION);
     printf("max_planes=%u\n", (unsigned)LUNALUX_CODEC_MAX_PLANES);
+    printf("max_surfaces=%u\n", (unsigned)LUNALUX_CODEC_MAX_SURFACES);
+
+    /* Ruling 1's third chroma bit and ruling 6's result values are part of
+     * the ABI as much as any offset is: a host and a plugin that disagree
+     * about which bit means 4:2:2, or about what -4 stands for, load each
+     * other happily and then behave differently. */
+    printf("chroma.444=%u\n", (unsigned)LUNALUX_CODEC_CHROMA_444);
+    printf("chroma.420=%u\n", (unsigned)LUNALUX_CODEC_CHROMA_420);
+    printf("chroma.422=%u\n", (unsigned)LUNALUX_CODEC_CHROMA_422);
+    printf("result.short_buffer=%d\n", (int)LUNALUX_CODEC_ERR_SHORT_BUFFER);
+    printf("result.corrupt_packet=%d\n", (int)LUNALUX_CODEC_ERR_CORRUPT_PACKET);
+    printf("result.backend=%d\n", (int)LUNALUX_CODEC_ERR_BACKEND);
 
     SZ(lunalux_codec_frame);  AL(lunalux_codec_frame);
     OFF(lunalux_codec_frame, kind);
@@ -44,7 +56,7 @@ int main(void) {
     OFF(lunalux_codec_frame, plane_count);
     OFF(lunalux_codec_frame, planes);
     OFF(lunalux_codec_frame, strides);
-    OFF(lunalux_codec_frame, surface);
+    OFF(lunalux_codec_frame, surfaces);
 
     SZ(lunalux_codec_config); AL(lunalux_codec_config);
     OFF(lunalux_codec_config, width);
@@ -54,7 +66,7 @@ int main(void) {
     OFF(lunalux_codec_config, bpp_x1000);
     OFF(lunalux_codec_config, frame_rate_num);
     OFF(lunalux_codec_config, frame_rate_den);
-    OFF(lunalux_codec_config, reserved);
+    OFF(lunalux_codec_config, packet_boundary);
 
     SZ(lunalux_codec_v1);     AL(lunalux_codec_v1);
     OFF(lunalux_codec_v1, abi_version);
@@ -73,14 +85,16 @@ int main(void) {
     OFF(lunalux_codec_v1, decoder_destroy);
     OFF(lunalux_codec_v1, decode_packet);
     OFF(lunalux_codec_v1, decode_finish);
-    OFF(lunalux_codec_v1, last_error);
+    OFF(lunalux_codec_v1, encoder_last_error);
+    OFF(lunalux_codec_v1, decoder_last_error);
+    OFF(lunalux_codec_v1, create_error);
     return 0;
 }
 "#;
 
 /// Compiles and runs the probe, or `None` if this machine has no C
 /// compiler.
-fn c_facts() -> Option<BTreeMap<String, u64>> {
+fn c_facts() -> Option<BTreeMap<String, i64>> {
     let cc = std::env::var("CC").unwrap_or_else(|_| "cc".to_string());
     if Command::new(&cc).arg("--version").output().is_err() {
         return None;
@@ -118,7 +132,7 @@ fn c_facts() -> Option<BTreeMap<String, u64>> {
     Some(
         text.lines()
             .filter_map(|line| line.split_once('='))
-            .map(|(k, v)| (k.to_string(), v.trim().parse::<u64>().expect("a number")))
+            .map(|(k, v)| (k.to_string(), v.trim().parse::<i64>().expect("a number")))
             .collect(),
     )
 }
@@ -130,65 +144,90 @@ fn the_rust_mirror_has_the_same_layout_as_the_c_header() {
         return;
     };
 
-    let get = |key: &str| -> u64 {
+    let get = |key: &str| -> i64 {
         *c.get(key)
             .unwrap_or_else(|| panic!("the probe printed no `{key}`"))
     };
 
     assert_eq!(
         get("abi_version"),
-        u64::from(lunalux_codec_host::abi::ABI_VERSION)
+        i64::from(lunalux_codec_host::abi::ABI_VERSION)
     );
     assert_eq!(
         get("max_planes"),
-        lunalux_codec_host::abi::MAX_PLANES as u64
+        lunalux_codec_host::abi::MAX_PLANES as i64
+    );
+    assert_eq!(
+        get("max_surfaces"),
+        lunalux_codec_host::abi::MAX_SURFACES as i64
     );
 
+    // The constants, not just the layout.
+    for (key, value) in [
+        ("chroma.444", lunalux_codec_host::abi::CHROMA_444 as i64),
+        ("chroma.420", lunalux_codec_host::abi::CHROMA_420 as i64),
+        ("chroma.422", lunalux_codec_host::abi::CHROMA_422 as i64),
+        (
+            "result.short_buffer",
+            lunalux_codec_host::abi::ERR_SHORT_BUFFER as i64,
+        ),
+        (
+            "result.corrupt_packet",
+            lunalux_codec_host::abi::ERR_CORRUPT_PACKET as i64,
+        ),
+        (
+            "result.backend",
+            lunalux_codec_host::abi::ERR_BACKEND as i64,
+        ),
+    ] {
+        assert_eq!(get(key), value, "{key}");
+    }
+
     // Frame.
-    assert_eq!(get("size.lunalux_codec_frame"), size_of::<Frame>() as u64);
-    assert_eq!(get("align.lunalux_codec_frame"), align_of::<Frame>() as u64);
+    assert_eq!(get("size.lunalux_codec_frame"), size_of::<Frame>() as i64);
+    assert_eq!(get("align.lunalux_codec_frame"), align_of::<Frame>() as i64);
     assert_eq!(
         get("offset.lunalux_codec_frame.kind"),
-        offset_of!(Frame, kind) as u64
+        offset_of!(Frame, kind) as i64
     );
     assert_eq!(
         get("offset.lunalux_codec_frame.width"),
-        offset_of!(Frame, width) as u64
+        offset_of!(Frame, width) as i64
     );
     assert_eq!(
         get("offset.lunalux_codec_frame.height"),
-        offset_of!(Frame, height) as u64
+        offset_of!(Frame, height) as i64
     );
     assert_eq!(
         get("offset.lunalux_codec_frame.chroma"),
-        offset_of!(Frame, chroma) as u64
+        offset_of!(Frame, chroma) as i64
     );
     assert_eq!(
         get("offset.lunalux_codec_frame.depth"),
-        offset_of!(Frame, depth) as u64
+        offset_of!(Frame, depth) as i64
     );
     assert_eq!(
         get("offset.lunalux_codec_frame.plane_count"),
-        offset_of!(Frame, plane_count) as u64
+        offset_of!(Frame, plane_count) as i64
     );
     assert_eq!(
         get("offset.lunalux_codec_frame.planes"),
-        offset_of!(Frame, planes) as u64
+        offset_of!(Frame, planes) as i64
     );
     assert_eq!(
         get("offset.lunalux_codec_frame.strides"),
-        offset_of!(Frame, strides) as u64
+        offset_of!(Frame, strides) as i64
     );
     assert_eq!(
-        get("offset.lunalux_codec_frame.surface"),
-        offset_of!(Frame, surface) as u64
+        get("offset.lunalux_codec_frame.surfaces"),
+        offset_of!(Frame, surfaces) as i64
     );
 
     // Config.
-    assert_eq!(get("size.lunalux_codec_config"), size_of::<Config>() as u64);
+    assert_eq!(get("size.lunalux_codec_config"), size_of::<Config>() as i64);
     assert_eq!(
         get("align.lunalux_codec_config"),
-        align_of::<Config>() as u64
+        align_of::<Config>() as i64
     );
     for (key, offset) in [
         ("width", offset_of!(Config, width)),
@@ -198,19 +237,19 @@ fn the_rust_mirror_has_the_same_layout_as_the_c_header() {
         ("bpp_x1000", offset_of!(Config, bpp_x1000)),
         ("frame_rate_num", offset_of!(Config, frame_rate_num)),
         ("frame_rate_den", offset_of!(Config, frame_rate_den)),
-        ("reserved", offset_of!(Config, reserved)),
+        ("packet_boundary", offset_of!(Config, packet_boundary)),
     ] {
         assert_eq!(
             get(&format!("offset.lunalux_codec_config.{key}")),
-            offset as u64,
+            offset as i64,
             "config.{key}"
         );
     }
 
     // The describe struct, whose function-pointer half is where a
     // mis-ordered entry point would hide.
-    assert_eq!(get("size.lunalux_codec_v1"), size_of::<CodecV1>() as u64);
-    assert_eq!(get("align.lunalux_codec_v1"), align_of::<CodecV1>() as u64);
+    assert_eq!(get("size.lunalux_codec_v1"), size_of::<CodecV1>() as i64);
+    assert_eq!(get("align.lunalux_codec_v1"), align_of::<CodecV1>() as i64);
     for (key, offset) in [
         ("abi_version", offset_of!(CodecV1, abi_version)),
         ("capabilities", offset_of!(CodecV1, capabilities)),
@@ -228,11 +267,19 @@ fn the_rust_mirror_has_the_same_layout_as_the_c_header() {
         ("decoder_destroy", offset_of!(CodecV1, decoder_destroy)),
         ("decode_packet", offset_of!(CodecV1, decode_packet)),
         ("decode_finish", offset_of!(CodecV1, decode_finish)),
-        ("last_error", offset_of!(CodecV1, last_error)),
+        (
+            "encoder_last_error",
+            offset_of!(CodecV1, encoder_last_error),
+        ),
+        (
+            "decoder_last_error",
+            offset_of!(CodecV1, decoder_last_error),
+        ),
+        ("create_error", offset_of!(CodecV1, create_error)),
     ] {
         assert_eq!(
             get(&format!("offset.lunalux_codec_v1.{key}")),
-            offset as u64,
+            offset as i64,
             "lunalux_codec_v1.{key} — a mis-ordered entry point is a host \
              calling one function and a plugin running another"
         );
