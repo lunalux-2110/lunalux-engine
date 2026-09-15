@@ -45,6 +45,7 @@ use thiserror::Error;
 
 #[cfg(target_os = "macos")]
 use crate::interop::{InteropError, PlaneTextures, PLANE_FORMAT};
+use crate::labels::LabelRun;
 
 /// The shared WGSL, compiled in rather than loaded at runtime — ADR
 /// 0004's rule, the same one `unpack.rs` states.
@@ -52,6 +53,14 @@ pub const COMPOSE_WGSL: &str = include_str!("../../../shaders/compose_wall_ycbcr
 
 const COMPOSE_ENTRY: &str = "compose";
 const CLEAR_ENTRY: &str = "clear";
+/// MV-04's text pass. A third entry point on the same pipeline layout, so
+/// it runs in the same compute pass as the other two.
+const LABEL_ENTRY: &str = "label";
+
+/// Characters a label's glyph buffer is first sized for. Longer labels
+/// grow it once and keep it; the point is that no frame in a steady run
+/// allocates.
+const LABEL_CHARS_HINT: u32 = 32;
 
 /// Must match `@workgroup_size(8, 8)` in the shader.
 const WORKGROUP: (u32, u32) = (8, 8);
@@ -102,6 +111,7 @@ pub struct WallCompositor {
     height: u32,
     compose: wgpu::ComputePipeline,
     clear: wgpu::ComputePipeline,
+    label: wgpu::ComputePipeline,
     bind_layout: wgpu::BindGroupLayout,
     /// One uniform per stream plus one for the clear pass, because every
     /// dispatch in a pass reads its own block: sharing one buffer would
@@ -123,17 +133,47 @@ pub struct WallCompositor {
     /// [`Self::invalidate`].
     bind: Vec<Vec<Option<wgpu::BindGroup>>>,
     streams: usize,
+    /// One entry per label run — see [`crate::labels::RUNS_PER_TILE`].
+    /// Each holds the text it last uploaded, so a wall whose words have
+    /// not changed uploads nothing.
+    label_runs: Vec<LabelSlot>,
+    label_uniforms: Vec<wgpu::Buffer>,
+    /// `label_bind[slot][run]`, on the same terms as `bind`.
+    label_bind: Vec<Vec<Option<wgpu::BindGroup>>>,
+    /// Where glyph rows are packed before they are written. One buffer
+    /// reused for every run, because packing on the frame path must not
+    /// allocate.
+    pack: Vec<u32>,
+}
+
+/// What one label run has on the GPU, and what is in it.
+struct LabelSlot {
+    /// The text this run's buffer currently holds, and how much of it.
+    /// Compared before every upload: labels change when an operator
+    /// renames a tile, which is to say almost never.
+    text: String,
+    chars: u32,
+    buffer: wgpu::Buffer,
+    /// Characters `buffer` has room for.
+    capacity: u32,
 }
 
 impl WallCompositor {
     /// Compile the shader and allocate for a wall of this raster, feeding
     /// `slots` frame-pool slots and at most `streams` tiles.
+    ///
+    /// `label_tiles` is how many *layout* tiles may carry words, which is
+    /// not the same number as `streams`: a tile with nothing routed to it
+    /// has no stream and still says its name and `NO SIGNAL`. Sizing the
+    /// label state here rather than growing it per frame is the same rule
+    /// the uniforms follow.
     pub fn new(
         device: &wgpu::Device,
         width: u32,
         height: u32,
         slots: usize,
         streams: usize,
+        label_tiles: usize,
     ) -> Result<Self, ComposeError> {
         if width == 0 || height == 0 || !width.is_multiple_of(2) {
             return Err(ComposeError::InvalidRaster { width, height });
@@ -167,12 +207,20 @@ impl WallCompositor {
         let uniforms = (0..streams.max(1))
             .map(|stream| uniform_buffer(device, &format!("compose_wall tile {stream}")))
             .collect();
+        let runs = label_tiles * crate::labels::RUNS_PER_TILE;
+        let label_runs = (0..runs)
+            .map(|run| LabelSlot::new(device, run, LABEL_CHARS_HINT))
+            .collect();
+        let label_uniforms = (0..runs)
+            .map(|run| uniform_buffer(device, &format!("compose_wall label {run}")))
+            .collect();
 
         Ok(Self {
             width,
             height,
             compose: pipeline(COMPOSE_ENTRY),
             clear: pipeline(CLEAR_ENTRY),
+            label: pipeline(LABEL_ENTRY),
             bind_layout,
             uniforms,
             clear_uniform: uniform_buffer(device, "compose_wall clear"),
@@ -186,6 +234,12 @@ impl WallCompositor {
             slots: (0..slots).map(|_| None).collect(),
             bind: vec![vec![None; streams.max(1)]; slots],
             streams: streams.max(1),
+            label_runs,
+            label_uniforms,
+            label_bind: vec![vec![None; runs]; slots],
+            pack: Vec::with_capacity(
+                LABEL_CHARS_HINT as usize * st2110_core::font::GLYPH_ROWS as usize,
+            ),
         })
     }
 
@@ -219,9 +273,17 @@ impl WallCompositor {
             self.slots.resize_with(slot + 1, || None);
             self.bind.resize_with(slot + 1, || vec![None; self.streams]);
         }
+        let runs = self.label_runs.len();
+        if slot >= self.label_bind.len() {
+            self.label_bind.resize_with(slot + 1, || vec![None; runs]);
+        }
         self.slots[slot] = Some(unsafe { PlaneTextures::import(device, handles, samples, rows)? });
-        // Any bind group naming this slot's old planes is now wrong.
+        // Any bind group naming this slot's old planes is now wrong — the
+        // label runs' as much as the tiles'.
         self.bind[slot].iter_mut().for_each(|entry| *entry = None);
+        self.label_bind[slot]
+            .iter_mut()
+            .for_each(|entry| *entry = None);
         Ok(())
     }
 
@@ -244,7 +306,7 @@ impl WallCompositor {
     /// replaces the engine), so it is also the moment to grow the uniform
     /// set — allocated here because a rebind is rare and a buffer created
     /// inside [`Self::record`] would be an allocation on the frame path.
-    pub fn invalidate_all(&mut self, device: &wgpu::Device, streams: usize) {
+    pub fn invalidate_all(&mut self, device: &wgpu::Device, streams: usize, label_tiles: usize) {
         self.streams = streams.max(1);
         for slot in &mut self.bind {
             *slot = vec![None; self.streams];
@@ -252,6 +314,22 @@ impl WallCompositor {
         while self.uniforms.len() < self.streams {
             let label = format!("compose_wall tile {}", self.uniforms.len());
             self.uniforms.push(uniform_buffer(device, &label));
+        }
+
+        let runs = label_tiles * crate::labels::RUNS_PER_TILE;
+        while self.label_runs.len() < runs {
+            let run = self.label_runs.len();
+            self.label_runs
+                .push(LabelSlot::new(device, run, LABEL_CHARS_HINT));
+            self.label_uniforms
+                .push(uniform_buffer(device, &format!("compose_wall label {run}")));
+        }
+        // Not truncated when the layout shrinks: the buffers are a few
+        // hundred bytes each and a wall that grew back would pay for them
+        // again on the frame path, which is the one place that must not.
+        let held = self.label_runs.len();
+        for slot in &mut self.label_bind {
+            *slot = vec![None; held];
         }
     }
 
@@ -271,7 +349,15 @@ impl WallCompositor {
         encoder: &mut wgpu::CommandEncoder,
         slot: usize,
         tiles: &[TileSource<'_>],
+        labels: &[LabelRun<'_>],
     ) -> Result<(), ComposeError> {
+        // Checked before the labels are prepared, because preparing them
+        // wants `&mut self` and the plane views borrow it for the rest of
+        // this function. The second lookup is the same answer.
+        if !self.slots.get(slot).is_some_and(Option::is_some) {
+            return Err(ComposeError::Unsupported);
+        }
+        self.prepare_labels(device, queue, labels);
         let Some(planes) = self.slots.get(slot).and_then(Option::as_ref) else {
             return Err(ComposeError::Unsupported);
         };
@@ -348,6 +434,35 @@ impl WallCompositor {
                 }));
         }
 
+        for run in labels {
+            let Some(entry) = self.label_bind[slot].get(run.index) else {
+                continue;
+            };
+            if entry.is_some() {
+                continue;
+            }
+            let (Some(uniform), Some(state)) = (
+                self.label_uniforms.get(run.index),
+                self.label_runs.get(run.index),
+            ) else {
+                continue;
+            };
+            self.label_bind[slot][run.index] =
+                Some(device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("compose_wall label"),
+                    layout: &self.bind_layout,
+                    entries: &[
+                        binding(0, uniform.as_entire_binding()),
+                        // Where `compose` binds a tile's wire bytes, the
+                        // text pass binds this run's glyph rows.
+                        binding(1, state.buffer.as_entire_binding()),
+                        binding(2, wgpu::BindingResource::TextureView(&views[0])),
+                        binding(3, wgpu::BindingResource::TextureView(&views[1])),
+                        binding(4, wgpu::BindingResource::TextureView(&views[2])),
+                    ],
+                }));
+        }
+
         let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
             label: Some("compose_wall"),
             timestamp_writes: None,
@@ -375,7 +490,82 @@ impl WallCompositor {
             let (gx, gy) = groups(w, h);
             pass.dispatch_workgroups(gx, gy, 1);
         }
+
+        // The words go on last, over the pictures — a label drawn under a
+        // tile would be a label nobody can read.
+        pass.set_pipeline(&self.label);
+        for run in labels {
+            let Some(bind) = self
+                .label_bind
+                .get(slot)
+                .and_then(|slot| slot.get(run.index))
+                .and_then(Option::as_ref)
+            else {
+                continue;
+            };
+            let (_, _, w, h) = run.rect;
+            if w == 0 || h == 0 || run.chars == 0 {
+                continue;
+            }
+            pass.set_bind_group(0, bind, &[]);
+            let (gx, gy) = groups(w, h);
+            pass.dispatch_workgroups(gx, gy, 1);
+        }
         Ok(())
+    }
+
+    /// Upload what this frame's labels need, before the pass begins.
+    ///
+    /// Two uploads per run and both conditional: the uniform is written
+    /// every frame because a tile's rectangle moves with the layout, and
+    /// the glyph rows are written **only when the text changed**, which on
+    /// a wall nobody is renaming is never. That is what keeps the text
+    /// pass off the compose cpu number.
+    ///
+    /// Every write lands here rather than between two dispatches for the
+    /// reason the tile uniforms give: a `write_buffer` inside a compute
+    /// pass is not ordered against it, and the symptom would be labels
+    /// drawn with each other's rectangles.
+    #[cfg(target_os = "macos")]
+    fn prepare_labels(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        labels: &[LabelRun<'_>],
+    ) {
+        for run in labels {
+            let Some(state) = self.label_runs.get_mut(run.index) else {
+                continue;
+            };
+            if state.text != run.text || state.chars != run.chars {
+                crate::labels::pack_glyph_rows(run.text, run.chars, &mut self.pack);
+                if run.chars > state.capacity {
+                    // A longer label than this run has ever held. Rebuild
+                    // the buffer once — and every bind group naming the
+                    // old one is now wrong.
+                    *state = LabelSlot::new(device, run.index, run.chars);
+                    for slot in &mut self.label_bind {
+                        if let Some(entry) = slot.get_mut(run.index) {
+                            *entry = None;
+                        }
+                    }
+                }
+                let bytes: Vec<u8> = self.pack.iter().flat_map(|w| w.to_le_bytes()).collect();
+                queue.write_buffer(&state.buffer, 0, &bytes);
+                state.text.clear();
+                state.text.push_str(run.text);
+                state.chars = run.chars;
+            }
+            let Some(uniform) = self.label_uniforms.get(run.index) else {
+                continue;
+            };
+            let (x, y, w, h) = run.rect;
+            queue.write_buffer(
+                uniform,
+                0,
+                &tile_uniform([x, y, w, h, run.chars, run.scale, run.luma, 0]),
+            );
+        }
     }
 
     /// The plane views of one slot, for a test that wants to read what was
@@ -466,4 +656,22 @@ fn bind_group_layout(device: &wgpu::Device) -> wgpu::BindGroupLayout {
             plane(4),
         ],
     })
+}
+
+impl LabelSlot {
+    /// A run's glyph buffer, sized for `chars` characters.
+    fn new(device: &wgpu::Device, run: usize, chars: u32) -> Self {
+        let capacity = chars.max(1);
+        LabelSlot {
+            text: String::new(),
+            chars: 0,
+            buffer: device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some(&format!("compose_wall label {run} glyphs")),
+                size: u64::from(capacity) * u64::from(st2110_core::font::GLYPH_ROWS) * 4,
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            }),
+            capacity,
+        }
+    }
 }

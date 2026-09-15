@@ -61,6 +61,10 @@ pub mod gpu;
 /// reads. Darwin-only, like the surfaces themselves (ADR 0025).
 #[cfg(target_os = "macos")]
 pub mod interop;
+/// MV-04: the wall's UMD text — where a tile's label sits in the
+/// re-sent picture, and what an unfed tile says there. The window keeps
+/// its egui overlay; this is the copy that goes on the wire.
+pub mod labels;
 /// MV-01: where each stream's picture lands in the window — grid presets
 /// and the fractional rectangles a custom layout file names.
 pub mod layout;
