@@ -155,8 +155,15 @@ pub enum StreamError {
     InvalidFrameQueue { reason: &'static str },
     #[error("audio format: {0}")]
     Audio(#[from] AudioError),
-    #[error("no receiver configurations: a shared RX thread with no flows would receive nothing")]
+    #[error(
+        "no receiver configurations and no headroom: a shared RX thread with no flows and no \
+         room to gain any would receive nothing, ever"
+    )]
     NoReceivers,
+    /// A patch named an RX group this engine does not have (MV-03) —
+    /// almost always a group from an engine that has since been shut down.
+    #[error("this engine has no such RX group; it may belong to an engine that was shut down")]
+    NoSuchRxGroup,
     #[error(
         "sender configuration emits no essence: `send_video` is false and no audio essence is \
          configured, so there would be nothing to open a socket for"

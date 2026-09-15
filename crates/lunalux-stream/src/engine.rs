@@ -62,6 +62,15 @@ pub struct Receiver {
     /// packet source was still in the engine's hands — the same moment,
     /// and for the same reason, as `receive_path`.
     link: Option<RxLink>,
+    /// Which flow slot this session occupies on its shared RX thread, for
+    /// a receiver that **joined one while it was running** (MV-03).
+    ///
+    /// `None` for every other receiver, which is what
+    /// [`Engine::leave_receiver`] keys on: a session that was there at
+    /// startup has no slot to give back, because its slot is part of the
+    /// thread's original set and giving it back would renumber the flows
+    /// above it.
+    flow: Option<FlowId>,
 }
 
 impl Receiver {
@@ -400,6 +409,44 @@ impl Sender {
     /// from the kernel, not echoed from the request.
     pub fn tx_thread_policy(&self) -> Option<ThreadReservation> {
         self.tx_thread_policy
+    }
+}
+
+/// A shared RX thread that can take flows while it runs (MV-03).
+///
+/// Handed out by [`Engine::add_receivers_growable`] and given back to
+/// [`Engine::join_receiver`], so a patch lands on *this* tap rather than
+/// opening another — a tap per flow being the configuration M4-08
+/// measured at 37.6% loss.
+///
+/// It carries the thread's own settings rather than letting a later caller
+/// choose them, because a tile patched at noon must behave exactly like
+/// one that was there at startup: same queue depth, same buffers, same
+/// backend. A patch is a change of picture, never a change of receive
+/// configuration.
+#[derive(Debug, Clone)]
+pub struct RxGroup {
+    thread: usize,
+    queue_capacity: usize,
+    buffer_bytes: usize,
+    receive_path: Option<ReceivePath>,
+    receive_path_note: Option<String>,
+}
+
+impl RxGroup {
+    /// The receive queue depth every flow on this thread has.
+    pub fn queue_capacity(&self) -> usize {
+        self.queue_capacity
+    }
+
+    /// The packet buffer size every flow on this thread has.
+    pub fn buffer_bytes(&self) -> usize {
+        self.buffer_bytes
+    }
+
+    /// Which backend this thread is taking packets off the network with.
+    pub fn receive_path(&self) -> Option<ReceivePath> {
+        self.receive_path
     }
 }
 
@@ -814,7 +861,34 @@ impl Engine {
         &mut self,
         configs: Vec<ReceiverConfig>,
     ) -> Result<Vec<Receiver>, StreamError> {
-        if configs.is_empty() {
+        self.add_receivers_growable(configs, 0).map(|(_, r)| r)
+    }
+
+    /// [`add_receivers`](Self::add_receivers), with room for more flows to
+    /// **join the same thread while it runs** (MV-03).
+    ///
+    /// The returned [`RxGroup`] names the thread, so a later
+    /// [`join_receiver`](Self::join_receiver) lands on *this* tap rather
+    /// than opening another — which is the whole point, because a tap per
+    /// flow is the configuration M4-08 measured at 37.6% loss.
+    ///
+    /// `headroom` is how many more flows may ever join. A multiviewer
+    /// passes its layout's tile count: the wall can then be routed all
+    /// afternoon without the receive path allocating, because everything a
+    /// join needs is reserved now.
+    ///
+    /// An **empty** config set is allowed here and refused by
+    /// `add_receivers`, and the difference is MV-03's: a wall whose tiles
+    /// are all empty is a real thing to open, and it needs a thread ready
+    /// for the first tile to be routed to. What it cannot do is open with
+    /// no flows *and* no headroom, which would be a thread that can never
+    /// receive anything.
+    pub fn add_receivers_growable(
+        &mut self,
+        configs: Vec<ReceiverConfig>,
+        headroom: usize,
+    ) -> Result<(RxGroup, Vec<Receiver>), StreamError> {
+        if configs.is_empty() && headroom == 0 {
             return Err(StreamError::NoReceivers);
         }
 
@@ -854,17 +928,29 @@ impl Engine {
         // Summing over *configs* rather than sockets is deliberate: a
         // fanned-out flow copies into a buffer per extra consumer, so the
         // pool has to cover the consumers, not the sockets.
-        let pool_buffers: usize = configs.iter().map(|c| c.packet_pool_buffers).sum();
+        // Sized for what may *ever* be on this thread, not for what is on
+        // it today: a flow that joins at noon draws from the same pool,
+        // and a pool sized only for the tiles that happened to be filled
+        // at startup would starve the wall as it was routed. `defaults`
+        // stands in when the set is empty — an all-empty wall still needs
+        // a thread with somewhere to put the first packet.
+        let per_flow_buffers = configs
+            .iter()
+            .map(|c| c.packet_pool_buffers)
+            .max()
+            .unwrap_or(crate::config::DEFAULT_PACKET_POOL_BUFFERS);
+        let pool_buffers: usize = configs.iter().map(|c| c.packet_pool_buffers).sum::<usize>()
+            + per_flow_buffers * headroom;
         let buffer_bytes = configs
             .iter()
             .map(|c| c.packet_buffer_bytes)
             .max()
-            .expect("configs is not empty");
+            .unwrap_or(crate::config::DEFAULT_PACKET_BUFFER_BYTES);
         let queue_capacity = configs
             .iter()
             .map(|c| c.packet_queue_capacity)
             .max()
-            .expect("configs is not empty");
+            .unwrap_or(crate::config::DEFAULT_PACKET_QUEUE_CAPACITY);
 
         let pool = BufferPool::new(pool_buffers, buffer_bytes)?;
         // The BPF kernel buffer scales itself with the flows on the tap —
@@ -875,7 +961,7 @@ impl Engine {
             &consumers,
             pool,
             Arc::clone(&self.timebase),
-            &RxConfig::new(queue_capacity),
+            &RxConfig::new(queue_capacity).with_flow_headroom(headroom),
         )?;
 
         // Captured before the thread is moved into the engine: every
@@ -883,6 +969,16 @@ impl Engine {
         // answer, and it is the same answer `add_receiver` would give.
         let receive_path = Some(rx_thread.receive_path());
         let receive_path_note = rx_thread.receive_path_note().map(str::to_string);
+        let group = RxGroup {
+            thread: self.rx_threads.len(),
+            // Kept so a joining flow is configured exactly like the ones
+            // that were there at startup, rather than like whatever the
+            // caller happens to pass later.
+            queue_capacity,
+            buffer_bytes,
+            receive_path,
+            receive_path_note: receive_path_note.clone(),
+        };
         self.rx_threads.push(rx_thread);
 
         // A flow's consumers come back in the order they were asked for,
@@ -902,7 +998,83 @@ impl Engine {
             receiver.link = link;
             receivers.push(receiver);
         }
-        Ok(receivers)
+        Ok((group, receivers))
+    }
+
+    /// **Put another receiver on a thread that is already running**
+    /// (MV-03) — the patch, at the engine's layer.
+    ///
+    /// The flow joins the group's existing tap and the session starts on
+    /// it; every other session on that thread keeps delivering, which is
+    /// the property `lunalux-net`'s `live_join` tests measure and the one
+    /// this whole brief exists for.
+    ///
+    /// Fails without starting anything if the group has no room, has
+    /// stopped, or names an interface the thread has no tap on — all by
+    /// name, so a patch that cannot land says why rather than leaving a
+    /// tile dark for a reason nobody can see.
+    pub fn join_receiver(
+        &mut self,
+        group: &RxGroup,
+        config: ReceiverConfig,
+    ) -> Result<Receiver, StreamError> {
+        let socket = socket_config_for(&config);
+        let rx_thread = self
+            .rx_threads
+            .get_mut(group.thread)
+            .ok_or(StreamError::NoSuchRxGroup)?;
+        let flow = rx_thread.join_flow(&lunalux_net::FlowJoin {
+            bind: socket.bind,
+            interface: socket.interface,
+            sources: socket.sources,
+        })?;
+        let id = flow.flow();
+        let link = flow.link();
+        let mut receiver = self.add_receiver_with_source(config, flow, id)?;
+        receiver.receive_path = group.receive_path;
+        receiver.receive_path_note = group.receive_path_note.clone();
+        receiver.link = link;
+        receiver.flow = Some(id);
+        Ok(receiver)
+    }
+
+    /// **Take a receiver off a running thread** (MV-03): stop its session
+    /// and give its flow slot back.
+    ///
+    /// Both halves matter. Dropping the [`Receiver`] alone stops the
+    /// consumer reading, and the thread carries on filtering, copying and
+    /// counting a stream nobody wants; this is what makes the tile stop
+    /// costing anything, and what returns the slot so the next patch
+    /// reuses it.
+    ///
+    /// Returns the session's final counters, which is what a caller wants
+    /// for the before/after a patch is judged by.
+    pub fn leave_receiver(
+        &mut self,
+        group: &RxGroup,
+        receiver: &Receiver,
+    ) -> Result<Option<SessionStatsSnapshot>, StreamError> {
+        let final_stats = self.stop_session(receiver.id());
+        let Some(flow) = receiver.flow else {
+            // A receiver that was there at startup has no recorded flow
+            // slot to give back — it was never joined, and its slot is
+            // the thread's original set.
+            return Ok(final_stats);
+        };
+        let rx_thread = self
+            .rx_threads
+            .get_mut(group.thread)
+            .ok_or(StreamError::NoSuchRxGroup)?;
+        rx_thread.leave_flow(flow)?;
+        Ok(final_stats)
+    }
+
+    /// How many more flows this group can take, or `None` if it was not
+    /// opened growable.
+    pub fn join_headroom(&self, group: &RxGroup) -> Option<usize> {
+        self.rx_threads
+            .get(group.thread)
+            .and_then(RxThread::join_headroom)
     }
 
     /// Start a receiver session fed by a packet source you already have — a
@@ -935,6 +1107,7 @@ impl Engine {
             receive_path_note: None,
             thread_policy,
             link: None,
+            flow: None,
         })
     }
 

@@ -201,7 +201,8 @@ pub use config::{
 };
 pub use drain::{DrainSnapshot, STALL_THRESHOLD};
 pub use engine::{
-    host_clock_identity, AudioReceiver, CodedReceiver, CodedSender, Engine, Receiver, Sender,
+    host_clock_identity, AudioReceiver, CodedReceiver, CodedSender, Engine, Receiver, RxGroup,
+    Sender,
 };
 pub use error::{ConfigError, StreamError};
 pub use frame::{FrameBuf, FrameIntegrity, FramePool, FrameStorageKind, VideoFrame};
