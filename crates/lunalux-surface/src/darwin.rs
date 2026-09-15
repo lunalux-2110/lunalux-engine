@@ -147,6 +147,28 @@ pub struct Surface {
 unsafe impl Send for Surface {}
 unsafe impl Sync for Surface {}
 
+/// Row alignment Metal demands of a surface it will wrap as a texture.
+///
+/// **Found by MV-02, on hardware, as an abort rather than an error**:
+/// `newTextureWithDescriptor:iosurface:plane:` asserts that an IOSurface
+/// texture's `bytesPerRow` is a multiple of 16, and a 66-sample plane of
+/// 16-bit samples is 132 bytes — so the first raster tried that was not a
+/// broadcast one killed the process inside Metal's validation layer,
+/// before any Rust error could be returned.
+///
+/// So the alignment is applied here, where a surface is made, rather than
+/// waited for: `SurfaceDesc::plane` exists precisely so that a plane can
+/// be wrapped as a texture, and a plane surface that cannot be is not a
+/// surface this crate should ever hand out. Broadcast rasters were always
+/// aligned by accident (1920 samples is 3840 bytes); odd ones — the
+/// resolution independence the manifesto claims, and the geometries the
+/// gate tests with — were not.
+///
+/// Callers are unaffected: every converter in this project already asks
+/// [`Surface::bytes_per_row`] rather than computing it, because a surface
+/// was always allowed to pad. This makes it pad on purpose.
+const METAL_ROW_ALIGNMENT: usize = 16;
+
 impl Surface {
     /// Allocate a new surface of this shape.
     ///
@@ -155,12 +177,28 @@ impl Surface {
     /// not one it discovered: a caller sizing a frame pool needs the answer
     /// before the allocation, and a surface silently rounded up would make
     /// `frame_bytes` a lie.
+    ///
+    /// A surface with **rows** — a plane, [`SurfaceDesc::plane`] — pads
+    /// each row to [`METAL_ROW_ALIGNMENT`], which is what makes it
+    /// wrappable as a Metal texture at any raster rather than only at the
+    /// ones whose arithmetic happened to come out even.
+    ///
+    /// A **linear** surface ([`SurfaceDesc::linear`], the ST 2110-20
+    /// path's shape) is one row and is left exactly the size it asked for:
+    /// its single "row" is the whole frame, padding it would pad the
+    /// frame, and [`len`](Self::len) being the frame's own byte count is
+    /// something that path relies on. So the -20 surface is byte for byte
+    /// what it was before this, which is the rule ADR 0025 set for it.
     pub fn new(desc: SurfaceDesc) -> Result<Self, SurfaceError> {
-        let bytes = desc.bytes();
-        if bytes == 0 {
+        if desc.bytes() == 0 {
             return Err(SurfaceError::Empty);
         }
-        let bytes_per_row = desc.width.saturating_mul(desc.bytes_per_element);
+        let row = desc.width.saturating_mul(desc.bytes_per_element);
+        let bytes_per_row = match desc.height {
+            0 | 1 => row,
+            _ => row.next_multiple_of(METAL_ROW_ALIGNMENT),
+        };
+        let bytes = bytes_per_row.saturating_mul(desc.height);
 
         let numbers = [
             CfNumber::new(desc.width as i64),

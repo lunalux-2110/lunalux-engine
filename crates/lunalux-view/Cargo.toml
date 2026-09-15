@@ -69,3 +69,11 @@ lunalux-log.workspace = true
 # line here and one `cfg` in that module.
 [target.'cfg(target_os = "macos")'.dependencies]
 cpal = "0.18"
+
+# MV-02's wgpu <-> IOSurface import (`src/interop.rs`). Darwin-only for the
+# reason ADR 0025 gives about surfaces themselves: there is no IOSurface
+# anywhere else, and this module compiles out with them. See the workspace
+# manifest for the dependency justification.
+objc2.workspace = true
+objc2-io-surface.workspace = true
+objc2-metal.workspace = true

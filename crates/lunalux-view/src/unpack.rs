@@ -198,6 +198,28 @@ impl Unpacker {
         &self.texture
     }
 
+    /// The frame's wire bytes as they sit on the GPU — what
+    /// [`Unpacker::upload`] last wrote.
+    ///
+    /// Exposed for MV-02's wall compositor, which reads the *source* rather
+    /// than this unpacker's RGBA8 output: composing from the display
+    /// texture would put an 8-bit RGB round trip in the middle of a path
+    /// whose whole claim is that it carries 10 bits end to end. Two
+    /// consumers of one upload, which is also why the re-send costs no
+    /// second copy to the GPU.
+    ///
+    /// The buffer is replaced by [`Unpacker::resize`], so a bind group
+    /// built over it has to be rebuilt when the geometry changes.
+    pub fn source_buffer(&self) -> &wgpu::Buffer {
+        &self.source
+    }
+
+    /// Pixel groups per row — `width / 2`, which the compose shader needs
+    /// to find a row in [`Unpacker::source_buffer`].
+    pub fn pgroups_per_row(&self) -> u32 {
+        self.width / 2
+    }
+
     /// Copy one frame's wire bytes to the GPU.
     ///
     /// `frame` is handed over verbatim — no repacking, no reinterpretation
