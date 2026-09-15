@@ -8,6 +8,7 @@
 pub mod audio;
 pub mod coded;
 pub mod convert;
+pub mod font;
 pub mod format;
 pub mod pgroup;
 pub mod planar;
