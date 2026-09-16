@@ -27,3 +27,15 @@ lunalux-pcap.workspace = true
 # JSON Lines file. An existing workspace crate, and off unless the flag
 # asks for it — see its docs for what "off" costs the receive path.
 lunalux-log.workspace = true
+# C-06: `probe live` receives ST 2110-22 and `probe codecs` lists what
+# loads. Both are the registry and the plugin host — an existing workspace
+# crate (C-02), not a new external dependency.
+lunalux-codec-host.workspace = true
+
+[dev-dependencies]
+# The null codec is a `cdylib`, and naming it here is what makes cargo
+# build that dylib before these tests run — the same reason
+# `lunalux-stream` names it. Nothing links against it; the tests stage the
+# built artifact into a scratch directory and load it through the real
+# `dlopen`, exactly as `--codec-dir` does in production.
+lunalux-codec-null.workspace = true
