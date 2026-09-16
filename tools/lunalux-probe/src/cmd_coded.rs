@@ -230,6 +230,15 @@ pub fn run(
     if let Some(pt) = opts.payload_type {
         config.payload_type = Some(pt);
     }
+    // `CodedReceiverConfig` takes the session name verbatim, and RFC 4566
+    // spells "no name" as a single space — so a description that declines
+    // to name itself would print a blank where every other line has a
+    // stream in it. The uncompressed path falls back to the address for
+    // exactly this; done here rather than in `lunalux-stream`, whose
+    // compressed half is MV-05's this week.
+    if config.name.trim().is_empty() {
+        config.name = config.group.to_string();
+    }
 
     let registry = load_registry(opts.codec_dir.as_deref())?;
     let plugin = resolve_plugin(&registry, &config.media_subtype)?;

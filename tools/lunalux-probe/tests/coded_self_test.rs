@@ -15,10 +15,10 @@ use std::io::{BufRead, BufReader, Read as _};
 use std::net::{Ipv4Addr, SocketAddrV4, UdpSocket};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use lunalux_codec_host::{CodecPlugin, CodecRegistry};
 use lunalux_sdp::model::Rational;
@@ -73,12 +73,24 @@ struct CodecDir {
     path: PathBuf,
 }
 
+/// Hands out a distinct scratch directory to every [`CodecDir`] in this
+/// process.
+///
+/// The process id alone is not enough and the mistake is worth recording:
+/// `cargo test` runs this file's tests as threads of **one** process,
+/// so every `CodecDir` in a run shares a pid — and two of them landing on
+/// one path means the first to finish deletes the plugin the others are
+/// still loading. `cargo nextest`, which the gate runs, gives each test
+/// its own process and hides it completely. A counter is what makes the
+/// name unique under both runners.
+static NEXT_CODEC_DIR: AtomicU64 = AtomicU64::new(0);
+
 impl CodecDir {
     fn with_null() -> Self {
         let path = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!(
             "probe-coded-codecs-{}-{}",
             std::process::id(),
-            Instant::now().elapsed().as_nanos()
+            NEXT_CODEC_DIR.fetch_add(1, Ordering::Relaxed)
         ));
         std::fs::create_dir_all(&path).expect("a scratch codec directory");
         std::fs::copy(
