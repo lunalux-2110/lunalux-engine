@@ -342,9 +342,27 @@ impl<'a> UnitPacketizer<'a> {
 
     /// Builds the next payload into `buf`. `last_unit_of_frame` sets the
     /// frame-end flag on the payload that is also this unit's last.
+    ///
+    /// `ext_seq` is the caller's **32-bit** sequence number for this
+    /// packet, exactly as on the uncompressed path
+    /// ([`crate::scanline::Packetizer::next_into`]): a -22 payload does not
+    /// own sequencing either, the RTP header carries the low 16 bits and
+    /// this payload's Extended Sequence Number carries the high 16, and
+    /// **the split is done here rather than by the caller**.
+    ///
+    /// It used to take the high half already shifted. S-03 found what that
+    /// costs on the raw path — a caller passing a constant `0` while the
+    /// RTP header advanced underneath, so the number a receiver rebuilds
+    /// sawed back to zero every 65,536 packets and `FrameAssembler` read
+    /// it as a sender restart — and T-02, migrating the raw path, flagged
+    /// this as the same loaded gun in the same drawer: one correct caller
+    /// today, and a second one would be S-03 again on the compressed path.
+    /// Taking the whole counter is what makes the mistake unspellable.
+    /// Pass the same value the RTP header's `sequence_number` is taken
+    /// from and both halves are right by construction.
     pub fn next_into(
         &mut self,
-        ext_seq_num: u16,
+        ext_seq: u32,
         last_unit_of_frame: bool,
         buf: &mut [u8],
     ) -> Result<Option<PacketizedUnit>, CodedBuildError> {
@@ -368,7 +386,7 @@ impl<'a> UnitPacketizer<'a> {
             unit_start: self.offset == 0,
             unit_end: is_unit_end,
             frame_end: is_unit_end && last_unit_of_frame,
-            ext_seq_num,
+            ext_seq_num: (ext_seq >> 16) as u16,
             unit: self.unit,
             offset: self.offset as u16,
         };
@@ -689,7 +707,10 @@ mod tests {
 
         let mut buf = [0u8; 1200];
         let mut complete = None;
-        let mut seq = 0u16;
+        // The whole 32-bit counter now, stepping by one per packet exactly
+        // as a sender's does; the packetizer takes the high half for the
+        // payload header itself.
+        let mut seq = 0u32;
         while let Some(built) = p.next_into(seq, true, &mut buf).unwrap() {
             seq += 1;
             let parsed = parse(&buf[..built.len]).expect("parses");

@@ -632,11 +632,12 @@ impl Core {
                     // Payload straight into the datagram's body, so the
                     // coded bytes are copied once out of the encoder and
                     // never again.
-                    let built = match packetizer.next_into(
-                        (ext_seq >> 16) as u16,
-                        last_unit,
-                        &mut tail[..budget],
-                    ) {
+                    // The whole counter, one `>> 16` shorter than it used
+                    // to be: the packetizer splits it into the payload
+                    // header's high half itself (T-02's rider), the same
+                    // way the raw sender hands `ext_seq` straight over.
+                    let built = match packetizer.next_into(ext_seq, last_unit, &mut tail[..budget])
+                    {
                         Ok(Some(built)) => built,
                         Ok(None) => break,
                         Err(_) => {
