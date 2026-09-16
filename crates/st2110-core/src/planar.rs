@@ -25,12 +25,25 @@
 //! order. In **4:2:2** — what the pgroup converters below deal in — Y is
 //! full width, Cb and Cr are half width, and all three are full height
 //! (4:2:2 keeps every line). In **4:4:4** all three planes are full width
-//! as well; nothing here converts *to* it, because the only producer of a
-//! 4:4:4 frame is a GPU compositor that writes its planes directly
-//! (MV-02), and this module's job for that producer is only to say how big
-//! the planes are. Each plane has its own stride in *bytes*, because that
-//! is what the codec ABI's `strides[]` carries and what a platform surface
+//! as well. Each plane has its own stride in *bytes*, because that is what
+//! the codec ABI's `strides[]` carries and what a platform surface
 //! reports.
+//!
+//! # The two conversions, and which brief needs which
+//!
+//! **Packed ↔ planar 4:2:2** ([`unpack_to_planar`], [`pack_from_planar`])
+//! is ruling 8's: pgroups never cross the codec boundary, so the host
+//! converts. That is C-05's pair.
+//!
+//! **Chroma 4:2:2 ↔ 4:4:4** ([`up_chroma_422_to_444`],
+//! [`down_chroma_444_to_422`]) is MV-06's. No producer of a 4:4:4 frame
+//! needs the up direction — a GPU compositor writes its planes directly
+//! (MV-02) — but a composed 4:4:4 wall re-sent as ordinary ST 2110-20
+//! needs the down direction, and a down-sample is only meaningful beside
+//! the up-sample it inverts. ST 2110-20's 4:2:2 is left-sited, so the
+//! inverse is exactly "take the even columns back" (C-01, ADR 0026
+//! decision 4), and `down(up(x)) == x` is proved here by enumeration
+//! rather than asserted.
 //!
 //! # Full-range 16 bits, and why the shift is not a scale
 //!
@@ -396,6 +409,121 @@ pub fn pack_from_planar(
     Ok(())
 }
 
+/// Up-convert one 4:2:2 chroma plane to 4:4:4 **by replication**: both
+/// pixels of a pixel group take the group's own sample.
+///
+/// This is the engine's 4:2:2 → 4:4:4 everywhere — `convert.rs` does it
+/// for the display matrix, the window's unpack shader does it per pixel,
+/// and `compose_wall_ycbcr444_10.wgsl` does it when it writes the wall.
+/// Written here as well because MV-06 needs the conversion the *other*
+/// way and a down-sample is only meaningful beside the up-sample it
+/// inverts: [`down_chroma_444_to_422`] takes the even columns back, and
+/// `down(up(x)) == x` is the property C-01 measured at infinite PSNR and
+/// this module proves by enumeration.
+///
+/// Replication rather than interpolation is what makes that exact. An
+/// interpolating up-sample would also survive this particular round trip
+/// — the down-sample never reads the columns it invented — but it would
+/// put a different picture on the wall than the window shows, and the
+/// two must agree.
+///
+/// `width` and `height` are the **luma** raster: the source row is
+/// `width / 2` samples and the destination row is `width`. Padding beyond
+/// each row is left exactly as it was found, which is what
+/// [`unpack_to_planar`] does with a padded surface stride and for the same
+/// reason — a converter that wrote into another allocation's padding is a
+/// bug that only shows on the machine whose strides are padded.
+pub fn up_chroma_422_to_444(
+    src: &PlanarPlane<'_>,
+    dst: &mut PlanarPlaneMut<'_>,
+    width: u32,
+    height: u32,
+) -> Result<(), PlanarError> {
+    let (narrow, wide) = chroma_geometries(width, height)?;
+    check_plane(CHROMA_PLANE, src.data.len(), src.stride, &narrow)?;
+    check_plane(CHROMA_PLANE, dst.data.len(), dst.stride, &wide)?;
+
+    let out_samples = width as usize;
+    for row in 0..height as usize {
+        let from = &src.data[row * src.stride..];
+        let to = &mut dst.data[row * dst.stride..];
+        for x in 0..out_samples {
+            let at = (x / 2) * PLANAR_BYTES_PER_SAMPLE;
+            let put = x * PLANAR_BYTES_PER_SAMPLE;
+            to[put..put + PLANAR_BYTES_PER_SAMPLE]
+                .copy_from_slice(&from[at..at + PLANAR_BYTES_PER_SAMPLE]);
+        }
+    }
+    Ok(())
+}
+
+/// Down-convert one 4:4:4 chroma plane to 4:2:2 by keeping the **left-sited
+/// even columns** and dropping the odd ones.
+///
+/// ST 2110-20's 4:2:2 is left-sited — chroma sample *n* sits on luma
+/// 2*n* — so the even column *is* the pixel group's chroma, and this is
+/// the exact inverse of [`up_chroma_422_to_444`]. C-01 measured the round
+/// trip at infinite PSNR with the codec switched off and made it ADR
+/// 0026 decision 4; MV-06 is the caller that needs the inverse direction,
+/// because the multiviewer composes a 4:4:4 wall and ST 2110-20 carries
+/// 4:2:2.
+///
+/// # What it costs, said plainly
+///
+/// **Nothing, for a wall composed from 4:2:2 sources at 1:1** — the odd
+/// columns are copies of the even ones and dropping a copy loses nothing.
+/// That is the case the multiviewer's own test asserts sample for sample.
+///
+/// **Half the horizontal chroma resolution, wherever the 4:4:4 plane
+/// really held it**: a tile scaled into a smaller cell is resampled, so
+/// neighbouring columns differ and the odd ones are gone for good. That is
+/// the down-sample's floor, it is a property of the wire format rather
+/// than of this code, and it is the honest price of a 2110-20 re-send of
+/// a composed wall. Luma is untouched at any scale, which is why the
+/// acceptance asserts luma exactly and chroma against this floor.
+pub fn down_chroma_444_to_422(
+    src: &PlanarPlane<'_>,
+    dst: &mut PlanarPlaneMut<'_>,
+    width: u32,
+    height: u32,
+) -> Result<(), PlanarError> {
+    let (narrow, wide) = chroma_geometries(width, height)?;
+    check_plane(CHROMA_PLANE, src.data.len(), src.stride, &wide)?;
+    check_plane(CHROMA_PLANE, dst.data.len(), dst.stride, &narrow)?;
+
+    let out_samples = (width / 2) as usize;
+    for row in 0..height as usize {
+        let from = &src.data[row * src.stride..];
+        let to = &mut dst.data[row * dst.stride..];
+        for x in 0..out_samples {
+            let at = x * 2 * PLANAR_BYTES_PER_SAMPLE;
+            let put = x * PLANAR_BYTES_PER_SAMPLE;
+            to[put..put + PLANAR_BYTES_PER_SAMPLE]
+                .copy_from_slice(&from[at..at + PLANAR_BYTES_PER_SAMPLE]);
+        }
+    }
+    Ok(())
+}
+
+/// Cb and Cr are plane 1 in [`PLANE_NAMES`]; the two converters above deal
+/// in one plane at a time and say which by name in an error.
+const CHROMA_PLANE: usize = 1;
+
+/// The two geometries a chroma conversion sits between, validated once.
+///
+/// Both are built from the same luma raster, so a caller cannot ask for a
+/// half-width plane of one height and a full-width plane of another — the
+/// disagreement [`PlanarGeometry`] exists to make impossible.
+fn chroma_geometries(
+    width: u32,
+    height: u32,
+) -> Result<(PlanarGeometry, PlanarGeometry), PlanarError> {
+    Ok((
+        PlanarGeometry::new(width, height, PlanarChroma::Yuv422)?,
+        PlanarGeometry::new(width, height, PlanarChroma::Yuv444)?,
+    ))
+}
+
 #[inline]
 fn read_sample(row: &[u8], offset: usize) -> u16 {
     u16::from_ne_bytes([row[offset], row[offset + 1]])
@@ -481,6 +609,243 @@ mod tests {
                 .expect("a row packs");
         }
         out
+    }
+
+    /// One chroma plane, owned, at a stride the caller chooses — so a
+    /// padded surface's stride can be exercised as easily as a tight one.
+    struct ChromaPlane {
+        data: Vec<u8>,
+        stride: usize,
+    }
+
+    impl ChromaPlane {
+        /// `samples` per row, `rows` rows, with `pad` extra bytes on the
+        /// end of every row.
+        fn new(samples: usize, rows: usize, pad: usize) -> Self {
+            let stride = samples * PLANAR_BYTES_PER_SAMPLE + pad;
+            Self {
+                data: vec![0u8; stride * rows],
+                stride,
+            }
+        }
+
+        fn write(&mut self, row: usize, x: usize, sample: u16) {
+            let at = row * self.stride + x * PLANAR_BYTES_PER_SAMPLE;
+            self.data[at..at + PLANAR_BYTES_PER_SAMPLE].copy_from_slice(&sample.to_ne_bytes());
+        }
+
+        fn read(&self, row: usize, x: usize) -> u16 {
+            let at = row * self.stride + x * PLANAR_BYTES_PER_SAMPLE;
+            u16::from_ne_bytes([self.data[at], self.data[at + 1]])
+        }
+
+        fn as_ref(&self) -> PlanarPlane<'_> {
+            PlanarPlane {
+                data: &self.data,
+                stride: self.stride,
+            }
+        }
+
+        fn as_mut(&mut self) -> PlanarPlaneMut<'_> {
+            PlanarPlaneMut {
+                data: &mut self.data,
+                stride: self.stride,
+            }
+        }
+    }
+
+    /// The property MV-06's re-send rests on, enumerated rather than
+    /// sampled: **`down(up(x)) == x` for every one of the 1024 codes.**
+    ///
+    /// C-01 measured this as infinite PSNR with the codec switched off and
+    /// ADR 0026 decision 4 made it a rule; a wall composed 4:4:4 and
+    /// re-sent as ST 2110-20 4:2:2 is the caller whose correctness is that
+    /// rule being true. Every code appears at both an even and an odd
+    /// destination column, because the whole question is which one the
+    /// down-sample takes back.
+    #[test]
+    fn the_chroma_round_trip_is_exact_for_every_code() {
+        // 2048 samples per row, so all 1024 codes sit at even columns and
+        // all 1024 at odd ones after the up-sample.
+        const WIDTH: u32 = 2048;
+        const HEIGHT: u32 = 2;
+
+        let mut narrow = ChromaPlane::new((WIDTH / 2) as usize, HEIGHT as usize, 0);
+        for row in 0..HEIGHT as usize {
+            for x in 0..(WIDTH / 2) as usize {
+                // Full-range samples, which is what crosses this boundary
+                // — the codes are what they decode to.
+                narrow.write(row, x, code_to_sample((x % 1024) as u16));
+            }
+        }
+
+        let mut wide = ChromaPlane::new(WIDTH as usize, HEIGHT as usize, 0);
+        up_chroma_422_to_444(&narrow.as_ref(), &mut wide.as_mut(), WIDTH, HEIGHT)
+            .expect("the up-sample takes a valid geometry");
+
+        // Replication, said at the samples: both pixels of a group carry
+        // the group's own chroma. This is also what the compose shader
+        // does, and the two must agree or the wall and the window differ.
+        for row in 0..HEIGHT as usize {
+            for x in 0..WIDTH as usize {
+                assert_eq!(
+                    wide.read(row, x),
+                    narrow.read(row, x / 2),
+                    "up-sampled ({row}, {x}) is not its group's chroma"
+                );
+            }
+        }
+
+        let mut back = ChromaPlane::new((WIDTH / 2) as usize, HEIGHT as usize, 0);
+        down_chroma_444_to_422(&wide.as_ref(), &mut back.as_mut(), WIDTH, HEIGHT)
+            .expect("the down-sample takes a valid geometry");
+        assert_eq!(
+            back.data, narrow.data,
+            "down(up(x)) lost something, and this conversion is supposed to be exactly invertible"
+        );
+
+        // And every code survived, named individually rather than trusted
+        // to the byte comparison above.
+        for code in 0..=MAX_COMPONENT {
+            let x = code as usize;
+            assert_eq!(
+                sample_to_code(back.read(0, x)),
+                code,
+                "code {code} did not survive the round trip"
+            );
+        }
+    }
+
+    /// The down-sample's golden vector: it keeps the **left-sited even
+    /// column** and drops the odd one, which is what makes it C-01's
+    /// inverse rather than an average.
+    ///
+    /// Also the place the conversion's floor is written down: a 4:4:4
+    /// plane whose neighbouring columns differ — a resampled tile, not a
+    /// replicated one — loses the odd column for good. Asserted rather
+    /// than described, so nobody later "improves" this into an averaging
+    /// filter and quietly breaks the exactness MV-06's acceptance rests
+    /// on.
+    #[test]
+    fn the_down_sample_takes_the_even_column_and_the_odd_one_is_the_floor() {
+        const WIDTH: u32 = 8;
+        const HEIGHT: u32 = 2;
+
+        let mut wide = ChromaPlane::new(WIDTH as usize, HEIGHT as usize, 0);
+        for row in 0..HEIGHT as usize {
+            for x in 0..WIDTH as usize {
+                // Awkward on purpose: alternating bit patterns and the
+                // ends of the range, so a shift or a byte swap is wild
+                // rather than a near miss.
+                let sample = match (x % 2, x) {
+                    (0, 0) => 0,
+                    (0, 2) => code_to_sample(MAX_COMPONENT),
+                    (0, _) => code_to_sample(0x2AA),
+                    (_, _) => code_to_sample(0x155),
+                };
+                wide.write(row, x, sample.wrapping_add(row as u16));
+            }
+        }
+
+        let mut narrow = ChromaPlane::new((WIDTH / 2) as usize, HEIGHT as usize, 0);
+        down_chroma_444_to_422(&wide.as_ref(), &mut narrow.as_mut(), WIDTH, HEIGHT)
+            .expect("the down-sample takes a valid geometry");
+
+        for row in 0..HEIGHT as usize {
+            for x in 0..(WIDTH / 2) as usize {
+                assert_eq!(
+                    narrow.read(row, x),
+                    wide.read(row, x * 2),
+                    "({row}, {x}) is not the even column it was supposed to take"
+                );
+                assert_ne!(
+                    narrow.read(row, x),
+                    wide.read(row, x * 2 + 1),
+                    "({row}, {x}) took the odd column, or averaged the pair — either way this is \
+                     no longer the exact inverse of the up-sample"
+                );
+            }
+        }
+    }
+
+    /// Padded strides are honoured and padding is left alone — the bug
+    /// that only appears on a machine whose surfaces are padded, which is
+    /// exactly where this converter runs (MV-06 reads an `IOSurface`).
+    #[test]
+    fn a_padded_stride_converts_rows_without_touching_the_padding() {
+        const WIDTH: u32 = 6;
+        const HEIGHT: u32 = 3;
+        const PAD: usize = 8;
+
+        let mut narrow = ChromaPlane::new((WIDTH / 2) as usize, HEIGHT as usize, PAD);
+        for row in 0..HEIGHT as usize {
+            for x in 0..(WIDTH / 2) as usize {
+                narrow.write(row, x, code_to_sample((100 + row * 10 + x) as u16));
+            }
+        }
+
+        let mut wide = ChromaPlane::new(WIDTH as usize, HEIGHT as usize, PAD);
+        // A marker in every byte of the destination, so anything the
+        // converter does not write can be seen to be untouched.
+        wide.data.fill(0xA5);
+        up_chroma_422_to_444(&narrow.as_ref(), &mut wide.as_mut(), WIDTH, HEIGHT)
+            .expect("a padded plane is a legal plane");
+
+        for row in 0..HEIGHT as usize {
+            for x in 0..WIDTH as usize {
+                assert_eq!(wide.read(row, x), narrow.read(row, x / 2), "({row}, {x})");
+            }
+            let padding = row * wide.stride + WIDTH as usize * PLANAR_BYTES_PER_SAMPLE;
+            assert!(
+                wide.data[padding..padding + PAD].iter().all(|&b| b == 0xA5),
+                "row {row}'s padding was written into"
+            );
+        }
+
+        let mut back = ChromaPlane::new((WIDTH / 2) as usize, HEIGHT as usize, PAD);
+        back.data.fill(0xA5);
+        down_chroma_444_to_422(&wide.as_ref(), &mut back.as_mut(), WIDTH, HEIGHT)
+            .expect("a padded plane is a legal plane");
+        for row in 0..HEIGHT as usize {
+            for x in 0..(WIDTH / 2) as usize {
+                assert_eq!(back.read(row, x), narrow.read(row, x), "({row}, {x})");
+            }
+            let padding = row * back.stride + (WIDTH / 2) as usize * PLANAR_BYTES_PER_SAMPLE;
+            assert!(
+                back.data[padding..padding + PAD].iter().all(|&b| b == 0xA5),
+                "row {row}'s padding was written into"
+            );
+        }
+    }
+
+    /// A plane too small for the raster it claims is refused by name,
+    /// rather than read or written past — the failure that would otherwise
+    /// be a torn wall or a crash on the machine with the odd geometry.
+    #[test]
+    fn a_chroma_plane_of_the_wrong_size_is_refused_by_name() {
+        const WIDTH: u32 = 64;
+        const HEIGHT: u32 = 4;
+
+        let narrow = ChromaPlane::new((WIDTH / 2) as usize, HEIGHT as usize, 0);
+        // A destination sized for 4:2:2 when 4:4:4 was asked for: the
+        // mistake that would write half a plane past its end.
+        let mut too_small = ChromaPlane::new((WIDTH / 2) as usize, HEIGHT as usize, 0);
+        let err = up_chroma_422_to_444(&narrow.as_ref(), &mut too_small.as_mut(), WIDTH, HEIGHT)
+            .expect_err("a half-width destination cannot hold 4:4:4");
+        assert!(
+            matches!(err, PlanarError::PlaneStride { plane: "Cb", .. }),
+            "the error should name the plane and its stride: {err}"
+        );
+
+        // And the raster itself is still checked: an odd width has no
+        // 4:2:2 form at all.
+        let mut wide = ChromaPlane::new(65, 1, 0);
+        let err = down_chroma_444_to_422(&narrow.as_ref(), &mut wide.as_mut(), 65, 1)
+            .expect_err("an odd width is not a 4:2:2 raster");
+        assert!(
+            matches!(err, PlanarError::InvalidWidth { width: 65 }),
+            "{err}"
+        );
     }
 
     #[test]
