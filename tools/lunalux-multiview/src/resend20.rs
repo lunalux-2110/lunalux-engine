@@ -23,10 +23,13 @@
 //! different bill, which is why it is **off by default** and why the panel
 //! reports the bill in its three parts.
 //!
-//! Measured at 1080p on prawnstar, release (see this brief's
-//! SESSION-NOTES for the run): readback ~1.3 ms, down-sample ~0.5 ms, pack
-//! ~2.8 ms — around 4.5 ms of CPU per frame, against a 16.67 ms frame
-//! period at 60 Hz.
+//! The chroma planes are never read back whole: the down-sample takes the
+//! even columns straight out of the mapped surface, because copying 8.3 MB
+//! so that half can be dropped a moment later is bandwidth spent on
+//! samples ST 2110-20 cannot carry. What is measured at 1080p60 on
+//! prawnstar, release, while the same process receives and composes three
+//! streams, is in this brief's SESSION-NOTES — and the three passes are
+//! reported apart, because they are different work with different fixes.
 //!
 //! # Off the render thread, always
 //!
@@ -302,8 +305,8 @@ impl Drop for ReSend20 {
 /// Reported apart rather than as one number for the reason C-05 reported
 /// unpack apart from encode: they are different work with different fixes.
 /// Readback is memory bandwidth and the price of ST 2110-20 being a packed
-/// format; the down-sample and the pack are per-sample CPU loops that
-/// nothing here has optimised.
+/// format; the down-sample and the pack are per-sample CPU loops over
+/// whole planes.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct FrameBudget {
     /// Frames converted and handed to the sender.
@@ -329,7 +332,8 @@ impl FrameBudget {
         }
     }
 
-    /// GPU → host, per frame.
+    /// GPU → host, per frame — the **luma** plane, which is the whole of
+    /// what is copied: chroma is read as it is down-sampled.
     pub fn readback_mean_ms(&self) -> f64 {
         self.mean_ms(self.readback)
     }
@@ -340,7 +344,8 @@ impl FrameBudget {
         self.readback_worst.as_secs_f64() * 1000.0
     }
 
-    /// 4:4:4 → 4:2:2, per frame.
+    /// 4:4:4 → 4:2:2, per frame, reading the chroma planes out of the
+    /// mapped surfaces as it goes.
     pub fn down_mean_ms(&self) -> f64 {
         self.mean_ms(self.down)
     }
@@ -442,15 +447,15 @@ impl WallSink for Sink20 {
 
 /// Host room for one wall's planes, allocated once.
 ///
-/// Three 4:4:4 planes read back from the surfaces, and two 4:2:2 chroma
-/// planes to down-sample into. The luma plane is not down-sampled — 4:2:2
-/// keeps every luma sample — so it is read back once and packed straight
-/// from, which is also why there is no `y422` here to be tempted to copy
-/// it into.
+/// Three planes, not five, and the missing two are the point: **the
+/// chroma planes are never read back at 4:4:4.** Copying 8.3 MB out of
+/// the surfaces so that half of it can be dropped a moment later is 8.3 MB
+/// of memory bandwidth spent on samples the wire cannot carry, so the
+/// down-sample reads the mapped surface directly and writes the 4:2:2
+/// plane the packer wants. Luma has no such choice — 4:2:2 keeps every
+/// luma sample — so it is copied once and packed straight from.
 struct Scratch {
     y: Vec<u8>,
-    cb444: Vec<u8>,
-    cr444: Vec<u8>,
     cb422: Vec<u8>,
     cr422: Vec<u8>,
     wide: PlanarGeometry,
@@ -463,12 +468,9 @@ impl Scratch {
             .map_err(|e| format!("the wall's 4:2:2 geometry: {e}"))?;
         let wide = PlanarGeometry::new(geometry.width, geometry.height, PlanarChroma::Yuv444)
             .map_err(|e| format!("the wall's 4:4:4 geometry: {e}"))?;
-        let big = wide.plane_bytes();
         let small = narrow.plane_bytes();
         Ok(Self {
-            y: vec![0u8; big[0]],
-            cb444: vec![0u8; big[1]],
-            cr444: vec![0u8; big[2]],
+            y: vec![0u8; wide.plane_bytes()[0]],
             cb422: vec![0u8; small[1]],
             cr422: vec![0u8; small[2]],
             wide,
@@ -499,6 +501,7 @@ fn convert_frames(
         }
     };
     let mut said_unreadable = false;
+    let (width, height) = (geometry.width, geometry.height);
 
     // The counters are locked only to record, never while a pass runs: the
     // panel reads them from the window thread, and a lock held across 4 ms
@@ -510,17 +513,52 @@ fn convert_frames(
 
     while let Ok(frame) = frames.recv() {
         let began = Instant::now();
+        let (mut readback, mut down) = (Duration::ZERO, Duration::ZERO);
 
-        // --- readback: GPU → host, the copy this path is allowed to make.
+        // --- readback and down-sample, both inside the one mapping.
+        //
+        // Luma is copied (4:2:2 keeps every luma sample), and chroma is
+        // **down-sampled straight out of the surface**: taking the
+        // left-sited even columns as they are read is one pass over 8.3 MB
+        // instead of copying all of it to host memory and then dropping
+        // half. The two are timed apart anyway, because "what does the
+        // readback cost" is the question the brief asks and the answer
+        // should not hide inside a conversion.
+        let mut converted = true;
         let read = frame.read_planes(|planes, strides| {
+            let luma = Instant::now();
             copy_plane(planes[0], strides[0], &mut scratch.y, scratch.wide, 0);
-            copy_plane(planes[1], strides[1], &mut scratch.cb444, scratch.wide, 1);
-            copy_plane(planes[2], strides[2], &mut scratch.cr444, scratch.wide, 2);
+            readback = luma.elapsed();
+
+            let chroma = Instant::now();
+            let narrow_stride = scratch.narrow.plane_strides()[1];
+            converted = [
+                (planes[1], strides[1], &mut scratch.cb422),
+                (planes[2], strides[2], &mut scratch.cr422),
+            ]
+            .into_iter()
+            .all(|(from, from_stride, to)| {
+                planar::down_chroma_444_to_422(
+                    &PlanarPlane {
+                        data: from,
+                        stride: from_stride,
+                    },
+                    &mut PlanarPlaneMut {
+                        data: to,
+                        stride: narrow_stride,
+                    },
+                    width,
+                    height,
+                )
+                .is_ok()
+            });
+            down = chroma.elapsed();
         });
         // Back to the pool here rather than at the end of the loop: the
         // compositor can be filling the next wall while this one is packed,
         // which is the whole reason this work is off the render thread.
         drop(frame);
+
         if !read {
             note(&|budget| budget.dropped_unreadable += 1);
             if !said_unreadable {
@@ -532,43 +570,14 @@ fn convert_frames(
             }
             continue;
         }
-        let readback = began.elapsed();
-
-        // --- 4:4:4 → 4:2:2: take the left-sited even chroma columns back
-        //     (C-01, ADR 0026 decision 4). Luma is untouched, because
-        //     4:2:2 subsamples chroma and nothing else.
-        let down_began = Instant::now();
-        let (width, height) = (scratch.wide.width, scratch.wide.height);
-        let wide_stride = scratch.wide.plane_strides()[1];
-        let narrow_stride = scratch.narrow.plane_strides()[1];
-        let converted = [
-            (&scratch.cb444, &mut scratch.cb422),
-            (&scratch.cr444, &mut scratch.cr422),
-        ]
-        .into_iter()
-        .all(|(from, to)| {
-            planar::down_chroma_444_to_422(
-                &PlanarPlane {
-                    data: from,
-                    stride: wide_stride,
-                },
-                &mut PlanarPlaneMut {
-                    data: to,
-                    stride: narrow_stride,
-                },
-                width,
-                height,
-            )
-            .is_ok()
-        });
         if !converted {
-            // Unreachable: both geometries were built from one raster in
-            // `Scratch::new`. Counted rather than panicked, because a live
-            // wall is not the place to discover a geometry disagreement.
+            // Unreachable: every geometry here came from the one raster
+            // `Scratch::new` was built with. Counted rather than panicked,
+            // because a live wall is not the place to discover a geometry
+            // disagreement.
             note(&|budget| budget.dropped_unreadable += 1);
             continue;
         }
-        let down = down_began.elapsed();
 
         // --- pack: three planes into RFC 4175 pixel groups, straight into
         //     the sender's own frame buffer.
@@ -591,11 +600,11 @@ fn convert_frames(
                 },
                 PlanarPlane {
                     data: &scratch.cb422,
-                    stride: narrow_stride,
+                    stride: scratch.narrow.plane_strides()[1],
                 },
                 PlanarPlane {
                     data: &scratch.cr422,
-                    stride: narrow_stride,
+                    stride: scratch.narrow.plane_strides()[2],
                 },
             ],
             width,

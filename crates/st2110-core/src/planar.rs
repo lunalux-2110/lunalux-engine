@@ -443,15 +443,23 @@ pub fn up_chroma_422_to_444(
     check_plane(CHROMA_PLANE, src.data.len(), src.stride, &narrow)?;
     check_plane(CHROMA_PLANE, dst.data.len(), dst.stride, &wide)?;
 
-    let out_samples = width as usize;
+    let pairs = (width / 2) as usize;
     for row in 0..height as usize {
         let from = &src.data[row * src.stride..];
         let to = &mut dst.data[row * dst.stride..];
-        for x in 0..out_samples {
-            let at = (x / 2) * PLANAR_BYTES_PER_SAMPLE;
-            let put = x * PLANAR_BYTES_PER_SAMPLE;
-            to[put..put + PLANAR_BYTES_PER_SAMPLE]
-                .copy_from_slice(&from[at..at + PLANAR_BYTES_PER_SAMPLE]);
+        // One chroma sample in, the same sample out twice. Written over
+        // `chunks_exact` rather than over indices because the iterator
+        // carries its own bound and the bounds checks go with it — the
+        // difference C-05 measured as this converter's whole cost.
+        for (group, out) in from[..pairs * PLANAR_BYTES_PER_SAMPLE]
+            .chunks_exact(PLANAR_BYTES_PER_SAMPLE)
+            .zip(
+                to[..pairs * PGROUP_PIXELS * PLANAR_BYTES_PER_SAMPLE]
+                    .chunks_exact_mut(PGROUP_PIXELS * PLANAR_BYTES_PER_SAMPLE),
+            )
+        {
+            out[..PLANAR_BYTES_PER_SAMPLE].copy_from_slice(group);
+            out[PLANAR_BYTES_PER_SAMPLE..].copy_from_slice(group);
         }
     }
     Ok(())
@@ -491,15 +499,19 @@ pub fn down_chroma_444_to_422(
     check_plane(CHROMA_PLANE, src.data.len(), src.stride, &wide)?;
     check_plane(CHROMA_PLANE, dst.data.len(), dst.stride, &narrow)?;
 
-    let out_samples = (width / 2) as usize;
+    let pairs = (width / 2) as usize;
     for row in 0..height as usize {
         let from = &src.data[row * src.stride..];
         let to = &mut dst.data[row * dst.stride..];
-        for x in 0..out_samples {
-            let at = x * 2 * PLANAR_BYTES_PER_SAMPLE;
-            let put = x * PLANAR_BYTES_PER_SAMPLE;
-            to[put..put + PLANAR_BYTES_PER_SAMPLE]
-                .copy_from_slice(&from[at..at + PLANAR_BYTES_PER_SAMPLE]);
+        // Two samples in, the left one out. Over `chunks_exact` for the
+        // reason the up-sample is: the iterator's bound is checked once a
+        // row rather than twice a sample, and at 1080p this loop runs two
+        // million times a frame.
+        for (pair, out) in from[..pairs * PGROUP_PIXELS * PLANAR_BYTES_PER_SAMPLE]
+            .chunks_exact(PGROUP_PIXELS * PLANAR_BYTES_PER_SAMPLE)
+            .zip(to[..pairs * PLANAR_BYTES_PER_SAMPLE].chunks_exact_mut(PLANAR_BYTES_PER_SAMPLE))
+        {
+            out.copy_from_slice(&pair[..PLANAR_BYTES_PER_SAMPLE]);
         }
     }
     Ok(())
