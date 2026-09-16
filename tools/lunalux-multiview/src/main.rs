@@ -388,7 +388,11 @@ fn run(cli: Cli) -> Result<(), String> {
                     let _ = to_patch_thread.send(patcher);
                 }) as Box<dyn FnOnce(app::Patcher) + Send>
             }),
-            wall: resend.as_ref().map(resend::Resend::sink),
+            walls: resend
+                .as_ref()
+                .map(resend::Resend::sink)
+                .into_iter()
+                .collect(),
             ..Default::default()
         },
     )?;

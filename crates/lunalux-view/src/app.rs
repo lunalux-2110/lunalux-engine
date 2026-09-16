@@ -219,15 +219,23 @@ pub struct RunOptions {
     /// are different code paths, and V-02 was a hang in the second one
     /// that the first could never have shown.
     pub close_as_if_clicked: Option<Duration>,
-    /// MV-02: where the composed wall goes as its own ST 2110-22 stream.
+    /// Where the composed wall goes as a stream of its own — one entry per
+    /// re-send.
     ///
-    /// `None` for every window before this brief, and for
-    /// `lunalux-multiview` without `--resend`: a window that is not
-    /// re-sending composes nothing and allocates nothing for it. The sink
-    /// is the tool's, because the tool owns the codec, the destination and
-    /// the NMOS registration — this crate only fills the frames it hands
-    /// out (app-family invariant 2, with a window as the producer).
-    pub wall: Option<Box<dyn crate::resend::WallSink>>,
+    /// Empty for every window before MV-02, and for `lunalux-multiview`
+    /// with neither re-send asked for: a window that is not re-sending
+    /// composes nothing and allocates nothing for it. The sinks are the
+    /// tool's, because the tool owns the codec, the destination and the
+    /// NMOS registration — this crate only fills the frames they hand out
+    /// (app-family invariant 2, with a window as the producer).
+    ///
+    /// **A list rather than one, since MV-06**: the compressed 2110-22
+    /// re-send and the uncompressed 2110-20 one are two independent
+    /// senders that a controller routes independently, and either may run
+    /// alone. Each carries its own frames, so each gets its own compose
+    /// pass — the cost of the second is real, measured, and reported in
+    /// the tool's panel rather than hidden.
+    pub walls: Vec<Box<dyn crate::resend::WallSink>>,
 }
 
 /// A window that resizes itself, so that "resizing does not disturb the
@@ -360,7 +368,7 @@ pub fn run(sources: RunningSources, options: RunOptions) -> Result<RunReport, St
         title,
         on_start,
         close_as_if_clicked,
-        wall,
+        walls,
     } = options;
     // No streams is a legal window (MV-01's review): a multiviewer whose
     // tiles are all empty draws its layout's no-signal cards and waits to
@@ -500,7 +508,7 @@ pub fn run(sources: RunningSources, options: RunOptions) -> Result<RunReport, St
         close_at: close_as_if_clicked.map(|d| Instant::now() + d),
         stop_by: None,
         final_report: None,
-        wall,
+        walls,
     };
     if let Some(on_start) = on_start {
         on_start(Patcher {
@@ -621,11 +629,11 @@ struct Viewer {
     /// A pending `--snapshot` request, if one was asked for. Handed over
     /// with everything else the render thread needs.
     snapshot: Option<Snapshot>,
-    /// MV-02's re-send sink, held until there is a device to build a
-    /// compositor against and then handed to the render thread. Taken, so
-    /// a window reopened in one process cannot hand the same sender out
+    /// The re-send sinks, held until there is a device to build the
+    /// compositors against and then handed to the render thread. Taken, so
+    /// a window reopened in one process cannot hand the same senders out
     /// twice.
-    wall: Option<Box<dyn crate::resend::WallSink>>,
+    walls: Vec<Box<dyn crate::resend::WallSink>>,
     /// Whether the render thread has asked for an overlay since the last
     /// one was sent. Coalesced rather than acted on immediately: a thread
     /// that fell behind should catch up with one overlay, not with the
@@ -747,7 +755,7 @@ impl Viewer {
             deadline: self.deadline,
             display: Arc::clone(&self.display),
             notify: Box::new(move |event| proxy.send_event(UserEvent::Render(event)).is_ok()),
-            wall: self.wall.take(),
+            walls: std::mem::take(&mut self.walls),
         })?;
 
         self.resize_stress = self.resize_stress_period.map(|period| ResizeStress {

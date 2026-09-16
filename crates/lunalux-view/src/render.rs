@@ -190,12 +190,12 @@ pub struct RenderSetup {
     /// How to reach the window thread. Returns `false` once the event loop
     /// has gone away.
     pub notify: Box<dyn Fn(FromRender) -> bool + Send>,
-    /// MV-02: where the composed wall goes, if anywhere.
+    /// Where the composed wall goes, if anywhere — one entry per re-send.
     ///
-    /// `None` for every window before this brief. The sink is built by the
+    /// Empty for every window before MV-02. The sinks are built by the
     /// tool — it owns the codec, the SDP and the NMOS registration — and
-    /// this thread only composes into the frames it hands out.
-    pub wall: Option<Box<dyn crate::resend::WallSink>>,
+    /// this thread only composes into the frames they hand out.
+    pub walls: Vec<Box<dyn crate::resend::WallSink>>,
 }
 
 /// A running render thread, and the channels to and from it.
@@ -297,7 +297,7 @@ fn render_thread(
         deadline,
         display,
         notify,
-        wall,
+        walls,
     } = setup;
 
     let mut state = match WindowState::new(
@@ -307,7 +307,7 @@ fn render_thread(
         surface_config,
         composition,
         views.len(),
-        wall,
+        walls,
     ) {
         Ok(state) => state,
         Err(error) => {
@@ -497,15 +497,15 @@ struct WindowState {
     /// occluded by another, minimised, or the surface timed out. Cleared on
     /// the next successful acquire.
     no_drawable: bool,
-    /// MV-02: the wall on its way out as its own stream, when the tool
-    /// asked for one. `None` is every caller before this brief and
-    /// `lunalux-multiview` without `--resend`, and costs nothing.
+    /// The walls on their way out as streams of their own, one per
+    /// re-send the tool asked for. Empty is every caller before MV-02 and
+    /// `lunalux-multiview` with neither re-send, and costs nothing.
     ///
     /// Darwin-only, like `compose_wall` below and for the same reason: off
-    /// Darwin there is no re-send to hold, and `new` refuses the sink
-    /// rather than storing one nothing will ever read.
+    /// Darwin there is no re-send to hold, and `new` refuses the sinks
+    /// rather than storing ones nothing will ever read.
     #[cfg(target_os = "macos")]
-    resend: Option<Resend>,
+    resends: Vec<Resend>,
 }
 
 impl WindowState {
@@ -516,7 +516,7 @@ impl WindowState {
         surface_config: wgpu::SurfaceConfiguration,
         composition: Arc<Composition>,
         streams: usize,
-        wall: Option<Box<dyn crate::resend::WallSink>>,
+        walls: Vec<Box<dyn crate::resend::WallSink>>,
     ) -> Result<Self, String> {
         let format = surface_config.format;
         // Built here rather than on the window thread because it wants the
@@ -524,20 +524,22 @@ impl WindowState {
         // asked for a re-send and got a window with no re-send in it would
         // look like it was working.
         #[cfg(target_os = "macos")]
-        let resend = match wall {
-            Some(sink) => match Resend::new(&gpu.device, sink, streams, composition.layout().len())
-            {
-                Ok(resend) => {
-                    let (width, height) = resend.raster();
-                    lunalux_log::say!(
-                        "lunalux-multiview: composing the wall at {width}x{height}, 4:4:4 10-bit \
-                         planar, straight into the codec's surfaces"
-                    );
-                    Some(resend)
+        let resends = {
+            let mut built = Vec::with_capacity(walls.len());
+            for sink in walls {
+                match Resend::new(&gpu.device, sink, streams, composition.layout().len()) {
+                    Ok(resend) => {
+                        let (width, height) = resend.raster();
+                        lunalux_log::say!(
+                            "lunalux-multiview: composing the wall at {width}x{height}, 4:4:4 \
+                             10-bit planar, straight into the sender's surfaces"
+                        );
+                        built.push(resend);
+                    }
+                    Err(e) => return Err(format!("the wall cannot be composed: {e}")),
                 }
-                Err(e) => return Err(format!("the wall cannot be composed: {e}")),
-            },
-            None => None,
+            }
+            built
         };
         // The same refusal, for the platform that has no compositor at all
         // (ADR 0025). A caller that asked for a re-send and got a window
@@ -545,7 +547,7 @@ impl WindowState {
         // the Darwin branch above is careful not to do, and it would be a
         // strange kind of portability to be honest on one leg only.
         #[cfg(not(target_os = "macos"))]
-        if wall.is_some() {
+        if !walls.is_empty() {
             return Err(
                 "the wall cannot be composed: re-send needs the IOSurface compositor, which is \
                  built on macOS only (ADR 0025)"
@@ -569,7 +571,7 @@ impl WindowState {
             freed: Vec::new(),
             no_drawable: false,
             #[cfg(target_os = "macos")]
-            resend,
+            resends,
         })
     }
 
@@ -622,7 +624,7 @@ impl WindowState {
                     // network while it happens — and simply composes the
                     // new tiles once they have pictures.
                     #[cfg(target_os = "macos")]
-                    if let Some(resend) = self.resend.as_mut() {
+                    for resend in self.resends.iter_mut() {
                         resend.rebind(
                             &self.gpu.device,
                             fresh_views.len().max(1),
@@ -800,75 +802,92 @@ impl WindowState {
         }
     }
 
-    /// Compose the wall into the re-send's next frame, if there is one.
+    /// Compose each wall into its re-send's next frame, if there is one.
     ///
     /// The tiles handed over are the ones with a picture, placed by the
     /// **wall's** raster rather than the window's — see `compose`'s module
     /// docs for why those are different — and letterboxed by the same
     /// function `draw_scene` uses, so what leaves the machine is framed
     /// exactly like what is on screen.
+    ///
+    /// **Once per re-send** (MV-06): each sender owns the frames it is
+    /// composed into — the compressed one's are the codec's surfaces, the
+    /// uncompressed one's are the readback's — so a wall cannot be handed
+    /// to both. The placement work is redone per wall as well, because the
+    /// two rasters are independently configured; it is a few dozen
+    /// rectangles and the pass itself is the cost that matters.
     #[cfg(target_os = "macos")]
     fn compose_wall(&mut self) {
-        let Some(resend) = self.resend.as_mut() else {
+        if self.resends.is_empty() {
             return;
-        };
-        let (width, height) = resend.raster();
-        let tiles: Vec<TileSource<'_>> = self
-            .tiles
-            .iter()
-            .enumerate()
-            .filter_map(|(index, tile)| {
-                let unpacker = tile.unpacker.as_ref()?;
-                if !tile.has_picture {
-                    return None;
-                }
-                // A stream the composition has no tile for is not on the
-                // wall either — the same legitimate state `draw_scene`
-                // allows, and for the same reason.
-                let cell = self.composition.cell(index, width, height)?;
-                let (x, y, w, h) = letterbox(unpacker.width(), unpacker.height(), cell);
-                // A cell rounded down to nothing contributes nothing; a
-                // zero-extent dispatch is a validation error.
-                if w < 1.0 || h < 1.0 {
-                    return None;
-                }
-                Some(TileSource {
-                    stream: index,
-                    source: unpacker.source_buffer(),
-                    src_width: unpacker.width(),
-                    src_height: unpacker.height(),
-                    dst: (x as u32, y as u32, w as u32, h as u32),
-                })
-            })
-            .collect();
-
-        // The words, placed by *tile* rather than by stream: a tile with
-        // nothing routed to it has no stream and still has a name to say
-        // and a no-signal line to show.
-        let mut labels = Vec::new();
-        if resend.labels() {
-            let layout = self.composition.layout();
-            for (tile, placed) in layout.tiles().iter().enumerate() {
-                let (x, y, w, h) = layout.cell(tile, width, height);
-                if w < 1.0 || h < 1.0 {
-                    continue;
-                }
-                let fed = self
-                    .composition
-                    .stream_in_tile(tile)
-                    .and_then(|stream| self.tiles.get(stream))
-                    .is_some_and(|tile| tile.has_picture);
-                crate::labels::runs_for_tile(
-                    tile,
-                    placed.label(),
-                    fed,
-                    (x as u32, y as u32, w as u32, h as u32),
-                    (width, height),
-                    &mut labels,
-                );
-            }
         }
-        resend.pass(&self.gpu.device, &self.gpu.queue, &tiles, &labels);
+        // Split borrows: the re-sends are composed into while the tiles and
+        // the composition they are composed *from* are read.
+        let Self {
+            gpu,
+            tiles: window_tiles,
+            composition,
+            resends,
+            ..
+        } = self;
+
+        for resend in resends.iter_mut() {
+            let (width, height) = resend.raster();
+            let tiles: Vec<TileSource<'_>> = window_tiles
+                .iter()
+                .enumerate()
+                .filter_map(|(index, tile)| {
+                    let unpacker = tile.unpacker.as_ref()?;
+                    if !tile.has_picture {
+                        return None;
+                    }
+                    // A stream the composition has no tile for is not on
+                    // the wall either — the same legitimate state
+                    // `draw_scene` allows, and for the same reason.
+                    let cell = composition.cell(index, width, height)?;
+                    let (x, y, w, h) = letterbox(unpacker.width(), unpacker.height(), cell);
+                    // A cell rounded down to nothing contributes nothing; a
+                    // zero-extent dispatch is a validation error.
+                    if w < 1.0 || h < 1.0 {
+                        return None;
+                    }
+                    Some(TileSource {
+                        stream: index,
+                        source: unpacker.source_buffer(),
+                        src_width: unpacker.width(),
+                        src_height: unpacker.height(),
+                        dst: (x as u32, y as u32, w as u32, h as u32),
+                    })
+                })
+                .collect();
+
+            // The words, placed by *tile* rather than by stream: a tile
+            // with nothing routed to it has no stream and still has a name
+            // to say and a no-signal line to show.
+            let mut labels = Vec::new();
+            if resend.labels() {
+                let layout = composition.layout();
+                for (tile, placed) in layout.tiles().iter().enumerate() {
+                    let (x, y, w, h) = layout.cell(tile, width, height);
+                    if w < 1.0 || h < 1.0 {
+                        continue;
+                    }
+                    let fed = composition
+                        .stream_in_tile(tile)
+                        .and_then(|stream| window_tiles.get(stream))
+                        .is_some_and(|tile| tile.has_picture);
+                    crate::labels::runs_for_tile(
+                        tile,
+                        placed.label(),
+                        fed,
+                        (x as u32, y as u32, w as u32, h as u32),
+                        (width, height),
+                        &mut labels,
+                    );
+                }
+            }
+            resend.pass(&gpu.device, &gpu.queue, &tiles, &labels);
+        }
     }
 
     /// The other platforms' re-send: there is not one. ADR 0025 puts
@@ -1027,7 +1046,7 @@ impl WindowState {
             tiles,
             blit,
             #[cfg(target_os = "macos")]
-            resend,
+            resends,
             ..
         } = self;
         let tile = &mut tiles[index];
@@ -1074,7 +1093,7 @@ impl WindowState {
             // resize replaces along with the texture. A stale bind group
             // there would point at a freed buffer.
             #[cfg(target_os = "macos")]
-            if let Some(resend) = resend.as_mut() {
+            for resend in resends.iter_mut() {
                 resend.invalidate(index);
             }
         }
