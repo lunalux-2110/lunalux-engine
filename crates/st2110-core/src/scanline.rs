@@ -181,12 +181,27 @@ impl<'a> Packetizer<'a> {
     /// [`MAX_SRD_SEGMENTS`] row fragments within `payload_budget`. Returns
     /// `Ok(None)` once the frame is exhausted.
     ///
-    /// `ext_seq_num` is the caller's extended-sequence-number counter for
-    /// this payload (2110-20 payloads don't own sequencing; that's session
-    /// state the caller/stream-engine tracks).
+    /// `ext_seq` is the caller's **32-bit** sequence number for this
+    /// payload (2110-20 payloads don't own sequencing; that's session
+    /// state the caller/stream-engine tracks). RFC 4175 splits that one
+    /// number across two fields — the RTP header carries the low 16 bits
+    /// and this payload's Extended Sequence Number carries the high 16 —
+    /// and the split is done here rather than by the caller.
+    ///
+    /// It used to be the caller's: this took the high half already
+    /// shifted, and S-03 found the viewer's synthetic generator passing a
+    /// constant `0` for it while advancing the RTP header underneath.
+    /// The number a receiver rebuilds from the pair then sawed back to
+    /// zero every 65,536 packets, which `FrameAssembler` reads as a sender
+    /// restart: a damaged frame roughly every 18 at 1080p60, with every
+    /// loss counter reading a perfect zero. Five more call sites held the
+    /// same latent bug. Taking the whole counter is what makes that
+    /// mistake unspellable — pass the same value the RTP header's
+    /// `sequence_number` is taken from, and both halves are right by
+    /// construction.
     pub fn next_into(
         &mut self,
-        ext_seq_num: u16,
+        ext_seq: u32,
         buf: &mut [u8],
     ) -> Result<Option<PacketizedPayload>, ScanlineError> {
         if self.is_done() {
@@ -229,7 +244,7 @@ impl<'a> Packetizer<'a> {
             }
         }
 
-        let len = srd::build_into(buf, ext_seq_num, &segments[..count])?;
+        let len = srd::build_into(buf, (ext_seq >> 16) as u16, &segments[..count])?;
         Ok(Some(PacketizedPayload {
             len,
             is_last: self.is_done(),
@@ -349,10 +364,14 @@ mod tests {
 
         let mut payloads: Vec<Vec<u8>> = Vec::new();
         let mut buf = [0u8; 64];
-        let mut seq = 0u16;
+        // One whole 16-bit period per payload, so the *high* half — the
+        // field this vector pins — still reads 0, 1, 2, 3. The golden
+        // bytes below are unchanged from when the caller did the shift
+        // itself, which is the point: the split moved, the wire did not.
+        let mut seq = 0u32;
         while let Some(p) = packetizer.next_into(seq, &mut buf).unwrap() {
             payloads.push(buf[..p.len].to_vec());
-            seq = seq.wrapping_add(1);
+            seq = seq.wrapping_add(1 << 16);
         }
 
         // 2 rows * 2 pgroups/row = 4 payloads, one pgroup each.
@@ -572,7 +591,7 @@ mod tests {
         let mut out = vec![0u8; frame.len()];
         let dep = Depacketizer::new(width, height).unwrap();
         let mut buf = vec![0u8; budget.max(64)];
-        let mut seq = 0u16;
+        let mut seq = 0u32;
         let mut saw_last = false;
         while let Some(p) = packetizer.next_into(seq, &mut buf).unwrap() {
             let parsed = srd::parse(&buf[..p.len]).unwrap();
@@ -612,7 +631,7 @@ mod proptests {
             let mut out = vec![0u8; frame.len()];
             let dep = Depacketizer::new(width, height).unwrap();
             let mut buf = vec![0u8; budget];
-            let mut seq = 0u16;
+            let mut seq = 0u32;
             let mut saw_last = false;
             while let Some(p) = packetizer.next_into(seq, &mut buf).unwrap() {
                 prop_assert!(p.len <= budget);

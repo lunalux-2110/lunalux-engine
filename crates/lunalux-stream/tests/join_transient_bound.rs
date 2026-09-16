@@ -63,20 +63,20 @@ fn config() -> ReceiverConfig {
 
 /// One synthetic frame's packets: one per scan row, marker on the last.
 /// Content is irrelevant here — this test is about accounting, not pixels.
-fn packets_for_frame(frame: u32, sequence: &mut u16) -> Vec<Vec<u8>> {
+fn packets_for_frame(frame: u32, sequence: &mut u32) -> Vec<Vec<u8>> {
     let pixels = vec![0u8; scanline::frame_bytes(WIDTH, HEIGHT).expect("valid geometry")];
     let mut packetizer =
         Packetizer::new(WIDTH, HEIGHT, false, &pixels, PAYLOAD_BUDGET).expect("packetizer");
     let mut payload = [0u8; PAYLOAD_BUDGET];
     let mut packets = Vec::new();
     while let Some(built) = packetizer
-        .next_into(0, &mut payload)
+        .next_into(*sequence, &mut payload)
         .expect("payload fits its budget")
     {
         let header = RtpHeader {
             marker: built.is_last,
             payload_type: PAYLOAD_TYPE,
-            sequence_number: *sequence,
+            sequence_number: *sequence as u16,
             timestamp: FIRST_TIMESTAMP + frame * TICKS_PER_FRAME,
             ssrc: SSRC,
             csrc: [0; MAX_CSRC],
@@ -98,7 +98,7 @@ fn packets_for_frame(frame: u32, sequence: &mut u16) -> Vec<Vec<u8>> {
 /// them fails `starts_at_image_origin`, so a session that never stopped
 /// "joining" would abandon every single one of them forever.
 fn stream_that_never_starts_at_origin() -> Vec<Vec<u8>> {
-    let mut sequence = 0u16;
+    let mut sequence = 0u32;
     let mut payloads = Vec::new();
     for frame in 0..FRAMES {
         let mut packets = packets_for_frame(frame, &mut sequence);

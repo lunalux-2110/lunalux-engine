@@ -849,8 +849,7 @@ impl Core {
                 // packetizer's output is never copied twice: at 259k
                 // packets a second the second copy would be another
                 // 300 MB/s for nothing.
-                let built = match packetizer.next_into((ext_seq >> 16) as u16, &mut tail[..budget])
-                {
+                let built = match packetizer.next_into(ext_seq, &mut tail[..budget]) {
                     Ok(Some(built)) => built,
                     Ok(None) => break,
                     Err(_) => {

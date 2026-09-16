@@ -79,6 +79,11 @@ const ERR_SEQUENCE: i32 = -6;
 const ERR_BACKEND: i32 = -9;
 
 const FRAME_HOST_PLANES: u32 = 0;
+/// The ABI's second frame kind. It is a value of the plugin contract on
+/// every platform, but IOSurface is Darwin's, so every arm that handles it
+/// is gated — and the constant is gated with them rather than left to name
+/// a case this build cannot reach.
+#[cfg(target_os = "macos")]
 const FRAME_IOSURFACE: u32 = 1;
 
 #[repr(C)]

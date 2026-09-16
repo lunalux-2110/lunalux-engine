@@ -193,7 +193,12 @@ fn thread_is_a_crate_worker() -> bool {
     }
     // SAFETY: `read_thread_name` succeeded, so `name[..len]` is
     // initialised, and `libc::c_char` and `u8` have the same layout.
-    let bytes = unsafe { std::slice::from_raw_parts(name.as_ptr() as *const u8, len) };
+    //
+    // `.cast()` rather than `as *const u8`: `libc::c_char` is `i8` on
+    // x86_64 and on Darwin but **`u8` on aarch64 Linux**, where the `as`
+    // cast is a no-op and `clippy::unnecessary_cast` fails the build.
+    // `.cast()` says the same thing on every arch and is never redundant.
+    let bytes = unsafe { std::slice::from_raw_parts(name.as_ptr().cast::<u8>(), len) };
     bytes.starts_with(WORKER_THREAD_PREFIX) && bytes != LOG_WRITER_THREAD
 }
 

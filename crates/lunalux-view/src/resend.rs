@@ -1,7 +1,18 @@
 //! The composed wall, on its way out as its own stream.
 //!
 //! This module is the *render thread's* half of MV-02: it composes, waits
-//! for the GPU, and hands frames over. It knows nothing about codecs, SDP,
+//! for the GPU, and hands frames over.
+//!
+//! # What this module is off Darwin
+//!
+//! [`WallSink`] and [`ComposeStats`] only — the trait the tool implements
+//! and the counters it reports. [`Resend`] itself is Darwin-only, because
+//! everything it drives is: the compositor writes into plane textures
+//! imported from an `IOSurface` (ADR 0025), and no other zero-copy import
+//! is written. `render.rs`'s `compose_wall` says the same thing from the
+//! calling side. Compiling the type away rather than leaving one that
+//! constructs and then does nothing is what keeps `--resend` on another
+//! platform a refusal instead of a silence. It knows nothing about codecs, SDP,
 //! NMOS or IS-05 — [`WallSink`] is the whole of what it asks of whoever
 //! wants the wall, and `lunalux-multiview` implements that over a
 //! `lunalux_stream::CodedSender`. Keeping the trait this thin is what
@@ -47,16 +58,23 @@
 //! `skipped` is zero composed every pass it was asked to, and that is the
 //! claim an operator needs.
 
+use std::time::Duration;
+
+// The in-flight queue and its completion flag belong to `Resend`, which is
+// Darwin-only; `ComposeStats` below needs only the duration.
+#[cfg(target_os = "macos")]
 use std::collections::VecDeque;
+#[cfg(target_os = "macos")]
 use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(target_os = "macos")]
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+#[cfg(target_os = "macos")]
+use std::time::Instant;
 
 use lunalux_stream::PlanarFrame;
 
 #[cfg(target_os = "macos")]
-use crate::compose::TileSource;
-use crate::compose::{ComposeError, WallCompositor};
+use crate::compose::{ComposeError, TileSource, WallCompositor};
 #[cfg(target_os = "macos")]
 use crate::labels::LabelRun;
 
@@ -118,6 +136,7 @@ pub trait WallSink: Send {
 }
 
 /// A wall handed to the GPU and not yet handed to the encoder.
+#[cfg(target_os = "macos")]
 struct InFlight {
     frame: Option<PlanarFrame>,
     done: Arc<AtomicBool>,
@@ -195,6 +214,9 @@ impl ComposeStats {
 
 /// The render thread's re-send: a compositor, a sink, and the frames
 /// between them.
+///
+/// Darwin-only — see this module's docs. The trait above is not.
+#[cfg(target_os = "macos")]
 pub struct Resend {
     sink: Box<dyn WallSink>,
     compositor: WallCompositor,
@@ -207,6 +229,7 @@ pub struct Resend {
     complained: bool,
 }
 
+#[cfg(target_os = "macos")]
 impl Resend {
     /// Build the compositor this sink needs.
     ///

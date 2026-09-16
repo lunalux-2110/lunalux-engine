@@ -159,6 +159,10 @@ fn packetize_one_frame() -> Vec<Vec<u8>> {
     let mut payload = vec![0u8; PAYLOAD_BUDGET];
     let mut packets = Vec::with_capacity(PACKETS_PER_FRAME);
 
+    // A placeholder, not a sequence: every packet's ext-seq field is
+    // overwritten from the real 32-bit counter at send time (see the
+    // `packet[12..14]` write below), which is what makes replaying one
+    // built frame sound.
     while let Some(built) = packetizer
         .next_into(0, &mut payload)
         .expect("payload fits its budget")

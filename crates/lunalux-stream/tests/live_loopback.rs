@@ -181,7 +181,7 @@ fn a_stream_description_that_cannot_be_received_never_opens_a_socket() {
 fn send_frames(port: u16) {
     let sender = UdpSocket::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)).expect("bind sender");
     let target = SocketAddrV4::new(Ipv4Addr::LOCALHOST, port);
-    let mut sequence: u16 = 0;
+    let mut sequence: u32 = 0;
     let mut packet = [0u8; 1500];
     let mut payload = [0u8; PAYLOAD_BUDGET];
     for frame in 0..FRAMES {
@@ -189,13 +189,13 @@ fn send_frames(port: u16) {
         let mut packetizer =
             Packetizer::new(WIDTH, HEIGHT, false, &bytes, PAYLOAD_BUDGET).expect("packetizer");
         while let Some(built) = packetizer
-            .next_into(0, &mut payload)
+            .next_into(sequence, &mut payload)
             .expect("payload fits its budget")
         {
             let header = RtpHeader {
                 marker: built.is_last,
                 payload_type: PAYLOAD_TYPE,
-                sequence_number: sequence,
+                sequence_number: sequence as u16,
                 timestamp: FIRST_TIMESTAMP + frame * TICKS_PER_FRAME,
                 ssrc: SSRC,
                 csrc: [0; MAX_CSRC],

@@ -58,14 +58,16 @@
 //! it. That is the whole difference between the two producer entries.
 
 use lunalux_codec_host::{FrameStorage, FrameStorageMut, Plane, PlaneMut};
-use st2110_core::planar::{
-    self, PlanarChroma, PlanarGeometry, PlanarPlane, PlanarPlaneMut, PLANAR_BYTES_PER_SAMPLE,
-};
+use st2110_core::planar::{self, PlanarChroma, PlanarGeometry, PlanarPlane, PlanarPlaneMut};
 
 use crate::error::StreamError;
 
+// The sample width only ever describes a `SurfaceDesc`, and only the
+// Darwin branch of `new` builds one.
 #[cfg(target_os = "macos")]
 use lunalux_surface::{PlanarSurfaces, Surface, SurfaceDesc};
+#[cfg(target_os = "macos")]
+use st2110_core::planar::PLANAR_BYTES_PER_SAMPLE;
 
 /// Three planes of full-range 16-bit samples, allocated once.
 pub(crate) struct PlanarStage {

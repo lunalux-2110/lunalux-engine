@@ -239,7 +239,7 @@ fn emit_frame(
     let mut packetizer =
         Packetizer::new(width, height, false, frame, payload.len()).expect("valid geometry");
     while let Some(built) = packetizer
-        .next_into((*ext_seq >> 16) as u16, payload)
+        .next_into(*ext_seq, payload)
         .expect("the payload fits its budget")
     {
         let header = RtpHeader {

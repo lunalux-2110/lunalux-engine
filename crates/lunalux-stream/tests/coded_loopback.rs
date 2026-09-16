@@ -52,6 +52,10 @@ const RATE: u32 = 60;
 /// How long a test waits for a frame before giving up. Generous: a debug
 /// build on a loaded machine is slow, and a flaky timeout is worse than a
 /// slow test.
+///
+/// Read by the GPU-backed round trip alone, which is `#[cfg(target_os =
+/// "macos")]` because ADR 0025 puts platform surfaces on Darwin.
+#[cfg(target_os = "macos")]
 const FRAME_WAIT: Duration = Duration::from_secs(5);
 
 /// How long the consumer keeps draining after the last frame is submitted,

@@ -182,7 +182,7 @@ fn open_sender(dest: SocketAddrV4, interface: Ipv4Addr) -> UdpSocket {
 /// marker bit on each frame's last packet.
 fn send_frames(dest: SocketAddrV4, interface: Ipv4Addr, stop: &AtomicBool) {
     let sender = open_sender(dest, interface);
-    let mut sequence: u16 = 0;
+    let mut sequence: u32 = 0;
     let mut packet = [0u8; 1500];
     let mut payload = [0u8; PAYLOAD_BUDGET];
     let mut frame: u32 = 0;
@@ -191,13 +191,13 @@ fn send_frames(dest: SocketAddrV4, interface: Ipv4Addr, stop: &AtomicBool) {
         let mut packetizer =
             Packetizer::new(WIDTH, HEIGHT, false, &bytes, PAYLOAD_BUDGET).expect("packetizer");
         while let Some(built) = packetizer
-            .next_into(0, &mut payload)
+            .next_into(sequence, &mut payload)
             .expect("payload fits its budget")
         {
             let header = RtpHeader {
                 marker: built.is_last,
                 payload_type: PAYLOAD_TYPE,
-                sequence_number: sequence,
+                sequence_number: sequence as u16,
                 timestamp: FIRST_TIMESTAMP.wrapping_add(frame.wrapping_mul(TICKS_PER_FRAME)),
                 ssrc: SSRC,
                 csrc: [0; MAX_CSRC],

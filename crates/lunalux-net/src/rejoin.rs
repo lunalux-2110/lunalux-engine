@@ -369,6 +369,13 @@ impl LinkWatch {
     }
 
     /// Which entry watches `interface`.
+    ///
+    /// Resolved once per tap at the top of the BPF loop, which then has an
+    /// index to hand [`LinkWatch::mark_gone`] and [`LinkWatch::is_gone`] on
+    /// every round. The socket loop never needs this: its index arrives
+    /// inside [`Returned`], so the lookup is gated with the caller that
+    /// wants it.
+    #[cfg(target_os = "macos")]
     pub(crate) fn entry_for(&self, interface: &str) -> Option<usize> {
         self.entries
             .iter()
@@ -384,6 +391,12 @@ impl LinkWatch {
     /// a BPF `read` returning `ENXIO`, which is Darwin's answer for a tap
     /// whose interface has detached. Cheaper and far faster than waiting
     /// for the next enumeration, and it is the same event.
+    ///
+    /// Darwin-only because the *signal* is: `ENXIO` comes from a BPF tap,
+    /// and BPF is ADR 0012's Darwin path. Nothing is lost elsewhere —
+    /// [`LinkWatch::check`] sets the same `STATE_GONE` from the interface
+    /// enumeration, which is what the socket loop has always run on.
+    #[cfg(target_os = "macos")]
     pub(crate) fn mark_gone(&mut self, entry: usize) {
         let Some(watched) = self.entries.get(entry) else {
             return;
@@ -523,12 +536,16 @@ impl LinkWatch {
     }
 }
 
-/// One multicast membership the receive path is holding, and everything
-/// needed to put it back.
+/// One multicast membership the BPF path is holding on a socket of its
+/// own, and everything needed to put it back.
 ///
-/// On the socket path the membership sits on the receive socket itself;
-/// on the BPF path it sits on a separate, deliberately unreadable socket
-/// (see `open_membership_sockets`). Both are described by this.
+/// Darwin-only, because it exists for a split the BPF path alone has: the
+/// tap reads the wire, so the group has to be joined on a *separate*,
+/// deliberately unreadable socket (see `open_membership_sockets`). On the
+/// socket path the membership sits on the receive socket itself, and
+/// `recover_sockets` re-joins it straight from the `RxSocket` — it has
+/// never needed this type, which is why the type is not compiled there.
+#[cfg(target_os = "macos")]
 #[derive(Debug)]
 pub(crate) struct Membership {
     pub socket: UdpSocket,
