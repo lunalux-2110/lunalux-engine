@@ -514,6 +514,66 @@ fn a_controller_can_start_and_stop_an_apps_sender() {
 /// not produce a change for the video one — an app that acted on the wrong
 /// key would take a program feed off the air for a request about its sound.
 #[test]
+fn a_sender_that_says_it_is_transmitting_as_it_registers_is_believed() {
+    // **The ordering MV-06 found the hard way.** An app that is already
+    // sending when it registers says so immediately — ADR 0022's
+    // honest-presence rule: a controller connecting later must see the
+    // truth rather than a default. Both calls happen in the same breath,
+    // and the writer used to take the *report* first, which the service
+    // refused ("this attachment did not register a sender under that
+    // key") because the resource did not exist yet. The report was then
+    // gone, the node kept its own default of not transmitting, and the
+    // resync handed the app that default back as desired state — so an app
+    // that had been told to send switched itself off a second after
+    // starting, with no controller anywhere.
+    //
+    // The fix is ordering, not retrying: a fact about a resource cannot be
+    // filed before the resource. What this test asserts is the end state a
+    // controller would see.
+    let hosted = Hosted::start();
+    let client = obs(hosted.port);
+    client.register_sender(
+        "program",
+        "OBS Program",
+        "What OBS is showing on this machine",
+        SDP,
+        None,
+        true,
+    );
+    // No wait in between, deliberately: the race is the point, and a test
+    // that waited for the registration first would pass either way.
+    client.sender_transmitting("program", true);
+
+    until("the sender to reach the node transmitting", || {
+        hosted
+            .advertised_sender("OBS Program")
+            .is_some_and(|sender| sender["subscription"]["active"] == json!(true))
+    });
+
+    // And the app is not talked out of it by its own resync. The node's
+    // view is now "transmitting", so nothing that arrives can say
+    // otherwise — but a change that *did* would be the bug coming back, so
+    // it is asserted rather than assumed.
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline {
+        if let Some(change) = client.take_sender_change("program") {
+            assert!(
+                change.transmitting,
+                "the app was told to stop transmitting by a resync, with no controller in sight — \
+                 which is how a wall that was sending goes dark a second after it starts"
+            );
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(
+        hosted
+            .advertised_sender("OBS Program")
+            .is_some_and(|sender| sender["subscription"]["active"] == json!(true)),
+        "the node stopped believing the sender was transmitting"
+    );
+}
+
+#[test]
 fn two_senders_of_one_app_are_controlled_separately() {
     let hosted = Hosted::start();
     let client = obs(hosted.port);
