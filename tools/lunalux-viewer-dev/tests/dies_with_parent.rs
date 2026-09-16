@@ -9,6 +9,20 @@
 //! bad status", since a process that never came up cannot demonstrate
 //! anything about watching a parent.
 
+//!
+//! Kqueue platforms only, matching `parent_watch::watch`'s own gate —
+//! off them the watch is a documented no-op and these tests would
+//! assert a feature the binary does not have there (T-02 / the
+//! first-ever ubuntu test run, 2026-09-15).
+#![cfg(any(
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "freebsd",
+    target_os = "netbsd",
+    target_os = "openbsd",
+    target_os = "dragonfly"
+))]
+
 use std::io::Read as _;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};

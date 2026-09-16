@@ -54,7 +54,7 @@ jobs:
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-nextest
-      - run: cargo nextest run --workspace --all-features --no-fail-fast
+      - run: cargo nextest run --profile ci --workspace --all-features --no-fail-fast
       - run: cargo test --doc --workspace --all-features
 
   # M4-12: a tag build never depends on a contributor's machine to produce

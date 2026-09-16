@@ -4,6 +4,20 @@
 //! to every process it spawns), but the mechanism only cares about the
 //! pid, so a stand-in process here proves the same thing without needing
 //! a running Bench.
+//!
+//! Kqueue platforms only, the same gate `parent_watch::watch` itself has:
+//! off them the watch is a documented no-op (T-02 made that structural),
+//! so these tests would assert a feature the binary honestly does not
+//! have there. First proven the hard way on the first-ever ubuntu test
+//! run, 2026-09-15.
+#![cfg(any(
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "freebsd",
+    target_os = "netbsd",
+    target_os = "openbsd",
+    target_os = "dragonfly"
+))]
 
 use std::net::{Ipv4Addr, SocketAddrV4, UdpSocket};
 use std::process::{Child, Command, Stdio};
