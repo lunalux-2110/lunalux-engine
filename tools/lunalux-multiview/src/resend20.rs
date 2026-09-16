@@ -1,0 +1,669 @@
+//! The wall, leaving this machine as an ordinary ST 2110-20 stream.
+//!
+//! MV-02's re-send is LunaLux-to-LunaLux: it is compressed, and a
+//! Blackmagic converter or any third-party 2110-20 receiver cannot watch
+//! it. This is the wall for everyone else — no codec anywhere on the path,
+//! no plugin to install at the far end, nothing to decode. Point a plain
+//! -20 receiver at it and the labelled wall is on the screen.
+//!
+//! # The path, and what it costs
+//!
+//! ```text
+//!   tiles' wire bytes (already on the GPU for the window)
+//!        └─▶ compose ─▶ three IOSurfaces, 4:4:4 10-bit planar
+//!                 └─▶ readback ─▶ 4:4:4 → 4:2:2 ─▶ pack ─▶ the -20 sender
+//! ```
+//!
+//! **This path stages, and that is not a lapse — it is the format.**
+//! ST 2110-20 carries RFC 4175 pixel groups; a GPU writes planes; so
+//! somewhere the composed wall must reach host memory and be packed. The
+//! difference from MV-02 is stated rather than hidden: the compressed
+//! re-send's claim is that nothing converts or stages anywhere, and it
+//! still doesn't — this is a second, independent sender that pays a
+//! different bill, which is why it is **off by default** and why the panel
+//! reports the bill in its three parts.
+//!
+//! Measured at 1080p on prawnstar, release (see this brief's
+//! SESSION-NOTES for the run): readback ~1.3 ms, down-sample ~0.5 ms, pack
+//! ~2.8 ms — around 4.5 ms of CPU per frame, against a 16.67 ms frame
+//! period at 60 Hz.
+//!
+//! # Off the render thread, always
+//!
+//! That 4.5 ms happens on this module's own worker thread, never on the
+//! thread that owes the window a picture (P-02). The render thread's whole
+//! part in it is composing into a frame and handing it over; the frame
+//! returns to its pool when the worker has packed it, so a worker that
+//! falls behind costs composed frames the pool can't hand out — counted as
+//! `skipped` — rather than a stuttering window.
+//!
+//! # Two senders, two NMOS identities
+//!
+//! The -20 wall registers on the machine's node under its own key and
+//! label, so a controller sees the compressed and the raw wall as two
+//! routable sources and starts or stops either without touching the other.
+//! Both can run at once; each runs alone. See `nmos_sender`.
+
+use std::net::SocketAddrV4;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{mpsc, Arc, Mutex};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+use lunalux_sdp::model::Rational;
+use lunalux_stream::{
+    Engine, PlanarFrame, PlanarFramePool, Sender, SenderConfig, SenderStatsSnapshot,
+    DEFAULT_PLANAR_POOL_FRAMES,
+};
+use lunalux_timebase::{SystemTimeBase, TimeBase};
+use lunalux_view::resend::{ComposeStats, WallSink};
+use st2110_core::format::{Colorimetry, VideoFormat};
+use st2110_core::planar::{
+    self, PlanarChroma, PlanarGeometry, PlanarPlane, PlanarPlaneMut, PLANAR_BYTES_PER_SAMPLE,
+};
+
+/// What an uncompressed re-send needs to know, from the command line.
+///
+/// Deliberately the same shape as [`crate::resend::ReSendOptions`] minus
+/// everything about codecs: a wall is a wall, and the two senders differ
+/// in what they put on the wire, not in how they are configured.
+pub struct ReSend20Options {
+    pub destination: SocketAddrV4,
+    pub interface: Option<String>,
+    pub width: u32,
+    pub height: u32,
+    pub fps: u32,
+    /// The key the node remembers this sender by — distinct from the
+    /// compressed re-send's, or the second registration would replace the
+    /// first (ADR 0022).
+    pub key: String,
+    /// What a controller sees.
+    pub label: String,
+    /// Skip the node entirely; the wall still goes where it was told.
+    pub no_nmos: bool,
+    pub node_service_port: u16,
+    /// Whether the transmission starts on, for a run with no controller in
+    /// it. A controller's activation still wins afterwards.
+    pub start_enabled: bool,
+    /// Whether the wall carries its tiles' names and no-signal lines
+    /// (MV-04). On unless an operator said otherwise.
+    pub labels: bool,
+}
+
+/// The running uncompressed re-send: a sender, the frames the compositor
+/// writes, and the thread that turns one into the other.
+pub struct ReSend20 {
+    /// Held because it owns the session; never used after construction.
+    _engine: Engine,
+    sender: Arc<Sender>,
+    /// The frames the compositor composes into — 4:4:4 10-bit planar, in
+    /// platform surfaces, exactly as MV-02's are. What differs is where
+    /// they go next.
+    pool: PlanarFramePool,
+    enabled: Arc<AtomicBool>,
+    submitted: Arc<AtomicU64>,
+    compose: Arc<Mutex<ComposeStats>>,
+    budget: Arc<Mutex<FrameBudget>>,
+    /// Dropped before the worker is joined, which is what ends it.
+    to_worker: Option<mpsc::Sender<PlanarFrame>>,
+    worker: Option<JoinHandle<()>>,
+    node: Option<crate::nmos_sender::SenderPresence>,
+    raster: (u32, u32),
+    labels: bool,
+}
+
+impl ReSend20 {
+    /// Configure an ordinary -20 sender for the wall and start it.
+    ///
+    /// Everything a person can fix comes back here, before a window is
+    /// opened: a geometry the packetizer will not carry, a socket that
+    /// will not open, and the one this path adds — a machine that would
+    /// not give us platform surfaces to compose into.
+    pub fn start(options: &ReSend20Options) -> Result<Self, String> {
+        let timebase: Arc<dyn TimeBase> = Arc::new(SystemTimeBase::new());
+        let mut engine = Engine::new(timebase);
+        let sender = engine
+            .add_sender(sender_config(options)?)
+            .map_err(|e| format!("the wall's -20 sender would not start: {e}"))?;
+
+        // The compositor writes plane textures imported from `IOSurface`s
+        // (ADR 0025) and can do nothing with host buffers, so a pool that
+        // came back as host planes is a refusal here rather than a wall
+        // that never appears. `true` asks for surfaces: the argument is
+        // named for the codec path's question — whether the consumer takes
+        // the chroma these frames are in — and the answer for a producer
+        // whose consumer is a memcpy is simply yes.
+        let pool = PlanarFramePool::new(
+            options.width,
+            options.height,
+            PlanarChroma::Yuv444,
+            true,
+            DEFAULT_PLANAR_POOL_FRAMES,
+        )
+        .map_err(|e| format!("the wall's frames: {e}"))?;
+        if !pool.is_surface() {
+            return Err(format!(
+                "this machine would not allocate three {}x{} IOSurfaces for the wall, and the \
+                 compositor composes into surfaces or not at all (ADR 0025). The compressed \
+                 re-send has the same requirement; a machine that refuses them can still receive \
+                 and display, just not re-send.",
+                options.width, options.height
+            ));
+        }
+
+        let sender = Arc::new(sender);
+        let enabled = Arc::new(AtomicBool::new(options.start_enabled));
+        let budget = Arc::new(Mutex::new(FrameBudget::default()));
+
+        let (to_worker, frames) = mpsc::channel::<PlanarFrame>();
+        let worker = {
+            let (sender, budget) = (Arc::clone(&sender), Arc::clone(&budget));
+            let geometry = pool.geometry();
+            std::thread::Builder::new()
+                .name("lunalux-multiview-resend20".into())
+                .spawn(move || convert_frames(&frames, &sender, geometry, &budget))
+                .map_err(|e| format!("the -20 re-send's worker thread: {e}"))?
+        };
+
+        let node = (!options.no_nmos).then(|| {
+            let counting = Arc::clone(&sender);
+            crate::nmos_sender::SenderPresence::attach(
+                crate::nmos_sender::Advert {
+                    key: &options.key,
+                    label: &options.label,
+                    description: "The composed wall of the LunaLux multiviewer on this machine, \
+                                  as an uncompressed ST 2110-20 flow any receiver can watch",
+                    sdp: &sender.sdp(),
+                    interface: options.interface.as_deref(),
+                    node_service_port: options.node_service_port,
+                    what: "-20 re-send",
+                },
+                Arc::clone(&enabled),
+                Box::new(move || {
+                    let stats = counting.stats();
+                    format!(
+                        "{} frames, {} packets so far",
+                        stats.frames_sent, stats.packets_queued
+                    )
+                }),
+            )
+        });
+
+        lunalux_log::say!(
+            "lunalux-multiview: re-sending the wall as uncompressed ST 2110-20 to {} ({}x{} {} \
+             fps, 4:2:2 10-bit — any -20 receiver can watch it, no codec anywhere)",
+            options.destination,
+            options.width,
+            options.height,
+            options.fps,
+        );
+
+        Ok(Self {
+            _engine: engine,
+            sender,
+            pool,
+            enabled,
+            submitted: Arc::new(AtomicU64::new(0)),
+            compose: Arc::new(Mutex::new(ComposeStats::default())),
+            budget,
+            to_worker: Some(to_worker),
+            worker: Some(worker),
+            node,
+            raster: (options.width, options.height),
+            labels: options.labels,
+        })
+    }
+
+    /// The SDP a receiver is handed — an ordinary 2110-20 description,
+    /// which is the whole point of this sender.
+    pub fn sdp(&self) -> String {
+        self.sender.sdp()
+    }
+
+    /// The sink the window composes into.
+    pub fn sink(&self) -> Box<dyn WallSink> {
+        Box::new(Sink20 {
+            pool: self.pool.clone(),
+            to_worker: self
+                .to_worker
+                .clone()
+                .expect("the worker channel lives as long as the re-send"),
+            enabled: Arc::clone(&self.enabled),
+            submitted: Arc::clone(&self.submitted),
+            compose: Arc::clone(&self.compose),
+            raster: self.raster,
+            labels: self.labels,
+        })
+    }
+
+    /// Counters as of now — what actually left on the wire.
+    pub fn stats(&self) -> SenderStatsSnapshot {
+        self.sender.stats()
+    }
+
+    /// Frames the window handed over.
+    pub fn submitted(&self) -> u64 {
+        self.submitted.load(Ordering::Relaxed)
+    }
+
+    /// What composing the wall cost — the same measurement MV-02 reports,
+    /// for the second compositor.
+    pub fn compose(&self) -> ComposeStats {
+        *self
+            .compose
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// **The number this brief exists to be able to print**: what a frame
+    /// costs between the GPU and the wire, in its three parts.
+    pub fn budget(&self) -> FrameBudget {
+        *self
+            .budget
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Whether the transmission is on right now. Read by the acceptance
+    /// harness, which drives IS-05 and has to see the sender agree.
+    #[allow(dead_code)]
+    pub fn enabled(&self) -> bool {
+        self.enabled.load(Ordering::Relaxed)
+    }
+
+    /// The line the no-signal card and the log show about this sender's
+    /// NMOS presence.
+    #[allow(dead_code)]
+    pub fn identity(&self) -> Option<String> {
+        self.node
+            .as_ref()
+            .and_then(crate::nmos_sender::SenderPresence::identity)
+    }
+}
+
+impl Drop for ReSend20 {
+    /// Ends the worker before the sender it feeds goes away.
+    ///
+    /// Dropping the channel is what tells the worker to stop: it is
+    /// blocked in `recv`, which returns an error the moment the last
+    /// sender handle is gone. Joining afterwards means no frame is being
+    /// packed into a session that is being torn down underneath it.
+    fn drop(&mut self) {
+        self.to_worker.take();
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+    }
+}
+
+/// What one frame costs between the GPU and the wire, measured in the
+/// three passes it really has.
+///
+/// Reported apart rather than as one number for the reason C-05 reported
+/// unpack apart from encode: they are different work with different fixes.
+/// Readback is memory bandwidth and the price of ST 2110-20 being a packed
+/// format; the down-sample and the pack are per-sample CPU loops that
+/// nothing here has optimised.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct FrameBudget {
+    /// Frames converted and handed to the sender.
+    pub frames: u64,
+    /// Frames dropped because the sender's own pool was empty — the wire
+    /// is behind, not this thread.
+    pub dropped_no_buffer: u64,
+    /// Frames dropped because the composed planes would not map. Any
+    /// non-zero value here is news.
+    pub dropped_unreadable: u64,
+    readback: Duration,
+    readback_worst: Duration,
+    down: Duration,
+    pack: Duration,
+    worst: Duration,
+}
+
+impl FrameBudget {
+    fn mean_ms(&self, total: Duration) -> f64 {
+        match self.frames {
+            0 => 0.0,
+            n => total.as_secs_f64() * 1000.0 / n as f64,
+        }
+    }
+
+    /// GPU → host, per frame.
+    pub fn readback_mean_ms(&self) -> f64 {
+        self.mean_ms(self.readback)
+    }
+
+    /// Worst single readback — the one a scheduler or a busy GPU shows up
+    /// in.
+    pub fn readback_worst_ms(&self) -> f64 {
+        self.readback_worst.as_secs_f64() * 1000.0
+    }
+
+    /// 4:4:4 → 4:2:2, per frame.
+    pub fn down_mean_ms(&self) -> f64 {
+        self.mean_ms(self.down)
+    }
+
+    /// Planar → pgroups, per frame.
+    pub fn pack_mean_ms(&self) -> f64 {
+        self.mean_ms(self.pack)
+    }
+
+    /// The whole per-frame bill, which is what has to fit in a frame
+    /// period.
+    pub fn total_mean_ms(&self) -> f64 {
+        self.readback_mean_ms() + self.down_mean_ms() + self.pack_mean_ms()
+    }
+
+    /// The worst single frame, end to end.
+    pub fn worst_ms(&self) -> f64 {
+        self.worst.as_secs_f64() * 1000.0
+    }
+
+    /// The panel line: what a frame cost, in the three parts it has.
+    pub fn line(&self) -> String {
+        format!(
+            "readback {:.3} ms mean / {:.3} worst, 4:4:4→4:2:2 {:.3}, pack {:.3} — {:.3} ms per \
+             frame total ({:.3} worst) over {} frames; {} dropped for want of a send buffer, {} \
+             unreadable",
+            self.readback_mean_ms(),
+            self.readback_worst_ms(),
+            self.down_mean_ms(),
+            self.pack_mean_ms(),
+            self.total_mean_ms(),
+            self.worst_ms(),
+            self.frames,
+            self.dropped_no_buffer,
+            self.dropped_unreadable,
+        )
+    }
+}
+
+/// The `WallSink` the render thread sees. The same four questions and two
+/// verbs MV-02's answers, and nothing in any of them about pgroups.
+struct Sink20 {
+    pool: PlanarFramePool,
+    to_worker: mpsc::Sender<PlanarFrame>,
+    enabled: Arc<AtomicBool>,
+    submitted: Arc<AtomicU64>,
+    compose: Arc<Mutex<ComposeStats>>,
+    raster: (u32, u32),
+    labels: bool,
+}
+
+impl WallSink for Sink20 {
+    fn raster(&self) -> (u32, u32) {
+        self.raster
+    }
+
+    fn labels(&self) -> bool {
+        self.labels
+    }
+
+    fn slots(&self) -> usize {
+        self.pool.frames()
+    }
+
+    fn plane_geometry(&self) -> ([usize; 3], [u32; 3]) {
+        let geometry = self.pool.geometry();
+        (geometry.plane_samples(), geometry.plane_rows())
+    }
+
+    fn acquire(&self) -> Option<PlanarFrame> {
+        self.pool.acquire()
+    }
+
+    /// Hand the composed wall to the worker.
+    ///
+    /// **Never blocks**, because this is the render thread: the pool is
+    /// what limits how far ahead of the worker the compositor can get, and
+    /// a worker that has fallen behind shows up as frames the pool cannot
+    /// hand out (`skipped`) rather than as a window that stutters. A send
+    /// that fails means the worker is gone, which happens only while the
+    /// process is shutting down; the frame goes back to its pool as it
+    /// drops.
+    fn submit(&self, frame: PlanarFrame) {
+        self.submitted.fetch_add(1, Ordering::Relaxed);
+        let _ = self.to_worker.send(frame);
+    }
+
+    fn report_compose(&self, stats: ComposeStats) {
+        *self
+            .compose
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = stats;
+    }
+
+    fn wants_frames(&self) -> bool {
+        self.enabled.load(Ordering::Relaxed)
+    }
+}
+
+/// Host room for one wall's planes, allocated once.
+///
+/// Three 4:4:4 planes read back from the surfaces, and two 4:2:2 chroma
+/// planes to down-sample into. The luma plane is not down-sampled — 4:2:2
+/// keeps every luma sample — so it is read back once and packed straight
+/// from, which is also why there is no `y422` here to be tempted to copy
+/// it into.
+struct Scratch {
+    y: Vec<u8>,
+    cb444: Vec<u8>,
+    cr444: Vec<u8>,
+    cb422: Vec<u8>,
+    cr422: Vec<u8>,
+    wide: PlanarGeometry,
+    narrow: PlanarGeometry,
+}
+
+impl Scratch {
+    fn new(geometry: PlanarGeometry) -> Result<Self, String> {
+        let narrow = PlanarGeometry::new(geometry.width, geometry.height, PlanarChroma::Yuv422)
+            .map_err(|e| format!("the wall's 4:2:2 geometry: {e}"))?;
+        let wide = PlanarGeometry::new(geometry.width, geometry.height, PlanarChroma::Yuv444)
+            .map_err(|e| format!("the wall's 4:4:4 geometry: {e}"))?;
+        let big = wide.plane_bytes();
+        let small = narrow.plane_bytes();
+        Ok(Self {
+            y: vec![0u8; big[0]],
+            cb444: vec![0u8; big[1]],
+            cr444: vec![0u8; big[2]],
+            cb422: vec![0u8; small[1]],
+            cr422: vec![0u8; small[2]],
+            wide,
+            narrow,
+        })
+    }
+}
+
+/// Turn composed walls into packed -20 frames until the channel closes.
+///
+/// One frame at a time, on this thread, deliberately: the render thread's
+/// part ended when it handed the frame over, and everything here is the
+/// price of ST 2110-20 being a packed format.
+fn convert_frames(
+    frames: &mpsc::Receiver<PlanarFrame>,
+    sender: &Sender,
+    geometry: PlanarGeometry,
+    budget: &Mutex<FrameBudget>,
+) {
+    let mut scratch = match Scratch::new(geometry) {
+        Ok(scratch) => scratch,
+        Err(e) => {
+            // Said once and then nothing is converted: the sender emits no
+            // frames and the run's counters say zero, which is the honest
+            // report of a wall that could not be prepared.
+            lunalux_log::say!("lunalux-multiview: the -20 re-send cannot run: {e}");
+            return;
+        }
+    };
+    let mut said_unreadable = false;
+
+    // The counters are locked only to record, never while a pass runs: the
+    // panel reads them from the window thread, and a lock held across 4 ms
+    // of conversion would be this thread deciding when the window may
+    // draw.
+    let note = |with: &dyn Fn(&mut FrameBudget)| {
+        with(&mut budget.lock().unwrap_or_else(|p| p.into_inner()));
+    };
+
+    while let Ok(frame) = frames.recv() {
+        let began = Instant::now();
+
+        // --- readback: GPU → host, the copy this path is allowed to make.
+        let read = frame.read_planes(|planes, strides| {
+            copy_plane(planes[0], strides[0], &mut scratch.y, scratch.wide, 0);
+            copy_plane(planes[1], strides[1], &mut scratch.cb444, scratch.wide, 1);
+            copy_plane(planes[2], strides[2], &mut scratch.cr444, scratch.wide, 2);
+        });
+        // Back to the pool here rather than at the end of the loop: the
+        // compositor can be filling the next wall while this one is packed,
+        // which is the whole reason this work is off the render thread.
+        drop(frame);
+        if !read {
+            note(&|budget| budget.dropped_unreadable += 1);
+            if !said_unreadable {
+                said_unreadable = true;
+                lunalux_log::say!(
+                    "lunalux-multiview: the -20 re-send could not map the composed wall, so \
+                     nothing was sent for that frame"
+                );
+            }
+            continue;
+        }
+        let readback = began.elapsed();
+
+        // --- 4:4:4 → 4:2:2: take the left-sited even chroma columns back
+        //     (C-01, ADR 0026 decision 4). Luma is untouched, because
+        //     4:2:2 subsamples chroma and nothing else.
+        let down_began = Instant::now();
+        let (width, height) = (scratch.wide.width, scratch.wide.height);
+        let wide_stride = scratch.wide.plane_strides()[1];
+        let narrow_stride = scratch.narrow.plane_strides()[1];
+        let converted = [
+            (&scratch.cb444, &mut scratch.cb422),
+            (&scratch.cr444, &mut scratch.cr422),
+        ]
+        .into_iter()
+        .all(|(from, to)| {
+            planar::down_chroma_444_to_422(
+                &PlanarPlane {
+                    data: from,
+                    stride: wide_stride,
+                },
+                &mut PlanarPlaneMut {
+                    data: to,
+                    stride: narrow_stride,
+                },
+                width,
+                height,
+            )
+            .is_ok()
+        });
+        if !converted {
+            // Unreachable: both geometries were built from one raster in
+            // `Scratch::new`. Counted rather than panicked, because a live
+            // wall is not the place to discover a geometry disagreement.
+            note(&|budget| budget.dropped_unreadable += 1);
+            continue;
+        }
+        let down = down_began.elapsed();
+
+        // --- pack: three planes into RFC 4175 pixel groups, straight into
+        //     the sender's own frame buffer.
+        let Some(mut buffer) = sender.acquire() else {
+            // The sender's pool is empty: the wire is behind. Backpressure
+            // rather than loss of anything that had been sent, and counted
+            // so that a run which is dropping frames says so.
+            note(&|budget| budget.dropped_no_buffer += 1);
+            continue;
+        };
+        let pack_began = Instant::now();
+        let packed = planar::pack_from_planar(
+            &[
+                // The luma plane is the *same* plane in both chroma
+                // structures, so it is packed straight out of the readback
+                // and never copied a second time.
+                PlanarPlane {
+                    data: &scratch.y,
+                    stride: scratch.wide.plane_strides()[0],
+                },
+                PlanarPlane {
+                    data: &scratch.cb422,
+                    stride: narrow_stride,
+                },
+                PlanarPlane {
+                    data: &scratch.cr422,
+                    stride: narrow_stride,
+                },
+            ],
+            width,
+            height,
+            buffer.fill_mut(),
+        );
+        let pack = pack_began.elapsed();
+        if packed.is_err() {
+            // As above, and for the same reason.
+            note(&|budget| budget.dropped_unreadable += 1);
+            continue;
+        }
+        let whole = began.elapsed();
+
+        note(&|budget| {
+            budget.frames += 1;
+            budget.readback += readback;
+            budget.readback_worst = budget.readback_worst.max(readback);
+            budget.down += down;
+            budget.pack += pack;
+            budget.worst = budget.worst.max(whole);
+        });
+        sender.submit(buffer);
+    }
+}
+
+/// One plane out of a mapped surface into host memory, row by row.
+///
+/// Row by row rather than in one `copy_from_slice` because the surface's
+/// stride is the system's choice and the destination's is the tight one:
+/// copying the whole allocation would carry the padding across and shear
+/// the picture by a few samples a row on exactly the machines whose
+/// surfaces are padded.
+fn copy_plane(
+    from: &[u8],
+    from_stride: usize,
+    to: &mut [u8],
+    geometry: PlanarGeometry,
+    plane: usize,
+) {
+    let row_bytes = geometry.plane_samples()[plane] * PLANAR_BYTES_PER_SAMPLE;
+    let to_stride = geometry.plane_strides()[plane];
+    let rows = geometry.plane_rows()[plane] as usize;
+    for row in 0..rows {
+        let source = &from[row * from_stride..][..row_bytes];
+        to[row * to_stride..][..row_bytes].copy_from_slice(source);
+    }
+}
+
+/// What the wall's -20 sender is.
+fn sender_config(options: &ReSend20Options) -> Result<SenderConfig, String> {
+    let mut config = SenderConfig::new(
+        options.destination,
+        // The format the wire carries and the SDP describes — and, unlike
+        // the compressed re-send, also exactly what the producer hands
+        // over. There is no codec in between to have an opinion.
+        VideoFormat::ycbcr422_10(Colorimetry::Bt709),
+        options.width,
+        options.height,
+        Rational::new(options.fps, 1),
+    )
+    .map_err(|e| format!("the wall's -20 sender configuration: {e}"))?;
+
+    config.name = format!("lunalux multiview — {}", options.label);
+    config.interface = match &options.interface {
+        Some(name) => lunalux_net::InterfaceSelector::Name(name.clone()),
+        None => lunalux_net::InterfaceSelector::Default,
+    };
+    config.multicast_loop = options.destination.ip().is_multicast();
+    Ok(config)
+}

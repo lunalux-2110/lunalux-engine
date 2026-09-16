@@ -89,8 +89,32 @@
 //!   lunalux-multiview --sdp a.sdp --resend --codec pyrowave --codec-dir /tmp/codecs
 //! ```
 //!
-//! Audio and the uncompressed (-20) re-send are deliberately not here;
-//! both have their own briefs waiting.
+//! # The wall for everyone else (MV-06)
+//!
+//! The compressed re-send is LunaLux-to-LunaLux: watching it needs the
+//! same codec plugin at the far end, which a Blackmagic converter or a
+//! third-party 2110-20 receiver does not have. `--resend20` adds the
+//! **uncompressed ST 2110-20** wall beside it — same picture, same labels,
+//! no codec anywhere — so anything that can receive 2110-20 can watch it.
+//!
+//! ```text
+//!   lunalux-multiview --synthetic 3 --resend20 --resend20-dest 239.20.2.2:20002
+//!   lunalux-multiview --sdp a.sdp --resend --resend20      # both at once
+//! ```
+//!
+//! It is a **second, independent sender**: its own NMOS key and label, its
+//! own IS-05 enable, its own destination. Both re-sends can run at once
+//! and either can run alone.
+//!
+//! **Off by default, because it costs real CPU.** ST 2110-20 carries
+//! packed pixel groups, so the composed wall is read back from the GPU,
+//! down-sampled 4:4:4 → 4:2:2 (taking the left-sited even columns, the
+//! exact inverse C-01 proved) and packed — around 4.5 ms a frame at 1080p,
+//! on a worker thread of its own so the window never pays it. The
+//! compressed re-send stays the primary output and its no-staging claim is
+//! untouched: these are two senders, not one path with a flag.
+//!
+//! Audio is deliberately not here; it has its own brief waiting.
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -104,6 +128,7 @@ use lunalux_view::source::{self, SdpInput, SourceSpec};
 
 mod nmos_sender;
 mod resend;
+mod resend20;
 mod tiles;
 
 /// Synthetic streams default to 1080p60 here, unlike `viewer-dev`'s
@@ -285,6 +310,72 @@ struct Cli {
     /// with nothing typed. `-` writes it to stdout.
     #[arg(long, value_name = "PATH")]
     resend_sdp: Option<PathBuf>,
+
+    // ---------------------------------------------------------------
+    // MV-06: the same wall, uncompressed, for receivers with no codec.
+    //
+    // Every flag mirrors the `--resend-` block above with a `20` in it,
+    // because they configure the same wall through a different sender —
+    // and they are separate flags rather than a mode because both senders
+    // can run at once.
+    // ---------------------------------------------------------------
+    /// Also send the composed wall as an **uncompressed ST 2110-20**
+    /// stream, which any -20 receiver can watch with no codec anywhere.
+    ///
+    /// Off by default: it costs about 4.5 ms of CPU a frame at 1080p
+    /// (readback, 4:4:4 → 4:2:2, pack), where the compressed re-send costs
+    /// none. The compressed wall stays the primary output.
+    #[arg(long)]
+    resend20: bool,
+
+    /// Where the uncompressed re-send goes: `group:port` or
+    /// `address:port`. Multicast turns loopback on, so a receiver on this
+    /// machine can see it.
+    #[arg(long, value_name = "ADDR:PORT", default_value = "239.20.2.2:20002")]
+    resend20_dest: String,
+
+    /// The raster the uncompressed wall is composed and sent at.
+    #[arg(long, value_name = "WxH", default_value = "1920x1080")]
+    resend20_size: String,
+
+    /// The uncompressed re-send's frame rate.
+    #[arg(long, value_name = "FPS", default_value_t = 60)]
+    resend20_fps: u32,
+
+    /// Interface to send the uncompressed wall from, overriding `--iface`
+    /// and the settings file.
+    #[arg(long, value_name = "NAME")]
+    resend20_iface: Option<String>,
+
+    /// The key the node remembers this sender by. Distinct from
+    /// `--resend-key`, or the two registrations would be one (ADR 0022).
+    #[arg(long, value_name = "KEY", default_value = "wall20")]
+    resend20_key: String,
+
+    /// What a controller calls the uncompressed re-send.
+    #[arg(long, value_name = "LABEL", default_value = "multiview.PGM raw")]
+    resend20_label: String,
+
+    /// Do not advertise the uncompressed re-send over NMOS. It still sends
+    /// where `--resend20-dest` says — the manual path is permanent.
+    #[arg(long)]
+    no_resend20_nmos: bool,
+
+    /// Start with the uncompressed transmission off, waiting for a
+    /// controller to enable it over IS-05.
+    #[arg(long)]
+    resend20_idle: bool,
+
+    /// Burn each tile's name — and `NO SIGNAL` where nothing is feeding
+    /// one — into the uncompressed picture (MV-04).
+    #[arg(long, value_name = "on|off", default_value_t = true,
+          action = clap::ArgAction::Set, value_parser = on_or_off)]
+    resend20_labels: bool,
+
+    /// Write the uncompressed re-send's SDP here, so a plain -20 receiver
+    /// can be pointed at it with nothing typed. `-` writes it to stdout.
+    #[arg(long, value_name = "PATH")]
+    resend20_sdp: Option<PathBuf>,
 }
 
 fn main() -> ExitCode {
@@ -368,6 +459,13 @@ fn run(cli: Cli) -> Result<(), String> {
         true => Some(start_resend(&cli, &settings)?),
         false => None,
     };
+    // The same, for the wall anything can watch. Started after the
+    // compressed one so that a run asking for both reports its senders in
+    // the order the flags read.
+    let resend20 = match cli.resend20 {
+        true => Some(start_resend20(&cli, &settings)?),
+        false => None,
+    };
 
     let report = app::run(
         sources,
@@ -378,7 +476,8 @@ fn run(cli: Cli) -> Result<(), String> {
                 identity: node
                     .as_ref()
                     .and_then(|node| node.identity())
-                    .or_else(|| resend.as_ref().and_then(resend::Resend::identity)),
+                    .or_else(|| resend.as_ref().and_then(resend::Resend::identity))
+                    .or_else(|| resend20.as_ref().and_then(resend20::ReSend20::identity)),
                 iface,
             },
             composition: Some(composition),
@@ -389,10 +488,14 @@ fn run(cli: Cli) -> Result<(), String> {
                     let _ = to_patch_thread.send(patcher);
                 }) as Box<dyn FnOnce(app::Patcher) + Send>
             }),
+            // One sink per re-send asked for, in flag order. Each is
+            // composed into separately — they own different frames — and a
+            // run with neither composes nothing at all.
             walls: resend
                 .as_ref()
                 .map(resend::Resend::sink)
                 .into_iter()
+                .chain(resend20.as_ref().map(resend20::ReSend20::sink))
                 .collect(),
             ..Default::default()
         },
@@ -405,9 +508,14 @@ fn run(cli: Cli) -> Result<(), String> {
     if let Some(resend) = &resend {
         report_resend(resend);
     }
-    // Dropped after its numbers are printed, and before the process ends,
-    // so the sender comes off the node rather than waiting for its lease.
+    if let Some(resend20) = &resend20 {
+        report_resend20(resend20);
+    }
+    // Dropped after their numbers are printed, and before the process
+    // ends, so the senders come off the node rather than waiting for their
+    // leases.
     drop(resend);
+    drop(resend20);
     Ok(())
 }
 
@@ -463,6 +571,92 @@ fn start_resend(cli: &Cli, settings: &lunalux_config::Loaded) -> Result<resend::
         }
     }
     Ok(resend)
+}
+
+/// Configure the wall's uncompressed sender from the command line, and
+/// start it.
+fn start_resend20(
+    cli: &Cli,
+    settings: &lunalux_config::Loaded,
+) -> Result<resend20::ReSend20, String> {
+    let (width, height) = parse_geometry(&cli.resend20_size)?;
+    let destination = cli
+        .resend20_dest
+        .parse::<std::net::SocketAddrV4>()
+        .map_err(|_| {
+            format!(
+                "`{}` should be a destination like 239.20.2.2:20002",
+                cli.resend20_dest
+            )
+        })?;
+    // Two senders on one address and port would interleave two pictures
+    // into one flow, and the far end would see a wall tearing between
+    // compressed and raw. Caught here, by name, rather than at a
+    // receiver's confusion.
+    if cli.resend && cli.resend_dest == cli.resend20_dest {
+        return Err(format!(
+            "--resend and --resend20 are both sending to {}, and they are two different streams. \
+             Give the uncompressed wall its own destination.",
+            cli.resend20_dest
+        ));
+    }
+
+    let resend20 = resend20::ReSend20::start(&resend20::ReSend20Options {
+        destination,
+        // `--resend20-iface` first, for the reason `--resend-iface` exists:
+        // a multiviewer whose inputs arrive on one network and whose
+        // outputs leave on another is an ordinary topology.
+        interface: cli
+            .resend20_iface
+            .clone()
+            .or_else(|| settings.config.interface(cli.iface.as_deref())),
+        width,
+        height,
+        fps: cli.resend20_fps.max(1),
+        key: cli.resend20_key.clone(),
+        label: cli.resend20_label.clone(),
+        labels: cli.resend20_labels,
+        no_nmos: cli.no_resend20_nmos,
+        node_service_port: settings.config.bench_port(cli.node_service_port),
+        start_enabled: !cli.resend20_idle,
+    })?;
+
+    if let Some(path) = &cli.resend20_sdp {
+        let sdp = resend20.sdp();
+        if path.as_os_str() == "-" {
+            println!("{sdp}");
+        } else {
+            std::fs::write(path, &sdp).map_err(|e| format!("writing {}: {e}", path.display()))?;
+            lunalux_log::say!("lunalux-multiview: wrote {}", path.display());
+        }
+    }
+    Ok(resend20)
+}
+
+/// What the uncompressed re-send did — what left on the wire, and **the
+/// per-frame budget this brief exists to be able to print**.
+fn report_resend20(resend20: &resend20::ReSend20) {
+    let stats = resend20.stats();
+    lunalux_log::say!(
+        "lunalux-multiview: -20 re-send — {}",
+        resend20.compose().line()
+    );
+    // The three passes apart, for the reason C-05 reported unpack apart
+    // from encode: they are different work with different fixes, and a
+    // single number would hide which one a slow machine is losing to.
+    lunalux_log::say!(
+        "lunalux-multiview: -20 re-send — {}",
+        resend20.budget().line()
+    );
+    lunalux_log::say!(
+        "lunalux-multiview: -20 re-send — {} frames sent, {} packets, {} frames submitted by the \
+         window, {} dropped by the queue, {} slots the producer missed",
+        stats.frames_sent,
+        stats.packets_queued,
+        resend20.submitted(),
+        stats.frames_dropped_queue_full,
+        stats.slots_skipped,
+    );
 }
 
 /// What the re-send did — the C-01 panel for this sender, plus the one
@@ -600,11 +794,11 @@ fn initial_tiles(cli: &Cli, wall: &tiles::Wall) -> Result<Vec<Option<tiles::Tena
     // with no way for anything to ever arrive in it and no output either:
     // that is a window that can only ever be black, which is a typo rather
     // than an intention.
-    if filled.iter().all(Option::is_none) && cli.no_nmos && !cli.resend {
+    if filled.iter().all(Option::is_none) && cli.no_nmos && !cli.resend && !cli.resend20 {
         return Err(
             "nothing to show, nothing that could route anything here, and nothing being sent \
              out: give --sdp, --tile or --synthetic, drop --no-nmos so a controller can fill \
-             the tiles, or add --resend if an empty wall is the output you meant"
+             the tiles, or add --resend or --resend20 if an empty wall is the output you meant"
                 .to_string(),
         );
     }
