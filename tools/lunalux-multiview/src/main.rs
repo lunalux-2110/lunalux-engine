@@ -102,6 +102,7 @@ use lunalux_view::layout::Layout;
 use lunalux_view::snapshot::Snapshot;
 use lunalux_view::source::{self, SdpInput, SourceSpec};
 
+mod nmos_sender;
 mod resend;
 mod tiles;
 

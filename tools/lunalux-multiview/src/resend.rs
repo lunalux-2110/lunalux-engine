@@ -43,33 +43,18 @@
 use std::net::SocketAddrV4;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::thread::JoinHandle;
-use std::time::Duration;
 
 use lunalux_codec_host::{Chroma, CodecPlugin, CodecRegistry};
-use lunalux_node_service::Client;
 use lunalux_sdp::model::Rational;
 use lunalux_stream::{
     CodedSender, CodedSenderConfig, CodedSenderStatsSnapshot, Engine, PlanarFrame, ProducerFrames,
 };
 use lunalux_timebase::{SystemTimeBase, TimeBase};
 use lunalux_view::resend::{ComposeStats, WallSink};
+
+use crate::nmos_sender::{Advert, SenderPresence};
 use st2110_core::format::{Colorimetry, VideoFormat};
 use st2110_core::planar::PlanarChroma;
-
-/// How often the sender's thread asks the node service what a controller
-/// has decided. The tiles' patch loop uses the same cadence for the same
-/// reason: it is a lock and a map lookup, far below what an operator
-/// notices.
-const POLL: Duration = Duration::from_millis(250);
-
-/// The app name the re-send registers under.
-///
-/// The same as the tiles', deliberately: one app on this machine owns both
-/// the wall's inputs and its output, and the service derives a resource's
-/// namespace from it — so a wall's sender and its tiles live together in a
-/// controller's list rather than looking like two programs.
-const APP: &str = "lunalux-multiview";
 
 /// What a re-send needs to know, from the command line.
 pub struct ReSendOptions {
@@ -116,7 +101,7 @@ pub struct Resend {
     /// pass so the end-of-run panel has it without reaching across a
     /// thread boundary.
     compose: Arc<Mutex<ComposeStats>>,
-    node: Option<NodePresence>,
+    node: Option<SenderPresence>,
     raster: (u32, u32),
     labels: bool,
     /// Kept alive for the plugin's sake: a `CodecPlugin` borrows its
@@ -160,11 +145,26 @@ impl Resend {
         let sender = Arc::new(sender);
         let enabled = Arc::new(AtomicBool::new(options.start_enabled));
         let node = (!options.no_nmos).then(|| {
-            NodePresence::attach(
-                options,
-                &sender.sdp(),
+            let counting = Arc::clone(&sender);
+            SenderPresence::attach(
+                Advert {
+                    key: &options.key,
+                    label: &options.label,
+                    description: "The composed wall of the LunaLux multiviewer on this machine, \
+                                  as a compressed ST 2110-22 flow",
+                    sdp: &sender.sdp(),
+                    interface: options.interface.as_deref(),
+                    node_service_port: options.node_service_port,
+                    what: "re-send",
+                },
                 Arc::clone(&enabled),
-                Arc::clone(&sender),
+                Box::new(move || {
+                    let stats = counting.stats();
+                    format!(
+                        "{} frames, {} packets so far",
+                        stats.frames_sent, stats.packets_queued
+                    )
+                }),
             )
         });
 
@@ -241,7 +241,7 @@ impl Resend {
     /// The line the no-signal card and the log show about this sender's
     /// NMOS presence.
     pub fn identity(&self) -> Option<String> {
-        self.node.as_ref().and_then(NodePresence::identity)
+        self.node.as_ref().and_then(SenderPresence::identity)
     }
 }
 
@@ -307,153 +307,6 @@ impl WallSink for Sink {
 
     fn wants_frames(&self) -> bool {
         self.enabled.load(Ordering::Relaxed)
-    }
-}
-
-/// This sender, advertised on the machine's node and obeying IS-05.
-struct NodePresence {
-    /// Held, not read: this is the registration's lifetime. Dropping it
-    /// gives the lease back and takes the sender off the machine's node,
-    /// which is the whole of what this field does.
-    _client: Arc<Client>,
-    stop: Arc<AtomicBool>,
-    thread: Option<JoinHandle<()>>,
-    /// What the last `presence()` said, so `identity` can answer without
-    /// taking the client's lock on the window thread.
-    note: Arc<Mutex<Option<String>>>,
-}
-
-impl NodePresence {
-    fn attach(
-        options: &ReSendOptions,
-        sdp: &str,
-        enabled: Arc<AtomicBool>,
-        sender: Arc<CodedSender>,
-    ) -> Self {
-        let client = Arc::new(Client::attach(
-            APP,
-            &std::process::id().to_string(),
-            options.node_service_port,
-        ));
-        client.register_sender(
-            &options.key,
-            &options.label,
-            "The composed wall of the LunaLux multiviewer on this machine, as a compressed \
-             ST 2110-22 flow",
-            sdp,
-            options.interface.as_deref(),
-            // Controllable: the whole point is that a controller starts
-            // and stops the transmission without anything being typed.
-            true,
-        );
-        // Say what we are already doing, so a controller that connects
-        // later sees the truth rather than a default.
-        client.sender_transmitting(&options.key, enabled.load(Ordering::Relaxed));
-
-        let stop = Arc::new(AtomicBool::new(false));
-        let note = Arc::new(Mutex::new(None));
-        let thread = {
-            let (client, stop, note) = (Arc::clone(&client), Arc::clone(&stop), Arc::clone(&note));
-            let key = options.key.clone();
-            let label = options.label.clone();
-            std::thread::Builder::new()
-                .name("lunalux-multiview-resend".into())
-                .spawn(move || {
-                    obey(&client, &stop, &note, &key, &label, &enabled, &sender);
-                })
-                .ok()
-        };
-        Self {
-            _client: client,
-            stop,
-            thread,
-            note,
-        }
-    }
-
-    fn identity(&self) -> Option<String> {
-        self.note
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clone()
-    }
-}
-
-impl Drop for NodePresence {
-    /// Ends the thread and gives the lease back, so a wall that was quit
-    /// leaves no sender advertising a stream nobody is sending. A wall
-    /// that was killed leaves it until the lease expires, which is the
-    /// promise every client of this service makes (R-35).
-    fn drop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
-        if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
-        }
-        // The client's own `Drop` gives the lease back, and it runs when
-        // this struct's last field does — there is nothing to do by hand.
-    }
-}
-
-/// Carry out what a controller has decided, until the run ends.
-///
-/// A *desired state* to reconcile, never an edge to catch — the same
-/// contract the tiles' patch loop keeps: a message lost to a dropped
-/// connection costs a resync, not a sender stuck on when a controller
-/// thinks it is off.
-fn obey(
-    client: &Client,
-    stop: &AtomicBool,
-    note: &Mutex<Option<String>>,
-    key: &str,
-    label: &str,
-    enabled: &AtomicBool,
-    sender: &CodedSender,
-) {
-    let mut said_presence = false;
-    let said_by = std::time::Instant::now() + Duration::from_secs(3);
-    while !stop.load(Ordering::Relaxed) {
-        std::thread::sleep(POLL);
-
-        if !said_presence {
-            let presence = client.presence();
-            if presence.attached || std::time::Instant::now() >= said_by {
-                // Said whether or not it worked. "This machine has no node
-                // service running, so nothing can start or stop this
-                // sender" matters to an operator exactly as much as the
-                // good news — ADR 0022's honest-degradation rule, which
-                // MV-01 found the hard way when a wrong port produced
-                // silence.
-                lunalux_log::say!(
-                    "lunalux-multiview: re-send — {}",
-                    presence.note.replace('\n', " · ")
-                );
-                *note.lock().unwrap_or_else(|p| p.into_inner()) = Some(match presence.node_label {
-                    Some(node) => format!("{node} · the wall is routable over NMOS as {label}"),
-                    None => presence.note.lines().next().unwrap_or_default().to_string(),
-                });
-                said_presence = true;
-            }
-        }
-
-        let Some(change) = client.take_sender_change(key) else {
-            continue;
-        };
-        let was = enabled.swap(change.transmitting, Ordering::Relaxed);
-        if was == change.transmitting {
-            continue;
-        }
-        client.sender_transmitting(key, change.transmitting);
-        let stats = sender.stats();
-        lunalux_log::say!(
-            "lunalux-multiview: re-send {} over NMOS ({} frames, {} packets so far)",
-            if change.transmitting {
-                "started"
-            } else {
-                "stopped"
-            },
-            stats.frames_sent,
-            stats.packets_queued,
-        );
     }
 }
 
