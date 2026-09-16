@@ -41,7 +41,21 @@ jobs:
       - run: cargo clippy --all-targets --all-features -- -D warnings
       # --no-fail-fast: a test binary failing must not hide every binary
       # that links after it (R-13) — one push, one full inventory.
-      - run: cargo test --workspace --all-features --no-fail-fast
+      #
+      # nextest, not `cargo test`, since 2026-09-15: it is what
+      # scripts/test-gate.sh (T-01, "the one command the suite means")
+      # already runs, and it is the only runner that honours
+      # .config/nextest.toml's scheduling for the load-sensitive tests —
+      # the timing/pacing family that fails on a busy runner for machine
+      # reasons (documented on C-02, S-03, MV-03, T-02). `cargo test`
+      # ignored that config, which is why the macOS leg was red on tests
+      # that pass everywhere quiet. nextest does not run doc-tests, so
+      # the second line keeps them (same split as the gate script).
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest
+      - run: cargo nextest run --workspace --all-features --no-fail-fast
+      - run: cargo test --doc --workspace --all-features
 
   # M4-12: a tag build never depends on a contributor's machine to produce
   # a correct release — CI runs the exact script anyone can run locally

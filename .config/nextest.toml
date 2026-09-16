@@ -18,5 +18,9 @@ test(=audio::tests::a_producer_and_a_consumer_on_two_threads_keep_the_order)
 + test(=the_mediaclk_fallback_measures_the_same_stream_the_same_way)
 + binary(codec_acceptance)
 + test(~dies_with_parent)
++ test(=pacer::tests::an_ordinary_wait_blocks)
++ binary(live_patch)
++ binary(live_self_test)
++ binary(loopback_tx)
 '''
 threads-required = 8
