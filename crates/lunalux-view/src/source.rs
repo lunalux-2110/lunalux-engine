@@ -302,15 +302,20 @@ impl RunningSource {
 
     /// What has happened to the interface this stream arrives on (V-03).
     ///
-    /// `None` on a compressed stream: the coded session keeps no link
-    /// watcher. Worth a line in SESSION-NOTES rather than a shrug — a
-    /// compressed tile losing its cable would say less than an
-    /// uncompressed one does — but it is the -22 session's to grow, not
-    /// this crate's to fake.
+    /// **Both kinds answer since C-07.** A compressed session used to
+    /// return `None` here — the `RxFlow` its join returned carried the
+    /// link exactly as a raw one does, and `join_coded_receiver` simply
+    /// dropped it — so on a mixed wall one tile could say "cable gone"
+    /// while its neighbour on the same cable said nothing, which reads as
+    /// a bug in the tool rather than as news about the cable.
+    ///
+    /// Still `None` for a stream that named no interface and for a
+    /// replayed capture, on either path: neither has an interface whose
+    /// return could be noticed.
     pub fn link(&self) -> Option<lunalux_net::RxLinkSnapshot> {
         match &self.feed {
             Feed::Raw(receiver) => receiver.link(),
-            Feed::Coded(_) => None,
+            Feed::Coded(receiver) => receiver.link(),
         }
     }
 
@@ -812,6 +817,13 @@ fn mapped_coded_stats(coded: &lunalux_stream::CodedSessionStatsSnapshot) -> Sess
         frames_damaged: coded.frames_damaged,
         frames_dropped_consumer: coded.frames_dropped_consumer,
         frames_dropped_no_buffer: coded.frames_dropped_no_buffer,
+        // The two lifecycle artifacts share a name across the paths
+        // because they are the same fact (C-07), so a tile's health check
+        // reads them here exactly as it does for a raw neighbour. The
+        // *unit* counters have no -20 equivalent — a unit is a -22 idea —
+        // and stay in `coded_stats`.
+        packets_lost_at_join: coded.packets_lost_at_join,
+        frames_damaged_at_teardown: coded.frames_damaged_at_teardown,
         ..Default::default()
     }
 }
