@@ -82,7 +82,7 @@ pub enum ConfigError {
     /// complaint about the description — `raw` is a perfectly good essence
     /// — but a statement that `ReceiverConfig` is the session for it.
     #[error(
-        "SDP media section {index} declares `{encoding}`, which is not a compressed essence: an          ST 2110-20 stream is ReceiverConfig's business, not the -22 path's"
+        "SDP media section {index} declares `{encoding}`, which is not a compressed essence: an ST 2110-20 stream is ReceiverConfig's business, not the -22 path's"
     )]
     NotCompressed { index: usize, encoding: String },
     #[error("SDP has no connection address for media section {index} (no c= line at media or session level)")]
