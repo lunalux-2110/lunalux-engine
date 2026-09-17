@@ -71,6 +71,20 @@ use crate::source::PacketSource;
 /// Packets processed before the loop comes up for air.
 const DRAIN_BURST: usize = 1024;
 
+/// Frames this session will absorb into the joining state before letting
+/// ordinary health accounting take over (C-07).
+///
+/// The -20 path's number and the -20 path's reasoning, deliberately not
+/// re-derived: `session::MAX_JOINING_FRAMES` is 64, sized from M4-15's
+/// live measurement (1–3 frame boundaries typical, 15 in the worst
+/// transient recorded) with generous headroom over the worst case while
+/// staying clearly finite. An unbounded "still joining" would hide real,
+/// ongoing loss behind the join forever, which is the failure mode this
+/// project cares about most. A compressed stream joins the same way a raw
+/// one does — the group, the tap and the thread still do not go live on
+/// one instant — so it gets the same allowance.
+const MAX_JOINING_FRAMES: u32 = 64;
+
 /// How long the thread sleeps when its source has nothing.
 const IDLE_SLEEP: Duration = Duration::from_micros(200);
 
@@ -151,6 +165,8 @@ impl CodedReceiverSession {
             open: None,
             frame_index: 0,
             units_this_frame: 0,
+            joining: true,
+            frames_seen_while_joining: 0,
         };
 
         let thread_stop = Arc::clone(&stop);
@@ -262,6 +278,26 @@ struct Core<S: PacketSource> {
     /// a frame that received nothing at all is distinguishable from one
     /// that received everything.
     units_this_frame: u32,
+    /// True until a frame is delivered clean (C-07).
+    ///
+    /// The -20 session's flag, with the same meaning and the same bound:
+    /// the group join, the tap attach and the session thread starting are
+    /// not one instant (M4-15), so loss in that window is the join's cost
+    /// rather than the stream's health. It matters *more* on this path
+    /// than on the raw one, because a compressed receiver arriving
+    /// mid-frame abandons whole coded units — C-06 measured 15 to 20 of
+    /// them on a clean loopback run, which is why every health check
+    /// built on `units_lost` used to fail on the first frame of every
+    /// stream.
+    ///
+    /// Turned off between frames, never mid-frame, so every unit and
+    /// packet belonging to a frame is accounted to the same side of the
+    /// line as the frame itself.
+    joining: bool,
+    /// Frames closed since the session started, while still joining —
+    /// the bound that stops "still joining" from hiding real loss
+    /// forever. See [`MAX_JOINING_FRAMES`].
+    frames_seen_while_joining: u32,
 }
 
 /// The session thread body.
@@ -287,7 +323,7 @@ fn run<S: PacketSource>(mut core: Core<S>, stop: Arc<AtomicBool>) {
     // Whatever was in flight is reported as it stands: a partial frame at
     // teardown is delivered flagged, not silently dropped.
     if let Some(report) = core.assembler.flush() {
-        core.finish_frame(report);
+        core.finish_frame(report, true);
     }
 }
 
@@ -324,7 +360,7 @@ impl<S: PacketSource> Core<S> {
         let step = self.assembler.push(meta);
 
         if let Some(report) = step.finished_before {
-            self.finish_frame(report);
+            self.finish_frame(report, false);
         }
         match step.packet {
             PacketOutcome::Place { starts_frame } => {
@@ -337,15 +373,43 @@ impl<S: PacketSource> Core<S> {
             | PacketOutcome::Discard(DiscardReason::TooLate) => {}
         }
         if let Some(report) = step.finished_with {
-            self.finish_frame(report);
+            self.finish_frame(report, false);
         }
     }
 
     fn start_frame(&mut self, arrival: MediaTime) {
         // Any unit still open belonged to the frame that just ended.
-        self.stats.units_lost(u64::from(self.units.start_frame()));
+        //
+        // This is the site the join transient actually arrives through:
+        // a receiver that starts mid-frame sees payloads for a frame the
+        // assembler never opened, so `finish_frame` never runs for it and
+        // the units it left behind are collected here, when the *next*
+        // frame starts.
+        let orphaned = u64::from(self.units.start_frame());
+        self.units_abandoned(orphaned, false);
         self.units_this_frame = 0;
         self.open = Some(Open::Filling { arrival });
+    }
+
+    /// Account for coded units abandoned whole, to the bucket this moment
+    /// of the session's life belongs to (C-07).
+    ///
+    /// One function rather than three branches at three call sites,
+    /// because the three sites are the same fact — a unit that will never
+    /// be completed — observed at different moments, and a health counter
+    /// that disagreed with itself depending on which of them noticed
+    /// would be worse than no counter at all.
+    fn units_abandoned(&self, count: u64, at_teardown: bool) {
+        if count == 0 {
+            return;
+        }
+        if at_teardown {
+            self.stats.units_lost_at_teardown(count);
+        } else if self.joining {
+            self.stats.units_lost_at_join(count);
+        } else {
+            self.stats.units_lost(count);
+        }
     }
 
     /// Rebuild coded units out of this payload and hand the complete ones
@@ -359,9 +423,10 @@ impl<S: PacketSource> Core<S> {
         }
         self.stats.packet_placed(payload.data.len());
         let step = self.units.push(payload);
-        if step.units_lost > 0 {
-            self.stats.units_lost(u64::from(step.units_lost));
-        }
+        // The unit assembler re-syncing onto a payload whose leading
+        // fragment it never saw — which is ordinary loss mid-stream, and
+        // the cost of arriving late while still joining.
+        self.units_abandoned(u64::from(step.units_lost), false);
         if !step.complete {
             return;
         }
@@ -377,16 +442,55 @@ impl<S: PacketSource> Core<S> {
     }
 
     /// A frame is finished: decode it and hand it to the consumer.
-    fn finish_frame(&mut self, report: FrameReport) {
+    /// `at_teardown` is true only for the frame the flush in [`run`]
+    /// closes at session end: a lifecycle artifact (frame-model.md policy
+    /// 7), not a stream-health signal, so its damage and its one orphaned
+    /// unit are counted separately from ordinary loss.
+    fn finish_frame(&mut self, report: FrameReport, at_teardown: bool) {
         let Some(Open::Filling { arrival }) = self.open.take() else {
             return;
         };
+        // Captured before anything below can change it, exactly as the
+        // -20 session does: this frame's loss belongs to the join if the
+        // session was still joining when the frame *closed*, which is by
+        // construction true of every packet placed into it — `joining`
+        // only ever turns off between frames.
+        let was_joining = self.joining;
+        if was_joining {
+            self.frames_seen_while_joining += 1;
+        }
+
         // A unit still open when the frame closed never finished.
-        self.stats.units_lost(u64::from(self.units.start_frame()));
+        let orphaned = u64::from(self.units.start_frame());
+        self.units_abandoned(orphaned, at_teardown);
 
         let missing = report.missing_packets;
         if missing > 0 {
-            self.stats.packets_lost(u64::from(missing));
+            if was_joining {
+                self.stats.packets_lost_at_join(u64::from(missing));
+            } else {
+                self.stats.packets_lost(u64::from(missing));
+            }
+        }
+
+        // A frame that arrived whole, out of units that all arrived, is
+        // the signal that the join is over — the -20 path's test, with
+        // the added condition that something was actually decoded into
+        // it. Bounded per [`MAX_JOINING_FRAMES`] so a stream that never
+        // produces one clean frame cannot hide real loss behind "still
+        // joining" forever.
+        //
+        // **Decided here, before the frame pool and the decoder get their
+        // say**, and that ordering is deliberate: the join is over when
+        // the *network* has settled, and a frame lost afterwards to an
+        // exhausted pool or a codec refusal is a different problem with
+        // its own counter. Deciding it further down would leave a session
+        // whose consumer had stalled marked "still joining" — quietly
+        // charging real loss to the join — until the bound above rescued
+        // it 64 frames later.
+        let clean = report.is_complete() && self.units_this_frame > 0;
+        if was_joining && (clean || self.frames_seen_while_joining > MAX_JOINING_FRAMES) {
+            self.joining = false;
         }
 
         let Some(mut buf) = self.pool.acquire() else {
@@ -409,10 +513,14 @@ impl<S: PacketSource> Core<S> {
             return;
         }
 
-        let integrity = if report.is_complete() && self.units_this_frame > 0 {
+        let integrity = if clean {
             FrameIntegrity::Complete
         } else {
-            self.stats.frame_damaged();
+            if at_teardown {
+                self.stats.frame_damaged_at_teardown();
+            } else {
+                self.stats.frame_damaged();
+            }
             FrameIntegrity::Damaged {
                 missing_packets: missing,
             }
