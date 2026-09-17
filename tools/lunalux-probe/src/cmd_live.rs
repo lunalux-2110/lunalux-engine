@@ -29,7 +29,7 @@ use crate::png_writer;
 /// Poll the frame queue at least this often, so the bounded newest-wins
 /// queue (3 frames by default) does not silently evict frames faster than
 /// `--png-every`/`--png-on-damage` can see them at typical frame rates.
-const MIN_POLL_INTERVAL: Duration = Duration::from_millis(20);
+pub const MIN_POLL_INTERVAL: Duration = Duration::from_millis(20);
 
 /// An SDP `probe live` was given, and what to call it in a message.
 ///
@@ -72,6 +72,13 @@ pub struct LiveOptions {
     /// is entitled to not pay for them (M4-16: this tool's own cost is
     /// part of what a self-interference measurement is measuring).
     pub no_audio: bool,
+    /// Where to look for codec plugins, for a stream that needs one.
+    ///
+    /// Consulted only for a **compressed** description (C-06): which path
+    /// a stream takes is the stream's to say, so this is a place to look
+    /// and never a mode switch. `None` means the installed codec
+    /// directory.
+    pub codec_dir: Option<PathBuf>,
 }
 
 /// Runs `probe live` to completion (or forever, without `--duration`).
@@ -79,6 +86,28 @@ pub struct LiveOptions {
 /// treat as a failed run; `Ok(false)` means they did. `Err` is a setup
 /// failure (bad SDP, unreceivable stream, can't bind).
 pub fn run(opts: LiveOptions, settings: &Config) -> Result<bool, String> {
+    // **The stream says what it is** (MV-02's rule, C-06's path). A
+    // description whose `a=rtpmap` encoding needs a codec is a compressed
+    // flow and gets a compressed session; anything else takes the path
+    // this tool has always taken. Nothing a person typed decides it —
+    // which is what stops `probe live` from being pointed at the wrong
+    // kind of stream and reporting numbers about the wrong thing.
+    //
+    // Manual mode (`--addr/--port/--width/--height`) is uncompressed by
+    // construction: there is no `a=rtpmap` to read, and inventing an
+    // encoding for a stream nobody described would be the guess the whole
+    // module refuses to make.
+    if let Some(sdp) = &opts.sdp {
+        let outcome =
+            lunalux_sdp::parse(&sdp.text).map_err(|e| format!("parsing {}: {e}", sdp.what))?;
+        if let Some(config) = crate::cmd_coded::coded_config_for(&outcome.description) {
+            for warning in &outcome.warnings {
+                lunalux_log::say!("probe live: {}: {warning}", sdp.what);
+            }
+            return crate::cmd_coded::run(&opts, sdp, config, settings);
+        }
+    }
+
     let Resolved {
         video: config,
         audio: audio_config,
@@ -504,7 +533,7 @@ fn manual_config(addr: Ipv4Addr, port: u16, width: u32, height: u32) -> Receiver
     }
 }
 
-fn maybe_write_png(opts: &LiveOptions, frame: &VideoFrame) -> Result<(), String> {
+pub fn maybe_write_png(opts: &LiveOptions, frame: &VideoFrame) -> Result<(), String> {
     let due_by_count = opts
         .png_every
         .is_some_and(|n| n > 0 && frame.index.is_multiple_of(n));

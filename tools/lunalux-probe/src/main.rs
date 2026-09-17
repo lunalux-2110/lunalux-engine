@@ -12,6 +12,8 @@
 //! ```
 
 mod analyze;
+mod cmd_codecs;
+mod cmd_coded;
 mod cmd_dump;
 mod cmd_info;
 mod cmd_live;
@@ -77,6 +79,37 @@ enum Command {
     /// Join a stream live via a real `lunalux-stream` receiver session:
     /// periodic stats lines, optional PNG snapshots, and an exit code that
     /// reflects whether anything unexplained was dropped.
+    ///
+    /// Uncompressed (ST 2110-20) or compressed (ST 2110-22) is the
+    /// stream's to say, never a flag's: a description whose a=rtpmap
+    /// encoding needs a codec opens a compressed session, and --codec-dir
+    /// says where to find the plugin. Everything else takes the
+    /// uncompressed path.
+    ///
+    /// WHICH NUMBERS GATE THE EXIT CODE
+    ///
+    /// Uncompressed: any RX drop, packets_lost, frames_damaged,
+    /// frames_dropped_no_buffer, sequence_resyncs, an RTP/SRD parse error
+    /// or a placement error. Frames Probe itself skipped, the frame in
+    /// flight at join or at teardown, and the bounded join transient are
+    /// excluded — they are this tool starting and stopping, not the
+    /// stream misbehaving.
+    ///
+    /// Compressed: packets_lost, units_lost, units_refused (coded units
+    /// dropped whole), frames_dropped_decode, frames_dropped_no_buffer
+    /// and the two parse-error counters. frames_damaged does NOT fail the
+    /// run: a compressed frame decoded from the units that did arrive,
+    /// with the rest filled deterministically by the codec and delivered
+    /// flagged, is the contracted degradation — and the loss that caused
+    /// it has already failed the run under its own name. It is reported
+    /// on every line.
+    ///
+    /// Also excluded on the compressed path: the two lifecycle artifacts.
+    /// A receiver joins mid-frame and cannot complete the coded units
+    /// already in flight, and stopping abandons the one unit still open.
+    /// Those are the same at_join and at_teardown allowances the
+    /// uncompressed path makes. Every figure is reported on the line
+    /// under its own name; only the loss in between fails the run.
     Live {
         /// SDP file describing the stream to join, or `-` to read the SDP
         /// from standard input — for the one an operator was handed in an
@@ -140,12 +173,35 @@ enum Command {
         /// but a run measuring the video path alone need not pay for it.
         #[arg(long)]
         no_audio: bool,
+        /// Where to look for codec plugins. Defaults to this machine's
+        /// installed codec directory
+        /// (`~/Library/Application Support/LunaLux/codecs`).
+        ///
+        /// Only consulted for a **compressed** stream: an SDP whose
+        /// encoding needs a codec — `video/pyrowave` — opens a compressed
+        /// session, and anything else takes the uncompressed path. Which
+        /// kind a stream is, is the stream's to say, not a flag's. Run
+        /// `probe codecs` to see what a directory loads.
+        #[arg(long, value_name = "DIR")]
+        codec_dir: Option<PathBuf>,
         /// Write this run's diagnostics to a JSON Lines file: `--log` for
         /// the default location under this machine's results folder, or
         /// `--log <path>` for a file of your choosing. Off unless asked
         /// for, and costs the receive path nothing when off.
         #[arg(long, value_name = "PATH", num_args = 0..=1)]
         log: Option<Option<PathBuf>>,
+    },
+    /// List the codec plugins this machine can load, and name every
+    /// candidate that did not load and why.
+    ///
+    /// The answer to "this compressed stream shows no picture": either
+    /// nothing here answers to its media subtype, or something that
+    /// should have is in the directory refusing to load. From the
+    /// outside those look identical.
+    Codecs {
+        /// Look in this directory instead of the installed one.
+        #[arg(long, value_name = "DIR")]
+        codec_dir: Option<PathBuf>,
     },
 }
 
@@ -224,6 +280,7 @@ fn run(command: Command, config_path: Option<&Path>) -> Result<ExitCode, String>
             png_dir,
             duration,
             no_audio,
+            codec_dir,
             log,
         } => {
             // The settings file is read only for `live` — the pcap
@@ -263,6 +320,7 @@ fn run(command: Command, config_path: Option<&Path>) -> Result<ExitCode, String>
                     png_dir,
                     duration_secs: duration,
                     no_audio,
+                    codec_dir,
                 },
                 &settings.config,
             );
@@ -273,6 +331,14 @@ fn run(command: Command, config_path: Option<&Path>) -> Result<ExitCode, String>
             } else {
                 ExitCode::FAILURE
             })
+        }
+        // No settings file is read: a codec directory is either the flag's
+        // or the installed one, and there is no third answer for a
+        // settings file to give. Listing what a machine can decode should
+        // work on a machine that has never been configured.
+        Command::Codecs { codec_dir } => {
+            print!("{}", cmd_codecs::render(codec_dir.as_deref())?);
+            Ok(ExitCode::SUCCESS)
         }
     }
 }

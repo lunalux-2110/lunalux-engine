@@ -294,6 +294,12 @@ fn declared_packet_buffer_bytes(fmtp: &VideoFmtp) -> usize {
 /// Map a declared ST 2110-20 format onto the engine's format.
 ///
 /// The declining is the interesting part:
+/// - a `sampling`/`depth`/geometry that describes a **compressed** essence
+///   is refused first of all, by the encoding's name. Everything else in
+///   an `a=fmtp` line means the same thing whether the bits are
+///   compressed or not, so the sampling checks below cannot tell the two
+///   apart — and a receiver that reached them would be deciding an
+///   encoding question on a sampling field's evidence.
 /// - `sampling` other than `YCbCr-4:2:2` and `depth` other than 10 are
 ///   refused, because there is no pgroup math for them (adding a format is a
 ///   compile-visible event in `st2110_core::format`, by design).
@@ -307,6 +313,14 @@ fn declared_packet_buffer_bytes(fmtp: &VideoFmtp) -> usize {
 ///   picture we can carry perfectly, and the consumer is told we don't know
 ///   rather than told a guess.
 pub fn video_format_from_fmtp(fmtp: &VideoFmtp) -> Result<VideoFormat, ConfigError> {
+    // Before anything else, and deliberately: this is the whole of the
+    // fix. See `ConfigError::NeedsCodec` for what reaching the sampling
+    // match with a compressed essence used to cost.
+    if fmtp.encoding.needs_codec() {
+        return Err(ConfigError::NeedsCodec {
+            encoding: fmtp.encoding.encoding_name().to_string(),
+        });
+    }
     let pixel = match (&fmtp.sampling, fmtp.depth) {
         (Sampling::YCbCr422, 10) => PixelFormat::YCbCr422_10,
         (Sampling::YCbCr422, depth) => return Err(ConfigError::UnsupportedDepth { value: depth }),
@@ -553,6 +567,79 @@ a=mediaclk:direct=0\r
             config.sources.is_empty(),
             "an ASM join, not a broken SSM one"
         );
+    }
+
+    /// **T-02's mis-accept table, as a regression test.** Every row of it:
+    ///
+    /// | the stream | `from_stream_description` said, before C-06 |
+    /// |---|---|
+    /// | `video/pyrowave`, 4:2:2 | `Ok(...)` — accepted as if it were raw |
+    /// | `video/pyrowave`, 4:4:4 | `UnsupportedSampling { "YCbCr-4:4:4" }` |
+    /// | `video/pyrowave`, 4:2:0 | `UnsupportedSampling { "YCbCr-4:2:0" }` |
+    ///
+    /// The first row is the dangerous one — a joined stream whose coded
+    /// payloads were placed as SRD — and the other two are the misleading
+    /// ones, blaming a sampling field for an encoding this path does not
+    /// handle. All three are now the same refusal, and it names the
+    /// encoding.
+    #[test]
+    fn a_compressed_stream_is_refused_by_its_encoding_and_never_mis_received() {
+        for sampling in ["YCbCr-4:2:2", "YCbCr-4:4:4", "YCbCr-4:2:0"] {
+            let text = ORACLE_SDP
+                .replace("a=rtpmap:96 raw/90000", "a=rtpmap:96 pyrowave/90000")
+                .replace(
+                    ORACLE_FMTP,
+                    &ORACLE_FMTP.replace("sampling=YCbCr-4:2:2", &format!("sampling={sampling}")),
+                );
+            let sdp = lunalux_sdp::parse(&text).expect("SDP parses");
+            let err = ReceiverConfig::from_stream_description(&sdp.description).unwrap_err();
+            assert_eq!(
+                err,
+                ConfigError::NeedsCodec {
+                    encoding: "pyrowave".to_string()
+                },
+                "a {sampling} compressed stream must be refused by its encoding"
+            );
+            // The message is the point: it says what the stream is and
+            // what would decode it, and says nothing about sampling.
+            let said = err.to_string();
+            assert!(said.contains("video/pyrowave"), "{said}");
+            assert!(said.contains("--codec-dir"), "{said}");
+            assert!(!said.contains("sampling"), "{said}");
+        }
+    }
+
+    /// An encoding this crate has no table row for is still not raw, and
+    /// is refused the same way rather than being read as pgroups. The
+    /// null codec's own `video/lunalux-null` is exactly this case, which
+    /// is what makes it a fixture rather than a hypothetical.
+    #[test]
+    fn an_unknown_encoding_name_is_refused_by_name_too() {
+        let text = ORACLE_SDP.replace("a=rtpmap:96 raw/90000", "a=rtpmap:96 lunalux-null/90000");
+        let sdp = lunalux_sdp::parse(&text).expect("SDP parses");
+        let err = ReceiverConfig::from_stream_description(&sdp.description).unwrap_err();
+        assert_eq!(
+            err,
+            ConfigError::NeedsCodec {
+                encoding: "lunalux-null".to_string()
+            }
+        );
+    }
+
+    /// The other direction, unchanged: `raw` is this path's business and a
+    /// description with no `a=rtpmap` at all parses as raw, so neither
+    /// gains a refusal it did not have.
+    #[test]
+    fn raw_and_rtpmap_less_descriptions_are_untouched() {
+        assert_eq!(oracle_config().width, 1920);
+        let text = ORACLE_SDP
+            .lines()
+            .filter(|l| !l.starts_with("a=rtpmap"))
+            .collect::<Vec<_>>()
+            .join("\r\n");
+        let sdp = lunalux_sdp::parse(&text).expect("SDP parses");
+        ReceiverConfig::from_stream_description(&sdp.description)
+            .expect("no a=rtpmap is an uncompressed stream, as it always was");
     }
 
     #[test]

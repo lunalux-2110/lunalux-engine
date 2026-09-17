@@ -1743,6 +1743,8 @@ name = "lunalux-probe"
 version = "0.0.1"
 dependencies = [
  "clap",
+ "lunalux-codec-host",
+ "lunalux-codec-null",
  "lunalux-config",
  "lunalux-log",
  "lunalux-net",

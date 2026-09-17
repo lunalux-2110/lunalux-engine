@@ -38,6 +38,29 @@ pub enum ConfigError {
     UnsupportedSampling { value: String },
     #[error("SDP field `depth={value}` is not receivable: this engine implements 10-bit only")]
     UnsupportedDepth { value: u8 },
+    /// The mirror of [`ConfigError::NotCompressed`], and the more
+    /// dangerous direction of the two.
+    ///
+    /// A compressed essence's `a=fmtp` line carries the same sampling,
+    /// depth, width and height a raw one does — that is exactly why ADR
+    /// 0026's framing could be codec-agnostic — so nothing in those
+    /// fields distinguishes a bitstream from pgroups. Without this
+    /// variant a `video/pyrowave` 4:2:2 stream mapped to a perfectly
+    /// valid-looking uncompressed configuration and its payloads were
+    /// depacketized as ST 2110-20 SRD: coded bytes placed as if they were
+    /// pixels, and the resulting nonsense counted as damage, with nothing
+    /// anywhere saying the essence had never been raw (T-02's measured
+    /// table).
+    ///
+    /// So the encoding is read before the sampling is, and the refusal
+    /// names the encoding rather than blaming a field that is not at
+    /// fault.
+    #[error(
+        "SDP `a=rtpmap` declares `video/{encoding}`, a compressed essence: this is the \
+         ST 2110-20 uncompressed receive path, which would depacketize the bitstream as \
+         pixels. Decoding it needs a codec plugin — see `--codec-dir`"
+    )]
+    NeedsCodec { encoding: String },
     #[error(
         "SDP field `interlace` is set: interlaced and segmented transport is not receivable yet — \
          field-2 row numbering is unverified against real hardware (st2110-core open question)"
