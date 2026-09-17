@@ -589,12 +589,25 @@ enum Task {
     },
 }
 
+/// What the writer does next, in the one order these tasks can be done in.
+///
+/// **Registrations go before reports, and that ordering is load-bearing.**
+/// A report is a fact *about a resource* — "this sender is transmitting" —
+/// and the service can only file it against a resource it has been told
+/// about, so a report sent first is refused by name and lost. An app that
+/// registers a sender and immediately says it is already transmitting is
+/// doing the ordinary thing (ADR 0022's "say what you are already doing,
+/// so a controller connecting later sees the truth rather than a
+/// default"), and before MV-06 that app was answered with a refusal and
+/// then told by the node's own default that it was not transmitting after
+/// all — which switched it off. See
+/// `a_sender_that_says_it_is_transmitting_as_it_registers_is_believed`.
+///
+/// Removals stay first: a resource on its way out should not be
+/// re-registered on the way past.
 fn next_task(shared: &Arc<Shared>) -> Option<Task> {
     let state = shared.lock();
     let generation = state.generation;
-    if let Some(report) = state.reports.first().cloned() {
-        return Some(Task::Report(report));
-    }
     if let Some(key) = state
         .desired
         .iter()
@@ -614,6 +627,9 @@ fn next_task(shared: &Arc<Shared>) -> Option<Task> {
             desired,
             generation,
         });
+    }
+    if let Some(report) = state.reports.first().cloned() {
+        return Some(Task::Report(report));
     }
     // Registered everything; now find out what the node already believes
     // about it all, which is the half of the resync that catches an

@@ -286,6 +286,26 @@ impl PlanarFrame {
         self.stage.as_ref().expect("a live frame holds its stage")
     }
 
+    /// Read the three planes on the CPU, with their strides. Returns
+    /// whether it ran.
+    ///
+    /// **The readback MV-06's uncompressed re-send is built on.** A wall
+    /// composed on the GPU lives in these planes; ST 2110-20 carries
+    /// pgroups; so the -20 path maps the planes once a frame, converts and
+    /// packs. That is a staging copy and it is the one this engine pays on
+    /// purpose — see [`crate::PlanarFramePool`] and MV-02's re-send for
+    /// the path that must never pay one. Held for the call only, so the
+    /// compositor's next pass is not waiting on a CPU lock.
+    ///
+    /// `false` is a surface that would not map: a frame that is *absent*
+    /// rather than slow, which a caller counts rather than sends.
+    pub fn read_planes(&self, read: impl FnOnce(&[&[u8]; 3], [usize; 3])) -> bool {
+        match self.stage.as_ref() {
+            Some(stage) => stage.read_bytes(read),
+            None => false,
+        }
+    }
+
     /// The planes as bytes, for a test or a CPU producer.
     ///
     /// Present because a host-buffer pool is still a legal pool — off
@@ -314,6 +334,54 @@ impl Drop for PlanarFrame {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn what_a_producer_wrote_is_what_the_readback_reads() {
+        // The claim MV-06's -20 re-send rests on, at the smallest scale
+        // that can hold it: the planes handed back for reading are the
+        // ones that were written, per plane and at the strides the
+        // allocation really has. On Darwin these are `IOSurface`s and the
+        // read goes through their CPU mapping; off it they are host
+        // buffers and it is the same call.
+        let pool = PlanarFramePool::new(8, 2, PlanarChroma::Yuv444, true, 1).expect("allocates");
+        let mut frame = pool.acquire().expect("one");
+        frame.write_planes(|planes, strides| {
+            for (p, plane) in planes.iter_mut().enumerate() {
+                for row in 0..2usize {
+                    for x in 0..8usize {
+                        let at = row * strides[p] + x * 2;
+                        // A distinct value per plane, row and column, so a
+                        // plane swap or an off-by-one row is a mismatch
+                        // rather than a plausible picture.
+                        let sample = (p * 1000 + row * 100 + x) as u16;
+                        plane[at..at + 2].copy_from_slice(&sample.to_ne_bytes());
+                    }
+                }
+            }
+        });
+
+        let mut seen = Vec::new();
+        assert!(
+            frame.read_planes(|planes, strides| {
+                for (p, plane) in planes.iter().enumerate() {
+                    for row in 0..2usize {
+                        for x in 0..8usize {
+                            let at = row * strides[p] + x * 2;
+                            seen.push(u16::from_ne_bytes([plane[at], plane[at + 1]]));
+                        }
+                    }
+                }
+            }),
+            "the planes would not map, so there was no wall to read"
+        );
+
+        let expected: Vec<u16> = (0..3)
+            .flat_map(|p| {
+                (0..2).flat_map(move |row| (0..8).map(move |x| (p * 1000 + row * 100 + x) as u16))
+            })
+            .collect();
+        assert_eq!(seen, expected);
+    }
 
     #[test]
     fn a_frame_returns_to_its_pool_when_it_is_dropped() {

@@ -214,6 +214,44 @@ impl PlanarStage {
         }
     }
 
+    /// Hand the three planes to `read` as byte slices, with their
+    /// strides. Returns whether it ran.
+    ///
+    /// The mirror of [`write_bytes`](Self::write_bytes), and the readback
+    /// door MV-06 needs: a wall composed on the GPU into these planes has
+    /// to reach host memory before it can be packed into pgroups for an
+    /// ordinary ST 2110-20 sender. That is a staging copy, deliberately —
+    /// the -20 wire format cannot be produced any other way — and it is
+    /// the one path in this crate allowed to make one. The compressed
+    /// re-send beside it still never calls this, which is what keeps
+    /// MV-02's zero-staging claim true while this exists.
+    ///
+    /// **False means the surface would not map**, which is a black frame
+    /// rather than a slow one, so a caller counts it rather than ignoring
+    /// it. The lock is held only for the call, as `write_bytes` holds it,
+    /// so nothing keeps the CPU lock while the GPU writes the next wall.
+    pub(crate) fn read_bytes(&self, read: impl FnOnce(&[&[u8]; 3], [usize; 3])) -> bool {
+        let strides = self.strides;
+        match &self.storage {
+            Storage::Host(planes) => {
+                let [y, cb, cr] = planes;
+                let views: [&[u8]; 3] = [y, cb, cr];
+                read(&views, strides);
+                true
+            }
+            #[cfg(target_os = "macos")]
+            Storage::Surfaces(surfaces) => {
+                let [y, cb, cr] = surfaces.planes();
+                let (Ok(y), Ok(cb), Ok(cr)) = (y.map(), cb.map(), cr.map()) else {
+                    return false;
+                };
+                let views: [&[u8]; 3] = [&y, &cb, &cr];
+                read(&views, strides);
+                true
+            }
+        }
+    }
+
     /// Bytes between rows, per plane — what the system actually gave, not
     /// what the arithmetic wanted. A producer writing these planes on the
     /// GPU needs them for the same reason the CPU converter does.
