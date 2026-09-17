@@ -304,6 +304,37 @@ pub struct RxConfig {
     /// A multiviewer sets this to its layout's tile count: the wall can
     /// then be routed all afternoon without the receive path allocating.
     pub flow_headroom: usize,
+    /// The interface to tap when this thread starts with **no sockets at
+    /// all** (RX-01).
+    ///
+    /// A BPF tap belongs to one interface, and ordinarily the socket set
+    /// says which: every socket names its own, and
+    /// [`BpfBackend`](crate::rx) opens one tap per distinct name. A
+    /// thread opened with an empty set has nothing to read that from —
+    /// which is why an empty set used to be refused outright, and why the
+    /// one wall whose whole purpose is to be routed to (a multiviewer
+    /// with a layout and no `--sdp`, waiting for a controller) could not
+    /// take the first stream patched into it.
+    ///
+    /// This is the missing fact, and it is exactly the one such a caller
+    /// *does* know about itself: the multiviewer's `--iface`, the
+    /// viewer's `iface`. Given it, a flow-less thread opens a real tap
+    /// with a filter that rejects everything, and the first
+    /// [`RxThread::join_flow`] widens that filter — so the wall's first
+    /// tile lands on the same tap its ninth will, rather than on a tap of
+    /// its own.
+    ///
+    /// **Only consulted when the socket set is empty.** When there are
+    /// sockets they name their own interfaces and this is ignored; a
+    /// patch is never a change of receive configuration (MV-03), and a
+    /// field that could override the sockets would be one.
+    ///
+    /// `None` is the shape of every caller before RX-01. An empty socket
+    /// set with headroom and no interface is refused by name rather than
+    /// guessed at: falling back to the socket path there would open a
+    /// nine-tile wall at the receive performance M4-08 measured at 37.6%
+    /// loss, silently.
+    pub tap_interface: Option<String>,
 }
 
 impl RxConfig {
@@ -323,6 +354,7 @@ impl RxConfig {
             #[cfg(not(target_os = "macos"))]
             bpf_read_timeout: Duration::from_millis(1),
             flow_headroom: 0,
+            tap_interface: None,
         }
     }
 
@@ -330,6 +362,13 @@ impl RxConfig {
     /// See [`RxConfig::flow_headroom`].
     pub fn with_flow_headroom(mut self, slots: usize) -> Self {
         self.flow_headroom = slots;
+        self
+    }
+
+    /// Name the interface to tap when this thread opens with no sockets.
+    /// See [`RxConfig::tap_interface`].
+    pub fn with_tap_interface(mut self, interface: Option<String>) -> Self {
+        self.tap_interface = interface;
         self
     }
 
@@ -941,6 +980,23 @@ struct Sink {
     shared: Arc<RxStats>,
     /// Whether `flows` says which lanes a [`FlowId`] belongs to.
     demuxed: bool,
+    /// Whether flows may still join this thread (RX-01).
+    ///
+    /// It decides one thing: what an all-disconnected sink *means*. On a
+    /// fixed thread it means the work is over — every consumer has
+    /// dropped its queue and no other can appear — and the loop ends,
+    /// which is how a receiver has always stopped when its last reader
+    /// went away. On a **growable** thread it means nothing of the kind:
+    /// a wall with every tile unpatched is an idle wall, not a finished
+    /// one, and the next thing an operator does is route a stream into
+    /// it.
+    ///
+    /// Without this a growable wall survived exactly one trip to empty.
+    /// Taking the last tile off it ended the RX thread, and the next
+    /// patch was refused with "the RX thread has stopped" — the same
+    /// failure an all-empty wall used to give on its *first* patch,
+    /// reached from the other direction.
+    growable: bool,
 }
 
 struct Lane {
@@ -1009,14 +1065,43 @@ impl Sink {
             flows: Vec::new(),
             shared: stats,
             demuxed: false,
+            // `spawn_rx_with` hands back no `RxThread`, so nothing can
+            // ever join this one: its last consumer leaving really is the
+            // end of the work.
+            growable: false,
         }
     }
 
     /// One queue and one set of counters per *consumer*, with `flows`
     /// saying which consumers each [`FlowId`] feeds, plus the thread-level
     /// counters no flow owns.
-    fn per_flow(lanes: Vec<Lane>, flows: Vec<(u16, u16)>, shared: Arc<RxStats>) -> Self {
-        debug_assert!(!lanes.is_empty(), "a sink with no lanes delivers nothing");
+    fn per_flow(
+        lanes: Vec<Lane>,
+        flows: Vec<(u16, u16)>,
+        shared: Arc<RxStats>,
+        growable: bool,
+    ) -> Self {
+        // **No lanes is legal since RX-01**, and only then: a thread
+        // opened with an empty socket set is a wall waiting to be routed
+        // to, and its first lane arrives with the first join. What used
+        // to be asserted here — that there is somewhere to deliver — was
+        // a true statement about every caller before that one, and it is
+        // the wrong shape now.
+        //
+        // The invariant that survives is stronger and holds for the empty
+        // thread too: the runs in `flows` tile `lanes` exactly, so a
+        // packet placed for any flow lands on lanes that exist. A sink
+        // that failed this would deliver one flow's packets into another
+        // flow's queue, which is the bug class MV-03's reserved slots
+        // exist to make unspellable.
+        debug_assert_eq!(
+            lanes.len(),
+            flows
+                .iter()
+                .map(|(_, count)| *count as usize)
+                .sum::<usize>(),
+            "every lane belongs to exactly one flow's run"
+        );
         debug_assert!(
             flows.iter().all(|(_, count)| *count > 0),
             "a flow with no consumer would receive into nothing"
@@ -1026,6 +1111,7 @@ impl Sink {
             flows,
             shared,
             demuxed: true,
+            growable,
         }
     }
 
@@ -1152,8 +1238,27 @@ impl Sink {
     /// handle must not stop the flows its neighbours are still reading —
     /// nor the flow it shares with them (V-05): a flow leaves the thread
     /// only when its *last* consumer does.
+    /// Whether this thread's work is over because nobody is listening.
+    ///
+    /// **A growable thread is never finished this way** (RX-01). Its
+    /// consumers come and go for as long as the wall is open — that is
+    /// what a patch *is* — so an all-disconnected sink is an idle wall,
+    /// and the thread ends when the waker says so (shutdown, or the
+    /// handle being dropped) rather than when the last tile is taken off.
+    ///
+    /// For a fixed thread the old meaning is exactly right and unchanged:
+    /// every consumer has dropped its queue, no other can appear, and
+    /// there is nothing left to receive for.
+    ///
+    /// The empty case matters on its own account, and it is the one that
+    /// bit first: `all()` over no lanes is vacuously *true*, so a thread
+    /// opened with an empty socket set read as fully deserted on its very
+    /// first pass and stopped before any patch could reach it. "Everyone
+    /// has hung up" requires that someone was there.
     fn is_disconnected(&self) -> bool {
-        self.lanes.iter().all(|lane| lane.queue.is_disconnected())
+        !self.growable
+            && !self.lanes.is_empty()
+            && self.lanes.iter().all(|lane| lane.queue.is_disconnected())
     }
 }
 
@@ -1857,6 +1962,17 @@ fn spawn_rx_inner(
     config: &RxConfig,
     interfaces: InterfaceSource,
 ) -> Result<RxReceiver, NetError> {
+    // RX-01's empty set is `spawn_rx_fanout`'s alone. The thread it opens
+    // receives nothing until a flow joins, and joining is
+    // [`RxThread::join_flow`] — a handle this entry point does not hand
+    // back. An empty set here would be a thread that is deaf for its
+    // whole life, so it is refused whatever the config says, rather than
+    // being allowed by a rule written for the path that can grow.
+    if sockets.is_empty() {
+        return Err(NetError::InvalidSocketSet {
+            reason: "at least one socket is required: this entry point returns no RxThread,                      so the thread could never be joined to a flow later — an empty set                      that is filled by joins is spawn_rx_fanout's",
+        });
+    }
     validate_socket_set(&sockets, config)?;
 
     // Built before the backend takes the sockets, because it is the
@@ -2071,7 +2187,7 @@ fn spawn_rx_fanout_inner(
         flow_stats.push(stats_of_this_flow);
         flows.push(of_this_flow);
     }
-    let sink = Sink::per_flow(lanes, ranges, Arc::clone(&shared));
+    let sink = Sink::per_flow(lanes, ranges, Arc::clone(&shared), config.flow_headroom > 0);
 
     // The control side is built from the backend *before* it is moved on
     // to the thread: after that, the tap's link type and snaplen are the
@@ -2149,9 +2265,31 @@ fn control_plan_for(_backend: &Backend) {}
 /// receives nothing.
 fn validate_socket_set(sockets: &[RxSocket], config: &RxConfig) -> Result<usize, NetError> {
     if sockets.is_empty() {
-        return Err(NetError::InvalidSocketSet {
-            reason: "at least one socket is required",
-        });
+        // **The flow-less thread** (RX-01). An empty set is legal in
+        // exactly one shape: a thread with room to grow and an interface
+        // to tap. That is a wall waiting to be routed to — the one wall
+        // whose entire purpose is to be patched — and it is the only
+        // reason to open a thread that receives nothing yet.
+        //
+        // The two refusals below are deliberately different questions.
+        // Without headroom, the thread could never receive anything at
+        // all, which is the pre-RX-01 message unchanged. With headroom
+        // but no interface, the caller has asked for something openable
+        // only on the socket path, and taking it there silently would put
+        // a nine-tile wall on the backend M4-08 measured at 37.6% loss
+        // without anyone being told. The interface is what an empty wall
+        // knows about itself; it has to say it.
+        if config.flow_headroom == 0 {
+            return Err(NetError::InvalidSocketSet {
+                reason: "at least one socket is required, or flow_headroom and a tap                          interface for a thread that starts empty and is joined later",
+            });
+        }
+        if config.tap_interface.is_none() {
+            return Err(NetError::InvalidSocketSet {
+                reason: "a thread opened with no sockets must name the interface to tap                          (RxConfig::tap_interface): the socket set is what ordinarily says                          which interface a tap belongs to, and an empty set says nothing",
+            });
+        }
+        return Ok(0);
     }
     if sockets.len() > u16::MAX as usize {
         return Err(NetError::InvalidSocketSet {
@@ -3111,6 +3249,25 @@ impl BpfBackend {
         let mut filters: Vec<Vec<FlowFilter>> = Vec::new();
         let mut routes: Vec<BpfRoute> = Vec::new();
 
+        // **The flow-less tap** (RX-01): no sockets, so nothing here names
+        // an interface and `RxConfig::tap_interface` is the only thing
+        // that can. One tap, no flows, a filter that rejects everything —
+        // and `build_join_request` widens it when the first stream is
+        // routed in. `validate_socket_set` has already refused the empty
+        // set without an interface, so reaching here without one is a
+        // caller that bypassed it; it falls back to the socket path
+        // rather than opening a tap on a guess.
+        if sockets.is_empty() {
+            let interface = config.tap_interface.as_deref().ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "an empty socket set names no interface, and RxConfig::tap_interface                      was not set",
+                )
+            })?;
+            interfaces.push(interface.to_string());
+            filters.push(Vec::new());
+        }
+
         for (index, socket) in sockets.iter().enumerate() {
             let interface = socket.interface_name();
             if interface.is_empty() {
@@ -3154,7 +3311,17 @@ impl BpfBackend {
             // them, so its buffer has to cover all of them. Darwin clamps
             // and reports back, so over-asking costs nothing and the note
             // records what was granted.
-            let want = config.bpf_buffer_bytes.saturating_mul(flows.len());
+            //
+            // `max(1)` for the flow-less tap (RX-01): the buffer is
+            // allocated by the kernel at `BIOCSETIF` and **cannot be
+            // resized afterwards**, so a tap opened for zero flows would
+            // be stuck with a zero-byte buffer for the whole life of the
+            // wall — every stream later routed onto it arriving into
+            // nothing. One flow's worth is the right floor: it is what
+            // the first tile would have asked for had it been there at
+            // startup, and every join after it draws on the headroom the
+            // caller already sized the pool for.
+            let want = config.bpf_buffer_bytes.saturating_mul(flows.len().max(1));
             let tap_config = crate::bpf::TapConfig {
                 buffer_bytes: want,
                 snaplen,

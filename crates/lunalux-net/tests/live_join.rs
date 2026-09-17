@@ -445,3 +445,264 @@ fn a_bpf_tap_takes_a_new_flow_without_the_running_ones_missing_a_packet() {
         "the joined flow received nothing, so the tap's filter never widened"
     );
 }
+
+// ---------------------------------------------------------------------
+// RX-01: a thread that opens with no flows at all
+// ---------------------------------------------------------------------
+
+/// **The empty set is legal in exactly one shape**: room to grow, and an
+/// interface to tap.
+///
+/// A thread opened this way is a wall waiting to be routed to — a
+/// multiviewer with a layout and no `--sdp`, sitting in front of a
+/// controller. It receives nothing until the first join, and that join is
+/// the thing the whole arrangement exists for.
+#[test]
+fn a_thread_with_no_sockets_opens_on_an_interface_and_takes_the_first_join() {
+    let port = free_port();
+    let timebase: Arc<dyn TimeBase> = Arc::new(SystemTimeBase::new());
+    let config = RxConfig::new(4096)
+        .with_path(ReceivePathPreference::Socket)
+        .with_flow_headroom(4)
+        // Named even on the socket path, where no tap is opened: the
+        // configuration must mean the same thing on both backends, and a
+        // caller that may land on either cannot be asked to know which.
+        .with_tap_interface(Some(loopback().to_string()));
+    let pool = BufferPool::new(4096, 2048).expect("a pool");
+
+    let (mut thread, flows) =
+        lunalux_net::spawn_rx_flows(Vec::new(), pool, Arc::clone(&timebase), &config)
+            .expect("a thread with no flows opens");
+    assert!(flows.is_empty(), "nothing is being received yet");
+    assert_eq!(
+        thread.join_headroom(),
+        Some(4),
+        "every slot is still free on a thread that started empty"
+    );
+
+    let blast = Blast::start(port);
+    let joined = thread
+        .join_flow(&FlowJoin {
+            bind: SocketAddrV4::new(HOST, port),
+            interface: InterfaceSelector::Default,
+            sources: Vec::new(),
+        })
+        .expect("the first flow joins a thread that started with none");
+    assert_eq!(
+        joined.flow(),
+        FlowId(0),
+        "the first join takes the first slot"
+    );
+
+    // And it really receives: a thread that opened deaf and stayed deaf
+    // would pass every assertion above.
+    let mut seen = Vec::new();
+    let until = Instant::now() + Duration::from_secs(2);
+    while seen.is_empty() && Instant::now() < until {
+        drain(&joined, &mut seen);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    blast.finish();
+    assert!(
+        !seen.is_empty(),
+        "the flow joined a thread that started empty but no packet arrived"
+    );
+
+    thread.shutdown();
+}
+
+/// **The new case must not become a silent guess.** An empty set with
+/// headroom and no interface is refused, naming the field to set.
+///
+/// Falling back would be worse than refusing: with nothing to tap, the
+/// thread would open on the socket path, and a nine-tile wall would then
+/// run at the receive performance M4-08 measured at 37.6% loss with
+/// nobody told why.
+#[test]
+fn an_empty_set_without_an_interface_is_refused_by_name() {
+    let timebase: Arc<dyn TimeBase> = Arc::new(SystemTimeBase::new());
+    let config = RxConfig::new(1024).with_flow_headroom(4);
+    let pool = BufferPool::new(256, 2048).expect("a pool");
+
+    let refused = lunalux_net::spawn_rx_flows(Vec::new(), pool, Arc::clone(&timebase), &config)
+        .err()
+        .expect("an empty set with no interface is refused");
+    let message = refused.to_string();
+    assert!(
+        message.contains("tap_interface"),
+        "the refusal must name the field to set: {message}"
+    );
+}
+
+/// And an empty set with **no headroom** is still the old refusal: a
+/// thread with no flows and no way to gain any would receive nothing,
+/// ever. Two different mistakes, two different sentences.
+#[test]
+fn an_empty_set_without_headroom_is_still_refused() {
+    let timebase: Arc<dyn TimeBase> = Arc::new(SystemTimeBase::new());
+    let config = RxConfig::new(1024).with_tap_interface(Some(loopback().to_string()));
+    let pool = BufferPool::new(256, 2048).expect("a pool");
+
+    let refused = lunalux_net::spawn_rx_flows(Vec::new(), pool, Arc::clone(&timebase), &config)
+        .err()
+        .expect("an empty set with no headroom is refused");
+    let message = refused.to_string();
+    assert!(
+        message.contains("flow_headroom"),
+        "the refusal must name what would make it openable: {message}"
+    );
+}
+
+/// **A wall survives being emptied.** Taking the last tile off a growable
+/// thread leaves it idle, not finished — the next thing an operator does
+/// is route something in again.
+///
+/// This is the same defect RX-01 fixes at the other end, reached from the
+/// other direction: an all-disconnected sink used to end the RX thread,
+/// so a wall emptied once refused every patch afterwards with "the RX
+/// thread has stopped".
+#[test]
+fn a_growable_thread_survives_every_flow_leaving() {
+    let first = free_port();
+    let second = free_port();
+    let timebase: Arc<dyn TimeBase> = Arc::new(SystemTimeBase::new());
+    let config = RxConfig::new(4096)
+        .with_path(ReceivePathPreference::Socket)
+        .with_flow_headroom(4)
+        .with_tap_interface(Some(loopback().to_string()));
+    let pool = BufferPool::new(4096, 2048).expect("a pool");
+
+    let (mut thread, _none) =
+        lunalux_net::spawn_rx_flows(Vec::new(), pool, Arc::clone(&timebase), &config)
+            .expect("a thread with no flows opens");
+
+    let joined = thread
+        .join_flow(&FlowJoin {
+            bind: SocketAddrV4::new(HOST, first),
+            interface: InterfaceSelector::Default,
+            sources: Vec::new(),
+        })
+        .expect("the first flow joins");
+    let slot = joined.flow();
+    // Dropping the handle is what disconnects the lane — the wall taking
+    // its last tile off.
+    drop(joined);
+    thread.leave_flow(slot).expect("the flow leaves");
+
+    let blast = Blast::start(second);
+    let again = thread
+        .join_flow(&FlowJoin {
+            bind: SocketAddrV4::new(HOST, second),
+            interface: InterfaceSelector::Default,
+            sources: Vec::new(),
+        })
+        .expect("a wall emptied back to nothing can still be routed to");
+
+    let mut seen = Vec::new();
+    let until = Instant::now() + Duration::from_secs(2);
+    while seen.is_empty() && Instant::now() < until {
+        drain(&again, &mut seen);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    blast.finish();
+    assert!(
+        !seen.is_empty(),
+        "the wall was routed to again but nothing arrived"
+    );
+
+    thread.shutdown();
+}
+
+/// The loopback interface's kernel name, which differs by platform.
+fn loopback() -> &'static str {
+    if cfg!(target_os = "macos") {
+        "lo0"
+    } else {
+        "lo"
+    }
+}
+
+/// **The flow-less tap, on the backend it exists for.**
+///
+/// The socket-path tests above prove the seam; this proves the thing that
+/// was in doubt. A BPF tap is opened on an interface with **no flows at
+/// all** — a filter that rejects everything — and the first join widens
+/// it. Before RX-01 this could not be expressed twice over: `BpfTap::open`
+/// refused an empty flow list, and the filter builder would have emitted
+/// an "empty" program that *accepted every IPv4/UDP frame on the
+/// interface*, which is why refusing was the right thing to do until the
+/// builder could say the other thing.
+///
+/// Skips loudly without a BPF device, in this file's style: a host that
+/// has not run `setup-macos-bpf-capture.sh` is not a bug in this crate,
+/// but a skip that reads like a pass is how a platform assumption rots.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_flow_less_bpf_tap_opens_and_the_first_join_widens_its_filter() {
+    let interface = match lunalux_net::list_interfaces()
+        .expect("enumerate interfaces")
+        .into_iter()
+        .find(|iface| iface.name == "lo0")
+    {
+        Some(iface) => iface.name,
+        None => {
+            eprintln!("SKIP: no lo0 on this host");
+            return;
+        }
+    };
+
+    let port = free_port();
+    let timebase: Arc<dyn TimeBase> = Arc::new(SystemTimeBase::new());
+    let config = RxConfig::new(4096)
+        .with_path(ReceivePathPreference::Bpf)
+        .with_flow_headroom(4)
+        .with_tap_interface(Some(interface.clone()));
+    let pool = BufferPool::new(4096, 2048).expect("a pool");
+
+    let (mut thread, flows) =
+        match lunalux_net::spawn_rx_flows(Vec::new(), pool, Arc::clone(&timebase), &config) {
+            Ok(started) => started,
+            Err(lunalux_net::NetError::BpfUnavailable { reason }) => {
+                eprintln!(
+                    "SKIP: this host cannot open a BPF device ({reason}). RX-01's flow-less \
+                     tap was NOT checked on the backend a wall uses — run \
+                     lunalux-meta/workflow/setup-macos-bpf-capture.sh once."
+                );
+                return;
+            }
+            Err(other) => panic!("unexpected failure: {other}"),
+        };
+    assert!(flows.is_empty(), "a tap with no flows receives nothing yet");
+    assert_eq!(
+        thread.receive_path(),
+        lunalux_net::ReceivePath::Bpf,
+        "asked for BPF and got something else, so this proves nothing about the tap"
+    );
+
+    // The tap has to be in `poll` before anything is sent, or startup is
+    // measured as loss.
+    std::thread::sleep(Duration::from_millis(150));
+    let joined = thread
+        .join_flow(&FlowJoin {
+            bind: SocketAddrV4::new(HOST, port),
+            interface: InterfaceSelector::Name(interface.clone()),
+            sources: Vec::new(),
+        })
+        .expect("the first flow joins a tap that was opened with none");
+    let blast = Blast::start(port);
+
+    let mut seen = Vec::new();
+    let until = Instant::now() + Duration::from_secs(3);
+    while seen.is_empty() && Instant::now() < until {
+        drain(&joined, &mut seen);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    blast.finish();
+    assert!(
+        !seen.is_empty(),
+        "the filter was widened for this flow but the tap delivered nothing — a flow-less \
+         tap that cannot be widened is worse than one that was never opened"
+    );
+
+    thread.shutdown();
+}

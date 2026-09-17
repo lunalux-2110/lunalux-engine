@@ -208,12 +208,15 @@ impl BpfTap {
                  InterfaceSelector::Default cannot say which one",
             ));
         }
-        if flows.is_empty() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "a BPF tap with no flows would capture nothing",
-            ));
-        }
+        // A tap with no flows is legal since RX-01, and it is the whole
+        // of what an empty wall opens: the interface is attached and the
+        // filter rejects everything, so the kernel copies nothing until a
+        // join installs a wider program. It used to be refused here
+        // because the filter builder could not express it — an empty
+        // program fell through to `Accept` — which `filter::build` now
+        // handles as its first arm.
+        //
+        // The refusal was never about the tap; it was about the filter.
         // Batching with no timer is an unbounded wait: without immediate
         // mode the device only becomes readable when the buffer fills, so
         // a flow that stops mid-frame would strand whatever is in there
@@ -941,6 +944,22 @@ mod filter {
         flows: &[FlowFilter],
         snaplen: usize,
     ) -> Option<Vec<BpfInsn>> {
+        // **No flows: reject everything, explicitly.** A tap with no flows
+        // is RX-01's flow-less tap — a wall waiting to be routed to — and
+        // it must copy nothing until a join widens the filter.
+        //
+        // This arm is not an optimisation, it is a correctness fix. The
+        // per-flow chain below is what ends in a jump to `Reject`; with no
+        // flows the block's last instruction falls *through*, and what it
+        // falls through to is the `Accept` return `resolve` appends. An
+        // empty filter built by the general path would therefore accept
+        // every IPv4/UDP frame on the interface — the opposite of what
+        // "no flows" means, and the reason `BpfTap::open` used to refuse
+        // the case outright rather than emit it.
+        if flows.is_empty() {
+            return resolve(vec![stmt(RET | K, 0)], snaplen);
+        }
+
         let mut program: Vec<Pending> = Vec::new();
 
         match link {
@@ -1431,6 +1450,71 @@ mod tests {
     }
 
     const SNAP: usize = 2048;
+
+    /// **A tap with no flows copies nothing** — RX-01's flow-less tap,
+    /// which is what an all-empty wall opens while it waits to be routed
+    /// to.
+    ///
+    /// The assertion that matters is that the answer is *reject*, on both
+    /// link types, for traffic that any configured flow would have
+    /// accepted. Before RX-01 the general path could not express this: an
+    /// empty flow list emitted the four qualifying instructions and then
+    /// fell through to the `Accept` return, so the program accepted every
+    /// IPv4/UDP frame on the interface. A tap opened on that filter would
+    /// have copied the whole network into a buffer nobody reads — which
+    /// is why the empty case was refused at the tap rather than built.
+    #[test]
+    fn a_filter_with_no_flows_rejects_everything() {
+        let program = filter::build(LinkType::Ethernet, &[], SNAP).unwrap();
+        for tagged in [false, true] {
+            assert_eq!(
+                filter::simulate(
+                    &program,
+                    &ethernet_frame(tagged, Ipv4Addr::new(239, 10, 10, 1), 20000, 100)
+                ),
+                0,
+                "a flow-less tap captured an IPv4/UDP frame (tagged: {tagged})"
+            );
+        }
+
+        // And on `lo0`'s DLT_NULL encapsulation, which is what every
+        // loopback wall in this repo runs over.
+        let program = filter::build(LinkType::Null, &[], SNAP).unwrap();
+        for family in [AF_INET.to_ne_bytes(), AF_INET.swap_bytes().to_ne_bytes()] {
+            let mut frame = family.to_vec();
+            frame.extend_from_slice(&ipv4_udp(Ipv4Addr::new(127, 0, 0, 1), 20000, 32));
+            assert_eq!(
+                filter::simulate(&program, &frame),
+                0,
+                "a flow-less loopback tap captured a frame"
+            );
+        }
+    }
+
+    /// And the filter a join installs afterwards accepts exactly that
+    /// flow — the flow-less program is a starting state, not a dead end.
+    #[test]
+    fn a_flow_joined_onto_a_flow_less_tap_is_accepted() {
+        let wanted = Ipv4Addr::new(239, 10, 10, 1);
+        let other = Ipv4Addr::new(239, 10, 10, 2);
+        let widened = filter::build(
+            LinkType::Ethernet,
+            &[FlowFilter {
+                dst_ip: wanted,
+                dst_port: 20000,
+            }],
+            SNAP,
+        )
+        .unwrap();
+        assert_eq!(
+            filter::simulate(&widened, &ethernet_frame(false, wanted, 20000, 100)),
+            SNAP as u32
+        );
+        assert_eq!(
+            filter::simulate(&widened, &ethernet_frame(false, other, 20000, 100)),
+            0
+        );
+    }
 
     #[test]
     fn the_ethernet_filter_accepts_only_the_configured_flows() {
