@@ -396,3 +396,56 @@ fn rebuild(
 fn label_for(label: &str) -> String {
     format!("multiview.{label}")
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// **A routed tile names the wall's interface** — the coupling RX-01
+    /// depends on, and the one that would fail silently.
+    ///
+    /// An empty wall opens a flow-less tap on the interface it was given,
+    /// and a flow is placed on that tap by *matching its interface name*.
+    /// So a stream a controller routes in has to arrive carrying the same
+    /// name: a spec left as `InterfaceSelector::Default` cannot be placed
+    /// on a tap and is refused by name, which on a BPF-backed wall would
+    /// mean every controller-routed tile failing while the same wall
+    /// worked perfectly on a host with no BPF device.
+    ///
+    /// `spec_for_sdp` is where the two meet, and this is the assertion
+    /// that they agree.
+    #[test]
+    fn a_stream_routed_by_a_controller_arrives_on_the_walls_interface() {
+        let wall = Wall::new(
+            Layout::preset("2x2").expect("a built-in layout"),
+            Some("en7".to_string()),
+            None,
+        );
+        let spec = wall.spec_for_sdp("routed to tile-0".to_string(), "v=0\r\n".to_string());
+        match spec {
+            SourceSpec::Live { iface, .. } => assert_eq!(
+                iface.as_deref(),
+                Some("en7"),
+                "a routed tile must arrive on the interface the wall's tap was opened on"
+            ),
+            other => panic!("a routed stream must be a live one: {other:?}"),
+        }
+    }
+
+    /// And a wall told no interface passes none on, rather than inventing
+    /// one. That is the case where the tap is not opened at all and each
+    /// stream keeps its own — the pre-RX-01 fallback, which stays correct
+    /// for a standalone viewer.
+    #[test]
+    fn a_wall_with_no_interface_routes_without_naming_one() {
+        let wall = Wall::new(
+            Layout::preset("2x2").expect("a built-in layout"),
+            None,
+            None,
+        );
+        match wall.spec_for_sdp("routed".to_string(), "v=0\r\n".to_string()) {
+            SourceSpec::Live { iface, .. } => assert_eq!(iface, None),
+            other => panic!("a routed stream must be a live one: {other:?}"),
+        }
+    }
+}

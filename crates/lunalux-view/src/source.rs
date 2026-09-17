@@ -1040,8 +1040,14 @@ pub fn start_growable(
     // deliberate rather than a leftover: for a *standalone* compressed
     // viewer a tap of its own is correct (MV-05), and a tap opened on a
     // guessed interface would be worse than the fallback it replaced.
+    // `headroom > 0` rather than "there is anything to receive": a
+    // flow-less tap is opened for a **wall**, and headroom is what makes
+    // something a wall. `start` passes zero, so a standalone viewer of a
+    // single compressed stream keeps the own-socket path MV-05 recorded
+    // as correct for it — one tap either way, and not a behaviour this
+    // brief has any reason to change.
     let flow_slots = headroom + coded_indices.len();
-    if !socket_indices.is_empty() || (flow_slots > 0 && tap_interface.is_some()) {
+    if !socket_indices.is_empty() || (headroom > 0 && tap_interface.is_some()) {
         let configs: Vec<ReceiverConfig> = socket_indices
             .iter()
             .map(|index| match &prepared[*index] {

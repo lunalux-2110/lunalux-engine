@@ -525,8 +525,7 @@ fn an_empty_set_without_an_interface_is_refused_by_name() {
     let pool = BufferPool::new(256, 2048).expect("a pool");
 
     let refused = lunalux_net::spawn_rx_flows(Vec::new(), pool, Arc::clone(&timebase), &config)
-        .err()
-        .expect("an empty set with no interface is refused");
+        .expect_err("an empty set with no interface is refused");
     let message = refused.to_string();
     assert!(
         message.contains("tap_interface"),
@@ -544,8 +543,7 @@ fn an_empty_set_without_headroom_is_still_refused() {
     let pool = BufferPool::new(256, 2048).expect("a pool");
 
     let refused = lunalux_net::spawn_rx_flows(Vec::new(), pool, Arc::clone(&timebase), &config)
-        .err()
-        .expect("an empty set with no headroom is refused");
+        .expect_err("an empty set with no headroom is refused");
     let message = refused.to_string();
     assert!(
         message.contains("flow_headroom"),
