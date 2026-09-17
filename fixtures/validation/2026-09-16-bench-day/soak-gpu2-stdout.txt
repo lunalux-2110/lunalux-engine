@@ -1,0 +1,18 @@
+multiview: logging this run to /Users/engineer/Desktop/Project 2110/lunalux-engine/fixtures/validation/2026-09-16-bench-day/soak-gpu2.jsonl
+lunalux-multiview: synthetic 1920x1080@60 — loopback 127.0.0.1:64701
+lunalux-multiview: synthetic 1920x1080@60 — loopback 127.0.0.1:59495
+lunalux-multiview: synthetic 1920x1080@60 — loopback 127.0.0.1:51054
+lunalux-multiview: codec loaded: PyroWave (Metal) (pyrowave) 0.1.0 — video/pyrowave [/Users/engineer/Desktop/Project 2110/lunalux-codec-pyrowave/build/lunalux-codec-pyrowave.dylib]
+lunalux-multiview: re-sending the wall as pyrowave to 239.21.40.1:5040 (1920x1080 60 fps, 4 bpp, 4:4:4 10-bit, surface path)
+viewer-dev: rendering on Apple M2 (IntegratedGpu, metal backend, driver unreported)
+lunalux-multiview: composing the wall at 1920x1080, 4:4:4 10-bit planar, straight into the sender's surfaces
+lunalux-multiview: re-send — NMOS: not available. · This machine's node is hosted by LunaLux Bench, which is not running. · Start Bench to put this source on the control plane. · The stream description above works either way.
+lunalux-multiview: [synthetic :64701] 68179 frames ok, 0 damaged, 1 dropped (1 consumer, 0 no buffer); 254581079 packets placed, 0 lost in 0 events; rx 254581117 packets, 0 drops, 0 kernel-tap drops
+lunalux-multiview: [synthetic :64701] shown 68173 / repeated 93813 / skipped 4; upload 1.39 ms copy + 0.12 ms submit (worst 18.69 / 1.61) over 68173 frames
+lunalux-multiview: [synthetic :59495] 68126 frames ok, 0 damaged, 1 dropped (1 consumer, 0 no buffer); 254385140 packets placed, 0 lost in 0 events; rx 254385165 packets, 0 drops, 0 kernel-tap drops
+lunalux-multiview: [synthetic :59495] shown 68121 / repeated 93865 / skipped 4; upload 1.31 ms copy + 0.10 ms submit (worst 26.85 / 1.36) over 68121 frames
+lunalux-multiview: [synthetic :51054] 67939 frames ok, 0 damaged, 2 dropped (2 consumer, 0 no buffer); 253685200 packets placed, 0 lost in 0 events; rx 253685215 packets, 0 drops, 0 kernel-tap drops
+lunalux-multiview: [synthetic :51054] shown 67932 / repeated 94054 / skipped 4; upload 1.26 ms copy + 0.09 ms submit (worst 29.64 / 2.35) over 67932 frames
+lunalux-multiview: re-send — compose cpu 0.288 ms mean / 17.245 worst, ready 16.379 / 108.773 (a pass is the floor) over 161985 frames; 0 skipped for want of a frame, 0 failed
+lunalux-multiview: re-send — 161981 frames sent, 48735467 packets, 395818552512 coded bits (2443610 bits/frame, 300 packets/frame); encode 3.773 ms mean / 12.687 worst
+lunalux-multiview: re-send — surface path taken: yes; unpack 0.000 ms (zero means no conversion happened anywhere); 161985 frames submitted by the window, 4 dropped by the queue, 0 refused by the encoder

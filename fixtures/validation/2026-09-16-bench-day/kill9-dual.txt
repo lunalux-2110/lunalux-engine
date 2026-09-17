@@ -1,0 +1,10 @@
+  host: lunalux-multiview (65656) stopped renewing its lease on this machine's node service, so its 1 resource(s) have been taken off the node. Its identities are kept, so the same resources come back with the same ids when it returns.
+
+  R-35, both walls: kill -9 cleared both senders in 47.4 s (lease 30 s, host sweeping every 3 s)
+
+test kill_9_clears_both_senders_from_the_node ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 3 filtered out; finished in 48.21s
+
+
+[exited with code 0]
