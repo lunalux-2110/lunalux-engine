@@ -164,6 +164,19 @@ pub enum StreamError {
     /// almost always a group from an engine that has since been shut down.
     #[error("this engine has no such RX group; it may belong to an engine that was shut down")]
     NoSuchRxGroup,
+    /// A flow wanted packet buffers larger than the shared RX thread's
+    /// pool holds (MV-05).
+    ///
+    /// Refused rather than accepted, because the alternative is silent:
+    /// the thread's pool was sized once when the group was opened, a
+    /// buffer cannot be grown while the RX thread is reading it, and a
+    /// stream whose datagrams do not fit would be *truncated* — which
+    /// arrives as a damaged picture with no line anywhere saying the
+    /// buffer was the reason.
+    #[error(
+        "this stream wants {wanted}-byte packet buffers and the shared RX thread's pool holds          {available}: a pool is sized when its group is opened and cannot grow under the RX          thread, so open the group with buffers this large or give this stream a session of          its own"
+    )]
+    PacketBufferTooSmallForGroup { wanted: usize, available: usize },
     #[error(
         "sender configuration emits no essence: `send_video` is false and no audio essence is \
          configured, so there would be nothing to open a socket for"

@@ -151,6 +151,19 @@ impl Receiver {
         self.link.as_ref().map(RxLink::snapshot)
     }
 
+    /// Which flow of a growable shared RX thread this session reads, or
+    /// `None` for a session that is not on one (its own socket, a replayed
+    /// capture, a test harness).
+    ///
+    /// Exposed by MV-05 so a *mixed* wall can prove the property that brief
+    /// is about: every tile — compressed or not — naming a flow on the one
+    /// group is what "all live on one tap" means, and it is checkable
+    /// rather than inferred from a session count that would read the same
+    /// either way.
+    pub fn flow(&self) -> Option<FlowId> {
+        self.flow
+    }
+
     /// Drop the handle but keep the frame queue.
     pub fn into_frames(self) -> FrameReceiver {
         self.frames
@@ -642,6 +655,12 @@ pub struct CodedReceiver {
     stats: Arc<CodedSessionStats>,
     receive_path: Option<ReceivePath>,
     thread_policy: Option<ThreadReservation>,
+    /// The flow slot this session holds on a growable shared RX thread,
+    /// for [`Engine::leave_coded_receiver`] to give back (MV-05).
+    ///
+    /// `None` for a session on its own socket, where there is no slot
+    /// machinery to take part in — exactly as [`Receiver::flow`] means it.
+    flow: Option<FlowId>,
 }
 
 impl CodedReceiver {
@@ -685,6 +704,12 @@ impl CodedReceiver {
     /// The real-time reservation in force on the session thread.
     pub fn thread_policy(&self) -> Option<ThreadReservation> {
         self.thread_policy
+    }
+
+    /// Which flow of a growable shared RX thread this session reads, or
+    /// `None` for one on its own socket. See [`Receiver::flow`].
+    pub fn flow(&self) -> Option<FlowId> {
+        self.flow
     }
 
     /// Drop the handle but keep the frame queue.
@@ -879,6 +904,12 @@ impl Engine {
     /// passes its layout's tile count: the wall can then be routed all
     /// afternoon without the receive path allocating, because everything a
     /// join needs is reserved now.
+    ///
+    /// Since MV-05 a **compressed** flow spends that headroom too
+    /// ([`join_coded_receiver`](Self::join_coded_receiver)), which is what
+    /// makes a mixed wall one tap. It costs the same as a raw one: a -22
+    /// receiver's packet pool and queue defaults are the -20 receiver's
+    /// defaults, so the per-flow share reserved below covers either kind.
     ///
     /// An **empty** config set is allowed here and refused by
     /// `add_receivers`, and the difference is MV-03's: a wall whose tiles
@@ -1390,7 +1421,123 @@ impl Engine {
             stats,
             receive_path: None,
             thread_policy,
+            flow: None,
         })
+    }
+
+    /// **Put a compressed receiver on a thread that is already running**
+    /// (MV-05) — the coded twin of
+    /// [`join_receiver`](Self::join_receiver).
+    ///
+    /// This is what makes a *mixed* wall one tap: a compressed tile joins
+    /// the same shared RX thread its raw neighbours are on, rather than
+    /// opening a tap of its own. MV-02 left a compressed session on its own
+    /// socket and wrote down the cost — nine compressed tiles would be nine
+    /// taps, which is the configuration M4-08 measured at 37.6% loss — and
+    /// MV-03 had to refuse a compressed tile from a live wall by name
+    /// because of it. Both of those close here.
+    ///
+    /// Nothing below the transport knows the difference, which is why there
+    /// is so little to this: a -22 flow binds a socket exactly as a -20 one
+    /// does ([`coded_socket_config_for`] and `socket_config_for` hand the
+    /// same function their fields), and
+    /// [`add_coded_receiver_with_source`](Self::add_coded_receiver_with_source)
+    /// has taken a [`PacketSource`] since C-02. The flow slot, the filter
+    /// recompile and the undisturbed neighbours are all MV-03's machinery,
+    /// used rather than duplicated.
+    ///
+    /// The group's packet queue depth and buffer size are used, not the
+    /// config's — as on the raw join, because those belong to the thread
+    /// and the pool it was opened with. Everything above the transport
+    /// (the frame pool, the frame queue, `max_coded_unit_bytes`, the
+    /// decoder's geometry) still comes from `config`.
+    ///
+    /// Fails without starting anything if the group has no room, has
+    /// stopped, names an interface the thread has no tap on, or the codec
+    /// refuses the geometry — all by name.
+    pub fn join_coded_receiver(
+        &mut self,
+        group: &RxGroup,
+        config: CodedReceiverConfig,
+        plugin: &lunalux_codec_host::CodecPlugin,
+    ) -> Result<CodedReceiver, StreamError> {
+        // The pool is the thread's and was sized when the group was
+        // opened; a datagram that does not fit would be truncated and
+        // would read as a damaged picture. Refused by name instead.
+        if config.packet_buffer_bytes > group.buffer_bytes {
+            return Err(StreamError::PacketBufferTooSmallForGroup {
+                wanted: config.packet_buffer_bytes,
+                available: group.buffer_bytes,
+            });
+        }
+        let socket = coded_socket_config_for(&config);
+        let rx_thread = self
+            .rx_threads
+            .get_mut(group.thread)
+            .ok_or(StreamError::NoSuchRxGroup)?;
+        let flow = rx_thread.join_flow(&lunalux_net::FlowJoin {
+            bind: socket.bind,
+            interface: socket.interface,
+            sources: socket.sources,
+        })?;
+        let id = flow.flow();
+        let mut receiver = self.add_coded_receiver_with_source(config, flow, id, plugin)?;
+        receiver.receive_path = group.receive_path;
+        receiver.flow = Some(id);
+        Ok(receiver)
+    }
+
+    /// **Take a compressed receiver off a running thread** (MV-05): stop
+    /// its session and give its flow slot back.
+    ///
+    /// The coded twin of [`leave_receiver`](Self::leave_receiver), and both
+    /// halves matter for the same reason: dropping the [`CodedReceiver`]
+    /// alone stops the consumer reading while the thread carries on
+    /// filtering, copying and counting a stream nobody wants, and the slot
+    /// is what the next patch reuses.
+    ///
+    /// Returns the session's final counters — the before/after a patch is
+    /// judged by.
+    pub fn leave_coded_receiver(
+        &mut self,
+        group: &RxGroup,
+        receiver: &CodedReceiver,
+    ) -> Result<Option<CodedSessionStatsSnapshot>, StreamError> {
+        let final_stats = self.stop_coded_session(receiver.id());
+        let Some(flow) = receiver.flow else {
+            // Its own socket, so there is no slot machinery to take part
+            // in. Stopping the session is the whole of it.
+            return Ok(final_stats);
+        };
+        let rx_thread = self
+            .rx_threads
+            .get_mut(group.thread)
+            .ok_or(StreamError::NoSuchRxGroup)?;
+        rx_thread.leave_flow(flow)?;
+        Ok(final_stats)
+    }
+
+    /// Stop one compressed session and wait for its thread, returning its
+    /// final counters.
+    ///
+    /// The coded twin of [`stop_session`](Self::stop_session). Its own
+    /// method rather than a branch inside that one because the two report
+    /// different counters, which is the same reason the engine holds them
+    /// in separate vectors.
+    pub fn stop_coded_session(&mut self, id: SessionId) -> Option<CodedSessionStatsSnapshot> {
+        let index = self.coded_sessions.iter().position(|s| s.id() == id)?;
+        Some(self.coded_sessions.remove(index).stop())
+    }
+
+    /// How many **compressed** receiver sessions this engine is running.
+    ///
+    /// Separate from [`session_count`](Self::session_count) rather than
+    /// folded into it, because that number is what every pre-MV-05 caller
+    /// already means by "sessions" and quietly widening it would change
+    /// what their assertions say. A mixed wall's leak check wants the sum
+    /// — see `RunningSources::session_count`, which adds them.
+    pub fn coded_session_count(&self) -> usize {
+        self.coded_sessions.len()
     }
 
     /// Open the sockets `config` describes and start a sender session on

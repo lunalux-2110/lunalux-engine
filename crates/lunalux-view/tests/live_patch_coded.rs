@@ -1,0 +1,661 @@
+//! MV-05's acceptance: **a compressed tile is a tile.**
+//!
+//! MV-02 made compressed walls a thing people will want and left a
+//! compressed session on a socket of its own; MV-03 therefore had to refuse
+//! one from a live wall by name, because a patch is a *join* and there was
+//! nothing to join a coded flow onto. This file is the claim that both of
+//! those are closed:
+//!
+//! - a mixed wall — raw tiles and a compressed tile side by side — runs on
+//!   **one** RX thread and one tap, with every tile naming a flow of it;
+//! - patching the compressed tile disturbs no raw neighbour;
+//! - patching a raw tile disturbs no compressed neighbour;
+//! - patching one compressed tile disturbs no *other* compressed tile;
+//! - ten alternating patches leak neither a session nor a slot.
+//!
+//! **The method is MV-03's, deliberately unchanged**: identity first
+//! (`Arc::ptr_eq` on the tiles that were not named, before any counter is
+//! read, because counter equality across a restart would pass for the wrong
+//! reason), then the neighbours' damage, loss and drop counters across the
+//! patch window. What is new here is only what the tiles are.
+//!
+//! # What generates the compressed stream
+//!
+//! A real ST 2110-22 sender in this process, through the **null codec
+//! loaded from a real dylib** — the same plugin, the same registry and the
+//! same `dlopen` a PyroWave stream would take, so nothing about the
+//! receive path is mocked to make this pass. Each compressed source binds
+//! nothing itself: it sends to a free loopback port, and the wall's tile is
+//! what binds it. While a compressed tile is *unpatched* its sender's
+//! datagrams are refused by the kernel and counted as send errors, which is
+//! the honest shape of "nobody is watching this stream" and is why the
+//! alternating-patch arm can turn one off and on again ten times.
+
+mod support;
+
+use std::net::{Ipv4Addr, SocketAddrV4, UdpSocket};
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+use lunalux_codec_host::{Chroma, CodecPlugin, CodecRegistry, Depth};
+use lunalux_sdp::model::Rational;
+use lunalux_stream::{CodedSenderConfig, Delivery, Engine};
+use lunalux_timebase::{SystemTimeBase, TimeBase};
+use lunalux_view::source::{self, RunningSource, RunningSources, SdpInput, SourceSpec};
+use st2110_core::format::{Colorimetry, VideoFormat};
+
+/// Small and slow, for MV-03's reason: this measures whether a patch
+/// disturbs a neighbour, and 1080p60 on loopback measures what loopback can
+/// carry. The compressed tile is the same size as the raw ones so that no
+/// arm here is really a geometry comparison.
+const WIDTH: u32 = 320;
+const HEIGHT: u32 = 64;
+const FPS: u32 = 30;
+
+// ---------------------------------------------------------------------
+// The tiles
+// ---------------------------------------------------------------------
+
+/// A raw synthetic tile this file can tell apart from the others.
+///
+/// Distinct geometry per tile on purpose (MV-03): with identical specs a
+/// patch cannot distinguish one running session from another, so a test
+/// built on them could only say that *some* session survived.
+fn raw(tag: u32) -> SourceSpec {
+    SourceSpec::Synthetic {
+        width: WIDTH,
+        height: HEIGHT + tag * 2,
+        fps: FPS,
+        drift_ppm: 0.0,
+    }
+}
+
+/// A compressed ST 2110-22 sender on loopback, and the tile spec that
+/// receives it.
+///
+/// The engine is held rather than the sender handle: the producer thread
+/// owns the handle (it is what submits frames), and shutting the engine
+/// down is what stops both.
+struct CodedSource {
+    engine: Engine,
+    stop: Arc<AtomicBool>,
+    producer: Option<JoinHandle<()>>,
+    spec: SourceSpec,
+}
+
+impl CodedSource {
+    /// Start one, aimed at a free loopback port nothing has bound.
+    fn start(codec_dir: &Path, plugin: &CodecPlugin, name: &str) -> Self {
+        let port = free_port();
+        let mut config = CodedSenderConfig::new(
+            SocketAddrV4::new(Ipv4Addr::LOCALHOST, port),
+            // The null codec's media subtype. What goes in the SDP's
+            // `a=rtpmap`, and therefore what the wall's tile resolves a
+            // decoder by.
+            "lunalux-null",
+            VideoFormat::ycbcr422_10(Colorimetry::Bt709),
+            WIDTH,
+            HEIGHT,
+            Rational::new(FPS, 1),
+        )
+        .expect("a compressed sender configuration");
+        config.name = name.to_string();
+        // ADR 0026 decision 4: 4:4:4, never 4:2:0.
+        config.chroma = Chroma::Yuv444;
+        config.depth = Depth::Ten;
+        // 1200, so the null codec's units span more than one datagram —
+        // C-01's oversized-block case, in an acceptance run rather than
+        // only in a unit test.
+        config.payload_budget = 1200;
+        config.packet_buffer_bytes = 1500;
+
+        let timebase: Arc<dyn TimeBase> = Arc::new(SystemTimeBase::new());
+        let mut engine = Engine::new(timebase);
+        let sender = engine
+            .add_coded_sender(config, plugin)
+            .expect("a compressed sender starts");
+        // Captured before the handle is moved onto the producer thread: the
+        // SDP is what the tile is configured from, so a mistake in what the
+        // sender says about itself is a mistake in what the wall receives.
+        let sdp = sender.sdp();
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let thread_stop = Arc::clone(&stop);
+        let producer = thread::Builder::new()
+            .name(format!("mv05-coded-producer-{port}"))
+            .spawn(move || {
+                let mut number = 0u64;
+                while !thread_stop.load(Ordering::Acquire) {
+                    let Some(mut buf) = sender.acquire() else {
+                        thread::sleep(Duration::from_micros(200));
+                        continue;
+                    };
+                    // Self-describing, so a frame that arrives is provably
+                    // this sender's rather than a stale pool buffer.
+                    buf.fill((number % 251) as u8 + 1);
+                    if sender.queued() >= 2 {
+                        thread::sleep(Duration::from_micros(200));
+                        continue;
+                    }
+                    match sender.submit(buf) {
+                        Delivery::Queued | Delivery::EvictedOldest => number += 1,
+                        Delivery::NoConsumer => break,
+                    }
+                }
+            })
+            .expect("the producer thread starts");
+
+        let spec = SourceSpec::Live {
+            sdp: Some(SdpInput {
+                what: format!("the compressed sender on port {port}"),
+                text: sdp,
+            }),
+            addr: None,
+            port: None,
+            width: None,
+            height: None,
+            payload_type: None,
+            iface: None,
+            codec_dir: Some(codec_dir.to_path_buf()),
+        };
+        Self {
+            engine,
+            stop,
+            producer: Some(producer),
+            spec,
+        }
+    }
+
+    /// The tile spec that receives this sender.
+    fn spec(&self) -> SourceSpec {
+        self.spec.clone()
+    }
+}
+
+impl Drop for CodedSource {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        if let Some(producer) = self.producer.take() {
+            let _ = producer.join();
+        }
+        self.engine.shutdown();
+    }
+}
+
+fn free_port() -> u16 {
+    let probe = UdpSocket::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)).expect("a free port");
+    let port = probe.local_addr().expect("an address").port();
+    drop(probe);
+    port
+}
+
+/// The staged codec directory and the plugin out of it, in the shape a real
+/// one arrives: a dylib in a directory, loaded through `CodecRegistry`.
+fn codecs() -> (support::CodecDir, CodecPlugin) {
+    let staged = support::CodecDir::with_null("null");
+    let registry = CodecRegistry::load_dir(staged.path()).expect("the staged directory loads");
+    let plugin = registry
+        .find_by_id("null")
+        .expect("the null codec loads")
+        .clone();
+    (staged, plugin)
+}
+
+// ---------------------------------------------------------------------
+// MV-03's measurement, unchanged
+// ---------------------------------------------------------------------
+
+/// Everything about one tile that a patch must not move.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Undisturbed {
+    damaged: u64,
+    lost: u64,
+    dropped_consumer: u64,
+    dropped_no_buffer: u64,
+}
+
+fn undisturbed(stream: &RunningSource) -> Undisturbed {
+    let stats = stream.stats();
+    Undisturbed {
+        damaged: stats.frames_damaged,
+        lost: stats.packets_lost,
+        dropped_consumer: stats.frames_dropped_consumer,
+        dropped_no_buffer: stats.frames_dropped_no_buffer,
+    }
+}
+
+fn frames(stream: &RunningSource) -> u64 {
+    stream.stats().frames_completed
+}
+
+/// Drain every stream for a while, so the wall is running rather than
+/// merely started. A consumer that never reads makes the session count
+/// evictions, which would show up as the very disturbance this file looks
+/// for.
+fn run_for(sources: &RunningSources, how_long: Duration) {
+    let until = Instant::now() + how_long;
+    while Instant::now() < until {
+        for stream in sources.streams() {
+            while stream.frames().try_recv().is_some() {}
+        }
+        thread::sleep(Duration::from_millis(2));
+    }
+}
+
+/// Wait until every tile has completed a frame, so nothing is measured
+/// before the wall is up. Generous: a debug build decoding on a loaded
+/// machine is slow, and a flaky timeout is worse than a slow test.
+fn wait_until_running(sources: &RunningSources, what: &str) {
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        run_for(sources, Duration::from_millis(50));
+        if sources.streams().iter().all(|stream| frames(stream) > 0) {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "{what}: a tile never delivered a frame, so nothing here measures a patch"
+        );
+    }
+}
+
+/// Every tile is on one shared RX thread, named by flow rather than
+/// assumed from a count.
+fn assert_one_tap(wall: &RunningSources, what: &str) {
+    assert_eq!(
+        wall.rx_thread_count(),
+        1,
+        "{what}: {} RX threads, so {} taps — the whole point of a shared tap is that there is \
+         one (M4-08 measured a tap per tile at 37.6% loss)",
+        wall.rx_thread_count(),
+        wall.rx_thread_count()
+    );
+    let flows: Vec<_> = wall.streams().iter().map(|s| s.flow()).collect();
+    assert!(
+        flows.iter().all(Option::is_some),
+        "{what}: a tile is not on the shared thread at all: {flows:?} — a `None` here is a \
+         session that opened its own socket, which for a compressed tile is exactly what MV-05 \
+         removed"
+    );
+    let mut distinct = flows.clone();
+    distinct.sort_by_key(|flow| flow.map(|f| f.0));
+    distinct.dedup();
+    assert_eq!(
+        distinct.len(),
+        flows.len(),
+        "{what}: two tiles claim the same flow of the shared thread: {flows:?}"
+    );
+}
+
+// ---------------------------------------------------------------------
+// The acceptance
+// ---------------------------------------------------------------------
+
+#[test]
+fn a_mixed_wall_runs_on_one_tap() {
+    let (dir, plugin) = codecs();
+    let coded = CodedSource::start(dir.path(), &plugin, "mv05-mixed");
+
+    let wall = source::start_growable(&[raw(0), raw(1), coded.spec()], 4)
+        .expect("a wall of two raw tiles and one compressed tile starts");
+    assert_eq!(wall.streams().len(), 3);
+    wait_until_running(&wall, "a mixed wall");
+
+    assert_one_tap(&wall, "a mixed wall");
+    assert_eq!(
+        wall.session_count(),
+        3,
+        "three tiles, three sessions — two uncompressed and one compressed"
+    );
+    assert!(
+        wall.streams()[2].is_coded(),
+        "the third tile's stream is the compressed one"
+    );
+    assert!(
+        wall.streams()[2]
+            .coded_stats()
+            .is_some_and(|coded| coded.frames_delivered > 0),
+        "the compressed tile delivered no decoded frame, so nothing here received -22 at all"
+    );
+
+    eprintln!(
+        "  mixed wall: {} sessions on {} RX thread(s), flows {:?}; frames {} / {} / {} (the \
+         third compressed)",
+        wall.session_count(),
+        wall.rx_thread_count(),
+        wall.streams()
+            .iter()
+            .map(|s| s.flow().map(|f| f.0))
+            .collect::<Vec<_>>(),
+        frames(&wall.streams()[0]),
+        frames(&wall.streams()[1]),
+        frames(&wall.streams()[2]),
+    );
+
+    wall.shutdown();
+}
+
+#[test]
+fn patches_on_a_mixed_wall_disturb_only_their_own_tile() {
+    let (dir, plugin) = codecs();
+    let first = CodedSource::start(dir.path(), &plugin, "mv05-coded-a");
+    let second = CodedSource::start(dir.path(), &plugin, "mv05-coded-b");
+
+    // Tile 2 is compressed; tiles 0 and 1 are raw.
+    let wall = source::start_growable(&[raw(0), raw(1), first.spec()], 4).expect("a mixed wall");
+    wait_until_running(&wall, "before the compressed patch");
+    run_for(&wall, Duration::from_millis(400));
+
+    let before: Vec<Undisturbed> = wall.streams().iter().map(|s| undisturbed(s)).collect();
+    let frames_before: Vec<u64> = wall.streams().iter().map(|s| frames(s)).collect();
+    let handles: Vec<Arc<RunningSource>> = wall.streams().to_vec();
+
+    // **Patch the compressed tile**, which is what MV-03 refused by name.
+    let patched_at = Instant::now();
+    let after_patch = wall
+        .patch(&[raw(0), raw(1), second.spec()])
+        .expect("a compressed tile is patched onto a live wall");
+    let coded_patch_took = patched_at.elapsed();
+
+    // Identity before any counter: the raw tiles must be the *same*
+    // sessions, not new ones configured the same way.
+    for tile in [0usize, 1] {
+        assert!(
+            Arc::ptr_eq(&handles[tile], &after_patch.streams()[tile]),
+            "raw tile {tile} was rebuilt by a patch of the compressed tile"
+        );
+    }
+    assert!(
+        !Arc::ptr_eq(&handles[2], &after_patch.streams()[2]),
+        "the compressed tile was supposed to change and did not"
+    );
+    assert_one_tap(&after_patch, "after a compressed patch");
+
+    wait_until_running(&after_patch, "after the compressed patch");
+    run_for(&after_patch, Duration::from_millis(400));
+
+    let after: Vec<Undisturbed> = after_patch
+        .streams()
+        .iter()
+        .map(|s| undisturbed(s))
+        .collect();
+    let frames_after: Vec<u64> = after_patch.streams().iter().map(|s| frames(s)).collect();
+    for tile in [0usize, 1] {
+        assert_eq!(
+            after[tile], before[tile],
+            "raw tile {tile} was disturbed by a patch of the compressed tile: {:?} became {:?}",
+            before[tile], after[tile]
+        );
+        assert!(
+            frames_after[tile] > frames_before[tile],
+            "raw tile {tile} stopped delivering across a patch of the compressed tile"
+        );
+    }
+    assert!(
+        frames_after[2] > 0,
+        "the patched compressed tile never showed its new stream"
+    );
+
+    // **Now the other direction**: patch a raw tile, and the compressed one
+    // must be the one left alone. This is the half a wall of mixed tiles
+    // needs and that no raw-only test can state.
+    let coded_handle = Arc::clone(&after_patch.streams()[2]);
+    let coded_before = undisturbed(&after_patch.streams()[2]);
+    let coded_frames_before = frames(&after_patch.streams()[2]);
+
+    let patched_at = Instant::now();
+    let after_raw = after_patch
+        .patch(&[raw(9), raw(1), second.spec()])
+        .expect("a raw tile is patched beside a compressed one");
+    let raw_patch_took = patched_at.elapsed();
+
+    assert!(
+        Arc::ptr_eq(&coded_handle, &after_raw.streams()[2]),
+        "the compressed tile was rebuilt by a patch of a raw tile — a compressed tile is a tile, \
+         and an untouched one keeps its running session"
+    );
+    assert_one_tap(&after_raw, "after a raw patch beside a compressed tile");
+
+    wait_until_running(&after_raw, "after the raw patch");
+    run_for(&after_raw, Duration::from_millis(400));
+
+    assert_eq!(
+        undisturbed(&after_raw.streams()[2]),
+        coded_before,
+        "the compressed tile was disturbed by a patch of a raw tile"
+    );
+    assert!(
+        frames(&after_raw.streams()[2]) > coded_frames_before,
+        "the compressed tile stopped delivering when a raw tile was patched"
+    );
+
+    eprintln!(
+        "  compressed patch {:.3} ms, raw patch beside it {:.3} ms; compressed tile {} -> {} \
+         frames across the raw patch",
+        coded_patch_took.as_secs_f64() * 1000.0,
+        raw_patch_took.as_secs_f64() * 1000.0,
+        coded_frames_before,
+        frames(&after_raw.streams()[2]),
+    );
+
+    after_raw.shutdown();
+}
+
+#[test]
+fn patching_one_compressed_tile_leaves_another_compressed_one_undisturbed() {
+    let (dir, plugin) = codecs();
+    let left = CodedSource::start(dir.path(), &plugin, "mv05-left");
+    let right = CodedSource::start(dir.path(), &plugin, "mv05-right");
+    let replacement = CodedSource::start(dir.path(), &plugin, "mv05-replacement");
+
+    // Coded beside coded: two decoders, two plugin instances and two frame
+    // pools on one tap, where a patch of one has to stay the other's
+    // business entirely.
+    //
+    // Tile 0 is raw because a wall of *only* compressed tiles cannot open a
+    // shared tap at all today — the gap
+    // `a_set_of_only_compressed_streams_falls_back_to_a_tap_each` pins and
+    // MV-05's SESSION-NOTES size. Tiles 1 and 2 are the pair under test.
+    let wall = source::start_growable(&[raw(0), left.spec(), right.spec()], 4)
+        .expect("a wall with two compressed tiles on it");
+    wait_until_running(&wall, "before the patch");
+    run_for(&wall, Duration::from_millis(400));
+    assert_one_tap(&wall, "two compressed tiles beside a raw one");
+    assert_eq!(wall.session_count(), 3, "three tiles, three sessions");
+
+    let before = undisturbed(&wall.streams()[1]);
+    let frames_before = frames(&wall.streams()[1]);
+    let kept = Arc::clone(&wall.streams()[1]);
+
+    let patched_at = Instant::now();
+    let patched = wall
+        .patch(&[raw(0), left.spec(), replacement.spec()])
+        .expect("one compressed tile is patched beside another");
+    let patch_took = patched_at.elapsed();
+    assert!(
+        Arc::ptr_eq(&kept, &patched.streams()[1]),
+        "a compressed tile was rebuilt when a *different* compressed tile was patched"
+    );
+    assert_one_tap(&patched, "after a coded-beside-coded patch");
+
+    wait_until_running(&patched, "after the patch");
+    run_for(&patched, Duration::from_millis(400));
+
+    assert_eq!(
+        undisturbed(&patched.streams()[1]),
+        before,
+        "a compressed tile was disturbed when its compressed neighbour was patched"
+    );
+    assert!(
+        frames(&patched.streams()[1]) > frames_before,
+        "a compressed tile stopped delivering when its compressed neighbour was patched"
+    );
+    assert!(
+        frames(&patched.streams()[2]) > 0,
+        "the patched compressed tile never showed its new stream"
+    );
+
+    eprintln!(
+        "  coded beside coded in {:.3} ms: untouched compressed tile {} -> {} frames, patched one \
+         {} frames on its new stream",
+        patch_took.as_secs_f64() * 1000.0,
+        frames_before,
+        frames(&patched.streams()[1]),
+        frames(&patched.streams()[2]),
+    );
+
+    patched.shutdown();
+}
+
+#[test]
+fn ten_alternating_patches_of_a_compressed_tile_leak_nothing() {
+    // The R-35 spirit applied to flows, with a compressed tile in the loop:
+    // a wall routed all afternoon must come back to where it started. A
+    // patch that consumed a slot every time, or left a decoding session
+    // running, would run out during a show — and would do it slowly enough
+    // that nobody would connect it to the routing.
+    let (dir, plugin) = codecs();
+    let coded = CodedSource::start(dir.path(), &plugin, "mv05-alternating");
+
+    let wall =
+        source::start_growable(&[raw(0), coded.spec()], 4).expect("a raw tile and a coded one");
+    wait_until_running(&wall, "before the patches");
+
+    let headroom = wall
+        .join_headroom()
+        .expect("a growable wall says its headroom");
+    let sessions = wall.session_count();
+    assert_eq!(sessions, 2, "two tiles, two sessions");
+
+    let mut showing = wall;
+    for round in 0..10 {
+        // Alternate tile 1 between the compressed stream and a raw one, so
+        // every round is a real join *and* a real leave on both paths
+        // rather than a no-op the matcher skips. The compressed source
+        // keeps sending while nothing is bound to its port; the kernel
+        // refuses those datagrams and the sender counts them, which is
+        // what "nobody is watching" looks like.
+        let second = if round % 2 == 0 { raw(9) } else { coded.spec() };
+        showing = showing
+            .patch(&[raw(0), second])
+            .unwrap_or_else(|e| panic!("patch {round}: {e}"));
+        run_for(&showing, Duration::from_millis(80));
+
+        assert_eq!(
+            showing.session_count(),
+            sessions,
+            "after {} patches the engine is running {} sessions instead of {sessions} — a \
+             retired tile's session was left running, and a compressed one holds a decoder",
+            round + 1,
+            showing.session_count()
+        );
+        assert_eq!(
+            showing.join_headroom(),
+            Some(headroom),
+            "after {} patches the wall has {:?} slots left instead of {headroom} — slots are not \
+             being reused, so a long show would run out of them",
+            round + 1,
+            showing.join_headroom()
+        );
+        assert_eq!(
+            showing.rx_thread_count(),
+            1,
+            "after {} patches the wall is on {} RX threads",
+            round + 1,
+            showing.rx_thread_count()
+        );
+    }
+
+    eprintln!(
+        "  ten alternating raw/compressed patches: {} sessions, {} free slots and {} RX thread \
+         throughout",
+        showing.session_count(),
+        headroom,
+        showing.rx_thread_count()
+    );
+    wait_until_running(&showing, "after ten patches");
+    showing.shutdown();
+}
+
+#[test]
+fn a_set_of_only_compressed_streams_falls_back_to_a_tap_each() {
+    // **A gap MV-05 could not close, pinned so it is not rediscovered.**
+    //
+    // A growable RX thread cannot be opened with an empty socket set (a tap
+    // belongs to an interface and a flow-less thread has not been told
+    // one), so a set with no uncompressed stream has nothing to open the
+    // shared tap. Every compressed stream then falls back to a session and
+    // a tap of its own, which is MV-02's behaviour and is what MV-05 exists
+    // to remove for a *wall* — the fallback is right for a standalone
+    // compressed viewer and wrong for nine compressed tiles.
+    //
+    // Asserted rather than merely written down, so that the day the
+    // `lunalux-net` side gains a flow-less tap this test fails and says
+    // where to come.
+    let (dir, plugin) = codecs();
+    let first = CodedSource::start(dir.path(), &plugin, "mv05-alone-a");
+    let second = CodedSource::start(dir.path(), &plugin, "mv05-alone-b");
+
+    let wall = source::start_growable(&[first.spec(), second.spec()], 4)
+        .expect("compressed streams still run, each on its own tap");
+    wait_until_running(&wall, "an all-compressed set");
+
+    assert_eq!(
+        wall.rx_thread_count(),
+        0,
+        "a shared RX thread was opened after all — if this fails, the fallback is no longer \
+         needed and `start_growable` should be joining these flows instead"
+    );
+    assert!(
+        wall.streams().iter().all(|stream| stream.flow().is_none()),
+        "a compressed stream reports a shared-thread flow while no shared thread exists"
+    );
+    assert!(
+        wall.patch(&[first.spec()]).is_err(),
+        "a set with no shared thread must refuse a patch by name rather than appear to take one"
+    );
+
+    eprintln!(
+        "  all-compressed set: {} sessions, {} shared RX threads (one tap each, the gap)",
+        wall.session_count(),
+        wall.rx_thread_count(),
+    );
+
+    wall.shutdown();
+}
+
+#[test]
+fn an_all_empty_wall_still_cannot_be_routed_to() {
+    // **The second half of the same gap, and the one that bites an
+    // operator**: an all-tiles-empty wall is legal (MV-01) and is exactly
+    // the state a multiviewer started with `--layout` and no `--sdp` sits
+    // in, waiting for a controller. It opens no shared RX thread — there is
+    // no interface to tap — so the *first* stream routed to it is refused
+    // with "this stream set cannot be patched". The one wall whose entire
+    // purpose is to be patched is the one wall that cannot be.
+    //
+    // Pre-existing, not MV-05's doing: MV-03 built the patch path on a
+    // group that `start_growable` only creates when a stream is already
+    // socket-backed. Closing it is a `lunalux-net` contract change, sized
+    // in MV-05's SESSION-NOTES; pinned here meanwhile so the behaviour is
+    // stated rather than surprising, and so the fix has a failing test to
+    // land against.
+    let wall = source::start_growable(&[], 4).expect("an all-empty wall starts");
+    assert!(wall.is_empty(), "nothing is showing");
+    assert_eq!(wall.session_count(), 0);
+    assert_eq!(wall.rx_thread_count(), 0, "and no tap is open");
+
+    let Err(refused) = wall.patch(&[raw(0)]) else {
+        panic!("an empty wall was routed to — the gap this test pins is closed, so close it here")
+    };
+    assert!(
+        refused.contains("cannot be patched"),
+        "the refusal must say what is wrong: {refused}"
+    );
+    eprintln!("  empty wall, first route refused: {refused}");
+
+    wall.shutdown();
+}

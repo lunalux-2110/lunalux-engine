@@ -37,10 +37,16 @@ fn packetize(unit_index: u16, unit: &[u8], budget: usize, last_of_frame: bool) -
     let mut p = UnitPacketizer::new(unit_index, unit, budget).expect("a packetizer");
     let mut out = Vec::new();
     let mut buf = vec![0u8; budget];
-    let mut seq = 0u16;
+    // One whole 16-bit period per payload, so the *high* half — the field
+    // these vectors pin — still reads 0, 1, 2. `next_into` takes the
+    // caller's 32-bit counter and does the split itself since MV-05's
+    // rider, and the golden bytes below are unchanged from when the caller
+    // did the shift: the split moved, the wire did not. `scanline.rs`'s
+    // golden vector says the same thing the same way.
+    let mut seq = 0u32;
     while let Some(built) = p.next_into(seq, last_of_frame, &mut buf).expect("builds") {
         out.push(buf[..built.len].to_vec());
-        seq = seq.wrapping_add(1);
+        seq = seq.wrapping_add(1 << 16);
     }
     assert_eq!(out.len(), p.packet_count(), "packet_count promised this");
     out

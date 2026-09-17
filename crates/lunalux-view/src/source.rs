@@ -17,6 +17,14 @@
 //! its own plumbing as much as the streams. Several *processes* still pay
 //! per tap — see this tool's README section in `main.rs`.
 //!
+//! **A compressed stream is one of the live ones** (MV-05). A -22 tile
+//! joins that same thread as a flow, so a mixed wall — raw tiles and
+//! compressed tiles side by side — is still one RX thread and one tap, and
+//! a compressed tile can be patched onto a running wall like any other.
+//! MV-02 gave a compressed session its own socket and wrote down the cost;
+//! [`RunningSource::flow`] and [`RunningSources::rx_thread_count`] are how a
+//! test says it is no longer paid.
+//!
 //! **The same stream twice is one stream, twice shown.** Passing the same
 //! SDP for two windows is a normal thing to want — it is the multiviewer's
 //! core operation — and it reaches `add_receivers` as two identical
@@ -328,32 +336,29 @@ impl RunningSource {
     /// The session counters, in the one shape every consumer of this crate
     /// already reads.
     ///
-    /// A compressed session's counters are **mapped**, not invented: every
-    /// field below has the same meaning on both paths, and the ones a
-    /// coded session genuinely does not have (duplicates, reordering, SRD
-    /// parse errors — all properties of RFC 4175 scan-line placement,
-    /// which a compressed essence has none of) stay at their defaults
-    /// rather than being filled with something that looks like a
-    /// measurement. [`coded_stats`](Self::coded_stats) is where the
-    /// numbers only a compressed stream has live.
+    /// A compressed session's counters are **mapped**, not invented — see
+    /// [`mapped_coded_stats`], which is also what the final counters at
+    /// teardown go through, so a tile reads the same either way.
     pub fn stats(&self) -> SessionStatsSnapshot {
         match &self.feed {
             Feed::Raw(receiver) => receiver.stats(),
-            Feed::Coded(receiver) => {
-                let coded = receiver.stats();
-                SessionStatsSnapshot {
-                    packets_placed: coded.packets_placed,
-                    packets_lost: coded.packets_lost,
-                    packets_ignored_flow: coded.packets_ignored_flow,
-                    packets_wrong_payload_type: coded.packets_wrong_payload_type,
-                    parse_errors_rtp: coded.parse_errors_rtp,
-                    frames_completed: coded.frames_delivered,
-                    frames_damaged: coded.frames_damaged,
-                    frames_dropped_consumer: coded.frames_dropped_consumer,
-                    frames_dropped_no_buffer: coded.frames_dropped_no_buffer,
-                    ..Default::default()
-                }
-            }
+            Feed::Coded(receiver) => mapped_coded_stats(&receiver.stats()),
+        }
+    }
+
+    /// Which flow of the wall's one shared RX thread this tile reads, or
+    /// `None` for a tile that is not on it — a replayed capture, or a
+    /// session opened before there was a group to join.
+    ///
+    /// **The proof that a mixed wall is one tap** (MV-05): every tile,
+    /// compressed or raw, naming a flow of the same group is what that
+    /// claim means. A session count would read the same whether the
+    /// compressed tile shared the tap or had opened one of its own, so it
+    /// cannot say this on its own.
+    pub fn flow(&self) -> Option<FlowId> {
+        match &self.feed {
+            Feed::Raw(receiver) => receiver.flow(),
+            Feed::Coded(receiver) => receiver.flow(),
         }
     }
 
@@ -424,11 +429,95 @@ struct Shared {
     /// growable. `None` for a replay-only or single-shot set, where a
     /// patch has nothing to join.
     group: Option<RxGroup>,
-    /// Kept alive: a decoder plugin lives in a dylib the registry owns,
-    /// and unloading one while a session is still decoding through it
-    /// would be a crash with no message. Empty unless a compressed stream
-    /// was opened.
-    _codecs: Vec<lunalux_codec_host::CodecRegistry>,
+    /// The codec directories this wall has loaded, and the plugins in
+    /// them.
+    ///
+    /// Behind a mutex and shared across snapshots because **a patch can be
+    /// the first thing that needs a decoder** (MV-05): a wall opens with
+    /// three raw tiles and a controller routes a compressed stream to the
+    /// fourth. Loading a registry per patch would `dlopen` the same dylib
+    /// again on every route of an afternoon, so a directory is loaded once
+    /// and its notes are said once.
+    ///
+    /// It is also what keeps a decoder's library alive for as long as any
+    /// tile is decoding through it — see [`CodecCache`].
+    codecs: CodecCache,
+}
+
+/// Codec plugin directories, loaded at most once each.
+///
+/// Registries rather than plugins because a directory is what an operator
+/// points at (`--codec-dir`) and a *stream* chooses the plugin out of it, by
+/// the media subtype it declares. Which plugin a tile wants is therefore
+/// only knowable once that tile has a stream, which on a patched wall is
+/// after the window is already open.
+#[derive(Default)]
+struct CodecCache {
+    /// One entry per directory asked for, keyed by exactly what was asked
+    /// for: `None` — the operator's own codec directory — is a key like any
+    /// other, and is the one the multiviewer uses unless told otherwise.
+    loaded: Mutex<Vec<(Option<PathBuf>, lunalux_codec_host::CodecRegistry)>>,
+}
+
+impl CodecCache {
+    /// The plugin that decodes `subtype`, loading `codec_dir` if this is
+    /// the first tile to ask for it.
+    ///
+    /// A stream nothing here can decode is refused **by name**, listing
+    /// what was loaded — before a session is started, rather than as a tile
+    /// that never gets a picture. `label` is the tile the message is about.
+    ///
+    /// The returned plugin is an owned handle sharing the one loaded
+    /// library, so the session it is given to keeps that library mapped for
+    /// as long as it is decoding: the lifetime does not depend on this
+    /// cache outliving it.
+    fn plugin_for(
+        &self,
+        codec_dir: Option<&Path>,
+        subtype: &str,
+        label: &str,
+    ) -> Result<lunalux_codec_host::CodecPlugin, String> {
+        let mut loaded = self
+            .loaded
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let key = codec_dir.map(Path::to_path_buf);
+        let index = match loaded.iter().position(|(dir, _)| *dir == key) {
+            Some(index) => index,
+            None => {
+                let registry = lunalux_codec_host::CodecRegistry::load(codec_dir)
+                    .map_err(|e| format!("{label}: looking for codec plugins: {e}"))?;
+                // Said once per directory, not once per tile: nine tiles
+                // out of one directory used to be nine copies of the same
+                // note.
+                for note in registry.notes() {
+                    lunalux_log::say!("viewer-dev: {note}");
+                }
+                loaded.push((key, registry));
+                loaded.len() - 1
+            }
+        };
+        let registry = &loaded[index].1;
+        registry
+            .find_by_subtype(subtype)
+            .ok_or_else(|| {
+                format!(
+                    "{label}: this stream is `video/{subtype}` and no plugin here decodes it. \
+                     Loaded: {}. A plugin is a dylib in the codec directory; \
+                     --codec-dir points at another one.",
+                    match registry.plugins().len() {
+                        0 => "nothing".to_string(),
+                        _ => registry
+                            .plugins()
+                            .iter()
+                            .map(|p| p.info().media_subtype.clone())
+                            .collect::<Vec<_>>()
+                            .join(", "),
+                    }
+                )
+            })
+            .cloned()
+    }
 }
 
 impl RunningSources {
@@ -452,14 +541,37 @@ impl RunningSources {
         self.lock_engine().join_headroom(group)
     }
 
-    /// How many receiver sessions this wall's engine is running.
+    /// How many receiver sessions this wall's engine is running,
+    /// compressed and uncompressed together.
     ///
     /// The other half of the same check: ten patches of one tile must
     /// leave three sessions, not thirteen. A session that was left running
     /// after its tile went away would keep a socket, a thread and a queue,
     /// and would keep counting packets nobody reads.
+    ///
+    /// The sum since MV-05, because a mixed wall's tiles are of both kinds
+    /// and a count that saw only the raw ones could not notice a
+    /// compressed tile's session being left behind. The engine keeps them
+    /// apart (`Engine::session_count` and `Engine::coded_session_count`) so
+    /// that every pre-MV-05 assertion still says what it said; a wall is
+    /// where they belong together, because to a wall they are both tiles.
     pub fn session_count(&self) -> usize {
-        self.lock_engine().session_count()
+        let engine = self.lock_engine();
+        engine.session_count() + engine.coded_session_count()
+    }
+
+    /// How many shared RX threads — and therefore taps — this wall is
+    /// receiving on.
+    ///
+    /// **One, for a wall**, and that is the number M4-08 is about: a tap is
+    /// a cost the Darwin kernel pays on every packet the interface carries,
+    /// not only the ones the tap wants, and a tap per tile measured 37.6%
+    /// loss. Zero for a replay-only set, which has no tap at all.
+    ///
+    /// Paired with [`RunningSource::flow`] this is the whole of "all live
+    /// on one tap": one thread here, and every tile naming a flow of it.
+    pub fn rx_thread_count(&self) -> usize {
+        self.lock_engine().rx_loop_snapshots().len()
     }
 
     /// The audio side, if any stream had one. See [`RunningSources::audio`]
@@ -517,10 +629,16 @@ impl RunningSources {
                 Feed::Raw(receiver) => engine
                     .stop_session(receiver.id())
                     .unwrap_or_else(|| receiver.stats()),
-                // A coded session has no `stop_session` of its own; it
-                // stops with the engine below, and its counters are read
-                // here in the shape every consumer expects.
-                Feed::Coded(_) => stream.stats(),
+                // Stopped by id too, since MV-05 gave the coded path its
+                // own `stop_coded_session`. Before, a compressed tile's
+                // "final" counters were a snapshot of a session still
+                // running — close enough to look right and not the same
+                // thing.
+                Feed::Coded(receiver) => engine
+                    .stop_coded_session(receiver.id())
+                    .as_ref()
+                    .map(mapped_coded_stats)
+                    .unwrap_or_else(|| stream.stats()),
             })
             .collect();
         engine.shutdown();
@@ -561,7 +679,10 @@ impl RunningSources {
     pub fn patch(&self, wanted: &[SourceSpec]) -> Result<RunningSources, String> {
         let Some(group) = self.shared.group.clone() else {
             return Err(
-                "this stream set cannot be patched: it was not opened with room for flows to                  join (a replayed capture, or a window opened before MV-03's live join)"
+                "this stream set cannot be patched: it was not opened with room for \
+                 flows to join.\n\
+                 A replayed capture is its own packet source, and a window opened \
+                 before MV-03's live join has no shared thread to join."
                     .to_string(),
             );
         };
@@ -620,12 +741,21 @@ impl RunningSources {
             if reused[index] {
                 continue;
             }
-            if let Some(receiver) = stream.receiver() {
-                match engine.leave_receiver(&group, receiver) {
-                    Ok(_) => retired.push(stream.label().to_string()),
-                    Err(e) => {
-                        lunalux_log::say!("multiview: {}: {e}", stream.label());
-                    }
+            // Both kinds give their flow slot back (MV-05). A compressed
+            // tile that was merely dropped would leave its session
+            // decoding a stream nobody is watching *and* its slot spent,
+            // so a wall routed all afternoon would run out mid-show —
+            // which is the bug MV-03 found on the raw path, and it would
+            // have arrived on this one the moment a compressed tile could
+            // be patched at all.
+            let left = match &stream.feed {
+                Feed::Raw(receiver) => engine.leave_receiver(&group, receiver).map(|_| ()),
+                Feed::Coded(receiver) => engine.leave_coded_receiver(&group, receiver).map(|_| ()),
+            };
+            match left {
+                Ok(()) => retired.push(stream.label().to_string()),
+                Err(e) => {
+                    lunalux_log::say!("multiview: {}: {e}", stream.label());
                 }
             }
         }
@@ -636,7 +766,12 @@ impl RunningSources {
                 streams.push(existing);
                 continue;
             }
-            streams.push(Arc::new(join_one(&mut engine, &group, spec)?));
+            streams.push(Arc::new(join_one(
+                &mut engine,
+                &group,
+                &self.shared.codecs,
+                spec,
+            )?));
         }
         drop(engine);
 
@@ -656,25 +791,52 @@ impl RunningSources {
     }
 }
 
+/// A compressed session's counters in the one shape every consumer of this
+/// crate reads.
+///
+/// **Mapped, not invented**: every field set below means the same thing on
+/// both paths, and the ones a coded session genuinely does not have
+/// (duplicates, reordering, SRD parse errors — all properties of RFC 4175
+/// scan-line placement, which a compressed essence has none of) keep their
+/// defaults rather than being filled with something that looks like a
+/// measurement. [`RunningSource::coded_stats`] is where the numbers only a
+/// compressed stream has live.
+fn mapped_coded_stats(coded: &lunalux_stream::CodedSessionStatsSnapshot) -> SessionStatsSnapshot {
+    SessionStatsSnapshot {
+        packets_placed: coded.packets_placed,
+        packets_lost: coded.packets_lost,
+        packets_ignored_flow: coded.packets_ignored_flow,
+        packets_wrong_payload_type: coded.packets_wrong_payload_type,
+        parse_errors_rtp: coded.parse_errors_rtp,
+        frames_completed: coded.frames_delivered,
+        frames_damaged: coded.frames_damaged,
+        frames_dropped_consumer: coded.frames_dropped_consumer,
+        frames_dropped_no_buffer: coded.frames_dropped_no_buffer,
+        ..Default::default()
+    }
+}
+
 /// Everything one spec needs before any thread is started, so that every
 /// failure a human can fix is reported before the first socket is bound.
 enum Prepared {
     /// A live or synthetic stream: a config wanting a socket, which is
     /// what [`Engine::add_receivers`] takes a whole set of.
     Socket { config: ReceiverConfig },
-    /// A **compressed** live stream (MV-02): its own socket and its own
-    /// session, because `add_receivers` is the uncompressed path's
-    /// shared-tap call and a coded session is not one of those.
+    /// A **compressed** live stream (MV-02): a config wanting a socket and
+    /// a decoder.
     ///
-    /// Not sharing the tap is a real cost and is worth naming: a wall of
-    /// nine compressed tiles would be nine taps, which is the shape M4-08
-    /// measured at 37.6% loss. It does not bite yet — the caller this
-    /// arrives for receives *one* compressed stream, the re-send, to
-    /// prove the round trip — and joining a coded flow onto the shared
-    /// tap is the same `lunalux-net` contract change MV-01's review
-    /// already queued for the patch path. Said here so that whoever
-    /// builds the compressed multiviewer finds it written down rather
-    /// than measured.
+    /// Kept apart from [`Prepared::Socket`] not because it goes anywhere
+    /// else — since MV-05 it joins the same shared tap, which is what makes
+    /// a mixed wall one thread and a compressed tile patchable — but
+    /// because it needs a *plugin* resolved before a session can start, and
+    /// `add_receivers_growable` takes a set of uncompressed configs.
+    ///
+    /// MV-02 gave one of these its own socket and its own session, and
+    /// wrote down what that cost: a wall of nine compressed tiles would be
+    /// nine taps, the shape M4-08 measured at 37.6% loss. That is closed.
+    /// The own-socket path still exists on the engine
+    /// (`Engine::add_coded_receiver`) for a standalone compressed receiver,
+    /// which is not what a wall is.
     Coded {
         config: Box<CodedReceiverConfig>,
         codec_dir: Option<PathBuf>,
@@ -814,13 +976,30 @@ pub fn start_growable(specs: &[SourceSpec], headroom: usize) -> Result<RunningSo
         .filter(|(_, one)| matches!(one, Prepared::Socket { .. }))
         .map(|(index, _)| index)
         .collect();
+    // The compressed streams, which since MV-05 go onto the very same
+    // thread. Their slots come out of the group's headroom, so the group is
+    // opened with room for them *on top of* what the caller asked for — a
+    // wall that says "nine tiles may be routed to me" means nine patches,
+    // not nine minus however many of today's tiles happen to be compressed.
+    let coded_indices: Vec<usize> = prepared
+        .iter()
+        .enumerate()
+        .filter(|(_, one)| matches!(one, Prepared::Coded { .. }))
+        .map(|(index, _)| index)
+        .collect();
 
     let mut streams: Vec<Option<RunningSource>> = (0..prepared.len()).map(|_| None).collect();
-    // Held for as long as the sessions are: a `CodecPlugin` borrows its
-    // dylib's lifetime from the registry that loaded it, so dropping one
-    // here would unload a decoder mid-stream.
-    let mut registries = Vec::new();
+    let codecs = CodecCache::default();
 
+    // **The group is opened from the uncompressed configs, and only if
+    // there are any.** A growable RX thread cannot be opened with an empty
+    // socket set: a tap belongs to an interface, and a thread with no flows
+    // has not been told one. That has two consequences worth knowing rather
+    // than discovering, both written up in MV-05's SESSION-NOTES — an
+    // all-*compressed* set falls back to a session per stream below, and an
+    // all-*empty* wall cannot be routed to at all. Closing either is a
+    // `lunalux-net` contract change (a flow-less tap needs to be told its
+    // interface), which is not this brief's to invent.
     if !socket_indices.is_empty() {
         let configs: Vec<ReceiverConfig> = socket_indices
             .iter()
@@ -838,7 +1017,7 @@ pub fn start_growable(specs: &[SourceSpec], headroom: usize) -> Result<RunningSo
         // ceiling rather than the number of tiles filled today, because a
         // wall opens on two tiles and gets routed to on nine.
         let (rx_group, joined) = engine
-            .add_receivers_growable(configs, headroom)
+            .add_receivers_growable(configs, headroom + coded_indices.len())
             .map_err(|e| {
                 format!(
                     "joining {}: {e}",
@@ -863,48 +1042,53 @@ pub fn start_growable(specs: &[SourceSpec], headroom: usize) -> Result<RunningSo
         }
     }
 
-    // The compressed streams, each on its own session. See
-    // `Prepared::Coded` for why they do not share the tap and what it
-    // will take for them to.
-    for index in 0..prepared.len() {
+    // **The compressed streams, on the same thread as the raw ones**
+    // (MV-05). Each is a flow joining the group opened above, which is what
+    // makes a mixed wall one tap — and what makes a compressed tile
+    // patchable, since a patch has been a join since MV-03. MV-02 put each
+    // on a session of its own and wrote down the cost: nine compressed
+    // tiles would be nine taps, the shape M4-08 measured at 37.6% loss.
+    for index in coded_indices {
         let Prepared::Coded { config, codec_dir } = &prepared[index] else {
-            continue;
+            unreachable!("filtered to the compressed streams")
         };
-        let registry = lunalux_codec_host::CodecRegistry::load(codec_dir.as_deref())
-            .map_err(|e| format!("{}: looking for codec plugins: {e}", labels[index]))?;
-        for note in registry.notes() {
-            lunalux_log::say!("viewer-dev: {note}");
-        }
         // Resolved by the **media subtype the stream declares**, not by a
         // codec id someone typed: the wire carries a media type, and a
         // plugin answers for one. A stream nothing can decode is refused
         // by name here, before a window opens, rather than showing as a
         // tile that never gets a picture.
-        let plugin = registry
-            .find_by_subtype(&config.media_subtype)
-            .ok_or_else(|| {
-                format!(
-                    "{}: this stream is `video/{}` and no plugin here decodes it. Loaded: {}. \
-                     A plugin is a dylib in the codec directory; --codec-dir points at another \
-                     one.",
-                    labels[index],
-                    config.media_subtype,
-                    match registry.plugins().len() {
-                        0 => "nothing".to_string(),
-                        _ => registry
-                            .plugins()
-                            .iter()
-                            .map(|p| p.info().media_subtype.clone())
-                            .collect::<Vec<_>>()
-                            .join(", "),
-                    }
-                )
-            })?
-            .clone();
+        let plugin =
+            codecs.plugin_for(codec_dir.as_deref(), &config.media_subtype, &labels[index])?;
         let frame_rate = config.frame_rate;
-        let receiver = engine
-            .add_coded_receiver((**config).clone(), &plugin)
-            .map_err(|e| format!("{}: {e}", labels[index]))?;
+        let receiver = match &group {
+            Some(group) => engine
+                .join_coded_receiver(group, (**config).clone(), &plugin)
+                .map_err(|e| format!("{}: {e}", labels[index]))?,
+            // No shared thread to join, because this set has no
+            // uncompressed stream to have opened one: a standalone
+            // compressed viewer (MV-02's case, and unchanged by MV-05), or a
+            // set whose every stream is compressed — the gap named above.
+            // Its own socket then, and **said out loud** when there is more
+            // than one, because that is the tap-per-stream shape M4-08
+            // measured at 37.6% loss and a silent fallback is the worst way
+            // to find out.
+            None => {
+                if specs.len() > 1 {
+                    lunalux_log::say!(
+                        "viewer-dev: {}: nothing here is uncompressed, so every stream gets a tap \
+                         of its own — {} taps on one interface.\n\
+                         M4-08 measured a tap per stream at 37.6% loss. One \
+                         uncompressed stream in the set would share its tap with \
+                         all of them.",
+                        labels[index],
+                        specs.len()
+                    );
+                }
+                engine
+                    .add_coded_receiver((**config).clone(), &plugin)
+                    .map_err(|e| format!("{}: {e}", labels[index]))?
+            }
+        };
         streams[index] = Some(RunningSource {
             feed: Feed::Coded(Box::new(receiver)),
             frame_rate,
@@ -914,7 +1098,6 @@ pub fn start_growable(specs: &[SourceSpec], headroom: usize) -> Result<RunningSo
             spec: specs[index].clone(),
             _generator: generators[index].take(),
         });
-        registries.push(registry);
         prepared[index] = Prepared::Done;
     }
 
@@ -964,22 +1147,24 @@ pub fn start_growable(specs: &[SourceSpec], headroom: usize) -> Result<RunningSo
         shared: Arc::new(Shared {
             engine: Mutex::new(engine),
             group,
-            _codecs: registries,
+            codecs,
         }),
         streams: streams.into_iter().map(Arc::new).collect(),
         audio,
     })
 }
 
-/// Start one tile's stream on a thread that is already running (MV-03).
+/// Start one tile's stream on a thread that is already running (MV-03),
+/// compressed or not (MV-05).
 ///
-/// Only the live kinds can join: a replayed capture is its own packet
-/// source and has no flow to put on a shared tap, and a synthetic tile
-/// starts a generator of its own. Both are refused by name rather than
-/// silently producing an empty tile.
+/// A replayed capture is the one kind that still cannot join: it is its own
+/// packet source, with no flow to put on a shared tap. That is refused by
+/// name rather than silently producing an empty tile — which is what MV-03
+/// had to do with a compressed stream too, and no longer does.
 fn join_one(
     engine: &mut Engine,
     group: &RxGroup,
+    codecs: &CodecCache,
     spec: &SourceSpec,
 ) -> Result<RunningSource, String> {
     let timebase = Arc::clone(engine.timebase());
@@ -1004,19 +1189,35 @@ fn join_one(
                 iface.as_deref(),
                 codec_dir.as_deref(),
             )?;
-            let Prepared::Socket { config } = prepared else {
-                return Err(format!(
-                    "{label}: a compressed stream cannot join a live tap yet — it needs a \
-                     session of its own, which is the follow-up MV-03's notes name"
-                ));
+            // **The stream says what it is**, here exactly as at startup:
+            // `prepare_live` read the description's encoding and a patch
+            // does not get a second opinion about it. A controller routing
+            // a compressed flow to a tile is not telling this wall
+            // anything; the SDP is.
+            let feed = match prepared {
+                Prepared::Socket { config } => {
+                    let frame_rate = config.frame_rate;
+                    let receiver = engine
+                        .join_receiver(group, config)
+                        .map_err(|e| format!("{label}: {e}"))?;
+                    (Feed::Raw(Box::new(receiver)), frame_rate)
+                }
+                Prepared::Coded { config, codec_dir } => {
+                    let plugin =
+                        codecs.plugin_for(codec_dir.as_deref(), &config.media_subtype, &label)?;
+                    let frame_rate = config.frame_rate;
+                    let receiver = engine
+                        .join_coded_receiver(group, *config, &plugin)
+                        .map_err(|e| format!("{label}: {e}"))?;
+                    (Feed::Coded(Box::new(receiver)), frame_rate)
+                }
+                Prepared::Replay { .. } | Prepared::Done => {
+                    unreachable!("a live stream is socket-backed or compressed")
+                }
             };
-            let frame_rate = config.frame_rate;
-            let receiver = engine
-                .join_receiver(group, config)
-                .map_err(|e| format!("{label}: {e}"))?;
             Ok(RunningSource {
-                feed: Feed::Raw(Box::new(receiver)),
-                frame_rate,
+                feed: feed.0,
+                frame_rate: feed.1,
                 description,
                 label,
                 timebase,
