@@ -428,7 +428,13 @@ fn run(cli: Cli) -> Result<(), String> {
     // RX thread rather than building a second engine. Sized from the
     // layout rather than from the tiles filled today, because a wall
     // opens on two and gets routed to on nine.
-    let sources = source::start_growable(&specs, wall.layout().len())?;
+    // The interface goes with the headroom (RX-01): a wall opened with
+    // every tile empty — `--layout` and no `--sdp`, waiting for a
+    // controller — has no socket to say which interface its tap belongs
+    // to, and this is the answer it does know about itself. Without it
+    // such a wall opened no tap at all and refused the first stream
+    // routed to it, which is the one thing it exists to accept.
+    let sources = source::start_growable(&specs, wall.layout().len(), iface.as_deref())?;
     for stream in sources.streams() {
         lunalux_log::say!("lunalux-multiview: {}", stream.description());
     }

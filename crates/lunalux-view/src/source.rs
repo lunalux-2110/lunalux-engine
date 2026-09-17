@@ -863,7 +863,7 @@ enum Prepared {
 pub fn start(specs: &[SourceSpec]) -> Result<RunningSources, String> {
     // No room to grow: the shape every caller before MV-03 has. A window
     // that means to be patched opens with `start_growable`.
-    start_growable(specs, 0)
+    start_growable(specs, 0, None)
 }
 
 /// [`start`], with room for `headroom` more tiles to be routed onto the
@@ -872,7 +872,22 @@ pub fn start(specs: &[SourceSpec]) -> Result<RunningSources, String> {
 /// A multiviewer passes its layout's tile count. That is what makes a
 /// patch a *join* rather than a new engine — one thread, one tap, and the
 /// tiles that did not change never notice.
-pub fn start_growable(specs: &[SourceSpec], headroom: usize) -> Result<RunningSources, String> {
+///
+/// `iface` is the interface the caller means this wall to receive on —
+/// the multiviewer's `--iface`, after the settings file has had its say.
+/// It matters when there is **no socket-backed tile to open the tap
+/// from** (RX-01): an all-empty wall, or a wall of only compressed
+/// tiles. With it, such a wall opens one flow-less tap and every tile
+/// routed to it afterwards joins that tap; without it, there is nothing
+/// to name the tap's interface and each stream falls back to a tap of its
+/// own — right for a standalone compressed viewer, the M4-08 shape for a
+/// wall. When a tile *is* socket-backed the sockets name their own
+/// interfaces and this is not consulted.
+pub fn start_growable(
+    specs: &[SourceSpec],
+    headroom: usize,
+    iface: Option<&str>,
+) -> Result<RunningSources, String> {
     // **An empty set is legal.** It used to be refused, on the reasonable
     // ground that nothing in this project ever wanted one — until MV-01
     // found the case that does: a multiviewer with every tile empty is a
@@ -991,16 +1006,42 @@ pub fn start_growable(specs: &[SourceSpec], headroom: usize) -> Result<RunningSo
     let mut streams: Vec<Option<RunningSource>> = (0..prepared.len()).map(|_| None).collect();
     let codecs = CodecCache::default();
 
-    // **The group is opened from the uncompressed configs, and only if
-    // there are any.** A growable RX thread cannot be opened with an empty
-    // socket set: a tap belongs to an interface, and a thread with no flows
-    // has not been told one. That has two consequences worth knowing rather
-    // than discovering, both written up in MV-05's SESSION-NOTES — an
-    // all-*compressed* set falls back to a session per stream below, and an
-    // all-*empty* wall cannot be routed to at all. Closing either is a
-    // `lunalux-net` contract change (a flow-less tap needs to be told its
-    // interface), which is not this brief's to invent.
-    if !socket_indices.is_empty() {
+    // **Which interface a flow-less tap would belong to** (RX-01).
+    //
+    // Only consulted when no tile is socket-backed, because then nothing
+    // else can say. The caller's answer first — an empty wall knows its
+    // own `--iface` and nothing else about itself — then the first
+    // compressed tile's, which carries the interface its own spec named.
+    // `None` means nobody named one, and the fallback below is taken
+    // rather than a tap opened on a guess.
+    let tap_interface: Option<String> = iface.map(str::to_string).or_else(|| {
+        prepared.iter().find_map(|one| match one {
+            Prepared::Coded { config, .. } => match &config.interface {
+                InterfaceSelector::Name(name) => Some(name.clone()),
+                _ => None,
+            },
+            _ => None,
+        })
+    });
+
+    // **The group is opened from the uncompressed configs when there are
+    // any, and from an interface alone when there are not** (RX-01).
+    //
+    // The second half is what MV-05 could not close. A growable RX thread
+    // used to need a socket set to open at all — a tap belongs to an
+    // interface, and a thread with no flows had never been told one — so
+    // an all-*compressed* set fell back to a session and a tap per
+    // stream, and an all-*empty* wall opened no thread and refused the
+    // first stream routed to it. `RxConfig::tap_interface` is the missing
+    // fact, and a wall that names its interface now gets one tap in both
+    // cases.
+    //
+    // A wall that names no interface keeps the old fallback, and that is
+    // deliberate rather than a leftover: for a *standalone* compressed
+    // viewer a tap of its own is correct (MV-05), and a tap opened on a
+    // guessed interface would be worse than the fallback it replaced.
+    let flow_slots = headroom + coded_indices.len();
+    if !socket_indices.is_empty() || (flow_slots > 0 && tap_interface.is_some()) {
         let configs: Vec<ReceiverConfig> = socket_indices
             .iter()
             .map(|index| match &prepared[*index] {
@@ -1017,16 +1058,21 @@ pub fn start_growable(specs: &[SourceSpec], headroom: usize) -> Result<RunningSo
         // ceiling rather than the number of tiles filled today, because a
         // wall opens on two tiles and gets routed to on nine.
         let (rx_group, joined) = engine
-            .add_receivers_growable(configs, headroom + coded_indices.len())
+            .add_receivers_growable(configs, flow_slots, tap_interface.as_deref())
             .map_err(|e| {
-                format!(
-                    "joining {}: {e}",
-                    socket_indices
-                        .iter()
-                        .map(|index| labels[*index].as_str())
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                )
+                // An empty wall has no label to name, so it names itself.
+                let what = match socket_indices.is_empty() {
+                    true => "opening a tap for a wall with no tiles yet".to_string(),
+                    false => format!(
+                        "joining {}",
+                        socket_indices
+                            .iter()
+                            .map(|index| labels[*index].as_str())
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    ),
+                };
+                format!("{what}: {e}")
             })?;
         group = Some(rx_group);
         for ((index, receiver), frame_rate) in socket_indices.iter().zip(joined).zip(frame_rates) {

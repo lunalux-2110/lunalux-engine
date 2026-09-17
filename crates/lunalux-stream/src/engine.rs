@@ -889,7 +889,8 @@ impl Engine {
         &mut self,
         configs: Vec<ReceiverConfig>,
     ) -> Result<Vec<Receiver>, StreamError> {
-        self.add_receivers_growable(configs, 0).map(|(_, r)| r)
+        self.add_receivers_growable(configs, 0, None)
+            .map(|(_, r)| r)
     }
 
     /// [`add_receivers`](Self::add_receivers), with room for more flows to
@@ -917,10 +918,23 @@ impl Engine {
     /// for the first tile to be routed to. What it cannot do is open with
     /// no flows *and* no headroom, which would be a thread that can never
     /// receive anything.
+    ///
+    /// **`tap_interface` is what makes the empty set real** (RX-01).
+    /// Until then this paragraph was aspirational: the layer below
+    /// refused an empty socket set outright, because a BPF tap belongs to
+    /// an interface and the sockets are what ordinarily name it. So the
+    /// one wall whose entire purpose is to be routed to — a multiviewer
+    /// with a layout and no `--sdp`, waiting for a controller — opened no
+    /// thread, and the *first* stream patched into it was refused. The
+    /// caller passes the interface it already knows (the multiviewer's
+    /// `--iface`, the viewer's `iface`); it is consulted **only** when
+    /// `configs` is empty, since otherwise the configs name their own.
+    /// An empty set with headroom and no interface is refused by name.
     pub fn add_receivers_growable(
         &mut self,
         configs: Vec<ReceiverConfig>,
         headroom: usize,
+        tap_interface: Option<&str>,
     ) -> Result<(RxGroup, Vec<Receiver>), StreamError> {
         if configs.is_empty() && headroom == 0 {
             return Err(StreamError::NoReceivers);
@@ -995,7 +1009,9 @@ impl Engine {
             &consumers,
             pool,
             Arc::clone(&self.timebase),
-            &RxConfig::new(queue_capacity).with_flow_headroom(headroom),
+            &RxConfig::new(queue_capacity)
+                .with_flow_headroom(headroom)
+                .with_tap_interface(tap_interface.map(str::to_string)),
         )?;
 
         // Captured before the thread is moved into the engine: every
