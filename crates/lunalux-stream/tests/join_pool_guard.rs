@@ -82,7 +82,7 @@ fn a_raw_join_wanting_bigger_buffers_than_the_group_has_is_refused_by_name() {
     // A wall opened on an ordinary-MTU tile: the pool's buffers are 1500
     // bytes, because that is what the tile that opened it asked for.
     let (group, _receivers) = engine
-        .add_receivers_growable(vec![raw_config(free_port(), None)], 2)
+        .add_receivers_growable(vec![raw_config(free_port(), None)], 2, None)
         .expect("a growable group opens");
     assert_eq!(
         group.buffer_bytes(),
@@ -133,7 +133,7 @@ fn a_coded_join_wanting_bigger_buffers_than_the_group_has_is_refused_the_same_wa
     let timebase: Arc<dyn TimeBase> = Arc::new(SystemTimeBase::new());
     let mut engine = Engine::new(timebase);
     let (group, _receivers) = engine
-        .add_receivers_growable(vec![raw_config(free_port(), None)], 2)
+        .add_receivers_growable(vec![raw_config(free_port(), None)], 2, None)
         .expect("a growable group opens");
 
     let refused = engine

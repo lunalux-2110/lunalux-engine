@@ -95,7 +95,7 @@ fn a_compressed_tile_and_a_raw_one_on_the_same_cable_say_the_same_thing() {
 
     // A wall: one raw tile at startup, room for more to be routed in.
     let (group, mut raw) = engine
-        .add_receivers_growable(vec![raw_config(free_port(), &iface)], 4)
+        .add_receivers_growable(vec![raw_config(free_port(), &iface)], 4, None)
         .expect("a growable group opens");
     let raw = raw.pop().expect("the raw tile");
 
