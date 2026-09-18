@@ -103,7 +103,7 @@ pub enum NetError {
     /// this is what every pre-MV-03 caller gets if it tries — a refusal
     /// rather than a silent reallocation under the packet path.
     #[error(
-        "this RX thread was not configured to take live joins: set RxConfig::flow_headroom to          the number of flows it may grow by"
+        "this RX thread was not configured to take live joins: set RxConfig::flow_headroom to the number of flows it may grow by"
     )]
     FlowJoinUnsupported,
 
@@ -119,7 +119,7 @@ pub enum NetError {
     /// 37.6% loss, so it is refused rather than done quietly: a caller
     /// that needs another interface needs another RX thread.
     #[error(
-        "this RX thread has no tap on '{interface}', and opening a second tap is the          per-flow-tap configuration M4-08 measured at 37.6% loss — receive that interface on          its own RX thread"
+        "this RX thread has no tap on '{interface}', and opening a second tap is the per-flow-tap configuration M4-08 measured at 37.6% loss — receive that interface on its own RX thread"
     )]
     FlowJoinInterface { interface: String },
 
