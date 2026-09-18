@@ -284,17 +284,21 @@ impl CodedSenderStatsSnapshot {
 pub struct CodedSessionStats {
     frames_delivered: AtomicU64,
     frames_damaged: AtomicU64,
+    frames_damaged_at_teardown: AtomicU64,
     frames_dropped_no_buffer: AtomicU64,
     frames_dropped_consumer: AtomicU64,
     frames_dropped_decode: AtomicU64,
     packets_placed: AtomicU64,
     packets_lost: AtomicU64,
+    packets_lost_at_join: AtomicU64,
     packets_ignored_flow: AtomicU64,
     packets_wrong_payload_type: AtomicU64,
     parse_errors_rtp: AtomicU64,
     parse_errors_payload: AtomicU64,
     units_decoded: AtomicU64,
     units_lost: AtomicU64,
+    units_lost_at_join: AtomicU64,
+    units_lost_at_teardown: AtomicU64,
     units_refused: AtomicU64,
     coded_bytes: AtomicU64,
     decode: Durations,
@@ -307,6 +311,9 @@ impl CodedSessionStats {
     }
     pub(crate) fn frame_damaged(&self) {
         add(&self.frames_damaged, 1);
+    }
+    pub(crate) fn frame_damaged_at_teardown(&self) {
+        add(&self.frames_damaged_at_teardown, 1);
     }
     pub(crate) fn frame_dropped_no_buffer(&self) {
         add(&self.frames_dropped_no_buffer, 1);
@@ -323,6 +330,9 @@ impl CodedSessionStats {
     }
     pub(crate) fn packets_lost(&self, n: u64) {
         add(&self.packets_lost, n);
+    }
+    pub(crate) fn packets_lost_at_join(&self, n: u64) {
+        add(&self.packets_lost_at_join, n);
     }
     pub(crate) fn packet_ignored_flow(&self) {
         add(&self.packets_ignored_flow, 1);
@@ -342,6 +352,12 @@ impl CodedSessionStats {
     pub(crate) fn units_lost(&self, n: u64) {
         add(&self.units_lost, n);
     }
+    pub(crate) fn units_lost_at_join(&self, n: u64) {
+        add(&self.units_lost_at_join, n);
+    }
+    pub(crate) fn units_lost_at_teardown(&self, n: u64) {
+        add(&self.units_lost_at_teardown, n);
+    }
     pub(crate) fn unit_refused(&self) {
         add(&self.units_refused, 1);
     }
@@ -357,17 +373,21 @@ impl CodedSessionStats {
         CodedSessionStatsSnapshot {
             frames_delivered: get(&self.frames_delivered),
             frames_damaged: get(&self.frames_damaged),
+            frames_damaged_at_teardown: get(&self.frames_damaged_at_teardown),
             frames_dropped_no_buffer: get(&self.frames_dropped_no_buffer),
             frames_dropped_consumer: get(&self.frames_dropped_consumer),
             frames_dropped_decode: get(&self.frames_dropped_decode),
             packets_placed: get(&self.packets_placed),
             packets_lost: get(&self.packets_lost),
+            packets_lost_at_join: get(&self.packets_lost_at_join),
             packets_ignored_flow: get(&self.packets_ignored_flow),
             packets_wrong_payload_type: get(&self.packets_wrong_payload_type),
             parse_errors_rtp: get(&self.parse_errors_rtp),
             parse_errors_payload: get(&self.parse_errors_payload),
             units_decoded: get(&self.units_decoded),
             units_lost: get(&self.units_lost),
+            units_lost_at_join: get(&self.units_lost_at_join),
+            units_lost_at_teardown: get(&self.units_lost_at_teardown),
             units_refused: get(&self.units_refused),
             coded_bytes: get(&self.coded_bytes),
             decode: self.decode.snapshot(),
@@ -382,7 +402,18 @@ pub struct CodedSessionStatsSnapshot {
     pub frames_delivered: u64,
     /// Frames delivered with something missing — flagged, not withheld
     /// (frame-model.md).
+    ///
+    /// Excludes the teardown flush (see
+    /// [`frames_damaged_at_teardown`](Self::frames_damaged_at_teardown)):
+    /// this field is a stream-health signal, and stopping is not damage.
+    /// The -20 path draws the line in exactly the same place.
     pub frames_damaged: u64,
+    /// The frame in flight when the session was told to stop, flushed and
+    /// delivered flagged `Damaged` (frame-model.md policy 7) but counted
+    /// here instead of `frames_damaged`: a lifecycle artifact, not
+    /// evidence the stream is unhealthy. At most one frame is ever in
+    /// flight at teardown, so this is 0 or 1 per session.
+    pub frames_damaged_at_teardown: u64,
     pub frames_dropped_no_buffer: u64,
     pub frames_dropped_consumer: u64,
     /// Frames the decoder refused outright. Distinct from a *damaged*
@@ -391,7 +422,20 @@ pub struct CodedSessionStatsSnapshot {
     pub frames_dropped_decode: u64,
     pub packets_placed: u64,
     /// Packets the sequence numbers prove never arrived.
+    ///
+    /// Excludes what was missing while the session was still *joining*
+    /// (see [`packets_lost_at_join`](Self::packets_lost_at_join)), which
+    /// is the same line M4-15 drew on the -20 path and `audio_stats`
+    /// draws on the -30 one.
     pub packets_lost: u64,
+    /// Packets detected missing while the session was still joining
+    /// (M4-15): a lifecycle artifact, never `packets_lost`. The group
+    /// join, the tap and the session thread do not go live on one
+    /// instant, and a consumer asking "is this stream healthy?" must not
+    /// have to subtract that startup cost first. Bounded by
+    /// `MAX_JOINING_FRAMES`, so loss that outlasts the join cannot hide
+    /// here.
+    pub packets_lost_at_join: u64,
     pub packets_ignored_flow: u64,
     pub packets_wrong_payload_type: u64,
     pub parse_errors_rtp: u64,
@@ -402,7 +446,29 @@ pub struct CodedSessionStatsSnapshot {
     /// Coded units abandoned because a packet of theirs was lost. Each
     /// one becomes the decoder's deterministic fill — a defined picture,
     /// never a torn frame.
+    ///
+    /// **The health signal**, with both lifecycle artifacts excluded — so
+    /// a clean run reports zero here and names every abandoned unit in
+    /// one of the two fields below. Before C-07 it was the raw total, and
+    /// a receiver joining mid-frame could not be told apart from a cable
+    /// fault: a clean loopback run reported 15–20 lost units and any
+    /// health check built on this number failed on the first frame of
+    /// every stream it ever joined.
     pub units_lost: u64,
+    /// Coded units abandoned while the session was still joining: the
+    /// units whose leading fragments went past before this receiver
+    /// existed, which can never be completed and are not evidence of
+    /// anything. The compressed twin of `packets_lost_at_join`, and the
+    /// larger number of the two — a unit is many packets, so arriving
+    /// mid-frame costs whole units where it costs the -20 path only the
+    /// packets it did not see.
+    pub units_lost_at_join: u64,
+    /// The unit still open when the teardown flush ran — this session
+    /// stopping, not the stream misbehaving, exactly as
+    /// `frames_damaged_at_teardown` is. Whether there is one at all
+    /// depends on where in a unit the stop landed, so this is 0 or 1 per
+    /// session.
+    pub units_lost_at_teardown: u64,
     /// Coded units the decoder itself refused. Counted apart from
     /// `units_lost`, which is the network's doing, because this one is
     /// the codec's.
@@ -420,6 +486,21 @@ pub struct CodedSessionStatsSnapshot {
 
 impl CodedSessionStatsSnapshot {
     /// Whether anything happened that a stream's health depends on.
+    ///
+    /// Every field read here excludes its own lifecycle artifact since
+    /// C-07, so this needs no subtraction and a caller needs none either:
+    /// a session that joined mid-frame and was then stopped reports
+    /// `false`, and the units and frames that cost it are named in
+    /// `units_lost_at_join`, `units_lost_at_teardown` and
+    /// `frames_damaged_at_teardown`.
+    ///
+    /// `frames_damaged` is read here and **is not** read by
+    /// `probe live`'s own gate, and the difference is deliberate rather
+    /// than an oversight in one of them: this answers "did anything go
+    /// wrong for this stream", where a delivered-flagged frame counts,
+    /// and probe answers "should this run's exit code fail", where the
+    /// loss that caused the damage has already failed it under its own
+    /// name (C-06's ruled semantics).
     pub fn has_unexplained_drops(&self) -> bool {
         self.packets_lost > 0
             || self.frames_damaged > 0

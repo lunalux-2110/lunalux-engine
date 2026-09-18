@@ -661,6 +661,13 @@ pub struct CodedReceiver {
     /// `None` for a session on its own socket, where there is no slot
     /// machinery to take part in — exactly as [`Receiver::flow`] means it.
     flow: Option<FlowId>,
+    /// The interface watch for this session's stream (C-07).
+    ///
+    /// The `RxFlow` a coded join returns has carried this since MV-03,
+    /// exactly as the raw one does; `join_coded_receiver` simply dropped
+    /// it. MV-02 had flagged the accessor as "the -22 session's to grow"
+    /// and MV-05 noted it had become cheap.
+    link: Option<RxLink>,
 }
 
 impl CodedReceiver {
@@ -710,6 +717,21 @@ impl CodedReceiver {
     /// `None` for one on its own socket. See [`Receiver::flow`].
     pub fn flow(&self) -> Option<FlowId> {
         self.flow
+    }
+
+    /// What has happened to the interface this session's stream arrives
+    /// on (V-03), exactly as [`Receiver::link`] reports it.
+    ///
+    /// It matters more on a mixed wall than it ever did on a standalone
+    /// compressed viewer: one tile saying "cable gone" while its
+    /// neighbour on the same cable says nothing reads as a bug in the
+    /// tool rather than as news about the cable.
+    ///
+    /// `None` for a session on its own socket or one that named no
+    /// interface — neither has an interface whose return could be
+    /// noticed.
+    pub fn link(&self) -> Option<RxLinkSnapshot> {
+        self.link.as_ref().map(RxLink::snapshot)
     }
 
     /// Drop the handle but keep the frame queue.
@@ -1056,6 +1078,20 @@ impl Engine {
         group: &RxGroup,
         config: ReceiverConfig,
     ) -> Result<Receiver, StreamError> {
+        // The pool is the thread's and was sized when the group was
+        // opened; a datagram that does not fit would be truncated and
+        // would read as a damaged picture with nothing saying the buffer
+        // was the reason. Refused by name instead — the twin of the guard
+        // `join_coded_receiver` has had since MV-05, which left this one
+        // for C-07 rather than straying into the raw path mid-brief. A
+        // jumbo stream (`MAXUDP`) patched onto a wall opened for ordinary
+        // MTU is exactly the case.
+        if config.packet_buffer_bytes > group.buffer_bytes {
+            return Err(StreamError::PacketBufferTooSmallForGroup {
+                wanted: config.packet_buffer_bytes,
+                available: group.buffer_bytes,
+            });
+        }
         let socket = socket_config_for(&config);
         let rx_thread = self
             .rx_threads
@@ -1422,6 +1458,10 @@ impl Engine {
             receive_path: None,
             thread_policy,
             flow: None,
+            // Filled in by `join_coded_receiver` for a session on a shared
+            // thread; a session on its own socket has no flow to read a
+            // link off, the same as `flow` above.
+            link: None,
         })
     }
 
@@ -1481,8 +1521,10 @@ impl Engine {
             sources: socket.sources,
         })?;
         let id = flow.flow();
+        let link = flow.link();
         let mut receiver = self.add_coded_receiver_with_source(config, flow, id, plugin)?;
         receiver.receive_path = group.receive_path;
+        receiver.link = link;
         receiver.flow = Some(id);
         Ok(receiver)
     }

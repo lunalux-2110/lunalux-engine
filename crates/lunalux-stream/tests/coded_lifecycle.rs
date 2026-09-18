@@ -1,0 +1,387 @@
+//! **C-07's claim: a compressed session knows the difference between
+//! starting, stopping, and going wrong.**
+//!
+//! ```text
+//!   CodedSender ──▶ lo0 ──▶ captured datagrams
+//!                                  │
+//!                     replayed ────┼──── whole          → clean
+//!                     through the  ├──── head removed   → the join's cost
+//!                     real session └──── hole punched   → real loss
+//! ```
+//!
+//! The three runs use **the same captured stream**, so nothing but which
+//! datagrams are handed over can account for the difference in the
+//! counters. That is the property the brief asks for in one sentence —
+//! *"the two must move independently"* — and it is the one an exit code
+//! built on these numbers stands or falls by. Before C-07 all three runs
+//! reported the same thing: `units_lost`, a number that could not tell a
+//! receiver arriving mid-frame apart from a cable fault, so every clean
+//! run failed on the first frame of every stream it ever joined (C-06).
+//!
+//! Replayed rather than received live, through
+//! `add_coded_receiver_with_source` — the seam that runs the real session
+//! code with no network under it — because a hole punched in a list is
+//! exact and a hole induced on loopback is a hope.
+
+mod support;
+
+use std::collections::VecDeque;
+use std::net::{Ipv4Addr, SocketAddrV4, UdpSocket};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::thread;
+use std::time::{Duration, Instant};
+
+use lunalux_codec_host::{CodecPlugin, CodecRegistry};
+use lunalux_net::{BufferPool, FlowId, RxPacket, RxStatsSnapshot};
+use lunalux_sdp::model::Rational;
+use lunalux_stream::{
+    CodedReceiverConfig, CodedSenderConfig, CodedSessionStatsSnapshot, Delivery, Engine,
+    PacketSource,
+};
+use lunalux_timebase::{MediaTime, SystemTimeBase, TimeBase};
+use st2110_core::format::{Colorimetry, VideoFormat};
+use st2110_core::pgroup::{PGROUP_BYTES, PGROUP_PIXELS};
+
+/// Small on purpose: the null codec compresses nothing, so every frame is
+/// the whole raster on the wire. This keeps a whole run inside a couple of
+/// seconds while still cutting each frame into many packets and many
+/// units.
+const WIDTH: u32 = 128;
+const HEIGHT: u32 = 64;
+const RATE: u32 = 30;
+/// C-01's boundary: the null codec's 1500-byte units do not fit, so every
+/// one is split and the block-continuation path is exercised.
+const PAYLOAD_BUDGET: usize = 1200;
+/// Enough frames that "the middle" is unambiguously past the join.
+const FRAMES: u64 = 12;
+
+// ---------------------------------------------------------------------
+// One captured compressed stream
+// ---------------------------------------------------------------------
+
+fn free_port() -> u16 {
+    let probe = UdpSocket::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)).expect("a free port");
+    let port = probe.local_addr().expect("an address").port();
+    drop(probe);
+    port
+}
+
+fn frame_bytes(phase: u64) -> Vec<u8> {
+    let row = WIDTH as usize / PGROUP_PIXELS * PGROUP_BYTES;
+    (0..row * HEIGHT as usize)
+        .map(|i| (i as u64).wrapping_mul(7).wrapping_add(phase * 31) as u8)
+        .collect()
+}
+
+/// Run a real compressed sender at a socket and keep every datagram it
+/// emits, plus the SDP it generated.
+///
+/// The sender is *paced* (ST 2110-21), so a tight read loop keeps up with
+/// it comfortably at this geometry — which is what makes the capture a
+/// faithful copy rather than a sample. The clean run below asserts zero
+/// loss, so a capture that did drop something fails loudly instead of
+/// quietly weakening every case.
+fn capture(plugin: &CodecPlugin) -> (String, Vec<Vec<u8>>) {
+    let port = free_port();
+    let socket = UdpSocket::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, port))
+        .expect("the capture socket binds");
+    socket
+        .set_read_timeout(Some(Duration::from_millis(500)))
+        .expect("a read timeout");
+
+    let mut config = CodedSenderConfig::new(
+        SocketAddrV4::new(Ipv4Addr::LOCALHOST, port),
+        "lunalux-null",
+        VideoFormat::ycbcr422_10(Colorimetry::Bt709),
+        WIDTH,
+        HEIGHT,
+        Rational::new(RATE, 1),
+    )
+    .expect("a compressed sender configuration");
+    config.name = "coded lifecycle".to_string();
+    config.payload_budget = PAYLOAD_BUDGET;
+
+    let timebase: Arc<dyn TimeBase> = Arc::new(SystemTimeBase::new());
+    let mut engine = Engine::new(timebase);
+    let sender = engine
+        .add_coded_sender(config, plugin)
+        .expect("a compressed sender starts");
+    let sdp = sender.sdp();
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let producer_stop = Arc::clone(&stop);
+    let producer = thread::Builder::new()
+        .name("coded-lifecycle-producer".to_string())
+        .spawn(move || {
+            let mut phase = 0u64;
+            while !producer_stop.load(Ordering::Acquire) {
+                let Some(mut buf) = sender.acquire() else {
+                    thread::sleep(Duration::from_micros(200));
+                    continue;
+                };
+                let picture = frame_bytes(phase);
+                buf[..picture.len()].copy_from_slice(&picture);
+                if sender.submit(buf) == Delivery::NoConsumer {
+                    break;
+                }
+                phase += 1;
+                while sender.queued() >= 2 && !producer_stop.load(Ordering::Acquire) {
+                    thread::sleep(Duration::from_micros(200));
+                }
+            }
+        })
+        .expect("the producer thread starts");
+
+    // Read until enough whole frames have gone by. The marker bit closes a
+    // frame, so counting markers counts frames without parsing anything
+    // else.
+    let mut datagrams: Vec<Vec<u8>> = Vec::new();
+    let mut frames_seen = 0u64;
+    let mut buf = [0u8; 2048];
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while frames_seen < FRAMES && Instant::now() < deadline {
+        let Ok(len) = socket.recv(&mut buf) else {
+            continue;
+        };
+        if st2110_core::rtp::parse(&buf[..len]).is_ok_and(|p| p.header.marker) {
+            frames_seen += 1;
+        }
+        datagrams.push(buf[..len].to_vec());
+    }
+
+    stop.store(true, Ordering::Release);
+    let _ = producer.join();
+    engine.shutdown();
+
+    assert!(
+        frames_seen >= FRAMES,
+        "captured only {frames_seen} frames of {FRAMES} — the sender did not keep up"
+    );
+    (sdp, datagrams)
+}
+
+// ---------------------------------------------------------------------
+// Replaying a chosen subset through the real session
+// ---------------------------------------------------------------------
+
+struct Replay {
+    packets: VecDeque<RxPacket>,
+}
+
+impl PacketSource for Replay {
+    fn try_recv(&mut self) -> Option<RxPacket> {
+        self.packets.pop_front()
+    }
+    fn is_running(&self) -> bool {
+        !self.packets.is_empty()
+    }
+    fn stats_snapshot(&self) -> RxStatsSnapshot {
+        RxStatsSnapshot::default()
+    }
+    fn queued(&self) -> usize {
+        self.packets.len()
+    }
+}
+
+/// Hand `datagrams` to a real compressed session and read its final
+/// counters.
+fn replay(plugin: &CodecPlugin, sdp: &str, datagrams: &[Vec<u8>]) -> CodedSessionStatsSnapshot {
+    let parsed = lunalux_sdp::parse(sdp).expect("the sender's SDP parses");
+    let mut config =
+        CodedReceiverConfig::from_stream_description(&parsed.description).expect("receivable");
+    // Room for everything: a frame dropped for want of a buffer is a
+    // different counter and would muddy what these runs are about.
+    config.frame_pool_frames = 16;
+    config.frame_queue_capacity = 16;
+
+    let pool = BufferPool::new(datagrams.len().max(1), 2048).expect("one buffer per datagram");
+    let mut packets = VecDeque::with_capacity(datagrams.len());
+    for (index, datagram) in datagrams.iter().enumerate() {
+        let mut data = pool.acquire().expect("one buffer per datagram");
+        data.fill_mut()[..datagram.len()].copy_from_slice(datagram);
+        data.set_len(datagram.len());
+        packets.push_back(RxPacket {
+            data,
+            rx_time: MediaTime(index as i64 * 100_000),
+            flow: FlowId(0),
+        });
+    }
+
+    let timebase: Arc<dyn TimeBase> = Arc::new(SystemTimeBase::new());
+    let mut engine = Engine::new(timebase);
+    let receiver = engine
+        .add_coded_receiver_with_source(config, Replay { packets }, FlowId(0), plugin)
+        .expect("a compressed session starts");
+    let stats = receiver.stats_handle();
+    let queue = receiver.into_frames();
+
+    // Drain so the delivery queue never backs up, until the source has run
+    // dry and the session has flushed and stopped.
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while queue.is_connected() && Instant::now() < deadline {
+        while queue.try_recv().is_some() {}
+        thread::sleep(Duration::from_millis(2));
+    }
+    while queue.try_recv().is_some() {}
+    engine.shutdown();
+    stats.snapshot()
+}
+
+fn codec() -> (support::CodecDir, CodecPlugin) {
+    let dir = support::CodecDir::with_null("null");
+    let plugin = CodecRegistry::load_dir(dir.path())
+        .expect("the staged codec directory loads")
+        .find_by_id("null")
+        .expect("the null codec loads")
+        .clone();
+    (dir, plugin)
+}
+
+/// Where the first marker bit is: the last datagram of the first frame.
+fn first_frame_end(datagrams: &[Vec<u8>]) -> usize {
+    datagrams
+        .iter()
+        .position(|d| st2110_core::rtp::parse(d).is_ok_and(|p| p.header.marker))
+        .expect("the capture contains a whole frame")
+}
+
+// ---------------------------------------------------------------------
+// The three runs
+// ---------------------------------------------------------------------
+
+#[test]
+fn the_join_the_stop_and_real_loss_are_three_different_numbers() {
+    let (_dir, plugin) = codec();
+    let (sdp, datagrams) = capture(&plugin);
+    let first_end = first_frame_end(&datagrams);
+
+    // --- 1. The whole stream, from its first packet -------------------
+    //
+    // Nothing was missed, so nothing is lost anywhere. This is the run
+    // that proves the capture is faithful: every assertion below is about
+    // a difference from this one.
+    let whole = replay(&plugin, &sdp, &datagrams);
+    assert_eq!(whole.packets_lost, 0, "{whole:?}");
+    assert_eq!(whole.units_lost, 0, "{whole:?}");
+    assert_eq!(whole.packets_lost_at_join, 0, "{whole:?}");
+    assert_eq!(
+        whole.units_lost_at_join, 0,
+        "a replay that starts at the first packet of a frame never joined mid-frame: {whole:?}"
+    );
+    assert!(whole.frames_delivered > 0, "{whole:?}");
+    assert!(
+        !whole.has_unexplained_drops(),
+        "a complete stream is a healthy one: {whole:?}"
+    );
+
+    // --- 2. The same stream, joined mid-frame -------------------------
+    //
+    // Exactly what a receiver does when it is pointed at a stream that is
+    // already running: the leading fragments of the units in flight went
+    // past before it existed, and those units can never be completed.
+    let joined_late = replay(&plugin, &sdp, &datagrams[first_end / 2..]);
+    assert!(
+        joined_late.units_lost_at_join > 0,
+        "joining mid-frame must cost units, and they must be named as the join's: {joined_late:?}"
+    );
+    assert_eq!(
+        joined_late.units_lost, 0,
+        "and none of them may reach the health counter: {joined_late:?}"
+    );
+    assert!(
+        !joined_late.has_unexplained_drops(),
+        "a session that only paid to join is a clean session: {joined_late:?}"
+    );
+    assert!(
+        joined_late.frames_delivered > 0,
+        "the stream still arrives after the join: {joined_late:?}"
+    );
+
+    // --- 3. The same stream, with a hole punched after the join -------
+    //
+    // A run of datagrams removed from the *middle*, well past the first
+    // clean frame, so the session has long since finished joining. This
+    // is a cable fault, and it must look like nothing else.
+    let hole_at = first_end + 1 + (datagrams.len() - first_end) / 2;
+    let mut punched: Vec<Vec<u8>> = Vec::with_capacity(datagrams.len());
+    punched.extend_from_slice(&datagrams[..hole_at]);
+    punched.extend_from_slice(&datagrams[hole_at + 3..]);
+    let lossy = replay(&plugin, &sdp, &punched);
+
+    assert!(
+        lossy.packets_lost > 0,
+        "three datagrams removed mid-stream must be counted lost: {lossy:?}"
+    );
+    assert!(
+        lossy.units_lost > 0,
+        "and the units they belonged to must be abandoned under the health counter: {lossy:?}"
+    );
+    assert!(
+        lossy.has_unexplained_drops(),
+        "real mid-stream loss must fail a health check: {lossy:?}"
+    );
+
+    // **The independence claim, stated as an assertion.** The hole is
+    // past the join, so the join's figures are exactly what the
+    // never-joined-late run reported — unmoved by loss that happened
+    // afterwards.
+    assert_eq!(
+        lossy.units_lost_at_join, whole.units_lost_at_join,
+        "mid-stream loss moved the join's figures: {lossy:?}"
+    );
+    assert_eq!(
+        lossy.packets_lost_at_join, whole.packets_lost_at_join,
+        "mid-stream loss moved the join's figures: {lossy:?}"
+    );
+
+    eprintln!(
+        "  whole:  units_lost {} (at_join {}), packets_lost {} (at_join {}), damaged {} (at_teardown {})",
+        whole.units_lost,
+        whole.units_lost_at_join,
+        whole.packets_lost,
+        whole.packets_lost_at_join,
+        whole.frames_damaged,
+        whole.frames_damaged_at_teardown,
+    );
+    eprintln!(
+        "  joined late: units_lost {} (at_join {}), packets_lost {} (at_join {})",
+        joined_late.units_lost,
+        joined_late.units_lost_at_join,
+        joined_late.packets_lost,
+        joined_late.packets_lost_at_join,
+    );
+    eprintln!(
+        "  hole punched: units_lost {} (at_join {}), packets_lost {} (at_join {})",
+        lossy.units_lost, lossy.units_lost_at_join, lossy.packets_lost, lossy.packets_lost_at_join,
+    );
+}
+
+/// **The stop is counted as the stop.** The source runs dry mid-frame, the
+/// session flushes what it had, and the frame it delivers flagged is a
+/// lifecycle artifact rather than damage — frame-model.md policy 7, the
+/// same line the -20 path draws with the same field name.
+#[test]
+fn the_frame_in_flight_at_teardown_is_not_counted_as_damage() {
+    let (_dir, plugin) = codec();
+    let (sdp, datagrams) = capture(&plugin);
+    let first_end = first_frame_end(&datagrams);
+
+    // Cut in the middle of a later frame, so there is certainly something
+    // in flight when the source runs dry.
+    let cut = first_end + 1 + (datagrams.len() - first_end) / 2;
+    let stats = replay(&plugin, &sdp, &datagrams[..cut]);
+
+    assert_eq!(
+        stats.frames_damaged_at_teardown, 1,
+        "the one frame in flight at teardown is flushed and counted as the stop: {stats:?}"
+    );
+    assert_eq!(
+        stats.frames_damaged, 0,
+        "and it is not counted as damage — stopping is not a stream being unhealthy: {stats:?}"
+    );
+    assert!(
+        !stats.has_unexplained_drops(),
+        "a session that only joined and stopped is clean: {stats:?}"
+    );
+}

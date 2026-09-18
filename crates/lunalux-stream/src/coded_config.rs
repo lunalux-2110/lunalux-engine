@@ -569,7 +569,18 @@ impl CodedReceiverConfig {
         );
 
         Ok(Self {
-            name: description.session_name.clone(),
+            // **RFC 4566 spells "no name" as a single space** (`s= `), and
+            // an empty `s=` line means the same thing — so a description
+            // that declines to name itself must fall back to something a
+            // person can read, or every line about this stream has a
+            // blank where the others have a name. The raw path has done
+            // exactly this since M2-02 and it was simply never mirrored
+            // here; `probe live` carried a local workaround for it, now
+            // removed.
+            name: match description.session_name.trim().is_empty() {
+                true => group.to_string(),
+                false => description.session_name.clone(),
+            },
             group,
             source: media
                 .source_filter
@@ -648,5 +659,88 @@ impl CodedReceiverConfig {
         }
         self.format.frame_bytes(self.width, self.height)?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A compressed description, with whatever `s=` line is wanted.
+    fn sdp_named(session_name: &str) -> String {
+        format!(
+            "v=0\r\n\
+             o=- 1 1 IN IP4 10.0.0.2\r\n\
+             s={session_name}\r\n\
+             t=0 0\r\n\
+             m=video 5004 RTP/AVP 97\r\n\
+             c=IN IP4 239.10.10.7/255\r\n\
+             a=rtpmap:97 pyrowave/90000\r\n\
+             a=fmtp:97 sampling=YCbCr-4:2:2; depth=10; width=1920; height=1080; \
+             exactframerate=60\r\n"
+        )
+    }
+
+    fn coded_name(session_name: &str) -> String {
+        let parsed = lunalux_sdp::parse(&sdp_named(session_name)).expect("the description parses");
+        CodedReceiverConfig::from_stream_description(&parsed.description)
+            .expect("a compressed description is receivable")
+            .name
+    }
+
+    /// The same description with `raw` in its `a=rtpmap`, through the
+    /// uncompressed door — so the two paths can be compared on the one
+    /// thing that differs.
+    fn raw_name(session_name: &str) -> String {
+        let text = sdp_named(session_name).replace("pyrowave/90000", "raw/90000");
+        let parsed = lunalux_sdp::parse(&text).expect("the description parses");
+        crate::ReceiverConfig::from_stream_description(&parsed.description)
+            .expect("an uncompressed description is receivable")
+            .name
+    }
+
+    #[test]
+    fn a_named_stream_is_called_what_its_description_calls_it() {
+        assert_eq!(coded_name("Camera 3"), "Camera 3");
+        assert_eq!(raw_name("Camera 3"), "Camera 3");
+    }
+
+    /// **RFC 4566 spells "no name" as a single space** (`s= `), and an
+    /// empty `s=` line means the same thing. Either way the stream still
+    /// has to be called something a person can read, or every line about
+    /// it has a blank where the others have a name.
+    ///
+    /// The raw path has fallen back to the address since M2-02; the coded
+    /// path took the session name verbatim until C-07, and `probe live`
+    /// carried a local workaround for it. Both doors, one answer.
+    #[test]
+    fn a_stream_that_declines_to_name_itself_is_called_by_its_address() {
+        for unnamed in [" ", "", "   "] {
+            assert_eq!(
+                coded_name(unnamed),
+                "239.10.10.7:5004",
+                "a compressed stream named {unnamed:?} must fall back to its address"
+            );
+            assert_eq!(
+                raw_name(unnamed),
+                "239.10.10.7:5004",
+                "an uncompressed stream named {unnamed:?} must fall back to its address"
+            );
+        }
+    }
+
+    /// A name padded with spaces is still a name, and must not fall
+    /// through to the address.
+    ///
+    /// What it comes back *as* is the parser's business, not this
+    /// module's: `lunalux-sdp` normalises an `s=` line's surrounding
+    /// whitespace away, which is why the guard asks whether the trimmed
+    /// name is empty rather than comparing against `" "` literally. Both
+    /// spellings of "unnamed" that RFC 4566 permits then collapse to one
+    /// question, and a name that merely had padding keeps its identity.
+    #[test]
+    fn a_padded_name_is_still_a_name() {
+        assert_eq!(coded_name("  Camera 3  "), "Camera 3");
+        assert_eq!(raw_name("  Camera 3  "), "Camera 3");
     }
 }

@@ -42,26 +42,29 @@
 //! a number an operator can act on rather than an exit code they cannot
 //! interpret.
 //!
-//! # The two lifecycle artifacts, which this tool has to measure itself
+//! # The two lifecycle artifacts
 //!
 //! A receiver joining a live stream arrives mid-frame, and the coded
 //! units whose first fragments went past before the socket existed can
 //! never be completed. Stopping costs the mirror of it: the unit still
-//! open when the teardown flush runs. Both are counted `units_lost` —
-//! indistinguishable, in the snapshot, from a unit a cable fault
-//! destroyed an hour later.
+//! open when the teardown flush runs, and the frame it belonged to,
+//! flushed and delivered flagged.
 //!
-//! The uncompressed path does not have this problem. frame-model.md
-//! ratified both artifacts as *not* health signals, and M4-15 and M2-05
-//! gave the -20 session `packets_lost_at_join` and
-//! `frames_damaged_at_teardown` to say so, which `probe live` simply
-//! excludes. **`CodedSessionStatsSnapshot` has neither**, so Probe
-//! establishes both boundaries from outside — see [`Lifecycle`] for how,
-//! and for which of the two is exact and which is only bounded. Every
-//! figure is reported under its own name rather than quietly subtracted.
+//! frame-model.md ratifies both as *not* health signals, and **since
+//! C-07 the session counts them itself** — `units_lost_at_join`,
+//! `packets_lost_at_join`, `units_lost_at_teardown` and
+//! `frames_damaged_at_teardown`, named and scoped exactly as the -20
+//! path's are. So `units_lost` and `packets_lost` are already the health
+//! numbers when this tool reads them, and there is nothing here to
+//! subtract.
 //!
-//! These counters belong on the session, where MV-05 owns the shape; see
-//! this brief's SESSION-NOTES.
+//! C-06 measured those boundaries from outside instead, because the
+//! counters did not exist: the teardown exactly (two readings either
+//! side of the stop) and the join as a bounded guess (the counters
+//! standing when the first frame arrived). That code is gone. It was
+//! never wrong so much as *outside* — a tool inferring a session's own
+//! lifecycle is the shape that goes wrong the moment a second consumer
+//! wants the same answer, and `lunalux-view` is that consumer.
 //!
 //! See [`has_unexplained_drops`] for the exact set, and `probe live
 //! --help`, which says it where the person running it will read it.
@@ -88,89 +91,6 @@ use crate::json;
 /// not recognise from a field it should have. Bump it when a field's
 /// meaning changes; adding a field does not.
 pub const CODED_SCHEMA_VERSION: u32 = 1;
-
-/// The two lifecycle artifacts of a compressed session, measured from
-/// outside because the session does not count them from inside.
-///
-/// frame-model.md ratifies both as *not* health signals, and the
-/// uncompressed path has a counter for each — `packets_lost_at_join` and
-/// `frames_damaged_at_teardown`. `CodedSessionStatsSnapshot` has neither,
-/// so `probe live` establishes them itself:
-///
-/// - **the join**: whatever the loss counters stood at when the first
-///   frame was delivered. A receiver arrives mid-frame and cannot
-///   complete the coded units whose leading fragments went past before
-///   its socket existed.
-/// - **the teardown**: the difference the session's own stop makes,
-///   taken by reading the counters immediately before `shutdown()` and
-///   again after the thread has joined. The unit still open when the
-///   flush runs was never going to complete — that is this tool ending,
-///   not the stream misbehaving.
-///
-/// The teardown figure is exact by construction: nothing but the stop
-/// happens between the two reads. The join figure is a boundary rather
-/// than a fact, bounded by one frame period plus one poll interval — it
-/// cannot hide loss that outlasts the join, but loss *inside* that window
-/// is attributed to it. Both are reported under their own names rather
-/// than quietly subtracted.
-#[derive(Debug, Clone, Copy, Default)]
-pub struct Lifecycle {
-    /// Packets the sequence numbers proved missing before the first
-    /// frame.
-    pub join_packets_lost: u64,
-    /// Coded units abandoned before the first frame.
-    pub join_units_lost: u64,
-    /// Whether a frame has been delivered yet, i.e. whether the two
-    /// figures above are final. Until it is true nothing is excused: a
-    /// run where no frame ever arrived has no join to blame.
-    pub joined: bool,
-    /// Packets counted lost by the teardown flush.
-    pub teardown_packets_lost: u64,
-    /// Coded units the teardown flush abandoned — the one still open
-    /// when the session was told to stop.
-    pub teardown_units_lost: u64,
-    /// The frame flushed damaged at teardown (frame-model.md policy 7).
-    pub teardown_frames_damaged: u64,
-}
-
-impl Lifecycle {
-    /// Set the join boundary the first time a frame has been delivered.
-    fn observe_join(&mut self, s: &CodedSessionStatsSnapshot) {
-        if self.joined || s.frames_delivered == 0 {
-            return;
-        }
-        self.join_packets_lost = s.packets_lost;
-        self.join_units_lost = s.units_lost;
-        self.joined = true;
-    }
-
-    /// What stopping the session cost, from the two readings either side
-    /// of it.
-    fn observe_teardown(
-        &mut self,
-        before: &CodedSessionStatsSnapshot,
-        after: &CodedSessionStatsSnapshot,
-    ) {
-        self.teardown_packets_lost = after.packets_lost.saturating_sub(before.packets_lost);
-        self.teardown_units_lost = after.units_lost.saturating_sub(before.units_lost);
-        self.teardown_frames_damaged = after.frames_damaged.saturating_sub(before.frames_damaged);
-    }
-
-    /// Packets lost while the session was simply running — neither the
-    /// join nor the stop. This is the number that gates the exit code.
-    fn packets_lost_net(&self, s: &CodedSessionStatsSnapshot) -> u64 {
-        s.packets_lost
-            .saturating_sub(self.join_packets_lost)
-            .saturating_sub(self.teardown_packets_lost)
-    }
-
-    /// The same for coded units dropped whole.
-    fn units_lost_net(&self, s: &CodedSessionStatsSnapshot) -> u64 {
-        s.units_lost
-            .saturating_sub(self.join_units_lost)
-            .saturating_sub(self.teardown_units_lost)
-    }
-}
 
 /// Whether this description is a compressed stream, and its configuration
 /// if so.
@@ -229,15 +149,6 @@ pub fn run(
     }
     if let Some(pt) = opts.payload_type {
         config.payload_type = Some(pt);
-    }
-    // `CodedReceiverConfig` takes the session name verbatim, and RFC 4566
-    // spells "no name" as a single space — so a description that declines
-    // to name itself would print a blank where every other line has a
-    // stream in it. The uncompressed path falls back to the address for
-    // exactly this; done here rather than in `lunalux-stream`, whose
-    // compressed half is MV-05's this week.
-    if config.name.trim().is_empty() {
-        config.name = config.group.to_string();
     }
 
     let registry = load_registry(opts.codec_dir.as_deref())?;
@@ -300,16 +211,12 @@ pub fn run(
     // The join boundary, watched at this loop's own resolution rather
     // than at the stats interval: a 1-second interval would put a whole
     // second of real loss on the join's side of the line.
-    let mut lifecycle = Lifecycle::default();
 
     loop {
         if let Some((frame, _skipped)) = receiver.frames().try_recv_latest() {
             crate::cmd_live::maybe_write_png(opts, &frame)?;
         }
         let now = Instant::now();
-        if !lifecycle.joined {
-            lifecycle.observe_join(&receiver.stats());
-        }
         if now.duration_since(last_print) >= stats_interval {
             print_stats(
                 opts.json,
@@ -317,7 +224,6 @@ pub fn run(
                 receiver.name(),
                 &subtype,
                 &receiver.stats(),
-                &lifecycle,
             );
             last_print = now;
         }
@@ -338,28 +244,23 @@ pub fn run(
             .field("elapsed_ms", elapsed.as_millis() as u64)
             .emit();
     }
-    // Read on both sides of the stop, which is what makes the teardown
-    // figures exact: nothing but the session ending happens between these
-    // two lines. `stats()` reads through an `Arc` the session shares, so
-    // it keeps answering once the thread has joined.
+    // Stopped before the final read, so the teardown flush's own cost is
+    // already in the counters when they are printed. `stats()` reads
+    // through an `Arc` the session shares, so it keeps answering once the
+    // thread has joined.
+    //
+    // C-06 read the counters on *both* sides of this line and subtracted,
+    // because that difference was the only way to see the teardown's
+    // cost. The session names it now, so one reading afterwards is the
+    // whole of it.
     //
     // The compressed sessions have no per-session stop on `Engine` — that
     // surface is MV-05's — so the whole engine goes down, which here owns
     // exactly this one session.
-    let before_teardown = receiver.stats();
     engine.shutdown();
     let final_stats = receiver.stats();
-    lifecycle.observe_join(&final_stats);
-    lifecycle.observe_teardown(&before_teardown, &final_stats);
-    print_stats(
-        opts.json,
-        elapsed,
-        receiver.name(),
-        &subtype,
-        &final_stats,
-        &lifecycle,
-    );
-    Ok(!has_unexplained_drops(&final_stats, &lifecycle))
+    print_stats(opts.json, elapsed, receiver.name(), &subtype, &final_stats);
+    Ok(!has_unexplained_drops(&final_stats))
 }
 
 /// Open the codec directory, saying everything the loader had to say
@@ -459,13 +360,14 @@ fn has_audio(text: &str) -> bool {
 ///   `try_recv_latest`, so a skipped frame is Probe's own sampling and
 ///   never the stream's fault. The -20 path excludes it for the same
 ///   reason.
-/// - **the two lifecycle artifacts** — what was lost before the first
-///   frame arrived and what the session's own stop cost. These are the
-///   compressed analogues of `packets_lost_at_join` and
-///   `frames_damaged_at_teardown`, which frame-model.md ratified as not
-///   being health signals and which the uncompressed path excludes by
-///   name. Every figure is still reported, under its own name; only the
-///   loss in between gates the exit. See [`Lifecycle`].
+/// - **the lifecycle artifacts** — what was lost before the first frame
+///   arrived and what the session's own stop cost. Nothing here excludes
+///   them, because since C-07 they were never in these counters to begin
+///   with: the session keeps `units_lost_at_join`,
+///   `packets_lost_at_join`, `units_lost_at_teardown` and
+///   `frames_damaged_at_teardown` apart at the point it counts them,
+///   exactly as the -20 and -30 paths do. Every figure is still reported
+///   on the line and in the JSON, under its own name.
 ///
 /// **Not available to check, and worth naming rather than quietly
 /// omitting:** `CodedSessionStatsSnapshot` carries no `rx` sub-struct, so
@@ -474,9 +376,9 @@ fn has_audio(text: &str) -> bool {
 /// lost packets in the pool or the kernel tap still shows it as
 /// `packets_lost`, so this cannot hide loss — but it cannot attribute it
 /// either.
-pub fn has_unexplained_drops(s: &CodedSessionStatsSnapshot, life: &Lifecycle) -> bool {
-    life.packets_lost_net(s) > 0
-        || life.units_lost_net(s) > 0
+pub fn has_unexplained_drops(s: &CodedSessionStatsSnapshot) -> bool {
+    s.packets_lost > 0
+        || s.units_lost > 0
         || s.units_refused > 0
         || s.frames_dropped_decode > 0
         || s.frames_dropped_no_buffer > 0
@@ -490,7 +392,6 @@ fn print_stats(
     name: &str,
     media_subtype: &str,
     s: &CodedSessionStatsSnapshot,
-    life: &Lifecycle,
 ) {
     if lunalux_log::is_on() {
         // The `Record` enum's typed receiver tick is the -20 snapshot's
@@ -510,10 +411,10 @@ fn print_stats(
             .field("packets_lost", s.packets_lost)
             .field("units_decoded", s.units_decoded)
             .field("units_lost", s.units_lost)
-            .field("units_lost_at_join", life.join_units_lost)
-            .field("packets_lost_at_join", life.join_packets_lost)
-            .field("units_lost_at_teardown", life.teardown_units_lost)
-            .field("frames_damaged_at_teardown", life.teardown_frames_damaged)
+            .field("units_lost_at_join", s.units_lost_at_join)
+            .field("packets_lost_at_join", s.packets_lost_at_join)
+            .field("units_lost_at_teardown", s.units_lost_at_teardown)
+            .field("frames_damaged_at_teardown", s.frames_damaged_at_teardown)
             .field("units_refused", s.units_refused)
             .field("coded_bytes", s.coded_bytes)
             .field("decode_mean_ns", s.decode.mean_ns)
@@ -523,9 +424,9 @@ fn print_stats(
             .emit();
     }
     if json {
-        println!("{}", render_json(elapsed, name, media_subtype, s, life));
+        println!("{}", render_json(elapsed, name, media_subtype, s));
     } else {
-        print!("{}", render_text(elapsed, name, media_subtype, s, life));
+        print!("{}", render_text(elapsed, name, media_subtype, s));
     }
 }
 
@@ -537,7 +438,6 @@ fn render_text(
     name: &str,
     media_subtype: &str,
     s: &CodedSessionStatsSnapshot,
-    life: &Lifecycle,
 ) -> String {
     let seconds = elapsed.as_secs_f64().max(1e-9);
     format!(
@@ -551,18 +451,18 @@ fn render_text(
         elapsed.as_secs_f64(),
         s.frames_delivered,
         s.frames_damaged,
-        life.teardown_frames_damaged,
+        s.frames_damaged_at_teardown,
         s.frames_dropped_decode,
         s.frames_dropped_no_buffer + s.frames_dropped_consumer,
         s.frames_dropped_consumer,
         s.frames_dropped_no_buffer,
         s.packets_placed,
         s.packets_lost,
-        life.join_packets_lost,
+        s.packets_lost_at_join,
         s.units_decoded,
         s.units_lost,
-        life.join_units_lost,
-        life.teardown_units_lost,
+        s.units_lost_at_join,
+        s.units_lost_at_teardown,
         s.units_refused,
         (s.coded_bytes as f64 * 8.0) / seconds / 1e6,
         s.decode.mean_ms(),
@@ -591,12 +491,28 @@ fn render_text(
 /// Field names mirror [`CodedSessionStatsSnapshot`] exactly, which is the
 /// same rule the raw and audio schemas follow: a consumer should be
 /// reading the ratified counter names and nothing else.
+///
+/// **`coded_schema` stays 1 across C-07.** The `at_join` and `at_teardown`
+/// fields mean exactly what they meant when C-06 shipped them — what the
+/// join cost and what the stop cost — and a consumer reading them needs
+/// to change nothing. What changed is underneath: they were this tool's
+/// own estimates of a boundary it could only watch from outside, and they
+/// are now the session's own counts, taken where it already knew the
+/// answer. The join figure in particular stops being a bounded guess and
+/// becomes exact.
+///
+/// `units_lost` and `packets_lost` narrowed in the same move — they are
+/// the health numbers now, with the lifecycle artifacts kept out at the
+/// point of counting rather than subtracted here. A consumer that was
+/// reading them to mean "is this stream healthy" gets a better answer to
+/// the same question; one that wants the gross total adds the named
+/// fields back, which is the same arithmetic the -20 schema has always
+/// asked for.
 fn render_json(
     elapsed: Duration,
     name: &str,
     media_subtype: &str,
     s: &CodedSessionStatsSnapshot,
-    life: &Lifecycle,
 ) -> String {
     format!(
         "{{\"kind\":\"coded\",\"coded_schema\":{CODED_SCHEMA_VERSION},\"elapsed_ms\":{},\
@@ -627,10 +543,10 @@ fn render_json(
         s.units_lost,
         s.units_refused,
         s.coded_bytes,
-        life.join_packets_lost,
-        life.join_units_lost,
-        life.teardown_units_lost,
-        life.teardown_frames_damaged,
+        s.packets_lost_at_join,
+        s.units_lost_at_join,
+        s.units_lost_at_teardown,
+        s.frames_damaged_at_teardown,
         duration_json(&s.decode),
         duration_json(&s.pack),
     )
@@ -651,19 +567,9 @@ mod tests {
         CodedSessionStatsSnapshot::default()
     }
 
-    /// A session that joined and stopped with nothing lost at either end
-    /// — the ordinary case, and the one that makes the exclusions a
-    /// no-op.
-    fn clean_lifecycle() -> Lifecycle {
-        Lifecycle {
-            joined: true,
-            ..Lifecycle::default()
-        }
-    }
-
     #[test]
     fn a_clean_session_is_a_clean_run() {
-        assert!(!has_unexplained_drops(&snapshot(), &clean_lifecycle()));
+        assert!(!has_unexplained_drops(&snapshot()));
     }
 
     /// The ruling, as the test that pins it: a frame decoded from the
@@ -675,7 +581,7 @@ mod tests {
             frames_damaged: 12,
             ..snapshot()
         };
-        assert!(!has_unexplained_drops(&s, &clean_lifecycle()));
+        assert!(!has_unexplained_drops(&s));
     }
 
     /// And Probe's own sampling is never the stream's fault.
@@ -685,7 +591,7 @@ mod tests {
             frames_dropped_consumer: 300,
             ..snapshot()
         };
-        assert!(!has_unexplained_drops(&s, &clean_lifecycle()));
+        assert!(!has_unexplained_drops(&s));
     }
 
     /// The other half of the ruling: transport loss and units dropped
@@ -718,85 +624,58 @@ mod tests {
                 ..snapshot()
             },
         ] {
-            assert!(has_unexplained_drops(&s, &clean_lifecycle()), "{s:?}");
+            assert!(has_unexplained_drops(&s), "{s:?}");
         }
     }
 
-    /// **The measured case, both ends of it.** A clean loopback run
-    /// against the null codec abandons the units whose leading fragments
-    /// went past before the socket existed — 3 to 19 of them, measured
-    /// across runs — and the teardown flush abandons exactly one more.
-    /// Failing on either would make the exit code useless on the
-    /// compressed path: every single run would be a failure.
+    /// **What C-07 changed here, and the reason this tool has no
+    /// arithmetic left.**
+    ///
+    /// C-06 measured both boundaries from outside and subtracted them,
+    /// because `units_lost` was the gross total and a clean loopback run
+    /// reported 15–20 of them purely from arriving mid-frame. The session
+    /// now keeps the buckets apart at the point it counts them, so a
+    /// lifecycle-only session reads as clean with nothing subtracted —
+    /// and every figure is still there to be reported.
     #[test]
-    fn the_join_and_the_teardown_do_not_fail_an_otherwise_clean_run() {
-        let mut life = Lifecycle::default();
-        life.observe_join(&CodedSessionStatsSnapshot {
-            frames_delivered: 1,
-            units_lost: 15,
-            ..snapshot()
-        });
-        assert!(life.joined);
-        assert_eq!(life.join_units_lost, 15);
-
-        // The two readings either side of `shutdown()`: the flush
-        // abandoned one open unit and flushed its frame damaged.
-        let before = CodedSessionStatsSnapshot {
-            frames_delivered: 20,
-            units_lost: 15,
-            ..snapshot()
-        };
-        let after = CodedSessionStatsSnapshot {
-            frames_delivered: 20,
-            frames_damaged: 1,
-            units_lost: 16,
-            ..snapshot()
-        };
-        life.observe_teardown(&before, &after);
-        assert_eq!(life.teardown_units_lost, 1);
-        assert_eq!(life.teardown_frames_damaged, 1);
-
-        assert!(!has_unexplained_drops(&after, &life));
-    }
-
-    /// And neither artifact excuses anything in between: one more unit
-    /// lost while the session was simply running is a failed run.
-    #[test]
-    fn loss_between_the_join_and_the_stop_still_fails_the_run() {
-        let mut life = Lifecycle::default();
-        life.observe_join(&CodedSessionStatsSnapshot {
-            frames_delivered: 1,
-            units_lost: 5,
-            ..snapshot()
-        });
-        let before = CodedSessionStatsSnapshot {
-            frames_delivered: 400,
-            units_lost: 6,
-            ..snapshot()
-        };
-        let after = CodedSessionStatsSnapshot {
-            units_lost: 7,
-            ..before
-        };
-        life.observe_teardown(&before, &after);
-        assert_eq!(life.teardown_units_lost, 1);
-        // 7 lost: 5 at the join, 1 at the stop, and one that is neither.
-        assert!(has_unexplained_drops(&after, &life));
-    }
-
-    /// A run where no frame ever arrived excuses nothing at the join end:
-    /// the boundary is never established.
-    #[test]
-    fn a_run_with_no_frames_at_all_excuses_nothing() {
-        let mut life = Lifecycle::default();
+    fn a_session_that_only_joined_and_stopped_is_clean() {
         let s = CodedSessionStatsSnapshot {
-            packets_lost: 900,
-            units_lost: 20,
+            frames_delivered: 47,
+            units_decoded: 999,
+            units_lost_at_join: 19,
+            packets_lost_at_join: 4,
+            units_lost_at_teardown: 1,
+            frames_damaged_at_teardown: 1,
             ..snapshot()
         };
-        life.observe_join(&s);
-        assert!(!life.joined, "no frame, no join boundary");
-        assert!(has_unexplained_drops(&s, &life));
+        assert!(
+            !has_unexplained_drops(&s),
+            "a session whose only losses were starting and stopping is a clean run"
+        );
+        // And the run still *says* what those cost, rather than hiding it.
+        let line = render_json(Duration::from_secs(1), "cam", "pyrowave", &s);
+        assert!(line.contains("\"units_lost_at_join\":19"), "{line}");
+        assert!(line.contains("\"packets_lost_at_join\":4"), "{line}");
+        assert!(line.contains("\"units_lost_at_teardown\":1"), "{line}");
+        assert!(line.contains("\"frames_damaged_at_teardown\":1"), "{line}");
+    }
+
+    /// **The two must move independently.** Real mid-stream loss fails
+    /// the run whatever the join and the teardown cost — which is the
+    /// property the old outside-in subtraction could only approximate,
+    /// because loss inside the join window was charged to the join.
+    #[test]
+    fn real_loss_fails_the_run_however_expensive_the_join_was() {
+        let s = CodedSessionStatsSnapshot {
+            frames_delivered: 400,
+            units_lost_at_join: 19,
+            units_lost_at_teardown: 1,
+            frames_damaged_at_teardown: 1,
+            // One unit lost while the session was simply running.
+            units_lost: 1,
+            ..snapshot()
+        };
+        assert!(has_unexplained_drops(&s));
     }
 
     /// A real, lossy session: the damage is reported, and the run fails
@@ -810,14 +689,8 @@ mod tests {
             units_lost: 4,
             ..snapshot()
         };
-        assert!(has_unexplained_drops(&s, &clean_lifecycle()));
-        let line = render_json(
-            Duration::from_secs(1),
-            "cam",
-            "pyrowave",
-            &s,
-            &clean_lifecycle(),
-        );
+        assert!(has_unexplained_drops(&s));
+        let line = render_json(Duration::from_secs(1), "cam", "pyrowave", &s);
         assert!(line.contains("\"frames_damaged\":4"), "{line}");
         assert!(line.contains("\"packets_lost\":9"), "{line}");
     }
@@ -827,28 +700,24 @@ mod tests {
         let s = CodedSessionStatsSnapshot {
             frames_delivered: 7,
             units_decoded: 42,
-            units_lost: 5,
+            units_lost_at_join: 5,
             coded_bytes: 1_000_000,
             ..snapshot()
         };
-        let mut life = Lifecycle::default();
-        life.observe_join(&s);
-        let line = render_json(Duration::from_millis(1500), "SDI 1", "pyrowave", &s, &life);
+        let line = render_json(Duration::from_millis(1500), "SDI 1", "pyrowave", &s);
         assert!(line.starts_with('{'));
         assert!(line.ends_with("}\n"));
         assert!(line.contains("\"kind\":\"coded\""), "{line}");
+        // The schema number does not move: the fields mean what they
+        // meant, they just stopped being this tool's estimates.
         assert!(line.contains("\"coded_schema\":1"), "{line}");
         assert!(line.contains("\"elapsed_ms\":1500"), "{line}");
         assert!(line.contains("\"name\":\"SDI 1\""), "{line}");
         assert!(line.contains("\"media_subtype\":\"pyrowave\""), "{line}");
         assert!(line.contains("\"coded\":{\"frames_delivered\":7"), "{line}");
         assert!(line.contains("\"units_decoded\":42"), "{line}");
-        // The lifecycle figures are reported rather than quietly
-        // subtracted: `units_lost` still says 5, and the join says so
-        // beside it.
-        assert!(line.contains("\"units_lost\":5"), "{line}");
+        assert!(line.contains("\"units_lost\":0"), "{line}");
         assert!(line.contains("\"units_lost_at_join\":5"), "{line}");
-        assert!(line.contains("\"units_lost_at_teardown\":0"), "{line}");
         assert!(
             line.contains("\"decode\":{\"count\":0,\"total_ns\":0,\"mean_ns\":0,\"worst_ns\":0}"),
             "{line}"
@@ -866,13 +735,7 @@ mod tests {
             coded_bytes: 12_500_000,
             ..snapshot()
         };
-        let text = render_text(
-            Duration::from_secs(10),
-            "cam",
-            "pyrowave",
-            &s,
-            &clean_lifecycle(),
-        );
+        let text = render_text(Duration::from_secs(10), "cam", "pyrowave", &s);
         assert!(
             text.contains("100 delivered / 2 damaged (0 at_teardown)"),
             "{text}"
@@ -894,7 +757,6 @@ mod tests {
             "weird \"name\"\nhere",
             "pyrowave",
             &snapshot(),
-            &clean_lifecycle(),
         );
         assert!(
             line.contains("\"name\":\"weird \\\"name\\\"\\nhere\""),
