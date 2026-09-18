@@ -108,7 +108,7 @@ fn wait_until_running(sources: &RunningSources, what: &str) {
 
 #[test]
 fn patching_one_tile_leaves_the_others_completely_undisturbed() {
-    let wall = source::start_growable(&[synthetic(0), synthetic(1), synthetic(2)], 4)
+    let wall = source::start_growable(&[synthetic(0), synthetic(1), synthetic(2)], 4, None)
         .expect("a three-tile wall starts");
     assert_eq!(wall.streams().len(), 3);
     wait_until_running(&wall, "before the patch");
@@ -188,7 +188,7 @@ fn patching_one_tile_leaves_the_others_completely_undisturbed() {
 
 #[test]
 fn unpatching_a_tile_to_empty_leaves_the_others_undisturbed_too() {
-    let wall = source::start_growable(&[synthetic(0), synthetic(1), synthetic(2)], 4)
+    let wall = source::start_growable(&[synthetic(0), synthetic(1), synthetic(2)], 4, None)
         .expect("a three-tile wall starts");
     wait_until_running(&wall, "before the unpatch");
     run_for(&wall, Duration::from_millis(400));
@@ -236,8 +236,8 @@ fn ten_patches_in_a_row_leak_nothing() {
     // time, or left the old session running, would run out during a show
     // — and would do it slowly enough that nobody would connect it to the
     // routing.
-    let wall =
-        source::start_growable(&[synthetic(0), synthetic(1)], 4).expect("a two-tile wall starts");
+    let wall = source::start_growable(&[synthetic(0), synthetic(1)], 4, None)
+        .expect("a two-tile wall starts");
     wait_until_running(&wall, "before the patches");
 
     let headroom = wall
@@ -299,8 +299,8 @@ fn dropping_the_snapshot_a_patch_replaced_does_not_take_the_wall_off_the_air() {
     // The sessions whose tiles went away are stopped by `patch` itself,
     // on the patch thread, one at a time. A retired snapshot is only a
     // handful of handles, and letting go of it must do nothing at all.
-    let wall =
-        source::start_growable(&[synthetic(0), synthetic(1)], 4).expect("a two-tile wall starts");
+    let wall = source::start_growable(&[synthetic(0), synthetic(1)], 4, None)
+        .expect("a two-tile wall starts");
     wait_until_running(&wall, "before the patch");
 
     let patched = wall.patch(&[synthetic(0), synthetic(9)]).expect("a patch");

@@ -173,6 +173,32 @@ impl CodedSource {
     fn spec(&self) -> SourceSpec {
         self.spec.clone()
     }
+
+    /// The same tile, naming the interface it arrives on (RX-01).
+    ///
+    /// A wall that opens a flow-less tap opens it on one *named*
+    /// interface, and a flow joining a BPF-backed thread is placed by
+    /// matching that name — so a tile that says `InterfaceSelector::
+    /// Default` cannot be placed on a tap, and would be refused by name.
+    /// Naming it is what a real patched tile does: the multiviewer builds
+    /// every spec with the wall's own `--iface`. Saying it here is what
+    /// makes these tests mean the same thing on a host that can open a
+    /// tap and one that cannot.
+    fn spec_on(&self, iface: &str) -> SourceSpec {
+        match self.spec.clone() {
+            SourceSpec::Live { sdp, codec_dir, .. } => SourceSpec::Live {
+                sdp,
+                addr: None,
+                port: None,
+                width: None,
+                height: None,
+                payload_type: None,
+                iface: Some(iface.to_string()),
+                codec_dir,
+            },
+            other => other,
+        }
+    }
 }
 
 impl Drop for CodedSource {
@@ -299,7 +325,7 @@ fn a_mixed_wall_runs_on_one_tap() {
     let (dir, plugin) = codecs();
     let coded = CodedSource::start(dir.path(), &plugin, "mv05-mixed");
 
-    let wall = source::start_growable(&[raw(0), raw(1), coded.spec()], 4)
+    let wall = source::start_growable(&[raw(0), raw(1), coded.spec()], 4, None)
         .expect("a wall of two raw tiles and one compressed tile starts");
     assert_eq!(wall.streams().len(), 3);
     wait_until_running(&wall, "a mixed wall");
@@ -345,7 +371,8 @@ fn patches_on_a_mixed_wall_disturb_only_their_own_tile() {
     let second = CodedSource::start(dir.path(), &plugin, "mv05-coded-b");
 
     // Tile 2 is compressed; tiles 0 and 1 are raw.
-    let wall = source::start_growable(&[raw(0), raw(1), first.spec()], 4).expect("a mixed wall");
+    let wall =
+        source::start_growable(&[raw(0), raw(1), first.spec()], 4, None).expect("a mixed wall");
     wait_until_running(&wall, "before the compressed patch");
     run_for(&wall, Duration::from_millis(400));
 
@@ -459,7 +486,7 @@ fn patching_one_compressed_tile_leaves_another_compressed_one_undisturbed() {
     // shared tap at all today — the gap
     // `a_set_of_only_compressed_streams_falls_back_to_a_tap_each` pins and
     // MV-05's SESSION-NOTES size. Tiles 1 and 2 are the pair under test.
-    let wall = source::start_growable(&[raw(0), left.spec(), right.spec()], 4)
+    let wall = source::start_growable(&[raw(0), left.spec(), right.spec()], 4, None)
         .expect("a wall with two compressed tiles on it");
     wait_until_running(&wall, "before the patch");
     run_for(&wall, Duration::from_millis(400));
@@ -520,8 +547,8 @@ fn ten_alternating_patches_of_a_compressed_tile_leak_nothing() {
     let (dir, plugin) = codecs();
     let coded = CodedSource::start(dir.path(), &plugin, "mv05-alternating");
 
-    let wall =
-        source::start_growable(&[raw(0), coded.spec()], 4).expect("a raw tile and a coded one");
+    let wall = source::start_growable(&[raw(0), coded.spec()], 4, None)
+        .expect("a raw tile and a coded one");
     wait_until_running(&wall, "before the patches");
 
     let headroom = wall
@@ -580,82 +607,155 @@ fn ten_alternating_patches_of_a_compressed_tile_leak_nothing() {
     showing.shutdown();
 }
 
-#[test]
-fn a_set_of_only_compressed_streams_falls_back_to_a_tap_each() {
-    // **A gap MV-05 could not close, pinned so it is not rediscovered.**
-    //
-    // A growable RX thread cannot be opened with an empty socket set (a tap
-    // belongs to an interface and a flow-less thread has not been told
-    // one), so a set with no uncompressed stream has nothing to open the
-    // shared tap. Every compressed stream then falls back to a session and
-    // a tap of its own, which is MV-02's behaviour and is what MV-05 exists
-    // to remove for a *wall* — the fallback is right for a standalone
-    // compressed viewer and wrong for nine compressed tiles.
-    //
-    // Asserted rather than merely written down, so that the day the
-    // `lunalux-net` side gains a flow-less tap this test fails and says
-    // where to come.
-    let (dir, plugin) = codecs();
-    let first = CodedSource::start(dir.path(), &plugin, "mv05-alone-a");
-    let second = CodedSource::start(dir.path(), &plugin, "mv05-alone-b");
+/// The loopback interface these walls receive on.
+///
+/// Named rather than left `Default` because RX-01's flow-less tap belongs
+/// to one interface and a join is placed by matching its name. On a host
+/// that can open a BPF tap this is the tap's interface; on one that
+/// cannot (no `access_bpf`, or any non-Darwin host) the thread falls back
+/// to the socket path and the name is simply unused — the assertions
+/// below hold either way, which is the point of naming it.
+#[cfg(target_os = "macos")]
+const LOOPBACK: &str = "lo0";
+#[cfg(not(target_os = "macos"))]
+const LOOPBACK: &str = "lo";
 
-    let wall = source::start_growable(&[first.spec(), second.spec()], 4)
-        .expect("compressed streams still run, each on its own tap");
+#[test]
+fn a_set_of_only_compressed_streams_shares_one_tap() {
+    // **RX-01 closing the first half of MV-05's gap.**
+    //
+    // A growable RX thread used to need a socket set to open at all — a
+    // tap belongs to an interface and a flow-less thread had never been
+    // told one — so a set with no *uncompressed* stream had nothing to
+    // open the shared tap with, and every compressed stream fell back to
+    // a session and a tap of its own. That is MV-02's behaviour, right
+    // for a standalone compressed viewer and wrong for nine compressed
+    // tiles: M4-08 measured a tap per flow at 37.6% loss.
+    //
+    // `RxConfig::tap_interface` is the missing fact. A wall that names
+    // its interface opens one flow-less tap and both compressed tiles
+    // join it, so the counts below are the proof: two sessions, one RX
+    // thread, every tile naming a flow of it.
+    let (dir, plugin) = codecs();
+    let first = CodedSource::start(dir.path(), &plugin, "rx01-alone-a");
+    let second = CodedSource::start(dir.path(), &plugin, "rx01-alone-b");
+
+    let wall = source::start_growable(
+        &[first.spec_on(LOOPBACK), second.spec_on(LOOPBACK)],
+        4,
+        Some(LOOPBACK),
+    )
+    .expect("an all-compressed wall starts");
     wait_until_running(&wall, "an all-compressed set");
 
     assert_eq!(
         wall.rx_thread_count(),
-        0,
-        "a shared RX thread was opened after all — if this fails, the fallback is no longer \
-         needed and `start_growable` should be joining these flows instead"
+        1,
+        "an all-compressed wall must share one RX thread, not take a tap each"
     );
+    assert_eq!(wall.session_count(), 2, "one session per compressed tile");
     assert!(
-        wall.streams().iter().all(|stream| stream.flow().is_none()),
-        "a compressed stream reports a shared-thread flow while no shared thread exists"
+        wall.streams().iter().all(|stream| stream.flow().is_some()),
+        "every compressed tile must name a flow of the shared thread"
     );
-    assert!(
-        wall.patch(&[first.spec()]).is_err(),
-        "a set with no shared thread must refuse a patch by name rather than appear to take one"
+
+    // And the patch that used to be refused for want of a shared thread
+    // now lands on it — which is what a wall is for.
+    let patched = wall
+        .patch(&[first.spec_on(LOOPBACK)])
+        .expect("an all-compressed wall takes a patch");
+    wait_until_running(&patched, "after patching an all-compressed wall");
+    assert_eq!(
+        patched.rx_thread_count(),
+        1,
+        "the patch must land on the thread that was already open"
     );
+    assert_eq!(patched.session_count(), 1, "one tile, one session");
 
     eprintln!(
-        "  all-compressed set: {} sessions, {} shared RX threads (one tap each, the gap)",
-        wall.session_count(),
-        wall.rx_thread_count(),
+        "  all-compressed set: {} sessions, {} shared RX thread(s) — one tap",
+        patched.session_count(),
+        patched.rx_thread_count(),
     );
 
-    wall.shutdown();
+    patched.shutdown();
 }
 
 #[test]
-fn an_all_empty_wall_still_cannot_be_routed_to() {
-    // **The second half of the same gap, and the one that bites an
-    // operator**: an all-tiles-empty wall is legal (MV-01) and is exactly
-    // the state a multiviewer started with `--layout` and no `--sdp` sits
-    // in, waiting for a controller. It opens no shared RX thread — there is
-    // no interface to tap — so the *first* stream routed to it is refused
-    // with "this stream set cannot be patched". The one wall whose entire
-    // purpose is to be patched is the one wall that cannot be.
+fn an_all_empty_wall_takes_its_first_routed_stream() {
+    // **RX-01 closing the half that bites an operator.**
     //
-    // Pre-existing, not MV-05's doing: MV-03 built the patch path on a
-    // group that `start_growable` only creates when a stream is already
-    // socket-backed. Closing it is a `lunalux-net` contract change, sized
-    // in MV-05's SESSION-NOTES; pinned here meanwhile so the behaviour is
-    // stated rather than surprising, and so the fix has a failing test to
-    // land against.
-    let wall = source::start_growable(&[], 4).expect("an all-empty wall starts");
-    assert!(wall.is_empty(), "nothing is showing");
-    assert_eq!(wall.session_count(), 0);
-    assert_eq!(wall.rx_thread_count(), 0, "and no tap is open");
+    // An all-tiles-empty wall is legal (MV-01) and is exactly the state a
+    // multiviewer started with `--layout` and no `--sdp` sits in, waiting
+    // for a controller. It used to open no shared RX thread — there was
+    // no interface to tap — so the *first* stream routed to it was
+    // refused with "this stream set cannot be patched". The one wall
+    // whose entire purpose is to be patched was the one wall that could
+    // not be.
+    //
+    // Now the interface it knows about itself is enough: the tap opens
+    // empty, filtered to nothing, and the first patch widens it.
+    let (dir, plugin) = codecs();
+    let source = CodedSource::start(dir.path(), &plugin, "rx01-empty-wall");
 
-    let Err(refused) = wall.patch(&[raw(0)]) else {
-        panic!("an empty wall was routed to — the gap this test pins is closed, so close it here")
-    };
-    assert!(
-        refused.contains("cannot be patched"),
-        "the refusal must say what is wrong: {refused}"
+    let wall = source::start_growable(&[], 4, Some(LOOPBACK)).expect("an all-empty wall starts");
+    assert!(wall.is_empty(), "nothing is showing yet");
+    assert_eq!(wall.session_count(), 0, "and no session is running");
+    assert_eq!(
+        wall.rx_thread_count(),
+        1,
+        "but the tap is open and waiting — that is the whole of RX-01"
     );
-    eprintln!("  empty wall, first route refused: {refused}");
 
-    wall.shutdown();
+    let showing = wall
+        .patch(&[source.spec_on(LOOPBACK)])
+        .expect("an empty wall takes the first stream routed to it");
+    wait_until_running(&showing, "the first tile routed onto an empty wall");
+
+    assert_eq!(showing.session_count(), 1, "the routed stream is running");
+    assert_eq!(
+        showing.rx_thread_count(),
+        1,
+        "and it joined the tap that was already open rather than building a second"
+    );
+    assert!(
+        showing.streams()[0].flow().is_some(),
+        "the first tile must name a flow of the shared thread"
+    );
+    // A picture, not just a session: the tile has to actually be
+    // delivering frames.
+    let frames = showing.streams()[0].stats().frames_completed;
+    assert!(frames > 0, "the routed tile delivered no frame at all");
+
+    // And the round trip an operator actually makes: take the wall back
+    // to empty, then route something in again.
+    //
+    // The second route is the assertion that means anything. A count of
+    // RX threads is a count of *handles* — it would still say one over a
+    // thread that had exited — so the only honest way to ask whether the
+    // tap is still there is to use it.
+    let emptied = showing
+        .patch(&[])
+        .expect("an empty wall can be emptied again");
+    assert!(emptied.is_empty(), "nothing is showing");
+    assert_eq!(emptied.session_count(), 0, "the session was given back");
+
+    let again = emptied
+        .patch(&[source.spec_on(LOOPBACK)])
+        .expect("a wall emptied back to nothing can still be routed to");
+    wait_until_running(&again, "routed in a second time");
+    assert_eq!(again.session_count(), 1);
+    assert_eq!(
+        again.rx_thread_count(),
+        1,
+        "the second route must land on the same thread as the first"
+    );
+    assert!(
+        again.streams()[0].stats().frames_completed > 0,
+        "the second route delivered no frame"
+    );
+
+    eprintln!("  empty wall: routed in ({frames} frames), out, and in again — one tap throughout");
+
+    again.shutdown();
 }
