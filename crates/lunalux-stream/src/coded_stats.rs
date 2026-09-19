@@ -67,6 +67,35 @@ impl Durations {
             mean_ns: total_ns.checked_div(count).unwrap_or(0),
         }
     }
+
+    /// Snapshot **and reset** — what happened since the last time anyone
+    /// asked (C-08).
+    ///
+    /// A cumulative mean cannot show a knee: forty-five minutes of
+    /// encoding averaged into one number says nothing about the minute
+    /// the machine got hot, which is exactly what the GPU-encode soak of
+    /// 2026-09-16 needed and could not get. A worst is worse still — one
+    /// bad frame in the first minute hides every later one behind it
+    /// forever.
+    ///
+    /// `swap` rather than load-then-store, so a duration recorded between
+    /// the reads is carried into the next interval instead of being lost.
+    /// The exception is `worst_ns`: an encode that raises the high-water
+    /// mark between the swap below and the next one is attributed to
+    /// whichever interval wins the race. That is a diagnostic figure
+    /// sampled once a second against encodes arriving sixty times a
+    /// second, and paying for a lock on the encode path to tighten it
+    /// would cost more than the tightening is worth.
+    fn take(&self) -> DurationSnapshot {
+        let count = self.count.swap(0, Ordering::Relaxed);
+        let total_ns = self.total_ns.swap(0, Ordering::Relaxed);
+        DurationSnapshot {
+            count,
+            total_ns,
+            worst_ns: self.worst_ns.swap(0, Ordering::Relaxed),
+            mean_ns: total_ns.checked_div(count).unwrap_or(0),
+        }
+    }
 }
 
 /// What [`Durations`] looked like at one instant.
@@ -114,6 +143,14 @@ pub struct CodedSenderStats {
     stage_is_surface: AtomicBool,
     unpack: Durations,
     encode: Durations,
+    /// The same encodes as `encode`, counted again and reset every time
+    /// [`CodedSenderStats::take_interval`] is called (C-08).
+    ///
+    /// A second tally rather than a reset of the first, because both
+    /// questions are real: "what has this run cost overall" is the
+    /// teardown panel's, and "what is it costing *now*" is the one a
+    /// thermal knee answers.
+    encode_interval: Durations,
 }
 
 impl CodedSenderStats {
@@ -163,6 +200,18 @@ impl CodedSenderStats {
     }
     pub(crate) fn encoded(&self, ns: u64) {
         self.encode.record(ns);
+        self.encode_interval.record(ns);
+    }
+
+    /// Take the encode figures **for the interval since this was last
+    /// called**, resetting them (C-08).
+    ///
+    /// Called once per periodic tick and nowhere else: two callers would
+    /// each see part of the interval and neither would see it whole.
+    pub fn take_interval(&self) -> CodedSenderInterval {
+        CodedSenderInterval {
+            encode: self.encode_interval.take(),
+        }
     }
 
     /// Every counter, as of now.
@@ -187,6 +236,22 @@ impl CodedSenderStats {
             encode: self.encode.snapshot(),
         }
     }
+}
+
+/// What a compressed sender did **in one interval** — the figures a
+/// cumulative snapshot cannot give (C-08).
+///
+/// The GPU-encode soak of 2026-09-16 ran 45 minutes and could report
+/// only a teardown mean, so a thermal knee at minute 20 would have been
+/// invisible: it is a handful of slow frames averaged against 160,000
+/// fast ones. The whole value of this struct is that its numbers are
+/// scoped to the seconds since the last tick, so a trend is a column in
+/// the run log rather than a thing nobody can recover afterwards.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct CodedSenderInterval {
+    /// Encode milliseconds for this interval alone: mean, worst and the
+    /// count they were taken over. Zeroed at every tick.
+    pub encode: DurationSnapshot,
 }
 
 /// A compressed sender's counters at one instant.
@@ -573,6 +638,91 @@ mod tests {
         assert_eq!(snap.bits_per_frame(), 16_000);
         assert_eq!(snap.packets_per_frame(), 2);
         assert!(!snap.has_unexplained_drops());
+    }
+
+    /// **The property a cumulative mean cannot show** (C-08), which is
+    /// the whole reason this field exists.
+    ///
+    /// The 45-minute GPU-encode soak of 2026-09-16 could report only a
+    /// teardown mean, so a thermal knee at minute 20 would have been
+    /// invisible. This is that run in miniature: a fast interval, then a
+    /// slow one. The interval figures move by a factor of ten; the
+    /// cumulative mean barely stirs, and the cumulative *worst* — once
+    /// raised — never comes down at all.
+    #[test]
+    fn interval_encode_figures_move_where_a_cumulative_mean_cannot() {
+        let stats = CodedSenderStats::default();
+
+        // A fast minute: many quick frames.
+        for _ in 0..100 {
+            stats.encoded(1_000_000);
+        }
+        let fast = stats.take_interval();
+        assert_eq!(fast.encode.count, 100);
+        assert_eq!(fast.encode.mean_ns, 1_000_000);
+        assert_eq!(fast.encode.worst_ns, 1_000_000);
+
+        // Then the knee: the same count, ten times the cost.
+        for _ in 0..100 {
+            stats.encoded(10_000_000);
+        }
+        let slow = stats.take_interval();
+        assert_eq!(
+            slow.encode.mean_ns, 10_000_000,
+            "the interval mean must describe the interval, not the run"
+        );
+        assert_eq!(slow.encode.count, 100, "and be scoped to its own frames");
+
+        // The cumulative figures, for contrast — this is what a reader of
+        // the old teardown panel had to work with.
+        let cumulative = stats.snapshot();
+        assert_eq!(cumulative.encode.count, 200, "both intervals, still");
+        assert_eq!(
+            cumulative.encode.mean_ns, 5_500_000,
+            "the mean of a doubling and a flat run look far more alike than \
+             the intervals that produced them"
+        );
+        assert!(
+            slow.encode.mean_ns > cumulative.encode.mean_ns,
+            "the knee is visible in the interval and blunted in the mean"
+        );
+    }
+
+    /// An interval nothing happened in reports nothing, rather than
+    /// repeating the last one — a tick during a gap in the stream must
+    /// not look like encoding that did not occur.
+    #[test]
+    fn an_interval_with_no_frames_is_empty_not_stale() {
+        let stats = CodedSenderStats::default();
+        stats.encoded(5_000_000);
+        assert_eq!(stats.take_interval().encode.count, 1);
+
+        let quiet = stats.take_interval();
+        assert_eq!(quiet.encode, DurationSnapshot::default());
+        assert_eq!(quiet.encode.mean_ns, 0, "no frames, no mean");
+
+        // And the run's own total is untouched by the reads.
+        assert_eq!(stats.snapshot().encode.count, 1);
+        assert_eq!(stats.snapshot().encode.worst_ns, 5_000_000);
+    }
+
+    /// Taking the interval must not disturb the cumulative account the
+    /// teardown panel prints — they are two tallies of the same encodes,
+    /// not one tally read two ways.
+    #[test]
+    fn taking_the_interval_leaves_the_run_total_alone() {
+        let stats = CodedSenderStats::default();
+        for ns in [2_000_000, 8_000_000, 3_000_000] {
+            stats.encoded(ns);
+            let _ = stats.take_interval();
+        }
+        let snap = stats.snapshot();
+        assert_eq!(snap.encode.count, 3);
+        assert_eq!(snap.encode.total_ns, 13_000_000);
+        assert_eq!(
+            snap.encode.worst_ns, 8_000_000,
+            "the run's worst survives every interval read"
+        );
     }
 
     #[test]

@@ -631,6 +631,18 @@ impl CodedSender {
         self.stats.snapshot()
     }
 
+    /// What this sender did **since the last time this was called**, and
+    /// resetting that window (C-08).
+    ///
+    /// For a periodic tick, and for one caller only: two would each see
+    /// part of an interval and neither would see it whole. See
+    /// [`CodedSenderInterval`] for why a cumulative mean is not enough —
+    /// the short version is that a 45-minute average cannot show the
+    /// minute the machine got hot.
+    pub fn take_interval(&self) -> crate::CodedSenderInterval {
+        self.stats.take_interval()
+    }
+
     /// Frames waiting in the submit queue. A producer watches this to
     /// keep from evicting its own older frames.
     pub fn queued(&self) -> usize {
