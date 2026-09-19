@@ -1203,6 +1203,7 @@ fn print_stats(
              \"slots_skipped\":{},\"packets_queued\":{},\"payload_bytes\":{},\"tx_packets\":{},\
              \"tx_drops\":{},\"tx_packets_late\":{},\"tx_send_calls\":{},\
              \"tx_datagrams_per_syscall\":{:.2},\"rtcp_reports\":{},\"rtcp_dropped\":{},\
+             \"tx_send_errors\":{},\"tx_last_send_errno\":{},\
              \"unexplained_drops\":{}}}",
             elapsed.as_secs_f64(),
             stats.frames_sent,
@@ -1217,6 +1218,8 @@ fn print_stats(
             per_syscall,
             stats.rtcp_reports,
             stats.rtcp_dropped,
+            stats.tx.drops_send_error,
+            stats.tx.last_send_errno,
             stats.has_unexplained_drops(),
         );
     } else {
@@ -1242,6 +1245,19 @@ fn print_stats(
                 ""
             },
         );
+        // **Why the sends failed, not just how many** (C-08). A count of
+        // `drops_send_error` reads identically whether the kernel said
+        // "permission denied" or "no route", and the 2026-09-16 bench day
+        // spent an evening on that ambiguity. On its own line rather than
+        // appended to the tick: it is a sentence, the tick is a table,
+        // and it only appears when there is something to say.
+        if let Some(note) = stats.tx.send_error_note() {
+            println!(
+                "[{:>8.2}s] {name}: {} send errors (last: {note})",
+                elapsed.as_secs_f64(),
+                stats.tx.drops_send_error,
+            );
+        }
     }
 }
 
