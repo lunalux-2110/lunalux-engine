@@ -369,15 +369,20 @@ fn has_audio(text: &str) -> bool {
 ///   exactly as the -20 and -30 paths do. Every figure is still reported
 ///   on the line and in the JSON, under its own name.
 ///
-/// **Not available to check, and worth naming rather than quietly
-/// omitting:** `CodedSessionStatsSnapshot` carries no `rx` sub-struct, so
-/// the RX-thread drops the uncompressed path fails on (`rx.drops()`,
-/// `rx.drops_bpf_kernel`) cannot be seen from here. A compressed run that
-/// lost packets in the pool or the kernel tap still shows it as
-/// `packets_lost`, so this cannot hide loss — but it cannot attribute it
-/// either.
+/// **`rx.drops()` and `rx.drops_bpf_kernel`, newly readable** (C-08).
+/// This function used to carry a note saying they were not available:
+/// `CodedSessionStatsSnapshot` had no `rx` sub-struct, so a compressed
+/// run that lost packets in the pool or the kernel tap showed it only as
+/// `packets_lost` — loss never hidden, but never attributed either. The
+/// snapshot carries them now, and they are read here for the reason the
+/// -20 path already reads them: those packets died in the tap's kernel
+/// buffer before the RX thread could take them, so they are outside
+/// `rx.drops()`, but they are still loss this receiver is responsible
+/// for, and a run with a non-zero count is not a clean run.
 pub fn has_unexplained_drops(s: &CodedSessionStatsSnapshot) -> bool {
-    s.packets_lost > 0
+    s.rx.drops() > 0
+        || s.rx.drops_bpf_kernel > 0
+        || s.packets_lost > 0
         || s.units_lost > 0
         || s.units_refused > 0
         || s.frames_dropped_decode > 0
@@ -447,6 +452,7 @@ fn render_text(
          units {} decoded / {} lost ({} at_join, {} at_teardown) / {} refused | \
          {:.1} Mbps coded | \
          decode mean {:.2}ms worst {:.2}ms | pack mean {:.2}ms worst {:.2}ms | \
+         rx {} pkts, {} drops, {} kernel-tap drops | \
          parse-errors rtp {} payload {}\n",
         elapsed.as_secs_f64(),
         s.frames_delivered,
@@ -469,6 +475,12 @@ fn render_text(
         s.decode.worst_ms(),
         s.pack.mean_ms(),
         s.pack.worst_ms(),
+        // The half of the loss story a compressed run could not tell
+        // until C-08: packets lost *below* this session read identically
+        // to packets lost on the wire, and the fixes are nothing alike.
+        s.rx.packets,
+        s.rx.drops(),
+        s.rx.drops_bpf_kernel,
         s.parse_errors_rtp,
         s.parse_errors_payload,
     )
@@ -501,6 +513,12 @@ fn render_text(
 /// answer. The join figure in particular stops being a bounded guess and
 /// becomes exact.
 ///
+/// **`coded_schema` stays 1 across C-08 too**, by the same rule: `rx` is
+/// a *new* field and every existing one means exactly what it meant, so
+/// a consumer that does not know about it skips it and reads the rest
+/// unchanged. The number moves when a field's meaning changes, which
+/// adding one cannot do.
+///
 /// `units_lost` and `packets_lost` narrowed in the same move — they are
 /// the health numbers now, with the lifecycle artifacts kept out at the
 /// point of counting rather than subtracted here. A consumer that was
@@ -524,7 +542,7 @@ fn render_json(
          \"units_lost\":{},\"units_refused\":{},\"coded_bytes\":{},\
          \"packets_lost_at_join\":{},\"units_lost_at_join\":{},\
          \"units_lost_at_teardown\":{},\"frames_damaged_at_teardown\":{},\
-         \"decode\":{},\"pack\":{}}}}}\n",
+         \"rx\":{},\"decode\":{},\"pack\":{}}}}}\n",
         elapsed.as_millis() as u64,
         json::escape(name),
         json::escape(media_subtype),
@@ -547,8 +565,35 @@ fn render_json(
         s.units_lost_at_join,
         s.units_lost_at_teardown,
         s.frames_damaged_at_teardown,
+        rx_json(&s.rx),
         duration_json(&s.decode),
         duration_json(&s.pack),
+    )
+}
+
+/// The packet source's counters, field for field as the raw schema
+/// spells them (C-08).
+///
+/// Identical names on purpose: a script that already reads `rx` off a
+/// `probe live --json` line for an uncompressed stream reads it off a
+/// compressed one with no change at all, which is the whole value of a
+/// compressed run finally carrying it.
+fn rx_json(rx: &lunalux_net::RxStatsSnapshot) -> String {
+    format!(
+        "{{\"packets\":{},\"bytes\":{},\"drops_pool_exhausted\":{},\
+         \"drops_queue_full\":{},\"recv_errors\":{},\"truncated\":{},\
+         \"rx_time_fallbacks\":{},\"packets_ignored_flow\":{},\
+         \"drops_bad_checksum\":{},\"drops_bpf_kernel\":{}}}",
+        rx.packets,
+        rx.bytes,
+        rx.drops_pool_exhausted,
+        rx.drops_queue_full,
+        rx.recv_errors,
+        rx.truncated,
+        rx.rx_time_fallbacks,
+        rx.packets_ignored_flow,
+        rx.drops_bad_checksum,
+        rx.drops_bpf_kernel,
     )
 }
 

@@ -14,6 +14,8 @@
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
+use lunalux_net::RxStatsSnapshot;
+
 /// Take a counter's value.
 fn get(counter: &AtomicU64) -> u64 {
     counter.load(Ordering::Relaxed)
@@ -301,6 +303,11 @@ pub struct CodedSessionStats {
     units_lost_at_teardown: AtomicU64,
     units_refused: AtomicU64,
     coded_bytes: AtomicU64,
+    /// The packet source's own counters, mirrored the same way the -20
+    /// and -30 sessions mirror theirs (C-08). One packet-source contract,
+    /// one mirror of it — `crate::stats::RxMirror` is shared rather than
+    /// copied.
+    rx: crate::stats::RxMirror,
     decode: Durations,
     pack: Durations,
 }
@@ -361,6 +368,10 @@ impl CodedSessionStats {
     pub(crate) fn unit_refused(&self) {
         add(&self.units_refused, 1);
     }
+    /// Refresh the mirrored packet-source counters.
+    pub(crate) fn set_rx(&self, snapshot: RxStatsSnapshot) {
+        self.rx.store(snapshot);
+    }
     pub(crate) fn packed(&self, ns: u64) {
         self.pack.record(ns);
     }
@@ -390,6 +401,7 @@ impl CodedSessionStats {
             units_lost_at_teardown: get(&self.units_lost_at_teardown),
             units_refused: get(&self.units_refused),
             coded_bytes: get(&self.coded_bytes),
+            rx: self.rx.load(),
             decode: self.decode.snapshot(),
             pack: self.pack.snapshot(),
         }
@@ -475,6 +487,22 @@ pub struct CodedSessionStatsSnapshot {
     pub units_refused: u64,
     /// Coded bytes received, payload headers excluded.
     pub coded_bytes: u64,
+    /// The packet source's own counters, as of the session thread's last
+    /// refresh — the same field, fed the same way, that
+    /// `SessionStatsSnapshot::rx` has carried on the -20 path since
+    /// M2-02.
+    ///
+    /// # Why a compressed run needed this (C-06 and C-07 both named it)
+    ///
+    /// Without it, packets lost *below* the session — in the kernel tap's
+    /// buffer (`drops_bpf_kernel`), in an exhausted pool, in a full
+    /// queue — were invisible on a compressed run. They were never
+    /// hidden: they still show up as `packets_lost`, because the
+    /// sequence numbers prove they never arrived. But they were
+    /// **unattributed**, so a stream losing packets in this machine read
+    /// exactly like one losing them on the wire — and those two have
+    /// completely different fixes.
+    pub rx: RxStatsSnapshot,
     /// **Decode milliseconds**: mean and worst.
     pub decode: DurationSnapshot,
     /// **Pack milliseconds**: the mirror of the sender's unpack — turning
@@ -571,6 +599,51 @@ mod tests {
 
         stats.frame_dropped_encode();
         assert!(stats.snapshot().has_unexplained_drops());
+    }
+
+    /// **The compressed twin of `stats.rs`'s mirror test** (C-08), and the
+    /// counter that matters most is the last one: `drops_bpf_kernel` is
+    /// loss that happened in the kernel tap's buffer before the RX thread
+    /// could read it, so it never appears in `rx.drops()` and a snapshot
+    /// that dropped it would under-report loss the receiver is
+    /// responsible for.
+    ///
+    /// Before this the compressed path had no `rx` at all: those packets
+    /// still showed up as `packets_lost`, so nothing was hidden, but a
+    /// stream losing packets *in this machine* read exactly like one
+    /// losing them on the wire.
+    #[test]
+    fn the_packet_sources_counters_survive_the_mirror() {
+        let stats = CodedSessionStats::default();
+        stats.set_rx(RxStatsSnapshot {
+            packets: 10,
+            bytes: 1000,
+            drops_pool_exhausted: 1,
+            drops_queue_full: 2,
+            recv_errors: 0,
+            truncated: 3,
+            rx_time_fallbacks: 7,
+            packets_ignored_flow: 11,
+            drops_bad_checksum: 4,
+            drops_bpf_kernel: 13,
+        });
+        let snap = stats.snapshot();
+        assert_eq!(snap.rx.packets, 10);
+        assert_eq!(snap.rx.drops(), 10);
+        assert_eq!(
+            snap.rx.drops_bpf_kernel, 13,
+            "kernel-tap drops are outside rx.drops() and must survive on their own"
+        );
+        assert_eq!(snap.rx.rx_time_fallbacks, 7);
+    }
+
+    /// A fresh session's mirror is all zeros, so a run that lost nothing
+    /// below the session says so rather than carrying whatever the field
+    /// was initialised to.
+    #[test]
+    fn a_fresh_session_mirrors_an_empty_source() {
+        let snap = CodedSessionStats::default().snapshot();
+        assert_eq!(snap.rx, RxStatsSnapshot::default());
     }
 
     #[test]

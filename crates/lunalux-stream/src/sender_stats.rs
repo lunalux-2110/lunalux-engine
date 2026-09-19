@@ -423,6 +423,10 @@ mod tests {
             late_ns_max: 250,
             drops_send_blocked: 1,
             drops_send_error: 2,
+            // EPERM, spelled out rather than pulled in through a new
+            // dependency: this test only needs a non-zero errno to prove
+            // the mirror carries it whole.
+            last_send_errno: 1,
             drops_unknown_flow: 3,
             drops_shutdown: 4,
             queue_full: 5,

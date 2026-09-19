@@ -167,6 +167,14 @@ fn capture(plugin: &CodecPlugin) -> (String, Vec<Vec<u8>>) {
 
 struct Replay {
     packets: VecDeque<RxPacket>,
+    /// What this source reports about the layer below it (C-08).
+    ///
+    /// A real source's is the RX thread's own tally — pool exhaustion, a
+    /// full queue, and the kernel tap's drops, which happen before the RX
+    /// thread ever sees the packets. A replay has none of its own, so it
+    /// reports whatever the test wants a source to have reported, which
+    /// is the seam the session's mirroring is proved at.
+    rx: RxStatsSnapshot,
 }
 
 impl PacketSource for Replay {
@@ -177,7 +185,7 @@ impl PacketSource for Replay {
         !self.packets.is_empty()
     }
     fn stats_snapshot(&self) -> RxStatsSnapshot {
-        RxStatsSnapshot::default()
+        self.rx
     }
     fn queued(&self) -> usize {
         self.packets.len()
@@ -187,6 +195,16 @@ impl PacketSource for Replay {
 /// Hand `datagrams` to a real compressed session and read its final
 /// counters.
 fn replay(plugin: &CodecPlugin, sdp: &str, datagrams: &[Vec<u8>]) -> CodedSessionStatsSnapshot {
+    replay_with_source_stats(plugin, sdp, datagrams, RxStatsSnapshot::default())
+}
+
+/// The same, with the packet source reporting counters of its own.
+fn replay_with_source_stats(
+    plugin: &CodecPlugin,
+    sdp: &str,
+    datagrams: &[Vec<u8>],
+    rx: RxStatsSnapshot,
+) -> CodedSessionStatsSnapshot {
     let parsed = lunalux_sdp::parse(sdp).expect("the sender's SDP parses");
     let mut config =
         CodedReceiverConfig::from_stream_description(&parsed.description).expect("receivable");
@@ -211,7 +229,7 @@ fn replay(plugin: &CodecPlugin, sdp: &str, datagrams: &[Vec<u8>]) -> CodedSessio
     let timebase: Arc<dyn TimeBase> = Arc::new(SystemTimeBase::new());
     let mut engine = Engine::new(timebase);
     let receiver = engine
-        .add_coded_receiver_with_source(config, Replay { packets }, FlowId(0), plugin)
+        .add_coded_receiver_with_source(config, Replay { packets, rx }, FlowId(0), plugin)
         .expect("a compressed session starts");
     let stats = receiver.stats_handle();
     let queue = receiver.into_frames();
@@ -384,4 +402,58 @@ fn the_frame_in_flight_at_teardown_is_not_counted_as_damage() {
         !stats.has_unexplained_drops(),
         "a session that only joined and stopped is clean: {stats:?}"
     );
+}
+
+/// **A compressed run finally says where the packets went** (C-08).
+///
+/// Loss that happens *below* the session — in the kernel tap's buffer,
+/// in an exhausted pool, in a full queue — was invisible on a compressed
+/// run until now. It was never hidden: the sequence numbers prove those
+/// packets never arrived, so they show up as `packets_lost` either way.
+/// But it was **unattributed**, and "this machine could not keep up" and
+/// "the wire lost them" have completely different fixes.
+///
+/// The source is the seam: a session's job is to mirror what its packet
+/// source reports, and a real source's kernel-tap count comes from the
+/// RX thread. So the test gives the source counters and asks whether the
+/// session carried them.
+#[test]
+fn a_coded_session_reports_what_its_packet_source_lost() {
+    let (_dir, plugin) = codec();
+    let (sdp, datagrams) = capture(&plugin);
+
+    // A tap that lost packets in the kernel before the RX thread could
+    // read them, plus a pool that ran dry — the two the -20 path fails a
+    // run on, and the two a compressed run could not see.
+    let source_lost = RxStatsSnapshot {
+        packets: 4096,
+        bytes: 1_000_000,
+        drops_bpf_kernel: 37,
+        drops_pool_exhausted: 5,
+        ..RxStatsSnapshot::default()
+    };
+    let stats = replay_with_source_stats(&plugin, &sdp, &datagrams, source_lost);
+
+    assert_eq!(
+        stats.rx.drops_bpf_kernel, 37,
+        "kernel-tap drops must reach a compressed session's snapshot: {stats:?}"
+    );
+    assert_eq!(stats.rx.drops_pool_exhausted, 5, "{stats:?}");
+    assert_eq!(stats.rx.packets, 4096, "{stats:?}");
+
+    // And the stream itself was perfect — which is the point. The two
+    // accounts are separate, so "the wire was clean but this machine
+    // dropped 37 in the tap" is now a sentence the numbers can say.
+    assert_eq!(stats.packets_lost, 0, "{stats:?}");
+    assert_eq!(stats.units_lost, 0, "{stats:?}");
+}
+
+/// And a source that lost nothing reports nothing, so a clean run does
+/// not carry counters a reader has to know to ignore.
+#[test]
+fn a_clean_coded_run_reports_an_empty_source_account() {
+    let (_dir, plugin) = codec();
+    let (sdp, datagrams) = capture(&plugin);
+    let stats = replay(&plugin, &sdp, &datagrams);
+    assert_eq!(stats.rx, RxStatsSnapshot::default(), "{stats:?}");
 }
