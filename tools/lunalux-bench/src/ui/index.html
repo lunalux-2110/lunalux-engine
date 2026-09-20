@@ -10,12 +10,18 @@
     --bg: #14161a; --panel: #1c1f26; --edge: #2b303b; --ink: #e9edf5;
     --dim: #98a2b8; --good: #4ade80; --bad: #f87171; --warn: #fbbf24;
     --accent: #7dd3fc;
+    /* UI-02: the text on a filled Patch/Unpatch button. --good and --bad are
+       bright here and dark under `prefers-color-scheme: light`, so the ink
+       that stays readable on them has to flip with the theme rather than be
+       hardcoded the way `button.primary` above does it. */
+    --action-ink: #08121b;
   }
   @media (prefers-color-scheme: light) {
     :root {
       --bg: #f4f6fa; --panel: #ffffff; --edge: #d9dfeb; --ink: #131720;
       --dim: #5b6577; --good: #15803d; --bad: #b91c1c; --warn: #a16207;
       --accent: #0369a1;
+      --action-ink: #ffffff;
     }
   }
   * { box-sizing: border-box; }
@@ -229,10 +235,17 @@
   /* The disclosure triangle, drawn by hand: Chrome and Firefox both drop
      the native marker once a <summary> becomes a flex container, so the
      open/closed state needs its own indicator rather than relying on it. */
+  /* UI-02: this triangle is the only thing on the page that says a node
+     folds, and at 11px in --dim it was reading as punctuation next to the
+     endpoint text rather than as a control. It now carries the weight of
+     the name it belongs to, and the whole summary highlights on hover the
+     way every other control here does. */
   .node-group > summary.who::before {
-    content: '▸'; color: var(--dim); font-size: 11px; flex: none;
+    content: '▸'; color: var(--ink); font-size: 13px; flex: none;
   }
   .node-group[open] > summary.who::before { content: '▾'; }
+  .node-group > summary.who:hover,
+  .node-group > summary.who:hover::before { color: var(--accent); }
   .node-group > summary.who b { font-weight: 600; }
   .node-group > summary.who span { color: var(--dim); font-size: 12px; }
   .device-name { color: var(--dim); font-size: 11px; text-transform: uppercase;
@@ -243,20 +256,39 @@
   .port span { display: block; color: var(--dim); font-size: 12px; }
   .port.chosen { border-color: var(--accent); box-shadow: inset 0 0 0 1px var(--accent); }
   .port .routed { color: var(--good); }
-  .port-row { display: flex; gap: 6px; align-items: stretch; margin-bottom: 6px; }
-  /* UI-01 Part 1: once a source is picked, the take button's label grows
-     ("Patch" -> "Patch <source name> here"). Both buttons used to be
-     `flex: none` (never shrink) while `.port` had `min-width: 0` (shrink to
-     nothing) — so the *entire* burden of a long label landed on `.port`,
-     squeezing its text into a one-word-per-line column, and that column's
-     resulting height then went right back onto the buttons via
-     `align-items: stretch`, giving a page-quarter block. Bounding both ends
-     (a floor under `.port`, a ceiling over the buttons, and letting the
-     buttons wrap their own label instead of demanding one unbroken line)
-     keeps every row a normal, row-sized control regardless of label length. */
-  .port-row .port { margin-bottom: 0; flex: 1 1 140px; min-width: 140px; }
+  /* UI-02: a destination is one compact line — its name, what it is doing,
+     and a two-word action. `align-items: center` replaces UI-01's `stretch`:
+     stretch existed to give the button a big click target against a tall
+     info column, and with a fixed "Patch"/"Unpatch" label neither side is
+     tall any more, so stretch only propagated height between them. */
+  .port-row { display: flex; gap: 8px; align-items: center; margin-bottom: 3px; }
+  /* UI-01 Part 1 kept: the info column still has a width floor and the
+     buttons still have a ceiling. The label that used to grow ("Patch" ->
+     "Patch <source name> here") is gone, so nothing can squeeze this row
+     any more — but the bound costs nothing and is what that regression
+     test pins. */
+  .port-row .port { margin-bottom: 0; flex: 1 1 140px; min-width: 140px; padding: 3px 8px; }
+  /* The facts read across rather than down: `.port span` is a block for the
+     source column's tall cards, but on a destination row the essence and
+     state belong beside the name, on the one line. */
+  .port-row .port b { margin-right: 8px; }
+  .port-row .port span { display: inline; margin-right: 8px; }
+  /* UI-02: green = patch, red = unpatch — the routing-panel convention the
+     owner asked for. Filled with the panel's existing --good/--bad so they
+     follow the light/dark switch with every other status colour on the
+     page. A shared `min-width` lines the action column up down the whole
+     list, which is most of what makes a long destination list scannable. */
   .port-row button.unpatch, .port-row button.take {
-    flex: 0 1 auto; max-width: 50%; white-space: normal;
+    flex: 0 1 auto; max-width: 50%; white-space: nowrap;
+    min-width: 84px; padding: 4px 10px; font-size: 13px; font-weight: 600;
+    border-color: transparent; color: var(--action-ink);
+  }
+  .port-row button.take { background: var(--good); }
+  .port-row button.unpatch { background: var(--bad); }
+  /* A refused action drops the colour rather than dimming it: a faded green
+     still reads as "go" across a bench room, and this one is not. */
+  .port-row button:disabled {
+    background: var(--panel); color: var(--dim); border-color: var(--edge);
   }
   .empty-note { color: var(--dim); font-size: 12px; margin: 4px 0 0; }
   /* R-34: the persistent reminder of what is about to be patched, so the
@@ -266,6 +298,7 @@
           padding: 8px 12px; border: 1px solid var(--accent); border-radius: 999px;
           background: var(--panel); width: fit-content; font-size: 13px; }
   .chip b { font-weight: 600; }
+  .chip span { color: var(--dim); }
   .chip button { padding: 3px 10px; font-size: 12px; }
   /* R-25: a box that was here and is not. Warn rather than bad — nothing
      has failed a test, something has stopped answering, and the row is
@@ -409,6 +442,7 @@
              trips to a bar at the bottom. -->
         <div class="chip hidden" id="patch-from-chip">
           Patching from: <b id="patch-from-chip-name"></b>
+          <span id="patch-from-chip-where"></span>
           <button id="patch-from-chip-clear">change</button>
         </div>
         <div class="patchbay">
@@ -1416,10 +1450,29 @@ function drawDestination(node, destination) {
   row.className = 'port-row';
   const info = document.createElement('div');
   info.className = 'port';
+  // UI-02: is this row already carrying the source the operator picked?
+  // `destination.source` is attributed by connections.rs as
+  // "<sender name> on <node label>" — matched by the address on the wire
+  // rather than by anybody's intent — and it is the only identity of the
+  // sending side the panel is handed, so it is what this comparison has
+  // to be built from. A miss is harmless in both directions: the row then
+  // offers Patch, and patching a destination to the source it is already
+  // receiving is simply the same route made twice.
+  const carryingChoice = !!PATCH_FROM && destination.receiving &&
+    destination.source === `${PATCH_FROM.name} on ${PATCH_FROM.nodeLabel}`;
+  // UI-02: the source is named once, and the banner is where. A row
+  // already carrying the chosen source says so without repeating the name
+  // the banner is showing three inches above it — which is the same
+  // "say it once" rule the buttons just stopped breaking, and it keeps
+  // the row that has the most to say down to one line. A row carrying
+  // some *other* source still names it in full: that one is the only
+  // place on the page it appears.
   const routed = destination.receiving
-    ? (destination.source
-        ? `receiving ${destination.source}`
-        : `receiving ${destination.listening_to || 'something'}`)
+    ? (carryingChoice
+        ? 'receiving the chosen source'
+        : destination.source
+          ? `receiving ${destination.source}`
+          : `receiving ${destination.listening_to || 'something'}`)
     : 'free';
   info.innerHTML =
     `<b>${escapeHtml(destination.name)}</b>` +
@@ -1429,15 +1482,48 @@ function drawDestination(node, destination) {
     (destination.note ? `<span>${escapeHtml(destination.note)}</span>` : '');
   row.appendChild(info);
 
+  // One action per row, and its label is the whole of what it does:
+  // "Unpatch" when this destination is carrying the chosen source, "Patch"
+  // otherwise. The source's name is deliberately *not* on it — the banner
+  // at the top of the panel names it once, and repeating it on every row
+  // is what made these buttons three times the size they need to be.
+  //
+  // Unpatch also stands in when nothing is chosen at all: otherwise
+  // freeing a destination would mean first picking a source you have no
+  // intention of sending. A row carrying some *other* source keeps
+  // offering Patch, because patching over a live destination is how a
+  // routing panel re-routes — it does not ask you to unpatch first.
+  const unpatchHere = destination.receiving && node.can_be_routed &&
+    (!PATCH_FROM || carryingChoice);
+
+  if (unpatchHere) {
+    const stop = document.createElement('button');
+    stop.className = 'unpatch';
+    stop.textContent = 'Unpatch';
+    stop.title = destination.source
+      ? `Stop ${destination.name} receiving ${destination.source}`
+      : `Stop ${destination.name} receiving`;
+    stop.onclick = async () => {
+      stop.disabled = true;
+      const answer = await postJSON('/api/connections/unpatch',
+        {node: node.key, receiver: destination.id});
+      showConnectionsResult(answer);
+      await refreshConnections();
+    };
+    row.appendChild(stop);
+    return row;
+  }
+
   // R-34: the destination is the row you patch from now — a Take, in
   // routing-panel terms, that fires immediately once a source is chosen
   // rather than staging a second pick for a bottom bar to act on later.
   // Disabled state uses the same refusal vocabulary as the rest of the
   // panel (the "does not take routing changes yet" note above) so a
-  // greyed-out button is never a silent dead end.
+  // greyed-out button is never a silent dead end. The full sentence lives
+  // in the tooltip, which is where a long explanation costs no space.
   const take = document.createElement('button');
-  take.className = 'primary take';
-  take.textContent = PATCH_FROM ? `Patch ${PATCH_FROM.name} here` : 'Patch';
+  take.className = 'take';
+  take.textContent = 'Patch';
   const refusal = !PATCH_FROM
     ? 'Pick a source first.'
     : !node.can_be_routed
@@ -1463,20 +1549,6 @@ function drawDestination(node, destination) {
     }
   };
   row.appendChild(take);
-
-  if (destination.receiving && node.can_be_routed) {
-    const stop = document.createElement('button');
-    stop.className = 'unpatch';
-    stop.textContent = 'Unpatch';
-    stop.onclick = async () => {
-      stop.disabled = true;
-      const answer = await postJSON('/api/connections/unpatch',
-        {node: node.key, receiver: destination.id});
-      showConnectionsResult(answer);
-      await refreshConnections();
-    };
-    row.appendChild(stop);
-  }
   return row;
 }
 
@@ -1486,7 +1558,16 @@ function drawDestination(node, destination) {
 function updatePatchFromChip() {
   const chip = $('patch-from-chip');
   chip.classList.toggle('hidden', !PATCH_FROM);
-  if (PATCH_FROM) $('patch-from-chip-name').textContent = PATCH_FROM.name;
+  if (!PATCH_FROM) return;
+  $('patch-from-chip-name').textContent = PATCH_FROM.name;
+  // UI-02: which box it is on, said here because it is no longer said
+  // anywhere else. Two nodes can both have a "Pattern Sender", and now
+  // that no row repeats the choice this banner is the only thing that
+  // distinguishes them — in the same "<name> on <node>" wording a
+  // destination row uses for what it is receiving, so the two match up by
+  // eye.
+  $('patch-from-chip-where').textContent =
+    PATCH_FROM.nodeLabel ? `on ${PATCH_FROM.nodeLabel}` : '';
 }
 
 // Like a patch result on the manual panel, this stays until the next
