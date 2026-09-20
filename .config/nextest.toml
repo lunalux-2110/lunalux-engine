@@ -8,10 +8,15 @@
 # documented on C-02 (ffi audio ring), MV-03's merge (av_sync mediaclk),
 # and twice more since. Every one passes in isolation, every time.
 #
-# `threads-required` makes nextest reserve most of the run's slots while
-# one of these executes, so it runs with little beside it - the same
-# effect as isolation without a second test phase. This is scheduling,
-# not weakening: no assertion changed.
+# `threads-required` makes nextest reserve the run's slots while one of
+# these executes, so it runs with little beside it - the same effect as
+# isolation without a second test phase. This is scheduling, not
+# weakening: no assertion changed.
+#
+# The value is `num-test-threads`, not a constant: a constant is only a
+# whole-machine reservation on a machine with that many threads. At 8 it
+# locked all of an 8-thread Mac but only half of the-brain's 16, where
+# the ffi audio ring still flaked under the other eight tests (LX-01).
 [[profile.default.overrides]]
 filter = '''
 test(=audio::tests::a_producer_and_a_consumer_on_two_threads_keep_the_order)
@@ -23,7 +28,7 @@ test(=audio::tests::a_producer_and_a_consumer_on_two_threads_keep_the_order)
 + binary(live_self_test)
 + binary(loopback_tx)
 '''
-threads-required = 8
+threads-required = "num-test-threads"
 
 # The CI profile: R-15's rule ("timing-precision tests do not run on
 # CI") extended to the tests written since. GitHub's runners are shared
@@ -34,9 +39,11 @@ threads-required = 8
 # profile (`--profile ci` in ci.yml). Assertions are untouched.
 #
 # demo_smoke's controller test is NOT timing - its first-ever Linux run
-# failed instantly (master_enable read false) and nobody has diagnosed
-# it on a Linux box. Excluded here as NAMED DEBT, tracked in STATUS,
-# so the board can be green without the failure being forgotten.
+# failed instantly (master_enable read false). LX-01 ran it on a real
+# Linux box (the-brain, 16 core / 15 GB) and it passes: the failure was
+# the CI container's starvation (2 CPU / 1.9 GB), not a Linux bug. The
+# exclusion stays only because this profile is CI's and CI is retired;
+# the local gate runs it everywhere and it is no longer debt.
 [profile.ci]
 default-filter = '''
 not (
