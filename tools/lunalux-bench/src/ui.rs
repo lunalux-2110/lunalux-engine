@@ -373,11 +373,14 @@ mod tests {
                 "the controller's own text leaks {jargon:?}"
             );
         }
-        // R-34: the destination row's own button names both ends too — the
-        // destination is implicit in which row the button sits on, so only
-        // the source's name need appear in the label itself; the full
-        // sentence still exists, in the title an operator sees on hover.
-        assert!(PAGE.contains("`Patch ${PATCH_FROM.name} here`"));
+        // UI-02 supersedes R-34's label rule here. R-34 kept the source's
+        // name on the button because the destination was implicit in the
+        // row; the owner's answer at the 2026-09-20 bench was that the
+        // source is implicit too, once the banner names it, and that N
+        // rows repeating it is what made the buttons three times row
+        // height. So the face of the button is now just the verb — and the
+        // full sentence naming both ends survives where it costs no space,
+        // in the title an operator sees on hover.
         assert!(PAGE.contains("`Patch ${PATCH_FROM.name} to ${destination.name}`"));
     }
 
@@ -434,7 +437,7 @@ mod tests {
                 .expect("drawDestination ends before the chip updater");
         let body = &PAGE[start..end];
         assert!(
-            body.contains("take.className = 'primary take'"),
+            body.contains("take.className = 'take'"),
             "the destination row has no per-row Patch button"
         );
         assert!(
@@ -509,9 +512,7 @@ mod tests {
     #[test]
     fn a_destination_rows_patch_button_is_bounded_when_its_label_grows() {
         assert!(
-            PAGE.contains(
-                ".port-row .port { margin-bottom: 0; flex: 1 1 140px; min-width: 140px; }"
-            ),
+            PAGE.contains(".port-row .port { margin-bottom: 0; flex: 1 1 140px; min-width: 140px;"),
             "the info column beside a destination's Patch button has no width floor \
              — a long selected-source label will squeeze it back to one word per line"
         );
@@ -529,6 +530,108 @@ mod tests {
             !rule.contains("flex: none"),
             "`flex: none` never shrinks — the entire squeeze from a long label \
              would land back on `.port-row .port` alone"
+        );
+    }
+
+    /// UI-02: the whole of a destination's action is the word for it. The
+    /// owner's complaint was that every row repeated the selected source
+    /// ("Patch LunaLux (10.0.0.100).Pattern 1 here" x N rows), which made
+    /// the buttons roughly three times the size they need to be and said
+    /// the same fact nine times. The source is named once, in the banner.
+    ///
+    /// Source text cannot see a colour or a height, so this test pins only
+    /// what it can — that no interpolation is left on either label. The
+    /// rendered proof (green/red, 84px buttons, rows halved) is in the
+    /// brief's SESSION-NOTES, per R-29.
+    #[test]
+    fn a_destination_rows_action_says_only_patch_or_unpatch() {
+        let start = PAGE
+            .find("function drawDestination")
+            .expect("drawDestination exists");
+        let end = start
+            + PAGE[start..]
+                .find("\nfunction updatePatchFromChip")
+                .expect("drawDestination ends before the chip updater");
+        let body = &PAGE[start..end];
+        assert!(
+            body.contains("take.textContent = 'Patch';")
+                && body.contains("stop.textContent = 'Unpatch';"),
+            "a destination's action must read exactly Patch or Unpatch"
+        );
+        assert!(
+            !body.contains("`Patch ${PATCH_FROM.name} here`")
+                && !body.contains("Patch ${PATCH_FROM.name} here"),
+            "the selected source's name is back on every destination row's \
+             button — that is the redundancy UI-02 removed, and it is what \
+             made the buttons three times row height"
+        );
+        // The full sentence still exists, in the tooltip, where it is free.
+        assert!(
+            body.contains("take.title = refusal ||"),
+            "the button dropped its label without keeping the long form \
+             anywhere — hover is where that sentence belongs now"
+        );
+    }
+
+    /// UI-02: green = patch, red = unpatch — the routing-panel convention
+    /// the owner asked for by name. `--action-ink` exists because --good
+    /// and --bad are bright in the dark theme and dark in the light one,
+    /// so the text on a filled button has to flip with them; the page's
+    /// older `button.primary` hardcodes its ink and is not a model to copy.
+    #[test]
+    fn the_row_action_is_green_to_patch_and_red_to_unpatch() {
+        assert!(
+            PAGE.contains(".port-row button.take { background: var(--good); }"),
+            "Patch is not green"
+        );
+        assert!(
+            PAGE.contains(".port-row button.unpatch { background: var(--bad); }"),
+            "Unpatch is not red"
+        );
+        assert!(
+            PAGE.contains("--action-ink: #08121b;") && PAGE.contains("--action-ink: #ffffff;"),
+            "the ink on a filled action button does not follow the theme, so one \
+             of light or dark will render it unreadably low-contrast"
+        );
+    }
+
+    /// UI-02: one action per row, and which one depends on whether the row
+    /// is already carrying the chosen source. Unpatch also has to stand in
+    /// when nothing is chosen at all — otherwise freeing a destination
+    /// would mean first picking a source the operator has no intention of
+    /// sending, which is how the affordance would go missing.
+    #[test]
+    fn a_row_carrying_the_chosen_source_offers_to_unpatch_it() {
+        let start = PAGE
+            .find("function drawDestination")
+            .expect("drawDestination exists");
+        let end = start
+            + PAGE[start..]
+                .find("\nfunction updatePatchFromChip")
+                .expect("drawDestination ends before the chip updater");
+        let body = &PAGE[start..end];
+        assert!(
+            body.contains("const carryingChoice = !!PATCH_FROM && destination.receiving &&"),
+            "nothing compares the row against the chosen source, so the action \
+             cannot be state-dependent"
+        );
+        assert!(
+            body.contains("(!PATCH_FROM || carryingChoice)"),
+            "Unpatch must also be reachable with no source chosen, or freeing a \
+             destination would require picking a source first"
+        );
+    }
+
+    /// UI-02: the source is named once, and this is the once. It gained the
+    /// node it is on now that no row repeats the choice — two boxes can
+    /// both publish a "Pattern Sender", and the banner is the only thing
+    /// left that tells them apart.
+    #[test]
+    fn the_banner_names_the_chosen_source_and_the_box_it_is_on() {
+        assert!(PAGE.contains("id=\"patch-from-chip-where\""));
+        assert!(
+            PAGE.contains("$('patch-from-chip-where').textContent ="),
+            "the banner's node label is never filled in"
         );
     }
 
