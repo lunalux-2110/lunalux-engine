@@ -18,8 +18,8 @@ use crate::discovery::ApiVersion;
 use crate::error::NmosError;
 use crate::http::{HttpTransport, Method, TcpTransport, TransportError};
 use crate::model::{
-    self, ConnectionApi, ConnectionState, Control, Destination, Device, Essence, Receiver,
-    ReceiverState, Sender, StreamFormat,
+    self, AudioStream, ConnectionApi, ConnectionState, Control, Destination, Device, Essence,
+    GroupHint, Receiver, ReceiverState, SentStream, Sender, StreamFormat, GROUP_HINT_TAG,
 };
 
 /// The IS-04 Node API version this client speaks when nobody has said
@@ -102,6 +102,17 @@ pub struct NmosClient<T: HttpTransport> {
     /// was starting up when first asked is asked again rather than being
     /// written off for the life of the client.
     devices: Arc<Mutex<Option<Vec<Device>>>>,
+    /// Which essence each flow on the node carries, by flow id, read at
+    /// most once per client.
+    ///
+    /// IS-04 puts the authoritative answer to "what is this sender
+    /// sending" on the *flow* a sender points at, not on the sender —
+    /// which is why a controller that read only the sender list had to
+    /// guess from the resource's name, and got LunaLux's own OBS audio
+    /// output wrong for it (NMOS-FIX-01). Cached and shared exactly like
+    /// `devices`, and for the same reason: reading nine senders off a node
+    /// should not fetch the same small document nine times.
+    flows: Arc<Mutex<Option<Vec<(String, Essence)>>>>,
     /// The label to name this node by when something goes wrong, e.g.
     /// `IP-Video-Converter-3x3G`. Falls back to the endpoint, which is
     /// true but is not what the operator picked from a list.
@@ -129,6 +140,7 @@ impl<T: HttpTransport> NmosClient<T> {
             transport,
             node_api: node_api_root(DEFAULT_NODE_API),
             devices: Arc::new(Mutex::new(None)),
+            flows: Arc::new(Mutex::new(None)),
             label: None,
         }
     }
@@ -186,6 +198,12 @@ impl<T: HttpTransport> NmosClient<T> {
             detail: format!("{path} did not answer with a list of senders"),
         })?;
 
+        // What each flow carries, asked once. Best-effort on purpose: a
+        // node that will not serve `/flows` is still a node whose senders
+        // can be listed and routed, so its absence costs the naming
+        // heuristic below and nothing else.
+        let flows = self.flow_essences();
+
         let mut senders = Vec::with_capacity(array.len());
         for entry in array {
             let id =
@@ -200,6 +218,7 @@ impl<T: HttpTransport> NmosClient<T> {
                 .get("description")
                 .and_then(Value::as_str)
                 .unwrap_or_default();
+            let flow_id = text(entry, "flow_id");
             senders.push(Sender {
                 id: id.to_string(),
                 description: description.to_string(),
@@ -208,12 +227,50 @@ impl<T: HttpTransport> NmosClient<T> {
                     .and_then(Value::as_str)
                     .unwrap_or_default()
                     .to_string(),
-                essence: Essence::from_description(description),
+                essence: flows
+                    .iter()
+                    .find(|(flow, _)| *flow == flow_id)
+                    .map(|(_, essence)| *essence)
+                    .unwrap_or_else(|| Essence::from_description(description)),
                 device_id: text(entry, "device_id"),
+                group: group_hint(entry),
                 manifest_href: text(entry, "manifest_href"),
             });
         }
         Ok(senders)
+    }
+
+    /// Which essence every flow on this node carries, by flow id.
+    ///
+    /// Empty rather than an error when the node will not answer: this is
+    /// the *better* of two readings of a sender's essence, not the only
+    /// one, and a device that serves no flow list (or serves one this
+    /// client cannot parse) must not stop its senders being listed.
+    fn flow_essences(&self) -> Vec<(String, Essence)> {
+        if let Some(flows) = self
+            .flows
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+        {
+            return flows;
+        }
+        let Ok(value) = self.get_json(&format!("{}/flows", self.node_api)) else {
+            return Vec::new();
+        };
+        let Some(array) = value.as_array() else {
+            return Vec::new();
+        };
+        let flows: Vec<(String, Essence)> = array
+            .iter()
+            .filter_map(|entry| {
+                let id = entry.get("id").and_then(Value::as_str)?;
+                let essence = Essence::from_urn(entry.get("format").and_then(Value::as_str)?)?;
+                Some((id.to_string(), essence))
+            })
+            .collect();
+        *self.flows.lock().unwrap_or_else(PoisonError::into_inner) = Some(flows.clone());
+        flows
     }
 
     /// The device's video outputs, in the order a person reads them
@@ -467,17 +524,52 @@ impl<T: HttpTransport> NmosClient<T> {
                 detail: first_line(&response.body),
             });
         }
-        if !response.body.contains("m=video") {
-            return Err(NmosError::NoTransportFile {
-                name: sender.display_name().to_string(),
-                detail: format!(
-                    "{url} ({}) sent {} bytes with no video in them",
-                    where_from(published),
-                    response.body.len()
-                ),
-            });
+        // The file has to describe the essence this sender carries.
+        // Until NMOS-FIX-01 this asked for video whoever was asking, so
+        // **every audio sender's transport file was refused** — the
+        // converter's `SDI 1/Audio` answered perfectly well and the
+        // controller threw the answer away, which is the whole reason
+        // audio to a converter was never patched. An essence this client
+        // does not recognize is not judged by its sections at all.
+        if let Some(wanted) = sender.essence.media_type() {
+            if !response.body.contains(&format!("m={wanted}")) {
+                return Err(NmosError::NoTransportFile {
+                    name: sender.display_name().to_string(),
+                    detail: format!(
+                        "{url} ({}) sent {} bytes with no {wanted} in them",
+                        where_from(published),
+                        response.body.len()
+                    ),
+                });
+            }
         }
         Ok(response.body)
+    }
+
+    /// What a sender says it is sending, whichever essence it carries.
+    ///
+    /// [`NmosClient::stream_format`]'s essence-agnostic twin, and what a
+    /// controller listing a device's outputs wants: an audio sender
+    /// described as `L24 48k 2ch` is a source an operator can route,
+    /// where "not sending a picture" is a source the page greys out
+    /// (NMOS-FIX-01). Ancillary and anything else this client does not
+    /// model are read as video, which is what their `m=video` section
+    /// makes them on the wire.
+    pub fn sent_stream(&self, sender: &Sender) -> Result<SentStream, NmosError> {
+        if sender.essence != Essence::Audio {
+            return self.stream_format(sender).map(SentStream::Video);
+        }
+        let text = self.transport_file(sender)?;
+        let parsed = lunalux_sdp::parse(&text).map_err(|e| NmosError::BadTransportFile {
+            name: sender.display_name().to_string(),
+            detail: e.to_string(),
+        })?;
+        AudioStream::from_sdp(&text, &parsed.description)
+            .map(SentStream::Audio)
+            .ok_or_else(|| NmosError::NoTransportFile {
+                name: sender.display_name().to_string(),
+                detail: "the stream description names no audio format".into(),
+            })
     }
 
     /// Where to ask for a sender's transport file: what it published, or
@@ -533,8 +625,17 @@ impl<T: HttpTransport> NmosClient<T> {
                     .and_then(Value::as_str)
                     .unwrap_or_default()
                     .to_string(),
-                essence: Essence::from_description(description),
+                // A receiver publishes its own `format`, which is IS-04's
+                // own answer and beats reading its name. The naming
+                // heuristic stays as the fallback for a node that omits
+                // it.
+                essence: entry
+                    .get("format")
+                    .and_then(Value::as_str)
+                    .and_then(Essence::from_urn)
+                    .unwrap_or_else(|| Essence::from_description(description)),
                 device_id: text(entry, "device_id"),
+                group: group_hint(entry),
             });
         }
         Ok(receivers)
@@ -627,12 +728,51 @@ impl<T: HttpTransport> NmosClient<T> {
                 (description.clone(), owned.as_str())
             }
         };
-        if model::video_destination(&description).is_none() {
+        // The file has to describe what *this* receiver takes. A spec
+        // 2110 device models each essence as its own receiver with its own
+        // `caps` — the bench converter's `SDI 1/Audio` advertises
+        // `audio/L24` and nothing else — so this is the receiver's
+        // question, not video's (NMOS-FIX-01).
+        let wanted = receiver
+            .essence
+            .media_type()
+            .unwrap_or(lunalux_sdp::model::MediaType::Video);
+        if model::essence_destination(&description, &wanted).is_none() {
             return Err(NmosError::NoTransportFile {
                 name: receiver.display_name().to_string(),
-                detail: "the stream description contains no video".into(),
+                detail: format!("the stream description contains no {wanted}"),
             });
         }
+
+        // An audio receiver being fed from a file that also describes
+        // video is handed the audio alone. LunaLux's own senders publish
+        // one transport file with both essences in it, and a box that
+        // said it takes `audio/L24` has been given a description opening
+        // with an `m=video` section it never offered to decode.
+        //
+        // Only for audio, and only when there is something else in the
+        // file: a video receiver keeps getting the bytes the sender
+        // published, unchanged, because that is the path proven against
+        // the bench converter since M4-05 and nothing here is worth
+        // risking it for.
+        let carved;
+        let sdp_text = match wanted {
+            lunalux_sdp::model::MediaType::Audio
+                if description
+                    .media
+                    .iter()
+                    .any(|m| m.media_type != lunalux_sdp::model::MediaType::Audio) =>
+            {
+                match model::carve(&description, &wanted) {
+                    Some(audio) => {
+                        carved = audio.to_sdp_string();
+                        carved.as_str()
+                    }
+                    None => sdp_text,
+                }
+            }
+            _ => sdp_text,
+        };
         self.patch_receiver_with_sdp(receiver, sdp_text, enable)
     }
 
@@ -873,6 +1013,22 @@ impl<T: HttpTransport> NmosClient<T> {
             available,
         }
     }
+}
+
+/// The group a resource's IS-04 `tags` put it in, when it was tagged.
+///
+/// BCP-002-01's tag is an array of strings; the first usable entry wins,
+/// because a resource in two groups is a device saying something this
+/// controller has no way to act on and the alternative is acting on
+/// neither.
+fn group_hint(entry: &Value) -> Option<GroupHint> {
+    entry
+        .get("tags")?
+        .get(GROUP_HINT_TAG)?
+        .as_array()?
+        .iter()
+        .filter_map(Value::as_str)
+        .find_map(GroupHint::parse)
 }
 
 /// The first leg's destination from an IS-05 connection document.

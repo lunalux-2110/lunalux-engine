@@ -50,7 +50,9 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 
 use lunalux_nmos::discovery::DiscoveredNode;
-use lunalux_nmos::{Destination, Explained, NmosClient, NmosError, StreamSource, TcpTransport};
+use lunalux_nmos::{
+    Destination, Essence, Explained, NmosClient, NmosError, StreamSource, TcpTransport,
+};
 
 use crate::discovery::NodeDirectory;
 
@@ -215,6 +217,17 @@ struct Route {
     /// Where the sender was sending when the route was made, which is how
     /// "is anything else listening to it" gets asked of the routing view.
     destination: Option<String>,
+    /// The audio receiver on the same node this route's sound was carried
+    /// to, when the destination models audio separately and the source had
+    /// audio to give it (NMOS-FIX-01).
+    ///
+    /// Held on the video route rather than left standing on its own so
+    /// that **one unpatch undoes one patch**: a route made with a single
+    /// gesture that came apart into a live audio leg and a dead video one
+    /// would be this controller leaving a mess behind it. The audio leg is
+    /// also remembered as a [`Route`] in its own right, so everything
+    /// leave-as-found knows about senders applies to it unchanged.
+    audio_receiver: Option<String>,
 }
 
 #[derive(Debug, Default)]
@@ -305,6 +318,21 @@ impl Connections {
             receiver_id,
             target_is_self.then_some(local_media),
         )?;
+        // The audio leg is a route in its own right — it has a sender
+        // that may have been started for it — *and* is named on the video
+        // route, so one unpatch takes both halves of one gesture down.
+        if let Some(audio) = &patched.audio {
+            self.remember(Route {
+                to_node: to_node.to_string(),
+                receiver_id: audio.receiver_id.clone(),
+                from_node: from_node.to_string(),
+                sender_id: audio.sender_id.clone(),
+                sender_name: audio.sender_name.clone(),
+                started_sender: audio.started_sender,
+                destination: audio.destination.clone(),
+                audio_receiver: None,
+            });
+        }
         self.remember(Route {
             to_node: to_node.to_string(),
             receiver_id: receiver_id.to_string(),
@@ -313,6 +341,7 @@ impl Connections {
             sender_name: patched.sender_name,
             started_sender: patched.started_sender,
             destination: patched.destination,
+            audio_receiver: patched.audio.map(|audio| audio.receiver_id),
         });
         self.refresh_now();
         Ok(patched.message)
@@ -323,18 +352,51 @@ impl Connections {
     /// routed from it. Every step confirmed the same way a patch is.
     pub fn unpatch(&self, node_key: &str, receiver_id: &str) -> Result<String, String> {
         let (node, client) = self.node(node_key)?;
-        // Read before the receiver is switched off, and only *forgotten*
-        // once it has been: afterwards the box no longer says what it was
-        // listening to, but an unpatch that failed has changed nothing and
-        // must leave the operator able to try again.
+        // Whatever this route carried its sound to comes down with it: one
+        // gesture made both, so one gesture undoes both (NMOS-FIX-01).
+        // Read before anything is switched off, for the same reason the
+        // route itself is.
+        let audio_receiver = self
+            .route_to(node_key, receiver_id)
+            .and_then(|route| route.audio_receiver);
+        let mut message = self.unpatch_one(node_key, (&node, &client), receiver_id)?;
+        if let Some(audio_receiver) = audio_receiver {
+            match self.unpatch_one(node_key, (&node, &client), &audio_receiver) {
+                Ok(audio) => {
+                    message.push(' ');
+                    message.push_str(&audio);
+                }
+                // The picture is down and the sound is not: worth a
+                // sentence, never worth failing an unpatch that did what
+                // it was asked.
+                Err(e) => {
+                    message.push_str(&format!(" Its audio could not be switched off too: {e}"));
+                }
+            }
+        }
+        self.refresh_now();
+        Ok(message)
+    }
+
+    /// One receiver switched off, and the sender behind it settled.
+    ///
+    /// Read the route before the receiver is switched off, and only
+    /// *forget* it once it has been: afterwards the box no longer says
+    /// what it was listening to, but an unpatch that failed has changed
+    /// nothing and must leave the operator able to try again.
+    fn unpatch_one(
+        &self,
+        node_key: &str,
+        target: Talking<'_>,
+        receiver_id: &str,
+    ) -> Result<String, String> {
         let route = self.route_to(node_key, receiver_id);
-        let mut message = unpatch_on((&node, &client), receiver_id)?;
+        let mut message = unpatch_on(target, receiver_id)?;
         if let Some(route) = route {
             self.forget(node_key, receiver_id);
             message.push(' ');
             message.push_str(&self.settle_sender(&route));
         }
-        self.refresh_now();
         Ok(message)
     }
 
@@ -488,6 +550,27 @@ struct Patched {
     started_sender: bool,
     /// Where the sender is sending, as its transport file says.
     destination: Option<String>,
+    /// The audio that followed the video, when any did.
+    audio: Option<AudioLeg>,
+}
+
+/// The second half of one patch: the sound, on the destination's own audio
+/// receiver.
+///
+/// Its own record rather than a flag on [`Patched`] because it is a route
+/// in every sense an unpatch cares about — it has a sender that may have
+/// been started for it, and a group somebody else may be listening to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct AudioLeg {
+    /// The audio receiver on the destination node.
+    receiver_id: String,
+    /// The sender it was fed from. The same sender as the video when the
+    /// source publishes one transport file carrying both essences, which
+    /// is what LunaLux's own senders do.
+    sender_id: String,
+    sender_name: String,
+    started_sender: bool,
+    destination: Option<String>,
 }
 
 /// Points `receiver_id` on one node at what `sender_id` on another is
@@ -510,19 +593,23 @@ fn patch_between(
     let (source_node, source_client) = source;
     let (target_node, target_client) = target;
 
-    let sender = source_client
+    let senders = source_client
         .senders()
-        .map_err(|e| explain(source_node, &e))?
-        .into_iter()
+        .map_err(|e| explain(source_node, &e))?;
+    let sender = senders
+        .iter()
         .find(|sender| sender.id == sender_id)
+        .cloned()
         .ok_or_else(|| {
             format!("{source_node} no longer has that output — the list has moved on.")
         })?;
-    let receiver = target_client
+    let receivers = target_client
         .receivers()
-        .map_err(|e| explain(target_node, &e))?
-        .into_iter()
+        .map_err(|e| explain(target_node, &e))?;
+    let receiver = receivers
+        .iter()
         .find(|receiver| receiver.id == receiver_id)
+        .cloned()
         .ok_or_else(|| {
             format!("{target_node} no longer has that input — the list has moved on.")
         })?;
@@ -628,7 +715,7 @@ fn patch_between(
     } else {
         String::new()
     };
-    let message = match target_client.receiver_active(&receiver) {
+    let mut message = match target_client.receiver_active(&receiver) {
         Ok(state) if state.enabled => match state.listening_to {
             Some(destination) => format!("{started}Patched {what}. It is receiving {destination}."),
             None => format!(
@@ -645,12 +732,273 @@ fn patch_between(
             Explained(&e)
         ),
     };
+
+    // Audio follows video (NMOS-FIX-01). Deliberately *after* the picture
+    // is through and deliberately unable to fail it: the operator asked
+    // for a route and has one, and a box that will not take the sound is
+    // a sentence to read rather than a patch to roll back.
+    let audio = follow_audio(
+        (source_node, source_client),
+        &sender,
+        &senders,
+        (target_node, target_client),
+        &receiver,
+        &receivers,
+        &sdp,
+        &mut message,
+    );
+
     Ok(Patched {
         message,
         sender_name,
         started_sender,
         destination,
+        audio,
     })
+}
+
+/// Carries the sound of a video patch to the destination's own audio
+/// receiver, and says in `message` what happened either way.
+///
+/// **Why automatic rather than a second button** (the brief's open
+/// question): an operator patching a source to a converter means the
+/// programme, and a picture that arrives without its sound is the failure
+/// this exists to fix, not a state anybody asked for. It is also the only
+/// answer that costs no new control — audio senders and audio receivers
+/// are already rows on the Connections page, so routing the two essences
+/// *apart* stays exactly as available as routing them together
+/// (`goals/app-family.md`: manual paths are permanent first-class
+/// features). Nothing here fires unless the destination models audio
+/// separately, so a LunaLux viewer — one receiver, both essences in one
+/// transport file — is untouched.
+#[allow(clippy::too_many_arguments)]
+fn follow_audio(
+    source: Talking<'_>,
+    sender: &lunalux_nmos::Sender,
+    senders: &[lunalux_nmos::Sender],
+    target: Talking<'_>,
+    receiver: &lunalux_nmos::Receiver,
+    receivers: &[lunalux_nmos::Receiver],
+    sdp: &str,
+    message: &mut String,
+) -> Option<AudioLeg> {
+    let (source_node, source_client) = source;
+    let (target_node, target_client) = target;
+
+    // An explicit audio patch is already the thing this would do, and a
+    // patch onto an ancillary receiver is not a programme feed.
+    if receiver.essence != Essence::Video {
+        return None;
+    }
+    // Nothing to carry sound to. The Mac-to-Mac case, and the one this
+    // must leave exactly as it was.
+    let audio_in = companion(receivers, receiver, Essence::Audio)?;
+    let audio_name = listing_name(&audio_in.label, &audio_in.description).0;
+
+    // Where the sound comes from: the source's own audio sender when it
+    // has one, or the `m=audio` section of the transport file the picture
+    // just came out of. A spec 2110 device routes essences independently
+    // and has the first; LunaLux's own senders publish the second.
+    let paired = companion(senders, sender, Essence::Audio);
+    let carries_audio = lunalux_sdp::parse(sdp)
+        .ok()
+        .is_some_and(|parsed| lunalux_nmos::AudioStream::from_sdp(sdp, &parsed.description).is_some());
+    let audio_out = match (paired, carries_audio) {
+        (Some(paired), _) => paired,
+        (None, true) => sender,
+        (None, false) => {
+            message.push_str(&format!(
+                " {audio_name} on {target_node} was left alone: {source_node} has no audio on \
+                 that output to send it."
+            ));
+            return None;
+        }
+    };
+    let audio_name_out = listing_name(&audio_out.label, &audio_out.description).0;
+
+    // The same one-gesture rule the picture gets (M6-07): a sender that
+    // has to be on for this route is switched on, and remembered as ours
+    // so an unpatch may switch it off again.
+    let mut started_sender = false;
+    if audio_out.id != sender.id {
+        if let Ok(state) = source_client.active(audio_out) {
+            if !state.transmitting {
+                if let Err(e) = source_client.set_transmitting(audio_out, true) {
+                    message.push_str(&format!(
+                        " {audio_name_out} on {source_node} could not be started, so \
+                         {audio_name} on {target_node} has no sound: {}",
+                        Explained(&e)
+                    ));
+                    return None;
+                }
+                std::thread::sleep(SETTLE);
+                started_sender = true;
+            }
+        }
+    }
+    let undo = |message: &mut String| {
+        if started_sender {
+            let _ = source_client.set_transmitting(audio_out, false);
+            message.push_str(&format!(
+                " {audio_name_out} on {source_node} was left as it was found."
+            ));
+        }
+    };
+
+    // The audio sender's own transport file, or the one already in hand
+    // when both essences share it.
+    let audio_sdp = if audio_out.id == sender.id {
+        sdp.to_string()
+    } else {
+        match source_client.transport_file(audio_out) {
+            Ok(text) => text,
+            Err(e) => {
+                message.push_str(&format!(
+                    " {audio_name} on {target_node} has no sound: {audio_name_out} on \
+                     {source_node} would not describe its stream — {}",
+                    Explained(&e)
+                ));
+                undo(message);
+                return None;
+            }
+        }
+    };
+    let destination = lunalux_sdp::parse(&audio_sdp)
+        .ok()
+        .and_then(|parsed| lunalux_nmos::AudioStream::from_sdp(&audio_sdp, &parsed.description))
+        .and_then(|audio| audio.destination)
+        .map(|destination| destination.to_string());
+
+    if let Err(e) = target_client.patch_receiver(audio_in, StreamSource::Sdp(&audio_sdp), true) {
+        message.push_str(&format!(
+            " The picture is through, but {audio_name} on {target_node} refused the sound: {}",
+            Explained(&e)
+        ));
+        undo(message);
+        return None;
+    }
+    std::thread::sleep(SETTLE);
+    message.push_str(&match target_client.receiver_active(audio_in) {
+        Ok(state) if state.enabled => match state.listening_to {
+            Some(group) => format!(" Its audio followed to {audio_name} on {target_node}, \
+                                    receiving {group}."),
+            None => format!(
+                " Its audio followed to {audio_name} on {target_node}, but {target_node} has \
+                 not settled on a stream for it yet — look at the box itself."
+            ),
+        },
+        Ok(_) => format!(
+            " Its audio was sent to {audio_name} on {target_node}, but {target_node} says that \
+             input is not receiving — look at the box itself."
+        ),
+        Err(e) => format!(
+            " Its audio was sent to {audio_name} on {target_node}, but that could not be \
+             confirmed: {}",
+            Explained(&e)
+        ),
+    });
+    Some(AudioLeg {
+        receiver_id: audio_in.id.clone(),
+        sender_id: audio_out.id.clone(),
+        sender_name: audio_name_out,
+        started_sender,
+        destination,
+    })
+}
+
+/// One resource of a device, as the search for "the audio that goes with
+/// this video" reads it.
+///
+/// A trait rather than two near-identical searches because the question is
+/// the same on both sides of a patch: the converter names its inputs and
+/// outputs alike, groups them alike, and hangs them off the same
+/// per-channel device.
+trait Channel {
+    fn essence(&self) -> Essence;
+    fn group(&self) -> Option<&lunalux_nmos::GroupHint>;
+    fn device_id(&self) -> &str;
+    /// The channel's name with any essence suffix taken off: `SDI 1/Audio`
+    /// and `SDI 1` are both `sdi 1`.
+    fn stem(&self) -> String;
+}
+
+fn stem_of(description: &str, label: &str) -> String {
+    let name = if description.trim().is_empty() {
+        label
+    } else {
+        description
+    };
+    name.split('/')
+        .next()
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase()
+}
+
+impl Channel for lunalux_nmos::Sender {
+    fn essence(&self) -> Essence {
+        self.essence
+    }
+    fn group(&self) -> Option<&lunalux_nmos::GroupHint> {
+        self.group.as_ref()
+    }
+    fn device_id(&self) -> &str {
+        &self.device_id
+    }
+    fn stem(&self) -> String {
+        stem_of(&self.description, &self.label)
+    }
+}
+
+impl Channel for lunalux_nmos::Receiver {
+    fn essence(&self) -> Essence {
+        self.essence
+    }
+    fn group(&self) -> Option<&lunalux_nmos::GroupHint> {
+        self.group.as_ref()
+    }
+    fn device_id(&self) -> &str {
+        &self.device_id
+    }
+    fn stem(&self) -> String {
+        stem_of(&self.description, &self.label)
+    }
+}
+
+/// The resource carrying `want` for the same physical channel as `anchor`.
+///
+/// Three readings, most authoritative first, and the search stops at the
+/// first that answers:
+///
+/// 1. **The device's own grouping** — BCP-002-01's `grouphint` tag, which
+///    exists to answer exactly this and which the bench converter sets on
+///    every resource (`Receive0:Video`, `Receive0:Audio`).
+/// 2. **The same device and the same channel name**, for a device that
+///    tags nothing but names its essences `SDI 1` and `SDI 1/Audio`.
+/// 3. **The same device, if it has exactly one resource of that essence.**
+///    A device that is one channel — which is how this converter models
+///    itself, three devices for three SDI channels — leaves no room to get
+///    this wrong. Ambiguity answers `None` rather than guessing: carrying
+///    sound to the wrong input is worse than carrying none.
+fn companion<'a, T: Channel>(all: &'a [T], anchor: &T, want: Essence) -> Option<&'a T> {
+    if let Some(group) = anchor.group() {
+        if let Some(found) = all.iter().find(|other| {
+            other.essence() == want && other.group().is_some_and(|g| g.group == group.group)
+        }) {
+            return Some(found);
+        }
+    }
+    let stem = anchor.stem();
+    if let Some(found) = all.iter().find(|other| {
+        other.essence() == want && other.device_id() == anchor.device_id() && other.stem() == stem
+    }) {
+        return Some(found);
+    }
+    let mut on_device = all
+        .iter()
+        .filter(|other| other.essence() == want && other.device_id() == anchor.device_id());
+    let only = on_device.next();
+    on_device.next().is_none().then_some(only).flatten()
 }
 
 /// The sentence for a sender this controller did not start.
@@ -1033,7 +1381,13 @@ fn read_node(node: &DiscoveredNode, is_self: bool) -> NodeView {
             .iter()
             .filter(|sender| sender.device_id == device.id)
             .map(|sender| {
-                let format = client.stream_format(sender);
+                // Every essence, not just video: an audio output is a
+                // thing an operator routes, and a panel that could only
+                // describe pictures greyed the audio senders out as
+                // "not sending a picture" — which made the *manual* audio
+                // patch impossible as well as the automatic one
+                // (NMOS-FIX-01).
+                let format = client.sent_stream(sender);
                 let (name, also_called) = listing_name(&sender.label, &sender.description);
                 SourceView {
                     id: sender.id.clone(),
@@ -1044,7 +1398,7 @@ fn read_node(node: &DiscoveredNode, is_self: bool) -> NodeView {
                     destination: format
                         .as_ref()
                         .ok()
-                        .and_then(|f| f.destination.as_ref())
+                        .and_then(|f| f.destination())
                         .map(ToString::to_string),
                     // A sender with nothing plugged into it is the normal
                     // state of an idle bench, so it is described rather
@@ -1748,6 +2102,7 @@ mod tests {
             sender_name: patched.sender_name,
             started_sender: patched.started_sender,
             destination: patched.destination,
+            audio_receiver: None,
         };
         unpatch_on(("Converter", &b.client("Bench Mac")), "r1").ok();
         let said = settle_sender_with(("Converter", &a.client("Converter")), &route, &[]);
@@ -1774,6 +2129,7 @@ mod tests {
             sender_name: "SDI 1".into(),
             started_sender: true,
             destination: Some("239.10.10.1:5004".into()),
+            audio_receiver: None,
         };
         let said = settle_sender_with(
             ("Converter", &a.client("Converter")),
@@ -1801,6 +2157,7 @@ mod tests {
                 sender_name: "SDI 1".into(),
                 started_sender: false,
                 destination: Some("239.10.10.1:5004".into()),
+                audio_receiver: None,
             },
             "Converter",
         );
