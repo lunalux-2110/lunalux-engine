@@ -532,6 +532,43 @@ mod tests {
         );
     }
 
+    /// UI-01 Part 2: a real fleet (two Macs, two converters, several ports
+    /// each) does not fit on screen as two long flat lists, so every
+    /// node-group is a collapsible `<details>`. Like R-29's selection
+    /// survival, the collapsed state must not be a per-render local:
+    /// `drawPorts` tears the whole column down and rebuilds it every 5s
+    /// poll, so anything not held outside `drawNode` would silently reopen
+    /// on the very next refresh — the opposite of what collapsing a node
+    /// the operator is not routing right now is for.
+    #[test]
+    fn a_collapsed_node_group_survives_the_next_refresh() {
+        assert!(
+            PAGE.contains("const COLLAPSED_NODES = new Set();"),
+            "collapse state must live outside drawNode/renderConnections, or a \
+             5s poll (R-29) would reopen every node the operator just collapsed"
+        );
+        let start = PAGE.find("function drawNode").expect("drawNode exists");
+        let end = start
+            + PAGE[start..]
+                .find("\nfunction drawSource")
+                .expect("drawNode ends before drawSource");
+        let body = &PAGE[start..end];
+        assert!(
+            body.contains("document.createElement('details')"),
+            "each node-group must be a real <details> element so it can collapse"
+        );
+        assert!(
+            body.contains("COLLAPSED_NODES.has(collapseKey)"),
+            "drawNode must read the persisted collapse state back rather than \
+             always opening"
+        );
+        assert!(
+            body.contains("addEventListener('toggle'"),
+            "drawNode must write the operator's toggle back into COLLAPSED_NODES, \
+             or a click would not outlive the next refresh"
+        );
+    }
+
     /// M6-04: a stream routed *to* this machine that could not be shown is
     /// the one thing NMOS itself cannot say, so the page says it.
     #[test]
