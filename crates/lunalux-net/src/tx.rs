@@ -72,7 +72,7 @@ use std::fmt;
 use std::io;
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, UdpSocket};
 use std::os::fd::{AsRawFd, RawFd};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc};
 use std::thread::{self, JoinHandle};
 
@@ -584,6 +584,7 @@ pub struct TxStats {
     late_ns_max: AtomicU64,
     drops_send_blocked: AtomicU64,
     drops_send_error: AtomicU64,
+    last_send_errno: AtomicI32,
     drops_unknown_flow: AtomicU64,
     drops_shutdown: AtomicU64,
     queue_full: AtomicU64,
@@ -604,6 +605,7 @@ impl TxStats {
             late_ns_max: self.late_ns_max.load(Ordering::Relaxed),
             drops_send_blocked: self.drops_send_blocked.load(Ordering::Relaxed),
             drops_send_error: self.drops_send_error.load(Ordering::Relaxed),
+            last_send_errno: self.last_send_errno.load(Ordering::Relaxed),
             drops_unknown_flow: self.drops_unknown_flow.load(Ordering::Relaxed),
             drops_shutdown: self.drops_shutdown.load(Ordering::Relaxed),
             queue_full: self.queue_full.load(Ordering::Relaxed),
@@ -659,6 +661,33 @@ pub struct TxStatsSnapshot {
     /// Packets a `send` refused for any other reason — unusual, and worth
     /// showing to a human.
     pub drops_send_error: u64,
+    /// The errno of the **most recent** such refusal, or 0 if there has
+    /// not been one.
+    ///
+    /// # Why this field exists, and why it is the last one rather than a
+    /// histogram
+    ///
+    /// The 2026-09-16 bench day spent an evening establishing that
+    /// lab-brat's apparent "`en0` fault" — senders dying at almost
+    /// exactly one second with millions of `drops_send_error` — was
+    /// macOS **Local Network privacy** (TCC) denying a detached process
+    /// its LAN traffic. The kernel says so precisely, in the errno:
+    /// `EPERM` there, against the `ENOBUFS` a genuine queue overflow
+    /// gives, which is already counted separately as
+    /// `drops_send_blocked`. The count alone could not tell those apart
+    /// and an evening went into proving by other means what one number
+    /// would have said.
+    ///
+    /// **The last, not every one.** A burst of send errors is one cause —
+    /// a permission denied, a route gone, an interface down — and the
+    /// most recent is the live one. Per-errno counters would cost a
+    /// growing table on a hot path to describe a situation that has never
+    /// had two causes at once.
+    ///
+    /// `i32` and 0-for-none rather than `Option<i32>`: this is read off
+    /// an atomic on the TX thread's own counters, and 0 is not a valid
+    /// errno.
+    pub last_send_errno: i32,
     /// Packets naming a [`FlowId`](crate::FlowId) with no socket behind it.
     ///
     /// A caller bug, counted rather than panicked (conventions.md:
@@ -688,6 +717,44 @@ pub struct TxStatsSnapshot {
 }
 
 impl TxStatsSnapshot {
+    /// What the most recent send error was, as a sentence an operator can
+    /// act on — or `None` when there has not been one.
+    ///
+    /// The same shape as [`crate::RxLinkSnapshot::note`] on the receive
+    /// side: a snapshot answers with a line to print, not a code to look
+    /// up, because the reader of a bench artifact is not holding
+    /// `errno.h`.
+    ///
+    /// **Only the errnos a LAN send actually returns** are spelled out.
+    /// Enumerating `errno.h` would be a table nobody maintains and most
+    /// of whose rows a `sendmsg` to a multicast group cannot produce;
+    /// anything unlisted comes back as its number, which is still
+    /// strictly more than the count alone said. `ENOBUFS` is deliberately
+    /// absent — a full queue is `drops_send_blocked`, never a send error,
+    /// and it never reaches this field.
+    pub fn send_error_note(&self) -> Option<String> {
+        if self.last_send_errno == 0 {
+            return None;
+        }
+        Some(match self.last_send_errno {
+            // The 2026-09-16 bench day's finding, in the one sentence
+            // that would have saved it: a detached process on macOS is
+            // denied LAN traffic until Local Network is granted, and the
+            // send starts failing about a second in.
+            libc::EPERM => "Operation not permitted — check Local Network privacy".to_string(),
+            libc::EHOSTUNREACH => {
+                "No route to host — check the interface and its subnet".to_string()
+            }
+            libc::EHOSTDOWN => "Host is down".to_string(),
+            libc::ENETDOWN => "Network is down — the interface lost its link".to_string(),
+            libc::EADDRNOTAVAIL => {
+                "Cannot assign requested address — the interface may have changed address"
+                    .to_string()
+            }
+            other => format!("errno {other}"),
+        })
+    }
+
     /// Packets this sender accepted responsibility for: sent, plus every
     /// one it held and did not send.
     pub fn accepted(&self) -> u64 {
@@ -1410,17 +1477,7 @@ impl BurstBatch {
         let taken = match self.scratch.send(socket.fd(), count) {
             Ok(taken) => taken,
             Err(e) => {
-                // `ENOBUFS` is the interface queue's version of
-                // `EWOULDBLOCK` and means the same thing to us: no room
-                // right now.
-                let blocked = e.kind() == io::ErrorKind::WouldBlock
-                    || e.raw_os_error() == Some(libc::ENOBUFS);
-                let counter = if blocked {
-                    &emit.stats.drops_send_blocked
-                } else {
-                    &emit.stats.drops_send_error
-                };
-                counter.fetch_add(count as u64, Ordering::Relaxed);
+                note_send_failure(emit.stats, &e, count as u64);
                 self.packets.clear();
                 return;
             }
@@ -1459,6 +1516,35 @@ impl BurstBatch {
 /// this design has to claim. Batching does not change that number — every
 /// packet in a batch was already leaving on this boundary.
 #[inline]
+/// Account for a `send` that took none of the batch: which drop counter
+/// it belongs to, and — when it is a real error — what the kernel said.
+///
+/// Extracted from [`Batch::flush`] so the accounting can be driven
+/// directly by a test with a chosen errno, rather than only through a
+/// socket that has to be made to fail. Nothing about the decision changed
+/// when it moved.
+fn note_send_failure(stats: &TxStats, e: &io::Error, count: u64) {
+    // `ENOBUFS` is the interface queue's version of `EWOULDBLOCK` and
+    // means the same thing to us: no room right now.
+    let blocked = e.kind() == io::ErrorKind::WouldBlock || e.raw_os_error() == Some(libc::ENOBUFS);
+    if blocked {
+        stats.drops_send_blocked.fetch_add(count, Ordering::Relaxed);
+        return;
+    }
+    // The errno an evening of 2026-09-16 was spent deducing. `EPERM` here
+    // is macOS Local Network privacy denying a detached process its LAN
+    // traffic, and it is a different world from the `ENOBUFS` above —
+    // but the count alone reads identically for both.
+    //
+    // Stored only on this branch: a blocked send is not a send *error*,
+    // so a full queue must never overwrite a real cause that is still the
+    // reason this stream is failing.
+    if let Some(errno) = e.raw_os_error() {
+        stats.last_send_errno.store(errno, Ordering::Relaxed);
+    }
+    stats.drops_send_error.fetch_add(count, Ordering::Relaxed);
+}
+
 fn note_lateness(boundary: MediaTime, depart: MediaTime, late_threshold_ns: u64, stats: &TxStats) {
     let late_ns = boundary.0.saturating_sub(depart.0);
     if late_ns > late_threshold_ns as i64 {
@@ -1503,6 +1589,111 @@ mod tests {
         let config = TxConfig::new(1024).with_burst_period_ns(250_000);
         assert_eq!(config.late_threshold(), 250_000);
         assert_eq!(config.with_late_threshold_ns(1_000).late_threshold(), 1_000);
+    }
+
+    /// **The instrument the 2026-09-16 bench day did not have.**
+    ///
+    /// That evening went into establishing that lab-brat's senders dying
+    /// at ~1 s with millions of `drops_send_error` were macOS Local
+    /// Network privacy, not an `en0` fault. The kernel had said so all
+    /// along, in an errno nothing recorded.
+    #[test]
+    fn a_send_error_records_the_errno_the_kernel_gave() {
+        let stats = TxStats::default();
+        note_send_failure(&stats, &io::Error::from_raw_os_error(libc::EPERM), 7);
+
+        let snap = stats.snapshot();
+        assert_eq!(snap.drops_send_error, 7, "the whole batch is attributed");
+        assert_eq!(snap.drops_send_blocked, 0, "this was not a full queue");
+        assert_eq!(snap.last_send_errno, libc::EPERM);
+        assert_eq!(
+            snap.send_error_note().as_deref(),
+            Some("Operation not permitted — check Local Network privacy"),
+            "the one sentence that would have ended the bench day in minutes"
+        );
+    }
+
+    /// **`ENOBUFS` is a full queue, not a send error**, and must leave the
+    /// errno alone — otherwise a busy interface would overwrite the real
+    /// cause of a failing stream with routine backpressure, which is the
+    /// one way this field could mislead rather than inform.
+    #[test]
+    fn a_blocked_send_counts_separately_and_sets_no_errno() {
+        let stats = TxStats::default();
+        // First a real error, so there is something to be overwritten.
+        note_send_failure(&stats, &io::Error::from_raw_os_error(libc::EPERM), 1);
+        note_send_failure(&stats, &io::Error::from_raw_os_error(libc::ENOBUFS), 4);
+        note_send_failure(
+            &stats,
+            &io::Error::new(io::ErrorKind::WouldBlock, "would block"),
+            2,
+        );
+
+        let snap = stats.snapshot();
+        assert_eq!(snap.drops_send_blocked, 6, "ENOBUFS and EWOULDBLOCK both");
+        assert_eq!(snap.drops_send_error, 1, "only the EPERM was an error");
+        assert_eq!(
+            snap.last_send_errno,
+            libc::EPERM,
+            "a full queue must not overwrite the reason the stream is failing"
+        );
+    }
+
+    /// The latest cause, not the first: a route that goes away after a
+    /// permission problem is the live one, and it is what an operator
+    /// looking at the line right now needs to see.
+    #[test]
+    fn the_errno_reported_is_the_most_recent_one() {
+        let stats = TxStats::default();
+        note_send_failure(&stats, &io::Error::from_raw_os_error(libc::EPERM), 1);
+        note_send_failure(&stats, &io::Error::from_raw_os_error(libc::EHOSTUNREACH), 1);
+        let snap = stats.snapshot();
+        assert_eq!(snap.last_send_errno, libc::EHOSTUNREACH);
+        assert_eq!(
+            snap.send_error_note().as_deref(),
+            Some("No route to host — check the interface and its subnet")
+        );
+    }
+
+    /// A clean run says nothing, and an errno with no sentence of its own
+    /// still reports its number — strictly more than the count alone said,
+    /// which is the whole point, and cheaper than a table of `errno.h`
+    /// nobody maintains.
+    #[test]
+    fn no_send_error_says_nothing_and_an_unlisted_one_says_its_number() {
+        assert_eq!(TxStatsSnapshot::default().send_error_note(), None);
+
+        let stats = TxStats::default();
+        note_send_failure(&stats, &io::Error::from_raw_os_error(libc::EINVAL), 1);
+        assert_eq!(
+            stats.snapshot().send_error_note().as_deref(),
+            Some(format!("errno {}", libc::EINVAL).as_str())
+        );
+    }
+
+    /// Every errno the brief names has a sentence rather than a number —
+    /// these are the ones a LAN send actually returns.
+    #[test]
+    fn every_lan_send_errno_reads_as_a_sentence() {
+        for errno in [
+            libc::EPERM,
+            libc::EHOSTUNREACH,
+            libc::EHOSTDOWN,
+            libc::ENETDOWN,
+            libc::EADDRNOTAVAIL,
+        ] {
+            let snap = TxStatsSnapshot {
+                last_send_errno: errno,
+                ..Default::default()
+            };
+            let note = snap
+                .send_error_note()
+                .expect("a non-zero errno says something");
+            assert!(
+                !note.starts_with("errno "),
+                "errno {errno} fell through to the numbered fallback: {note}"
+            );
+        }
     }
 
     #[test]

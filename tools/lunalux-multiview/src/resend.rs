@@ -43,11 +43,13 @@
 use std::net::SocketAddrV4;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use lunalux_codec_host::{Chroma, CodecPlugin, CodecRegistry};
 use lunalux_sdp::model::Rational;
 use lunalux_stream::{
-    CodedSender, CodedSenderConfig, CodedSenderStatsSnapshot, Engine, PlanarFrame, ProducerFrames,
+    CodedSender, CodedSenderConfig, CodedSenderInterval, CodedSenderStatsSnapshot, Engine,
+    PlanarFrame, ProducerFrames,
 };
 use lunalux_timebase::{SystemTimeBase, TimeBase};
 use lunalux_view::resend::{ComposeStats, WallSink};
@@ -104,6 +106,12 @@ pub struct Resend {
     node: Option<SenderPresence>,
     raster: (u32, u32),
     labels: bool,
+    /// What the flow calls itself (`pyrowave`), carried so every sink
+    /// this re-send hands out can name it in its tick.
+    media_subtype: String,
+    /// The run-log tick's cadence state, shared by every sink so a wall
+    /// writes one line per interval rather than one per sink (C-08).
+    tick: Arc<Mutex<TickClock>>,
     /// Kept alive for the plugin's sake: a `CodecPlugin` borrows its
     /// dylib's lifetime from the registry that loaded it.
     _registry: CodecRegistry,
@@ -188,6 +196,11 @@ impl Resend {
             node,
             raster: (options.width, options.height),
             labels: options.labels,
+            media_subtype: plugin.info().media_subtype.clone(),
+            tick: Arc::new(Mutex::new(TickClock {
+                started: Instant::now(),
+                last: None,
+            })),
             _registry: registry,
         })
     }
@@ -207,6 +220,8 @@ impl Resend {
             compose: Arc::clone(&self.compose),
             raster: self.raster,
             labels: self.labels,
+            media_subtype: self.media_subtype.clone(),
+            tick: Arc::clone(&self.tick),
         })
     }
 
@@ -258,6 +273,118 @@ struct Sink {
     /// recorder should have to cope with. `--resend-labels` is a start-up
     /// choice, not a control-plane one.
     labels: bool,
+    /// What the flow calls itself, for the tick's message line.
+    media_subtype: String,
+    /// When this sender last wrote a periodic tick to the run log, and
+    /// when the run began (C-08).
+    ///
+    /// Shared with every clone of the sink so a wall with more than one
+    /// of them still writes one tick per interval rather than one each.
+    tick: Arc<Mutex<TickClock>>,
+}
+
+/// The cadence state behind [`Sink`]'s periodic tick.
+struct TickClock {
+    started: Instant,
+    last: Option<Instant>,
+}
+
+impl TickClock {
+    /// How long the run has been going, if a tick is due now — and
+    /// claiming the interval if so.
+    ///
+    /// Separated from the emitting so the cadence can be tested without
+    /// a GPU, a codec or a window between the test and the question.
+    fn due(&mut self, now: Instant) -> Option<Duration> {
+        if self
+            .last
+            .is_some_and(|last| now.duration_since(last) < TICK)
+        {
+            return None;
+        }
+        self.last = Some(now);
+        Some(now.duration_since(self.started))
+    }
+}
+
+/// How often the re-send writes a tick.
+///
+/// One second, which is `lunalux-view`'s run-log cadence and the raw
+/// sender's: a trend is read across minutes, and a file with a line a
+/// second per stream is already what every other tool in this project
+/// produces.
+const TICK: Duration = Duration::from_secs(1);
+
+impl Sink {
+    /// Write this sender's periodic tick, if a tick is due (C-08).
+    ///
+    /// **Why here.** The 45-minute GPU-encode soak of 2026-09-16 could
+    /// report only a teardown mean, so a thermal knee at minute 20 would
+    /// have been invisible — a handful of slow frames averaged against
+    /// 160,000 fast ones. The raw sender has written a periodic tick
+    /// since L-01; this one had none, and the frame-submit path is where
+    /// it belongs, because it is the one place that runs once per
+    /// composed frame and holds the sender.
+    ///
+    /// **What it costs a run that did not ask for it**: one relaxed
+    /// atomic load. The gate is checked before the clock is, so with
+    /// `--log` off nothing here locks, reads a counter or builds a
+    /// string.
+    fn maybe_tick(&self) {
+        if !lunalux_log::is_on() {
+            return;
+        }
+        let Some(elapsed) = self
+            .tick
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .due(Instant::now())
+        else {
+            return;
+        };
+
+        // Taken inside the tick and nowhere else, so the window it covers
+        // is exactly the gap between this line and the previous one.
+        emit_tick(
+            &self.media_subtype,
+            elapsed,
+            &self.sender.stats(),
+            &self.sender.take_interval(),
+        );
+    }
+}
+
+/// Write one compressed-sender tick to the run log.
+///
+/// Takes the numbers rather than the sender, so the record's shape — the
+/// thing a soak analysis reads months later — can be tested without a
+/// GPU, a codec and a window standing between the test and the question.
+fn emit_tick(
+    media_subtype: &str,
+    elapsed: Duration,
+    stats: &CodedSenderStatsSnapshot,
+    interval: &CodedSenderInterval,
+) {
+    lunalux_log::event("coded_sender_tick")
+        .about("re-send")
+        .message(format!("video/{media_subtype}"))
+        .field("elapsed_ms", elapsed.as_millis() as u64)
+        .field("frames_sent", stats.frames_sent)
+        .field("packets_queued", stats.packets_queued)
+        .field("coded_bytes", stats.coded_bytes)
+        .field("bits_per_frame", stats.bits_per_frame())
+        .field("packets_per_frame", stats.packets_per_frame())
+        .field("frames_dropped_encode", stats.frames_dropped_encode)
+        .field("frames_dropped_queue_full", stats.frames_dropped_queue_full)
+        .field("slots_skipped", stats.slots_skipped)
+        // **The interval figures, which are the point.** Everything above
+        // is cumulative and readable from the teardown panel too; these
+        // three are the only numbers in the file that can show a trend,
+        // and they are zeroed by the read that produced them.
+        .field("encode_interval_frames", interval.encode.count)
+        .field("encode_interval_mean_ns", interval.encode.mean_ns)
+        .field("encode_interval_worst_ns", interval.encode.worst_ns)
+        .emit();
 }
 
 impl WallSink for Sink {
@@ -296,6 +423,7 @@ impl WallSink for Sink {
     fn submit(&self, frame: PlanarFrame) {
         self.submitted.fetch_add(1, Ordering::Relaxed);
         self.sender.submit_planar(frame);
+        self.maybe_tick();
     }
 
     fn report_compose(&self, stats: ComposeStats) {
@@ -384,4 +512,142 @@ fn sender_config(
     );
 
     Ok(config)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use lunalux_stream::DurationSnapshot;
+
+    /// One tick per interval, however many frames arrive in it.
+    ///
+    /// A wall composes sixty times a second and every submitted frame
+    /// asks whether a tick is due; a file with sixty lines a second would
+    /// be the instrument defeating its own purpose.
+    #[test]
+    fn a_tick_is_due_once_per_interval_however_many_frames_arrive() {
+        let start = Instant::now();
+        let mut clock = TickClock {
+            started: start,
+            last: None,
+        };
+
+        // The first frame of a run ticks: a soak's first line should
+        // describe its first second, not its second one.
+        assert!(clock.due(start).is_some());
+        // Then every frame inside that second is refused.
+        for frame in 1..60 {
+            let at = start + Duration::from_millis(frame * 16);
+            assert!(
+                clock.due(at).is_none(),
+                "a second tick inside one interval, at {frame} frames in"
+            );
+        }
+        // And the interval boundary ticks again, reporting the run's age
+        // rather than the interval's.
+        let elapsed = clock
+            .due(start + TICK)
+            .expect("the interval boundary ticks");
+        assert_eq!(
+            elapsed, TICK,
+            "a tick reports how long the run has been going"
+        );
+    }
+
+    /// A wall that hands out more than one sink still writes one line per
+    /// interval: the cadence is the sender's, not the sink's.
+    #[test]
+    fn several_sinks_share_one_cadence() {
+        let start = Instant::now();
+        let clock = Arc::new(Mutex::new(TickClock {
+            started: start,
+            last: None,
+        }));
+        let ticks = (0..3)
+            .filter(|_| {
+                clock
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .due(start)
+                    .is_some()
+            })
+            .count();
+        assert_eq!(ticks, 1, "three sinks, one instant, one line");
+    }
+
+    /// **The record a soak analysis reads months later**, pinned by its
+    /// field names.
+    ///
+    /// The 2026-09-16 GPU-encode soak lost its encode-ms trend entirely;
+    /// the three `encode_interval_*` fields are what make that
+    /// recoverable from the file, and a rename would break the analysis
+    /// silently.
+    #[test]
+    fn the_tick_carries_the_interval_figures_under_their_own_names() {
+        let file = tick_to_file();
+        for field in [
+            "encode_interval_frames",
+            "encode_interval_mean_ns",
+            "encode_interval_worst_ns",
+        ] {
+            assert!(file.contains(field), "{field} missing from:\n{file}");
+        }
+        // The interval's numbers, not the run's: 40 frames at 9 ms, on a
+        // sender whose lifetime mean is far lower.
+        assert!(file.contains("\"encode_interval_frames\":40"), "{file}");
+        assert!(
+            file.contains("\"encode_interval_mean_ns\":9000000"),
+            "{file}"
+        );
+        assert!(
+            file.contains("\"encode_interval_worst_ns\":12000000"),
+            "{file}"
+        );
+        // And the cumulative half, which the teardown panel also prints.
+        assert!(file.contains("\"frames_sent\":1200"), "{file}");
+        assert!(file.contains("\"elapsed_ms\":20000"), "{file}");
+        assert!(file.contains("coded_sender_tick"), "{file}");
+    }
+
+    /// Write one tick into a fresh run log and hand back the file.
+    fn tick_to_file() -> String {
+        let dir = std::env::temp_dir().join(format!(
+            "lunalux-c08-tick-{}-{:?}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).expect("a scratch log directory");
+        let path = dir.join("run.jsonl");
+        lunalux_log::start_or_say(
+            lunalux_log::LogOptions::new(dir.clone(), "c08-test", lunalux_log::BUILD)
+                .at(Some(path.clone())),
+        );
+
+        let stats = CodedSenderStatsSnapshot {
+            frames_sent: 1200,
+            packets_queued: 48_000,
+            coded_bytes: 900_000_000,
+            ..Default::default()
+        };
+        // Minute 20 of a soak, in the shape the knee would take: this
+        // interval ran at 9 ms a frame where the run's own mean is lower.
+        let interval = CodedSenderInterval {
+            encode: DurationSnapshot {
+                count: 40,
+                total_ns: 360_000_000,
+                mean_ns: 9_000_000,
+                worst_ns: 12_000_000,
+            },
+        };
+        emit_tick("pyrowave", Duration::from_secs(20), &stats, &interval);
+        lunalux_log::stop();
+
+        let text = std::fs::read_to_string(&path)
+            .unwrap_or_else(|e| panic!("reading {}: {e}", path.display()));
+        let _ = std::fs::remove_dir_all(&dir);
+        text
+    }
 }

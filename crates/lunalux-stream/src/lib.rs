@@ -191,8 +191,8 @@ pub use coded_config::{
 pub use coded_sender::CodedSenderSession;
 pub use coded_session::CodedReceiverSession;
 pub use coded_stats::{
-    CodedSenderStats, CodedSenderStatsSnapshot, CodedSessionStats, CodedSessionStatsSnapshot,
-    DurationSnapshot,
+    CodedSenderInterval, CodedSenderStats, CodedSenderStatsSnapshot, CodedSessionStats,
+    CodedSessionStatsSnapshot, DurationSnapshot,
 };
 pub use config::{
     video_format_from_fmtp, ReceiverConfig, DEFAULT_FRAME_POOL_FRAMES,

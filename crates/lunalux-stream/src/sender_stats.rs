@@ -19,7 +19,7 @@
 //!   ratified 2026-08-17). A frame dropped because the session *stopped*
 //!   gets its own counter and stays out of [`SenderStatsSnapshot::drops`].
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicI32, AtomicU64, Ordering};
 
 use lunalux_net::{TxPacerSnapshot, TxStatsSnapshot};
 
@@ -257,6 +257,10 @@ struct TxMirror {
     late_ns_max: AtomicU64,
     drops_send_blocked: AtomicU64,
     drops_send_error: AtomicU64,
+    /// The errno behind the most recent send error, mirrored so a
+    /// consumer of this crate never has to reach into `lunalux-net` for
+    /// the one number that says *why* (C-08).
+    last_send_errno: AtomicI32,
     drops_unknown_flow: AtomicU64,
     drops_shutdown: AtomicU64,
     queue_full: AtomicU64,
@@ -274,6 +278,8 @@ impl TxMirror {
             .store(s.drops_send_blocked, Ordering::Relaxed);
         self.drops_send_error
             .store(s.drops_send_error, Ordering::Relaxed);
+        self.last_send_errno
+            .store(s.last_send_errno, Ordering::Relaxed);
         self.drops_unknown_flow
             .store(s.drops_unknown_flow, Ordering::Relaxed);
         self.drops_shutdown
@@ -292,6 +298,7 @@ impl TxMirror {
             late_ns_max: self.late_ns_max.load(Ordering::Relaxed),
             drops_send_blocked: self.drops_send_blocked.load(Ordering::Relaxed),
             drops_send_error: self.drops_send_error.load(Ordering::Relaxed),
+            last_send_errno: self.last_send_errno.load(Ordering::Relaxed),
             drops_unknown_flow: self.drops_unknown_flow.load(Ordering::Relaxed),
             drops_shutdown: self.drops_shutdown.load(Ordering::Relaxed),
             queue_full: self.queue_full.load(Ordering::Relaxed),
@@ -416,6 +423,10 @@ mod tests {
             late_ns_max: 250,
             drops_send_blocked: 1,
             drops_send_error: 2,
+            // EPERM, spelled out rather than pulled in through a new
+            // dependency: this test only needs a non-zero errno to prove
+            // the mirror carries it whole.
+            last_send_errno: 1,
             drops_unknown_flow: 3,
             drops_shutdown: 4,
             queue_full: 5,

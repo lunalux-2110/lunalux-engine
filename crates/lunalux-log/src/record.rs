@@ -614,6 +614,16 @@ fn write_tx_stats(line: &mut Line, tx: &TxStatsSnapshot) {
         .u64("late_ns_max", tx.late_ns_max)
         .u64("drops_send_blocked", tx.drops_send_blocked)
         .u64("drops_send_error", tx.drops_send_error)
+        // The number and the sentence together (C-08): a script reads the
+        // errno, a human reading the file over someone's shoulder reads
+        // the note, and neither has to hold `errno.h`. `null` when there
+        // has been no send error, so a clean run says so rather than
+        // carrying a 0 a reader has to know to ignore.
+        .opt_i64(
+            "last_send_errno",
+            (tx.last_send_errno != 0).then_some(i64::from(tx.last_send_errno)),
+        )
+        .opt_str("last_send_error", tx.send_error_note().as_deref())
         .u64("drops_unknown_flow", tx.drops_unknown_flow)
         .u64("drops_shutdown", tx.drops_shutdown)
         .u64("queue_full", tx.queue_full)

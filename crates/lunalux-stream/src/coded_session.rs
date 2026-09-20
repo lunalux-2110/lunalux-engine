@@ -313,6 +313,11 @@ fn run<S: PacketSource>(mut core: Core<S>, stop: Arc<AtomicBool>) {
                 None => break,
             }
         }
+        // Once per pass, exactly as the -20 session does it (C-08): the
+        // counters below this session — the kernel tap's buffer, the pool,
+        // the queue — are what tell a stream losing packets *in this
+        // machine* apart from one losing them on the wire.
+        core.publish_source_stats();
         if received == 0 {
             if !core.source.is_running() {
                 break;
@@ -325,6 +330,9 @@ fn run<S: PacketSource>(mut core: Core<S>, stop: Arc<AtomicBool>) {
     if let Some(report) = core.assembler.flush() {
         core.finish_frame(report, true);
     }
+    // And a last refresh after the flush, so the final snapshot a caller
+    // reads describes the whole run rather than its second-to-last pass.
+    core.publish_source_stats();
 }
 
 impl<S: PacketSource> Core<S> {
@@ -389,6 +397,10 @@ impl<S: PacketSource> Core<S> {
         self.units_abandoned(orphaned, false);
         self.units_this_frame = 0;
         self.open = Some(Open::Filling { arrival });
+    }
+
+    fn publish_source_stats(&self) {
+        self.stats.set_rx(self.source.stats_snapshot());
     }
 
     /// Account for coded units abandoned whole, to the bucket this moment
