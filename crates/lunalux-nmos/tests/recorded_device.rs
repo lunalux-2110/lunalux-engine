@@ -1087,12 +1087,13 @@ fn an_audio_receiver_is_handed_the_audio_alone() {
     );
 }
 
-/// A video receiver keeps getting the bytes the sender published, byte for
-/// byte, including the audio section it has always been given. That is the
-/// path proven against this box since M4-05 and nothing in NMOS-FIX-01 is
-/// worth risking it for.
+/// The carve is not about audio — it is about **one essence per
+/// receiver**. Measured on the bench converter 2026-09-20: handed a
+/// LunaLux `sync-test` file describing a picture and its beeps, the
+/// *video* receiver refused it 400 `setRxPeerSDP Failed: SDP parsing`
+/// exactly as the audio one did, and took the video alone with a 200.
 #[test]
-fn a_video_receiver_is_still_handed_the_file_verbatim() {
+fn a_video_receiver_is_handed_the_video_alone() {
     let transport = Recorded::device();
     let device = NmosClient::with_transport(&transport);
     let receiver = device.find_video_receiver("SDI 1").unwrap();
@@ -1107,7 +1108,34 @@ fn a_video_receiver_is_still_handed_the_file_verbatim() {
         .find(|(m, _, _)| *m == Method::Patch)
         .expect("a PATCH was sent");
     let body: serde_json::Value = serde_json::from_str(&body.unwrap()).unwrap();
-    assert_eq!(body["transport_file"]["data"], BOTH_ESSENCES);
+    let sent = body["transport_file"]["data"].as_str().unwrap();
+    assert!(sent.contains("m=video 5004"), "{sent}");
+    assert!(!sent.contains("m=audio"), "{sent}");
+    assert!(sent.contains("239.20.20.1"), "{sent}");
+}
+
+/// …and a sender that publishes one essence is passed through byte for
+/// byte. Every transport file this project had ever sent a converter
+/// before NMOS-FIX-01 was of this shape, so the path proven since M4-05
+/// is unchanged — which is the thing a carve could plausibly have broken.
+#[test]
+fn a_single_essence_file_is_still_handed_over_verbatim() {
+    let transport = Recorded::device();
+    let device = NmosClient::with_transport(&transport);
+    let receiver = device.find_video_receiver("SDI 1").unwrap();
+    let sdp = include_str!("fixtures/bmd-converter/transportfile-sdi1.sdp");
+
+    device
+        .patch_receiver(&receiver, StreamSource::Sdp(sdp), true)
+        .unwrap();
+
+    let (_, _, body) = transport
+        .requests()
+        .into_iter()
+        .find(|(m, _, _)| *m == Method::Patch)
+        .expect("a PATCH was sent");
+    let body: serde_json::Value = serde_json::from_str(&body.unwrap()).unwrap();
+    assert_eq!(body["transport_file"]["data"], sdp);
 }
 
 /// An audio receiver offered a file with no sound in it is refused before

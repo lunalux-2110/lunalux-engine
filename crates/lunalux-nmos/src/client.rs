@@ -744,34 +744,43 @@ impl<T: HttpTransport> NmosClient<T> {
             });
         }
 
-        // An audio receiver being fed from a file that also describes
-        // video is handed the audio alone. LunaLux's own senders publish
-        // one transport file with both essences in it, and a box that
-        // said it takes `audio/L24` has been given a description opening
-        // with an `m=video` section it never offered to decode.
+        // **A receiver is handed one essence.** Measured against the bench
+        // converter 2026-09-20, driving it by hand with a LunaLux
+        // `sync-test` transport file — which describes a picture and its
+        // beeps in one session, off one clock:
         //
-        // Only for audio, and only when there is something else in the
-        // file: a video receiver keeps getting the bytes the sender
-        // published, unchanged, because that is the path proven against
-        // the bench converter since M4-05 and nothing here is worth
-        // risking it for.
+        // | transport file | receiver | answer |
+        // |---|---|---|
+        // | video + audio | `SDI 1` | **400** `setRxPeerSDP Failed: SDP parsing` |
+        // | video alone | `SDI 1` | 200 |
+        // | audio alone | `SDI 1/Audio` | 200 |
+        // | video + audio | `SDI 1/Audio` | **400**, the same refusal |
+        //
+        // So the box takes a description of the stream *that receiver*
+        // decodes and refuses a description of several — which is the
+        // whole shape of a spec 2110 device, where essences are separate
+        // flows on separate receivers. Nothing about audio in particular:
+        // the video half of a combined file was being refused just as
+        // flatly, which is why NMOS-FIX-01's first patch of a `sync-test`
+        // source to a converter failed outright rather than arriving
+        // silent.
+        //
+        // Only when there *is* something else in the file. A sender that
+        // publishes one essence — every transport file this project had
+        // sent a converter before now, `lunalux-pattern bars` included —
+        // is passed through byte for byte, so the path proven since M4-05
+        // is the same path.
         let carved;
-        let sdp_text = match wanted {
-            lunalux_sdp::model::MediaType::Audio
-                if description
-                    .media
-                    .iter()
-                    .any(|m| m.media_type != lunalux_sdp::model::MediaType::Audio) =>
-            {
-                match model::carve(&description, &wanted) {
-                    Some(audio) => {
-                        carved = audio.to_sdp_string();
-                        carved.as_str()
-                    }
-                    None => sdp_text,
+        let sdp_text = if description.media.iter().any(|m| m.media_type != wanted) {
+            match model::carve(&description, &wanted) {
+                Some(one) => {
+                    carved = one.to_sdp_string();
+                    carved.as_str()
                 }
+                None => sdp_text,
             }
-            _ => sdp_text,
+        } else {
+            sdp_text
         };
         self.patch_receiver_with_sdp(receiver, sdp_text, enable)
     }
