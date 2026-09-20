@@ -494,6 +494,44 @@ mod tests {
         assert!(PAGE.contains(".pick h3 { position: sticky; top: 0;"));
     }
 
+    /// UI-01 Part 1: selecting a source lengthens every destination row's
+    /// Patch label ("Patch" -> "Patch <source name> here"). `.port-row .port`
+    /// and its buttons used to be `min-width: 0` next to `flex: none`, so
+    /// the entire squeeze from a long label landed on the info column — its
+    /// text collapsed to one word per line, and `align-items: stretch` (the
+    /// row's cross-axis rule, kept for the big-click-target reason R-34
+    /// recorded) handed that inflated height straight back to the buttons,
+    /// producing a page-quarter block that overlapped the node list. Both
+    /// sides need a bound: a floor under the info column so its text cannot
+    /// collapse to a single-word column, and a ceiling over the buttons so a
+    /// long label wraps within its own box instead of demanding the row's
+    /// entire width.
+    #[test]
+    fn a_destination_rows_patch_button_is_bounded_when_its_label_grows() {
+        assert!(
+            PAGE.contains(
+                ".port-row .port { margin-bottom: 0; flex: 1 1 140px; min-width: 140px; }"
+            ),
+            "the info column beside a destination's Patch button has no width floor \
+             — a long selected-source label will squeeze it back to one word per line"
+        );
+        let start = PAGE
+            .find(".port-row button.unpatch, .port-row button.take {")
+            .expect("the take/unpatch button rule");
+        let end = start + PAGE[start..].find('}').expect("the rule closes");
+        let rule = &PAGE[start..end];
+        assert!(
+            rule.contains("max-width"),
+            "the per-row Patch/Unpatch buttons have no width ceiling — a long \
+             selected-source label will grow them into a page-quarter block"
+        );
+        assert!(
+            !rule.contains("flex: none"),
+            "`flex: none` never shrinks — the entire squeeze from a long label \
+             would land back on `.port-row .port` alone"
+        );
+    }
+
     /// M6-04: a stream routed *to* this machine that could not be shown is
     /// the one thing NMOS itself cannot say, so the page says it.
     #[test]

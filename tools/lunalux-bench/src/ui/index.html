@@ -228,8 +228,20 @@
   .port.chosen { border-color: var(--accent); box-shadow: inset 0 0 0 1px var(--accent); }
   .port .routed { color: var(--good); }
   .port-row { display: flex; gap: 6px; align-items: stretch; margin-bottom: 6px; }
-  .port-row .port { margin-bottom: 0; flex: 1; min-width: 0; }
-  .port-row button.unpatch, .port-row button.take { flex: none; }
+  /* UI-01 Part 1: once a source is picked, the take button's label grows
+     ("Patch" -> "Patch <source name> here"). Both buttons used to be
+     `flex: none` (never shrink) while `.port` had `min-width: 0` (shrink to
+     nothing) — so the *entire* burden of a long label landed on `.port`,
+     squeezing its text into a one-word-per-line column, and that column's
+     resulting height then went right back onto the buttons via
+     `align-items: stretch`, giving a page-quarter block. Bounding both ends
+     (a floor under `.port`, a ceiling over the buttons, and letting the
+     buttons wrap their own label instead of demanding one unbroken line)
+     keeps every row a normal, row-sized control regardless of label length. */
+  .port-row .port { margin-bottom: 0; flex: 1 1 140px; min-width: 140px; }
+  .port-row button.unpatch, .port-row button.take {
+    flex: 0 1 auto; max-width: 50%; white-space: normal;
+  }
   .empty-note { color: var(--dim); font-size: 12px; margin: 4px 0 0; }
   /* R-34: the persistent reminder of what is about to be patched, so the
      operator working their way down a long destination list never has to
