@@ -10,7 +10,8 @@ use std::collections::HashMap;
 use std::sync::Mutex;
 
 use lunalux_nmos::{
-    HttpResponse, HttpTransport, Method, NmosClient, NmosError, StreamSource, TransportError,
+    Essence, HttpResponse, HttpTransport, Method, NmosClient, NmosError, StreamSource,
+    TransportError,
 };
 
 /// The three devices this box lists — one per SDI channel. IS-05 is a
@@ -31,6 +32,50 @@ const SDI2: &str = "3f552504-c2ee-5647-9bbc-07749f2f0336";
 // a receiver (network to SDI-out).
 const RX_SDI1: &str = "15ca603c-a351-5d90-86c0-8d965fe6110b";
 const RX_SDI2: &str = "9e3f5bb1-2aa9-53a5-8367-9236228c3839";
+
+/// SDI 1's **audio** receiver — a separate resource with its own
+/// `caps` (`audio/L24`), which is the fact NMOS-FIX-01 turns on: the
+/// controller patched the video one and nothing ever carried the sound.
+const RX_SDI1_AUDIO: &str = "80f27354-3665-54d1-a157-ec3c6337db28";
+
+/// SDI 1's audio sender, from the same capture.
+const SDI1_AUDIO: &str = "4bfb3e6a-e82e-5f83-94bc-8deb60cc87d7";
+
+/// A transport file carrying **both** essences, the shape LunaLux's own
+/// senders publish: a `sync-test` pattern is a picture and its beeps off
+/// one media clock, so one sender describes both in one file. Written for
+/// this test rather than recorded — the recorded files are the converter's
+/// own, and it serves one essence per sender.
+const BOTH_ESSENCES: &str = "v=0\r\n\
+     o=- 1 1 IN IP4 10.0.0.9\r\n\
+     s=Pattern 1\r\n\
+     t=0 0\r\n\
+     m=video 5004 RTP/AVP 96\r\n\
+     c=IN IP4 239.20.20.1/64\r\n\
+     a=rtpmap:96 raw/90000\r\n\
+     a=fmtp:96 sampling=YCbCr-4:2:2; depth=10; width=1920; height=1080; \
+     exactframerate=60; colorimetry=BT709; PM=2110GPM; SSN=ST2110-20:2017; TP=2110TPN;\r\n\
+     a=mediaclk:direct=0\r\n\
+     m=audio 5006 RTP/AVP 97\r\n\
+     c=IN IP4 239.20.20.2/64\r\n\
+     a=rtpmap:97 L24/48000/2\r\n\
+     a=ptime:1\r\n\
+     a=mediaclk:direct=0\r\n";
+
+/// SDI 1/Audio's transport file, in the shape 2110-30 gives one. Also
+/// written rather than recorded: the bench's SDI inputs had no signal on
+/// the day the audio senders were captured, so the box had no audio
+/// transport file to serve.
+const AUDIO_ONLY: &str = "v=0\r\n\
+     o=- 2626469105 185 IN IP4 10.0.0.2\r\n\
+     s=SDI 1/Audio\r\n\
+     t=0 0\r\n\
+     m=audio 5006 RTP/AVP 97\r\n\
+     c=IN IP4 239.10.10.2/255\r\n\
+     a=rtpmap:97 L24/48000/2\r\n\
+     a=ptime:1\r\n\
+     a=ts-refclk:ptp=IEEE1588-2008:7C-2E-0D-FF-FE-1B-A4-74:127\r\n\
+     a=mediaclk:direct=0\r\n";
 
 /// A transport that answers from recorded bodies and remembers what it was
 /// asked, so a test can assert on the request as well as the response.
@@ -897,4 +942,191 @@ fn a_node_that_lists_no_devices_at_all_is_a_bad_answer_not_a_missing_channel() {
         panic!("wrong error: {error:?}");
     };
     assert!(detail.contains("lists no devices"), "{detail}");
+}
+
+/// The device says which essence each of its receivers takes, and that
+/// answer is IS-04's own — no reading of names involved.
+#[test]
+fn a_receivers_essence_is_read_from_the_format_the_device_publishes() {
+    let device = NmosClient::with_transport(Recorded::device());
+    let receivers = device.receivers().unwrap();
+    let essence = |id: &str| {
+        receivers
+            .iter()
+            .find(|r| r.id == id)
+            .map(|r| r.essence)
+            .unwrap()
+    };
+    assert_eq!(essence(RX_SDI1), Essence::Video);
+    assert_eq!(essence(RX_SDI1_AUDIO), Essence::Audio);
+    // `urn:x-nmos:format:data` is ST 2110-40 ancillary, which this client
+    // names rather than lumping in with video.
+    assert_eq!(
+        essence("e3f9a13d-103f-58e1-a190-887129676cbc"),
+        Essence::Ancillary
+    );
+}
+
+/// The specification's own answer to "which audio goes with this video":
+/// the two halves of SDI 1 are tagged into one group, and nothing here
+/// parses a name to find that out.
+#[test]
+fn the_group_hint_puts_a_channels_essences_in_one_group() {
+    let device = NmosClient::with_transport(Recorded::device());
+    let receivers = device.receivers().unwrap();
+    let group = |id: &str| {
+        receivers
+            .iter()
+            .find(|r| r.id == id)
+            .and_then(|r| r.group.clone())
+            .unwrap()
+    };
+    let video = group(RX_SDI1);
+    let audio = group(RX_SDI1_AUDIO);
+    assert_eq!(video.group, "Receive0");
+    assert_eq!(audio.group, "Receive0");
+    assert_eq!(video.role, "Video");
+    assert_eq!(audio.role, "Audio");
+    // The box appends its own third field (`…:device`); a group hint is
+    // still a group and a role, and the rest is not this client's
+    // business.
+    assert_ne!(group(RX_SDI2).group, "Receive0");
+}
+
+/// The fault NMOS-FIX-01 was raised for, at the layer it lived in: an
+/// audio sender's transport file was refused for the crime of not being
+/// video, so the controller never had a description to patch with.
+#[test]
+fn an_audio_senders_transport_file_is_no_longer_refused_for_having_no_video() {
+    let transport = Recorded::device().with(
+        &format!("/x-manifest/senders/{SDI1_AUDIO}/manifest"),
+        200,
+        AUDIO_ONLY,
+    );
+    let device = NmosClient::with_transport(transport);
+    let audio = device
+        .senders()
+        .unwrap()
+        .into_iter()
+        .find(|s| s.id == SDI1_AUDIO)
+        .unwrap();
+    assert_eq!(audio.essence, Essence::Audio);
+    assert_eq!(device.transport_file(&audio).unwrap(), AUDIO_ONLY);
+
+    // And it describes itself, so a routing page can list it as something
+    // to route instead of greying it out as "not sending a picture".
+    let sent = device.sent_stream(&audio).unwrap();
+    assert_eq!(sent.label(), "L24 48k 2ch");
+    assert_eq!(sent.destination().unwrap().to_string(), "239.10.10.2:5006");
+}
+
+/// A video sender is still read as video, and still refused when its input
+/// has nothing plugged into it — the cabling diagnosis M2-08 wrote.
+#[test]
+fn a_video_sender_is_still_judged_by_its_video() {
+    let transport = Recorded::device().with(
+        &format!("/x-manifest/senders/{SDI1}/manifest"),
+        200,
+        AUDIO_ONLY,
+    );
+    let device = NmosClient::with_transport(transport);
+    let video = device.find_video_sender("SDI 1").unwrap();
+    let error = device.transport_file(&video).unwrap_err();
+    assert!(
+        matches!(error, NmosError::NoTransportFile { .. }),
+        "{error:?}"
+    );
+    assert!(error.detail().contains("no video in them"), "{error:?}");
+}
+
+/// The carve: a box that advertised `audio/L24` is handed a description of
+/// audio, not one that opens with a video section it never offered to
+/// decode. The session header — who sent it, when, what clock it is on —
+/// is the whole file's and stays.
+#[test]
+fn an_audio_receiver_is_handed_the_audio_alone() {
+    // The audio receiver accepts a staged PATCH the same way its video
+    // twin does; only its video twin's endpoints were captured.
+    let transport = Recorded::device().with(
+        &format!("/x-nmos/connection/v1.1/single/receivers/{RX_SDI1_AUDIO}/staged"),
+        200,
+        "{}",
+    );
+    let device = NmosClient::with_transport(&transport);
+    let audio_in = device
+        .receivers()
+        .unwrap()
+        .into_iter()
+        .find(|r| r.id == RX_SDI1_AUDIO)
+        .unwrap();
+
+    device
+        .patch_receiver(&audio_in, StreamSource::Sdp(BOTH_ESSENCES), true)
+        .unwrap();
+
+    let (_, path, body) = transport
+        .requests()
+        .into_iter()
+        .find(|(m, _, _)| *m == Method::Patch)
+        .expect("a PATCH was sent");
+    assert_eq!(
+        path,
+        format!("/x-nmos/connection/v1.1/single/receivers/{RX_SDI1_AUDIO}/staged")
+    );
+    let body: serde_json::Value = serde_json::from_str(&body.unwrap()).unwrap();
+    let sent = body["transport_file"]["data"].as_str().unwrap();
+    assert!(sent.contains("m=audio 5006"), "{sent}");
+    assert!(!sent.contains("m=video"), "{sent}");
+    // The audio's own group, not the video's — the two essences are
+    // separate groups on a 2110 plant.
+    assert!(sent.contains("239.20.20.2"), "{sent}");
+    assert!(!sent.contains("239.20.20.1"), "{sent}");
+    assert!(
+        sent.contains("s=Pattern 1"),
+        "the session header survives: {sent}"
+    );
+}
+
+/// A video receiver keeps getting the bytes the sender published, byte for
+/// byte, including the audio section it has always been given. That is the
+/// path proven against this box since M4-05 and nothing in NMOS-FIX-01 is
+/// worth risking it for.
+#[test]
+fn a_video_receiver_is_still_handed_the_file_verbatim() {
+    let transport = Recorded::device();
+    let device = NmosClient::with_transport(&transport);
+    let receiver = device.find_video_receiver("SDI 1").unwrap();
+
+    device
+        .patch_receiver(&receiver, StreamSource::Sdp(BOTH_ESSENCES), true)
+        .unwrap();
+
+    let (_, _, body) = transport
+        .requests()
+        .into_iter()
+        .find(|(m, _, _)| *m == Method::Patch)
+        .expect("a PATCH was sent");
+    let body: serde_json::Value = serde_json::from_str(&body.unwrap()).unwrap();
+    assert_eq!(body["transport_file"]["data"], BOTH_ESSENCES);
+}
+
+/// An audio receiver offered a file with no sound in it is refused before
+/// anything is sent, and the sentence says what was missing.
+#[test]
+fn an_audio_receiver_is_not_offered_a_file_with_no_audio_in_it() {
+    let device = NmosClient::with_transport(Recorded::device());
+    let audio_in = device
+        .receivers()
+        .unwrap()
+        .into_iter()
+        .find(|r| r.id == RX_SDI1_AUDIO)
+        .unwrap();
+    let video_only = include_str!("fixtures/bmd-converter/transportfile-sdi1.sdp");
+
+    let error = device
+        .patch_receiver(&audio_in, StreamSource::Sdp(video_only), true)
+        .unwrap_err();
+
+    assert!(error.to_string().contains("SDI 1/Audio"), "{error}");
+    assert!(error.detail().contains("no audio"), "{error:?}");
 }

@@ -19,7 +19,7 @@ use crate::error::NmosError;
 use crate::http::{HttpTransport, Method, TcpTransport, TransportError};
 use crate::model::{
     self, AudioStream, ConnectionApi, ConnectionState, Control, Destination, Device, Essence,
-    GroupHint, Receiver, ReceiverState, SentStream, Sender, StreamFormat, GROUP_HINT_TAG,
+    GroupHint, Receiver, ReceiverState, Sender, SentStream, StreamFormat, GROUP_HINT_TAG,
 };
 
 /// The IS-04 Node API version this client speaks when nobody has said
@@ -112,7 +112,7 @@ pub struct NmosClient<T: HttpTransport> {
     /// output wrong for it (NMOS-FIX-01). Cached and shared exactly like
     /// `devices`, and for the same reason: reading nine senders off a node
     /// should not fetch the same small document nine times.
-    flows: Arc<Mutex<Option<Vec<(String, Essence)>>>>,
+    flows: Arc<Mutex<Option<FlowEssences>>>,
     /// The label to name this node by when something goes wrong, e.g.
     /// `IP-Video-Converter-3x3G`. Falls back to the endpoint, which is
     /// true but is not what the operator picked from a list.
@@ -246,7 +246,7 @@ impl<T: HttpTransport> NmosClient<T> {
     /// the *better* of two readings of a sender's essence, not the only
     /// one, and a device that serves no flow list (or serves one this
     /// client cannot parse) must not stop its senders being listed.
-    fn flow_essences(&self) -> Vec<(String, Essence)> {
+    fn flow_essences(&self) -> FlowEssences {
         if let Some(flows) = self
             .flows
             .lock()
@@ -261,7 +261,7 @@ impl<T: HttpTransport> NmosClient<T> {
         let Some(array) = value.as_array() else {
             return Vec::new();
         };
-        let flows: Vec<(String, Essence)> = array
+        let flows: FlowEssences = array
             .iter()
             .filter_map(|entry| {
                 let id = entry.get("id").and_then(Value::as_str)?;
@@ -1014,6 +1014,9 @@ impl<T: HttpTransport> NmosClient<T> {
         }
     }
 }
+
+/// Which essence each flow carries, by flow id.
+type FlowEssences = Vec<(String, Essence)>;
 
 /// The group a resource's IS-04 `tags` put it in, when it was tagged.
 ///

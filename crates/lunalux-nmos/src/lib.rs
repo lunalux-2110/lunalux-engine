@@ -75,7 +75,7 @@ pub use health::{look, NodeCondition};
 pub use http::{HttpResponse, HttpTransport, Method, TcpTransport, TransportError};
 pub use model::{
     AudioStream, ConnectionApi, ConnectionState, Control, Destination, Device, Essence, GroupHint,
-    Receiver, ReceiverState, SentStream, Sender, StreamFormat, GROUP_HINT_TAG,
+    Receiver, ReceiverState, Sender, SentStream, StreamFormat, GROUP_HINT_TAG,
     SUPPORTED_CONNECTION_VERSIONS,
 };
 pub use registration::{

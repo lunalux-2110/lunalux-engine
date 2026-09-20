@@ -74,10 +74,7 @@ pub(crate) fn carve(
     if media.is_empty() {
         return None;
     }
-    let kept: Vec<&str> = media
-        .iter()
-        .filter_map(|m| m.mid.as_deref())
-        .collect();
+    let kept: Vec<&str> = media.iter().filter_map(|m| m.mid.as_deref()).collect();
     let group_dup = parsed.group_dup.as_ref().and_then(|group| {
         let mids: Vec<String> = group
             .mids
@@ -600,7 +597,7 @@ pub struct AudioStream {
 impl AudioStream {
     /// How this stream is spoken about at a bench: `L24 48k 2ch`.
     pub fn label(&self) -> String {
-        let rate = if self.sample_rate % 1000 == 0 {
+        let rate = if self.sample_rate.is_multiple_of(1000) {
             format!("{}k", self.sample_rate / 1000)
         } else {
             format!("{:.1}k", f64::from(self.sample_rate) / 1000.0)

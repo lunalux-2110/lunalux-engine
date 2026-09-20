@@ -800,9 +800,9 @@ fn follow_audio(
     // just came out of. A spec 2110 device routes essences independently
     // and has the first; LunaLux's own senders publish the second.
     let paired = companion(senders, sender, Essence::Audio);
-    let carries_audio = lunalux_sdp::parse(sdp)
-        .ok()
-        .is_some_and(|parsed| lunalux_nmos::AudioStream::from_sdp(sdp, &parsed.description).is_some());
+    let carries_audio = lunalux_sdp::parse(sdp).ok().is_some_and(|parsed| {
+        lunalux_nmos::AudioStream::from_sdp(sdp, &parsed.description).is_some()
+    });
     let audio_out = match (paired, carries_audio) {
         (Some(paired), _) => paired,
         (None, true) => sender,
@@ -880,8 +880,10 @@ fn follow_audio(
     std::thread::sleep(SETTLE);
     message.push_str(&match target_client.receiver_active(audio_in) {
         Ok(state) if state.enabled => match state.listening_to {
-            Some(group) => format!(" Its audio followed to {audio_name} on {target_node}, \
-                                    receiving {group}."),
+            Some(group) => format!(
+                " Its audio followed to {audio_name} on {target_node}, \
+                                    receiving {group}."
+            ),
             None => format!(
                 " Its audio followed to {audio_name} on {target_node}, but {target_node} has \
                  not settled on a stream for it yet — look at the box itself."
@@ -1522,7 +1524,16 @@ mod tests {
     #[derive(Default)]
     struct FakeState {
         /// This node's own senders: (id, name, sending, group, port).
+        ///
+        /// A name with `/Audio` in it is an audio sender, and serves an
+        /// audio-only transport file — exactly how the bench converter
+        /// tells its nine senders apart. See [`sdp_for`].
         senders: Vec<(String, String, bool, String, u16)>,
+        /// Senders that describe **both** essences in one transport file,
+        /// by id, with the port the audio is on — LunaLux's own shape, and
+        /// the one a converter's separate audio receiver has to be carved
+        /// a description out of.
+        paired_audio: Vec<(String, u16)>,
         /// Its receivers: (id, name).
         receivers: Vec<(String, String)>,
         /// What each receiver ended up listening to, by id.
@@ -1653,6 +1664,25 @@ mod tests {
         )
     }
 
+    /// The `m=audio` half, on its own group and port. L24/48k/2 is
+    /// 2110-30 conformance level A and what every LunaLux audio sender
+    /// emits.
+    fn audio_section(group: &str, port: u16) -> String {
+        format!(
+            "m=audio {port} RTP/AVP 97\r\nc=IN IP4 {group}/64\r\n\
+             a=rtpmap:97 L24/48000/2\r\na=ptime:1\r\na=mediaclk:direct=0\r\n"
+        )
+    }
+
+    /// An audio-only transport file, which is what a device with a
+    /// separate audio sender serves.
+    fn audio_sdp_for(group: &str, port: u16) -> String {
+        format!(
+            "v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\ns=fake\r\nt=0 0\r\n{}",
+            audio_section(group, port)
+        )
+    }
+
     fn respond(
         method: &str,
         path: &str,
@@ -1709,9 +1739,14 @@ mod tests {
                 .receivers
                 .iter()
                 .map(|(id, name)| {
+                    let format = if name.contains("/Audio") {
+                        "urn:x-nmos:format:audio"
+                    } else {
+                        "urn:x-nmos:format:video"
+                    };
                     format!(
                         r#"{{"id":"{id}","description":"{name}","label":"{name}",
-                             "device_id":"{DEVICE}"}}"#
+                             "format":"{format}","device_id":"{DEVICE}"}}"#
                     )
                 })
                 .collect::<Vec<_>>()
@@ -1732,8 +1767,22 @@ mod tests {
                 // An empty group is this fake's spelling of "switched on,
                 // but there is nothing on its input" — the converter's own
                 // answer for an SDI socket with no cable in it.
-                Some((_, _, _, group, port)) if !group.is_empty() => {
-                    (200, "application/sdp", sdp_for(group, *port))
+                Some((sender, name, _, group, port)) if !group.is_empty() => {
+                    let body = if name.contains("/Audio") {
+                        audio_sdp_for(group, *port)
+                    } else {
+                        match state
+                            .paired_audio
+                            .iter()
+                            .find(|(paired, _)| paired == sender)
+                        {
+                            Some((_, audio_port)) => {
+                                sdp_for(group, *port) + &audio_section(group, *audio_port)
+                            }
+                            None => sdp_for(group, *port),
+                        }
+                    };
+                    (200, "application/sdp", body)
                 }
                 _ => (404, json, r#"{"code":404}"#.to_string()),
             };
@@ -1793,9 +1842,21 @@ mod tests {
                     .and_then(|file| file.get("data"))
                     .and_then(serde_json::Value::as_str)
                     .and_then(|sdp| {
+                        // The group a real box resolves is the one in the
+                        // section it decodes — which for an audio receiver
+                        // is the audio section, on its own group and port.
                         let parsed = lunalux_sdp::parse(sdp).ok()?;
-                        lunalux_nmos::StreamFormat::from_sdp(sdp, &parsed.description)?
-                            .destination
+                        let audio = lunalux_nmos::AudioStream::from_sdp(sdp, &parsed.description)
+                            .and_then(|audio| audio.destination);
+                        let video = lunalux_nmos::StreamFormat::from_sdp(sdp, &parsed.description)
+                            .and_then(|video| video.destination);
+                        let audio_receiver = state
+                            .lock()
+                            .unwrap()
+                            .receivers
+                            .iter()
+                            .any(|(receiver, name)| receiver == &id && name.contains("/Audio"));
+                        if audio_receiver { audio } else { video }
                             .map(|destination| destination.to_string())
                     });
                 let mut state = state.lock().unwrap();
@@ -1891,6 +1952,358 @@ mod tests {
         let message = unpatch_on(("Converter", &b.client("Converter")), "r1").unwrap();
         assert_eq!(message, "Unpatched SDI 1 on Converter.");
         assert!(!b.routed("r1").0);
+    }
+
+    /// NMOS-FIX-01, the headline: a LunaLux source publishes one
+    /// transport file carrying both essences, and a converter takes its
+    /// essences apart — `SDI 1` for the picture, `SDI 1/Audio` for the
+    /// sound. The picture went through and the sound never did, silently,
+    /// because nothing ever patched the second receiver.
+    #[test]
+    fn audio_follows_the_video_onto_a_box_that_takes_its_essences_apart() {
+        let a = FakeNode::start(
+            "Pattern Mac",
+            FakeState {
+                senders: vec![(
+                    "s1".into(),
+                    "Sync test".into(),
+                    true,
+                    "239.20.20.1".into(),
+                    6000,
+                )],
+                paired_audio: vec![("s1".into(), 6002)],
+                routable: true,
+                ..Default::default()
+            },
+        );
+        let b = FakeNode::start(
+            "Converter",
+            FakeState {
+                receivers: vec![
+                    ("r1".into(), "SDI 1".into()),
+                    ("r1a".into(), "SDI 1/Audio".into()),
+                ],
+                routable: true,
+                ..Default::default()
+            },
+        );
+
+        let patched = patch_between(
+            ("Pattern Mac", &a.client("Pattern Mac")),
+            "s1",
+            ("Converter", &b.client("Converter")),
+            "r1",
+            None,
+        )
+        .expect("the patch must go through");
+
+        assert_eq!(b.routed("r1"), (true, Some("239.20.20.1:6000".into())));
+        assert_eq!(
+            b.routed("r1a"),
+            (true, Some("239.20.20.1:6002".into())),
+            "the audio receiver is pointed at the audio, on its own port"
+        );
+        assert!(
+            patched
+                .message
+                .contains("audio followed to SDI 1/Audio on Converter"),
+            "{}",
+            patched.message
+        );
+        let audio = patched.audio.expect("the audio leg is remembered");
+        assert_eq!(audio.receiver_id, "r1a");
+        assert_eq!(
+            audio.sender_id, "s1",
+            "one sender carried both essences, so it is the one to settle"
+        );
+        assert!(!audio.started_sender);
+    }
+
+    /// The other source shape: a box that routes its essences
+    /// independently has an audio *sender* of its own, switched off the
+    /// way an idle converter output is. Routing starts it, exactly as
+    /// M6-07 starts the video one.
+    #[test]
+    fn an_audio_sender_of_its_own_is_started_and_routed_beside_the_picture() {
+        let a = FakeNode::start(
+            "Converter A",
+            FakeState {
+                senders: vec![
+                    (
+                        "s1".into(),
+                        "SDI 1".into(),
+                        true,
+                        "239.10.10.1".into(),
+                        5004,
+                    ),
+                    (
+                        "s1a".into(),
+                        "SDI 1/Audio".into(),
+                        false,
+                        "239.10.10.1".into(),
+                        5006,
+                    ),
+                ],
+                routable: true,
+                ..Default::default()
+            },
+        );
+        let b = FakeNode::start(
+            "Converter B",
+            FakeState {
+                receivers: vec![
+                    ("r1".into(), "SDI 1".into()),
+                    ("r1a".into(), "SDI 1/Audio".into()),
+                ],
+                routable: true,
+                ..Default::default()
+            },
+        );
+
+        let patched = patch_between(
+            ("Converter A", &a.client("Converter A")),
+            "s1",
+            ("Converter B", &b.client("Converter B")),
+            "r1",
+            None,
+        )
+        .expect("the patch must go through");
+
+        assert!(a.sending("s1a"), "the audio output was switched on for it");
+        assert_eq!(b.routed("r1a"), (true, Some("239.10.10.1:5006".into())));
+        let audio = patched.audio.expect("the audio leg is remembered");
+        assert_eq!(audio.sender_id, "s1a");
+        assert!(
+            audio.started_sender,
+            "this controller started it, so an unpatch may switch it off again"
+        );
+    }
+
+    /// The case that must not change: a LunaLux viewer is **one** receiver
+    /// and takes both essences in one transport file. Nothing follows
+    /// anything, one patch is made, and the sentence says nothing about
+    /// audio — there is no second thing to say.
+    #[test]
+    fn a_destination_with_one_receiver_for_both_essences_is_patched_once() {
+        let a = FakeNode::start(
+            "Pattern Mac",
+            FakeState {
+                senders: vec![(
+                    "s1".into(),
+                    "Sync test".into(),
+                    true,
+                    "239.20.20.1".into(),
+                    6000,
+                )],
+                paired_audio: vec![("s1".into(), 6002)],
+                routable: true,
+                ..Default::default()
+            },
+        );
+        let b = FakeNode::start(
+            "Bench Mac",
+            FakeState {
+                receivers: vec![("r1".into(), "Viewer 1".into())],
+                routable: true,
+                ..Default::default()
+            },
+        );
+
+        let patched = patch_between(
+            ("Pattern Mac", &a.client("Pattern Mac")),
+            "s1",
+            ("Bench Mac", &b.client("Bench Mac")),
+            "r1",
+            None,
+        )
+        .expect("the patch must go through");
+
+        assert_eq!(b.routed("r1"), (true, Some("239.20.20.1:6000".into())));
+        assert!(patched.audio.is_none());
+        assert!(
+            !patched.message.to_ascii_lowercase().contains("audio"),
+            "there is nothing to say about audio here: {}",
+            patched.message
+        );
+    }
+
+    /// A destination that *does* take audio separately, fed from a source
+    /// that has none: the picture goes through and the operator is told
+    /// why the VU meters are not moving, which is the whole complaint this
+    /// brief started from.
+    #[test]
+    fn a_source_with_no_sound_patches_the_picture_and_says_so() {
+        let a = FakeNode::start(
+            "Pattern Mac",
+            a_sender("s1", "Bars", true, "239.20.20.1", 6000),
+        );
+        let b = FakeNode::start(
+            "Converter",
+            FakeState {
+                receivers: vec![
+                    ("r1".into(), "SDI 1".into()),
+                    ("r1a".into(), "SDI 1/Audio".into()),
+                ],
+                routable: true,
+                ..Default::default()
+            },
+        );
+
+        let patched = patch_between(
+            ("Pattern Mac", &a.client("Pattern Mac")),
+            "s1",
+            ("Converter", &b.client("Converter")),
+            "r1",
+            None,
+        )
+        .expect("the patch must go through");
+
+        assert_eq!(b.routed("r1"), (true, Some("239.20.20.1:6000".into())));
+        assert_eq!(b.routed("r1a"), (false, None));
+        assert!(patched.audio.is_none());
+        assert!(
+            patched
+                .message
+                .contains("has no audio on that output to send it"),
+            "{}",
+            patched.message
+        );
+    }
+
+    /// One gesture made the route, so one gesture undoes it: unpatching
+    /// the picture takes the sound down with it, and switches off the
+    /// audio sender this controller started to make it — the same
+    /// leave-as-found care M6-07 wrote for the video half, applied to a
+    /// leg the operator never had to ask for.
+    #[test]
+    fn unpatching_the_picture_takes_its_sound_down_with_it() {
+        let a = FakeNode::start(
+            "Converter A",
+            FakeState {
+                senders: vec![
+                    (
+                        "s1".into(),
+                        "SDI 1".into(),
+                        false,
+                        "239.10.10.1".into(),
+                        5004,
+                    ),
+                    (
+                        "s1a".into(),
+                        "SDI 1/Audio".into(),
+                        false,
+                        "239.10.10.1".into(),
+                        5006,
+                    ),
+                ],
+                routable: true,
+                ..Default::default()
+            },
+        );
+        let b = FakeNode::start(
+            "Converter B",
+            FakeState {
+                receivers: vec![
+                    ("r1".into(), "SDI 1".into()),
+                    ("r1a".into(), "SDI 1/Audio".into()),
+                ],
+                routable: true,
+                ..Default::default()
+            },
+        );
+        let directory = Arc::new(NodeDirectory::for_test(vec![
+            (a.discovered("a"), false),
+            (b.discovered("b"), false),
+        ]));
+        let connections = Connections::start(Arc::clone(&directory));
+        wait_until(
+            || connections.routing().nodes.len() == 2,
+            Duration::from_secs(5),
+        );
+
+        connections
+            .patch(
+                "a",
+                "s1",
+                "b",
+                "r1",
+                &LocalMedia {
+                    usable: true,
+                    reason: None,
+                },
+            )
+            .expect("the patch must go through");
+        assert!(a.sending("s1") && a.sending("s1a"));
+        assert!(b.routed("r1").0 && b.routed("r1a").0);
+
+        let said = connections.unpatch("b", "r1").expect("the unpatch works");
+
+        assert!(!b.routed("r1").0, "the picture is off");
+        assert!(!b.routed("r1a").0, "and so is the sound: {said}");
+        assert!(
+            !a.sending("s1") && !a.sending("s1a"),
+            "both senders this controller started are switched off again: {said}"
+        );
+        assert!(said.contains("SDI 1/Audio"), "{said}");
+    }
+
+    /// The device's own grouping is what pairs the essences, ahead of
+    /// anything read off a name — BCP-002-01 exists to answer exactly this
+    /// question and the bench converter tags every resource with it.
+    #[test]
+    fn the_audio_that_follows_is_found_by_the_devices_own_grouping_first() {
+        let receiver =
+            |id: &str, name: &str, essence, group: Option<&str>| lunalux_nmos::Receiver {
+                id: id.into(),
+                description: name.into(),
+                label: name.into(),
+                essence,
+                device_id: "dev".into(),
+                group: group.map(|g| lunalux_nmos::GroupHint {
+                    group: g.to_string(),
+                    role: String::new(),
+                }),
+            };
+        // Two channels on one device, named so that a name-only reading
+        // would have a choice to get wrong, and grouped so that the
+        // device's own answer does not.
+        let all = vec![
+            receiver("r1", "SDI 1", Essence::Video, Some("Receive0")),
+            receiver("r2a", "SDI 2/Audio", Essence::Audio, Some("Receive1")),
+            receiver("r1a", "SDI 1/Audio", Essence::Audio, Some("Receive0")),
+        ];
+        assert_eq!(
+            companion(&all, &all[0], Essence::Audio).map(|r| r.id.as_str()),
+            Some("r1a")
+        );
+
+        // With no grouping published, the channel name carries it.
+        let untagged: Vec<_> = all
+            .iter()
+            .cloned()
+            .map(|mut r| {
+                r.group = None;
+                r
+            })
+            .collect();
+        assert_eq!(
+            companion(&untagged, &untagged[0], Essence::Audio).map(|r| r.id.as_str()),
+            Some("r1a")
+        );
+
+        // And with neither, two candidates on one device is an ambiguity
+        // to refuse rather than a coin to toss: sound on the wrong input
+        // is worse than sound on none.
+        let renamed: Vec<_> = untagged
+            .iter()
+            .cloned()
+            .map(|mut r| {
+                r.description = format!("channel {}", r.id);
+                r.label = r.description.clone();
+                r
+            })
+            .collect();
+        assert_eq!(companion(&renamed, &renamed[0], Essence::Audio), None);
     }
 
     /// R-26, ADR 0020 §5: the question that decides whether a patch can
