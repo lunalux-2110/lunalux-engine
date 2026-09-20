@@ -977,11 +977,20 @@ impl Channel for lunalux_nmos::Receiver {
 ///    every resource (`Receive0:Video`, `Receive0:Audio`).
 /// 2. **The same device and the same channel name**, for a device that
 ///    tags nothing but names its essences `SDI 1` and `SDI 1/Audio`.
-/// 3. **The same device, if it has exactly one resource of that essence.**
-///    A device that is one channel — which is how this converter models
-///    itself, three devices for three SDI channels — leaves no room to get
-///    this wrong. Ambiguity answers `None` rather than guessing: carrying
-///    sound to the wrong input is worse than carrying none.
+/// 3. **The same device, when that device is one channel and nothing
+///    else.** Exactly one resource of the essence being looked for *and*
+///    exactly one of the anchor's own, which is how this converter models
+///    itself — three devices for three SDI channels, one video and one
+///    audio each — and leaves no room to get it wrong.
+///
+/// Ambiguity answers `None` rather than guessing, and rule 3's second
+/// half is why. LunaLux's own node hangs **every** sender off one device:
+/// two pattern rows, an OBS output, whatever else this machine is
+/// running. "One audio resource on the device" is true there and means
+/// nothing — it would have carried OBS's programme sound to a converter
+/// behind a pattern row's picture, which is worse than carrying none. A
+/// device with several pictures on it is not a channel, so it is not
+/// answered for.
 fn companion<'a, T: Channel>(all: &'a [T], anchor: &T, want: Essence) -> Option<&'a T> {
     if let Some(group) = anchor.group() {
         if let Some(found) = all.iter().find(|other| {
@@ -996,11 +1005,20 @@ fn companion<'a, T: Channel>(all: &'a [T], anchor: &T, want: Essence) -> Option<
     }) {
         return Some(found);
     }
-    let mut on_device = all
-        .iter()
-        .filter(|other| other.essence() == want && other.device_id() == anchor.device_id());
-    let only = on_device.next();
-    on_device.next().is_none().then_some(only).flatten()
+    let on_device = |essence: Essence| {
+        all.iter()
+            .filter(move |other| {
+                other.essence() == essence && other.device_id() == anchor.device_id()
+            })
+            .collect::<Vec<_>>()
+    };
+    if on_device(anchor.essence()).len() != 1 {
+        return None;
+    }
+    match on_device(want).as_slice() {
+        [only] => Some(only),
+        _ => None,
+    }
 }
 
 /// The sentence for a sender this controller did not start.
@@ -2167,6 +2185,80 @@ mod tests {
                 .contains("has no audio on that output to send it"),
             "{}",
             patched.message
+        );
+    }
+
+    /// A LunaLux node hangs **every** sender off one device — two pattern
+    /// rows, an OBS output, whatever else is running — so "there is one
+    /// audio sender on this device" is true there and says nothing about
+    /// whose audio it is. Patching a pattern row to a converter must
+    /// carry that row's own sound, never the sound of whatever else this
+    /// machine happens to be sending.
+    #[test]
+    fn a_stranger_on_the_same_device_is_never_taken_for_this_sources_audio() {
+        let a = FakeNode::start(
+            "Pattern Mac",
+            FakeState {
+                senders: vec![
+                    (
+                        "s1".into(),
+                        "Pattern 1".into(),
+                        true,
+                        "239.20.20.1".into(),
+                        6000,
+                    ),
+                    (
+                        "s2".into(),
+                        "Pattern 2".into(),
+                        true,
+                        "239.20.20.2".into(),
+                        6000,
+                    ),
+                    (
+                        "obs".into(),
+                        "OBS — audio".into(),
+                        true,
+                        "239.20.20.9".into(),
+                        6100,
+                    ),
+                ],
+                // Pattern 1 carries its own beeps, the way `sync-test`
+                // does; the stranger is a separate sender entirely.
+                paired_audio: vec![("s1".into(), 6002)],
+                routable: true,
+                ..Default::default()
+            },
+        );
+        let b = FakeNode::start(
+            "Converter",
+            FakeState {
+                receivers: vec![
+                    ("r1".into(), "SDI 1".into()),
+                    ("r1a".into(), "SDI 1/Audio".into()),
+                ],
+                routable: true,
+                ..Default::default()
+            },
+        );
+
+        let patched = patch_between(
+            ("Pattern Mac", &a.client("Pattern Mac")),
+            "s1",
+            ("Converter", &b.client("Converter")),
+            "r1",
+            None,
+        )
+        .expect("the patch must go through");
+
+        let audio = patched.audio.expect("its own audio still follows");
+        assert_eq!(
+            audio.sender_id, "s1",
+            "the sound is the one in this source's own transport file"
+        );
+        assert_eq!(
+            b.routed("r1a"),
+            (true, Some("239.20.20.1:6002".into())),
+            "and never the stranger's group"
         );
     }
 
