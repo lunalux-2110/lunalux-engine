@@ -57,7 +57,7 @@ use std::sync::Arc;
 
 use lunalux_net::InterfaceSelector;
 use lunalux_sdp::model::{MediaType, Rational};
-use lunalux_stream::{AudioConfig, FrameBuf, SenderConfig, SessionId};
+use lunalux_stream::{host_clock_identity, AudioConfig, FrameBuf, SenderConfig, SessionId};
 use lunalux_timebase::{SystemTimeBase, TimeBase};
 use st2110_core::audio::{AudioFormat, SampleFormat};
 use st2110_core::format::{Colorimetry, VideoFormat};
@@ -893,6 +893,15 @@ unsafe fn plan(config: &LlSenderConfig) -> Result<Planned, (i32, String)> {
     )
     .map_err(|e| (LL_ERR_CONFIG, e.to_string()))?
     .with_interface(interface.clone())
+    // Whose clock this sender free-runs on, resolved *here* rather than
+    // left to the engine. The engine fills it in when it opens a session,
+    // which is enough for a sender that is running — but a standing NMOS
+    // sender is advertised by `lunalux_sender_describe`, which never opens
+    // one, and a transport file with no `a=ts-refclk` is refused outright
+    // by receivers that mandate the line (OBS-FIX-03: a Blackmagic
+    // converter 400s the IS-05 patch). Resolving it on this path is also
+    // what makes the prediction and the authority agree.
+    .with_local_mac(host_clock_identity(&interface))
     .with_multicast_loop(config.multicast_loop != 0);
     if config.ttl != 0 {
         planned = planned.with_ttl(config.ttl);

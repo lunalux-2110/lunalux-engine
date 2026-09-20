@@ -930,3 +930,134 @@ fn an_essence_a_sender_does_not_carry_is_refused_by_name() {
         lunalux_engine_free(engine);
     }
 }
+
+// ---------------------------------------------------------------------
+// The reference clock
+// ---------------------------------------------------------------------
+
+/// Pull the `a=ts-refclk:` values out of an SDP, in order.
+fn refclk_lines(sdp: &str) -> Vec<&str> {
+    sdp.lines()
+        .filter_map(|line| line.trim_end().strip_prefix("a=ts-refclk:"))
+        .collect()
+}
+
+/// **Both** transport files an application can get out of this ABI declare
+/// a reference clock, and the same one.
+///
+/// Found on real hardware (OBS-FIX-03): a Blackmagic converter's SDI
+/// receiver refuses any transport file with no `a=ts-refclk` —
+/// `setRxPeerSDP Failed: SDP parsing`, a 400 on the IS-05 patch — and the
+/// OBS output's advertised file had none, because the *prediction* path
+/// built a `SenderConfig` with no clock identity. The running sender's
+/// file had one (the engine fills it in when it opens the session), so the
+/// two disagreed, and which one a controller saw depended on whether the
+/// output had been started since its settings last changed.
+///
+/// `localmac` and not `ptp=` is the whole point: `SystemTimeBase` is
+/// free-running, and RFC 7273's MAC-named local clock is the truthful
+/// declaration for one (ADR 0014). A `ptp=` line here would be a claim
+/// about timing this machine cannot back — so the test asserts the
+/// *shape*, not merely the presence.
+#[test]
+fn every_transport_file_declares_this_machine_s_free_running_clock() {
+    // What this host would name its clock. `None` is a machine with no
+    // hardware address anywhere — nothing to declare, and nothing to
+    // assert — which no bench machine is, but a container could be.
+    let Some(mac) = lunalux_stream::host_clock_identity(&lunalux_net::InterfaceSelector::Default)
+    else {
+        eprintln!("no hardware address on this host: nothing to declare, nothing to test");
+        return;
+    };
+    let expected = format!(
+        "localmac={}",
+        mac.iter()
+            .map(|b| format!("{b:02X}"))
+            .collect::<Vec<_>>()
+            .join("-")
+    );
+
+    let plan = Plan::on(free_port_pair());
+    let config = plan.config();
+
+    // The prediction: the file a standing sender is advertised by, before
+    // anything has started it. This is the one that was empty.
+    // SAFETY: one readable config whose strings outlive the call.
+    let predicted = unsafe { lunalux_sender_describe(&config, LlEssence::All) };
+    assert!(!predicted.is_null(), "describe: {}", last_error());
+    // SAFETY: the string this library just returned, not yet freed.
+    let predicted_text = unsafe { CStr::from_ptr(predicted) }
+        .to_string_lossy()
+        .into_owned();
+    // SAFETY: freeing the string this library returned, exactly once.
+    unsafe { lunalux_string_free(predicted) };
+
+    assert_eq!(
+        refclk_lines(&predicted_text),
+        vec![expected.as_str()],
+        "the predicted transport file declares this machine's clock:\n{predicted_text}"
+    );
+
+    // The authority: the same question asked of a session that exists.
+    let engine = lunalux_engine_new();
+    assert!(!engine.is_null(), "engine: {}", last_error());
+    let mut sender: *mut LlSender = ptr::null_mut();
+    // SAFETY: a live engine, one readable config, writable storage for one
+    // pointer.
+    let code = unsafe { lunalux_sender_open(engine, &config, &mut sender) };
+    assert_eq!(code, LL_OK, "open: {}", last_error());
+
+    // SAFETY: a live handle.
+    let running = unsafe { lunalux_sender_sdp(sender, LlEssence::All) };
+    assert!(!running.is_null(), "sdp: {}", last_error());
+    // SAFETY: the string this library just returned, not yet freed.
+    let running_text = unsafe { CStr::from_ptr(running) }
+        .to_string_lossy()
+        .into_owned();
+    // SAFETY: freeing the string this library returned, exactly once.
+    unsafe { lunalux_string_free(running) };
+
+    assert_eq!(
+        refclk_lines(&running_text),
+        vec![expected.as_str()],
+        "the running sender's transport file declares the same clock:\n{running_text}"
+    );
+
+    // And the media clock beside it, which the converter reads as the
+    // offset the RTP timestamps are counted from.
+    assert!(
+        predicted_text.contains("a=mediaclk:direct=")
+            && running_text.contains("a=mediaclk:direct="),
+        "both files carry the media clock line"
+    );
+
+    // Round trip: what we write, our own parser reads back as the same
+    // reference clock — the line has to survive the trip to be worth
+    // anything to the receiver reading it.
+    for text in [&predicted_text, &running_text] {
+        let parsed = lunalux_sdp::parse(text).expect("the ABI writes a parsable SDP");
+        for media in &parsed.description.media {
+            assert_eq!(
+                media.ts_refclk.len(),
+                1,
+                "every essence declares exactly one clock:\n{text}"
+            );
+            assert_eq!(
+                media.ts_refclk[0].source,
+                lunalux_sdp::model::TsRefClkSource::LocalMac {
+                    mac: expected
+                        .strip_prefix("localmac=")
+                        .expect("built with the prefix")
+                        .to_string(),
+                },
+                "and it reads back as this machine's own:\n{text}"
+            );
+        }
+    }
+
+    // SAFETY: live handles, each freed exactly once.
+    unsafe {
+        lunalux_sender_free(sender);
+        lunalux_engine_free(engine);
+    }
+}
