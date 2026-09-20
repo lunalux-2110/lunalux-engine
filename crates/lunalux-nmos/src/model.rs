@@ -8,19 +8,24 @@
 
 use std::fmt;
 
-use lunalux_sdp::model::{MediaType, Rational, StreamDescription};
+use lunalux_sdp::model::{GroupDup, MediaType, Rational, StreamDescription};
 
 use crate::discovery::ApiVersion;
 use crate::error::NmosError;
 
-/// The video media section's multicast group and port, read the same way
-/// for a sender's transport file and for what a controller hands a
-/// receiver. `None` when the description has no video in it.
-pub(crate) fn video_destination(parsed: &StreamDescription) -> Option<Destination> {
-    let media = parsed
-        .media
-        .iter()
-        .find(|m| m.media_type == MediaType::Video)?;
+/// One essence's multicast group and port, read the same way for a
+/// sender's transport file and for what a controller hands a receiver.
+/// `None` when the description has no such media section in it.
+///
+/// The media-level `c=` wins over the session-level one, which is what
+/// makes this correct for a transport file carrying video *and* audio:
+/// the two essences are separate groups on a 2110 plant, and a reader
+/// that took the session line would route both to the video group.
+pub(crate) fn essence_destination(
+    parsed: &StreamDescription,
+    media_type: &MediaType,
+) -> Option<Destination> {
+    let media = parsed.media.iter().find(|m| &m.media_type == media_type)?;
     let address = media
         .connection
         .as_ref()
@@ -29,6 +34,60 @@ pub(crate) fn video_destination(parsed: &StreamDescription) -> Option<Destinatio
     Some(Destination {
         ip: address,
         port: media.port,
+    })
+}
+
+/// The video media section's multicast group and port. `None` when the
+/// description has no video in it.
+pub(crate) fn video_destination(parsed: &StreamDescription) -> Option<Destination> {
+    essence_destination(parsed, &MediaType::Video)
+}
+
+/// One essence lifted out of a transport file that describes several.
+///
+/// NMOS-FIX-01: a spec 2110 device models each essence as its own receiver
+/// with its own `caps` — the bench converter's `SDI 1/Audio` advertises
+/// `audio/L24` and nothing else — so handing it a transport file that
+/// opens with an `m=video` section is handing it a description of a stream
+/// it did not say it could take. LunaLux's own senders publish one file
+/// with both essences in it (a `sync-test` pattern is video and beeps off
+/// one clock), which is the shape this exists to cut down.
+///
+/// Every session-level line is kept, because the session header —
+/// `o=`/`s=`/`t=`, the reference clock, whatever the device wrote that
+/// this crate does not model — describes the whole file and not the media
+/// section that happened to be first. `a=group:DUP` is narrowed to the
+/// `mid`s that survive and dropped when fewer than two do: a 2022-7 pair
+/// with one leg removed is not a pair.
+///
+/// `None` when there is no media of that type to carve.
+pub(crate) fn carve(
+    parsed: &StreamDescription,
+    media_type: &MediaType,
+) -> Option<StreamDescription> {
+    let media: Vec<_> = parsed
+        .media
+        .iter()
+        .filter(|m| &m.media_type == media_type)
+        .cloned()
+        .collect();
+    if media.is_empty() {
+        return None;
+    }
+    let kept: Vec<&str> = media.iter().filter_map(|m| m.mid.as_deref()).collect();
+    let group_dup = parsed.group_dup.as_ref().and_then(|group| {
+        let mids: Vec<String> = group
+            .mids
+            .iter()
+            .filter(|mid| kept.contains(&mid.as_str()))
+            .cloned()
+            .collect();
+        (mids.len() >= 2).then_some(GroupDup { mids })
+    });
+    Some(StreamDescription {
+        media,
+        group_dup,
+        ..parsed.clone()
     })
 }
 
@@ -50,6 +109,12 @@ pub enum Essence {
 
 impl Essence {
     /// Classifies a sender description, e.g. `"SDI 1/Audio"` → [`Essence::Audio`].
+    ///
+    /// A **guess**, and the last one this crate falls back on. It reads
+    /// one vendor's naming convention, and a device that names its
+    /// resources some other way — LunaLux's own OBS output calls them
+    /// `… — video` and `… — audio` — is read wrong by it. Prefer
+    /// [`Essence::from_urn`] wherever the device published a `format`.
     pub fn from_description(description: &str) -> Self {
         match description.split_once('/') {
             None => Essence::Video,
@@ -59,6 +124,74 @@ impl Essence {
                 _ => Essence::Other,
             },
         }
+    }
+
+    /// Classifies IS-04's own answer: a receiver's `format`, or the
+    /// `format` of the flow a sender points at.
+    ///
+    /// This is what the specification says the essence is, so it wins over
+    /// [`Essence::from_description`]'s reading of a name. `None` for an
+    /// empty or absent urn, which is the only case that falls back.
+    pub fn from_urn(urn: &str) -> Option<Self> {
+        match urn.trim() {
+            "" => None,
+            "urn:x-nmos:format:video" => Some(Essence::Video),
+            "urn:x-nmos:format:audio" => Some(Essence::Audio),
+            "urn:x-nmos:format:data" => Some(Essence::Ancillary),
+            _ => Some(Essence::Other),
+        }
+    }
+
+    /// Which `m=` section of a transport file carries this essence.
+    ///
+    /// Not the identity mapping it looks like it should be: **ST 2110-40
+    /// ancillary data rides in an `m=video` section** (`a=rtpmap:<pt>
+    /// smpte291/90000`), which is also what the bench converter's
+    /// ancillary receivers advertise in their `caps`
+    /// (`video/smpte291`). `None` for an essence this crate does not
+    /// recognize, which means "do not judge the file by its sections".
+    pub fn media_type(self) -> Option<MediaType> {
+        match self {
+            Essence::Video | Essence::Ancillary => Some(MediaType::Video),
+            Essence::Audio => Some(MediaType::Audio),
+            Essence::Other => None,
+        }
+    }
+}
+
+/// The IS-04 tag that says which group a sender or receiver belongs to.
+pub const GROUP_HINT_TAG: &str = "urn:x-nmos:tag:grouphint/v1.0";
+
+/// AMWA BCP-002-01's group hint: `<group name>:<role in group>`.
+///
+/// The specification's own answer to "which audio goes with this video",
+/// and the only one that does not read a device's names and hope. The
+/// bench converter tags every resource with it — `Receive0:Video:device`,
+/// `Receive0:Audio:device` for the two halves of SDI 1 — so the audio
+/// receiver a video patch should carry its sound to is the one in the same
+/// group. Anything after the role is a vendor's own scoping and is
+/// ignored rather than refused.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GroupHint {
+    /// What the device calls this group, e.g. `Receive0`.
+    pub group: String,
+    /// This resource's part in it, e.g. `Video` or `Audio`.
+    pub role: String,
+}
+
+impl GroupHint {
+    /// Reads one tag value. `None` for text with no role in it, which is
+    /// not a group hint however much it looks like one.
+    pub fn parse(value: &str) -> Option<GroupHint> {
+        let (group, rest) = value.trim().split_once(':')?;
+        let role = rest.split(':').next().unwrap_or_default();
+        if group.is_empty() || role.is_empty() {
+            return None;
+        }
+        Some(GroupHint {
+            group: group.to_string(),
+            role: role.to_string(),
+        })
     }
 }
 
@@ -90,6 +223,10 @@ pub struct Sender {
     /// three devices, one per SDI channel — so this is what says which
     /// `controls` list governs this sender.
     pub device_id: String,
+    /// Which group of resources this sender belongs to, when the device
+    /// tagged it (BCP-002-01) — how the audio that goes with a video
+    /// output is found without reading its name. See [`GroupHint`].
+    pub group: Option<GroupHint>,
     /// Where the node says this sender's transport file is, verbatim.
     ///
     /// IS-04 publishes this precisely so a controller need not guess, and
@@ -164,6 +301,9 @@ pub struct Receiver {
     /// Which [`Device`] on the node this receiver belongs to — the one
     /// whose `controls` say where to PATCH it. See [`Sender::device_id`].
     pub device_id: String,
+    /// Which group of resources this receiver belongs to, when the device
+    /// tagged it. See [`Sender::group`] and [`GroupHint`].
+    pub group: Option<GroupHint>,
 }
 
 impl Receiver {
@@ -427,6 +567,112 @@ impl StreamFormat {
     }
 }
 
+/// The audio a sender says it is sending, read from its transport file.
+///
+/// Much shorter than its video counterpart because ST 2110-30 declares
+/// much less: `a=rtpmap:<pt> L24/48000/2` *is* the format. Deliberately a
+/// description rather than a judgement — an encoding this project cannot
+/// play is still an encoding a controller can route, and refusing to name
+/// it would grey the sender out on a page whose whole job is routing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AudioStream {
+    /// The RTP encoding name, e.g. `L24`.
+    pub encoding: String,
+    /// Sampling frequency in Hz, which is also this essence's RTP clock
+    /// rate.
+    pub sample_rate: u32,
+    /// Channels interleaved into one sample frame. RFC 4566 makes the
+    /// `a=rtpmap` encoding parameter optional for audio and defines its
+    /// absence as one channel, so a missing count is read as mono rather
+    /// than refused.
+    pub channels: u16,
+    /// Multicast group and port from the `m=audio` section — where a
+    /// receiver joins.
+    pub destination: Option<Destination>,
+    /// The transport file verbatim, exactly as [`StreamFormat::sdp`] keeps
+    /// it.
+    pub sdp: String,
+}
+
+impl AudioStream {
+    /// How this stream is spoken about at a bench: `L24 48k 2ch`.
+    pub fn label(&self) -> String {
+        let rate = if self.sample_rate.is_multiple_of(1000) {
+            format!("{}k", self.sample_rate / 1000)
+        } else {
+            format!("{:.1}k", f64::from(self.sample_rate) / 1000.0)
+        };
+        format!("{} {rate} {}ch", self.encoding, self.channels)
+    }
+
+    /// Reads the audio out of a parsed transport file. `None` when the
+    /// description has no `m=audio` section, or has one that names no
+    /// payload format at all.
+    pub fn from_sdp(sdp_text: &str, parsed: &StreamDescription) -> Option<Self> {
+        let media = parsed
+            .media
+            .iter()
+            .find(|m| m.media_type == MediaType::Audio)?;
+        // A section with several `a=rtpmap` lines describes several
+        // payload types; which one is actually sent is `a=fmtp`'s payload
+        // type or, failing that, the first on the `m=` line — the order
+        // the rest of this project reads them in.
+        let rtpmap = media
+            .payload_type
+            .and_then(|pt| media.rtpmap.iter().find(|map| map.payload_type == pt))
+            .or_else(|| media.rtpmap.first())?;
+        Some(Self {
+            encoding: rtpmap.encoding_name.clone(),
+            sample_rate: rtpmap.clock_rate,
+            channels: rtpmap
+                .encoding_params
+                .as_deref()
+                .map_or(1, |text| text.trim().parse::<u16>().unwrap_or(1)),
+            destination: essence_destination(parsed, &MediaType::Audio),
+            sdp: sdp_text.to_string(),
+        })
+    }
+}
+
+/// What a sender says it is sending, whichever essence it carries.
+///
+/// The controller reads senders of every essence — an audio output is a
+/// thing an operator routes, not a thing to filter out — and a panel that
+/// could only describe video greyed the audio ones out as "not sending a
+/// picture", which is true and useless (NMOS-FIX-01).
+#[derive(Debug, Clone, PartialEq)]
+pub enum SentStream {
+    Video(StreamFormat),
+    Audio(AudioStream),
+}
+
+impl SentStream {
+    /// How the stream is named in one short phrase: `1920x1080p60`,
+    /// `L24 48k 2ch`.
+    pub fn label(&self) -> String {
+        match self {
+            SentStream::Video(video) => video.label(),
+            SentStream::Audio(audio) => audio.label(),
+        }
+    }
+
+    /// Where it is sending, when the transport file said.
+    pub fn destination(&self) -> Option<&Destination> {
+        match self {
+            SentStream::Video(video) => video.destination.as_ref(),
+            SentStream::Audio(audio) => audio.destination.as_ref(),
+        }
+    }
+
+    /// The transport file verbatim.
+    pub fn sdp(&self) -> &str {
+        match self {
+            SentStream::Video(video) => &video.sdp,
+            SentStream::Audio(audio) => &audio.sdp,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -601,6 +847,7 @@ mod tests {
             label: "Output 1".into(),
             essence: Essence::Video,
             device_id: String::new(),
+            group: None,
             manifest_href: String::new(),
         };
         assert_eq!(sender.display_name(), "Output 1");
@@ -614,6 +861,7 @@ mod tests {
             label: "Input 1".into(),
             essence: Essence::Video,
             device_id: String::new(),
+            group: None,
         };
         assert_eq!(receiver.display_name(), "Input 1");
     }

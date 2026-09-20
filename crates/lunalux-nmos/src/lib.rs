@@ -74,8 +74,9 @@ pub use error::{Explained, NmosError};
 pub use health::{look, NodeCondition};
 pub use http::{HttpResponse, HttpTransport, Method, TcpTransport, TransportError};
 pub use model::{
-    ConnectionApi, ConnectionState, Control, Destination, Device, Essence, Receiver, ReceiverState,
-    Sender, StreamFormat, SUPPORTED_CONNECTION_VERSIONS,
+    AudioStream, ConnectionApi, ConnectionState, Control, Destination, Device, Essence, GroupHint,
+    Receiver, ReceiverState, Sender, SentStream, StreamFormat, GROUP_HINT_TAG,
+    SUPPORTED_CONNECTION_VERSIONS,
 };
 pub use registration::{
     Registrar, RegistrarConfig, RegistrationApi, RegistrationError, RegistrationState,
