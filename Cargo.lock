@@ -1720,6 +1720,7 @@ dependencies = [
  "lunalux-config",
  "lunalux-log",
  "lunalux-net",
+ "lunalux-ptp",
  "lunalux-sdp",
  "lunalux-stream",
  "lunalux-timebase",
@@ -1762,6 +1763,7 @@ name = "lunalux-ptp"
 version = "0.0.1"
 dependencies = [
  "libc",
+ "lunalux-timebase",
 ]
 
 [[package]]

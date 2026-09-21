@@ -32,7 +32,7 @@ use lunalux_net::{
     InterfaceSelector, ReceivePathPreference, RxConfig, RxFlow, RxPacket, RxReceiver, RxSocket,
     RxSocketConfig, RxStatsSnapshot, RxThread,
 };
-use lunalux_timebase::{ClockQuality, ClockState, MediaTime, SystemTimeBase, TimeBase};
+use lunalux_timebase::{ClockQuality, MediaTime, SystemTimeBase, TimeBase};
 
 /// How long a test waits for the RX thread to account for every datagram
 /// before giving up. Generous: CI runners are slow and loaded.
