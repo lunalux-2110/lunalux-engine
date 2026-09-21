@@ -140,9 +140,7 @@ impl ClockId {
     /// The EUI-64 padding applied to a six-byte MAC — how a port derives
     /// its own identity when it has no configured one.
     pub fn from_mac(mac: [u8; 6]) -> ClockId {
-        ClockId([
-            mac[0], mac[1], mac[2], 0xff, 0xfe, mac[3], mac[4], mac[5],
-        ])
+        ClockId([mac[0], mac[1], mac[2], 0xff, 0xfe, mac[3], mac[4], mac[5]])
     }
 }
 
@@ -357,10 +355,12 @@ fn read_timestamp(b: &[u8]) -> PtpTimestamp {
 /// The Delay_Resp body: the master's receive instant for our Delay_Req
 /// (`t4`), and the identity of the port it believes it is answering.
 ///
-/// That second field is not a formality. The bench grandmaster fills it
-/// in with a *different* device's identity and echoes its own Sync
-/// sequence counter instead of our request's, which is what stops a
-/// strictly-matching follower dead — see [`crate::DelayRespMatch`].
+/// That second field is not a formality: it is how a follower knows a
+/// response is its own. The bench grandmaster echoes it correctly for a
+/// 1588-2008-encoded Delay_Req and fills it in with a *different* device's
+/// identity for `ptp4l`'s 1588-2019-style one — see
+/// [`crate::follower::DelayRespMatch`], which is why the parser surfaces
+/// the field rather than assuming it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DelayResp {
     pub receive_timestamp: PtpTimestamp,
@@ -511,7 +511,7 @@ pub fn build_delay_req(domain: u8, us: PortIdentity, sequence_id: u16) -> [u8; D
     m[30..32].copy_from_slice(&sequence_id.to_be_bytes());
     // controlField: 0x01 is Delay_Req in the v1-compatible enumeration.
     m[32] = 0x01;
-    m[33] = 0x7F_u8 as u8;
+    m[33] = 0x7F;
     // originTimestamp (34..44) stays zero.
     m
 }
@@ -576,10 +576,7 @@ mod tests {
         assert_eq!(body.receive_timestamp.seconds, 24034);
         assert_eq!(body.receive_timestamp.nanos, 250_264_000);
         assert_eq!(body.receive_timestamp.to_ns(), 24_034_250_264_000i128);
-        assert_eq!(
-            body.requesting.clock.to_string(),
-            "7c:2e:0d:ff:fe:1b:be:15"
-        );
+        assert_eq!(body.requesting.clock.to_string(), "7c:2e:0d:ff:fe:1b:be:15");
         assert_eq!(body.requesting.port, 1);
     }
 

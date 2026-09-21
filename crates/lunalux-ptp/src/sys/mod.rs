@@ -140,7 +140,10 @@ pub(crate) fn set_int_opt(fd: i32, level: i32, name: i32, value: i32) -> io::Res
     if rc != 0 {
         return Err(io::Error::new(
             io::Error::last_os_error().kind(),
-            format!("setsockopt(level {level}, option {name}): {}", io::Error::last_os_error()),
+            format!(
+                "setsockopt(level {level}, option {name}): {}",
+                io::Error::last_os_error()
+            ),
         ));
     }
     Ok(())

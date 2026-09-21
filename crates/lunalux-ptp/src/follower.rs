@@ -18,22 +18,45 @@ use crate::wire::{
 /// How a `Delay_Resp` is matched to the `Delay_Req` it answers.
 ///
 /// IEEE 1588 says a response belongs to us when its `requestingPortIdentity`
-/// is our port and its `sequenceId` is our request's. The bench
-/// grandmaster (Blackmagic 2110 IP Converter, `7c:2e:0d:ff:fe:1b:a4:74`)
-/// **gets both fields wrong**: it answers within ~60 µs of our request but
-/// stamps the response with a different device's port identity and with
-/// its own running Sync sequence number. PTP-01 proved the responses are
-/// ours by removing the requests — the responses stop.
+/// is our port and its `sequenceId` is our request's. [`Strict`] is that
+/// rule, it is what `ptp4l` does, and it is this crate's default because
+/// the bench grandmaster honours it — for *our* requests.
 ///
-/// That is why this is a choice and not a constant. [`Strict`] is correct
-/// and is what `ptp4l` does, which is exactly why `ptp4l` sits in
-/// `UNCALIBRATED` against this box forever, emitting no offset samples.
+/// # Why the option exists
+///
+/// PTP-01 measured the bench grandmaster (Blackmagic 2110 IP Converter,
+/// `7c:2e:0d:ff:fe:1b:a4:74`) answering two different followers on the
+/// same host, same MAC, same domain, minutes apart:
+///
+/// | request | response `requestingPortIdentity` | response `sequenceId` |
+/// |---|---|---|
+/// | ours — `PTPv2`, `controlField` 1 | ours, correctly echoed | ours, correctly echoed |
+/// | `ptp4l` — `PTPv2.1`, `controlField` 0 | `7c:2e:0d:ff:fe:1b:be:15` — a different device | the grandmaster's own running Sync counter |
+///
+/// So the converter's Delay_Resp is well-formed only for a request encoded
+/// the 1588-2008 way. Against `ptp4l`'s 1588-2019-style request it emits a
+/// response `ptp4l` then correctly discards, which is why `ptp4l` reaches
+/// `UNCALIBRATED` against this grandmaster and stays there forever with no
+/// offset samples — the state LX-01 §3 handed over. **It is not the ARB
+/// timescale**, which is what `ptp4l`'s log points at and which costs us
+/// nothing (see [`Timescale`]).
+///
+/// Which of the two differing fields the converter actually trips over was
+/// not isolated: `ptp_minor_version 0` did not take effect through the
+/// config file in the installed `ptp4l`, so the two encodings could not be
+/// varied one at a time. Both fields are recorded above rather than one
+/// being asserted as the cause.
+///
+/// [`Tolerant`] therefore exists for gear that mislabels responses to
+/// *well-formed* requests, which this grandmaster does not. It is a
+/// defensive setting, not the one the bench needs.
 ///
 /// [`Strict`]: DelayRespMatch::Strict
+/// [`Tolerant`]: DelayRespMatch::Tolerant
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DelayRespMatch {
-    /// Identity and sequence must both match. Spec-correct; yields nothing
-    /// against gear that mislabels its responses.
+    /// Identity and sequence must both match. Spec-correct, and what the
+    /// bench grandmaster honours — the default.
     Strict,
     /// Accept the first `Delay_Resp` from the selected master that arrives
     /// while exactly one of our requests is outstanding, whatever it
@@ -113,7 +136,7 @@ pub struct FollowerConfig {
     pub delay_req_interval_s: f64,
     pub match_mode: DelayRespMatch,
     pub servo: ServoConfig,
-    /// How many recent path-delay measurements the minimum filter keeps.
+    /// How many recent path-delay measurements the median filter keeps.
     pub path_delay_filter_len: usize,
     /// Announces older than this mean the master is gone.
     pub announce_timeout_s: f64,
@@ -131,7 +154,11 @@ pub struct OffsetSample {
     pub filtered_offset_ns: f64,
     /// The filtered one-way path delay in use.
     pub path_delay_ns: f64,
-    /// The virtual clock's rate against the raw local clock.
+    /// The servo's *frequency estimate* — the integral term — in parts
+    /// per billion. Deliberately not the instantaneous command, which
+    /// also carries the proportional term's phase kick and so swings with
+    /// the measurement noise: reporting that as "frequency" made a stable
+    /// loop look like a 150 ppm oscillation.
     pub freq_ppb: f64,
     pub state: LockState,
     pub stepped: bool,
@@ -375,12 +402,16 @@ impl Follower {
     }
 
     fn on_sync(&mut self, local_ns: f64, msg: &[u8], header: &Header) -> Option<OffsetSample> {
-        if !self.from_master(header) {
+        if !self.is_from_master(header) {
             return None;
         }
         self.stats.sync_rx += 1;
 
-        if self.pending_sync.as_ref().is_some_and(|p| p.origin_ns.is_none()) {
+        if self
+            .pending_sync
+            .as_ref()
+            .is_some_and(|p| p.origin_ns.is_none())
+        {
             self.stats.follow_up_missing += 1;
         }
 
@@ -405,7 +436,7 @@ impl Follower {
     }
 
     fn on_follow_up(&mut self, msg: &[u8], header: &Header) -> Option<OffsetSample> {
-        if !self.from_master(header) {
+        if !self.is_from_master(header) {
             return None;
         }
         self.stats.follow_up_rx += 1;
@@ -421,7 +452,7 @@ impl Follower {
     /// The delay exchange's second half. `t4` is the master's receive
     /// instant for the request we sent at `t3`.
     fn on_delay_resp(&mut self, msg: &[u8], header: &Header) {
-        if !self.from_master(header) {
+        if !self.is_from_master(header) {
             return;
         }
         let Some(body) = DelayResp::parse(msg) else {
@@ -474,21 +505,38 @@ impl Follower {
         // minimum filter below would otherwise be poisoned permanently by
         // one bad sample, which is the classic way a PTP client ends up
         // confidently wrong.
-        if !delay.is_finite() || delay < 0.0 || delay > 100_000_000.0 {
+        if !delay.is_finite() || !(0.0..=100_000_000.0).contains(&delay) {
             return;
         }
         if self.path_delays.len() >= self.cfg.path_delay_filter_len.max(1) {
             self.path_delays.pop_front();
         }
         self.path_delays.push_back(delay);
-        // Minimum, not mean: queueing can only ever delay a packet, so the
-        // smallest measurement in a window is the one least contaminated
-        // by it. This is what keeps a tolerant mispair from mattering.
-        self.path_delay_ns = self
-            .path_delays
-            .iter()
-            .copied()
-            .fold(None::<f64>, |m, d| Some(m.map_or(d, |m| m.min(d))));
+        // Median, not minimum — and this one was learned the hard way.
+        //
+        // The textbook choice is the minimum: path delay has a hard lower
+        // bound and queueing can only add to it, so the smallest recent
+        // measurement is the least contaminated. That is right when the
+        // contamination is queueing. On a software-timestamped Mac it is
+        // not: PTP-01 measured the stamping noise as roughly symmetric,
+        // and a running minimum over a sliding window is *piecewise
+        // constant* — it holds a low outlier until that sample ages out,
+        // then jumps. Every one of those jumps lands in the offset
+        // undivided, because offset is computed against this value. It
+        // showed up as plateaus in the offset series wide enough that the
+        // 95th and 99th percentiles were the same number.
+        //
+        // A median moves smoothly and is still robust to outliers. The
+        // cost is a high bias on a genuinely congested link, where the
+        // one-sided argument does hold; this bench is not that, and a
+        // sender would not be trusting this clock on a link that was.
+        let mut sorted: Vec<f64> = self.path_delays.iter().copied().collect();
+        sorted.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        self.path_delay_ns = if sorted.is_empty() {
+            None
+        } else {
+            Some(sorted[sorted.len() / 2])
+        };
     }
 
     /// Turns the pending Sync into an offset sample, if we know enough.
@@ -540,13 +588,13 @@ impl Follower {
             offset_ns: error_ns,
             filtered_offset_ns,
             path_delay_ns: path_delay,
-            freq_ppb: self.clock.freq_ppb(),
+            freq_ppb: self.servo.freq_ppb(),
             state,
             stepped: stepped_ns.is_some(),
         })
     }
 
-    fn from_master(&mut self, header: &Header) -> bool {
+    fn is_from_master(&mut self, header: &Header) -> bool {
         match &self.master {
             Some(m) if m.identity == header.source() => true,
             _ => {

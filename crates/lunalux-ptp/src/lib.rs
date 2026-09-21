@@ -35,12 +35,19 @@
 //! # The bring-up finding
 //!
 //! `ptp4l` reaches `UNCALIBRATED` against the bench grandmaster and stays
-//! there forever, emitting no offset samples. It is not the ARB timescale,
-//! which is what the logs point at. The grandmaster answers our Delay_Req
-//! within ~60 µs but fills the response in with **a different device's
-//! `requestingPortIdentity`** and **its own Sync sequence counter** rather
-//! than echoing ours, so a spec-strict follower discards every response
-//! and never obtains a path delay. See [`follower::DelayRespMatch`].
+//! there forever, emitting no offset samples — the state LX-01 §3 handed
+//! over. **It is not the ARB timescale**, which is what its log points at
+//! and which costs this crate nothing.
+//!
+//! It is the delay exchange. The grandmaster answers a Delay_Req encoded
+//! the 1588-2008 way (`PTPv2`, `controlField` 1 — ours) with our identity
+//! and sequence correctly echoed, and answers `ptp4l`'s 1588-2019-style
+//! request (`PTPv2.1`, `controlField` 0) with **a different device's
+//! `requestingPortIdentity`** and **its own Sync sequence counter**.
+//! `ptp4l` correctly discards those, never obtains a path delay, and so
+//! never emits an offset. This crate's follower locks against the same
+//! grandmaster under spec-strict matching. See
+//! [`follower::DelayRespMatch`] for the measured comparison.
 //!
 //! # Using it
 //!
@@ -53,9 +60,11 @@
 //!     domain: wire::SMPTE_DEFAULT_DOMAIN,
 //!     seconds: 45.0,
 //!     quality: TimestampQuality::Software,
-//!     match_mode: DelayRespMatch::Tolerant,
+//!     servo: lunalux_ptp::servo::ServoConfig::for_quality(TimestampQuality::Software),
+//!     match_mode: DelayRespMatch::Strict,
 //!     delay_req_interval_s: 1.0,
-//!     warmup_samples: 80,
+//!     path_delay_filter_len: 8,
+//!     warmup_samples: 120,
 //! };
 //! let mut io = lunalux_ptp::open_io(&cfg)?;
 //! let summary = run::run(io.as_mut(), &cfg, "prawnstar")?;

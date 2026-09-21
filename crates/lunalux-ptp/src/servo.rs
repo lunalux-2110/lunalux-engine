@@ -88,10 +88,29 @@ impl LockState {
 /// questions PTP-01 exists to answer.
 #[derive(Debug, Clone, Copy)]
 pub struct ServoConfig {
-    /// Proportional gain, dimensionless (applied to offset/interval).
+    /// Proportional gain once tracking, dimensionless (applied to
+    /// offset/interval).
     pub kp: f64,
-    /// Integral gain, dimensionless.
+    /// Integral gain once tracking, dimensionless.
     pub ki: f64,
+    /// Proportional gain while acquiring.
+    pub acquire_kp: f64,
+    /// Integral gain while acquiring.
+    pub acquire_ki: f64,
+    /// Median pre-filter length while acquiring. Shorter than the
+    /// tracking filter, and it has to be: filter group delay and loop
+    /// bandwidth are not independent choices. See [`ServoConfig::stable`].
+    pub acquire_median_len: usize,
+    /// Samples after a step during which the acquisition gains apply.
+    ///
+    /// A single gain cannot serve both jobs. Pulling in an unknown
+    /// frequency error wants a loop fast enough to converge in seconds;
+    /// holding a clock steady afterwards wants one slow enough not to
+    /// follow the measurement noise. Running fast then slow is how a
+    /// 45-second bench run can both converge and report a steady-state
+    /// number that means something — and the project's runs are 45
+    /// seconds by standing rule.
+    pub acquire_samples: u64,
     /// Offsets at or beyond this are corrected by stepping the estimate
     /// rather than slewing to it. The first sample always steps.
     pub step_threshold_ns: f64,
@@ -101,11 +120,26 @@ pub struct ServoConfig {
     pub lock_run: u32,
     /// Length of the median pre-filter, in samples. 1 disables it.
     ///
-    /// Packet delay noise is **one-sided** — a packet can be delayed by
-    /// queueing but never delivered early — so the offset error it creates
-    /// is a train of positive spikes, not symmetric noise. A mean would
-    /// follow those spikes; a median steps over them. This is why the
-    /// software path filters and the hardware path does not need to.
+    /// The filter sits *before* the step check, so a step needs a
+    /// sustained excursion rather than one wild sample — a single
+    /// badly-delayed packet cannot throw the clock.
+    ///
+    /// A median rather than a mean, and the reason is measured rather than
+    /// assumed. The textbook argument for filtering PTP offsets is that
+    /// packet delay is **one-sided** — a packet can be delayed but never
+    /// delivered early — so the error is a train of positive spikes a mean
+    /// would follow. PTP-01 opened the loop on this Mac and found the
+    /// software-stamp noise is in fact **roughly symmetric**: 34 µs
+    /// standard deviation about the drift line, with a 178 µs low tail
+    /// against an 83 µs high tail. It is kernel scheduling jitter in the
+    /// receive path, not queueing.
+    ///
+    /// The median wins anyway, and by a wide margin: over the same
+    /// recorded series a median of 63 left 8.2 µs of residual where a
+    /// minimum of 64 left 29.6 µs. A minimum filter is the wrong tool for
+    /// symmetric noise — it chases the low tail. The *path delay* filter
+    /// in [`crate::follower`] is still a minimum, because the quantity it
+    /// estimates genuinely does have a hard lower bound.
     pub median_len: usize,
     /// Frequency corrections are clamped here. A crystal that is out by
     /// more than this is broken, so a servo asking for it is chasing
@@ -114,32 +148,87 @@ pub struct ServoConfig {
 }
 
 impl ServoConfig {
+    /// The damping factor and natural period this tuning implies.
+    ///
+    /// A PI phase loop is a second-order system. With a sample interval
+    /// `T`, damping is `kp / (2*sqrt(ki))` and the natural period is
+    /// `2*pi*T / sqrt(ki)`. Both matter, because a median pre-filter of
+    /// length `n` adds about `n*T/2` of group delay *inside* the loop,
+    /// and a loop whose natural period is only a few times its own
+    /// internal delay oscillates.
+    ///
+    /// PTP-01 learned this from the wire rather than the textbook: at
+    /// `kp` 0.02 / `ki` 0.0005 with a 63-sample filter, the follower on
+    /// the Mac produced a clean 30-second sinusoid of +-270 us with the
+    /// frequency estimate swinging +-45 ppm in quadrature — the formulas
+    /// below predict a 35-second natural period and 0.45 damping, which
+    /// is exactly what came back. Retune with this, not by feel.
+    pub fn stable(&self, interval_s: f64) -> (f64, f64) {
+        let damping = self.kp / (2.0 * self.ki.max(f64::MIN_POSITIVE).sqrt());
+        let natural_period_s = 2.0 * std::f64::consts::PI * interval_s / self.ki.sqrt();
+        (damping, natural_period_s)
+    }
+
     /// The defaults for a timestamp quality.
     ///
-    /// The hardware numbers are the conventional aggressive PI pair for a
-    /// clean stamp. The software numbers are an order of magnitude gentler
-    /// and lean on the median filter: with 8 Sync/s and a 15-sample
-    /// window, the filter spans about 1.9 s, which is short against the
-    /// converter's oscillator drift and long against the burst noise that
-    /// M7-01 measured.
+    /// These are tuned for *this bench's* grandmaster, and that matters.
+    /// A textbook PI pair for hardware timestamping (kp 0.7, ki 0.3 — what
+    /// `ptp4l` computes here) assumes a grandmaster whose Sync timestamps
+    /// carry nanoseconds of noise. This one's do not: M7-01 found its
+    /// `originTimestamp` is *synthetic*, advancing by exactly 125 000 000 ns
+    /// every Sync, so its real emission jitter lands in the measurement
+    /// unfilterable. Driven at textbook gains against it, the servo chased
+    /// that noise into a 62 ppm frequency swing — measured, not guessed.
+    /// The tracking gains here are an order of magnitude gentler.
+    ///
+    /// The software numbers are gentler again and lean much harder on the
+    /// median filter, because PTP-01 measured this Mac's raw offset noise
+    /// at 34 us standard deviation against the-brain's 946 ns — a factor
+    /// of 36, and the whole subject of ADR 0027.
+    ///
+    /// The lock thresholds say "good enough to be useful on this bench",
+    /// not "good enough in principle" — and every report prints the
+    /// measured spread next to the label, so the verdict never rests on
+    /// the threshold alone.
     pub fn for_quality(q: TimestampQuality) -> ServoConfig {
         match q {
             TimestampQuality::Hardware => ServoConfig {
-                kp: 0.7,
-                ki: 0.3,
+                kp: 0.05,
+                // 0.00125 rather than a rounder number so that
+                // `stable()` returns a damping factor of 0.707 — the
+                // conventional critically-damped-ish target — against a
+                // 22 s natural period.
+                ki: 0.00125,
+                acquire_kp: 0.3,
+                acquire_ki: 0.03,
+                acquire_samples: 80,
+                acquire_median_len: 1,
                 step_threshold_ns: 1_000_000.0,
-                lock_threshold_ns: 1_000.0,
+                lock_threshold_ns: 5_000.0,
                 lock_run: 20,
-                median_len: 1,
+                median_len: 5,
                 max_freq_ppb: 100_000.0,
             },
             TimestampQuality::Software => ServoConfig {
-                kp: 0.1,
-                ki: 0.01,
+                // Damping, not speed, is what this loop needs. See
+                // `stable()` for the arithmetic; these give a damping
+                // factor near 0.7 against a 31-sample filter.
+                kp: 0.01,
+                ki: 0.00005,
+                acquire_kp: 0.1,
+                acquire_ki: 0.002,
+                acquire_samples: 80,
+                acquire_median_len: 5,
                 step_threshold_ns: 5_000_000.0,
-                lock_threshold_ns: 100_000.0,
+                lock_threshold_ns: 50_000.0,
                 lock_run: 20,
-                median_len: 15,
+                // 31 samples is ~3.9 s at 8 Sync/s and ~1.9 s of group
+                // delay, leaving about 15 us of the raw 34 us noise. A
+                // 63-sample filter leaves only 8 us — and made the loop
+                // oscillate, because its 3.9 s of delay was a quarter of
+                // the loop's own natural period. The quieter filter was
+                // not worth the instability.
+                median_len: 31,
                 max_freq_ppb: 100_000.0,
             },
         }
@@ -177,6 +266,9 @@ pub struct PiServo {
     state: LockState,
     in_band_run: u32,
     samples: u64,
+    /// Samples since the last step, which is what decides whether the
+    /// acquisition or the tracking gains apply.
+    since_step: u64,
 }
 
 impl PiServo {
@@ -188,7 +280,13 @@ impl PiServo {
             state: LockState::Unlocked,
             in_band_run: 0,
             samples: 0,
+            since_step: 0,
         }
+    }
+
+    /// Whether the loop is still pulling in rather than holding on.
+    pub fn acquiring(&self) -> bool {
+        self.since_step < self.cfg.acquire_samples
     }
 
     pub fn config(&self) -> &ServoConfig {
@@ -211,6 +309,7 @@ impl PiServo {
     /// why the gains enter negatively below.
     pub fn update(&mut self, offset_ns: f64, interval_s: f64) -> ServoUpdate {
         self.samples += 1;
+        self.since_step = self.since_step.saturating_add(1);
 
         let filtered = self.filter(offset_ns);
 
@@ -229,6 +328,7 @@ impl PiServo {
             self.window.clear();
             self.window.push(0.0);
             self.in_band_run = 0;
+            self.since_step = 0;
             self.state = LockState::Stepping;
             return ServoUpdate {
                 filtered_offset_ns: filtered,
@@ -251,11 +351,18 @@ impl PiServo {
         // proportional term is a phase correction expressed as a rate,
         // which is why it is not accumulated. Applied for one interval it
         // erases `kp` of the remaining phase error.
-        self.freq_ppb -= self.cfg.ki * err_ppb;
-        self.freq_ppb = self.freq_ppb.clamp(-self.cfg.max_freq_ppb, self.cfg.max_freq_ppb);
-
-        let out = (self.freq_ppb - self.cfg.kp * err_ppb)
+        let (kp, ki) = if self.acquiring() {
+            (self.cfg.acquire_kp, self.cfg.acquire_ki)
+        } else {
+            (self.cfg.kp, self.cfg.ki)
+        };
+        self.freq_ppb -= ki * err_ppb;
+        self.freq_ppb = self
+            .freq_ppb
             .clamp(-self.cfg.max_freq_ppb, self.cfg.max_freq_ppb);
+
+        let out =
+            (self.freq_ppb - kp * err_ppb).clamp(-self.cfg.max_freq_ppb, self.cfg.max_freq_ppb);
 
         if filtered.abs() <= self.cfg.lock_threshold_ns {
             self.in_band_run = self.in_band_run.saturating_add(1);
@@ -276,13 +383,18 @@ impl PiServo {
         }
     }
 
-    /// Median of the last `median_len` raw offsets.
+    /// Median of the last `median_len` raw offsets — or
+    /// `acquire_median_len` of them while the loop is still pulling in.
     fn filter(&mut self, offset_ns: f64) -> f64 {
-        let n = self.cfg.median_len.max(1);
+        let n = if self.acquiring() {
+            self.cfg.acquire_median_len.max(1)
+        } else {
+            self.cfg.median_len.max(1)
+        };
         if n == 1 {
             return offset_ns;
         }
-        if self.window.len() == n {
+        while self.window.len() >= n {
             self.window.remove(0);
         }
         self.window.push(offset_ns);
@@ -439,6 +551,71 @@ mod tests {
             worst < 10_000.0,
             "the filter let a spike through: worst acted-on offset {worst} ns"
         );
+    }
+
+    /// Acquisition must actually be hotter than tracking, and must hand
+    /// over after the configured number of samples. Without the handover
+    /// a 45-second run either never converges or never settles.
+    #[test]
+    fn the_loop_acquires_fast_then_hands_over_to_the_tracking_gains() {
+        let cfg = ServoConfig::for_quality(TimestampQuality::Hardware);
+        assert!(cfg.acquire_ki > cfg.ki, "acquisition must pull harder");
+        assert!(cfg.acquire_kp > cfg.kp);
+
+        let mut servo = PiServo::new(cfg);
+        servo.update(0.0, 0.125);
+        assert!(servo.acquiring(), "the sample after a step is acquisition");
+        for _ in 0..cfg.acquire_samples {
+            servo.update(100.0, 0.125);
+        }
+        assert!(!servo.acquiring(), "must hand over after acquire_samples");
+
+        // And a step puts it back into acquisition, because a step means
+        // the frequency estimate may no longer be about the same clock.
+        // It takes a *persistent* excursion to get there: the median
+        // filter deliberately refuses to step on one wild sample, which is
+        // the behaviour that stops a single delayed packet from throwing
+        // the clock.
+        for _ in 0..cfg.median_len {
+            servo.update(cfg.step_threshold_ns * 2.0, 0.125);
+        }
+        assert!(
+            servo.acquiring(),
+            "a sustained excursion restarts acquisition"
+        );
+    }
+
+    /// The shipped profiles must be damped, and their filters must be
+    /// short against their own natural period. This is the check that
+    /// would have caught the 30-second oscillation PTP-01 measured on the
+    /// Mac before it ever reached the wire.
+    #[test]
+    fn the_shipped_profiles_are_damped_against_their_own_filter_delay() {
+        let interval = 0.125_f64;
+        for q in [TimestampQuality::Hardware, TimestampQuality::Software] {
+            let cfg = ServoConfig::for_quality(q);
+            let (damping, period) = cfg.stable(interval);
+            assert!(
+                damping >= 0.6,
+                "{} profile is underdamped: {damping:.2}",
+                q.name()
+            );
+            // Group delay of a median of n is about n/2 samples.
+            let filter_delay = cfg.median_len as f64 * interval / 2.0;
+            assert!(
+                period > 8.0 * filter_delay,
+                "{} profile: natural period {period:.1} s is too close to its own \
+                 {filter_delay:.1} s of filter delay — this is the oscillation",
+                q.name()
+            );
+            let acq_delay = cfg.acquire_median_len as f64 * interval / 2.0;
+            let acq_period = 2.0 * std::f64::consts::PI * interval / cfg.acquire_ki.sqrt();
+            assert!(
+                acq_period > 8.0 * acq_delay,
+                "{} acquisition oscillates: {acq_period:.1} s against {acq_delay:.1} s",
+                q.name()
+            );
+        }
     }
 
     /// A step must not be reported as a lock, and the first sample is

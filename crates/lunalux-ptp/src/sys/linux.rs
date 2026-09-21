@@ -299,8 +299,7 @@ fn recv_stamped(
     unsafe {
         let mut cmsg = libc::CMSG_FIRSTHDR(&msg);
         while !cmsg.is_null() {
-            if (*cmsg).cmsg_level == libc::SOL_SOCKET
-                && (*cmsg).cmsg_type == libc::SCM_TIMESTAMPING
+            if (*cmsg).cmsg_level == libc::SOL_SOCKET && (*cmsg).cmsg_type == libc::SCM_TIMESTAMPING
             {
                 let mut stamps: ScmTimestamping = std::mem::zeroed();
                 std::ptr::copy_nonoverlapping(
@@ -360,7 +359,9 @@ fn set_hwtstamp(interface: &str, tx_type: i32, rx_filter: i32) -> io::Result<()>
         let mut ifr: libc::ifreq = std::mem::zeroed();
         let name = interface.as_bytes();
         if name.len() >= ifr.ifr_name.len() {
-            return Err(io::Error::other(format!("interface name too long: {interface}")));
+            return Err(io::Error::other(format!(
+                "interface name too long: {interface}"
+            )));
         }
         for (dst, src) in ifr.ifr_name.iter_mut().zip(name) {
             *dst = *src as libc::c_char;
@@ -484,9 +485,7 @@ fn open_listener(
                 | SOF_TIMESTAMPING_RAW_HARDWARE
         }
         TimestampQuality::Software => {
-            SOF_TIMESTAMPING_RX_SOFTWARE
-                | SOF_TIMESTAMPING_TX_SOFTWARE
-                | SOF_TIMESTAMPING_SOFTWARE
+            SOF_TIMESTAMPING_RX_SOFTWARE | SOF_TIMESTAMPING_TX_SOFTWARE | SOF_TIMESTAMPING_SOFTWARE
         }
     };
     set_int_opt(fd, libc::SOL_SOCKET, libc::SO_TIMESTAMPING, flags as i32)?;

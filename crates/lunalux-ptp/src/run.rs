@@ -7,7 +7,9 @@
 use std::io;
 use std::net::Ipv4Addr;
 
-use crate::follower::{DelayRespMatch, Follower, FollowerConfig, FollowerStats, OffsetSample, Stamp};
+use crate::follower::{
+    DelayRespMatch, Follower, FollowerConfig, FollowerStats, OffsetSample, Stamp,
+};
 use crate::servo::{LockState, TimestampQuality};
 use crate::sys::PtpIo;
 use crate::wire::{Header, MessageType};
@@ -20,8 +22,14 @@ pub struct RunConfig {
     pub domain: u8,
     pub seconds: f64,
     pub quality: TimestampQuality,
+    /// Servo tuning. Defaults to [`crate::servo::ServoConfig::for_quality`];
+    /// the tool exposes every field so a tuning run is reproducible from
+    /// its own command line rather than from a rebuild.
+    pub servo: crate::servo::ServoConfig,
     pub match_mode: DelayRespMatch,
     pub delay_req_interval_s: f64,
+    /// How many recent path-delay measurements the median filter keeps.
+    pub path_delay_filter_len: usize,
     /// Samples before the steady-state window opens. Everything before
     /// this is the servo converging, and including it in a steady-state
     /// number would be dishonest in our own favour.
@@ -82,6 +90,10 @@ pub struct RunSummary {
     pub machine: String,
     pub interface: String,
     pub quality: TimestampQuality,
+    /// Servo tuning. Defaults to [`crate::servo::ServoConfig::for_quality`];
+    /// the tool exposes every field so a tuning run is reproducible from
+    /// its own command line rather than from a rebuild.
+    pub servo: crate::servo::ServoConfig,
     pub match_mode: DelayRespMatch,
     pub domain: u8,
     pub duration_s: f64,
@@ -98,8 +110,17 @@ pub struct RunSummary {
     /// Fraction of post-warmup samples in the `LOCKED` state.
     pub locked_fraction: f64,
     pub samples: usize,
-    /// Steady-state (post-warmup) offset from master, nanoseconds.
+    /// Steady-state (post-warmup) offset from master, nanoseconds, signed.
+    /// Its median is the *systematic* part — on a software-timestamped
+    /// host that is mostly transmit/receive stamping asymmetry, and it is
+    /// a bias rather than noise.
     pub offset: Spread,
+    /// The same samples as magnitudes. This is the one to quote as "how
+    /// far off can it be": percentiles of a signed series that is not
+    /// centred on zero say nothing useful about the worst case, and
+    /// taking `abs()` of a signed percentile — which an earlier draft of
+    /// this report did — can even print p95 as larger than p99.
+    pub abs_offset: Spread,
     /// Steady-state path delay, nanoseconds.
     pub path_delay: Spread,
     /// Steady-state frequency correction, parts per billion.
@@ -134,13 +155,25 @@ impl RunSummary {
             self.match_mode.name(),
             self.duration_s
         ));
+        out.push_str(&format!(
+            "  servo: acquire kp {} ki {} for {} samples, then kp {} ki {}; median {}; lock band {}\n",
+            self.servo.acquire_kp,
+            self.servo.acquire_ki,
+            self.servo.acquire_samples,
+            self.servo.kp,
+            self.servo.ki,
+            self.servo.median_len,
+            fmt_ns(self.servo.lock_threshold_ns),
+        ));
         match (&self.master, &self.grandmaster) {
             (Some(m), Some(g)) => {
                 out.push_str(&format!("  master {m}   grandmaster {g}\n"));
                 out.push_str(&format!(
                     "  timescale {}   clockClass {}   timeSource {}\n",
                     self.timescale.unwrap_or("?"),
-                    self.clock_class.map(|c| c.to_string()).unwrap_or_else(|| "?".into()),
+                    self.clock_class
+                        .map(|c| c.to_string())
+                        .unwrap_or_else(|| "?".into()),
                     self.time_source.unwrap_or("?"),
                 ));
             }
@@ -160,11 +193,16 @@ impl RunSummary {
         if self.offset.count > 0 {
             out.push_str("\n  steady-state offset from master\n");
             out.push_str(&format!(
-                "    median {}   mean {}   p95 {}   p99 {}\n",
+                "    median {}   mean {}   (the systematic part)\n",
                 fmt_ns(self.offset.median),
                 fmt_ns(self.offset.mean),
-                fmt_ns(self.offset.p95.abs()),
-                fmt_ns(self.offset.p99.abs()),
+            ));
+            out.push_str(&format!(
+                "    |offset|  median {}   p95 {}   p99 {}   max {}\n",
+                fmt_ns(self.abs_offset.median),
+                fmt_ns(self.abs_offset.p95),
+                fmt_ns(self.abs_offset.p99),
+                fmt_ns(self.abs_offset.max),
             ));
             out.push_str(&format!(
                 "    min {}   max {}   stddev {}   peak-to-peak {}\n",
@@ -202,8 +240,9 @@ impl RunSummary {
         if s.delay_resp_rx > 0 && s.delay_resp_wrong_identity == s.delay_resp_rx {
             out.push_str(
                 "\n  NOTE: every Delay_Resp carried the wrong requestingPortIdentity.\n\
-                 \x20       A spec-strict follower (ptp4l) discards all of them and never\n\
-                 \x20       leaves UNCALIBRATED. This run used tolerant matching.\n",
+                 \x20       A spec-strict follower discards all of them and never obtains\n\
+                 \x20       a path delay. This run completed only because it used tolerant\n\
+                 \x20       matching; re-run with --delay-match strict to see the failure.\n",
             );
         }
         out
@@ -232,14 +271,14 @@ pub fn fmt_ns(ns: f64) -> String {
 /// least likely to add jitter of its own to the thing it measures.
 pub fn run(io: &mut dyn PtpIo, cfg: &RunConfig, machine: &str) -> io::Result<RunSummary> {
     let identity = io.identity();
-    let servo = crate::servo::ServoConfig::for_quality(cfg.quality);
+    let servo = cfg.servo;
     let mut follower = Follower::new(FollowerConfig {
         domain: cfg.domain,
         identity,
         delay_req_interval_s: cfg.delay_req_interval_s,
         match_mode: cfg.match_mode,
         servo,
-        path_delay_filter_len: 8,
+        path_delay_filter_len: cfg.path_delay_filter_len,
         announce_timeout_s: 5.0,
     });
 
@@ -309,10 +348,12 @@ pub fn run(io: &mut dyn PtpIo, cfg: &RunConfig, machine: &str) -> io::Result<Run
     let locked = steady.iter().filter(|s| s.state.is_locked()).count();
 
     let offset = Spread::of(&offsets);
+    let abs_offset = Spread::of(&offsets.iter().map(|o| o.abs()).collect::<Vec<_>>());
     Ok(RunSummary {
         machine: machine.to_string(),
         interface: cfg.interface.clone(),
         quality: cfg.quality,
+        servo,
         match_mode: cfg.match_mode,
         domain: cfg.domain,
         duration_s,
@@ -335,6 +376,7 @@ pub fn run(io: &mut dyn PtpIo, cfg: &RunConfig, machine: &str) -> io::Result<Run
         samples: series.len(),
         wander_ns: offset.range,
         offset,
+        abs_offset,
         path_delay: Spread::of(&delays),
         freq_ppb: Spread::of(&freqs),
         stats: follower.stats(),

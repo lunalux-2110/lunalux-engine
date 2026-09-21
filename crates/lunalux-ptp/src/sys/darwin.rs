@@ -433,8 +433,6 @@ fn interface_mac(name: &str) -> io::Result<[u8; 6]> {
             cur = ifa.ifa_next;
         }
         libc::freeifaddrs(head);
-        found.ok_or_else(|| {
-            io::Error::other(format!("interface {name} has no link-layer address"))
-        })
+        found.ok_or_else(|| io::Error::other(format!("interface {name} has no link-layer address")))
     }
 }

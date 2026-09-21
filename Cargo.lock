@@ -1819,6 +1819,7 @@ dependencies = [
  "libc",
  "lunalux-net",
  "lunalux-pcap",
+ "lunalux-ptp",
 ]
 
 [[package]]

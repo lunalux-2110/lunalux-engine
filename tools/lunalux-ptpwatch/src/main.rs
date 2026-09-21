@@ -23,7 +23,7 @@ use std::process::ExitCode;
 use clap::Parser;
 use lunalux_ptp::follower::DelayRespMatch;
 use lunalux_ptp::run::{self, RunConfig};
-use lunalux_ptp::servo::TimestampQuality;
+use lunalux_ptp::servo::{ServoConfig, TimestampQuality};
 use lunalux_ptp::wire;
 
 /// The agent-attended bench cap. A person may exceed it with --long-run.
@@ -54,18 +54,57 @@ struct Cli {
     timestamps: Stamps,
 
     /// How Delay_Resp is matched to our Delay_Req. `strict` is
-    /// spec-correct and yields nothing against the bench grandmaster,
-    /// which mislabels its responses; see lunalux_ptp::follower.
-    #[arg(long, default_value = "tolerant")]
+    /// spec-correct and is what the bench grandmaster honours; `tolerant`
+    /// is a defensive mode for gear that mislabels responses. See
+    /// lunalux_ptp::follower::DelayRespMatch.
+    #[arg(long, default_value = "strict")]
     delay_match: Match,
 
-    /// Mean seconds between Delay_Req transmissions.
-    #[arg(long, default_value_t = 1.0)]
+    /// Mean seconds between Delay_Req transmissions. Software
+    /// timestamping wants this short: the path-delay estimate is a
+    /// minimum over recent measurements, and a minimum is only as good as
+    /// the number of samples it is taken over.
+    #[arg(long, default_value_t = 0.25)]
     delay_req_interval: f64,
 
-    /// Samples to discard before the steady-state window opens.
-    #[arg(long, default_value_t = 80)]
+    /// How many recent path-delay measurements the median filter keeps.
+    #[arg(long, default_value_t = 64)]
+    path_delay_filter: usize,
+
+    /// Samples to discard before the steady-state window opens. Should be
+    /// at least --acquire-samples, or the acquisition transient lands in
+    /// the steady-state number.
+    #[arg(long, default_value_t = 120)]
     warmup_samples: usize,
+
+    /// Tracking proportional gain. Defaults to the profile for
+    /// --timestamps.
+    #[arg(long)]
+    kp: Option<f64>,
+
+    /// Tracking integral gain.
+    #[arg(long)]
+    ki: Option<f64>,
+
+    /// Proportional gain while acquiring.
+    #[arg(long)]
+    acquire_kp: Option<f64>,
+
+    /// Integral gain while acquiring.
+    #[arg(long)]
+    acquire_ki: Option<f64>,
+
+    /// Samples after a step for which the acquisition gains apply.
+    #[arg(long)]
+    acquire_samples: Option<u64>,
+
+    /// Median pre-filter length in samples; 1 disables it.
+    #[arg(long)]
+    median: Option<usize>,
+
+    /// Offset band, in microseconds, that counts as locked.
+    #[arg(long)]
+    lock_band_us: Option<f64>,
 
     /// PTP multicast group.
     #[arg(long, default_value_t = wire::PRIMARY_GROUP)]
@@ -113,20 +152,46 @@ fn real_main(cli: Cli) -> Result<ExitCode, String> {
         ));
     }
 
+    let quality = match cli.timestamps {
+        Stamps::Hardware => TimestampQuality::Hardware,
+        Stamps::Software => TimestampQuality::Software,
+    };
+    let mut servo = ServoConfig::for_quality(quality);
+    if let Some(v) = cli.kp {
+        servo.kp = v;
+    }
+    if let Some(v) = cli.ki {
+        servo.ki = v;
+    }
+    if let Some(v) = cli.acquire_kp {
+        servo.acquire_kp = v;
+    }
+    if let Some(v) = cli.acquire_ki {
+        servo.acquire_ki = v;
+    }
+    if let Some(v) = cli.acquire_samples {
+        servo.acquire_samples = v;
+    }
+    if let Some(v) = cli.median {
+        servo.median_len = v.max(1);
+    }
+    if let Some(v) = cli.lock_band_us {
+        servo.lock_threshold_ns = v * 1_000.0;
+    }
+
     let cfg = RunConfig {
         interface: cli.interface,
         group: cli.group,
         domain: cli.domain,
         seconds: cli.seconds,
-        quality: match cli.timestamps {
-            Stamps::Hardware => TimestampQuality::Hardware,
-            Stamps::Software => TimestampQuality::Software,
-        },
+        quality,
+        servo,
         match_mode: match cli.delay_match {
             Match::Strict => DelayRespMatch::Strict,
             Match::Tolerant => DelayRespMatch::Tolerant,
         },
         delay_req_interval_s: cli.delay_req_interval,
+        path_delay_filter_len: cli.path_delay_filter.max(1),
         warmup_samples: cli.warmup_samples,
     };
 
