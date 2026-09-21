@@ -155,6 +155,12 @@ cat <<EOF
    3. That number is the STREAM channel arriving there.
    4. Move to the next SDI channel and repeat.
 
+ If your monitor sums a PAIR and cannot isolate one channel, you will
+ hear two counts in a row — the left channel's, then the right one's.
+ That is still an answer: note both numbers against the pair. The
+ counts never overlap, and they never cancel, whatever the monitor
+ does with them.
+
  What we expect to find (2026-09-21, to be confirmed here):
    a +2 offset — stream ch1 comes out of SDI ch3.
    If SDI 3 gives you one beep, that is the +2 offset, measured.
