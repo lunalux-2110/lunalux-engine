@@ -27,6 +27,7 @@ test(=audio::tests::a_producer_and_a_consumer_on_two_threads_keep_the_order)
 + binary(live_patch)
 + binary(live_self_test)
 + binary(loopback_tx)
++ binary(demo_smoke)
 '''
 threads-required = "num-test-threads"
 
