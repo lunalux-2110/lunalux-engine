@@ -656,10 +656,10 @@ impl SenderConfig {
         let ts_refclk: Vec<TsRefClk> = self.ts_refclk(clock).into_iter().collect();
         let mut media = Vec::with_capacity(2);
         if self.send_video {
-            media.push(self.video_media(origin, &ts_refclk));
+            media.push(self.video_media(origin, &ts_refclk, clock));
         }
         if let Some(audio) = &self.audio {
-            media.push(self.audio_media(audio, origin, &ts_refclk));
+            media.push(self.audio_media(audio, origin, &ts_refclk, clock));
         }
 
         StreamDescription {
@@ -683,7 +683,12 @@ impl SenderConfig {
     }
 
     /// The `m=video` section: the 2110-20 essence, exactly as configured.
-    fn video_media(&self, origin: Ipv4Addr, ts_refclk: &[TsRefClk]) -> MediaDescription {
+    fn video_media(
+        &self,
+        origin: Ipv4Addr,
+        ts_refclk: &[TsRefClk],
+        clock: &ClockQuality,
+    ) -> MediaDescription {
         let group = *self.destination.ip();
         MediaDescription {
             media_type: MediaType::Video,
@@ -714,7 +719,7 @@ impl SenderConfig {
             ts_refclk: ts_refclk.to_vec(),
             mediaclk: Some(MediaClk {
                 kind: MediaClkKind::Direct {
-                    offset: self.rtp_offset,
+                    offset: Self::mediaclk_offset(clock, self.rtp_offset),
                 },
             }),
             // No `a=ssrc` line: the receivers this project cares about
@@ -739,6 +744,7 @@ impl SenderConfig {
         audio: &AudioConfig,
         origin: Ipv4Addr,
         ts_refclk: &[TsRefClk],
+        clock: &ClockQuality,
     ) -> MediaDescription {
         let group = *audio.destination.ip();
         MediaDescription {
@@ -769,7 +775,7 @@ impl SenderConfig {
             ts_refclk: ts_refclk.to_vec(),
             mediaclk: Some(MediaClk {
                 kind: MediaClkKind::Direct {
-                    offset: audio.rtp_offset,
+                    offset: Self::mediaclk_offset(clock, audio.rtp_offset),
                 },
             }),
             ssrc: Vec::new(),
@@ -856,18 +862,53 @@ impl SenderConfig {
     /// `None` when we are free-running and cannot name the host — an
     /// honest silence, because `localmac` without a MAC identifies
     /// nothing. Everything else about the stream is still declared.
+    ///
+    /// A disciplined clock that can name its grandmaster says so
+    /// (`ptp=IEEE1588-2008:<gmid>:<domain>`), because that is the claim a
+    /// receiver can *check* against its own grandmaster — and checking it
+    /// is what `BMD_Unit_A` does before it will embed our audio
+    /// (NMOS-FIX-02). One that cannot name it falls back to
+    /// `ptp=traceable`, which is still true and still weaker.
     fn ts_refclk(&self, clock: &ClockQuality) -> Option<TsRefClk> {
         let source = match clock.state {
-            // `ptp=traceable` rather than `ptp=<gmid>`: the timebase
-            // contract reports *that* a clock is disciplined, not which
-            // grandmaster disciplines it, and inventing an identifier for
-            // one would be worse than declining to name it.
-            ClockState::Locked | ClockState::Holdover => TsRefClkSource::PtpTraceable,
+            ClockState::Locked | ClockState::Holdover => match &clock.grandmaster {
+                Some(gm) => TsRefClkSource::Ptp {
+                    version: gm.version.clone(),
+                    grandmaster: gm.identity.clone(),
+                    domain: gm.domain,
+                },
+                None => TsRefClkSource::PtpTraceable,
+            },
             ClockState::FreeRunning => TsRefClkSource::LocalMac {
                 mac: format_mac(self.local_mac?),
             },
         };
         Some(TsRefClk { source })
+    }
+
+    /// Whether this sender's RTP timestamps are a direct function of the
+    /// reference clock rather than of its own session epoch.
+    ///
+    /// True exactly when the clock is disciplined to a grandmaster. It
+    /// decides `a=mediaclk:direct=<offset>`, and the offset it decides is
+    /// **zero**, which is worth spelling out because it is the whole
+    /// mechanism:
+    ///
+    /// RFC 7273's `direct=<offset>` is the RTP timestamp at the reference
+    /// clock's own epoch. When the media clock is the grandmaster's,
+    /// `rtp(t) = t x rate` with `t` measured from that epoch, so the value
+    /// at the epoch is 0 — and the SDP then contains **no session-relative
+    /// number at all**. That is what makes the predicted and the running
+    /// file agree by construction rather than by care (OBS-FIX-03's
+    /// lesson): there is nothing left in it for the prediction to get
+    /// wrong. Free-running keeps today's behaviour, where the reference
+    /// clock's epoch *is* the session epoch and the configured offset is
+    /// the honest answer.
+    pub(crate) fn mediaclk_offset(clock: &ClockQuality, configured: u32) -> u32 {
+        match clock.state {
+            ClockState::Locked | ClockState::Holdover => 0,
+            ClockState::FreeRunning => configured,
+        }
     }
 }
 
@@ -922,7 +963,7 @@ fn default_ssrc(destination: SocketAddrV4) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use lunalux_timebase::{SystemTimeBase, TimeBase};
+    use lunalux_timebase::{GrandmasterId, SystemTimeBase, TimeBase};
 
     const MAC: [u8; 6] = [0x64, 0x4b, 0xf0, 0x14, 0x1f, 0x50];
 
@@ -940,6 +981,10 @@ mod tests {
 
     fn free_running() -> ClockQuality {
         SystemTimeBase::new().quality()
+    }
+
+    fn audio_config() -> AudioConfig {
+        AudioConfig::new(SocketAddrV4::new(Ipv4Addr::new(239, 100, 0, 2), 5006))
     }
 
     /// The whole point of the module: what the generated SDP says about
@@ -1178,15 +1223,102 @@ mod tests {
         assert!(jumbo.contains("MAXUDP=8012"), "{jumbo}");
     }
 
+    /// A clock that is disciplined but cannot say to what is still
+    /// honest — `traceable` is a weaker claim, not a false one.
     #[test]
-    fn a_locked_clock_declares_ptp_traceable() {
+    fn a_locked_clock_that_cannot_name_its_master_declares_ptp_traceable() {
         let locked = ClockQuality {
             state: ClockState::Locked,
             est_error: None,
             source: "sw-ptp".to_string(),
+            grandmaster: None,
         };
         let text = config().to_sdp_string(Ipv4Addr::LOCALHOST, &locked);
         assert!(text.contains("a=ts-refclk:ptp=traceable"), "{text}");
+    }
+
+    fn house_grandmaster() -> GrandmasterId {
+        GrandmasterId {
+            version: "IEEE1588-2008".to_string(),
+            identity: "7C-2E-0D-FF-FE-1B-A4-74".to_string(),
+            domain: Some(127),
+        }
+    }
+
+    fn locked_to_the_house() -> ClockQuality {
+        ClockQuality {
+            state: ClockState::Locked,
+            est_error: Some(std::time::Duration::from_micros(50)),
+            source: "sw-ptp gm=7C-2E-0D-FF-FE-1B-A4-74 domain=127".to_string(),
+            grandmaster: Some(house_grandmaster()),
+        }
+    }
+
+    /// The line PTP-02 exists to emit. A receiver locked to the same
+    /// grandmaster can check this one against its own; it cannot check
+    /// `traceable` against anything.
+    #[test]
+    fn a_clock_locked_to_a_named_grandmaster_declares_it_on_both_essences() {
+        let text = config()
+            .with_audio(audio_config())
+            .to_sdp_string(Ipv4Addr::LOCALHOST, &locked_to_the_house());
+        let refclks: Vec<&str> = text
+            .lines()
+            .filter(|l| l.starts_with("a=ts-refclk:"))
+            .collect();
+        assert_eq!(
+            refclks,
+            vec![
+                "a=ts-refclk:ptp=IEEE1588-2008:7C-2E-0D-FF-FE-1B-A4-74:127",
+                "a=ts-refclk:ptp=IEEE1588-2008:7C-2E-0D-FF-FE-1B-A4-74:127",
+            ],
+            "video and audio must both carry it:\n{text}"
+        );
+        // And with the media clock on the reference clock, both essences'
+        // RTP timelines are a function of grandmaster time alone — so the
+        // file carries no session-relative offset at all.
+        for line in text.lines().filter(|l| l.starts_with("a=mediaclk:")) {
+            assert_eq!(line, "a=mediaclk:direct=0", "{text}");
+        }
+        assert_eq!(
+            text.lines()
+                .filter(|l| l.starts_with("a=mediaclk:"))
+                .count(),
+            2
+        );
+    }
+
+    /// Drop the lock and the file drops the claim, in the same breath.
+    #[test]
+    fn losing_the_lock_falls_back_to_localmac() {
+        let text = config()
+            .with_audio(audio_config())
+            .to_sdp_string(Ipv4Addr::LOCALHOST, &free_running());
+        assert!(
+            !text.contains("ts-refclk:ptp"),
+            "a free-running sender must never claim ptp:\n{text}"
+        );
+        assert_eq!(
+            text.lines()
+                .filter(|l| l.starts_with("a=ts-refclk:"))
+                .count(),
+            2
+        );
+        assert!(text.contains("a=ts-refclk:localmac="), "{text}");
+    }
+
+    /// Holdover keeps the grandmaster's name because it is still that
+    /// clock, coasting — but it is reported as holdover, not as a lock,
+    /// wherever lock state is what is being asked about.
+    #[test]
+    fn holdover_still_names_the_grandmaster_it_is_coasting_from() {
+        let mut q = locked_to_the_house();
+        q.state = ClockState::Holdover;
+        let text = config().to_sdp_string(Ipv4Addr::LOCALHOST, &q);
+        assert!(
+            text.contains("a=ts-refclk:ptp=IEEE1588-2008:7C-2E-0D-FF-FE-1B-A4-74:127"),
+            "{text}"
+        );
     }
 
     /// The gapped model, in numbers: 1080 active lines of 1125 means the

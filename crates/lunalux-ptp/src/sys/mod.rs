@@ -53,7 +53,11 @@ pub struct Received {
 }
 
 /// What a platform's I/O layer must provide a follower.
-pub trait PtpIo {
+///
+/// `Send` because PTP-02 runs the follower on its own thread and hands it
+/// the socket: the descriptors and buffers behind this move with it, and
+/// nothing in either backend is tied to the thread that opened it.
+pub trait PtpIo: Send {
     /// Our port identity, derived from the interface's MAC.
     fn identity(&self) -> PortIdentity;
     /// The interface's IPv4 address.

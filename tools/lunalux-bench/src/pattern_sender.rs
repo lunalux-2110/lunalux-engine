@@ -314,6 +314,21 @@ pub fn registration(config: &Config, node: &Node, row: &Row) -> Result<SenderReg
     // timebase it will use — a predicted SDP that guessed at `ts-refclk`
     // would be a claim about timing, which is the one thing this project
     // does not guess at.
+    //
+    // Still free-running after PTP-02, and accurately so: Bench launches
+    // `lunalux-pattern` without `--ptp` (see `demo.rs`'s argv), so the
+    // pattern this registration describes really does free-run. The two
+    // agree because both are false, not because either is careful.
+    //
+    // **Adding `--ptp` to that argv without changing this is the
+    // OBS-FIX-03 bug**, and it is worse here than a missing MAC was,
+    // because the claim would be about a lock. Note what it would take:
+    // this process has no follower, so it cannot *name* the grandmaster,
+    // and `ptp=traceable` would be claiming a lock nobody has yet
+    // (ADR 0027 §5). A Bench that launches PTP patterns needs to run a
+    // follower of its own, or to advertise only the running sender's own
+    // file. Neither is a line of code, which is why PTP-02 did not take
+    // the shortcut.
     let clock = SystemTimeBase::new().quality();
     Ok(SenderRegistration {
         key: row.key.clone(),

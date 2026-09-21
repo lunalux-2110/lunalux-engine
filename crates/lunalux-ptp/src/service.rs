@@ -1,0 +1,659 @@
+//! The follower as a running service, and the [`TimeBase`] over it.
+//!
+//! PTP-01 built a follower that locks and measured it. This is what turns
+//! that into a clock the engine can actually send on: a background thread
+//! that keeps the follower running, and a lock-free snapshot of its
+//! affine estimate that `now()` reads on the hot path.
+//!
+//! # Why a seqlock and not a `Mutex`
+//!
+//! `timebase-trait.md` rule 1: `now()` is cheap and lock-light, because it
+//! is called per packet on a sender's hot path. There is exactly one
+//! writer (the follower thread, ~8 updates a second) and N readers, which
+//! is the textbook case for a sequence lock: readers never block, never
+//! write a cache line, and retry only if they happen to land inside the
+//! writer's update. No external dependency, no allocation, no `unsafe`.
+//!
+//! # The one step, and why it is bounded
+//!
+//! Before the follower has ever locked, there is no grandmaster time to
+//! report, so the estimate is the identity map and `now()` returns the raw
+//! host clock — free-running, honestly reported as such. On the *first*
+//! lock the anchor moves to grandmaster time, which is a step, and on this
+//! bench a large one: the house grandmaster runs an ARB timescale whose
+//! epoch is its own boot, about 25 000 s.
+//!
+//! **A media clock that steps under a running session is broken**, so that
+//! step must happen before any session's epoch is taken. [`PtpService::
+//! wait_for_lock`] exists for exactly that, and the pattern sender calls
+//! it before it starts. After the first lock the estimate is only ever
+//! slewed, except on a grandmaster change — which [`PtpSnapshot::steps`]
+//! counts so a consumer can see that it happened rather than infer it from
+//! a glitch.
+
+use std::io;
+use std::net::Ipv4Addr;
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering};
+use std::sync::Arc;
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+use lunalux_timebase::{ClockQuality, ClockState, GrandmasterId, MediaTime, TimeBase};
+
+use crate::follower::{DelayRespMatch, Follower, FollowerConfig, Stamp};
+use crate::servo::{LockState, ServoConfig, TimestampQuality};
+use crate::sys::PtpIo;
+use crate::wire;
+
+/// How the service is configured.
+#[derive(Debug, Clone)]
+pub struct ServiceConfig {
+    /// Media interface to follow on — never the management NIC (ADR 0020).
+    pub interface: String,
+    pub group: Ipv4Addr,
+    pub domain: u8,
+    pub match_mode: DelayRespMatch,
+    pub delay_req_interval_s: f64,
+    pub path_delay_filter_len: usize,
+    /// Window over which the published error estimate is the worst
+    /// |offset| seen. Five seconds is long enough to catch the wander and
+    /// short enough that a recovering clock stops being punished for it.
+    pub error_window: Duration,
+}
+
+impl ServiceConfig {
+    /// The SMPTE ST 2059-2 defaults, on `interface`.
+    pub fn smpte(interface: impl Into<String>) -> ServiceConfig {
+        ServiceConfig {
+            interface: interface.into(),
+            group: wire::PRIMARY_GROUP,
+            domain: wire::SMPTE_DEFAULT_DOMAIN,
+            match_mode: DelayRespMatch::Strict,
+            delay_req_interval_s: 0.25,
+            path_delay_filter_len: 64,
+            error_window: Duration::from_secs(5),
+        }
+    }
+}
+
+/// The affine estimate plus everything a consumer needs to judge it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PtpSnapshot {
+    /// Raw host-clock instant the estimate is anchored at.
+    pub anchor_raw_ns: u64,
+    /// Grandmaster time at that instant.
+    pub anchor_ptp_ns: i64,
+    /// Rate of the virtual clock against the raw host clock.
+    pub freq_ppb: f64,
+    pub state: LockState,
+    /// Worst |offset| over the configured window, nanoseconds.
+    pub error_ns: u64,
+    /// Steps applied since the service started. The first is the
+    /// acquisition; any later one moved a running clock.
+    pub steps: u32,
+    /// Set once the follower has locked at least once — before that,
+    /// `now()` is the raw host clock and means nothing about PTP.
+    pub ever_locked: bool,
+}
+
+impl PtpSnapshot {
+    /// Grandmaster time at a raw host-clock instant.
+    pub fn estimate(&self, raw_ns: u64) -> i64 {
+        let elapsed = raw_ns as f64 - self.anchor_raw_ns as f64;
+        self.anchor_ptp_ns + (elapsed * (1.0 + self.freq_ppb / 1e9)) as i64
+    }
+}
+
+/// A sequence lock over the estimate. One writer, many readers.
+#[derive(Debug)]
+struct Shared {
+    seq: AtomicU64,
+    anchor_raw_ns: AtomicU64,
+    anchor_ptp_ns: AtomicI64,
+    /// `f64::to_bits`, because there is no `AtomicF64`.
+    freq_bits: AtomicU64,
+    state: AtomicU32,
+    error_ns: AtomicU64,
+    steps: AtomicU32,
+    ever_locked: AtomicBool,
+    /// The grandmaster's EUI-64, published once a master is selected.
+    gm: std::sync::Mutex<Option<GrandmasterId>>,
+    stop: AtomicBool,
+}
+
+fn state_to_u32(s: LockState) -> u32 {
+    match s {
+        LockState::Unlocked => 0,
+        LockState::Stepping => 1,
+        LockState::Settling => 2,
+        LockState::Locked => 3,
+    }
+}
+
+fn state_from_u32(v: u32) -> LockState {
+    match v {
+        1 => LockState::Stepping,
+        2 => LockState::Settling,
+        3 => LockState::Locked,
+        _ => LockState::Unlocked,
+    }
+}
+
+impl Shared {
+    fn new() -> Shared {
+        Shared {
+            seq: AtomicU64::new(0),
+            anchor_raw_ns: AtomicU64::new(0),
+            anchor_ptp_ns: AtomicI64::new(0),
+            freq_bits: AtomicU64::new(0f64.to_bits()),
+            state: AtomicU32::new(0),
+            error_ns: AtomicU64::new(0),
+            steps: AtomicU32::new(0),
+            ever_locked: AtomicBool::new(false),
+            gm: std::sync::Mutex::new(None),
+            stop: AtomicBool::new(false),
+        }
+    }
+
+    /// Writer side. Odd sequence means "in flight"; readers spin past it.
+    fn publish(&self, s: PtpSnapshot) {
+        let seq = self.seq.load(Ordering::Relaxed);
+        self.seq.store(seq.wrapping_add(1), Ordering::Release);
+        // The fields are only valid between the two sequence writes, and
+        // the fences are what make that true for a reader on another core.
+        std::sync::atomic::fence(Ordering::Release);
+        self.anchor_raw_ns.store(s.anchor_raw_ns, Ordering::Relaxed);
+        self.anchor_ptp_ns.store(s.anchor_ptp_ns, Ordering::Relaxed);
+        self.freq_bits
+            .store(s.freq_ppb.to_bits(), Ordering::Relaxed);
+        self.state.store(state_to_u32(s.state), Ordering::Relaxed);
+        self.error_ns.store(s.error_ns, Ordering::Relaxed);
+        self.steps.store(s.steps, Ordering::Relaxed);
+        self.ever_locked.store(s.ever_locked, Ordering::Relaxed);
+        std::sync::atomic::fence(Ordering::Release);
+        self.seq.store(seq.wrapping_add(2), Ordering::Release);
+    }
+
+    /// Reader side. Retries while the writer is mid-update.
+    fn read(&self) -> PtpSnapshot {
+        loop {
+            let before = self.seq.load(Ordering::Acquire);
+            if !before.is_multiple_of(2) {
+                std::hint::spin_loop();
+                continue;
+            }
+            let snap = PtpSnapshot {
+                anchor_raw_ns: self.anchor_raw_ns.load(Ordering::Relaxed),
+                anchor_ptp_ns: self.anchor_ptp_ns.load(Ordering::Relaxed),
+                freq_ppb: f64::from_bits(self.freq_bits.load(Ordering::Relaxed)),
+                state: state_from_u32(self.state.load(Ordering::Relaxed)),
+                error_ns: self.error_ns.load(Ordering::Relaxed),
+                steps: self.steps.load(Ordering::Relaxed),
+                ever_locked: self.ever_locked.load(Ordering::Relaxed),
+            };
+            std::sync::atomic::fence(Ordering::Acquire);
+            if self.seq.load(Ordering::Acquire) == before {
+                return snap;
+            }
+        }
+    }
+}
+
+/// A running PTP follower.
+///
+/// Dropping it stops the thread and joins it, so a service cannot outlive
+/// the socket it is following on.
+pub struct PtpService {
+    shared: Arc<Shared>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl PtpService {
+    /// Starts a follower on `cfg.interface`.
+    ///
+    /// macOS only, and deliberately so — see [`PtpTimeBase`] for why the
+    /// Linux timestamping domains do not line up with the media clock yet.
+    pub fn start(cfg: ServiceConfig) -> io::Result<PtpService> {
+        if !cfg!(target_os = "macos") {
+            return Err(io::Error::other(
+                "PtpService drives a media clock and only macOS's software \
+                 timestamps share a domain with the engine's raw clock \
+                 (see PtpTimeBase); on Linux use lunalux-ptpwatch to measure",
+            ));
+        }
+        let shared = Arc::new(Shared::new());
+        let worker = Arc::clone(&shared);
+        // Open the sockets on *this* thread so a bad interface is an error
+        // the caller gets, not a thread that dies quietly behind them.
+        let run_cfg = crate::run::RunConfig {
+            interface: cfg.interface.clone(),
+            group: cfg.group,
+            domain: cfg.domain,
+            seconds: 0.0,
+            quality: TimestampQuality::Software,
+            servo: ServoConfig::for_quality(TimestampQuality::Software),
+            match_mode: cfg.match_mode,
+            delay_req_interval_s: cfg.delay_req_interval_s,
+            path_delay_filter_len: cfg.path_delay_filter_len,
+            warmup_samples: 0,
+        };
+        let mut io = crate::open_io(&run_cfg)?;
+        let thread = thread::Builder::new()
+            .name("lunalux-ptp".to_string())
+            .spawn(move || follow(io.as_mut(), &cfg, &worker))?;
+        Ok(PtpService {
+            shared,
+            thread: Some(thread),
+        })
+    }
+
+    /// A timebase reading this service's estimate.
+    pub fn timebase(&self) -> PtpTimeBase {
+        PtpTimeBase {
+            shared: Arc::clone(&self.shared),
+            host: lunalux_timebase::SystemTimeBase::new(),
+        }
+    }
+
+    pub fn snapshot(&self) -> PtpSnapshot {
+        self.shared.read()
+    }
+
+    pub fn grandmaster(&self) -> Option<GrandmasterId> {
+        self.shared.gm.lock().ok().and_then(|g| g.clone())
+    }
+
+    /// Blocks until the follower reaches `Locked`, or `timeout` passes.
+    ///
+    /// This is how a caller avoids the acquisition step landing under a
+    /// running session — take the lock first, take the session's epoch
+    /// second. Returns whether it locked.
+    pub fn wait_for_lock(&self, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        while Instant::now() < deadline {
+            if self.shared.read().state == LockState::Locked {
+                return true;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        self.shared.read().state == LockState::Locked
+    }
+}
+
+impl Drop for PtpService {
+    fn drop(&mut self) {
+        self.shared.stop.store(true, Ordering::Release);
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
+/// The follower loop, run on the service thread.
+fn follow(io: &mut dyn PtpIo, cfg: &ServiceConfig, shared: &Shared) {
+    let identity = io.identity();
+    let mut follower = Follower::new(FollowerConfig {
+        domain: cfg.domain,
+        identity,
+        delay_req_interval_s: cfg.delay_req_interval_s,
+        match_mode: cfg.match_mode,
+        servo: ServoConfig::for_quality(TimestampQuality::Software),
+        path_delay_filter_len: cfg.path_delay_filter_len,
+        announce_timeout_s: 5.0,
+    });
+
+    let mut buf = [0u8; 2_048];
+    let mut steps = 0u32;
+    let mut ever_locked = false;
+    // (raw instant, |offset|) over the error window.
+    let mut recent: std::collections::VecDeque<(f64, f64)> = std::collections::VecDeque::new();
+    let window_ns = cfg.error_window.as_nanos() as f64;
+    let mut published_gm: Option<GrandmasterId> = None;
+
+    while !shared.stop.load(Ordering::Acquire) {
+        // A short poll so `stop` is noticed promptly on shutdown.
+        if io.wait(50).unwrap_or(false) {
+            while let Ok(Some(got)) = io.recv(&mut buf) {
+                let msg = &buf[..got.len];
+                // A Sync we cannot stamp in the run's own domain is not a
+                // weaker sample, it is one from another clock. Drop it.
+                if !got.kernel_stamped && is_sync(msg) {
+                    continue;
+                }
+                let at = Stamp {
+                    ts_ns: got.ts_ns,
+                    sched_ns: got.sched_ns,
+                };
+                if let Some(sample) = follower.on_message(at, msg) {
+                    if sample.stepped {
+                        steps = steps.saturating_add(1);
+                        recent.clear();
+                    }
+                    if sample.state == LockState::Locked {
+                        ever_locked = true;
+                    }
+                    recent.push_back((sample.local_ns, sample.filtered_offset_ns.abs()));
+                    while recent
+                        .front()
+                        .is_some_and(|(t, _)| sample.local_ns - t > window_ns)
+                    {
+                        recent.pop_front();
+                    }
+                    let error_ns =
+                        recent.iter().fold(0.0_f64, |m, (_, e)| m.max(*e)).max(0.0) as u64;
+
+                    // The follower's timestamping domain on macOS is the
+                    // mach timebase, which is the same clock
+                    // `SystemTimeBase` reads — the whole reason this
+                    // backend is sound. `anchor_raw_ns` is therefore
+                    // directly comparable to `raw_clock_ns()`.
+                    shared.publish(PtpSnapshot {
+                        anchor_raw_ns: sample.local_ns.max(0.0) as u64,
+                        anchor_ptp_ns: follower
+                            .estimate_ptp_ns(sample.local_ns)
+                            .min(i64::MAX as i128) as i64,
+                        freq_ppb: follower.freq_ppb(),
+                        state: sample.state,
+                        error_ns,
+                        steps,
+                        ever_locked,
+                    });
+                }
+            }
+        }
+
+        if published_gm.is_none() {
+            if let Some(master) = follower.master() {
+                let gm = GrandmasterId {
+                    version: "IEEE1588-2008".to_string(),
+                    identity: GrandmasterId::format_eui64(master.grandmaster.0),
+                    domain: Some(cfg.domain),
+                };
+                if let Ok(mut slot) = shared.gm.lock() {
+                    *slot = Some(gm.clone());
+                }
+                published_gm = Some(gm);
+            }
+        }
+
+        let now = io.sched_now_ns();
+        follower.check_announce_timeout(now);
+        if let Some(seq) = follower.delay_req_due(now) {
+            let msg = follower.build_delay_req(seq);
+            if let Ok(Some(t3)) = io.send_delay_req(&msg) {
+                follower.on_delay_req_sent(seq, t3);
+            }
+        }
+    }
+}
+
+fn is_sync(msg: &[u8]) -> bool {
+    wire::Header::parse(msg)
+        .map(|h| h.message_type == wire::MessageType::Sync)
+        .unwrap_or(false)
+}
+
+/// A [`TimeBase`] whose media time is the grandmaster's.
+///
+/// # Why this is macOS-only
+///
+/// The estimate maps *the host's raw monotonic clock* onto grandmaster
+/// time, so the clock the follower stamps packets with and the clock
+/// `raw_clock_ns()` reads must be the same one. On macOS they are:
+/// `SO_TIMESTAMP_MONOTONIC` delivers mach ticks and `lunalux-timebase`
+/// reads `mach_absolute_time`, so the two agree by construction (there is
+/// a test).
+///
+/// On Linux they do not. Hardware timestamps arrive in the NIC's **PHC**
+/// domain, which no `clock_gettime` reads; software timestamps arrive in
+/// **`CLOCK_REALTIME`**, which is NTP-disciplined and which `research/01`
+/// bans from media timing outright — while `lunalux-timebase`'s Linux
+/// backend reads `CLOCK_MONOTONIC_RAW`. Bridging either into the media
+/// clock is real work and is not this brief's (`mac-is-the-target`).
+/// [`PtpService::start`] refuses rather than quietly serving a clock
+/// built on a domain mismatch.
+pub struct PtpTimeBase {
+    shared: Arc<Shared>,
+    host: lunalux_timebase::SystemTimeBase,
+}
+
+impl PtpTimeBase {
+    pub fn snapshot(&self) -> PtpSnapshot {
+        self.shared.read()
+    }
+}
+
+impl TimeBase for PtpTimeBase {
+    fn now(&self) -> MediaTime {
+        let raw = self.host.raw_clock_ns().unwrap_or(0);
+        let snap = self.shared.read();
+        if !snap.ever_locked {
+            // No grandmaster time to report yet. The raw host clock is
+            // monotonic and honest, and `quality()` says FreeRunning so
+            // nothing downstream mistakes it for PTP.
+            return MediaTime(raw.min(i64::MAX as u64) as i64);
+        }
+        MediaTime(snap.estimate(raw))
+    }
+
+    fn quality(&self) -> ClockQuality {
+        let snap = self.shared.read();
+        let gm = self.shared.gm.lock().ok().and_then(|g| g.clone());
+        let state = match snap.state {
+            LockState::Locked => ClockState::Locked,
+            // Settling or stepping *after* a lock is holdover: the
+            // estimate is still the grandmaster's, coasting. Before the
+            // first lock it is not the grandmaster's at all.
+            _ if snap.ever_locked => ClockState::Holdover,
+            _ => ClockState::FreeRunning,
+        };
+        let source = match &gm {
+            Some(gm) => format!(
+                "sw-ptp gm={} domain={}",
+                gm.identity,
+                gm.domain.unwrap_or(0)
+            ),
+            None => "sw-ptp (no master)".to_string(),
+        };
+        ClockQuality {
+            state,
+            est_error: snap
+                .ever_locked
+                .then(|| Duration::from_nanos(snap.error_ns)),
+            source,
+            // Only a clock that is actually disciplined names its
+            // grandmaster. A free-running backend that named one would be
+            // inviting a `ts-refclk:ptp=` it has not earned.
+            grandmaster: match state {
+                ClockState::Locked | ClockState::Holdover => gm,
+                ClockState::FreeRunning => None,
+            },
+        }
+    }
+
+    fn raw_clock_ns(&self) -> Option<u64> {
+        self.host.raw_clock_ns()
+    }
+
+    /// Deliberately not overridden beyond the host's: ADR 0014's wallclock
+    /// is RTCP/NMOS only and stays `CLOCK_REALTIME`. PTP disciplines the
+    /// *media* clock here and nothing else — ADR 0014 is untouched.
+    fn wallclock_ns(&self) -> Option<u64> {
+        self.host.wallclock_ns()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The seqlock must hand a reader a self-consistent snapshot even
+    /// while a writer is hammering it — a torn one would put the media
+    /// clock somewhere it never was.
+    #[test]
+    fn the_seqlock_never_hands_out_a_torn_snapshot() {
+        let shared = Arc::new(Shared::new());
+        let writer = Arc::clone(&shared);
+        let stop = Arc::new(AtomicBool::new(false));
+        let wstop = Arc::clone(&stop);
+        let h = thread::spawn(move || {
+            let mut i = 0i64;
+            while !wstop.load(Ordering::Acquire) {
+                // Every published snapshot obeys anchor_ptp == anchor_raw * 2.
+                writer.publish(PtpSnapshot {
+                    anchor_raw_ns: i as u64,
+                    anchor_ptp_ns: i * 2,
+                    freq_ppb: i as f64,
+                    state: LockState::Locked,
+                    error_ns: i as u64,
+                    steps: 0,
+                    ever_locked: true,
+                });
+                i += 1;
+            }
+        });
+        for _ in 0..200_000 {
+            let s = shared.read();
+            assert_eq!(
+                s.anchor_ptp_ns,
+                s.anchor_raw_ns as i64 * 2,
+                "torn snapshot: {s:?}"
+            );
+            assert_eq!(s.error_ns, s.anchor_raw_ns);
+        }
+        stop.store(true, Ordering::Release);
+        h.join().unwrap();
+    }
+
+    /// The affine map is the follower's, and it must agree with it
+    /// exactly — this is the arithmetic every RTP timestamp rests on.
+    #[test]
+    fn the_snapshot_estimates_grandmaster_time_affinely() {
+        let snap = PtpSnapshot {
+            anchor_raw_ns: 1_000,
+            anchor_ptp_ns: 24_031_000_000_000,
+            freq_ppb: 10_000.0, // +10 ppm
+            state: LockState::Locked,
+            error_ns: 0,
+            steps: 1,
+            ever_locked: true,
+        };
+        assert_eq!(snap.estimate(1_000), 24_031_000_000_000);
+        // One second of raw time later, 10 ppm ahead.
+        assert_eq!(snap.estimate(1_000 + 1_000_000_000), 24_032_000_010_000);
+    }
+
+    /// Before the first lock the backend must not claim a grandmaster,
+    /// however much a caller would like one — that is the whole of
+    /// ADR 0027 §5 in one assertion.
+    #[test]
+    fn an_unlocked_service_reports_free_running_and_names_no_grandmaster() {
+        let shared = Arc::new(Shared::new());
+        let tb = PtpTimeBase {
+            shared: Arc::clone(&shared),
+            host: lunalux_timebase::SystemTimeBase::new(),
+        };
+        let q = tb.quality();
+        assert_eq!(q.state, ClockState::FreeRunning);
+        assert!(q.grandmaster.is_none());
+        assert!(q.est_error.is_none());
+        // And `now()` is still monotonic, because a sender may be running
+        // on it already.
+        let a = tb.now();
+        let b = tb.now();
+        assert!(b >= a);
+    }
+
+    /// Once locked with a master, the quality carries the identity the
+    /// SDP will print — spelled RFC 7273's way, not the parser's.
+    #[test]
+    fn a_locked_service_names_its_grandmaster_in_rfc7273_spelling() {
+        let shared = Arc::new(Shared::new());
+        *shared.gm.lock().unwrap() = Some(GrandmasterId {
+            version: "IEEE1588-2008".to_string(),
+            identity: GrandmasterId::format_eui64([0x7c, 0x2e, 0x0d, 0xff, 0xfe, 0x1b, 0xa4, 0x74]),
+            domain: Some(127),
+        });
+        shared.publish(PtpSnapshot {
+            anchor_raw_ns: 0,
+            anchor_ptp_ns: 0,
+            freq_ppb: 0.0,
+            state: LockState::Locked,
+            error_ns: 37_000,
+            steps: 1,
+            ever_locked: true,
+        });
+        let tb = PtpTimeBase {
+            shared,
+            host: lunalux_timebase::SystemTimeBase::new(),
+        };
+        let q = tb.quality();
+        assert_eq!(q.state, ClockState::Locked);
+        let gm = q.grandmaster.expect("a locked clock names its master");
+        assert_eq!(gm.identity, "7C-2E-0D-FF-FE-1B-A4-74");
+        assert_eq!(gm.domain, Some(127));
+        assert_eq!(q.est_error, Some(Duration::from_nanos(37_000)));
+        assert!(q.source.contains("7C-2E-0D-FF-FE-1B-A4-74"), "{}", q.source);
+    }
+
+    /// **The assumption the whole backend rests on.** The follower stamps
+    /// packets with `SO_TIMESTAMP_MONOTONIC` (mach ticks, converted in
+    /// `sys::darwin`) and `PtpTimeBase::now` maps them through
+    /// `lunalux-timebase`'s raw clock. If those two ever stopped being the
+    /// same clock, every RTP timestamp this brief produces would be wrong
+    /// by their difference, silently. So: assert it.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_followers_stamping_clock_is_the_engines_raw_clock() {
+        use lunalux_timebase::SystemTimeBase;
+        let host = SystemTimeBase::new();
+        // Read both back to back, several times, and take the closest
+        // pair — on a loaded machine any single pair can be preempted
+        // between the two reads, and that gap is not a clock difference.
+        let mut best = f64::MAX;
+        for _ in 0..50 {
+            let a = host.raw_clock_ns().expect("darwin exposes a raw clock") as f64;
+            let b = crate::sys::darwin::raw_mach_ns();
+            let c = host.raw_clock_ns().expect("darwin exposes a raw clock") as f64;
+            // `b` was read between `a` and `c`, so if the clocks agree it
+            // lies in [a, c]. The width of that bracket is the read cost.
+            if b >= a && b <= c {
+                best = best.min(c - a);
+            }
+        }
+        assert!(
+            best < 1_000_000.0,
+            "the follower's mach reading never landed inside a back-to-back \
+             bracket of the engine's raw clock — they are not the same clock"
+        );
+    }
+
+    /// Losing the lock after having had one is holdover, not
+    /// free-running: the estimate is still the grandmaster's, coasting.
+    /// It keeps naming the master, because it is still that master's
+    /// clock — what it must never do is claim `Locked`.
+    #[test]
+    fn losing_the_lock_becomes_holdover_rather_than_free_running() {
+        let shared = Arc::new(Shared::new());
+        *shared.gm.lock().unwrap() = Some(GrandmasterId {
+            version: "IEEE1588-2008".to_string(),
+            identity: "7C-2E-0D-FF-FE-1B-A4-74".to_string(),
+            domain: Some(127),
+        });
+        shared.publish(PtpSnapshot {
+            anchor_raw_ns: 0,
+            anchor_ptp_ns: 0,
+            freq_ppb: 0.0,
+            state: LockState::Settling,
+            error_ns: 900_000,
+            steps: 1,
+            ever_locked: true,
+        });
+        let tb = PtpTimeBase {
+            shared,
+            host: lunalux_timebase::SystemTimeBase::new(),
+        };
+        assert_eq!(tb.quality().state, ClockState::Holdover);
+        assert!(tb.quality().grandmaster.is_some());
+    }
+}

@@ -1651,14 +1651,24 @@ impl Engine {
 
         let id = SessionId(self.next_id);
         let name = config.name.clone();
-        let (session, handles) =
-            SenderSession::spawn(id, config.clone(), audio, Arc::clone(&self.timebase))?;
+        // One reading of the clock, used twice: it decides what the SDP
+        // declares *and* whether the session anchors its RTP timeline to
+        // the reference clock. Reading it twice is how a file comes to
+        // claim `ts-refclk:ptp` over a free-running grid — the OBS-FIX-03
+        // shape of bug, where a prediction and an authority derive one
+        // fact from two inputs.
+        let clock_at_start = self.timebase.quality();
+        let (session, handles) = SenderSession::spawn(
+            id,
+            config.clone(),
+            audio,
+            Arc::clone(&self.timebase),
+            clock_at_start.clone(),
+        )?;
 
-        // Generated once the sockets are open, because two of its fields
-        // are only knowable then: the address the flow actually leaves
-        // from, and what the clock says about itself at session start.
-        let description =
-            config.to_stream_description(*handles.local_addr.ip(), &self.timebase.quality());
+        // Generated once the sockets are open, because the address the
+        // flow actually leaves from is only knowable then.
+        let description = config.to_stream_description(*handles.local_addr.ip(), &clock_at_start);
 
         let stats = session.stats_handle();
         let thread_policy = session.thread_policy();

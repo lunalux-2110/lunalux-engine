@@ -113,7 +113,7 @@ use lunalux_net::{
     reserve_realtime, spawn_tx, BufferPool, FlowId, PoolBuf, ThreadReservation, TxConfig, TxPacket,
     TxSender, TxSocket, TxSocketConfig,
 };
-use lunalux_timebase::{MediaTime, TimeBase};
+use lunalux_timebase::{ClockQuality, ClockState, MediaTime, TimeBase};
 use st2110_core::audio;
 use st2110_core::rtp::{self, RtpHeader, FIXED_HEADER_LEN, MAX_CSRC};
 use st2110_core::scanline::Packetizer;
@@ -214,6 +214,15 @@ impl SenderSession {
         config: SenderConfig,
         audio_source: Box<dyn AudioSource>,
         timebase: Arc<dyn TimeBase>,
+        // `clock_at_start` is what the clock said at session start — the
+        // *same* reading the caller used to build this sender's SDP,
+        // passed in rather than re-read here. Two reads of a live clock
+        // can disagree, and if they do, the file says `ts-refclk:ptp`
+        // while the grid was anchored free-running (or the reverse). That
+        // is precisely the shape of bug OBS-FIX-03 found — a prediction
+        // and an authority computing one fact from two inputs — so there
+        // is one input.
+        clock_at_start: ClockQuality,
     ) -> Result<(Self, SenderHandles), StreamError> {
         config.validate()?;
 
@@ -313,6 +322,13 @@ impl SenderSession {
             ext_seq: 0,
             frame_index: 0,
             epoch: None,
+            // A disciplined clock means the RTP timeline is the reference
+            // clock's, not this session's. Captured here, from the
+            // caller's single reading, and never re-read.
+            media_clock_referenced: matches!(
+                clock_at_start.state,
+                ClockState::Locked | ClockState::Holdover
+            ),
             next_report: None,
             offered: 0,
             rtp_packets: 0,
@@ -644,6 +660,22 @@ impl Schedule {
     }
 }
 
+/// The RTP timestamp that a reference-clock instant maps to.
+///
+/// ST 2110-10's rule, and the arithmetic is the whole of it:
+/// `rtp = floor(t x rate / 10^9) mod 2^32`, with `t` nanoseconds on the
+/// reference clock's own timescale. Two devices locked to one grandmaster
+/// compute the same number for the same instant without exchanging
+/// anything, which is what "traceable" buys.
+///
+/// Euclidean division so that a negative instant — which a grandmaster on
+/// an arbitrary timescale could in principle hand us — floors rather than
+/// truncating toward zero, keeping the map monotonic across the origin.
+pub(crate) fn rtp_offset_for_epoch(epoch: MediaTime, rate_hz: u32) -> u32 {
+    let ticks = (epoch.0 as i128 * i128::from(rate_hz)).div_euclid(1_000_000_000);
+    ticks.rem_euclid(1i128 << 32) as u32
+}
+
 // =====================================================================
 // The session thread
 // =====================================================================
@@ -668,6 +700,14 @@ struct Core {
     frame_index: u64,
     /// Fixed when the first frame is submitted; `None` before that.
     epoch: Option<MediaTime>,
+    /// Whether this session's RTP timeline is anchored to the reference
+    /// clock rather than to its own epoch — decided once, from the same
+    /// clock reading the SDP was built from.
+    ///
+    /// True means `rtp(t) = t x rate` with `t` grandmaster time, which is
+    /// exactly what this session's `a=mediaclk:direct=0` and
+    /// `a=ts-refclk:ptp=` promise a receiver.
+    media_clock_referenced: bool,
     next_report: Option<MediaTime>,
     /// Every packet this session has successfully handed to the TX
     /// thread, media and RTCP alike. Teardown waits for the TX counters
@@ -782,11 +822,30 @@ impl Core {
     /// Packetize one frame onto the grid and hand it to the pacer.
     fn send_frame(&mut self, data: FrameBuf) {
         let now = self.timebase.now();
-        let epoch = *self.epoch.get_or_insert_with(|| {
-            // The first frame defines the grid, a little in the future so
-            // that its own first packet is not already late.
-            MediaTime(now.0 + STARTUP_LEAD.as_nanos() as i64)
-        });
+        let epoch = match self.epoch {
+            Some(epoch) => epoch,
+            None => {
+                // The first frame defines the grid, a little in the future
+                // so that its own first packet is not already late.
+                let epoch = MediaTime(now.0 + STARTUP_LEAD.as_nanos() as i64);
+                if self.media_clock_referenced {
+                    // ST 2110-10's media clock: the RTP timestamp *is* the
+                    // reference clock's time in ticks, so the timeline has
+                    // no session-relative component at all. Anchoring it
+                    // here is what makes `a=mediaclk:direct=0` true — and
+                    // what lets a receiver locked to the same grandmaster
+                    // put our samples on its own timeline, which is the
+                    // whole reason the converter would embed our audio.
+                    self.schedule.rtp_offset = rtp_offset_for_epoch(epoch, VIDEO_RTP_CLOCK_HZ);
+                    if let Some(audio) = &mut self.audio {
+                        audio.config.rtp_offset =
+                            rtp_offset_for_epoch(epoch, audio.config.format.sample_rate);
+                    }
+                }
+                self.epoch = Some(epoch);
+                epoch
+            }
+        };
 
         // Which slot this frame belongs in. Normally the next one; after a
         // producer stall, the first slot still ahead of us — the grid does

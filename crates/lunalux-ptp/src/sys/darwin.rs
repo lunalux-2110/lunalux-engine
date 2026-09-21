@@ -78,6 +78,14 @@ impl MachTimebase {
     }
 }
 
+/// The mach-domain clock reading this backend stamps in, in nanoseconds.
+///
+/// Exposed so `service`'s tests can assert it is the same clock
+/// `lunalux-timebase` reads — the assumption `PtpTimeBase` rests on.
+pub fn raw_mach_ns() -> f64 {
+    MachTimebase::get().now_ns()
+}
+
 /// The macOS PTP socket pair: event (319) and general (320).
 pub struct DarwinIo {
     event: OwnedFd,

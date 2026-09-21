@@ -26,3 +26,7 @@ authors.workspace = true
 #   (ADR 0003 bans copyleft here). The PI servo in `servo.rs` is our own,
 #   written from the control-loop description.
 libc.workspace = true
+# The `TimeBase` contract (PTP-02). This crate supplies a *backend* for
+# it — `service::PtpTimeBase` — so the dependency runs this way round and
+# `lunalux-timebase` stays free of any protocol.
+lunalux-timebase.workspace = true
