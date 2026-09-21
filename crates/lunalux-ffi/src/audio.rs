@@ -399,9 +399,38 @@ mod tests {
             // 48 frames is one 1 ms packet at 48 kHz — the size the sender
             // actually pulls.
             let mut out = [0i32; 48 * 2];
-            while got.len() < 4096 {
+            // Stop when 4096 real samples have crossed, **not** when 4096
+            // slots have been pulled.
+            //
+            // The difference is the whole reliability of this test. A
+            // consumer that stops after a fixed number of *pulls* stops
+            // after however much silence the scheduler happened to hand
+            // it: it can outrun a producer that has not been given a
+            // timeslice yet, fill `got` with zeros, and leave only a few
+            // hundred real samples for the ordering check below. That is
+            // not a load problem and no amount of test isolation fixes it
+            // — LX-03 measured it failing 4 times in 10 on a completely
+            // idle machine, and it was the one thing standing between
+            // the-brain and a green Linux gate.
+            //
+            // Counting what crossed is also strictly the stronger test.
+            // The ring is lossless by construction — `push` refuses a
+            // block it has no room for and the producer retries, so every
+            // sample written is eventually readable — which means this
+            // loop terminates on any scheduler, and when it does, the
+            // comparison below covers *all* 4096 samples instead of
+            // whatever fraction of them happened to make it.
+            let mut crossed = 0usize;
+            while crossed < 4096 {
                 consumer.pull(&mut out);
-                got.extend(out.chunks(2).map(|frame| frame[0]));
+                for frame in out.chunks(2) {
+                    got.push(frame[0]);
+                    // Silence is the padding `pull` writes when the ring
+                    // was empty; the producer never sends a zero.
+                    if frame[0] != 0 {
+                        crossed += 1;
+                    }
+                }
                 std::thread::yield_now();
             }
             got
@@ -439,6 +468,9 @@ mod tests {
             assert_eq!(sample, want, "after {checked} samples");
             checked += 1;
         }
-        assert!(checked > 2000, "only {checked} samples crossed");
+        // Every sample, not "enough" of them: the consumer above ran
+        // until they had all crossed, so a shortfall here is the ring
+        // losing or duplicating one, never the scheduler.
+        assert_eq!(checked, 4096, "samples crossed");
     }
 }
