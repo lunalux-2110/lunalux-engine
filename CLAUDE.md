@@ -63,6 +63,22 @@ engine library crates in `crates/`, CLI tools in `tools/`.
   a real failure mode, not a benchmark quirk. If a run looks anomalously
   slow, suspect contention (another build running, a bloated `target/`)
   before suspecting a regression in the suite itself.
+- **`scripts/linux-gate.sh [host]` is the same gate on real Linux**
+  (LX-01, default host `the-brain`). It rsyncs this worktree over the
+  management NIC, runs `scripts/test-gate.sh` there, streams the output
+  back and exits with that gate's own status. Cold ~3 min, warm ~110 s.
+  Each worktree gets its own remote directory and `target/`, so parallel
+  sessions do not share a build. `.git` is not copied — commit locally,
+  then sync and gate.
+
+  **Green on Linux means the whole default profile minus the `cfg`'d-out
+  Darwin tests, with no exclusions.** Run it whenever you touch anything
+  with a `#[cfg(target_os = ...)]` in it: CI is retired, so this box is
+  the only thing standing behind "portable". LX-02 is the worked example
+  — a `cfg(not(target_os = "macos"))` arm that built and passed
+  everywhere while reporting a syscall count 62.5x too low, caught by
+  this gate and nothing else.
+
 - **When the gate is slow, it is the environment, not the suite.**
   T-01 measured the suite at ~20s warm / ~130s cold, and traced every
   20-40 minute run to contention: a second build racing this one, a
