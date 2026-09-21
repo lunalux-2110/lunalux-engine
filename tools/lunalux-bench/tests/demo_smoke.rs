@@ -1022,6 +1022,10 @@ fn a_controller_enabling_our_pattern_sender_starts_and_stops_real_packets() {
     let device = ReceiverDevice::start();
     let launcher = Arc::new(FakeLauncher::new(true));
     let app = start_app(&device, Arc::clone(&launcher));
+    // The page, only so this test can read the demo's own phase — the
+    // activation below is still driven entirely over IS-05, with no Start
+    // button anywhere in it.
+    let probe_page = serve_for_test(&app);
     let node_port = serve_node_for_test(&app.node(), || {
         let receiving = Arc::clone(&app);
         let sending = Arc::clone(&app);
@@ -1083,21 +1087,43 @@ fn a_controller_enabling_our_pattern_sender_starts_and_stops_real_packets() {
     let id = ids[0].clone();
     let (group, port) = declared[0].clone();
 
-    let listening = UdpSocket::bind(("127.0.0.1", port)).expect("a socket to hear the pattern on");
-    listening
-        .set_read_timeout(Some(Duration::from_millis(200)))
-        .unwrap();
-
     node_patch(
         node_port,
         &format!("/x-nmos/connection/v1.1/single/senders/{id}/staged"),
         r#"{"master_enable":true,"activation":{"mode":"activate_immediate"}}"#,
     );
 
-    let mut buf = [0u8; 2048];
+    // Wait for the *demo's own* arrival check to finish before opening a
+    // socket of our own on that port, rather than holding one open across
+    // the activation.
+    //
+    // This ordering is load-bearing on Linux, and it is the whole of
+    // LX-03's demo_smoke story. A started demo verifies its own stream by
+    // binding `0.0.0.0:port` with SO_REUSEADDR *and* SO_REUSEPORT, which
+    // is correct and is what lets the status panel sample the same group
+    // while a run is going. Linux, though, requires **every** socket on a
+    // port to set SO_REUSEPORT before any of them may share it — so this
+    // test's plain `UdpSocket::bind` was enough to make the product's
+    // careful socket fail with EADDRINUSE. The demo then reported, quite
+    // honestly, "Could not check whether video is arriving", marked itself
+    // failed, and the reconcile pass cleared `master_enable` back to false
+    // — a red gate whose cause was the test, not the code under test.
+    //
+    // Darwin let the same pair of binds through, which is why this stood
+    // for as long as it did. Giving our socket the reuse flags would not
+    // fix it either: on Linux a socket bound to a specific address takes
+    // delivery ahead of a wildcard one, so we would bind successfully and
+    // then quietly starve the very arrival check we are waiting on.
+    // Waiting is the fix, and it costs the test nothing — a live demo is a
+    // demo whose packets have already been seen on the wire by a real
+    // socket.
+    let phase_is_live = wait_until(Duration::from_secs(20), || {
+        (sender_state(&probe_page, 0)?["phase"] == "live").then_some(())
+    });
     assert!(
-        wait_until(Duration::from_secs(20), || listening.recv(&mut buf).ok()).is_some(),
-        "enabling the sender over IS-05 put no packets on {group}:{port}"
+        phase_is_live.is_some(),
+        "the sender never went live: {:?}",
+        sender_state(&probe_page, 0)
     );
     assert_eq!(
         launcher.spawned.load(Ordering::Relaxed),
@@ -1111,6 +1137,20 @@ fn a_controller_enabling_our_pattern_sender_starts_and_stops_real_packets() {
             &format!("/x-nmos/connection/v1.1/single/senders/{id}/active")
         )["master_enable"],
         Value::Bool(true)
+    );
+
+    // Now our own ears on the wire, independent of anything the demo
+    // reports about itself: `master_enable: true` that produced no packets
+    // is exactly the silent lie this project keeps finding in other
+    // people's boxes, and this test exists to refuse to tell it.
+    let listening = UdpSocket::bind(("127.0.0.1", port)).expect("a socket to hear the pattern on");
+    listening
+        .set_read_timeout(Some(Duration::from_millis(200)))
+        .unwrap();
+    let mut buf = [0u8; 2048];
+    assert!(
+        wait_until(Duration::from_secs(20), || listening.recv(&mut buf).ok()).is_some(),
+        "enabling the sender over IS-05 put no packets on {group}:{port}"
     );
 
     // A second controller enabling a *different* sender starts a second

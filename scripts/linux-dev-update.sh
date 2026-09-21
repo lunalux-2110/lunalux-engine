@@ -1,0 +1,176 @@
+#!/bin/bash
+# Dev-channel updater for a build-from-source box: one command, no sudo.
+#
+#   bash scripts/linux-dev-update.sh           # pull, build, install
+#   bash scripts/linux-dev-update.sh setup     # say what this machine needs, change nothing
+#   bash scripts/linux-dev-update.sh --no-pull # build and install what is already here
+#
+# This is `dev-update.sh`'s counterpart, and it exists for the same reason:
+# so nobody hand-rolls the update loop on a dev machine ever again. It keeps
+# every one of that script's promises and changes only the mechanism.
+#
+#  - **No sudo, ever.** Binaries go to ~/.local/bin, which Ubuntu's own
+#    ~/.profile already puts on PATH. Uninstall is `rm` of those files.
+#  - **No release tarball**, because there is none for Linux: the Mac
+#    updates *to* a build, and this box updates *by* building. That is the
+#    whole difference. `gh` is not required (though it is used to clone if
+#    it is there); the update is a `git pull`.
+#  - **It does not touch capture permission.** There is nothing to touch:
+#    Linux receives over ordinary UDP sockets, so there is no /dev/bpf, no
+#    LaunchDaemon and no group to join. The macOS BPF ceremony has no
+#    Linux half.
+#
+# Needs, on a vanilla Ubuntu box: `git`, a C toolchain for the linker, and
+# rustup. `setup` names whichever of those is missing and the one apt line
+# that installs it — printed for a human to run, never run for them, since
+# apt is the one thing here that would want a password.
+set -euo pipefail
+
+# rustup puts cargo in ~/.cargo/bin and adds it to ~/.profile, which a
+# non-login `ssh host 'command'` never sources. That is how a box that
+# plainly has cargo reports "cargo: not found", and it has cost this
+# project a diagnosis more than once.
+export PATH="$HOME/.cargo/bin:$HOME/.local/bin:$PATH"
+
+REPO_URL="${LUNALUX_REPO_URL:-https://github.com/lunalux-2110/lunalux-engine.git}"
+CHECKOUT="${LUNALUX_CHECKOUT:-$HOME/lunalux-engine}"
+BIN_DIR="${LUNALUX_BIN_DIR:-$HOME/.local/bin}"
+
+# Every CLI this workspace produces except `lunalux-bench-app`, which is
+# the macOS .app bundle's menu-bar wrapper and means nothing here.
+BINARIES=(viewer-dev lunalux-probe lunalux-pattern lunalux-multiview lunalux-bench lunalux-ptpwatch lunalux-timelab)
+
+say() { printf '%s\n' "$*"; }
+die() { printf 'linux-dev-update: %s\n' "$*" >&2; exit 1; }
+
+# ------------------------------------------------------------ prerequisites
+
+missing_tools() {
+    local missing=()
+    command -v git >/dev/null 2>&1 || missing+=(git)
+    # `cc` is the linker rustc shells out to. Its absence is the single
+    # most common vanilla-Ubuntu failure, and rustc's own error for it
+    # ("linker `cc` not found") is further from the fix than this is.
+    command -v cc >/dev/null 2>&1 || missing+=(build-essential)
+    printf '%s\n' "${missing[@]}"
+}
+
+check_prereqs() {
+    local missing
+    mapfile -t missing < <(missing_tools)
+    # mapfile on empty input still yields one empty element.
+    if [ "${#missing[@]}" -gt 0 ] && [ -n "${missing[0]}" ]; then
+        say "Missing: ${missing[*]}"
+        say "  sudo apt install ${missing[*]}"
+        say ""
+        return 1
+    fi
+    if ! command -v cargo >/dev/null 2>&1; then
+        say "Missing: rustup (cargo is not on PATH)"
+        say "  curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh"
+        say "  ...then open a new shell, or: source \$HOME/.cargo/env"
+        say ""
+        return 1
+    fi
+    return 0
+}
+
+# ------------------------------------------------------------------- setup
+
+if [ "${1:-}" = "setup" ]; then
+    say "linux-dev-update builds $CHECKOUT and installs its binaries to $BIN_DIR."
+    say ""
+    if check_prereqs; then
+        say "Prerequisites: all present ($(cargo --version))."
+        say ""
+    fi
+    if [ -d "$CHECKOUT/.git" ]; then
+        say "Checkout: $CHECKOUT (on $(git -C "$CHECKOUT" rev-parse --abbrev-ref HEAD 2>/dev/null || echo '?'))"
+    else
+        say "Checkout: none yet — the first run clones $REPO_URL into $CHECKOUT."
+        say "  The repository is private, so git needs credentials once:"
+        say "  either 'gh auth login' (this script will use gh to clone), or an SSH key on the account."
+    fi
+    case ":$PATH:" in
+        *":$BIN_DIR:"*) say "PATH: $BIN_DIR is on it." ;;
+        *) say "PATH: $BIN_DIR is NOT on it. Ubuntu's ~/.profile adds it when the directory"
+           say "      exists at login, so this fixes itself after the first install + re-login."
+           say "      For this shell: export PATH=\"$BIN_DIR:\$PATH\"" ;;
+    esac
+    say ""
+    say "Installed now:"
+    for b in "${BINARIES[@]}"; do
+        if [ -x "$BIN_DIR/$b" ]; then
+            say "  $b  $("$BIN_DIR/$b" --version 2>/dev/null | head -1 || echo '?')"
+        else
+            say "  $b  (not installed)"
+        fi
+    done
+    say ""
+    say "Nothing was changed. Run without 'setup' to update."
+    exit 0
+fi
+
+PULL=1
+[ "${1:-}" = "--no-pull" ] && PULL=0
+
+check_prereqs || die "install the prerequisites above and run this again"
+
+# ------------------------------------------------------------ clone or pull
+
+if [ ! -d "$CHECKOUT/.git" ]; then
+    [ -e "$CHECKOUT" ] && die "$CHECKOUT exists but is not a git checkout; move it aside"
+    say "==> cloning into $CHECKOUT"
+    if command -v gh >/dev/null 2>&1 && gh auth status >/dev/null 2>&1; then
+        gh repo clone lunalux-2110/lunalux-engine "$CHECKOUT"
+    else
+        git clone "$REPO_URL" "$CHECKOUT"
+    fi
+elif [ "$PULL" = 1 ]; then
+    say "==> updating $CHECKOUT"
+    # Refuse rather than clobber: a session may have left work here, and
+    # silently stashing someone's uncommitted diff is not this script's
+    # decision to make.
+    if ! git -C "$CHECKOUT" diff --quiet || ! git -C "$CHECKOUT" diff --cached --quiet; then
+        die "$CHECKOUT has uncommitted changes — commit them, or re-run with --no-pull to build as-is"
+    fi
+    git -C "$CHECKOUT" pull --ff-only
+else
+    say "==> building $CHECKOUT as it stands (--no-pull)"
+fi
+
+BRANCH=$(git -C "$CHECKOUT" rev-parse --abbrev-ref HEAD)
+COMMIT=$(git -C "$CHECKOUT" rev-parse --short HEAD)
+say "==> $BRANCH at $COMMIT"
+
+# ------------------------------------------------------------------- build
+
+say "==> building (release)"
+# Unbuffered and streamed rather than captured: a cold build here is
+# minutes long, and a silent minute reads as a hang.
+( cd "$CHECKOUT" && cargo build --release "${BINARIES[@]/#/--bin=}" )
+
+# ----------------------------------------------------------------- install
+
+mkdir -p "$BIN_DIR"
+say "==> installing to $BIN_DIR"
+for b in "${BINARIES[@]}"; do
+    src="$CHECKOUT/target/release/$b"
+    [ -x "$src" ] || die "built, but $src is missing"
+    # Install via a temporary name and rename: `cp` over a running binary
+    # is ETXTBSY, and a rename swaps the directory entry while anything
+    # already running keeps the inode it started with.
+    cp "$src" "$BIN_DIR/.$b.new"
+    chmod +x "$BIN_DIR/.$b.new"
+    mv -f "$BIN_DIR/.$b.new" "$BIN_DIR/$b"
+    say "    $b"
+done
+
+say ""
+say "Installed $BRANCH ($COMMIT) to $BIN_DIR."
+case ":$PATH:" in
+    *":$BIN_DIR:"*) ;;
+    *) say "NOTE: $BIN_DIR is not on this shell's PATH — log in again, or"
+       say "      export PATH=\"$BIN_DIR:\$PATH\"" ;;
+esac
+say "Try:  viewer-dev --synthetic --duration 10"

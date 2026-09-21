@@ -79,6 +79,16 @@ engine library crates in `crates/`, CLI tools in `tools/`.
   everywhere while reporting a syscall count 62.5x too low, caught by
   this gate and nothing else.
 
+- **`scripts/linux-dev-update.sh` is how a Linux box gets a build**, and
+  it runs *on* that box (`ssh the-brain 'bash ~/lunalux-engine/scripts/linux-dev-update.sh'`).
+  It is `dev-update.sh`'s counterpart for a machine with no release
+  tarball to fetch: clone or pull, `cargo build --release`, install to
+  `~/.local/bin`. No sudo, and `setup` reports what a machine is missing
+  without changing anything. Do not hand-roll a build-and-copy loop on a
+  Linux box — if that script is wrong, fix it. It is distinct from
+  `linux-gate.sh`, which rsyncs a *worktree* to test uncommitted work and
+  deliberately leaves no installed binaries behind.
+
 - **When the gate is slow, it is the environment, not the suite.**
   T-01 measured the suite at ~20s warm / ~130s cold, and traced every
   20-40 minute run to contention: a second build racing this one, a

@@ -172,10 +172,21 @@ impl InterfaceSelector {
                     addr: Ipv4Addr::UNSPECIFIED,
                 })
             }
-            InterfaceSelector::Name(name) => list_interfaces()?
-                .into_iter()
-                .find(|i| &i.name == name)
-                .ok_or_else(|| NetError::InterfaceNotFound { name: name.clone() })?,
+            InterfaceSelector::Name(name) => {
+                let all = list_interfaces()?;
+                match all.iter().find(|i| &i.name == name) {
+                    Some(found) => found.clone(),
+                    // The refusal names what this host does have, so a Mac
+                    // name typed at a Linux box is corrected in one line
+                    // instead of sending the operator to `ip link`.
+                    None => {
+                        return Err(NetError::InterfaceNotFound {
+                            name: name.clone(),
+                            available: usable_interface_names(&all),
+                        })
+                    }
+                }
+            }
             InterfaceSelector::Index(index) => list_interfaces()?
                 .into_iter()
                 .find(|i| i.index == *index)
@@ -250,6 +261,87 @@ pub fn list_interfaces() -> Result<Vec<Interface>, NetError> {
 /// The interface with this kernel name, if any.
 pub fn find_interface(name: &str) -> Result<Option<Interface>, NetError> {
     Ok(list_interfaces()?.into_iter().find(|i| i.name == name))
+}
+
+/// The names worth suggesting when someone asks for an interface that is
+/// not here: the ones that could actually carry a 2110 flow.
+///
+/// Loopback and down interfaces are filtered out deliberately. A list that
+/// includes every `docker0`, `veth…` and `lo` is a haystack, and the whole
+/// value of naming alternatives is that the right answer is visible in it.
+fn usable_interface_names(all: &[Interface]) -> Vec<String> {
+    all.iter()
+        .filter(|i| i.is_usable_for_multicast() && !i.flags.is_loopback)
+        .map(|i| i.name.clone())
+        .collect()
+}
+
+/// Kernel names of the interfaces that carry a default route (`0.0.0.0/0`).
+///
+/// This is the one signal a machine gives for free about *what an interface
+/// is for*. A 2110 media network is an island: it has no gateway, because
+/// there is nowhere for a gateway to go. The management network is the one
+/// with the default route on it, because that is the one that reaches the
+/// world. So "not the default route's interface" is a much better first
+/// guess at the media NIC than kernel order is — see
+/// [`crate::iface`]'s callers in `lunalux-config`.
+///
+/// It is a *hint*, never a rule. Returning an empty list is always a legal
+/// answer and means "no opinion": a single-homed laptop's only NIC holds
+/// the default route and is still the right choice, and a host with policy
+/// routing may have no `0.0.0.0/0` entry at all.
+///
+/// # Platforms
+///
+/// **Linux** reads `/proc/net/route`, which is a stable, documented text
+/// interface and needs no privilege, no netlink socket and no new
+/// dependency.
+///
+/// **Everywhere else, including macOS, this returns an empty list** — no
+/// opinion, so discovery falls back to kernel order exactly as it did
+/// before this function existed. That is deliberate rather than
+/// unfinished: reading Darwin's routing table means a `sysctl`
+/// `NET_RT_DUMP` walk over variable-length `rt_msghdr` records, and doing
+/// it would change what a *first run on every Mac* chooses. LX-03's brief
+/// asks to keep macOS byte-for-byte where possible, and the two-NIC
+/// ambiguity this solves is the Linux box's today. The Darwin arm is a
+/// self-contained addition when a Mac wants it.
+pub fn default_route_interfaces() -> Vec<String> {
+    #[cfg(target_os = "linux")]
+    {
+        parse_proc_net_route(&std::fs::read_to_string("/proc/net/route").unwrap_or_default())
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        Vec::new()
+    }
+}
+
+/// The interface names holding a default route, out of `/proc/net/route`'s
+/// text.
+///
+/// Split from the file read so the parsing is testable without a kernel —
+/// including the malformed and truncated lines a `/proc` read can hand back
+/// while the routing table is changing under it.
+///
+/// Format (`net/ipv4/fib_trie.c`'s seq_file): a header line, then one route
+/// per line, tab-separated. Field 0 is the interface, 1 the destination and
+/// 7 the mask, both as little-endian hex. A default route is destination
+/// `00000000` with mask `00000000`.
+#[cfg(target_os = "linux")]
+fn parse_proc_net_route(text: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for line in text.lines().skip(1) {
+        let fields: Vec<&str> = line.split_whitespace().collect();
+        if fields.len() < 8 {
+            continue;
+        }
+        let is_zero = |hex: &str| u32::from_str_radix(hex, 16) == Ok(0);
+        if is_zero(fields[1]) && is_zero(fields[7]) && !out.contains(&fields[0].to_string()) {
+            out.push(fields[0].to_string());
+        }
+    }
+    out
 }
 
 /// Walk `getifaddrs` once, aggregating addresses per interface name.
@@ -650,6 +742,125 @@ mod tests {
         let default = InterfaceSelector::Default.resolve().unwrap();
         assert_eq!(default.addr, Ipv4Addr::UNSPECIFIED);
         assert_eq!(default.index, 0);
+    }
+
+    /// The refusal for a name this host does not have must *name the
+    /// alternatives*, not just say no.
+    ///
+    /// The bug this guards is a platform-names one and therefore invisible
+    /// on a single platform: a Mac calls its ports `en5`, a Linux box
+    /// calls them `eno1`/`ens6`, and the operator who types the wrong
+    /// family gets "no network interface named 'en5'" with no hint that
+    /// the machine has two perfectly good ports. Asserting on the message
+    /// rather than the variant is deliberate — the variant was always
+    /// right; the sentence was the part that was useless.
+    /// `/proc/net/route`'s default-route rows, and the rows that must not
+    /// be mistaken for them.
+    ///
+    /// The fixture is a real two-NIC table of the shape the project's own
+    /// Linux box has: a management port with the default route, a media
+    /// port with only its on-link subnet. Getting this backwards is the
+    /// whole failure mode — it would make discovery choose the interface
+    /// that cannot see a single 2110 flow.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_default_route_is_told_from_an_on_link_subnet() {
+        // Destination and Mask are little-endian hex: 0x0101A8C0 is
+        // 192.168.1.1, and 0x0000FFFF... the masks here are what the
+        // kernel prints for /24 (00FFFFFF) and for a default (00000000).
+        let table = "\
+Iface\tDestination\tGateway\tFlags\tRefCnt\tUse\tMetric\tMask\tMTU\tWindow\tIRTT
+eno1\t00000000\t0101A8C0\t0003\t0\t0\t100\t00000000\t0\t0\t0
+eno1\t0001A8C0\t00000000\t0001\t0\t0\t100\t00FFFFFF\t0\t0\t0
+ens6\t0000000A\t00000000\t0001\t0\t0\t101\t00FFFFFF\t0\t0\t0
+";
+        assert_eq!(parse_proc_net_route(table), vec!["eno1".to_string()]);
+    }
+
+    /// A `/proc` read can land mid-update, and a routing table can have
+    /// two default routes. Neither may panic or duplicate.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_torn_or_doubled_route_table_is_survivable() {
+        assert!(parse_proc_net_route("").is_empty());
+        assert!(parse_proc_net_route("Iface\tDestination\n").is_empty());
+        // Truncated mid-line: too few fields to judge, so judge nothing.
+        assert!(parse_proc_net_route("Iface\tDest\neno1\t00000000\t0101A8C0\n").is_empty());
+        // Not hex where hex belongs.
+        let junk =
+            "Iface\tD\tG\tF\tR\tU\tM\tMask\tMTU\tW\tI\neno1\tzzzz\t0\t0\t0\t0\t0\tzzzz\t0\t0\t0\n";
+        assert!(parse_proc_net_route(junk).is_empty());
+        // Two defaults on one interface are named once.
+        let doubled = "H\n\
+eno1\t00000000\t0101A8C0\t0003\t0\t0\t100\t00000000\t0\t0\t0\n\
+eno1\t00000000\t0101A8C0\t0003\t0\t0\t600\t00000000\t0\t0\t0\n";
+        assert_eq!(parse_proc_net_route(doubled), vec!["eno1".to_string()]);
+    }
+
+    /// Whatever `default_route_interfaces` claims must be an interface
+    /// this host actually has — on Linux it is read from a second, quite
+    /// separate kernel interface from `getifaddrs`, and a name that
+    /// matches nothing would silently disable the tie-break rather than
+    /// fail.
+    #[test]
+    fn default_route_names_are_real_interfaces() {
+        let names: Vec<String> = list_interfaces()
+            .unwrap()
+            .into_iter()
+            .map(|i| i.name)
+            .collect();
+        for routed in default_route_interfaces() {
+            assert!(
+                names.contains(&routed),
+                "default route names '{routed}', which is not in {names:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_missing_interface_is_refused_with_the_ones_this_host_has() {
+        let err = InterfaceSelector::Name("definitely-not-a-nic0".into())
+            .resolve()
+            .unwrap_err();
+        let NetError::InterfaceNotFound { available, .. } = &err else {
+            panic!("wrong variant: {err:?}");
+        };
+        let message = err.to_string();
+        assert!(
+            message.contains("definitely-not-a-nic0"),
+            "the refusal must repeat what was asked for: {message}"
+        );
+        // Every machine this suite runs on has at least one usable NIC, so
+        // the populated branch is the one under test here; the empty
+        // branch is covered by `no_candidates_is_said_plainly`.
+        assert!(
+            !available.is_empty(),
+            "this host reported no multicast-capable interface at all"
+        );
+        for name in available {
+            assert!(
+                message.contains(name.as_str()),
+                "'{name}' is a candidate but is not in the refusal: {message}"
+            );
+            assert_ne!(name, "lo", "loopback is not a 2110 interface");
+            assert_ne!(name, "lo0", "loopback is not a 2110 interface");
+        }
+    }
+
+    /// A host with nothing usable must say so in words rather than print
+    /// "this host has " and trail off.
+    #[test]
+    fn no_candidates_is_said_plainly() {
+        let message = NetError::InterfaceNotFound {
+            name: "en5".into(),
+            available: Vec::new(),
+        }
+        .to_string();
+        assert!(message.contains("en5"), "{message}");
+        assert!(
+            message.contains("no other interface"),
+            "an empty candidate list needs its own sentence: {message}"
+        );
     }
 
     #[test]

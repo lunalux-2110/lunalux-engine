@@ -906,17 +906,61 @@ impl Config {
 /// interfaces.
 ///
 /// Up, running, multicast-capable, not loopback, and with an IPv4 address
-/// — the precondition for receiving a 2110 flow at all — and among those,
-/// kernel order. Deliberately not a guess at *intent*: on a machine with a
-/// management NIC and a media NIC there is no reliable way to tell them
-/// apart from `getifaddrs`, so this picks something that can work and the
-/// Settings page is how the operator says which one they meant. Predictable
-/// beats clever here: an operator who has to correct it should at least be
-/// able to see why it chose what it did.
+/// — the precondition for receiving a 2110 flow at all. Among those
+/// candidates, **an interface with no default route on it wins**, and
+/// otherwise kernel order decides.
+///
+/// # Why the default route is the tie-break
+///
+/// The original version of this function took kernel order alone and said
+/// so in its own doc comment: "on a machine with a management NIC and a
+/// media NIC there is no reliable way to tell them apart from
+/// `getifaddrs`". That was true of `getifaddrs`, and it made a first run
+/// on the project's own two-NIC Linux box (LX-03) choose the management
+/// port, which cannot see a single 2110 flow.
+///
+/// The routing table is the signal `getifaddrs` does not carry, and it is
+/// not a guess at intent so much as a structural fact about these
+/// networks: **a 2110 media network is an island.** It has no gateway
+/// because there is nowhere for a gateway to go — the whole reason the
+/// project's own notes warn never to route package installs over the media
+/// NIC. The interface holding `0.0.0.0/0` is by construction the one that
+/// reaches the world, which is by construction the one that is not the
+/// media network.
+///
+/// This stays within the spirit the original comment asked for, which is
+/// the part worth keeping: predictable beats clever. The rule is one
+/// sentence, it is stated here, the Settings page still outranks it, and
+/// an operator who has to correct it can see why it chose what it did.
+///
+/// # What it does on a single-homed machine, and on macOS
+///
+/// A laptop with one NIC has the default route on that NIC, so there is no
+/// route-free candidate and kernel order picks it — the same answer as
+/// before. [`lunalux_net::default_route_interfaces`] returns an empty list
+/// on every platform but Linux, and an empty list means "no opinion", so
+/// **macOS discovery is byte-for-byte what it was**. See that function for
+/// why the Darwin routing table was left alone.
 pub fn discover_interface(interfaces: &[Interface]) -> Option<String> {
-    interfaces
-        .iter()
-        .find(|i| i.is_usable_for_multicast() && !i.flags.is_loopback && i.primary_ipv4().is_some())
+    pick_interface(interfaces, &lunalux_net::default_route_interfaces())
+}
+
+/// [`discover_interface`]'s rule, with the routing table passed in.
+///
+/// Split out so the choice can be tested against machines this one is not:
+/// the two-NIC case the rule exists for cannot be exercised on a laptop,
+/// and reading the real routing table would make the test assert whatever
+/// the machine running it happens to be plugged into.
+fn pick_interface(interfaces: &[Interface], default_routes: &[String]) -> Option<String> {
+    let candidates = || {
+        interfaces
+            .iter()
+            .filter(|i| i.is_usable_for_multicast() && !i.flags.is_loopback)
+            .filter(|i| i.primary_ipv4().is_some())
+    };
+    candidates()
+        .find(|i| !default_routes.iter().any(|r| r == &i.name))
+        .or_else(|| candidates().next())
         .map(|i| i.name.clone())
 }
 

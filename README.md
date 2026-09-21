@@ -88,7 +88,10 @@ Four sources answer every setting, in this order:
 1. an explicit command-line flag — the tools stay scriptable, and a flag
    always wins;
 2. the settings file;
-3. discovery (real interfaces enumerated, never a guess at `en5`);
+3. discovery (real interfaces enumerated, never a guess at `en5`) — and
+   on a two-NIC machine the interface with **no default route on it**
+   wins, because a 2110 media network is an island and the port that
+   reaches the world is by construction the management port;
 4. a built-in default — and where there is no honest default, such as the
    address of a device nobody has named, there is none.
 
@@ -199,6 +202,74 @@ The GPU tests (`crates/lunalux-view`) need a wgpu adapter — Metal on
 macOS, Vulkan or DX12 elsewhere. Where there is none they skip with a
 message saying the shader was **not** validated in that run, rather than
 passing quietly.
+
+## Running on Linux
+
+The engine builds and runs on Linux: the receive path is portable
+`recvmmsg`, the viewer is wgpu on Vulkan, and `scripts/linux-gate.sh`
+runs the whole suite on a real Linux box because CI is retired. What
+follows is a vanilla Ubuntu machine from nothing to a picture.
+
+**One time, prerequisites.** Only two, and the script names whichever is
+missing:
+
+```sh
+sudo apt install git build-essential      # `cc` is the linker rustc calls
+curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
+```
+
+Nothing else. The workspace builds with no system libraries — the one
+dependency that would have wanted `libasound2-dev` (audio output) is
+macOS-only for exactly that reason. A *desktop* Ubuntu already has the
+Wayland/X11 and Vulkan pieces the viewer loads at runtime; a headless
+box can build and test everything but will have no window to open.
+
+**Then, every time:**
+
+```sh
+bash scripts/linux-dev-update.sh setup    # what this machine needs; changes nothing
+bash scripts/linux-dev-update.sh          # clone or pull, build release, install
+```
+
+It clones into `~/lunalux-engine` on the first run and installs the
+binaries to `~/.local/bin` — user-space, no sudo, and Ubuntu's own
+`~/.profile` puts that directory on `PATH` once it exists (log in again
+after the first install). Uninstall is `rm` of those files.
+`$LUNALUX_CHECKOUT` and `$LUNALUX_BIN_DIR` override both locations.
+
+The repository is private, so the first clone needs credentials once:
+either `gh auth login` (the script will clone with `gh` if it is there)
+or an SSH key on the account, with `LUNALUX_REPO_URL` set to the `git@`
+form.
+
+**Then a picture:**
+
+```sh
+viewer-dev --synthetic --duration 10          # no hardware: loopback test picture
+viewer-dev --sdp stream.sdp --iface ens6      # a real stream
+viewer-dev --sdp stream.sdp --fullscreen      # ...filling the monitor
+```
+
+Three things about Linux specifically that cost time if nobody says them:
+
+- **Interface names are not Mac names.** A 2110 flow arrives on the media
+  NIC (`ens6`, `enp3s0f0`, …), not the management one, and `--iface` with
+  a name this host lacks now refuses by naming the ones it has. First-run
+  discovery prefers the NIC with no default route, which is the media
+  side on any normal 2110 topology.
+- **Package installs must not go over the media NIC.** It has no route to
+  the internet and it is not supposed to have one. Keep `apt`, `rustup`
+  and `git` on the management interface.
+- **A window presents at the display's refresh.** A 60 fps stream on a
+  30 Hz panel shows every second frame, fullscreen or windowed, and the
+  overlay's `display` line reports what was actually shown. Many 4K
+  monitors default to 30 Hz; if the frame rate matters, check the
+  display mode before suspecting the viewer.
+
+`scripts/linux-gate.sh [host]` runs the suite on a Linux box over SSH
+from a Mac — rsync the worktree, run `scripts/test-gate.sh` there, stream
+the output back, exit with its status. Green there means the whole
+default profile minus the `cfg`'d-out Darwin tests, with no exclusions.
 
 ## Project docs
 

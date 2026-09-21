@@ -10,6 +10,7 @@
 //!                                                    settings file names
 //!   viewer-dev --addr 239.21.10.1 --port 5004 \
 //!              --width 1920 --height 1080            ...or a named group
+//!   viewer-dev --sdp stream.sdp --fullscreen         ...filling the monitor
 //!   viewer-dev --synthetic                           loopback test picture
 //!   viewer-dev --synthetic --streams 3               ...three of them
 //!   viewer-dev --drift-test 500                      ...with a sender whose
@@ -188,6 +189,21 @@ struct Cli {
     /// machine's receivers; a hand-started viewer has no need of it.
     #[arg(long)]
     identity: Option<String>,
+
+    /// Fill the monitor, with no title bar or border.
+    ///
+    /// Borderless: the window takes the display's current mode rather than
+    /// asking for one of its own, so nothing about the operator's desktop
+    /// changes and no monitor blanks to re-train a link. `q` or `esc`
+    /// still quits, which is the only way out worth having when there is
+    /// no close button.
+    ///
+    /// This does not raise the frame rate. A window presents at the
+    /// display's refresh, so a 60 fps stream on a 30 Hz panel shows every
+    /// second frame fullscreen exactly as it does windowed — read the
+    /// overlay's `display` line, which reports what was actually shown.
+    #[arg(long)]
+    fullscreen: bool,
 
     /// Play a capture once instead of looping it.
     #[arg(long)]
@@ -380,6 +396,7 @@ fn run(cli: Cli) -> Result<(), String> {
                 iface: settings.config.interface(cli.iface.as_deref()),
             },
             measure_input_latency: cli.input_latency,
+            fullscreen: cli.fullscreen,
             resize_stress: cli
                 .resize_stress
                 .map(|secs| std::time::Duration::from_secs_f64(secs.max(0.05))),

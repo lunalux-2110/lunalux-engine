@@ -25,8 +25,19 @@ pub enum NetError {
     },
 
     /// No interface with that name exists on this host.
-    #[error("no network interface named '{name}'")]
-    InterfaceNotFound { name: String },
+    ///
+    /// `available` names the interfaces that *could* have been meant — up,
+    /// running, multicast-capable, not loopback — so the refusal is a
+    /// correction rather than a dead end. The names differ per platform in
+    /// exactly the way that makes this mistake easy: a Mac's `en5` typed at
+    /// a Linux box that calls its ports `eno1` and `ens6` is the failure
+    /// LX-03 hit, and "no network interface named 'en5'" alone leaves the
+    /// operator to go and find `ip link` for themselves.
+    #[error("{}", no_such_interface(name, available))]
+    InterfaceNotFound {
+        name: String,
+        available: Vec<String>,
+    },
 
     /// No interface with that kernel index exists on this host.
     #[error("no network interface with index {index}")]
@@ -148,5 +159,25 @@ impl NetError {
     /// Wrap an [`io::Error`] with the syscall that produced it.
     pub(crate) fn socket(op: &'static str) -> impl FnOnce(io::Error) -> NetError {
         move |source| NetError::Socket { op, source }
+    }
+}
+
+/// The sentence [`NetError::InterfaceNotFound`] prints.
+///
+/// Written as a function rather than inline in the `#[error]` attribute
+/// because the useful message has a branch in it: naming candidates is the
+/// point, but "available interfaces: " followed by nothing would be worse
+/// than saying plainly that there are none.
+fn no_such_interface(name: &str, available: &[String]) -> String {
+    if available.is_empty() {
+        format!(
+            "no network interface named '{name}', and this host has no other interface \
+             that could carry a 2110 flow (up, running and multicast-capable)"
+        )
+    } else {
+        format!(
+            "no network interface named '{name}' — this host has {}",
+            available.join(", ")
+        )
     }
 }
