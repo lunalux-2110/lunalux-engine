@@ -189,6 +189,22 @@ pub struct RunOptions {
     /// Resize the window on a timer, this often, for as long as the run
     /// lasts (P-02's `--resize-stress`).
     pub resize_stress: Option<Duration>,
+    /// Open the window filling the monitor it lands on, with no decoration
+    /// (LX-03's `--fullscreen`).
+    ///
+    /// Borderless-fullscreen rather than an exclusive video mode: the
+    /// window takes the screen's *current* mode instead of asking the
+    /// compositor to change it. A monitor a mode-set surprises is a
+    /// monitor that blanks for two seconds in the middle of a show, and
+    /// this viewer is a confidence monitor — the operator's own display
+    /// settings are the ones it should honour.
+    ///
+    /// **What it cannot promise is a frame rate.** A window presents at
+    /// the display's refresh, so a 60 fps stream on a 30 Hz panel shows
+    /// every second frame however it is sized, and the overlay's `display`
+    /// line is the place that says so. LX-03 measured exactly that on
+    /// the-brain, whose 4K monitor's preferred mode is 3840x2160@30.
+    pub fullscreen: bool,
     /// Where each stream's picture goes, and what else the layout has
     /// room for (MV-01). `None` is the grid the viewer has always drawn,
     /// with one cell per stream and no cell for anything else.
@@ -364,6 +380,7 @@ pub fn run(sources: RunningSources, options: RunOptions) -> Result<RunReport, St
         who,
         measure_input_latency,
         resize_stress,
+        fullscreen,
         composition,
         title,
         on_start,
@@ -503,6 +520,7 @@ pub fn run(sources: RunningSources, options: RunOptions) -> Result<RunReport, St
         next_overlay: Instant::now(),
         resize_stress_period: resize_stress,
         resize_stress: None,
+        fullscreen,
         input_latency: measure_input_latency.then(InputLatency::new),
         probe,
         close_at: close_as_if_clicked.map(|d| Instant::now() + d),
@@ -645,6 +663,8 @@ struct Viewer {
     /// asked for. Kept until there is a window to know the size of.
     resize_stress_period: Option<Duration>,
     resize_stress: Option<ResizeStress>,
+    /// Open borderless-fullscreen on the monitor the window lands on.
+    fullscreen: bool,
     /// P-02: what the window's own responsiveness measured, when asked.
     input_latency: Option<InputLatency>,
     /// The thread posting the wake-ups that measurement is made of. Held
@@ -679,9 +699,18 @@ impl Viewer {
         // tile for a grid, capped to a laptop screen (MV-01 moved this
         // arithmetic onto `Composition` so a custom layout can answer too).
         let (window_width, window_height) = self.composition.initial_window_size();
-        let attributes = Window::default_attributes()
+        let mut attributes = Window::default_attributes()
             .with_title(title)
             .with_inner_size(winit::dpi::LogicalSize::new(window_width, window_height));
+        if self.fullscreen {
+            // `None` is the borderless form: winit fills the window's
+            // current monitor at whatever mode that monitor is already in.
+            // The inner size above still applies if a compositor declines
+            // the request, which is what keeps this a preference rather
+            // than a way to get no window at all.
+            attributes =
+                attributes.with_fullscreen(Some(winit::window::Fullscreen::Borderless(None)));
+        }
         let window = Arc::new(
             event_loop
                 .create_window(attributes)
