@@ -35,6 +35,7 @@ curl -s --max-time 8 "$CONN/$VID/active" > "$WORK/video.json" || exit 1
 curl -s --max-time 8 "$CONN/$AUD/active" > "$WORK/audio.json" || exit 1
 
 restore() {
+    trap - EXIT INT TERM   # fire once: TERM already ran us; EXIT must not re-run
     echo
     echo "==> restoring both receivers to what they were"
     for pair in "$VID:video" "$AUD:audio"; do
