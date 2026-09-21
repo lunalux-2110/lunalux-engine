@@ -1,0 +1,12 @@
+# scripts/test-gate.sh — AUD-01, prawnstar, 2026-09-21
+#
+# The full run's 1994 per-test PASS lines are 248K and nobody reads
+# them; what is kept here is every line that was not a pass, the
+# nextest summary, the doc-test phase, and the exit code.
+
+==> cargo nextest run --workspace --all-features
+     Summary [  97.798s] 1994 tests run: 1994 passed (1 leaky), 38 skipped
+==> cargo test --doc --workspace --all-features
+==> gate wall clock: 238s
+
+GATE EXIT 0
