@@ -459,6 +459,32 @@ struct SendOpts {
     /// two ports along (the video flow's RTCP owns the port between).
     #[arg(long, value_name = "ADDR:PORT")]
     tone_dest: Option<SocketAddrV4>,
+    /// Shape the `--with-tone` essence for SDI-embedding gear: 16 channels
+    /// at a 125 us packet time.
+    ///
+    /// The Blackmagic 2110 converter's receiver *advertises* 2 channels at
+    /// 1 ms as acceptable (its NMOS caps, and it returns 200 for the
+    /// patch) but only actually embeds audio in its native shape — found
+    /// at the bench 2026-09-21 after every 2ch/1ms carve produced silence.
+    /// This flag is that finding, spelled as one switch.
+    #[arg(long)]
+    tone_embed: bool,
+    /// Channels in the `--with-tone` essence. Defaults to 2, or 16 under
+    /// `--tone-embed`; an explicit value beats both.
+    #[arg(long, value_name = "N")]
+    tone_channels: Option<u16>,
+    /// The `--with-tone` packet time in microseconds. Defaults to 1000
+    /// (the 2110-30 default), or 125 under `--tone-embed`; an explicit
+    /// value beats both.
+    #[arg(long, value_name = "US")]
+    tone_ptime_us: Option<u64>,
+    /// Put odd channels in antiphase — the wiring diagnostic, where a
+    /// channel-order mistake is a sign flip. Off by default because two
+    /// antiphase channels summed by a mono monitor are silence, which
+    /// reads as "no audio" to anyone doing a presence check; the default
+    /// tone is in phase on every channel, like the sync-test's blips.
+    #[arg(long)]
+    tone_antiphase: bool,
     /// Print what each phase of starting and stopping this sender cost, as
     /// one JSON object per line on stderr (P-04's instrument).
     ///
@@ -756,12 +782,26 @@ fn run_send(
             Box::new(sync_test::Blips::new(*signal))
         }
         AudioPlan::FromFlags if send.with_tone => {
-            let opts = AudioOpts::default();
+            // `--tone-embed` is the SDI-embedding shape; an explicit
+            // `--tone-channels`/`--tone-ptime-us` beats it either way.
+            let (channels, ptime_us) = if send.tone_embed {
+                (16, 125)
+            } else {
+                (2, 1000)
+            };
+            let opts = AudioOpts {
+                channels: send.tone_channels.unwrap_or(channels),
+                ptime_us: send.tone_ptime_us.unwrap_or(ptime_us),
+                ..AudioOpts::default()
+            };
             let destination = send
                 .tone_dest
                 .unwrap_or_else(|| AudioConfig::beside(config.destination).destination);
             let audio = opts.config(destination)?;
-            let tone = Tone::new(&audio.format, send.tone_freq, send.tone_amplitude)?;
+            let mut tone = Tone::new(&audio.format, send.tone_freq, send.tone_amplitude)?;
+            if !send.tone_antiphase {
+                tone = tone.in_phase();
+            }
             config = config.with_audio(audio);
             Box::new(tone)
         }

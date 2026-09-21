@@ -65,8 +65,13 @@ PY
 trap restore EXIT INT TERM
 
 echo "==> starting a PTP-locked pattern on $IFACE -> $GROUP"
+# --tone-embed: the box's NMOS caps advertise 2ch/1ms as acceptable and
+# its receiver answers 200 to that carve, but it only actually EMBEDS its
+# native 16ch/125us shape (bench, 2026-09-21). The tone is in phase on
+# every channel by default, so a mono-summed monitor pair does not cancel
+# it to silence (also the bench, same day).
 "$PATTERN" bars --size 1920x1080 --rate 60 --iface "$IFACE" \
-    --dest "$GROUP:5004" --with-tone --ptp --ptp-wait 20 \
+    --dest "$GROUP:5004" --with-tone --tone-embed --ptp --ptp-wait 20 \
     --sdp-out "$WORK/pattern.sdp" > "$WORK/pattern.log" 2>&1 &
 PATTERN_PID=$!
 
@@ -93,15 +98,18 @@ cat <<EOF
 --------------------------------------------------------------------
  Everything a machine can check has passed. The rest is your ears.
 
- Listen to SDI 1's audio on the monitor: a steady 1 kHz tone.
+ Listen to SDI 1's audio on the monitor: a steady 1 kHz tone,
+ in phase on all 16 channels — any pair, mono or stereo, hears it.
 
-   - Tone present  -> PTP-02's acceptance is met. The converter embeds
-                      LunaLux audio, which it refused to do on
-                      2026-09-20 when our clock was free-running.
-   - Silence       -> a real finding, and the honest one. Our clock is
-                      locked and declared (above), so if the box still
-                      will not embed, +-50 us is not enough for it and
-                      that belongs in SESSION-NOTES as a measured no.
+   - Tone present  -> the converter embeds LunaLux audio. Both halves
+                      of the finding hold: a PTP-locked clock (it
+                      refused free-running audio, 2026-09-20) AND the
+                      native 16ch/125us shape (it silently declined to
+                      embed the 2ch/1ms carve its caps advertise,
+                      2026-09-21).
+   - Silence       -> a real finding: clock locked and declared, shape
+                      native, and still no embed — measure, don't
+                      guess, and write it up.
 
  Ctrl-C when done — both receivers are restored automatically.
 --------------------------------------------------------------------

@@ -62,6 +62,15 @@ pub struct Tone {
     /// [`Tone::sample_at`].
     min: i32,
     max: i32,
+    /// Every channel the same and in phase, instead of the default
+    /// odd-channels-in-antiphase. The antiphase line-up signal exists to
+    /// make a wiring mistake audible — but two antiphase channels summed
+    /// by a mono monitor are *silence*, which reads as "no audio" to an
+    /// operator doing a presence check (it did, on the bench, 2026-09-21).
+    /// A presence/sync tone must be the audible one; see
+    /// [`sync_test::Blips`], which made the same choice for the same
+    /// reason.
+    in_phase: bool,
 }
 
 impl Tone {
@@ -98,7 +107,16 @@ impl Tone {
             peak: amplitude * f64::from(format.sample.full_scale()),
             min,
             max,
+            in_phase: false,
         })
+    }
+
+    /// Every channel the same and in phase — the presence-check shape,
+    /// audible on any monitor including one that sums a pair to mono.
+    /// The default (odd channels in antiphase) is the wiring diagnostic.
+    pub fn in_phase(mut self) -> Self {
+        self.in_phase = true;
+        self
     }
 
     /// Channel 0's sample at absolute sample frame `at`.
@@ -140,7 +158,9 @@ impl AudioSource for Tone {
                 // again on the way out, because two's complement is
                 // asymmetric in the other direction too: the negation of
                 // the lowest encodable sample is one code past the highest.
-                *slot = if channel % 2 == 0 {
+                // In-phase mode skips the flip: a presence tone has to be
+                // audible even summed to mono.
+                *slot = if self.in_phase || channel % 2 == 0 {
                     value
                 } else {
                     value.saturating_neg().clamp(self.min, self.max)
@@ -232,6 +252,23 @@ mod tests {
                 pair[0], -pair[1],
                 "channel 1 is not the inverse of channel 0"
             );
+        }
+        assert!(
+            samples.iter().any(|s| *s != 0),
+            "sample frame 12 of a 1 kHz tone is not a zero crossing"
+        );
+    }
+
+    #[test]
+    fn in_phase_puts_the_same_sample_on_every_channel() {
+        // The presence-check shape: a pair summed to mono must NOT cancel.
+        // (The antiphase default read as "no audio" on a mono-summed SDI
+        // monitor at the bench, 2026-09-21.)
+        let mut tone = tone().in_phase();
+        let mut samples = [0i32; 8];
+        tone.fill(12, &mut samples);
+        for pair in samples.chunks(2) {
+            assert_eq!(pair[0], pair[1], "in-phase channels must be identical");
         }
         assert!(
             samples.iter().any(|s| *s != 0),
