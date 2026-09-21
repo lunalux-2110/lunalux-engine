@@ -18,12 +18,14 @@ members = [
     "crates/lunalux-node-service",
     "crates/lunalux-pcap",
     "crates/lunalux-log",
+    "crates/lunalux-ptp",
     "tools/lunalux-bench",
     "tools/lunalux-probe",
     "tools/lunalux-pattern",
     "tools/lunalux-timelab",
     "tools/lunalux-viewer-dev",
     "tools/lunalux-multiview",
+    "tools/lunalux-ptpwatch",
 ]
 
 [workspace.package]
@@ -52,6 +54,7 @@ lunalux-nmos-registry = { path = "crates/lunalux-nmos-registry" }
 lunalux-node-service = { path = "crates/lunalux-node-service" }
 lunalux-pcap = { path = "crates/lunalux-pcap" }
 lunalux-log = { path = "crates/lunalux-log" }
+lunalux-ptp = { path = "crates/lunalux-ptp" }
 
 # External deps are added here as task briefs justify them (see
 # ../lunalux-meta/interfaces/conventions.md — every new dep needs a reason).

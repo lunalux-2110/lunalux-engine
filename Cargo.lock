@@ -1758,6 +1758,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "lunalux-ptp"
+version = "0.0.1"
+dependencies = [
+ "libc",
+]
+
+[[package]]
+name = "lunalux-ptpwatch"
+version = "0.0.1"
+dependencies = [
+ "clap",
+ "lunalux-ptp",
+]
+
+[[package]]
 name = "lunalux-sdp"
 version = "0.0.1"
 dependencies = [

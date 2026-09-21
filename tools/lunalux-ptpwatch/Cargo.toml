@@ -1,0 +1,13 @@
+[package]
+name = "lunalux-ptpwatch"
+description = "Runs the LunaLux PTP follower against the house clock and reports how well it locked."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[dependencies]
+# clap is the workspace's standard argument parser (pre-justified, M1-04).
+clap.workspace = true
+lunalux-ptp.workspace = true

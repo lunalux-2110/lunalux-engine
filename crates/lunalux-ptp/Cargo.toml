@@ -1,0 +1,28 @@
+[package]
+name = "lunalux-ptp"
+description = "LunaLux PTP: a follower-only IEEE 1588-2008 (PTPv2) client on the SMPTE ST 2059-2 profile, disciplining a virtual clock rather than the operating system's."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[dependencies]
+# libc only. PTP is a socket protocol with per-packet kernel timestamps,
+# and every part of that is FFI: `recvmsg` with control messages
+# (SCM_TIMESTAMP_MONOTONIC on Darwin, SCM_TIMESTAMPING on Linux), the
+# SIOCSHWTSTAMP ioctl that turns a NIC's stamping on, `getifaddrs` for the
+# interface's address, and `poll`. libc is the rust-lang-owned binding
+# crate already used by lunalux-net and lunalux-timebase for exactly this.
+#
+# Deliberately NOT taken (ADR 0003, "build our own when in doubt"):
+# - `statime` / `pps-time` and the other PTP crates: permissive, but they
+#   are built around disciplining the *system* clock through
+#   `clock_adjtime`, which macOS does not have and which ADR 0027 forbids
+#   us from doing anyway. We need a follower that estimates a virtual
+#   timebase; that is the smaller half of those crates and the half we
+#   would have had to fork.
+# - `linuxptp`'s servo: GPLv2, so out of the question for the engine
+#   (ADR 0003 bans copyleft here). The PI servo in `servo.rs` is our own,
+#   written from the control-loop description.
+libc.workspace = true
