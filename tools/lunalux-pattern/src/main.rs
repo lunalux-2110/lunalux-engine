@@ -8,12 +8,14 @@
 //! gets, none of it reimplemented here.
 
 mod color;
+mod ident;
 mod image;
 mod overlay;
 mod parent_watch;
 mod patterns;
 mod sync_test;
 mod tone;
+mod wav;
 
 use std::net::SocketAddrV4;
 use std::path::{Path, PathBuf};
@@ -483,8 +485,37 @@ struct SendOpts {
     /// antiphase channels summed by a mono monitor are silence, which
     /// reads as "no audio" to anyone doing a presence check; the default
     /// tone is in phase on every channel, like the sync-test's blips.
-    #[arg(long)]
+    #[arg(long, conflicts_with_all = ["tone_ident", "audio_wav"])]
     tone_antiphase: bool,
+    /// Make the `--with-tone` essence the per-channel identification
+    /// signal instead of a steady tone: **channel n announces itself as n
+    /// beeps**.
+    ///
+    /// Channels take turns, so only one is ever sounding and a single
+    /// monitor — mono, stereo, one SDI pair at a time — picks each one out
+    /// in turn. Each count is n pips of 60 ms at 150 ms intervals, the
+    /// first of them an octave up so the ear knows where a count starts,
+    /// then a 0.4 s rest before the next channel; 1 s after the last
+    /// channel, the cycle repeats. The banner prints the cycle length,
+    /// which is how long you may wait for a given channel: about 28 s at
+    /// 16 channels, and minutes at 64.
+    ///
+    /// This is how a converter's channel mapping gets *measured* rather
+    /// than inferred — hear "three beeps" on SDI 3 while the stream's
+    /// channel 1 is counting and the mapping is known. See
+    /// `scripts/channel-map-check.sh`.
+    #[arg(long, requires = "with_tone")]
+    tone_ident: bool,
+    /// Send this WAV file as the audio essence, instead of a generated
+    /// signal.
+    ///
+    /// PCM only, 48 kHz, 16- or 24-bit; the file's own channel count,
+    /// depth and rate become the essence's. Nothing is resampled,
+    /// re-depthed, fanned out or folded down — anything this engine cannot
+    /// send unaltered is refused by name. The file is read into memory at
+    /// start and loops seamlessly on the same media clock as the picture.
+    #[arg(long, value_name = "PATH", conflicts_with_all = ["with_tone", "tone_freq", "tone_amplitude"])]
+    audio_wav: Option<PathBuf>,
     /// Print what each phase of starting and stopping this sender cost, as
     /// one JSON object per line on stderr (P-04's instrument).
     ///
@@ -656,13 +687,19 @@ fn run(command: Command, config_path: Option<&Path>) -> Result<ExitCode, String>
             send,
         } => {
             let (width, height) = require_size(&send)?;
-            if send.with_tone {
-                return Err(
-                    "sync-test already sends audio — its beeps *are* the audio essence, and a \
-                     tone underneath them would drown the onset the test exists to make audible. \
-                     Drop --with-tone."
-                        .to_string(),
-                );
+            if let Some(flag) = [
+                ("--with-tone", send.with_tone),
+                ("--tone-ident", send.tone_ident),
+                ("--audio-wav", send.audio_wav.is_some()),
+            ]
+            .into_iter()
+            .find_map(|(flag, given)| given.then_some(flag))
+            {
+                return Err(format!(
+                    "sync-test already sends audio — its beeps *are* the audio essence, and \
+                     anything underneath them would drown the onset the test exists to make \
+                     audible. Drop {flag}."
+                ));
             }
             // The schedule is built here, before anything opens, because
             // it is the one value the picture and the sound must share —
@@ -724,6 +761,108 @@ fn require_size(send: &SendOpts) -> Result<(u32, u32), String> {
         .ok_or_else(|| "--size WIDTHxHEIGHT is required".to_string())
 }
 
+/// One audio essence, ready to hand to a session.
+struct Essence {
+    source: Box<dyn lunalux_stream::AudioSource>,
+    /// The flow that carries it: a second `m=audio` section of the same
+    /// description, on its own port.
+    audio: AudioConfig,
+    /// One phrase naming it, for the banner.
+    note: String,
+}
+
+/// The audio essence `--with-tone`, `--tone-ident` and `--audio-wav` ask
+/// for. `None` when none of them was given, which is the usual case — a
+/// video pattern sends no audio unless asked.
+///
+/// Built here, before the session opens, so an essence that cannot be
+/// generated or read is a sentence rather than a sender that starts and
+/// emits nothing.
+fn build_flag_essence(
+    send: &SendOpts,
+    destination: SocketAddrV4,
+) -> Result<Option<Essence>, String> {
+    // `--tone-embed` is the SDI-embedding shape — the Blackmagic converter
+    // advertises 2ch/1ms and answers 200 to that carve, then only actually
+    // embeds its native 16ch/125us (bench, 2026-09-21). An explicit
+    // `--tone-channels`/`--tone-ptime-us` beats it either way.
+    let (embed_channels, embed_ptime_us) = if send.tone_embed {
+        (16u16, 125u64)
+    } else {
+        (2u16, 1000u64)
+    };
+    let ptime_us = send.tone_ptime_us.unwrap_or(embed_ptime_us);
+
+    if let Some(path) = &send.audio_wav {
+        let file = wav::Wav::read(path)?;
+        // The file's own shape is the essence's, which is what makes the
+        // samples reach the far end unaltered. Anything on the command
+        // line that says otherwise is a disagreement to report, not one to
+        // resolve by guessing a fan-out.
+        let asked = send
+            .tone_channels
+            .map(|n| ("--tone-channels", n))
+            .or_else(|| send.tone_embed.then_some(("--tone-embed", embed_channels)));
+        if let Some((flag, wanted)) = asked {
+            if wanted != file.channels() {
+                return Err(format!(
+                    "--audio-wav {} has {} channel(s) but {flag} asks for {wanted}: this tool does \
+                     not fan a file out across channels, or fold one down. Send a {wanted}-channel \
+                     WAV instead, or drop {flag} — adding --tone-ptime-us {ptime_us} if you still \
+                     want that packet time.",
+                    path.display(),
+                    file.channels()
+                ));
+            }
+        }
+        let opts = AudioOpts {
+            depth: file.depth_bits(),
+            channels: file.channels(),
+            sample_rate: file.sample_rate(),
+            ptime_us,
+        };
+        let audio = opts.config(destination)?;
+        let note = file.describe();
+        return Ok(Some(Essence {
+            source: Box::new(file),
+            audio,
+            note,
+        }));
+    }
+
+    // `--tone-ident` is a modifier on `--with-tone` (clap enforces the
+    // `requires`), so this one flag is what turns a generated essence on.
+    if !send.with_tone {
+        return Ok(None);
+    }
+    let opts = AudioOpts {
+        channels: send.tone_channels.unwrap_or(embed_channels),
+        ptime_us,
+        ..AudioOpts::default()
+    };
+    let audio = opts.config(destination)?;
+    if send.tone_ident {
+        let signal = ident::Ident::new(&audio.format, send.tone_freq, send.tone_amplitude)?;
+        let note = signal.describe();
+        Ok(Some(Essence {
+            source: Box::new(signal),
+            audio,
+            note,
+        }))
+    } else {
+        let mut tone = Tone::new(&audio.format, send.tone_freq, send.tone_amplitude)?;
+        if !send.tone_antiphase {
+            tone = tone.in_phase();
+        }
+        let note = format!("{} Hz tone", send.tone_freq);
+        Ok(Some(Essence {
+            source: Box::new(tone),
+            audio,
+            note,
+        }))
+    }
+}
+
 /// Sends the pattern, with everything the command line left unsaid taken
 /// from `settings` — the project's precedence rule, applied in the one
 /// place this tool needs it.
@@ -771,6 +910,9 @@ fn run_send(
     // that its two essences are aligned. It is what makes the run report
     // a skipped grid slot as the invalidation it would be, below.
     let mut sync_reference = false;
+    // One phrase naming whichever essence the flags asked for, so the
+    // banner says which of them is on the wire.
+    let mut essence_note: Option<String> = None;
     let audio_source: Box<dyn lunalux_stream::AudioSource> = match &audio_plan {
         AudioPlan::Blips { signal, audio } => {
             sync_reference = true;
@@ -781,31 +923,19 @@ fn run_send(
             config = config.with_audio(essence);
             Box::new(sync_test::Blips::new(*signal))
         }
-        AudioPlan::FromFlags if send.with_tone => {
-            // `--tone-embed` is the SDI-embedding shape; an explicit
-            // `--tone-channels`/`--tone-ptime-us` beats it either way.
-            let (channels, ptime_us) = if send.tone_embed {
-                (16, 125)
-            } else {
-                (2, 1000)
-            };
-            let opts = AudioOpts {
-                channels: send.tone_channels.unwrap_or(channels),
-                ptime_us: send.tone_ptime_us.unwrap_or(ptime_us),
-                ..AudioOpts::default()
-            };
+        AudioPlan::FromFlags => {
             let destination = send
                 .tone_dest
                 .unwrap_or_else(|| AudioConfig::beside(config.destination).destination);
-            let audio = opts.config(destination)?;
-            let mut tone = Tone::new(&audio.format, send.tone_freq, send.tone_amplitude)?;
-            if !send.tone_antiphase {
-                tone = tone.in_phase();
+            match build_flag_essence(&send, destination)? {
+                Some(essence) => {
+                    essence_note = Some(essence.note);
+                    config = config.with_audio(essence.audio);
+                    essence.source
+                }
+                None => Box::new(lunalux_stream::Silence),
             }
-            config = config.with_audio(audio);
-            Box::new(tone)
         }
-        AudioPlan::FromFlags => Box::new(lunalux_stream::Silence),
     };
     let queue_capacity = config.frame_queue_capacity;
     // Opened before the session, so the header describes the run from its
@@ -873,8 +1003,8 @@ fn run_send(
                 audio.destination
             ),
             AudioPlan::FromFlags => lunalux_log::say!(
-                "pattern: + {} Hz tone, {} to {}",
-                send.tone_freq,
+                "pattern: + {}, {} to {}",
+                essence_note.as_deref().unwrap_or("audio"),
                 audio.format,
                 audio.destination
             ),
