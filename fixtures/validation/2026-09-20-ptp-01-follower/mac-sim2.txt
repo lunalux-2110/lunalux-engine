@@ -1,0 +1,19 @@
+ptpwatch: software timestamps, identity 64:4b:f0:ff:fe:14:1f:50-1, joined from 10.0.0.100 — listening 45 s
+lunalux-ptp follower — prawnstar on en5 (software timestamps)
+  domain 127   identity 64:4b:f0:ff:fe:14:1f:50-1   delay-resp match: strict   45.0 s
+  servo: acquire kp 0.1 ki 0.002 for 80 samples, then kp 0.01 ki 0.00005; median 31; lock band 50.00 us
+  master 7c:2e:0d:ff:fe:1b:a4:74-1   grandmaster 7c:2e:0d:ff:fe:1b:a4:74
+  timescale ARB   clockClass 248   timeSource internal oscillator
+
+  state LOCKED   samples 360   locked for 100% of the window   lock in 2.5 s
+
+  steady-state offset from master
+    median -12.81 us   mean -11.24 us   p95 1.00 us   p99 5.15 us
+    min -28.39 us   max 5.45 us   stddev 7.46 us   peak-to-peak 33.84 us
+
+  path delay   median 149.21 us   min 140.16 us   max 178.10 us
+  frequency    median +0.43 ppm   peak-to-peak 1.07 ppm
+
+  wire   announce 180   sync 360   follow_up 0   delay_req 164   delay_resp 330
+  delay_resp mislabelled: 7 wrong identity, 7 wrong sequence, 159 unsolicited
+  dropped: 0 sync before path delay, 0 sync unstamped, 0 delay_req unstamped, 1 steps

@@ -1,0 +1,273 @@
+//! `ptpwatch` — run the follower, report how well it locked.
+//!
+//! The measurement half of PTP-01. It exists so the same follower,
+//! compiled from the same source, can be pointed at the same grandmaster
+//! from a Mac and from the-brain and produce numbers computed identically
+//! — which is the only way "how much worse is the Mac" means anything.
+//!
+//! Two things it deliberately does not do:
+//!
+//! - **It does not touch media timing.** No `ts-refclk`, no sender, no
+//!   change to ADR 0014's wallclock. PTP-01 measures; wiring the
+//!   disciplined clock into the media path is the next brief, and should
+//!   be cut on these numbers rather than before them.
+//! - **It does not set any clock.** See `lunalux_ptp::servo`.
+//!
+//! Runs are capped at 45 seconds by default, per the project's bench rule.
+//! `--seconds` past that requires `--long-run`, which is the written
+//! authorisation the rule asks for and is a person's to give.
+
+use std::net::Ipv4Addr;
+use std::process::ExitCode;
+
+use clap::Parser;
+use lunalux_ptp::follower::DelayRespMatch;
+use lunalux_ptp::run::{self, RunConfig};
+use lunalux_ptp::servo::{ServoConfig, TimestampQuality};
+use lunalux_ptp::wire;
+
+/// The agent-attended bench cap. A person may exceed it with --long-run.
+const AGENT_RUN_CAP_S: f64 = 45.0;
+
+#[derive(Parser)]
+#[command(name = "ptpwatch", version)]
+struct Cli {
+    /// Media interface to follow on (never the management NIC — ADR 0020).
+    #[arg(long)]
+    interface: String,
+
+    /// PTP domain. SMPTE ST 2059-2 gear ships on 127.
+    #[arg(long, default_value_t = wire::SMPTE_DEFAULT_DOMAIN)]
+    domain: u8,
+
+    /// How long to run, in seconds.
+    #[arg(long, default_value_t = 45.0)]
+    seconds: f64,
+
+    /// Authorises a run longer than the 45 s agent cap. A person starts
+    /// these; a session does not.
+    #[arg(long)]
+    long_run: bool,
+
+    /// Timestamp source. `hardware` is Linux-only and needs CAP_NET_ADMIN.
+    #[arg(long, default_value = "software")]
+    timestamps: Stamps,
+
+    /// How Delay_Resp is matched to our Delay_Req. `strict` is
+    /// spec-correct and is what the bench grandmaster honours; `tolerant`
+    /// is a defensive mode for gear that mislabels responses. See
+    /// lunalux_ptp::follower::DelayRespMatch.
+    #[arg(long, default_value = "strict")]
+    delay_match: Match,
+
+    /// Mean seconds between Delay_Req transmissions. Software
+    /// timestamping wants this short: the path-delay estimate is a
+    /// minimum over recent measurements, and a minimum is only as good as
+    /// the number of samples it is taken over.
+    #[arg(long, default_value_t = 0.25)]
+    delay_req_interval: f64,
+
+    /// How many recent path-delay measurements the median filter keeps.
+    #[arg(long, default_value_t = 64)]
+    path_delay_filter: usize,
+
+    /// Samples to discard before the steady-state window opens. Should be
+    /// at least --acquire-samples, or the acquisition transient lands in
+    /// the steady-state number.
+    #[arg(long, default_value_t = 120)]
+    warmup_samples: usize,
+
+    /// Tracking proportional gain. Defaults to the profile for
+    /// --timestamps.
+    #[arg(long)]
+    kp: Option<f64>,
+
+    /// Tracking integral gain.
+    #[arg(long)]
+    ki: Option<f64>,
+
+    /// Proportional gain while acquiring.
+    #[arg(long)]
+    acquire_kp: Option<f64>,
+
+    /// Integral gain while acquiring.
+    #[arg(long)]
+    acquire_ki: Option<f64>,
+
+    /// Samples after a step for which the acquisition gains apply.
+    #[arg(long)]
+    acquire_samples: Option<u64>,
+
+    /// Median pre-filter length in samples; 1 disables it.
+    #[arg(long)]
+    median: Option<usize>,
+
+    /// Offset band, in microseconds, that counts as locked.
+    #[arg(long)]
+    lock_band_us: Option<f64>,
+
+    /// PTP multicast group.
+    #[arg(long, default_value_t = wire::PRIMARY_GROUP)]
+    group: Ipv4Addr,
+
+    /// Name for this machine in the report.
+    #[arg(long)]
+    machine: Option<String>,
+
+    /// Also print every steady-state sample as CSV, for plotting and for
+    /// re-deriving the summary elsewhere.
+    #[arg(long)]
+    csv: bool,
+}
+
+#[derive(Clone, Copy, clap::ValueEnum)]
+enum Stamps {
+    Hardware,
+    Software,
+}
+
+#[derive(Clone, Copy, clap::ValueEnum)]
+enum Match {
+    Strict,
+    Tolerant,
+}
+
+fn main() -> ExitCode {
+    let cli = Cli::parse();
+    match real_main(cli) {
+        Ok(code) => code,
+        Err(e) => {
+            eprintln!("ptpwatch: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn real_main(cli: Cli) -> Result<ExitCode, String> {
+    if cli.seconds > AGENT_RUN_CAP_S && !cli.long_run {
+        return Err(format!(
+            "{:.0} s exceeds the {AGENT_RUN_CAP_S:.0} s bench cap. Pass --long-run to \
+             authorise it; that is a person's call, not a session's.",
+            cli.seconds
+        ));
+    }
+
+    let quality = match cli.timestamps {
+        Stamps::Hardware => TimestampQuality::Hardware,
+        Stamps::Software => TimestampQuality::Software,
+    };
+    let mut servo = ServoConfig::for_quality(quality);
+    if let Some(v) = cli.kp {
+        servo.kp = v;
+    }
+    if let Some(v) = cli.ki {
+        servo.ki = v;
+    }
+    if let Some(v) = cli.acquire_kp {
+        servo.acquire_kp = v;
+    }
+    if let Some(v) = cli.acquire_ki {
+        servo.acquire_ki = v;
+    }
+    if let Some(v) = cli.acquire_samples {
+        servo.acquire_samples = v;
+    }
+    if let Some(v) = cli.median {
+        servo.median_len = v.max(1);
+    }
+    if let Some(v) = cli.lock_band_us {
+        servo.lock_threshold_ns = v * 1_000.0;
+    }
+
+    let cfg = RunConfig {
+        interface: cli.interface,
+        group: cli.group,
+        domain: cli.domain,
+        seconds: cli.seconds,
+        quality,
+        servo,
+        match_mode: match cli.delay_match {
+            Match::Strict => DelayRespMatch::Strict,
+            Match::Tolerant => DelayRespMatch::Tolerant,
+        },
+        delay_req_interval_s: cli.delay_req_interval,
+        path_delay_filter_len: cli.path_delay_filter.max(1),
+        warmup_samples: cli.warmup_samples,
+    };
+
+    let machine = cli.machine.unwrap_or_else(hostname);
+    let mut io = lunalux_ptp::open_io(&cfg).map_err(|e| e.to_string())?;
+    eprintln!(
+        "ptpwatch: {} — listening {:.0} s",
+        lunalux_ptp::sys::describe(io.as_ref()),
+        cfg.seconds
+    );
+    let summary = run::run(io.as_mut(), &cfg, &machine).map_err(|e| e.to_string())?;
+
+    print!("{}", summary.render_text());
+    if cli.csv {
+        println!("\nlocal_ns,offset_ns,filtered_offset_ns,path_delay_ns,freq_ppb,state,stepped");
+        for s in &summary.series {
+            println!(
+                "{:.0},{:.1},{:.1},{:.1},{:.1},{},{}",
+                s.local_ns,
+                s.offset_ns,
+                s.filtered_offset_ns,
+                s.path_delay_ns,
+                s.freq_ppb,
+                s.state.name(),
+                s.stepped
+            );
+        }
+    }
+
+    // A run that never locked is a failed measurement, and the exit code
+    // should say so to whatever script started it.
+    Ok(if summary.final_state.is_locked() {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    })
+}
+
+fn hostname() -> String {
+    std::process::Command::new("hostname")
+        .output()
+        .ok()
+        .and_then(|o| String::from_utf8(o.stdout).ok())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "unknown".to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::CommandFactory;
+
+    #[test]
+    fn cli_definition_is_valid() {
+        Cli::command().debug_assert();
+    }
+
+    /// The bench cap is enforced in the tool, not left to the operator to
+    /// remember — and the escape hatch exists, because the owner asked for
+    /// a way to watch for longer than 45 s even if no session ever runs it.
+    #[test]
+    fn a_long_run_needs_explicit_authorisation() {
+        let cli = Cli::try_parse_from(["ptpwatch", "--interface", "en5", "--seconds", "600"])
+            .expect("parses");
+        let err = real_main(cli).unwrap_err();
+        assert!(err.contains("--long-run"), "unhelpful refusal: {err}");
+    }
+
+    /// The defaults are the SMPTE profile's, so a bare invocation against
+    /// broadcast gear is the right invocation.
+    #[test]
+    fn the_defaults_are_the_smpte_profile() {
+        let cli = Cli::try_parse_from(["ptpwatch", "--interface", "en5"]).expect("parses");
+        assert_eq!(cli.domain, 127);
+        assert_eq!(cli.group, wire::PRIMARY_GROUP);
+        assert_eq!(cli.seconds, 45.0);
+    }
+}

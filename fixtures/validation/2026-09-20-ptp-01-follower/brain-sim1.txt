@@ -1,0 +1,21 @@
+
+ptpwatch: hardware timestamps, identity a0:36:9f:ff:fe:63:36:30-1, joined from 10.0.0.155 — listening 45 s
+lunalux-ptp follower — the-brain on ens6 (hardware timestamps)
+  domain 127   identity a0:36:9f:ff:fe:63:36:30-1   delay-resp match: strict   45.0 s
+  servo: acquire kp 0.3 ki 0.03 for 80 samples, then kp 0.05 ki 0.00125; median 5; lock band 5.00 us
+  master 7c:2e:0d:ff:fe:1b:a4:74-1   grandmaster 7c:2e:0d:ff:fe:1b:a4:74
+  timescale ARB   clockClass 248   timeSource internal oscillator
+
+  state LOCKED   samples 359   locked for 100% of the window   lock in 3.9 s
+
+  steady-state offset from master
+    median -18 ns   mean -2 ns   (the systematic part)
+    |offset|  median 63 ns   p95 281 ns   p99 441 ns   max 446 ns
+    min -446 ns   max 335 ns   stddev 132 ns   peak-to-peak 781 ns
+
+  path delay   median 5.25 us   min 4.99 us   max 5.76 us
+  frequency    median -21.49 ppm   peak-to-peak 0.08 ppm
+
+  wire   announce 180   sync 359   follow_up 0   delay_req 168   delay_resp 328
+  delay_resp mislabelled: 0 wrong identity, 0 wrong sequence, 160 unsolicited
+  dropped: 0 sync before path delay, 0 sync unstamped, 0 delay_req unstamped, 1 steps
