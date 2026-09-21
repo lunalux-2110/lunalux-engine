@@ -228,6 +228,16 @@ fn a_burst_of_packets_leaves_in_batches() {
     let per_syscall = pacer
         .datagrams_per_syscall(&sent)
         .expect("the thread made at least one send syscall");
+    // Printed, not just asserted: this is the figure LX-02 exists to make
+    // honest, and the one every per-packet CPU number on this platform has
+    // to be read against. Captured by the harness unless the test fails,
+    // so `--nocapture` is how a bench run reads it back.
+    eprintln!(
+        "{} packets in {} send syscalls = {per_syscall:.2} datagrams/syscall via {}",
+        sent.packets,
+        pacer.send_calls,
+        tx.send_path()
+    );
     if tx.send_path().is_batched() {
         assert!(
             per_syscall >= 8.0,

@@ -189,7 +189,15 @@ pub struct RxLoopSnapshot {
     /// its life here; a thread that spends none of it is either saturated
     /// or being woken per packet, and `reads / packets_read` says which.
     pub wait_ns: u64,
-    /// `read`/`recvmsg_x` syscalls issued, empty ones included.
+    /// Syscalls issued to read datagrams, empty ones included: a BPF
+    /// `read`, or one call into `sys::RecvBatch::recv` — which is **one
+    /// trip into the kernel** (`recvmsg_x` on Darwin, `recvmmsg` on Linux)
+    /// on every platform this crate targets, and a loop of `recvmsg` on
+    /// any other, where this counter would be one per *batch* and the
+    /// truth one per *datagram*. That gap was LX-02's bug on Linux; read
+    /// this figure against
+    /// [`RxReceiver::receive_path`](crate::RxReceiver), which names the
+    /// syscall that actually ran.
     pub reads: u64,
     /// Packets those reads returned — **everything the backend handed
     /// over**, including frames that belonged to no configured flow and
@@ -271,7 +279,13 @@ impl RxLoopSnapshot {
     /// The M4-10 headline. One per packet or worse means the receive path
     /// is paying a syscall per packet — what `BIOCIMMEDIATE` did to the
     /// BPF path, and what ADR 0011's `recvmsg_x` batching removed from the
-    /// socket path. Well under one means reads are batching.
+    /// socket path (LX-02 did the same for Linux with `recvmmsg`). Well
+    /// under one means reads are batching.
+    ///
+    /// Only meaningful against the path that was in force: on a platform
+    /// with no batching receive syscall a "batch" is a loop of `recvmsg`,
+    /// [`RxLoopSnapshot::reads`] counts one where the kernel saw many, and
+    /// this figure reads far lower than the truth — see the "What one syscall means" note at the top of this crate's `sys` module.
     pub fn syscalls_per_packet(&self) -> Option<f64> {
         (self.packets_read > 0).then(|| (self.waits + self.reads) as f64 / self.packets_read as f64)
     }

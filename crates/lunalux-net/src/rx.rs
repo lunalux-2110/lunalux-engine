@@ -179,8 +179,8 @@ impl ReceivePath {
     /// Whether this path reads many datagrams per syscall, or one.
     ///
     /// The question every per-packet CPU figure has to be read against —
-    /// see [the note in `sys`](crate::sys#what-one-syscall-means). `Bpf`
-    /// is batched too: one `read` of the tap returns many frames.
+    /// see the "What one syscall means" note at the top of this crate's `sys` module. `Bpf` is
+    /// batched too: one `read` of the tap returns many frames.
     pub fn is_batched(self) -> bool {
         matches!(
             self,

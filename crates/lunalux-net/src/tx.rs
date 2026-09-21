@@ -197,7 +197,7 @@ pub enum SendPath {
     /// change the pacing itself.
     SendmsgX,
     /// One `sendmmsg(2)` per batch of datagrams on a connected socket
-    /// (Linux, LX-02), up to [`sys::SEND_BATCH`](crate::sys) per call.
+    /// (Linux, LX-02), up to `sys::SEND_BATCH` per call.
     ///
     /// Linux's own analogue of [`SendPath::SendmsgX`], with the same
     /// never-across-a-boundary rule. A separate variant for the same
@@ -237,7 +237,7 @@ impl SendPath {
     /// one.
     ///
     /// The question [`TxPacerSnapshot::datagrams_per_syscall`] has to be
-    /// read against — see [the note in `sys`](crate::sys#what-one-syscall-means).
+    /// read against — see the "What one syscall means" note at the top of this crate's `sys` module.
     pub fn is_batched(self) -> bool {
         matches!(self, SendPath::SendmsgX | SendPath::Sendmmsg)
     }
@@ -955,16 +955,15 @@ impl TxPacerSnapshot {
     /// # What the denominator counts, and how to compare two machines
     ///
     /// [`TxPacerSnapshot::send_calls`] is incremented **once per
-    /// [`sys::SendBatch::send`](crate::sys)**, so this figure is honest
+    /// `sys::SendBatch::send`**, so this figure is honest
     /// exactly to the extent that one of those is one trip into the
     /// kernel. It is, on every platform this crate targets — `sendmsg_x`
     /// on Darwin, `sendmmsg` on Linux — and it is not on a platform with
     /// neither, where a batch is a loop of `send` and this figure is
     /// therefore 1 by construction. Which case a given run was in is
     /// [`TxSender::send_path`], recorded beside every bench artifact for
-    /// exactly this reason. See
-    /// [the note in `sys`](crate::sys#what-one-syscall-means) for the full
-    /// statement, and LX-02's SESSION-NOTES for the bug that made it
+    /// exactly this reason. See the "What one syscall means" note at the top of this crate's `sys` module for
+    /// the full statement, and LX-02's SESSION-NOTES for the bug that made it
     /// necessary: before that fix the Linux arm looped `count` real
     /// syscalls and counted one, reporting up to 64 where the truth was 1.
     pub fn datagrams_per_syscall(&self, stats: &TxStatsSnapshot) -> Option<f64> {
