@@ -1,0 +1,7 @@
+viewer: logging this run to /home/engineer/lx03-run/viewer.jsonl
+viewer-dev: lunalux-pattern — live 239.21.10.30:5004 1920x1080
+viewer-dev: rendering on NVIDIA RTX A6000 (DiscreteGpu, vulkan backend, driver NVIDIA)
+viewer-dev: wrote /home/engineer/lx03-run/viewer.png
+viewer-dev: 2108 frames ok, 0 damaged, 52 dropped (51 consumer, 0 no buffer, 1 partial start); 9109780 packets placed, 0 lost in 0 events; rx 9111088 packets, 0 drops, 0 kernel-tap drops, 0 resyncs
+viewer-dev: sender 59.9986 fps, drift -22.5 ppm, media +0.0 ppm vs the SDP (locked state, 2108 baseline frames, 0 estimator resets); display 1023 shown / 10 repeated / 1032 skipped / 0 resyncs; latency p50 17.4ms p99 18.4ms max 19.7ms over 2109 frames
+viewer-dev: upload 3.22 ms copy + 0.12 ms submit (worst 3.78 / 2.38) over 1023 frames
