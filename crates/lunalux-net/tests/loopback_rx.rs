@@ -32,7 +32,7 @@ use lunalux_net::{
     InterfaceSelector, ReceivePathPreference, RxConfig, RxFlow, RxPacket, RxReceiver, RxSocket,
     RxSocketConfig, RxStatsSnapshot, RxThread,
 };
-use lunalux_timebase::{ClockQuality, ClockState, MediaTime, SystemTimeBase, TimeBase};
+use lunalux_timebase::{ClockQuality, MediaTime, SystemTimeBase, TimeBase};
 
 /// How long a test waits for the RX thread to account for every datagram
 /// before giving up. Generous: CI runners are slow and loaded.
@@ -66,11 +66,7 @@ impl TimeBase for MockTimeBase {
     }
 
     fn quality(&self) -> ClockQuality {
-        ClockQuality {
-            state: ClockState::FreeRunning,
-            est_error: None,
-            source: "mock".to_string(),
-        }
+        ClockQuality::free_running("mock")
     }
 }
 

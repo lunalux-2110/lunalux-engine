@@ -356,6 +356,18 @@ pub unsafe extern "C" fn lunalux_sender_describe(
 
     let described = guard::catch(|| {
         let origin = origin_address(&read.interface);
+        // `SystemTimeBase` here is not a placeholder, it is the truth:
+        // `lunalux_engine_new` builds every FFI engine on the system
+        // clock, so a described sender and a running one are the same
+        // free-running clock and the prediction cannot diverge.
+        //
+        // **If an FFI engine ever gains a disciplined timebase, this line
+        // becomes the OBS-FIX-03 bug again** — a prediction and an
+        // authority deriving `ts-refclk` from two different clocks — and
+        // the fix is to take the quality from that engine rather than
+        // from a fresh one here. PTP-02 left it alone because inventing
+        // the coupling before the capability exists is how a seam ends up
+        // wrong in both places.
         let description = read
             .config
             .to_stream_description(origin, &SystemTimeBase::new().quality());

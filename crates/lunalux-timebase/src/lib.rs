@@ -54,6 +54,45 @@ pub enum ClockState {
     FreeRunning,
 }
 
+/// Which grandmaster a disciplined clock is disciplined *to*, in the
+/// vocabulary RFC 7273's `a=ts-refclk:ptp=` needs.
+///
+/// Added by PTP-02. Until then a backend could report *that* it was
+/// locked but not to what, so the only honest SDP a locked sender could
+/// write was `ptp=traceable`. A receiver cannot check `traceable` against
+/// its own grandmaster; naming the clock is what lets a box confirm it
+/// and ours agree before it will embed our audio (NMOS-FIX-02).
+///
+/// This is a structured sibling of [`ClockQuality::source`], not a
+/// replacement: `source` stays the human-readable line for logs and the
+/// bench UI, this is the machine-readable identity for the SDP.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GrandmasterId {
+    /// RFC 7273's clock-source version token, e.g. `IEEE1588-2008`.
+    pub version: String,
+    /// The grandmaster's EUI-64 as RFC 7273 spells it: eight upper-case
+    /// hex octets separated by dashes, e.g.
+    /// `7C-2E-0D-FF-FE-1B-A4-74`. Use [`GrandmasterId::format_eui64`]
+    /// rather than spelling it by hand.
+    pub identity: String,
+    /// The PTP domain. SMPTE ST 2059-2 gear ships on 127.
+    pub domain: Option<u8>,
+}
+
+impl GrandmasterId {
+    /// RFC 7273's spelling of an eight-octet clock identity.
+    pub fn format_eui64(id: [u8; 8]) -> String {
+        let mut out = String::with_capacity(23);
+        for (i, byte) in id.iter().enumerate() {
+            if i > 0 {
+                out.push('-');
+            }
+            out.push_str(&format!("{byte:02X}"));
+        }
+        out
+    }
+}
+
 /// How much to trust a [`TimeBase`]'s answers.
 #[derive(Debug, Clone)]
 pub struct ClockQuality {
@@ -62,6 +101,23 @@ pub struct ClockQuality {
     pub est_error: Option<Duration>,
     /// Human-readable source, e.g. "system-monotonic", "sw-ptp gm=…".
     pub source: String,
+    /// The grandmaster this clock is disciplined to, when it is
+    /// disciplined to one it can name. `None` from every free-running
+    /// backend, and from a disciplined one that cannot identify its
+    /// reference — which must then declare `ptp=traceable`, not `ptp=`.
+    pub grandmaster: Option<GrandmasterId>,
+}
+
+impl ClockQuality {
+    /// The quality of a clock with no external discipline.
+    pub fn free_running(source: impl Into<String>) -> ClockQuality {
+        ClockQuality {
+            state: ClockState::FreeRunning,
+            est_error: None,
+            source: source.into(),
+            grandmaster: None,
+        }
+    }
 }
 
 /// The clock contract every engine component consumes.
@@ -166,11 +222,7 @@ impl TimeBase for SystemTimeBase {
     }
 
     fn quality(&self) -> ClockQuality {
-        ClockQuality {
-            state: ClockState::FreeRunning,
-            est_error: None,
-            source: "system-monotonic".to_string(),
-        }
+        ClockQuality::free_running("system-monotonic")
     }
 
     fn raw_clock_ns(&self) -> Option<u64> {
@@ -301,11 +353,7 @@ mod tests {
                 MediaTime(0)
             }
             fn quality(&self) -> ClockQuality {
-                ClockQuality {
-                    state: ClockState::FreeRunning,
-                    est_error: None,
-                    source: "no-raw-clock".to_string(),
-                }
+                ClockQuality::free_running("no-raw-clock")
             }
         }
         assert!(NoRawClock.media_time_from_raw_ns(123).is_none());

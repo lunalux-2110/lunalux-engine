@@ -13,6 +13,8 @@ st2110-core.workspace = true
 lunalux-sdp.workspace = true
 lunalux-net.workspace = true
 lunalux-stream.workspace = true
+# PTP-02: the media clock can be the house grandmaster's (--ptp).
+lunalux-ptp.workspace = true
 lunalux-timebase.workspace = true
 clap.workspace = true
 png.workspace = true

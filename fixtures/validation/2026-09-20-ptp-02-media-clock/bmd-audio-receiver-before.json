@@ -1,0 +1,22 @@
+{
+    "activation": {
+        "activation_time": "9669:785341980",
+        "mode": "activate_immediate",
+        "requested_time": "9669:785307980"
+    },
+    "master_enable": false,
+    "sender_id": "200acdcb-1899-5df5-ad01-762a8c183958",
+    "transport_file": {
+        "data": "v=0\no=- 1342796470 0 IN IP4 10.0.0.3\ns=UnitB.01/Audio\nt=0 0\nm=audio 16384 RTP/AVP 97\nc=IN IP4 239.255.128.21/255\na=source-filter:incl IN IP4 239.255.128.21 10.0.0.3\na=rtpmap:97 L24/48000/16\na=ptime:0.125\na=ts-refclk:ptp=IEEE1588-2008:7C-2E-0D-FF-FE-1B-A4-74:127\na=mediaclk:direct=0\na=ssrc:1759331810 cname:2AA5C7DE26C047D28E6719069DCA7C4F\n",
+        "type": "application/sdp"
+    },
+    "transport_params": [
+        {
+            "destination_port": 16384,
+            "interface_ip": "10.0.0.2",
+            "multicast_ip": "239.255.128.21",
+            "rtp_enabled": true,
+            "source_ip": "10.0.0.3"
+        }
+    ]
+}

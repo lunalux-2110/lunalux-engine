@@ -16,7 +16,7 @@
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::time::Duration;
 
-use crate::{ClockQuality, ClockState, MediaTime, TimeBase};
+use crate::{ClockQuality, ClockState, GrandmasterId, MediaTime, TimeBase};
 
 /// A [`TimeBase`] whose "now" is whatever was last written to it.
 ///
@@ -33,6 +33,7 @@ pub struct MockTimeBase {
     state: ClockState,
     est_error: Option<Duration>,
     source: String,
+    grandmaster: Option<GrandmasterId>,
     /// The wallclock reading this mock reports at `now() == 0`, or `None`
     /// (the default) for a mock with no wallclock at all. See
     /// [`MockTimeBase::with_wallclock`].
@@ -52,6 +53,7 @@ impl MockTimeBase {
             state: ClockState::FreeRunning,
             est_error: None,
             source: "mock".to_string(),
+            grandmaster: None,
             wallclock_origin_ns: None,
         }
     }
@@ -62,6 +64,14 @@ impl MockTimeBase {
     pub fn with_quality(mut self, state: ClockState, est_error: Option<Duration>) -> Self {
         self.state = state;
         self.est_error = est_error;
+        self
+    }
+
+    /// Report a grandmaster from [`TimeBase::quality`], as a
+    /// PTP-disciplined backend does — what a test needs to drive the
+    /// `ts-refclk:ptp=` path without a network.
+    pub fn with_grandmaster(mut self, grandmaster: Option<GrandmasterId>) -> Self {
+        self.grandmaster = grandmaster;
         self
     }
 
@@ -133,6 +143,7 @@ impl TimeBase for MockTimeBase {
             state: self.state,
             est_error: self.est_error,
             source: self.source.clone(),
+            grandmaster: self.grandmaster.clone(),
         }
     }
 

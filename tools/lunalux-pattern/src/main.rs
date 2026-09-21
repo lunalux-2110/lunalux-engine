@@ -288,6 +288,90 @@ struct ToneSendOpts {
     /// Sender name, used in the generated SDP's `s=` line.
     #[arg(long, default_value = "lunalux-tone")]
     name: String,
+    #[command(flatten)]
+    ptp: PtpOpts,
+}
+
+/// Locking this sender's media clock to the house PTP grandmaster.
+///
+/// **Opt-in, and deliberately so.** Turning the follower on is not free:
+/// it joins two multicast groups, transmits Delay_Req four times a
+/// second, runs a thread, and makes startup wait for a lock. The pattern
+/// tool is also the project's loopback and bench instrument, run
+/// constantly on machines with no grandmaster at all, and every one of
+/// those invocations should stay exactly what it was. So PTP is a flag.
+///
+/// *Within* a `--ptp` run the decision is automatic and honest, which is
+/// the half of "automatic when locked" that matters: if the follower
+/// locks, the media clock is the grandmaster's and the SDP says
+/// `ts-refclk:ptp=`; if it does not lock inside `--ptp-wait`, the sender
+/// free-runs and says `localmac`, loudly, rather than failing or
+/// pretending. Never a lock we do not have (ADR 0027 §5).
+#[derive(Args, Clone)]
+struct PtpOpts {
+    /// Derive the media clock from the house PTP grandmaster.
+    #[arg(long)]
+    ptp: bool,
+    /// Interface to follow PTP on. Defaults to the send interface.
+    #[arg(long, value_name = "NAME")]
+    ptp_iface: Option<String>,
+    /// PTP domain. SMPTE ST 2059-2 gear ships on 127.
+    #[arg(long, value_name = "N", default_value_t = 127)]
+    ptp_domain: u8,
+    /// Seconds to wait for the follower to lock before giving up and
+    /// free-running. PTP-01 measured lock at 2.5-3.7 s on a Mac.
+    #[arg(long, value_name = "S", default_value_t = 10.0)]
+    ptp_wait: f64,
+}
+
+/// Builds the timebase a sender will run on, and the follower behind it.
+///
+/// The service is returned so the caller keeps it alive: dropping it stops
+/// the follower thread, and a media clock whose follower has gone away
+/// would coast silently.
+fn build_timebase(
+    opts: &PtpOpts,
+    send_iface: Option<&str>,
+) -> Result<(Arc<dyn TimeBase>, Option<lunalux_ptp::service::PtpService>), String> {
+    if !opts.ptp {
+        return Ok((Arc::new(SystemTimeBase::new()), None));
+    }
+    let iface = opts
+        .ptp_iface
+        .as_deref()
+        .or(send_iface)
+        .ok_or("--ptp needs an interface: pass --ptp-iface or --iface")?;
+
+    let mut cfg = lunalux_ptp::service::ServiceConfig::smpte(iface);
+    cfg.domain = opts.ptp_domain;
+    let service = lunalux_ptp::service::PtpService::start(cfg).map_err(|e| format!("ptp: {e}"))?;
+
+    // Take the lock *before* the session takes its epoch. Acquisition
+    // steps the clock from host time onto the grandmaster's — on this
+    // bench by about 25 000 seconds — and a media clock that steps under a
+    // running session is not a media clock.
+    let waited = std::time::Duration::from_secs_f64(opts.ptp_wait.max(0.0));
+    if service.wait_for_lock(waited) {
+        let gm = service
+            .grandmaster()
+            .map(|g| format!("{} domain {}", g.identity, g.domain.unwrap_or(0)))
+            .unwrap_or_else(|| "(unnamed)".to_string());
+        let err = service.snapshot().error_ns;
+        eprintln!(
+            "ptp: locked to {gm} on {iface}, offset within {:.1} us",
+            err as f64 / 1000.0
+        );
+        Ok((Arc::new(service.timebase()), Some(service)))
+    } else {
+        // Loud, and still sends. A pattern that refuses to start because
+        // the house clock is missing is worse than one that says what it
+        // is and free-runs.
+        eprintln!(
+            "ptp: NO LOCK after {:.0}s on {iface} — free-running, SDP will say localmac",
+            opts.ptp_wait
+        );
+        Ok((Arc::new(SystemTimeBase::new()), Some(service)))
+    }
 }
 
 #[derive(Args)]
@@ -348,6 +432,8 @@ struct SendOpts {
     /// Sender name, used in the generated SDP's `s=` line.
     #[arg(long, default_value = "lunalux-pattern")]
     name: String,
+    #[command(flatten)]
+    ptp: PtpOpts,
     /// Where to burn in the sender identity and running clock, or `off` to
     /// disable it. `off` reproduces this pattern's pre-overlay pixels
     /// exactly, which is what the golden-vector self-interop tests rely
@@ -703,7 +789,7 @@ fn run_send(
     }
     timing.mark("config");
 
-    let timebase: Arc<dyn TimeBase> = Arc::new(SystemTimeBase::new());
+    let (timebase, _ptp) = build_timebase(&send.ptp, interface.as_deref())?;
     let mut engine = Engine::new(timebase);
     timing.mark("engine");
     // Sockets, the packet pool, the frame pool, the TX thread and the
@@ -930,7 +1016,7 @@ fn run_tone(
     }
     timing.mark("config");
 
-    let timebase: Arc<dyn TimeBase> = Arc::new(SystemTimeBase::new());
+    let (timebase, _ptp) = build_timebase(&send.ptp, interface.as_deref())?;
     let mut engine = Engine::new(timebase);
     timing.mark("engine");
     let sender = engine
