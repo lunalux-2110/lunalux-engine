@@ -123,7 +123,10 @@ pub use describe::LinkState;
 #[cfg(unix)]
 pub use duty::RxLoopSnapshot;
 #[cfg(unix)]
-pub use iface::{find_interface, list_interfaces, Interface, InterfaceFlags, InterfaceSelector};
+pub use iface::{
+    default_route_interfaces, find_interface, list_interfaces, Interface, InterfaceFlags,
+    InterfaceSelector,
+};
 #[cfg(unix)]
 pub use rejoin::{RxLink, RxLinkSnapshot, RxLinkState};
 #[cfg(unix)]

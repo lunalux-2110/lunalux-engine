@@ -43,6 +43,94 @@ fn a_machine() -> Vec<Interface> {
     ]
 }
 
+/// The two-NIC box LX-03 was written for: a management port carrying the
+/// default route, and an isolated media port that carries none.
+///
+/// Kernel order puts the management port first, which is exactly why
+/// kernel order alone was the wrong rule — it chose the one interface that
+/// cannot see a 2110 flow.
+fn a_two_nic_media_box() -> Vec<Interface> {
+    vec![
+        iface("lo", &[Ipv4Addr::LOCALHOST], true, true),
+        iface("eno1", &[Ipv4Addr::new(192, 168, 1, 210)], true, true),
+        iface("ens6", &[Ipv4Addr::new(10, 0, 0, 155)], true, true),
+    ]
+}
+
+#[test]
+fn discovery_prefers_the_nic_with_no_default_route() {
+    let picked = pick_interface(&a_two_nic_media_box(), &["eno1".to_string()]);
+    assert_eq!(
+        picked.as_deref(),
+        Some("ens6"),
+        "the media NIC is the one the world cannot be reached through"
+    );
+}
+
+/// The tie-break must not fire when there is nothing to break.
+///
+/// A laptop's only usable NIC holds the default route, and it is still the
+/// right answer — "not the default route" is a preference among
+/// candidates, never a requirement. This is the case that would regress
+/// into "discovers nothing" if the filter were applied as a hard rule.
+#[test]
+fn a_single_homed_machine_still_picks_its_only_nic() {
+    let one = vec![
+        iface("lo0", &[Ipv4Addr::LOCALHOST], true, true),
+        iface("en0", &[Ipv4Addr::new(192, 168, 1, 209)], true, true),
+    ];
+    assert_eq!(
+        pick_interface(&one, &["en0".to_string()]).as_deref(),
+        Some("en0")
+    );
+}
+
+/// An empty routing table is "no opinion" — every non-Linux platform's
+/// answer today — and must leave the pre-LX-03 choice untouched.
+///
+/// This is the macOS-is-byte-for-byte guard: the fixture and the expected
+/// answer are the ones the old kernel-order rule gave.
+#[test]
+fn no_routing_information_falls_back_to_kernel_order() {
+    assert_eq!(pick_interface(&a_machine(), &[]).as_deref(), Some("en7"));
+    assert_eq!(
+        pick_interface(&a_two_nic_media_box(), &[]).as_deref(),
+        Some("eno1"),
+        "with no opinion, the first usable interface wins as it always did"
+    );
+}
+
+/// Down interfaces, address-less interfaces and loopback are still
+/// excluded, and a default-route-free interface does not buy its way past
+/// them.
+#[test]
+fn the_tie_break_never_promotes_an_unusable_interface() {
+    let machine = vec![
+        // Loopback has no default route, and must still never win.
+        iface("lo0", &[Ipv4Addr::LOCALHOST], true, true),
+        // Down, and route-free.
+        iface("ens1", &[Ipv4Addr::new(10, 0, 0, 1)], false, true),
+        // Up and route-free but with no address to join a group on.
+        iface("ens2", &[], true, true),
+        // Up, addressed, multicast — but carrying the default route.
+        iface("eno1", &[Ipv4Addr::new(192, 168, 1, 210)], true, true),
+    ];
+    assert_eq!(
+        pick_interface(&machine, &["eno1".to_string()]).as_deref(),
+        Some("eno1"),
+        "the only usable NIC wins even though it is the routed one"
+    );
+}
+
+/// A machine with nothing usable discovers nothing, rather than inventing
+/// a name — the state `NetworkSettings::interface: None` exists to mean.
+#[test]
+fn a_machine_with_no_usable_nic_discovers_nothing() {
+    let machine = vec![iface("lo0", &[Ipv4Addr::LOCALHOST], true, true)];
+    assert_eq!(pick_interface(&machine, &[]), None);
+    assert_eq!(pick_interface(&[], &["eno1".to_string()]), None);
+}
+
 fn temp_path(name: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!(
         "lunalux-config-{name}-{}-{}",
