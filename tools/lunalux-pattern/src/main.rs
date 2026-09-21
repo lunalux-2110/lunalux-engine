@@ -487,33 +487,40 @@ struct SendOpts {
     /// tone is in phase on every channel, like the sync-test's blips.
     #[arg(long, conflicts_with_all = ["tone_ident", "audio_wav"])]
     tone_antiphase: bool,
-    /// Make the `--with-tone` essence the per-channel identification
-    /// signal instead of a steady tone: **channel n announces itself as n
-    /// beeps**.
+    /// Make the --with-tone essence the channel identification signal
+    /// instead of a steady tone: channel n announces itself as n beeps.
     ///
-    /// Channels take turns, so only one is ever sounding and a single
-    /// monitor — mono, stereo, one SDI pair at a time — picks each one out
-    /// in turn. Each count is n pips of 60 ms at 150 ms intervals, the
-    /// first of them an octave up so the ear knows where a count starts,
-    /// then a 0.4 s rest before the next channel; 1 s after the last
-    /// channel, the cycle repeats. The banner prints the cycle length,
-    /// which is how long you may wait for a given channel: about 28 s at
-    /// 16 channels, and minutes at 64.
+    /// Channels take turns, so only one ever sounds at a time. Any
+    /// monitor — mono, stereo, one SDI pair at a time — picks each one
+    /// out in turn.
     ///
-    /// This is how a converter's channel mapping gets *measured* rather
-    /// than inferred — hear "three beeps" on SDI 3 while the stream's
-    /// channel 1 is counting and the mapping is known. See
-    /// `scripts/channel-map-check.sh`.
+    /// The scheme: channel n sounds n pips of 60 ms, one every 150 ms.
+    /// The first pip of a count is an octave up, so you can hear where a
+    /// count begins. Then 0.4 s of rest, and the next channel counts.
+    /// After the last channel, 1 s of rest and the cycle repeats.
+    ///
+    /// A whole cycle is about 28 s at 16 channels and 5.6 minutes at 64,
+    /// so that is how long you may wait for one channel to come round.
+    /// The banner prints the exact figure at start.
+    ///
+    /// This is how a converter's channel mapping gets measured instead of
+    /// inferred: hear three beeps on SDI 3 while the stream's channel 1
+    /// is the one counting, and the mapping is known.
+    /// See scripts/channel-map-check.sh.
     #[arg(long, requires = "with_tone")]
     tone_ident: bool,
     /// Send this WAV file as the audio essence, instead of a generated
     /// signal.
     ///
-    /// PCM only, 48 kHz, 16- or 24-bit; the file's own channel count,
-    /// depth and rate become the essence's. Nothing is resampled,
-    /// re-depthed, fanned out or folded down — anything this engine cannot
-    /// send unaltered is refused by name. The file is read into memory at
-    /// start and loops seamlessly on the same media clock as the picture.
+    /// PCM only, 48 kHz, 16- or 24-bit. The file's own channel count and
+    /// bit depth become the essence's.
+    ///
+    /// Nothing is resampled, re-depthed, fanned out across channels or
+    /// folded down. Anything this engine cannot send unaltered is refused
+    /// by name, with the fix in the message.
+    ///
+    /// The file is read into memory at start and loops seamlessly, on the
+    /// same media clock as the picture.
     #[arg(long, value_name = "PATH", conflicts_with_all = ["with_tone", "tone_freq", "tone_amplitude"])]
     audio_wav: Option<PathBuf>,
     /// Print what each phase of starting and stopping this sender cost, as
