@@ -66,11 +66,7 @@ impl TimeBase for MockTimeBase {
     }
 
     fn quality(&self) -> ClockQuality {
-        ClockQuality {
-            state: ClockState::FreeRunning,
-            est_error: None,
-            source: "mock".to_string(),
-        }
+        ClockQuality::free_running("mock")
     }
 }
 

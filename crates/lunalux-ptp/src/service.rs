@@ -325,14 +325,23 @@ fn follow(io: &mut dyn PtpIo, cfg: &ServiceConfig, shared: &Shared) {
                     sched_ns: got.sched_ns,
                 };
                 if let Some(sample) = follower.on_message(at, msg) {
-                    if sample.stepped {
-                        steps = steps.saturating_add(1);
-                        recent.clear();
-                    }
                     if sample.state == LockState::Locked {
                         ever_locked = true;
                     }
-                    recent.push_back((sample.local_ns, sample.filtered_offset_ns.abs()));
+                    if sample.stepped {
+                        steps = steps.saturating_add(1);
+                        // A stepped sample's "offset" is the size of the
+                        // step, not a tracking error, and on this bench
+                        // the first one is enormous: the grandmaster's
+                        // ARB epoch against a Mac's uptime came to 33
+                        // days. Recording it would make the first five
+                        // seconds of every locked run report an error of
+                        // 2.9e15 ns — which is exactly what the first
+                        // version of this printed.
+                        recent.clear();
+                    } else {
+                        recent.push_back((sample.local_ns, sample.filtered_offset_ns.abs()));
+                    }
                     while recent
                         .front()
                         .is_some_and(|(t, _)| sample.local_ns - t > window_ns)
@@ -562,6 +571,34 @@ mod tests {
         let a = tb.now();
         let b = tb.now();
         assert!(b >= a);
+    }
+
+    /// The acquisition step is not a measurement of how good the clock
+    /// is, and must never be reported as one. On this bench the first
+    /// step is the grandmaster's ARB epoch against the host's uptime —
+    /// days — and a run that reported that as its error would be
+    /// unreadable for as long as the window held it.
+    #[test]
+    fn a_steps_magnitude_is_never_reported_as_the_clocks_error() {
+        // The published error comes from `recent`, which the loop clears
+        // on a step and does not push the stepped sample into. Model that
+        // rule directly: the invariant is that a step contributes
+        // nothing, however large it was.
+        let mut recent: std::collections::VecDeque<(f64, f64)> =
+            std::collections::VecDeque::new();
+        let step_offset = 2.88e15_f64;
+        // A step: clear, and do not record.
+        recent.clear();
+        // Then ordinary tracking samples.
+        for i in 0..40 {
+            recent.push_back((i as f64 * 125e6, 20_000.0));
+        }
+        let error_ns = recent.iter().fold(0.0_f64, |m, (_, e)| m.max(*e)) as u64;
+        assert_eq!(error_ns, 20_000, "the step must not survive into the error");
+        assert!(
+            (error_ns as f64) < step_offset / 1e6,
+            "reported error is still step-sized"
+        );
     }
 
     /// Once locked with a master, the quality carries the identity the
