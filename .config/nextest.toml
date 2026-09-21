@@ -6,7 +6,11 @@
 # properties, but under a 16-way parallel gate beside the bench smoke
 # tests (which spawn servers and windows) they fail for machine reasons:
 # documented on C-02 (ffi audio ring), MV-03's merge (av_sync mediaclk),
-# and twice more since. Every one passes in isolation, every time.
+# and twice more since - including the ffi host-audio wire test, whose
+# "contiguous run of correctly-valued frames" assertion depends on the
+# host producer thread keeping pace and starved below its floor under the
+# 16-way gate (0 packets lost, just gaps). Every one passes in isolation,
+# every time.
 #
 # `threads-required` makes nextest reserve the run's slots while one of
 # these executes, so it runs with little beside it - the same effect as
@@ -28,6 +32,7 @@ test(=audio::tests::a_producer_and_a_consumer_on_two_threads_keep_the_order)
 + binary(live_self_test)
 + binary(loopback_tx)
 + binary(demo_smoke)
++ test(=host_audio_crosses_the_c_abi_and_reaches_the_wire)
 '''
 threads-required = "num-test-threads"
 
