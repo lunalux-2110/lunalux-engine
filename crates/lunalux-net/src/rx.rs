@@ -21,9 +21,12 @@
 //!   Darwin's protocol-input dispatch losing ~41–52% of a real 1080p60
 //!   stream while the same stream reached BPF intact. A UDP socket stays
 //!   open and joined purely so IGMP membership works.
-//! - **[`ReceivePath::SocketBatch`] / [`ReceivePath::SocketRecvmsg`]** —
-//!   ordinary UDP sockets, the M2-01…M2-06 path. Always compiled, always
-//!   the fallback, and the only path off Darwin.
+//! - **[`ReceivePath::SocketBatch`] / [`ReceivePath::SocketRecvmmsg`] /
+//!   [`ReceivePath::SocketRecvmsg`]** — ordinary UDP sockets, the
+//!   M2-01…M2-06 path. Always compiled, always the fallback, and the only
+//!   path off Darwin. The first two read a whole burst per syscall
+//!   (`recvmsg_x` on Darwin, `recvmmsg` on Linux); the third is one
+//!   syscall per datagram, and what either degrades to.
 //!
 //! Selection is [`ReceivePathPreference::Auto`] by default: take BPF if the
 //! host allows it, else say so and use sockets. Everything above this
@@ -70,8 +73,9 @@ const MIN_RECV_BUFFER_BYTES: usize = 256 * 1024;
 /// cannot starve its neighbours.
 ///
 /// Since M2-06 this is also the batch size: the whole burst is *one*
-/// syscall via [`crate::sys::RecvBatch`] (`recvmsg_x` on Darwin, a
-/// `recvmsg` loop elsewhere), not one syscall per datagram. The fairness
+/// syscall via [`crate::sys::RecvBatch`] (`recvmsg_x` on Darwin,
+/// `recvmmsg` on Linux since LX-02, a `recvmsg` loop elsewhere), not one
+/// syscall per datagram. The fairness
 /// property is unchanged — at most this many datagrams come off one socket
 /// before the next gets a turn.
 const RECV_BURST: usize = crate::sys::RECV_BATCH;
@@ -145,8 +149,19 @@ pub enum ReceivePath {
     /// UDP sockets, many datagrams per syscall — Darwin's `recvmsg_x`
     /// (ADR 0011).
     SocketBatch,
+    /// UDP sockets, many datagrams per syscall — Linux's `recvmmsg`
+    /// (LX-02).
+    ///
+    /// A separate variant from [`ReceivePath::SocketBatch`] rather than a
+    /// shared "batched" one because these enums exist to record *which
+    /// syscall ran*: two bench artifacts that both said `SocketBatch`
+    /// would be comparable only by remembering which machine produced
+    /// them, and a Linux artifact that described itself as `recvmsg_x`
+    /// would simply be wrong. Use [`ReceivePath::is_batched`] where the
+    /// question is "many per syscall or one".
+    SocketRecvmmsg,
     /// UDP sockets, one `recvmsg` per datagram: the portable path, and
-    /// what Darwin degrades to if `recvmsg_x` ever goes away.
+    /// what both batched paths degrade to if their syscall goes away.
     SocketRecvmsg,
 }
 
@@ -155,9 +170,22 @@ impl ReceivePath {
     pub fn describe(self) -> &'static str {
         match self {
             ReceivePath::Bpf => "BPF tap (/dev/bpf*, Darwin link-layer capture)",
-            ReceivePath::SocketBatch => "recvmsg_x (Darwin batch)",
+            ReceivePath::SocketBatch => "recvmsg_x (Darwin batch, up to 64 datagrams per syscall)",
+            ReceivePath::SocketRecvmmsg => "recvmmsg (Linux batch, up to 64 datagrams per syscall)",
             ReceivePath::SocketRecvmsg => "recvmsg loop (one syscall per datagram)",
         }
+    }
+
+    /// Whether this path reads many datagrams per syscall, or one.
+    ///
+    /// The question every per-packet CPU figure has to be read against —
+    /// see [the note in `sys`](crate::sys#what-one-syscall-means). `Bpf`
+    /// is batched too: one `read` of the tap returns many frames.
+    pub fn is_batched(self) -> bool {
+        matches!(
+            self,
+            ReceivePath::Bpf | ReceivePath::SocketBatch | ReceivePath::SocketRecvmmsg
+        )
     }
 
     /// Whether this path reads whole link-layer frames rather than
@@ -2505,13 +2533,19 @@ impl Backend {
     }
 }
 
-/// Which receive path the socket backend is currently on — a runtime
-/// answer, because `recvmsg_x` can withdraw itself mid-process.
+/// Which receive path the socket backend is currently on.
+///
+/// *Whether* it is batched is a runtime answer, because `recvmsg_x` can
+/// withdraw itself mid-process and a refused `recvmmsg` stands down the
+/// same way. *Which* batching syscall it would be is a build-time fact,
+/// so that half is `cfg!`.
 fn socket_receive_path() -> ReceivePath {
-    if crate::sys::RecvBatch::is_batched() {
-        ReceivePath::SocketBatch
-    } else {
+    if !crate::sys::RecvBatch::is_batched() {
         ReceivePath::SocketRecvmsg
+    } else if cfg!(target_os = "linux") {
+        ReceivePath::SocketRecvmmsg
+    } else {
+        ReceivePath::SocketBatch
     }
 }
 
@@ -4334,9 +4368,16 @@ mod tests {
         .unwrap();
         assert!(!rx.receive_path().is_link_layer());
         assert_eq!(rx.receive_path_note(), None, "nothing was given up");
+        // LX-02: batched on both platforms this crate targets, and named
+        // after the syscall that actually ran on each.
         assert_eq!(
-            rx.receive_path() == ReceivePath::SocketBatch,
-            cfg!(target_os = "macos")
+            rx.receive_path().is_batched(),
+            cfg!(any(target_os = "macos", target_os = "linux")),
+            "the platform's batched read is not the one in force"
+        );
+        assert_eq!(
+            rx.receive_path() == ReceivePath::SocketRecvmmsg,
+            cfg!(target_os = "linux")
         );
     }
 

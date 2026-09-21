@@ -8,6 +8,36 @@
 //! (decoding `MSG_TRUNC` and control messages needs the raw `msghdr` shape
 //! `std::net::UdpSocket` does not expose), and [`RecvBatch`] — the seam
 //! that turns N datagrams into one syscall where the platform has a way.
+//!
+//! # What one "syscall" means
+//!
+//! Every syscall figure this project prints — `datagrams_per_syscall` on
+//! the send side, `datagrams_per_read` on the receive side — counts **one
+//! per call into the kernel**, and this module is the only place that can
+//! make that true. A caller increments its counter once per
+//! [`RecvBatch::recv`] or [`SendBatch::send`], so the number is honest
+//! exactly to the extent that one of those really is one trip into the
+//! kernel.
+//!
+//! On both platforms this crate targets, it is:
+//!
+//! | | one batch is | ceiling |
+//! |---|---|---|
+//! | Darwin | one `recvmsg_x` / `sendmsg_x` | [`RECV_BATCH`] / [`SEND_BATCH`] |
+//! | Linux | one `recvmmsg` / `sendmmsg` | the same |
+//! | anywhere else | a loop of `recvmsg` / `send` | **1** |
+//!
+//! The third row is the trap, and LX-02 is the bug it caused: until then
+//! the non-Darwin arm was a loop of `count` individual syscalls that the
+//! caller still counted as *one*, so Linux reported up to 64 datagrams per
+//! syscall where the platform truth was 1, and every Linux CPU-per-packet
+//! figure was under-reported by the same factor. A platform that cannot
+//! batch must therefore leave [`RecvBatch::is_batched`] /
+//! [`SendBatch::is_batched`] false, and a reader comparing two machines
+//! must read the figure against the path that was **in force** — which is
+//! why both are runtime answers and why
+//! [`ReceivePath`](crate::ReceivePath) / [`SendPath`](crate::SendPath)
+//! name the actual syscall rather than the platform.
 
 use std::io;
 use std::os::fd::RawFd;
@@ -324,6 +354,64 @@ mod darwin {
     }
 }
 
+/// Linux's batching syscalls, and the flags that say they are still there.
+///
+/// # Why they are the right answer, not a workaround
+///
+/// `recvmmsg(2)` and `sendmmsg(2)` are the Linux analogue of Darwin's
+/// `recvmsg_x`/`sendmsg_x`: many datagrams per call, on ordinary datagram
+/// sockets, with no new abstraction above them. The difference is that
+/// these two are **documented, stable POSIX-adjacent Linux API** (glibc
+/// wrappers over real syscalls, `recvmmsg` since 2.6.33 and `sendmmsg`
+/// since 3.0) rather than the semi-private Darwin pair — so the risk
+/// paragraphs [`darwin_batch`] and [`darwin_send_batch`] carry do not
+/// apply here in the same way.
+///
+/// # The stand-down, kept anyway
+///
+/// Each direction still gets the same permanent fallback flag the Darwin
+/// paths have. Not because the calls are expected to vanish, but because
+/// this crate's rule is that a *degraded* path must be reportable rather
+/// than fatal: a kernel or a seccomp policy that refuses `sendmmsg` costs
+/// throughput and honestly says so (via [`SendBatch::is_batched`], which
+/// [`SendPath`](crate::SendPath) is built from) instead of failing to
+/// send. The flags are process-wide and set at most once, so the steady
+/// state is one relaxed load per batch.
+#[cfg(target_os = "linux")]
+mod linux_mmsg {
+    use std::io;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    /// Set once `recvmmsg` has proved absent.
+    pub(super) static RECV_UNAVAILABLE: AtomicBool = AtomicBool::new(false);
+
+    /// Set once `sendmmsg` has proved absent.
+    pub(super) static SEND_UNAVAILABLE: AtomicBool = AtomicBool::new(false);
+
+    /// Whether the batching call is still the one in use.
+    pub(super) fn in_use(flag: &AtomicBool) -> bool {
+        !flag.load(Ordering::Relaxed)
+    }
+
+    /// Give up on the batching call for the life of the process.
+    pub(super) fn stand_down(flag: &AtomicBool) {
+        flag.store(true, Ordering::Relaxed);
+    }
+
+    /// Whether this errno means "this kernel does not have the call"
+    /// rather than "not right now" — the same three the Darwin batch paths
+    /// stand down on, for the same reason: they are the answers a missing
+    /// or refused syscall gives, and none of them is a transient socket
+    /// condition (`EAGAIN`, `ENOBUFS`, `ECONNREFUSED`) that the caller
+    /// must still see.
+    pub(super) fn is_missing(err: &io::Error) -> bool {
+        matches!(
+            err.raw_os_error(),
+            Some(libc::ENOSYS) | Some(libc::EINVAL) | Some(libc::EOPNOTSUPP)
+        )
+    }
+}
+
 // =====================================================================
 // Batched receive
 // =====================================================================
@@ -332,8 +420,9 @@ mod darwin {
 ///
 /// M2-06 measured the RX thread draining ~7 datagrams per `poll` at
 /// 1080p60 rate, so most batches are far short of this; the cost of asking
-/// for more than arrives is one `iovec` and one `msghdr_x` slot of scratch,
-/// which is why this is sized for the overload case rather than the median.
+/// for more than arrives is one `iovec` and one `msghdr_x`/`mmsghdr` slot
+/// of scratch, which is why this is sized for the overload case rather
+/// than the median.
 pub(crate) const RECV_BATCH: usize = 64;
 
 /// Preallocated scratch for receiving many datagrams per syscall.
@@ -347,9 +436,12 @@ pub(crate) const RECV_BATCH: usize = 64;
 /// 2. [`RecvBatch::recv`] once,
 /// 3. [`RecvBatch::message`] for each datagram it reports.
 ///
-/// On Darwin step 2 is a single `recvmsg_x`; everywhere else it is a loop
-/// of `recvmsg` that stops at the first `EWOULDBLOCK`, so callers see
-/// identical behaviour and only the syscall count changes.
+/// Step 2 is **one syscall per batch on both platforms this crate
+/// targets** — `recvmsg_x` on Darwin, `recvmmsg` on Linux — and a loop of
+/// `recvmsg` that stops at the first `EWOULDBLOCK` anywhere else. Callers
+/// see identical behaviour either way; only the syscall count changes, and
+/// [`RecvBatch::is_batched`] is how a run says which it got. See
+/// [this module's note on what a syscall count means](self#what-one-syscall-means).
 pub(crate) struct RecvBatch {
     /// Where each slot's datagram went and what came with it, filled by
     /// [`RecvBatch::recv`] and read back by [`RecvBatch::message`].
@@ -359,6 +451,13 @@ pub(crate) struct RecvBatch {
     iovs: Box<[libc::iovec]>,
     #[cfg(not(target_os = "macos"))]
     control: Box<[u8]>,
+    /// Linux only: one `mmsghdr` per slot, wired once in
+    /// [`RecvBatch::new`] to that slot's iovec and control area, so
+    /// `recvmmsg` fills a whole burst in a single call. The kernel writes
+    /// `msg_len`, `msg_flags` and `msg_controllen`; everything else is set
+    /// up front and never moves.
+    #[cfg(target_os = "linux")]
+    msgs: Box<[libc::mmsghdr]>,
 
     #[cfg(target_os = "macos")]
     inner: darwin_batch::Batch,
@@ -376,7 +475,8 @@ impl RecvBatch {
         }
         #[cfg(not(target_os = "macos"))]
         {
-            Self {
+            #[allow(unused_mut)]
+            let mut batch = Self {
                 results: (0..capacity)
                     .map(|_| Received {
                         len: 0,
@@ -393,7 +493,31 @@ impl RecvBatch {
                     .collect::<Vec<_>>()
                     .into_boxed_slice(),
                 control: vec![0u8; capacity * CONTROL_BUF_LEN].into_boxed_slice(),
+                // SAFETY: an all-zero `mmsghdr` is a message that names
+                // nothing, points at nothing and carries no control data
+                // — the same "empty" the Darwin batch starts its slots
+                // as. Every field that matters is filled in below.
+                #[cfg(target_os = "linux")]
+                msgs: vec![unsafe { std::mem::zeroed::<libc::mmsghdr>() }; capacity]
+                    .into_boxed_slice(),
+            };
+
+            // Wire each message to its own iovec and control area. Done
+            // after boxing: these are pointers into heap allocations,
+            // which do not move when `batch` is returned by value.
+            #[cfg(target_os = "linux")]
+            for index in 0..capacity {
+                let iov = &mut batch.iovs[index] as *mut libc::iovec;
+                let control =
+                    batch.control[index * CONTROL_BUF_LEN..].as_mut_ptr() as *mut libc::c_void;
+                let hdr = &mut batch.msgs[index].msg_hdr;
+                hdr.msg_iov = iov;
+                hdr.msg_iovlen = 1;
+                hdr.msg_control = control;
+                hdr.msg_controllen = CONTROL_BUF_LEN as _;
             }
+
+            batch
         }
     }
 
@@ -433,28 +557,107 @@ impl RecvBatch {
         }
         #[cfg(not(target_os = "macos"))]
         {
-            for index in 0..count {
-                // SAFETY: `set_buffer` filled this slot with a pointer to a
-                // live buffer of `iov_len` bytes, which the caller holds
-                // for the duration of this call.
-                let buf = unsafe {
-                    std::slice::from_raw_parts_mut(
-                        self.iovs[index].iov_base as *mut u8,
-                        self.iovs[index].iov_len,
-                    )
-                };
-                let cbuf =
-                    &mut self.control[index * CONTROL_BUF_LEN..(index + 1) * CONTROL_BUF_LEN];
-                match recv(fd, buf, cbuf) {
-                    Ok(received) => self.results[index] = received,
-                    Err(e) if index > 0 && e.kind() == io::ErrorKind::WouldBlock => {
-                        return Ok(index)
+            #[cfg(target_os = "linux")]
+            if linux_mmsg::in_use(&linux_mmsg::RECV_UNAVAILABLE) {
+                match self.recv_mmsg(fd, count) {
+                    Ok(received) => return Ok(received),
+                    // "This kernel does not have the call" — stop asking,
+                    // and serve this batch from the portable path below.
+                    Err(e) if linux_mmsg::is_missing(&e) => {
+                        linux_mmsg::stand_down(&linux_mmsg::RECV_UNAVAILABLE);
                     }
                     Err(e) => return Err(e),
                 }
             }
-            Ok(count)
+            self.recv_one_at_a_time(fd, count)
         }
+    }
+
+    /// Linux's batched receive: one `recvmmsg(2)` for the whole burst.
+    ///
+    /// The exact twin of Darwin's `recvmsg_x`, and unlike it a documented,
+    /// stable Linux call (2.6.33). `timeout` is null and the flags are the
+    /// same `0` the single-datagram [`recv`] uses: the socket is already
+    /// non-blocking, so an empty socket is `EWOULDBLOCK` and a short batch
+    /// is the normal end of a burst — identical to what the portable loop
+    /// reports, which is why the two are interchangeable at any moment.
+    ///
+    /// No truncation sentinel is needed here (Darwin's `recvmsg_x` wants
+    /// one): `recvmmsg` sets `MSG_TRUNC` in each message's own `msg_flags`,
+    /// so truncation is exact from the kernel directly.
+    #[cfg(target_os = "linux")]
+    fn recv_mmsg(&mut self, fd: RawFd, count: usize) -> io::Result<usize> {
+        // The kernel writes `msg_len`, `msg_flags` and `msg_controllen`
+        // back; reset them so a short batch cannot be read as the previous
+        // batch's leftovers.
+        for msg in self.msgs[..count].iter_mut() {
+            msg.msg_len = 0;
+            msg.msg_hdr.msg_flags = 0;
+            msg.msg_hdr.msg_controllen = CONTROL_BUF_LEN as _;
+        }
+
+        // SAFETY: `msgs[..count]` are `mmsghdr` values whose `msg_iov`
+        // points at this struct's own boxed iovec array and whose
+        // `msg_control` points at `CONTROL_BUF_LEN` bytes of this struct's
+        // own boxed control area, both wired in `new`. Slot `i`'s iovec was
+        // pointed at a live caller buffer of `iov_len` bytes by
+        // `set_buffer`, and the caller holds those buffers across this
+        // call. The kernel writes no more than each `iov_len` and
+        // `msg_controllen` allows, and `timeout` is null by design.
+        let n = unsafe {
+            libc::recvmmsg(
+                fd,
+                self.msgs.as_mut_ptr(),
+                count as libc::c_uint,
+                0,
+                std::ptr::null_mut(),
+            )
+        };
+        if n < 0 {
+            return Err(io::Error::last_os_error());
+        }
+
+        let received = n as usize;
+        for (result, msg) in self.results[..received]
+            .iter_mut()
+            .zip(self.msgs[..received].iter())
+        {
+            *result = Received {
+                len: msg.msg_len as usize,
+                truncated: msg.msg_hdr.msg_flags & libc::MSG_TRUNC != 0,
+                // The same walk the single-datagram path makes, from the
+                // same function: `None` on Linux today, and the one place
+                // `SO_TIMESTAMPING` has to land for both paths to get it.
+                kernel_stamp_ns: kernel_stamp_ns(&msg.msg_hdr),
+            };
+        }
+        Ok(received)
+    }
+
+    /// The always-available path: one `recvmsg` per datagram, stopping at
+    /// the first `EWOULDBLOCK`. What every platform without a batching
+    /// receive syscall uses, and what Linux falls back to permanently if
+    /// `recvmmsg` ever turns out not to be there.
+    #[cfg(not(target_os = "macos"))]
+    fn recv_one_at_a_time(&mut self, fd: RawFd, count: usize) -> io::Result<usize> {
+        for index in 0..count {
+            // SAFETY: `set_buffer` filled this slot with a pointer to a
+            // live buffer of `iov_len` bytes, which the caller holds
+            // for the duration of this call.
+            let buf = unsafe {
+                std::slice::from_raw_parts_mut(
+                    self.iovs[index].iov_base as *mut u8,
+                    self.iovs[index].iov_len,
+                )
+            };
+            let cbuf = &mut self.control[index * CONTROL_BUF_LEN..(index + 1) * CONTROL_BUF_LEN];
+            match recv(fd, buf, cbuf) {
+                Ok(received) => self.results[index] = received,
+                Err(e) if index > 0 && e.kind() == io::ErrorKind::WouldBlock => return Ok(index),
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(count)
     }
 
     /// What landed in slot `index` of the last [`RecvBatch::recv`]. Only
@@ -479,7 +682,11 @@ impl RecvBatch {
         {
             darwin_batch::Batch::is_batched()
         }
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(target_os = "linux")]
+        {
+            linux_mmsg::in_use(&linux_mmsg::RECV_UNAVAILABLE)
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
         {
             false
         }
@@ -490,16 +697,21 @@ impl RecvBatch {
 mod batch_tests {
     use super::*;
 
-    /// The fast path must actually be the one compiled in on Darwin. This
-    /// is the regression guard for the whole point of M2-06: if a future
-    /// edit quietly drops back to one syscall per datagram, the throughput
-    /// tests would still pass on an idle machine and only the hardware
-    /// bench would notice.
+    /// The fast path must actually be the one compiled in, on every
+    /// platform that has one. This is the regression guard for the whole
+    /// point of M2-06: if a future edit quietly drops back to one syscall
+    /// per datagram, the throughput tests would still pass on an idle
+    /// machine and only the hardware bench would notice.
+    ///
+    /// LX-02 extended it to Linux. Before that this assertion read
+    /// `cfg!(target_os = "macos")` and passing on Linux meant "the loop is
+    /// in use" — which was true, while the *counter* said otherwise. Both
+    /// sides of that are now the same statement.
     #[test]
     fn the_platform_batch_path_is_the_one_in_use() {
         assert_eq!(
             RecvBatch::is_batched(),
-            cfg!(target_os = "macos"),
+            cfg!(any(target_os = "macos", target_os = "linux")),
             "the platform's batch path is not the one in use"
         );
     }
@@ -812,7 +1024,8 @@ mod darwin_batch {
 ///
 /// The same 64 as [`RECV_BATCH`], and for the symmetric reason: a 1 ms
 /// burst at 1080p60 is ~259 packets, so this turns one burst's worth of
-/// `send` calls into five `sendmsg_x` calls rather than 259. Larger
+/// `send` calls into five batched calls (`sendmsg_x` on Darwin, `sendmmsg`
+/// on Linux) rather than 259. Larger
 /// batches buy less and less — the syscall's fixed cost is amortised
 /// away by 64 — while costing a longer stretch of the burst in which the
 /// TX thread holds pool buffers it has not yet handed over.
@@ -828,12 +1041,21 @@ pub(crate) const SEND_BATCH: usize = 64;
 /// 2. [`SendBatch::send`] once,
 /// 3. read how many the kernel took from its return value.
 ///
-/// On Darwin step 2 is a single `sendmsg_x`; everywhere else it is a loop
-/// of `send` that stops at the first refusal, so callers see identical
-/// behaviour and only the syscall count changes.
+/// Step 2 is **one syscall per batch on both platforms this crate
+/// targets** — `sendmsg_x` on Darwin, `sendmmsg` on Linux — and a loop of
+/// `send` that stops at the first refusal anywhere else. Callers see
+/// identical behaviour either way; only the syscall count changes, and
+/// [`SendBatch::is_batched`] is how a run says which it got. See
+/// [this module's note on what a syscall count means](self#what-one-syscall-means).
 pub(crate) struct SendBatch {
     #[cfg(not(target_os = "macos"))]
     iovs: Box<[libc::iovec]>,
+    /// Linux only: one `mmsghdr` per slot, wired once in
+    /// [`SendBatch::new`] to that slot's iovec, so `sendmmsg` offers the
+    /// whole batch in a single call. Zeroed otherwise — a connected socket
+    /// wants no name and this crate sends no control data.
+    #[cfg(target_os = "linux")]
+    msgs: Box<[libc::mmsghdr]>,
 
     #[cfg(target_os = "macos")]
     inner: darwin_send_batch::Batch,
@@ -851,7 +1073,8 @@ impl SendBatch {
         }
         #[cfg(not(target_os = "macos"))]
         {
-            Self {
+            #[allow(unused_mut)]
+            let mut batch = Self {
                 iovs: (0..capacity)
                     .map(|_| libc::iovec {
                         iov_base: std::ptr::null_mut(),
@@ -859,7 +1082,26 @@ impl SendBatch {
                     })
                     .collect::<Vec<_>>()
                     .into_boxed_slice(),
+                // SAFETY: an all-zero `mmsghdr` names nothing and carries
+                // no control data, which is exactly the shape a connected
+                // datagram socket wants; `msg_iov` is filled in below.
+                #[cfg(target_os = "linux")]
+                msgs: vec![unsafe { std::mem::zeroed::<libc::mmsghdr>() }; capacity]
+                    .into_boxed_slice(),
+            };
+
+            // Wire each message to its own iovec. Done after boxing: these
+            // are pointers into a heap allocation, which does not move when
+            // `batch` is returned by value.
+            #[cfg(target_os = "linux")]
+            for index in 0..capacity {
+                let iov = &mut batch.iovs[index] as *mut libc::iovec;
+                let hdr = &mut batch.msgs[index].msg_hdr;
+                hdr.msg_iov = iov;
+                hdr.msg_iovlen = 1;
             }
+
+            batch
         }
     }
 
@@ -903,27 +1145,82 @@ impl SendBatch {
         }
         #[cfg(not(target_os = "macos"))]
         {
-            for index in 0..count {
-                // SAFETY: `set_buffer` filled this slot with a pointer to
-                // a live buffer of `iov_len` bytes, which the caller holds
-                // for the duration of this call.
-                let buf = unsafe {
-                    std::slice::from_raw_parts(
-                        self.iovs[index].iov_base as *const u8,
-                        self.iovs[index].iov_len,
-                    )
-                };
-                match send_one(fd, buf) {
-                    Ok(_) => {}
-                    // Anything after the first datagram makes this a short
-                    // batch, which is how the caller hears "the kernel
-                    // stopped here" on both paths.
-                    Err(_) if index > 0 => return Ok(index),
+            #[cfg(target_os = "linux")]
+            if linux_mmsg::in_use(&linux_mmsg::SEND_UNAVAILABLE) {
+                match self.send_mmsg(fd, count) {
+                    Ok(taken) => return Ok(taken),
+                    // "This kernel does not have the call" — stop asking,
+                    // and serve this batch from the portable path below.
+                    Err(e) if linux_mmsg::is_missing(&e) => {
+                        linux_mmsg::stand_down(&linux_mmsg::SEND_UNAVAILABLE);
+                    }
                     Err(e) => return Err(e),
                 }
             }
-            Ok(count)
+            self.send_one_at_a_time(fd, count)
         }
+    }
+
+    /// Linux's batched send: one `sendmmsg(2)` for the whole batch.
+    ///
+    /// The exact twin of Darwin's `sendmsg_x`, and unlike it a documented,
+    /// stable Linux call (3.0). It reports **how many messages it took**,
+    /// which is the same short-batch contract [`SendBatch::send`] already
+    /// describes: a full send buffer stops the batch where it is and
+    /// carries no errno, and `Err` means the kernel took none.
+    #[cfg(target_os = "linux")]
+    fn send_mmsg(&mut self, fd: RawFd, count: usize) -> io::Result<usize> {
+        // The kernel writes `msg_len` back with what it sent; clear it so
+        // a short batch cannot be read as the previous batch's leftovers.
+        for msg in self.msgs[..count].iter_mut() {
+            msg.msg_len = 0;
+        }
+
+        // SAFETY: `msgs[..count]` are `mmsghdr` values with a null name
+        // and no control data, whose `msg_iov` points at this struct's own
+        // boxed iovec array. Slot `i`'s iovec was pointed at a live caller
+        // buffer of `iov_len` bytes by `set_buffer`, and the caller holds
+        // those buffers across this call. The kernel only reads them.
+        let n = unsafe {
+            libc::sendmmsg(
+                fd,
+                self.msgs.as_mut_ptr(),
+                count as libc::c_uint,
+                SEND_FLAGS,
+            )
+        };
+        if n < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(n as usize)
+    }
+
+    /// The always-available path: one `send` per datagram, stopping at the
+    /// first refusal. What every platform without a batching send syscall
+    /// uses, and what Linux falls back to permanently if `sendmmsg` ever
+    /// turns out not to be there.
+    #[cfg(not(target_os = "macos"))]
+    fn send_one_at_a_time(&mut self, fd: RawFd, count: usize) -> io::Result<usize> {
+        for index in 0..count {
+            // SAFETY: `set_buffer` filled this slot with a pointer to
+            // a live buffer of `iov_len` bytes, which the caller holds
+            // for the duration of this call.
+            let buf = unsafe {
+                std::slice::from_raw_parts(
+                    self.iovs[index].iov_base as *const u8,
+                    self.iovs[index].iov_len,
+                )
+            };
+            match send_one(fd, buf) {
+                Ok(_) => {}
+                // Anything after the first datagram makes this a short
+                // batch, which is how the caller hears "the kernel
+                // stopped here" on both paths.
+                Err(_) if index > 0 => return Ok(index),
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(count)
     }
 
     /// Whether datagrams are still leaving in batches, or the platform
@@ -937,7 +1234,11 @@ impl SendBatch {
         {
             darwin_send_batch::Batch::is_batched()
         }
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(target_os = "linux")]
+        {
+            linux_mmsg::in_use(&linux_mmsg::SEND_UNAVAILABLE)
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
         {
             false
         }
@@ -975,15 +1276,15 @@ const SEND_FLAGS: libc::c_int = 0;
 mod send_batch_tests {
     use super::*;
 
-    /// The fast path must be the one compiled in on Darwin — the same
-    /// regression guard `batch_tests` keeps for the receive side, and for
-    /// the same reason: dropping back to one syscall per datagram is
-    /// invisible on an idle machine and obvious only on the bench.
+    /// The fast path must be the one compiled in — the same regression
+    /// guard `batch_tests` keeps for the receive side, and for the same
+    /// reason: dropping back to one syscall per datagram is invisible on
+    /// an idle machine and obvious only on the bench.
     #[test]
     fn the_platform_send_batch_path_is_the_one_in_use() {
         assert_eq!(
             SendBatch::is_batched(),
-            cfg!(target_os = "macos"),
+            cfg!(any(target_os = "macos", target_os = "linux")),
             "the platform's send batch path is not the one in use"
         );
     }
@@ -998,6 +1299,92 @@ mod send_batch_tests {
             batch.send(-1, 0).unwrap(),
             0,
             "a zero-count batch is a no-op"
+        );
+    }
+}
+
+/// LX-02: the batch paths are exercised against a real socket, on every
+/// platform, rather than only asserted about.
+#[cfg(test)]
+mod batch_roundtrip_tests {
+    use std::net::UdpSocket;
+    use std::os::fd::AsRawFd;
+    use std::time::{Duration, Instant};
+
+    use super::*;
+
+    /// A whole batch goes out through [`SendBatch`] and comes back through
+    /// [`RecvBatch`], payloads and lengths intact and in order.
+    ///
+    /// What this guards is the wiring the batched paths need and the
+    /// portable loop does not: Darwin's `msghdr_x` array and Linux's
+    /// `mmsghdr` array, each slot pointed at its own iovec and its own
+    /// control area. A slot wired to the wrong buffer still sends and
+    /// still receives — it only delivers the wrong bytes to the wrong
+    /// place, which every counter in this crate would report as a clean
+    /// run. Distinct lengths *and* distinct fills are what make that
+    /// impossible to pass by coincidence.
+    #[test]
+    fn a_batch_goes_out_and_comes_back_intact() {
+        const COUNT: usize = 8;
+        const BYTES: usize = 200;
+
+        let rx = UdpSocket::bind("127.0.0.1:0").expect("bind the receiver");
+        rx.set_nonblocking(true)
+            .expect("the receiver is non-blocking");
+        let tx = UdpSocket::bind("127.0.0.1:0").expect("bind the sender");
+        tx.connect(rx.local_addr().expect("the receiver's address"))
+            .expect("connect the sender");
+
+        let payloads: Vec<Vec<u8>> = (0..COUNT)
+            .map(|index| vec![b'a' + index as u8; BYTES + index])
+            .collect();
+
+        let mut send = SendBatch::new(COUNT);
+        for (index, payload) in payloads.iter().enumerate() {
+            send.set_buffer(index, payload);
+        }
+        assert_eq!(
+            send.send(tx.as_raw_fd(), COUNT)
+                .expect("loopback took the batch"),
+            COUNT,
+            "loopback took a short batch"
+        );
+
+        // Loopback delivery is prompt but not synchronous everywhere, and
+        // a short batch is legal on both paths, so keep asking until the
+        // whole burst is in hand or the deadline says it never will be.
+        let mut bufs = vec![[0u8; 1500]; COUNT];
+        let mut batch = RecvBatch::new(COUNT);
+        let mut received: Vec<Vec<u8>> = Vec::with_capacity(COUNT);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while received.len() < COUNT && Instant::now() < deadline {
+            let want = COUNT - received.len();
+            for (slot, buf) in bufs[..want].iter_mut().enumerate() {
+                batch.set_buffer(slot, buf);
+            }
+            let count = match batch.recv(rx.as_raw_fd(), want) {
+                Ok(count) => count,
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(1));
+                    continue;
+                }
+                Err(e) => panic!("the batch failed to receive: {e}"),
+            };
+            for (slot, buf) in bufs.iter().enumerate().take(count) {
+                let message = batch.message(slot);
+                assert!(
+                    !message.truncated,
+                    "slot {slot} truncated a {} byte datagram",
+                    message.len
+                );
+                received.push(buf[..message.len].to_vec());
+            }
+        }
+
+        assert_eq!(
+            received, payloads,
+            "the batch did not come back as it went out"
         );
     }
 }

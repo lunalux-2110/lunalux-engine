@@ -196,6 +196,17 @@ pub enum SendPath {
     /// about when a burst departs, while grouping across a boundary would
     /// change the pacing itself.
     SendmsgX,
+    /// One `sendmmsg(2)` per batch of datagrams on a connected socket
+    /// (Linux, LX-02), up to [`sys::SEND_BATCH`](crate::sys) per call.
+    ///
+    /// Linux's own analogue of [`SendPath::SendmsgX`], with the same
+    /// never-across-a-boundary rule. A separate variant for the same
+    /// reason [`ReceivePath::SocketRecvmmsg`](crate::ReceivePath) is one:
+    /// these enums record which syscall ran, and a bench artifact that
+    /// called `sendmmsg` "sendmsg_x" would be a fiction. Use
+    /// [`SendPath::is_batched`] where the question is "many per syscall
+    /// or one".
+    Sendmmsg,
 }
 
 impl SendPath {
@@ -213,7 +224,22 @@ impl SendPath {
                  (P-01: ~290k syscalls/s at 1080p60 was 98% of the TX \
                  thread)"
             }
+            SendPath::Sendmmsg => {
+                "one sendmmsg(2) per batch of up to 64 datagrams on a \
+                 connected UDP socket, never spanning a burst boundary \
+                 (Linux's own analogue of sendmsg_x, and a documented \
+                 syscall rather than a semi-private one)"
+            }
         }
+    }
+
+    /// Whether this path hands the kernel many datagrams per syscall, or
+    /// one.
+    ///
+    /// The question [`TxPacerSnapshot::datagrams_per_syscall`] has to be
+    /// read against — see [the note in `sys`](crate::sys#what-one-syscall-means).
+    pub fn is_batched(self) -> bool {
+        matches!(self, SendPath::SendmsgX | SendPath::Sendmmsg)
     }
 }
 
@@ -222,6 +248,7 @@ impl fmt::Display for SendPath {
         match self {
             SendPath::SocketSend => f.write_str("socket-send"),
             SendPath::SendmsgX => f.write_str("sendmsg-x"),
+            SendPath::Sendmmsg => f.write_str("sendmmsg"),
         }
     }
 }
@@ -924,6 +951,22 @@ impl TxPacerSnapshot {
     /// happening; at 1080p60 with a 1 ms burst the ceiling is the batch
     /// size, and what the bench actually sees is the mean burst divided
     /// across it.
+    ///
+    /// # What the denominator counts, and how to compare two machines
+    ///
+    /// [`TxPacerSnapshot::send_calls`] is incremented **once per
+    /// [`sys::SendBatch::send`](crate::sys)**, so this figure is honest
+    /// exactly to the extent that one of those is one trip into the
+    /// kernel. It is, on every platform this crate targets — `sendmsg_x`
+    /// on Darwin, `sendmmsg` on Linux — and it is not on a platform with
+    /// neither, where a batch is a loop of `send` and this figure is
+    /// therefore 1 by construction. Which case a given run was in is
+    /// [`TxSender::send_path`], recorded beside every bench artifact for
+    /// exactly this reason. See
+    /// [the note in `sys`](crate::sys#what-one-syscall-means) for the full
+    /// statement, and LX-02's SESSION-NOTES for the bug that made it
+    /// necessary: before that fix the Linux arm looped `count` real
+    /// syscalls and counted one, reporting up to 64 where the truth was 1.
     pub fn datagrams_per_syscall(&self, stats: &TxStatsSnapshot) -> Option<f64> {
         (self.send_calls > 0).then(|| stats.packets as f64 / self.send_calls as f64)
     }
@@ -1241,10 +1284,16 @@ pub fn spawn_tx(
         stop,
         thread: Some(thread),
         reservation,
-        path: if sys::SendBatch::is_batched() {
-            SendPath::SendmsgX
-        } else {
+        // *Whether* the batched send is in force is a runtime answer
+        // (`sendmsg_x` can withdraw itself mid-process, and a refused
+        // `sendmmsg` stands down the same way); *which* syscall it would
+        // be is a build-time fact.
+        path: if !sys::SendBatch::is_batched() {
             SendPath::SocketSend
+        } else if cfg!(target_os = "linux") {
+            SendPath::Sendmmsg
+        } else {
+            SendPath::SendmsgX
         },
         late_threshold_ns,
     })

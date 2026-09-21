@@ -37,6 +37,15 @@ const SETTLE: Duration = Duration::from_secs(5);
 /// payload, the shape `rx_throughput.rs` already measures against.
 const DATAGRAM_BYTES: usize = 1220;
 
+/// The most datagrams any one send syscall can take: `sys::SEND_BATCH`,
+/// which is crate-private, so it is restated here rather than read.
+///
+/// Restating it is the point. No batch path may report more than this,
+/// whatever it is implemented with, and a test that read the constant from
+/// the code under test could not catch a counter that had stopped meaning
+/// "syscalls" — which is precisely the bug LX-02 fixed.
+const SEND_BATCH_CEILING: f64 = 64.0;
+
 // ---------------------------------------------------------------------
 // Harness
 // ---------------------------------------------------------------------
@@ -219,7 +228,7 @@ fn a_burst_of_packets_leaves_in_batches() {
     let per_syscall = pacer
         .datagrams_per_syscall(&sent)
         .expect("the thread made at least one send syscall");
-    if tx.send_path() == SendPath::SendmsgX {
+    if tx.send_path().is_batched() {
         assert!(
             per_syscall >= 8.0,
             "batching is not happening: {per_syscall:.1} datagrams per \
@@ -230,6 +239,17 @@ fn a_burst_of_packets_leaves_in_batches() {
         // there is nothing to assert but that the counter is honest.
         assert!(per_syscall <= 1.0, "{pacer:?} {sent:?}");
     }
+    // Neither path may claim more than the kernel was ever offered. This
+    // is the half of the assertion that bites on *every* platform, and the
+    // half LX-02 existed to restore: a batch that loops `count` real
+    // syscalls and counts one reports a figure no syscall could produce.
+    assert!(
+        per_syscall <= SEND_BATCH_CEILING,
+        "{per_syscall:.1} datagrams per syscall is above the batch size — \
+         the counter is counting batches the kernel never saw \
+         ({:?}, {pacer:?}, {sent:?})",
+        tx.send_path()
+    );
 
     let _ = rx.shutdown();
 }
@@ -241,14 +261,17 @@ fn the_send_path_and_pacing_in_force_are_reported() {
     let config = TxConfig::new(64).with_burst_period_ns(250_000);
     let (_rx, tx) = loopback_pair(64, &config);
 
-    // The batched path must be the one in force on Darwin. This is the
-    // regression guard M4-10's `RecvBatch` keeps on the receive side, for
-    // the same reason: dropping back to one syscall per datagram still
-    // passes every throughput test on an idle machine, and only the
-    // hardware bench notices (P-01 measured 91% of packets late without
-    // it, out of a real NIC).
+    // The batched path must be the one in force, and it must be named
+    // after the syscall that actually ran. This is the regression guard
+    // M4-10's `RecvBatch` keeps on the receive side, for the same reason:
+    // dropping back to one syscall per datagram still passes every
+    // throughput test on an idle machine, and only the hardware bench
+    // notices (P-01 measured 91% of packets late without it, out of a real
+    // NIC). LX-02 added the Linux arm.
     let expected = if cfg!(target_os = "macos") {
         SendPath::SendmsgX
+    } else if cfg!(target_os = "linux") {
+        SendPath::Sendmmsg
     } else {
         SendPath::SocketSend
     };
