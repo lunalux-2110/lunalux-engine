@@ -358,9 +358,15 @@ fn follow(io: &mut dyn PtpIo, cfg: &ServiceConfig, shared: &Shared) {
                     // directly comparable to `raw_clock_ns()`.
                     shared.publish(PtpSnapshot {
                         anchor_raw_ns: sample.local_ns.max(0.0) as u64,
+                        // Clamped at both ends, not just the top: the
+                        // estimate is `i128` because a grandmaster on an
+                        // arbitrary timescale can hand us anything, and a
+                        // bare `as i64` on a wild value would wrap the
+                        // media clock rather than pin it.
                         anchor_ptp_ns: follower
                             .estimate_ptp_ns(sample.local_ns)
-                            .min(i64::MAX as i128) as i64,
+                            .clamp(i64::MIN as i128, i64::MAX as i128)
+                            as i64,
                         freq_ppb: follower.freq_ppb(),
                         state: sample.state,
                         error_ns,
@@ -584,8 +590,7 @@ mod tests {
         // on a step and does not push the stepped sample into. Model that
         // rule directly: the invariant is that a step contributes
         // nothing, however large it was.
-        let mut recent: std::collections::VecDeque<(f64, f64)> =
-            std::collections::VecDeque::new();
+        let mut recent: std::collections::VecDeque<(f64, f64)> = std::collections::VecDeque::new();
         let step_offset = 2.88e15_f64;
         // A step: clear, and do not record.
         recent.clear();
