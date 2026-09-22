@@ -51,6 +51,27 @@ use std::time::{Duration, Instant};
 /// answer rather than an absence.
 pub const SUPPORTED: bool = sys::SUPPORTED;
 
+/// Silences `avahi-compat`'s startup lecture. **Call it first thing in
+/// `main`**, and nowhere else.
+///
+/// The compatibility layer prints four `*** WARNING ***` lines to stderr
+/// the first time a program calls it, telling the *developer* to use
+/// Avahi's native API instead. That advice was weighed and declined with
+/// reasons (this module's header), and an operator starting LunaLux on a
+/// Linux box should not be shown four lines of shouting about a decision
+/// that is not theirs and is not a fault. `AVAHI_COMPAT_NOWARN` is the
+/// layer's own switch for exactly this case.
+///
+/// The placement rule is not style: this writes a process environment
+/// variable, which is sound only while the process is still
+/// single-threaded and nothing is reading the environment beside it. It
+/// does nothing at all on any other backend, so a caller does not have to
+/// know which one it has.
+pub fn quiet_compat_warnings() {
+    #[cfg(all(lunalux_dnssd, not(lunalux_dnssd_bonjour)))]
+    std::env::set_var("AVAHI_COMPAT_NOWARN", "1");
+}
+
 /// Whether this machine's daemon honours
 /// [`InterfaceIndex::LOCAL_ONLY`].
 ///
@@ -239,6 +260,11 @@ fn check(call: &'static str, code: i32) -> Result<(), DnsSdError> {
 /// Refuses [`InterfaceIndex::LOCAL_ONLY`] on a daemon that does not
 /// implement it, before the call goes down to a layer that would answer
 /// "unsupported" about the wrong thing.
+///
+/// Note it is *not* where [`quiet_compat_warnings`] is called from, even
+/// though every daemon call passes through here: by this point the
+/// process is long since multi-threaded, and that has to happen in
+/// `main`.
 ///
 /// Every operation that reaches a daemon calls this, and calls it *after*
 /// its names have been checked, so "that name has a zero byte in it" stays

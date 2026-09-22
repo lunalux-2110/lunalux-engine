@@ -79,6 +79,11 @@ pub const kDNSServiceInterfaceIndexLocalOnly: u32 = u32::MAX;
 /// `kDNSServiceProtocol_IPv4` — restricts `DNSServiceGetAddrInfo` to `A`
 /// records. This project has no IPv6 story anywhere else, so there is
 /// nothing to gain from also asking for `AAAA` and then throwing it away.
+///
+/// Bonjour-only, like the one call that takes it. The backend without
+/// that call asks for the `A` record by [type](kDNSServiceType_A)
+/// instead, which is the same restriction said the other way round.
+#[cfg(lunalux_dnssd_bonjour)]
 pub const kDNSServiceProtocol_IPv4: u32 = 0x01;
 
 // There is deliberately no `kDNSServiceInterfaceIndexAny` here. It is 0,

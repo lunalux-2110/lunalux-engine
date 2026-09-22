@@ -79,6 +79,9 @@ struct Cli {
 }
 
 fn main() -> ExitCode {
+    // First, while this process is still one thread: see the function.
+    lunalux_nmos::dnssd::quiet_compat_warnings();
+
     let cli = Cli::parse();
 
     if cli.ps {
