@@ -133,6 +133,11 @@ fn handle(app: &Arc<App>, mut request: Request) {
             // registrar, so a registry that has itself gone away cannot
             // hold up the quit.
             app.leave_registry();
+            // And the machine's clock, for the same reason and with the
+            // same mechanism: `exit` runs no destructors, so the region
+            // has to be taken down deliberately or a clean quit looks
+            // like a crash to everything reading it (ADR 0030).
+            app.stop_ptp();
             std::process::exit(0);
         }
         "/api/channel" => set_channel(app, &body),

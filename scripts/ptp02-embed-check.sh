@@ -16,6 +16,14 @@
 #
 # It snapshots both receivers first and restores them on exit, so the
 # bench goes back to whatever it was doing.
+#
+# PTP-03 changed what `--ptp` means: the follower now lives in the
+# machine's node service (ADR 0030), so **PTP must be switched on in
+# LunaLux Bench's Settings before you run this**. The sender reads that
+# service's clock instead of acquiring one of its own, which is why it
+# now starts instantly rather than paying `--ptp-wait`. This script
+# checks for the service up front rather than letting the sender refuse
+# halfway through setting the bench up.
 set -uo pipefail
 cd "$(dirname "$0")/.." || exit 1
 
@@ -29,6 +37,15 @@ WORK="$(mktemp -d)"
 
 PATTERN=./target/release/lunalux-pattern
 [ -x "$PATTERN" ] || { echo "build it first: cargo build --release -p lunalux-pattern" >&2; exit 1; }
+
+REGION="${LUNALUX_PTP_CLOCK:-$HOME/Library/Caches/LunaLux/ptp-clock.v1}"
+if [ ! -e "$REGION" ]; then
+    echo "This machine's PTP service is not running, so there is no clock to" >&2
+    echo "send on and the converter will refuse the audio (2026-09-20)." >&2
+    echo >&2
+    echo "Switch PTP on in LunaLux Bench's Settings and run this again." >&2
+    exit 1
+fi
 
 echo "==> snapshotting SDI 1 and SDI 1/Audio"
 curl -s --max-time 8 "$CONN/$VID/active" > "$WORK/video.json" || exit 1

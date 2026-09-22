@@ -485,6 +485,19 @@ impl App {
         )
     }
 
+    /// Stops this machine's PTP follower and unlinks its shared clock.
+    ///
+    /// Called on the way out of a *deliberate* quit, for the same reason
+    /// [`App::leave_registry`] is: `std::process::exit` runs no
+    /// destructors, so without this a clean quit would leave the region
+    /// behind and look to every reader exactly like a crash. Readers
+    /// survive that — a region nobody is writing reads as stale, and a
+    /// sender refuses on it — but "I switched it off" and "it died"
+    /// should not be the same event.
+    pub fn stop_ptp(&self) {
+        self.node_service.ptp().stop();
+    }
+
     /// What this machine's clock is doing, for the page and the status
     /// panel (ADR 0030 §8).
     pub fn ptp_status(&self) -> lunalux_node_service::PtpStatus {

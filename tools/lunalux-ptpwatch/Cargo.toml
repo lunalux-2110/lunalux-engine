@@ -11,3 +11,9 @@ authors.workspace = true
 # clap is the workspace's standard argument parser (pre-justified, M1-04).
 clap.workspace = true
 lunalux-ptp.workspace = true
+# `--host-clock`: read the machine's published clock rather than making
+# one (ADR 0030). The reader half only — this tool still owns the
+# follower half through lunalux-ptp above, which is what makes it the one
+# place a *second* PTP port is ever opened deliberately.
+lunalux-ptp-clock.workspace = true
+lunalux-timebase.workspace = true

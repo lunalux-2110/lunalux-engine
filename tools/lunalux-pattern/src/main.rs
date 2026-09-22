@@ -341,7 +341,7 @@ fn build_timebase(opts: &PtpOpts) -> Result<Arc<dyn TimeBase>, String> {
     if !opts.ptp {
         return Ok(Arc::new(SystemTimeBase::new()));
     }
-    let clock = HostClock::open().map_err(|e| {
+    let refusal = |e: lunalux_ptp_clock::ClockError| {
         if e.is_off() {
             format!(
                 "ptp: {e}.\n\
@@ -349,16 +349,27 @@ fn build_timebase(opts: &PtpOpts) -> Result<Arc<dyn TimeBase>, String> {
                  keeps locked. Drop --ptp to send free-running.)"
             )
         } else {
-            format!("ptp: {e}")
+            format!(
+                "ptp: {e}.\n\
+                 (--ptp sends on this machine's PTP clock. Drop --ptp to send free-running.)"
+            )
         }
-    })?;
+    };
+    let clock = HostClock::open().map_err(refusal)?;
+    // A region is not a service. One left behind by a follower that was
+    // killed rather than switched off still maps, still reads, and still
+    // carries its last estimate — and sending on it would be declaring a
+    // lock to a grandmaster nobody is talking to any more. So the first
+    // read decides: alive is a clock, stale is a refusal, and the
+    // difference is a sentence rather than a silence.
+    clock.read().map_err(refusal)?;
 
     // Normally this returns on its first look — the service was already
     // locked long before this process started, which is the whole point
     // of ADR 0030 §2. It waits only when PTP has just been switched on.
     let waited = std::time::Duration::from_secs_f64(opts.ptp_wait.max(0.0));
     if clock.wait_for_lock(waited) {
-        let published = clock.read().map_err(|e| format!("ptp: {e}"))?;
+        let published = clock.read().map_err(refusal)?;
         let gm = lunalux_ptp_clock::grandmaster_of(&published)
             .map(|g| format!("{} domain {}", g.identity, g.domain.unwrap_or(0)))
             .unwrap_or_else(|| "(unnamed)".to_string());
