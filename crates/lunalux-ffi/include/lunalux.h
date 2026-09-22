@@ -1099,15 +1099,32 @@ char *lunalux_interface_list(void);
  * [`lunalux_sender_sdp`] exists for a running sender and why that one is
  * the authority.
  *
+ * **`engine` is the clock this prediction is made on**, and passing the
+ * one the sender will actually be opened on is the whole point of the
+ * argument. PTP-02 left a note here saying that the day an FFI engine
+ * gained a disciplined timebase, describing against a freshly-made system
+ * clock would become the OBS-FIX-03 bug again — a prediction and an
+ * authority deriving `ts-refclk` from two different clocks. OBS-05 gave
+ * it one ([`lunalux_engine_new_on_host_clock`](crate::engine::
+ * lunalux_engine_new_on_host_clock)), so this takes the engine and the
+ * note is discharged.
+ *
+ * Null `engine` predicts on the system clock — free-running, `localmac`
+ * — which is the honest answer for a caller that has no engine and is
+ * what every caller got before this argument existed.
+ *
  * Returns a string to free with `lunalux_string_free`, or null with the
  * reason in `lunalux_last_error()`.
  *
  * # Safety
  *
- * `config` must point to one readable [`LlSenderConfig`] whose strings are
- * null or NUL-terminated.
+ * `engine` must be null or a live handle from `lunalux_engine_new` /
+ * `lunalux_engine_new_on_host_clock`. `config` must point to one readable
+ * [`LlSenderConfig`] whose strings are null or NUL-terminated.
  */
-char *lunalux_sender_describe(const LlSenderConfig *config, LlEssence essence);
+char *lunalux_sender_describe(const LlEngine *engine,
+                              const LlSenderConfig *config,
+                              LlEssence essence);
 
 /**
  * Open a sender and start its session.
