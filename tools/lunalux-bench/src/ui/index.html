@@ -3526,12 +3526,39 @@ function renderPtp(status) {
 
   // Mechanism: displayed, never chosen (ADR 0030 §4), and carrying the
   // number it was measured at rather than a claim (§10).
-  $('ptp-mechanism').innerHTML = status.mechanism === 'hardware'
-    ? 'Hardware timestamps, from the network card\u2019s own clock.'
-    : 'Software timestamps \u2014 this platform has no clock in the network card.<br>'
+  //
+  // Three answers, not two. "unknown" is what a machine with no follower
+  // running says, and it is the honest one: the mechanism is a property
+  // of the socket a follower opened, so before there is one this host
+  // does not know what its own NIC will turn out to be able to do.
+  let mech;
+  if (status.mechanism === 'hardware') {
+    mech = 'Hardware timestamps, from the network card\u2019s own clock.';
+    // PTP-06: the servo measures in the card’s clock and the rest of
+    // the machine tells the time by another one. Getting between them
+    // costs something, and a hardware claim that hid that cost would be
+    // a claim the machine cannot keep (ADR 0030 §10).
+    if (status.reconcile_us) {
+      mech += '<br>Reconciled to this host\u2019s clock at \u00b1'
+        + status.reconcile_us.toFixed(2) + ' \u00b5s, which is added to the '
+        + 'error a sender is given.';
+    }
+  } else if (status.mechanism === 'unknown') {
+    mech = 'Timestamping is decided when the follower opens its socket. '
+      + 'Turn PTP on to see what this machine gets.';
+  } else {
+    mech = 'Software timestamps \u2014 the kernel stamps on the host CPU.<br>'
       + 'Tens of microseconds is the floor here. Measured at \u00b150 \u00b5s on an '
       + 'Apple silicon Mac.<br>Good enough for audio on real gear; not tight enough '
       + 'for hardware-grade video timing.';
+  }
+  // Why it is software on a machine that might have done better. An
+  // operator looking at "software" beside a 10G card has exactly one
+  // question, and this is where it is answered.
+  if (status.timestamp_note) {
+    mech += '<br>' + escapeHtml(status.timestamp_note);
+  }
+  $('ptp-mechanism').innerHTML = mech;
 
   updatePtpIndicator(status);
 }

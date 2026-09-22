@@ -33,7 +33,7 @@ use std::sync::Mutex;
 use lunalux_ptp::scan::{self, ScanConfig, ScanReport};
 use lunalux_ptp::service::{MasterDetails, PtpService, ServiceConfig};
 use lunalux_ptp::servo::LockState;
-use lunalux_ptp_clock::{ClockError, ClockWriter};
+use lunalux_ptp_clock::{ClockError, ClockWriter, Mechanism};
 
 /// The settings a follower needs, and no more (ADR 0030 §5).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -91,8 +91,31 @@ pub struct PtpStatus {
     /// The domain it is following.
     pub domain: u8,
     /// `software` or `hardware` timestamps — **displayed, not chosen**
-    /// (ADR 0030 §4). macOS has no PHC, so it is always software there.
+    /// (ADR 0030 §4). macOS has no PHC, so it is always software there;
+    /// on Linux it is whatever the NIC turned out to be able to do, and
+    /// [`PtpStatus::timestamp_note`] says why when that is the worse of
+    /// the two.
     pub mechanism: &'static str,
+    /// Why the mechanism is worse than the platform could manage, when
+    /// it is — the NIC and the missing capability, in a sentence.
+    ///
+    /// Separate from [`PtpStatus::note`] on purpose: that one is "PTP is
+    /// not doing what you asked", and a software fallback *is* doing
+    /// what you asked, less well than the machine next to it. An
+    /// operator seeing "software" on a Linux box with a 10G NIC has
+    /// exactly one question, and this is the answer to it.
+    pub timestamp_note: Option<String>,
+    /// What getting from the stamping clock to the host's raw clock
+    /// costs, nanoseconds — `None` where they are the same clock, which
+    /// is macOS.
+    ///
+    /// The region's error already has this added in, because a sender
+    /// reading the region is on the far side of that bridge. Here it is
+    /// kept apart so a page can show a hardware lock honestly: "31 ns
+    /// from the master, plus 180 ns to get out of the NIC's clock" is
+    /// two facts, and merging them would hide which one is worth
+    /// improving.
+    pub reconcile_ns: Option<u64>,
     /// `off`, `acquiring`, `stepping`, `settling`, `locked` or
     /// `holdover`, as a person reads them.
     pub state: &'static str,
@@ -140,7 +163,9 @@ impl PtpStatus {
             running: false,
             interface: settings.interface.clone(),
             domain: settings.domain,
-            mechanism: MECHANISM,
+            mechanism: Mechanism::Unknown.name(),
+            timestamp_note: None,
+            reconcile_ns: None,
             state: "off",
             hears_master: false,
             offset_ns: None,
@@ -161,15 +186,6 @@ impl PtpStatus {
         self.running && self.state == "locked"
     }
 }
-
-/// What this platform's follower actually gets.
-///
-/// ADR 0030 §4: the mechanism is **displayed, not chosen** — the page
-/// shows which one the host got. Software everywhere today, because
-/// macOS has no NIC PHC at all and the Linux hardware path
-/// (`SO_TIMESTAMPING`, the PHC) is PTP-06's. When it lands this becomes
-/// a `cfg`, and nothing above it changes.
-const MECHANISM: &str = "software";
 
 /// A follower and the region it publishes into, for as long as PTP is on.
 struct Running {
@@ -440,8 +456,15 @@ impl PtpSupervisor {
             enabled: inner.settings.enabled,
             running: true,
             interface: Some(running.interface.clone()),
+            // What the follower **got**, asked of the follower rather
+            // than assumed from the platform: a Linux NIC with no PHC is
+            // a software follower on a machine that can do hardware, and
+            // a page that printed the platform's usual answer would be
+            // telling an operator a precision they do not have.
             domain: running.domain,
-            mechanism: MECHANISM,
+            mechanism: running.service.mechanism().name(),
+            timestamp_note: running.service.timestamp_note().map(str::to_string),
+            reconcile_ns: (snapshot.reconcile_error_ns > 0).then_some(snapshot.reconcile_error_ns),
             state,
             hears_master: snapshot.hears_master,
             // **Not gated on `ever_locked`, and that is a change.**

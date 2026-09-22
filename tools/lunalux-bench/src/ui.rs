@@ -363,6 +363,34 @@ mod tests {
         );
     }
 
+    /// PTP-06 gives the page two more things to be honest about, and
+    /// both are the kind that is quietly dropped in a redesign.
+    ///
+    /// A hardware lock is measured in the network card's clock and the
+    /// rest of the machine tells the time by another one; the bridge
+    /// between them costs something, and a hardware claim that hid that
+    /// cost would be a claim the machine cannot keep (ADR 0030 §10). And
+    /// a Linux box that fell back to software did so for a nameable
+    /// reason, which is the operator's only question when they see it.
+    #[test]
+    fn the_page_shows_what_hardware_timestamps_cost_and_why_software_happened() {
+        assert!(
+            PAGE.contains("status.reconcile_us"),
+            "a hardware lock is shown without what reconciling it costs"
+        );
+        assert!(
+            PAGE.contains("status.timestamp_note"),
+            "a software fallback is shown without saying why it happened"
+        );
+        // The third answer: a machine with no follower running does not
+        // know what its own NIC will turn out to do, and must not
+        // pre-announce either.
+        assert!(
+            PAGE.contains("status.mechanism === 'unknown'"),
+            "the page assumes a mechanism before a follower has opened a socket"
+        );
+    }
+
     /// PTP-05, ADR 0030 §9: the scanner turns "you must already know your
     /// domain" into a list.
     ///
