@@ -76,6 +76,62 @@ impl LockState {
     }
 }
 
+/// Which timestamping the host's follower actually got.
+///
+/// ADR 0030 §4: the mechanism is **displayed, not chosen** — one Rust
+/// follower on both platforms, and what differs is where the packet was
+/// stamped. macOS stamps in the kernel on the host CPU; Linux stamps at
+/// the MAC, on the NIC's own PTP hardware clock, when the NIC has one.
+///
+/// It is in the region rather than only on the control channel because
+/// the precision a reader may claim differs by two orders of magnitude
+/// between them, and a reader already holding the clock should not have
+/// to make an HTTP request to find out which one it is holding. The
+/// contract reserved this byte for exactly this question
+/// (`interfaces/ptp-shared-clock.md`, "Open until STABLE").
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Mechanism {
+    /// A region written before this field existed, or by a newer writer
+    /// using a value this build does not know. Not a claim either way —
+    /// a reader that needs the answer asks the control channel.
+    Unknown,
+    /// Stamped by the kernel on the host CPU. Tens of microseconds.
+    Software,
+    /// Stamped by the NIC on its own PTP hardware clock.
+    Hardware,
+}
+
+impl Mechanism {
+    /// The region's encoding.
+    pub fn as_u8(self) -> u8 {
+        match self {
+            Mechanism::Unknown => 0,
+            Mechanism::Software => 1,
+            Mechanism::Hardware => 2,
+        }
+    }
+
+    /// Back from the region. Anything unrecognised is
+    /// [`Mechanism::Unknown`]: the safe direction for a value we cannot
+    /// interpret is *we do not know*, never the better of the two.
+    pub fn from_u8(value: u8) -> Mechanism {
+        match value {
+            1 => Mechanism::Software,
+            2 => Mechanism::Hardware,
+            _ => Mechanism::Unknown,
+        }
+    }
+
+    /// What a diagnostics surface calls it.
+    pub fn name(self) -> &'static str {
+        match self {
+            Mechanism::Unknown => "unknown",
+            Mechanism::Software => "software",
+            Mechanism::Hardware => "hardware",
+        }
+    }
+}
+
 /// One published reading of the host's clock — everything the region
 /// carries, as an ordinary value.
 ///
@@ -109,6 +165,9 @@ pub struct PublishedClock {
     pub grandmaster: Option<[u8; 8]>,
     /// The PTP domain the follower is on.
     pub domain: u8,
+    /// Where the timestamps behind this estimate were taken — displayed,
+    /// never chosen (ADR 0030 §4).
+    pub mechanism: Mechanism,
     /// The publishing process, for diagnosis only.
     pub writer_pid: u32,
 }
@@ -128,6 +187,7 @@ impl PublishedClock {
             ever_locked: false,
             grandmaster: None,
             domain,
+            mechanism: Mechanism::Unknown,
             writer_pid: 0,
         }
     }
@@ -173,7 +233,10 @@ pub struct ClockRegion {
     ever_locked: AtomicU8,
     gm_valid: AtomicU8,
     gm_domain: AtomicU8,
-    reserved0: AtomicU8,
+    /// The byte `interfaces/ptp-shared-clock.md` reserved for the
+    /// timestamping mechanism, and PTP-06 spent. Written as zero by every
+    /// writer before it, which is exactly [`Mechanism::Unknown`].
+    mechanism: AtomicU8,
     gm_identity: [AtomicU8; 8],
     writer_pid: AtomicU32,
 }
@@ -259,6 +322,8 @@ impl ClockRegion {
             None => self.gm_valid.store(0, Ordering::Relaxed),
         }
         self.gm_domain.store(clock.domain, Ordering::Relaxed);
+        self.mechanism
+            .store(clock.mechanism.as_u8(), Ordering::Relaxed);
         self.writer_pid.store(clock.writer_pid, Ordering::Relaxed);
         std::sync::atomic::fence(Ordering::Release);
         self.seq.store(seq.wrapping_add(2), Ordering::Release);
@@ -335,6 +400,7 @@ impl ClockRegion {
                     id
                 }),
                 domain: self.gm_domain.load(Ordering::Relaxed),
+                mechanism: Mechanism::from_u8(self.mechanism.load(Ordering::Relaxed)),
                 writer_pid: self.writer_pid.load(Ordering::Relaxed),
             };
             std::sync::atomic::fence(Ordering::Acquire);
@@ -361,7 +427,6 @@ impl ClockRegion {
         });
         self.version.store(VERSION, Ordering::Relaxed);
         self.region_len.store(REGION_LEN as u32, Ordering::Relaxed);
-        self.reserved0.store(0, Ordering::Relaxed);
         self.magic.store(MAGIC, Ordering::Release);
     }
 
@@ -418,7 +483,7 @@ mod tests {
         assert_eq!(at(base, &region.ever_locked), 72);
         assert_eq!(at(base, &region.gm_valid), 73);
         assert_eq!(at(base, &region.gm_domain), 74);
-        assert_eq!(at(base, &region.reserved0), 75);
+        assert_eq!(at(base, &region.mechanism), 75);
         assert_eq!(at(base, &region.gm_identity), 76);
         assert_eq!(at(base, &region.writer_pid), 84);
         assert_eq!(std::mem::size_of::<ClockRegion>(), 88);
@@ -461,11 +526,39 @@ mod tests {
             ever_locked: true,
             grandmaster: Some([0x7c, 0x2e, 0x0d, 0xff, 0xfe, 0x1b, 0xa4, 0x74]),
             domain: 127,
+            mechanism: Mechanism::Hardware,
             writer_pid: 4242,
         };
         region.publish(&clock);
         assert_eq!(region.check(), Ok(()));
         assert_eq!(region.read(), Some(clock));
+    }
+
+    /// The mechanism byte is the one the contract reserved, and a region
+    /// written before it existed must read as "unknown" rather than as
+    /// either answer.
+    ///
+    /// Every writer up to PTP-06 stored a zero there, so this is not a
+    /// hypothetical: a v1 region from yesterday's build is exactly the
+    /// page this test describes, and a reader that took zero for
+    /// "software" would be printing a precision claim it was never told.
+    #[test]
+    fn a_region_written_before_the_mechanism_existed_reads_as_unknown() {
+        let bytes = [0u8; REGION_LEN];
+        let region = unsafe { &*(bytes.as_ptr() as *const ClockRegion) };
+        region.initialise(127, 1);
+        assert_eq!(
+            region.read().expect("a settled region").mechanism,
+            Mechanism::Unknown
+        );
+        // And a value from a writer newer than this build is unknown too,
+        // never the better of the two we happen to know.
+        assert_eq!(Mechanism::from_u8(200), Mechanism::Unknown);
+        assert_eq!(Mechanism::from_u8(1), Mechanism::Software);
+        assert_eq!(Mechanism::from_u8(2), Mechanism::Hardware);
+        for m in [Mechanism::Unknown, Mechanism::Software, Mechanism::Hardware] {
+            assert_eq!(Mechanism::from_u8(m.as_u8()), m);
+        }
     }
 
     /// The reader's affine map must agree with the follower's to the
@@ -602,6 +695,7 @@ mod tests {
                     ever_locked: true,
                     grandmaster: Some((i as u64).to_le_bytes()),
                     domain: 127,
+                    mechanism: Mechanism::Hardware,
                     writer_pid: 1,
                 });
                 i += 1;

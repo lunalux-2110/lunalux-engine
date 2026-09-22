@@ -74,6 +74,11 @@ fn publish(path: &std::path::Path, state: LockState, ever_locked: bool) -> Clock
         ever_locked,
         grandmaster: Some(BENCH_GM),
         domain: 127,
+        // The bench's reference box stamps in its NIC (PTP-06); a Mac
+        // publishing this region would say `Software`. Neither changes
+        // what an FFI consumer does with the clock — which is the point
+        // of asserting one of them here.
+        mechanism: lunalux_ptp_clock::Mechanism::Hardware,
         writer_pid: 0,
     });
     writer
@@ -240,6 +245,11 @@ fn a_stale_region_is_refused_rather_than_sent_on() {
         ever_locked: true,
         grandmaster: Some(BENCH_GM),
         domain: 127,
+        // The bench's reference box stamps in its NIC (PTP-06); a Mac
+        // publishing this region would say `Software`. Neither changes
+        // what an FFI consumer does with the clock — which is the point
+        // of asserting one of them here.
+        mechanism: lunalux_ptp_clock::Mechanism::Hardware,
         writer_pid: 0,
     });
 

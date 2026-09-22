@@ -24,7 +24,7 @@ use std::process::{Child, Command};
 use std::time::{Duration, Instant};
 
 use lunalux_ptp_clock::region::{LockState, PublishedClock};
-use lunalux_ptp_clock::{ClockError, ClockWriter, HostClock, REGION_ENV};
+use lunalux_ptp_clock::{ClockError, ClockWriter, HostClock, Mechanism, REGION_ENV};
 use lunalux_timebase::{ClockState, TimeBase};
 
 /// The grandmaster the bench actually has, so the identity under test is
@@ -74,6 +74,7 @@ fn writer_child() {
             ever_locked: true,
             grandmaster: Some(BENCH_GM),
             domain: 127,
+            mechanism: Mechanism::Hardware,
             writer_pid: 0,
         });
         published += 1;
@@ -163,6 +164,11 @@ fn two_processes_agree_on_one_clock_under_the_seqlock() {
         assert_eq!(published.freq_ppb, FREQ_PPB);
         assert_eq!(published.grandmaster, Some(BENCH_GM));
         assert_eq!(published.domain, 127);
+        // PTP-06: the mechanism crosses the boundary too, so a reader
+        // holding the clock knows what precision it may claim without
+        // asking the control channel — and it must never tear into one
+        // of the other two values while it does.
+        assert_eq!(published.mechanism, Mechanism::Hardware);
         assert!(published.is_locked());
         if published.grandmaster.is_some() {
             with_a_grandmaster += 1;
@@ -296,6 +302,7 @@ fn a_region_nobody_is_writing_reads_as_stale() {
         ever_locked: true,
         grandmaster: Some(BENCH_GM),
         domain: 127,
+        mechanism: Mechanism::Hardware,
         writer_pid: 0,
     });
 
@@ -350,6 +357,7 @@ fn a_region_that_outlived_a_reboot_reads_as_stale() {
         ever_locked: true,
         grandmaster: Some(BENCH_GM),
         domain: 127,
+        mechanism: Mechanism::Hardware,
         writer_pid: 0,
     });
 
