@@ -765,3 +765,41 @@ fn last_error_is_never_null() {
     // thread.
     assert!(unsafe { CStr::from_ptr(ptr) }.to_bytes().is_empty());
 }
+
+/// **OBS-05: an engine on the host's PTP clock** (ADR 0030 §7).
+///
+/// On a machine with no PTP service — which is every machine nobody has
+/// switched it on for, including this test's — it returns null with a
+/// sentence, and the caller falls back to the system clock and says so.
+/// What it must never do is open a PTP port of its own (ADR 0030 §1).
+#[test]
+fn an_engine_on_the_host_clock_refuses_when_no_service_is_running() {
+    // The region this reads, pointed somewhere that certainly has none.
+    let empty = std::env::temp_dir().join(format!(
+        "lunalux-obs05-no-clock-{}/ptp-clock.v1",
+        std::process::id()
+    ));
+    // SAFETY (edition 2021): this test process, before any thread reads it.
+    std::env::set_var("LUNALUX_PTP_CLOCK", &empty);
+
+    let engine = lunalux_engine_new_on_host_clock();
+    assert!(
+        engine.is_null(),
+        "an engine claimed a PTP clock on a machine with no service"
+    );
+    let said = last_error();
+    assert!(!said.is_empty(), "a refusal with no sentence in it");
+    assert!(
+        said.contains("not running") || said.contains("PTP"),
+        "the refusal does not name the missing service: {said}"
+    );
+
+    // And the ordinary constructor still works, which is the fallback a
+    // consumer is expected to take.
+    let engine = lunalux_engine_new();
+    assert!(!engine.is_null(), "{}", last_error());
+    // SAFETY: a live handle from `lunalux_engine_new`, freed once.
+    unsafe { lunalux_engine_free(engine) };
+
+    std::env::remove_var("LUNALUX_PTP_CLOCK");
+}

@@ -25,7 +25,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use lunalux_stream::Engine;
 use lunalux_timebase::{SystemTimeBase, TimeBase};
 
-use crate::error::{clear_error, set_error, LL_ERR_NULL_ARG, LL_ERR_PANIC};
+use crate::error::{clear_error, set_error, LL_ERR_NULL_ARG, LL_ERR_OPEN, LL_ERR_PANIC};
 use crate::guard;
 
 /// The shared engine, as both handle types hold it.
@@ -78,6 +78,59 @@ pub extern "C" fn lunalux_engine_new() -> *mut LlEngine {
         Ok(ptr) => {
             clear_error();
             ptr
+        }
+        Err(message) => {
+            set_error(LL_ERR_PANIC, message);
+            std::ptr::null_mut()
+        }
+    }
+}
+
+/// Create an engine whose media clock is **this machine's PTP clock**.
+///
+/// ADR 0030 §7: every tool reads the one clock the machine's PTP service
+/// keeps locked, and runs no follower of its own. This engine's senders
+/// therefore stamp RTP timestamps traceable to the house grandmaster, and
+/// [`lunalux_sender_describe`](crate::sender::lunalux_sender_describe)
+/// declares `a=ts-refclk:ptp=…` for them — but **only while the service
+/// really is locked**. An unlocked or acquiring service declares
+/// `localmac`, honestly, without the caller having to ask (ADR 0027 §5).
+///
+/// Returns **null when this machine has no PTP service running**, with the
+/// reason in [`lunalux_last_error`](crate::error::lunalux_last_error).
+/// That is the ordinary state of a machine nobody has switched PTP on for,
+/// and a caller is expected to fall back to [`lunalux_engine_new`] and say
+/// so — never to open a PTP port of its own (ADR 0030 §1).
+///
+/// A process may hold this **and** a system-clock engine at once: the
+/// clock belongs to the transmission, and a plugin receiving on one while
+/// sending on the other is an ordinary thing to want.
+#[no_mangle]
+pub extern "C" fn lunalux_engine_new_on_host_clock() -> *mut LlEngine {
+    let made = guard::catch(|| match lunalux_ptp_clock::HostClock::open() {
+        Ok(clock) => {
+            // `read` and not just `open`: a region left behind by a
+            // service that was killed still maps and still carries its
+            // last estimate, and sending on it would be declaring a lock
+            // to a grandmaster nobody is talking to any more.
+            if let Err(stale) = clock.read() {
+                return Err(stale.to_string());
+            }
+            let timebase: Arc<dyn TimeBase> = Arc::new(clock.timebase());
+            Ok(Box::into_raw(Box::new(LlEngine {
+                inner: Arc::new(Mutex::new(Engine::new(timebase))),
+            })))
+        }
+        Err(e) => Err(e.to_string()),
+    });
+    match made {
+        Ok(Ok(ptr)) => {
+            clear_error();
+            ptr
+        }
+        Ok(Err(message)) => {
+            set_error(LL_ERR_OPEN, message);
+            std::ptr::null_mut()
         }
         Err(message) => {
             set_error(LL_ERR_PANIC, message);

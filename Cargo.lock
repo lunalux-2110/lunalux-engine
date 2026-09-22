@@ -1624,6 +1624,7 @@ dependencies = [
  "lunalux-net",
  "lunalux-nmos-node",
  "lunalux-node-service",
+ "lunalux-ptp-clock",
  "lunalux-sdp",
  "lunalux-stream",
  "lunalux-timebase",

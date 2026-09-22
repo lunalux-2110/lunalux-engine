@@ -180,6 +180,21 @@ pub struct LlSenderConfig {
     /// device speaks and a format matrix nobody has interoperated against
     /// would be surface without evidence.
     pub audio_channels: u16,
+    /// Microseconds of audio in one packet (`a=ptime`). **Zero takes ST
+    /// 2110-30's 1 ms**, which is what an ordinary 2110-30 receiver
+    /// expects.
+    ///
+    /// It is a field because one real receiver needs it to be. A
+    /// Blackmagic converter advertises 2ch/1 ms in its NMOS capabilities
+    /// and answers `200` to that carve — then silently declines to embed
+    /// it into its SDI output, and embeds only its native **16 channels
+    /// at 125 µs** (measured at the bench, 2026-09-21; see PTP-02's
+    /// notes). Receiver capabilities are advertising, not behaviour.
+    ///
+    /// Shorter packets are not free: at 125 µs an essence sends eight
+    /// times as many datagrams as at 1 ms for the same audio. Pass zero
+    /// unless something at the far end has told you otherwise.
+    pub audio_packet_time_us: u32,
 }
 
 /// What a sender is, read once at open.
@@ -961,7 +976,10 @@ unsafe fn plan(config: &LlSenderConfig) -> Result<Planned, (i32, String)> {
             };
             let format = AudioFormat::new(SampleFormat::L24, AUDIO_SAMPLE_RATE, channels)
                 .map_err(|e| (LL_ERR_CONFIG, e.to_string()))?;
-            let audio = AudioConfig::new(destination).with_format(format);
+            let mut audio = AudioConfig::new(destination).with_format(format);
+            if config.audio_packet_time_us != 0 {
+                audio = audio.with_ptime_ns(u64::from(config.audio_packet_time_us) * 1_000);
+            }
             // Refused here rather than at session start, so a bad channel
             // count names itself instead of arriving as a packetize error.
             audio

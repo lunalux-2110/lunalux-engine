@@ -107,6 +107,7 @@ impl Plan {
                 .as_ref()
                 .map_or(ptr::null(), |d| d.as_ptr()),
             audio_channels: 0,
+            audio_packet_time_us: 0,
         }
     }
 }
@@ -502,6 +503,7 @@ fn the_sender_abi_refuses_the_c_mistakes() {
         multicast_loop: 0,
         audio_destination: ptr::null(),
         audio_channels: 0,
+        audio_packet_time_us: 0,
     };
     let mut sender: *mut LlSender = ptr::null_mut();
     // SAFETY: a live engine and a readable config whose strings outlive the
@@ -1060,4 +1062,79 @@ fn every_transport_file_declares_this_machine_s_free_running_clock() {
         lunalux_sender_free(sender);
         lunalux_engine_free(engine);
     }
+}
+
+/// **OBS-05: the embed shape.** A Blackmagic converter advertises
+/// 2ch/1 ms in its NMOS capabilities, answers `200` to that carve, and
+/// then silently declines to embed it — it embeds only its native 16
+/// channels at 125 µs (bench, 2026-09-21). So a consumer has to be able
+/// to ask for that shape, and the SDP has to say it, because the SDP is
+/// what the converter reads.
+#[test]
+fn an_audio_essence_can_be_carved_for_the_converters_embed_shape() {
+    let sender = Plan::on(41_100).with_audio(41_100);
+    let mut config = sender.config();
+    config.audio_channels = 16;
+    config.audio_packet_time_us = 125;
+
+    // SAFETY: one readable config whose strings are NUL-terminated.
+    let described = unsafe { lunalux_sender_describe(&config, LlEssence::Audio) };
+    assert!(!described.is_null(), "{}", last_error());
+    // SAFETY: a string this library returned, read before it is freed.
+    let sdp = unsafe { CStr::from_ptr(described) }
+        .to_str()
+        .expect("utf-8")
+        .to_string();
+    // SAFETY: the pointer `lunalux_sender_describe` returned, freed once.
+    unsafe { lunalux_string_free(described) };
+
+    assert!(
+        sdp.contains("L24/48000/16"),
+        "the essence is not 16 channels: {sdp}"
+    );
+    assert!(
+        sdp.contains("a=ptime:0.125"),
+        "the essence does not declare 125 us packets: {sdp}"
+    );
+}
+
+/// Zero is ST 2110-30's own 1 ms, so a consumer that has not thought
+/// about packet time gets the shape every ordinary receiver expects.
+#[test]
+fn an_unset_packet_time_is_the_2110_30_default() {
+    let sender = Plan::on(41_110).with_audio(41_110);
+    let mut config = sender.config();
+    config.audio_channels = 2;
+    config.audio_packet_time_us = 0;
+
+    // SAFETY: one readable config whose strings are NUL-terminated.
+    let described = unsafe { lunalux_sender_describe(&config, LlEssence::Audio) };
+    assert!(!described.is_null(), "{}", last_error());
+    // SAFETY: a string this library returned, read before it is freed.
+    let sdp = unsafe { CStr::from_ptr(described) }
+        .to_str()
+        .expect("utf-8")
+        .to_string();
+    // SAFETY: the pointer `lunalux_sender_describe` returned, freed once.
+    unsafe { lunalux_string_free(described) };
+
+    assert!(sdp.contains("L24/48000/2"), "{sdp}");
+    assert!(sdp.contains("a=ptime:1"), "{sdp}");
+    assert!(!sdp.contains("a=ptime:0.125"), "{sdp}");
+}
+
+/// A packet time no whole number of samples fits is refused **by name**,
+/// at config time, rather than arriving later as a packetize error.
+#[test]
+fn a_packet_time_that_does_not_divide_is_refused_by_name() {
+    let sender = Plan::on(41_120).with_audio(41_120);
+    let mut config = sender.config();
+    config.audio_channels = 2;
+    // 7 us of 48 kHz is a third of a sample.
+    config.audio_packet_time_us = 7;
+
+    // SAFETY: one readable config whose strings are NUL-terminated.
+    let described = unsafe { lunalux_sender_describe(&config, LlEssence::Audio) };
+    assert!(described.is_null(), "a 7 us packet should be refused");
+    assert!(!last_error().is_empty(), "a refusal with no sentence in it");
 }
