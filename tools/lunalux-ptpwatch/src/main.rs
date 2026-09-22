@@ -29,6 +29,15 @@
 //! anyone with a terminal, and it is the second reader in PTP-03's
 //! acceptance: two processes, one follower, and the published anchor
 //! identical in both.
+//!
+//! # `--scan`: who is announcing, and on which domain
+//!
+//! ADR 0030 §9. PTP's worst question is "which domain is your facility
+//! on?", and `--scan` answers it by listening: it opens a read-only
+//! socket, hears Announce from every domain at once (the domain is a
+//! header field, not an address), and prints what is there. It sends
+//! nothing and disturbs nothing — the running follower does not notice
+//! it, and neither does the network.
 
 use std::net::Ipv4Addr;
 use std::process::ExitCode;
@@ -53,6 +62,16 @@ struct Cli {
     /// Required unless `--host-clock` is given, which runs no follower.
     #[arg(long)]
     interface: Option<String>,
+
+    /// List every grandmaster announcing on this network, on every
+    /// domain (ADR 0030 §9).
+    ///
+    /// For the question PTP handles worst: "which domain is this
+    /// facility on?". Listens passively for `--seconds` and prints what
+    /// it heard. Sends nothing, joins no clock, and does not disturb a
+    /// running follower.
+    #[arg(long)]
+    scan: bool,
 
     /// Read **this machine's** PTP clock instead of running a follower of
     /// your own (ADR 0030).
@@ -183,10 +202,13 @@ fn real_main(cli: Cli) -> Result<ExitCode, String> {
     if cli.host_clock {
         return watch_host_clock(&cli);
     }
-    let interface = cli
-        .interface
-        .clone()
-        .ok_or("--interface names the network to follow PTP on (or use --host-clock to read this machine's own)")?;
+    if cli.scan {
+        return scan_for_masters(&cli);
+    }
+    let interface = cli.interface.clone().ok_or(
+        "--interface names the network to follow PTP on (or --host-clock to read this \
+         machine's own clock, or --scan to find grandmasters)",
+    )?;
 
     let quality = match cli.timestamps {
         Stamps::Hardware => TimestampQuality::Hardware,
@@ -264,6 +286,118 @@ fn real_main(cli: Cli) -> Result<ExitCode, String> {
     } else {
         ExitCode::FAILURE
     })
+}
+
+/// `--scan`: list every grandmaster announcing, on every domain.
+///
+/// One table, ordered the way a person reads it: the nearest, best
+/// grandmaster first. **It elects nothing** — BMCA picks the master, the
+/// operator picks the domain, and this only says what is out there.
+fn scan_for_masters(cli: &Cli) -> Result<ExitCode, String> {
+    let interface = cli
+        .interface
+        .clone()
+        .ok_or("--scan needs --interface: the network to listen for grandmasters on")?;
+    let seconds = if cli.seconds > lunalux_ptp::scan::MAX_SCAN_SECONDS {
+        // The crate clamps anyway; saying so beats a silently shorter
+        // scan than the one that was asked for.
+        eprintln!(
+            "ptpwatch: a scan is capped at {:.0}s; listening for that",
+            lunalux_ptp::scan::MAX_SCAN_SECONDS
+        );
+        lunalux_ptp::scan::MAX_SCAN_SECONDS
+    } else {
+        cli.seconds
+    };
+
+    let mut cfg = lunalux_ptp::scan::ScanConfig::on(&interface);
+    cfg.seconds = seconds;
+    eprintln!(
+        "ptpwatch: listening on {interface} for {:.0}s — every domain at once, sending nothing",
+        seconds
+    );
+    let report = lunalux_ptp::scan::scan(&cfg).map_err(|e| e.to_string())?;
+
+    println!(
+        "heard {} PTP message(s), {} Announce, on domain(s) {}",
+        report.messages,
+        report.announces,
+        if report.domains.is_empty() {
+            "none".to_string()
+        } else {
+            report
+                .domains
+                .iter()
+                .map(|d| d.to_string())
+                .collect::<Vec<_>>()
+                .join(", ")
+        }
+    );
+    if report.unparsed > 0 {
+        println!(
+            "({} message(s) were not PTPv2 or were too short)",
+            report.unparsed
+        );
+    }
+    println!();
+
+    if report.masters.is_empty() {
+        if let Some(advice) = &report.advice {
+            println!("{advice}");
+        }
+        // Nothing found is a failed search, and the exit code says so to
+        // whatever script started this.
+        return Ok(ExitCode::FAILURE);
+    }
+
+    println!(
+        "{:<7} {:<24} {:>4} {:>4} {:>5} {:>5} {:>4} {:<9} {:>4} {:>7} {}",
+        "DOMAIN",
+        "GRANDMASTER",
+        "PRI1",
+        "PRI2",
+        "CLASS",
+        "ACCUR",
+        "STEP",
+        "TIMESCALE",
+        "SEEN",
+        "EVERY",
+        "FROM"
+    );
+    for master in &report.masters {
+        println!(
+            "{:<7} {:<24} {:>4} {:>4} {:>5} {:>5} {:>4} {:<9} {:>4} {:>7} {}{}",
+            master.domain,
+            master.identity,
+            master.priority1,
+            master.priority2,
+            master.clock_class,
+            master.clock_accuracy,
+            master.steps_removed,
+            master.timescale.name(),
+            master.announces,
+            // How often it announces, which is the answer to "how long
+            // should I have scanned for".
+            match master.announce_interval_s {
+                Some(every) if every < 1.0 => format!("{:.0}ms", every * 1000.0),
+                Some(every) => format!("{every:.0}s"),
+                None => "-".to_string(),
+            },
+            master.source,
+            if master.is_grandmaster_itself() {
+                String::new()
+            } else {
+                format!(" (relayed by {})", master.announced_by)
+            }
+        );
+    }
+    if let Some(advice) = &report.advice {
+        println!();
+        println!("{advice}");
+    }
+    println!();
+    println!("Set the domain you want in LunaLux Bench's Settings, then switch PTP on.");
+    Ok(ExitCode::SUCCESS)
 }
 
 /// `--host-clock`: print what this machine's PTP service is publishing.

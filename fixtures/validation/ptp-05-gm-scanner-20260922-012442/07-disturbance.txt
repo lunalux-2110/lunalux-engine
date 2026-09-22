@@ -1,0 +1,7 @@
+quiet     n= 20  median=   -28.0us  spread(sd)=   11.5us  min=   -35.1  max=    17.9
+scanning  n= 20  median=   -25.1us  spread(sd)=   11.9us  min=   -34.8  max=     3.0
+
+median shift      2.8 us
+spread ratio      1.03x (scanning / quiet)
+
+Within noise: the median moved 2.8 us against a 11.5 us tolerance, and the spread did not grow.

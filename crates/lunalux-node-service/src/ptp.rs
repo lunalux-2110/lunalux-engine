@@ -30,6 +30,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 
+use lunalux_ptp::scan::{self, ScanConfig, ScanReport};
 use lunalux_ptp::service::{MasterDetails, PtpService, ServiceConfig};
 use lunalux_ptp::servo::LockState;
 use lunalux_ptp_clock::{ClockError, ClockWriter};
@@ -195,6 +196,13 @@ struct Inner {
 pub struct PtpSupervisor {
     inner: Mutex<Inner>,
     armed: AtomicBool,
+    /// Whether a cross-domain scan is running (ADR 0030 §9).
+    ///
+    /// One at a time, and refused rather than queued: a scan is a
+    /// bounded listen with an operator waiting at the end of it, and two
+    /// at once would be two sockets and two HTTP workers held for the
+    /// same answer.
+    scanning: AtomicBool,
 }
 
 impl std::fmt::Debug for PtpSupervisor {
@@ -227,6 +235,7 @@ impl PtpSupervisor {
         PtpSupervisor {
             inner: Mutex::new(Inner::default()),
             armed: AtomicBool::new(false),
+            scanning: AtomicBool::new(false),
         }
     }
 
@@ -330,6 +339,54 @@ impl PtpSupervisor {
             }
         }
         self.status_locked(&inner)
+    }
+
+    /// Listens for grandmasters across every domain and reports what it
+    /// heard (ADR 0030 §9).
+    ///
+    /// **Blocking for the length of the scan**, and deliberately: an
+    /// operator pressed a button and is waiting for the answer. Bounded
+    /// by [`scan::MAX_SCAN_SECONDS`] so it cannot park an HTTP worker
+    /// indefinitely.
+    ///
+    /// Works whether or not the follower is running, which is the point:
+    /// "I do not know my domain" is the state *before* anybody turns PTP
+    /// on, and a scanner that needed the clock already configured would
+    /// be no use in it. The interface is the PTP link if one is set, the
+    /// media network otherwise — the same resolution `apply` does.
+    ///
+    /// The settings lock is taken to read the interface and **released
+    /// before listening**: holding it for five seconds would stall every
+    /// status read on the page that started the scan.
+    pub fn scan(&self, seconds: f64, media_interface: Option<&str>) -> Result<ScanReport, String> {
+        let interface = {
+            let inner = self.lock();
+            inner
+                .running
+                .as_ref()
+                .map(|running| running.interface.clone())
+                .or_else(|| inner.settings.interface.clone())
+                .or_else(|| media_interface.map(str::to_string))
+                .filter(|name| !name.trim().is_empty())
+        };
+        let Some(interface) = interface else {
+            return Err(
+                "No network to listen on. Choose a PTP interface, or a media interface \
+                 for it to follow."
+                    .to_string(),
+            );
+        };
+        if !self.is_armed() {
+            return Err("This process does not run the PTP service.".to_string());
+        }
+        if self.scanning.swap(true, Ordering::Acquire) {
+            return Err("A scan is already running on this machine.".to_string());
+        }
+        let mut cfg = ScanConfig::on(interface);
+        cfg.seconds = seconds;
+        let outcome = scan::scan(&cfg).map_err(|e| format!("Cannot listen for grandmasters — {e}"));
+        self.scanning.store(false, Ordering::Release);
+        outcome
     }
 
     /// Stops the follower and unlinks the region, leaving the settings

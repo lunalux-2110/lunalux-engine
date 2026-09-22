@@ -475,6 +475,11 @@ impl App {
     /// Does nothing until the binary has armed the supervisor, which is
     /// what keeps a test's `App` from opening a PTP socket.
     pub fn apply_ptp_settings(&self, config: &Config) -> lunalux_node_service::PtpStatus {
+        // The scanner's fallback network, so a scan works before anybody
+        // has named a PTP link (ADR 0030 §9 — not knowing the domain is
+        // the state *before* PTP is configured).
+        self.node_service
+            .set_media_interface(config.interface(None).as_deref());
         self.node_service.ptp().apply(
             &lunalux_node_service::PtpSettings {
                 enabled: config.ptp.enabled,

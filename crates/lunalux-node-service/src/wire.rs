@@ -122,6 +122,24 @@ pub fn flag(body: &Value, field: &str) -> bool {
     body.get(field).and_then(Value::as_bool).unwrap_or(false)
 }
 
+/// `GET` — listen across every PTP domain and list every grandmaster
+/// heard (ADR 0030 §9). `?seconds=<n>`, bounded by the scanner's own cap.
+///
+/// **A single path segment, `ptp-scan`, rather than `ptp/scan`.**
+/// [`route`] resolves one leaf under the prefix and nothing nested, which
+/// is the shape `machine-node-service.md` describes and every other route
+/// here follows; adding a level for one endpoint would change the routing
+/// contract for the sake of a slash.
+///
+/// No token, for the same reason [`PTP`] takes none: it reports what is
+/// on this machine's network rather than anything an attachment owns, and
+/// the operator running it has not attached anything yet — not knowing
+/// the domain is the state *before* PTP is configured.
+///
+/// **This blocks** for the length of the scan. A host sizes its worker
+/// pool for the changes long poll already, and this is shorter.
+pub const PTP_SCAN: &str = "ptp-scan";
+
 /// This machine's PTP clock, as the control channel reports it.
 pub fn ptp_status_json(status: &crate::ptp::PtpStatus) -> Value {
     json!({
@@ -184,6 +202,45 @@ fn grandmaster_json(master: &lunalux_ptp::service::MasterDetails) -> Value {
         // imply traceability to TAI (PTP-01's finding).
         "arbitrary_timescale": master.arbitrary_timescale,
         "traceable": !master.arbitrary_timescale,
+    })
+}
+
+/// What one cross-domain scan heard.
+pub fn ptp_scan_json(report: &lunalux_ptp::scan::ScanReport) -> Value {
+    json!({
+        "interface": report.interface,
+        "seconds": report.seconds,
+        // The counters are the difference between "nothing is here" and
+        // "something is here but it is not announcing", which are two
+        // different places to go looking.
+        "messages": report.messages,
+        "announces": report.announces,
+        "unparsed": report.unparsed,
+        "domains": report.domains,
+        "advice": report.advice,
+        "masters": report.masters.iter().map(|m| json!({
+            "identity": m.identity,
+            "domain": m.domain,
+            "announced_by": m.announced_by,
+            "relayed": !m.is_grandmaster_itself(),
+            "source": m.source.to_string(),
+            "priority1": m.priority1,
+            "priority2": m.priority2,
+            "clock_class": m.clock_class,
+            "clock_accuracy": m.clock_accuracy,
+            "offset_scaled_log_variance": m.offset_scaled_log_variance,
+            "steps_removed": m.steps_removed,
+            "time_source": m.time_source,
+            "announces": m.announces,
+            "announce_interval_s": m.announce_interval_s,
+            "last_heard_s": m.last_heard_s,
+            // PTP-01's finding, carried per master: a grandmaster on an
+            // arbitrary timescale has a "time" that is a counter since it
+            // started, and a sender may name it without implying it is
+            // traceable to TAI.
+            "arbitrary_timescale": m.timescale == lunalux_ptp::follower::Timescale::Arbitrary,
+            "traceable": m.timescale == lunalux_ptp::follower::Timescale::Ptp,
+        })).collect::<Vec<_>>(),
     })
 }
 

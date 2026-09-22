@@ -371,6 +371,13 @@
   button.ptp-off { background: var(--bad); color: var(--action-ink);
                    border-color: transparent; font-weight: 600; }
 
+  /* PTP-05's scan table. A clock identity is one token and must never be
+     broken across lines — half of an EUI-64 on each line is unreadable
+     and, worse, looks like two different clocks. */
+  #ptp-scan-table th, #ptp-scan-table td { white-space: nowrap; }
+  #ptp-scan-table .who { font-family: ui-monospace, monospace; font-size: 12px; }
+  #ptp-scan-table .who .hint { font-family: inherit; }
+
   /* Utility classes last, deliberately. `.hidden` and a class like `.chip`
      or `.mode` have the same specificity, so whichever is declared later
      wins — and every one of those rules sets its own `display`. Declared
@@ -830,10 +837,7 @@
 
       <!-- The grandmaster, in full (ADR 0030 §8). Folded, because the two
            lines an operator checks daily are in the summary and the other
-           eight are for the day something is wrong.
-           PTP-05's cross-domain scanner belongs here, next to the identity
-           of the master we did find — it is a separate brief and there is
-           deliberately nothing on the page about it yet. -->
+           eight are for the day something is wrong. -->
       <details class="fold hidden" id="ptp-gm-fold">
         <summary id="ptp-gm-summary"></summary>
         <dl class="kv" id="ptp-gm-fields"></dl>
@@ -870,6 +874,53 @@
       <!-- Displayed, never chosen (ADR 0030 §4), and carrying its measured
            number rather than a claim (§10). -->
       <p class="hint" id="ptp-mechanism"></p>
+    </div>
+  </section>
+
+  <!-- PTP-05, ADR 0030 §9. "You must already know your domain" is PTP's
+       worst piece of UX, and this is the answer: listen to Announce on
+       every domain at once and say what is there. It sends nothing — a
+       read-only socket beside the follower's — so pressing it is free and
+       cannot disturb a lock.
+       Its own section rather than part of the panel above: the panel is
+       "what is my clock doing", this is "what is out there", and an
+       operator reaching for this usually has no clock yet. -->
+  <section id="ptp-scan-section">
+    <h2>Find grandmasters</h2>
+    <div class="panel">
+      <p class="advice">
+        Don't know which domain this facility uses?<br>
+        This listens for every grandmaster announcing on the PTP network — all
+        128 domains at once — and lists what it hears.<br>
+        It only listens. Nothing is sent, and a running clock is not disturbed.
+      </p>
+      <div class="row">
+        <button class="primary" id="ptp-scan-go">Listen for grandmasters</button>
+        <label for="ptp-scan-seconds" class="hint">for</label>
+        <input id="ptp-scan-seconds" type="number" min="1" max="30" value="5"
+               style="max-width:5em;">
+        <span class="hint">seconds</span>
+        <span class="hint hidden" id="ptp-scan-busy">Listening…</span>
+      </div>
+      <p class="result hidden" id="ptp-scan-result"></p>
+      <table id="ptp-scan-table" class="hidden">
+        <thead>
+          <tr>
+            <th>Domain</th>
+            <th>Grandmaster</th>
+            <th class="num">Pri&nbsp;1</th>
+            <th class="num">Pri&nbsp;2</th>
+            <th class="num">Class</th>
+            <th class="num">Steps</th>
+            <th>Timescale</th>
+            <th>Heard</th>
+            <th></th>
+          </tr>
+        </thead>
+        <tbody id="ptp-scan-rows"></tbody>
+      </table>
+      <p class="advice hidden" id="ptp-scan-advice"></p>
+      <p class="hint" id="ptp-scan-counts"></p>
     </div>
   </section>
   </section>
@@ -3726,6 +3777,103 @@ async function refreshPtp() {
   }
   ptpShown = seen;
   renderPtp(status);
+}
+
+// ------------------------------------------------- the grandmaster scanner
+// PTP-05, ADR 0030 §9. On request only: a scan is a bounded listen with a
+// person waiting at the end of it, not a poll. Nothing on this page asks
+// for one on its own.
+$('ptp-scan-go').onclick = async () => {
+  const button = $('ptp-scan-go');
+  const seconds = Math.max(1, Math.min(30, Number($('ptp-scan-seconds').value) || 5));
+  button.disabled = true;
+  $('ptp-scan-busy').classList.remove('hidden');
+  $('ptp-scan-result').classList.add('hidden');
+  try {
+    const report = await getJSON(PTP_URL + '-scan?seconds=' + seconds);
+    renderPtpScan(report);
+  } catch (e) {
+    showPtpScanResult({error: 'The scan could not be run: ' + e});
+  } finally {
+    button.disabled = false;
+    $('ptp-scan-busy').classList.add('hidden');
+  }
+};
+
+function showPtpScanResult(answer) {
+  const el = $('ptp-scan-result');
+  el.classList.remove('hidden', 'ok', 'bad');
+  el.textContent = (answer && (answer.error || answer.message)) || '';
+  el.classList.add(answer && answer.error ? 'bad' : 'ok');
+}
+
+function renderPtpScan(report) {
+  const table = $('ptp-scan-table');
+  const rows = $('ptp-scan-rows');
+  const advice = $('ptp-scan-advice');
+  const counts = $('ptp-scan-counts');
+  if (!report || report.error) {
+    showPtpScanResult(report || {error: 'No answer from this machine.'});
+    table.classList.add('hidden');
+    advice.classList.add('hidden');
+    counts.textContent = '';
+    return;
+  }
+  $('ptp-scan-result').classList.add('hidden');
+
+  const masters = report.masters || [];
+  rows.innerHTML = '';
+  for (const master of masters) {
+    const row = document.createElement('tr');
+    const heard = master.announce_interval_s
+      ? `${master.announces}\u00d7, every ` + (master.announce_interval_s < 1
+          ? Math.round(master.announce_interval_s * 1000) + ' ms'
+          : master.announce_interval_s + ' s')
+      : `${master.announces}\u00d7`;
+    row.innerHTML =
+      `<td><b>${escapeHtml(String(master.domain))}</b></td>` +
+      `<td class="who">${escapeHtml(master.identity)}` +
+      (master.relayed
+        ? `<br><span class="hint">relayed by ${escapeHtml(master.announced_by)}</span>`
+        : '') +
+      `</td>` +
+      `<td class="num">${escapeHtml(String(master.priority1))}</td>` +
+      `<td class="num">${escapeHtml(String(master.priority2))}</td>` +
+      `<td class="num">${escapeHtml(String(master.clock_class))}</td>` +
+      `<td class="num">${escapeHtml(String(master.steps_removed))}</td>` +
+      // PTP-01's finding, per master: an arbitrary timescale means this
+      // master's "time" is a counter since it started. Legal, and not
+      // traceable to real time — a thing to know before choosing it.
+      `<td>${master.traceable ? 'PTP' : 'arbitrary'}</td>` +
+      `<td>${escapeHtml(heard)}<br><span class="hint">from ${escapeHtml(master.source)}</span></td>`;
+    // The whole point of the list: it fills the domain box in for you.
+    const use = document.createElement('button');
+    use.textContent = 'Use domain ' + master.domain;
+    use.onclick = () => {
+      $('ptp-domain').value = master.domain;
+      markPtpDirty({target: $('ptp-domain')});
+      location.hash = '#ptp';
+      $('ptp-domain').focus();
+    };
+    const cell = document.createElement('td');
+    cell.appendChild(use);
+    row.appendChild(cell);
+    rows.appendChild(row);
+  }
+  table.classList.toggle('hidden', masters.length === 0);
+
+  if (report.advice) {
+    advice.textContent = report.advice;
+    advice.classList.remove('hidden');
+  } else {
+    advice.classList.add('hidden');
+  }
+  const domains = (report.domains || []).join(', ');
+  counts.textContent =
+    `Listened on ${report.interface} for ${report.seconds}s: `
+    + `${report.announces} Announce of ${report.messages} PTP message`
+    + (report.messages === 1 ? '' : 's')
+    + (domains ? `, on domain ${domains}.` : '.');
 }
 
 async function refreshSettings() {
