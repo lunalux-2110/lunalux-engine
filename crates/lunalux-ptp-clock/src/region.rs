@@ -569,9 +569,26 @@ mod tests {
         let stop = Arc::new(AtomicBool::new(false));
         let writer_page = Arc::clone(&page);
         let writer_stop = Arc::clone(&stop);
+        let published = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let writer_published = Arc::clone(&published);
         let writer = std::thread::spawn(move || {
             let mut i = 0i64;
             while !writer_stop.load(Ordering::Acquire) {
+                // A yield between publishes, and it is load-bearing.
+                //
+                // Without it this writer publishes as fast as one core
+                // can, and on a many-core x86 box the two threads
+                // ping-pong the cache line so hard that the reader
+                // almost never gets a clean window: the-brain took
+                // **605 seconds** for this test where an M4 Mac took
+                // 2.8. That is a property of a writer running flat out
+                // and not of the protocol — the real one publishes eight
+                // times a second and beats twenty — so the fix is to
+                // make the writer merely *fast* rather than pathological.
+                // It still lands inside the reader's window constantly;
+                // the counter below is what keeps that honest.
+                std::thread::yield_now();
+                writer_published.fetch_add(1, Ordering::Relaxed);
                 // Every published snapshot obeys ptp == raw * 2 and
                 // error == raw, so a mixture of two is detectable.
                 writer_page.region().publish(&PublishedClock {
@@ -590,7 +607,7 @@ mod tests {
                 i += 1;
             }
         });
-        for _ in 0..20_000 {
+        for _ in 0..200_000 {
             let clock = page.region().read().expect("a live writer always settles");
             assert_eq!(clock.anchor_ptp_ns, clock.anchor_raw_ns as i64 * 2);
             assert_eq!(clock.error_ns, clock.anchor_raw_ns);
@@ -602,5 +619,11 @@ mod tests {
         }
         stop.store(true, Ordering::Release);
         writer.join().unwrap();
+        // A test where the writer never ran would pass this vacuously.
+        assert!(
+            published.load(Ordering::Relaxed) > 1_000,
+            "the writer published {} times — this did not test concurrency",
+            published.load(Ordering::Relaxed)
+        );
     }
 }
