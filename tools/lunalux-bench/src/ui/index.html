@@ -324,6 +324,53 @@
   .dead-box p { margin: 4px 0; color: #c8ced9; max-width: 440px; }
   .dead-detail { font-size: 12px; color: #8b93a3; }
 
+  /* PTP-04. The clock's own state line: one big colour-coded word, because
+     "is my clock locked" is the question and it should be answerable from
+     across the room. The states are the ones ADR 0030 §8 names. */
+  .clockstate { display: flex; align-items: baseline; gap: 14px; flex-wrap: wrap; }
+  .clockstate .word { font-size: 26px; font-weight: 700; letter-spacing: .5px;
+                      text-transform: uppercase; }
+  .clockstate.locked .word { color: var(--good); }
+  .clockstate.holdover .word, .clockstate.acquiring .word,
+  .clockstate.settling .word, .clockstate.stepping .word { color: var(--warn); }
+  .clockstate.off .word { color: var(--dim); }
+  .clockstate.fault .word { color: var(--bad); }
+  /* The live numbers, side by side and each stated once. Tabular figures
+     so a changing digit does not shuffle the row under the eye. */
+  .facts-grid { display: grid; gap: 10px; margin-top: 14px;
+                grid-template-columns: repeat(auto-fit, minmax(132px, 1fr)); }
+  .fact { border: 1px solid var(--edge); border-radius: 10px; padding: 9px 12px; }
+  .fact .k { font-size: 11px; color: var(--dim); display: block; }
+  .fact .v { font-size: 19px; font-variant-numeric: tabular-nums; }
+  /* The trend: a box, so a chart reads as a chart rather than as a stray
+     line between two panels. */
+  .trend { margin-top: 14px; border: 1px solid var(--edge); border-radius: 10px;
+           padding: 8px 10px 6px; }
+  .trend .spark { margin-top: 0; height: 54px; }
+  .trend .hint { display: block; font-size: 11px; color: var(--dim); margin-top: 4px; }
+
+  /* A grandmaster has ten fields and an operator wants two of them most
+     days, so the rest folds away (`operator-ui-density`: let them shrink
+     what they are not working on). */
+  details.fold { margin-top: 14px; border: 1px solid var(--edge);
+                 border-radius: 10px; padding: 8px 12px; }
+  details.fold > summary { cursor: pointer; font-size: 13px; color: var(--dim); }
+  details.fold[open] > summary { margin-bottom: 8px; }
+  .kv { display: grid; gap: 4px 14px; grid-template-columns: max-content 1fr;
+        font-size: 13px; margin: 0; }
+  .kv dt { color: var(--dim); }
+  .kv dd { margin: 0; font-family: ui-monospace, monospace; }
+  /* The one switch, and it is an *action* rather than a lamp — the same
+     convention the per-row Patch/Unpatch buttons follow (UI-02): green
+     is the go, red is the stop, and the colour says what pressing it
+     will do. The clock's own state is the big word above; a button that
+     stayed green while the state word read NOT RUNNING would be the one
+     misleading thing on the page. */
+  button.ptp-on { background: var(--good); color: var(--action-ink);
+                  border-color: transparent; font-weight: 600; }
+  button.ptp-off { background: var(--bad); color: var(--action-ink);
+                   border-color: transparent; font-weight: 600; }
+
   /* Utility classes last, deliberately. `.hidden` and a class like `.chip`
      or `.mode` have the same specificity, so whichever is declared later
      wins — and every one of those rules sets its own `display`. Declared
@@ -350,6 +397,11 @@
        this machine" — visible from every section, not only Settings,
        which is where the full list with carrier detail lives. -->
   <a href="#settings" class="run-indicator hidden" id="ps-indicator"></a>
+  <!-- PTP-04: shown only when the clock is asked for and is not delivering.
+       An operator sending to a converter needs to know that from whichever
+       tab they are on — and when time is fine there is nothing to say, so
+       this stays out of the way (`operator-ui-density`: no fact twice). -->
+  <a href="#ptp" class="run-indicator hidden" id="ptp-indicator"></a>
 </header>
 
 <!-- A stale tab must be unmistakable, not merely quiet (R-02): the owner
@@ -380,6 +432,7 @@
     <a href="#nmos" data-section="nmos">NMOS</a>
     <a href="#viewer" data-section="viewer">Viewer</a>
     <a href="#sender" data-section="sender">Test Pattern Sender</a>
+    <a href="#ptp" data-section="ptp">PTP clock</a>
     <a href="#tests" data-section="tests">Tests</a>
     <a href="#settings" data-section="settings">Settings</a>
   </nav>
@@ -714,6 +767,113 @@
     </div>
   </template>
 
+  <!-- PTP-04. ADR 0030 §8: "PTP is the most opaque part of 2110; making
+       its state legible is product value, not decoration." So this page is
+       a window onto PTP-03's service and nothing else — it runs no
+       follower, holds no clock, and every number on it is read live from
+       `GET /node-service/v1/ptp`, the machine service's own control
+       channel. The shared-memory region is the hot path's and never the
+       page's (`interfaces/ptp-shared-clock.md`). -->
+  <section id="section-ptp" class="page">
+  <section>
+    <h2>PTP clock</h2>
+    <div class="panel">
+      <!-- One line, one colour, readable from across the room: this is the
+           answer to the question the page exists for. Everything below it
+           is detail, and no fact on this page is stated twice. -->
+      <div class="clockstate off" id="ptp-state">
+        <span class="word" id="ptp-state-word">Looking…</span>
+        <span class="advice" id="ptp-state-said"></span>
+      </div>
+
+      <!-- What the clock is doing, once each. Hidden entirely when nothing
+           is running: a grid of dashes reads as a broken page, not as an
+           off switch (the brief's region-absent state). -->
+      <div class="facts-grid hidden" id="ptp-facts">
+        <div class="fact">
+          <span class="k">Offset from master</span>
+          <span class="v" id="ptp-offset"></span>
+        </div>
+        <!-- Beside the reading, not instead of it: the service publishes a
+             max-hold error bound as well, and the two answer different
+             questions ("where is it now" / "how bad has it been"). -->
+        <div class="fact">
+          <span class="k">Worst in 5s</span>
+          <span class="v" id="ptp-worst"></span>
+        </div>
+        <div class="fact">
+          <span class="k">Frequency correction</span>
+          <span class="v" id="ptp-freq"></span>
+        </div>
+        <div class="fact">
+          <span class="k">Path delay</span>
+          <span class="v" id="ptp-delay"></span>
+        </div>
+        <div class="fact">
+          <span class="k">Clock steps</span>
+          <span class="v" id="ptp-steps"></span>
+        </div>
+      </div>
+
+      <!-- The trend. One number tells you where the clock is; the shape
+           tells you whether it is settling, wandering or falling apart,
+           which is the thing a still frame cannot say.
+           The scale lives in HTML beside the chart, not as <text> inside
+           it: this SVG is deliberately stretched to the panel's width
+           (`preserveAspectRatio="none"`), which is right for a polyline
+           and turns lettering into a smear. -->
+      <div class="trend hidden" id="ptp-trend">
+        <svg class="spark" id="ptp-spark" viewBox="0 0 300 60"
+             preserveAspectRatio="none"></svg>
+        <span class="hint" id="ptp-trend-scale"></span>
+      </div>
+
+      <!-- The grandmaster, in full (ADR 0030 §8). Folded, because the two
+           lines an operator checks daily are in the summary and the other
+           eight are for the day something is wrong.
+           PTP-05's cross-domain scanner belongs here, next to the identity
+           of the master we did find — it is a separate brief and there is
+           deliberately nothing on the page about it yet. -->
+      <details class="fold hidden" id="ptp-gm-fold">
+        <summary id="ptp-gm-summary"></summary>
+        <dl class="kv" id="ptp-gm-fields"></dl>
+      </details>
+
+      <!-- The controls. Action first, justification after (the copy rule):
+           the switch and the two fields come before any explanation of
+           what software timestamping costs. -->
+      <div class="row" style="margin-top:18px;">
+        <button class="ptp-on" id="ptp-toggle">Follow PTP</button>
+        <span class="hint" id="ptp-toggle-hint"></span>
+      </div>
+
+      <div class="settings" style="margin-top:12px;">
+        <div class="field">
+          <label for="ptp-interface">PTP network</label>
+          <select id="ptp-interface"></select>
+          <span class="hint" id="ptp-interface-hint"></span>
+        </div>
+        <div class="field">
+          <label for="ptp-domain">Domain</label>
+          <input id="ptp-domain" type="number" min="0" max="127" style="max-width:8em;">
+          <span class="hint">0&ndash;127. Most SMPTE gear ships on 127.<br>
+            Check what your grandmaster is on — it has to match.</span>
+        </div>
+      </div>
+
+      <div class="row">
+        <button class="primary" id="ptp-apply">Apply</button>
+        <span class="hint hidden" id="ptp-dirty" style="color:var(--warn);">Unsaved changes — not applied yet.</span>
+      </div>
+      <p class="result hidden" id="ptp-result"></p>
+
+      <!-- Displayed, never chosen (ADR 0030 §4), and carrying its measured
+           number rather than a claim (§10). -->
+      <p class="hint" id="ptp-mechanism"></p>
+    </div>
+  </section>
+  </section>
+
   <section id="section-tests" class="page">
   <section id="run-section" class="hidden">
     <h2>Test in progress</h2>
@@ -1016,14 +1176,16 @@ const $ = (id) => document.getElementById(id);
 // against the whole document regardless of which `.page` is showing, or a
 // patch made from NMOS would not show up on Viewer until that tab was
 // reopened.
-const SECTIONS = ['nmos', 'viewer', 'sender', 'tests', 'settings'];
+const SECTIONS = ['nmos', 'viewer', 'sender', 'ptp', 'tests', 'settings'];
 const DEFAULT_SECTION = 'nmos';
 function currentSection() {
   const name = location.hash.replace(/^#/, '');
   return SECTIONS.includes(name) ? name : DEFAULT_SECTION;
 }
+let currentSectionShown = null;
 function showSection() {
   const name = currentSection();
+  currentSectionShown = name;
   for (const section of SECTIONS) {
     $('section-' + section).classList.toggle('active', section === name);
   }
@@ -1031,7 +1193,13 @@ function showSection() {
     link.classList.toggle('active', link.dataset.section === name);
   }
 }
-window.addEventListener('hashchange', showSection);
+window.addEventListener('hashchange', () => {
+  const was = currentSectionShown;
+  showSection();
+  // PTP-04: arriving at the clock should not show up to four seconds of
+  // staleness while the slow tick runs down.
+  if (currentSectionShown === 'ptp' && was !== 'ptp') refreshPtp();
+});
 
 // Whether the run engine has anything going, updated on every run poll —
 // so leaving the Tests tab never hides that a test is still measuring.
@@ -3185,8 +3353,388 @@ $('log-reveal').onclick = async () => {
   showLogResult(await postJSON('/api/logging/reveal', {}));
 };
 
+// -------------------------------------------------------------- PTP clock
+// PTP-04. Read straight from the machine service's own control channel,
+// not through a Bench route of its own: `GET /node-service/v1/ptp` is the
+// contract PTP-03 serves and the daemon that takes the node over one day
+// will serve the same path unchanged (ADR 0022). The page is a window,
+// and a window with its own opinion of the glass is a second product.
+const PTP_URL = '/node-service/v1/ptp';
+
+// The trend comes from the service, not from this page.
+//
+// An earlier version of this accumulated its own samples, and it was
+// wrong in three ways at once: it lost everything on a reload, collected
+// nothing while the tab was hidden, and — since the poll cadence changes
+// with what you are looking at — could draw a line whose samples were one
+// second apart at one end and four at the other. The service keeps thirty
+// seconds at the Sync rate and hands it over with each status, so there is
+// one uniform axis and one source of truth.
+//
+// Whether the operator is actually looking still decides the *poll
+// cadence*: R-31 says a 1-second poll has to justify itself, and it only
+// does while somebody is watching a number change.
+function ptpOnScreen() { return currentSection() === 'ptp' && !PAGE_HIDDEN; }
+
+let PTP = null;
+let ptpShown = null;
+let ptpDirty = false;
+
+// The operator's word for each state the service can report, and the
+// class that colours it. `acquiring` and `settling` are amber rather than
+// red: a clock on its way to a lock is working, not broken.
+const PTP_WORDS = {
+  'locked':    {word: 'Locked',    cls: 'locked'},
+  'settling':  {word: 'Settling',  cls: 'settling'},
+  'stepping':  {word: 'Stepping',  cls: 'stepping'},
+  'acquiring': {word: 'Acquiring', cls: 'acquiring'},
+  'holdover':  {word: 'Holdover',  cls: 'holdover'},
+  'off':       {word: 'Off',       cls: 'off'},
+};
+
+function ptpSay(status) {
+  if (!status.enabled) return 'Streams from this machine are free-running and say so.';
+  if (!status.running) return status.note || 'Asked for, but not running.';
+  switch (status.state) {
+    case 'locked':
+      return 'Senders on this machine can declare this clock to other gear.';
+    case 'holdover':
+      // Only ever said when the service really has stopped hearing a
+      // master. It used to be said whenever the clock wandered past its
+      // own lock band, which on this platform is most of the time.
+      return 'The grandmaster has gone quiet. Time is coasting and drifting.';
+    case 'acquiring':
+      return 'Listening for a grandmaster on this network.';
+    case 'stepping':
+      return 'Moving this machine onto the grandmaster\u2019s time.';
+    default:
+      // Settling: the master is right there, the clock is just outside
+      // the lock band. Senders declare free-running while it is.
+      return 'Tracking the grandmaster, a little outside the lock band.';
+  }
+}
+
+function renderPtp(status) {
+  if (!status) return;
+  PTP = status;
+
+  const known = PTP_WORDS[status.enabled && status.running ? status.state : 'off']
+    || PTP_WORDS.off;
+  // Enabled but not running is the one genuinely wrong state: somebody
+  // asked for a clock and there isn't one.
+  const fault = status.enabled && !status.running;
+  const line = $('ptp-state');
+  line.className = 'clockstate ' + (fault ? 'fault' : known.cls);
+  $('ptp-state-word').textContent = fault ? 'Not running' : known.word;
+  $('ptp-state-said').textContent = ptpSay(status);
+
+  const live = status.running;
+  $('ptp-facts').classList.toggle('hidden', !live);
+  if (live) {
+    // Before the first lock there is no offset to report, and the service
+    // deliberately reports none: the size of the acquisition step is not a
+    // measurement of how good a clock is (PTP-02 shipped that bug once and
+    // it read as 2.9e15 \u00b5s). "not yet" rather than a dash, because a
+    // dash in a box that usually holds a number reads as broken.
+    const waiting = '<span style="font-size:13px;color:var(--dim);">not yet</span>';
+    // Signed, and explicitly so: "+31 µs" and "-31 µs" are different
+    // facts about a clock and a bare magnitude throws one of them away.
+    $('ptp-offset').innerHTML = status.offset_now_us === null || status.offset_now_us === undefined
+      ? waiting
+      : (status.offset_now_us >= 0 ? '+' : '\u2212')
+        + escapeHtml(Math.abs(status.offset_now_us).toFixed(1)) + ' \u00b5s';
+    $('ptp-worst').innerHTML = status.offset_us === null || status.offset_us === undefined
+      ? waiting : escapeHtml(status.offset_us.toFixed(1)) + ' \u00b5s';
+    $('ptp-freq').innerHTML = status.freq_ppm === null || status.freq_ppm === undefined
+      ? waiting : escapeHtml(status.freq_ppm.toFixed(2)) + ' ppm';
+    $('ptp-delay').innerHTML = status.path_delay_us === null || status.path_delay_us === undefined
+      ? waiting : escapeHtml(status.path_delay_us.toFixed(1)) + ' \u00b5s';
+    // A step after the first one moved a clock that was already running,
+    // which is worth a person noticing rather than a number they have to
+    // interpret.
+    $('ptp-steps').textContent = status.steps > 1
+      ? status.steps + ' (one moved a running clock)' : String(status.steps || 0);
+  }
+
+  drawPtpSpark($('ptp-spark'), status.trend || []);
+
+  renderPtpGrandmaster(status.grandmaster);
+
+  // The action, not the state: "Stop" when it is on, "Follow PTP" when it
+  // is off, coloured by what pressing it does. An earlier version filled
+  // this green and labelled it "Following PTP", which on the bad-NIC
+  // screen sat green and claiming to follow beside a red NOT RUNNING —
+  // the only misleading thing on the page.
+  const toggle = $('ptp-toggle');
+  toggle.classList.toggle('ptp-off', !!status.enabled);
+  toggle.classList.toggle('ptp-on', !status.enabled);
+  toggle.textContent = status.enabled ? 'Stop' : 'Follow PTP';
+  $('ptp-toggle-hint').textContent = status.enabled
+    ? 'Stops the clock. Senders go back to free-running and say so.'
+    : 'One follower for the whole machine. Every LunaLux tool here uses it.';
+
+  // Mechanism: displayed, never chosen (ADR 0030 §4), and carrying the
+  // number it was measured at rather than a claim (§10).
+  $('ptp-mechanism').innerHTML = status.mechanism === 'hardware'
+    ? 'Hardware timestamps, from the network card\u2019s own clock.'
+    : 'Software timestamps \u2014 this platform has no clock in the network card.<br>'
+      + 'Tens of microseconds is the floor here. Measured at \u00b150 \u00b5s on an '
+      + 'Apple silicon Mac.<br>Good enough for audio on real gear; not tight enough '
+      + 'for hardware-grade video timing.';
+
+  updatePtpIndicator(status);
+}
+
+// The grandmaster, folded. The summary carries the two lines an operator
+// checks daily — who, and on which domain — so the fold only has to be
+// opened on the day something is wrong.
+function renderPtpGrandmaster(gm) {
+  const fold = $('ptp-gm-fold');
+  if (!gm) {
+    fold.classList.add('hidden');
+    fold.removeAttribute('open');
+    $('ptp-gm-fields').innerHTML = '';
+    return;
+  }
+  fold.classList.remove('hidden');
+  $('ptp-gm-summary').textContent =
+    'Grandmaster ' + gm.identity + ' on domain ' + gm.domain
+    + ' \u2014 ' + gm.steps_removed + ' step' + (gm.steps_removed === 1 ? '' : 's')
+    + ' away';
+  const fields = [
+    ['Clock ID', gm.identity],
+    ['Port', gm.source_port],
+    ['Domain', String(gm.domain)],
+    ['Version', gm.version],
+    ['Priority 1', String(gm.priority1)],
+    ['Priority 2', String(gm.priority2)],
+    ['Clock class', String(gm.clock_class)],
+    ['Clock accuracy', String(gm.clock_accuracy)],
+    ['Variance', String(gm.offset_scaled_log_variance)],
+    ['Steps removed', String(gm.steps_removed)],
+    ['Time source', String(gm.time_source)],
+    // PTP-01's finding, and it belongs on the page rather than in a
+    // commit message: a grandmaster on an arbitrary timescale has a
+    // "time" that is a counter since it booted. A sender may name it and
+    // must not imply it is traceable to real time.
+    ['Timescale', gm.traceable
+      ? 'PTP \u2014 traceable'
+      : 'arbitrary \u2014 this master\u2019s time is a counter since it started'],
+  ];
+  const parts = [];
+  for (const [key, value] of fields) {
+    parts.push('<dt>' + escapeHtml(key) + '</dt><dd>' + escapeHtml(value) + '</dd>');
+  }
+  $('ptp-gm-fields').innerHTML = parts.join('');
+}
+
+// Its own sparkline rather than `drawSpark`, for two reasons: that one
+// scales from zero and labels itself in percent.
+//
+// **It auto-ranges, and that is the whole point.** The question a trend
+// answers is "settling, wandering, or falling apart" — a question about
+// shape. A chart fixed to \u00b1peak with zero in the middle draws a clock
+// sitting steadily at 30 \u00b5s as a flat line pinned near the top, which
+// hides exactly the wander it was drawn for. So the band is the data's own
+// range, and the range is printed beside it: shape *and* scale, neither
+// implying the other. The zero line is drawn only when zero is actually in
+// view, because an axis nobody can see is worse than none.
+function drawPtpSpark(svg, points) {
+  const box = $('ptp-trend');
+  if (!points || points.length < 3) { box.classList.add('hidden'); return; }
+  box.classList.remove('hidden');
+  const values = points.map((p) => p.offset_us);
+  // The window the service actually handed over, rather than a count of
+  // samples: the page does not decide the sample rate and must not imply
+  // it knows it.
+  const span = points[0].ago_s - points[points.length - 1].ago_s;
+  const low = Math.min(...values);
+  const high = Math.max(...values);
+  // A flat clock has no range at all, and dividing by it would put every
+  // point at once. Half a microsecond of padding keeps the line on screen
+  // and reads honestly as "nothing is happening".
+  const pad = Math.max(0.5, (high - low) * 0.15);
+  const top = high + pad;
+  const bottom = low - pad;
+  const step = 300 / (values.length - 1);
+  const y = (v) => (54 - 52 * (v - bottom) / (top - bottom)).toFixed(1);
+  const coords = values.map((v, i) => `${(i * step).toFixed(1)},${y(v)}`);
+  let marks = '';
+  if (bottom < 0 && top > 0) {
+    marks = `<line x1="0" y1="${y(0)}" x2="300" y2="${y(0)}" ` +
+      `stroke="var(--edge)" stroke-width="1"></line>`;
+  }
+  svg.innerHTML = marks +
+    `<polyline fill="none" stroke="var(--accent)" stroke-width="2" ` +
+    `points="${coords.join(' ')}"></polyline>`;
+  $('ptp-trend-scale').textContent =
+    `${low.toFixed(1)} to ${high.toFixed(1)} \u00b5s over ` +
+    `${span.toFixed(0)}s, ${values.length} readings \u2014 kept by the service, ` +
+    `so a reload does not lose it`;
+}
+
+// The header chip: only when the clock was asked for and is not locked.
+// Nothing to say when time is fine, which is most of the time.
+function updatePtpIndicator(status) {
+  const chip = $('ptp-indicator');
+  const wrong = status && status.enabled && !status.locked;
+  chip.classList.toggle('hidden', !wrong);
+  if (wrong) {
+    chip.textContent = status.running
+      ? 'PTP ' + (PTP_WORDS[status.state] || PTP_WORDS.off).word.toLowerCase()
+      : 'PTP not running';
+  }
+}
+
+function fillPtpInterfacePicker(interfaces, ptp) {
+  const picker = $('ptp-interface');
+  const chosen = (ptp && ptp.interface) || '';
+  const media = (ptp && ptp.follows_media) || '';
+  picker.innerHTML = '';
+  const follow = document.createElement('option');
+  follow.value = '';
+  follow.textContent = media
+    ? `Same as the media network (${media})`
+    : 'Same as the media network — none chosen yet';
+  picker.appendChild(follow);
+  let listed = false;
+  for (const nic of interfaces) {
+    const option = document.createElement('option');
+    option.value = nic.name;
+    option.textContent = `${nic.name} — ${nic.note}` + (nic.usable ? '' : '  (not usable)');
+    picker.appendChild(option);
+    if (nic.name === chosen) listed = true;
+  }
+  // A name this machine does not have stays visible, because it is the
+  // reason the clock did not start — the same rule the other two pickers
+  // follow.
+  if (chosen && !listed) {
+    const option = document.createElement('option');
+    option.value = chosen;
+    option.textContent = `${chosen} — not on this machine`;
+    picker.appendChild(option);
+  }
+  picker.value = chosen;
+  // ADR 0020's separation, applied to time: the house clock living on its
+  // own network is ordinary broadcast topology, and the page says so
+  // rather than leaving the operator to wonder whether it is allowed.
+  //
+  // Only for a NIC that exists, though: `listed` is the guard, and
+  // without it this reassured an operator that `en99 — not on this
+  // machine` was "normal" while the clock refused to start on it.
+  const hint = $('ptp-interface-hint');
+  if (chosen && !listed) {
+    hint.textContent = 'This machine has no interface by that name, so the clock '
+      + 'cannot start. Choose one from the list.';
+  } else if (chosen && chosen !== media) {
+    hint.textContent = 'The clock is on its own network here, separate from the '
+      + 'video. That is normal.';
+  } else {
+    hint.textContent = 'Leave this following the media network unless the house '
+      + 'clock is on another one.';
+  }
+}
+
+// The settings half comes from `/api/settings`, the same document the
+// Settings page reads: one place decides what this machine is, and the
+// clock is one of its settings rather than a second kind of state.
+function renderPtpSettings(data) {
+  if (!data || !data.settings || !data.settings.ptp) return;
+  fillPtpInterfacePicker(data.interfaces || [], data.settings.ptp);
+  $('ptp-domain').value = data.settings.ptp.domain;
+  ptpDirty = false;
+  $('ptp-dirty').classList.add('hidden');
+  // A blocking problem about the clock's own interface, surfaced where the
+  // person who can fix it is looking rather than only on Settings.
+  const about = (data.problems || []).filter((p) => p.setting === 'ptp.interface');
+  if (about.length) showPtpResult({error: about.map((p) => p.message).join(' ')});
+}
+
+function showPtpResult(answer) {
+  const el = $('ptp-result');
+  el.classList.remove('hidden', 'ok', 'bad');
+  if (answer && answer.error) {
+    el.textContent = answer.error;
+    el.classList.add('bad');
+  } else {
+    el.textContent = (answer && answer.message) || 'Applied.';
+    el.classList.add('ok');
+  }
+}
+
+// One route for both the switch and the two fields: they are `[ptp]`
+// settings, and `/api/settings/save` is what validates a setting, writes
+// it down and re-arms the service from it (PTP-03). A second route would
+// be a second place for the clock to be configured from.
+async function applyPtp(changes) {
+  const button = $('ptp-apply');
+  const toggle = $('ptp-toggle');
+  button.disabled = true;
+  toggle.disabled = true;
+  try {
+    const answer = await postJSON('/api/settings/save', {ptp: changes});
+    showPtpResult(answer);
+    // The trend belongs to the service, which starts a new follower on a
+    // NIC or domain change and so starts a new history with it — nothing
+    // to clear here.
+    await refreshSettings();
+    await refreshPtp();
+  } finally {
+    button.disabled = false;
+    toggle.disabled = false;
+  }
+}
+
+$('ptp-toggle').onclick = () => applyPtp({
+  enabled: !(PTP && PTP.enabled),
+  interface: $('ptp-interface').value,
+  domain: Number($('ptp-domain').value),
+});
+
+$('ptp-apply').onclick = () => applyPtp({
+  enabled: !!(PTP && PTP.enabled),
+  interface: $('ptp-interface').value,
+  domain: Number($('ptp-domain').value),
+});
+
+$('section-ptp').addEventListener('input', markPtpDirty);
+$('section-ptp').addEventListener('change', markPtpDirty);
+function markPtpDirty(event) {
+  // The switch applies itself; it is not an unsaved change.
+  if (event.target.id === 'ptp-toggle') return;
+  ptpDirty = true;
+  $('ptp-dirty').classList.remove('hidden');
+}
+
+async function refreshPtp() {
+  const status = await getJSON(PTP_URL);
+  // R-31's rule, and here it earns its keep twice over: the offset changes
+  // every second while the identity and the settings do not, so the
+  // grandmaster fold and the pickers must not be rebuilt under an
+  // operator who has one open or focused.
+  // R-31's "only touch the DOM when something changed", and here it has
+  // to be spelled carefully: the trend changes every single poll, so a
+  // diff over the whole payload would never match and the grandmaster
+  // panel would be rebuilt under an operator once a second. So the trend
+  // is compared out and redrawn on its own — it is an SVG nobody can be
+  // interacting with — and the rest of the panel only when it moves.
+  const {trend, ...rest} = status;
+  const seen = JSON.stringify(rest);
+  if (seen === ptpShown) {
+    drawPtpSpark($('ptp-spark'), trend || []);
+    return;
+  }
+  ptpShown = seen;
+  renderPtp(status);
+}
+
 async function refreshSettings() {
-  renderSettings(await getJSON('/api/settings'));
+  const data = await getJSON('/api/settings');
+  renderSettings(data);
+  // The clock's own fields come from the same document, and only when the
+  // operator has not started editing them: a poll that overwrote a
+  // half-typed domain would be the page arguing with the person.
+  if (!ptpDirty) renderPtpSettings(data);
   await refreshLogging();
 }
 
@@ -3234,6 +3782,7 @@ $('settings-section').addEventListener('change', markSettingsDirty);
   await refreshStreams();
   await refreshDemo();
   await refreshSettings();
+  await refreshPtp();
   await refreshPs();
   await renderHistory();
 
@@ -3264,6 +3813,13 @@ $('settings-section').addEventListener('change', markSettingsDirty);
   // caches this for a couple of seconds, so several tabs polling at once
   // cost one `ps` between them, not one each.
   poll(refreshPs, 5000);
+  // PTP-04: a 1-second poll, and this is the one place on the page that
+  // earns it outright (R-31). An offset is the number an operator watches
+  // change — "is it settling or wandering" is a question about the shape
+  // over seconds, and a 4-second sample rate cannot draw it. The reply is
+  // a small JSON object read out of memory: no device, no network, no
+  // shell round trip.
+  poll(refreshPtp, () => ptpOnScreen() ? 1000 : 4000);
 
   if (!PAGE_HIDDEN) startPolling(false);
 })();

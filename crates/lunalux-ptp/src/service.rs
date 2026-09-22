@@ -88,13 +88,43 @@ pub struct PtpSnapshot {
     pub freq_ppb: f64,
     pub state: LockState,
     /// Worst |offset| over the configured window, nanoseconds.
+    ///
+    /// An error *bound*, not a reading: it is a max-hold, so it steps up
+    /// when the clock has a bad moment and only comes down when that
+    /// moment leaves the window. What a person watching a clock settle
+    /// needs is [`PtpSnapshot::offset_now_ns`].
     pub error_ns: u64,
+    /// The **latest** filtered offset from the master, signed
+    /// nanoseconds — negative means this clock is behind.
+    ///
+    /// `None` until a tracking sample exists. Deliberately not set from a
+    /// *stepped* sample: the size of an acquisition step is not a
+    /// measurement of how good a clock is, and on this bench the first one
+    /// is the grandmaster's ARB epoch against the host's uptime (PTP-02
+    /// shipped that as a tracking error once, and it read as 2.9e15 ns).
+    ///
+    /// This is what ADR 0030 §8's "live offset from master and its trend
+    /// over time" is about: a trend of `error_ns` is a trend of a
+    /// max-hold, which cannot show settling or wander.
+    pub offset_now_ns: Option<f64>,
     /// Steps applied since the service started. The first is the
     /// acquisition; any later one moved a running clock.
     pub steps: u32,
     /// Set once the follower has locked at least once — before that,
     /// `now()` is the raw host clock and means nothing about PTP.
     pub ever_locked: bool,
+    /// Whether a grandmaster is being heard **right now**.
+    ///
+    /// This is what separates *holdover* from *settling*, and the two are
+    /// not the same thing at all: holdover is the master having gone
+    /// quiet and this clock coasting on its last estimate, while settling
+    /// is the servo tracking a master that is right there and merely
+    /// sitting outside the lock band. On macOS the band is 50 µs and
+    /// PTP-01 measured the platform at ±50 µs, so a *healthy* clock
+    /// crosses it all day — reporting that as "the master has gone quiet"
+    /// makes the most opaque part of 2110 less legible rather than more
+    /// (ADR 0030 §8), and PTP-04's page caught it doing exactly that.
+    pub hears_master: bool,
     /// The filtered mean path delay to the grandmaster, nanoseconds, once
     /// a delay exchange has completed.
     ///
@@ -114,6 +144,17 @@ impl PtpSnapshot {
     }
 }
 
+/// How much offset history the service keeps for a diagnostics surface.
+///
+/// ADR 0030 §8 asks for the live offset "and its trend over time", and a
+/// trend is the service's to keep rather than a browser tab's: a page
+/// that accumulated its own would lose it on every reload, collect
+/// nothing while hidden, and draw a line whose samples were one second
+/// apart at one end and four at the other. Thirty seconds at the Sync
+/// rate is a couple of hundred points — enough to see a clock settle or
+/// wander, small enough to hand over in a JSON reply.
+const HISTORY_SECONDS: f64 = 30.0;
+
 /// A sequence lock over the estimate. One writer, many readers.
 #[derive(Debug)]
 struct Shared {
@@ -126,11 +167,28 @@ struct Shared {
     error_ns: AtomicU64,
     steps: AtomicU32,
     ever_locked: AtomicBool,
+    /// Whether an Announce has been heard inside the announce timeout.
+    /// Written once per loop pass rather than per sample, because its
+    /// interesting transition — the master going quiet — is detected by
+    /// a timeout and not by a message arriving.
+    hears_master: AtomicBool,
     /// Path delay in nanoseconds as `f64::to_bits`, or `u64::MAX` for
     /// "no delay exchange has completed yet".
     path_delay_bits: AtomicU64,
+    /// Latest filtered offset as `f64::to_bits`, or `u64::MAX` for "no
+    /// tracking sample yet". The same sentinel as above rather than a
+    /// NaN, because a NaN would compare unequal to itself and a reader
+    /// checking for "no value" would get it wrong once in a while.
+    offset_now_bits: AtomicU64,
     /// The grandmaster's EUI-64, published once a master is selected.
     gm: std::sync::Mutex<Option<GrandmasterId>>,
+    /// Recent (raw host instant, signed offset) pairs, newest last.
+    ///
+    /// A `Mutex` and not the seqlock: this is the control plane's, read
+    /// once a second by a page and never by anything sending a packet
+    /// (conventions.md — locks are fine everywhere except the hot path).
+    /// The lock is never held while anything slow happens.
+    history: std::sync::Mutex<std::collections::VecDeque<(f64, f64)>>,
     /// Everything else the grandmaster's Announce says about itself —
     /// the control channel's half of ADR 0030 §8, which a diagnostics
     /// page renders and a sender never needs.
@@ -192,7 +250,10 @@ impl Shared {
             error_ns: AtomicU64::new(0),
             steps: AtomicU32::new(0),
             ever_locked: AtomicBool::new(false),
+            hears_master: AtomicBool::new(false),
             path_delay_bits: AtomicU64::new(u64::MAX),
+            offset_now_bits: AtomicU64::new(u64::MAX),
+            history: std::sync::Mutex::new(std::collections::VecDeque::new()),
             gm: std::sync::Mutex::new(None),
             master: std::sync::Mutex::new(None),
             stop: AtomicBool::new(false),
@@ -214,8 +275,13 @@ impl Shared {
         self.error_ns.store(s.error_ns, Ordering::Relaxed);
         self.steps.store(s.steps, Ordering::Relaxed);
         self.ever_locked.store(s.ever_locked, Ordering::Relaxed);
+        self.hears_master.store(s.hears_master, Ordering::Relaxed);
         self.path_delay_bits.store(
             s.path_delay_ns.map(f64::to_bits).unwrap_or(u64::MAX),
+            Ordering::Relaxed,
+        );
+        self.offset_now_bits.store(
+            s.offset_now_ns.map(f64::to_bits).unwrap_or(u64::MAX),
             Ordering::Relaxed,
         );
         std::sync::atomic::fence(Ordering::Release);
@@ -238,7 +304,12 @@ impl Shared {
                 error_ns: self.error_ns.load(Ordering::Relaxed),
                 steps: self.steps.load(Ordering::Relaxed),
                 ever_locked: self.ever_locked.load(Ordering::Relaxed),
+                hears_master: self.hears_master.load(Ordering::Relaxed),
                 path_delay_ns: match self.path_delay_bits.load(Ordering::Relaxed) {
+                    u64::MAX => None,
+                    bits => Some(f64::from_bits(bits)),
+                },
+                offset_now_ns: match self.offset_now_bits.load(Ordering::Relaxed) {
                     u64::MAX => None,
                     bits => Some(f64::from_bits(bits)),
                 },
@@ -330,6 +401,37 @@ impl PtpService {
         self.shared.gm.lock().ok().and_then(|g| g.clone())
     }
 
+    /// The recent offset history as (seconds ago, signed offset in
+    /// nanoseconds) pairs, oldest first.
+    ///
+    /// The ages are computed here rather than by the caller because this
+    /// crate is the one that knows which clock the samples are stamped on
+    /// — the raw host clock, host-wide on both platforms, the same fact
+    /// the shared region rests on. A caller doing the subtraction would
+    /// have to know that too, and would eventually get it wrong.
+    ///
+    /// A sample reading in the future would mean the two clocks were not
+    /// the same one; it is clamped to zero rather than served as a
+    /// negative age, because nothing can do anything useful with one.
+    pub fn offset_history(&self) -> Vec<(f64, f64)> {
+        use lunalux_timebase::TimeBase;
+
+        let Some(now) = lunalux_timebase::SystemTimeBase::new().raw_clock_ns() else {
+            return Vec::new();
+        };
+        let now = now as f64;
+        self.shared
+            .history
+            .lock()
+            .map(|history| {
+                history
+                    .iter()
+                    .map(|(at, offset_ns)| (((now - at) / 1e9).max(0.0), *offset_ns))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
     /// Everything the grandmaster's Announce says about itself, for a
     /// diagnostics surface (ADR 0030 §8). The **control channel's** half
     /// of the clock: none of it is in the shared region, because none of
@@ -404,6 +506,29 @@ fn follow(io: &mut dyn PtpIo, cfg: &ServiceConfig, shared: &Shared, writer: Opti
                     if sample.state == LockState::Locked {
                         ever_locked = true;
                     }
+                    // Signed, unlike the bound below: "12 µs behind" and
+                    // "12 µs ahead" are different facts about a clock and
+                    // a person watching one settle wants both. `None` on a
+                    // step, because the size of an acquisition step is not
+                    // a measurement of how good a clock is.
+                    let offset_now = (!sample.stepped).then_some(sample.filtered_offset_ns);
+                    if let Ok(mut history) = shared.history.lock() {
+                        if sample.stepped {
+                            // A step is a discontinuity, and a line drawn
+                            // across one would read as a clock that moved
+                            // smoothly by however far it actually jumped.
+                            history.clear();
+                        } else {
+                            history.push_back((sample.local_ns, sample.filtered_offset_ns));
+                            let window = HISTORY_SECONDS * 1e9;
+                            while history
+                                .front()
+                                .is_some_and(|(t, _)| sample.local_ns - t > window)
+                            {
+                                history.pop_front();
+                            }
+                        }
+                    }
                     if sample.stepped {
                         steps = steps.saturating_add(1);
                         // A stepped sample's "offset" is the size of the
@@ -449,6 +574,8 @@ fn follow(io: &mut dyn PtpIo, cfg: &ServiceConfig, shared: &Shared, writer: Opti
                         steps,
                         ever_locked,
                         path_delay_ns: follower.path_delay_ns(),
+                        offset_now_ns: offset_now,
+                        hears_master: follower.master().is_some(),
                     };
                     shared.publish(snapshot);
                     // The same reading, into the page every other process
@@ -478,7 +605,24 @@ fn follow(io: &mut dyn PtpIo, cfg: &ServiceConfig, shared: &Shared, writer: Opti
             }
         }
 
-        if published_gm.is_none() {
+        // Every pass, not only on a sample: the master going quiet is a
+        // timeout, so nothing arrives to notice it.
+        shared
+            .hears_master
+            .store(follower.master().is_some(), Ordering::Release);
+
+        // Re-published when the identity *changes*, not only the first
+        // time one appears. BMCA can elect a different grandmaster — after
+        // an announce timeout, or because a better clock arrived — and a
+        // page still naming the old one would be telling an operator a
+        // clock they are not on. (`PtpSnapshot::steps` already counts the
+        // step that comes with it; this is the other half of saying so.)
+        let seen_gm = follower
+            .master()
+            .map(|master| GrandmasterId::format_eui64(master.grandmaster.0));
+        if seen_gm.is_some()
+            && published_gm.as_ref().map(|gm: &GrandmasterId| &gm.identity) != seen_gm.as_ref()
+        {
             if let Some(master) = follower.master() {
                 let gm = GrandmasterId {
                     version: "IEEE1588-2008".to_string(),
@@ -683,6 +827,8 @@ mod tests {
                     steps: 0,
                     ever_locked: true,
                     path_delay_ns: None,
+                    offset_now_ns: None,
+                    hears_master: true,
                 });
                 i += 1;
             }
@@ -713,6 +859,8 @@ mod tests {
             steps: 1,
             ever_locked: true,
             path_delay_ns: None,
+            offset_now_ns: None,
+            hears_master: true,
         };
         assert_eq!(snap.estimate(1_000), 24_031_000_000_000);
         // One second of raw time later, 10 ppm ahead.
@@ -786,6 +934,8 @@ mod tests {
             steps: 1,
             ever_locked: true,
             path_delay_ns: Some(21_500.0),
+            offset_now_ns: Some(-12_400.0),
+            hears_master: true,
         });
         let tb = PtpTimeBase {
             shared,
@@ -862,6 +1012,8 @@ mod tests {
             ever_locked: true,
             // Diagnostics: deliberately *not* in the region (ADR 0030 §6).
             path_delay_ns: Some(21_500.0),
+            offset_now_ns: Some(-12_400.0),
+            hears_master: true,
         };
         let gm = GrandmasterId {
             version: "IEEE1588-2008".to_string(),
@@ -907,6 +1059,8 @@ mod tests {
             steps: 0,
             ever_locked: false,
             path_delay_ns: None,
+            offset_now_ns: None,
+            hears_master: false,
         };
         let published = published(&snapshot, None, 42);
         assert_eq!(published.grandmaster, None);
@@ -934,6 +1088,8 @@ mod tests {
             steps: 1,
             ever_locked: true,
             path_delay_ns: Some(21_500.0),
+            offset_now_ns: Some(-12_400.0),
+            hears_master: true,
         });
         let tb = PtpTimeBase {
             shared,

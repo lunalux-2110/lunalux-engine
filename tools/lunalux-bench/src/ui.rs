@@ -12,6 +12,84 @@ pub const PAGE: &str = include_str!("ui/index.html");
 mod tests {
     use super::*;
 
+    /// **The page's JavaScript must parse.**
+    ///
+    /// This is the one defect class every other test here is blind to.
+    /// Everything below reads `PAGE` as *text* — it asks whether a control
+    /// exists, whether a handler is named, whether a colour is used — and
+    /// a single syntax error satisfies all of it while taking the entire
+    /// page down: no nav, no status line, no panel, just the markup with
+    /// nothing driving it. PTP-04 shipped exactly that for twenty minutes
+    /// (a `const` shadowing its own function's parameter) with all 36 page
+    /// tests green, and found it by rendering the page rather than by
+    /// testing it.
+    ///
+    /// There is no build step and no bundler here by design — the page is
+    /// one inline document so it opens on a bench with no network — so
+    /// this is the only place a parse error can be caught before an
+    /// operator finds it.
+    ///
+    /// macOS-only because `jsc` is what ships with the OS. The Linux gate
+    /// skips it the same way it skips every other Darwin test; that is a
+    /// gap worth naming rather than hiding, and it is not a large one
+    /// while the owner's machine is a Mac.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_pages_javascript_parses() {
+        const JSC: &str =
+            "/System/Library/Frameworks/JavaScriptCore.framework/Versions/A/Helpers/jsc";
+        if !std::path::Path::new(JSC).exists() {
+            // Not a failure: a machine without it is a machine where this
+            // check cannot run, and saying so beats a red gate nobody can
+            // act on. It is present on every stock macOS.
+            eprintln!("jsc is not on this machine; the page's JavaScript was not parsed");
+            return;
+        }
+        let script = script_of(PAGE);
+        assert!(
+            script.len() > 50_000,
+            "the script extraction found {} bytes — if the page stopped being one \
+             inline <script>, move this rule with it",
+            script.len()
+        );
+        let dir = std::env::temp_dir().join(format!("lunalux-page-parse-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("a directory for the extracted script");
+        let path = dir.join("page.js");
+        std::fs::write(&path, &script).expect("write the extracted script");
+
+        // `new Function(...)` parses without running: the page's script
+        // touches `document` and `fetch` on its very first lines, and this
+        // test is about syntax, not about a headless DOM.
+        let probe = format!(
+            "try {{ new Function(read('{}')); print('OK'); }} \
+             catch (e) {{ print('' + e); }}",
+            path.display()
+        );
+        let out = std::process::Command::new(JSC)
+            .arg("-e")
+            .arg(&probe)
+            .output()
+            .expect("run jsc");
+        let _ = std::fs::remove_dir_all(&dir);
+        let said = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        assert_eq!(
+            said, "OK",
+            "the page's JavaScript does not parse, so the whole page is dead: {said}"
+        );
+    }
+
+    /// The page's one inline `<script>`, as text.
+    fn script_of(page: &str) -> String {
+        let open = page.find("<script>").expect("the page has a script");
+        let body = &page[open + "<script>".len()..];
+        let close = body.find("</script>").expect("the script is closed");
+        assert!(
+            !body[close + "</script>".len()..].contains("<script>"),
+            "the page has grown a second <script>; the parse check only reads the first"
+        );
+        body[..close].to_string()
+    }
+
     #[test]
     fn the_page_is_a_whole_document_with_the_panels_the_brief_asks_for() {
         assert!(PAGE.starts_with("<!doctype html>"));
@@ -66,6 +144,223 @@ mod tests {
         ] {
             assert!(PAGE.contains(control), "the page has no {control} control");
         }
+    }
+
+    /// PTP-04: the clock gets its own place in the nav and its own page,
+    /// with the settings and the diagnostics on one surface.
+    ///
+    /// ADR 0030 §8 makes this a deliverable rather than a nicety: "PTP is
+    /// the most opaque part of 2110, and making its state legible is
+    /// product value, not decoration."
+    #[test]
+    fn the_machines_clock_has_a_page_of_its_own() {
+        assert!(PAGE.contains("<a href=\"#ptp\" data-section=\"ptp\">"));
+        assert!(
+            PAGE.contains("'sender', 'ptp', 'tests'"),
+            "the nav order moved"
+        );
+        assert!(PAGE.contains("<section id=\"section-ptp\" class=\"page\">"));
+        // Everything a person needs, read from the machine service's own
+        // control channel rather than a Bench route of its own — the same
+        // path a daemon will serve one day (ADR 0022).
+        assert!(
+            PAGE.contains("const PTP_URL = '/node-service/v1/ptp'"),
+            "the page does not read the machine service's clock"
+        );
+        for control in [
+            // The settings half (ADR 0030 §5).
+            "ptp-toggle",
+            "ptp-interface",
+            "ptp-domain",
+            "ptp-apply",
+            // The diagnostics half (§8).
+            "ptp-state-word",
+            "ptp-offset",
+            "ptp-worst",
+            "ptp-freq",
+            "ptp-delay",
+            "ptp-steps",
+            "ptp-spark",
+            "ptp-gm-fields",
+            // The mechanism, displayed and not chosen (§4).
+            "ptp-mechanism",
+        ] {
+            assert!(PAGE.contains(control), "the clock page has no {control}");
+        }
+        // The NIC is a picker of real interfaces, not a text field — the
+        // same rule R-01 set for the other two.
+        assert!(PAGE.contains("<select id=\"ptp-interface\">"));
+    }
+
+    /// The states ADR 0030 §8 names, each with a colour, and **locked is
+    /// the only green one**.
+    ///
+    /// The colour is the whole point of the line: "is my clock locked" is
+    /// meant to be answerable from across the room.
+    #[test]
+    fn the_clocks_state_is_colour_coded_and_only_locked_is_green() {
+        assert!(
+            PAGE.contains(".clockstate.locked .word { color: var(--good); }"),
+            "locked is not green"
+        );
+        assert!(
+            PAGE.contains(".clockstate.fault .word { color: var(--bad); }"),
+            "a clock that was asked for and is not running is not red"
+        );
+        // Acquiring, settling, stepping and holdover are amber: a clock on
+        // its way to a lock is working, not broken, and one coasting is
+        // not a failure either — but neither may read as green.
+        for state in ["holdover", "acquiring", "settling", "stepping"] {
+            assert!(
+                PAGE.contains(&format!(".clockstate.{state} .word")),
+                "{state} has no colour of its own"
+            );
+        }
+        let amber = PAGE
+            .split_once(".clockstate.holdover .word")
+            .expect("the amber rule")
+            .1;
+        assert!(
+            amber.starts_with(", .clockstate.acquiring .word,"),
+            "the amber states are no longer one rule; check none of them went green"
+        );
+        // Every word the service can send has a word for a person.
+        for state in [
+            "locked",
+            "settling",
+            "stepping",
+            "acquiring",
+            "holdover",
+            "off",
+        ] {
+            assert!(
+                PAGE.contains(&format!("'{state}':")),
+                "the page has no operator's word for {state}"
+            );
+        }
+    }
+
+    /// **Holdover is only ever said when the master has actually gone.**
+    ///
+    /// The service used to report every excursion outside the lock band as
+    /// holdover, and the page duly told the operator "the master has gone
+    /// quiet" — on a platform measured at ±50 µs with a 50 µs band, which
+    /// is to say constantly. The words are the product here, so the words
+    /// are a test.
+    #[test]
+    fn the_clock_only_claims_the_master_has_gone_when_it_has() {
+        assert!(
+            PAGE.contains("The grandmaster has gone quiet."),
+            "nothing on the page says the master has gone"
+        );
+        assert!(
+            PAGE.contains("Tracking the grandmaster, a little outside the lock band."),
+            "settling is not distinguished from holdover in words"
+        );
+        // And the service has to be telling it which is which.
+        assert!(
+            PAGE.contains("hears_master") || PAGE.contains("'holdover'"),
+            "the page cannot tell the two apart"
+        );
+    }
+
+    /// The switch is an action, coloured by what pressing it does — the
+    /// same convention as the per-row Patch/Unpatch buttons (UI-02).
+    ///
+    /// It was briefly a lamp instead: filled green and labelled "Following
+    /// PTP", which on a machine whose NIC did not exist sat green and
+    /// claiming to follow, beside a red NOT RUNNING. A button may not be
+    /// the one misleading thing on a page about honesty.
+    #[test]
+    fn the_clock_switch_says_what_pressing_it_does() {
+        assert!(
+            PAGE.contains("button.ptp-on { background: var(--good);"),
+            "Follow is not green"
+        );
+        assert!(
+            PAGE.contains("button.ptp-off { background: var(--bad);"),
+            "Stop is not red"
+        );
+        assert!(
+            PAGE.contains("status.enabled ? 'Stop' : 'Follow PTP'"),
+            "the switch's label does not follow what it will do"
+        );
+        assert!(
+            !PAGE.contains("'Following PTP'"),
+            "the switch is claiming to be following rather than offering to stop"
+        );
+    }
+
+    /// PTP off is said plainly, and the live grid is **absent** rather
+    /// than full of dashes: a grid of empty boxes reads as a broken page,
+    /// not as an off switch (the brief's region-absent state).
+    #[test]
+    fn a_machine_with_no_clock_says_so_instead_of_showing_an_empty_grid() {
+        assert!(
+            PAGE.contains("<div class=\"facts-grid hidden\" id=\"ptp-facts\">"),
+            "the live numbers must start hidden"
+        );
+        assert!(
+            PAGE.contains("<div class=\"trend hidden\" id=\"ptp-trend\">"),
+            "the trend must start hidden"
+        );
+        assert!(
+            PAGE.contains("<details class=\"fold hidden\" id=\"ptp-gm-fold\">"),
+            "the grandmaster panel must start hidden"
+        );
+        assert!(
+            PAGE.contains("Streams from this machine are free-running and say so."),
+            "nothing says what PTP being off means for what this machine sends"
+        );
+    }
+
+    /// The trend is the **service's**, not this page's.
+    ///
+    /// A page that accumulated its own lost it on every reload, collected
+    /// nothing while hidden, and — the poll cadence being what it is —
+    /// could draw a line whose samples were one second apart at one end
+    /// and four at the other.
+    #[test]
+    fn the_offset_trend_comes_from_the_service() {
+        assert!(
+            PAGE.contains("drawPtpSpark($('ptp-spark'), status.trend"),
+            "the page is not drawing the service's trend"
+        );
+        assert!(
+            PAGE.contains("kept by the service"),
+            "the trend does not say whose it is"
+        );
+        // R-31, and it needs saying out loud here: the trend changes every
+        // poll, so a diff over the whole payload would never match and the
+        // grandmaster panel would be rebuilt under the operator once a
+        // second.
+        assert!(
+            PAGE.contains("const {trend, ...rest} = status;"),
+            "the DOM diff does not exclude the trend, so the panel is rebuilt every poll"
+        );
+    }
+
+    /// The mechanism is displayed, never chosen (ADR 0030 §4), and it
+    /// carries the number it was measured at rather than a claim (§10).
+    #[test]
+    fn the_timestamping_mechanism_is_shown_with_its_measured_number() {
+        assert!(
+            PAGE.contains("Software timestamps"),
+            "the mechanism is not named"
+        );
+        assert!(
+            PAGE.contains("Hardware timestamps"),
+            "the page has no words for a machine with a NIC clock"
+        );
+        assert!(
+            PAGE.contains("\\u00b150 \\u00b5s") || PAGE.contains("±50"),
+            "the software claim carries no measured number (ADR 0030 §10)"
+        );
+        // And nothing on the page offers to *pick* one.
+        assert!(
+            !PAGE.contains("id=\"ptp-mechanism-select\""),
+            "soft/hard is displayed, not chosen"
+        );
     }
 
     /// R-25: a node that has gone quiet gets a row in the tab the
