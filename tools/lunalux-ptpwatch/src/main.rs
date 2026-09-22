@@ -16,15 +16,32 @@
 //! Runs are capped at 45 seconds by default, per the project's bench rule.
 //! `--seconds` past that requires `--long-run`, which is the written
 //! authorisation the rule asks for and is a person's to give.
+//!
+//! # `--host-clock`: reading the machine's clock instead of making one
+//!
+//! Since ADR 0030 a LunaLux machine has **one** follower, in the node
+//! service, publishing a disciplined clock every tool reads out of shared
+//! memory. `--host-clock` is this tool from that side: it runs no
+//! follower, opens no socket and joins no group — it maps the region and
+//! prints what the machine's clock says, once every 250 ms.
+//!
+//! It is the answer to "is my clock locked, to what, on which domain" for
+//! anyone with a terminal, and it is the second reader in PTP-03's
+//! acceptance: two processes, one follower, and the published anchor
+//! identical in both.
 
 use std::net::Ipv4Addr;
 use std::process::ExitCode;
+
+use std::time::{Duration, Instant};
 
 use clap::Parser;
 use lunalux_ptp::follower::DelayRespMatch;
 use lunalux_ptp::run::{self, RunConfig};
 use lunalux_ptp::servo::{ServoConfig, TimestampQuality};
 use lunalux_ptp::wire;
+use lunalux_ptp_clock::HostClock;
+use lunalux_timebase::{SystemTimeBase, TimeBase};
 
 /// The agent-attended bench cap. A person may exceed it with --long-run.
 const AGENT_RUN_CAP_S: f64 = 45.0;
@@ -33,8 +50,19 @@ const AGENT_RUN_CAP_S: f64 = 45.0;
 #[command(name = "ptpwatch", version)]
 struct Cli {
     /// Media interface to follow on (never the management NIC — ADR 0020).
+    /// Required unless `--host-clock` is given, which runs no follower.
     #[arg(long)]
-    interface: String,
+    interface: Option<String>,
+
+    /// Read **this machine's** PTP clock instead of running a follower of
+    /// your own (ADR 0030).
+    ///
+    /// Opens the shared clock region the node service publishes and
+    /// prints what it says. No socket, no multicast group, no Delay_Req —
+    /// and no second PTP port on the network, which is the whole reason
+    /// the follower moved into the machine's service.
+    #[arg(long)]
+    host_clock: bool,
 
     /// PTP domain. SMPTE ST 2059-2 gear ships on 127.
     #[arg(long, default_value_t = wire::SMPTE_DEFAULT_DOMAIN)]
@@ -152,6 +180,14 @@ fn real_main(cli: Cli) -> Result<ExitCode, String> {
         ));
     }
 
+    if cli.host_clock {
+        return watch_host_clock(&cli);
+    }
+    let interface = cli
+        .interface
+        .clone()
+        .ok_or("--interface names the network to follow PTP on (or use --host-clock to read this machine's own)")?;
+
     let quality = match cli.timestamps {
         Stamps::Hardware => TimestampQuality::Hardware,
         Stamps::Software => TimestampQuality::Software,
@@ -180,7 +216,7 @@ fn real_main(cli: Cli) -> Result<ExitCode, String> {
     }
 
     let cfg = RunConfig {
-        interface: cli.interface,
+        interface,
         group: cli.group,
         domain: cli.domain,
         seconds: cli.seconds,
@@ -224,6 +260,70 @@ fn real_main(cli: Cli) -> Result<ExitCode, String> {
     // A run that never locked is a failed measurement, and the exit code
     // should say so to whatever script started it.
     Ok(if summary.final_state.is_locked() {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    })
+}
+
+/// `--host-clock`: print what this machine's PTP service is publishing.
+///
+/// Every line is `key=value`, so a person can read it and a shell script
+/// can `grep` it without either of them parsing anything. `anchor_*` and
+/// `freq_ppb` are the published estimate itself rather than a derivation
+/// of it — two readers printing the same three numbers is what "one
+/// follower, one clock" *means*, and it is checkable from outside.
+fn watch_host_clock(cli: &Cli) -> Result<ExitCode, String> {
+    let clock = HostClock::open().map_err(|e| e.to_string())?;
+    let host = SystemTimeBase::new();
+    eprintln!(
+        "ptpwatch: reading this machine's PTP clock at {} — no follower, no socket",
+        clock.path().display()
+    );
+
+    let deadline = Instant::now() + Duration::from_secs_f64(cli.seconds.max(0.0));
+    let mut locked;
+    loop {
+        let raw = host.raw_clock_ns().unwrap_or(0);
+        match clock.read() {
+            Ok(published) => {
+                locked = published.is_locked();
+                let gm = lunalux_ptp_clock::grandmaster_of(&published)
+                    .map(|g| g.identity)
+                    .unwrap_or_else(|| "-".to_string());
+                println!(
+                    "raw_ns={raw} ptp_ns={} state={} locked={} error_us={:.1} gm={gm} \
+                     domain={} anchor_raw_ns={} anchor_ptp_ns={} freq_ppb={:.3} steps={} \
+                     writer_pid={}",
+                    published.estimate(raw),
+                    published.state.name(),
+                    published.is_locked(),
+                    published.error_ns as f64 / 1000.0,
+                    published.domain,
+                    published.anchor_raw_ns,
+                    published.anchor_ptp_ns,
+                    published.freq_ppb,
+                    published.steps,
+                    published.writer_pid,
+                );
+            }
+            // Never fatal mid-run: a service switched off under a watcher
+            // is exactly what a watcher is for.
+            Err(e) => {
+                locked = false;
+                println!("raw_ns={raw} state=unavailable why=\"{e}\"");
+            }
+        }
+        if Instant::now() >= deadline {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(250));
+    }
+
+    // Same contract as a follower run: a clock that is not locked is a
+    // failed measurement, and the exit code says so to whatever started
+    // this.
+    Ok(if locked {
         ExitCode::SUCCESS
     } else {
         ExitCode::FAILURE

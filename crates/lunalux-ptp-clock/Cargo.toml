@@ -1,0 +1,32 @@
+[package]
+name = "lunalux-ptp-clock"
+description = "The shared-memory PTP clock: one mmap'd page the machine's PTP service writes and every LunaLux tool reads for a lock-free per-packet now()."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[dependencies]
+# libc only, and for one thing: the mapping. `mmap`, `munmap` and `flock`
+# have no std equivalent — `std::fs` can create and size the file but
+# cannot share its pages between processes, which is the entire point of
+# this crate. libc is the rust-lang-owned binding crate lunalux-net,
+# lunalux-timebase and lunalux-ptp already use for exactly this kind of
+# call.
+#
+# Deliberately NOT taken: `memmap2`. It is permissive and widely used, but
+# what it buys is a safe wrapper over the three calls in `map.rs` — and
+# this region needs the `flock` next to them (ADR 0030 §1: one follower
+# per host, enforced rather than assumed), the `0600` creation mode, and
+# the unlink-on-drop, none of which it covers. The unsafe we would keep is
+# the unsafe we have; the dependency would only hide the part that is
+# already boring.
+libc.workspace = true
+# The `TimeBase` contract. This crate supplies a backend for it —
+# `HostTimeBase` — so the dependency runs this way round, exactly as
+# lunalux-ptp's does.
+lunalux-timebase.workspace = true
+# Named refusals (conventions.md: library crates return Result with a
+# thiserror-derived enum, never panic).
+thiserror.workspace = true

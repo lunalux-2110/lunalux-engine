@@ -1707,6 +1707,8 @@ name = "lunalux-node-service"
 version = "0.0.1"
 dependencies = [
  "lunalux-nmos-node",
+ "lunalux-ptp",
+ "lunalux-ptp-clock",
  "serde_json",
  "thiserror 2.0.20",
 ]
@@ -1720,7 +1722,7 @@ dependencies = [
  "lunalux-config",
  "lunalux-log",
  "lunalux-net",
- "lunalux-ptp",
+ "lunalux-ptp-clock",
  "lunalux-sdp",
  "lunalux-stream",
  "lunalux-timebase",
@@ -1763,7 +1765,17 @@ name = "lunalux-ptp"
 version = "0.0.1"
 dependencies = [
  "libc",
+ "lunalux-ptp-clock",
  "lunalux-timebase",
+]
+
+[[package]]
+name = "lunalux-ptp-clock"
+version = "0.0.1"
+dependencies = [
+ "libc",
+ "lunalux-timebase",
+ "thiserror 2.0.20",
 ]
 
 [[package]]
@@ -1772,6 +1784,8 @@ version = "0.0.1"
 dependencies = [
  "clap",
  "lunalux-ptp",
+ "lunalux-ptp-clock",
+ "lunalux-timebase",
 ]
 
 [[package]]

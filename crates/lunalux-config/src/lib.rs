@@ -401,6 +401,61 @@ impl Default for NodeSettings {
     }
 }
 
+/// This machine's PTP follower: whether it runs, where it listens, and
+/// on which domain (ADR 0030 §5).
+///
+/// Machine tier (ADR 0017), and a **separately switchable subsystem**
+/// exactly like NMOS — the owner's framing: "much like our NMOS stuff it
+/// feels like PTP is a separately switchable portion of our toolset".
+/// One follower per machine holds the lock continuously while this is on,
+/// and every tool on the machine reads the clock it publishes instead of
+/// running a follower of its own (ADR 0030 §1).
+///
+/// These are the only settings a follower needs. **BMCA selects the
+/// grandmaster; the user does not** (ADR 0030 §5), so there is nothing
+/// here to name one with — PTP-05's scanner is how a user discovers which
+/// domain to ask for, not which clock to obey.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PtpSettings {
+    /// The top-level switch. **Off is the shipped state**: a machine
+    /// nobody has configured presents no PTP port to anybody's network.
+    pub enabled: bool,
+    /// The **PTP link**: which interface the follower listens and sends
+    /// its Delay_Req on.
+    ///
+    /// `None` is the default and means *the same interface as
+    /// `network.interface`* — the stored form of the Settings dropdown's
+    /// "Same as the media network" and the usual answer at this scale.
+    /// Naming another is the other normal case, and it is the same
+    /// separation ADR 0020 makes for NMOS applied to time: a facility
+    /// whose clock lives on its own VLAN is ordinary broadcast topology,
+    /// not a fault.
+    pub interface: Option<String>,
+    /// The PTP domain.
+    ///
+    /// SMPTE ST 2059-2 gear commonly ships on 127 — the bench's
+    /// converters do — but facilities vary, which is exactly why this is
+    /// settable rather than compiled in.
+    pub domain: u8,
+}
+
+impl Default for PtpSettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            interface: None,
+            domain: DEFAULT_PTP_DOMAIN,
+        }
+    }
+}
+
+/// The PTP domain a fresh install follows.
+///
+/// 127 is SMPTE ST 2059-2's default profile domain and what this
+/// project's converters ship on (LX-01 saw their grandmaster on it). It
+/// is a starting value rather than a rule — see [`PtpSettings::domain`].
+pub const DEFAULT_PTP_DOMAIN: u8 = 127;
+
 /// The destinations this machine offers: how many viewer slots there are,
 /// and what each one is called.
 ///
@@ -674,6 +729,7 @@ pub struct Config {
     pub device: DeviceSettings,
     pub registry: RegistrySettings,
     pub node: NodeSettings,
+    pub ptp: PtpSettings,
     pub viewer: ViewerSettings,
     pub sender: SenderSettings,
     pub send: SendSettings,
@@ -800,6 +856,21 @@ impl Config {
     /// whole problem discovery exists to solve. An honest generated name
     /// beats a hostname read through a widened API; an operator who wants
     /// "Rack 3 sender" types it (`interfaces/configuration.md`).
+    /// Which interface the PTP follower listens on: the named PTP link,
+    /// or the media network when none is named.
+    ///
+    /// The precedence rule in one place, like every other resolver here,
+    /// so no tool re-derives "empty means the media NIC" and gets it
+    /// subtly different. `None` means this machine has neither, which is
+    /// the one state in which PTP cannot start at all.
+    pub fn ptp_interface(&self, flag: Option<&str>) -> Option<String> {
+        flag.map(str::to_string)
+            .or_else(|| self.ptp.interface.clone())
+            .map(|name| name.trim().to_string())
+            .filter(|name| !name.is_empty())
+            .or_else(|| self.interface(None))
+    }
+
     pub fn node_label(&self, address: &str) -> String {
         let chosen = self.node.label.trim();
         if !chosen.is_empty() {
@@ -1256,6 +1327,26 @@ impl Config {
         .blank();
 
         w.comment(
+            "This machine's PTP clock (ADR 0030).\n\
+             \n\
+             When this is on, LunaLux keeps one follower locked to the house\n\
+             grandmaster for the whole machine, and every LunaLux tool here\n\
+             sends on that clock and declares it — which is what real broadcast\n\
+             gear needs before it will embed our audio. When it is off, streams\n\
+             are free-running and say so (`ts-refclk:localmac`).\n\
+             \n\
+             LunaLux is never a grandmaster; it only follows one.",
+        )
+        .table("ptp")
+        .comment("Whether this machine follows PTP at all.")
+        .boolean("enabled", self.ptp.enabled)
+        .comment("Which interface the clock lives on. Leave empty to use the same\ninterface as [network] above, which is the usual answer; name\nanother one when the house clock is on its own network.")
+        .string("interface", self.ptp.interface.as_deref().unwrap_or(""))
+        .comment("The PTP domain. SMPTE ST 2059-2 gear commonly ships on 127, but\nfacilities vary — check what your grandmaster is on.")
+        .integer("domain", i64::from(self.ptp.domain))
+        .blank();
+
+        w.comment(
             "The destinations this machine offers — one viewer tile each.\n\
              \n\
              Every name here becomes a receiver a controller anywhere on the\n\
@@ -1380,6 +1471,25 @@ impl Config {
             config.node.interface = Some(name).filter(|n| !n.trim().is_empty());
         }
 
+        if let Some(on) = boolean(&doc, "ptp", "enabled")? {
+            config.ptp.enabled = on;
+        }
+        if let Some(name) = string(&doc, "ptp", "interface")? {
+            config.ptp.interface = Some(name).filter(|n| !n.trim().is_empty());
+        }
+        if let Some(domain) = integer(&doc, "ptp", "domain")? {
+            config.ptp.domain =
+                u8::try_from(domain)
+                    .ok()
+                    .filter(|d| *d <= 127)
+                    .ok_or_else(|| {
+                        ConfigError::setting(
+                            "ptp.domain",
+                            format!("{domain} is not a PTP domain — those run from 0 to 127."),
+                        )
+                    })?;
+        }
+
         if let Some(slots) = string(&doc, "viewer", "slots")? {
             config.viewer.slots = parse_slot_list(&slots)
                 .map_err(|message| ConfigError::setting("viewer.slots", message))?;
@@ -1451,6 +1561,9 @@ const KNOWN_KEYS: &[&str] = &[
     "node.port",
     "node.label",
     "node.interface",
+    "ptp.enabled",
+    "ptp.interface",
+    "ptp.domain",
     "viewer.slots",
     "sender.rows",
     "send.first_group",
@@ -1718,6 +1831,75 @@ impl Config {
                     ),
                 )),
                 Some(_) => {}
+            }
+        }
+
+        // The clock's own link, checked on its own terms for exactly the
+        // reason the NMOS link is (ADR 0020, applied to time): an
+        // interface can be wrong for PTP while the media interface is
+        // perfectly good. Only when PTP is **on** — an interface named in
+        // a file nobody has switched on is not a problem anybody has —
+        // and only when one is *named*, since unset means the media
+        // interface and that is diagnosed above.
+        if self.ptp.enabled {
+            match self
+                .ptp
+                .interface
+                .as_deref()
+                .map(str::trim)
+                .filter(|name| !name.is_empty())
+            {
+                None if self.interface(None).is_none() => problems.push(Problem::blocking(
+                    "ptp.interface",
+                    "PTP is on but this machine has no interface for it: set a PTP interface, \
+                     or a media interface for it to follow.",
+                )),
+                None => {}
+                Some(name) => match interfaces.iter().find(|i| i.name == name) {
+                    None => problems.push(Problem::blocking(
+                        "ptp.interface",
+                        format!(
+                            "There is no interface called {name} on this machine, so the PTP \
+                             follower would have no network to hear the grandmaster on. It has: \
+                             {}.{}",
+                            name_list(interfaces),
+                            self.unclaimed_hint(interfaces)
+                        ),
+                    )),
+                    Some(interface) if !interface.flags.is_up || !interface.flags.is_running => {
+                        problems.push(Problem::blocking(
+                            "ptp.interface",
+                            format!(
+                                "PTP is set to follow on {name}, which is {}. Plug it in, bring \
+                                 it up, or choose another interface for the clock.",
+                                describe_interface_state(interface)
+                            ),
+                        ))
+                    }
+                    Some(interface) if interface.primary_ipv4().is_none() => {
+                        problems.push(Problem::blocking(
+                            "ptp.interface",
+                            format!(
+                                "PTP is set to follow on {name}, which has no IPv4 address — \
+                                 there is nothing to join the PTP multicast groups from.{}",
+                                bridge0_caveat(name)
+                            ),
+                        ))
+                    }
+                    // Said out loud rather than blocked: a machine set up
+                    // for loopback work is a real configuration, and "my
+                    // clock never locks" is otherwise how this is found.
+                    Some(interface) if interface.flags.is_loopback => {
+                        problems.push(Problem::advisory(
+                            "ptp.interface",
+                            format!(
+                                "PTP is set to follow on {name}, which is loopback: no \
+                                 grandmaster can be heard there, so the clock will never lock."
+                            ),
+                        ))
+                    }
+                    Some(_) => {}
+                },
             }
         }
 

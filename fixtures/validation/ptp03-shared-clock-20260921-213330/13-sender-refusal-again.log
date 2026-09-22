@@ -1,0 +1,2 @@
+pattern: ptp: this machine's PTP service is not running (no clock at /Users/engineer/Library/Caches/LunaLux/ptp-clock.v1) — turn PTP on in LunaLux Bench's Settings.
+(--ptp sends on this machine's PTP clock, which the LunaLux node service keeps locked. Drop --ptp to send free-running.)

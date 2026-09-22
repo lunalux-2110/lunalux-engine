@@ -463,6 +463,47 @@ impl App {
         Arc::clone(&self.node_service)
     }
 
+    /// Brings this machine's PTP follower into line with `config`
+    /// (ADR 0030 §2 — a top-level switch like NMOS).
+    ///
+    /// Idempotent, and called from two places for one reason: at startup
+    /// (`startup::bring_up_ptp`) and again whenever the operator saves
+    /// settings, so the toggle on the page is the toggle on the machine.
+    /// Applying unchanged settings leaves the running follower alone, so
+    /// a save about something else never costs a sender its clock.
+    ///
+    /// Does nothing until the binary has armed the supervisor, which is
+    /// what keeps a test's `App` from opening a PTP socket.
+    pub fn apply_ptp_settings(&self, config: &Config) -> lunalux_node_service::PtpStatus {
+        self.node_service.ptp().apply(
+            &lunalux_node_service::PtpSettings {
+                enabled: config.ptp.enabled,
+                interface: config.ptp.interface.clone(),
+                domain: config.ptp.domain,
+            },
+            config.interface(None).as_deref(),
+        )
+    }
+
+    /// Stops this machine's PTP follower and unlinks its shared clock.
+    ///
+    /// Called on the way out of a *deliberate* quit, for the same reason
+    /// [`App::leave_registry`] is: `std::process::exit` runs no
+    /// destructors, so without this a clean quit would leave the region
+    /// behind and look to every reader exactly like a crash. Readers
+    /// survive that — a region nobody is writing reads as stale, and a
+    /// sender refuses on it — but "I switched it off" and "it died"
+    /// should not be the same event.
+    pub fn stop_ptp(&self) {
+        self.node_service.ptp().stop();
+    }
+
+    /// What this machine's clock is doing, for the page and the status
+    /// panel (ADR 0030 §8).
+    pub fn ptp_status(&self) -> lunalux_node_service::PtpStatus {
+        self.node_service.ptp().status()
+    }
+
     /// Adopts the directory this machine looks at the network through, and
     /// starts the controller on top of it.
     ///
@@ -1922,9 +1963,22 @@ impl App {
         // name and address are frozen for the session, but its receivers
         // are resources on it, and `ver_rcv` is how a reshape is announced.
         self.reshape_slots(&requested);
+        // The clock follows the save, like the slots do and unlike the
+        // node's own identity: turning PTP on is meant to take effect now
+        // (ADR 0030 §2), and applying settings that did not change leaves
+        // the running follower exactly where it was.
+        let ptp = self.apply_ptp_settings(&requested);
         self.refresh_status();
 
         let mut message = format!("Saved to {}.", self.config_path.display());
+        // A clock that was asked for and did not start is the operator's
+        // business right now, not something to find later in a log.
+        if ptp.enabled && !ptp.running {
+            if let Some(note) = &ptp.note {
+                message.push(' ');
+                message.push_str(note);
+            }
+        }
         if let Some(said) = settings::reachability(requested.device.endpoint().as_deref()) {
             message.push(' ');
             message.push_str(&said);

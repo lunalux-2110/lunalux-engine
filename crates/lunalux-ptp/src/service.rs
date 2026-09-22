@@ -38,6 +38,7 @@ use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+use lunalux_ptp_clock::{ClockWriter, PublishedClock};
 use lunalux_timebase::{ClockQuality, ClockState, GrandmasterId, MediaTime, TimeBase};
 
 use crate::follower::{DelayRespMatch, Follower, FollowerConfig, Stamp};
@@ -94,6 +95,15 @@ pub struct PtpSnapshot {
     /// Set once the follower has locked at least once — before that,
     /// `now()` is the raw host clock and means nothing about PTP.
     pub ever_locked: bool,
+    /// The filtered mean path delay to the grandmaster, nanoseconds, once
+    /// a delay exchange has completed.
+    ///
+    /// Diagnostics only: the servo already has it, and a person asking
+    /// "why is my offset what it is" cannot answer without it (ADR 0030
+    /// §8). It is deliberately **not** in the shared region — it travels
+    /// the node service's control channel, like everything else a page
+    /// renders rather than a sender sends (ADR 0030 §6).
+    pub path_delay_ns: Option<f64>,
 }
 
 impl PtpSnapshot {
@@ -116,9 +126,41 @@ struct Shared {
     error_ns: AtomicU64,
     steps: AtomicU32,
     ever_locked: AtomicBool,
+    /// Path delay in nanoseconds as `f64::to_bits`, or `u64::MAX` for
+    /// "no delay exchange has completed yet".
+    path_delay_bits: AtomicU64,
     /// The grandmaster's EUI-64, published once a master is selected.
     gm: std::sync::Mutex<Option<GrandmasterId>>,
+    /// Everything else the grandmaster's Announce says about itself —
+    /// the control channel's half of ADR 0030 §8, which a diagnostics
+    /// page renders and a sender never needs.
+    master: std::sync::Mutex<Option<MasterDetails>>,
     stop: AtomicBool,
+}
+
+/// What a grandmaster says about itself, for a person to read.
+///
+/// ADR 0030 §8 makes this a first-class deliverable rather than a
+/// nicety: PTP is the most opaque part of 2110, and "locked to what, on
+/// which domain, how far away" is the question every operator has.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MasterDetails {
+    /// The grandmaster's EUI-64, RFC 7273 spelling.
+    pub grandmaster: GrandmasterId,
+    /// The port on the master this follower is listening to, EUI-64 plus
+    /// port number, as a person would read it in a capture.
+    pub source_port: String,
+    pub priority1: u8,
+    pub priority2: u8,
+    pub clock_class: u8,
+    pub clock_accuracy: u8,
+    pub offset_scaled_log_variance: u16,
+    pub steps_removed: u16,
+    pub time_source: u8,
+    /// Whether the master's timescale is PTP (TAI-traceable) or
+    /// arbitrary. The bench grandmaster is arbitrary, and a sender must
+    /// not imply traceability it does not have (PTP-01).
+    pub arbitrary_timescale: bool,
 }
 
 fn state_to_u32(s: LockState) -> u32 {
@@ -150,7 +192,9 @@ impl Shared {
             error_ns: AtomicU64::new(0),
             steps: AtomicU32::new(0),
             ever_locked: AtomicBool::new(false),
+            path_delay_bits: AtomicU64::new(u64::MAX),
             gm: std::sync::Mutex::new(None),
+            master: std::sync::Mutex::new(None),
             stop: AtomicBool::new(false),
         }
     }
@@ -170,6 +214,10 @@ impl Shared {
         self.error_ns.store(s.error_ns, Ordering::Relaxed);
         self.steps.store(s.steps, Ordering::Relaxed);
         self.ever_locked.store(s.ever_locked, Ordering::Relaxed);
+        self.path_delay_bits.store(
+            s.path_delay_ns.map(f64::to_bits).unwrap_or(u64::MAX),
+            Ordering::Relaxed,
+        );
         std::sync::atomic::fence(Ordering::Release);
         self.seq.store(seq.wrapping_add(2), Ordering::Release);
     }
@@ -190,6 +238,10 @@ impl Shared {
                 error_ns: self.error_ns.load(Ordering::Relaxed),
                 steps: self.steps.load(Ordering::Relaxed),
                 ever_locked: self.ever_locked.load(Ordering::Relaxed),
+                path_delay_ns: match self.path_delay_bits.load(Ordering::Relaxed) {
+                    u64::MAX => None,
+                    bits => Some(f64::from_bits(bits)),
+                },
             };
             std::sync::atomic::fence(Ordering::Acquire);
             if self.seq.load(Ordering::Acquire) == before {
@@ -214,6 +266,21 @@ impl PtpService {
     /// macOS only, and deliberately so — see [`PtpTimeBase`] for why the
     /// Linux timestamping domains do not line up with the media clock yet.
     pub fn start(cfg: ServiceConfig) -> io::Result<PtpService> {
+        PtpService::start_publishing(cfg, None)
+    }
+
+    /// Starts a follower that also publishes into `writer` — the shared
+    /// region every other process on this machine reads (ADR 0030 §6).
+    ///
+    /// This is how the machine's PTP service runs. The writer is moved
+    /// onto the follower thread, so the region is created before the
+    /// first sample and unlinked when the thread ends: *the region exists
+    /// exactly while a follower is behind it*, which is the whole of "is
+    /// PTP on?" for every reader.
+    pub fn start_publishing(
+        cfg: ServiceConfig,
+        writer: Option<ClockWriter>,
+    ) -> io::Result<PtpService> {
         if !cfg!(target_os = "macos") {
             return Err(io::Error::other(
                 "PtpService drives a media clock and only macOS's software \
@@ -240,7 +307,7 @@ impl PtpService {
         let mut io = crate::open_io(&run_cfg)?;
         let thread = thread::Builder::new()
             .name("lunalux-ptp".to_string())
-            .spawn(move || follow(io.as_mut(), &cfg, &worker))?;
+            .spawn(move || follow(io.as_mut(), &cfg, &worker, writer.as_ref()))?;
         Ok(PtpService {
             shared,
             thread: Some(thread),
@@ -261,6 +328,14 @@ impl PtpService {
 
     pub fn grandmaster(&self) -> Option<GrandmasterId> {
         self.shared.gm.lock().ok().and_then(|g| g.clone())
+    }
+
+    /// Everything the grandmaster's Announce says about itself, for a
+    /// diagnostics surface (ADR 0030 §8). The **control channel's** half
+    /// of the clock: none of it is in the shared region, because none of
+    /// it is needed to send a packet.
+    pub fn master_details(&self) -> Option<MasterDetails> {
+        self.shared.master.lock().ok().and_then(|m| m.clone())
     }
 
     /// Blocks until the follower reaches `Locked`, or `timeout` passes.
@@ -290,7 +365,7 @@ impl Drop for PtpService {
 }
 
 /// The follower loop, run on the service thread.
-fn follow(io: &mut dyn PtpIo, cfg: &ServiceConfig, shared: &Shared) {
+fn follow(io: &mut dyn PtpIo, cfg: &ServiceConfig, shared: &Shared, writer: Option<&ClockWriter>) {
     let identity = io.identity();
     let mut follower = Follower::new(FollowerConfig {
         domain: cfg.domain,
@@ -302,6 +377,7 @@ fn follow(io: &mut dyn PtpIo, cfg: &ServiceConfig, shared: &Shared) {
         announce_timeout_s: 5.0,
     });
 
+    let host = lunalux_timebase::SystemTimeBase::new();
     let mut buf = [0u8; 2_048];
     let mut steps = 0u32;
     let mut ever_locked = false;
@@ -356,7 +432,7 @@ fn follow(io: &mut dyn PtpIo, cfg: &ServiceConfig, shared: &Shared) {
                     // `SystemTimeBase` reads — the whole reason this
                     // backend is sound. `anchor_raw_ns` is therefore
                     // directly comparable to `raw_clock_ns()`.
-                    shared.publish(PtpSnapshot {
+                    let snapshot = PtpSnapshot {
                         anchor_raw_ns: sample.local_ns.max(0.0) as u64,
                         // Clamped at both ends, not just the top: the
                         // estimate is `i128` because a grandmaster on an
@@ -372,8 +448,33 @@ fn follow(io: &mut dyn PtpIo, cfg: &ServiceConfig, shared: &Shared) {
                         error_ns,
                         steps,
                         ever_locked,
-                    });
+                        path_delay_ns: follower.path_delay_ns(),
+                    };
+                    shared.publish(snapshot);
+                    // The same reading, into the page every other process
+                    // on this machine reads (ADR 0030 §6). The region's
+                    // seqlock is the in-process one lifted across the
+                    // boundary; both are written from this one thread, so
+                    // there is still exactly one writer.
+                    if let Some(writer) = writer {
+                        writer.publish(&published(
+                            &snapshot,
+                            shared.gm.lock().ok().and_then(|gm| gm.clone()).as_ref(),
+                            host.raw_clock_ns().unwrap_or(snapshot.anchor_raw_ns),
+                        ));
+                    }
                 }
+            }
+        }
+
+        // The heartbeat is *the service is alive*, never *the clock is
+        // good* — so it is refreshed every time round this loop rather
+        // than only when a PTP sample arrives. A follower that has lost
+        // its grandmaster is still a running service, and lock state is
+        // what says the clock has gone bad.
+        if let Some(writer) = writer {
+            if let Some(raw) = host.raw_clock_ns() {
+                writer.beat(raw);
             }
         }
 
@@ -386,6 +487,21 @@ fn follow(io: &mut dyn PtpIo, cfg: &ServiceConfig, shared: &Shared) {
                 };
                 if let Ok(mut slot) = shared.gm.lock() {
                     *slot = Some(gm.clone());
+                }
+                if let Ok(mut slot) = shared.master.lock() {
+                    *slot = Some(MasterDetails {
+                        grandmaster: gm.clone(),
+                        source_port: master.identity.to_string(),
+                        priority1: master.announce.priority1,
+                        priority2: master.announce.priority2,
+                        clock_class: master.announce.clock_class,
+                        clock_accuracy: master.announce.clock_accuracy,
+                        offset_scaled_log_variance: master.announce.offset_scaled_log_variance,
+                        steps_removed: master.announce.steps_removed,
+                        time_source: master.announce.time_source,
+                        arbitrary_timescale: master.timescale
+                            == crate::follower::Timescale::Arbitrary,
+                    });
                 }
                 published_gm = Some(gm);
             }
@@ -400,6 +516,49 @@ fn follow(io: &mut dyn PtpIo, cfg: &ServiceConfig, shared: &Shared) {
             }
         }
     }
+}
+
+/// The in-process snapshot as the shared region carries it.
+///
+/// One function, so the two sides of the boundary cannot drift: what the
+/// region gets is a strict subset of what this service knows, and the
+/// subset is "what an SDP needs" (`interfaces/ptp-shared-clock.md`).
+fn published(
+    snapshot: &PtpSnapshot,
+    gm: Option<&GrandmasterId>,
+    heartbeat_raw_ns: u64,
+) -> PublishedClock {
+    PublishedClock {
+        anchor_raw_ns: snapshot.anchor_raw_ns,
+        anchor_ptp_ns: snapshot.anchor_ptp_ns,
+        freq_ppb: snapshot.freq_ppb,
+        error_ns: snapshot.error_ns,
+        heartbeat_raw_ns,
+        state: match snapshot.state {
+            LockState::Unlocked => lunalux_ptp_clock::LockState::Unlocked,
+            LockState::Stepping => lunalux_ptp_clock::LockState::Stepping,
+            LockState::Settling => lunalux_ptp_clock::LockState::Settling,
+            LockState::Locked => lunalux_ptp_clock::LockState::Locked,
+        },
+        steps: snapshot.steps,
+        ever_locked: snapshot.ever_locked,
+        grandmaster: gm.and_then(|gm| parse_eui64(&gm.identity)),
+        // Stamped by the writer from its own configuration; whatever is
+        // put here is overwritten.
+        domain: gm.and_then(|gm| gm.domain).unwrap_or(0),
+        writer_pid: 0,
+    }
+}
+
+/// RFC 7273's `7C-2E-0D-FF-FE-1B-A4-74` back to the eight bytes the
+/// region carries.
+fn parse_eui64(text: &str) -> Option<[u8; 8]> {
+    let mut id = [0u8; 8];
+    let mut parts = text.split('-');
+    for slot in id.iter_mut() {
+        *slot = u8::from_str_radix(parts.next()?, 16).ok()?;
+    }
+    parts.next().is_none().then_some(id)
 }
 
 fn is_sync(msg: &[u8]) -> bool {
@@ -523,6 +682,7 @@ mod tests {
                     error_ns: i as u64,
                     steps: 0,
                     ever_locked: true,
+                    path_delay_ns: None,
                 });
                 i += 1;
             }
@@ -552,6 +712,7 @@ mod tests {
             error_ns: 0,
             steps: 1,
             ever_locked: true,
+            path_delay_ns: None,
         };
         assert_eq!(snap.estimate(1_000), 24_031_000_000_000);
         // One second of raw time later, 10 ppm ahead.
@@ -624,6 +785,7 @@ mod tests {
             error_ns: 37_000,
             steps: 1,
             ever_locked: true,
+            path_delay_ns: Some(21_500.0),
         });
         let tb = PtpTimeBase {
             shared,
@@ -670,6 +832,87 @@ mod tests {
         );
     }
 
+    /// The identity the region carries must be the bytes the SDP's
+    /// spelling came from — a round trip that silently lost a digit
+    /// would have a sender naming a grandmaster that is not there.
+    #[test]
+    fn the_regions_grandmaster_bytes_round_trip_through_rfc7273_spelling() {
+        let bytes = [0x7c, 0x2e, 0x0d, 0xff, 0xfe, 0x1b, 0xa4, 0x74];
+        let spelled = GrandmasterId::format_eui64(bytes);
+        assert_eq!(spelled, "7C-2E-0D-FF-FE-1B-A4-74");
+        assert_eq!(parse_eui64(&spelled), Some(bytes));
+        // And nothing else is accepted as an identity.
+        assert_eq!(parse_eui64("7C-2E-0D-FF-FE-1B-A4"), None, "too short");
+        assert_eq!(parse_eui64("7C-2E-0D-FF-FE-1B-A4-74-00"), None, "too long");
+        assert_eq!(parse_eui64("not an identity"), None);
+    }
+
+    /// What crosses into the shared region is a strict subset of what
+    /// this service knows — and the parts that cross must arrive
+    /// unchanged, because a sender's RTP timestamps are this arithmetic.
+    #[test]
+    fn the_published_region_payload_carries_the_snapshot_faithfully() {
+        let snapshot = PtpSnapshot {
+            anchor_raw_ns: 1_234_567,
+            anchor_ptp_ns: 24_031_000_000_000,
+            freq_ppb: -3.25,
+            state: LockState::Locked,
+            error_ns: 52_800,
+            steps: 1,
+            ever_locked: true,
+            // Diagnostics: deliberately *not* in the region (ADR 0030 §6).
+            path_delay_ns: Some(21_500.0),
+        };
+        let gm = GrandmasterId {
+            version: "IEEE1588-2008".to_string(),
+            identity: "7C-2E-0D-FF-FE-1B-A4-74".to_string(),
+            domain: Some(127),
+        };
+        let published = published(&snapshot, Some(&gm), 9_876_543);
+
+        assert_eq!(published.anchor_raw_ns, snapshot.anchor_raw_ns);
+        assert_eq!(published.anchor_ptp_ns, snapshot.anchor_ptp_ns);
+        assert_eq!(published.freq_ppb, snapshot.freq_ppb);
+        assert_eq!(published.error_ns, snapshot.error_ns);
+        assert_eq!(published.steps, snapshot.steps);
+        assert!(published.ever_locked);
+        assert_eq!(published.state, lunalux_ptp_clock::LockState::Locked);
+        assert_eq!(published.heartbeat_raw_ns, 9_876_543);
+        assert_eq!(
+            published.grandmaster,
+            Some([0x7c, 0x2e, 0x0d, 0xff, 0xfe, 0x1b, 0xa4, 0x74])
+        );
+        assert_eq!(published.domain, 127);
+        assert!(published.is_locked());
+
+        // Both sides of the boundary must compute the same instant.
+        assert_eq!(
+            published.estimate(2_000_000),
+            snapshot.estimate(2_000_000),
+            "the region's affine map has drifted from the follower's"
+        );
+    }
+
+    /// A service with no master yet must publish no identity — a region
+    /// that named one would have a sender declaring `ts-refclk:ptp=` for
+    /// a grandmaster nobody has heard from (ADR 0027 §5).
+    #[test]
+    fn a_region_with_no_master_names_no_grandmaster() {
+        let snapshot = PtpSnapshot {
+            anchor_raw_ns: 0,
+            anchor_ptp_ns: 0,
+            freq_ppb: 0.0,
+            state: LockState::Unlocked,
+            error_ns: 0,
+            steps: 0,
+            ever_locked: false,
+            path_delay_ns: None,
+        };
+        let published = published(&snapshot, None, 42);
+        assert_eq!(published.grandmaster, None);
+        assert!(!published.is_locked());
+    }
+
     /// Losing the lock after having had one is holdover, not
     /// free-running: the estimate is still the grandmaster's, coasting.
     /// It keeps naming the master, because it is still that master's
@@ -690,6 +933,7 @@ mod tests {
             error_ns: 900_000,
             steps: 1,
             ever_locked: true,
+            path_delay_ns: Some(21_500.0),
         });
         let tb = PtpTimeBase {
             shared,

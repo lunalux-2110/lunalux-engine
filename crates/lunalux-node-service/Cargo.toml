@@ -12,5 +12,15 @@ authors.workspace = true
 # arrive as. ADR 0022: "the bodies are the node crate's own types" — this
 # crate adds a wire format and a lease, and invents no model of its own.
 lunalux-nmos-node.workspace = true
+# PTP is the machine's other switchable subsystem, and it lives here for
+# ADR 0022's reason rather than in Bench: the node service is the
+# *machine's* service, hosted by Bench today and by a daemon later, and
+# time is a property of the machine exactly as its NMOS identity is
+# (ADR 0030 §1 — "the PTP follower moves out of each tool and into the
+# shared node service, beside NMOS"). The follower and the shared clock
+# region are two crates rather than one so that a *consumer* links the
+# page reader alone and never the follower it must not run.
+lunalux-ptp.workspace = true
+lunalux-ptp-clock.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true

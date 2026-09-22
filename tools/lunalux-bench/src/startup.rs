@@ -69,6 +69,46 @@ pub fn open_run_log(config: &Config, settings_path: &std::path::Path) -> Option<
     })
 }
 
+/// Brings this machine's PTP clock up, if the settings ask for it
+/// (ADR 0030).
+///
+/// Here rather than in either `main` for this module's founding reason: a
+/// second entry point is a second product, and a `.app` that quietly
+/// ignored the PTP switch an operator set on the page would be the
+/// M6-shaped failure again in a new place.
+///
+/// **Arming is what makes the supervisor real.** Until this runs, the
+/// supervisor in the node service records settings and starts nothing —
+/// which is what keeps `cargo test` from ever opening a PTP socket on a
+/// developer's machine, however a test's configuration is spelled.
+///
+/// Never fatal. A machine whose clock will not lock is still a
+/// measurement tool; what it must not do is say nothing about it.
+pub fn bring_up_ptp(app: &Arc<App>, config: &Config) -> Vec<String> {
+    let supervisor = app.node_service();
+    let supervisor = supervisor.ptp();
+    supervisor.arm();
+    let status = app.apply_ptp_settings(config);
+
+    let mut notes = Vec::new();
+    if !status.enabled {
+        // The shipped state, and not worth a sentence: a machine that
+        // follows no clock is the peer-to-peer floor this project started
+        // from, not a degradation.
+        return notes;
+    }
+    match (status.running, &status.note) {
+        (true, _) => notes.push(format!(
+            "ptp following domain {} on {} — the whole machine sends on this clock",
+            status.domain,
+            status.interface.as_deref().unwrap_or("?")
+        )),
+        (false, Some(note)) => notes.push(format!("ptp not running — {note}")),
+        (false, None) => notes.push("ptp not running.".to_string()),
+    }
+    notes
+}
+
 /// Clears anything a *previous* Bench left running on this machine, and
 /// says what it found — the first thing a launch does, before it starts a
 /// viewer or a sender of its own.
@@ -713,6 +753,52 @@ mod tests {
             "the .app has grown its own idea of registry hosting; there is one \
              decision and `RegistrySettings::serve_on` is where it lives"
         );
+    }
+
+    /// The same guard for the machine's clock, and for the same reason:
+    /// an operator who turns PTP on from the page and then launches the
+    /// `.app` tomorrow must get a locked clock, not a free-running one
+    /// that quietly declares `localmac` to a converter which will then
+    /// refuse their audio (ADR 0030 §2, and the 2026-09-20 bench day).
+    #[test]
+    fn every_entry_point_brings_the_clock_up() {
+        for (what, source) in [
+            ("the CLI", include_str!("main.rs")),
+            ("the .app", include_str!("bin/app_macos.rs")),
+        ] {
+            assert!(
+                source.contains("bring_up_ptp"),
+                "{what} ignores the PTP switch, so an operator who turned the \
+                 machine's clock on gets a free-running one"
+            );
+        }
+    }
+
+    /// A machine that follows no clock says nothing about it: off is the
+    /// shipped state and not a degradation, so it costs no sentence.
+    #[test]
+    fn a_machine_with_ptp_off_is_brought_up_silently() {
+        let app = App::new(Config::default(), PathBuf::from("/tmp/lunalux-test.toml"));
+        let notes = bring_up_ptp(&app, &Config::default());
+        assert!(notes.is_empty(), "{notes:?}");
+        let status = app.ptp_status();
+        assert!(!status.enabled);
+        assert!(!status.running);
+        assert!(status.region.is_none(), "an off machine publishes no clock");
+    }
+
+    /// PTP on with nowhere to listen is a sentence, and still not fatal —
+    /// a bench whose clock will not lock is still a measurement tool.
+    #[test]
+    fn a_clock_that_cannot_start_says_so_and_does_not_stop_the_bench() {
+        let mut config = Config::default();
+        config.ptp.enabled = true;
+        config.network.interface = None;
+        let app = App::new(config.clone(), PathBuf::from("/tmp/lunalux-test.toml"));
+        let notes = bring_up_ptp(&app, &config);
+        assert_eq!(notes.len(), 1, "{notes:?}");
+        assert!(notes[0].contains("not running"), "{}", notes[0]);
+        assert!(!app.ptp_status().running);
     }
 
     /// The same guard for L-01's switch, and for the same reason: an

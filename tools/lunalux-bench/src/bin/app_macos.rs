@@ -138,6 +138,13 @@ mod macos {
                 // file, which `bring_up_nmos` reads (ADR 0023). That is the
                 // whole of what makes this entry point able to host one, and
                 // it is why the two entry points now agree.
+                // The machine's clock, for the same reason as every
+                // other call in this block: the switch an operator set on
+                // the page means the same thing whichever way this
+                // machine was started (ADR 0030 §2).
+                for note in lunalux_bench::startup::bring_up_ptp(&app, &config) {
+                    lunalux_log::say!("lunalux-bench-app: {note}");
+                }
                 let nmos = lunalux_bench::startup::bring_up_nmos(&app, &config, None);
                 for note in &nmos.notes {
                     lunalux_log::say!("lunalux-bench-app: {note}");

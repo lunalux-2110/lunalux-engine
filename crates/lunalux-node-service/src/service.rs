@@ -173,6 +173,13 @@ impl Inner {
 #[derive(Debug)]
 pub struct Service {
     node: Arc<Node>,
+    /// This machine's PTP subsystem (ADR 0030) — switched on and off
+    /// beside NMOS, and reported on the `ptp` route.
+    ///
+    /// Always present and always idle until a host arms it, so a service
+    /// built in a test has a clock subsystem that answers questions and
+    /// never opens a socket.
+    ptp: Arc<crate::ptp::PtpSupervisor>,
     inner: Mutex<Inner>,
     /// Signalled whenever a parked long poll might have something to
     /// collect — a change arrived, or its attachment went away.
@@ -187,6 +194,7 @@ impl Service {
     pub fn new(node: Arc<Node>) -> Self {
         Self {
             node,
+            ptp: Arc::new(crate::ptp::PtpSupervisor::new()),
             inner: Mutex::new(Inner::default()),
             changed: Condvar::new(),
             lease: DEFAULT_LEASE,
@@ -213,6 +221,12 @@ impl Service {
     /// The node this service registers into — the host's own.
     pub fn node(&self) -> &Arc<Node> {
         &self.node
+    }
+
+    /// This machine's PTP subsystem, for the host that switches it on and
+    /// off from the operator's settings (ADR 0030 §2).
+    pub fn ptp(&self) -> &Arc<crate::ptp::PtpSupervisor> {
+        &self.ptp
     }
 
     /// Answers one request.
@@ -245,6 +259,7 @@ impl Service {
             wire::DETACH,
             wire::CHANGES,
             wire::RESOURCES,
+            wire::PTP,
         ]
         .contains(&route);
         if !known {
@@ -264,7 +279,11 @@ impl Service {
             ("POST", wire::DETACH) => self.detach(&parsed),
             ("GET", wire::CHANGES) => self.changes(query),
             ("GET", wire::RESOURCES) => self.resources(query),
-            (_, wire::CHANGES | wire::RESOURCES) => ServiceResponse {
+            // No token: this reports the *host's* clock rather than
+            // anything an attachment owns, and a diagnostics page needs
+            // it before anything has registered. See `wire::PTP`.
+            ("GET", wire::PTP) => ServiceResponse::ok(wire::ptp_status_json(&self.ptp.status())),
+            (_, wire::CHANGES | wire::RESOURCES | wire::PTP) => ServiceResponse {
                 status: 405,
                 body: wire::error_json("read this one with GET", false),
             },

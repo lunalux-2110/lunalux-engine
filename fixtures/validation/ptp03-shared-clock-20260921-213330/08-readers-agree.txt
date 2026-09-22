@@ -1,0 +1,5 @@
+reader A: 21 readings   reader B: 21 readings
+one publisher: pid 56456
+22 distinct anchors published, 20 seen by both
+states seen: ['locked']
+grandmasters named: ['7C-2E-0D-FF-FE-1B-A4-74']

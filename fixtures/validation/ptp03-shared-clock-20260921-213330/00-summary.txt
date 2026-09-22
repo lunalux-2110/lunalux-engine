@@ -1,0 +1,5 @@
+PTP-03 shared clock check — 20260921-213330
+machine:   prawnstar.local
+interface: en5   domain: 127
+region:    /Users/engineer/Library/Caches/LunaLux/ptp-clock.v1
+verdict:   PASS
