@@ -30,3 +30,8 @@ libc.workspace = true
 # it — `service::PtpTimeBase` — so the dependency runs this way round and
 # `lunalux-timebase` stays free of any protocol.
 lunalux-timebase.workspace = true
+# The shared-memory clock this service publishes into (ADR 0030 §6). The
+# region contract lives in its own crate so that a consumer — the pattern
+# sender, the viewer, the OBS plugin — links a page reader rather than a
+# PTP follower it must never run (ADR 0030 §1).
+lunalux-ptp-clock.workspace = true

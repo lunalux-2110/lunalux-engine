@@ -18,6 +18,10 @@
 //!   the [`Node`](lunalux_nmos_node::Node) the host is already serving, and
 //!   answers requests. No HTTP server, no threads — a host hands it a
 //!   method, a path and a body, exactly as it does the node crate.
+//! - [`ptp`] is the machine's **other** switchable subsystem: one PTP
+//!   follower for the host, publishing a shared clock every tool reads
+//!   (ADR 0030). It is here for the same reason as the node — this is the
+//!   machine's service, whoever is hosting it today.
 //! - [`Client`] is the **app** half: it keeps an app's resources registered
 //!   and hands back the activations a controller sends, and **nothing it
 //!   offers ever blocks the app**. An app with no service to talk to is an
@@ -67,11 +71,13 @@
 
 mod client;
 mod http;
+pub mod ptp;
 mod service;
 pub mod wire;
 
 pub use client::{Client, Presence};
 pub use http::{Fault, Reply};
+pub use ptp::{PtpSettings, PtpStatus, PtpSupervisor};
 pub use service::{
     AttachmentSummary, Service, ServiceResponse, DEFAULT_LEASE, DEFAULT_MAX_WAIT,
     DEFAULT_MAX_WAITERS,

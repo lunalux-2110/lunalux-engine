@@ -26,6 +26,7 @@ use std::time::{Duration, Instant};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use lunalux_config::Config;
 use lunalux_net::InterfaceSelector;
+use lunalux_ptp_clock::HostClock;
 use lunalux_sdp::model::Rational;
 use lunalux_stream::{AudioConfig, Engine, SenderConfig, SenderStatsSnapshot, TxPacerSnapshot};
 use lunalux_timebase::{SystemTimeBase, TimeBase};
@@ -294,86 +295,88 @@ struct ToneSendOpts {
     ptp: PtpOpts,
 }
 
-/// Locking this sender's media clock to the house PTP grandmaster.
+/// Locking this sender's media clock to **the machine's** PTP clock.
 ///
-/// **Opt-in, and deliberately so.** Turning the follower on is not free:
-/// it joins two multicast groups, transmits Delay_Req four times a
-/// second, runs a thread, and makes startup wait for a lock. The pattern
-/// tool is also the project's loopback and bench instrument, run
-/// constantly on machines with no grandmaster at all, and every one of
-/// those invocations should stay exactly what it was. So PTP is a flag.
+/// **This is a consumer of the host's clock, not a PTP client.** ADR 0030
+/// moved the follower into the machine node service: one follower per
+/// host, one PTP port on the network, locked continuously while the
+/// operator has PTP switched on. `--ptp` used to mean "run a follower";
+/// it now means "use the host clock service", and the sender reads its
+/// disciplined estimate out of a shared memory page
+/// (`interfaces/ptp-shared-clock.md`).
 ///
-/// *Within* a `--ptp` run the decision is automatic and honest, which is
-/// the half of "automatic when locked" that matters: if the follower
-/// locks, the media clock is the grandmaster's and the SDP says
-/// `ts-refclk:ptp=`; if it does not lock inside `--ptp-wait`, the sender
-/// free-runs and says `localmac`, loudly, rather than failing or
-/// pretending. Never a lock we do not have (ADR 0027 §5).
+/// **Opt-in, and still deliberately so.** Without the flag a sender is
+/// byte-identical to what it always was — the pattern tool is the
+/// project's loopback and bench instrument, run constantly on machines
+/// with no grandmaster at all, and every one of those invocations should
+/// stay exactly what it was (`manual-paths-are-first-class`).
+///
+/// **With the flag and no service, it refuses** (ADR 0030 §7). That is a
+/// change from PTP-02, which ran its own follower and free-ran loudly
+/// when it could not lock. There is nothing for this process to try any
+/// more: a clock it cannot reach is a switch somebody has to turn on, and
+/// silently sending `localmac` to a converter that will accept the video
+/// and refuse the audio is exactly the failure the bench day cost a day
+/// to find.
 #[derive(Args, Clone)]
 struct PtpOpts {
-    /// Derive the media clock from the house PTP grandmaster.
+    /// Send on this machine's PTP clock. Requires PTP to be switched on
+    /// in LunaLux Bench's Settings; the interface and domain are that
+    /// service's settings, not this tool's.
     #[arg(long)]
     ptp: bool,
-    /// Interface to follow PTP on. Defaults to the send interface.
-    #[arg(long, value_name = "NAME")]
-    ptp_iface: Option<String>,
-    /// PTP domain. SMPTE ST 2059-2 gear ships on 127.
-    #[arg(long, value_name = "N", default_value_t = 127)]
-    ptp_domain: u8,
-    /// Seconds to wait for the follower to lock before giving up and
-    /// free-running. PTP-01 measured lock at 2.5-3.7 s on a Mac.
+    /// Seconds to wait for the host clock to be locked before
+    /// free-running. Normally zero work: the service holds the lock, so a
+    /// sender starts instantly (ADR 0030 §2). It matters only when PTP
+    /// has just been switched on and is still acquiring.
     #[arg(long, value_name = "S", default_value_t = 10.0)]
     ptp_wait: f64,
 }
 
-/// Builds the timebase a sender will run on, and the follower behind it.
+/// Builds the timebase a sender will run on.
 ///
-/// The service is returned so the caller keeps it alive: dropping it stops
-/// the follower thread, and a media clock whose follower has gone away
-/// would coast silently.
-fn build_timebase(
-    opts: &PtpOpts,
-    send_iface: Option<&str>,
-) -> Result<(Arc<dyn TimeBase>, Option<lunalux_ptp::service::PtpService>), String> {
+/// The clock is returned inside the timebase; there is no follower to
+/// keep alive here any more, because there is no follower here.
+fn build_timebase(opts: &PtpOpts) -> Result<Arc<dyn TimeBase>, String> {
     if !opts.ptp {
-        return Ok((Arc::new(SystemTimeBase::new()), None));
+        return Ok(Arc::new(SystemTimeBase::new()));
     }
-    let iface = opts
-        .ptp_iface
-        .as_deref()
-        .or(send_iface)
-        .ok_or("--ptp needs an interface: pass --ptp-iface or --iface")?;
+    let clock = HostClock::open().map_err(|e| {
+        if e.is_off() {
+            format!(
+                "ptp: {e}.\n\
+                 (--ptp sends on this machine's PTP clock, which the LunaLux node service \
+                 keeps locked. Drop --ptp to send free-running.)"
+            )
+        } else {
+            format!("ptp: {e}")
+        }
+    })?;
 
-    let mut cfg = lunalux_ptp::service::ServiceConfig::smpte(iface);
-    cfg.domain = opts.ptp_domain;
-    let service = lunalux_ptp::service::PtpService::start(cfg).map_err(|e| format!("ptp: {e}"))?;
-
-    // Take the lock *before* the session takes its epoch. Acquisition
-    // steps the clock from host time onto the grandmaster's — on this
-    // bench by about 25 000 seconds — and a media clock that steps under a
-    // running session is not a media clock.
+    // Normally this returns on its first look — the service was already
+    // locked long before this process started, which is the whole point
+    // of ADR 0030 §2. It waits only when PTP has just been switched on.
     let waited = std::time::Duration::from_secs_f64(opts.ptp_wait.max(0.0));
-    if service.wait_for_lock(waited) {
-        let gm = service
-            .grandmaster()
+    if clock.wait_for_lock(waited) {
+        let published = clock.read().map_err(|e| format!("ptp: {e}"))?;
+        let gm = lunalux_ptp_clock::grandmaster_of(&published)
             .map(|g| format!("{} domain {}", g.identity, g.domain.unwrap_or(0)))
             .unwrap_or_else(|| "(unnamed)".to_string());
-        let err = service.snapshot().error_ns;
         eprintln!(
-            "ptp: locked to {gm} on {iface}, offset within {:.1} us",
-            err as f64 / 1000.0
+            "ptp: host clock locked to {gm}, offset within {:.1} us",
+            published.error_ns as f64 / 1000.0
         );
-        Ok((Arc::new(service.timebase()), Some(service)))
     } else {
         // Loud, and still sends. A pattern that refuses to start because
-        // the house clock is missing is worse than one that says what it
-        // is and free-runs.
+        // the house clock has not settled yet is worse than one that says
+        // what it is and free-runs — and unlike the service being *off*,
+        // this is a state that fixes itself.
         eprintln!(
-            "ptp: NO LOCK after {:.0}s on {iface} — free-running, SDP will say localmac",
+            "ptp: host clock NOT LOCKED after {:.0}s — free-running, SDP will say localmac",
             opts.ptp_wait
         );
-        Ok((Arc::new(SystemTimeBase::new()), Some(service)))
     }
+    Ok(Arc::new(clock.timebase()))
 }
 
 #[derive(Args)]
@@ -966,7 +969,7 @@ fn run_send(
     }
     timing.mark("config");
 
-    let (timebase, _ptp) = build_timebase(&send.ptp, interface.as_deref())?;
+    let timebase = build_timebase(&send.ptp)?;
     let mut engine = Engine::new(timebase);
     timing.mark("engine");
     // Sockets, the packet pool, the frame pool, the TX thread and the
@@ -1193,7 +1196,7 @@ fn run_tone(
     }
     timing.mark("config");
 
-    let (timebase, _ptp) = build_timebase(&send.ptp, interface.as_deref())?;
+    let timebase = build_timebase(&send.ptp)?;
     let mut engine = Engine::new(timebase);
     timing.mark("engine");
     let sender = engine

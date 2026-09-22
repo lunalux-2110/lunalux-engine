@@ -817,3 +817,91 @@ fn registering_never_waits_on_the_service() {
     });
     assert_eq!(wire::PREFIX, "/node-service/v1", "the versioned prefix");
 }
+
+/// **The PTP control channel** (ADR 0030 §6, §8): a page — or a person
+/// with `curl` — can ask this machine what its clock is doing, over the
+/// node service's ordinary HTTP, without attaching or taking a lease.
+///
+/// Off is the shipped state, and off must still be an *answer*: "PTP is
+/// not on here" is exactly what a diagnostics page needs to show, and it
+/// is a different thing from the route not existing.
+#[test]
+fn the_machine_answers_what_its_clock_is_doing() {
+    let hosted = Hosted::start();
+    let (status, body) = raw_get(hosted.port, &format!("{}/ptp", wire::PREFIX));
+
+    assert_eq!(status, 200, "the clock is readable without a lease");
+    assert_eq!(body["enabled"], json!(false));
+    assert_eq!(body["running"], json!(false));
+    assert_eq!(body["locked"], json!(false));
+    assert_eq!(body["state"], json!("off"));
+    // Displayed, never chosen (ADR 0030 §4).
+    assert_eq!(body["mechanism"], json!("software"));
+    // Nothing is claimed about a clock that is not running — an offset or
+    // a grandmaster here would be a number with nothing behind it.
+    assert_eq!(body["offset_ns"], Value::Null);
+    assert_eq!(body["grandmaster"], Value::Null);
+    assert_eq!(body["region"], Value::Null);
+    assert_eq!(body["domain"], json!(127), "the SMPTE ST 2059-2 default");
+}
+
+/// The subsystem the host switches, reported back the way an operator set
+/// it — and still not running, because nothing armed it.
+#[test]
+fn the_clocks_settings_are_the_hosts_to_switch() {
+    let hosted = Hosted::start();
+    hosted.service.ptp().apply(
+        &lunalux_node_service::PtpSettings {
+            enabled: true,
+            interface: Some("en5".into()),
+            domain: 42,
+        },
+        None,
+    );
+
+    let (status, body) = raw_get(hosted.port, &format!("{}/ptp", wire::PREFIX));
+    assert_eq!(status, 200);
+    assert_eq!(body["enabled"], json!(true));
+    assert_eq!(body["interface"], json!("en5"));
+    assert_eq!(body["domain"], json!(42));
+    // Enabled and not running always carries its reason, never a silence.
+    assert_eq!(body["running"], json!(false));
+    assert!(body["note"].as_str().is_some_and(|n| !n.is_empty()));
+}
+
+/// A route that exists asked for the wrong way is a 405, not a 404 — the
+/// difference between "this service has moved on" and "you typed POST".
+#[test]
+fn the_clock_route_is_a_read() {
+    let hosted = Hosted::start();
+    let answer = hosted
+        .service
+        .respond("POST", &format!("{}/ptp", wire::PREFIX), Some("{}"));
+    assert_eq!(answer.status, 405);
+    let answer = hosted
+        .service
+        .respond("GET", &format!("{}/clock", wire::PREFIX), None);
+    assert_eq!(answer.status, 404);
+}
+
+/// One bare `GET`, for the routes a client does not speak — the shape a
+/// diagnostics page or a person with `curl` uses.
+fn raw_get(port: u16, path: &str) -> (u16, Value) {
+    let mut stream = TcpStream::connect(("127.0.0.1", port)).expect("the host is listening");
+    stream
+        .write_all(
+            format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+                .as_bytes(),
+        )
+        .expect("write the request");
+    let mut text = String::new();
+    stream.read_to_string(&mut text).expect("read the answer");
+    let (head, body) = text.split_once("\r\n\r\n").expect("a complete response");
+    let status = head
+        .lines()
+        .next()
+        .and_then(|line| line.split_whitespace().nth(1))
+        .and_then(|code| code.parse().ok())
+        .expect("a status line");
+    (status, serde_json::from_str(body).unwrap_or(Value::Null))
+}

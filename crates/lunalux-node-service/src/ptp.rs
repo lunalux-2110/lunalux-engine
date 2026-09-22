@@ -1,0 +1,456 @@
+//! PTP as a machine service, beside NMOS.
+//!
+//! **ADR 0030** — *PTP is a machine-level service: one follower, every
+//! tool consumes it.* The owner's framing is the design: "it feels like a
+//! system level setting… much like our NMOS stuff it feels like PTP is a
+//! separately switchable portion of our toolset."
+//!
+//! So it lives here, next to the node, for exactly ADR 0022's reason: the
+//! node service is the **machine's** service, hosted by Bench today and
+//! by a daemon later, and time is a property of the machine in the same
+//! way its NMOS identity is. When the daemon takes the node over it takes
+//! this with it, and no tool changes a line.
+//!
+//! # What it owns
+//!
+//! One follower ([`lunalux_ptp::service::PtpService`]) and one shared
+//! clock region ([`lunalux_ptp_clock::ClockWriter`]). Starting is
+//! claiming the machine's clock; stopping unlinks it. Every tool on the
+//! machine reads that region and runs no follower of its own (ADR 0030
+//! §1, §7).
+//!
+//! # What it deliberately does not own
+//!
+//! The **page**. [`PtpStatus`] is produced here and rendered by PTP-04;
+//! the cross-domain grandmaster scanner is PTP-05; Linux hardware
+//! timestamping is PTP-06. This module's job is the subsystem and the
+//! facts about it.
+
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Mutex;
+
+use lunalux_ptp::service::{MasterDetails, PtpService, ServiceConfig};
+use lunalux_ptp::servo::LockState;
+use lunalux_ptp_clock::{ClockError, ClockWriter};
+
+/// The settings a follower needs, and no more (ADR 0030 §5).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PtpSettings {
+    /// The top-level switch, parallel to NMOS.
+    pub enabled: bool,
+    /// The **PTP link** — which interface the follower listens and sends
+    /// Delay_Req on.
+    ///
+    /// `None` means *the same interface as the media network*, which is
+    /// the usual answer. Naming another one is the other normal case: the
+    /// `nmos-control-network-may-be-separate` separation applies to PTP
+    /// too, and a facility whose clock lives on its own VLAN is ordinary
+    /// broadcast topology, not a fault.
+    pub interface: Option<String>,
+    /// The PTP domain. SMPTE ST 2059-2 gear ships on 127, but facilities
+    /// vary — which is why it is settable and why PTP-05's scanner
+    /// exists.
+    pub domain: u8,
+}
+
+impl Default for PtpSettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            interface: None,
+            domain: lunalux_ptp::wire::SMPTE_DEFAULT_DOMAIN,
+        }
+    }
+}
+
+/// Everything this machine can say about its clock, for a person.
+///
+/// ADR 0030 §8 makes this a first-class deliverable: PTP is the most
+/// opaque part of 2110, and making its state legible is product value.
+/// PTP-04 renders it; this produces it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PtpStatus {
+    /// Whether the operator has switched PTP on.
+    pub enabled: bool,
+    /// Whether a follower is actually running — `enabled` without
+    /// `running` always carries a [`PtpStatus::note`] saying why.
+    pub running: bool,
+    /// The interface the follower is on, once it is on one.
+    pub interface: Option<String>,
+    /// The domain it is following.
+    pub domain: u8,
+    /// `software` or `hardware` timestamps — **displayed, not chosen**
+    /// (ADR 0030 §4). macOS has no PHC, so it is always software there.
+    pub mechanism: &'static str,
+    /// `off`, `acquiring`, `stepping`, `settling`, `locked` or
+    /// `holdover`, as a person reads them.
+    pub state: &'static str,
+    /// Worst |offset from master| over the service's window, nanoseconds.
+    pub offset_ns: Option<u64>,
+    /// Frequency correction against the host's raw clock.
+    pub freq_ppb: Option<f64>,
+    /// Filtered mean path delay to the grandmaster.
+    pub path_delay_ns: Option<f64>,
+    /// The grandmaster, in full (ADR 0030 §8).
+    pub grandmaster: Option<MasterDetails>,
+    /// Steps applied since the service started. The first is acquisition;
+    /// any later one moved a running clock.
+    pub steps: u32,
+    /// Where the shared clock region is, for a tool or a person to check.
+    pub region: Option<PathBuf>,
+    /// Why it is not doing what the settings ask, when it is not. Always
+    /// a sentence for a person, never a code.
+    pub note: Option<String>,
+}
+
+impl PtpStatus {
+    /// The answer on a host that runs no PTP service at all.
+    fn off(settings: &PtpSettings, note: Option<String>) -> PtpStatus {
+        PtpStatus {
+            enabled: settings.enabled,
+            running: false,
+            interface: settings.interface.clone(),
+            domain: settings.domain,
+            mechanism: MECHANISM,
+            state: "off",
+            offset_ns: None,
+            freq_ppb: None,
+            path_delay_ns: None,
+            grandmaster: None,
+            steps: 0,
+            region: None,
+            note,
+        }
+    }
+
+    /// Whether a tool reading the shared region right now would find a
+    /// clock it may declare as `ts-refclk:ptp`.
+    pub fn is_locked(&self) -> bool {
+        self.running && self.state == "locked"
+    }
+}
+
+/// What this platform's follower actually gets.
+///
+/// ADR 0030 §4: the mechanism is **displayed, not chosen** — the page
+/// shows which one the host got. Software everywhere today, because
+/// macOS has no NIC PHC at all and the Linux hardware path
+/// (`SO_TIMESTAMPING`, the PHC) is PTP-06's. When it lands this becomes
+/// a `cfg`, and nothing above it changes.
+const MECHANISM: &str = "software";
+
+/// A follower and the region it publishes into, for as long as PTP is on.
+struct Running {
+    service: PtpService,
+    interface: String,
+    domain: u8,
+    region: PathBuf,
+}
+
+#[derive(Default)]
+struct Inner {
+    settings: PtpSettings,
+    running: Option<Running>,
+    note: Option<String>,
+}
+
+/// This machine's PTP subsystem: one follower, switched on and off.
+///
+/// Created idle. **Nothing happens until [`PtpSupervisor::arm`] is
+/// called**, and only a binary calls it — so building a service in a test
+/// never opens a PTP socket, joins a multicast group or claims the
+/// developer's clock, exactly as `App::spawn_status_poller` is separate
+/// from `App::new` for the same reason.
+pub struct PtpSupervisor {
+    inner: Mutex<Inner>,
+    armed: AtomicBool,
+}
+
+impl std::fmt::Debug for PtpSupervisor {
+    /// Hand-written because a running follower owns a thread and a
+    /// mapping, neither of which is worth printing — what a debug line
+    /// wants to say about this is whether it is on and what it is
+    /// following, which is what it says.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let status = self.status();
+        f.debug_struct("PtpSupervisor")
+            .field("armed", &self.is_armed())
+            .field("enabled", &status.enabled)
+            .field("running", &status.running)
+            .field("interface", &status.interface)
+            .field("domain", &status.domain)
+            .field("state", &status.state)
+            .finish()
+    }
+}
+
+impl Default for PtpSupervisor {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl PtpSupervisor {
+    /// An idle supervisor: no follower, no region, no thread.
+    pub fn new() -> PtpSupervisor {
+        PtpSupervisor {
+            inner: Mutex::new(Inner::default()),
+            armed: AtomicBool::new(false),
+        }
+    }
+
+    /// Lets this supervisor actually start a follower.
+    ///
+    /// The binary calls it once at startup; a test never does. An unarmed
+    /// supervisor still records settings and answers [`PtpSupervisor::
+    /// status`] honestly — it just never touches a socket.
+    pub fn arm(&self) {
+        self.armed.store(true, Ordering::Release);
+    }
+
+    /// Whether this supervisor may start a follower.
+    pub fn is_armed(&self) -> bool {
+        self.armed.load(Ordering::Acquire)
+    }
+
+    /// Brings the follower into line with `settings`.
+    ///
+    /// Idempotent: applying the same settings twice leaves one follower
+    /// running and does not re-acquire the lock — a settings save that
+    /// did not touch PTP must not cost a sender its clock for three
+    /// seconds.
+    ///
+    /// `media_interface` is what `interface: None` means — the media
+    /// network, which is the usual answer.
+    pub fn apply(&self, settings: &PtpSettings, media_interface: Option<&str>) -> PtpStatus {
+        let mut inner = self.lock();
+        inner.settings = settings.clone();
+        inner.note = None;
+
+        if !settings.enabled {
+            // Dropping the service stops the follower thread and unlinks
+            // the region, which is the whole of "PTP is off" to every
+            // reader on this machine.
+            inner.running = None;
+            return self.status_locked(&inner);
+        }
+        if !self.is_armed() {
+            inner.running = None;
+            inner.note = Some("PTP is enabled but this process does not run the service.".into());
+            return self.status_locked(&inner);
+        }
+
+        let Some(interface) = settings
+            .interface
+            .clone()
+            .or_else(|| media_interface.map(str::to_string))
+            .filter(|name| !name.trim().is_empty())
+        else {
+            inner.running = None;
+            inner.note = Some(
+                "PTP is on but no interface is chosen — set a PTP interface, or a media \
+                 interface for it to follow."
+                    .into(),
+            );
+            return self.status_locked(&inner);
+        };
+
+        // Already following the right thing: leave it alone rather than
+        // re-acquiring a lock a sender is reading through.
+        if inner
+            .running
+            .as_ref()
+            .is_some_and(|r| r.interface == interface && r.domain == settings.domain)
+        {
+            return self.status_locked(&inner);
+        }
+
+        // Stop the old one *first*: the region is claimed by an exclusive
+        // lock, so a new follower cannot take it while the old holds it.
+        inner.running = None;
+
+        let writer = match ClockWriter::create(settings.domain) {
+            Ok(writer) => writer,
+            Err(e) => {
+                inner.note = Some(match &e {
+                    ClockError::AlreadyPublishing { .. } => e.to_string(),
+                    _ => format!("PTP cannot publish this machine's clock — {e}"),
+                });
+                return self.status_locked(&inner);
+            }
+        };
+        let region = writer.path().to_path_buf();
+
+        let mut cfg = ServiceConfig::smpte(&interface);
+        cfg.domain = settings.domain;
+        match PtpService::start_publishing(cfg, Some(writer)) {
+            Ok(service) => {
+                inner.running = Some(Running {
+                    service,
+                    interface,
+                    domain: settings.domain,
+                    region,
+                });
+            }
+            Err(e) => {
+                // The writer went with the failed start, so the region is
+                // already unlinked: no half-state for a reader to find.
+                inner.note = Some(format!("PTP could not start on {interface} — {e}"));
+            }
+        }
+        self.status_locked(&inner)
+    }
+
+    /// Stops the follower and unlinks the region, leaving the settings
+    /// alone — what a host does on the way out.
+    pub fn stop(&self) {
+        let mut inner = self.lock();
+        inner.running = None;
+    }
+
+    /// Everything this machine can say about its clock.
+    pub fn status(&self) -> PtpStatus {
+        let inner = self.lock();
+        self.status_locked(&inner)
+    }
+
+    /// The settings as they stand — what a page shows in its boxes.
+    pub fn settings(&self) -> PtpSettings {
+        self.lock().settings.clone()
+    }
+
+    fn status_locked(&self, inner: &Inner) -> PtpStatus {
+        let Some(running) = inner.running.as_ref() else {
+            return PtpStatus::off(&inner.settings, inner.note.clone());
+        };
+        let snapshot = running.service.snapshot();
+        // Holdover is a lock we *had*: the estimate is still the
+        // grandmaster's, coasting. Before the first lock it is not the
+        // grandmaster's at all, and "acquiring" is the honest word.
+        let state = match (snapshot.state, snapshot.ever_locked) {
+            (LockState::Locked, _) => "locked",
+            (_, true) => "holdover",
+            (LockState::Stepping, false) => "stepping",
+            (LockState::Settling, false) => "settling",
+            (LockState::Unlocked, false) => "acquiring",
+        };
+        PtpStatus {
+            enabled: inner.settings.enabled,
+            running: true,
+            interface: Some(running.interface.clone()),
+            domain: running.domain,
+            mechanism: MECHANISM,
+            state,
+            // An error bound before the first lock is not a measurement of
+            // anything (PTP-02's acquisition-step bug): report nothing.
+            offset_ns: snapshot.ever_locked.then_some(snapshot.error_ns),
+            freq_ppb: snapshot.ever_locked.then_some(snapshot.freq_ppb),
+            path_delay_ns: snapshot.path_delay_ns,
+            grandmaster: running.service.master_details(),
+            steps: snapshot.steps,
+            region: Some(running.region.clone()),
+            note: inner.note.clone(),
+        }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, Inner> {
+        // A poisoned lock here means a panic while a follower was being
+        // started or stopped. The state behind it is a `PtpSettings` and
+        // an `Option<Running>`, both of which are meaningful whatever
+        // happened — refusing to report the machine's clock because of an
+        // unrelated panic elsewhere would be worse than reporting it.
+        self.inner.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// An unarmed supervisor is inert. This is the guarantee that
+    /// `cargo test` never opens a PTP socket on a developer's machine,
+    /// however a test's settings happen to be spelled.
+    #[test]
+    fn an_unarmed_supervisor_never_starts_a_follower() {
+        let supervisor = PtpSupervisor::new();
+        let status = supervisor.apply(
+            &PtpSettings {
+                enabled: true,
+                interface: Some("en5".into()),
+                domain: 127,
+            },
+            None,
+        );
+        assert!(status.enabled);
+        assert!(!status.running);
+        assert!(status.region.is_none());
+        assert!(status.note.is_some(), "an idle service must say why");
+        assert_eq!(status.state, "off");
+    }
+
+    /// Enabled with nowhere to listen is a sentence, not a silence.
+    #[test]
+    fn enabled_with_no_interface_says_so() {
+        let supervisor = PtpSupervisor::new();
+        supervisor.arm();
+        let status = supervisor.apply(
+            &PtpSettings {
+                enabled: true,
+                interface: None,
+                domain: 127,
+            },
+            None,
+        );
+        assert!(!status.running);
+        let note = status.note.expect("a reason");
+        assert!(note.contains("interface"), "{note}");
+    }
+
+    /// Off is off: no region, no follower, and the settings still read
+    /// back for a page to show.
+    #[test]
+    fn disabled_leaves_no_region_behind() {
+        let supervisor = PtpSupervisor::new();
+        supervisor.arm();
+        let settings = PtpSettings {
+            enabled: false,
+            interface: Some("en5".into()),
+            domain: 42,
+        };
+        let status = supervisor.apply(&settings, Some("en0"));
+        assert!(!status.running);
+        assert!(status.region.is_none());
+        assert_eq!(status.domain, 42);
+        assert_eq!(status.state, "off");
+        assert_eq!(supervisor.settings(), settings);
+    }
+
+    /// The blank interface an empty settings box produces is "not set",
+    /// never an interface called "".
+    #[test]
+    fn a_blank_interface_is_not_an_interface() {
+        let supervisor = PtpSupervisor::new();
+        supervisor.arm();
+        let status = supervisor.apply(
+            &PtpSettings {
+                enabled: true,
+                interface: Some("   ".into()),
+                domain: 127,
+            },
+            Some(""),
+        );
+        assert!(!status.running);
+        assert!(status.note.is_some());
+    }
+
+    /// The default is off on 127 — a machine nobody has configured
+    /// presents no PTP port to anybody's network.
+    #[test]
+    fn the_default_is_off_on_the_smpte_domain() {
+        let settings = PtpSettings::default();
+        assert!(!settings.enabled);
+        assert_eq!(settings.domain, 127);
+        assert_eq!(settings.interface, None);
+    }
+}

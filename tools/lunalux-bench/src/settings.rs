@@ -204,6 +204,18 @@ fn settings_json(config: &Config) -> Value {
             "interface": config.node.interface.clone().unwrap_or_default(),
             "follows_media": config.interface(None).unwrap_or_default(),
         },
+        // This machine's clock (ADR 0030). A separately switchable
+        // subsystem like the registry above, and sent the same way: what
+        // is stored, plus what an empty interface currently resolves to,
+        // so the dropdown's "Same as the media network" can *show* the
+        // name rather than leaving a blank. The page that renders it is
+        // PTP-04; what it renders is here.
+        "ptp": {
+            "enabled": config.ptp.enabled,
+            "interface": config.ptp.interface.clone().unwrap_or_default(),
+            "follows_media": config.interface(None).unwrap_or_default(),
+            "domain": config.ptp.domain,
+        },
         // The destinations this machine offers (M6-08). Sent as the one
         // comma-separated line the file itself holds, plus the qualified
         // labels the rest of the network will see — a reshape is the one
@@ -317,6 +329,26 @@ pub fn parse(body: &Value, current: &Config) -> Result<Config, String> {
         // (ADR 0020 §3).
         if let Some(name) = string_field(node, "interface")? {
             config.node.interface = Some(name).filter(|n| !n.is_empty());
+        }
+    }
+    if let Some(ptp) = body.get("ptp") {
+        if let Some(on) = bool_field(ptp, "enabled")? {
+            config.ptp.enabled = on;
+        }
+        // The PTP link. An empty box is "Same as the media network", and
+        // it is stored as nothing at all — never as an interface called
+        // "" (the same rule the NMOS link follows, ADR 0020 §3).
+        if let Some(name) = string_field(ptp, "interface")? {
+            config.ptp.interface = Some(name).filter(|n| !n.is_empty());
+        }
+        if let Some(domain) = number_field(ptp, "domain", "PTP domain")? {
+            config.ptp.domain =
+                u8::try_from(domain)
+                    .ok()
+                    .filter(|d| *d <= 127)
+                    .ok_or_else(|| {
+                        format!("{domain} is not a PTP domain — those run from 0 to 127.")
+                    })?;
         }
     }
     if let Some(viewer) = body.get("viewer") {

@@ -13,8 +13,12 @@ st2110-core.workspace = true
 lunalux-sdp.workspace = true
 lunalux-net.workspace = true
 lunalux-stream.workspace = true
-# PTP-02: the media clock can be the house grandmaster's (--ptp).
-lunalux-ptp.workspace = true
+# PTP-03: the media clock can be the *host's* — the one this machine's PTP
+# service keeps locked, read out of its shared memory region. Not
+# `lunalux-ptp`: the follower moved into the machine node service and a
+# tool must never run one of its own (ADR 0030 §1), so what this links is
+# a page reader, not a PTP client.
+lunalux-ptp-clock.workspace = true
 lunalux-timebase.workspace = true
 clap.workspace = true
 png.workspace = true

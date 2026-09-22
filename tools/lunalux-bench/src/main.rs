@@ -138,6 +138,12 @@ fn main() -> ExitCode {
     for note in lunalux_bench::startup::clear_leftovers() {
         lunalux_log::say!("lunalux-bench: {note}");
     }
+    // The clock before NMOS, because a sender a controller can switch on
+    // the moment the node appears should already have one (ADR 0030 §2:
+    // the service locks and holds, so a sender starts instantly).
+    for note in lunalux_bench::startup::bring_up_ptp(&app, &config) {
+        lunalux_log::say!("lunalux-bench: {note}");
+    }
     let nmos = lunalux_bench::startup::bring_up_nmos(&app, &config, cli.registry_port);
     for note in &nmos.notes {
         lunalux_log::say!("lunalux-bench: {note}");
@@ -165,6 +171,22 @@ fn main() -> ExitCode {
         None => println!("  interface not set yet — choose one in Settings"),
     }
     println!("  results   {}", config.bench.results.display());
+    // Time is a machine-level fact now, so it is printed beside the other
+    // machine-level facts rather than left to a log (ADR 0030 §8: making
+    // PTP's state legible is product value, not decoration).
+    let ptp = app.ptp_status();
+    match (ptp.enabled, ptp.running) {
+        (false, _) => println!("  ptp       off — streams will declare localmac"),
+        (true, true) => println!(
+            "  ptp       following domain {} on {}",
+            ptp.domain,
+            ptp.interface.as_deref().unwrap_or("?")
+        ),
+        (true, false) => println!(
+            "  ptp       on, not running — {}",
+            ptp.note.as_deref().unwrap_or("see the message above")
+        ),
+    }
     // The address, not just the port: which network this machine's node is
     // on is now a decision somebody made (ADR 0020), so it is worth
     // printing where anyone starting the tool will read it.

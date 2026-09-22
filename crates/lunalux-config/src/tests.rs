@@ -535,6 +535,9 @@ fn writing_then_reading_gives_the_same_settings_back() {
     let mut config = Config::default();
     config.network.interface = Some("en7".into());
     config.node.interface = Some("en0".into());
+    config.ptp.enabled = true;
+    config.ptp.interface = Some("en6".into());
+    config.ptp.domain = 42;
     config.device.address = "10.9.9.2".into();
     config.bench.results = PathBuf::from("/var/lunalux");
     config.write(&path).unwrap();
@@ -1187,4 +1190,100 @@ fn the_two_name_lists_accept_and_refuse_exactly_the_same_strings() {
             assert_eq!(slots, rows, "the two lists read {typed:?} differently");
         }
     }
+}
+
+/// PTP's three settings survive the file, including the two that are
+/// easy to lose: a domain that is not the default, and an interface
+/// that is not the media one (ADR 0030 §5 — the PTP link may differ).
+#[test]
+fn the_clocks_settings_survive_the_file() {
+    let text = "\
+version = 1
+
+[network]
+interface = \"en7\"
+
+[ptp]
+enabled = true
+interface = \"en6\"
+domain = 0
+";
+    let (config, warnings) = Config::from_toml(text).unwrap();
+    assert!(warnings.is_empty(), "{warnings:?}");
+    assert!(config.ptp.enabled);
+    assert_eq!(config.ptp.interface.as_deref(), Some("en6"));
+    assert_eq!(
+        config.ptp.domain, 0,
+        "domain 0 is a real domain, not absent"
+    );
+    assert_eq!(config.ptp_interface(None).as_deref(), Some("en6"));
+}
+
+/// An empty PTP interface means *the media network*, which is the usual
+/// answer — never an interface called "".
+#[test]
+fn an_unset_ptp_interface_follows_the_media_network() {
+    let text = "\
+version = 1
+
+[network]
+interface = \"en7\"
+
+[ptp]
+enabled = true
+interface = \"\"
+";
+    let (config, _) = Config::from_toml(text).unwrap();
+    assert_eq!(config.ptp.interface, None);
+    assert_eq!(config.ptp_interface(None).as_deref(), Some("en7"));
+    // …and a flag still wins over both, like every other resolver here.
+    assert_eq!(config.ptp_interface(Some("en9")).as_deref(), Some("en9"));
+}
+
+/// PTP is off on a machine nobody has configured: a fresh install
+/// presents no PTP port to anybody's network.
+#[test]
+fn a_fresh_install_follows_no_clock() {
+    let config = Config::default();
+    assert!(!config.ptp.enabled);
+    assert_eq!(config.ptp.interface, None);
+    assert_eq!(config.ptp.domain, 127);
+    // And with PTP off, a missing interface is not a problem anybody has.
+    assert!(
+        !config
+            .problems(&[])
+            .iter()
+            .any(|p| p.setting == "ptp.interface"),
+        "an unconfigured machine should not be nagged about a clock it does not use"
+    );
+}
+
+/// A domain outside 0..=127 is not a domain — better refused at the file
+/// than silently truncated into somebody else's clock.
+#[test]
+fn a_domain_outside_the_range_is_refused() {
+    let text = "\
+version = 1
+
+[ptp]
+domain = 200
+";
+    let error = Config::from_toml(text).unwrap_err().to_string();
+    assert!(error.contains("ptp.domain"), "{error}");
+    assert!(error.contains("0 to 127"), "{error}");
+}
+
+/// PTP on with nowhere to listen is a blocking problem with a sentence,
+/// not a follower that quietly never locks.
+#[test]
+fn ptp_on_with_no_interface_anywhere_is_blocking() {
+    let mut config = Config::default();
+    config.ptp.enabled = true;
+    let problem = config
+        .problems(&[])
+        .into_iter()
+        .find(|p| p.setting == "ptp.interface")
+        .expect("a problem about the clock's interface");
+    assert!(problem.blocking);
+    assert!(problem.message.contains("PTP is on"), "{}", problem.message);
 }

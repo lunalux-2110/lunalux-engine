@@ -52,6 +52,21 @@ pub const RESOURCES: &str = "resources";
 /// `POST` — give the lease back now rather than letting it expire.
 pub const DETACH: &str = "detach";
 
+/// `GET` — this machine's PTP clock, in full: lock state, offset, path
+/// delay, frequency correction and the grandmaster's whole identity
+/// (ADR 0030 §6, §8).
+///
+/// **The only route with no token**, and deliberately: it reports the
+/// *host's* own clock rather than anything an attachment owns, a
+/// diagnostics page needs it before anything has registered, and a person
+/// with `curl` asking "is my clock locked" should not have to take a
+/// lease first. The trust posture is unchanged — loopback, ADR 0020 §4.
+///
+/// This is the **slow path**. The per-packet clock is the shared memory
+/// region (`interfaces/ptp-shared-clock.md`); nothing that sends a packet
+/// reads this route.
+pub const PTP: &str = "ptp";
+
 /// Whether `path` belongs to this service at all, so a host can route to it
 /// without knowing its routes.
 pub fn owns(path: &str) -> bool {
@@ -105,6 +120,56 @@ pub fn optional_text(body: &Value, field: &str) -> Option<String> {
 /// an unambiguous "no" and a client that omits it means that.
 pub fn flag(body: &Value, field: &str) -> bool {
     body.get(field).and_then(Value::as_bool).unwrap_or(false)
+}
+
+/// This machine's PTP clock, as the control channel reports it.
+pub fn ptp_status_json(status: &crate::ptp::PtpStatus) -> Value {
+    json!({
+        "enabled": status.enabled,
+        "running": status.running,
+        "interface": status.interface,
+        "domain": status.domain,
+        // Displayed, never chosen (ADR 0030 §4).
+        "mechanism": status.mechanism,
+        "state": status.state,
+        "locked": status.is_locked(),
+        // Microseconds beside nanoseconds: a page shows µs because that
+        // is the unit the number lives in, and a machine reading this
+        // should not have to divide and round the same way twice.
+        "offset_ns": status.offset_ns,
+        "offset_us": status.offset_ns.map(|ns| ns as f64 / 1000.0),
+        "freq_ppb": status.freq_ppb,
+        "freq_ppm": status.freq_ppb.map(|ppb| ppb / 1000.0),
+        "path_delay_ns": status.path_delay_ns,
+        "path_delay_us": status.path_delay_ns.map(|ns| ns / 1000.0),
+        "steps": status.steps,
+        "grandmaster": status.grandmaster.as_ref().map(grandmaster_json),
+        "region": status.region.as_ref().map(|p| p.display().to_string()),
+        "note": status.note,
+    })
+}
+
+/// The grandmaster, in the full detail ADR 0030 §8 asks for — clock ID,
+/// priority1/2, class, accuracy, domain and steps-removed.
+fn grandmaster_json(master: &lunalux_ptp::service::MasterDetails) -> Value {
+    json!({
+        "identity": master.grandmaster.identity,
+        "version": master.grandmaster.version,
+        "domain": master.grandmaster.domain,
+        "source_port": master.source_port,
+        "priority1": master.priority1,
+        "priority2": master.priority2,
+        "clock_class": master.clock_class,
+        "clock_accuracy": master.clock_accuracy,
+        "offset_scaled_log_variance": master.offset_scaled_log_variance,
+        "steps_removed": master.steps_removed,
+        "time_source": master.time_source,
+        // An arbitrary timescale means the grandmaster's "time" is a
+        // counter since it booted, so a sender may name it but must not
+        // imply traceability to TAI (PTP-01's finding).
+        "arbitrary_timescale": master.arbitrary_timescale,
+        "traceable": !master.arbitrary_timescale,
+    })
 }
 
 /// A receiver activation, as it crosses.
