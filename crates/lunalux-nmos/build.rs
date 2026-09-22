@@ -172,17 +172,27 @@ fn header_has_get_addr_info(header: &Path) -> bool {
 }
 
 /// Stops the build with the fix in it.
+///
+/// `eprintln!` and a non-zero exit rather than a `panic!`: cargo shows a
+/// failed build script's stderr as it stands, so the operator reads the
+/// three lines that matter instead of a panic location, a thread id and
+/// an invitation to set `RUST_BACKTRACE`. LX-03's refusal style — the
+/// message a person needs, and nothing addressed to a debugger.
 fn refuse(target_os: &str) -> ! {
     let install = if target_os == "linux" {
-        format!("    sudo apt install {APT_PACKAGE}\n")
+        format!("\n    sudo apt install {APT_PACKAGE}\n")
     } else {
         String::new()
     };
-    panic!(
-        "\n\nLunaLux needs the system's DNS-SD library to find devices on the network, and this \
-         machine has no libdns_sd.so.\n\n{install}\nIt is the Bonjour-compatible face of Avahi: \
-         the same dns_sd.h that macOS ships, so nothing in LunaLux changes but the link line. \
-         The daemon itself (avahi-daemon) is what answers at runtime.\n\nTo build without network \
-         discovery instead — devices named by address, no browsing — set LUNALUX_NO_DNSSD=1.\n"
-    )
+    eprintln!(
+        "\nLunaLux needs the system's DNS-SD library to find devices on the network,\n\
+         and this machine has no libdns_sd.so.\n\
+         {install}\n\
+         It is the Bonjour-compatible face of Avahi: the same dns_sd.h that macOS\n\
+         ships, so nothing in LunaLux changes but the link line. The daemon itself\n\
+         (avahi-daemon) is what answers at runtime.\n\n\
+         To build without network discovery instead — devices named by address, no\n\
+         browsing — set LUNALUX_NO_DNSSD=1.\n"
+    );
+    std::process::exit(1)
 }

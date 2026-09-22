@@ -65,14 +65,17 @@ missing_tools() {
     printf '%s\n' "${missing[@]}"
 }
 
+# The same question `crates/lunalux-nmos/build.rs` asks, asked the same
+# way: is there a `libdns_sd.so` to link? Not `pkg-config --exists`, which
+# answers for the .pc file and would say yes on a box whose library has
+# gone — the file is the thing the linker will reach for.
 dnssd_library_present() {
-    if command -v pkg-config >/dev/null 2>&1 &&
-       pkg-config --exists avahi-compat-libdns_sd 2>/dev/null; then
-        return 0
-    fi
-    local directory
-    for directory in "/usr/lib/$(uname -m)-linux-gnu" /usr/local/lib /usr/lib; do
-        [ -e "$directory/libdns_sd.so" ] && return 0
+    local directory hint
+    hint=$(pkg-config --libs-only-L --silence-errors avahi-compat-libdns_sd 2>/dev/null)
+    hint=${hint#-L}
+    for directory in ${hint:+"$hint"} \
+                     "/usr/lib/$(uname -m)-linux-gnu" /usr/local/lib /usr/lib; do
+        [ -f "$directory/libdns_sd.so" ] && return 0
     done
     return 1
 }
@@ -114,8 +117,12 @@ if [ "${1:-}" = "setup" ]; then
             say "  sudo systemctl enable --now avahi-daemon"
             say "  Without it LunaLux builds and receives, but finds nothing and is found by nothing."
         fi
-        say ""
+    else
+        say "Discovery: no libdns_sd — the build will stop and say so."
+        say "  It is what LunaLux links to find devices on the network and to be found."
+        say "  Build without it (devices named by address only): LUNALUX_NO_DNSSD=1"
     fi
+    say ""
     if [ -d "$CHECKOUT/.git" ]; then
         say "Checkout: $CHECKOUT (on $(git -C "$CHECKOUT" rev-parse --abbrev-ref HEAD 2>/dev/null || echo '?'))"
     else
