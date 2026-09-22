@@ -52,11 +52,15 @@ pause
 bash scripts/channel-map-check.sh "$IFACE" "$DOMAIN" || echo "  (channel-map-check exited — read its output above)"
 pause
 
-step 4 "OBS-05 — OBS audio out the SDI (ears)"
+step 4 "OBS-05 — OBS video AND audio out the SDI (eyes + ears)"
 if [ -x "$OBS_CHECK" ]; then
     echo "  PTP must still be following (Step 1) and OBS running."
-    echo "  Starting: $OBS_CHECK  (holds until Ctrl-C). Listen to SDI 1."
-    echo "  PASS: you HEAR OBS's audio out the converter."
+    echo "  Starting: $OBS_CHECK  (holds until Ctrl-C). It patches BOTH"
+    echo "  OBS essences onto SDI 1, so watch AND listen:"
+    echo "  PASS (video): the OBS PICTURE is on SDI 1 — the eyes-on nobody"
+    echo "                has done; every OBS fix only proved the patch (200)."
+    echo "  PASS (audio): you HEAR OBS's audio. OBS is on wire ch 1-2; with"
+    echo "                the +2 landing (Step 3), listen on SDI 3-4 first."
     pause
     bash "$OBS_CHECK" || echo "  ($OBS_CHECK exited — read its output above)"
 else
