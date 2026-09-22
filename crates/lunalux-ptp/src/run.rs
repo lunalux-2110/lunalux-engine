@@ -89,7 +89,15 @@ impl Spread {
 pub struct RunSummary {
     pub machine: String,
     pub interface: String,
+    /// The timestamping this run **got**, which on Linux may be worse
+    /// than it asked for — a NIC with no PHC is a software follower and
+    /// [`RunSummary::timestamp_note`] says which capability was missing.
     pub quality: TimestampQuality,
+    /// Why the quality is what it is, when it is not what was asked for.
+    /// Printed in the report's head, because a report labelled "software
+    /// timestamps" on a box with a 10G card sends its reader after the
+    /// wrong question.
+    pub timestamp_note: Option<String>,
     /// Servo tuning. Defaults to [`crate::servo::ServoConfig::for_quality`];
     /// the tool exposes every field so a tuning run is reproducible from
     /// its own command line rather than from a rebuild.
@@ -148,6 +156,9 @@ impl RunSummary {
             self.interface,
             self.quality.name()
         ));
+        if let Some(note) = &self.timestamp_note {
+            out.push_str(&format!("  ! {note}\n"));
+        }
         out.push_str(&format!(
             "  domain {}   identity {}   delay-resp match: {}   {:.1} s\n",
             self.domain,
@@ -352,7 +363,9 @@ pub fn run(io: &mut dyn PtpIo, cfg: &RunConfig, machine: &str) -> io::Result<Run
     Ok(RunSummary {
         machine: machine.to_string(),
         interface: cfg.interface.clone(),
-        quality: cfg.quality,
+        // What the socket **got**, never what the caller asked for.
+        quality: io.quality(),
+        timestamp_note: io.timestamp_note().map(str::to_string),
         servo,
         match_mode: cfg.match_mode,
         domain: cfg.domain,
