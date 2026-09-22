@@ -20,10 +20,13 @@
 #    LaunchDaemon and no group to join. The macOS BPF ceremony has no
 #    Linux half.
 #
-# Needs, on a vanilla Ubuntu box: `git`, a C toolchain for the linker, and
-# rustup. `setup` names whichever of those is missing and the one apt line
-# that installs it — printed for a human to run, never run for them, since
-# apt is the one thing here that would want a password.
+# Needs, on a vanilla Ubuntu box: `git`, a C toolchain for the linker,
+# rustup, and `libavahi-compat-libdnssd-dev` for network discovery (LX-04
+# — it is the Bonjour-compatible face of Avahi, the same dns_sd.h macOS
+# ships, and `crates/lunalux-nmos/build.rs` refuses the build by name
+# without it). `setup` names whichever of those is missing and the one apt
+# line that installs it — printed for a human to run, never run for them,
+# since apt is the one thing here that would want a password.
 set -euo pipefail
 
 # rustup puts cargo in ~/.cargo/bin and adds it to ~/.profile, which a
@@ -52,7 +55,26 @@ missing_tools() {
     # most common vanilla-Ubuntu failure, and rustc's own error for it
     # ("linker `cc` not found") is further from the fix than this is.
     command -v cc >/dev/null 2>&1 || missing+=(build-essential)
+    # LX-04: the DNS-SD library LunaLux links for NMOS discovery. The
+    # unversioned .so is the development symlink, so its presence is the
+    # -dev package's presence — which is exactly what the nmos build
+    # script looks for before it refuses. Checked here so the refusal is
+    # something a box hears at `setup` rather than eight minutes into a
+    # cold build.
+    dnssd_library_present || missing+=(libavahi-compat-libdnssd-dev)
     printf '%s\n' "${missing[@]}"
+}
+
+dnssd_library_present() {
+    if command -v pkg-config >/dev/null 2>&1 &&
+       pkg-config --exists avahi-compat-libdns_sd 2>/dev/null; then
+        return 0
+    fi
+    local directory
+    for directory in "/usr/lib/$(uname -m)-linux-gnu" /usr/local/lib /usr/lib; do
+        [ -e "$directory/libdns_sd.so" ] && return 0
+    done
+    return 1
 }
 
 check_prereqs() {
@@ -82,6 +104,16 @@ if [ "${1:-}" = "setup" ]; then
     say ""
     if check_prereqs; then
         say "Prerequisites: all present ($(cargo --version))."
+        say ""
+    fi
+    if dnssd_library_present; then
+        if systemctl is-active --quiet avahi-daemon 2>/dev/null; then
+            say "Discovery: libdns_sd linked, avahi-daemon running — this box is an NMOS node."
+        else
+            say "Discovery: libdns_sd is here, but avahi-daemon is not running."
+            say "  sudo systemctl enable --now avahi-daemon"
+            say "  Without it LunaLux builds and receives, but finds nothing and is found by nothing."
+        fi
         say ""
     fi
     if [ -d "$CHECKOUT/.git" ]; then

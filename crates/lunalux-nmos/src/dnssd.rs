@@ -21,8 +21,8 @@
 //! It would also have to be right about the whole protocol, whereas this
 //! has to be right about seven function signatures.
 //!
-//! Against: the calls are `unsafe` FFI, and today only macOS links them
-//! (`sys::SUPPORTED`). Both are accepted deliberately — this project
+//! Against: the calls are `unsafe` FFI (`sys::SUPPORTED` says whether this
+//! build has any). Both are accepted deliberately — this project
 //! already reaches for the OS this way in `lunalux-net` (BPF, `getifaddrs`,
 //! `recvmsg_x`) and in `lunalux-timebase` (mach), and the unsupported path
 //! degrades to "discovery is unavailable" rather than to a broken build.
@@ -45,10 +45,21 @@ use std::os::raw::{c_char, c_void};
 use std::os::unix::io::RawFd;
 use std::time::{Duration, Instant};
 
-/// Whether this build of LunaLux can use DNS-SD at all — false anywhere
-/// but macOS today, and the thing to check before reporting "no nodes
-/// found" as if it were an answer rather than an absence.
+/// Whether this build of LunaLux can use DNS-SD at all — true on macOS
+/// through libSystem and on Linux through `avahi-compat-libdns_sd`, and
+/// the thing to check before reporting "no nodes found" as if it were an
+/// answer rather than an absence.
 pub const SUPPORTED: bool = sys::SUPPORTED;
+
+/// Whether this machine's daemon honours
+/// [`InterfaceIndex::LOCAL_ONLY`].
+///
+/// True on Apple's implementation and false on `avahi-compat-libdns_sd`,
+/// which refuses it (LX-04). A caller that has a *choice* of interface —
+/// this project's own tests, mostly — reads this and picks a real one
+/// instead; a caller acting on an operator's loopback NMOS link has no
+/// second choice and gets [`DnsSdError::NoLocalOnly`] when it tries.
+pub const LOCAL_ONLY_SUPPORTED: bool = sys::SUPPORTS_LOCAL_ONLY;
 
 /// The one interface a DNS-SD operation happens on.
 ///
@@ -79,6 +90,13 @@ impl InterfaceIndex {
     /// the node this machine is hosting. It is also what this project's
     /// own tests use, so running `cargo test` does not advertise half a
     /// dozen imaginary nodes onto whatever network the developer is on.
+    ///
+    /// **Not every daemon has it.** `avahi-compat-libdns_sd` answers
+    /// `kDNSServiceErr_Unsupported` to a registration or a browse made
+    /// with this index, so on a Linux box it is refused up front and in
+    /// those words ([`DnsSdError::NoLocalOnly`]) rather than passed down
+    /// to come back as if the whole platform had no discovery.
+    /// [`sys::SUPPORTS_LOCAL_ONLY`] is the check.
     pub const LOCAL_ONLY: InterfaceIndex = InterfaceIndex(sys::kDNSServiceInterfaceIndexLocalOnly);
 
     /// One interface by its kernel index, as `if_nametoindex` — or
@@ -116,6 +134,16 @@ pub enum DnsSdError {
     /// platform where the daemon's API is linked.
     #[error("this build of LunaLux cannot browse the network for devices — {0}")]
     Unsupported(String),
+    /// This machine's daemon has no local-only mode: Avahi's compatibility
+    /// layer implements the constant but refuses every call that uses it.
+    ///
+    /// Distinct from [`DnsSdError::Unsupported`] on purpose. A Linux box
+    /// running `avahi-daemon` discovers devices perfectly well over a real
+    /// interface, and telling its operator that "this build cannot browse
+    /// the network" because they picked loopback would be false about
+    /// everything except the one thing that went wrong.
+    #[error("{0}")]
+    NoLocalOnly(String),
     /// The daemon refused, or is not there.
     #[error("{call} failed: {detail}")]
     Failed {
@@ -135,11 +163,27 @@ impl DnsSdError {
     pub fn what_to_do(&self) -> &'static str {
         match self {
             DnsSdError::Unsupported(_) => {
-                "Name devices by address in Settings; automatic discovery needs macOS today."
+                "Name devices by address in Settings; this build has no network discovery."
             }
-            DnsSdError::Failed { code, .. } if *code == sys::kDNSServiceErr_ServiceNotRunning => {
-                "The machine's mDNS daemon is not running. On macOS it is mDNSResponder, and a \
-                 restart brings it back."
+            DnsSdError::NoLocalOnly(_) => {
+                "Choose a real network interface as the NMOS link in Settings — Avahi has no \
+                 loopback-only mode."
+            }
+            // Avahi says "unknown" where Bonjour says "not running": the
+            // compat layer reports a D-Bus socket it cannot reach as
+            // `kDNSServiceErr_Unknown`, so on that backend the two codes
+            // point at the same one thing to check (LX-04).
+            DnsSdError::Failed { code, .. }
+                if *code == sys::kDNSServiceErr_ServiceNotRunning
+                    || (!sys::BONJOUR && *code == sys::kDNSServiceErr_Unknown) =>
+            {
+                if sys::BONJOUR {
+                    "The machine's mDNS daemon is not running. On macOS it is mDNSResponder, and \
+                     a restart brings it back."
+                } else {
+                    "The machine's mDNS daemon is not answering.\nStart it with:  sudo systemctl \
+                     start avahi-daemon"
+                }
             }
             DnsSdError::Failed { code, .. } if *code == sys::kDNSServiceErr_NameConflict => {
                 "Another device on this network is already using that name. Give this machine a \
@@ -155,7 +199,7 @@ impl DnsSdError {
     fn from_code(call: &'static str, code: i32) -> Self {
         if code == sys::kDNSServiceErr_Unsupported {
             return DnsSdError::Unsupported(
-                "the system's DNS-SD API is not available on this platform".to_string(),
+                "the system's DNS-SD API is not available in this build".to_string(),
             );
         }
         DnsSdError::Failed {
@@ -171,6 +215,9 @@ impl DnsSdError {
 /// `dns_sd.h` calls them.
 fn describe(code: i32) -> String {
     match code {
+        -65537 if !sys::BONJOUR => {
+            "the mDNS daemon did not answer — avahi-daemon may not be running".to_string()
+        }
         -65537 => "the mDNS daemon reported an unknown error".to_string(),
         -65538 => "no such name".to_string(),
         -65540 => "the mDNS daemon rejected the request as malformed".to_string(),
@@ -187,6 +234,22 @@ fn check(call: &'static str, code: i32) -> Result<(), DnsSdError> {
     } else {
         Err(DnsSdError::from_code(call, code))
     }
+}
+
+/// Refuses [`InterfaceIndex::LOCAL_ONLY`] on a daemon that does not
+/// implement it, before the call goes down to a layer that would answer
+/// "unsupported" about the wrong thing.
+///
+/// Every operation that reaches a daemon calls this, and calls it *after*
+/// its names have been checked, so "that name has a zero byte in it" stays
+/// the answer to a bad name on every platform.
+fn interface_is_honoured(interface: InterfaceIndex) -> Result<(), DnsSdError> {
+    if interface == InterfaceIndex::LOCAL_ONLY && !sys::SUPPORTS_LOCAL_ONLY {
+        return Err(DnsSdError::NoLocalOnly(
+            "this machine's mDNS daemon cannot advertise or browse on loopback only".to_string(),
+        ));
+    }
+    Ok(())
 }
 
 fn c_string(what: &str, value: &str) -> Result<CString, DnsSdError> {
@@ -447,6 +510,7 @@ impl Browse {
     /// NMOS link in Settings.
     pub fn start(service_type: &str, interface: InterfaceIndex) -> Result<Browse, DnsSdError> {
         let regtype = c_string("a service type", service_type)?;
+        interface_is_honoured(interface)?;
         let mut sink = Box::new(BrowseSink::default());
         let mut raw: sys::DNSServiceRef = std::ptr::null_mut();
         // SAFETY: `regtype` outlives the call (the daemon copies it), and
@@ -557,6 +621,7 @@ pub fn resolve(
     let c_name = c_string("a service name", name)?;
     let c_type = c_string("a service type", service_type)?;
     let c_domain = c_string("a domain", domain)?;
+    interface_is_honoured(interface)?;
     let mut sink = Box::new(ResolveSink::default());
     let mut raw: sys::DNSServiceRef = std::ptr::null_mut();
     // SAFETY: as `Browse::start` — the strings outlive the call and the
@@ -670,6 +735,18 @@ pub fn resolve_address(
     timeout: Duration,
 ) -> Result<Option<std::net::Ipv4Addr>, DnsSdError> {
     let c_hostname = c_string("a hostname", hostname)?;
+    interface_is_honoured(interface)?;
+    address_of(&c_hostname, interface, timeout)
+}
+
+/// [`resolve_address`] on Apple's implementation: one call that exists to
+/// do exactly this.
+#[cfg(lunalux_dnssd_bonjour)]
+fn address_of(
+    c_hostname: &CStr,
+    interface: InterfaceIndex,
+    timeout: Duration,
+) -> Result<Option<std::net::Ipv4Addr>, DnsSdError> {
     let mut sink = Box::new(AddrSink::default());
     let mut raw: sys::DNSServiceRef = std::ptr::null_mut();
     // SAFETY: as `resolve` — `c_hostname` outlives the call and the
@@ -712,12 +789,73 @@ pub fn resolve_address(
     }
 }
 
+/// [`resolve_address`] where there is no `DNSServiceGetAddrInfo` — which
+/// is every build on `avahi-compat-libdns_sd`, and the fully unlinked
+/// build, whose `DNSServiceQueryRecord` stub reports the platform as
+/// unsupported exactly as before.
+///
+/// An `A` record *is* what `DNSServiceGetAddrInfo` reads, and
+/// `DNSServiceQueryRecord` takes the same interface index, so the
+/// property R-26 needed survives the change of mechanism: the address
+/// comes back from the one interface the browse happened on, not from
+/// whatever the system resolver would volunteer. IPv4 only, like the call
+/// it stands in for.
+#[cfg(not(lunalux_dnssd_bonjour))]
+fn address_of(
+    c_hostname: &CStr,
+    interface: InterfaceIndex,
+    timeout: Duration,
+) -> Result<Option<std::net::Ipv4Addr>, DnsSdError> {
+    let mut sink = Box::new(AddrSink::default());
+    let mut raw: sys::DNSServiceRef = std::ptr::null_mut();
+    // SAFETY: as `resolve` — `c_hostname` outlives the call and the
+    // context is a heap pointer that outlives `handle` below.
+    let code = unsafe {
+        sys::DNSServiceQueryRecord(
+            &mut raw,
+            0,
+            interface.get(),
+            c_hostname.as_ptr(),
+            sys::kDNSServiceType_A,
+            sys::kDNSServiceClass_IN,
+            a_record_reply,
+            &mut *sink as *mut AddrSink as *mut c_void,
+        )
+    };
+    check("DNSServiceQueryRecord", code)?;
+    let handle = Handle { raw };
+
+    let deadline = Instant::now() + timeout;
+    loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Ok(None);
+        }
+        let ready = wait_readable(&[handle.fd()], left).map_err(|e| DnsSdError::Failed {
+            call: "poll",
+            code: e.raw_os_error().unwrap_or(0),
+            detail: e.to_string(),
+        })?;
+        if ready.first() != Some(&true) {
+            continue;
+        }
+        handle.process("DNSServiceProcessResult")?;
+        if let Some(code) = sink.error.take() {
+            return Err(DnsSdError::from_code("DNSServiceQueryRecord", code));
+        }
+        if let Some(address) = sink.address.take() {
+            return Ok(Some(address));
+        }
+    }
+}
+
 #[derive(Debug, Default)]
 struct AddrSink {
     address: Option<std::net::Ipv4Addr>,
     error: Option<i32>,
 }
 
+#[cfg(lunalux_dnssd_bonjour)]
 unsafe extern "C" fn get_addr_info_reply(
     _sd: sys::DNSServiceRef,
     flags: sys::DNSServiceFlags,
@@ -757,6 +895,42 @@ unsafe extern "C" fn get_addr_info_reply(
     }
 }
 
+/// The four bytes of an `A` record, which is all an address is on the
+/// wire. A record going away arrives without the add flag and is not an
+/// answer, exactly as in [`get_addr_info_reply`]'s Bonjour equivalent.
+#[cfg(not(lunalux_dnssd_bonjour))]
+unsafe extern "C" fn a_record_reply(
+    _sd: sys::DNSServiceRef,
+    flags: sys::DNSServiceFlags,
+    _interface_index: u32,
+    error: sys::DNSServiceErrorType,
+    _fullname: *const c_char,
+    _rrtype: u16,
+    _rrclass: u16,
+    rdlen: u16,
+    rdata: *const c_void,
+    _ttl: u32,
+    context: *mut c_void,
+) {
+    // SAFETY: as `browse_reply`.
+    let sink = unsafe { &mut *(context as *mut AddrSink) };
+    if error != sys::kDNSServiceErr_NoError {
+        sink.error = Some(error);
+        return;
+    }
+    if flags & sys::kDNSServiceFlagsAdd == 0 {
+        return;
+    }
+    // SAFETY: the daemon guarantees `rdlen` readable bytes at `rdata`.
+    let bytes = unsafe { txt_bytes(rdata as *const u8, rdlen) };
+    // Anything but four bytes is not an `A` record. A device sending one
+    // is a device being odd, not a reason to fail the lookup — the caller
+    // falls back to connecting by name.
+    if let Ok(octets) = <[u8; 4]>::try_from(bytes.as_slice()) {
+        sink.address = Some(std::net::Ipv4Addr::from(octets));
+    }
+}
+
 // ------------------------------------------------------------- watching TXT
 
 #[derive(Debug, Default)]
@@ -784,6 +958,7 @@ impl TxtWatch {
     /// [`Resolved::fullname`] spells it, on the interface it was found on.
     pub fn start(fullname: &str, interface: InterfaceIndex) -> Result<TxtWatch, DnsSdError> {
         let name = c_string("a service name", fullname)?;
+        interface_is_honoured(interface)?;
         let mut sink = Box::new(TxtSink::default());
         let mut raw: sys::DNSServiceRef = std::ptr::null_mut();
         // SAFETY: as `Browse::start`.
@@ -895,6 +1070,7 @@ impl Registration {
     ) -> Result<Registration, DnsSdError> {
         let c_name = c_string("a service name", name)?;
         let c_type = c_string("a service type", service_type)?;
+        interface_is_honoured(interface)?;
         let record = txt.encode();
         let txt_len = u16::try_from(record.len())
             .map_err(|_| DnsSdError::BadName("that TXT record is too long".to_string()))?;
@@ -1132,8 +1308,9 @@ mod tests {
     /// error — the same "not yet, not no" contract [`resolve`] keeps, and
     /// the one a caller needs so a resolve that cannot get an address
     /// falls back to connecting by name instead of failing outright.
-    /// Unsupported on Linux (no daemon linked) reports that instead, which
-    /// this only requires to be a real answer either way.
+    /// A build with no DNS-SD linked reports that instead, and Avahi
+    /// reports that it has no local-only mode — which this only requires
+    /// to be a real answer either way.
     #[test]
     fn resolve_address_for_a_name_nothing_answers_to_does_not_hang_or_panic() {
         let result = resolve_address(
@@ -1144,7 +1321,51 @@ mod tests {
         match result {
             Ok(None) => {}
             Err(DnsSdError::Unsupported(_)) => {}
-            other => panic!("expected a timeout or an unsupported-platform error: {other:?}"),
+            Err(DnsSdError::NoLocalOnly(_)) => {}
+            other => panic!("expected a timeout or an unsupported answer: {other:?}"),
         }
+    }
+
+    /// LX-04: the refusal that keeps a Linux box from reporting itself as
+    /// having no discovery at all because loopback was chosen.
+    ///
+    /// It is the same assertion on both platforms, read from the same
+    /// constant: where the daemon has a local-only mode the call reaches
+    /// it, and where it does not the answer names that and nothing wider.
+    #[test]
+    fn a_daemon_without_local_only_says_so_rather_than_claiming_no_discovery() {
+        let error = Registration::start(
+            "lx04-local-only-probe",
+            "_lunaluxlo._tcp",
+            7811,
+            &Txt::new(),
+            InterfaceIndex::LOCAL_ONLY,
+        );
+        if sys::SUPPORTS_LOCAL_ONLY {
+            assert!(
+                !matches!(error, Err(DnsSdError::NoLocalOnly(_))),
+                "this daemon has local-only, so nothing may refuse it on those grounds"
+            );
+            return;
+        }
+        let Err(DnsSdError::NoLocalOnly(_)) = error else {
+            panic!("a daemon with no local-only mode must say that: {error:?}");
+        };
+    }
+
+    /// The names are checked before the interface is, so a bad name reads
+    /// the same on every platform rather than being shadowed by whichever
+    /// daemon this machine runs.
+    #[test]
+    fn a_bad_name_outranks_an_unhonoured_interface() {
+        let error = Registration::start(
+            "bad\0name",
+            "_lunaluxlo._tcp",
+            7811,
+            &Txt::new(),
+            InterfaceIndex::LOCAL_ONLY,
+        )
+        .expect_err("a name with a zero byte cannot be a C string");
+        assert!(matches!(error, DnsSdError::BadName(_)));
     }
 }

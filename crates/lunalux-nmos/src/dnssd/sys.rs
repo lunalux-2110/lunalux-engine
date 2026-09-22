@@ -8,18 +8,41 @@
 //! Linux — which is why the safe wrapper above this file is written
 //! platform-independently even though only macOS links it today.
 //!
-//! # Why the stubs exist
+//! # Which of these are real, and where that is decided
 //!
-//! On macOS these symbols live in libSystem, so nothing has to be linked
-//! and no build script is needed. Elsewhere they live in
-//! `libdns_sd.so`, which is only present when `avahi-compat-libdns_sd` is
-//! installed — so a `#[link]` there would make a LunaLux build fail on a
-//! machine that has no mDNS at all rather than on the one call that wanted
-//! it. Linux therefore gets stubs answering `kDNSServiceErr_Unsupported`,
-//! which the wrapper turns into [`crate::dnssd::DnsSdError::Unsupported`]:
-//! discovery reports itself as unavailable, and every other part of
-//! LunaLux carries on working. Turning that into a real Linux
-//! implementation is a link line and a CI package, not a rewrite.
+//! `build.rs` decides, not the target triple. On macOS these symbols live
+//! in libSystem, so nothing is linked and the whole API is simply there.
+//! On Linux they live in `libdns_sd.so` from `avahi-compat-libdns_sd`,
+//! which the build script finds and links — refusing the build with the
+//! one apt package named when it is absent, rather than degrading in
+//! silence (LX-04). It sets two cfgs:
+//!
+//! - `lunalux_dnssd` — there is an API to call. Without it every symbol
+//!   below is a stub answering `kDNSServiceErr_Unsupported`, which the
+//!   wrapper turns into [`crate::dnssd::DnsSdError::Unsupported`]:
+//!   discovery reports itself unavailable and the rest of LunaLux carries
+//!   on. `LUNALUX_NO_DNSSD=1` is how a machine with no mDNS at all asks
+//!   for that deliberately.
+//! - `lunalux_dnssd_bonjour` — the backend is Apple's *complete* API.
+//!
+//! # What avahi-compat does not have (LX-04, measured on the-brain)
+//!
+//! It is a compatibility layer, not a port, and two gaps matter here.
+//! Both were established by calling them rather than by reading about
+//! them:
+//!
+//! - **`DNSServiceGetAddrInfo` does not exist.** Not in its `dns_sd.h`,
+//!   not in `libdns_sd.so`'s exported symbols — a build that declared it
+//!   unconditionally would fail at the link line. It is therefore
+//!   declared only under `lunalux_dnssd_bonjour`, and
+//!   [`crate::dnssd::resolve_address`] reaches the same answer on Avahi
+//!   through an interface-scoped `A` record query, which is supported.
+//! - **The local-only interface index is refused.** The constant is in
+//!   its header, but `DNSServiceRegister` and `DNSServiceBrowse` both
+//!   answer `kDNSServiceErr_Unsupported` when given it.
+//!   [`SUPPORTS_LOCAL_ONLY`] is how the layer above says so in advance
+//!   instead of passing it down and reporting the platform as unsupported
+//!   when it plainly is not.
 
 #![allow(non_snake_case, non_upper_case_globals)]
 
@@ -32,6 +55,11 @@ pub type DNSServiceFlags = u32;
 pub type DNSServiceErrorType = i32;
 
 pub const kDNSServiceErr_NoError: DNSServiceErrorType = 0;
+/// `kDNSServiceErr_Unknown`. Apple's catch-all — and what
+/// `avahi-compat-libdns_sd` answers when it cannot reach `avahi-daemon`
+/// at all, where Bonjour would say [`kDNSServiceErr_ServiceNotRunning`]
+/// (LX-04, measured by pointing the compat layer at a dead D-Bus socket).
+pub const kDNSServiceErr_Unknown: DNSServiceErrorType = -65537;
 pub const kDNSServiceErr_Unsupported: DNSServiceErrorType = -65544;
 pub const kDNSServiceErr_NameConflict: DNSServiceErrorType = -65548;
 pub const kDNSServiceErr_ServiceNotRunning: DNSServiceErrorType = -65563;
@@ -63,6 +91,10 @@ pub const kDNSServiceProtocol_IPv4: u32 = 0x01;
 
 /// DNS record type 16, `TXT`. What a node's `ver_*` counters live in.
 pub const kDNSServiceType_TXT: u16 = 16;
+/// DNS record type 1, `A` — one IPv4 address. Queried directly where
+/// `DNSServiceGetAddrInfo` is absent; it is the record that call reads.
+#[cfg(not(lunalux_dnssd_bonjour))]
+pub const kDNSServiceType_A: u16 = 1;
 /// DNS class 1, `IN` (the Internet class).
 pub const kDNSServiceClass_IN: u16 = 1;
 
@@ -114,6 +146,7 @@ pub type DNSServiceRegisterReply = unsafe extern "C" fn(
     context: *mut c_void,
 );
 
+#[cfg(lunalux_dnssd_bonjour)]
 pub type DNSServiceGetAddrInfoReply = unsafe extern "C" fn(
     sdRef: DNSServiceRef,
     flags: DNSServiceFlags,
@@ -125,7 +158,7 @@ pub type DNSServiceGetAddrInfoReply = unsafe extern "C" fn(
     context: *mut c_void,
 );
 
-#[cfg(target_os = "macos")]
+#[cfg(lunalux_dnssd)]
 extern "C" {
     /// `DNSServiceBrowse(3)` — ask the daemon to report instances of
     /// `regtype` as they appear and disappear. Runs until the ref is
@@ -184,23 +217,6 @@ extern "C" {
         context: *mut c_void,
     ) -> DNSServiceErrorType;
 
-    /// `DNSServiceGetAddrInfo(3)` — turn a hostname into the address it
-    /// resolves to *on this interface*, the way [`DNSServiceResolve`]'s
-    /// `hosttarget` needs to be turned into something a socket can dial.
-    /// The interface scoping is the whole reason this is called rather
-    /// than handing the hostname to the system resolver: a `.local.` name
-    /// answered over one interface can still resolve, unscoped, to an
-    /// address this machine no longer has on another (R-26).
-    pub fn DNSServiceGetAddrInfo(
-        sdRef: *mut DNSServiceRef,
-        flags: DNSServiceFlags,
-        interfaceIndex: u32,
-        protocol: u32,
-        hostname: *const c_char,
-        callBack: DNSServiceGetAddrInfoReply,
-        context: *mut c_void,
-    ) -> DNSServiceErrorType;
-
     /// `DNSServiceUpdateRecord(3)` — replace the TXT record of a live
     /// registration in place, without withdrawing and re-announcing the
     /// service (which every controller watching would see as the node
@@ -229,7 +245,34 @@ extern "C" {
     pub fn DNSServiceRefDeallocate(sdRef: DNSServiceRef);
 }
 
-#[cfg(not(target_os = "macos"))]
+// `DNSServiceGetAddrInfo(3)`, which only Apple's implementation has.
+//
+// Declared apart from the rest because `avahi-compat-libdns_sd` does not
+// export it: linking a call to it on a Linux box is an undefined symbol,
+// not a runtime error. `crate::dnssd::resolve_address` uses it where it
+// exists and an `A` record query where it does not, so callers see one
+// behaviour on both.
+#[cfg(lunalux_dnssd_bonjour)]
+extern "C" {
+    /// `DNSServiceGetAddrInfo(3)` — turn a hostname into the address it
+    /// resolves to *on this interface*, the way [`DNSServiceResolve`]'s
+    /// `hosttarget` needs to be turned into something a socket can dial.
+    /// The interface scoping is the whole reason this is called rather
+    /// than handing the hostname to the system resolver: a `.local.` name
+    /// answered over one interface can still resolve, unscoped, to an
+    /// address this machine no longer has on another (R-26).
+    pub fn DNSServiceGetAddrInfo(
+        sdRef: *mut DNSServiceRef,
+        flags: DNSServiceFlags,
+        interfaceIndex: u32,
+        protocol: u32,
+        hostname: *const c_char,
+        callBack: DNSServiceGetAddrInfoReply,
+        context: *mut c_void,
+    ) -> DNSServiceErrorType;
+}
+
+#[cfg(not(lunalux_dnssd))]
 mod unsupported {
     use super::*;
 
@@ -306,21 +349,6 @@ mod unsupported {
 
     /// # Safety
     /// See [`DNSServiceBrowse`].
-    #[allow(clippy::too_many_arguments)]
-    pub unsafe fn DNSServiceGetAddrInfo(
-        _sdRef: *mut DNSServiceRef,
-        _flags: DNSServiceFlags,
-        _interfaceIndex: u32,
-        _protocol: u32,
-        _hostname: *const c_char,
-        _callBack: DNSServiceGetAddrInfoReply,
-        _context: *mut c_void,
-    ) -> DNSServiceErrorType {
-        kDNSServiceErr_Unsupported
-    }
-
-    /// # Safety
-    /// See [`DNSServiceBrowse`].
     pub unsafe fn DNSServiceUpdateRecord(
         _sdRef: DNSServiceRef,
         _recordRef: *mut c_void,
@@ -349,8 +377,27 @@ mod unsupported {
     pub unsafe fn DNSServiceRefDeallocate(_sdRef: DNSServiceRef) {}
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(lunalux_dnssd))]
 pub use unsupported::*;
 
 /// Whether this build can talk to a DNS-SD daemon at all.
-pub const SUPPORTED: bool = cfg!(target_os = "macos");
+pub const SUPPORTED: bool = cfg!(lunalux_dnssd);
+
+/// Whether this build's DNS-SD is Apple's own implementation rather than
+/// `avahi-compat-libdns_sd`.
+///
+/// The two are the same API and very nearly the same behaviour; where
+/// they differ, this is what says which one is underneath — the daemon to
+/// name in an operator's error message included.
+pub const BONJOUR: bool = cfg!(lunalux_dnssd_bonjour);
+
+/// Whether this build's daemon honours [the local-only interface
+/// index](kDNSServiceInterfaceIndexLocalOnly).
+///
+/// True on Apple's implementation, false on `avahi-compat-libdns_sd`,
+/// which answers `kDNSServiceErr_Unsupported` to both a registration and
+/// a browse made with it. A machine whose NMOS link is loopback therefore
+/// has no mDNS on Avahi — worth saying plainly at the point of the call,
+/// because "unsupported" about a Linux box that is running avahi-daemon
+/// and discovering devices over its media NIC reads as a lie otherwise.
+pub const SUPPORTS_LOCAL_ONLY: bool = BONJOUR;
