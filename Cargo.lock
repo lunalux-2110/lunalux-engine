@@ -1784,6 +1784,8 @@ version = "0.0.1"
 dependencies = [
  "clap",
  "lunalux-ptp",
+ "lunalux-ptp-clock",
+ "lunalux-timebase",
 ]
 
 [[package]]

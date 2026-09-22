@@ -140,17 +140,38 @@ impl HostClock {
     /// session's RTP timeline is already anchored (PTP-02). Callers that
     /// need to *say* something about the clock use [`HostClock::read`].
     pub fn coasting(&self) -> Result<PublishedClock, ClockError> {
-        // The magic is cleared when a service retires cleanly, so a
-        // reader holding the mapping notices even though its pages
-        // outlive the unlink.
-        if self.map.region().check() == Err(HeaderProblem::Uninitialised) {
-            return Err(ClockError::NotRunning {
+        match self.published() {
+            Some(clock) => Ok(clock),
+            // The magic is cleared when a service retires cleanly, so a
+            // reader holding the mapping notices even though its pages
+            // outlive the unlink. An unreadable sequence lock is the
+            // other way to get nothing back, and it is a different
+            // sentence.
+            None if self.map.region().check() == Err(HeaderProblem::Uninitialised) => {
+                Err(ClockError::NotRunning {
+                    path: self.path.clone(),
+                })
+            }
+            None => Err(ClockError::Corrupt {
                 path: self.path.clone(),
-            });
+            }),
         }
-        self.map.region().read().ok_or_else(|| ClockError::Corrupt {
-            path: self.path.clone(),
-        })
+    }
+
+    /// The reading with **no error value built** — what `now()` calls.
+    ///
+    /// Naming the failure costs a `PathBuf` clone, which is an
+    /// allocation, and `now()` is called per packet. In steady state that
+    /// branch is never taken, but a sender that outlives its PTP service
+    /// would take it for every packet of the rest of its life, and
+    /// conventions.md's hot-path rule should not depend on the service
+    /// staying up. `None` means "no clock here"; whoever wants to *say*
+    /// so calls [`HostClock::coasting`] and gets the sentence.
+    fn published(&self) -> Option<PublishedClock> {
+        if self.map.region().check() == Err(HeaderProblem::Uninitialised) {
+            return None;
+        }
+        self.map.region().read()
     }
 
     /// How long the service has been silent, or `None` while it is alive.
@@ -193,6 +214,7 @@ impl HostClock {
         HostTimeBase {
             host: SystemTimeBase::new(),
             clock: self,
+            holdover: Holdover::new(),
         }
     }
 }
@@ -228,12 +250,92 @@ pub fn grandmaster_of(clock: &PublishedClock) -> Option<GrandmasterId> {
 pub struct HostTimeBase {
     clock: HostClock,
     host: SystemTimeBase,
+    holdover: Holdover,
 }
 
 impl HostTimeBase {
     /// The clock underneath, for the slow-path questions.
     pub fn clock(&self) -> &HostClock {
         &self.clock
+    }
+
+    /// The reading to work from: the region's if there is one, otherwise
+    /// the last one this timebase saw.
+    ///
+    /// **This is what makes coasting true rather than aspirational.** A
+    /// reader whose service goes away still has to answer `now()`, and
+    /// the raw host clock is not an answer: it is a different epoch
+    /// entirely — grandmaster time on this bench is ~1.1e14 ns against
+    /// the host's ~3.0e15, so falling back to it moves the media clock
+    /// *backwards by a month*. A session's RTP timeline is already
+    /// anchored; what it needs when the discipline stops is the same
+    /// affine map, free-running from where it was (PTP-02: a media clock
+    /// that steps under a running session is not a media clock).
+    fn current(&self) -> Option<PublishedClock> {
+        match self.clock.published() {
+            Some(clock) => {
+                if clock.ever_locked {
+                    self.holdover.remember(&clock);
+                }
+                Some(clock)
+            }
+            None => self.holdover.recall(),
+        }
+    }
+}
+
+/// The last disciplined reading this timebase saw, kept for after the
+/// service goes.
+///
+/// The region's own sequence lock, on a private page — the problem is the
+/// same one (a snapshot read without tearing) and re-deriving the
+/// protocol beside the one that already has tests for it would be two
+/// places to get it wrong.
+///
+/// The region's protocol assumes **one** writer, and here every thread
+/// calling `now()` is a candidate. `writing` keeps that promise: one
+/// thread refreshes and the rest skip it, which costs nothing — they are
+/// all trying to store very nearly the same estimate, and the next call
+/// picks up what this one skipped.
+struct Holdover {
+    page: Box<[u8; crate::region::REGION_LEN]>,
+    writing: std::sync::atomic::AtomicBool,
+    seen: std::sync::atomic::AtomicBool,
+}
+
+impl Holdover {
+    fn new() -> Holdover {
+        Holdover {
+            page: Box::new([0u8; crate::region::REGION_LEN]),
+            writing: std::sync::atomic::AtomicBool::new(false),
+            seen: std::sync::atomic::AtomicBool::new(false),
+        }
+    }
+
+    fn region(&self) -> &crate::region::ClockRegion {
+        // SAFETY: the page is owned by this struct, is `REGION_LEN` long
+        // and page-sized, and `ClockRegion`'s alignment is asserted at or
+        // under eight by a test in `region.rs` — a `Box<[u8; 4096]>` from
+        // the global allocator meets that. Nothing else aliases it.
+        unsafe { &*(self.page.as_ptr() as *const crate::region::ClockRegion) }
+    }
+
+    fn remember(&self, clock: &PublishedClock) {
+        use std::sync::atomic::Ordering;
+        if self.writing.swap(true, Ordering::Acquire) {
+            return;
+        }
+        self.region().publish(clock);
+        self.seen.store(true, Ordering::Release);
+        self.writing.store(false, Ordering::Release);
+    }
+
+    fn recall(&self) -> Option<PublishedClock> {
+        use std::sync::atomic::Ordering;
+        if !self.seen.load(Ordering::Acquire) {
+            return None;
+        }
+        self.region().read()
     }
 }
 
@@ -243,23 +345,32 @@ impl TimeBase for HostTimeBase {
     /// called per packet).
     fn now(&self) -> MediaTime {
         let raw = self.host.raw_clock_ns().unwrap_or(0);
-        // Coasting, not `read`: a session already anchored to grandmaster
-        // time must not step because the service went away mid-send.
-        match self.clock.coasting() {
-            Ok(clock) if clock.ever_locked => MediaTime(clock.estimate(raw)),
+        // No error value is built on this path, in any branch: naming a
+        // refusal costs a `PathBuf` clone, and this runs per packet.
+        match self.current() {
+            Some(clock) if clock.ever_locked => MediaTime(clock.estimate(raw)),
             // Before the first lock there is no grandmaster time to
-            // report, and after the service is gone there is none to
-            // invent. The raw host clock is monotonic and honest, and
-            // `quality()` says so.
+            // report and none to invent. The raw host clock is monotonic
+            // and honest, and `quality()` says FreeRunning so nothing
+            // downstream mistakes it for PTP. *After* a first lock this
+            // arm is unreachable — `current()` keeps the estimate.
             _ => MediaTime(raw.min(i64::MAX as u64) as i64),
         }
     }
 
     fn quality(&self) -> ClockQuality {
-        let Ok(clock) = self.clock.coasting() else {
+        let gone = self.clock.published().is_none();
+        let Some(clock) = self.current() else {
             return ClockQuality::free_running("host-ptp (service not running)");
         };
-        let stale = self.clock.staleness(&clock);
+        // A service that has gone is holdover however fresh its last
+        // heartbeat was: there is nobody disciplining this clock any
+        // more, and that is exactly what holdover means.
+        let stale = if gone {
+            Some(Duration::ZERO)
+        } else {
+            self.clock.staleness(&clock)
+        };
         let state = match (clock.state, clock.ever_locked, stale.is_some()) {
             // A clock nobody is disciplining any more is coasting, which
             // is exactly what holdover means.
@@ -270,7 +381,8 @@ impl TimeBase for HostTimeBase {
         };
         let gm = grandmaster_of(&clock);
         let source = match (&gm, stale) {
-            (_, Some(_)) => "host-ptp (service stopped)".to_string(),
+            (_, Some(_)) if gone => "host-ptp (service stopped, coasting)".to_string(),
+            (_, Some(_)) => "host-ptp (service silent)".to_string(),
             (Some(gm), None) => format!(
                 "host-ptp gm={} domain={}",
                 gm.identity,

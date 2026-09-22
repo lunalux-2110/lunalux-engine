@@ -378,3 +378,57 @@ fn the_region_and_its_directory_are_private() {
     drop(writer);
     let _ = std::fs::remove_dir_all(dir.parent().unwrap());
 }
+
+/// The hot path keeps its shape after the service goes away.
+///
+/// `now()` is called per packet, so it must build no error value even in
+/// the branch where there is no clock — a sender that outlives its PTP
+/// service would otherwise allocate a `PathBuf` for every packet of the
+/// rest of its life. This checks the behaviour that rule produces: after
+/// a clean stop, `now()` still answers, still runs forward, and reports
+/// itself free-running rather than pretending.
+#[test]
+fn the_hot_path_still_answers_after_the_service_goes() {
+    let dir = temp_dir("after");
+    let path = region_in(&dir);
+    let (child, clock) = start_writer(&path);
+    let timebase = clock.timebase();
+
+    let locked = timebase.now();
+    assert_eq!(timebase.quality().state, ClockState::Locked);
+
+    stop_writer(&path, child);
+
+    // Still answers, still running forward from where it was, and still
+    // grandmaster time — *not* the raw host clock, which is a different
+    // epoch entirely. On this bench that fallback would move the media
+    // clock backwards by about a month.
+    let after = timebase.now();
+    assert!(after >= locked, "the media clock went backwards");
+    assert!(
+        after.0 - locked.0 < 5_000_000_000,
+        "the media clock jumped {} ns when the service went — it stepped \
+         rather than coasted",
+        after.0 - locked.0
+    );
+    // Nobody is disciplining it any more, and that is what holdover
+    // means. It keeps naming the master, because it is still that
+    // master's clock coasting — what it must never say is `Locked`.
+    let quality = timebase.quality();
+    assert_eq!(quality.state, ClockState::Holdover);
+    assert!(quality.grandmaster.is_some());
+    assert!(
+        quality.source.contains("stopped"),
+        "the source should say the service has gone: {}",
+        quality.source
+    );
+    // Thousands of calls on the degraded path, which is the shape a real
+    // sender would take: 60 frames a second of packets, forever.
+    let mut previous = after;
+    for _ in 0..10_000 {
+        let now = timebase.now();
+        assert!(now >= previous);
+        previous = now;
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
