@@ -351,7 +351,7 @@ fn scan_for_masters(cli: &Cli) -> Result<ExitCode, String> {
     }
 
     println!(
-        "{:<7} {:<24} {:>4} {:>4} {:>5} {:>5} {:>4} {:<9} {:>4} {:>7} {}",
+        "{:<7} {:<24} {:>4} {:>4} {:>5} {:>5} {:>4} {:<9} {:>4} {:>7} FROM",
         "DOMAIN",
         "GRANDMASTER",
         "PRI1",
@@ -361,8 +361,7 @@ fn scan_for_masters(cli: &Cli) -> Result<ExitCode, String> {
         "STEP",
         "TIMESCALE",
         "SEEN",
-        "EVERY",
-        "FROM"
+        "EVERY"
     );
     for master in &report.masters {
         println!(

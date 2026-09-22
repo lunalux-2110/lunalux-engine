@@ -234,7 +234,7 @@ pub fn scan(cfg: &ScanConfig) -> io::Result<ScanReport> {
         let left = window.saturating_sub(started.elapsed());
         // A short poll rather than one long one: the remaining window is
         // the bound, and waking often costs nothing on an idle socket.
-        let timeout_ms = (left.as_millis() as i32).min(200).max(1);
+        let timeout_ms = (left.as_millis() as i32).clamp(1, 200);
         if !wait_readable(&socket, timeout_ms)? {
             continue;
         }
