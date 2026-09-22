@@ -465,6 +465,23 @@ typedef struct {
    * would be surface without evidence.
    */
   uint16_t audio_channels;
+  /**
+   * Microseconds of audio in one packet (`a=ptime`). **Zero takes ST
+   * 2110-30's 1 ms**, which is what an ordinary 2110-30 receiver
+   * expects.
+   *
+   * It is a field because one real receiver needs it to be. A
+   * Blackmagic converter advertises 2ch/1 ms in its NMOS capabilities
+   * and answers `200` to that carve — then silently declines to embed
+   * it into its SDI output, and embeds only its native **16 channels
+   * at 125 µs** (measured at the bench, 2026-09-21; see PTP-02's
+   * notes). Receiver capabilities are advertising, not behaviour.
+   *
+   * Shorter packets are not free: at 125 µs an essence sends eight
+   * times as many datagrams as at 1 ms for the same audio. Pass zero
+   * unless something at the far end has told you otherwise.
+   */
+  uint32_t audio_packet_time_us;
 } LlSenderConfig;
 
 /**
@@ -655,6 +672,29 @@ extern "C" {
  * [`lunalux_engine_free`].
  */
 LlEngine *lunalux_engine_new(void);
+
+/**
+ * Create an engine whose media clock is **this machine's PTP clock**.
+ *
+ * ADR 0030 §7: every tool reads the one clock the machine's PTP service
+ * keeps locked, and runs no follower of its own. This engine's senders
+ * therefore stamp RTP timestamps traceable to the house grandmaster, and
+ * [`lunalux_sender_describe`](crate::sender::lunalux_sender_describe)
+ * declares `a=ts-refclk:ptp=…` for them — but **only while the service
+ * really is locked**. An unlocked or acquiring service declares
+ * `localmac`, honestly, without the caller having to ask (ADR 0027 §5).
+ *
+ * Returns **null when this machine has no PTP service running**, with the
+ * reason in [`lunalux_last_error`](crate::error::lunalux_last_error).
+ * That is the ordinary state of a machine nobody has switched PTP on for,
+ * and a caller is expected to fall back to [`lunalux_engine_new`] and say
+ * so — never to open a PTP port of its own (ADR 0030 §1).
+ *
+ * A process may hold this **and** a system-clock engine at once: the
+ * clock belongs to the transmission, and a plugin receiving on one while
+ * sending on the other is an ordinary thing to want.
+ */
+LlEngine *lunalux_engine_new_on_host_clock(void);
 
 /**
  * Stop every session this engine owns and release the handle.
@@ -1059,15 +1099,32 @@ char *lunalux_interface_list(void);
  * [`lunalux_sender_sdp`] exists for a running sender and why that one is
  * the authority.
  *
+ * **`engine` is the clock this prediction is made on**, and passing the
+ * one the sender will actually be opened on is the whole point of the
+ * argument. PTP-02 left a note here saying that the day an FFI engine
+ * gained a disciplined timebase, describing against a freshly-made system
+ * clock would become the OBS-FIX-03 bug again — a prediction and an
+ * authority deriving `ts-refclk` from two different clocks. OBS-05 gave
+ * it one ([`lunalux_engine_new_on_host_clock`](crate::engine::
+ * lunalux_engine_new_on_host_clock)), so this takes the engine and the
+ * note is discharged.
+ *
+ * Null `engine` predicts on the system clock — free-running, `localmac`
+ * — which is the honest answer for a caller that has no engine and is
+ * what every caller got before this argument existed.
+ *
  * Returns a string to free with `lunalux_string_free`, or null with the
  * reason in `lunalux_last_error()`.
  *
  * # Safety
  *
- * `config` must point to one readable [`LlSenderConfig`] whose strings are
- * null or NUL-terminated.
+ * `engine` must be null or a live handle from `lunalux_engine_new` /
+ * `lunalux_engine_new_on_host_clock`. `config` must point to one readable
+ * [`LlSenderConfig`] whose strings are null or NUL-terminated.
  */
-char *lunalux_sender_describe(const LlSenderConfig *config, LlEssence essence);
+char *lunalux_sender_describe(const LlEngine *engine,
+                              const LlSenderConfig *config,
+                              LlEssence essence);
 
 /**
  * Open a sender and start its session.

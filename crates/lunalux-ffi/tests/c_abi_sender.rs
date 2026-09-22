@@ -107,6 +107,7 @@ impl Plan {
                 .as_ref()
                 .map_or(ptr::null(), |d| d.as_ptr()),
             audio_channels: 0,
+            audio_packet_time_us: 0,
         }
     }
 }
@@ -224,7 +225,7 @@ fn frames_packed_through_the_c_abi_arrive_intact() {
     // What it *would* send, asked before it exists — the transport file a
     // controller is offered for a sender nobody has started yet.
     // SAFETY: one readable config whose strings outlive the call.
-    let predicted = unsafe { lunalux_sender_describe(&config, LlEssence::All) };
+    let predicted = unsafe { lunalux_sender_describe(std::ptr::null(), &config, LlEssence::All) };
     assert!(!predicted.is_null(), "describe: {}", last_error());
     // SAFETY: the string this library just returned, not yet freed.
     let predicted_text = unsafe { CStr::from_ptr(predicted) }
@@ -449,7 +450,7 @@ fn the_sender_abi_refuses_the_c_mistakes() {
     // SAFETY: every pointer here is deliberately null, which is exactly
     // what these calls must survive.
     unsafe {
-        assert!(lunalux_sender_describe(ptr::null(), LlEssence::All).is_null());
+        assert!(lunalux_sender_describe(ptr::null(), ptr::null(), LlEssence::All).is_null());
         assert_eq!(
             lunalux_sender_open(ptr::null_mut(), ptr::null(), ptr::null_mut()),
             LL_ERR_NULL_ARG
@@ -502,6 +503,7 @@ fn the_sender_abi_refuses_the_c_mistakes() {
         multicast_loop: 0,
         audio_destination: ptr::null(),
         audio_channels: 0,
+        audio_packet_time_us: 0,
     };
     let mut sender: *mut LlSender = ptr::null_mut();
     // SAFETY: a live engine and a readable config whose strings outlive the
@@ -922,7 +924,9 @@ fn an_essence_a_sender_does_not_carry_is_refused_by_name() {
     // And the same question asked of a configuration rather than a running
     // sender, which is how a standing NMOS sender is described.
     // SAFETY: one readable config whose strings outlive the call.
-    assert!(unsafe { lunalux_sender_describe(&config, LlEssence::Audio) }.is_null());
+    assert!(
+        unsafe { lunalux_sender_describe(std::ptr::null(), &config, LlEssence::Audio) }.is_null()
+    );
 
     // SAFETY: live handles, each freed exactly once.
     unsafe {
@@ -983,7 +987,7 @@ fn every_transport_file_declares_this_machine_s_free_running_clock() {
     // The prediction: the file a standing sender is advertised by, before
     // anything has started it. This is the one that was empty.
     // SAFETY: one readable config whose strings outlive the call.
-    let predicted = unsafe { lunalux_sender_describe(&config, LlEssence::All) };
+    let predicted = unsafe { lunalux_sender_describe(std::ptr::null(), &config, LlEssence::All) };
     assert!(!predicted.is_null(), "describe: {}", last_error());
     // SAFETY: the string this library just returned, not yet freed.
     let predicted_text = unsafe { CStr::from_ptr(predicted) }
@@ -1060,4 +1064,167 @@ fn every_transport_file_declares_this_machine_s_free_running_clock() {
         lunalux_sender_free(sender);
         lunalux_engine_free(engine);
     }
+}
+
+/// **OBS-05: the embed shape.** A Blackmagic converter advertises
+/// 2ch/1 ms in its NMOS capabilities, answers `200` to that carve, and
+/// then silently declines to embed it — it embeds only its native 16
+/// channels at 125 µs (bench, 2026-09-21). So a consumer has to be able
+/// to ask for that shape, and the SDP has to say it, because the SDP is
+/// what the converter reads.
+#[test]
+fn an_audio_essence_can_be_carved_for_the_converters_embed_shape() {
+    let sender = Plan::on(41_100).with_audio(41_100);
+    let mut config = sender.config();
+    config.audio_channels = 16;
+    config.audio_packet_time_us = 125;
+
+    // SAFETY: one readable config whose strings are NUL-terminated.
+    let described = unsafe { lunalux_sender_describe(std::ptr::null(), &config, LlEssence::Audio) };
+    assert!(!described.is_null(), "{}", last_error());
+    // SAFETY: a string this library returned, read before it is freed.
+    let sdp = unsafe { CStr::from_ptr(described) }
+        .to_str()
+        .expect("utf-8")
+        .to_string();
+    // SAFETY: the pointer `lunalux_sender_describe` returned, freed once.
+    unsafe { lunalux_string_free(described) };
+
+    assert!(
+        sdp.contains("L24/48000/16"),
+        "the essence is not 16 channels: {sdp}"
+    );
+    assert!(
+        sdp.contains("a=ptime:0.125"),
+        "the essence does not declare 125 us packets: {sdp}"
+    );
+}
+
+/// Zero is ST 2110-30's own 1 ms, so a consumer that has not thought
+/// about packet time gets the shape every ordinary receiver expects.
+#[test]
+fn an_unset_packet_time_is_the_2110_30_default() {
+    let sender = Plan::on(41_110).with_audio(41_110);
+    let mut config = sender.config();
+    config.audio_channels = 2;
+    config.audio_packet_time_us = 0;
+
+    // SAFETY: one readable config whose strings are NUL-terminated.
+    let described = unsafe { lunalux_sender_describe(std::ptr::null(), &config, LlEssence::Audio) };
+    assert!(!described.is_null(), "{}", last_error());
+    // SAFETY: a string this library returned, read before it is freed.
+    let sdp = unsafe { CStr::from_ptr(described) }
+        .to_str()
+        .expect("utf-8")
+        .to_string();
+    // SAFETY: the pointer `lunalux_sender_describe` returned, freed once.
+    unsafe { lunalux_string_free(described) };
+
+    assert!(sdp.contains("L24/48000/2"), "{sdp}");
+    assert!(sdp.contains("a=ptime:1"), "{sdp}");
+    assert!(!sdp.contains("a=ptime:0.125"), "{sdp}");
+}
+
+/// A packet time no whole number of samples fits is refused **by name**,
+/// at config time, rather than arriving later as a packetize error.
+#[test]
+fn a_packet_time_that_does_not_divide_is_refused_by_name() {
+    let sender = Plan::on(41_120).with_audio(41_120);
+    let mut config = sender.config();
+    config.audio_channels = 2;
+    // 7 us of 48 kHz is a third of a sample.
+    config.audio_packet_time_us = 7;
+
+    // SAFETY: one readable config whose strings are NUL-terminated.
+    let described = unsafe { lunalux_sender_describe(std::ptr::null(), &config, LlEssence::Audio) };
+    assert!(described.is_null(), "a 7 us packet should be refused");
+    assert!(!last_error().is_empty(), "a refusal with no sentence in it");
+}
+
+/// **PTP-02's note, discharged.** It said that the day an FFI engine
+/// gained a disciplined timebase, describing against a freshly-made
+/// system clock would become the OBS-FIX-03 bug again: a standing
+/// advertisement and a running sender deriving `ts-refclk` from two
+/// different clocks.
+///
+/// OBS-05 gave it one, so the prediction now takes the engine. This
+/// checks the coupling exists — that what `describe` says about the
+/// clock is a function of the engine handed to it, and not of a clock it
+/// made up. It runs on a machine with no PTP service, where both answers
+/// are `localmac`; the assertion that matters is that the *same* engine
+/// answers the *same* way for the prediction and for the running sender.
+#[test]
+fn a_prediction_and_a_running_sender_read_one_clock() {
+    let plan = Plan::on(41_130);
+    let config = plan.config();
+
+    let engine = lunalux_engine_new();
+    assert!(!engine.is_null(), "{}", last_error());
+
+    // SAFETY: a live engine, one readable config with NUL-terminated
+    // strings.
+    let predicted = unsafe { lunalux_sender_describe(engine, &config, LlEssence::All) };
+    assert!(!predicted.is_null(), "{}", last_error());
+    // SAFETY: a string this library returned, read before it is freed.
+    let predicted_sdp = unsafe { CStr::from_ptr(predicted) }
+        .to_str()
+        .expect("utf-8")
+        .to_string();
+    // SAFETY: the pointer describe returned, freed once.
+    unsafe { lunalux_string_free(predicted) };
+
+    let mut sender = ptr::null_mut();
+    // SAFETY: a live engine, a readable config, writable storage for one
+    // pointer.
+    let rc = unsafe { lunalux_sender_open(engine, &config, &mut sender) };
+    assert_eq!(rc, LL_OK, "{}", last_error());
+
+    // SAFETY: a live sender handle.
+    let running = unsafe { lunalux_sender_sdp(sender, LlEssence::All) };
+    assert!(!running.is_null(), "{}", last_error());
+    // SAFETY: a string this library returned, read before it is freed.
+    let running_sdp = unsafe { CStr::from_ptr(running) }
+        .to_str()
+        .expect("utf-8")
+        .to_string();
+    // SAFETY: the pointer sdp returned, freed once.
+    unsafe { lunalux_string_free(running) };
+
+    let refclk = |sdp: &str| -> String {
+        sdp.lines()
+            .find(|line| line.starts_with("a=ts-refclk:"))
+            .unwrap_or("(none)")
+            .to_string()
+    };
+    assert_eq!(
+        refclk(&predicted_sdp),
+        refclk(&running_sdp),
+        "the prediction and the running sender disagree about the clock\n\
+         predicted:\n{predicted_sdp}\nrunning:\n{running_sdp}"
+    );
+
+    // SAFETY: live handles, each freed once.
+    unsafe {
+        lunalux_sender_free(sender);
+        lunalux_engine_free(engine);
+    }
+}
+
+/// A null engine still describes — the honest free-running answer, and
+/// what every caller got before the argument existed.
+#[test]
+fn describing_without_an_engine_is_free_running() {
+    let plan = Plan::on(41_140);
+    let config = plan.config();
+    // SAFETY: a null engine is explicitly allowed; the config is readable.
+    let described = unsafe { lunalux_sender_describe(ptr::null(), &config, LlEssence::Video) };
+    assert!(!described.is_null(), "{}", last_error());
+    // SAFETY: a string this library returned, read before it is freed.
+    let sdp = unsafe { CStr::from_ptr(described) }
+        .to_str()
+        .expect("utf-8")
+        .to_string();
+    // SAFETY: the pointer describe returned, freed once.
+    unsafe { lunalux_string_free(described) };
+    assert!(sdp.contains("a=ts-refclk:localmac"), "{sdp}");
 }

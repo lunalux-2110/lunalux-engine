@@ -232,6 +232,10 @@ fn body_of(text: &str, name: &str) -> String {
 fn the_surface_is_the_documented_one() {
     let expected = [
         "lunalux_engine_new",
+        // OBS-05: an engine on this machine's PTP clock (ADR 0030 §7), so
+        // a consumer can send traceable timestamps without running a
+        // follower of its own.
+        "lunalux_engine_new_on_host_clock",
         "lunalux_engine_free",
         "lunalux_string_free",
         "lunalux_last_error",

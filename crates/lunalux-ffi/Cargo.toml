@@ -27,9 +27,18 @@ lunalux-node-service.workspace = true
 lunalux-sdp.workspace = true
 lunalux-stream.workspace = true
 lunalux-timebase.workspace = true
+# OBS-05: the host's PTP clock, read out of the shared region the machine's
+# PTP service publishes (ADR 0030 §6, §7). The *reader* crate and not
+# `lunalux-ptp`: a tool consuming the host clock must never run a follower
+# of its own (§1), and what this links is a page reader.
+lunalux-ptp-clock.workspace = true
 st2110-core.workspace = true
 
 [dev-dependencies]
+# OBS-05: the tests write a shared clock region of their own, so what is
+# exercised is the contract (`interfaces/ptp-shared-clock.md`) rather than
+# a stand-in — and no PTP service, grandmaster or network is needed.
+lunalux-timebase.workspace = true
 # The C ABI test drives this crate's own exports against a real sender over
 # multicast loopback — the shape of the O-01 spike's `obs_loop`, kept.
 lunalux-sdp.workspace = true

@@ -180,6 +180,21 @@ pub struct LlSenderConfig {
     /// device speaks and a format matrix nobody has interoperated against
     /// would be surface without evidence.
     pub audio_channels: u16,
+    /// Microseconds of audio in one packet (`a=ptime`). **Zero takes ST
+    /// 2110-30's 1 ms**, which is what an ordinary 2110-30 receiver
+    /// expects.
+    ///
+    /// It is a field because one real receiver needs it to be. A
+    /// Blackmagic converter advertises 2ch/1 ms in its NMOS capabilities
+    /// and answers `200` to that carve — then silently declines to embed
+    /// it into its SDI output, and embeds only its native **16 channels
+    /// at 125 µs** (measured at the bench, 2026-09-21; see PTP-02's
+    /// notes). Receiver capabilities are advertising, not behaviour.
+    ///
+    /// Shorter packets are not free: at 125 µs an essence sends eight
+    /// times as many datagrams as at 1 ms for the same audio. Pass zero
+    /// unless something at the far end has told you otherwise.
+    pub audio_packet_time_us: u32,
 }
 
 /// What a sender is, read once at open.
@@ -328,15 +343,31 @@ pub struct LlSenderStats {
 /// [`lunalux_sender_sdp`] exists for a running sender and why that one is
 /// the authority.
 ///
+/// **`engine` is the clock this prediction is made on**, and passing the
+/// one the sender will actually be opened on is the whole point of the
+/// argument. PTP-02 left a note here saying that the day an FFI engine
+/// gained a disciplined timebase, describing against a freshly-made system
+/// clock would become the OBS-FIX-03 bug again — a prediction and an
+/// authority deriving `ts-refclk` from two different clocks. OBS-05 gave
+/// it one ([`lunalux_engine_new_on_host_clock`](crate::engine::
+/// lunalux_engine_new_on_host_clock)), so this takes the engine and the
+/// note is discharged.
+///
+/// Null `engine` predicts on the system clock — free-running, `localmac`
+/// — which is the honest answer for a caller that has no engine and is
+/// what every caller got before this argument existed.
+///
 /// Returns a string to free with `lunalux_string_free`, or null with the
 /// reason in `lunalux_last_error()`.
 ///
 /// # Safety
 ///
-/// `config` must point to one readable [`LlSenderConfig`] whose strings are
-/// null or NUL-terminated.
+/// `engine` must be null or a live handle from `lunalux_engine_new` /
+/// `lunalux_engine_new_on_host_clock`. `config` must point to one readable
+/// [`LlSenderConfig`] whose strings are null or NUL-terminated.
 #[no_mangle]
 pub unsafe extern "C" fn lunalux_sender_describe(
+    engine: *const LlEngine,
     config: *const LlSenderConfig,
     essence: LlEssence,
 ) -> *mut c_char {
@@ -354,23 +385,24 @@ pub unsafe extern "C" fn lunalux_sender_describe(
         }
     };
 
+    // The engine's own clock, read once, before the closure — so the
+    // prediction and the sender that will run on this engine derive
+    // `ts-refclk` from the same clock, which is what PTP-02's note asked
+    // for. A null engine has no clock and gets the honest free-running
+    // one.
+    let quality = if engine.is_null() {
+        SystemTimeBase::new().quality()
+    } else {
+        // SAFETY: the caller contract — null or a live engine handle,
+        // borrowed for this call only.
+        let engine = unsafe { &*engine };
+        let guard = crate::engine::lock(engine.shared());
+        guard.timebase().quality()
+    };
+
     let described = guard::catch(|| {
         let origin = origin_address(&read.interface);
-        // `SystemTimeBase` here is not a placeholder, it is the truth:
-        // `lunalux_engine_new` builds every FFI engine on the system
-        // clock, so a described sender and a running one are the same
-        // free-running clock and the prediction cannot diverge.
-        //
-        // **If an FFI engine ever gains a disciplined timebase, this line
-        // becomes the OBS-FIX-03 bug again** — a prediction and an
-        // authority deriving `ts-refclk` from two different clocks — and
-        // the fix is to take the quality from that engine rather than
-        // from a fresh one here. PTP-02 left it alone because inventing
-        // the coupling before the capability exists is how a seam ends up
-        // wrong in both places.
-        let description = read
-            .config
-            .to_stream_description(origin, &SystemTimeBase::new().quality());
+        let description = read.config.to_stream_description(origin, &quality);
         only(description, essence)
     });
     match described {
@@ -961,7 +993,10 @@ unsafe fn plan(config: &LlSenderConfig) -> Result<Planned, (i32, String)> {
             };
             let format = AudioFormat::new(SampleFormat::L24, AUDIO_SAMPLE_RATE, channels)
                 .map_err(|e| (LL_ERR_CONFIG, e.to_string()))?;
-            let audio = AudioConfig::new(destination).with_format(format);
+            let mut audio = AudioConfig::new(destination).with_format(format);
+            if config.audio_packet_time_us != 0 {
+                audio = audio.with_ptime_ns(u64::from(config.audio_packet_time_us) * 1_000);
+            }
             // Refused here rather than at session start, so a bad channel
             // count names itself instead of arriving as a packetize error.
             audio
