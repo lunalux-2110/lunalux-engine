@@ -113,8 +113,24 @@ echo "  evidence  $OUT"
 # ------------------------------------------------ 0. privileges, granted once
 if [ "$GRANT" = 1 ]; then
     step "granting this checkout what hardware timestamping needs (asks for sudo once)"
-    sudo setcap cap_net_admin,cap_net_bind_service=ep "$PTPWATCH" "$BENCH"
-    id -nG | tr ' ' '\n' | grep -qx clock || sudo usermod -aG clock "$USER"
+    sudo setcap cap_net_admin,cap_net_bind_service=ep "$PTPWATCH" "$BENCH" || exit 1
+    echo "    granted: $(getcap "$PTPWATCH")"
+    if ! id -nG | tr ' ' '\n' | grep -qx clock; then
+        sudo usermod -aG clock "$USER" || exit 1
+        # A group added to your account is not a group this shell has:
+        # the set is fixed at login. Saying so beats the check below
+        # failing two lines later for a reason that looks like the
+        # usermod not having worked.
+        cat <<EOF
+
+    $USER is now in the 'clock' group, but **this shell is not** — a
+    process's groups are fixed when it starts. Log out and back in (or
+    start a new shell with: newgrp clock) and run this again without
+    --grant.
+EOF
+        exit 0
+    fi
+    pass "already in the 'clock' group"
 fi
 
 MISSING=0

@@ -212,12 +212,14 @@ impl LinuxIo {
             owns_hwtstamp,
             tx_stamp_misses: 0,
         };
-        // Seed the bridge before the first packet: a follower that
-        // published an anchor from an unmeasured map would put a
-        // reader's clock wherever the two crystals happened to be.
-        for _ in 0..4 {
-            io.sample_raw_map();
-        }
+        // One sample before the first packet, so the map is never empty:
+        // a follower that published an anchor from an unmeasured bridge
+        // would put a reader's clock wherever the two crystals happened
+        // to be. One is enough and more would be wasted — samples taken
+        // back to back share an instant, so they buy no baseline and the
+        // rate stays unknown either way. The follower needs seconds to
+        // lock, by which time the loop's 4 Hz has filled the window.
+        io.sample_raw_map();
         Ok(io)
     }
 
