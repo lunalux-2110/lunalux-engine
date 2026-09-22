@@ -905,3 +905,42 @@ fn raw_get(port: u16, path: &str) -> (u16, Value) {
         .expect("a status line");
     (status, serde_json::from_str(body).unwrap_or(Value::Null))
 }
+
+/// **The cross-domain scanner's endpoint** (ADR 0030 §9): a person who
+/// does not know their domain can ask this machine what is announcing,
+/// over the node service's ordinary HTTP and without a lease.
+///
+/// On a host that runs no PTP service there is nothing to listen with,
+/// and saying so is the answer — an empty list would read as "no
+/// grandmasters on this network", which is a different and much more
+/// misleading thing.
+#[test]
+fn the_machine_can_be_asked_what_is_announcing() {
+    let hosted = Hosted::start();
+    let (status, body) = raw_get(hosted.port, &format!("{}/ptp-scan", wire::PREFIX));
+
+    assert_eq!(status, 400, "an unarmed host cannot scan and must say so");
+    let said = body["error"].as_str().unwrap_or_default();
+    assert!(!said.is_empty(), "a refusal with no sentence in it");
+    assert!(
+        !wire::says_attach_again(&body),
+        "a host that cannot scan is not a host asking for another attach"
+    );
+}
+
+/// The scan is a read, and it lives at a single path segment like every
+/// other route here — `ptp-scan`, not a nested `ptp/scan`.
+#[test]
+fn the_scan_route_is_a_read_at_one_segment() {
+    let hosted = Hosted::start();
+    let answer = hosted
+        .service
+        .respond("POST", &format!("{}/ptp-scan", wire::PREFIX), Some("{}"));
+    assert_eq!(answer.status, 405);
+    // The nested spelling is not a route, and must 404 rather than
+    // quietly becoming one.
+    let answer = hosted
+        .service
+        .respond("GET", &format!("{}/ptp/scan", wire::PREFIX), None);
+    assert_eq!(answer.status, 404);
+}

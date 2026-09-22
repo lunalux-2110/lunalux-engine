@@ -180,6 +180,9 @@ pub struct Service {
     /// built in a test has a clock subsystem that answers questions and
     /// never opens a socket.
     ptp: Arc<crate::ptp::PtpSupervisor>,
+    /// The media network, for a scan with no PTP link named. The host
+    /// sets it; the service never looks it up.
+    media_interface: Mutex<Option<String>>,
     inner: Mutex<Inner>,
     /// Signalled whenever a parked long poll might have something to
     /// collect — a change arrived, or its attachment went away.
@@ -195,6 +198,7 @@ impl Service {
         Self {
             node,
             ptp: Arc::new(crate::ptp::PtpSupervisor::new()),
+            media_interface: Mutex::new(None),
             inner: Mutex::new(Inner::default()),
             changed: Condvar::new(),
             lease: DEFAULT_LEASE,
@@ -229,6 +233,33 @@ impl Service {
         &self.ptp
     }
 
+    /// The media interface a scan falls back to when no PTP link is
+    /// named, set by the host from its own settings.
+    ///
+    /// Held here rather than passed per call because the route has no
+    /// way to know it: the service deliberately knows nothing about its
+    /// host (ADR 0022), so the host tells it once.
+    pub fn set_media_interface(&self, name: Option<&str>) {
+        if let Ok(mut slot) = self.media_interface.lock() {
+            *slot = name.map(str::to_string).filter(|n| !n.trim().is_empty());
+        }
+    }
+
+    fn ptp_scan(&self, query: &str) -> ServiceResponse {
+        let seconds = wire::query_value(query, "seconds")
+            .and_then(|value| value.parse::<f64>().ok())
+            .unwrap_or(lunalux_ptp::scan::DEFAULT_SCAN_SECONDS);
+        let media = self
+            .media_interface
+            .lock()
+            .ok()
+            .and_then(|slot| slot.clone());
+        match self.ptp.scan(seconds, media.as_deref()) {
+            Ok(report) => ServiceResponse::ok(wire::ptp_scan_json(&report)),
+            Err(problem) => ServiceResponse::refused(problem),
+        }
+    }
+
     /// Answers one request.
     ///
     /// `path` is the request's URL, query and all. **This can block** for up
@@ -260,6 +291,7 @@ impl Service {
             wire::CHANGES,
             wire::RESOURCES,
             wire::PTP,
+            wire::PTP_SCAN,
         ]
         .contains(&route);
         if !known {
@@ -283,7 +315,10 @@ impl Service {
             // anything an attachment owns, and a diagnostics page needs
             // it before anything has registered. See `wire::PTP`.
             ("GET", wire::PTP) => ServiceResponse::ok(wire::ptp_status_json(&self.ptp.status())),
-            (_, wire::CHANGES | wire::RESOURCES | wire::PTP) => ServiceResponse {
+            // ADR 0030 §9. Blocks for the length of the scan, like the
+            // changes long poll above and for a shorter time.
+            ("GET", wire::PTP_SCAN) => self.ptp_scan(query),
+            (_, wire::CHANGES | wire::RESOURCES | wire::PTP | wire::PTP_SCAN) => ServiceResponse {
                 status: 405,
                 body: wire::error_json("read this one with GET", false),
             },

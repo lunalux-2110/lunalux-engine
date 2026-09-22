@@ -363,6 +363,93 @@ mod tests {
         );
     }
 
+    /// PTP-05, ADR 0030 §9: the scanner turns "you must already know your
+    /// domain" into a list.
+    ///
+    /// It is a section of its own rather than part of the clock panel,
+    /// because the panel answers "what is my clock doing" and this
+    /// answers "what is out there" — and an operator reaching for this
+    /// usually has no clock yet.
+    #[test]
+    fn the_operator_can_find_out_which_domains_have_grandmasters() {
+        assert!(PAGE.contains("<section id=\"ptp-scan-section\">"));
+        assert!(PAGE.contains("Find grandmasters"));
+        for control in [
+            "ptp-scan-go",
+            "ptp-scan-seconds",
+            "ptp-scan-rows",
+            "ptp-scan-advice",
+            "ptp-scan-counts",
+        ] {
+            assert!(PAGE.contains(control), "the scanner has no {control}");
+        }
+        // Read from the machine service's own control channel, beside the
+        // status route and derived from the same constant.
+        assert!(
+            PAGE.contains("PTP_URL + '-scan?seconds='"),
+            "the scan is not read from the node service's own route"
+        );
+        // Every field ADR 0030 §9 names has a column.
+        for column in [
+            "Domain",
+            "Grandmaster",
+            "Pri&nbsp;1",
+            "Pri&nbsp;2",
+            "Class",
+            "Steps",
+            "Timescale",
+        ] {
+            assert!(
+                PAGE.contains(&format!("<th>{column}</th>"))
+                    || PAGE.contains(&format!("<th class=\"num\">{column}</th>")),
+                "the scan table has no {column} column"
+            );
+        }
+    }
+
+    /// **On request only.** A scan is a bounded listen with a person
+    /// waiting at the end of it; a page that started one on a timer would
+    /// be a permanent second listener on the wire, which is the thing the
+    /// brief is at pains to avoid.
+    #[test]
+    fn the_scanner_never_runs_itself() {
+        assert!(
+            !PAGE.contains("poll(renderPtpScan") && !PAGE.contains("poll(ptpScan"),
+            "the scanner is on a timer"
+        );
+        assert!(
+            PAGE.contains("$('ptp-scan-go').onclick"),
+            "nothing but a button starts a scan"
+        );
+    }
+
+    /// The list is only worth having if it can be *acted* on: each row
+    /// fills the domain box in, which is the whole errand an operator
+    /// came here for.
+    #[test]
+    fn a_scan_row_sets_the_domain_it_found() {
+        assert!(
+            PAGE.contains("'Use domain ' + master.domain"),
+            "a scan row offers no way to use what it found"
+        );
+        assert!(
+            PAGE.contains("$('ptp-domain').value = master.domain;"),
+            "the row's action does not reach the domain field"
+        );
+    }
+
+    /// A grandmaster on an arbitrary timescale keeps time that is a
+    /// counter since it started — legal, and not traceable to real time.
+    /// PTP-01 found it on this bench, and it belongs in front of anyone
+    /// choosing a domain rather than in a commit message.
+    #[test]
+    fn the_scan_says_whether_a_masters_time_is_traceable() {
+        assert!(
+            PAGE.contains("master.traceable ? 'PTP' : 'arbitrary'"),
+            "the scan does not say whether a master's timescale is traceable"
+        );
+    }
+
     /// R-25: a node that has gone quiet gets a row in the tab the
     /// operator was already looking at — not a log line they would have
     /// to go and find, and not a silence.

@@ -75,6 +75,7 @@
 
 pub mod follower;
 pub mod run;
+pub mod scan;
 pub mod service;
 pub mod servo;
 pub mod sys;

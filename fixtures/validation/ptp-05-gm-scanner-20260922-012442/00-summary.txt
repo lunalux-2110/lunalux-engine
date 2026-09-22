@@ -1,0 +1,4 @@
+PTP-05 grandmaster scanner check — 20260922-012442
+machine:   prawnstar.local
+interface: en5   expected domain: 127
+verdict:   PASS
