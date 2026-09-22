@@ -1,0 +1,12 @@
+Clock ID               7C-2E-0D-FF-FE-1B-A4-74
+Port                   7c:2e:0d:ff:fe:1b:a4:74-1
+Domain                 127
+Version                IEEE1588-2008
+Priority 1             127
+Priority 2             128
+Clock class            248
+Clock accuracy         254
+Variance               65535
+Steps removed          0
+Time source            160
+Timescale              arbitrary — this master’s time is a counter since it started
