@@ -835,8 +835,15 @@ fn the_machine_answers_what_its_clock_is_doing() {
     assert_eq!(body["running"], json!(false));
     assert_eq!(body["locked"], json!(false));
     assert_eq!(body["state"], json!("off"));
-    // Displayed, never chosen (ADR 0030 §4).
-    assert_eq!(body["mechanism"], json!("software"));
+    // Displayed, never chosen (ADR 0030 §4) — and **unknown** while
+    // nothing is running, because the mechanism is a property of the
+    // socket a follower opened and there is no follower. Answering
+    // "software" here would be this host guessing at its own hardware
+    // (PTP-06: a Linux box with a PHC gets hardware, and a page must not
+    // pre-announce either answer).
+    assert_eq!(body["mechanism"], json!("unknown"));
+    assert_eq!(body["timestamp_note"], Value::Null);
+    assert_eq!(body["reconcile_ns"], Value::Null);
     // Nothing is claimed about a clock that is not running — an offset or
     // a grandmaster here would be a number with nothing behind it.
     assert_eq!(body["offset_ns"], Value::Null);

@@ -147,8 +147,19 @@ pub fn ptp_status_json(status: &crate::ptp::PtpStatus) -> Value {
         "running": status.running,
         "interface": status.interface,
         "domain": status.domain,
-        // Displayed, never chosen (ADR 0030 §4).
+        // Displayed, never chosen (ADR 0030 §4) — and what the host
+        // actually got, with the reason when that is the worse of the
+        // two. A Linux box reporting `software` has a NIC that could not
+        // do better, and the operator's next question is which part of
+        // it could not.
         "mechanism": status.mechanism,
+        "timestamp_note": status.timestamp_note,
+        // What leaving the stamping clock for the host's raw clock costs
+        // (PTP-06). `null` where they are the same clock. The region's
+        // own error already includes it; these two are kept apart here
+        // so a page can say which half is which.
+        "reconcile_ns": status.reconcile_ns,
+        "reconcile_us": status.reconcile_ns.map(|ns| ns as f64 / 1000.0),
         "state": status.state,
         "locked": status.is_locked(),
         // What separates holdover from settling, and the reason the page

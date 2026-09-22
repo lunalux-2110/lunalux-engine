@@ -73,6 +73,16 @@ struct Cli {
     #[arg(long)]
     scan: bool,
 
+    /// Ask `--interface` what it can timestamp, and print the answer
+    /// (ADR 0030 §4).
+    ///
+    /// Opens no socket, joins no group and starts no follower — it is
+    /// the `ethtool -T` question asked the way the follower asks it, so
+    /// "why is this machine saying software timestamps" is answerable
+    /// before anything is switched on.
+    #[arg(long)]
+    stamping: bool,
+
     /// Read **this machine's** PTP clock instead of running a follower of
     /// your own (ADR 0030).
     ///
@@ -96,8 +106,17 @@ struct Cli {
     #[arg(long)]
     long_run: bool,
 
-    /// Timestamp source. `hardware` is Linux-only and needs CAP_NET_ADMIN.
-    #[arg(long, default_value = "software")]
+    /// Timestamp source.
+    ///
+    /// `auto` — the default — asks for the best this platform can do and
+    /// takes what the machine gives: hardware on a Linux NIC with a PHC,
+    /// software everywhere else, with the report saying which and why
+    /// (ADR 0030 §4 — displayed, not chosen). `hardware` is Linux-only
+    /// and still falls back rather than failing; it is here so a run can
+    /// be *asked for* explicitly in a log. `software` forces the kernel
+    /// path, which is how a Linux box is measured against a Mac on equal
+    /// terms.
+    #[arg(long, default_value = "auto")]
     timestamps: Stamps,
 
     /// How Delay_Resp is matched to our Delay_Req. `strict` is
@@ -169,6 +188,7 @@ struct Cli {
 
 #[derive(Clone, Copy, clap::ValueEnum)]
 enum Stamps {
+    Auto,
     Hardware,
     Software,
 }
@@ -199,6 +219,9 @@ fn real_main(cli: Cli) -> Result<ExitCode, String> {
         ));
     }
 
+    if cli.stamping {
+        return report_stamping(&cli);
+    }
     if cli.host_clock {
         return watch_host_clock(&cli);
     }
@@ -210,11 +233,41 @@ fn real_main(cli: Cli) -> Result<ExitCode, String> {
          machine's own clock, or --scan to find grandmasters)",
     )?;
 
-    let quality = match cli.timestamps {
+    let asked = match cli.timestamps {
+        // The best this platform can do. macOS has no PHC at all, so
+        // asking for hardware there is asking for an error; Linux asks
+        // and takes what the NIC turns out to have.
+        Stamps::Auto if cfg!(target_os = "linux") => TimestampQuality::Hardware,
+        Stamps::Auto => TimestampQuality::Software,
         Stamps::Hardware => TimestampQuality::Hardware,
         Stamps::Software => TimestampQuality::Software,
     };
-    let mut servo = ServoConfig::for_quality(quality);
+    let mut cfg = RunConfig {
+        interface,
+        group: cli.group,
+        domain: cli.domain,
+        seconds: cli.seconds,
+        quality: asked,
+        servo: ServoConfig::for_quality(asked),
+        match_mode: match cli.delay_match {
+            Match::Strict => DelayRespMatch::Strict,
+            Match::Tolerant => DelayRespMatch::Tolerant,
+        },
+        delay_req_interval_s: cli.delay_req_interval,
+        path_delay_filter_len: cli.path_delay_filter.max(1),
+        warmup_samples: cli.warmup_samples,
+    };
+
+    let machine = cli.machine.unwrap_or_else(hostname);
+    // **Open the socket before tuning the servo.** What was asked for is
+    // not what was got: a Linux NIC with no PHC gives software
+    // timestamps, and hardware gains on a 34 µs software stamp are a
+    // loop chasing its own noise. The overrides below are applied after,
+    // so an explicit `--kp` still wins over either profile.
+    let mut io = lunalux_ptp::open_io(&cfg).map_err(|e| e.to_string())?;
+    cfg.quality = io.quality();
+    cfg.servo = ServoConfig::for_quality(cfg.quality);
+    let servo = &mut cfg.servo;
     if let Some(v) = cli.kp {
         servo.kp = v;
     }
@@ -237,24 +290,6 @@ fn real_main(cli: Cli) -> Result<ExitCode, String> {
         servo.lock_threshold_ns = v * 1_000.0;
     }
 
-    let cfg = RunConfig {
-        interface,
-        group: cli.group,
-        domain: cli.domain,
-        seconds: cli.seconds,
-        quality,
-        servo,
-        match_mode: match cli.delay_match {
-            Match::Strict => DelayRespMatch::Strict,
-            Match::Tolerant => DelayRespMatch::Tolerant,
-        },
-        delay_req_interval_s: cli.delay_req_interval,
-        path_delay_filter_len: cli.path_delay_filter.max(1),
-        warmup_samples: cli.warmup_samples,
-    };
-
-    let machine = cli.machine.unwrap_or_else(hostname);
-    let mut io = lunalux_ptp::open_io(&cfg).map_err(|e| e.to_string())?;
     eprintln!(
         "ptpwatch: {} — listening {:.0} s",
         lunalux_ptp::sys::describe(io.as_ref()),
@@ -286,6 +321,55 @@ fn real_main(cli: Cli) -> Result<ExitCode, String> {
     } else {
         ExitCode::FAILURE
     })
+}
+
+/// `--stamping`: what this NIC can do about timestamps, and what it
+/// cannot.
+///
+/// The whole of ADR 0030 §4's "displayed, not chosen" from the other
+/// side: before a follower exists, a person can find out what one would
+/// get here and why. Exits non-zero when the answer is software, so a
+/// bench script can assert either outcome.
+fn report_stamping(cli: &Cli) -> Result<ExitCode, String> {
+    let interface = cli
+        .interface
+        .clone()
+        .ok_or("--stamping needs --interface: the network to ask about")?;
+
+    #[cfg(target_os = "linux")]
+    {
+        use lunalux_ptp::sys::phc::TimestampSupport;
+        let support = TimestampSupport::probe(&interface).map_err(|e| e.to_string())?;
+        println!("interface={interface}");
+        println!("phc_index={}", support.phc_index);
+        println!("rx_hardware={}", support.rx_hardware);
+        println!("tx_hardware={}", support.tx_hardware);
+        println!("raw_hardware={}", support.raw_hardware);
+        println!("ptp_v2_event_filter={}", support.ptp_v2_event_filter);
+        match support.hardware_or_why_not() {
+            Ok(index) => {
+                println!("mechanism=hardware");
+                println!("clock=/dev/ptp{index}");
+                Ok(ExitCode::SUCCESS)
+            }
+            Err(why) => {
+                println!("mechanism=software");
+                println!("why={why}");
+                Ok(ExitCode::FAILURE)
+            }
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        println!("interface={interface}");
+        println!("phc_index=-1");
+        println!("mechanism=software");
+        println!(
+            "why=this platform has no NIC PTP hardware clock and no hardware \
+             timestamping at all (ADR 0027); the kernel stamps on the host CPU"
+        );
+        Ok(ExitCode::FAILURE)
+    }
 }
 
 /// `--scan`: list every grandmaster announcing, on every domain.
@@ -425,14 +509,20 @@ fn watch_host_clock(cli: &Cli) -> Result<ExitCode, String> {
                     .map(|g| g.identity)
                     .unwrap_or_else(|| "-".to_string());
                 println!(
-                    "raw_ns={raw} ptp_ns={} state={} locked={} error_us={:.1} gm={gm} \
-                     domain={} anchor_raw_ns={} anchor_ptp_ns={} freq_ppb={:.3} steps={} \
-                     writer_pid={}",
+                    "raw_ns={raw} ptp_ns={} state={} locked={} error_us={:.3} gm={gm} \
+                     domain={} mechanism={} anchor_raw_ns={} anchor_ptp_ns={} \
+                     freq_ppb={:.3} steps={} writer_pid={}",
                     published.estimate(raw),
                     published.state.name(),
                     published.is_locked(),
                     published.error_ns as f64 / 1000.0,
                     published.domain,
+                    // PTP-06: the precision this clock may be claimed at
+                    // differs by two orders of magnitude between the two,
+                    // and it is in the region so a reader holding the
+                    // clock never has to ask the control channel which
+                    // one it is holding.
+                    published.mechanism.name(),
                     published.anchor_raw_ns,
                     published.anchor_ptp_ns,
                     published.freq_ppb,

@@ -66,7 +66,7 @@ use std::path::PathBuf;
 
 pub use error::ClockError;
 pub use reader::{grandmaster_of, HostClock, HostTimeBase, STALE_AFTER};
-pub use region::{LockState, PublishedClock, REGION_LEN, VERSION};
+pub use region::{LockState, Mechanism, PublishedClock, REGION_LEN, VERSION};
 pub use writer::ClockWriter;
 
 /// The environment variable that moves the region, for a machine running

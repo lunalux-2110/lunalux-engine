@@ -38,7 +38,7 @@ use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use lunalux_ptp_clock::{ClockWriter, PublishedClock};
+use lunalux_ptp_clock::{ClockWriter, Mechanism, PublishedClock};
 use lunalux_timebase::{ClockQuality, ClockState, GrandmasterId, MediaTime, TimeBase};
 
 use crate::follower::{DelayRespMatch, Follower, FollowerConfig, Stamp};
@@ -134,6 +134,20 @@ pub struct PtpSnapshot {
     /// the node service's control channel, like everything else a page
     /// renders rather than a sender sends (ADR 0030 §6).
     pub path_delay_ns: Option<f64>,
+    /// What getting from the clock the packets were stamped on to the
+    /// host's raw clock costs, in nanoseconds — zero when they are the
+    /// same clock.
+    ///
+    /// **This is the honest half of a hardware-timestamped Linux lock.**
+    /// The servo measures the offset in the NIC's own domain and is good
+    /// there to tens of nanoseconds; a consumer reading the shared
+    /// region is not in that domain, and what it gets is the servo's
+    /// error *plus* whatever the bridge to `CLOCK_MONOTONIC_RAW` is
+    /// uncertain by ([`crate::bridge`]). Publishing the servo's number
+    /// alone would be a precision claim the reconciliation cannot
+    /// support, which ADR 0030 §10 forbids — so the region carries the
+    /// sum and the control channel carries both halves.
+    pub reconcile_error_ns: u64,
 }
 
 impl PtpSnapshot {
@@ -172,6 +186,9 @@ struct Shared {
     /// interesting transition — the master going quiet — is detected by
     /// a timeout and not by a message arriving.
     hears_master: AtomicBool,
+    /// The bridge's uncertainty, nanoseconds — zero on a platform where
+    /// the stamping clock and the raw clock are the same one.
+    reconcile_error_ns: AtomicU64,
     /// Path delay in nanoseconds as `f64::to_bits`, or `u64::MAX` for
     /// "no delay exchange has completed yet".
     path_delay_bits: AtomicU64,
@@ -251,6 +268,7 @@ impl Shared {
             steps: AtomicU32::new(0),
             ever_locked: AtomicBool::new(false),
             hears_master: AtomicBool::new(false),
+            reconcile_error_ns: AtomicU64::new(0),
             path_delay_bits: AtomicU64::new(u64::MAX),
             offset_now_bits: AtomicU64::new(u64::MAX),
             history: std::sync::Mutex::new(std::collections::VecDeque::new()),
@@ -276,6 +294,8 @@ impl Shared {
         self.steps.store(s.steps, Ordering::Relaxed);
         self.ever_locked.store(s.ever_locked, Ordering::Relaxed);
         self.hears_master.store(s.hears_master, Ordering::Relaxed);
+        self.reconcile_error_ns
+            .store(s.reconcile_error_ns, Ordering::Relaxed);
         self.path_delay_bits.store(
             s.path_delay_ns.map(f64::to_bits).unwrap_or(u64::MAX),
             Ordering::Relaxed,
@@ -305,6 +325,7 @@ impl Shared {
                 steps: self.steps.load(Ordering::Relaxed),
                 ever_locked: self.ever_locked.load(Ordering::Relaxed),
                 hears_master: self.hears_master.load(Ordering::Relaxed),
+                reconcile_error_ns: self.reconcile_error_ns.load(Ordering::Relaxed),
                 path_delay_ns: match self.path_delay_bits.load(Ordering::Relaxed) {
                     u64::MAX => None,
                     bits => Some(f64::from_bits(bits)),
@@ -329,13 +350,31 @@ impl Shared {
 pub struct PtpService {
     shared: Arc<Shared>,
     thread: Option<JoinHandle<()>>,
+    /// What this host's follower actually got — read off the socket once
+    /// at start, because it never changes for the life of a follower and
+    /// the socket has moved onto the thread by the time anyone asks.
+    mechanism: Mechanism,
+    /// Why, when it is worse than the platform can do.
+    timestamp_note: Option<String>,
+    /// The clock the stamps are taken on, named for a report.
+    stamp_clock: String,
 }
+
+/// The timestamping this platform asks its sockets for.
+///
+/// ADR 0030 §4: one Rust follower on both platforms, and what differs is
+/// where the packet was stamped. macOS has no NIC PHC at all, so asking
+/// for hardware there is asking for an error; Linux asks and takes what
+/// it is given, naming any shortfall
+/// ([`crate::sys::PtpIo::timestamp_note`]).
+const WANTED_QUALITY: TimestampQuality = if cfg!(target_os = "linux") {
+    TimestampQuality::Hardware
+} else {
+    TimestampQuality::Software
+};
 
 impl PtpService {
     /// Starts a follower on `cfg.interface`.
-    ///
-    /// macOS only, and deliberately so — see [`PtpTimeBase`] for why the
-    /// Linux timestamping domains do not line up with the media clock yet.
     pub fn start(cfg: ServiceConfig) -> io::Result<PtpService> {
         PtpService::start_publishing(cfg, None)
     }
@@ -352,13 +391,6 @@ impl PtpService {
         cfg: ServiceConfig,
         writer: Option<ClockWriter>,
     ) -> io::Result<PtpService> {
-        if !cfg!(target_os = "macos") {
-            return Err(io::Error::other(
-                "PtpService drives a media clock and only macOS's software \
-                 timestamps share a domain with the engine's raw clock \
-                 (see PtpTimeBase); on Linux use lunalux-ptpwatch to measure",
-            ));
-        }
         let shared = Arc::new(Shared::new());
         let worker = Arc::clone(&shared);
         // Open the sockets on *this* thread so a bad interface is an error
@@ -368,21 +400,54 @@ impl PtpService {
             group: cfg.group,
             domain: cfg.domain,
             seconds: 0.0,
-            quality: TimestampQuality::Software,
-            servo: ServoConfig::for_quality(TimestampQuality::Software),
+            quality: WANTED_QUALITY,
+            servo: ServoConfig::for_quality(WANTED_QUALITY),
             match_mode: cfg.match_mode,
             delay_req_interval_s: cfg.delay_req_interval_s,
             path_delay_filter_len: cfg.path_delay_filter_len,
             warmup_samples: 0,
         };
         let mut io = crate::open_io(&run_cfg)?;
+        // What was *asked for* is not what was got: a Linux NIC with no
+        // PHC gives software timestamps and a sentence saying which
+        // capability was missing. The servo is then tuned for what
+        // arrived — hardware gains on a 34 µs software stamp would be a
+        // loop chasing its own noise.
+        let quality = io.quality();
+        let mechanism = match quality {
+            TimestampQuality::Hardware => Mechanism::Hardware,
+            TimestampQuality::Software => Mechanism::Software,
+        };
+        let timestamp_note = io.timestamp_note().map(str::to_string);
+        let stamp_clock = crate::sys::describe(io.as_ref());
         let thread = thread::Builder::new()
             .name("lunalux-ptp".to_string())
-            .spawn(move || follow(io.as_mut(), &cfg, &worker, writer.as_ref()))?;
+            .spawn(move || follow(io.as_mut(), &cfg, quality, &worker, writer.as_ref()))?;
         Ok(PtpService {
             shared,
             thread: Some(thread),
+            mechanism,
+            timestamp_note,
+            stamp_clock,
         })
+    }
+
+    /// Where this host's timestamps are taken — displayed, never chosen
+    /// (ADR 0030 §4).
+    pub fn mechanism(&self) -> Mechanism {
+        self.mechanism
+    }
+
+    /// Why the mechanism is worse than the platform could manage, when
+    /// it is. A sentence for a person; `None` when there is nothing to
+    /// explain.
+    pub fn timestamp_note(&self) -> Option<&str> {
+        self.timestamp_note.as_deref()
+    }
+
+    /// The socket and stamping in use, for the head of a report.
+    pub fn stamp_clock(&self) -> &str {
+        &self.stamp_clock
     }
 
     /// A timebase reading this service's estimate.
@@ -390,6 +455,7 @@ impl PtpService {
         PtpTimeBase {
             shared: Arc::clone(&self.shared),
             host: lunalux_timebase::SystemTimeBase::new(),
+            mechanism: self.mechanism,
         }
     }
 
@@ -467,18 +533,28 @@ impl Drop for PtpService {
 }
 
 /// The follower loop, run on the service thread.
-fn follow(io: &mut dyn PtpIo, cfg: &ServiceConfig, shared: &Shared, writer: Option<&ClockWriter>) {
+fn follow(
+    io: &mut dyn PtpIo,
+    cfg: &ServiceConfig,
+    quality: TimestampQuality,
+    shared: &Shared,
+    writer: Option<&ClockWriter>,
+) {
     let identity = io.identity();
     let mut follower = Follower::new(FollowerConfig {
         domain: cfg.domain,
         identity,
         delay_req_interval_s: cfg.delay_req_interval_s,
         match_mode: cfg.match_mode,
-        servo: ServoConfig::for_quality(TimestampQuality::Software),
+        servo: ServoConfig::for_quality(quality),
         path_delay_filter_len: cfg.path_delay_filter_len,
         announce_timeout_s: 5.0,
     });
 
+    let mechanism = match quality {
+        TimestampQuality::Hardware => Mechanism::Hardware,
+        TimestampQuality::Software => Mechanism::Software,
+    };
     let host = lunalux_timebase::SystemTimeBase::new();
     let mut buf = [0u8; 2_048];
     let mut steps = 0u32;
@@ -489,6 +565,20 @@ fn follow(io: &mut dyn PtpIo, cfg: &ServiceConfig, shared: &Shared, writer: Opti
     let mut published_gm: Option<GrandmasterId> = None;
 
     while !shared.stop.load(Ordering::Acquire) {
+        // Keep the bridge to the host's raw clock fresh **before**
+        // reading packets, and every pass rather than every sample: on
+        // Linux this is a PHC read and the map has to keep being
+        // measured while the network is quiet, which is exactly when a
+        // grandmaster has gone away and a consumer is coasting on the
+        // last estimate. On macOS it is a no-op — one clock, nothing to
+        // reconcile.
+        io.sample_raw_map();
+        // Read once per pass rather than per message. The map is affine
+        // and re-measured four times a second; a fit up to one pass old
+        // is exactly as valid at the instant it is applied to, and its
+        // own `uncertainty_ns` is what says how valid that is.
+        let raw_map = io.raw_map();
+
         // A short poll so `stop` is noticed promptly on shutdown.
         if io.wait(50).unwrap_or(false) {
             while let Ok(Some(got)) = io.recv(&mut buf) {
@@ -512,6 +602,14 @@ fn follow(io: &mut dyn PtpIo, cfg: &ServiceConfig, shared: &Shared, writer: Opti
                     // step, because the size of an acquisition step is not
                     // a measurement of how good a clock is.
                     let offset_now = (!sample.stepped).then_some(sample.filtered_offset_ns);
+                    // The sample's instant, in the clock the rest of the
+                    // machine tells the time by. Everything published
+                    // below is anchored here, and `offset_history` ages
+                    // its points against `raw_clock_ns()` — on Linux
+                    // with a PHC, leaving these in the stamping domain
+                    // would date every point by the epoch between two
+                    // unrelated counters.
+                    let sample_raw_ns = raw_map.raw_at(sample.local_ns);
                     if let Ok(mut history) = shared.history.lock() {
                         if sample.stepped {
                             // A step is a discontinuity, and a line drawn
@@ -519,11 +617,11 @@ fn follow(io: &mut dyn PtpIo, cfg: &ServiceConfig, shared: &Shared, writer: Opti
                             // smoothly by however far it actually jumped.
                             history.clear();
                         } else {
-                            history.push_back((sample.local_ns, sample.filtered_offset_ns));
+                            history.push_back((sample_raw_ns, sample.filtered_offset_ns));
                             let window = HISTORY_SECONDS * 1e9;
                             while history
                                 .front()
-                                .is_some_and(|(t, _)| sample.local_ns - t > window)
+                                .is_some_and(|(t, _)| sample_raw_ns - t > window)
                             {
                                 history.pop_front();
                             }
@@ -552,13 +650,24 @@ fn follow(io: &mut dyn PtpIo, cfg: &ServiceConfig, shared: &Shared, writer: Opti
                     let error_ns =
                         recent.iter().fold(0.0_f64, |m, (_, e)| m.max(*e)).max(0.0) as u64;
 
-                    // The follower's timestamping domain on macOS is the
-                    // mach timebase, which is the same clock
-                    // `SystemTimeBase` reads — the whole reason this
-                    // backend is sound. `anchor_raw_ns` is therefore
-                    // directly comparable to `raw_clock_ns()`.
+                    // **The anchor must be in the host's raw clock, and
+                    // the estimate must be at the same instant.**
+                    //
+                    // On macOS the follower's timestamping domain *is*
+                    // the mach timebase `SystemTimeBase` reads, so the
+                    // map is the identity and this is the arithmetic
+                    // PTP-01 always did. On Linux with hardware
+                    // timestamps it is the NIC's PHC, a separate
+                    // crystal tens of parts per million away, and both
+                    // halves have to be converted: the anchor through
+                    // the map, and the rate *composed* with the map's.
+                    // Converting one and not the other is the specific
+                    // failure PTP-06 exists to avoid — a clock that
+                    // reports a perfect lock while every timestamp a
+                    // reader derives runs away at the skew between two
+                    // crystals.
                     let snapshot = PtpSnapshot {
-                        anchor_raw_ns: sample.local_ns.max(0.0) as u64,
+                        anchor_raw_ns: sample_raw_ns.max(0.0) as u64,
                         // Clamped at both ends, not just the top: the
                         // estimate is `i128` because a grandmaster on an
                         // arbitrary timescale can hand us anything, and a
@@ -568,7 +677,7 @@ fn follow(io: &mut dyn PtpIo, cfg: &ServiceConfig, shared: &Shared, writer: Opti
                             .estimate_ptp_ns(sample.local_ns)
                             .clamp(i64::MIN as i128, i64::MAX as i128)
                             as i64,
-                        freq_ppb: follower.freq_ppb(),
+                        freq_ppb: raw_map.compose_ppb(follower.freq_ppb()),
                         state: sample.state,
                         error_ns,
                         steps,
@@ -576,6 +685,7 @@ fn follow(io: &mut dyn PtpIo, cfg: &ServiceConfig, shared: &Shared, writer: Opti
                         path_delay_ns: follower.path_delay_ns(),
                         offset_now_ns: offset_now,
                         hears_master: follower.master().is_some(),
+                        reconcile_error_ns: raw_map.uncertainty_ns.max(0.0) as u64,
                     };
                     shared.publish(snapshot);
                     // The same reading, into the page every other process
@@ -588,6 +698,7 @@ fn follow(io: &mut dyn PtpIo, cfg: &ServiceConfig, shared: &Shared, writer: Opti
                             &snapshot,
                             shared.gm.lock().ok().and_then(|gm| gm.clone()).as_ref(),
                             host.raw_clock_ns().unwrap_or(snapshot.anchor_raw_ns),
+                            mechanism,
                         ));
                     }
                 }
@@ -671,12 +782,24 @@ fn published(
     snapshot: &PtpSnapshot,
     gm: Option<&GrandmasterId>,
     heartbeat_raw_ns: u64,
+    mechanism: Mechanism,
 ) -> PublishedClock {
     PublishedClock {
         anchor_raw_ns: snapshot.anchor_raw_ns,
         anchor_ptp_ns: snapshot.anchor_ptp_ns,
         freq_ppb: snapshot.freq_ppb,
-        error_ns: snapshot.error_ns,
+        // **The servo's error plus the cost of leaving its domain.**
+        //
+        // A region reader is not in the clock the packets were stamped
+        // on; it is in the host's raw clock, and it got there through a
+        // measured bridge with a measured uncertainty. Publishing the
+        // servo's number alone would hand a sender a precision the
+        // reconciliation cannot support — the thing ADR 0030 §10 rules
+        // out. On macOS the bridge is the identity and this is a sum
+        // with zero, so nothing changes there.
+        error_ns: snapshot
+            .error_ns
+            .saturating_add(snapshot.reconcile_error_ns),
         heartbeat_raw_ns,
         state: match snapshot.state {
             LockState::Unlocked => lunalux_ptp_clock::LockState::Unlocked,
@@ -690,6 +813,11 @@ fn published(
         // Stamped by the writer from its own configuration; whatever is
         // put here is overwritten.
         domain: gm.and_then(|gm| gm.domain).unwrap_or(0),
+        // So a reader holding the clock can print the precision it may
+        // claim without an HTTP round trip — the question
+        // `interfaces/ptp-shared-clock.md` reserved a byte for and left
+        // to this brief.
+        mechanism,
         writer_pid: 0,
     }
 }
@@ -713,26 +841,29 @@ fn is_sync(msg: &[u8]) -> bool {
 
 /// A [`TimeBase`] whose media time is the grandmaster's.
 ///
-/// # Why this is macOS-only
+/// # The domain the estimate lives in
 ///
 /// The estimate maps *the host's raw monotonic clock* onto grandmaster
 /// time, so the clock the follower stamps packets with and the clock
-/// `raw_clock_ns()` reads must be the same one. On macOS they are:
-/// `SO_TIMESTAMP_MONOTONIC` delivers mach ticks and `lunalux-timebase`
-/// reads `mach_absolute_time`, so the two agree by construction (there is
-/// a test).
+/// `raw_clock_ns()` reads must be the same one, or be reconciled into
+/// it.
 ///
-/// On Linux they do not. Hardware timestamps arrive in the NIC's **PHC**
-/// domain, which no `clock_gettime` reads; software timestamps arrive in
-/// **`CLOCK_REALTIME`**, which is NTP-disciplined and which `research/01`
-/// bans from media timing outright — while `lunalux-timebase`'s Linux
-/// backend reads `CLOCK_MONOTONIC_RAW`. Bridging either into the media
-/// clock is real work and is not this brief's (`mac-is-the-target`).
-/// [`PtpService::start`] refuses rather than quietly serving a clock
-/// built on a domain mismatch.
+/// On macOS they are the same by construction: `SO_TIMESTAMP_MONOTONIC`
+/// delivers mach ticks and `lunalux-timebase` reads
+/// `mach_absolute_time` (there is a test). On Linux they are not —
+/// hardware timestamps arrive in the NIC's **PHC** domain, which no
+/// plain `clock_gettime` reads, and software ones in `CLOCK_REALTIME`,
+/// which `research/01` bans from media timing — so [`follow`] converts
+/// every published anchor and rate through the measured bridge
+/// [`crate::bridge`] maintains, and adds that bridge's own uncertainty
+/// to the error it publishes. PTP-06; before it, this backend refused to
+/// start on Linux rather than serve a clock built on a domain mismatch.
 pub struct PtpTimeBase {
     shared: Arc<Shared>,
     host: lunalux_timebase::SystemTimeBase,
+    /// Where this host's timestamps were taken, so `quality().source`
+    /// names it rather than assuming the platform's usual answer.
+    mechanism: Mechanism,
 }
 
 impl PtpTimeBase {
@@ -765,13 +896,22 @@ impl TimeBase for PtpTimeBase {
             _ if snap.ever_locked => ClockState::Holdover,
             _ => ClockState::FreeRunning,
         };
+        // Named for what it is: the same follower stamped two ways, and
+        // an SDP's reader deserves to know which (ADR 0030 §4). What was
+        // *got*, never what was asked for — a Linux box whose NIC has no
+        // PHC is a software follower and must not say otherwise.
+        let stamped = match self.mechanism {
+            Mechanism::Hardware => "hw-ptp",
+            Mechanism::Software => "sw-ptp",
+            Mechanism::Unknown => "ptp",
+        };
         let source = match &gm {
             Some(gm) => format!(
-                "sw-ptp gm={} domain={}",
+                "{stamped} gm={} domain={}",
                 gm.identity,
                 gm.domain.unwrap_or(0)
             ),
-            None => "sw-ptp (no master)".to_string(),
+            None => format!("{stamped} (no master)"),
         };
         ClockQuality {
             state,
@@ -814,9 +954,26 @@ mod tests {
         let writer = Arc::clone(&shared);
         let stop = Arc::new(AtomicBool::new(false));
         let wstop = Arc::clone(&stop);
+        let published = Arc::new(AtomicU64::new(0));
+        let writer_published = Arc::clone(&published);
         let h = thread::spawn(move || {
             let mut i = 0i64;
             while !wstop.load(Ordering::Acquire) {
+                // **A yield between publishes, and it is load-bearing.**
+                //
+                // Without it this writer publishes as fast as one core
+                // can, and on a many-core x86 box the two threads
+                // ping-pong the cache line so hard that the reader
+                // almost never gets a clean window — the-brain took
+                // minutes on this where an M4 Mac takes seconds. That is
+                // a property of a writer running flat out and not of the
+                // protocol; the real one publishes eight times a second.
+                // (The cross-process twin of this test in
+                // `lunalux-ptp-clock` learned the same lesson, and the
+                // distinct-anchor count below is the same guard against
+                // fixing it by making the test vacuous.)
+                thread::yield_now();
+                writer_published.fetch_add(1, Ordering::Relaxed);
                 // Every published snapshot obeys anchor_ptp == anchor_raw * 2.
                 writer.publish(PtpSnapshot {
                     anchor_raw_ns: i as u64,
@@ -829,10 +986,12 @@ mod tests {
                     path_delay_ns: None,
                     offset_now_ns: None,
                     hears_master: true,
+                    reconcile_error_ns: 0,
                 });
                 i += 1;
             }
         });
+        let mut anchors = std::collections::HashSet::new();
         for _ in 0..200_000 {
             let s = shared.read();
             assert_eq!(
@@ -841,9 +1000,24 @@ mod tests {
                 "torn snapshot: {s:?}"
             );
             assert_eq!(s.error_ns, s.anchor_raw_ns);
+            anchors.insert(s.anchor_raw_ns);
         }
         stop.store(true, Ordering::Release);
         h.join().unwrap();
+        // A test where the writer never ran would pass this vacuously.
+        // Asked as *the reader saw the page change underneath it*,
+        // because a publish rate is a property of the machine and a busy
+        // one would fail a rate guard honestly.
+        assert!(
+            published.load(Ordering::Relaxed) > 0,
+            "the writer never ran"
+        );
+        assert!(
+            anchors.len() > 1,
+            "the reader only ever saw one anchor ({} publishes) — nothing here \
+             was concurrent",
+            published.load(Ordering::Relaxed)
+        );
     }
 
     /// The affine map is the follower's, and it must agree with it
@@ -861,6 +1035,7 @@ mod tests {
             path_delay_ns: None,
             offset_now_ns: None,
             hears_master: true,
+            reconcile_error_ns: 0,
         };
         assert_eq!(snap.estimate(1_000), 24_031_000_000_000);
         // One second of raw time later, 10 ppm ahead.
@@ -876,6 +1051,7 @@ mod tests {
         let tb = PtpTimeBase {
             shared: Arc::clone(&shared),
             host: lunalux_timebase::SystemTimeBase::new(),
+            mechanism: Mechanism::Software,
         };
         let q = tb.quality();
         assert_eq!(q.state, ClockState::FreeRunning);
@@ -936,10 +1112,12 @@ mod tests {
             path_delay_ns: Some(21_500.0),
             offset_now_ns: Some(-12_400.0),
             hears_master: true,
+            reconcile_error_ns: 0,
         });
         let tb = PtpTimeBase {
             shared,
             host: lunalux_timebase::SystemTimeBase::new(),
+            mechanism: Mechanism::Software,
         };
         let q = tb.quality();
         assert_eq!(q.state, ClockState::Locked);
@@ -1014,13 +1192,14 @@ mod tests {
             path_delay_ns: Some(21_500.0),
             offset_now_ns: Some(-12_400.0),
             hears_master: true,
+            reconcile_error_ns: 0,
         };
         let gm = GrandmasterId {
             version: "IEEE1588-2008".to_string(),
             identity: "7C-2E-0D-FF-FE-1B-A4-74".to_string(),
             domain: Some(127),
         };
-        let published = published(&snapshot, Some(&gm), 9_876_543);
+        let published = published(&snapshot, Some(&gm), 9_876_543, Mechanism::Hardware);
 
         assert_eq!(published.anchor_raw_ns, snapshot.anchor_raw_ns);
         assert_eq!(published.anchor_ptp_ns, snapshot.anchor_ptp_ns);
@@ -1045,6 +1224,141 @@ mod tests {
         );
     }
 
+    /// **The whole of PTP-06's subtle half, as arithmetic.**
+    ///
+    /// The follower measures in the clock its packets were stamped on —
+    /// on Linux the NIC's PHC, a separate crystal. The region is
+    /// anchored in `CLOCK_MONOTONIC_RAW`. Converting the anchor and
+    /// *not* the rate produces a clock that reads perfectly at the
+    /// instant it was published and runs away at the skew between the
+    /// two crystals from then on: 40 µs after a second, 2.4 ms after a
+    /// minute, with the lock state saying "locked" throughout. This test
+    /// walks a known PHC and a known host clock through both maps and
+    /// insists they name the same grandmaster instant a minute later.
+    #[test]
+    fn the_region_and_the_follower_agree_on_grandmaster_time_across_the_bridge() {
+        use crate::bridge::RawMap;
+
+        // The NIC's crystal runs 40 ppm fast against the host's.
+        let map = RawMap {
+            stamp0_ns: 0.0,
+            raw0_ns: 1_000_000.0,
+            ppb: -40_000.0,
+            uncertainty_ns: 180.0,
+        };
+        // The grandmaster runs 250 ppb slow against the NIC's crystal.
+        let ptp_per_stamp_ppb = -250.0;
+        let sample_stamp_ns = 5_000_000_000.0;
+        let anchor_ptp_ns = 24_031_000_000_000_i64;
+
+        let snapshot = PtpSnapshot {
+            anchor_raw_ns: map.raw_at(sample_stamp_ns).max(0.0) as u64,
+            anchor_ptp_ns,
+            freq_ppb: map.compose_ppb(ptp_per_stamp_ppb),
+            state: LockState::Locked,
+            error_ns: 30,
+            steps: 1,
+            ever_locked: true,
+            path_delay_ns: Some(21_500.0),
+            offset_now_ns: Some(-12.0),
+            hears_master: true,
+            reconcile_error_ns: map.uncertainty_ns as u64,
+        };
+        let published = published(&snapshot, None, 0, Mechanism::Hardware);
+
+        // A minute of *stamping-domain* time later, where the follower
+        // itself would say grandmaster time had reached:
+        let later_stamp_ns = sample_stamp_ns + 60e9;
+        let follower_says = anchor_ptp_ns as f64 + 60e9 * (1.0 + ptp_per_stamp_ppb / 1e9);
+        // The same instant, as a region reader reaches it: through the
+        // bridge into the raw clock, then through the region's own
+        // affine map.
+        let later_raw_ns = map.raw_at(later_stamp_ns);
+        let region_says = published.estimate(later_raw_ns as u64) as f64;
+
+        let drift = region_says - follower_says;
+        assert!(
+            drift.abs() < 100.0,
+            "the region and the follower drifted {drift:.0} ns apart over a minute"
+        );
+
+        // And the failure this exists to catch, demonstrated: the same
+        // anchor with the *unconverted* rate.
+        let unconverted = PublishedClock {
+            freq_ppb: ptp_per_stamp_ppb,
+            ..published
+        };
+        let wrong = unconverted.estimate(later_raw_ns as u64) as f64 - follower_says;
+        assert!(
+            wrong.abs() > 2_000_000.0,
+            "composing the rate made no difference ({wrong:.0} ns), so this test \
+             would not notice if it were dropped"
+        );
+    }
+
+    /// A region reader is not in the clock the packets were stamped on,
+    /// and the bridge that got it out costs something. The published
+    /// error carries that cost; the control channel keeps the two halves
+    /// apart so a person can see which is which (ADR 0030 §10).
+    #[test]
+    fn the_published_error_carries_the_cost_of_leaving_the_stamping_domain() {
+        let snapshot = PtpSnapshot {
+            anchor_raw_ns: 1_000,
+            anchor_ptp_ns: 0,
+            freq_ppb: 0.0,
+            state: LockState::Locked,
+            error_ns: 40,
+            steps: 1,
+            ever_locked: true,
+            path_delay_ns: None,
+            offset_now_ns: Some(-12.0),
+            hears_master: true,
+            reconcile_error_ns: 180,
+        };
+        assert_eq!(
+            published(&snapshot, None, 0, Mechanism::Hardware).error_ns,
+            220,
+            "the region claimed a precision the reconciliation cannot support"
+        );
+        // macOS: one clock, nothing to reconcile, and the number the
+        // region carries is exactly the servo's — PTP-01's arithmetic,
+        // unchanged.
+        let same_clock = PtpSnapshot {
+            reconcile_error_ns: 0,
+            ..snapshot
+        };
+        assert_eq!(
+            published(&same_clock, None, 0, Mechanism::Software).error_ns,
+            40
+        );
+    }
+
+    /// The mechanism reaches the region, because a reader already
+    /// holding the clock should not have to make an HTTP request to
+    /// learn what precision it may claim.
+    #[test]
+    fn the_region_carries_the_mechanism_the_host_actually_got() {
+        let snapshot = PtpSnapshot {
+            anchor_raw_ns: 0,
+            anchor_ptp_ns: 0,
+            freq_ppb: 0.0,
+            state: LockState::Locked,
+            error_ns: 0,
+            steps: 0,
+            ever_locked: true,
+            path_delay_ns: None,
+            offset_now_ns: None,
+            hears_master: true,
+            reconcile_error_ns: 0,
+        };
+        for mechanism in [Mechanism::Hardware, Mechanism::Software] {
+            assert_eq!(
+                published(&snapshot, None, 0, mechanism).mechanism,
+                mechanism
+            );
+        }
+    }
+
     /// A service with no master yet must publish no identity — a region
     /// that named one would have a sender declaring `ts-refclk:ptp=` for
     /// a grandmaster nobody has heard from (ADR 0027 §5).
@@ -1061,8 +1375,9 @@ mod tests {
             path_delay_ns: None,
             offset_now_ns: None,
             hears_master: false,
+            reconcile_error_ns: 0,
         };
-        let published = published(&snapshot, None, 42);
+        let published = published(&snapshot, None, 42, Mechanism::Software);
         assert_eq!(published.grandmaster, None);
         assert!(!published.is_locked());
     }
@@ -1090,10 +1405,12 @@ mod tests {
             path_delay_ns: Some(21_500.0),
             offset_now_ns: Some(-12_400.0),
             hears_master: true,
+            reconcile_error_ns: 0,
         });
         let tb = PtpTimeBase {
             shared,
             host: lunalux_timebase::SystemTimeBase::new(),
+            mechanism: Mechanism::Software,
         };
         assert_eq!(tb.quality().state, ClockState::Holdover);
         assert!(tb.quality().grandmaster.is_some());

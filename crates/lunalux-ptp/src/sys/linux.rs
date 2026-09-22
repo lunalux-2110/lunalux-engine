@@ -1,24 +1,37 @@
-//! Linux: hardware timestamps at the MAC, in both directions — the
-//! reference the Mac is measured against.
+//! Linux: hardware timestamps at the MAC, in both directions — and the
+//! bridge from the NIC's clock back to the host's.
 //!
 //! This is not the platform LunaLux is for (ADR 0027 §2, and the
 //! `mac-is-the-target-linux-is-the-reference` rule). It exists because a
 //! number needs something to be a number *against*: the-brain's Intel X540
 //! stamps Sync on arrival and Delay_Req on departure in the NIC itself, on
 //! its own PTP hardware clock, which is as close to ground truth as this
-//! bench can get.
+//! bench can get. ADR 0030 §4 then makes it a product path as well — one
+//! Rust follower on both platforms, fed hardware timestamps here and
+//! kernel ones on macOS, with no `ptp4l` anywhere.
 //!
-//! Three things are worth knowing about the domain that produces:
+//! Four things are worth knowing about the domain that produces:
 //!
 //! - **`ts[2]` is the PHC, not `CLOCK_MONOTONIC`.** The `scm_timestamping`
 //!   control message carries three timespecs; the third is the raw
-//!   hardware clock. Nothing in userspace can read that clock with
-//!   `clock_gettime`, which is exactly why [`crate::follower::Stamp`]
-//!   keeps the timestamping domain and the scheduling clock apart.
+//!   hardware clock. Nothing in userspace can read that clock with a
+//!   plain `clock_gettime`, which is exactly why [`crate::follower::
+//!   Stamp`] keeps the timestamping domain and the scheduling clock
+//!   apart — and why [`crate::bridge`] exists to get from one to the
+//!   other for the shared region's anchor.
+//! - **The stamping domain is rebased at open.** A PHC reads out as
+//!   nanoseconds since an epoch the driver chose, which on `ixgbe` is
+//!   wall-clock time: about 1.8e18 ns, where an `f64` quantises to
+//!   **256 ns**. The follower's arithmetic is `f64`, so every timestamp
+//!   is reported relative to a whole second captured when the socket
+//!   opened. The servo only ever uses differences, so the origin is
+//!   arbitrary — but the precision is not, and 256 ns of quantisation
+//!   would sit underneath every sub-microsecond claim PTP-06 makes.
 //! - **`ptp4l` is not running and must not be.** The PHC free-runs, which
 //!   is what we want: an undisciplined, monotonic, high-quality counter.
 //!   A `phc2sys` slewing it underneath us would be an invisible second
-//!   servo fighting ours.
+//!   servo fighting ours — and [`crate::bridge::ClockBridge`] would see
+//!   it as a step and say so.
 //! - **Only *event* messages are stamped.** `HWTSTAMP_FILTER_PTP_V2_EVENT`
 //!   covers Sync and Delay_Req; Announce and Delay_Resp arrive on port 320
 //!   with no hardware stamp at all. That is fine — the servo only ever
@@ -26,16 +39,40 @@
 //!   caller must never feed an unstamped message's `ts_ns` to the servo.
 //!   [`Received::kernel_stamped`] is how it tells.
 //!
-//! Needs `CAP_NET_ADMIN` for the `SIOCSHWTSTAMP` ioctl and
-//! `CAP_NET_BIND_SERVICE` for UDP 319, so in practice it runs under sudo.
+//! # What it asks the machine for, and what happens when it cannot have it
+//!
+//! Hardware timestamping needs three things, and each is refused with a
+//! sentence rather than a downgrade nobody sees (PTP-06):
+//!
+//! | Wanted | From | Missing means |
+//! |---|---|---|
+//! | A NIC with a PHC that stamps PTPv2 events | the driver, via `ETHTOOL_GET_TS_INFO` | software timestamps, with the capability named |
+//! | `SIOCSHWTSTAMP` on the interface | `CAP_NET_ADMIN` | software timestamps, saying so |
+//! | `/dev/ptpN` open for reading | the `clock` group | software timestamps, saying so |
+//!
+//! Binding UDP 319 needs `CAP_NET_BIND_SERVICE` and is not negotiable in
+//! either mode — a follower that cannot hear Sync is not a follower.
 
 use std::io;
 use std::net::Ipv4Addr;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 
+use super::phc::{raw_now_ns, StampClock, TimestampSupport};
 use super::{interface_ipv4, set_int_opt, PtpIo, Received};
+use crate::bridge::{BridgeConfig, ClockBridge, RawMap};
 use crate::servo::TimestampQuality;
 use crate::wire::{ClockId, PortIdentity, EVENT_PORT, GENERAL_PORT, PDELAY_GROUP};
+
+/// How often the bridge between the stamping clock and the host's raw
+/// clock takes a sample.
+///
+/// Four a second over a thirty-second window is 120 samples, which
+/// divides the random half of the read noise by eleven, and costs a
+/// handful of microseconds of PCIe traffic a second.
+const BRIDGE_INTERVAL_NS: f64 = 250e6;
+
+/// Bracketed reads per bridge sample; the tightest is kept.
+const BRIDGE_ATTEMPTS: usize = 5;
 
 // `linux/net_tstamp.h`. Stable UAPI numbers, spelled out here rather than
 // taken from a binding crate that may or may not export them on every
@@ -83,22 +120,57 @@ pub struct LinuxIo {
     quality: TimestampQuality,
     interface: String,
     cbuf: [u8; 512],
+    /// The clock every packet stamp on this socket is taken on — the
+    /// NIC's PHC in hardware mode, `CLOCK_REALTIME` in software mode.
+    /// Held so the bridge can read it; never written to.
+    stamp_clock: StampClock,
+    /// The whole second every reported timestamp is relative to. A PHC
+    /// reads out near 1.8e18 ns and the follower's arithmetic is `f64`,
+    /// which quantises there to 256 ns — see this module's header.
+    stamp_epoch_ns: i64,
+    /// Stamping domain to `CLOCK_MONOTONIC_RAW`, measured continuously.
+    bridge: ClockBridge,
+    /// Raw-clock instant the bridge was last sampled at.
+    bridge_last_ns: f64,
+    /// Why the quality is what it is, when it is not what was asked for.
+    timestamp_note: Option<String>,
+    /// Whether this socket turned the NIC's stamping on, and so owes it
+    /// a restore.
+    owns_hwtstamp: bool,
     /// Delay_Req transmissions that never produced a transmit timestamp.
     pub tx_stamp_misses: u64,
 }
 
+/// What [`LinuxIo::open`] settled on, before the sockets exist.
+struct Stamping {
+    quality: TimestampQuality,
+    clock: StampClock,
+    note: Option<String>,
+    owns_hwtstamp: bool,
+}
+
 impl LinuxIo {
     /// Opens both PTP ports on `interface`, joins the groups, and turns on
-    /// the NIC's timestamping if `quality` asks for hardware.
+    /// the NIC's timestamping if `quality` asks for hardware **and this
+    /// machine can give it**.
+    ///
+    /// A request for hardware on a NIC that cannot do it is not an error:
+    /// it is a software follower and a sentence saying which capability
+    /// was missing (ADR 0030 §4 — the mechanism is displayed, not
+    /// chosen). [`PtpIo::quality`] then reports what was actually got,
+    /// and [`PtpIo::timestamp_note`] why.
     pub fn open(
         interface: &str,
         group: Ipv4Addr,
         quality: TimestampQuality,
     ) -> io::Result<LinuxIo> {
         let interface_addr = interface_ipv4(interface)?;
-        if quality == TimestampQuality::Hardware {
-            set_hwtstamp(interface, HWTSTAMP_TX_ON, HWTSTAMP_FILTER_PTP_V2_EVENT)?;
-        }
+        let Stamping {
+            quality,
+            clock: stamp_clock,
+            note: timestamp_note,
+            owns_hwtstamp,
+        } = Stamping::arrange(interface, quality);
         let groups = [group, PDELAY_GROUP];
         let event = open_listener(EVENT_PORT, &groups, interface_addr, quality)?;
         let general = open_listener(GENERAL_PORT, &groups, interface_addr, quality)?;
@@ -118,7 +190,10 @@ impl LinuxIo {
                 revents: 0,
             },
         ];
-        Ok(LinuxIo {
+        // Floored to a whole second so the rebased stamps a `tv_sec`/
+        // `tv_nsec` pair produces stay exact integers of nanoseconds.
+        let stamp_epoch_ns = stamp_clock.now_ns()? / 1_000_000_000 * 1_000_000_000;
+        let mut io = LinuxIo {
             event,
             general,
             fds,
@@ -129,16 +204,93 @@ impl LinuxIo {
             quality,
             interface: interface.to_string(),
             cbuf: [0u8; 512],
+            stamp_clock,
+            stamp_epoch_ns,
+            bridge: ClockBridge::measured(BridgeConfig::default()),
+            bridge_last_ns: 0.0,
+            timestamp_note,
+            owns_hwtstamp,
             tx_stamp_misses: 0,
-        })
+        };
+        // One sample before the first packet, so the map is never empty:
+        // a follower that published an anchor from an unmeasured bridge
+        // would put a reader's clock wherever the two crystals happened
+        // to be. One is enough and more would be wasted — samples taken
+        // back to back share an instant, so they buy no baseline and the
+        // rate stays unknown either way. The follower needs seconds to
+        // lock, by which time the loop's 4 Hz has filled the window.
+        io.sample_raw_map();
+        Ok(io)
+    }
+
+    /// Which clock the stamps are on, for a report.
+    pub fn stamp_clock_name(&self) -> String {
+        self.stamp_clock.name()
+    }
+
+    /// Times one of the two clocks jumped underneath the bridge.
+    pub fn bridge_resets(&self) -> u64 {
+        self.bridge.resets
+    }
+}
+
+impl Stamping {
+    /// Decides what this machine can actually stamp with, and turns it
+    /// on. Never fails: the worst outcome is software timestamps and a
+    /// sentence.
+    fn arrange(interface: &str, wanted: TimestampQuality) -> Stamping {
+        let software = |note: Option<String>| Stamping {
+            quality: TimestampQuality::Software,
+            clock: StampClock::Realtime,
+            note,
+            owns_hwtstamp: false,
+        };
+        if wanted != TimestampQuality::Hardware {
+            return software(None);
+        }
+        let support = match TimestampSupport::probe(interface) {
+            Ok(support) => support,
+            Err(e) => {
+                return software(Some(format!(
+                    "{interface} could not be asked what it can timestamp ({e}) —                      timestamps are taken by the kernel on the host CPU"
+                )))
+            }
+        };
+        let index = match support.hardware_or_why_not() {
+            Ok(index) => index,
+            Err(why) => return software(Some(why)),
+        };
+        // Opened **before** the NIC is reconfigured: if the clock node
+        // is unreadable there is no point turning stamping on, and no
+        // state to put back.
+        let clock = match StampClock::phc(index) {
+            Ok(clock) => clock,
+            Err(e) => {
+                return software(Some(format!(
+                    "{interface} has a PTP hardware clock but this process cannot                      read it — {e}"
+                )))
+            }
+        };
+        if let Err(e) = set_hwtstamp(interface, HWTSTAMP_TX_ON, HWTSTAMP_FILTER_PTP_V2_EVENT) {
+            return software(Some(format!(
+                "{interface} would not turn on hardware timestamping — {e}"
+            )));
+        }
+        Stamping {
+            quality: TimestampQuality::Hardware,
+            clock,
+            note: None,
+            owns_hwtstamp: true,
+        }
     }
 }
 
 impl Drop for LinuxIo {
     fn drop(&mut self) {
         // Leaving a NIC stamping PTP forever would quietly change what the
-        // next tool on this box measures. Put it back.
-        if self.quality == TimestampQuality::Hardware {
+        // next tool on this box measures. Put it back — and only if this
+        // socket is the one that turned it on.
+        if self.owns_hwtstamp {
             let _ = set_hwtstamp(&self.interface, HWTSTAMP_TX_OFF, HWTSTAMP_FILTER_NONE);
         }
     }
@@ -159,6 +311,31 @@ impl PtpIo for LinuxIo {
 
     fn sched_now_ns(&self) -> f64 {
         monotonic_ns()
+    }
+
+    fn raw_map(&self) -> RawMap {
+        self.bridge.map()
+    }
+
+    fn sample_raw_map(&mut self) {
+        let now = raw_now_ns();
+        if now - self.bridge_last_ns < BRIDGE_INTERVAL_NS && self.bridge_last_ns != 0.0 {
+            return;
+        }
+        self.bridge_last_ns = now;
+        // A clock read that fails is not worth stopping a follower for:
+        // the map keeps its last fit, which is what it would coast on
+        // anyway, and the next pass tries again.
+        if let Ok(sample) = self
+            .stamp_clock
+            .read_bracketed(BRIDGE_ATTEMPTS, self.stamp_epoch_ns)
+        {
+            self.bridge.push(sample);
+        }
+    }
+
+    fn timestamp_note(&self) -> Option<&str> {
+        self.timestamp_note.as_deref()
     }
 
     fn wait(&mut self, timeout_ms: i32) -> io::Result<bool> {
@@ -192,7 +369,14 @@ impl PtpIo for LinuxIo {
             } else {
                 self.general.as_raw_fd()
             };
-            if let Some(got) = recv_stamped(fd, buf, &mut self.cbuf, self.quality, 0)? {
+            if let Some(got) = recv_stamped(
+                fd,
+                buf,
+                &mut self.cbuf,
+                self.quality,
+                self.stamp_epoch_ns,
+                0,
+            )? {
                 self.drain = (idx + 1) % 2;
                 return Ok(Some(got));
             }
@@ -245,6 +429,7 @@ impl PtpIo for LinuxIo {
                     &mut scratch,
                     &mut self.cbuf,
                     self.quality,
+                    self.stamp_epoch_ns,
                     libc::MSG_ERRQUEUE,
                 )? {
                     if got.kernel_stamped {
@@ -266,6 +451,7 @@ fn recv_stamped(
     buf: &mut [u8],
     cbuf: &mut [u8; 512],
     quality: TimestampQuality,
+    stamp_epoch_ns: i64,
     flags: i32,
 ) -> io::Result<Option<Received>> {
     let mut iov = libc::iovec {
@@ -316,7 +502,13 @@ fn recv_stamped(
                     TimestampQuality::Software => stamps.ts[0],
                 };
                 if chosen.tv_sec != 0 || chosen.tv_nsec != 0 {
-                    ts_ns = chosen.tv_sec as f64 * 1e9 + chosen.tv_nsec as f64;
+                    // Rebased on the epoch captured at open, in integer
+                    // nanoseconds before it ever becomes an `f64`. A PHC
+                    // reads out near 1.8e18, where `f64` steps in 256 ns
+                    // — and 256 ns of quantisation underneath a
+                    // sub-microsecond claim would be the claim.
+                    let absolute = chosen.tv_sec as i64 * 1_000_000_000 + chosen.tv_nsec as i64;
+                    ts_ns = (absolute - stamp_epoch_ns) as f64;
                     kernel_stamped = true;
                 }
                 break;
@@ -333,17 +525,18 @@ fn recv_stamped(
     }))
 }
 
+/// The scheduling clock, which on Linux is also the clock the shared
+/// region is anchored in.
+///
+/// `CLOCK_MONOTONIC_RAW` rather than `CLOCK_MONOTONIC`, so that there is
+/// exactly **one** host clock in this backend and it is the one
+/// `lunalux-timebase` reads and `interfaces/ptp-shared-clock.md` names.
+/// The two differ only by NTP's frequency correction — microseconds over
+/// a run, irrelevant to the pacing this drives — but having a second
+/// nearly-identical clock in a file about reconciling clocks is how a
+/// subtle mistake gets somewhere to hide.
 fn monotonic_ns() -> f64 {
-    // SAFETY: `clock_gettime` fills a `timespec` we own and cannot fail
-    // for `CLOCK_MONOTONIC`.
-    let mut ts = libc::timespec {
-        tv_sec: 0,
-        tv_nsec: 0,
-    };
-    unsafe {
-        libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts);
-    }
-    ts.tv_sec as f64 * 1e9 + ts.tv_nsec as f64
+    raw_now_ns()
 }
 
 /// Turns the NIC's own timestamping on or off with `SIOCSHWTSTAMP`.
