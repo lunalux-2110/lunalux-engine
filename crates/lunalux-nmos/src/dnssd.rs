@@ -1060,6 +1060,25 @@ struct RegisterSink {
     error: Option<i32>,
 }
 
+/// How many names one registration will try before it gives up.
+///
+/// Twenty is far past a bench and far short of a loop: the case this
+/// exists for is two or three machines carrying the same operator-typed
+/// label, and a number this size can only be reached by something that
+/// is not a LunaLux bench at all.
+const RENAME_LIMIT: u32 = 20;
+
+/// `Name`, `Name (2)`, `Name (3)` — Bonjour's own spelling for a renamed
+/// service, so the two backends produce the same strings and an operator
+/// who has seen one bench recognises the other.
+fn numbered(name: &str, attempt: u32) -> String {
+    if attempt <= 1 {
+        name.to_string()
+    } else {
+        format!("{name} ({attempt})")
+    }
+}
+
 /// Our own service, advertised for as long as this value lives.
 ///
 /// Dropping it withdraws the service, and the daemon sends the goodbye
@@ -1087,6 +1106,17 @@ impl Registration {
     /// the confirmation arrives. That is deliberately *not* refused: two
     /// LunaLux machines on one bench should both be visible, which is the
     /// case this whole sprint exists for.
+    ///
+    /// **Avahi does not rename** (LX-04, measured: two processes, one
+    /// name, the second `DNSServiceRegister` answers
+    /// `kDNSServiceErr_NameConflict` on the spot where Bonjour answers
+    /// `0` and renames in the callback). Left alone, the promise in the
+    /// paragraph above would be false on Linux in the worst way — the
+    /// *second* machine simply would not come up. So on that backend this
+    /// does the renaming itself, in Bonjour's own `Name (2)` spelling,
+    /// and reports the result through the same
+    /// [`Registration::advertised_name`]. Callers cannot tell which
+    /// daemon renamed, which is the point.
     pub fn start(
         name: &str,
         service_type: &str,
@@ -1094,43 +1124,70 @@ impl Registration {
         txt: &Txt,
         interface: InterfaceIndex,
     ) -> Result<Registration, DnsSdError> {
-        let c_name = c_string("a service name", name)?;
+        // The name first, so "that name has a zero byte in it" is the
+        // answer to a bad name on every platform rather than being
+        // shadowed by whichever daemon this machine happens to run.
+        c_string("a service name", name)?;
         let c_type = c_string("a service type", service_type)?;
         interface_is_honoured(interface)?;
         let record = txt.encode();
         let txt_len = u16::try_from(record.len())
             .map_err(|_| DnsSdError::BadName("that TXT record is too long".to_string()))?;
-        let mut sink = Box::new(RegisterSink::default());
-        let mut raw: sys::DNSServiceRef = std::ptr::null_mut();
-        // SAFETY: every pointer is either null or valid for the call — the
-        // daemon copies the name, type and TXT bytes before returning —
-        // and the context is the heap address of `sink`, dropped after
-        // `handle`.
-        let code = unsafe {
-            sys::DNSServiceRegister(
-                &mut raw,
-                0,
-                interface.get(),
-                c_name.as_ptr(),
-                c_type.as_ptr(),
-                std::ptr::null(),
-                std::ptr::null(),
-                port.to_be(),
-                txt_len,
-                if record.is_empty() {
-                    std::ptr::null()
-                } else {
-                    record.as_ptr() as *const c_void
-                },
-                Some(register_reply),
-                &mut *sink as *mut RegisterSink as *mut c_void,
-            )
-        };
-        check("DNSServiceRegister", code)?;
-        Ok(Registration {
-            handle: Handle { raw },
-            sink,
-            requested_name: name.to_string(),
+
+        for attempt in 1..=RENAME_LIMIT {
+            let candidate = numbered(name, attempt);
+            let c_name = c_string("a service name", &candidate)?;
+            let mut sink = Box::new(RegisterSink::default());
+            let mut raw: sys::DNSServiceRef = std::ptr::null_mut();
+            // SAFETY: every pointer is either null or valid for the call —
+            // the daemon copies the name, type and TXT bytes before
+            // returning — and the context is the heap address of `sink`,
+            // dropped after `handle`.
+            let code = unsafe {
+                sys::DNSServiceRegister(
+                    &mut raw,
+                    0,
+                    interface.get(),
+                    c_name.as_ptr(),
+                    c_type.as_ptr(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    port.to_be(),
+                    txt_len,
+                    if record.is_empty() {
+                        std::ptr::null()
+                    } else {
+                        record.as_ptr() as *const c_void
+                    },
+                    Some(register_reply),
+                    &mut *sink as *mut RegisterSink as *mut c_void,
+                )
+            };
+            match check("DNSServiceRegister", code) {
+                Ok(()) => {
+                    return Ok(Registration {
+                        handle: Handle { raw },
+                        sink,
+                        requested_name: candidate,
+                    })
+                }
+                // Bonjour is left exactly as it was: it takes the name,
+                // returns success and renames in its own callback, so a
+                // synchronous conflict from it is not a case this has
+                // ever seen and not one to start guessing about now.
+                Err(error) if sys::BONJOUR => return Err(error),
+                Err(DnsSdError::Failed { code, .. })
+                    if code == sys::kDNSServiceErr_NameConflict => {}
+                Err(error) => return Err(error),
+            }
+        }
+        Err(DnsSdError::Failed {
+            call: "DNSServiceRegister",
+            code: sys::kDNSServiceErr_NameConflict,
+            detail: format!(
+                "{RENAME_LIMIT} devices on this network are already called {name}, or something \
+                 like it"
+            ),
         })
     }
 
@@ -1293,6 +1350,15 @@ mod tests {
     fn an_index_says_which_network_it_means() {
         assert_eq!(InterfaceIndex::LOCAL_ONLY.to_string(), "this machine only");
         assert_eq!(InterfaceIndex::new(21).unwrap().to_string(), "interface 21");
+    }
+
+    /// The renamed spellings are Bonjour's, so what an operator reads off
+    /// a Linux box matches what they read off a Mac.
+    #[test]
+    fn a_renamed_service_is_numbered_the_way_bonjour_numbers_one() {
+        assert_eq!(numbered("LunaLux (10.0.0.5)", 1), "LunaLux (10.0.0.5)");
+        assert_eq!(numbered("LunaLux (10.0.0.5)", 2), "LunaLux (10.0.0.5) (2)");
+        assert_eq!(numbered("LunaLux (10.0.0.5)", 7), "LunaLux (10.0.0.5) (7)");
     }
 
     #[test]
