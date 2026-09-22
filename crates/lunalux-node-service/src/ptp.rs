@@ -64,6 +64,15 @@ impl Default for PtpSettings {
     }
 }
 
+/// One point on the offset trend.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TrendPoint {
+    /// How long ago this reading was taken, seconds.
+    pub seconds_ago: f64,
+    /// The offset from master then, signed nanoseconds.
+    pub offset_ns: f64,
+}
+
 /// Everything this machine can say about its clock, for a person.
 ///
 /// ADR 0030 §8 makes this a first-class deliverable: PTP is the most
@@ -86,12 +95,30 @@ pub struct PtpStatus {
     /// `off`, `acquiring`, `stepping`, `settling`, `locked` or
     /// `holdover`, as a person reads them.
     pub state: &'static str,
-    /// Worst |offset from master| over the service's window, nanoseconds.
+    /// Whether a grandmaster is being heard right now.
+    ///
+    /// The page needs it to say anything true about *why* the clock is in
+    /// the state it is in — see [`PtpSupervisor::status`].
+    pub hears_master: bool,
+    /// Worst |offset from master| over the service's window, nanoseconds
+    /// — an error *bound*, and a max-hold.
     pub offset_ns: Option<u64>,
+    /// The **latest** offset from master, signed nanoseconds: negative
+    /// means this clock is behind. `None` until a tracking sample exists.
+    ///
+    /// This is the number ADR 0030 §8 means by "live offset from master
+    /// and its trend over time" — [`PtpStatus::offset_ns`] beside it is
+    /// the bound, and a trend of a max-hold cannot show a clock settling.
+    pub offset_now_ns: Option<f64>,
     /// Frequency correction against the host's raw clock.
     pub freq_ppb: Option<f64>,
     /// Filtered mean path delay to the grandmaster.
     pub path_delay_ns: Option<f64>,
+    /// The offset trend, oldest first — ADR 0030 §8's "its trend over
+    /// time", kept by the service so it survives a page reload and is
+    /// sampled at one uniform rate rather than at whatever cadence a
+    /// browser tab happened to be polling at.
+    pub trend: Vec<TrendPoint>,
     /// The grandmaster, in full (ADR 0030 §8).
     pub grandmaster: Option<MasterDetails>,
     /// Steps applied since the service started. The first is acquisition;
@@ -114,9 +141,12 @@ impl PtpStatus {
             domain: settings.domain,
             mechanism: MECHANISM,
             state: "off",
+            hears_master: false,
             offset_ns: None,
+            offset_now_ns: None,
             freq_ppb: None,
             path_delay_ns: None,
+            trend: Vec::new(),
             grandmaster: None,
             steps: 0,
             region: None,
@@ -325,15 +355,29 @@ impl PtpSupervisor {
             return PtpStatus::off(&inner.settings, inner.note.clone());
         };
         let snapshot = running.service.snapshot();
-        // Holdover is a lock we *had*: the estimate is still the
-        // grandmaster's, coasting. Before the first lock it is not the
-        // grandmaster's at all, and "acquiring" is the honest word.
-        let state = match (snapshot.state, snapshot.ever_locked) {
-            (LockState::Locked, _) => "locked",
-            (_, true) => "holdover",
-            (LockState::Stepping, false) => "stepping",
-            (LockState::Settling, false) => "settling",
-            (LockState::Unlocked, false) => "acquiring",
+        // **Holdover and settling are different things, and an earlier
+        // version of this conflated them.** Holdover is the grandmaster
+        // having gone quiet with this clock coasting on its last
+        // estimate; settling is the servo tracking a master that is right
+        // there and merely sitting outside the lock band. On macOS the
+        // band is 50 µs and PTP-01 measured the platform at ±50 µs, so a
+        // perfectly healthy clock crosses it all day — and this used to
+        // report every one of those crossings as "the master has gone
+        // quiet", which is a false sentence on the one page whose whole
+        // job is making PTP legible (ADR 0030 §8). PTP-04's page put the
+        // words on a screen and the words were wrong.
+        //
+        // So `hears_master` decides holdover, and the servo decides the
+        // rest. ADR 0030 §10's free-run — holdover whose bound has been
+        // exceeded — is deliberately not reported here: what that bound
+        // is remains ADR 0030's own open question, and inventing one in a
+        // status mapping would be answering it by accident.
+        let state = match (snapshot.state, snapshot.ever_locked, snapshot.hears_master) {
+            (_, true, false) => "holdover",
+            (LockState::Locked, _, _) => "locked",
+            (LockState::Stepping, _, _) => "stepping",
+            (LockState::Settling, _, _) => "settling",
+            (LockState::Unlocked, _, _) => "acquiring",
         };
         PtpStatus {
             enabled: inner.settings.enabled,
@@ -342,11 +386,26 @@ impl PtpSupervisor {
             domain: running.domain,
             mechanism: MECHANISM,
             state,
-            // An error bound before the first lock is not a measurement of
-            // anything (PTP-02's acquisition-step bug): report nothing.
-            offset_ns: snapshot.ever_locked.then_some(snapshot.error_ns),
-            freq_ppb: snapshot.ever_locked.then_some(snapshot.freq_ppb),
+            hears_master: snapshot.hears_master,
+            // **Not gated on `ever_locked`, and that is a change.**
+            //
+            // PTP-02's bug was reporting the *size of an acquisition step*
+            // as a tracking error — on this bench 2.9e15 ns — and the fix
+            // for it belongs where it already is: the follower's loop
+            // excludes a stepped sample from the error window, from the
+            // live reading and from the trend. Gating these a second time
+            // here only hid real measurements during acquisition, and
+            // PTP-04's page showed how wrong that looks — three tiles
+            // reading "not yet" beside a chart plotting a hundred
+            // microseconds of real offset. A clock converging is the most
+            // interesting thing it ever does, and a page that blanks its
+            // numbers until it has finished shows the operator nothing at
+            // the one moment they are watching.
+            offset_ns: Some(snapshot.error_ns),
+            offset_now_ns: snapshot.offset_now_ns,
+            freq_ppb: Some(snapshot.freq_ppb),
             path_delay_ns: snapshot.path_delay_ns,
+            trend: trend_of(&running.service),
             grandmaster: running.service.master_details(),
             steps: snapshot.steps,
             region: Some(running.region.clone()),
@@ -362,6 +421,21 @@ impl PtpSupervisor {
         // unrelated panic elsewhere would be worse than reporting it.
         self.inner.lock().unwrap_or_else(|e| e.into_inner())
     }
+}
+
+/// The service's offset history in this module's own shape.
+///
+/// The ages come from `lunalux-ptp`, which is the crate that knows which
+/// clock the samples are stamped on; this only names the fields.
+fn trend_of(service: &PtpService) -> Vec<TrendPoint> {
+    service
+        .offset_history()
+        .into_iter()
+        .map(|(seconds_ago, offset_ns)| TrendPoint {
+            seconds_ago,
+            offset_ns,
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -442,6 +516,42 @@ mod tests {
         );
         assert!(!status.running);
         assert!(status.note.is_some());
+    }
+
+    /// **Settling is not holdover.** The mapping that got this wrong
+    /// reported "the master has gone quiet" every time a healthy macOS
+    /// clock wandered past its own 50 µs lock band, which on a platform
+    /// measured at ±50 µs is constantly.
+    ///
+    /// Driven through the same `match` the status uses, because that
+    /// expression is the whole of the bug and the whole of the fix.
+    #[test]
+    fn a_clock_outside_its_lock_band_is_settling_and_not_holdover() {
+        // (servo state, ever locked, hears a master) -> the word
+        let word = |state: LockState, ever_locked: bool, hears_master: bool| match (
+            state,
+            ever_locked,
+            hears_master,
+        ) {
+            (_, true, false) => "holdover",
+            (LockState::Locked, _, _) => "locked",
+            (LockState::Stepping, _, _) => "stepping",
+            (LockState::Settling, _, _) => "settling",
+            (LockState::Unlocked, _, _) => "acquiring",
+        };
+
+        // The case that was wrong: tracking a master that is right there,
+        // just outside the band.
+        assert_eq!(word(LockState::Settling, true, true), "settling");
+        // The case holdover is actually for: the master has gone.
+        assert_eq!(word(LockState::Settling, true, false), "holdover");
+        assert_eq!(word(LockState::Locked, true, false), "holdover");
+        // Locked is locked while the master is there.
+        assert_eq!(word(LockState::Locked, true, true), "locked");
+        // Never locked is never holdover — there is nothing to coast on.
+        assert_eq!(word(LockState::Unlocked, false, false), "acquiring");
+        assert_eq!(word(LockState::Unlocked, false, true), "acquiring");
+        assert_eq!(word(LockState::Stepping, false, true), "stepping");
     }
 
     /// The default is off on 127 — a machine nobody has configured

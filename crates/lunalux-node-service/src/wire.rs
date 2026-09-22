@@ -133,16 +133,31 @@ pub fn ptp_status_json(status: &crate::ptp::PtpStatus) -> Value {
         "mechanism": status.mechanism,
         "state": status.state,
         "locked": status.is_locked(),
+        // What separates holdover from settling, and the reason the page
+        // can say something true about why the clock is where it is.
+        "hears_master": status.hears_master,
         // Microseconds beside nanoseconds: a page shows µs because that
         // is the unit the number lives in, and a machine reading this
         // should not have to divide and round the same way twice.
+        // Two different facts, and the page must not confuse them: the
+        // bound is a max-hold over the service's window, the reading is
+        // the latest tracking sample and is signed.
         "offset_ns": status.offset_ns,
         "offset_us": status.offset_ns.map(|ns| ns as f64 / 1000.0),
+        "offset_now_ns": status.offset_now_ns,
+        "offset_now_us": status.offset_now_ns.map(|ns| ns / 1000.0),
         "freq_ppb": status.freq_ppb,
         "freq_ppm": status.freq_ppb.map(|ppb| ppb / 1000.0),
         "path_delay_ns": status.path_delay_ns,
         "path_delay_us": status.path_delay_ns.map(|ns| ns / 1000.0),
         "steps": status.steps,
+        // The trend, oldest first, as the page draws it: how long ago,
+        // and what the offset was then (ADR 0030 §8). Kept by the service
+        // rather than by a browser tab, so a reload does not lose it.
+        "trend": status.trend.iter().map(|p| json!({
+            "ago_s": p.seconds_ago,
+            "offset_us": p.offset_ns / 1000.0,
+        })).collect::<Vec<_>>(),
         "grandmaster": status.grandmaster.as_ref().map(grandmaster_json),
         "region": status.region.as_ref().map(|p| p.display().to_string()),
         "note": status.note,
