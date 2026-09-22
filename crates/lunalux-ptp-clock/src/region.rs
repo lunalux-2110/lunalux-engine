@@ -607,8 +607,10 @@ mod tests {
                 i += 1;
             }
         });
+        let mut anchors = std::collections::HashSet::new();
         for _ in 0..200_000 {
             let clock = page.region().read().expect("a live writer always settles");
+            anchors.insert(clock.anchor_raw_ns);
             assert_eq!(clock.anchor_ptp_ns, clock.anchor_raw_ns as i64 * 2);
             assert_eq!(clock.error_ns, clock.anchor_raw_ns);
             assert_eq!(
@@ -619,10 +621,23 @@ mod tests {
         }
         stop.store(true, Ordering::Release);
         writer.join().unwrap();
-        // A test where the writer never ran would pass this vacuously.
+        // A test where the writer never ran would pass this vacuously,
+        // so assert that it did — but assert it as *the reader saw the
+        // page change underneath it*, not as a publish rate. A rate is a
+        // property of the machine: inside a full-suite run, with sixty
+        // test processes on the cores, this writer got 25 publishes in
+        // where on an idle machine it gets tens of thousands, and an
+        // earlier version of this guard duly failed the gate. Distinct
+        // anchors is the same question asked in a way a busy machine
+        // cannot answer wrongly.
         assert!(
-            published.load(Ordering::Relaxed) > 1_000,
-            "the writer published {} times — this did not test concurrency",
+            published.load(Ordering::Relaxed) > 0,
+            "the writer never ran"
+        );
+        assert!(
+            anchors.len() > 1,
+            "the reader only ever saw one anchor ({} publishes) — the page \
+             never changed underneath it, so nothing here was concurrent",
             published.load(Ordering::Relaxed)
         );
     }
