@@ -25,6 +25,7 @@
 use std::io;
 use std::net::Ipv4Addr;
 
+use crate::bridge::RawMap;
 use crate::servo::TimestampQuality;
 use crate::wire::PortIdentity;
 
@@ -32,6 +33,8 @@ use crate::wire::PortIdentity;
 pub mod darwin;
 #[cfg(target_os = "linux")]
 pub mod linux;
+#[cfg(target_os = "linux")]
+pub mod phc;
 
 #[cfg(target_os = "macos")]
 pub use darwin as platform;
@@ -79,17 +82,60 @@ pub trait PtpIo: Send {
     /// on the error queue and can be missed. The exchange is then dropped
     /// rather than completed with a timestamp from the wrong clock.
     fn send_delay_req(&mut self, msg: &[u8]) -> io::Result<Option<f64>>;
+
+    /// How to get from this socket's timestamping domain to the host's
+    /// **raw** clock — the one `interfaces/ptp-shared-clock.md` anchors
+    /// the shared region in, and the only clock a writer in one process
+    /// and a reader in another are looking at the same instant of.
+    ///
+    /// Identity by default, which is macOS: `SO_TIMESTAMP_MONOTONIC`
+    /// delivers mach ticks and `lunalux-timebase` reads
+    /// `mach_absolute_time`, so the two agree by construction and there
+    /// is nothing to convert. Linux with hardware timestamps overrides
+    /// it, because a Sync's arrival instant is the NIC's PHC and no
+    /// `clock_gettime` reads that clock at all (see [`crate::bridge`]).
+    fn raw_map(&self) -> RawMap {
+        RawMap::IDENTITY
+    }
+
+    /// Refreshes [`PtpIo::raw_map`], if this platform has to measure it.
+    ///
+    /// Called from the service loop rather than from `recv`, because it
+    /// is a clock read and not a packet: it has to keep happening while
+    /// the network is quiet, which is exactly when a grandmaster has
+    /// gone away and a consumer is coasting on the last estimate.
+    fn sample_raw_map(&mut self) {}
+
+    /// Why this socket got the [`PtpIo::quality`] it got, when that is
+    /// worse than the platform can do.
+    ///
+    /// A sentence for a person, never a code — the question behind it is
+    /// "why does my Linux box say software timestamps", and the answer
+    /// has to name the NIC and the missing capability. `None` means the
+    /// socket got what the platform offers and there is nothing to
+    /// explain (ADR 0030 §4: the mechanism is displayed, not chosen).
+    fn timestamp_note(&self) -> Option<&str> {
+        None
+    }
 }
 
 /// Human-readable description of the interface and stamping in use, for
 /// the head of a report.
+///
+/// The fallback reason is part of the description and not a footnote: a
+/// report headed "software timestamps" on a box that has a PHC is a
+/// report whose reader will spend an hour on the wrong question.
 pub fn describe(io: &dyn PtpIo) -> String {
-    format!(
+    let head = format!(
         "{} timestamps, identity {}, joined from {}",
         io.quality().name(),
         io.identity(),
         io.interface_addr()
-    )
+    );
+    match io.timestamp_note() {
+        Some(note) => format!("{head}\n  ({note})"),
+        None => head,
+    }
 }
 
 /// The MAC and IPv4 address of a named interface, via `getifaddrs`.

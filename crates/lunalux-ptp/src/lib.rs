@@ -73,6 +73,7 @@
 //! # }
 //! ```
 
+pub mod bridge;
 pub mod follower;
 pub mod run;
 pub mod scan;
