@@ -301,7 +301,12 @@ fn read_clock(clockid: libc::clockid_t) -> io::Result<i64> {
             format!("clock_gettime(clock {clockid}): {err}"),
         ));
     }
-    Ok(ts.tv_sec as i64 * 1_000_000_000 + ts.tv_nsec as i64)
+    // `time_t` and `c_long` are i64 on a 64-bit kernel, where clippy calls
+    // the cast a no-op (and `i64::from` a useless conversion), and i32 on a
+    // 32-bit one, where it is needed. The allow is for the first case.
+    #[allow(clippy::unnecessary_cast)]
+    let nanos = ts.tv_sec as i64 * 1_000_000_000 + ts.tv_nsec as i64;
+    Ok(nanos)
 }
 
 /// The host's raw clock — `CLOCK_MONOTONIC_RAW`, the clock

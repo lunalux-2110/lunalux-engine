@@ -10,7 +10,9 @@
 # every one of that script's promises and changes only the mechanism.
 #
 #  - **No sudo, ever.** Binaries go to ~/.local/bin, which Ubuntu's own
-#    ~/.profile already puts on PATH. Uninstall is `rm` of those files.
+#    ~/.profile already puts on PATH. The Viewer's launcher and icon go to
+#    ~/.local/share/applications and ~/.local/share/icons (LX-05), so it is
+#    in the app grid with the Mac's icon. Uninstall is `rm` of those files.
 #  - **No release tarball**, because there is none for Linux: the Mac
 #    updates *to* a build, and this box updates *by* building. That is the
 #    whole difference. `gh` is not required (though it is used to clone if
@@ -42,6 +44,23 @@ BIN_DIR="${LUNALUX_BIN_DIR:-$HOME/.local/bin}"
 # Every CLI this workspace produces except `lunalux-bench-app`, which is
 # the macOS .app bundle's menu-bar wrapper and means nothing here.
 BINARIES=(viewer-dev lunalux-probe lunalux-pattern lunalux-multiview lunalux-bench lunalux-ptpwatch lunalux-timelab)
+
+# The name a binary is installed under, when that is not the name cargo
+# gives it. The viewer ships as `lunalux-viewer-dev`, the same name as
+# the Mac release's `bin/` and `LunaLux Viewer.app`. That is also the
+# name Bench looks for beside itself when Watch opens a viewer. Installed
+# as `viewer-dev`, Bench on this box could never find it (LX-05).
+# `viewer-dev` stays as a link to it, for the scripts and hands that
+# type the dev name.
+installed_name() {
+    case "$1" in
+        viewer-dev) echo lunalux-viewer-dev ;;
+        *) echo "$1" ;;
+    esac
+}
+
+APPS_DIR="${LUNALUX_APPS_DIR:-$HOME/.local/share/applications}"
+ICONS_DIR="${LUNALUX_ICONS_DIR:-$HOME/.local/share/icons}"
 
 say() { printf '%s\n' "$*"; }
 die() { printf 'linux-dev-update: %s\n' "$*" >&2; exit 1; }
@@ -139,12 +158,18 @@ if [ "${1:-}" = "setup" ]; then
     say ""
     say "Installed now:"
     for b in "${BINARIES[@]}"; do
+        b=$(installed_name "$b")
         if [ -x "$BIN_DIR/$b" ]; then
             say "  $b  $("$BIN_DIR/$b" --version 2>/dev/null | head -1 || echo '?')"
         else
             say "  $b  (not installed)"
         fi
     done
+    if [ -f "$APPS_DIR/org.lunalux.viewer.desktop" ]; then
+        say "  LunaLux Viewer in the app grid ($APPS_DIR)"
+    else
+        say "  LunaLux Viewer in the app grid  (not installed)"
+    fi
     say ""
     say "Nothing was changed. Run without 'setup' to update."
     exit 0
@@ -196,14 +221,56 @@ say "==> installing to $BIN_DIR"
 for b in "${BINARIES[@]}"; do
     src="$CHECKOUT/target/release/$b"
     [ -x "$src" ] || die "built, but $src is missing"
+    name=$(installed_name "$b")
     # Install via a temporary name and rename: `cp` over a running binary
     # is ETXTBSY, and a rename swaps the directory entry while anything
     # already running keeps the inode it started with.
-    cp "$src" "$BIN_DIR/.$b.new"
-    chmod +x "$BIN_DIR/.$b.new"
-    mv -f "$BIN_DIR/.$b.new" "$BIN_DIR/$b"
-    say "    $b"
+    cp "$src" "$BIN_DIR/.$name.new"
+    chmod +x "$BIN_DIR/.$name.new"
+    mv -f "$BIN_DIR/.$name.new" "$BIN_DIR/$name"
+    if [ "$name" != "$b" ]; then
+        # The dev name, as a link. Made under a temporary name and renamed
+        # over for the same reason: an earlier install left a real binary
+        # at this path, possibly still running.
+        ln -sfn "$name" "$BIN_DIR/.$b.new"
+        mv -f "$BIN_DIR/.$b.new" "$BIN_DIR/$b"
+        say "    $name  (and $b, a link to it)"
+    else
+        say "    $name"
+    fi
 done
+
+# ------------------------------------------------------- desktop launchers
+
+# LX-05: LunaLux Viewer in the app grid with the Mac's icon, and the
+# windows claiming the identity (`org.lunalux.*`) that GNOME matches to
+# these files to show that icon. See scripts/assets/linux/README.md.
+ASSETS="$CHECKOUT/scripts/assets/linux"
+if [ -d "$ASSETS" ]; then
+    say "==> installing launchers to $APPS_DIR"
+    mkdir -p "$APPS_DIR"
+    for entry in "$ASSETS"/*.desktop; do
+        target="$APPS_DIR/$(basename "$entry")"
+        # Exec by absolute path. A graphical session's PATH is whatever
+        # its login set up, and ~/.local/bin is only on it if the
+        # directory existed at that login. The first install on a box is
+        # exactly the case where it did not.
+        sed -E "s|^Exec=([^ ]+)|Exec=$BIN_DIR/\1|" "$entry" > "$target.new"
+        mv -f "$target.new" "$target"
+        say "    $(basename "$entry")"
+    done
+    for sized in "$ASSETS"/icons/*/; do
+        size=$(basename "$sized")
+        mkdir -p "$ICONS_DIR/hicolor/$size/apps"
+        cp "$sized"*.png "$ICONS_DIR/hicolor/$size/apps/"
+    done
+    # Both optional. The shell watches these folders and notices a new
+    # launcher without them. They refresh the caches some desktops read
+    # first, so a changed icon shows without logging out.
+    command -v update-desktop-database >/dev/null 2>&1 \
+        && update-desktop-database -q "$APPS_DIR" 2>/dev/null || true
+    touch "$ICONS_DIR/hicolor" 2>/dev/null || true
+fi
 
 say ""
 say "Installed $BRANCH ($COMMIT) to $BIN_DIR."
@@ -212,4 +279,5 @@ case ":$PATH:" in
     *) say "NOTE: $BIN_DIR is not on this shell's PATH — log in again, or"
        say "      export PATH=\"$BIN_DIR:\$PATH\"" ;;
 esac
-say "Try:  viewer-dev --synthetic --duration 10"
+say "Try:  lunalux-viewer-dev --synthetic --duration 10"
+say "      ...or LunaLux Viewer in the app grid (Super, then type LunaLux)."

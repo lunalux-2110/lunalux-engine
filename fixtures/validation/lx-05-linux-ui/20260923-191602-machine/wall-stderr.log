@@ -1,0 +1,8 @@
+lunalux-multiview: Bars — live 239.21.10.30:5004 1920x1080
+lunalux-multiview: Grid — live 239.21.10.31:5004 1280x720
+viewer-dev: rendering on NVIDIA RTX A6000 (DiscreteGpu, vulkan backend, driver NVIDIA)
+viewer-dev: wrote wall-windowed.png
+lunalux-multiview: [Bars] 847 frames ok, 0 damaged, 45 dropped (43 consumer, 0 no buffer); 3661596 packets placed, 0 lost in 1 events; rx 3666445 packets, 0 drops, 0 kernel-tap drops
+lunalux-multiview: [Bars] shown 788 / repeated 13 / skipped 15; upload 1.62 ms copy + 0.15 ms submit (worst 2.45 / 2.44) over 788 frames
+lunalux-multiview: [Grid] 424 frames ok, 0 damaged, 18 dropped (17 consumer, 0 no buffer); 818338 packets placed, 0 lost in 0 events; rx 818806 packets, 0 drops, 0 kernel-tap drops
+lunalux-multiview: [Grid] shown 400 / repeated 401 / skipped 5; upload 0.76 ms copy + 0.10 ms submit (worst 1.21 / 2.34) over 400 frames

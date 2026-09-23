@@ -74,7 +74,8 @@ cat <<T
   This one is at the-brain, on its own monitor. On that box:
       scripts/lx03-viewer-check.sh
   PASS: you SEE the moving 1080p60 picture, full-screen, no tearing.
-  (30 Hz panel shows every second frame — the monitor, not a drop.)
+  (~30 fps on the overlay's display line = a 30 Hz link — check the
+   DisplayPort cable; the panel itself does 60.)
 T
 echo
 hr

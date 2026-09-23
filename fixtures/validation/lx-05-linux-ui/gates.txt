@@ -1,0 +1,9 @@
+# LX-05 gates, 2026-09-23 at 97869ec
+## scripts/linux-gate.sh the-brain
+     Summary [  71.383s] 2004 tests run: 2004 passed, 31 skipped
+==> the-brain gate exit: 0
+linux-gate exit 0
+## scripts/test-gate.sh (macOS, prawnstar)
+     Summary [  97.900s] 2125 tests run: 2125 passed (2 leaky), 39 skipped
+mac-gate exit 0
+## fmt --check and clippy --workspace --all-targets -D warnings: clean on both

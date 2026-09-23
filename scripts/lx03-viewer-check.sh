@@ -23,9 +23,10 @@
 #   - the bars should be still and the diagonal band should move smoothly;
 #   - `damaged` and `lost` on the overlay should stay at 0;
 #   - the overlay's `display` fps is the MONITOR's refresh, not the
-#     stream's. the-brain's 4K panel prefers 3840x2160@30, so a 60 fps
-#     stream correctly shows every second frame. To see a true 60, set
-#     that display to 1920x1080@60 or 2560x1440@60 first.
+#     stream's. On a 30 Hz display a 60 fps stream correctly shows every
+#     second frame. the-brain's 4K monitor does 60 — it read 29.9 only
+#     while a DisplayPort cable that could not carry 4K at 60 was in the
+#     way (LX-05), so a 30 there now means check the cable.
 set -uo pipefail
 cd "$(dirname "$0")/.." || exit 1
 
@@ -117,7 +118,8 @@ echo "  overlay's damaged/lost counters at 0. Press 'h' in the"
 echo "  window to hide the overlay, 'q' or esc to quit the viewer."
 echo ""
 echo "  The overlay's 'display' fps is the monitor's refresh, not"
-echo "  the stream's — half of 60 on a 30 Hz panel is correct."
+echo "  the stream's. It should read ~60; if it reads ~30, the"
+echo "  DisplayPort cable is the first suspect, not the viewer."
 echo ""
 echo "  Ctrl-C here when you have seen enough. Everything is"
 echo "  being collected into $OUT."

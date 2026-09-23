@@ -202,6 +202,8 @@ struct Cli {
     /// display's refresh, so a 60 fps stream on a 30 Hz panel shows every
     /// second frame fullscreen exactly as it does windowed — read the
     /// overlay's `display` line, which reports what was actually shown.
+    /// A 4K monitor stuck at 30 Hz is often its cable: the-brain's was a
+    /// DisplayPort cable that could not carry 4K at 60, not the panel.
     #[arg(long)]
     fullscreen: bool,
 
@@ -366,6 +368,8 @@ fn run(cli: Cli) -> Result<(), String> {
     // A double-clicked `LunaLux Viewer.app` produces exactly this argument
     // shape — nothing beyond the binary's own name — which is the one case
     // with no terminal to read an error, or ask a question, from (R-02).
+    // So does LunaLux Viewer's icon in a Linux app grid: its launcher's
+    // `Exec` is the bare binary, on purpose (LX-05).
     let bundle_launch = std::env::args().count() <= 1;
     let specs = resolve(&cli, &settings.config, &library, bundle_launch)?;
     // Opened before the sources start, so the header describes the run
@@ -813,9 +817,63 @@ mod dialog {
     }
 }
 
-/// Off macOS there is no AppleScript to ask or tell anything with, so this
-/// falls back to stderr — the CLI path every other platform already uses.
-#[cfg(not(target_os = "macos"))]
+/// The same ask and tell on a Linux desktop (LX-05), so a viewer launched
+/// from its icon in the app grid — which, like a double-clicked `.app`,
+/// has no terminal — explains itself the way the Mac one does rather than
+/// failing where nobody can see.
+///
+/// `zenity` is GNOME's dialog tool, installed with the Ubuntu desktop, and
+/// is to this module what `osascript` is to the macOS one: a program run
+/// for its answer, not a library linked in. Where it is missing, or cannot
+/// reach a display, this falls back to stderr — the CLI path every other
+/// platform already uses — so the dialog is never the only place a
+/// sentence goes.
+#[cfg(target_os = "linux")]
+mod dialog {
+    use std::process::Command;
+
+    /// `zenity --list`. `None` on Cancel, on an empty option list, or if
+    /// zenity could not be run at all.
+    pub fn choose(title: &str, prompt: &str, options: &[String]) -> Option<String> {
+        if options.is_empty() {
+            return None;
+        }
+        let output = Command::new("zenity")
+            .arg("--list")
+            .arg(format!("--title={title}"))
+            .arg(format!("--text={prompt}"))
+            .arg("--column=Channel")
+            .arg("--hide-header")
+            .args(options)
+            .output()
+            .ok()?;
+        // A cancelled or closed list exits non-zero with nothing printed.
+        if !output.status.success() {
+            return None;
+        }
+        let answer = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        (!answer.is_empty()).then_some(answer)
+    }
+
+    /// A one-button explanation, for the errors that must never be silent.
+    /// Said on stderr as well, for a launch that did come from a terminal.
+    pub fn explain(title: &str, message: &str) {
+        lunalux_log::say!("viewer-dev: {title}: {message}");
+        // `--no-markup`: the messages carry device names and addresses,
+        // and an `&` in one must not be read as Pango markup and refused.
+        let _ = Command::new("zenity")
+            .arg("--info")
+            .arg(format!("--title={title}"))
+            .arg(format!("--text={message}"))
+            .arg("--no-markup")
+            .arg("--width=420")
+            .output();
+    }
+}
+
+/// Anywhere else there is no dialog tool this knows, so this falls back to
+/// stderr — the CLI path.
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
 mod dialog {
     pub fn choose(_title: &str, _prompt: &str, _options: &[String]) -> Option<String> {
         None

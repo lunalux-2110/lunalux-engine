@@ -1,0 +1,33 @@
+# Linux desktop integration
+
+What a Linux desktop needs for LunaLux to appear with the **same icons** the Mac shows
+(LX-05, ADR 0031): launchers, and the artwork at the sizes the icon theme looks for.
+
+| File | What it is |
+|---|---|
+| `org.lunalux.viewer.desktop` | **LunaLux Viewer** in the app grid. `Exec` is the bare binary, so a click is the same zero-argument launch as a double-clicked `LunaLux Viewer.app`: it opens the configured device's stream, and it asks or explains in a dialog (zenity) rather than failing where nobody can see. |
+| `org.lunalux.multiview.desktop` | **LunaLux Multiviewer**, hidden from the grid (`NoDisplay=true`) because the Mac has no multiviewer app to match. It exists so a wall's window gets the family icon in the dock rather than a generic cog. Making it visible is one line. |
+| `icons/<N>x<N>/org.lunalux.viewer.png` | The Viewer's artwork (the cat watching the TV), for the `hicolor` theme. |
+
+**Names are the mechanism.** GNOME finds a window's icon by matching the window's
+Wayland `app_id` (X11: `WM_CLASS`) to a `.desktop` file of that name. The windows claim
+`org.lunalux.viewer` and `org.lunalux.multiview` (`lunalux_view::app::VIEWER_APP_ID`,
+`MULTIVIEW_APP_ID`), which are the Mac bundle identifiers too. Rename one and you must
+rename the others.
+
+**Who installs them.** `scripts/linux-dev-update.sh` installs these into
+`~/.local/share/{applications,icons}`. It rewrites `Exec` to the absolute path of the
+binary it installed, because a session's `PATH` is not guaranteed to hold `~/.local/bin`.
+The `.deb` (LX-06) is expected to ship them unchanged under `/usr/share`, where the bare
+`Exec` resolves through `/usr/bin`.
+
+**The icons are generated.** The master is `../icons/viewer.png`, the same file that
+becomes the Mac's `.icns`. After changing it, regenerate on a Mac:
+
+    for n in 48 128 256 512; do
+        sips -z $n $n scripts/assets/icons/viewer.png \
+            --out scripts/assets/linux/icons/${n}x${n}/org.lunalux.viewer.png
+    done
+
+Bench's TV icon is not here yet. On Linux, Bench is a background server plus a browser
+page, and its launcher belongs with the systemd user service the `.deb` installs (LX-06).
