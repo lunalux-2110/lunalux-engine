@@ -293,6 +293,10 @@
      destination list scannable. */
   .port-row .actions { display: flex; gap: 6px; justify-content: flex-end;
                        flex: 0 1 auto; min-width: 84px; }
+  /* A row showing both does not need the alignment floor twice. Unpatch
+     holds the column's right edge; the re-route beside it shrinks to its
+     own label rather than squeezing the row's text onto a second line. */
+  .port-row .actions button.take:not(:only-child) { min-width: 0; }
   /* A refused action drops the colour rather than dimming it: a faded green
      still reads as "go" across a bench room, and this one is not. */
   .port-row button:disabled {
