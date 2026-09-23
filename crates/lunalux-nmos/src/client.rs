@@ -782,7 +782,24 @@ impl<T: HttpTransport> NmosClient<T> {
         } else {
             sdp_text
         };
-        self.patch_receiver_with_sdp(receiver, sdp_text, enable)
+        match self.patch_receiver_with_sdp(receiver, sdp_text, enable) {
+            Err(NmosError::Refused {
+                status: 400,
+                path,
+                detail,
+            }) if wanted == lunalux_sdp::model::MediaType::Video => {
+                Err(
+                    rate_refusal(receiver, &description, &path, &detail).unwrap_or(
+                        NmosError::Refused {
+                            status: 400,
+                            path,
+                            detail,
+                        },
+                    ),
+                )
+            }
+            other => other,
+        }
     }
 
     fn patch_receiver_with_sdp(
@@ -1111,6 +1128,43 @@ fn where_from(published: bool) -> &'static str {
     } else {
         "no address published, so the connection API was asked"
     }
+}
+
+/// A 400 for a picture at the one frame rate a converter has been measured
+/// refusing, named as that — or `None`, leaving the generic refusal.
+///
+/// The bench converter answers a 30 fps description with a bare `400 SDP
+/// format refused`, at 720p and 1080p alike, and takes the same stream at 60
+/// (NMOS-FIX-01, 2026-09-21; OBS at the 2026-09-23 bench). The generic
+/// advice for a refusal — try again, then power-cycle — is exactly wrong for
+/// it, and cost a bench session a converter reboot to learn. Only the
+/// measured rate is named: a 400 for anything else is not guessed at.
+fn rate_refusal(
+    receiver: &Receiver,
+    description: &StreamDescription,
+    path: &str,
+    detail: &str,
+) -> Option<NmosError> {
+    let video = description
+        .media
+        .iter()
+        .filter_map(|media| media.video_format.as_ref())
+        .next()?;
+    let rate = video.exactframerate;
+    if rate.den == 0 || rate.num != 30 * rate.den {
+        return None;
+    }
+    Some(NmosError::RateRefused {
+        name: receiver.display_name().to_string(),
+        width: video.width,
+        height: video.height,
+        rate: "30".to_string(),
+        detail: if detail.is_empty() {
+            format!("HTTP 400 from {path}")
+        } else {
+            format!("HTTP 400 from {path}: {detail}")
+        },
+    })
 }
 
 /// The first line of a device's error body, trimmed for a log message.

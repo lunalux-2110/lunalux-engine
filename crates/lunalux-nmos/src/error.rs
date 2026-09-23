@@ -46,6 +46,27 @@ pub enum NmosError {
         detail: String,
     },
 
+    /// A receiver refused a picture at a frame rate it does not take.
+    ///
+    /// A bare `400` to the device — "SDP format refused" — which the generic
+    /// [`NmosError::Refused`] would answer with "try again, then
+    /// power-cycle": the wrong advice, because no amount of retrying makes
+    /// a converter take a rate it does not do. Raised only for the rate a
+    /// converter has been *measured* refusing (30 fps, at 720p and 1080p
+    /// alike, with 60 taken — NMOS-FIX-01 2026-09-21, again 2026-09-23):
+    /// every other refusal stays generic rather than being guessed at.
+    #[error("\"{name}\" would not take a {width}x{height} picture at {rate} frames per second")]
+    RateRefused {
+        /// The receiver's name, e.g. `SDI 1`.
+        name: String,
+        width: u32,
+        height: u32,
+        /// The refused rate as a person reads it: `30`, `29.97`.
+        rate: String,
+        /// Status, path and the device's own words, for logs.
+        detail: String,
+    },
+
     /// The device answered, but the body was not the shape the NMOS specs
     /// promise (missing field, wrong type).
     #[error("the video device sent an answer this tool could not read")]
@@ -167,6 +188,11 @@ impl NmosError {
                  refusing, power-cycle the device."
                     .to_string()
             }
+            NmosError::RateRefused { rate, .. } => format!(
+                "Converters like this one take 60 frames per second and refuse {rate}. Set \
+                 the source to 60 (in OBS: Settings, Video, Common FPS Values) and patch \
+                 again."
+            ),
             NmosError::BadResponse { .. } => {
                 "This is a fault in the device's answer, not something you did — report it \
                  with the log line next to this message."
@@ -263,6 +289,7 @@ impl NmosError {
                     format!("HTTP {status} from {path}: {detail}")
                 }
             }
+            NmosError::RateRefused { detail, .. } => detail.clone(),
             NmosError::BadResponse { path, detail } => format!("{path}: {detail}"),
             NmosError::NoSuchSender { available, .. } => {
                 format!("device offers: [{}]", available.join(", "))
@@ -327,6 +354,13 @@ mod tests {
                 status: 500,
                 path: "/x-nmos/…".into(),
                 detail: String::new(),
+            },
+            NmosError::RateRefused {
+                name: "SDI 1".into(),
+                width: 1280,
+                height: 720,
+                rate: "30".into(),
+                detail: "HTTP 400 from /x-nmos/…: SDP format refused".into(),
             },
             NmosError::BadResponse {
                 path: "/x-nmos/…".into(),
