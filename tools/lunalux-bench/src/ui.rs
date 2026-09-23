@@ -12,6 +12,21 @@ pub const PAGE: &str = include_str!("ui/index.html");
 mod tests {
     use super::*;
 
+    /// The body of `drawDestination`, which is where every rule about a
+    /// destination row's action lives. Its end is the helper UI-03 added
+    /// beside it — `carrying` — rather than the chip updater further down,
+    /// so a test about the row cannot be satisfied by something outside it.
+    fn draw_destination() -> &'static str {
+        let start = PAGE
+            .find("function drawDestination(node, destination) {")
+            .expect("drawDestination exists");
+        let end = start
+            + PAGE[start..]
+                .find("\nfunction carrying(destination, choice) {")
+                .expect("drawDestination ends before the carrying check");
+        &PAGE[start..end]
+    }
+
     /// **The page's JavaScript must parse.**
     ///
     /// This is the one defect class every other test here is blind to.
@@ -955,14 +970,7 @@ mod tests {
     /// brief's SESSION-NOTES, per R-29.
     #[test]
     fn a_destination_rows_action_says_only_patch_or_unpatch() {
-        let start = PAGE
-            .find("function drawDestination")
-            .expect("drawDestination exists");
-        let end = start
-            + PAGE[start..]
-                .find("\nfunction updatePatchFromChip")
-                .expect("drawDestination ends before the chip updater");
-        let body = &PAGE[start..end];
+        let body = draw_destination();
         assert!(
             body.contains("take.textContent = 'Patch';")
                 && body.contains("stop.textContent = 'Unpatch';"),
@@ -1005,30 +1013,125 @@ mod tests {
         );
     }
 
-    /// UI-02: one action per row, and which one depends on whether the row
-    /// is already carrying the chosen source. Unpatch also has to stand in
-    /// when nothing is chosen at all — otherwise freeing a destination
-    /// would mean first picking a source the operator has no intention of
-    /// sending, which is how the affordance would go missing.
+    /// **UI-03: a receiver that is receiving always offers Unpatch.**
+    ///
+    /// This is the bench bug of 2026-09-23. UI-02 gated the red button on
+    /// recognising *which* source the row was carrying — `destination.receiving
+    /// && node.can_be_routed && (!PATCH_FROM || carryingChoice)` — and at the
+    /// bench the recognition missed. The row's own text said it was
+    /// receiving, the button stayed green "Patch", and there was no way to
+    /// free the receiver from the page at all; the owner had to route
+    /// something else over it.
+    ///
+    /// So the rule the page must never lose: **the Unpatch affordance
+    /// depends on the receiver's state and nothing else.** Not on what is
+    /// selected, not on whether the controller could work out who is
+    /// sending. Anything that ANDs `carryingChoice` (or `PATCH_FROM`) back
+    /// into that condition reintroduces the bug.
     #[test]
-    fn a_row_carrying_the_chosen_source_offers_to_unpatch_it() {
-        let start = PAGE
-            .find("function drawDestination")
-            .expect("drawDestination exists");
-        let end = start
-            + PAGE[start..]
-                .find("\nfunction updatePatchFromChip")
-                .expect("drawDestination ends before the chip updater");
-        let body = &PAGE[start..end];
+    fn a_receiving_row_always_offers_to_unpatch_it() {
+        let body = draw_destination();
         assert!(
-            body.contains("const carryingChoice = !!PATCH_FROM && destination.receiving &&"),
-            "nothing compares the row against the chosen source, so the action \
-             cannot be state-dependent"
+            body.contains("const busy = destination.receiving && node.can_be_routed;"),
+            "the row's state is no longer read straight off the receiver — \
+             UI-03's whole finding was a button that followed the selection \
+             instead of the box"
         );
         assert!(
-            body.contains("(!PATCH_FROM || carryingChoice)"),
-            "Unpatch must also be reachable with no source chosen, or freeing a \
-             destination would require picking a source first"
+            body.contains("if (busy) {"),
+            "Unpatch is not drawn from the receiver's own state"
+        );
+        // The negative half, and the one worth keeping: the old gate must
+        // not creep back in.
+        assert!(
+            !body.contains("(!PATCH_FROM || carryingChoice)"),
+            "Unpatch is gated on the selection again — that is exactly the \
+             UI-03 bug, where a patched row kept a green Patch button"
+        );
+    }
+
+    /// UI-03: the identity check that replaced UI-02's string compare.
+    ///
+    /// UI-02 had only the sentence `connections.rs` writes for a row
+    /// ("<sender> on <node>") and had to rebuild it in JavaScript to ask
+    /// "is this the source I picked?", which coupled the page to a format
+    /// string in a file it cannot see — and flagged that as its one
+    /// fragility. `DestinationView` now carries the attributed sender's
+    /// node key and id, so the comparison is an identity. The string
+    /// compare stays as a fallback and nothing else: a page served by an
+    /// older build should degrade to UI-02's behaviour, not to none.
+    #[test]
+    fn the_row_knows_its_source_by_identity_rather_than_by_its_name() {
+        let body = PAGE
+            .split("function carrying(destination, choice) {")
+            .nth(1)
+            .expect("the page asks whether a row is carrying the chosen source");
+        assert!(
+            body.contains("destination.source_node === choice.node")
+                && body.contains("destination.source_id === choice.id"),
+            "the row still identifies its source by name, which is the compare \
+             that missed at the bench"
+        );
+        assert!(
+            body.contains("`${choice.name} on ${choice.nodeLabel}`"),
+            "the older answer shape has no fallback, so a page served by a \
+             build without source_node would lose the comparison entirely"
+        );
+    }
+
+    /// UI-03: a refused unpatch — the wedged receiver that answers 400 —
+    /// must not leave a dead button behind.
+    ///
+    /// The trap is specific and it is not hypothetical: a refusal changes
+    /// nothing on the box, so the re-read that follows returns a
+    /// byte-identical answer, so `changed()` says no and the panel does
+    /// **not** re-render. A button disabled on the way in is therefore
+    /// never rebuilt, and the operator is left looking at a greyed-out
+    /// control with the reason for the refusal beside it and no way to try
+    /// again. Both actions re-enable themselves in a `finally`, so this
+    /// holds for a thrown fetch too.
+    #[test]
+    fn a_refused_action_gives_the_button_back() {
+        let body = draw_destination();
+        assert!(
+            body.matches("} finally {").count() == 2,
+            "one of the row's actions can leave its button disabled after a \
+             refusal, and a refusal is exactly when the panel does not \
+             re-render"
+        );
+        assert!(
+            body.contains("stop.disabled = false;"),
+            "Unpatch never comes back after it is refused"
+        );
+    }
+
+    /// UI-03: the page must not believe an action it has only *sent*.
+    ///
+    /// `/api/connections/patch` returns when the box has confirmed the
+    /// change, but the panel's picture is rebuilt by a background thread
+    /// that walks every node — `refresh_now` asks for that walk, it does
+    /// not wait for it. A single read straight after the POST therefore
+    /// often returns the picture from before the change, and the row would
+    /// sit wrong until the next five-second poll: the "a patch that took a
+    /// moment" half of the brief.
+    #[test]
+    fn an_action_reads_the_routing_back_until_it_has_changed() {
+        let body = PAGE
+            .split("async function settleConnections() {")
+            .nth(1)
+            .expect("an action settles the routing rather than reading it once");
+        assert!(
+            body.contains("for (const wait of ["),
+            "the re-read happens once, which is the read that races the rebuild"
+        );
+        let row = draw_destination();
+        assert!(
+            row.matches("await settleConnections();").count() == 2,
+            "an action still takes the first answer it gets"
+        );
+        assert!(
+            !row.contains("await refreshConnections();"),
+            "an action still reads the routing exactly once after changing it"
         );
     }
 
