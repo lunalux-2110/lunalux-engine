@@ -7,6 +7,7 @@
 //! (M4-02) — the same pacing and RTCP every other sender in this project
 //! gets, none of it reimplemented here.
 
+mod channel_ident;
 mod color;
 mod ident;
 mod image;
@@ -32,6 +33,7 @@ use lunalux_stream::{AudioConfig, Engine, SenderConfig, SenderStatsSnapshot, TxP
 use lunalux_timebase::{SystemTimeBase, TimeBase};
 use st2110_core::format::{Colorimetry, VideoFormat};
 
+use channel_ident::ChannelIdent;
 use overlay::{Overlay, OverlayPosition};
 use patterns::{FrameContext, Pattern};
 use st2110_core::audio::{AudioFormat, SampleFormat};
@@ -790,6 +792,10 @@ struct Essence {
     audio: AudioConfig,
     /// One phrase naming it, for the banner.
     note: String,
+    /// The blinking channel numeral this essence wants on the picture:
+    /// `Some` only for `--tone-ident`, whose whole claim is that what you
+    /// see and what you hear are the same channel (AUD-02).
+    visual: Option<ChannelIdent>,
 }
 
 /// The audio essence `--with-tone`, `--tone-ident` and `--audio-wav` ask
@@ -848,6 +854,7 @@ fn build_flag_essence(
             source: Box::new(file),
             audio,
             note,
+            visual: None,
         }));
     }
 
@@ -865,10 +872,15 @@ fn build_flag_essence(
     if send.tone_ident {
         let signal = ident::Ident::new(&audio.format, send.tone_freq, send.tone_amplitude)?;
         let note = signal.describe();
+        // The same signal, read for the eye: `Ident` is `Copy`, so the
+        // overlay and the samples are one object's two readers and not
+        // two schedules that could drift apart.
+        let visual = ChannelIdent::new(signal, audio.format.sample_rate, send.rate);
         Ok(Some(Essence {
             source: Box::new(signal),
             audio,
             note,
+            visual: Some(visual),
         }))
     } else {
         let mut tone = Tone::new(&audio.format, send.tone_freq, send.tone_amplitude)?;
@@ -880,6 +892,7 @@ fn build_flag_essence(
             source: Box::new(tone),
             audio,
             note,
+            visual: None,
         }))
     }
 }
@@ -934,6 +947,10 @@ fn run_send(
     // One phrase naming whichever essence the flags asked for, so the
     // banner says which of them is on the wire.
     let mut essence_note: Option<String> = None;
+    // The blinking channel numeral, when the essence is the channel ident
+    // (AUD-02). Burnt into the picture by the same frame loop the
+    // identity plate goes through.
+    let mut channel_ident: Option<ChannelIdent> = None;
     let audio_source: Box<dyn lunalux_stream::AudioSource> = match &audio_plan {
         AudioPlan::Blips { signal, audio } => {
             sync_reference = true;
@@ -951,6 +968,12 @@ fn run_send(
             match build_flag_essence(&send, destination)? {
                 Some(essence) => {
                     essence_note = Some(essence.note);
+                    // A numeral that disagrees with the beeps would be a
+                    // wrong channel map believed, so this run makes the
+                    // same alignment claim the sync test does — and gets
+                    // the same warning if this machine misses a slot.
+                    sync_reference = essence.visual.is_some();
+                    channel_ident = essence.visual;
                     config = config.with_audio(essence.audio);
                     essence.source
                 }
@@ -1073,6 +1096,7 @@ fn run_send(
             elapsed: Instant::now().duration_since(start),
             moving: send.moving,
             overlay: overlay.as_ref(),
+            ident: channel_ident.as_ref(),
         };
         patterns::render_frame(&pattern, buf.fill_mut(), &ctx, &mut cache);
         while sender.queued() >= queue_capacity {

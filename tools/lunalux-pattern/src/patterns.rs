@@ -46,6 +46,7 @@ use std::time::Duration;
 
 use st2110_core::pgroup::{self, PixelGroup};
 
+use crate::channel_ident::ChannelIdent;
 use crate::color;
 use crate::overlay::Overlay;
 use crate::sync_test::SyncTest;
@@ -333,6 +334,10 @@ pub struct FrameContext<'a> {
     /// `None` is `--overlay off`: draws nothing, and is what keeps this
     /// frame's pixels identical to the pre-overlay implementation.
     pub overlay: Option<&'a Overlay>,
+    /// The blinking channel numeral, under `--tone-ident` (AUD-02).
+    /// `None` for every other essence — there is no channel to name, and
+    /// nothing is drawn.
+    pub ident: Option<&'a ChannelIdent>,
 }
 
 /// The bare pattern, packed once, plus the scratch a frame needs.
@@ -486,14 +491,18 @@ fn dirty_span(
     if ctx.moving {
         add(moving_span(cache.per_row, row, ctx.tick));
     }
+    let mut add_pixels = |pixels: Option<Range<u32>>| {
+        add(pixels.map(|pixels| {
+            let start = (pixels.start / 2) as usize;
+            let end = (pixels.end.div_ceil(2) as usize).min(cache.per_row);
+            start..end
+        }));
+    };
     if let Some(overlay) = ctx.overlay {
-        add(overlay
-            .plate_span(row, cache.width, cache.height)
-            .map(|pixels| {
-                let start = (pixels.start / 2) as usize;
-                let end = (pixels.end.div_ceil(2) as usize).min(cache.per_row);
-                start..end
-            }));
+        add_pixels(overlay.plate_span(row, cache.width, cache.height));
+    }
+    if let Some(ident) = ctx.ident {
+        add_pixels(ident.plate_span(row, cache.width, cache.height));
     }
     span
 }
@@ -560,6 +569,9 @@ fn draw_dynamic(
     }
     if let Some(overlay) = ctx.overlay {
         overlay.draw(groups, row, width, height, ctx.tick, ctx.elapsed);
+    }
+    if let Some(ident) = ctx.ident {
+        ident.draw(groups, row, width, height, ctx.tick);
     }
 }
 
@@ -750,6 +762,7 @@ mod tests {
             elapsed: Duration::from_millis(tick * 16),
             moving,
             overlay,
+            ident: None,
         }
     }
 
@@ -848,6 +861,92 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// A channel ident at the tests' geometry, with the shape the bench
+    /// actually sends: 16 channels, the only carve the converter embeds.
+    fn test_channel_ident() -> ChannelIdent {
+        let format =
+            st2110_core::audio::AudioFormat::new(st2110_core::audio::SampleFormat::L24, 48_000, 16)
+                .expect("a legal essence");
+        let ident = crate::ident::Ident::new(&format, crate::tone::DEFAULT_FREQ_HZ, 0.5)
+            .expect("a legal ident");
+        ChannelIdent::new(ident, format.sample_rate, 60)
+    }
+
+    /// The cache's contract again, with the blinking numeral on: it is
+    /// the one element that changes a large block of pixels in the
+    /// *middle* of the frame, so a span it under-declared would leave a
+    /// stale numeral — the wrong channel number — on the picture an
+    /// operator is reading the channel map off.
+    ///
+    /// `moving` on as well, because the band crosses the plate and makes
+    /// the rows where two elements' spans have to be unioned.
+    #[test]
+    fn a_cached_frame_with_the_channel_numeral_is_byte_identical_too() {
+        let overlay = test_overlay();
+        let visual = test_channel_ident();
+        let patterns = [
+            ("bars", Pattern::bars(100, 640)),
+            ("grid", Pattern::grid(640, 64, 2)),
+        ];
+        for (name, pattern) in &patterns {
+            let mut cache = FrameCache::new(pattern, 640, 360);
+            let mut frame = frame_buffer(640, 360);
+            // Across a blink: at 60 fps half a 300 ms beat is 9 frames,
+            // so these ticks straddle the numeral lighting and going
+            // dark, which is where a stale pixel would show.
+            for tick in 0..24u64 {
+                let ctx = FrameContext {
+                    tick,
+                    elapsed: Duration::from_millis(tick * 16),
+                    moving: true,
+                    overlay: Some(&overlay),
+                    ident: Some(&visual),
+                };
+                render_frame(pattern, &mut frame, &ctx, &mut cache);
+
+                let mut reference = frame_buffer(640, 360);
+                let mut groups = Vec::new();
+                render_frame_uncached(pattern, &mut reference, 640, 360, &ctx, &mut groups);
+                assert_eq!(
+                    frame, reference,
+                    "{name}: cached frame differs at tick {tick}"
+                );
+            }
+        }
+    }
+
+    /// The numeral actually reaches the wire, and it changes when the
+    /// blink does — the end-to-end check that the overlay is not being
+    /// drawn and then overwritten by the pattern under it.
+    #[test]
+    fn the_numeral_blinking_changes_the_frame_that_goes_out() {
+        let visual = test_channel_ident();
+        let pattern = Pattern::bars(100, 640);
+        let mut cache = FrameCache::new(&pattern, 640, 360);
+        let mut frames = Vec::new();
+        for tick in 0..24u64 {
+            let mut frame = frame_buffer(640, 360);
+            let ctx = FrameContext {
+                tick,
+                elapsed: Duration::from_millis(tick * 16),
+                moving: false,
+                overlay: None,
+                ident: Some(&visual),
+            };
+            render_frame(&pattern, &mut frame, &ctx, &mut cache);
+            frames.push(frame);
+        }
+        let bare = render(&pattern, 640, 360, 0, false);
+        assert!(
+            frames.iter().any(|frame| *frame != bare),
+            "the numeral never changed the picture"
+        );
+        assert!(
+            frames.windows(2).any(|pair| pair[0] != pair[1]),
+            "the numeral never blinked across 24 frames"
+        );
     }
 
     /// The same, at the geometry the sender actually runs and with the

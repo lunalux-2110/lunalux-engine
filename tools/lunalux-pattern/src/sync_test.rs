@@ -814,6 +814,7 @@ mod tests {
             elapsed: Duration::from_millis(tick * 16),
             moving: false,
             overlay: None,
+            ident: None,
         };
         crate::patterns::render_frame(pattern, &mut bytes, &ctx, cache);
         let mut groups = vec![PixelGroup::default(); per_row * HEIGHT as usize];
