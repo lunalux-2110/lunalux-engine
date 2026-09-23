@@ -1,0 +1,19 @@
+   Compiling syn v3.0.3
+   Compiling thiserror-impl v2.0.20
+   Compiling thiserror v2.0.20
+   Compiling lunalux-surface v0.0.1 (/Users/engineer/Desktop/Project 2110/lunalux-engine-aud02/crates/lunalux-surface)
+   Compiling st2110-core v0.0.1 (/Users/engineer/Desktop/Project 2110/lunalux-engine-aud02/crates/st2110-core)
+   Compiling lunalux-net v0.0.1 (/Users/engineer/Desktop/Project 2110/lunalux-engine-aud02/crates/lunalux-net)
+   Compiling lunalux-sdp v0.0.1 (/Users/engineer/Desktop/Project 2110/lunalux-engine-aud02/crates/lunalux-sdp)
+   Compiling lunalux-codec-host v0.0.1 (/Users/engineer/Desktop/Project 2110/lunalux-engine-aud02/crates/lunalux-codec-host)
+   Compiling lunalux-codec-null v0.0.1 (/Users/engineer/Desktop/Project 2110/lunalux-engine-aud02/crates/lunalux-codec-null)
+   Compiling lunalux-stream v0.0.1 (/Users/engineer/Desktop/Project 2110/lunalux-engine-aud02/crates/lunalux-stream)
+   Compiling lunalux-pcap v0.0.1 (/Users/engineer/Desktop/Project 2110/lunalux-engine-aud02/crates/lunalux-pcap)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 24.27s
+────────────
+ Nextest run ID afdb59f4-0dfa-4362-9bbb-d6eef7ee1487 with nextest profile: default
+    Starting 2 tests across 1 binary (1 test skipped)
+        PASS [   3.577s] (1/2) lunalux-stream::av_sync_loopback a_senders_two_essences_are_measured_against_each_other
+        PASS [   6.649s] (2/2) lunalux-stream::av_sync_loopback the_mediaclk_fallback_measures_the_same_stream_the_same_way
+────────────
+     Summary [  10.228s] 2 tests run: 2 passed, 1 skipped
