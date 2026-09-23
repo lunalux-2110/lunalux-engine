@@ -4,9 +4,11 @@ Separate receivers, per NMOS-FIX-02's bisection: the box refuses any
 two-media SDP on one receiver, so each essence is carved out and pushed
 to its own.
 """
-import json, sys, time, urllib.request
+import json, os, sys, time, urllib.request
 
-BOX = "http://10.0.0.2:8090"
+# $LUNALUX_BOX overrides the converter's address, so the bench scripts that
+# call this can be driven against a stand-in during development.
+BOX = os.environ.get("LUNALUX_BOX", "http://10.0.0.2:8090")
 CONN = f"{BOX}/x-nmos/connection/v1.1/single/receivers"
 VID = "15ca603c-a351-5d90-86c0-8d965fe6110b"
 AUD = "80f27354-3665-54d1-a157-ec3c6337db28"

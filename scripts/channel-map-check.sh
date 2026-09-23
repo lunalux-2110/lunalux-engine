@@ -22,12 +22,22 @@
 # pattern still running from a previous test — rather than snapshotting
 # and restoring around whatever was flowing. A deterministic start is
 # worth more than preserving a stream nobody is watching.
+#
+# It also UNPATCHES on the way out, before it stops the pattern. A
+# receiver left pointing at a sender that has died wedges this box: it
+# then refuses every request, unpatch included, until someone
+# power-cycles it (bench, 2026-09-23). Both ends of that discipline live
+# in scripts/lib-bench-receivers.sh.
 set -uo pipefail
 cd "$(dirname "$0")/.." || exit 1
+source scripts/lib-bench-receivers.sh
 
 GROUP="${1:-239.21.10.3}"
 IFACE="${2:-en5}"
-BOX="http://10.0.0.2:8090"
+# $LUNALUX_BOX overrides the converter's address, which is how this
+# script's reset/unpatch path gets driven against a stand-in during
+# development instead of only at the bench.
+BOX="${LUNALUX_BOX:-http://10.0.0.2:8090}"
 CONN="$BOX/x-nmos/connection/v1.1/single/receivers"
 VID=15ca603c-a351-5d90-86c0-8d965fe6110b   # SDI 1
 AUD=80f27354-3665-54d1-a157-ec3c6337db28   # SDI 1/Audio
@@ -44,22 +54,30 @@ mkdir -p "$OUT" || exit 1
 # ---------------------------------------------------------------- reset
 echo "==> resetting the bench to a clean start"
 pkill -f lunalux-pattern 2>/dev/null && echo "   stopped a pattern left running"
-for pair in "$VID:SDI 1 (video)" "$AUD:SDI 1/Audio"; do
-    id="${pair%%:*}"; label="${pair##*:}"
-    code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 8 -X PATCH \
-        -H 'Content-Type: application/json' \
-        -d '{"master_enable":false,"activation":{"mode":"activate_immediate"}}' \
-        "$CONN/$id/staged")
-    echo "   unpatched $label -> $code"
-done
+# A receiver that refuses this is wedged, and so is the rest of the run:
+# the patch below would get the same 400. Stop here, with the reason.
+bench_disable_receivers "$CONN" "$VID:SDI 1 (video)" "$AUD:SDI 1/Audio" || exit 1
 
 cleanup() {
     trap - EXIT INT TERM   # fire once: TERM already ran us; EXIT must not re-run
+    echo
+    echo "==> unpatching SDI 1's receivers"
+    # Unpatch BEFORE killing the pattern, not after: it is the sender
+    # vanishing under a live patch that wedges the video receiver, and
+    # while the pattern is still up this is an ordinary unpatch.
+    bench_disable_receivers "$CONN" "$VID:SDI 1 (video)" "$AUD:SDI 1/Audio"
     [ -n "${PATTERN_PID:-}" ] && kill "$PATTERN_PID" 2>/dev/null
+    CLEANED=1
     rm -rf "$WORK"
     echo
-    echo "==> stopped. SDI 1 is left patched to a sender that has gone away;"
-    echo "    the next run of this script resets it. Your table is at:"
+    if [ "$BENCH_RECEIVERS_WEDGED" = 0 ]; then
+        echo "==> stopped. SDI 1's receivers are disabled, not left pointing"
+        echo "    at a sender that has gone away."
+    else
+        echo "==> stopped, but SDI 1 is NOT clean: the box refused the unpatch."
+        echo "    Power-cycle the converter before the next test."
+    fi
+    echo "    Your table is at:"
     echo "    $OUT/channel-map.md"
 }
 trap cleanup EXIT INT TERM
@@ -175,4 +193,6 @@ cat <<EOF
 EOF
 
 while kill -0 "$PATTERN_PID" 2>/dev/null; do sleep 2; done
-echo "the pattern stopped on its own"
+# Only if it really did: after a Ctrl-C the cleanup above stopped it, and
+# saying otherwise reads like the sender fell over on its way out.
+[ "${CLEANED:-0}" = 1 ] || echo "the pattern stopped on its own"

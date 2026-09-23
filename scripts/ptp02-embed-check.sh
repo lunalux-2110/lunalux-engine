@@ -14,8 +14,12 @@
 # agent cap is not in the way — a person starts this and it runs as long
 # as a person wants.
 #
-# It snapshots both receivers first and restores them on exit, so the
-# bench goes back to whatever it was doing.
+# It RESETS SDI 1's receivers first and UNPATCHES them again on exit,
+# rather than snapshotting and restoring around whatever was flowing: a
+# deterministic start is worth more than preserving a stream nobody is
+# watching (`reset-bench-to-known-good`), and a receiver left pointing at
+# a sender that has died wedges this box until someone power-cycles it
+# (bench, 2026-09-23). Both ends live in scripts/lib-bench-receivers.sh.
 #
 # PTP-03 changed what `--ptp` means: the follower now lives in the
 # machine's node service (ADR 0030), so **PTP must be switched on in
@@ -26,10 +30,14 @@
 # halfway through setting the bench up.
 set -uo pipefail
 cd "$(dirname "$0")/.." || exit 1
+source scripts/lib-bench-receivers.sh
 
 GROUP="${1:-239.21.10.3}"
 IFACE="${2:-en5}"
-BOX="http://10.0.0.2:8090"
+# $LUNALUX_BOX overrides the converter's address, which is how this
+# script's reset/unpatch path gets driven against a stand-in during
+# development instead of only at the bench.
+BOX="${LUNALUX_BOX:-http://10.0.0.2:8090}"
 CONN="$BOX/x-nmos/connection/v1.1/single/receivers"
 VID=15ca603c-a351-5d90-86c0-8d965fe6110b   # SDI 1
 AUD=80f27354-3665-54d1-a157-ec3c6337db28   # SDI 1/Audio
@@ -47,40 +55,27 @@ if [ ! -e "$REGION" ]; then
     exit 1
 fi
 
-echo "==> snapshotting SDI 1 and SDI 1/Audio"
-curl -s --max-time 8 "$CONN/$VID/active" > "$WORK/video.json" || exit 1
-curl -s --max-time 8 "$CONN/$AUD/active" > "$WORK/audio.json" || exit 1
+echo "==> resetting SDI 1 and SDI 1/Audio to a clean start"
+# A pattern left running from an earlier test sends to the same group, and
+# a tone you cannot attribute is not an answer.
+pkill -f lunalux-pattern 2>/dev/null && echo "   stopped a pattern left running"
+# A receiver that refuses this is wedged, and so is the rest of the run:
+# the patch below would get the same 400. Stop here, with the reason.
+bench_disable_receivers "$CONN" "$VID:SDI 1 (video)" "$AUD:SDI 1/Audio" || exit 1
 
-restore() {
+cleanup() {
     trap - EXIT INT TERM   # fire once: TERM already ran us; EXIT must not re-run
     echo
-    echo "==> restoring both receivers to what they were"
-    for pair in "$VID:video" "$AUD:audio"; do
-        id="${pair%%:*}"; which="${pair##*:}"
-        python3 - "$CONN/$id/staged" "$WORK/$which.json" <<'PY'
-import json, sys, urllib.request
-url, path = sys.argv[1], sys.argv[2]
-was = json.load(open(path))
-body = {
-    "master_enable": was.get("master_enable", False),
-    "sender_id": was.get("sender_id"),
-    "activation": {"mode": "activate_immediate"},
-}
-if was.get("transport_file", {}).get("data"):
-    body["transport_file"] = was["transport_file"]
-r = urllib.request.Request(url, data=json.dumps(body).encode(), method="PATCH",
-                           headers={"Content-Type": "application/json"})
-try:
-    with urllib.request.urlopen(r, timeout=10) as resp:
-        print(f"   {path}: {resp.status}")
-except Exception as e:
-    print(f"   {path}: restore failed: {e}")
-PY
-    done
+    echo "==> unpatching SDI 1 and SDI 1/Audio"
+    # Unpatch BEFORE killing the pattern, not after: it is the sender
+    # vanishing under a live patch that wedges the video receiver, and
+    # while the pattern is still up this is an ordinary unpatch.
+    bench_disable_receivers "$CONN" "$VID:SDI 1 (video)" "$AUD:SDI 1/Audio"
     [ -n "${PATTERN_PID:-}" ] && kill "$PATTERN_PID" 2>/dev/null
+    CLEANED=1
     rm -rf "$WORK"
 }
-trap restore EXIT INT TERM
+trap cleanup EXIT INT TERM
 
 echo "==> starting a PTP-locked pattern on $IFACE -> $GROUP"
 # --tone-embed: the box's NMOS caps advertise 2ch/1ms as acceptable and
@@ -129,9 +124,11 @@ cat <<EOF
                       native, and still no embed — measure, don't
                       guess, and write it up.
 
- Ctrl-C when done — both receivers are restored automatically.
+ Ctrl-C when done — both receivers are unpatched automatically.
 --------------------------------------------------------------------
 EOF
 
 while kill -0 "$PATTERN_PID" 2>/dev/null; do sleep 2; done
-echo "the pattern stopped on its own"
+# Only if it really did: after a Ctrl-C the cleanup above stopped it, and
+# saying otherwise reads like the sender fell over on its way out.
+[ "${CLEANED:-0}" = 1 ] || echo "the pattern stopped on its own"
