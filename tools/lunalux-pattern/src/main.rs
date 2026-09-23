@@ -504,24 +504,29 @@ struct SendOpts {
     #[arg(long, conflicts_with_all = ["tone_ident", "audio_wav"])]
     tone_antiphase: bool,
     /// Make the --with-tone essence the channel identification signal
-    /// instead of a steady tone: channel n announces itself as n beeps.
+    /// instead of a steady tone: channel n announces itself as n beeps,
+    /// and blinks a big "n" on the picture at the same time.
     ///
     /// Channels take turns, so only one ever sounds at a time. Any
     /// monitor — mono, stereo, one SDI pair at a time — picks each one
     /// out in turn.
     ///
-    /// The scheme: channel n sounds n pips of 60 ms, one every 150 ms.
-    /// The first pip of a count is an octave up, so you can hear where a
-    /// count begins. Then 0.4 s of rest, and the next channel counts.
-    /// After the last channel, 1 s of rest and the cycle repeats.
+    /// Read the number, do not count the beeps. The numeral in the
+    /// middle of the frame IS the stream channel that is sounding, and it
+    /// blinks once per beep so you can see they are the same one.
     ///
-    /// A whole cycle is about 28 s at 16 channels and 5.6 minutes at 64,
+    /// The scheme: channel n sounds n pips of 60 ms, one every 300 ms.
+    /// The first pip of a count is an octave up, so you can hear where a
+    /// count begins. Then 0.7 s of rest, and the next channel counts.
+    /// After the last channel, 1.5 s of rest and the cycle repeats.
+    ///
+    /// A whole cycle is about 54 s at 16 channels and 11 minutes at 64,
     /// so that is how long you may wait for one channel to come round.
     /// The banner prints the exact figure at start.
     ///
     /// This is how a converter's channel mapping gets measured instead of
-    /// inferred: hear three beeps on SDI 3 while the stream's channel 1
-    /// is the one counting, and the mapping is known.
+    /// inferred: see "1" on the screen while SDI 3 is the channel
+    /// beeping, and the mapping is known.
     /// See scripts/channel-map-check.sh.
     #[arg(long, requires = "with_tone")]
     tone_ident: bool,
