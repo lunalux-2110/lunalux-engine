@@ -1158,3 +1158,89 @@ fn an_audio_receiver_is_not_offered_a_file_with_no_audio_in_it() {
     assert!(error.to_string().contains("SDI 1/Audio"), "{error}");
     assert!(error.detail().contains("no audio"), "{error:?}");
 }
+
+/// What the OBS output sent a converter at the 2026-09-23 bench, video half:
+/// a canvas left at OBS's 30 fps default.
+fn obs_video_sdp(rate: &str) -> String {
+    format!(
+        "v=0\r\n\
+         o=- 4284485155 1 IN IP4 10.0.0.100\r\n\
+         s=OBS\r\n\
+         t=0 0\r\n\
+         m=video 42335 RTP/AVP 96\r\n\
+         c=IN IP4 239.21.10.100/64\r\n\
+         a=source-filter: incl IN IP4 239.21.10.100 10.0.0.100\r\n\
+         a=rtpmap:96 raw/90000\r\n\
+         a=fmtp:96 sampling=YCbCr-4:2:2; width=1280; height=720; exactframerate={rate}; \
+         depth=10; colorimetry=BT709; PM=2110GPM; SSN=ST2110-20:2017; TP=2110TPW\r\n\
+         a=ts-refclk:ptp=IEEE1588-2008:7C-2E-0D-FF-FE-1B-A4-74:127\r\n\
+         a=mediaclk:direct=0\r\n"
+    )
+}
+
+/// The converter's answer to it, 2026-09-21 and again 2026-09-23.
+const RATE_REFUSAL: &str = "{\"code\":400,\"error\":\"SDP format refused\",\"debug\":null}";
+
+#[test]
+fn a_converter_refusing_30_fps_is_named_as_that_and_not_as_a_fault() {
+    // OBS-06. The generic refusal says "try again, then power-cycle the
+    // device" — which is what the bench did, and it cost a converter
+    // reboot to find out the answer was "set OBS to 60".
+    let transport = Recorded::device().with(
+        &format!("/x-nmos/connection/v1.1/single/receivers/{RX_SDI1}/staged"),
+        400,
+        RATE_REFUSAL,
+    );
+    let device = NmosClient::with_transport(transport);
+    let receiver = device.find_video_receiver("SDI 1").unwrap();
+    let sdp = obs_video_sdp("30");
+
+    let error = device
+        .patch_receiver(&receiver, StreamSource::Sdp(&sdp), true)
+        .unwrap_err();
+
+    let NmosError::RateRefused {
+        width,
+        height,
+        rate,
+        ..
+    } = &error
+    else {
+        panic!("wrong error: {error:?}");
+    };
+    assert_eq!((*width, *height, rate.as_str()), (1280, 720, "30"));
+    assert!(
+        error.to_string().contains("30 frames per second"),
+        "{error}"
+    );
+    assert!(error.what_to_do().contains("60"), "{}", error.what_to_do());
+    assert!(!error.what_to_do().contains("power-cycle"));
+    // The device's own words stay findable, in the detail.
+    assert!(error.detail().contains("400"));
+    assert!(error.detail().contains("SDP format refused"));
+}
+
+#[test]
+fn a_refusal_at_a_rate_nobody_has_measured_stays_a_plain_refusal() {
+    // Only the measured rate is named. A 400 for a 60 fps picture is some
+    // other problem, and guessing "it's the frame rate" would send the
+    // operator after the one thing that is already right.
+    let transport = Recorded::device().with(
+        &format!("/x-nmos/connection/v1.1/single/receivers/{RX_SDI1}/staged"),
+        400,
+        RATE_REFUSAL,
+    );
+    let device = NmosClient::with_transport(transport);
+    let receiver = device.find_video_receiver("SDI 1").unwrap();
+
+    for rate in ["60", "60000/1001", "25"] {
+        let sdp = obs_video_sdp(rate);
+        let error = device
+            .patch_receiver(&receiver, StreamSource::Sdp(&sdp), true)
+            .unwrap_err();
+        assert!(
+            matches!(error, NmosError::Refused { status: 400, .. }),
+            "{rate}: {error:?}"
+        );
+    }
+}
