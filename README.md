@@ -262,9 +262,12 @@ Three things about Linux specifically that cost time if nobody says them:
   and `git` on the management interface.
 - **A window presents at the display's refresh.** A 60 fps stream on a
   30 Hz panel shows every second frame, fullscreen or windowed, and the
-  overlay's `display` line reports what was actually shown. Many 4K
-  monitors default to 30 Hz; if the frame rate matters, check the
-  display mode before suspecting the viewer.
+  overlay's `display` line reports what was actually shown. A 4K
+  monitor stuck at 30 Hz is often held there by its **cable**, not the
+  panel: the-brain's showed 29.9 fps until a better DisplayPort cable
+  let the same monitor run at 60 (LX-03 blamed the panel; LX-05
+  corrected it). Check the display mode and the cable before suspecting
+  the viewer.
 
 `scripts/linux-gate.sh [host]` runs the suite on a Linux box over SSH
 from a Mac — rsync the worktree, run `scripts/test-gate.sh` there, stream

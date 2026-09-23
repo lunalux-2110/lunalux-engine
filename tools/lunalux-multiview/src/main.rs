@@ -197,6 +197,15 @@ struct Cli {
     #[arg(long, value_name = "SECONDS")]
     snapshot_after: Option<f64>,
 
+    /// Open the wall filling the monitor it lands on, borderless — the
+    /// operator wall on a screen of its own. It takes the display's current
+    /// mode rather than changing it, so a 60 fps stream on a 30 Hz display
+    /// still shows every second frame; if that happens on a monitor that
+    /// should do 60, suspect the cable first (LX-05 found a DisplayPort
+    /// cable, not the panel, holding one to 30).
+    #[arg(long)]
+    fullscreen: bool,
+
     /// Do not advertise the tiles over NMOS. The manual door is unaffected.
     #[arg(long)]
     no_nmos: bool,
@@ -488,6 +497,8 @@ fn run(cli: Cli) -> Result<(), String> {
             },
             composition: Some(composition),
             title: Some(wall.title()),
+            app_id: Some(app::MULTIVIEW_APP_ID.to_string()),
+            fullscreen: cli.fullscreen,
             on_start: node.as_ref().map(|node| {
                 let to_patch_thread = node.patcher_sender();
                 Box::new(move |patcher| {

@@ -163,6 +163,16 @@ pub struct InputLatencyReport {
     pub settled: LatencyReport,
 }
 
+/// LunaLux Viewer's desktop identity on Linux: the name of the `.desktop`
+/// file its launcher is installed as, and so what GNOME matches a window
+/// against to find its icon. The reverse-DNS form is the one the Desktop
+/// Entry spec asks for, and the same one the Mac bundle's
+/// `CFBundleIdentifier` already uses (`scripts/lib-build.sh`).
+pub const VIEWER_APP_ID: &str = "org.lunalux.viewer";
+
+/// LunaLux Multiviewer's; see [`VIEWER_APP_ID`].
+pub const MULTIVIEW_APP_ID: &str = "org.lunalux.multiview";
+
 /// Facts about this window's role that the overlay shows but the render
 /// path never uses: whose destination this is, and which interface joins
 /// happen on. Both optional — a bare `viewer-dev --addr …` has neither.
@@ -203,7 +213,9 @@ pub struct RunOptions {
     /// the display's refresh, so a 60 fps stream on a 30 Hz panel shows
     /// every second frame however it is sized, and the overlay's `display`
     /// line is the place that says so. LX-03 measured exactly that on
-    /// the-brain, whose 4K monitor's preferred mode is 3840x2160@30.
+    /// the-brain and put it down to the monitor; it was the DisplayPort
+    /// cable, which could not carry 4K at 60 Hz, and the same panel runs
+    /// at 60 on a good one (LX-05).
     pub fullscreen: bool,
     /// Where each stream's picture goes, and what else the layout has
     /// room for (MV-01). `None` is the grid the viewer has always drawn,
@@ -217,6 +229,20 @@ pub struct RunOptions {
     pub composition: Option<Composition>,
     /// What to call the window. `None` is the dev viewer's own title.
     pub title: Option<String>,
+    /// The desktop identity the window claims (LX-05): the Wayland
+    /// `app_id`, and the class half of X11's `WM_CLASS`. `None` is LunaLux
+    /// Viewer's own, [`VIEWER_APP_ID`].
+    ///
+    /// It is how a Linux desktop knows whose window this is. GNOME matches
+    /// it against the name of an installed `.desktop` file to put the right
+    /// icon in the dock and the window switcher, so a window that claims
+    /// nothing shows a generic cog — the one place the cat icon a Mac
+    /// operator sees in the Dock would otherwise go missing. The launchers
+    /// and icons it names are installed by `scripts/linux-dev-update.sh`
+    /// from `scripts/assets/linux/`.
+    ///
+    /// Ignored on macOS, where a window's icon is its `.app` bundle's.
+    pub app_id: Option<String>,
     /// Called once, on this thread, just before the event loop starts —
     /// with the handle that patches this window while it runs.
     ///
@@ -383,6 +409,7 @@ pub fn run(sources: RunningSources, options: RunOptions) -> Result<RunReport, St
         fullscreen,
         composition,
         title,
+        app_id,
         on_start,
         close_as_if_clicked,
         walls,
@@ -494,6 +521,7 @@ pub fn run(sources: RunningSources, options: RunOptions) -> Result<RunReport, St
         composition,
         tile_chrome,
         title,
+        app_id: app_id.unwrap_or_else(|| VIEWER_APP_ID.to_string()),
         retiring: None,
         pending_patch: None,
         retire: retire_tx,
@@ -618,6 +646,10 @@ struct Viewer {
     /// What the window is called, when the caller wanted something other
     /// than the dev viewer's own title.
     title: Option<String>,
+    /// The desktop identity the window claims; see [`RunOptions::app_id`].
+    /// Only read on Linux.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    app_id: String,
     /// The set of streams the render thread has been asked to stop using,
     /// held until it confirms it has ([`FromRender::Rebound`]) so that
     /// this thread — which then holds the only reference — can hand it to
@@ -710,6 +742,14 @@ impl Viewer {
             // than a way to get no window at all.
             attributes =
                 attributes.with_fullscreen(Some(winit::window::Fullscreen::Borderless(None)));
+        }
+        // One call names the window to both display servers: winit keeps a
+        // single name for the Wayland `app_id` and X11's `WM_CLASS`, and
+        // either trait's setter writes it.
+        #[cfg(target_os = "linux")]
+        {
+            use winit::platform::wayland::WindowAttributesExtWayland;
+            attributes = attributes.with_name(self.app_id.as_str(), self.app_id.as_str());
         }
         let window = Arc::new(
             event_loop

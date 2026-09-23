@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=LunaLux Multiviewer
+GenericName=ST 2110 Multiviewer
+Comment=Several ST 2110 streams on one wall
+Exec=lunalux-multiview
+Icon=org.lunalux.viewer
+Terminal=false
+Categories=AudioVideo;Video;
+StartupNotify=true
+StartupWMClass=org.lunalux.multiview
+NoDisplay=true

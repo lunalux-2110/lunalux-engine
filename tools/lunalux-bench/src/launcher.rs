@@ -614,6 +614,23 @@ mod tests {
     }
 
     #[test]
+    fn the_viewer_is_found_beside_a_linux_dev_install() {
+        // LX-05: `linux-dev-update.sh` installs every binary flat into
+        // ~/.local/bin. Watch finds the viewer there only because the
+        // script installs it under the ship name, `lunalux-viewer-dev`.
+        // Under the dev name `viewer-dev`, Bench on the-brain found no
+        // viewer at all. That script and this lookup have to agree, and
+        // this test is the half of the agreement that can be run.
+        let bench_exe = PathBuf::from("/home/me/.local/bin/lunalux-bench");
+        let expected = PathBuf::from("/home/me/.local/bin/lunalux-viewer-dev");
+        let exists = |p: &Path| p == expected;
+        assert_eq!(
+            locate(Binary::Viewer, Some(&bench_exe), &exists),
+            Some(expected)
+        );
+    }
+
+    #[test]
     fn a_version_matched_sibling_beats_a_stale_usr_local_bin() {
         // The skew that broke the owner's test: BOTH exist, and the copy
         // beside a dev-update Bench is the one that matches its --log flag.

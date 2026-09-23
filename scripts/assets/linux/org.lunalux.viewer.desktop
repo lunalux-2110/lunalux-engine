@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=LunaLux Viewer
+GenericName=ST 2110 Viewer
+Comment=Watch an ST 2110 stream
+Exec=lunalux-viewer-dev
+Icon=org.lunalux.viewer
+Terminal=false
+Categories=AudioVideo;Video;
+Keywords=2110;SMPTE;NMOS;video;monitor;LunaLux;
+StartupNotify=true
+StartupWMClass=org.lunalux.viewer
