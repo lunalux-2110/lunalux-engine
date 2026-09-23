@@ -93,7 +93,9 @@ mod tests {
         );
     }
 
-    /// The page's one inline `<script>`, as text.
+    /// The page's one inline `<script>`, as text. Only the Darwin parse
+    /// test above uses it, so it is compiled where that test is.
+    #[cfg(target_os = "macos")]
     fn script_of(page: &str) -> String {
         let open = page.find("<script>").expect("the page has a script");
         let body = &page[open + "<script>".len()..];
