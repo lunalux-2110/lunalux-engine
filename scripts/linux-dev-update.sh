@@ -20,10 +20,13 @@
 #    LaunchDaemon and no group to join. The macOS BPF ceremony has no
 #    Linux half.
 #
-# Needs, on a vanilla Ubuntu box: `git`, a C toolchain for the linker, and
-# rustup. `setup` names whichever of those is missing and the one apt line
-# that installs it — printed for a human to run, never run for them, since
-# apt is the one thing here that would want a password.
+# Needs, on a vanilla Ubuntu box: `git`, a C toolchain for the linker,
+# rustup, and `libavahi-compat-libdnssd-dev` for network discovery (LX-04
+# — it is the Bonjour-compatible face of Avahi, the same dns_sd.h macOS
+# ships, and `crates/lunalux-nmos/build.rs` refuses the build by name
+# without it). `setup` names whichever of those is missing and the one apt
+# line that installs it — printed for a human to run, never run for them,
+# since apt is the one thing here that would want a password.
 set -euo pipefail
 
 # rustup puts cargo in ~/.cargo/bin and adds it to ~/.profile, which a
@@ -52,7 +55,29 @@ missing_tools() {
     # most common vanilla-Ubuntu failure, and rustc's own error for it
     # ("linker `cc` not found") is further from the fix than this is.
     command -v cc >/dev/null 2>&1 || missing+=(build-essential)
+    # LX-04: the DNS-SD library LunaLux links for NMOS discovery. The
+    # unversioned .so is the development symlink, so its presence is the
+    # -dev package's presence — which is exactly what the nmos build
+    # script looks for before it refuses. Checked here so the refusal is
+    # something a box hears at `setup` rather than eight minutes into a
+    # cold build.
+    dnssd_library_present || missing+=(libavahi-compat-libdnssd-dev)
     printf '%s\n' "${missing[@]}"
+}
+
+# The same question `crates/lunalux-nmos/build.rs` asks, asked the same
+# way: is there a `libdns_sd.so` to link? Not `pkg-config --exists`, which
+# answers for the .pc file and would say yes on a box whose library has
+# gone — the file is the thing the linker will reach for.
+dnssd_library_present() {
+    local directory hint
+    hint=$(pkg-config --libs-only-L --silence-errors avahi-compat-libdns_sd 2>/dev/null)
+    hint=${hint#-L}
+    for directory in ${hint:+"$hint"} \
+                     "/usr/lib/$(uname -m)-linux-gnu" /usr/local/lib /usr/lib; do
+        [ -f "$directory/libdns_sd.so" ] && return 0
+    done
+    return 1
 }
 
 check_prereqs() {
@@ -84,6 +109,20 @@ if [ "${1:-}" = "setup" ]; then
         say "Prerequisites: all present ($(cargo --version))."
         say ""
     fi
+    if dnssd_library_present; then
+        if systemctl is-active --quiet avahi-daemon 2>/dev/null; then
+            say "Discovery: libdns_sd linked, avahi-daemon running — this box is an NMOS node."
+        else
+            say "Discovery: libdns_sd is here, but avahi-daemon is not running."
+            say "  sudo systemctl enable --now avahi-daemon"
+            say "  Without it LunaLux builds and receives, but finds nothing and is found by nothing."
+        fi
+    else
+        say "Discovery: no libdns_sd — the build will stop and say so."
+        say "  It is what LunaLux links to find devices on the network and to be found."
+        say "  Build without it (devices named by address only): LUNALUX_NO_DNSSD=1"
+    fi
+    say ""
     if [ -d "$CHECKOUT/.git" ]; then
         say "Checkout: $CHECKOUT (on $(git -C "$CHECKOUT" rev-parse --abbrev-ref HEAD 2>/dev/null || echo '?'))"
     else

@@ -724,6 +724,15 @@ fn run(shared: &Arc<Shared>, interface: InterfaceIndex, advertisement: Option<&A
                     if matches!(error, DnsSdError::Unsupported(_)) {
                         return;
                     }
+                    // A daemon with no local-only mode is the same kind of
+                    // settled answer — it is this machine's Avahi and an
+                    // NMOS link on loopback, and neither changes on a
+                    // timer. It says so in its own words, which is why it
+                    // is published rather than left to `start`'s message.
+                    if matches!(error, DnsSdError::NoLocalOnly(_)) {
+                        not_looking(shared, &error);
+                        return;
+                    }
                     not_looking(shared, &error);
                     next_start = Instant::now() + BROWSER_RESTART;
                 }

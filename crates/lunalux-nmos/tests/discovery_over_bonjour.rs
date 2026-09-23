@@ -109,6 +109,77 @@ fn find<'a>(nodes: &'a [DiscoveredNode], name: &str) -> &'a DiscoveredNode {
         .unwrap_or_else(|| panic!("no node called {name} in {nodes:#?}"))
 }
 
+/// Two machines, one name — both come up, under names that differ.
+///
+/// LX-04: the two daemons get here by different routes. Bonjour takes the
+/// second registration, answers success and renames it in its own
+/// callback; Avahi refuses the call outright with `NameConflict` and
+/// LunaLux renames and retries. What a caller sees — two live
+/// registrations, two distinct advertised names, the second carrying
+/// Bonjour's `(2)` — is the same on both, and that sameness is the whole
+/// claim this test makes.
+///
+/// It is the case the discovery sprint exists for: two LunaLux machines
+/// on one bench that an operator has given the same label. The one that
+/// must never happen is the second silently not being there.
+///
+/// *Which* of the two keeps the name it asked for is deliberately not
+/// asserted: mDNSResponder was observed renaming the earlier one, and
+/// nothing promises otherwise. What both daemons do promise — and what a
+/// caller actually needs — is that the two names differ and that the
+/// spare is spelled `(2)`.
+#[test]
+fn two_registrations_of_one_name_both_come_up_under_names_that_differ() {
+    if !dnssd::SUPPORTED {
+        eprintln!("skipped: this platform has no DNS-SD API linked");
+        return;
+    }
+    let Some((_, here)) = usable_interfaces().into_iter().next() else {
+        eprintln!("skipped: this machine has no usable interface to pin DNS-SD to");
+        return;
+    };
+
+    let wanted = format!("lunalux-same-name-{}", std::process::id());
+    let start = |port| Registration::start(&wanted, TEST_SERVICE, port, &node_txt("v1.3", 0), here);
+    let Ok(mut first) = start(18811) else {
+        eprintln!("skipped: this machine's mDNS daemon would not register");
+        return;
+    };
+    let mut second = start(18812).expect(
+        "the second registration of a name already taken must still come up, renamed — a \
+         machine that cannot be seen is the failure this whole path exists to prevent",
+    );
+
+    // Bonjour's rename arrives in the callback, so both are pumped until
+    // the daemon has had its say. Avahi's has already happened, and
+    // pumping it is simply a no-op that costs nothing.
+    let deadline = Instant::now() + PATIENCE;
+    while Instant::now() < deadline && first.advertised_name() == second.advertised_name() {
+        let ready = dnssd::wait_readable(&[first.fd(), second.fd()], Duration::from_millis(200))
+            .expect("polling the daemon");
+        if ready.first() == Some(&true) {
+            first.read().expect("the first registration's confirmation");
+        }
+        if ready.get(1) == Some(&true) {
+            second
+                .read()
+                .expect("the second registration's confirmation");
+        }
+    }
+
+    let mut settled = [first.advertised_name(), second.advertised_name()];
+    settled.sort();
+    assert_ne!(
+        settled[0], settled[1],
+        "two services cannot share one name on one network; one of them had to be renamed"
+    );
+    assert_eq!(
+        settled,
+        [wanted.as_str(), &format!("{wanted} (2)")],
+        "one keeps the name and the other takes the next one along, in Bonjour's spelling"
+    );
+}
+
 #[test]
 fn two_advertised_nodes_are_found_read_watched_and_lost_again() {
     if !dnssd::SUPPORTED {

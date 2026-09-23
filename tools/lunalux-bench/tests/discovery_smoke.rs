@@ -13,13 +13,23 @@
 //! and nine receivers. That is a bench-day check (M6-03 SESSION-NOTES);
 //! the *mechanism* it would exercise is the one measured here.
 //!
-//! Everything mDNS here happens **local-only** (R-30): the two nodes are
-//! registered and browsed on [`dnssd::InterfaceIndex::LOCAL_ONLY`], so a
-//! `cargo test` does not put two imaginary LunaLux machines onto whatever
-//! network the developer is on. It is also what a machine set up for
-//! loopback does in earnest — `crate::node::nmos_link` resolves a loopback
-//! NMOS link to exactly this index — so the path under test is the shipped
-//! one rather than a test-only shortcut.
+//! Everything mDNS here happens **local-only** (R-30) where the machine's
+//! daemon has a local-only mode: the two nodes are registered and browsed
+//! on [`dnssd::InterfaceIndex::LOCAL_ONLY`], so a `cargo test` does not
+//! put two imaginary LunaLux machines onto whatever network the developer
+//! is on. It is also what a machine set up for loopback does in earnest —
+//! `crate::node::nmos_link` resolves a loopback NMOS link to exactly this
+//! index — so the path under test is the shipped one rather than a
+//! test-only shortcut.
+//!
+//! **Avahi has no local-only mode** (LX-04), so on a Linux box this runs
+//! on one real interface instead, the same way `lunalux-nmos`'s own
+//! daemon tests already do there. Skipping would have been the other
+//! option and is the worse one: this is the test that covers the bench's
+//! whole discovery path — advertise, browse, resolve, peek, withdraw —
+//! and the Linux gate is the only thing standing behind "portable" now
+//! that CI is retired. The node names carry this process's pid, so what
+//! it puts on the wire for a few seconds is unmistakably a test run's.
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
@@ -51,6 +61,27 @@ const SDP: &str = "v=0\r\n\
     a=fmtp:96 sampling=YCbCr-4:2:2; depth=10; width=1920; height=1080; \
     exactframerate=60; colorimetry=BT709; PM=2110GPM; SSN=ST2110-20:2017; TP=2110TPN;\r\n\
     a=mediaclk:direct=0\r\n";
+
+/// The interface these two nodes advertise and browse on: local-only
+/// where the daemon implements it, and otherwise the first interface
+/// `lunalux_config::discover_interface` would itself choose — up,
+/// running, multicast-capable, addressed and not loopback.
+///
+/// `None` on a machine that has neither, which is a skip rather than a
+/// failure: there is nothing to pin DNS-SD to and ADR 0020 forbids the
+/// "every interface" index that would paper over it.
+fn browse_on() -> Option<InterfaceIndex> {
+    if dnssd::LOCAL_ONLY_SUPPORTED {
+        return Some(InterfaceIndex::LOCAL_ONLY);
+    }
+    lunalux_net::list_interfaces()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|i| {
+            i.is_usable_for_multicast() && !i.flags.is_loopback && i.primary_ipv4().is_some()
+        })
+        .find_map(|i| InterfaceIndex::new(i.index))
+}
 
 fn scratch(name: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!(
@@ -113,6 +144,12 @@ fn a_second_lunalux_node_shows_up_beside_the_first_with_nothing_configured() {
         return;
     }
 
+    let Some(here) = browse_on() else {
+        eprintln!("skipped: this machine has no interface to pin DNS-SD to");
+        return;
+    };
+    eprintln!("advertising and browsing on {here}");
+
     let run = std::process::id();
     let first_name = format!("LunaLux test A {run}");
     let second_name = format!("LunaLux test B {run}");
@@ -133,11 +170,7 @@ fn a_second_lunalux_node_shows_up_beside_the_first_with_nothing_configured() {
         })
         .expect("a sender the node can describe");
 
-    let first = match Advertisement::start(
-        Arc::clone(&first_node),
-        &first_name,
-        InterfaceIndex::LOCAL_ONLY,
-    ) {
+    let first = match Advertisement::start(Arc::clone(&first_node), &first_name, here) {
         Ok(advertisement) => Arc::new(advertisement),
         Err(error) => {
             eprintln!("skipped: this machine's mDNS daemon would not register ({error})");
@@ -145,10 +178,10 @@ fn a_second_lunalux_node_shows_up_beside_the_first_with_nothing_configured() {
         }
     };
 
-    let directory = NodeDirectory::start(Some(Arc::clone(&first)), InterfaceIndex::LOCAL_ONLY);
+    let directory = NodeDirectory::start(Some(Arc::clone(&first)), here);
     assert!(
         directory.directory().supported,
-        "macOS has DNS-SD, so the page must not be told otherwise"
+        "this build linked DNS-SD, so the page must not be told otherwise"
     );
 
     // Found, resolved, version picked, and read — with no address typed
@@ -184,8 +217,8 @@ fn a_second_lunalux_node_shows_up_beside_the_first_with_nothing_configured() {
     let Some(second_node) = host("second", SECOND_PORT) else {
         return;
     };
-    let second = Advertisement::start(second_node, &second_name, InterfaceIndex::LOCAL_ONLY)
-        .expect("a second registration");
+    let second =
+        Advertisement::start(second_node, &second_name, here).expect("a second registration");
     let both = wait_for(&directory, "both nodes to be listed", |nodes| {
         nodes.iter().any(|n| n.name == first_name)
             && nodes.iter().any(|n| n.name == second_name && n.reachable)

@@ -1,0 +1,40 @@
+=== A clean clone built by linux-dev-update.sh links avahi ===
+	libdns_sd.so.1 => /usr/lib/x86_64-linux-gnu/libdns_sd.so.1 (0x00007d82c3b3f000)
+
+=== setup names the package when it is there ===
+Prerequisites: all present (cargo 1.97.1 (c980f4866 2026-06-30)).
+
+Discovery: libdns_sd linked, avahi-daemon running — this box is an NMOS node.
+
+
+=== ...and when it is not (library hidden with bubblewrap, nothing on the box changed) ===
+
+Missing: libavahi-compat-libdnssd-dev
+  sudo apt install libavahi-compat-libdnssd-dev
+
+Discovery: no libdns_sd — the build will stop and say so.
+  It is what LunaLux links to find devices on the network and to be found.
+  Build without it (devices named by address only): LUNALUX_NO_DNSSD=1
+
+
+=== the build refuses by name, with the library hidden ===
+  --- stderr
+
+  LunaLux needs the system's DNS-SD library to find devices on the network,
+  and this machine has no libdns_sd.so.
+
+      sudo apt install libavahi-compat-libdnssd-dev
+
+  It is the Bonjour-compatible face of Avahi: the same dns_sd.h that macOS
+  ships, so nothing in LunaLux changes but the link line. The daemon itself
+  (avahi-daemon) is what answers at runtime.
+
+  To build without network discovery instead — devices named by address, no
+  browsing — set LUNALUX_NO_DNSSD=1.
+
+warning: build failed, waiting for other jobs to finish...
+
+=== and LUNALUX_NO_DNSSD=1 builds the stubs deliberately ===
+   Compiling lunalux-codec-host v0.0.1 (/home/engineer/lx04-clean/crates/lunalux-codec-host)
+   Compiling lunalux-stream v0.0.1 (/home/engineer/lx04-clean/crates/lunalux-stream)
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 6.15s
