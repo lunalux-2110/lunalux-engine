@@ -922,6 +922,12 @@ fn connections_json(routing: &Routing) -> Value {
                     "receiving": destination.receiving,
                     "listening_to": destination.listening_to,
                     "source": destination.source,
+                    // UI-03: who that source *is*, so the page can ask
+                    // "is this row carrying the source I picked?" as an
+                    // identity check instead of rebuilding the sentence
+                    // above and comparing strings.
+                    "source_node": destination.source_node,
+                    "source_id": destination.source_id,
                     "note": destination.note,
                 })).collect::<Vec<_>>(),
             })).collect::<Vec<_>>(),
@@ -1270,6 +1276,61 @@ mod tests {
     use super::*;
     use crate::run::Phase;
     use crate::watch::WatchPhase;
+
+    /// UI-03: a destination is served with *who* is sending to it, not
+    /// only a sentence naming them.
+    ///
+    /// The page has to answer "is this row carrying the source the
+    /// operator picked?", and until UI-03 the only material it had was
+    /// `source` — the sentence `attribute_sources` writes — so it rebuilt
+    /// that sentence in JavaScript and compared strings. At the bench the
+    /// compare missed and the row lost its Unpatch button. If these two
+    /// fields stop being served the page falls back to that same string
+    /// compare, silently.
+    #[test]
+    fn a_destination_is_served_with_the_identity_of_what_is_sending_to_it() {
+        use crate::connections::{DestinationView, DeviceView, NodeView};
+
+        let routing = Routing {
+            supported: true,
+            running: true,
+            nodes: vec![NodeView {
+                key: "converter".into(),
+                label: "Converter".into(),
+                endpoint: "10.0.0.2:8090".into(),
+                is_self: false,
+                reachable: true,
+                can_be_routed: true,
+                note: None,
+                detail: None,
+                devices: vec![DeviceView {
+                    id: "d".into(),
+                    name: "SDI 1".into(),
+                    sources: Vec::new(),
+                    destinations: vec![DestinationView {
+                        id: "r1".into(),
+                        name: "SDI 1".into(),
+                        also_called: None,
+                        essence: "video".into(),
+                        receiving: true,
+                        listening_to: Some("239.20.20.1:6000".into()),
+                        source: Some("Pattern 1 on This Mac".into()),
+                        source_node: Some("this-mac".into()),
+                        source_id: Some("sender-7".into()),
+                        note: None,
+                    }],
+                }],
+            }],
+            ..Routing::default()
+        };
+
+        let json = connections_json(&routing);
+        let destination = &json["nodes"][0]["devices"][0]["destinations"][0];
+        assert_eq!(destination["source_node"], "this-mac");
+        assert_eq!(destination["source_id"], "sender-7");
+        // The sentence is still there — it is what the row reads out.
+        assert_eq!(destination["source"], "Pattern 1 on This Mac");
+    }
 
     /// R-25: the page is handed the remembered-node rows, with the
     /// sentence, the advice and what the box last was — everything the

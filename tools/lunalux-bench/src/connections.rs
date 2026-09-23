@@ -112,6 +112,19 @@ pub struct DestinationView {
     /// matched by destination, so it is a statement about the wire rather
     /// than about what somebody meant.
     pub source: Option<String>,
+    /// That same sender's *identity*: the node key and sender id the panel
+    /// already uses to name a source.
+    ///
+    /// UI-02 had only [`Self::source`] to go on and had to decide "is this
+    /// row carrying the source the operator picked?" by rebuilding
+    /// `"<name> on <label>"` in JavaScript and comparing strings — a
+    /// coupling to a format string in this file, and the one thing that
+    /// change flagged as fragile. UI-03 is the bug it predicted: at the
+    /// bench the match missed, so a row that *said* it was receiving still
+    /// offered a green Patch and there was no way to unpatch from the
+    /// page. These two fields make that comparison an identity check.
+    pub source_node: Option<String>,
+    pub source_id: Option<String>,
     pub note: Option<String>,
 }
 
@@ -1319,12 +1332,14 @@ fn run(shared: &Arc<Shared>, directory: &Arc<NodeDirectory>) {
             // was seeded above, that publish is never missing a node
             // discovery still knows about (R-29).
             attribute_sources(&mut routing);
+            attribute_remembered(&mut routing, &remembered(shared));
             publish(shared, &routing);
             if shared.stop.load(Ordering::Acquire) {
                 return;
             }
         }
         attribute_sources(&mut routing);
+        attribute_remembered(&mut routing, &remembered(shared));
         publish(shared, &routing);
 
         let deadline = std::time::Instant::now() + POLL;
@@ -1335,6 +1350,18 @@ fn run(shared: &Arc<Shared>, directory: &Arc<NodeDirectory>) {
             std::thread::sleep(Duration::from_millis(100));
         }
     }
+}
+
+/// A snapshot of what this controller has routed, for the rebuild to
+/// credit destinations the wire could not account for. Taken as a copy
+/// rather than held: the routing lock is taken inside `publish`, and the
+/// two are not worth nesting.
+fn remembered(shared: &Arc<Shared>) -> Vec<Route> {
+    shared
+        .routes
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone()
 }
 
 fn publish(shared: &Arc<Shared>, routing: &Routing) {
@@ -1443,6 +1470,8 @@ fn read_node(node: &DiscoveredNode, is_self: bool) -> NodeView {
                     receiving: state.is_some_and(|(_, _, enabled)| *enabled),
                     listening_to: listening_to.as_ref().map(ToString::to_string),
                     source: None,
+                    source_node: None,
+                    source_id: None,
                     note: refusal
                         .as_ref()
                         .map(|error| format!("{error} {}", error.what_to_do())),
@@ -1488,15 +1517,29 @@ fn read_node(node: &DiscoveredNode, is_self: bool) -> NodeView {
 /// node B, and a match that only looked within one node would show that
 /// route as coming from nowhere.
 pub fn attribute_sources(routing: &mut Routing) {
-    let mut senders: Vec<(String, String)> = Vec::new();
+    struct Sending {
+        /// The address on the wire, which is what a receiver's `active`
+        /// document is matched against.
+        to: String,
+        /// What to call it in a sentence.
+        name: String,
+        /// Who it is, for a comparison that is not a string compare —
+        /// the same node key and sender id the panel sends back to patch
+        /// (UI-03).
+        node: String,
+        id: String,
+    }
+    let mut senders: Vec<Sending> = Vec::new();
     for node in &routing.nodes {
         for device in &node.devices {
             for source in &device.sources {
                 if let Some(destination) = &source.destination {
-                    senders.push((
-                        destination.clone(),
-                        format!("{} on {}", source.name, node.label),
-                    ));
+                    senders.push(Sending {
+                        to: destination.clone(),
+                        name: format!("{} on {}", source.name, node.label),
+                        node: node.key.clone(),
+                        id: source.id.clone(),
+                    });
                 }
             }
         }
@@ -1507,10 +1550,64 @@ pub fn attribute_sources(routing: &mut Routing) {
                 let Some(listening_to) = &destination.listening_to else {
                     continue;
                 };
-                destination.source = senders
+                let sending = senders.iter().find(|sender| &sender.to == listening_to);
+                destination.source = sending.map(|sender| sender.name.clone());
+                destination.source_node = sending.map(|sender| sender.node.clone());
+                destination.source_id = sending.map(|sender| sender.id.clone());
+            }
+        }
+    }
+}
+
+/// Fills in what this controller itself routed, where the wire could not
+/// say.
+///
+/// [`attribute_sources`] can only match a receiver to a sender that
+/// *publishes where it is sending* — and a sender whose transport file
+/// this controller could not read, or that names its destination
+/// differently from the way the receiver resolved it, leaves a row that is
+/// plainly receiving something attributed to nobody. That is the bench
+/// case behind UI-03: the row read `receiving 239.20.20.1:6000` and the
+/// page could not tell it was carrying the very source the operator had
+/// just patched onto it.
+///
+/// This controller does know: it wrote the route down ([`Route`]) when it
+/// made it. So a destination the wire could not account for is credited to
+/// the route we remember for it.
+///
+/// **The wire always wins.** A remembered route is only consulted where
+/// attribution found nothing, because the record is this controller's
+/// intent at the time and the network is the truth now — somebody may have
+/// re-patched that receiver from a panel we never hear from.
+fn attribute_remembered(routing: &mut Routing, routes: &[Route]) {
+    // A route holds the sender's bare name and its node *key*; a
+    // destination's `source` is read by a person and says
+    // "<name> on <node label>". Collected up front because the loop below
+    // holds the node list mutably.
+    let labels: Vec<(String, String)> = routing
+        .nodes
+        .iter()
+        .map(|node| (node.key.clone(), node.label.clone()))
+        .collect();
+    for node in &mut routing.nodes {
+        for device in &mut node.devices {
+            for destination in &mut device.destinations {
+                if !destination.receiving || destination.source_node.is_some() {
+                    continue;
+                }
+                let Some(route) = routes
                     .iter()
-                    .find(|(sending_to, _)| sending_to == listening_to)
-                    .map(|(_, name)| name.clone());
+                    .find(|route| route.to_node == node.key && route.receiver_id == destination.id)
+                else {
+                    continue;
+                };
+                let label = labels
+                    .iter()
+                    .find(|(key, _)| key == &route.from_node)
+                    .map_or(route.from_node.as_str(), |(_, label)| label.as_str());
+                destination.source = Some(format!("{} on {label}", route.sender_name));
+                destination.source_node = Some(route.from_node.clone());
+                destination.source_id = Some(route.sender_id.clone());
             }
         }
     }
@@ -2686,6 +2783,8 @@ mod tests {
             receiving,
             listening_to: Some(to.into()),
             source: None,
+            source_node: None,
+            source_id: None,
             note: None,
         };
         let node = |key: &str, label: &str, destinations: Vec<DestinationView>| NodeView {
@@ -3001,6 +3100,8 @@ mod tests {
                             receiving: true,
                             listening_to: Some("239.20.20.1:6000".into()),
                             source: None,
+                            source_node: None,
+                            source_id: None,
                             note: None,
                         }],
                     }],
@@ -3008,12 +3109,170 @@ mod tests {
             ],
         };
         attribute_sources(&mut routing);
+        let destination = &routing.nodes[1].devices[0].destinations[0];
+        assert_eq!(destination.source.as_deref(), Some("Demo on Pattern Mac"));
+        // UI-03: and *who* that is, so the page can compare identities
+        // rather than rebuilding the sentence above and comparing strings.
+        assert_eq!(destination.source_node.as_deref(), Some("a"));
+        assert_eq!(destination.source_id.as_deref(), Some("s1"));
+    }
+
+    /// UI-03: a receiver the wire cannot account for is credited to the
+    /// route this controller remembers making to it.
+    ///
+    /// [`attribute_sources`] can only match a receiver to a sender that
+    /// publishes where it is sending. A sender whose transport file could
+    /// not be read leaves a row that is plainly receiving something and
+    /// attributed to nobody — and that row is a receiver the operator very
+    /// possibly just patched from this page. Its own record is the answer.
+    #[test]
+    fn a_route_the_wire_cannot_explain_is_credited_to_the_one_we_made() {
+        let mut routing = routing_with_an_unattributed_receiver();
+        attribute_sources(&mut routing);
         assert_eq!(
-            routing.nodes[1].devices[0].destinations[0]
-                .source
-                .as_deref(),
-            Some("Demo on Pattern Mac")
+            routing.nodes[1].devices[0].destinations[0].source_node, None,
+            "the fixture is meant to be one the wire cannot attribute"
         );
+
+        attribute_remembered(
+            &mut routing,
+            &[Route {
+                to_node: "b".into(),
+                receiver_id: "r1".into(),
+                from_node: "a".into(),
+                sender_id: "s1".into(),
+                sender_name: "Demo".into(),
+                started_sender: true,
+                destination: Some("239.20.20.1:6000".into()),
+                audio_receiver: None,
+            }],
+        );
+        let destination = &routing.nodes[1].devices[0].destinations[0];
+        assert_eq!(destination.source_node.as_deref(), Some("a"));
+        assert_eq!(destination.source_id.as_deref(), Some("s1"));
+        // Written the way a person reads it, with the node's *label* —
+        // a `Route` holds the key, which is not what the panel shows.
+        assert_eq!(destination.source.as_deref(), Some("Demo on Pattern Mac"));
+    }
+
+    /// The other half of the same rule: the record is this controller's
+    /// intent at the time, and the network is the truth now. Somebody may
+    /// have re-patched that receiver from a panel we never hear from, so a
+    /// destination the wire *did* account for is left exactly as the wire
+    /// left it.
+    #[test]
+    fn what_the_wire_says_outranks_what_this_controller_remembers() {
+        let mut routing = routing_with_an_unattributed_receiver();
+        routing.nodes[0].devices[0].sources[0].destination = Some("239.20.20.1:6000".into());
+        attribute_sources(&mut routing);
+        attribute_remembered(
+            &mut routing,
+            &[Route {
+                to_node: "b".into(),
+                receiver_id: "r1".into(),
+                from_node: "a".into(),
+                sender_id: "somebody-elses-idea".into(),
+                sender_name: "Stale".into(),
+                started_sender: true,
+                destination: Some("239.20.20.1:6000".into()),
+                audio_receiver: None,
+            }],
+        );
+        let destination = &routing.nodes[1].devices[0].destinations[0];
+        assert_eq!(destination.source_id.as_deref(), Some("s1"));
+        assert_eq!(destination.source.as_deref(), Some("Demo on Pattern Mac"));
+    }
+
+    /// A receiver that is switched off is nobody's route, however recently
+    /// this controller filled it — the record is only taken out by an
+    /// unpatch that succeeded, and a box switched off at its front panel
+    /// never told us.
+    #[test]
+    fn a_receiver_that_is_not_receiving_is_credited_to_nobody() {
+        let mut routing = routing_with_an_unattributed_receiver();
+        routing.nodes[1].devices[0].destinations[0].receiving = false;
+        attribute_sources(&mut routing);
+        attribute_remembered(
+            &mut routing,
+            &[Route {
+                to_node: "b".into(),
+                receiver_id: "r1".into(),
+                from_node: "a".into(),
+                sender_id: "s1".into(),
+                sender_name: "Demo".into(),
+                started_sender: true,
+                destination: Some("239.20.20.1:6000".into()),
+                audio_receiver: None,
+            }],
+        );
+        assert_eq!(
+            routing.nodes[1].devices[0].destinations[0].source_node,
+            None
+        );
+    }
+
+    /// A Mac sending, a converter receiving it, and a sender that does not
+    /// say where it is sending — so nothing on the wire ties the two
+    /// together. The shape of the bench bug UI-03 came from.
+    fn routing_with_an_unattributed_receiver() -> Routing {
+        Routing {
+            supported: true,
+            running: true,
+            nodes: vec![
+                NodeView {
+                    key: "a".into(),
+                    label: "Pattern Mac".into(),
+                    endpoint: "a:7811".into(),
+                    is_self: true,
+                    reachable: true,
+                    can_be_routed: false,
+                    note: None,
+                    detail: None,
+                    devices: vec![DeviceView {
+                        id: "d".into(),
+                        name: "LunaLux".into(),
+                        sources: vec![SourceView {
+                            id: "s1".into(),
+                            name: "Demo".into(),
+                            also_called: None,
+                            essence: "video".into(),
+                            format: Some("1920x1080p60".into()),
+                            destination: None,
+                            note: None,
+                        }],
+                        destinations: Vec::new(),
+                    }],
+                },
+                NodeView {
+                    key: "b".into(),
+                    label: "Converter".into(),
+                    endpoint: "b:8090".into(),
+                    is_self: false,
+                    reachable: true,
+                    can_be_routed: true,
+                    note: None,
+                    detail: None,
+                    devices: vec![DeviceView {
+                        id: "d".into(),
+                        name: "SDI 1".into(),
+                        sources: Vec::new(),
+                        destinations: vec![DestinationView {
+                            id: "r1".into(),
+                            name: "SDI 1".into(),
+                            also_called: None,
+                            essence: "video".into(),
+                            receiving: true,
+                            listening_to: Some("239.20.20.1:6000".into()),
+                            source: None,
+                            source_node: None,
+                            source_id: None,
+                            note: None,
+                        }],
+                    }],
+                },
+            ],
+            ..Routing::default()
+        }
     }
 
     /// Blocks until `condition` is true, or panics — never spins forever

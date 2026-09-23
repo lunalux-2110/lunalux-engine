@@ -285,6 +285,18 @@
   }
   .port-row button.take { background: var(--good); }
   .port-row button.unpatch { background: var(--bad); }
+  /* UI-03: a busy row can carry two actions — re-route onto the chosen
+     source (green) and Unpatch (red) — so they live in their own cell.
+     `flex-end` plus the same 84px floor the buttons have keeps the
+     action column's *right edge* in one place down the whole list
+     whether a row shows one button or two, which is what makes a long
+     destination list scannable. */
+  .port-row .actions { display: flex; gap: 6px; justify-content: flex-end;
+                       flex: 0 1 auto; min-width: 84px; }
+  /* A row showing both does not need the alignment floor twice. Unpatch
+     holds the column's right edge; the re-route beside it shrinks to its
+     own label rather than squeezing the row's text onto a second line. */
+  .port-row .actions button.take:not(:only-child) { min-width: 0; }
   /* A refused action drops the colour rather than dimming it: a faded green
      still reads as "go" across a bench room, and this one is not. */
   .port-row button:disabled {
@@ -1669,16 +1681,15 @@ function drawDestination(node, destination) {
   row.className = 'port-row';
   const info = document.createElement('div');
   info.className = 'port';
-  // UI-02: is this row already carrying the source the operator picked?
-  // `destination.source` is attributed by connections.rs as
-  // "<sender name> on <node label>" — matched by the address on the wire
-  // rather than by anybody's intent — and it is the only identity of the
-  // sending side the panel is handed, so it is what this comparison has
-  // to be built from. A miss is harmless in both directions: the row then
-  // offers Patch, and patching a destination to the source it is already
-  // receiving is simply the same route made twice.
-  const carryingChoice = !!PATCH_FROM && destination.receiving &&
-    destination.source === `${PATCH_FROM.name} on ${PATCH_FROM.nodeLabel}`;
+  // UI-02 asked this row "are you carrying the source the operator
+  // picked?" by rebuilding connections.rs's `"<name> on <node>"` sentence
+  // and comparing strings, and flagged that as the one fragile thing in
+  // it. UI-03 is the bug it predicted: at the bench the compare missed, so
+  // a row that plainly said it was receiving still offered a green Patch
+  // and the page had no way to free it. `carryingChoice` is an identity
+  // check now (see `carrying`), and — the part that actually fixes the
+  // bug — nothing about the *Unpatch* affordance depends on it any more.
+  const carryingChoice = carrying(destination, PATCH_FROM);
   // UI-02: the source is named once, and the banner is where. A row
   // already carrying the chosen source says so without repeating the name
   // the banner is showing three inches above it — which is the same
@@ -1701,21 +1712,67 @@ function drawDestination(node, destination) {
     (destination.note ? `<span>${escapeHtml(destination.note)}</span>` : '');
   row.appendChild(info);
 
-  // One action per row, and its label is the whole of what it does:
-  // "Unpatch" when this destination is carrying the chosen source, "Patch"
-  // otherwise. The source's name is deliberately *not* on it — the banner
-  // at the top of the panel names it once, and repeating it on every row
-  // is what made these buttons three times the size they need to be.
-  //
-  // Unpatch also stands in when nothing is chosen at all: otherwise
-  // freeing a destination would mean first picking a source you have no
-  // intention of sending. A row carrying some *other* source keeps
-  // offering Patch, because patching over a live destination is how a
-  // routing panel re-routes — it does not ask you to unpatch first.
-  const unpatchHere = destination.receiving && node.can_be_routed &&
-    (!PATCH_FROM || carryingChoice);
+  const actions = document.createElement('div');
+  actions.className = 'actions';
+  row.appendChild(actions);
 
-  if (unpatchHere) {
+  // UI-03, and the whole of this change: **the action follows the
+  // receiver's actual state**, read back off the box by the 5s poll —
+  // never the click that was issued. A routable destination that is
+  // receiving always offers red Unpatch, whatever is selected, whether
+  // this page made the route or something else did, and whether or not
+  // the sender behind it could be identified. UI-02 gated that button on
+  // recognising the source, which is how a patched row ended up with no
+  // way back.
+  const busy = destination.receiving && node.can_be_routed;
+
+  // R-34: the destination is the row you patch from now — a Take, in
+  // routing-panel terms, that fires immediately once a source is chosen
+  // rather than staging a second pick for a bottom bar to act on later.
+  // On a *busy* row it is the one-click re-route: patching over a live
+  // destination is how a routing panel switches, and it does not ask you
+  // to unpatch first. It is left off the row already carrying the chosen
+  // source, where it would be the same route made twice.
+  //
+  // Disabled state uses the same refusal vocabulary as the rest of the
+  // panel (the "does not take routing changes yet" note above) so a
+  // greyed-out button is never a silent dead end. The full sentence lives
+  // in the tooltip, which is where a long explanation costs no space.
+  if (!busy || (PATCH_FROM && !carryingChoice)) {
+    const take = document.createElement('button');
+    take.className = 'take';
+    take.textContent = 'Patch';
+    const refusal = !PATCH_FROM
+      ? 'Pick a source first.'
+      : !node.can_be_routed
+        ? `${node.label} does not take routing changes yet.`
+        : '';
+    take.disabled = !!refusal;
+    take.title = refusal || (busy
+      ? `Patch ${PATCH_FROM.name} to ${destination.name} instead`
+      : `Patch ${PATCH_FROM.name} to ${destination.name}`);
+    take.onclick = async () => {
+      if (!PATCH_FROM || !node.can_be_routed) return;
+      take.disabled = true;
+      try {
+        showConnectionsBusy(`Patching ${destination.name}…`);
+        const answer = await postJSON('/api/connections/patch', {
+          from_node: PATCH_FROM.node, sender: PATCH_FROM.id,
+          to_node: node.key, receiver: destination.id,
+        });
+        showConnectionsResult(answer);
+        await settleConnections();
+      } finally {
+        // The chosen source is never cleared by a patch — that is what turns
+        // one-to-many into a click per destination instead of a re-pick per
+        // destination. Only the chip's own clear button does that.
+        take.disabled = !PATCH_FROM || !node.can_be_routed;
+      }
+    };
+    actions.appendChild(take);
+  }
+
+  if (busy) {
     const stop = document.createElement('button');
     stop.className = 'unpatch';
     stop.textContent = 'Unpatch';
@@ -1724,52 +1781,71 @@ function drawDestination(node, destination) {
       : `Stop ${destination.name} receiving`;
     stop.onclick = async () => {
       stop.disabled = true;
-      const answer = await postJSON('/api/connections/unpatch',
-        {node: node.key, receiver: destination.id});
-      showConnectionsResult(answer);
-      await refreshConnections();
+      try {
+        showConnectionsBusy(`Unpatching ${destination.name}…`);
+        const answer = await postJSON('/api/connections/unpatch',
+          {node: node.key, receiver: destination.id});
+        showConnectionsResult(answer);
+        await settleConnections();
+      } finally {
+        // UI-03: a converter that *refuses* an unpatch (the wedged
+        // receiver answering 400) changes nothing, so the poll below
+        // brings back a byte-identical answer, so the panel does not
+        // re-render — and a button disabled on the way in would stay
+        // disabled, leaving the operator looking at a dead control with
+        // the reason for it on screen and no way to try again. The
+        // refusal is on the result line; the button comes back.
+        stop.disabled = false;
+      }
     };
-    row.appendChild(stop);
-    return row;
+    actions.appendChild(stop);
   }
-
-  // R-34: the destination is the row you patch from now — a Take, in
-  // routing-panel terms, that fires immediately once a source is chosen
-  // rather than staging a second pick for a bottom bar to act on later.
-  // Disabled state uses the same refusal vocabulary as the rest of the
-  // panel (the "does not take routing changes yet" note above) so a
-  // greyed-out button is never a silent dead end. The full sentence lives
-  // in the tooltip, which is where a long explanation costs no space.
-  const take = document.createElement('button');
-  take.className = 'take';
-  take.textContent = 'Patch';
-  const refusal = !PATCH_FROM
-    ? 'Pick a source first.'
-    : !node.can_be_routed
-      ? `${node.label} does not take routing changes yet.`
-      : '';
-  take.disabled = !!refusal;
-  take.title = refusal || `Patch ${PATCH_FROM.name} to ${destination.name}`;
-  take.onclick = async () => {
-    if (!PATCH_FROM || !node.can_be_routed) return;
-    take.disabled = true;
-    try {
-      const answer = await postJSON('/api/connections/patch', {
-        from_node: PATCH_FROM.node, sender: PATCH_FROM.id,
-        to_node: node.key, receiver: destination.id,
-      });
-      showConnectionsResult(answer);
-      await refreshConnections();
-    } finally {
-      // The chosen source is never cleared by a patch — that is what turns
-      // one-to-many into a click per destination instead of a re-pick per
-      // destination. Only the chip's own clear button does that.
-      take.disabled = !PATCH_FROM || !node.can_be_routed;
-    }
-  };
-  row.appendChild(take);
   return row;
 }
+
+// Is this destination carrying `choice`?
+//
+// UI-03: an identity check against the node key and sender id
+// `connections.rs` now attributes alongside the sentence a row reads
+// (`DestinationView::source_node` / `source_id`), rather than UI-02's
+// compare against a format string in a file this page cannot see.
+// `source_node` absent means the controller could not say who is sending
+// there at all — the row is still busy and still offers Unpatch; it just
+// cannot claim to be carrying anybody's pick.
+function carrying(destination, choice) {
+  if (!choice || !destination.receiving) return false;
+  if (destination.source_node || destination.source_id) {
+    return destination.source_node === choice.node
+      && destination.source_id === choice.id;
+  }
+  // An answer from a build that predates those fields. Same string
+  // compare UI-02 made, kept so this page degrades to the old behaviour
+  // rather than to none of it.
+  return !!destination.source
+    && destination.source === `${choice.name} on ${choice.nodeLabel}`;
+}
+
+// Read the routing back after an action, a few times, briefly.
+//
+// UI-03: `/api/connections/patch` returns once the *box* has confirmed
+// the change, but the panel's own picture is rebuilt by a background
+// thread that walks every node — `refresh_now` asks for that walk, it does
+// not wait for it. One refresh straight after the POST therefore reads the
+// picture from *before* the change as often as not, and the row would sit
+// wrong until the next 5s poll. That is the "a patch that took a moment"
+// half of this brief. These re-reads cost nothing when the first one
+// already has the answer, and they stop as soon as anything changes.
+async function settleConnections() {
+  for (const wait of [0, 300, 700, 1500]) {
+    if (wait) await new Promise((done) => setTimeout(done, wait));
+    const data = await getJSON('/api/connections');
+    if (changed('connections', data)) {
+      renderConnections(data);
+      return;
+    }
+  }
+}
+
 
 // The persistent "patching from" chip near the top of the panel — so an
 // operator working their way down a long destination list never has to
@@ -1792,6 +1868,17 @@ function updatePatchFromChip() {
 // Like a patch result on the manual panel, this stays until the next
 // attempt rather than fading: the operator is looking at a monitor across
 // the room, not at the browser (M4-06).
+// UI-03: an action is in flight. Neither green nor red — a patch that has
+// been asked for and not yet answered is not a result, and a green
+// "Patching…" on a page an operator is reading from across the room is a
+// success they have not had yet. It is also the only thing on screen while
+// the box is being talked to, which can take a second or two.
+function showConnectionsBusy(text) {
+  const el = $('connections-result');
+  el.classList.remove('hidden', 'ok', 'bad');
+  el.textContent = text;
+}
+
 function showConnectionsResult(answer) {
   const el = $('connections-result');
   el.classList.remove('hidden', 'ok', 'bad');
