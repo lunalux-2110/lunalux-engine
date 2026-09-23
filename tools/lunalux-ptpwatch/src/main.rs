@@ -168,9 +168,17 @@ struct Cli {
     #[arg(long)]
     median: Option<usize>,
 
-    /// Offset band, in microseconds, that counts as locked.
+    /// Offset band, in microseconds, that a clock must hold to claim a
+    /// lock. The unlock band moves with it, keeping the profile's ratio,
+    /// unless --unlock-band-us says otherwise.
     #[arg(long)]
     lock_band_us: Option<f64>,
+
+    /// Offset band, in microseconds, that a locked clock must leave to lose
+    /// the lock. Equal to --lock-band-us means no hysteresis, which is how
+    /// a run reproduces the detector PTP-07 replaced.
+    #[arg(long)]
+    unlock_band_us: Option<f64>,
 
     /// PTP multicast group.
     #[arg(long, default_value_t = wire::PRIMARY_GROUP)]
@@ -287,7 +295,12 @@ fn real_main(cli: Cli) -> Result<ExitCode, String> {
         servo.median_len = v.max(1);
     }
     if let Some(v) = cli.lock_band_us {
+        let ratio = servo.unlock_threshold_ns / servo.lock_threshold_ns;
         servo.lock_threshold_ns = v * 1_000.0;
+        servo.unlock_threshold_ns = servo.lock_threshold_ns * ratio;
+    }
+    if let Some(v) = cli.unlock_band_us {
+        servo.unlock_threshold_ns = v * 1_000.0;
     }
 
     eprintln!(

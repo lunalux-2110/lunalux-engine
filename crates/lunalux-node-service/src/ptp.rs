@@ -433,12 +433,13 @@ impl PtpSupervisor {
         // having gone quiet with this clock coasting on its last
         // estimate; settling is the servo tracking a master that is right
         // there and merely sitting outside the lock band. On macOS the
-        // band is 50 µs and PTP-01 measured the platform at ±50 µs, so a
-        // perfectly healthy clock crosses it all day — and this used to
-        // report every one of those crossings as "the master has gone
-        // quiet", which is a false sentence on the one page whose whole
-        // job is making PTP legible (ADR 0030 §8). PTP-04's page put the
-        // words on a screen and the words were wrong.
+        // band was 50 µs (75 µs since PTP-07) and PTP-01 measured the
+        // platform at ±50 µs, so a perfectly healthy clock crossed it all
+        // day — and this used to report every one of those crossings as
+        // "the master has gone quiet", which is a false sentence on the
+        // one page whose whole job is making PTP legible (ADR 0030 §8).
+        // PTP-04's page put the words on a screen and the words were
+        // wrong.
         //
         // So `hears_master` decides holdover, and the servo decides the
         // rest. ADR 0030 §10's free-run — holdover whose bound has been
@@ -600,8 +601,8 @@ mod tests {
 
     /// **Settling is not holdover.** The mapping that got this wrong
     /// reported "the master has gone quiet" every time a healthy macOS
-    /// clock wandered past its own 50 µs lock band, which on a platform
-    /// measured at ±50 µs is constantly.
+    /// clock wandered past its own 50 µs lock band (PTP-04's band; PTP-07
+    /// widened it), which on a platform measured at ±50 µs was constantly.
     ///
     /// Driven through the same `match` the status uses, because that
     /// expression is the whole of the bug and the whole of the fix.

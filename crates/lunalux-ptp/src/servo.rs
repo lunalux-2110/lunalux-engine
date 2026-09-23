@@ -61,9 +61,11 @@ pub enum LockState {
     /// A step was just applied; the loop restarts from it.
     Stepping,
     /// Running, but the offset has not stayed inside the lock band long
-    /// enough to claim a lock.
+    /// enough to claim a lock — or it did, and has since left the wider
+    /// unlock band.
     Settling,
-    /// The last `lock_run` samples all lay within `lock_threshold_ns`.
+    /// `lock_run` consecutive samples lay within `lock_threshold_ns`, and
+    /// none since has gone past `unlock_threshold_ns`.
     Locked,
 }
 
@@ -114,8 +116,25 @@ pub struct ServoConfig {
     /// Offsets at or beyond this are corrected by stepping the estimate
     /// rather than slewing to it. The first sample always steps.
     pub step_threshold_ns: f64,
-    /// The band that counts as locked.
+    /// The band a clock must hold, for `lock_run` samples, to claim a lock.
     pub lock_threshold_ns: f64,
+    /// The band a locked clock must leave to lose the lock. Never narrower
+    /// than `lock_threshold_ns`; equal to it means no hysteresis.
+    ///
+    /// Without this gap the label is a comparator on a noisy signal, and
+    /// it chatters. PTP-07 is the bench finding: the Mac's offset wanders
+    /// across a threshold set inside its own noise, and before this field
+    /// existed one filtered sample past it dropped the page from LOCKED to
+    /// SETTLING — every few seconds, on a clock that was fine.
+    ///
+    /// The hysteresis is in *amplitude*, not in a count of out-of-band
+    /// samples, and that is decided by the median filter. The servo acts
+    /// on a median of 31 samples — about four seconds — so its excursions
+    /// are already seconds long, not single samples. A count-based exit
+    /// would need dozens of samples to ride them out, and would then hold
+    /// a genuinely lost lock for just as long. A wider band ignores
+    /// wander inside it and lets go at once on anything past it.
+    pub unlock_threshold_ns: f64,
     /// How many consecutive in-band samples it takes to claim a lock.
     pub lock_run: u32,
     /// Length of the median pre-filter, in samples. 1 disables it.
@@ -205,6 +224,11 @@ impl ServoConfig {
                 acquire_median_len: 1,
                 step_threshold_ns: 1_000_000.0,
                 lock_threshold_ns: 5_000.0,
+                // No hysteresis, deliberately: PTP-06 measured this
+                // profile's offset at a p99 of ~0.5 us, a tenth of the
+                // band, so the label has nothing to chatter on. Its lock
+                // behaviour stays exactly what the-brain was certified at.
+                unlock_threshold_ns: 5_000.0,
                 lock_run: 20,
                 median_len: 5,
                 max_freq_ppb: 100_000.0,
@@ -220,7 +244,16 @@ impl ServoConfig {
                 acquire_samples: 80,
                 acquire_median_len: 5,
                 step_threshold_ns: 5_000_000.0,
-                lock_threshold_ns: 50_000.0,
+                // PTP-01 measured this Mac at ±50 us and set the band
+                // there, which put the threshold inside the noise rather
+                // than outside it: the 2026-09-23 bench pass watched the
+                // offset wander ±50-85 us and the label flip every few
+                // seconds. 75 us is where a healthy software lock sits;
+                // twice that before letting go is the classic lock
+                // detector's gap, and still thirty times short of the
+                // step threshold.
+                lock_threshold_ns: 75_000.0,
+                unlock_threshold_ns: 150_000.0,
                 lock_run: 20,
                 // 31 samples is ~3.9 s at 8 Sync/s and ~1.9 s of group
                 // delay, leaving about 15 us of the raw 34 us noise. A
@@ -364,22 +397,39 @@ impl PiServo {
         let out =
             (self.freq_ppb - kp * err_ppb).clamp(-self.cfg.max_freq_ppb, self.cfg.max_freq_ppb);
 
-        if filtered.abs() <= self.cfg.lock_threshold_ns {
-            self.in_band_run = self.in_band_run.saturating_add(1);
-        } else {
-            self.in_band_run = 0;
-        }
-        self.state = if self.in_band_run >= self.cfg.lock_run {
-            LockState::Locked
-        } else {
-            LockState::Settling
-        };
+        self.state = self.lock_detect(filtered.abs());
 
         ServoUpdate {
             filtered_offset_ns: filtered,
             freq_ppb: out,
             stepped_ns: None,
             state: self.state,
+        }
+    }
+
+    /// The lock detector: a Schmitt trigger on |filtered offset|.
+    ///
+    /// It only labels the loop and never steers it, so a recorded run's
+    /// filtered offsets replay through it to exactly the verdict the live
+    /// servo would have given.
+    fn lock_detect(&mut self, abs_offset_ns: f64) -> LockState {
+        if self.state == LockState::Locked {
+            let unlock = self.cfg.unlock_threshold_ns.max(self.cfg.lock_threshold_ns);
+            if abs_offset_ns <= unlock {
+                return LockState::Locked;
+            }
+            self.in_band_run = 0;
+            return LockState::Settling;
+        }
+        if abs_offset_ns <= self.cfg.lock_threshold_ns {
+            self.in_band_run = self.in_band_run.saturating_add(1);
+        } else {
+            self.in_band_run = 0;
+        }
+        if self.in_band_run >= self.cfg.lock_run {
+            LockState::Locked
+        } else {
+            LockState::Settling
         }
     }
 
@@ -627,6 +677,133 @@ mod tests {
         assert_eq!(up.state, LockState::Stepping);
         assert!(up.stepped_ns.is_some());
         assert!(!up.state.is_locked());
+    }
+
+    /// A profile with the median filter off, so the lock detector sees
+    /// exactly the offsets a test feeds it.
+    fn unfiltered(q: TimestampQuality) -> ServoConfig {
+        let mut cfg = ServoConfig::for_quality(q);
+        cfg.median_len = 1;
+        cfg.acquire_median_len = 1;
+        cfg
+    }
+
+    /// The lock labels a filtered offset series, sample by sample.
+    fn labels(cfg: ServoConfig, offsets: impl IntoIterator<Item = f64>) -> Vec<LockState> {
+        let mut servo = PiServo::new(cfg);
+        servo.update(0.0, 0.125);
+        offsets
+            .into_iter()
+            .map(|o| servo.update(o, 0.125).state)
+            .collect()
+    }
+
+    /// How many times a label series changes its mind.
+    fn flips(states: &[LockState]) -> usize {
+        states.windows(2).filter(|w| w[0] != w[1]).count()
+    }
+
+    /// Settles quietly, then wanders the way the 2026-09-23 bench pass
+    /// watched the Mac wander: a slow swing through ±85 us, crossing the
+    /// old 50 us band on every half cycle.
+    fn bench_wander() -> impl Iterator<Item = f64> {
+        let settle = std::iter::repeat_n(10_000.0, 40);
+        // A 16-second swing at 8 samples a second, for a minute: slow
+        // enough that the old detector re-locked between excursions, which
+        // is what made it flip rather than merely drop.
+        let wander = (0..480).map(|i| 85_000.0 * (i as f64 * std::f64::consts::TAU / 128.0).sin());
+        settle.chain(wander)
+    }
+
+    /// **The PTP-07 finding, as a test.** The software lock holds through
+    /// the wander a healthy Mac clock really does, where the old
+    /// detector flipped on every excursion past 50 us.
+    #[test]
+    fn a_software_lock_holds_through_normal_mac_wander() {
+        let now = labels(unfiltered(TimestampQuality::Software), bench_wander());
+        assert!(now[39].is_locked(), "a quiet clock must lock");
+        assert!(
+            now[39..].iter().all(|s| s.is_locked()),
+            "wander inside the unlock band must not unlock: {} flips",
+            flips(&now)
+        );
+
+        // And the old detector, on the same samples, is the bug.
+        let mut old = unfiltered(TimestampQuality::Software);
+        old.lock_threshold_ns = 50_000.0;
+        old.unlock_threshold_ns = 50_000.0;
+        let then = labels(old, bench_wander());
+        assert!(
+            flips(&then) >= 6,
+            "the no-hysteresis 50 us band should chatter here, flipped {}",
+            flips(&then)
+        );
+    }
+
+    /// A real excursion still unlocks, and at once: hysteresis must not
+    /// turn into a lock that hides a clock which has gone.
+    #[test]
+    fn an_excursion_past_the_unlock_band_unlocks_on_the_first_sample() {
+        let cfg = unfiltered(TimestampQuality::Software);
+        let quiet = std::iter::repeat_n(10_000.0, 40);
+        let gone = std::iter::repeat_n(cfg.unlock_threshold_ns * 1.5, 5);
+        let back = std::iter::repeat_n(10_000.0, 40);
+        let states = labels(cfg, quiet.chain(gone).chain(back));
+
+        assert!(states[39].is_locked());
+        assert_eq!(
+            states[40],
+            LockState::Settling,
+            "first sample past the band"
+        );
+        // Re-locking takes a full run in the *lock* band again, not merely
+        // a return inside the unlock band.
+        let relock = &states[45..];
+        let run = cfg.lock_run as usize;
+        assert!(relock[..run - 1].iter().all(|s| !s.is_locked()));
+        assert!(relock[run - 1].is_locked());
+    }
+
+    /// Between the two bands a clock that is not already locked must not
+    /// become locked — the wide band is for holding, never for claiming.
+    #[test]
+    fn the_unlock_band_never_claims_a_lock() {
+        let cfg = unfiltered(TimestampQuality::Software);
+        let between = (cfg.lock_threshold_ns + cfg.unlock_threshold_ns) / 2.0;
+        let states = labels(cfg, std::iter::repeat_n(between, 200));
+        assert!(states.iter().all(|s| !s.is_locked()));
+    }
+
+    /// The hardware profile's detector is exactly what the-brain was
+    /// certified against in PTP-06: 5 us, no hysteresis. It never needed
+    /// any — its noise is a tenth of the band.
+    #[test]
+    fn the_hardware_lock_detector_is_unchanged() {
+        let cfg = ServoConfig::for_quality(TimestampQuality::Hardware);
+        assert_eq!(cfg.lock_threshold_ns, 5_000.0);
+        assert_eq!(cfg.unlock_threshold_ns, cfg.lock_threshold_ns);
+        assert_eq!(cfg.lock_run, 20);
+
+        let cfg = unfiltered(TimestampQuality::Hardware);
+        let quiet = std::iter::repeat_n(500.0, 40);
+        let states = labels(cfg, quiet.chain([5_001.0]));
+        assert!(states[39].is_locked());
+        assert_eq!(
+            states[40],
+            LockState::Settling,
+            "one sample past 5 us, as before"
+        );
+    }
+
+    /// An unlock band set narrower than the lock band is a configuration
+    /// mistake; it must behave as no hysteresis rather than as a lock
+    /// that drops on samples inside the band that claimed it.
+    #[test]
+    fn an_unlock_band_narrower_than_the_lock_band_means_no_hysteresis() {
+        let mut cfg = unfiltered(TimestampQuality::Software);
+        cfg.unlock_threshold_ns = 1_000.0;
+        let states = labels(cfg, std::iter::repeat_n(60_000.0, 60));
+        assert!(states[59].is_locked());
     }
 
     /// Frequency corrections stay inside the configured envelope even when
