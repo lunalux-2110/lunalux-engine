@@ -1,0 +1,22 @@
+v=0
+o=- 863571568 1 IN IP4 127.0.0.1
+s=lunalux-pattern
+t=0 0
+m=video 5004 RTP/AVP 96
+c=IN IP4 239.99.2.2/64
+a=source-filter: incl IN IP4 239.99.2.2 127.0.0.1
+a=rtcp:5005
+a=rtpmap:96 raw/90000
+a=fmtp:96 sampling=YCbCr-4:2:2;width=1280;height=720;exactframerate=60;depth=10;colorimetry=BT709;PM=2110GPM;SSN=ST2110-20:2017;TP=2110TPW;MAXUDP=1220
+a=ts-refclk:localmac=6E-C5-6A-D5-E1-5E
+a=mediaclk:direct=0
+a=sendonly
+m=audio 5006 RTP/AVP 97
+c=IN IP4 239.99.2.2/64
+a=source-filter: incl IN IP4 239.99.2.2 127.0.0.1
+a=rtcp:5007
+a=rtpmap:97 L24/48000/16
+a=ptime:0.125
+a=ts-refclk:localmac=6E-C5-6A-D5-E1-5E
+a=mediaclk:direct=0
+a=sendonly

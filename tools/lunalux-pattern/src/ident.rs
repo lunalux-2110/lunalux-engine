@@ -43,6 +43,24 @@
 //! one. See `tone.rs`'s module docs for why that property is the whole
 //! design.
 //!
+//! # The eye counts what the ear could not (AUD-02)
+//!
+//! At the bench on 2026-09-23 this signal worked and was still useless:
+//! the beeps were correct, and a person listening to them could not
+//! reliably count four against five. So the count is now *also* a picture.
+//! [`Ident::slot_at`] reads the same slot clock the samples are generated
+//! from and answers the two questions a video overlay needs — which
+//! channel is announcing itself, and whether its numeral is lit this
+//! instant — and `crate::channel_ident` draws that numeral, large, in the
+//! middle of the frame. Channel 4 shows a `4` and blinks it four times,
+//! one blink per beep.
+//!
+//! One clock, read two ways, is the whole point: a numeral derived from
+//! anything but the audio's own schedule could disagree with the beeps,
+//! and a channel map measured against a lying numeral is worse than no
+//! measurement. The tempo slowed to [`PIP_PERIOD_MS`] to make both
+//! countable.
+//!
 //! Every pip is generated in positive phase — never the odd-channel
 //! antiphase of the line-up tone. Two antiphase channels summed by a mono
 //! monitor are silence, which reads as "no audio" (the trap found on the
@@ -56,25 +74,73 @@ use st2110_core::audio::AudioFormat;
 /// How long one pip sounds, in milliseconds.
 pub const PIP_MS: u64 = 60;
 /// Silence between one pip and the next *within* a count, in
-/// milliseconds. Pip plus gap is 150 ms, so a count runs at about six and
-/// a half beeps a second — fast enough to keep a 16-channel cycle under
-/// half a minute, slow enough that a person counting to sixteen does not
-/// lose their place.
-pub const PIP_GAP_MS: u64 = 90;
+/// milliseconds. Pip plus gap is [`PIP_PERIOD_MS`], the tempo the whole
+/// signal — ear and eye — is counted at.
+pub const PIP_GAP_MS: u64 = 240;
+/// One beat of the count: a pip and the silence after it, 300 ms, so a
+/// count runs at three and a third beats a second.
+///
+/// **This is the number the bench changed.** AUD-01 ran at 150 ms — six
+/// and a half beats a second — which kept a 16-channel cycle under half a
+/// minute and was, at the bench on 2026-09-23, uncountable: the owner
+/// could not reliably tell four beeps from five, so the channel map could
+/// not be read and the +2 offset stayed a hypothesis. Slowing to 300 ms
+/// roughly doubles the cycle (28 s to 54 s at 16 channels) and is the
+/// trade AUD-02 asks for in writing: legibility beats speed, because a
+/// fast signal nobody can count measures nothing.
+///
+/// It is also the visual ident's blink rate — [`Ident::slot_at`] lights
+/// the on-screen numeral for the first half of every beat — so the number
+/// on the picture and the beep in the monitor are the same clock, and
+/// slowing one slows both.
+pub const PIP_PERIOD_MS: u64 = PIP_MS + PIP_GAP_MS;
 /// Silence after a channel's count, before the next channel starts.
-/// Comfortably longer than the gap between pips, so the end of a count is
-/// never mistaken for a pause inside one.
-pub const CHANNEL_GAP_MS: u64 = 400;
+/// Comfortably longer than a whole beat, so the end of a count is never
+/// mistaken for a pause inside one — and long enough that the numeral
+/// goes dark for an unmistakable beat before the next one appears.
+pub const CHANNEL_GAP_MS: u64 = 700;
 /// Silence after the last channel, before the cycle repeats. Longer again,
 /// so someone listening to every channel summed hears where the sequence
 /// begins.
-pub const CYCLE_REST_MS: u64 = 1000;
+pub const CYCLE_REST_MS: u64 = 1500;
+
+/// The pacing the bench asked for, guarded where nobody can miss it: a
+/// beat slower than a quarter of a second, and channels separated by more
+/// than a whole beat so two counts never run together.
+///
+/// AUD-01's 150 ms beat was correct and uncountable (bench, 2026-09-23),
+/// which is the entire reason AUD-02 exists. Anyone speeding it back up
+/// has to delete this and read why.
+const _: () = assert!(
+    PIP_PERIOD_MS >= 250,
+    "the beat must be slow enough for a person to count"
+);
+const _: () = assert!(
+    CHANNEL_GAP_MS > PIP_PERIOD_MS,
+    "the gap between channels must outlast a beat, or two counts run together"
+);
 
 /// Attack and release ramp on each pip, in milliseconds — the same
 /// quarter-millisecond raised cosine `sync_test` uses, and for the same
 /// reason: a hard edge on a sine is a broadband click, and a click is not
 /// a countable beep.
 const RAMP_MS: f64 = 0.25;
+
+/// The slot clock at one instant, as the video overlay needs it: the
+/// channel that is announcing itself, and whether its numeral is lit.
+///
+/// Returned by [`Ident::slot_at`]. There is no variant for "between
+/// counts" — that is `None`, because a numeral for a channel that is not
+/// sounding is exactly the lie this signal exists to prevent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Slot {
+    /// The channel announcing itself, numbered from **one**: the numeral
+    /// to put on the screen and the number to write in the channel map.
+    pub channel: u16,
+    /// Whether the numeral is lit at this instant. One lit run per pip,
+    /// so channel *n*'s numeral blinks *n* times.
+    pub lit: bool,
+}
 
 /// The channel identification signal, as a pure function of position.
 #[derive(Debug, Clone, Copy)]
@@ -85,6 +151,10 @@ pub struct Ident {
     pip_samples: u64,
     /// Sample frames from one pip's onset to the next one's.
     pip_period: u64,
+    /// Sample frames the on-screen numeral stays lit after a pip's onset:
+    /// half a beat, so the blink is a square wave the eye can count
+    /// rather than a spark it can miss. See [`Ident::slot_at`].
+    blink_samples: u64,
     /// Sample frames of silence after a count.
     channel_gap: u64,
     /// Sample frames in the whole cycle — the modulus everything is
@@ -143,7 +213,7 @@ impl Ident {
                 format.sample_rate
             ));
         }
-        let pip_period = (PIP_MS + PIP_GAP_MS) * rate / 1000;
+        let pip_period = PIP_PERIOD_MS * rate / 1000;
         let channel_gap = CHANNEL_GAP_MS * rate / 1000;
         let rest = CYCLE_REST_MS * rate / 1000;
         let channels = format.channels;
@@ -153,6 +223,7 @@ impl Ident {
             channels,
             pip_samples,
             pip_period,
+            blink_samples: (pip_period / 2).max(1),
             channel_gap,
             // Filled in below: `slot_start` needs the rest of the fields.
             cycle: 0,
@@ -275,6 +346,39 @@ impl Ident {
         self.cycle
     }
 
+    /// Channels this signal counts through — the highest numeral the
+    /// video overlay has to make room for.
+    pub fn channels(&self) -> u16 {
+        self.channels
+    }
+
+    /// What the slot clock says at absolute sample frame `at`, read for
+    /// the eye: which channel is announcing itself and whether its
+    /// numeral is lit this instant — or `None` between counts, when
+    /// nothing is sounding and there is nothing to show.
+    ///
+    /// This is the *same* function of position the samples come from:
+    /// [`active_at`](Self::active_at) decides the channel, and the blink
+    /// is that channel's own progress through its count. A numeral drawn
+    /// from any other clock could disagree with the beeps, and the entire
+    /// value of this signal is that it cannot.
+    ///
+    /// The numeral is lit for the first half of each beat rather than
+    /// only while the pip sounds. A 60 ms flash is a spark; half a beat
+    /// is a square wave, and the eye counts a square wave. Both start on
+    /// the pip's own onset, so the blink and the beep are in step and
+    /// there are exactly as many of each.
+    pub fn slot_at(&self, at: u64) -> Option<Slot> {
+        let (channel, within) = self.active_at(at % self.cycle)?;
+        Some(Slot {
+            // One-based: the numeral a person reads off the monitor is
+            // the channel number they will write in the map, not an
+            // index into anything.
+            channel: channel + 1,
+            lit: within % self.pip_period < self.blink_samples,
+        })
+    }
+
     /// One phrase naming what this signal is, for the banner and the log.
     ///
     /// The cycle length is in it because it is the number an operator at
@@ -283,8 +387,8 @@ impl Ident {
     /// channel counts it is minutes, not seconds.
     pub fn describe(&self) -> String {
         format!(
-            "channel ident, {} channels as 1..{} x {PIP_MS} ms pips ({} Hz, first of each {} Hz), \
-             {:.1} s cycle",
+            "channel ident, {} channels as 1..{} x {PIP_MS} ms pips ({} Hz, first of each {} Hz) \
+             with the channel number blinked on the picture, {:.1} s cycle",
             self.channels,
             self.channels,
             self.freq_hz,
@@ -561,6 +665,170 @@ mod tests {
                 "the last channel of {channels} does not count itself"
             );
         }
+    }
+
+    // ---------------------------------------------------------------
+    // The visual half (AUD-02): the numeral is the same clock as the beep
+    // ---------------------------------------------------------------
+
+    /// The property the whole visual ident rests on: at **every** instant
+    /// of a cycle, the numeral on screen is the channel the ear is
+    /// hearing — and there is no numeral when nothing is sounding.
+    ///
+    /// Read against the samples themselves rather than against
+    /// `active_at`, so this is two independent answers agreeing and not
+    /// one answer asked twice: the channel whose sample is non-zero is
+    /// the channel whose number must be on the picture.
+    #[test]
+    fn the_numeral_is_the_channel_the_ear_is_hearing() {
+        const CHANNELS: u16 = 8;
+        let ident = ident(CHANNELS);
+        for at in 0..ident.cycle_samples() {
+            let sounding = (0..CHANNELS).find(|c| ident.sample_at(*c, at) != 0);
+            match (sounding, ident.slot_at(at)) {
+                (Some(channel), Some(slot)) => assert_eq!(
+                    slot.channel,
+                    channel + 1,
+                    "at {at} the ear hears channel {} and the eye is shown {}",
+                    channel + 1,
+                    slot.channel
+                ),
+                // A pip's own envelope is zero at its first and last
+                // sample, and a sine crosses zero inside every pip, so
+                // "nothing sounding" does not mean "no slot". The slot
+                // must still name the channel whose count this is.
+                (None, Some(_)) | (None, None) => {}
+                (Some(channel), None) => {
+                    panic!(
+                        "channel {} sounds at {at} with no numeral shown",
+                        channel + 1
+                    )
+                }
+            }
+        }
+    }
+
+    /// The other direction, stated where it is unambiguous: outside every
+    /// channel's count — the inter-channel gaps and the cycle rest — the
+    /// screen shows nothing at all.
+    #[test]
+    fn nothing_is_shown_between_counts() {
+        const CHANNELS: u16 = 6;
+        let ident = ident(CHANNELS);
+        for channel in 0..u32::from(CHANNELS) {
+            let count_ends =
+                ident.slot_start(channel) + (u64::from(channel) + 1) * ident.pip_period;
+            let gap_ends = ident.slot_start(channel + 1);
+            for at in count_ends..gap_ends {
+                assert_eq!(
+                    ident.slot_at(at),
+                    None,
+                    "channel {}'s numeral is still up {} samples into its gap",
+                    channel + 1,
+                    at - count_ends
+                );
+            }
+        }
+        for at in ident.slot_start(u32::from(CHANNELS))..ident.cycle_samples() {
+            assert_eq!(ident.slot_at(at), None, "a numeral is up during the rest");
+        }
+    }
+
+    /// The signal's visual claim, the mirror of
+    /// `channel_n_carries_exactly_n_beeps_per_cycle`: channel *n*'s
+    /// numeral lights *n* times, and the numeral is *n*.
+    ///
+    /// Counted as lit runs observed sample by sample, not derived from
+    /// the schedule.
+    #[test]
+    fn channel_n_blinks_its_numeral_exactly_n_times() {
+        for channels in [1u16, 2, 4, 8, 16] {
+            let ident = ident(channels);
+            let mut blinks = vec![0u32; usize::from(channels)];
+            let mut was_lit = false;
+            for at in 0..ident.cycle_samples() {
+                let lit = match ident.slot_at(at) {
+                    Some(slot) => {
+                        if slot.lit && !was_lit {
+                            blinks[usize::from(slot.channel - 1)] += 1;
+                        }
+                        slot.lit
+                    }
+                    None => false,
+                };
+                was_lit = lit;
+            }
+            for (index, count) in blinks.iter().enumerate() {
+                assert_eq!(
+                    *count,
+                    index as u32 + 1,
+                    "channel {} of {channels} blinked {count} times",
+                    index + 1
+                );
+            }
+        }
+    }
+
+    /// Each blink opens on its own pip's onset — that is what "in step
+    /// with the beeps" means, and it is why a person can match the number
+    /// they see to the beeps they hear on one SDI channel.
+    #[test]
+    fn every_blink_opens_on_a_beep() {
+        let ident = ident(8);
+        for channel in 0..8u32 {
+            let start = ident.slot_start(channel);
+            for pip in 0..=channel {
+                let onset = start + u64::from(pip) * ident.pip_period;
+                assert!(
+                    ident.slot_at(onset).expect("inside the count").lit,
+                    "channel {}'s pip {pip} sounds with the numeral dark",
+                    channel + 1
+                );
+                // ...and it is a *new* blink, not one still running from
+                // the previous beat. A cycle back, so the very first
+                // onset asks about the end of the rest rather than
+                // underflowing.
+                let before = onset + ident.cycle_samples() - 1;
+                assert!(
+                    !ident.slot_at(before).map(|s| s.lit).unwrap_or(false),
+                    "channel {}'s numeral never went dark before pip {pip}",
+                    channel + 1
+                );
+            }
+        }
+    }
+
+    /// The visual ident is a pure function of position too — the same
+    /// property the samples have, and for the same reason: an operator
+    /// who looks up an hour into a run must see the count the beeps are
+    /// actually on.
+    #[test]
+    fn the_numeral_is_a_pure_function_of_position() {
+        let ident = ident(16);
+        let hour_ish = (48_000u64 * 3_600 / ident.cycle_samples()) * ident.cycle_samples();
+        for offset in (0..ident.cycle_samples()).step_by(89) {
+            assert_eq!(
+                ident.slot_at(hour_ish + offset),
+                ident.slot_at(offset),
+                "the numeral at {offset} into the cycle drifted after an hour"
+            );
+        }
+    }
+
+    /// The numeral is lit for a good part of every beat — a square wave
+    /// the eye counts, not a spark it misses. (The beat's own length is
+    /// asserted at compile time, beside the constants.)
+    #[test]
+    fn the_numeral_is_lit_for_about_half_of_every_beat() {
+        let ident = ident(4);
+        let lit = (0..ident.pip_period)
+            .filter(|s| ident.slot_at(*s).expect("inside channel 1's count").lit)
+            .count() as u64;
+        assert!(
+            lit * 5 >= ident.pip_period * 2 && lit * 5 <= ident.pip_period * 3,
+            "the numeral is lit for {lit} of {} samples a beat: not a square wave",
+            ident.pip_period
+        );
     }
 
     /// Refusals name what to change, in the operator's own units.

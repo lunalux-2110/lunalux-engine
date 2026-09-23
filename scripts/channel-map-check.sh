@@ -5,14 +5,22 @@
 #
 # Sends a PTP-locked pattern whose audio is the per-channel
 # identification signal (`--tone-ident`): channel n announces itself as n
-# beeps, one channel at a time. Patches it onto BMD_Unit_A's SDI 1 and
-# then HOLDS until you press Ctrl-C.
+# beeps, one channel at a time, WITH the number n blinked large on the
+# picture at the same time. Patches it onto BMD_Unit_A's SDI 1 and then
+# HOLDS until you press Ctrl-C.
 #
-# The listening is the point and it is yours. Everything a machine can
+# The measurement is the point and it is yours. Everything a machine can
 # check is checked and printed above the pause, but "which stream channel
-# is coming out of which SDI channel" is an ear, not an API — which is
-# exactly the question `ptp02-embed-check.sh` could not answer, because
-# every channel there carries the same tone.
+# is coming out of which SDI channel" is a person at a monitor, not an
+# API — which is exactly the question `ptp02-embed-check.sh` could not
+# answer, because every channel there carries the same tone.
+#
+# You read the answer off the SCREEN, not out of the count (AUD-02). The
+# first try at this was audio only, and at the bench on 2026-09-23 the
+# beeps turned out to be uncountable by ear — four against five is not a
+# distinction a person can hold. The numeral is that fix: it names the
+# stream channel that is sounding, so a picture showing "1" while SDI 3
+# is the channel you can hear IS the +2 offset, measured.
 #
 # This is a human-run script with no agent waiting on it, so run it for
 # as long as you like. It writes a table for you to fill in under the
@@ -119,34 +127,44 @@ cat > "$OUT/channel-map.md" <<TABLE
 
 Run: $STAMP · group $GROUP · iface $IFACE
 Signal: \`pattern bars --with-tone --tone-embed --tone-ident --ptp\`
-(16 channels, channel n = n beeps, one channel at a time, ~28 s a cycle)
+(16 channels, channel n = n beeps + the numeral n blinked n times on the
+picture, one channel at a time, ~54 s a cycle)
 
-Listen to each SDI channel and write down how many beeps you counted.
-The beep count IS the stream channel number.
+Put the monitor on one SDI channel.
+Wait until you hear beeps.
+Write down the number that is on the screen while you hear them.
+That number is the stream channel arriving on that SDI channel.
 
-| SDI ch | beeps heard | => stream ch |
-| -----: | ----------: | -----------: |
-|      1 |             |              |
-|      2 |             |              |
-|      3 |             |              |
-|      4 |             |              |
-|      5 |             |              |
-|      6 |             |              |
-|      7 |             |              |
-|      8 |             |              |
-|      9 |             |              |
-|     10 |             |              |
-|     11 |             |              |
-|     12 |             |              |
-|     13 |             |              |
-|     14 |             |              |
-|     15 |             |              |
-|     16 |             |              |
+| SDI ch | number on screen | => stream ch |
+| -----: | ---------------: | -----------: |
+|      1 |                  |              |
+|      2 |                  |              |
+|      3 |                  |              |
+|      4 |                  |              |
+|      5 |                  |              |
+|      6 |                  |              |
+|      7 |                  |              |
+|      8 |                  |              |
+|      9 |                  |              |
+|     10 |                  |              |
+|     11 |                  |              |
+|     12 |                  |              |
+|     13 |                  |              |
+|     14 |                  |              |
+|     15 |                  |              |
+|     16 |                  |              |
 
 Standing hypothesis (bench, 2026-09-21): a **+2 offset** — stream ch1
 lands on SDI ch3, so SDI n carries stream n-2 and stream 15 and 16 land
 where SDI 1 and 2 would be, or nowhere. The box has no mapping setting;
 its only audio control is an embedded-channel-count picker.
+
+The 2026-09-23 pass got as far as "audio starts at SDI 3, nothing on SDI
+1-2" and could go no further by ear: that is equally a +2 offset and a
+box that drops stream ch1 and ch2. The numeral separates them.
+Hear beeps on SDI 3 while the screen says **1** -> +2 offset.
+Hear beeps on SDI 3 while the screen says **3** -> no offset, ch1 and
+ch2 are being dropped instead.
 
 Confirmed / refuted:
 
@@ -156,34 +174,39 @@ TABLE
 cat <<EOF
 
 --------------------------------------------------------------------
- Everything a machine can check has passed. The rest is your ears.
+ Everything a machine can check has passed. The rest is yours.
 
- The audio on SDI 1 is now the channel ident. One channel sounds at a
- time, in order:
+ The audio on SDI 1 is the channel ident. One channel sounds at a
+ time, in order.
 
-   ch1  = 1 beep      ch2  = 2 beeps     ch3  = 3 beeps   ...
+ A BIG NUMBER now blinks in the middle of the picture.
+ It is the STREAM channel that is sounding right now.
+ It blinks once per beep, so you can see the two are the same channel.
 
- The first beep of every count is a higher pitch, so you can hear
- where a count starts. A full cycle of 16 channels is about 28 s.
+ Read the number. Do not count the beeps.
 
  To measure the map:
 
    1. Put the monitor on one SDI channel.
-   2. Wait for a count and note how many beeps you hear.
-   3. That number is the STREAM channel arriving there.
-   4. Move to the next SDI channel and repeat.
+   2. Wait until you hear beeps.
+   3. Look at the screen. Write down the number you see.
+   4. That number is the STREAM channel arriving on that SDI channel.
+   5. Move to the next SDI channel and repeat.
+
+ A full cycle of 16 channels is about 54 s, so that is the longest you
+ will wait for a channel to come round.
 
  If your monitor sums a PAIR and cannot isolate one channel, you will
- hear two counts in a row — the left channel's, then the right one's.
- That is still an answer: note both numbers against the pair. The
- counts never overlap, and they never cancel, whatever the monitor
- does with them.
+ hear two bursts in a row and see two different numbers. That is still
+ an answer: note both numbers against the pair. The counts never
+ overlap, and they never cancel, whatever the monitor does with them.
 
  What we expect to find (2026-09-21, to be confirmed here):
    a +2 offset — stream ch1 comes out of SDI ch3.
-   If SDI 3 gives you one beep, that is the +2 offset, measured.
-   If SDI 1 gives you one beep, there is no offset and the earlier
-   finding was something else. Either way, write down what you heard.
+   Beeps on SDI 3 while the screen says 1  -> +2 offset, measured.
+   Beeps on SDI 3 while the screen says 3  -> no offset, and ch1 and
+   ch2 are being dropped instead. That is the reading 2026-09-23
+   could not separate by ear.
 
  Fill in the table as you go:
    $OUT/channel-map.md
