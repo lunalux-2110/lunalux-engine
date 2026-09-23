@@ -167,7 +167,7 @@ impl RunSummary {
             self.duration_s
         ));
         out.push_str(&format!(
-            "  servo: acquire kp {} ki {} for {} samples, then kp {} ki {}; median {}; lock band {}\n",
+            "  servo: acquire kp {} ki {} for {} samples, then kp {} ki {}; median {}; lock band {}{}\n",
             self.servo.acquire_kp,
             self.servo.acquire_ki,
             self.servo.acquire_samples,
@@ -175,6 +175,11 @@ impl RunSummary {
             self.servo.ki,
             self.servo.median_len,
             fmt_ns(self.servo.lock_threshold_ns),
+            if self.servo.unlock_threshold_ns > self.servo.lock_threshold_ns {
+                format!(", unlocks past {}", fmt_ns(self.servo.unlock_threshold_ns))
+            } else {
+                String::new()
+            },
         ));
         match (&self.master, &self.grandmaster) {
             (Some(m), Some(g)) => {

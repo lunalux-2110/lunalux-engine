@@ -119,11 +119,12 @@ pub struct PtpSnapshot {
     /// not the same thing at all: holdover is the master having gone
     /// quiet and this clock coasting on its last estimate, while settling
     /// is the servo tracking a master that is right there and merely
-    /// sitting outside the lock band. On macOS the band is 50 µs and
-    /// PTP-01 measured the platform at ±50 µs, so a *healthy* clock
-    /// crosses it all day — reporting that as "the master has gone quiet"
-    /// makes the most opaque part of 2110 less legible rather than more
-    /// (ADR 0030 §8), and PTP-04's page caught it doing exactly that.
+    /// sitting outside the lock band. On macOS the band was 50 µs (75 µs
+    /// since PTP-07) and PTP-01 measured the platform at ±50 µs, so a
+    /// *healthy* clock crossed it all day — reporting that as "the master
+    /// has gone quiet" makes the most opaque part of 2110 less legible
+    /// rather than more (ADR 0030 §8), and PTP-04's page caught it doing
+    /// exactly that.
     pub hears_master: bool,
     /// The filtered mean path delay to the grandmaster, nanoseconds, once
     /// a delay exchange has completed.
