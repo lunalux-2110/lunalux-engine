@@ -1,0 +1,6 @@
+viewer-dev: Bars — live 239.21.10.30:5004 1920x1080
+viewer-dev: rendering on NVIDIA RTX A6000 (DiscreteGpu, vulkan backend, driver NVIDIA)
+viewer-dev: wrote viewer-windowed.png
+viewer-dev: 848 frames ok, 0 damaged, 50 dropped (49 consumer, 0 no buffer, 1 partial start); 3667447 packets placed, 0 lost in 0 events; rx 3669422 packets, 0 drops, 0 kernel-tap drops, 0 resyncs
+viewer-dev: sender 59.9989 fps, drift -18.1 ppm, media +0.0 ppm vs the SDP (settling state, 848 baseline frames, 0 estimator resets); display 773 shown / 21 repeated / 24 skipped / 0 resyncs; latency p50 16.4ms p99 17.0ms max 17.0ms over 849 frames
+viewer-dev: upload 1.62 ms copy + 0.15 ms submit (worst 2.43 / 2.38) over 773 frames
