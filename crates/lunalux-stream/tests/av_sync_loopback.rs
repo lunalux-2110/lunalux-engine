@@ -141,6 +141,50 @@ fn free_port_run(count: u16) -> u16 {
     panic!("no run of {count} free ports on this host");
 }
 
+/// How far a second [`AvSync`], fed exactly the same packets but never shown
+/// a Sender Report, disagreed with the one reading the reports.
+///
+/// The disagreement is taken packet by packet, over steady state, so
+/// nothing about the network or the scheduler is in it: both see the same
+/// RTP timestamp and the same arrival stamp, and differ only in how they
+/// turn the timestamp into a sender instant.
+#[derive(Debug, Clone, Copy)]
+struct Agreement {
+    /// The basis the second one paired by — `MediaClk`, if the fallback
+    /// engaged at all.
+    basis: Option<PairingBasis>,
+    /// The worst `|fallback skew − Sender Report skew|` seen, ns.
+    worst_ns: i64,
+    /// How many packets both had a skew for.
+    samples: u64,
+}
+
+impl Agreement {
+    fn new() -> Self {
+        Self {
+            basis: None,
+            worst_ns: 0,
+            samples: 0,
+        }
+    }
+
+    fn observe(&mut self, reports: &AvSync, fallback: &AvSync) {
+        let (reports, fallback) = (reports.snapshot(), fallback.snapshot());
+        self.basis = fallback.basis;
+        if reports.basis != Some(PairingBasis::SenderReports) {
+            return;
+        }
+        if let (Some(by_reports), Some(by_fallback)) = (reports.skew_ns, fallback.skew_ns) {
+            self.worst_ns = self.worst_ns.max((by_fallback - by_reports).abs());
+            self.samples += 1;
+        }
+    }
+}
+
+/// A description rewritten before a second [`AvSync`] reads it: the
+/// identity for the honest fallback, a lie for a fault it must catch.
+type Rewrite<'a> = &'a dyn Fn(&str) -> String;
+
 struct Run {
     tx: SenderStatsSnapshot,
     video: SessionStatsSnapshot,
@@ -152,6 +196,8 @@ struct Run {
     /// figure that moves a lot between the two is a figure that has not
     /// settled.
     whole_run: AvSyncSnapshot,
+    /// One per rewrite `run_loopback` was given, in order.
+    fallbacks: Vec<Agreement>,
     seconds: f64,
     sdp: String,
 }
@@ -159,12 +205,18 @@ struct Run {
 /// One run: a sender with both essences on loopback, two media receivers
 /// and an RTCP receiver configured from the sender's own description, and
 /// the skew between them measured for `duration` after the warm-up.
+///
+/// Each of `fallbacks` gets an [`AvSync`] of its own, built from the
+/// description as that rewrite leaves it, fed every packet the main one is
+/// fed and never a Sender Report — so it pairs by `mediaclk`, and its
+/// [`Agreement`] with the main one is measured on the same packets.
 fn run_loopback(
     width: u32,
     height: u32,
     duration: Duration,
     warmup: Duration,
     rtcp_interval_ns: u64,
+    fallbacks: &[Rewrite],
 ) -> Run {
     let port = free_port_run(4);
     let config = SenderConfig::new(
@@ -220,6 +272,16 @@ fn run_loopback(
 
     let mut sync = AvSync::from_stream_description(&parsed.description)
         .expect("a description with both essences");
+    let mut seconds: Vec<(AvSync, Agreement)> = fallbacks
+        .iter()
+        .map(|rewrite| {
+            let told = lunalux_sdp::parse(&rewrite(&sdp)).expect("the rewrite still parses");
+            (
+                AvSync::from_stream_description(&told.description).expect("both essences"),
+                Agreement::new(),
+            )
+        })
+        .collect();
 
     let stop = AtomicBool::new(false);
     let started = Instant::now();
@@ -256,9 +318,21 @@ fn run_loopback(
             rtcp.drain_into(&mut sync);
             while let Some(frame) = video.frames().try_recv() {
                 sync.note_video(&frame);
+                for (fallback, agreement) in &mut seconds {
+                    fallback.note_video(&frame);
+                    if warmed {
+                        agreement.observe(&sync, fallback);
+                    }
+                }
             }
             while let Some(packet) = audio.audio().try_recv() {
                 sync.note_audio(&packet);
+                for (fallback, agreement) in &mut seconds {
+                    fallback.note_audio(&packet);
+                    if warmed {
+                        agreement.observe(&sync, fallback);
+                    }
+                }
             }
             std::thread::sleep(Duration::from_micros(500));
         }
@@ -267,7 +341,7 @@ fn run_loopback(
         (whole_run, sync.snapshot())
     });
 
-    let seconds = started.elapsed().as_secs_f64();
+    let elapsed = started.elapsed().as_secs_f64();
 
     // Stop the sender first, then drain, so packets in flight are counted
     // where they belong rather than as loss.
@@ -291,7 +365,11 @@ fn run_loopback(
         rtcp: rtcp_stats,
         sync: steady,
         whole_run,
-        seconds,
+        fallbacks: seconds
+            .into_iter()
+            .map(|(_, agreement)| agreement)
+            .collect(),
+        seconds: elapsed,
         sdp,
     }
 }
@@ -435,7 +513,14 @@ fn assert_in_sync(run: &Run) {
 /// run, at a length CI can afford on every commit.
 #[test]
 fn a_senders_two_essences_are_measured_against_each_other() {
-    let run = run_loopback(64, 4, Duration::from_secs(2), WARMUP, FAST_RTCP_INTERVAL_NS);
+    let run = run_loopback(
+        64,
+        4,
+        Duration::from_secs(2),
+        WARMUP,
+        FAST_RTCP_INTERVAL_NS,
+        &[],
+    );
     report("64x4p60 + L24 tone, skew via Sender Reports", &run);
     assert_clean(&run);
     assert_in_sync(&run);
@@ -451,35 +536,169 @@ fn a_senders_two_essences_are_measured_against_each_other() {
     assert_eq!(run.sdp.matches("a=rtcp:").count(), 2, "{}", run.sdp);
 }
 
-/// The same measurement with the Sender Reports thrown away, so the
-/// `mediaclk` fallback is exercised against a sender we know the answer
-/// for. The two bases must agree — that is the whole claim the fallback
-/// makes.
+/// How far the `mediaclk` fallback may disagree with the Sender Reports
+/// about the same packet — the property the fallback exists to have.
+///
+/// Both are fed the same RTP timestamp and the same arrival stamp, so
+/// arrival jitter, the scheduler and the socket layer cancel exactly and
+/// are not in this number at all. What is left is each basis's own
+/// arithmetic for "which sender instant is this timestamp": a report's NTP
+/// reading against the media clock at the moment the report was made,
+/// versus the description's `direct=` offset. On a sender that states both
+/// honestly they differ by how far apart the report took its two readings,
+/// and by nothing else.
+///
+/// What that leaves, measured (TEST-01, prawnstar): 13–19 µs worst over
+/// ~2 100 packets, and it is two things, both stated rather than tuned:
+///
+/// - **An RTP timestamp is an integer.** A report's `rtp_time` is the
+///   media clock floored to a tick — 11.1 µs of video at 90 kHz, 20.8 µs
+///   of audio at 48 kHz — while its NTP reading is nanoseconds. So the
+///   report basis can place each essence up to one tick off where
+///   `direct=` places it: 32 µs together, at most, on any machine.
+/// - **The reports' reference clock is the wallclock** (ADR 0014), which
+///   NTP slews against the media clock. Between one essence's report and
+///   the other's (at most one report interval, 250 ms here) that moves the
+///   two bases apart by the slew rate times the interval: a few µs at the
+///   few ppm a disciplined clock usually runs, 125 µs at NTP's 500 ppm
+///   ceiling.
+///
+/// 100 µs covers the first in full and the second up to ~270 ppm, on any
+/// OS — the same bound on macOS and Linux, because neither term is about
+/// the scheduler. And it is 10x inside the smallest fault the check has to
+/// catch: one audio packet's worth of offset is 1 ms, one video frame's
+/// 16.7 ms (see the test).
+///
+/// It was not always this small. The sender used to take a report's NTP
+/// reading afresh but its RTP time from a `now` read earlier in the send
+/// loop, which added 34 µs on an idle Mac and more on a loaded one; that is
+/// fixed in `sender.rs` (`Core::report_instant`), and was found by this
+/// comparison.
+///
+/// Before TEST-01 this compared two *separate* 2 s streams — two
+/// independent real-time measurements, each good to a few hundred µs —
+/// against the 500 µs that bounds *one* of them, and failed about one run
+/// in three on the-brain and under load on a Mac (the means landed 580–650
+/// µs apart), with every other counter clean. That was the scheduler, not
+/// the fallback.
+const BASIS_AGREEMENT_NS: i64 = 100_000;
+
+/// One video frame at 60 fps in the 90 kHz media clock, and one audio
+/// packet at 1 ms in the 48 kHz one: the size of the two faults the
+/// agreement check has to catch.
+const ONE_FRAME_TICKS: u32 = 1_500;
+const ONE_PACKET_TICKS: u32 = 48;
+
+/// A description whose `m=` section of `kind` declares its `direct=` offset
+/// `ticks` later than the sender actually uses — a fallback reading it puts
+/// every packet of that essence at the wrong instant.
+fn offset_lie(sdp: &str, kind: &str, ticks: u32) -> String {
+    let mut out = String::new();
+    let mut in_kind = false;
+    for line in sdp.split_inclusive('\n') {
+        if let Some(media) = line.strip_prefix("m=") {
+            in_kind = media.starts_with(kind);
+        }
+        if in_kind && line.starts_with("a=mediaclk:direct=0") {
+            out.push_str(&line.replacen("direct=0", &format!("direct={ticks}"), 1));
+        } else {
+            out.push_str(line);
+        }
+    }
+    assert_ne!(
+        out, sdp,
+        "the {kind} section declares no direct=0 to lie about"
+    );
+    out
+}
+
+/// The `mediaclk` fallback puts every packet at the same sender instant
+/// the Sender Reports do — measured on the *same* packets, in one run — and
+/// a fallback told a wrong offset is caught.
+///
+/// Three fallbacks ride along with one stream: the honest one, and two fed
+/// a description that lies about one essence's `direct=` offset — video by
+/// one frame, audio by one packet, the two sizes of mistake a broken
+/// fallback would make. The first must agree with the reports to within
+/// [`BASIS_AGREEMENT_NS`]; the other two must disagree by their lie, so the
+/// check is known to bite.
 #[test]
 fn the_mediaclk_fallback_measures_the_same_stream_the_same_way() {
-    let run = run_loopback(64, 4, Duration::from_secs(2), WARMUP, FAST_RTCP_INTERVAL_NS);
+    let honest = |sdp: &str| sdp.to_string();
+    let video_a_frame_off = |sdp: &str| offset_lie(sdp, "video", ONE_FRAME_TICKS);
+    let audio_a_packet_off = |sdp: &str| offset_lie(sdp, "audio", ONE_PACKET_TICKS);
+    let run = run_loopback(
+        64,
+        4,
+        Duration::from_secs(2),
+        WARMUP,
+        FAST_RTCP_INTERVAL_NS,
+        &[&honest, &video_a_frame_off, &audio_a_packet_off],
+    );
     report("64x4p60 + L24 tone, skew via Sender Reports", &run);
     assert_clean(&run);
-    let with_reports = run.sync.mean_ns.expect("a measurement");
+    assert_eq!(run.sync.basis, Some(PairingBasis::SenderReports));
 
-    // Re-run the pairing offline is not possible — the arrival stamps are
-    // gone with the frames — so this runs a second stream and compares the
-    // two means. They are measurements of the same sender doing the same
-    // thing, so they must agree to well inside the tolerance.
-    let fallback = run_fallback(Duration::from_secs(2), WARMUP);
+    let [agreed, frame_off, packet_off] = [run.fallbacks[0], run.fallbacks[1], run.fallbacks[2]];
     println!(
-        "\n  via sender reports {with_reports} ns   via mediaclk {fallback} ns   difference {} ns",
-        fallback - with_reports
+        "\n  fallback vs sender reports, same packets: honest {} ns worst over {} packets | \
+         video a frame off {} ns | audio a packet off {} ns",
+        agreed.worst_ns, agreed.samples, frame_off.worst_ns, packet_off.worst_ns
     );
+    for agreement in [agreed, frame_off, packet_off] {
+        assert_eq!(
+            agreement.basis,
+            Some(PairingBasis::MediaClk),
+            "{agreement:?}"
+        );
+        assert!(
+            agreement.samples > 100,
+            "too few packets compared: {agreement:?}"
+        );
+    }
     assert!(
-        (fallback - with_reports).abs() <= SKEW_TOLERANCE_NS,
-        "the two bases disagree: {with_reports} ns vs {fallback} ns"
+        agreed.worst_ns <= BASIS_AGREEMENT_NS,
+        "the two bases put the same packet {} ns apart, over the {BASIS_AGREEMENT_NS} ns they \
+         may: {agreed:?}",
+        agreed.worst_ns
     );
+
+    // The check bites: each lie shows up as itself. A frame is 16.7 ms and
+    // a packet 1 ms; each must land within the same bound of its size.
+    let frame_ns = i64::from(ONE_FRAME_TICKS) * 1_000_000_000 / 90_000;
+    let packet_ns = i64::from(ONE_PACKET_TICKS) * 1_000_000_000 / 48_000;
+    for (lie, size) in [(frame_off, frame_ns), (packet_off, packet_ns)] {
+        assert!(
+            lie.worst_ns > BASIS_AGREEMENT_NS && (lie.worst_ns - size).abs() <= BASIS_AGREEMENT_NS,
+            "a fallback told an offset {size} ns wrong was not caught as {size} ns wrong: {lie:?}"
+        );
+    }
+}
+
+/// A sender that emits no RTCP at all — the one the fallback exists for —
+/// is paired by its description.
+///
+/// What this adds to the test above is only that the fallback *engages*:
+/// with no control port declared and no report ever arriving, [`AvSync`]
+/// pairs by `mediaclk` and measures. Its accuracy is the test above's claim
+/// (same packets, same instants as the reports) together with
+/// [`a_senders_two_essences_are_measured_against_each_other`]'s (the reports
+/// against the description) — not a second real-time run compared with a
+/// first, which is what flaked.
+#[test]
+fn a_sender_with_no_rtcp_is_paired_by_its_description() {
+    let snapshot = run_fallback(Duration::from_secs(2), WARMUP);
+    println!("\n  no RTCP: {snapshot}");
+    assert!(
+        snapshot.samples > 100,
+        "too few measurements: {snapshot:#?}"
+    );
+    assert!(snapshot.mean_ns.is_some(), "{snapshot:#?}");
 }
 
 /// The same run, with no RTCP session at all: [`AvSync`] must fall back to
 /// the shared `mediaclk` the description declares.
-fn run_fallback(duration: Duration, warmup: Duration) -> i64 {
+fn run_fallback(duration: Duration, warmup: Duration) -> AvSyncSnapshot {
     let port = free_port_run(4);
     let config = SenderConfig::new(
         SocketAddrV4::new(Ipv4Addr::LOCALHOST, port),
@@ -561,7 +780,7 @@ fn run_fallback(duration: Duration, warmup: Duration) -> i64 {
         "a sender with no RTCP must be paired by its description: {snapshot:#?}"
     );
     assert_eq!(snapshot.video_reports, 0, "{snapshot:#?}");
-    snapshot.mean_ns.expect("a measurement")
+    snapshot
 }
 
 // ---------------------------------------------------------------------
@@ -579,6 +798,7 @@ fn the_acceptance_run_is_forty_five_seconds_of_measured_sync() {
         Duration::from_secs(ACCEPTANCE_SECS) - ACCEPTANCE_WARMUP,
         ACCEPTANCE_WARMUP,
         lunalux_stream::DEFAULT_RTCP_INTERVAL_NS,
+        &[],
     );
     report("M5-01b acceptance: 1080p60 + L24 tone on loopback", &run);
     assert_clean(&run);

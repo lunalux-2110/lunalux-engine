@@ -969,9 +969,9 @@ impl Core {
     /// enough to align our two essences with each other, which needs only
     /// that they agree (ADR 0014, consequences).
     ///
-    /// The two clocks are read a few nanoseconds apart rather than at one
-    /// instant, which is below the resolution of anything that reads the
-    /// result. The exposure that *is* real is the other way round: a
+    /// Read beside a fresh media-clock reading by [`Core::report_instant`],
+    /// never against a `now` taken earlier in the loop — see there. The
+    /// exposure that remains is the other way round: a
     /// wallclock is NTP-disciplined and therefore steps, so a step landing
     /// between this essence's report and the other essence's shows up as a
     /// transient in measured A/V skew. That is the price ADR 0014 accepted
@@ -983,6 +983,22 @@ impl Core {
             Some(unix_ns) => rtcp::ntp_from_unix_ns(unix_ns),
             None => rtcp::ntp_from_media_time(now),
         }
+    }
+
+    /// One instant for a Sender Report: a media-clock reading and the
+    /// reference-clock reading taken right beside it.
+    ///
+    /// A report's whole content is "*this* reading of our reference clock
+    /// is *this* reading of our media clock", so the two must be read
+    /// together. Until TEST-01 the media side was the `now` read at the top
+    /// of the send loop and the reference side was read afresh here, after
+    /// whatever the loop had done in between — 34 µs on an idle Mac, more
+    /// on a loaded one, and different for each report. Every receiver
+    /// pairing our essences by Sender Report carried that error, and a
+    /// receiver pairing by `mediaclk` did not, which is how it was found.
+    fn report_instant(&self) -> (u64, MediaTime) {
+        let at = self.timebase.now();
+        (self.ntp_at(at), at)
     }
 
     /// Emit a Sender Report if one is due, ahead of the frame it precedes.
@@ -1012,13 +1028,14 @@ impl Core {
                 .max(now.0),
         ));
 
+        // The pair is taken at one instant, which is the entire content of
+        // the message: *this* reading of our reference clock is *this*
+        // reading of our media clock.
+        let (ntp_time, at) = self.report_instant();
         let report = SenderReport {
             ssrc: self.config.ssrc,
-            // The pair is taken at one instant, which is the entire
-            // content of the message: *this* reading of our reference
-            // clock is *this* reading of our media clock.
-            ntp_time: self.ntp_at(now),
-            rtp_time: self.schedule.rtp_time_at(epoch, now),
+            ntp_time,
+            rtp_time: self.schedule.rtp_time_at(epoch, at),
             packet_count: self.rtp_packets,
             octet_count: self.rtp_octets,
         };
@@ -1236,10 +1253,11 @@ impl Core {
             return;
         }
         let interval = self.config.rtcp_interval_ns.max(1) as i64;
+        let (ntp_time, at) = self.report_instant();
         let report = SenderReport {
             ssrc: audio.config.ssrc,
-            ntp_time: self.ntp_at(now),
-            rtp_time: audio.rtp_time_at(epoch, now),
+            ntp_time,
+            rtp_time: audio.rtp_time_at(epoch, at),
             packet_count: audio.rtp_packets,
             octet_count: audio.rtp_octets,
         };
