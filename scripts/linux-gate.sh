@@ -10,7 +10,10 @@
 #
 # What it does: rsync this worktree over (never the media NIC — `ssh
 # the-brain` resolves to the management side), run `scripts/test-gate.sh`
-# there, stream the output back live, and exit with the gate's own status.
+# there, then `cargo clippy --all-targets -D warnings` — the same bar a
+# macOS session is held to — stream both back live, and fail if either
+# fails. Clippy was added by TEST-01: before it, two Linux-only clippy
+# failures sat on main unnoticed (LX-05), because nothing on Linux ran it.
 #
 # Each worktree gets its own remote directory and its own target/, keyed
 # by the worktree's folder name, so parallel sessions do not share a build
@@ -57,5 +60,15 @@ ssh -o BatchMode=yes "$HOST" \
     "bash -lc 'cd ~/$REMOTE && CARGO_TARGET_DIR=\$HOME/$REMOTE/target bash scripts/test-gate.sh'"
 STATUS=$?
 
-echo "==> $HOST gate exit: $STATUS"
-exit "$STATUS"
+# Run whatever the tests said: a clippy failure is worth knowing about in
+# the same trip, and it shares the gate's target/, so it is mostly warm.
+echo "==> clippy on $HOST ($REMOTE)"
+ssh -o BatchMode=yes "$HOST" \
+    "bash -lc 'cd ~/$REMOTE && CARGO_TARGET_DIR=\$HOME/$REMOTE/target cargo clippy --workspace --all-targets --all-features -- -D warnings'"
+CLIPPY=$?
+
+echo "==> $HOST gate exit: $STATUS, clippy exit: $CLIPPY"
+if [ "$STATUS" -ne 0 ]; then
+    exit "$STATUS"
+fi
+exit "$CLIPPY"
