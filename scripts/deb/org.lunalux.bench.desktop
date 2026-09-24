@@ -6,6 +6,6 @@ Comment=Run the LunaLux bench from your browser
 Exec=lunalux-bench-open
 Icon=org.lunalux.bench
 Terminal=false
-Categories=AudioVideo;Video;Network;
+Categories=AudioVideo;Video;
 Keywords=2110;SMPTE;NMOS;PTP;bench;LunaLux;
 StartupNotify=false

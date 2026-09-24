@@ -1,0 +1,74 @@
+# The Ubuntu .deb
+
+The Ubuntu operator release (LX-06, ADR 0031): one file, installed by
+double-click or `sudo apt install ./lunalux_*.deb`, after which LunaLux runs
+the way it does on a Mac. `scripts/build-deb.sh` builds it from these files.
+
+The source build stays the path for other distros, and for development:
+`scripts/linux-dev-update.sh`. The two never share a file.
+
+## What the install does for the operator
+
+The operator never types `setcap`, `usermod` or `apt install avahi`.
+
+| Need | Why | Done by |
+|---|---|---|
+| `CAP_NET_ADMIN`, `CAP_NET_BIND_SERVICE` on `lunalux-bench` | PTP hardware timestamps (`SIOCSHWTSTAMP`) and the event port 319 (PTP-06). The follower runs inside Bench. | `postinst`, on **every** install and upgrade: replacing a file erases its capabilities. |
+| The `clock` group | `/dev/ptp*` is `root:clock 0660` (PTP-06). | `postinst` adds whoever installed: `SUDO_USER`, `PKEXEC_UID`, or the person at the desktop for an App Center install. |
+| Access to `/dev/ptp*` **now** | A new group only applies at the next login. | `70-lunalux-ptp.rules` tags the clocks `uaccess`, so the active desktop user gets them at once by ACL. It also sets `root:clock 0660`, which older Ubuntu does not. |
+| DNS-SD | `libdns_sd.so.1` from `libavahi-compat-libdnssd1`, which talks to `avahi-daemon` (LX-04). | `Depends` |
+| Vulkan for the viewer | wgpu loads `libvulkan.so.1` and a driver. | `Depends: libvulkan1, mesa-vulkan-drivers \| vulkan-icd` |
+| Windowing libraries | winit loads Wayland/X11/xkbcommon/EGL at run time. | `Depends`. `build-deb.sh` fails if the binaries name one that is not covered. |
+| Bench at login | The Mac's login item. | `lunalux-bench.service`, a systemd **user** service, enabled for every account. |
+
+## Files
+
+| File | Installed as |
+|---|---|
+| `postinst`, `prerm`, `postrm` | `DEBIAN/` — `maint-common.sh` is pasted into each at `#LUNALUX_COMMON#` |
+| `lunalux-bench.service` | `/usr/lib/systemd/user/` |
+| `lunalux-bench-open` | `/usr/bin/` — what Bench's launcher runs |
+| `org.lunalux.bench.desktop` | `/usr/share/applications/` — Bench in the app grid, the TV icon |
+| `70-lunalux-ptp.rules` | `/usr/lib/udev/rules.d/` |
+
+Beside them, from `scripts/assets/linux/`: the Viewer and Multiviewer
+launchers (LX-05) and the `hicolor` icons. Every launcher's `Exec` is made
+absolute (`/usr/bin/...`) at build time.
+
+## Bench on Linux
+
+Bench is a background server and a browser page. The service runs it for
+the logged-in desktop user, tied to the graphical session so that viewers it
+opens get a screen. The app-grid launcher starts the service if it is not
+running, waits for the page, and opens it. It never starts a second Bench.
+
+## Removing
+
+`apt remove lunalux` stops Bench for every logged-in account, and stops
+anything else still running from `/usr/bin`. A source build in
+`~/.local/bin` is left alone. Then it deletes the files and reverts the udev
+rule. It leaves two things, and says so:
+
+- **`clock` group membership.** It is the system's own group, and harmless.
+  To leave it: `sudo gpasswd -d <account> clock`.
+- **Each account's settings and results**: `~/.config/lunalux`,
+  `~/.local/share/lunalux`. These are shared with a source build on the same
+  account, as on the Mac.
+
+## A box with both the .deb and a source build
+
+They share no file. Three things meet:
+
+- **PATH**: in a terminal, `~/.local/bin` comes first.
+- **App grid**: `~/.local/share/applications` replaces `/usr/share/applications`
+  for launchers of the same name, so the dev Viewer launcher wins.
+- **Bench's port**: the package's Bench starts at login. To run a dev Bench
+  instead, on that account only: `systemctl --user mask --now lunalux-bench.service`.
+
+`linux-dev-update.sh setup` reports all three when the package is installed.
+
+## Hosting
+
+The `.deb` is a release artifact, like the Mac `.pkg`: attach
+`dist/lunalux_<version>_amd64.deb` to the GitHub release. An apt repository
+for one-command updates is a later option, not built (ADR 0031).
