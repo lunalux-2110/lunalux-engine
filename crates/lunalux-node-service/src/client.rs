@@ -53,6 +53,31 @@ const POLL_SECONDS: u64 = 15;
 /// making a connection a second for ever.
 const RETRY: Duration = Duration::from_secs(2);
 
+/// Why this app is not attached, in the terms a person can act on.
+///
+/// OBS-08: the one sentence there used to be — "Bench is not running" —
+/// was said whatever the reason, and on the day it mattered it was wrong:
+/// a Bench *was* running, a release too old to have the node service, and
+/// the person was told to start something already started. Each reason
+/// below has a different fix, so each is told apart and said differently.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+enum Absence {
+    /// The first attempt has not come back yet.
+    #[default]
+    NotYet,
+    /// Nothing is listening on the port: Bench is not running.
+    NothingListening,
+    /// A LunaLux Bench answered, and it has no node service — a release
+    /// from before N-03. Carries the version it reported, when it did.
+    OldBench(Option<String>),
+    /// Something answered that is not a LunaLux Bench at all.
+    NotBench,
+    /// The node service answered and would not take this app.
+    Refused(String),
+    /// Something is listening and not answering in time.
+    Silent,
+}
+
 /// Which kind of resource a registration is about.
 ///
 /// Carried on the registration rather than inferred from the key, because
@@ -132,8 +157,12 @@ struct State {
     /// because the two sides of the wire already keep them apart, and an
     /// app asking for one kind must never be handed the other.
     sender_changes: BTreeMap<String, SenderChange>,
-    /// Why there is no presence, when there is none.
+    /// The last thing that went wrong, for the log and for a refusal
+    /// shown while attached.
     fault: Option<String>,
+    /// Why there is no presence, when there is none — what the sentence a
+    /// person reads is built from.
+    absence: Absence,
     stop: bool,
 }
 
@@ -419,13 +448,39 @@ impl Client {
         } else {
             // N-01 §6, said the way the owner asked for it: what is true,
             // what still works, and what to do about it — never an error.
-            concat!(
-                "NMOS: not available.\n",
-                "This machine's node is hosted by LunaLux Bench, which is not running.\n",
-                "Start Bench to put this source on the control plane.\n",
-                "The stream description above works either way."
+            // Short lines (the operator-facing copy rule): a panel is read
+            // at a glance, not studied.
+            let port = self.port;
+            let why = match &state.absence {
+                Absence::NotYet => {
+                    "Looking for this machine's node.\nLunaLux Bench hosts it.".to_string()
+                }
+                Absence::NothingListening => {
+                    "LunaLux Bench is not running.\nIt hosts this machine's node.".to_string()
+                }
+                Absence::OldBench(Some(version)) => format!(
+                    "LunaLux Bench {version} is running.\n\
+                     It is too old to host this machine's node.\n\
+                     Update Bench."
+                ),
+                Absence::OldBench(None) => "A LunaLux Bench is running.\n\
+                     It is too old to host this machine's node.\n\
+                     Update Bench."
+                    .to_string(),
+                Absence::NotBench => format!(
+                    "Another program is using port {port}.\n\
+                     That is LunaLux Bench's port in this machine's settings."
+                ),
+                Absence::Refused(message) => {
+                    format!("This machine's node refused this app.\n{message}")
+                }
+                Absence::Silent => format!("Something on port {port} is not answering."),
+            };
+            format!(
+                "NMOS: not available.\n{why}\n\
+                 This keeps trying, and joins by itself.\n\
+                 Anything set by hand works either way."
             )
-            .to_string()
         };
         Presence {
             attached,
@@ -550,6 +605,7 @@ fn attach_once(shared: &Arc<Shared>, port: u16, app: &str, instance: &str) -> Re
                 .and_then(Value::as_str)
                 .map(str::to_string);
             state.fault = None;
+            state.absence = Absence::NotYet;
             // Everything this app has is new to this attachment, whether it
             // is new to the app or not. That is the resync.
             state.generation += 1;
@@ -561,15 +617,77 @@ fn attach_once(shared: &Arc<Shared>, port: u16, app: &str, instance: &str) -> Re
             shared.ready.notify_all();
             Ok(())
         }
+        Ok(reply) if reply.status == 404 => {
+            // Something speaking HTTP holds the port and has no attach
+            // route. Every Bench since N-03 has one, so this is either an
+            // older Bench or not a Bench — and which is worth one more
+            // request to find out, because the two have different fixes.
+            // Asked once per spell of absence, not on every retry.
+            state.fault = Some(reply.message());
+            let known = matches!(state.absence, Absence::OldBench(_) | Absence::NotBench);
+            drop(state);
+            if !known {
+                let absence = match bench_version(port) {
+                    Ok(version) => Absence::OldBench(version),
+                    Err(()) => Absence::NotBench,
+                };
+                shared.lock().absence = absence;
+            }
+            Err(())
+        }
         Ok(reply) => {
             state.fault = Some(reply.message());
+            state.absence = Absence::Refused(reply.message());
             Err(())
         }
         Err(fault) => {
+            state.absence = absence_of(&fault);
             state.fault = Some(fault.to_string());
             Err(())
         }
     }
+}
+
+/// What a request that got no answer says about the port.
+fn absence_of(fault: &Fault) -> Absence {
+    match fault {
+        Fault::Unreachable(_) => Absence::NothingListening,
+        Fault::TimedOut(_) => Absence::Silent,
+        Fault::Protocol(_) => Absence::NotBench,
+    }
+}
+
+/// Whether what holds the port is a LunaLux Bench, and which release.
+///
+/// `GET /api/status` is the one route every Bench has served since R-02,
+/// and it carries the running build's version. `Ok(None)` is a Bench that
+/// did not say its version; `Err` is something that is not a Bench.
+fn bench_version(port: u16) -> Result<Option<String>, ()> {
+    let reply = http::request(
+        port,
+        "GET",
+        "/api/status",
+        None,
+        Duration::from_secs(2),
+        |_| {},
+    )
+    .map_err(|_| ())?;
+    if !reply.is_success() || !reply.body.is_object() {
+        return Err(());
+    }
+    // Bench's status always has these; a stranger's JSON is unlikely to.
+    let looks_like_bench =
+        reply.body.get("version").is_some() || reply.body.get("checked_at").is_some();
+    if !looks_like_bench {
+        return Err(());
+    }
+    Ok(reply
+        .body
+        .get("version")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .map(str::to_string))
 }
 
 /// One thing the writer can do, taken out of the shared state so the HTTP
@@ -793,6 +911,7 @@ fn handled(shared: &Arc<Shared>, reply: Result<http::Reply, Fault>) -> Result<ht
         Err(fault) => {
             let mut state = shared.lock();
             state.token = None;
+            state.absence = absence_of(&fault);
             state.fault = Some(fault.to_string());
             drop(state);
             shared.work.notify_all();

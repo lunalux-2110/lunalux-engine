@@ -250,6 +250,12 @@ fn the_surface_is_the_documented_one() {
         // `lunalux_interface_names` — a name on its own never told anyone
         // which network it was. Recorded in the brief's SESSION-NOTES.
         "lunalux_interface_list",
+        // OBS-08: the interface a new receiver should join on, and whether
+        // one is the default route's — so a fresh OBS source is a working
+        // configuration, and says so when it is not. Recorded in the
+        // brief's SESSION-NOTES.
+        "lunalux_media_interface",
+        "lunalux_interface_has_default_route",
         // N-03: the node half of the door (ADR 0022). Deliberate, and
         // recorded in the brief's SESSION-NOTES, exactly as the assertion
         // below asks.

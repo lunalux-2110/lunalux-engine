@@ -670,6 +670,88 @@ pub extern "C" fn lunalux_interface_list() -> *mut c_char {
     }
 }
 
+/// The interface this machine's media network is on: what a new receiver
+/// should join on when nobody has said otherwise.
+///
+/// The same choice Bench makes, from the same place: the interface in this
+/// machine's settings file (`[network] interface`, which Bench's Settings
+/// page writes), and when that is empty, the rule Bench's first run uses —
+/// a usable, addressed, non-loopback interface, preferring one with **no**
+/// default route on it, because a 2110 media network is an island
+/// (LX-03; `lunalux_config::discover_interface`). The settings file is read,
+/// never written.
+///
+/// OBS-08: a source added in OBS used to join on "the kernel's choice",
+/// which on a machine with a management NIC and a media NIC is the
+/// management one — no BPF tap, no multicast from the plant, and a black
+/// source two seconds later. A consumer puts this in a new resource's
+/// defaults, so a fresh one is a working configuration.
+///
+/// Returns a string to free with `lunalux_string_free`, or null if this
+/// machine has no interface a media flow could use (reason in
+/// `lunalux_last_error()`).
+#[no_mangle]
+pub extern "C" fn lunalux_media_interface() -> *mut c_char {
+    let chosen = guard::catch(|| {
+        let configured = lunalux_config::Config::open(None)
+            .ok()
+            .and_then(|loaded| loaded.config.interface(None));
+        configured.or_else(|| {
+            lunalux_net::list_interfaces()
+                .ok()
+                .and_then(|interfaces| lunalux_config::discover_interface(&interfaces))
+        })
+    });
+    match chosen {
+        Ok(Some(name)) => {
+            clear_error();
+            into_c_string(name)
+        }
+        Ok(None) => {
+            set_error(
+                LL_ERR_OPEN,
+                "this machine has no interface a media flow could use: none is up, \
+                 addressed and multicast-capable",
+            );
+            std::ptr::null_mut()
+        }
+        Err(message) => {
+            set_error(LL_ERR_PANIC, message);
+            std::ptr::null_mut()
+        }
+    }
+}
+
+/// Whether `name` is the interface this machine's default route leaves by.
+///
+/// That is the management network on a 2110 machine, almost always — the
+/// media network has no gateway — so a receiver about to join on it is
+/// worth a sentence to the person who chose it. Returns 1 if it is, 0 if it
+/// is not or the platform cannot say (an empty answer is "no opinion", never
+/// a guess), and 0 for null.
+///
+/// # Safety
+///
+/// `name` must be null or a NUL-terminated C string.
+#[no_mangle]
+pub unsafe extern "C" fn lunalux_interface_has_default_route(name: *const c_char) -> i32 {
+    if name.is_null() {
+        return 0;
+    }
+    // SAFETY: the caller contract — NUL-terminated, borrowed for this call.
+    let Ok(name) = unsafe { CStr::from_ptr(name) }.to_str() else {
+        return 0;
+    };
+    let name = name.to_string();
+    let routed = guard::catch(move || {
+        lunalux_net::default_route_interfaces()
+            .iter()
+            .any(|routed| routed == &name)
+    });
+    clear_error();
+    i32::from(routed.unwrap_or(false))
+}
+
 /// A string with nothing in it that a line-and-tab reader would take for a
 /// field or a line break.
 fn one_field(text: &str) -> String {
