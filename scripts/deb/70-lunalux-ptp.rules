@@ -1,0 +1,13 @@
+# LunaLux (LX-06): PTP hardware clocks for the person at the screen.
+#
+# GROUP/MODE: current Ubuntu already ships /dev/ptp* as root:clock 0660;
+# older releases ship root:root 0600, where joining `clock` would grant
+# nothing. Stating it here makes the postinst's group step mean the same
+# thing on both.
+#
+# uaccess: the active local desktop session's user also gets access, by
+# ACL, at once. Group membership only takes effect at the next login, so
+# without this the Bench that starts right after install would fall back
+# to software timestamps until the operator logged out and in. Must sort
+# before 73-seat-late.rules, which applies the tag.
+SUBSYSTEM=="ptp", GROUP="clock", MODE="0660", TAG+="uaccess"

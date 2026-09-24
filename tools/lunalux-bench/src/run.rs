@@ -697,8 +697,11 @@ fn prepare_loopback(
         .map_err(|message| {
             Halt::failed(
                 message,
-                "Install LunaLux from its .pkg, then try again, or run `cargo build --release -p \
-                 lunalux-pattern` by hand to see why.",
+                format!(
+                    "Install LunaLux from its {}, then try again, or run `cargo build --release \
+                     -p lunalux-pattern` by hand to see why.",
+                    launcher::operator_package()
+                ),
             )
         })?;
     handle.log("Started a test signal on this Mac — no device needed.".to_string());

@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=LunaLux Bench
+GenericName=ST 2110 Bench
+Comment=Run the LunaLux bench from your browser
+Exec=lunalux-bench-open
+Icon=org.lunalux.bench
+Terminal=false
+Categories=AudioVideo;Video;Network;
+Keywords=2110;SMPTE;NMOS;PTP;bench;LunaLux;
+StartupNotify=false

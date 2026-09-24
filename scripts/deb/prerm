@@ -1,0 +1,46 @@
+#!/bin/sh
+# Before the files go: stop everything that is running from them.
+#
+# Deleting a running binary does not stop it — the process keeps the
+# inode — so without this `apt remove` would leave Bench answering on its
+# port, its NMOS node advertised and a viewer receiving, while apt says
+# LunaLux is gone (the Mac uninstaller learned the same).
+#
+# An upgrade stops nothing here: the new postinst restarts Bench onto the
+# new binary, so the page is down for a second rather than for the whole
+# unpack.
+set -e
+
+#LUNALUX_COMMON#
+
+stop_everything() {
+    for account in $(running_user_managers); do
+        user_systemctl "$account" stop "$LUNALUX_UNIT" 2>/dev/null || true
+    done
+    systemctl --global disable "$LUNALUX_UNIT" >/dev/null 2>&1 || true
+
+    # Anything still running from /usr/bin: a viewer opened from the app
+    # grid, a probe in a terminal. SIGTERM first so an NMOS node withdraws
+    # its advertisement as it exits; SIGKILL only for what ignores that.
+    pids=$(packaged_pids)
+    [ -n "$pids" ] || return 0
+    # shellcheck disable=SC2086 # one pid per word, on purpose
+    kill -TERM $pids 2>/dev/null || true
+    for _ in 1 2 3 4 5 6 7 8 9 10; do
+        pids=$(packaged_pids)
+        [ -n "$pids" ] || return 0
+        sleep 0.3
+    done
+    # shellcheck disable=SC2086
+    kill -KILL $pids 2>/dev/null || true
+}
+
+case "$1" in
+    remove|deconfigure)
+        stop_everything
+        ;;
+    upgrade|failed-upgrade)
+        ;;
+esac
+
+exit 0

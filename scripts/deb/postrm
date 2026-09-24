@@ -1,0 +1,33 @@
+#!/bin/sh
+# After the files are gone: undo what the postinst changed outside the
+# package's own files, and say plainly what is left on purpose.
+set -e
+
+#LUNALUX_COMMON#
+
+case "$1" in
+    remove|purge)
+        # `systemctl --global disable` ran in prerm. This covers a prerm
+        # that could not run it, so no account is left with a login item
+        # pointing at a program that is not there.
+        rm -f /etc/systemd/user/graphical-session.target.wants/"$LUNALUX_UNIT"
+        for account in $(running_user_managers); do
+            user_systemctl "$account" daemon-reload 2>/dev/null || true
+        done
+
+        # 70-lunalux-ptp.rules is gone; put the clocks back as the
+        # system's own rules have them.
+        udevadm control --reload-rules 2>/dev/null || true
+        udevadm trigger --subsystem-match=ptp --action=change 2>/dev/null || true
+
+        if [ "$1" = remove ]; then
+            say "LunaLux is removed. Left in place, on purpose:"
+            say "  - clock group membership. It is the system's own group, and harmless."
+            say "    To leave it: sudo gpasswd -d <account> clock"
+            say "  - each account's settings (~/.config/lunalux) and results (~/.local/share/lunalux)."
+            say "A LunaLux built from source (~/.local/bin) is untouched."
+        fi
+        ;;
+esac
+
+exit 0

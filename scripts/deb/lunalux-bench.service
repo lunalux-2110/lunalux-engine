@@ -1,0 +1,38 @@
+# LunaLux Bench as a systemd *user* service: the Linux counterpart of the
+# Mac's login item (LX-06, ADR 0031 §3). The .deb installs this to
+# /usr/lib/systemd/user and enables it for every account
+# (`systemctl --global enable`), so each person who logs in to the desktop
+# gets their own Bench, on their own settings, with no root at run time.
+#
+# To opt one account out (a dev box running its own Bench from
+# ~/.local/bin, which wants the same port):
+#     systemctl --user mask --now lunalux-bench.service
+# `disable` is not enough: the enable is global, and only a mask overrides
+# it for one account.
+
+[Unit]
+Description=LunaLux Bench
+Documentation=https://github.com/lunalux-2110/lunalux-engine
+# The graphical session, not default.target. Bench opens viewers on the
+# desktop, and a service started before the desktop has handed the user
+# manager its WAYLAND_DISPLAY / DISPLAY would give every viewer it
+# launched no screen to open on. Stopping with the session also matches
+# the Mac, where Bench is a login item and quits at logout.
+PartOf=graphical-session.target
+After=graphical-session.target
+
+[Service]
+ExecStart=/usr/bin/lunalux-bench
+# Home, so results never land in whatever directory the manager started
+# in. Bench looks for a repository's fixtures/validation above its
+# working directory first; an operator's home has none, so results go to
+# ~/.local/share/lunalux.
+WorkingDirectory=%h
+Restart=on-failure
+RestartSec=5
+# The default KillMode (control-group) is wanted: a viewer or test sender
+# Bench started is stopped with it, never left receiving on its own
+# (R-35's leftover-process problem, which the Mac solves by hand).
+
+[Install]
+WantedBy=graphical-session.target
