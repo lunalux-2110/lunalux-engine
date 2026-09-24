@@ -1,0 +1,21 @@
+# bash scripts/deb/check-package.sh dist/lunalux_0.3.0+105.g4ef4853_amd64.deb   (the-brain, Wed Sep 23 08:14:53 PM EDT 2026)
+  1. maintainer scripts parse in dash
+  2. every binary starts
+  3. unit, udev rule and launchers validate
+  4. prerm stops what runs from the package, and nothing else
+  5. a bare box gets its dependencies from Depends
+     simulated box: 1739 installed packages -> 1635
+     absent there: avahi-daemon libavahi-compat-libdnssd1 libvulkan1 libxkbcommon-x11-0 mesa-vulkan-drivers xdg-utils
+     
+     apt would install, as NEW:
+       avahi-daemon gstreamer1.0-gl libadwaita-1-0 libavahi-compat-libdnssd1 libgl1 libgl1-mesa-dri libglx-mesa0 libglx0 libgstreamer-gl1.0-0 libgtk-4-1 libgtk-4-bin libvulkan1 libxcb-xkb1 libxkbcommon-x11-0 lunalux mesa-vulkan-drivers x11-utils xdg-utils zenity
+     
+       avahi-daemon                 pulled in by the Depends
+       libavahi-compat-libdnssd1    pulled in by the Depends
+       libvulkan1                   pulled in by the Depends
+       libxkbcommon-x11-0           pulled in by the Depends
+       mesa-vulkan-drivers          pulled in by the Depends
+       xdg-utils                    pulled in by the Depends
+     
+     0 upgraded, 19 newly installed, 0 to remove and 43 not upgraded.
+exit 0

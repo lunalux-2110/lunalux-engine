@@ -1,0 +1,78 @@
+#!/bin/bash
+# Checks a built .deb without installing it and without root (LX-06).
+#
+#   bash scripts/deb/check-package.sh dist/lunalux_<version>_<arch>.deb
+#
+# scripts/build-deb.sh runs this after every build. It covers what can be
+# known before an install; what needs root — the capabilities landing, the
+# group, the service starting for a real login — is the owner's run,
+# scripts/lx06-deb-check.sh.
+#
+#   1. The maintainer scripts parse in dash, the shell dpkg runs them in.
+#   2. Every packaged binary starts (stripping broke nothing, and the
+#      libraries it links are found).
+#   3. The unit, the udev rule and the launchers pass their own validators.
+#   4. prerm stops exactly what runs from the package's /usr/bin — a
+#      binary deleted while running included — and leaves a dev copy of
+#      the same name, and anything else, alone.
+#   5. On a box stripped of avahi, Vulkan and the rest, apt would pull
+#      them in through Depends.
+set -euo pipefail
+DEB="$(realpath "$1")"
+HERE="$(cd "$(dirname "$0")" && pwd)"
+W=$(mktemp -d)
+trap 'kill $(jobs -p) 2>/dev/null; wait 2>/dev/null; rm -rf "$W"' EXIT
+
+dpkg-deb -e "$DEB" "$W/DEBIAN"
+dpkg-deb -x "$DEB" "$W/root"
+R="$W/root"
+fail() { echo "check-package: $*" >&2; exit 1; }
+
+echo "  1. maintainer scripts parse in dash"
+for script in postinst prerm postrm; do
+    dash -n "$W/DEBIAN/$script" || fail "$script does not parse"
+done
+
+echo "  2. every binary starts"
+for bin in lunalux-bench lunalux-viewer-dev lunalux-multiview lunalux-probe lunalux-pattern; do
+    "$R/usr/bin/$bin" --version >/dev/null || fail "$bin does not start"
+done
+
+echo "  3. unit, udev rule and launchers validate"
+sed "s|/usr/bin/lunalux-bench|$R/usr/bin/lunalux-bench|" \
+    "$R/usr/lib/systemd/user/lunalux-bench.service" >"$W/lunalux-bench.service"
+# Only this unit's own findings: verify also reports on unrelated units
+# already installed on the box.
+if systemd-analyze --user verify "$W/lunalux-bench.service" 2>&1 | grep -F "$W/"; then
+    fail "the unit does not verify"
+fi
+udevadm verify "$R/usr/lib/udev/rules.d/70-lunalux-ptp.rules" >/dev/null ||
+    fail "the udev rule does not verify"
+if command -v desktop-file-validate >/dev/null 2>&1; then
+    desktop-file-validate "$R"/usr/share/applications/*.desktop || fail "a launcher does not validate"
+fi
+
+echo "  4. prerm stops what runs from the package, and nothing else"
+printf '#include <unistd.h>\nint main(void){sleep(60);return 0;}\n' >"$W/s.c"
+cc -o "$W/sleeper" "$W/s.c"
+mkdir -p "$W/pkgbin" "$W/devbin"
+sed "s|/usr/bin|$W/pkgbin|g" "$W/DEBIAN/prerm" >"$W/prerm"
+for name in lunalux-pattern lunalux-bench not-ours; do cp "$W/sleeper" "$W/pkgbin/$name"; done
+cp "$W/sleeper" "$W/devbin/lunalux-pattern"
+"$W/pkgbin/lunalux-pattern" & packaged=$!
+"$W/pkgbin/not-ours" & other=$!
+"$W/devbin/lunalux-pattern" & dev=$!
+"$W/pkgbin/lunalux-bench" & deleted=$!
+sleep 0.3
+rm "$W/pkgbin/lunalux-bench"
+# As a non-root user the systemctl half of prerm does nothing; the
+# process half is what is under test.
+sh "$W/prerm" remove >/dev/null 2>&1
+sleep 0.2
+kill -0 "$packaged" 2>/dev/null && fail "prerm left a packaged binary running"
+kill -0 "$deleted" 2>/dev/null && fail "prerm left a deleted packaged binary running"
+kill -0 "$dev" 2>/dev/null || fail "prerm stopped a dev copy of the same name"
+kill -0 "$other" 2>/dev/null || fail "prerm stopped a binary the package does not own"
+
+echo "  5. a bare box gets its dependencies from Depends"
+python3 "$HERE/simulate-bare-install.py" "$DEB" | sed 's/^/     /'

@@ -1,0 +1,118 @@
+#!/bin/sh
+# The .deb's install step (ADR 0031 §3): the operator's Linux gotchas, done
+# for them, on every install and every upgrade.
+#
+# A failed grant does not fail the install. By the time this runs the
+# programs are on disk and work — without the capabilities PTP falls back
+# to software timestamps and says so by name. Reporting "installation
+# failed" over a usable install is the worst answer (the Mac postinstall's
+# rule, kept). So each step says what it could not do and moves on.
+set -e
+
+#LUNALUX_COMMON#
+
+# Who ran the install. `sudo apt install` leaves SUDO_USER; pkexec leaves
+# PKEXEC_UID. The App Center (PackageKit) leaves neither, so the answer
+# there is the person at the screen: the active local desktop session.
+installing_user() {
+    if [ -n "${SUDO_USER:-}" ] && [ "$SUDO_USER" != root ]; then
+        echo "$SUDO_USER"
+        return
+    fi
+    if [ -n "${PKEXEC_UID:-}" ] && [ "$PKEXEC_UID" != 0 ]; then
+        getent passwd "$PKEXEC_UID" | cut -d: -f1
+        return
+    fi
+    for session in $(loginctl list-sessions --no-legend 2>/dev/null | awk '{ print $1 }'); do
+        [ "$(loginctl show-session "$session" -p Active --value 2>/dev/null)" = yes ] || continue
+        [ "$(loginctl show-session "$session" -p Class --value 2>/dev/null)" = user ] || continue
+        [ -n "$(loginctl show-session "$session" -p Seat --value 2>/dev/null)" ] || continue
+        name=$(loginctl show-session "$session" -p Name --value 2>/dev/null)
+        if [ -n "$name" ] && [ "$name" != root ]; then
+            echo "$name"
+            return
+        fi
+    done
+}
+
+# PTP-06: hardware timestamps need CAP_NET_ADMIN (SIOCSHWTSTAMP) and the
+# event port needs CAP_NET_BIND_SERVICE (319). The follower runs inside
+# Bench. File capabilities are erased whenever the file is replaced, so
+# this must run on every upgrade too — it is why the ADR chose a format
+# with an install step.
+grant_capabilities() {
+    if setcap cap_net_admin,cap_net_bind_service=ep /usr/bin/lunalux-bench 2>/dev/null; then
+        say "PTP: lunalux-bench may use hardware timestamps."
+    else
+        say "PTP: could not grant lunalux-bench its network capabilities."
+        say "     PTP will use software timestamps. Everything else works."
+    fi
+}
+
+# PTP-06: /dev/ptp* belongs to the `clock` group.
+join_clock_group() {
+    if ! getent group clock >/dev/null; then
+        groupadd --system clock 2>/dev/null || true
+    fi
+    account=$(installing_user)
+    if [ -z "$account" ]; then
+        say "PTP: nobody is logged in to add to the clock group."
+        say "     For each account that will use LunaLux, run once:"
+        say "         sudo usermod -aG clock <account>"
+        return
+    fi
+    if id -nG "$account" 2>/dev/null | tr ' ' '\n' | grep -qx clock; then
+        return
+    fi
+    if usermod -aG clock "$account" 2>/dev/null; then
+        say "PTP: added $account to the clock group."
+        say "     Your desktop session has access now; SSH sessions after your next login."
+    else
+        say "PTP: could not add $account to the clock group."
+        say "     PTP will use software timestamps. Everything else works."
+    fi
+}
+
+# 70-lunalux-ptp.rules, applied to the clocks already present.
+apply_udev_rule() {
+    udevadm control --reload-rules 2>/dev/null || true
+    udevadm trigger --subsystem-match=ptp --action=change 2>/dev/null || true
+    udevadm settle --timeout=5 2>/dev/null || true
+}
+
+# The Mac's login item: enabled for every account, and started (or, on an
+# upgrade, restarted onto the new binary) for everyone at a desktop now,
+# so the Bench icon opens a page straight away rather than after a login.
+start_service() {
+    if ! systemctl --global enable "$LUNALUX_UNIT" >/dev/null 2>&1; then
+        say "Could not set LunaLux Bench to start at login."
+        say "    Start it by hand: systemctl --user enable --now $LUNALUX_UNIT"
+        return
+    fi
+    for account in $(running_user_managers); do
+        user_systemctl "$account" daemon-reload 2>/dev/null || true
+        if user_systemctl "$account" is-active --quiet graphical-session.target 2>/dev/null; then
+            # restart = start if stopped. A masked unit (an account that
+            # opted out) refuses, which is its owner's choice to keep.
+            if user_systemctl "$account" restart "$LUNALUX_UNIT" 2>/dev/null; then
+                say "LunaLux Bench is running for $account."
+            fi
+        else
+            user_systemctl "$account" try-restart "$LUNALUX_UNIT" 2>/dev/null || true
+        fi
+    done
+}
+
+case "$1" in
+    configure)
+        grant_capabilities
+        join_clock_group
+        apply_udev_rule
+        start_service
+        say "Open LunaLux Bench or LunaLux Viewer from your apps."
+        ;;
+    abort-upgrade|abort-remove|abort-deconfigure)
+        ;;
+esac
+
+exit 0

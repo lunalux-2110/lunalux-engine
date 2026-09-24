@@ -28,16 +28,47 @@ use std::sync::Arc;
 pub enum Binary {
     /// `viewer-dev`, built from the `lunalux-viewer-dev` package. The
     /// `.pkg` ships this as `LunaLux Viewer.app` in `/Applications`
-    /// (`scripts/package.sh`).
+    /// (`scripts/package.sh`); the `.deb` as `/usr/bin/lunalux-viewer-dev`
+    /// (`scripts/build-deb.sh`).
     Viewer,
     /// `lunalux-pattern`, built from the package of the same name. The
-    /// `.pkg` ships this as a plain executable in `/usr/local/bin`.
+    /// `.pkg` ships this as a plain executable in `/usr/local/bin`, the
+    /// `.deb` in `/usr/bin`.
     Pattern,
 }
 
-/// Where the `.pkg` actually puts a binary, so [`ensure_binary`] knows what
-/// to look for and what to name in an error rather than assuming every
-/// shipped binary looks like `viewer-dev`'s app bundle.
+/// Which operator package's layout the fixed system paths come from. A
+/// parameter rather than a `cfg` so each platform's layout is testable on
+/// the other: the Linux gate is the only thing that runs the Linux arm
+/// otherwise, and it would never see the Mac's.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Layout {
+    /// `scripts/package.sh`: apps in `/Applications`, tools in
+    /// `/usr/local/bin`.
+    Pkg,
+    /// `scripts/build-deb.sh` (LX-06, ADR 0031): everything flat in
+    /// `/usr/bin`, where Debian puts a packaged program.
+    Deb,
+}
+
+/// What an operator on this platform installs LunaLux from — `.pkg` or
+/// `.deb` — for advice that tells them to (re)install it.
+pub(crate) fn operator_package() -> &'static str {
+    Layout::HOST.package_name()
+}
+
+impl Layout {
+    /// The one this build's operator package uses.
+    const HOST: Layout = if cfg!(target_os = "macos") {
+        Layout::Pkg
+    } else {
+        Layout::Deb
+    };
+}
+
+/// Where the operator package actually puts a binary, so [`ensure_binary`]
+/// knows what to look for and what to name in an error rather than
+/// assuming every shipped binary looks like `viewer-dev`'s app bundle.
 enum InstallShape {
     /// A macOS `.app` bundle in `/Applications`, whose executable lives at
     /// `<app_name>/Contents/MacOS/<exe_name>`.
@@ -45,7 +76,8 @@ enum InstallShape {
         app_name: &'static str,
         exe_name: &'static str,
     },
-    /// A plain executable the `.pkg` drops in `/usr/local/bin`.
+    /// A plain executable: `/usr/local/bin` from the `.pkg`, `/usr/bin`
+    /// from the `.deb`.
     CliTool { exe_name: &'static str },
 }
 
@@ -74,8 +106,13 @@ impl Binary {
         }
     }
 
-    fn install_shape(self) -> InstallShape {
+    fn install_shape(self, layout: Layout) -> InstallShape {
         match self {
+            // The `.deb` has no bundles: the viewer is a plain executable
+            // like every other, and its icon comes from a `.desktop` file.
+            Binary::Viewer if layout == Layout::Deb => InstallShape::CliTool {
+                exe_name: "lunalux-viewer-dev",
+            },
             Binary::Viewer => InstallShape::AppBundle {
                 app_name: "LunaLux Viewer.app",
                 exe_name: "lunalux-viewer-dev",
@@ -110,7 +147,7 @@ impl Binary {
     /// added — a version skew from Bench shadowing its own matched tool.
     /// For a `.pkg`-installed Bench the sibling and the system path are the
     /// same location, and dedup collapses them.
-    fn install_candidates(self, current_exe: Option<&Path>) -> Vec<PathBuf> {
+    fn install_candidates(self, layout: Layout, current_exe: Option<&Path>) -> Vec<PathBuf> {
         let mut candidates: Vec<PathBuf> = Vec::new();
         let mut add = |p: PathBuf| {
             if !candidates.contains(&p) {
@@ -126,25 +163,25 @@ impl Binary {
         // (empty on a dev-install machine) and could not launch its own
         // sender (lab-brat, 2026-09-06). Version-matched by construction.
         if let Some(dir) = current_exe.and_then(Path::parent) {
-            add(dir.join(self.sibling_exe_name()));
+            add(dir.join(self.sibling_exe_name(layout)));
         }
         // The `.app`-bundle case: tools live in `bin/` (a CLI tool) or a
         // sibling `.app` (the viewer), beside the bundle Bench.app lives in.
         if let Some(dir) = current_exe.and_then(bundle_container_dir) {
-            add(self.beside_bench(&dir));
+            add(self.beside_bench(layout, &dir));
         }
         // The `.pkg` system location, last: it may hold a stale copy that
         // `dev-update` never touches, so a version-matched sibling above
         // must win over it (the R-34 version-skew fix).
-        add(self.system_path());
+        add(self.system_path(layout));
         candidates
     }
 
     /// The binary's plain name as it appears in the tarball's `bin/` — the
     /// same for a CLI tool and for the viewer, both of which ship as a bare
     /// executable there beside `lunalux-bench`.
-    fn sibling_exe_name(self) -> &'static str {
-        match self.install_shape() {
+    fn sibling_exe_name(self, layout: Layout) -> &'static str {
+        match self.install_shape(layout) {
             InstallShape::AppBundle { exe_name, .. } | InstallShape::CliTool { exe_name } => {
                 exe_name
             }
@@ -154,8 +191,8 @@ impl Binary {
     /// The version-matched copy that sits beside Bench's own bundle in
     /// `dir` (the directory Bench's `.app` lives in): a `bin/` sibling for
     /// a CLI tool, a sibling `.app` for a bundle.
-    fn beside_bench(self, dir: &Path) -> PathBuf {
-        match self.install_shape() {
+    fn beside_bench(self, layout: Layout, dir: &Path) -> PathBuf {
+        match self.install_shape(layout) {
             InstallShape::AppBundle { app_name, exe_name } => {
                 dir.join(app_name).join("Contents/MacOS").join(exe_name)
             }
@@ -163,33 +200,53 @@ impl Binary {
         }
     }
 
-    /// The fixed location the `.pkg` installs to — the fallback when no
-    /// version-matched sibling is beside Bench (a real `.pkg` install).
-    fn system_path(self) -> PathBuf {
-        match self.install_shape() {
+    /// The fixed location the operator package installs to — the fallback
+    /// when no version-matched sibling is beside Bench.
+    fn system_path(self, layout: Layout) -> PathBuf {
+        match self.install_shape(layout) {
             InstallShape::AppBundle { app_name, exe_name } => PathBuf::from("/Applications")
                 .join(app_name)
                 .join("Contents/MacOS")
                 .join(exe_name),
-            InstallShape::CliTool { exe_name } => PathBuf::from("/usr/local/bin").join(exe_name),
+            InstallShape::CliTool { exe_name } => layout.bin_dir().join(exe_name),
         }
     }
 
     /// A sentence naming what should exist, for when nothing does — the
     /// app or tool an operator can go install, never a `cargo` command
     /// (R-19: "never invoke cargo from an installed app").
-    fn missing_message(self) -> String {
-        match self.install_shape() {
+    fn missing_message(self, layout: Layout) -> String {
+        match self.install_shape(layout) {
             InstallShape::AppBundle { app_name, .. } => format!(
                 "Could not find {}: {app_name} is not installed in /Applications. Install \
                  LunaLux from its .pkg, then try again.",
                 self.what()
             ),
             InstallShape::CliTool { exe_name } => format!(
-                "Could not find {}: {exe_name} is not in /usr/local/bin or beside this app. \
-                 Install LunaLux from its .pkg, or update the dev copy, then try again.",
-                self.what()
+                "Could not find {}: {exe_name} is not in {} or beside this app. \
+                 Install LunaLux from its {}, or update the dev copy, then try again.",
+                self.what(),
+                layout.bin_dir().display(),
+                layout.package_name(),
             ),
+        }
+    }
+}
+
+impl Layout {
+    /// Where this package puts a plain executable.
+    fn bin_dir(self) -> PathBuf {
+        match self {
+            Layout::Pkg => PathBuf::from("/usr/local/bin"),
+            Layout::Deb => PathBuf::from("/usr/bin"),
+        }
+    }
+
+    /// What an operator would call the thing they install.
+    fn package_name(self) -> &'static str {
+        match self {
+            Layout::Pkg => ".pkg",
+            Layout::Deb => ".deb",
         }
     }
 }
@@ -230,6 +287,7 @@ fn is_workspace_root(cargo_toml: Option<&str>) -> bool {
 /// [`ensure_binary`] so a test can drive it against a fake bundle layout
 /// instead of the real filesystem.
 fn locate(
+    layout: Layout,
     binary: Binary,
     current_exe: Option<&Path>,
     exists: &dyn Fn(&Path) -> bool,
@@ -247,7 +305,7 @@ fn locate(
             return Some(dev);
         }
     }
-    for candidate in binary.install_candidates(current_exe) {
+    for candidate in binary.install_candidates(layout, current_exe) {
         if exists(&candidate) {
             return Some(candidate);
         }
@@ -405,11 +463,13 @@ fn ensure_binary(
     on_stderr: &(dyn Fn(String) + Send + Sync),
 ) -> Result<PathBuf, String> {
     let current_exe = std::env::current_exe().ok();
-    if let Some(path) = locate(binary, current_exe.as_deref(), &|p| p.is_file()) {
+    if let Some(path) = locate(Layout::HOST, binary, current_exe.as_deref(), &|p| {
+        p.is_file()
+    }) {
         return Ok(path);
     }
     if !is_workspace_root(std::fs::read_to_string("Cargo.toml").ok().as_deref()) {
-        return Err(binary.missing_message());
+        return Err(binary.missing_message(Layout::HOST));
     }
 
     let path = binary.dev_path();
@@ -539,14 +599,20 @@ mod tests {
         let expected =
             PathBuf::from("/Applications/LunaLux Viewer.app/Contents/MacOS/lunalux-viewer-dev");
         let exists = |p: &Path| p == expected;
-        assert_eq!(locate(Binary::Viewer, None, &exists), Some(expected));
+        assert_eq!(
+            locate(Layout::Pkg, Binary::Viewer, None, &exists),
+            Some(expected)
+        );
     }
 
     #[test]
     fn the_pattern_sender_is_found_in_usr_local_bin() {
         let expected = PathBuf::from("/usr/local/bin/lunalux-pattern");
         let exists = |p: &Path| p == expected;
-        assert_eq!(locate(Binary::Pattern, None, &exists), Some(expected));
+        assert_eq!(
+            locate(Layout::Pkg, Binary::Pattern, None, &exists),
+            Some(expected)
+        );
     }
 
     #[test]
@@ -560,7 +626,7 @@ mod tests {
             PathBuf::from("/Volumes/External/LunaLux Viewer.app/Contents/MacOS/lunalux-viewer-dev");
         let exists = |p: &Path| p == expected;
         assert_eq!(
-            locate(Binary::Viewer, Some(&bench_exe), &exists),
+            locate(Layout::Pkg, Binary::Viewer, Some(&bench_exe), &exists),
             Some(expected)
         );
     }
@@ -577,7 +643,7 @@ mod tests {
         let expected = PathBuf::from("/Users/me/Applications/LunaLux/bin/lunalux-pattern");
         let exists = |p: &Path| p == expected;
         assert_eq!(
-            locate(Binary::Pattern, Some(&bench_exe), &exists),
+            locate(Layout::Pkg, Binary::Pattern, Some(&bench_exe), &exists),
             Some(expected)
         );
     }
@@ -592,7 +658,7 @@ mod tests {
         let pkg = PathBuf::from("/usr/local/bin/lunalux-pattern");
         let exists = |p: &Path| p == pkg;
         assert_eq!(
-            locate(Binary::Pattern, Some(&bench_exe), &exists),
+            locate(Layout::Pkg, Binary::Pattern, Some(&bench_exe), &exists),
             Some(pkg)
         );
     }
@@ -608,7 +674,7 @@ mod tests {
         let expected = PathBuf::from("/Users/me/Applications/LunaLux/bin/lunalux-pattern");
         let exists = |p: &Path| p == expected;
         assert_eq!(
-            locate(Binary::Pattern, Some(&bench_exe), &exists),
+            locate(Layout::Pkg, Binary::Pattern, Some(&bench_exe), &exists),
             Some(expected)
         );
     }
@@ -625,7 +691,7 @@ mod tests {
         let expected = PathBuf::from("/home/me/.local/bin/lunalux-viewer-dev");
         let exists = |p: &Path| p == expected;
         assert_eq!(
-            locate(Binary::Viewer, Some(&bench_exe), &exists),
+            locate(Layout::Pkg, Binary::Viewer, Some(&bench_exe), &exists),
             Some(expected)
         );
     }
@@ -642,7 +708,7 @@ mod tests {
         let stale = PathBuf::from("/usr/local/bin/lunalux-pattern");
         let exists = |p: &Path| p == sibling || p == stale;
         assert_eq!(
-            locate(Binary::Pattern, Some(&bench_exe), &exists),
+            locate(Layout::Pkg, Binary::Pattern, Some(&bench_exe), &exists),
             Some(sibling),
             "the version-matched sibling must win over a stale /usr/local/bin"
         );
@@ -662,7 +728,7 @@ mod tests {
             PathBuf::from("/Applications/LunaLux Viewer.app/Contents/MacOS/lunalux-viewer-dev");
         let exists = |p: &Path| p == sibling || p == stale;
         assert_eq!(
-            locate(Binary::Viewer, Some(&bench_exe), &exists),
+            locate(Layout::Pkg, Binary::Viewer, Some(&bench_exe), &exists),
             Some(sibling)
         );
     }
@@ -679,14 +745,14 @@ mod tests {
     fn falls_back_to_a_developers_own_build_under_target_release() {
         let exists = |p: &Path| p == Path::new("target/release/lunalux-pattern");
         assert_eq!(
-            locate(Binary::Pattern, None, &exists),
+            locate(Layout::Pkg, Binary::Pattern, None, &exists),
             Some(PathBuf::from("target/release/lunalux-pattern"))
         );
     }
 
     #[test]
     fn nothing_installed_and_no_dev_build_finds_nothing() {
-        assert_eq!(locate(Binary::Viewer, None, &|_| false), None);
+        assert_eq!(locate(Layout::Pkg, Binary::Viewer, None, &|_| false), None);
     }
 
     #[test]
@@ -712,14 +778,76 @@ mod tests {
 
     #[test]
     fn the_missing_message_names_the_app_to_install_not_a_cargo_command() {
-        let viewer = Binary::Viewer.missing_message();
+        let viewer = Binary::Viewer.missing_message(Layout::Pkg);
         assert!(viewer.contains("LunaLux Viewer.app"), "{viewer}");
         assert!(!viewer.contains("cargo"), "{viewer}");
 
-        let pattern = Binary::Pattern.missing_message();
+        let pattern = Binary::Pattern.missing_message(Layout::Pkg);
         assert!(pattern.contains("lunalux-pattern"), "{pattern}");
         assert!(pattern.contains("/usr/local/bin"), "{pattern}");
         assert!(!pattern.contains("cargo"), "{pattern}");
+    }
+
+    // --- the .deb (LX-06): flat in /usr/bin, and nothing about .pkg -----
+
+    #[test]
+    fn a_deb_installed_bench_finds_both_tools_in_usr_bin() {
+        // The systemd user service runs /usr/bin/lunalux-bench, so the
+        // sibling rule already finds these; the system path is the same
+        // place and dedup collapses them.
+        let bench_exe = PathBuf::from("/usr/bin/lunalux-bench");
+        for (binary, expected) in [
+            (Binary::Viewer, "/usr/bin/lunalux-viewer-dev"),
+            (Binary::Pattern, "/usr/bin/lunalux-pattern"),
+        ] {
+            let expected = PathBuf::from(expected);
+            let exists = |p: &Path| p == expected;
+            assert_eq!(
+                locate(Layout::Deb, binary, Some(&bench_exe), &exists),
+                Some(expected.clone())
+            );
+            assert_eq!(
+                locate(Layout::Deb, binary, None, &exists),
+                Some(expected),
+                "and the fixed fallback is /usr/bin, not /Applications"
+            );
+        }
+    }
+
+    #[test]
+    fn a_dev_bench_on_a_deb_box_takes_its_own_viewer_not_the_packaged_one() {
+        // dev-installs-are-not-operator-installs, on Linux: both exist,
+        // and the ~/.local/bin Bench must launch the ~/.local/bin viewer.
+        let bench_exe = PathBuf::from("/home/me/.local/bin/lunalux-bench");
+        let sibling = PathBuf::from("/home/me/.local/bin/lunalux-viewer-dev");
+        let packaged = PathBuf::from("/usr/bin/lunalux-viewer-dev");
+        let exists = |p: &Path| p == sibling || p == packaged;
+        assert_eq!(
+            locate(Layout::Deb, Binary::Viewer, Some(&bench_exe), &exists),
+            Some(sibling)
+        );
+    }
+
+    #[test]
+    fn the_deb_missing_message_says_deb_and_usr_bin() {
+        for binary in [Binary::Viewer, Binary::Pattern] {
+            let message = binary.missing_message(Layout::Deb);
+            assert!(message.contains("/usr/bin"), "{message}");
+            assert!(message.contains(".deb"), "{message}");
+            assert!(!message.contains(".pkg"), "{message}");
+            assert!(!message.contains("/Applications"), "{message}");
+            assert!(!message.contains("cargo"), "{message}");
+        }
+    }
+
+    #[test]
+    fn each_platform_uses_its_own_package_layout() {
+        let expected = if cfg!(target_os = "macos") {
+            Layout::Pkg
+        } else {
+            Layout::Deb
+        };
+        assert_eq!(Layout::HOST, expected);
     }
 }
 
@@ -733,7 +861,12 @@ mod dev_pairing_tests {
         // Both exist; the dev bench must take the dev viewer, or a flag the
         // workspace pair share is refused by an older installed binary.
         let dev_bench = PathBuf::from("/w/target/release/lunalux-bench");
-        let found = locate(Binary::Viewer, Some(&dev_bench), &|_p: &Path| true);
+        let found = locate(
+            Layout::Pkg,
+            Binary::Viewer,
+            Some(&dev_bench),
+            &|_p: &Path| true,
+        );
         assert!(
             found.is_some_and(|p| p.starts_with("target")),
             "dev pairs with dev"
@@ -741,7 +874,12 @@ mod dev_pairing_tests {
         // And an installed bench still takes the installed viewer first.
         let installed =
             PathBuf::from("/Applications/LunaLux Bench.app/Contents/MacOS/lunalux-bench-app");
-        let found = locate(Binary::Viewer, Some(&installed), &|_p: &Path| true);
+        let found = locate(
+            Layout::Pkg,
+            Binary::Viewer,
+            Some(&installed),
+            &|_p: &Path| true,
+        );
         assert!(
             found.is_some_and(|p| p.starts_with("/Applications")),
             "installed pairs with installed"

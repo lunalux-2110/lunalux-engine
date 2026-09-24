@@ -142,6 +142,17 @@ if [ "${1:-}" = "setup" ]; then
         say "  Build without it (devices named by address only): LUNALUX_NO_DNSSD=1"
     fi
     say ""
+    # LX-06: the operator .deb on the same box. The two share no file
+    # (/usr against ~/.local), but three things a person would notice do
+    # meet, and this is where a dev box hears about them.
+    if [ "$(dpkg-query -W -f='${Status}' lunalux 2>/dev/null)" = "install ok installed" ]; then
+        say "Operator .deb: lunalux $(dpkg-query -W -f='${Version}' lunalux) is installed too, in /usr/bin."
+        say "  In a terminal, your $BIN_DIR copies come first on PATH."
+        say "  In the app grid, your launchers replace the packaged ones of the same name."
+        say "  The package's Bench starts at login and holds Bench's port. To run your own instead:"
+        say "    systemctl --user mask --now lunalux-bench.service"
+        say ""
+    fi
     if [ -d "$CHECKOUT/.git" ]; then
         say "Checkout: $CHECKOUT (on $(git -C "$CHECKOUT" rev-parse --abbrev-ref HEAD 2>/dev/null || echo '?'))"
     else
