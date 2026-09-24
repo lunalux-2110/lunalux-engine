@@ -295,6 +295,18 @@ fn a_source_registers_renames_and_is_routed_to_through_the_c_abi() {
         machine.advertised().is_empty()
     });
 
+    // Registered again and put away rather than deleted — a scene
+    // collection closed — it leaves the node the same way.
+    assert_eq!(register(node, "3f2a", "Camera 4 — wide"), LL_OK);
+    until("the resource to come back", || {
+        !machine.advertised().is_empty()
+    });
+    // SAFETY: a live handle and a NUL-terminated key.
+    assert_eq!(unsafe { lunalux_node_leave(node, key_ptr) }, LL_OK);
+    until("the resource to leave the node again", || {
+        machine.advertised().is_empty()
+    });
+
     // SAFETY: the handle from `attach`, detached exactly once.
     unsafe { lunalux_node_detach(node) };
 }
@@ -327,6 +339,10 @@ fn null_arguments_are_refused_not_dereferenced() {
             LL_ERR_NULL_ARG
         );
         assert_eq!(
+            lunalux_node_leave(ptr::null(), key.as_ptr()),
+            LL_ERR_NULL_ARG
+        );
+        assert_eq!(
             lunalux_node_receiver_closed(ptr::null(), key.as_ptr()),
             LL_ERR_NULL_ARG
         );
@@ -356,6 +372,7 @@ fn null_arguments_are_refused_not_dereferenced() {
             LL_ERR_NULL_ARG
         );
         assert!(last_error().contains("key"), "{}", last_error());
+        assert_eq!(lunalux_node_leave(node, ptr::null()), LL_ERR_NULL_ARG);
 
         lunalux_node_change_release(ptr::null_mut());
         lunalux_node_detach(ptr::null_mut());

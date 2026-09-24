@@ -23,10 +23,17 @@
 //! very restart it exists for.
 //!
 //! A resource **removed** from the node is forgotten: removal is the
-//! operator (or the app) saying this destination is gone — a slot deleted,
-//! an OBS source switched to its hand-set SDP (addendum §1), an app that
-//! detached or stopped renewing its lease. A source that comes back from
-//! any of those is new, and is not force-restored to a route it left.
+//! operator (or the app on the operator's behalf) saying this destination
+//! is gone — a slot deleted, an OBS source deleted or switched to its
+//! hand-set SDP (addendum §1). A source that comes back from any of those
+//! is new, and is not force-restored to a route it left.
+//!
+//! A resource whose **application left** is not removed in that sense
+//! (addendum §3, N-08): an app that quit, crashed or stopped renewing its
+//! lease takes its resources off the node, but what a controller had them
+//! doing is kept, and the same key registered again is routed again —
+//! exactly as it is after a restart of the host. `Node::receiver_left`
+//! and `Node::sender_left` are that path; `remove_*` is the other.
 //!
 //! A key that never comes back is **aged out**: an entry not seen
 //! registered for [`FORGET_AFTER`] is dropped.
@@ -194,6 +201,24 @@ impl Memory {
     /// A sender has been taken off the node on purpose.
     pub(crate) fn sender_removed(&mut self, key: &str) {
         if self.senders.remove(key).is_some() {
+            self.save();
+        }
+    }
+
+    /// A resource has left the node because its application went away
+    /// (N-08): what a controller had it doing is kept, and its week starts
+    /// now — the last moment it was on the node — rather than at the last
+    /// hourly refresh. Written at once, so a host that stops before the
+    /// application returns still has it.
+    pub(crate) fn left(&mut self, key: &str, now: u64) {
+        let mut changed = false;
+        for section in [&mut self.receivers, &mut self.senders] {
+            if let Some(entry) = section.get_mut(key) {
+                changed |= entry.seen != now;
+                entry.seen = now;
+            }
+        }
+        if changed {
             self.save();
         }
     }
@@ -534,6 +559,87 @@ mod tests {
         }
         let node = start(&dir);
         assert!(node.due_activations().is_empty(), "nor after a restart");
+    }
+
+    /// N-08: an app that left — quit, crashed, lease run out — is not a
+    /// resource removed. Its route is kept, in this run and across a
+    /// restart of the host while it is away.
+    #[test]
+    fn a_receiver_whose_app_left_is_routed_again_when_it_returns() {
+        let dir = scratch("left");
+        {
+            let node = start(&dir);
+            route(&node, true);
+            // Off the wire first, then off the node, as the service does.
+            node.receiver_closed("obs-studio:program");
+            assert!(node.receiver_left("obs-studio:program"));
+            assert!(node.receiver_states().is_empty(), "off the node");
+            node.register_receiver(&receiver()).unwrap();
+            let changes = node.due_activations();
+            assert_eq!(changes.len(), 1, "back in the same run: routed again");
+            assert!(changes[0].receiving);
+            assert_eq!(changes[0].sdp.as_deref(), Some(SDP));
+            // And away again, with the host restarting before it returns.
+            node.receiver_closed("obs-studio:program");
+            node.receiver_left("obs-studio:program");
+        }
+        let node = start(&dir);
+        let changes = node.due_activations();
+        assert_eq!(changes.len(), 1, "and after a restart of the host");
+        assert!(changes[0].receiving);
+    }
+
+    #[test]
+    fn a_sender_whose_app_left_is_started_again_when_it_returns() {
+        let dir = scratch("sender-left");
+        let node = start(&dir);
+        node.register_sender(&standing_sender()).unwrap();
+        let answer = node.respond("GET", "/x-nmos/connection/v1.1/single/senders", None);
+        let listed: Value = serde_json::from_str(&answer.response.body).unwrap();
+        let id = listed[0]
+            .as_str()
+            .unwrap()
+            .trim_end_matches('/')
+            .to_string();
+        let answer = node.respond(
+            "PATCH",
+            &format!("/x-nmos/connection/v1.1/single/senders/{id}/staged"),
+            Some(
+                &json!({ "master_enable": true, "activation": { "mode": "activate_immediate" } })
+                    .to_string(),
+            ),
+        );
+        assert_eq!(answer.response.status, 200, "{}", answer.response.body);
+        node.sender_transmitting("obs-studio:output", false);
+        assert!(node.sender_left("obs-studio:output"));
+        assert!(node.sender_states().is_empty());
+
+        node.register_sender(&standing_sender()).unwrap();
+        let changes = node.due_sender_activations();
+        assert_eq!(changes.len(), 1);
+        assert!(changes[0].transmitting);
+    }
+
+    /// Leaving starts the week: a source away for six days after a month on
+    /// air still comes back routed, because it was seen the moment it left.
+    #[test]
+    fn a_route_is_aged_from_when_its_app_left() {
+        let mut memory = Memory::open(None, 1_000);
+        let mut state = crate::connection::idle("10.0.0.100");
+        state.master_enable = true;
+        memory.receiver_activated("k", &state, 1_000);
+        // Fifty-nine minutes into an hour between refreshes, a month on.
+        let left = 1_000 + 30 * 24 * 60 * 60;
+        memory.left("k", left);
+        memory.tend(left + FORGET_AFTER.as_secs() - 60, |_| false, |_| false);
+        assert!(memory.receiver("k").is_some(), "kept for its whole week");
+        // The next hourly refresh, now past the week.
+        memory.tend(
+            left + FORGET_AFTER.as_secs() - 60 + REFRESH_EVERY.as_secs(),
+            |_| false,
+            |_| false,
+        );
+        assert!(memory.receiver("k").is_none(), "and let go after it");
     }
 
     #[test]

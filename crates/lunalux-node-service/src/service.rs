@@ -95,6 +95,15 @@ enum Kind {
     Sender,
 }
 
+/// Why a resource is coming off the node (ADR 0022 addendum §3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Departure {
+    /// Its app said the resource is gone: forget what it was doing.
+    Removed,
+    /// Its app went, or put it away for now: keep what it was doing.
+    Leaving,
+}
+
 /// A change waiting to be collected by the client that owns the resource.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Pending {
@@ -389,6 +398,7 @@ impl Service {
             take_ownership(inner, index, &node_key, Kind::Receiver);
 
             let (bindings, note) = service.bindings_for(wire::optional_text(body, "interface"));
+            let arriving = !service.receiver_on_node(&node_key);
             let registration = ReceiverRegistration {
                 key: node_key.clone(),
                 label: wire::optional_text(body, "label").unwrap_or_else(|| key.clone()),
@@ -396,7 +406,12 @@ impl Service {
                 interface_bindings: bindings.clone(),
             };
             match service.node.register_receiver(&registration) {
-                Ok(uuid) => ServiceResponse::ok(registered_json(&node_key, &uuid, &bindings, note)),
+                Ok(uuid) => {
+                    if arriving {
+                        service.tell_what_it_came_back_to(inner, index, &node_key, Kind::Receiver);
+                    }
+                    ServiceResponse::ok(registered_json(&node_key, &uuid, &bindings, note))
+                }
                 Err(problem) => {
                     release_ownership(inner, index, &node_key);
                     ServiceResponse::refused(problem.to_string())
@@ -423,6 +438,7 @@ impl Service {
             take_ownership(inner, index, &node_key, Kind::Sender);
 
             let (bindings, note) = service.bindings_for(wire::optional_text(body, "interface"));
+            let arriving = !service.sender_on_node(&node_key);
             let registration = SenderRegistration {
                 key: node_key.clone(),
                 label: wire::optional_text(body, "label").unwrap_or_else(|| key.clone()),
@@ -432,7 +448,12 @@ impl Service {
                 controllable: wire::flag(body, "controllable"),
             };
             match service.node.register_sender(&registration) {
-                Ok(uuid) => ServiceResponse::ok(registered_json(&node_key, &uuid, &bindings, note)),
+                Ok(uuid) => {
+                    if arriving {
+                        service.tell_what_it_came_back_to(inner, index, &node_key, Kind::Sender);
+                    }
+                    ServiceResponse::ok(registered_json(&node_key, &uuid, &bindings, note))
+                }
                 Err(problem) => {
                     release_ownership(inner, index, &node_key);
                     ServiceResponse::refused(problem.to_string())
@@ -441,6 +462,11 @@ impl Service {
         })
     }
 
+    /// One resource off the node. **Removed** unless the body says
+    /// `"leaving": true` (ADR 0022 addendum §3): an app whose source was
+    /// deleted says nothing and its route is forgotten; an app putting a
+    /// source away that it will bring back — OBS switching scene
+    /// collections — says it is leaving, and the route is kept.
     fn remove(&self, body: &Value) -> ServiceResponse {
         self.with_attachment(body, |service, inner, index| {
             let Some(node_key) = service.owned_key(body, inner, index) else {
@@ -448,8 +474,14 @@ impl Service {
                     "this attachment did not register a resource under that key",
                 );
             };
-            let removed = service.forget(inner, index, &node_key);
-            ServiceResponse::ok(json!({ "removed": removed }))
+            let leaving = wire::flag(body, wire::LEAVING);
+            let departure = if leaving {
+                Departure::Leaving
+            } else {
+                Departure::Removed
+            };
+            let removed = service.forget(inner, index, &node_key, departure);
+            ServiceResponse::ok(json!({ "removed": removed, "leaving": leaving }))
         })
     }
 
@@ -651,8 +683,9 @@ impl Service {
             self.tear_down(attachment);
             notes.push(format!(
                 "{} ({}) stopped renewing its lease on this machine's node service, so its {} \
-                 resource(s) have been taken off the node. Its identities are kept, so the same \
-                 resources come back with the same ids when it returns.",
+                 resource(s) have been taken off the node. Their identities and their routes \
+                 are kept, so the same resources come back with the same ids, routed where \
+                 they were, when it returns.",
                 attachment.app,
                 attachment.instance,
                 attachment.resources.len()
@@ -686,38 +719,102 @@ impl Service {
 
     // ------------------------------------------------------------ internals
 
-    /// Off the wire first, then off the node (ADR 0022 §5). A controller
-    /// reading the moment in between sees a sender that is not sending,
-    /// which is true, rather than one that is sending into a process that
-    /// has gone.
+    /// An app has gone — detached, or stopped renewing its lease — and its
+    /// resources go with it, **as leaving** (ADR 0022 addendum §3): off
+    /// the wire and off the node, with what a controller had them doing
+    /// kept for when the same keys come back. A detach and a lapse are the
+    /// same event here, because a quit and a crash are the same event to
+    /// the operator: the app is not there, and nobody said its outputs and
+    /// inputs are gone.
     fn tear_down(&self, attachment: &Attachment) {
         for (key, kind) in &attachment.resources {
-            match kind {
-                Kind::Sender => {
-                    self.node.sender_transmitting(key, false);
-                    self.node.remove_sender(key);
-                }
-                Kind::Receiver => {
-                    self.node.receiver_closed(key);
-                    self.node.remove_receiver(key);
-                }
-            }
+            self.take_off(key, *kind, Departure::Leaving);
         }
     }
 
-    fn forget(&self, inner: &mut Inner, index: usize, node_key: &str) -> bool {
+    fn forget(
+        &self,
+        inner: &mut Inner,
+        index: usize,
+        node_key: &str,
+        departure: Departure,
+    ) -> bool {
         let kind = inner.attachments[index].owns(node_key);
         release_ownership(inner, index, node_key);
+        kind.is_some_and(|kind| self.take_off(node_key, kind, departure))
+    }
+
+    fn receiver_on_node(&self, node_key: &str) -> bool {
+        self.node
+            .receiver_states()
+            .iter()
+            .any(|state| state.key == node_key)
+    }
+
+    fn sender_on_node(&self, node_key: &str) -> bool {
+        self.node
+            .sender_states()
+            .iter()
+            .any(|state| state.key == node_key)
+    }
+
+    /// A resource has just come onto the node **already on** — the node
+    /// put back what a controller had it doing when it left (N-07, N-08).
+    /// Its app is told here, by the registration itself, rather than only
+    /// by the change the node queues for its host.
+    ///
+    /// That queued change is handed to whoever asks the node anything
+    /// first ([`Node::respond`] carries out what has come due before it
+    /// answers), and more than one reader of the node takes it and drops
+    /// it: this service's own [`Service::node_label`], and a host's page
+    /// and advertiser. The first real-OBS run of N-08 lost the route that
+    /// way: an OBS that had already made its one resync before its scene
+    /// collection loaded was never told. The host's copy may still arrive;
+    /// two of the same state collapse into one, which is what state rather
+    /// than edges buys.
+    fn tell_what_it_came_back_to(
+        &self,
+        inner: &mut Inner,
+        index: usize,
+        node_key: &str,
+        kind: Kind,
+    ) {
+        let change = match kind {
+            Kind::Receiver => self
+                .node
+                .receiver_states()
+                .into_iter()
+                .find(|state| state.key == node_key && state.receiving)
+                .map(Pending::Receiver),
+            Kind::Sender => self
+                .node
+                .sender_states()
+                .into_iter()
+                .find(|state| state.key == node_key && state.transmitting)
+                .map(Pending::Sender),
+        };
+        if let Some(change) = change {
+            inner.attachments[index].queue(change);
+            self.changed.notify_all();
+        }
+    }
+
+    /// Off the wire first, then off the node (ADR 0022 §5). A controller
+    /// reading the moment in between sees a sender that is not sending,
+    /// which is true, rather than one that is sending into a process that
+    /// has gone. The first half is a *report*, not a controller's act, so
+    /// it never touches what the node remembers (N-07); the second half is
+    /// where leaving and removal part.
+    fn take_off(&self, node_key: &str, kind: Kind, departure: Departure) -> bool {
         match kind {
-            Some(Kind::Sender) => {
-                self.node.sender_transmitting(node_key, false);
-                self.node.remove_sender(node_key)
-            }
-            Some(Kind::Receiver) => {
-                self.node.receiver_closed(node_key);
-                self.node.remove_receiver(node_key)
-            }
-            None => false,
+            Kind::Sender => self.node.sender_transmitting(node_key, false),
+            Kind::Receiver => self.node.receiver_closed(node_key),
+        };
+        match (kind, departure) {
+            (Kind::Sender, Departure::Removed) => self.node.remove_sender(node_key),
+            (Kind::Sender, Departure::Leaving) => self.node.sender_left(node_key),
+            (Kind::Receiver, Departure::Removed) => self.node.remove_receiver(node_key),
+            (Kind::Receiver, Departure::Leaving) => self.node.receiver_left(node_key),
         }
     }
 

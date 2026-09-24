@@ -43,8 +43,9 @@
 //!         }
 //! }
 //!
-//! lunalux_node_remove(node, key);             /* on destroy */
-//! lunalux_node_detach(node);                  /* on unload */
+//! lunalux_node_remove(node, key);   /* the operator deleted it: route forgotten */
+//! lunalux_node_leave(node, key);    /* put away, to come back: route kept */
+//! lunalux_node_detach(node);        /* on unload: everything left, routes kept */
 //! ```
 
 use std::ffi::{c_char, c_void, CStr, CString};
@@ -190,8 +191,10 @@ pub unsafe extern "C" fn lunalux_node_attach(
 /// Give the lease back and stop this app's threads.
 ///
 /// The app's resources come off the node immediately rather than waiting
-/// out a lease, and their identities are kept — the same keys next launch
-/// are the same NMOS resources. Null is a no-op.
+/// out a lease, **as leaving** (ADR 0022 addendum §3): their identities
+/// *and* whatever a controller had them doing are kept, so the same keys
+/// next launch are the same NMOS resources, routed where they were. A
+/// [`lunalux_node_remove`] not yet sent is sent first. Null is a no-op.
 ///
 /// # Safety
 ///
@@ -362,10 +365,13 @@ pub unsafe extern "C" fn lunalux_node_sender_transmitting(
     }
 }
 
-/// Stop advertising the resource registered under `key`.
+/// Stop advertising the resource registered under `key`, because it is
+/// **gone** — the operator deleted it, or set it by hand.
 ///
-/// The node keeps its identity, so registering the same key again brings
-/// back the same resource with the UUID a controller already has.
+/// What a controller had it doing is forgotten: the same key registered
+/// again comes back unrouted. The node keeps its identity, so it comes back
+/// as the same resource with the UUID a controller already has. For a
+/// resource the app is only putting away, use [`lunalux_node_leave`].
 ///
 /// # Safety
 ///
@@ -374,6 +380,25 @@ pub unsafe extern "C" fn lunalux_node_sender_transmitting(
 pub unsafe extern "C" fn lunalux_node_remove(node: *const LlNode, key: *const c_char) -> i32 {
     // SAFETY: the caller contract, checked and borrowed as above.
     unsafe { with_key(node, key, |client, key| client.remove(key)) }
+}
+
+/// Stop advertising the resource registered under `key` **for now** — the
+/// app is putting it away and expects to bring it back (OBS closing a scene
+/// collection it may open again).
+///
+/// It comes off the node like [`lunalux_node_remove`], but what a controller
+/// had it doing is kept: the same key registered again — by this process or
+/// the app's next launch — is routed where it was (ADR 0022 addendum §3).
+/// [`lunalux_node_detach`] treats everything still registered this way, so
+/// an app that is quitting need not call this for each resource.
+///
+/// # Safety
+///
+/// `node` must be a live handle; `key` must be a NUL-terminated C string.
+#[no_mangle]
+pub unsafe extern "C" fn lunalux_node_leave(node: *const LlNode, key: *const c_char) -> i32 {
+    // SAFETY: the caller contract, checked and borrowed as above.
+    unsafe { with_key(node, key, |client, key| client.leave(key)) }
 }
 
 /// Report that a receiver is not receiving after all — the app could not

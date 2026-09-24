@@ -239,6 +239,21 @@ impl Node {
         self.lock().remove_receiver(key)
     }
 
+    /// Stops advertising the receiver registered under `key` because the
+    /// **application** that registered it has gone — it quit, it crashed,
+    /// its lease ran out — rather than because anyone said the destination
+    /// is gone. `false` if there was none.
+    ///
+    /// ADR 0022 addendum §3: a client leaving does not change what is on
+    /// air. The receiver comes off the node exactly as
+    /// [`Node::remove_receiver`] takes it, but what a controller had it
+    /// receiving is kept; when the same key is registered again it is
+    /// routed there again, through the same path a restart of the host
+    /// takes (N-07). Only [`Node::remove_receiver`] forgets.
+    pub fn receiver_left(&self, key: &str) -> bool {
+        self.lock().receiver_left(key)
+    }
+
     /// Records that a receiver has stopped receiving without a controller
     /// having asked — the viewer window was closed by hand, or the host
     /// could not open one at all.
@@ -323,6 +338,13 @@ impl Node {
     /// reshape of what this machine offers rather than a stream ending.
     pub fn remove_sender(&self, key: &str) -> bool {
         self.lock().remove_sender(key)
+    }
+
+    /// The sender half of [`Node::receiver_left`]: off the node because its
+    /// application has gone, with whatever a controller had it doing kept
+    /// for when it comes back. Only [`Node::remove_sender`] forgets.
+    pub fn sender_left(&self, key: &str) -> bool {
+        self.lock().sender_left(key)
     }
 
     /// Records that a controllable sender started or stopped without a

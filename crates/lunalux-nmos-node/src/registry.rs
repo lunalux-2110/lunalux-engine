@@ -65,6 +65,19 @@ pub(crate) struct RegisteredReceiver {
     pub(crate) active: ConnectionState,
 }
 
+/// Why a resource is coming off the node, which decides whether what a
+/// controller had it doing is kept (ADR 0022 addendum §3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Departure {
+    /// The operator (or the app on the operator's behalf) said this
+    /// destination is gone: a slot deleted, a source deleted or set by
+    /// hand. Its route is forgotten.
+    Removed,
+    /// The application that registered it went away — a quit, a crash, a
+    /// lease that ran out. Its route is kept for when it comes back.
+    Left,
+}
+
 /// The node's resources as they stand.
 #[derive(Debug)]
 pub(crate) struct NodeRegistry {
@@ -413,14 +426,30 @@ impl NodeRegistry {
     /// in the state file, so the same sender started again is the same
     /// sender.
     pub(crate) fn remove_sender(&mut self, key: &str) -> bool {
+        self.take_sender(key, Departure::Removed)
+    }
+
+    /// Takes a sender off this node because the application that
+    /// registered it has gone — keeping what a controller had it doing
+    /// (N-08, ADR 0022 addendum §3).
+    pub(crate) fn sender_left(&mut self, key: &str) -> bool {
+        self.take_sender(key, Departure::Left)
+    }
+
+    fn take_sender(&mut self, key: &str, departure: Departure) -> bool {
         let key = key.trim();
         let Some(index) = self.senders.iter().position(|s| s.key == key) else {
             return false;
         };
         self.senders.remove(index);
-        // Taken off on purpose: whatever a controller had it doing does
-        // not come back with it (N-07).
-        self.memory.sender_removed(key);
+        match departure {
+            // Taken off on purpose: whatever a controller had it doing does
+            // not come back with it (N-07).
+            Departure::Removed => self.memory.sender_removed(key),
+            // Its app has gone and will be back: what a controller had it
+            // doing comes back with it.
+            Departure::Left => self.memory.left(key, memory::wall_clock()),
+        }
         self.counters.sender = self.counters.sender.wrapping_add(1);
         self.counters.flow = self.counters.flow.wrapping_add(1);
         self.counters.source = self.counters.source.wrapping_add(1);
@@ -535,12 +564,26 @@ impl NodeRegistry {
     /// same UUID, and a controller's saved route to it still points
     /// somewhere real.
     pub(crate) fn remove_receiver(&mut self, key: &str) -> bool {
+        self.take_receiver(key, Departure::Removed)
+    }
+
+    /// Takes a receiver off this node because the application that
+    /// registered it has gone — keeping what a controller had it receiving
+    /// (N-08, ADR 0022 addendum §3).
+    pub(crate) fn receiver_left(&mut self, key: &str) -> bool {
+        self.take_receiver(key, Departure::Left)
+    }
+
+    fn take_receiver(&mut self, key: &str, departure: Departure) -> bool {
         let key = key.trim();
         let Some(index) = self.receivers.iter().position(|r| r.key == key) else {
             return false;
         };
         self.receivers.remove(index);
-        self.memory.receiver_removed(key);
+        match departure {
+            Departure::Removed => self.memory.receiver_removed(key),
+            Departure::Left => self.memory.left(key, memory::wall_clock()),
+        }
         self.counters.receiver = self.counters.receiver.wrapping_add(1);
         self.restamp_device();
         true

@@ -33,7 +33,18 @@ pub const RECEIVER: &str = "receiver";
 pub const SENDER: &str = "sender";
 
 /// `POST` — stop advertising one of this attachment's resources.
+///
+/// `{token, key}` **removes** it: the app is saying the resource is gone
+/// (an OBS source deleted), and what a controller had it doing is
+/// forgotten. `{token, key, "leaving": true}` takes it off the same way but
+/// keeps that, for an app putting a resource away that it will bring back
+/// (ADR 0022 addendum §3, N-08). A host that predates the field ignores it
+/// and removes — which is what every host did before N-08, so an app on an
+/// older Bench gets that Bench's behaviour and nothing worse.
 pub const REMOVE: &str = "remove";
+
+/// The field on [`REMOVE`] that makes it *leaving* rather than removal.
+pub const LEAVING: &str = "leaving";
 
 /// `POST` — this receiver is not receiving after all (the app could not
 /// show what it was patched to).
@@ -50,6 +61,12 @@ pub const CHANGES: &str = "changes";
 pub const RESOURCES: &str = "resources";
 
 /// `POST` — give the lease back now rather than letting it expire.
+///
+/// Everything the attachment still owns comes off the node **as leaving**,
+/// exactly as a lapsed lease takes it (ADR 0022 addendum §3): an app
+/// quitting is not an app deleting its resources, so what a controller had
+/// them doing comes back when the same keys are registered again. An app
+/// that means *removed* says so resource by resource with [`REMOVE`] first.
 pub const DETACH: &str = "detach";
 
 /// `GET` — this machine's PTP clock, in full: lock state, offset, path
