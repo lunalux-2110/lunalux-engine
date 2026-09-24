@@ -1,7 +1,7 @@
 # M4-05 — NMOS receiver patching: the M4 milestone demo
 
 Session 2026-08-20, branch `task/M4-05-nmos-receiver-patch`. Task brief:
-`../../../../lunalux-meta/workflow/task-briefs/M4-05-nmos-receiver-patch.md`.
+`../../../../lunalux-meta/workflow/task-briefs/archive/M4-05-nmos-receiver-patch.md`.
 
 ## Bench
 

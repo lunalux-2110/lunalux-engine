@@ -1,6 +1,6 @@
 # PTP-01 — a follower that locks, measured on a Mac (2026-09-20)
 
-Evidence for `../../../../lunalux-meta/workflow/task-briefs/PTP-01-a-follower-that-locks-measured-on-mac.md`.
+Evidence for `../../../../lunalux-meta/workflow/task-briefs/archive/PTP-01-a-follower-that-locks-measured-on-mac.md`.
 Produced by `lunalux-ptpwatch` (this branch), against the house
 grandmaster `7c:2e:0d:ff:fe:1b:a4:74` on PTP domain 127 — the Blackmagic
 converter at 10.0.0.2, `clockClass` 248, ARB timescale, internal

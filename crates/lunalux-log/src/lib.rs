@@ -1,6 +1,6 @@
 //! One run's diagnostics as one file you can hand to someone else.
 //!
-//! Task brief: `../lunalux-meta/workflow/task-briefs/`L-01. The owner ran
+//! Task brief: `../lunalux-meta/workflow/task-briefs/archive/`L-01. The owner ran
 //! a three-stream performance test, got a good result, and had no way to
 //! keep the evidence except a screenshot. This crate is the answer: a
 //! **run** — one process lifetime — writes **one JSON Lines file** that is

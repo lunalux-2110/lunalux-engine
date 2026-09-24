@@ -1,6 +1,6 @@
 # P-04 — what starting and stopping a sender costs the streams already arriving
 
-Task brief: `lunalux-meta/workflow/task-briefs/P-04-starting-a-sender-disturbs-the-receivers.md`
+Task brief: `lunalux-meta/workflow/task-briefs/archive/P-04-starting-a-sender-disturbs-the-receivers.md`
 Machine: Mac14,2 (MacBook Air, Apple M2, 8 cores), macOS 26.6 · 2026-08-31
 Harness: `scripts/p04-sender-startup.sh` · instrument:
 `lunalux-pattern --startup-timing`

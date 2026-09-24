@@ -1,6 +1,6 @@
 # P-01 — what one 1080p60 send costs an M2 Air
 
-Task brief: `lunalux-meta/workflow/task-briefs/P-01-the-sender-stops-burning-a-core.md`
+Task brief: `lunalux-meta/workflow/task-briefs/archive/P-01-the-sender-stops-burning-a-core.md`
 Machine: Mac14,2 (MacBook Air, Apple M2, 8 cores), macOS 26.6 · 2026-08-30
 Harness: `scripts/p01-sender-cost.sh` — one `lunalux-pattern bars
 --size 1920x1080 --rate 60`, 40 s, per-thread CPU sampled once a second

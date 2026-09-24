@@ -1,7 +1,7 @@
 # M3-02 — clock adaptation: measured evidence
 
 Session 2026-08-18, branch `task/M3-02-clock-adaptation`. Task brief:
-`../../../../lunalux-meta/workflow/task-briefs/M3-02-clock-adaptation.md`
+`../../../../lunalux-meta/workflow/task-briefs/archive/M3-02-clock-adaptation.md`
 (full analysis is in its SESSION-NOTES; this directory is the raw
 artefacts those notes cite).
 

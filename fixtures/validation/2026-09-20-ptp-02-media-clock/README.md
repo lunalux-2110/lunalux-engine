@@ -1,6 +1,6 @@
 # PTP-02 — the media clock is the grandmaster's, and the converter takes it
 
-Evidence for `../../../../lunalux-meta/workflow/task-briefs/PTP-02-lock-the-media-clock-and-embed-audio.md`.
+Evidence for `../../../../lunalux-meta/workflow/task-briefs/archive/PTP-02-lock-the-media-clock-and-embed-audio.md`.
 Bench: prawnstar (`en5` = 10.0.0.100) sending, `BMD_Unit_A` (10.0.0.2,
 NMOS on :8090) receiving, house grandmaster
 `7C-2E-0D-FF-FE-1B-A4-74` on PTP domain 127.
