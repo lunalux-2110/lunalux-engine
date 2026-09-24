@@ -32,6 +32,10 @@
 # one-command updates is a later option, not built here.
 set -euo pipefail
 cd "$(dirname "$0")/.." || exit 1
+# Files in the package are what they are staged as. A box whose umask is
+# 002 (Ubuntu's default for a user with their own group) would otherwise
+# ship group-writable directories under /usr.
+umask 022
 
 # --- version -----------------------------------------------------------------
 # From `git describe`, reshaped for dpkg. A Debian version may not contain
@@ -286,3 +290,7 @@ dpkg-deb --info "$OUT" | sed -n '/Package:/,$p'
 echo
 ls -l "$OUT"
 sha256sum "$OUT"
+
+echo
+echo "==> checking the package (no install, no root)"
+bash scripts/deb/check-package.sh "$OUT"
