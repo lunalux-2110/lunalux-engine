@@ -56,6 +56,9 @@ struct Hosted {
     /// not stop asking, and a production counter for that would be surface
     /// nothing else reads.
     served: Arc<AtomicUsize>,
+    /// Set by [`Hosted::close`]: the accept thread lets the listener go.
+    closed: Arc<std::sync::atomic::AtomicBool>,
+    accepting: Option<std::thread::JoinHandle<()>>,
 }
 
 impl Hosted {
@@ -64,32 +67,77 @@ impl Hosted {
     }
 
     fn with_service(make: impl FnOnce(Arc<Node>) -> Service) -> Hosted {
+        Hosted::on(TcpListener::bind("127.0.0.1:0").expect("a free port"), make)
+    }
+
+    /// A host on a port somebody else was on a moment ago — the Bench that
+    /// replaces another on the port the settings file names.
+    fn on_port(port: u16, make: impl FnOnce(Arc<Node>) -> Service) -> Hosted {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let listener = loop {
+            match TcpListener::bind(("127.0.0.1", port)) {
+                Ok(listener) => break listener,
+                Err(e) if Instant::now() < deadline => {
+                    let _ = e;
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                Err(e) => panic!("port {port} never came free: {e}"),
+            }
+        };
+        Hosted::on(listener, make)
+    }
+
+    fn on(listener: TcpListener, make: impl FnOnce(Arc<Node>) -> Service) -> Hosted {
         let node = Arc::new(Node::new(NodeConfig::default(), Identity::in_memory()));
         let service = Arc::new(make(Arc::clone(&node)));
-        let listener = TcpListener::bind("127.0.0.1:0").expect("a free port");
         let port = listener.local_addr().unwrap().port();
 
         // The same shape Bench serves with: a few threads, each taking a
         // whole request and answering it. Enough of them that a parked long
         // poll never starves the rest.
-        let listener = Arc::new(listener);
+        // One thread owns the listener and hands each connection to a thread
+        // of its own — the shape that lets [`Hosted::close`] give the port
+        // back the moment it is asked, the way a quitting Bench does, even
+        // while a long poll is still being answered. Non-blocking so the
+        // accept loop can see it has been closed.
+        listener.set_nonblocking(true).unwrap();
         let served = Arc::new(AtomicUsize::new(0));
-        for _ in 0..6 {
-            let listener = Arc::clone(&listener);
+        let closed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let accepting = {
             let service = Arc::clone(&service);
             let served = Arc::clone(&served);
-            std::thread::spawn(move || {
-                for stream in listener.incoming() {
-                    let Ok(stream) = stream else { return };
+            let closed = Arc::clone(&closed);
+            Some(std::thread::spawn(move || {
+                while !closed.load(Ordering::SeqCst) {
+                    let Ok((stream, _)) = listener.accept() else {
+                        std::thread::sleep(Duration::from_millis(2));
+                        continue;
+                    };
+                    let _ = stream.set_nonblocking(false);
                     served.fetch_add(1, Ordering::Relaxed);
-                    answer(&service, stream);
+                    let service = Arc::clone(&service);
+                    std::thread::spawn(move || answer(&service, stream));
                 }
-            });
-        }
+            }))
+        };
         Hosted {
             port,
             service,
             served,
+            closed,
+            accepting,
+        }
+    }
+
+    /// Bench quits: the port closes. A long poll already being answered
+    /// finishes on the service's own patience — which a test that quits a
+    /// host sets short, since a real Bench exiting takes that socket with
+    /// it at once and this one cannot (macOS will not `shutdown` a socket
+    /// its peer has half-closed, and a request's client always has).
+    fn close(mut self) {
+        self.closed.store(true, Ordering::SeqCst);
+        if let Some(thread) = self.accepting.take() {
+            let _ = thread.join();
         }
     }
 
@@ -950,4 +998,181 @@ fn the_scan_route_is_a_read_at_one_segment() {
         .service
         .respond("GET", &format!("{}/ptp/scan", wire::PREFIX), None);
     assert_eq!(answer.status, 404);
+}
+
+/// A LunaLux Bench from before the node service (v0.2.4 and older), as the
+/// loopback port sees it: a web server that answers every request, and
+/// answers a route it does not have with `404 not found` in plain text —
+/// not the node service's JSON. `/api/status` carries its version, which
+/// every Bench has served since R-02.
+///
+/// With no version, it is instead something that is not a Bench at all:
+/// the same 404 for everything, `/api/status` included.
+struct OldBench {
+    port: u16,
+    stop: Arc<std::sync::atomic::AtomicBool>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl OldBench {
+    fn start(version: &str) -> OldBench {
+        OldBench::serving(Some(version.to_string()))
+    }
+
+    fn stranger() -> OldBench {
+        OldBench::serving(None)
+    }
+
+    fn serving(version: Option<String>) -> OldBench {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("a free port");
+        let port = listener.local_addr().unwrap().port();
+        listener.set_nonblocking(true).unwrap();
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let thread = {
+            let stop = Arc::clone(&stop);
+            std::thread::spawn(move || {
+                while !stop.load(Ordering::SeqCst) {
+                    let Ok((mut stream, _)) = listener.accept() else {
+                        std::thread::sleep(Duration::from_millis(5));
+                        continue;
+                    };
+                    let _ = stream.set_nonblocking(false);
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(1)));
+                    let mut head = [0u8; 4096];
+                    let read = stream.read(&mut head).unwrap_or(0);
+                    let request = String::from_utf8_lossy(&head[..read]).to_string();
+                    let (status, body) = match &version {
+                        Some(version) if request.starts_with("GET /api/status ") => {
+                            ("200 OK", format!(r#"{{"version":"{version}"}}"#))
+                        }
+                        _ => ("404 Not Found", "not found".to_string()),
+                    };
+                    let _ = stream.write_all(
+                        format!(
+                            "HTTP/1.1 {status}\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+                            body.len()
+                        )
+                        .as_bytes(),
+                    );
+                }
+            })
+        };
+        OldBench {
+            port,
+            stop,
+            thread: Some(thread),
+        }
+    }
+
+    /// Quit it, and give the port back.
+    fn quit(mut self) -> u16 {
+        self.stop.store(true, Ordering::SeqCst);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+        self.port
+    }
+}
+
+impl Drop for OldBench {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+fn until_note(client: &Client, what: &str, has: &str) -> String {
+    let mut last = String::new();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        last = client.presence().note;
+        if last.contains(has) {
+            return last;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    panic!("waited five seconds for {what}; the note said:\n{last}");
+}
+
+/// OBS-08 finding 3: a Bench *was* running — one too old to host the node
+/// — and the panel said Bench was not running. The note now names the
+/// release that is there and says what to do about it.
+#[test]
+fn an_old_bench_is_named_as_too_old_rather_than_not_running() {
+    let old = OldBench::start("v0.2.4");
+    let client = obs(old.port);
+    client.register_receiver("3f2a", "Camera 4", "", None);
+    let note = until_note(&client, "the old Bench to be recognised", "too old");
+    assert!(!client.presence().attached);
+    assert!(note.contains("v0.2.4"), "the version is named: {note}");
+    assert!(note.contains("Update Bench"), "{note}");
+    assert!(!note.contains("not running"), "it is running: {note}");
+    assert!(note.contains("works either way"), "{note}");
+}
+
+/// Nothing on the port at all is still said the way it always was.
+#[test]
+fn nothing_on_the_port_is_said_as_bench_not_running() {
+    let port = OldBench::stranger().quit();
+    let client = obs(port);
+    let note = until_note(&client, "the first attempt", "not running");
+    assert!(note.contains("not available"), "{note}");
+}
+
+/// Something that is not a Bench on Bench's port: a different fix again,
+/// and the note says which port.
+#[test]
+fn a_stranger_on_the_port_is_not_called_a_bench() {
+    let stranger = OldBench::stranger();
+    let client = obs(stranger.port);
+    let note = until_note(&client, "the stranger to be recognised", "Another program");
+    assert!(note.contains(&stranger.port.to_string()), "{note}");
+    assert!(!note.contains("too old"), "{note}");
+}
+
+/// OBS-08 finding 2, on one client: OBS loads while an old Bench holds the
+/// port, the old Bench is quit, the current one starts **on the same port**
+/// — and the source is on the node with no OBS restart. The client that
+/// attaches is the one that failed; nothing is re-created.
+#[test]
+fn the_same_client_attaches_when_a_current_bench_replaces_an_old_one() {
+    let old = OldBench::start("v0.2.4");
+    let client = obs(old.port);
+    client.register_receiver("3f2a", "Camera 4", "", None);
+    until_note(&client, "the old Bench to be recognised", "too old");
+
+    let port = old.quit();
+    let hosted = Hosted::on_port(port, Service::new);
+    until("the same client to reach the new Bench's node", || {
+        hosted.advertised_receiver("Camera 4").is_some()
+    });
+    assert!(client.presence().attached);
+}
+
+/// Bench quit and started again on the same port, with the app running
+/// throughout: the source is back on the node with no help, and the note
+/// said "not running" in between.
+#[test]
+fn the_same_client_comes_back_after_bench_restarts() {
+    let quick =
+        |node| Service::with_timing(node, Duration::from_secs(30), Duration::from_millis(200));
+    let first = Hosted::with_service(quick);
+    let port = first.port;
+    let client = obs(port);
+    client.register_receiver("3f2a", "Camera 4", "", None);
+    until("the source to reach the first Bench", || {
+        first.advertised_receiver("Camera 4").is_some()
+    });
+
+    // Quit: the port closes.
+    first.close();
+    until_note(&client, "the client to notice Bench quit", "not running");
+
+    let second = Hosted::on_port(port, quick);
+    until("the same client to reach the restarted Bench", || {
+        second.advertised_receiver("Camera 4").is_some()
+    });
+    assert!(client.presence().attached);
 }

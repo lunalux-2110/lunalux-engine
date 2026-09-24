@@ -1008,10 +1008,12 @@ impl Config {
 ///
 /// A laptop with one NIC has the default route on that NIC, so there is no
 /// route-free candidate and kernel order picks it — the same answer as
-/// before. [`lunalux_net::default_route_interfaces`] returns an empty list
-/// on every platform but Linux, and an empty list means "no opinion", so
-/// **macOS discovery is byte-for-byte what it was**. See that function for
-/// why the Darwin routing table was left alone.
+/// before. On macOS, [`lunalux_net::default_route_interfaces`] answered
+/// nothing until OBS-08, and now asks the kernel which interface its
+/// default route leaves from — so a Mac with a management NIC and a media
+/// NIC chooses the media one on its first run, as the Linux box does, and
+/// a LunaLux source added in OBS makes the same choice Bench does. See that
+/// function for how, and for its one limit.
 pub fn discover_interface(interfaces: &[Interface]) -> Option<String> {
     pick_interface(interfaces, &lunalux_net::default_route_interfaces())
 }

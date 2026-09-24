@@ -297,24 +297,65 @@ fn usable_interface_names(all: &[Interface]) -> Vec<String> {
 /// interface and needs no privilege, no netlink socket and no new
 /// dependency.
 ///
-/// **Everywhere else, including macOS, this returns an empty list** — no
-/// opinion, so discovery falls back to kernel order exactly as it did
-/// before this function existed. That is deliberate rather than
-/// unfinished: reading Darwin's routing table means a `sysctl`
-/// `NET_RT_DUMP` walk over variable-length `rt_msghdr` records, and doing
-/// it would change what a *first run on every Mac* chooses. LX-03's brief
-/// asks to keep macOS byte-for-byte where possible, and the two-NIC
-/// ambiguity this solves is the Linux box's today. The Darwin arm is a
-/// self-contained addition when a Mac wants it.
+/// **macOS and the other BSDs** ask the kernel which way it would send an
+/// off-link packet: a UDP socket `connect`ed to a documentation address
+/// (TEST-NET-1, RFC 5737) sends nothing, and `getsockname` then says which
+/// local address the default route leaves from; the interface holding that
+/// address is the answer. No privilege, no packet, no new dependency — and
+/// no `sysctl` `NET_RT_DUMP` walk over variable-length `rt_msghdr` records,
+/// which is the one other way to ask. It names the *primary* default route
+/// only: a Mac with a second, scoped default on another NIC reports the
+/// first. That is the one the kernel uses, and the one that matters here.
+///
+/// LX-03 left macOS out, to keep a first run on every Mac choosing what it
+/// always had. OBS-08 is the Mac wanting it: a LunaLux source added in OBS
+/// on the project's own bench joined on the management NIC, and the rule
+/// that chooses a new source's interface has to be the rule Bench's first
+/// run uses, or the two disagree about which NIC is the media network.
+///
+/// **Anywhere else** this returns an empty list — no opinion.
 pub fn default_route_interfaces() -> Vec<String> {
     #[cfg(target_os = "linux")]
     {
         parse_proc_net_route(&std::fs::read_to_string("/proc/net/route").unwrap_or_default())
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(all(unix, not(target_os = "linux")))]
+    {
+        default_route_source()
+            .and_then(|address| {
+                let interfaces = list_interfaces().ok()?;
+                holding(&interfaces, address)
+            })
+            .into_iter()
+            .collect()
+    }
+    #[cfg(not(unix))]
     {
         Vec::new()
     }
+}
+
+/// The local address the kernel would send an off-link packet from, if it
+/// has anywhere to send one.
+#[cfg(all(unix, not(target_os = "linux")))]
+fn default_route_source() -> Option<Ipv4Addr> {
+    let socket = std::net::UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).ok()?;
+    // With no default route this fails with ENETUNREACH, which is the
+    // honest "no opinion".
+    socket.connect((Ipv4Addr::new(192, 0, 2, 1), 9)).ok()?;
+    match socket.local_addr().ok()?.ip() {
+        std::net::IpAddr::V4(address) if !address.is_unspecified() => Some(address),
+        _ => None,
+    }
+}
+
+/// The non-loopback interface that holds `address`, by kernel name.
+#[cfg_attr(target_os = "linux", allow(dead_code))]
+fn holding(interfaces: &[Interface], address: Ipv4Addr) -> Option<String> {
+    interfaces
+        .iter()
+        .find(|i| !i.flags.is_loopback && i.ipv4.contains(&address))
+        .map(|i| i.name.clone())
 }
 
 /// The interface names holding a default route, out of `/proc/net/route`'s
@@ -815,6 +856,29 @@ eno1\t00000000\t0101A8C0\t0003\t0\t0\t600\t00000000\t0\t0\t0\n";
                 "default route names '{routed}', which is not in {names:?}"
             );
         }
+    }
+
+    /// The Darwin arm's matching half: the address the default route leaves
+    /// from names the interface holding it, and never loopback.
+    #[test]
+    fn the_default_route_source_names_the_interface_holding_it() {
+        let mut interfaces = list_interfaces().unwrap();
+        let Some(real) = interfaces
+            .iter()
+            .find(|i| !i.flags.is_loopback && i.primary_ipv4().is_some())
+            .cloned()
+        else {
+            return; // a host with no addressed NIC has nothing to match
+        };
+        let address = real.primary_ipv4().unwrap();
+        assert_eq!(holding(&interfaces, address), Some(real.name.clone()));
+        assert_eq!(holding(&interfaces, Ipv4Addr::new(192, 0, 2, 77)), None);
+        for i in &mut interfaces {
+            if i.flags.is_loopback {
+                i.ipv4.push(Ipv4Addr::new(192, 0, 2, 78));
+            }
+        }
+        assert_eq!(holding(&interfaces, Ipv4Addr::new(192, 0, 2, 78)), None);
     }
 
     #[test]

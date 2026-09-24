@@ -1087,6 +1087,45 @@ void lunalux_receiver_free(LlReceiver *receiver);
 char *lunalux_interface_list(void);
 
 /**
+ * The interface this machine's media network is on: what a new receiver
+ * should join on when nobody has said otherwise.
+ *
+ * The same choice Bench makes, from the same place: the interface in this
+ * machine's settings file (`[network] interface`, which Bench's Settings
+ * page writes), and when that is empty, the rule Bench's first run uses —
+ * a usable, addressed, non-loopback interface, preferring one with **no**
+ * default route on it, because a 2110 media network is an island
+ * (LX-03; `lunalux_config::discover_interface`). The settings file is read,
+ * never written.
+ *
+ * OBS-08: a source added in OBS used to join on "the kernel's choice",
+ * which on a machine with a management NIC and a media NIC is the
+ * management one — no BPF tap, no multicast from the plant, and a black
+ * source two seconds later. A consumer puts this in a new resource's
+ * defaults, so a fresh one is a working configuration.
+ *
+ * Returns a string to free with `lunalux_string_free`, or null if this
+ * machine has no interface a media flow could use (reason in
+ * `lunalux_last_error()`).
+ */
+char *lunalux_media_interface(void);
+
+/**
+ * Whether `name` is the interface this machine's default route leaves by.
+ *
+ * That is the management network on a 2110 machine, almost always — the
+ * media network has no gateway — so a receiver about to join on it is
+ * worth a sentence to the person who chose it. Returns 1 if it is, 0 if it
+ * is not or the platform cannot say (an empty answer is "no opinion", never
+ * a guess), and 0 for null.
+ *
+ * # Safety
+ *
+ * `name` must be null or a NUL-terminated C string.
+ */
+int32_t lunalux_interface_has_default_route(const char *name);
+
+/**
  * The SDP a sender with this configuration **would** emit, without
  * opening a socket.
  *
