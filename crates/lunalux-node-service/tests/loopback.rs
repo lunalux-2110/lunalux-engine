@@ -88,7 +88,40 @@ impl Hosted {
     }
 
     fn on(listener: TcpListener, make: impl FnOnce(Arc<Node>) -> Service) -> Hosted {
-        let node = Arc::new(Node::new(NodeConfig::default(), Identity::in_memory()));
+        Hosted::with_identity(listener, Identity::in_memory(), make)
+    }
+
+    /// A host whose node keeps its state in files, as Bench's does — what a
+    /// test of a *restart* needs, since the node remembers across one
+    /// through them. `port` 0 for any free one.
+    fn stateful(
+        port: u16,
+        state: &std::path::Path,
+        make: impl FnOnce(Arc<Node>) -> Service,
+    ) -> Hosted {
+        let listener = if port == 0 {
+            TcpListener::bind("127.0.0.1:0").expect("a free port")
+        } else {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                match TcpListener::bind(("127.0.0.1", port)) {
+                    Ok(listener) => break listener,
+                    Err(_) if Instant::now() < deadline => {
+                        std::thread::sleep(Duration::from_millis(20))
+                    }
+                    Err(e) => panic!("port {port} never came free: {e}"),
+                }
+            }
+        };
+        Hosted::with_identity(listener, Identity::open(state), make)
+    }
+
+    fn with_identity(
+        listener: TcpListener,
+        identity: Identity,
+        make: impl FnOnce(Arc<Node>) -> Service,
+    ) -> Hosted {
+        let node = Arc::new(Node::new(NodeConfig::default(), identity));
         let service = Arc::new(make(Arc::clone(&node)));
         let port = listener.local_addr().unwrap().port();
 
@@ -1175,4 +1208,91 @@ fn the_same_client_comes_back_after_bench_restarts() {
         second.advertised_receiver("Camera 4").is_some()
     });
     assert!(client.presence().attached);
+}
+
+/// N-07 — ADR 0022 addendum §2: **a restart of the host does not change
+/// what is on air.** The OBS-08 finding this answers: a Bench quit and
+/// restart brought every source back on the node — and unrouted, because
+/// the node came back with every receiver inactive, the resync said "not
+/// receiving", and the source obeyed. On air went black on every Bench
+/// update.
+///
+/// Now the node remembers what a controller had routed, and the same
+/// client, re-attaching to the restarted host, resyncs to the same route.
+#[test]
+fn a_routed_source_is_still_routed_after_bench_restarts() {
+    let dir = std::env::temp_dir().join(format!("lunalux-n07-loopback-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let state = dir.join(lunalux_nmos_node::STATE_FILE_NAME);
+    let quick =
+        |node| Service::with_timing(node, Duration::from_secs(30), Duration::from_millis(200));
+
+    let first = Hosted::stateful(0, &state, quick);
+    let port = first.port;
+    let client = obs(port);
+    client.register_receiver("3f2a", "Camera 4", "", None);
+    until("the source to reach the first Bench", || {
+        first.advertised_receiver("Camera 4").is_some()
+    });
+    let id = first.advertised_receiver("Camera 4").unwrap()["id"]
+        .as_str()
+        .expect("an id")
+        .to_string();
+    first.patch(
+        &id,
+        json!({
+            "sender_id": "5b1e3c2a-7d4f-4e8a-9c1b-2a3d4e5f6071",
+            "master_enable": true,
+            "transport_file": { "type": "application/sdp", "data": SDP },
+            "activation": { "mode": "activate_immediate" },
+        }),
+    );
+    until("the route to reach the source", || {
+        client
+            .take_change("3f2a")
+            .is_some_and(|change| change.receiving)
+    });
+
+    // Bench quits — an update, a crash — and a new one starts on the same
+    // port over the same state files.
+    first.close();
+    until_note(&client, "the client to notice Bench quit", "not running");
+    let second = Hosted::stateful(port, &state, quick);
+
+    // The same client re-attaches, re-registers and resyncs by itself. What
+    // it hears must be the route it had — never "not receiving".
+    let mut heard = Vec::new();
+    until("the source to resync to the route it had", || {
+        if let Some(change) = client.take_change("3f2a") {
+            heard.push(change.receiving);
+            return change.receiving;
+        }
+        false
+    });
+    assert!(
+        heard.iter().all(|receiving| *receiving),
+        "the source was never told to stop: {heard:?}"
+    );
+    let routed = second
+        .node()
+        .receiver_states()
+        .into_iter()
+        .find(|state| state.label == "Camera 4")
+        .expect("the source is on the restarted node");
+    assert!(routed.receiving);
+    assert_eq!(routed.sdp.as_deref(), Some(SDP), "the same stream");
+    assert_eq!(routed.destination, Some(("239.21.10.1".to_string(), 5004)));
+    assert_eq!(
+        second.advertised_receiver("Camera 4").unwrap()["id"],
+        id.as_str(),
+        "the same receiver"
+    );
+    assert_eq!(
+        second.advertised_receiver("Camera 4").unwrap()["subscription"]["sender_id"],
+        "5b1e3c2a-7d4f-4e8a-9c1b-2a3d4e5f6071",
+        "subscribed to the same sender"
+    );
+    second.close();
+    let _ = std::fs::remove_dir_all(&dir);
 }

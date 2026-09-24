@@ -15,9 +15,11 @@
 //! generate a stream of false alarms for everything on the network watching
 //! it.
 
-use crate::connection::{self, ConnectionState, SenderConnectionState, SenderWire};
+use crate::connection::{self, ActivationMode, ConnectionState, SenderConnectionState, SenderWire};
 use crate::error::NodeError;
 use crate::identity::Identity;
+use crate::is05::{self, ReceiverChange, SenderChange};
+use crate::memory::{self, Memory};
 use crate::resource::{
     Core, DeviceResource, FlowFormat, FlowResource, NodeConfig, NodeResource, ReceiverRegistration,
     ReceiverResource, SenderRegistration, SenderResource, SourceResource, CONNECTION_API_VERSION,
@@ -74,11 +76,26 @@ pub(crate) struct NodeRegistry {
     pub(crate) senders: Vec<RegisteredSender>,
     pub(crate) receivers: Vec<RegisteredReceiver>,
     counters: Counters,
+    /// What a controller last had on air, kept across a restart of the
+    /// host (N-07, ADR 0022 addendum §2). See [`crate::memory`].
+    memory: Memory,
+    /// Activations made on a controller's behalf when a remembered key
+    /// came back, waiting for the host to carry them out — handed over by
+    /// [`crate::Node::due_activations`] like a scheduled one coming due.
+    pub(crate) restored: Vec<ReceiverChange>,
+    /// The sender half of `restored`.
+    pub(crate) restored_senders: Vec<SenderChange>,
 }
 
 impl NodeRegistry {
     /// Builds the node and its device, giving each the id it had last time.
     pub(crate) fn new(config: NodeConfig, mut identity: Identity) -> Self {
+        // Beside the identity file and named after it; a node whose
+        // identity is not written down remembers nothing either.
+        let memory = Memory::open(
+            identity.path().map(memory::path_beside),
+            memory::wall_clock(),
+        );
         let mut clock = VersionClock::new();
         let [node_id, device_id] = identity.ids_for(["node", "device"]);
         let node = NodeResource {
@@ -114,6 +131,9 @@ impl NodeRegistry {
             senders: Vec::new(),
             receivers: Vec::new(),
             counters: Counters::default(),
+            memory,
+            restored: Vec::new(),
+            restored_senders: Vec::new(),
         }
     }
 
@@ -155,7 +175,63 @@ impl NodeRegistry {
     /// Anything that went wrong loading or saving this node's identity —
     /// every one of which means "these ids may not be the same next time".
     pub(crate) fn identity_warnings(&self) -> Vec<String> {
-        self.identity.warnings().to_vec()
+        let mut warnings = self.identity.warnings().to_vec();
+        warnings.extend(self.memory.warnings().iter().cloned());
+        warnings
+    }
+
+    /// Marks what is on the node as still here, and lets go of remembered
+    /// routes whose resources have not come back in a week. Cheap to call
+    /// on every tick: it does its work once an hour.
+    pub(crate) fn tend_memory(&mut self) {
+        let receivers: Vec<String> = self.receivers.iter().map(|r| r.key.clone()).collect();
+        let senders: Vec<String> = self.senders.iter().map(|s| s.key.clone()).collect();
+        self.memory.tend(
+            memory::wall_clock(),
+            |key| receivers.iter().any(|k| k == key),
+            |key| senders.iter().any(|k| k == key),
+        );
+    }
+
+    /// Puts a receiver that has just come back where a controller last
+    /// had it (N-07). Replays the controller's activation through the
+    /// same staged-then-active path a PATCH takes, so a restored receiver
+    /// is in every way one a controller has just routed, and queues the
+    /// change for the host to carry out.
+    fn restore_receiver(&mut self, index: usize) {
+        let key = self.receivers[index].key.clone();
+        let Some(patch) = self.memory.receiver(&key).cloned() else {
+            return;
+        };
+        match connection::apply_patch(&self.receivers[index].staged, &patch) {
+            Ok(staged) if staged.requested == Some(ActivationMode::Immediate) => {
+                self.stage(index, staged.state);
+                let active = self.activate(index, ResourceVersion::now());
+                let change = is05::change_for(self, index, &active);
+                self.restored.push(change);
+            }
+            // Written by this node, so unreadable means the node changed
+            // what it accepts. Forgotten rather than retried every launch.
+            _ => self.memory.receiver_removed(&key),
+        }
+    }
+
+    /// The sender half of [`NodeRegistry::restore_receiver`].
+    fn restore_sender(&mut self, index: usize) {
+        let key = self.senders[index].key.clone();
+        let Some(patch) = self.memory.sender(&key).cloned() else {
+            return;
+        };
+        let wire = self.senders[index].wire();
+        match connection::apply_sender_patch(&self.senders[index].staged, &patch, &wire) {
+            Ok(staged) if staged.requested == Some(ActivationMode::Immediate) => {
+                self.stage_sender(index, staged.state);
+                let active = self.activate_sender(index, ResourceVersion::now());
+                let change = is05::sender_change_for(self, index, &active);
+                self.restored_senders.push(change);
+            }
+            _ => self.memory.sender_removed(&key),
+        }
     }
 
     /// Adds a sender, or updates the one already registered under this key.
@@ -301,6 +377,14 @@ impl NodeRegistry {
             Some(index) => self.senders[index] = entry,
             None => self.senders.push(entry),
         }
+        // Back after a restart of the host, and a controller had it on:
+        // on again (N-07). Only a sender a controller can start was ever
+        // started by one.
+        if existing.is_none() && registration.controllable {
+            let index = self.senders.len() - 1;
+            self.memory.seen(key, memory::wall_clock());
+            self.restore_sender(index);
+        }
         if source_changed {
             self.counters.source = self.counters.source.wrapping_add(1);
         }
@@ -334,6 +418,9 @@ impl NodeRegistry {
             return false;
         };
         self.senders.remove(index);
+        // Taken off on purpose: whatever a controller had it doing does
+        // not come back with it (N-07).
+        self.memory.sender_removed(key);
         self.counters.sender = self.counters.sender.wrapping_add(1);
         self.counters.flow = self.counters.flow.wrapping_add(1);
         self.counters.source = self.counters.source.wrapping_add(1);
@@ -421,6 +508,13 @@ impl NodeRegistry {
         if changed {
             self.counters.receiver = self.counters.receiver.wrapping_add(1);
         }
+        // Back after a restart of the host, and a controller had it
+        // routed: routed again (N-07).
+        if existing.is_none() {
+            let index = self.receivers.len() - 1;
+            self.memory.seen(key, memory::wall_clock());
+            self.restore_receiver(index);
+        }
         if existing.is_none() {
             self.restamp_device();
         }
@@ -446,6 +540,7 @@ impl NodeRegistry {
             return false;
         };
         self.receivers.remove(index);
+        self.memory.receiver_removed(key);
         self.counters.receiver = self.counters.receiver.wrapping_add(1);
         self.restamp_device();
         true
@@ -481,6 +576,12 @@ impl NodeRegistry {
         entry.receiver.active = active.master_enable;
         entry.receiver.core.version = self.clock.stamp();
         self.counters.receiver = self.counters.receiver.wrapping_add(1);
+        // A controller's activation, and the only thing remembered across
+        // a restart of the host (see `crate::memory` for why a host's own
+        // reports are not).
+        let key = entry.key.clone();
+        self.memory
+            .receiver_activated(&key, &active, memory::wall_clock());
         active
     }
 
@@ -549,6 +650,9 @@ impl NodeRegistry {
         entry.sender.subscription_receiver_id = active.receiver_id;
         entry.sender.core.version = self.clock.stamp();
         self.counters.sender = self.counters.sender.wrapping_add(1);
+        let key = entry.key.clone();
+        self.memory
+            .sender_activated(&key, &active, memory::wall_clock());
         active
     }
 
