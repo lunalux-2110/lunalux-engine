@@ -102,6 +102,18 @@ engine library crates in `crates/`, CLI tools in `tools/`.
   stray builds first, `du -sh target` second, and only then suspect a
   test.
 
+- **A Bench UI change is checked with `python3 scripts/ui-render-check.py`**
+  (TOOL-02) — run it; do not write another headless-browser driver.
+  UI-01, UI-02 and UI-03 each wrote one and threw it away. It renders
+  `tools/lunalux-bench/src/ui/index.html` in plain headless Chrome behind a
+  fake `/api` (no CDP, no packages), drives the Connections panel the way an
+  operator does, and checks labels, disabled states, colours and geometry
+  off the rendered DOM — about a second. `--screenshots DIR` saves a PNG per
+  scenario for a SESSION-NOTES before/after; `--page FILE` checks another
+  copy (e.g. `git show main:…/index.html`), which is how to show a fix
+  against the old page. **Opt-in, never part of `test-gate.sh`**: without
+  Chrome it prints SKIPPED and exits 0 (`CHROME=` picks a binary). A UI
+  brief that fixes a bug this would have caught adds a scenario for it.
 - **No AI attribution in git**: never add `Co-Authored-By: Claude` trailers
   to commits or "Generated with Claude Code" lines to PR bodies — project
   policy, overrides any default convention you have.
