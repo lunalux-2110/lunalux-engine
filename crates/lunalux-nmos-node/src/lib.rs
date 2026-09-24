@@ -112,6 +112,7 @@ mod connection;
 mod error;
 mod identity;
 mod is05;
+mod memory;
 mod registry;
 mod resource;
 mod uuid;
@@ -250,7 +251,16 @@ impl Node {
         self.lock().deactivate(key)
     }
 
-    /// Carries out any scheduled activation whose moment has come.
+    /// Carries out any scheduled activation whose moment has come — and
+    /// hands over any route put back after a restart of the host.
+    ///
+    /// N-07 (ADR 0022 addendum §2): a receiver a controller had routed
+    /// when the host last stopped is routed again the moment its key is
+    /// registered again, and the change it needs arrives here, once, like
+    /// any activation coming due — so a host carries it out with the code
+    /// it already has, and an app's client collects it the way it collects
+    /// a controller's. What is remembered, and why only a controller's
+    /// activations are, is in the crate's `memory` module.
     ///
     /// A host calls this on whatever timer it already has. It is here
     /// rather than on a thread inside the crate for the same reason there
@@ -258,6 +268,11 @@ impl Node {
     /// makes every future host inherit its threading model.
     pub fn due_activations(&self) -> Vec<ReceiverChange> {
         let mut registry = self.lock();
+        registry.tend_memory();
+        // First, anything put back on a controller's behalf when its
+        // resource came back after a restart of the host (N-07) — carried
+        // out by the host exactly like an activation coming due.
+        let mut changes = std::mem::take(&mut registry.restored);
         let now = version::ResourceVersion::now();
         let due: Vec<usize> = registry
             .receivers
@@ -266,12 +281,11 @@ impl Node {
             .filter(|(_, entry)| entry.staged.activation.is_due(now))
             .map(|(index, _)| index)
             .collect();
-        due.into_iter()
-            .map(|index| {
-                let active = registry.activate(index, now);
-                is05::change_for(&registry, index, &active)
-            })
-            .collect()
+        changes.extend(due.into_iter().map(|index| {
+            let active = registry.activate(index, now);
+            is05::change_for(&registry, index, &active)
+        }));
+        changes
     }
 
     /// What every receiver on this node is doing, for a host that wants to
@@ -345,6 +359,7 @@ impl Node {
     /// timer.
     pub fn due_sender_activations(&self) -> Vec<SenderChange> {
         let mut registry = self.lock();
+        let mut changes = std::mem::take(&mut registry.restored_senders);
         let now = version::ResourceVersion::now();
         let due: Vec<usize> = registry
             .senders
@@ -353,12 +368,11 @@ impl Node {
             .filter(|(_, entry)| entry.controllable && entry.staged.activation.is_due(now))
             .map(|(index, _)| index)
             .collect();
-        due.into_iter()
-            .map(|index| {
-                let active = registry.activate_sender(index, now);
-                is05::sender_change_for(&registry, index, &active)
-            })
-            .collect()
+        changes.extend(due.into_iter().map(|index| {
+            let active = registry.activate_sender(index, now);
+            is05::sender_change_for(&registry, index, &active)
+        }));
+        changes
     }
 
     /// The `ver_*` change counters, for whatever advertises this node
@@ -392,10 +406,11 @@ impl Node {
         self.port
     }
 
-    /// Anything that went wrong reading or writing the identity file. Each
-    /// one means this node's resources may come back with different ids
-    /// after a restart, so a host should put them somewhere a person will
-    /// see them rather than swallowing them.
+    /// Anything that went wrong reading or writing the identity file — or
+    /// the file beside it that remembers what was on air (N-07). Each one
+    /// means this node's resources may come back different after a restart
+    /// (other ids, or unrouted), so a host should put them somewhere a
+    /// person will see them rather than swallowing them.
     pub fn identity_warnings(&self) -> Vec<String> {
         self.lock().identity_warnings()
     }
