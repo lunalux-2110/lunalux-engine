@@ -203,6 +203,25 @@ macOS, Vulkan or DX12 elsewhere. Where there is none they skip with a
 message saying the shader was **not** validated in that run, rather than
 passing quietly.
 
+## Installing on Ubuntu (operators)
+
+An Ubuntu operator installs one file, the way a Mac operator installs the
+`.pkg` (ADR 0031):
+
+```sh
+sudo apt install ./lunalux_<version>_amd64.deb    # or double-click it
+```
+
+Then LunaLux Bench and LunaLux Viewer are in the app grid with the Mac's
+icons. Bench starts at login. The install grants PTP what it needs
+(network capabilities, the `clock` group) and pulls in avahi and Vulkan.
+`apt remove lunalux` takes it all away again.
+
+`bash scripts/build-deb.sh` builds the package, on Linux or from a Mac
+via `the-brain`; `scripts/deb/README.md` has what is in it and why. The
+source build below stays the path for development and other distros, and
+the two never share a file.
+
 ## Running on Linux
 
 The engine builds and runs on Linux: the receive path is portable

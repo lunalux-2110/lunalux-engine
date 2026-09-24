@@ -1,0 +1,41 @@
+    Finished `release` profile [optimized] target(s) in 1m 45s
+==> staging dist/deb/lunalux_0.3.0+103.g2a73134_amd64
+==> checking run-time libraries are covered by Depends
+    libc.so.6                  libc6
+    libEGL.so.1                libegl1
+    libgcc_s.so.1              libgcc-s1
+    libm.so.6                  libc6
+    libwayland-client.so.0     libwayland-client0
+    libwayland-egl.so.1        libwayland-egl1
+    libX11.so.6                libx11-6
+    libX11-xcb.so.1            libx11-xcb1
+    libXcursor.so.1            libxcursor1
+    libXi.so.6                 libxi6
+    libxkbcommon.so.0          libxkbcommon0
+    libxkbcommon-x11.so.0      not on this box (declared by name above)
+==> checking launchers
+dist/deb/lunalux_0.3.0+103.g2a73134_amd64/usr/share/applications/org.lunalux.bench.desktop: hint: value "AudioVideo;Video;Network;" for key "Categories" in group "Desktop Entry" contains more than one main category; application might appear more than once in the application menu
+==> packing dist/lunalux_0.3.0+103.g2a73134_amd64.deb
+ Package: lunalux
+ Version: 0.3.0+103.g2a73134
+ Architecture: amd64
+ Maintainer: LunaLux 2110 contributors
+ Installed-Size: 39304
+ Depends: libavahi-compat-libdnssd1 (>= 0.6.16), libc6 (>= 2.43), libgcc-s1 (>= 4.2), avahi-daemon, libcap2-bin, libvulkan1, mesa-vulkan-drivers | vulkan-icd, libwayland-client0, libwayland-egl1, libxkbcommon0, libegl1, libx11-6, libx11-xcb1, libxcursor1, libxi6, libxkbcommon-x11-0, xdg-utils
+ Recommends: zenity, libnotify-bin
+ Section: video
+ Priority: optional
+ Homepage: https://github.com/lunalux-2110/lunalux-engine
+ Description: SMPTE ST 2110 bench, viewer and multiviewer
+  LunaLux Bench, LunaLux Viewer, the multiviewer, lunalux-probe and
+  lunalux-pattern: an open ST 2110 suite with its own PTP follower and
+  NMOS node.
+  .
+  Installing grants what they need, so nothing is set up by hand: network
+  capabilities for PTP hardware timestamps, the clock group for the NIC's
+  PTP clock, and a Bench that starts at login.
+
+-rw-r--r-- 1 engineer engineer 12625288 Sep 23 20:04 dist/lunalux_0.3.0+103.g2a73134_amd64.deb
+62c16bbf2e7cb7c0586da881182b5ab37726aa3f809a641f6f80574e092b05d6  dist/lunalux_0.3.0+103.g2a73134_amd64.deb
+-rw-r--r--  1 engineer  staff  12625288 Sep 23 20:04 dist/lunalux_0.3.0+103.g2a73134_amd64.deb
+exit 0
