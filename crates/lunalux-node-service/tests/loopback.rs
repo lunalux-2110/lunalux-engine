@@ -1563,3 +1563,39 @@ fn a_started_sender_is_started_again_after_its_app_quits_and_returns() {
             .is_some_and(|change| change.transmitting)
     });
 }
+
+/// OBS's own order, which the tests above do not have: the plugin attaches
+/// when OBS loads it, and its sources register a second later, when the
+/// scene collection loads — after the attachment's first resync has already
+/// happened with nothing in it.
+#[test]
+fn a_source_that_registers_after_its_app_attached_still_gets_its_route_back() {
+    let hosted = Hosted::start();
+    {
+        let client = obs(hosted.port);
+        client.register_receiver("3f2a", "Camera 4", "", None);
+        route_camera_4(&hosted, &client);
+    }
+    until("the source to leave the node", || {
+        hosted.advertised().is_empty()
+    });
+
+    let client = obs(hosted.port);
+    until("OBS to attach", || client.presence().attached);
+    std::thread::sleep(Duration::from_millis(300));
+    client.register_receiver("3f2a", "Camera 4", "", None);
+    until("the source to come back", || {
+        hosted.advertised_receiver("Camera 4").is_some()
+    });
+    // What the real Bench does between the registration and its own tick:
+    // something else reads the node — its page, its advertiser, a
+    // controller's GET — and `Node::respond` hands that reader the restored
+    // route along with its answer. The first real-OBS run lost the route
+    // exactly here; the source must not depend on who asks first.
+    let _ = hosted.node().respond("GET", "/x-nmos/node/v1.3/self", None);
+    let heard = heard_until_receiving(&hosted, &client);
+    assert!(
+        heard.iter().all(|receiving| *receiving),
+        "the source was never told to stop: {heard:?}"
+    );
+}

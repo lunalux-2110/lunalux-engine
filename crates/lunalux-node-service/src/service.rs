@@ -398,6 +398,7 @@ impl Service {
             take_ownership(inner, index, &node_key, Kind::Receiver);
 
             let (bindings, note) = service.bindings_for(wire::optional_text(body, "interface"));
+            let arriving = !service.receiver_on_node(&node_key);
             let registration = ReceiverRegistration {
                 key: node_key.clone(),
                 label: wire::optional_text(body, "label").unwrap_or_else(|| key.clone()),
@@ -405,7 +406,12 @@ impl Service {
                 interface_bindings: bindings.clone(),
             };
             match service.node.register_receiver(&registration) {
-                Ok(uuid) => ServiceResponse::ok(registered_json(&node_key, &uuid, &bindings, note)),
+                Ok(uuid) => {
+                    if arriving {
+                        service.tell_what_it_came_back_to(inner, index, &node_key, Kind::Receiver);
+                    }
+                    ServiceResponse::ok(registered_json(&node_key, &uuid, &bindings, note))
+                }
                 Err(problem) => {
                     release_ownership(inner, index, &node_key);
                     ServiceResponse::refused(problem.to_string())
@@ -432,6 +438,7 @@ impl Service {
             take_ownership(inner, index, &node_key, Kind::Sender);
 
             let (bindings, note) = service.bindings_for(wire::optional_text(body, "interface"));
+            let arriving = !service.sender_on_node(&node_key);
             let registration = SenderRegistration {
                 key: node_key.clone(),
                 label: wire::optional_text(body, "label").unwrap_or_else(|| key.clone()),
@@ -441,7 +448,12 @@ impl Service {
                 controllable: wire::flag(body, "controllable"),
             };
             match service.node.register_sender(&registration) {
-                Ok(uuid) => ServiceResponse::ok(registered_json(&node_key, &uuid, &bindings, note)),
+                Ok(uuid) => {
+                    if arriving {
+                        service.tell_what_it_came_back_to(inner, index, &node_key, Kind::Sender);
+                    }
+                    ServiceResponse::ok(registered_json(&node_key, &uuid, &bindings, note))
+                }
                 Err(problem) => {
                     release_ownership(inner, index, &node_key);
                     ServiceResponse::refused(problem.to_string())
@@ -730,6 +742,61 @@ impl Service {
         let kind = inner.attachments[index].owns(node_key);
         release_ownership(inner, index, node_key);
         kind.is_some_and(|kind| self.take_off(node_key, kind, departure))
+    }
+
+    fn receiver_on_node(&self, node_key: &str) -> bool {
+        self.node
+            .receiver_states()
+            .iter()
+            .any(|state| state.key == node_key)
+    }
+
+    fn sender_on_node(&self, node_key: &str) -> bool {
+        self.node
+            .sender_states()
+            .iter()
+            .any(|state| state.key == node_key)
+    }
+
+    /// A resource has just come onto the node **already on** — the node
+    /// put back what a controller had it doing when it left (N-07, N-08).
+    /// Its app is told here, by the registration itself, rather than only
+    /// by the change the node queues for its host.
+    ///
+    /// That queued change is handed to whoever asks the node anything
+    /// first ([`Node::respond`] carries out what has come due before it
+    /// answers), and more than one reader of the node takes it and drops
+    /// it: this service's own [`Service::node_label`], and a host's page
+    /// and advertiser. The first real-OBS run of N-08 lost the route that
+    /// way: an OBS that had already made its one resync before its scene
+    /// collection loaded was never told. The host's copy may still arrive;
+    /// two of the same state collapse into one, which is what state rather
+    /// than edges buys.
+    fn tell_what_it_came_back_to(
+        &self,
+        inner: &mut Inner,
+        index: usize,
+        node_key: &str,
+        kind: Kind,
+    ) {
+        let change = match kind {
+            Kind::Receiver => self
+                .node
+                .receiver_states()
+                .into_iter()
+                .find(|state| state.key == node_key && state.receiving)
+                .map(Pending::Receiver),
+            Kind::Sender => self
+                .node
+                .sender_states()
+                .into_iter()
+                .find(|state| state.key == node_key && state.transmitting)
+                .map(Pending::Sender),
+        };
+        if let Some(change) = change {
+            inner.attachments[index].queue(change);
+            self.changed.notify_all();
+        }
     }
 
     /// Off the wire first, then off the node (ADR 0022 §5). A controller
