@@ -110,9 +110,18 @@ struct Desired {
     /// which is also what every resource becomes after a reattach, and is
     /// what makes reconnecting a resync rather than a special case.
     accepted: Option<u64>,
-    /// The app has asked for this to go; it is kept only until the service
-    /// has been told.
-    gone: bool,
+    /// The app has asked for this to go, and how; it is kept only until
+    /// the service has been told.
+    gone: Option<Departure>,
+}
+
+/// How an app lets go of one of its resources (ADR 0022 addendum §3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Departure {
+    /// It is gone: what a controller had it doing is forgotten.
+    Removed,
+    /// Put away, to come back: what a controller had it doing is kept.
+    Leaving,
 }
 
 /// Whether this app has an NMOS presence on this machine, and the sentence
@@ -199,7 +208,8 @@ impl Shared {
 /// Created by [`Client::attach`], which starts its threads and returns
 /// immediately whether or not anything is listening. Dropping it detaches:
 /// the app's resources come off the node right away rather than waiting out
-/// a lease.
+/// a lease — as *leaving*, so a controller's routes to them come back when
+/// the app does (ADR 0022 addendum §3).
 #[derive(Debug)]
 pub struct Client {
     shared: Arc<Shared>,
@@ -271,7 +281,7 @@ impl Client {
                 sdp: None,
                 controllable: false,
                 accepted: None,
-                gone: false,
+                gone: None,
             },
         );
     }
@@ -310,7 +320,7 @@ impl Client {
                 sdp: Some(sdp.to_string()),
                 controllable,
                 accepted: None,
-                gone: false,
+                gone: None,
             },
         );
     }
@@ -324,7 +334,7 @@ impl Client {
             // settings that have nothing to do with us, and re-registering
             // on every one of them would be a request per keystroke.
             Some(existing)
-                if !existing.gone
+                if existing.gone.is_none()
                     && existing.kind == wanted.kind
                     && existing.label == wanted.label
                     && existing.description == wanted.description
@@ -344,12 +354,32 @@ impl Client {
         }
     }
 
-    /// Stops advertising the resource registered under `key`.
+    /// Stops advertising the resource registered under `key`, because it
+    /// is **gone** — the operator deleted it, or set it by hand.
     ///
-    /// The identity is kept by the node, so registering the same key again
-    /// — next launch, or after the operator undoes a deletion — brings back
-    /// the same resource rather than a new one.
+    /// Whatever a controller had it doing is forgotten: the same key
+    /// registered again comes back unrouted. The identity is kept by the
+    /// node, so it comes back as the same resource rather than a new one.
+    /// For a resource the app is only putting away, see [`Client::leave`].
     pub fn remove(&self, key: &str) {
+        self.let_go(key, Departure::Removed);
+    }
+
+    /// Stops advertising the resource registered under `key` **for now** —
+    /// the app is putting it away and expects to bring it back (OBS closing
+    /// a scene collection it may open again).
+    ///
+    /// It comes off the node exactly as [`Client::remove`] takes it, but
+    /// what a controller had it doing is kept: the same key registered
+    /// again, by this client or by the app's next launch, is routed where
+    /// it was (ADR 0022 addendum §3). Everything still registered when the
+    /// client detaches is treated this way too, so an app that is quitting
+    /// need not call this for each resource.
+    pub fn leave(&self, key: &str) {
+        self.let_go(key, Departure::Leaving);
+    }
+
+    fn let_go(&self, key: &str, departure: Departure) {
         let mut state = self.shared.lock();
         match state.desired.get_mut(key) {
             // Never registered anywhere: forget it locally and say nothing.
@@ -357,7 +387,7 @@ impl Client {
                 state.desired.remove(key);
                 return;
             }
-            Some(existing) => existing.gone = true,
+            Some(existing) => existing.gone = Some(departure),
             None => return,
         }
         state.changes.remove(key);
@@ -498,6 +528,12 @@ impl Client {
 
     /// Gives the lease back and stops the threads.
     ///
+    /// Everything still registered comes off the node as **leaving**: what
+    /// a controller had it doing is kept for the app's next launch (ADR
+    /// 0022 addendum §3). A [`Client::remove`] the writer has not sent yet
+    /// is sent first, so a resource the operator deleted a moment before
+    /// quitting is still forgotten rather than kept by the detach.
+    ///
     /// Called by [`Drop`] as well, so an app that simply lets the client go
     /// still leaves the node tidy. Detaching *before* joining is what makes
     /// this quick: the service drops the attachment, the parked long poll
@@ -506,12 +542,32 @@ impl Client {
         if self.shared.stopping.swap(true, Ordering::SeqCst) {
             return;
         }
-        let token = {
+        let (token, removals) = {
             let mut state = self.shared.lock();
             state.stop = true;
-            state.token.take()
+            let removals: Vec<String> = state
+                .desired
+                .iter()
+                .filter(|(_, desired)| desired.gone == Some(Departure::Removed))
+                .map(|(key, _)| key.clone())
+                .collect();
+            (state.token.take(), removals)
         };
         if let Some(token) = token {
+            // Said one at a time, as the writer would have, and not waited
+            // on beyond the detach's own patience: the writer may be sending
+            // the same one, and a second removal of a resource is refused
+            // harmlessly.
+            for key in removals {
+                let _ = http::request(
+                    self.port,
+                    "POST",
+                    &wire::url(wire::REMOVE, ""),
+                    Some(&json!({ "token": token, "key": key }).to_string()),
+                    Duration::from_secs(2),
+                    |_| {},
+                );
+            }
             let _ = http::request(
                 self.port,
                 "POST",
@@ -700,6 +756,7 @@ enum Task {
     },
     Remove {
         key: String,
+        departure: Departure,
     },
     Report(Report),
     Resync {
@@ -726,13 +783,12 @@ enum Task {
 fn next_task(shared: &Arc<Shared>) -> Option<Task> {
     let state = shared.lock();
     let generation = state.generation;
-    if let Some(key) = state
+    if let Some((key, departure)) = state
         .desired
         .iter()
-        .find(|(_, desired)| desired.gone)
-        .map(|(key, _)| key.clone())
+        .find_map(|(key, desired)| desired.gone.map(|departure| (key.clone(), departure)))
     {
-        return Some(Task::Remove { key });
+        return Some(Task::Remove { key, departure });
     }
     if let Some((key, desired)) = state
         .desired
@@ -799,8 +855,14 @@ fn run_task(shared: &Arc<Shared>, port: u16, token: &str, task: Task) -> Result<
                 Ok(())
             }
         }
-        Task::Remove { key } => {
-            let body = json!({ "token": token, "key": key });
+        Task::Remove { key, departure } => {
+            let mut body = json!({ "token": token, "key": key });
+            // Only said when it is so, so a removal is byte for byte what it
+            // was before N-08 — and a host that predates the field reads a
+            // leaving as a removal, which is what it always did.
+            if departure == Departure::Leaving {
+                body[wire::LEAVING] = json!(true);
+            }
             let reply = post(shared, port, wire::REMOVE, &body)?;
             let mut state = shared.lock();
             // Forgotten either way. A refusal here means the service has no

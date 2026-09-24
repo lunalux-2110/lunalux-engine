@@ -157,6 +157,11 @@ fn every_entry_point_stops_a_panic() {
              one line deeper, not missing",
         ),
         (
+            "lunalux_node_leave",
+            "the same shape as `lunalux_node_remove`: its whole body is the `with_key` call \
+             that does the guarding",
+        ),
+        (
             "lunalux_node_receiver_closed",
             "the same: `with_key` guards, and the entry point is the null checks around it",
         ),
@@ -286,6 +291,11 @@ fn the_surface_is_the_documented_one() {
         // sample stream needs a buffer and not a token — the contract is
         // in `crate::audio`, not in the number of calls.
         "lunalux_sender_audio_push",
+        // N-08: removed and leaving are two different things to say about
+        // a resource (ADR 0022 addendum §3) — an OBS source deleted forgets
+        // its route, one put away with its scene collection keeps it.
+        // Recorded in the brief's SESSION-NOTES.
+        "lunalux_node_leave",
     ];
     let mut actual: Vec<String> = entry_points()
         .into_iter()

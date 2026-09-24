@@ -231,6 +231,20 @@ impl Hosted {
         self.patch_resource("receivers", receiver_id, body)
     }
 
+    /// The half of the host's own timer that Bench's reconcile tick runs
+    /// after its sweep: hand every activation come due (a scheduled one, or
+    /// a route put back on a controller's behalf) to whoever owns it. The
+    /// sweep is left to each test, because a test with a lease of zero
+    /// would otherwise evict its client on every tick.
+    fn tick(&self) {
+        for change in self.node().due_activations() {
+            self.service.claim_receiver_change(&change);
+        }
+        for change in self.node().due_sender_activations() {
+            self.service.claim_sender_change(&change);
+        }
+    }
+
     fn patch_resource(&self, kind: &str, id: &str, body: Value) {
         let answer = self.node().respond(
             "PATCH",
@@ -1295,4 +1309,257 @@ fn a_routed_source_is_still_routed_after_bench_restarts() {
     );
     second.close();
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Routes the source registered as "Camera 4" on `hosted`, as a controller
+/// does, and waits for the source to hear it. Returns its receiver id.
+fn route_camera_4(hosted: &Hosted, client: &Client) -> String {
+    until("the source to reach the node", || {
+        hosted.advertised_receiver("Camera 4").is_some()
+    });
+    let id = hosted.advertised_receiver("Camera 4").unwrap()["id"]
+        .as_str()
+        .expect("an id")
+        .to_string();
+    hosted.patch(
+        &id,
+        json!({
+            "sender_id": "5b1e3c2a-7d4f-4e8a-9c1b-2a3d4e5f6071",
+            "master_enable": true,
+            "transport_file": { "type": "application/sdp", "data": SDP },
+            "activation": { "mode": "activate_immediate" },
+        }),
+    );
+    until("the route to reach the source", || {
+        client
+            .take_change("3f2a")
+            .is_some_and(|change| change.receiving)
+    });
+    id
+}
+
+/// Waits for the first thing `client` hears about "3f2a" that says
+/// receiving, and returns everything it heard on the way.
+fn heard_until_receiving(hosted: &Hosted, client: &Client) -> Vec<bool> {
+    let mut heard = Vec::new();
+    until("the source to hear the route it had", || {
+        // The host's own timer, as Bench's reconcile tick runs it: anything
+        // come due goes to whoever owns the resource.
+        hosted.tick();
+        if let Some(change) = client.take_change("3f2a") {
+            heard.push(change.receiving);
+            return change.receiving;
+        }
+        false
+    });
+    heard
+}
+
+/// N-08 — ADR 0022 addendum §3: **a client restart does not change what
+/// is on air.** OBS quits cleanly (its client detaches), OBS opens again,
+/// and the same source registers the same key: it is routed where it was,
+/// and is never told to stop on the way.
+///
+/// Before N-08 a detach *removed* the source's receiver, removal forgot the
+/// route (N-07's rule), and the source came back unrouted.
+#[test]
+fn a_routed_source_is_still_routed_after_obs_quits_and_opens_again() {
+    let hosted = Hosted::start();
+    let id = {
+        let client = obs(hosted.port);
+        client.register_receiver("3f2a", "Camera 4", "", None);
+        route_camera_4(&hosted, &client)
+        // …dropped here: OBS quits, and its client detaches.
+    };
+    until("the source to leave the node", || {
+        hosted.advertised().is_empty()
+    });
+
+    let client = obs(hosted.port);
+    client.register_receiver("3f2a", "Camera 4", "", None);
+    let heard = heard_until_receiving(&hosted, &client);
+    assert!(
+        heard.iter().all(|receiving| *receiving),
+        "the source was never told to stop: {heard:?}"
+    );
+    let routed = hosted
+        .node()
+        .receiver_states()
+        .into_iter()
+        .find(|state| state.label == "Camera 4")
+        .expect("the source is back on the node");
+    assert!(routed.receiving);
+    assert_eq!(routed.sdp.as_deref(), Some(SDP), "the same stream");
+    let advertised = hosted.advertised_receiver("Camera 4").unwrap();
+    assert_eq!(advertised["id"], id.as_str(), "the same receiver");
+    assert_eq!(
+        advertised["subscription"]["sender_id"], "5b1e3c2a-7d4f-4e8a-9c1b-2a3d4e5f6071",
+        "subscribed to the same sender"
+    );
+}
+
+/// The crash: OBS is killed, nothing detaches, the lease runs out and the
+/// source goes off the node. A lapse says nothing about what the operator
+/// wanted, so it is *leaving*: when the source registers again, it is
+/// routed where it was.
+#[test]
+fn a_routed_source_is_still_routed_after_its_lease_lapses() {
+    // A lease already over, so the sweep below finds this client lapsed —
+    // what a host's timer finds thirty seconds after a `kill -9`. The
+    // client is still alive, so it attaches again and re-registers: the
+    // same thing a relaunched OBS does.
+    let hosted = Hosted::with_service(|node| {
+        Service::with_timing(node, Duration::from_millis(0), Duration::from_millis(50))
+    });
+    let client = obs(hosted.port);
+    client.register_receiver("3f2a", "Camera 4", "", None);
+    route_camera_4(&hosted, &client);
+
+    let notes = hosted.service.sweep();
+    assert!(!notes.is_empty(), "the sweep found the lapsed client");
+
+    let heard = heard_until_receiving(&hosted, &client);
+    assert!(
+        heard.iter().all(|receiving| *receiving),
+        "the source was never told to stop: {heard:?}"
+    );
+    assert!(hosted
+        .node()
+        .receiver_states()
+        .iter()
+        .any(|state| state.label == "Camera 4" && state.receiving));
+}
+
+/// The other half of the ruling: only an explicit **removal** forgets. The
+/// operator deletes the source (or switches it to its hand-set SDP), and
+/// the same key registered again comes back unrouted.
+#[test]
+fn a_removed_source_comes_back_unrouted() {
+    let hosted = Hosted::start();
+    let client = obs(hosted.port);
+    client.register_receiver("3f2a", "Camera 4", "", None);
+    route_camera_4(&hosted, &client);
+
+    client.remove("3f2a");
+    until("the source to leave the node", || {
+        hosted.advertised().is_empty()
+    });
+    drop(client);
+
+    let client = obs(hosted.port);
+    client.register_receiver("3f2a", "Camera 4", "", None);
+    until("the source to come back", || {
+        hosted.advertised_receiver("Camera 4").is_some()
+    });
+    // Long enough for a restored route to have been handed over, had there
+    // been one: a registration, a resync and several host ticks.
+    let deadline = Instant::now() + Duration::from_millis(500);
+    while Instant::now() < deadline {
+        hosted.tick();
+        if let Some(change) = client.take_change("3f2a") {
+            assert!(!change.receiving, "a removed source was re-routed");
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(hosted
+        .node()
+        .receiver_states()
+        .iter()
+        .all(|state| !state.receiving));
+}
+
+/// OBS closes a scene collection it may open again: the app is still
+/// running, and puts the source away *as leaving*. Opening the collection
+/// again registers the same key on the same client, and the host hands it
+/// back the route it had — N-07's path, with no controller action.
+#[test]
+fn a_source_put_away_and_brought_back_is_routed_where_it_was() {
+    let hosted = Hosted::start();
+    let client = obs(hosted.port);
+    client.register_receiver("3f2a", "Camera 4", "", None);
+    route_camera_4(&hosted, &client);
+
+    client.leave("3f2a");
+    until("the source to leave the node", || {
+        hosted.advertised().is_empty()
+    });
+
+    client.register_receiver("3f2a", "Camera 4", "", None);
+    let heard = heard_until_receiving(&hosted, &client);
+    assert!(
+        heard.iter().all(|receiving| *receiving),
+        "the source was never told to stop: {heard:?}"
+    );
+}
+
+/// The operator deletes a source and quits OBS straight away. The removal
+/// is said before the detach, so the deleted source is forgotten rather
+/// than kept by the quit.
+#[test]
+fn a_source_deleted_just_before_quitting_is_still_forgotten() {
+    let hosted = Hosted::start();
+    {
+        let client = obs(hosted.port);
+        client.register_receiver("3f2a", "Camera 4", "", None);
+        route_camera_4(&hosted, &client);
+        client.remove("3f2a");
+        // …and dropped in the same breath: OBS quits.
+    }
+    until("the source to leave the node", || {
+        hosted.advertised().is_empty()
+    });
+
+    let client = obs(hosted.port);
+    client.register_receiver("3f2a", "Camera 4", "", None);
+    until("the source to come back", || {
+        hosted.advertised_receiver("Camera 4").is_some()
+    });
+    let deadline = Instant::now() + Duration::from_millis(500);
+    while Instant::now() < deadline {
+        hosted.tick();
+        if let Some(change) = client.take_change("3f2a") {
+            assert!(!change.receiving, "a deleted source was re-routed");
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// The output's half: a sender a controller started, and an app that
+/// quits. The same sender next launch is started again — what a hardware
+/// sender does through a power cycle.
+#[test]
+fn a_started_sender_is_started_again_after_its_app_quits_and_returns() {
+    let hosted = Hosted::start();
+    {
+        let client = obs(hosted.port);
+        client.register_sender("program", "Program", "", SDP, None, true);
+        until("the sender to reach the node", || {
+            hosted.advertised_sender("Program").is_some()
+        });
+        let id = hosted.advertised_sender("Program").unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        hosted.patch_sender(
+            &id,
+            json!({ "master_enable": true, "activation": { "mode": "activate_immediate" } }),
+        );
+        until("the start to reach the app", || {
+            client
+                .take_sender_change("program")
+                .is_some_and(|change| change.transmitting)
+        });
+    }
+    until("the sender to leave the node", || {
+        hosted.advertised_sender("Program").is_none()
+    });
+
+    let client = obs(hosted.port);
+    client.register_sender("program", "Program", "", SDP, None, true);
+    until("the app to be told to start again", || {
+        hosted.tick();
+        client
+            .take_sender_change("program")
+            .is_some_and(|change| change.transmitting)
+    });
 }
