@@ -71,8 +71,7 @@ impl Machine {
         let body = self
             .service
             .node()
-            .respond("GET", &format!("/x-nmos/node/v1.3/{kind}"), None)
-            .response
+            .read(&format!("/x-nmos/node/v1.3/{kind}"))
             .body;
         serde_json::from_str::<Value>(&body)
             .ok()
@@ -341,8 +340,7 @@ fn a_source_says_what_it_can_decode_through_the_c_abi() {
     let body = machine
         .service
         .node()
-        .respond("GET", "/x-nmos/node/v1.3/receivers", None)
-        .response
+        .read("/x-nmos/node/v1.3/receivers")
         .body;
     let receivers: Value = serde_json::from_str(&body).expect("IS-04 JSON");
     let camera = receivers

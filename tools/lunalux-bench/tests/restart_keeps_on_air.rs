@@ -107,12 +107,10 @@ fn start(directory: &Path) -> (Arc<App>, Arc<Mutex<Launched>>) {
 }
 
 fn listed(app: &App, kind: &str) -> Vec<String> {
-    let answer = app.node().respond(
-        "GET",
-        &format!("/x-nmos/connection/v1.1/single/{kind}"),
-        None,
-    );
-    serde_json::from_str::<Value>(&answer.response.body)
+    let answer = app
+        .node()
+        .read(&format!("/x-nmos/connection/v1.1/single/{kind}"));
+    serde_json::from_str::<Value>(&answer.body)
         .unwrap()
         .as_array()
         .unwrap()

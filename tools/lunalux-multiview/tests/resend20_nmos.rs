@@ -154,11 +154,7 @@ impl Hosted {
     }
 
     fn advertised_sender(&self, label: &str) -> Option<Value> {
-        let body = self
-            .node()
-            .respond("GET", "/x-nmos/node/v1.3/senders", None)
-            .response
-            .body;
+        let body = self.node().read("/x-nmos/node/v1.3/senders").body;
         serde_json::from_str::<Value>(&body)
             .expect("IS-04 answers JSON")
             .as_array()

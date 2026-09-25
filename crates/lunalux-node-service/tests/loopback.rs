@@ -185,11 +185,7 @@ impl Hosted {
 
     /// This machine's receivers, as a controller reading IS-04 sees them.
     fn advertised(&self) -> Vec<Value> {
-        let body = self
-            .node()
-            .respond("GET", "/x-nmos/node/v1.3/receivers", None)
-            .response
-            .body;
+        let body = self.node().read("/x-nmos/node/v1.3/receivers").body;
         serde_json::from_str::<Value>(&body)
             .expect("IS-04 answers JSON")
             .as_array()
@@ -205,11 +201,7 @@ impl Hosted {
 
     /// This machine's senders, as a controller reading IS-04 sees them.
     fn advertised_sender(&self, label: &str) -> Option<Value> {
-        let body = self
-            .node()
-            .respond("GET", "/x-nmos/node/v1.3/senders", None)
-            .response
-            .body;
+        let body = self.node().read("/x-nmos/node/v1.3/senders").body;
         serde_json::from_str::<Value>(&body)
             .expect("IS-04 answers JSON")
             .as_array()
