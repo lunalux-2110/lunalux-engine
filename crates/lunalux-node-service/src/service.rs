@@ -857,8 +857,10 @@ impl Service {
     }
 
     fn node_label(&self) -> String {
-        let answer = self.node.respond("GET", "/x-nmos/node/v1.3/self", None);
-        serde_json::from_str::<Value>(&answer.response.body)
+        // `read`, not `respond`: an attach has nowhere to send a scheduled
+        // activation that came due, and must leave it for the host (N-09).
+        let answer = self.node.read("/x-nmos/node/v1.3/self");
+        serde_json::from_str::<Value>(&answer.body)
             .ok()
             .and_then(|value| {
                 value

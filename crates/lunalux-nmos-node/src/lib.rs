@@ -97,13 +97,19 @@
 //!     media_types: Vec::new(),
 //! })?;
 //!
-//! // Every HTTP request the host receives comes here. A read produces no
-//! // changes; an IS-05 activation produces one, and the host carries it out.
+//! // Every HTTP request the host receives comes here. An IS-05 activation
+//! // produces a change — and so may any request, because a scheduled one
+//! // that has come due is carried out first. The host carries out each.
 //! let answer = node.respond("GET", "/x-nmos/node/v1.3/senders", None);
 //! assert_eq!(answer.response.status, 200);
 //! for change in &answer.changes {
 //!     println!("{} is {}", change.label, if change.receiving { "on" } else { "off" });
 //! }
+//!
+//! // The host's own look at its node — for a registry, a label — carries
+//! // out nothing, so it has nothing to hand on.
+//! let senders = node.read("/x-nmos/node/v1.3/senders");
+//! assert_eq!(senders.status, 200);
 //! # Ok(())
 //! # }
 //! ```
@@ -185,6 +191,11 @@ impl Node {
     /// The node has already recorded the change by the time this returns,
     /// because a controller's next read has to see it; a host that cannot
     /// do its half says so with [`Node::receiver_closed`].
+    ///
+    /// That includes a GET: a scheduled activation that has come due is
+    /// carried out for whoever asks first. So this is for requests that
+    /// arrive at the host — a controller's. A read the host makes of its
+    /// own node, which has nowhere to send a change, is [`Node::read`].
     pub fn respond(&self, method: &str, path: &str, body: Option<&str>) -> NodeAnswer {
         // A scheduled activation whose moment has passed happens *before*
         // this request is answered, so a controller that asks what a
@@ -209,6 +220,32 @@ impl Node {
             changes,
             sender_changes,
         }
+    }
+
+    /// Answers a GET against either API **without carrying out anything
+    /// that has come due**.
+    ///
+    /// For a host reading its own node — the documents it registers with
+    /// a registry, the label it tells an app. [`Node::respond`] hands a
+    /// due activation to whichever caller asks first, and a caller like
+    /// that has no use for one: it dropped it, and the node said routed
+    /// while nothing was (N-09). Here nothing is carried out, so the
+    /// host's timer ([`Node::due_activations`]) or the next controller
+    /// request is what does it, and the host acts on it there.
+    ///
+    /// What comes back can be a moment behind an activation that is due
+    /// and not yet carried out. That is the state the host is in, too.
+    pub fn read(&self, path: &str) -> ApiResponse {
+        if is05::owns(path) {
+            let (response, changes, senders) =
+                is05::respond(&mut self.lock(), "GET", path, None).changes();
+            debug_assert!(
+                changes.is_empty() && senders.is_empty(),
+                "a GET of {path} changed something"
+            );
+            return response;
+        }
+        api::respond(&self.lock(), "GET", path)
     }
 
     /// Declares a receiver, or updates the one already under this key.
@@ -444,5 +481,66 @@ impl Node {
     /// collection with no invariant a panic could have left half-applied.
     fn lock(&self) -> std::sync::MutexGuard<'_, NodeRegistry> {
         self.registry.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::{json, Value};
+
+    const SDP: &str = "v=0\r\n\
+        o=- 1 1 IN IP4 127.0.0.1\r\n\
+        s=Camera 4\r\n\
+        t=0 0\r\n\
+        m=video 5004 RTP/AVP 96\r\n\
+        c=IN IP4 239.10.10.1/64\r\n\
+        a=rtpmap:96 raw/90000\r\n";
+
+    /// N-09: the host reading its own node leaves a due activation for the
+    /// host's timer, which is the caller that acts on it.
+    #[test]
+    fn a_hosts_own_read_leaves_a_due_activation_for_the_host() {
+        let node = Node::new(NodeConfig::default(), Identity::in_memory());
+        node.register_receiver(&ReceiverRegistration {
+            key: "viewer-1".into(),
+            label: "Viewer 1".into(),
+            description: String::new(),
+            interface_bindings: Vec::new(),
+            media_types: Vec::new(),
+        })
+        .unwrap();
+        let receivers: Value =
+            serde_json::from_str(&node.read("/x-nmos/node/v1.3/receivers").body).unwrap();
+        let id = receivers[0]["id"].as_str().unwrap().to_string();
+        let single = format!("/x-nmos/connection/v1.1/single/receivers/{id}");
+
+        let answer = node.respond(
+            "PATCH",
+            &format!("{single}/staged"),
+            Some(
+                &json!({
+                    "master_enable": true,
+                    "transport_file": { "type": "application/sdp", "data": SDP },
+                    "activation": {
+                        "mode": "activate_scheduled_relative",
+                        "requested_time": "0:0",
+                    },
+                })
+                .to_string(),
+            ),
+        );
+        assert_eq!(answer.response.status, 202, "{}", answer.response.body);
+
+        // Due now, and read both ways a host reads itself.
+        assert_eq!(node.read("/x-nmos/node/v1.3/self").status, 200);
+        let active = node.read(&format!("{single}/active"));
+        assert_eq!(active.status, 200);
+        let active: Value = serde_json::from_str(&active.body).unwrap();
+        assert_eq!(active["master_enable"], false, "not carried out by a read");
+
+        let changes = node.due_activations();
+        assert_eq!(changes.len(), 1, "still there for the host's timer");
+        assert!(changes[0].receiving);
     }
 }
