@@ -94,6 +94,7 @@
 //!     label: "Viewer 1".to_string(),
 //!     description: "A window on this machine".to_string(),
 //!     interface_bindings: vec!["en7".to_string()],
+//!     media_types: Vec::new(),
 //! })?;
 //!
 //! // Every HTTP request the host receives comes here. A read produces no

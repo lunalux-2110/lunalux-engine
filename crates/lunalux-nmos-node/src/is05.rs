@@ -702,6 +702,7 @@ mod tests {
                     label: format!("Viewer {slot}"),
                     description: "A window on this machine".into(),
                     interface_bindings: vec!["en7".into()],
+                    media_types: Vec::new(),
                 })
                 .unwrap();
         }

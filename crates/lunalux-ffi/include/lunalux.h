@@ -1251,6 +1251,29 @@ int32_t lunalux_node_register_receiver(const LlNode *node,
                                        const char *interface);
 
 /**
+ * [`lunalux_node_register_receiver`], saying what the receiver can be
+ * given (OBS-10).
+ *
+ * `media_types` is a comma-separated list of IANA media types —
+ * `"video/raw,video/pyrowave"` — advertised as IS-04's `caps.media_types`,
+ * which is what a controller routes by. List a codec's type only when this
+ * receiver will really decode it: a claim nothing honours is a route that
+ * shows nothing. Null or empty advertises `video/raw` alone, exactly as
+ * [`lunalux_node_register_receiver`] does.
+ *
+ * # Safety
+ *
+ * As [`lunalux_node_register_receiver`]; `media_types` must be null or a
+ * NUL-terminated C string.
+ */
+int32_t lunalux_node_register_receiver_accepting(const LlNode *node,
+                                                 const char *key,
+                                                 const char *label,
+                                                 const char *description,
+                                                 const char *interface,
+                                                 const char *media_types);
+
+/**
  * Register one of this app's senders with the machine's node, or update
  * the one already under `key`.
  *

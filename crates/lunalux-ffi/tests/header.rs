@@ -323,6 +323,10 @@ fn the_surface_is_the_documented_one() {
         "lunalux_receiver_open_sdp_with_codecs",
         "lunalux_receiver_essence",
         "lunalux_sender_take_interval",
+        // …and a receiver's registration that says what it can decode, so
+        // a controller does not route a PyroWave flow to a source with no
+        // decoder (nor withhold one from a source that has one).
+        "lunalux_node_register_receiver_accepting",
     ];
     let mut actual: Vec<String> = entry_points()
         .into_iter()

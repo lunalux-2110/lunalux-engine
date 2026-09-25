@@ -267,6 +267,68 @@ pub unsafe extern "C" fn lunalux_node_register_receiver(
     finish(done)
 }
 
+/// [`lunalux_node_register_receiver`], saying what the receiver can be
+/// given (OBS-10).
+///
+/// `media_types` is a comma-separated list of IANA media types —
+/// `"video/raw,video/pyrowave"` — advertised as IS-04's `caps.media_types`,
+/// which is what a controller routes by. List a codec's type only when this
+/// receiver will really decode it: a claim nothing honours is a route that
+/// shows nothing. Null or empty advertises `video/raw` alone, exactly as
+/// [`lunalux_node_register_receiver`] does.
+///
+/// # Safety
+///
+/// As [`lunalux_node_register_receiver`]; `media_types` must be null or a
+/// NUL-terminated C string.
+#[no_mangle]
+pub unsafe extern "C" fn lunalux_node_register_receiver_accepting(
+    node: *const LlNode,
+    key: *const c_char,
+    label: *const c_char,
+    description: *const c_char,
+    interface: *const c_char,
+    media_types: *const c_char,
+) -> i32 {
+    if node.is_null() {
+        return null_arg("node");
+    }
+    if key.is_null() {
+        return null_arg("key");
+    }
+    // SAFETY: the caller contract — a live handle and NUL-terminated (or
+    // null) strings; every borrow ends before this returns.
+    let client = unsafe { &(*node).client };
+    let key = match unsafe { text_or(key, "") } {
+        Ok(key) if !key.is_empty() => key,
+        Ok(_) => return null_arg("key"),
+        Err(code) => return set_error(code, "the resource key is not valid UTF-8"),
+    };
+    let label = unsafe { text_or(label, "") }.unwrap_or_default();
+    let description = unsafe { text_or(description, "") }.unwrap_or_default();
+    let interface = unsafe { text_or(interface, "") }.unwrap_or_default();
+    let listed = match unsafe { text_or(media_types, "") } {
+        Ok(listed) => listed,
+        Err(code) => return set_error(code, "the media types are not valid UTF-8"),
+    };
+
+    let done = guard::catch(|| {
+        let types: Vec<&str> = listed
+            .split(',')
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+            .collect();
+        client.register_receiver_accepting(
+            &key,
+            &label,
+            &description,
+            (!interface.is_empty()).then_some(interface.as_str()),
+            &types,
+        );
+    });
+    finish(done)
+}
+
 /// Register one of this app's senders with the machine's node, or update
 /// the one already under `key`.
 ///

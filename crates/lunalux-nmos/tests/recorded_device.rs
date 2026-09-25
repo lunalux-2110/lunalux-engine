@@ -338,6 +338,19 @@ fn the_video_receivers_are_the_three_sdi_channels() {
     assert_eq!(video[0].id, RX_SDI1);
 }
 
+/// OBS-10: what the bench converter says its SDI outputs can be given,
+/// read from its own recorded answer — `video/raw`, and so not a PyroWave
+/// flow. This is the fact a controller must not offer a -22 sender past.
+#[test]
+fn the_converter_says_its_sdi_outputs_take_uncompressed_video_only() {
+    let device = NmosClient::with_transport(Recorded::device());
+    for receiver in device.video_receivers().unwrap() {
+        assert_eq!(receiver.media_types, ["video/raw"], "{receiver:?}");
+        assert!(receiver.accepts("video/raw"));
+        assert!(!receiver.accepts("video/pyrowave"), "{receiver:?}");
+    }
+}
+
 #[test]
 fn a_receiver_is_found_by_the_name_a_person_would_type() {
     let device = NmosClient::with_transport(Recorded::device());

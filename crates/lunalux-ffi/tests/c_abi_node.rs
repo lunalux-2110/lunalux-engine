@@ -314,6 +314,51 @@ fn a_source_registers_renames_and_is_routed_to_through_the_c_abi() {
 /// Nulls are refused with a named argument, never dereferenced — and every
 /// free is a no-op on null, so a C consumer's cleanup path runs whether or
 /// not the thing was ever created.
+/// OBS-10: a source with a PyroWave decoder says so through the C ABI, and
+/// a controller reading IS-04 sees it in the receiver's `caps`.
+#[test]
+fn a_source_says_what_it_can_decode_through_the_c_abi() {
+    let machine = Machine::start();
+    let node = attach(machine.port);
+    let key = CString::new("5b1c").unwrap();
+    let label = CString::new("Camera 5").unwrap();
+    let types = CString::new("video/raw, video/pyrowave").unwrap();
+    // SAFETY: a live handle and NUL-terminated strings.
+    let code = unsafe {
+        lunalux_node_register_receiver_accepting(
+            node,
+            key.as_ptr(),
+            label.as_ptr(),
+            ptr::null(),
+            ptr::null(),
+            types.as_ptr(),
+        )
+    };
+    assert_eq!(code, LL_OK, "{}", last_error());
+    until("the source to reach the node", || {
+        machine.id_of("Camera 5").is_some()
+    });
+    let body = machine
+        .service
+        .node()
+        .respond("GET", "/x-nmos/node/v1.3/receivers", None)
+        .response
+        .body;
+    let receivers: Value = serde_json::from_str(&body).expect("IS-04 JSON");
+    let camera = receivers
+        .as_array()
+        .expect("a list")
+        .iter()
+        .find(|r| r["label"] == "Camera 5")
+        .expect("advertised");
+    assert_eq!(
+        camera["caps"]["media_types"],
+        serde_json::json!(["video/raw", "video/pyrowave"])
+    );
+    // SAFETY: detached once.
+    unsafe { lunalux_node_detach(node) };
+}
+
 #[test]
 fn null_arguments_are_refused_not_dereferenced() {
     let key = CString::new("3f2a").unwrap();

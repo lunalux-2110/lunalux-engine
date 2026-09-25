@@ -150,8 +150,9 @@ pub use error::{
 pub use node::{
     lunalux_node_attach, lunalux_node_change_release, lunalux_node_detach, lunalux_node_leave,
     lunalux_node_presence, lunalux_node_receiver_closed, lunalux_node_register_receiver,
-    lunalux_node_register_sender, lunalux_node_remove, lunalux_node_sender_transmitting,
-    lunalux_node_take_change, lunalux_node_take_sender_change, LlNode, LlNodeChange,
+    lunalux_node_register_receiver_accepting, lunalux_node_register_sender, lunalux_node_remove,
+    lunalux_node_sender_transmitting, lunalux_node_take_change, lunalux_node_take_sender_change,
+    LlNode, LlNodeChange,
 };
 pub use sender::{
     lunalux_sender_acquire, lunalux_sender_audio_push, lunalux_sender_describe,
