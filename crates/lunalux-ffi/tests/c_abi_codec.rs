@@ -406,6 +406,10 @@ fn a_frame_crosses_st2110_22_through_both_halves_of_the_abi_unchanged() {
         LL_OK
     );
     assert!(interval.frames > 0 && interval.mean_ns > 0, "{interval:?}");
+    assert!(
+        interval.unpack_mean_ns > 0,
+        "a packed producer's unpack: {interval:?}"
+    );
     // SAFETY: as above.
     assert_eq!(
         unsafe { lunalux_sender_take_interval(sender, &mut interval) },

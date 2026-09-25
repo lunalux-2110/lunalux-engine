@@ -443,6 +443,11 @@ pub struct LlCodecInterval {
     pub mean_ns: u64,
     /// The worst of them, nanoseconds.
     pub worst_ns: u64,
+    /// Mean time spent unpacking the host's pgroups for the codec over the
+    /// same interval, nanoseconds. The sender's thread does this and the
+    /// encode one after the other, so **`mean_ns + unpack_mean_ns` against
+    /// the frame period** is whether it is keeping up.
+    pub unpack_mean_ns: u64,
 }
 
 /// The SDP a sender with this configuration **would** emit, without
@@ -931,8 +936,9 @@ pub unsafe extern "C" fn lunalux_sender_free(sender: *mut LlSender) {
 /// For one periodic caller only — a host's once-a-second tick. Two
 /// callers would each see part of every interval and neither would see it
 /// whole. This is the figure to judge a codec's ability to keep up by: if
-/// [`LlCodecInterval::mean_ns`] is more than a frame period, the encoder
-/// is not sustaining the rate and frames are being skipped to hide it.
+/// [`LlCodecInterval::mean_ns`] plus [`LlCodecInterval::unpack_mean_ns`]
+/// is more than a frame period, the sender's thread is not sustaining the
+/// rate and frames are being skipped to hide it.
 ///
 /// Returns [`LL_OK`], or [`LL_ERR_CONFIG`] on an uncompressed sender, which
 /// encodes nothing.
@@ -962,11 +968,12 @@ pub unsafe extern "C" fn lunalux_sender_take_interval(
              compressed one",
         );
     };
-    let interval = match guard::catch(|| sender.take_interval().encode) {
-        Ok(encode) => LlCodecInterval {
-            frames: encode.count,
-            mean_ns: encode.mean_ns,
-            worst_ns: encode.worst_ns,
+    let interval = match guard::catch(|| sender.take_interval()) {
+        Ok(interval) => LlCodecInterval {
+            frames: interval.encode.count,
+            mean_ns: interval.encode.mean_ns,
+            worst_ns: interval.encode.worst_ns,
+            unpack_mean_ns: interval.unpack.mean_ns,
         },
         Err(message) => return set_error(LL_ERR_PANIC, message),
     };

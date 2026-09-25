@@ -977,6 +977,13 @@ typedef struct {
    * The worst of them, nanoseconds.
    */
   uint64_t worst_ns;
+  /**
+   * Mean time spent unpacking the host's pgroups for the codec over the
+   * same interval, nanoseconds. The sender's thread does this and the
+   * encode one after the other, so **`mean_ns + unpack_mean_ns` against
+   * the frame period** is whether it is keeping up.
+   */
+  uint64_t unpack_mean_ns;
 } LlCodecInterval;
 
 #ifdef __cplusplus
@@ -1849,8 +1856,9 @@ void lunalux_sender_free(LlSender *sender);
  * For one periodic caller only — a host's once-a-second tick. Two
  * callers would each see part of every interval and neither would see it
  * whole. This is the figure to judge a codec's ability to keep up by: if
- * [`LlCodecInterval::mean_ns`] is more than a frame period, the encoder
- * is not sustaining the rate and frames are being skipped to hide it.
+ * [`LlCodecInterval::mean_ns`] plus [`LlCodecInterval::unpack_mean_ns`]
+ * is more than a frame period, the sender's thread is not sustaining the
+ * rate and frames are being skipped to hide it.
  *
  * Returns [`LL_OK`], or [`LL_ERR_CONFIG`] on an uncompressed sender, which
  * encodes nothing.

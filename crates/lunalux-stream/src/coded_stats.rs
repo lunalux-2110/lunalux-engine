@@ -151,6 +151,11 @@ pub struct CodedSenderStats {
     /// teardown panel's, and "what is it costing *now*" is the one a
     /// thermal knee answers.
     encode_interval: Durations,
+    /// The same for the unpack pass (OBS-10): the session thread does
+    /// both, one after the other, so whether it keeps up is a question
+    /// about their sum — and a host judging that needs both halves for the
+    /// same interval.
+    unpack_interval: Durations,
     /// The transmit path's own counters, mirrored from the session thread
     /// (OBS-10) exactly as the uncompressed sender mirrors its own — see
     /// [`CodedSenderStatsSnapshot::tx`].
@@ -201,6 +206,7 @@ impl CodedSenderStats {
     }
     pub(crate) fn unpacked(&self, ns: u64) {
         self.unpack.record(ns);
+        self.unpack_interval.record(ns);
     }
     /// Refresh the mirrored transmit-path counters.
     pub(crate) fn set_tx(&self, snapshot: TxStatsSnapshot) {
@@ -219,6 +225,7 @@ impl CodedSenderStats {
     pub fn take_interval(&self) -> CodedSenderInterval {
         CodedSenderInterval {
             encode: self.encode_interval.take(),
+            unpack: self.unpack_interval.take(),
         }
     }
 
@@ -261,6 +268,11 @@ pub struct CodedSenderInterval {
     /// Encode milliseconds for this interval alone: mean, worst and the
     /// count they were taken over. Zeroed at every tick.
     pub encode: DurationSnapshot,
+    /// Unpack milliseconds for the same interval (OBS-10) — zero for a
+    /// planar producer, whose frames are never unpacked. The session thread
+    /// spends `encode + unpack` on every frame, so that sum against the
+    /// frame period is whether it is keeping up.
+    pub unpack: DurationSnapshot,
 }
 
 /// A compressed sender's counters at one instant.

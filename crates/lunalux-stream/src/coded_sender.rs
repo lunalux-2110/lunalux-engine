@@ -474,7 +474,13 @@ fn run(mut core: Core, stop: Arc<AtomicBool>) {
         }
         match core.intake.recv(SUBMIT_POLL) {
             Waited::Frame(frame) => core.send_frame(frame),
-            Waited::Nothing => continue,
+            Waited::Nothing => {
+                // Idle, and the pacer is still sending what the last frame
+                // queued: refresh the mirror here too, or a producer that
+                // stops leaves its counters a frame behind until teardown.
+                core.stats.set_tx(core.tx.stats_snapshot());
+                continue;
+            }
             Waited::Disconnected => break,
         }
         // Policy: a frame in flight when the stop flag went up is
