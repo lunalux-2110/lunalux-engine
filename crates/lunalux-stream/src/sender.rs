@@ -113,7 +113,7 @@ use lunalux_net::{
     reserve_realtime, spawn_tx, BufferPool, FlowId, PoolBuf, ThreadReservation, TxConfig, TxPacket,
     TxSender, TxSocket, TxSocketConfig,
 };
-use lunalux_timebase::{ClockQuality, ClockState, MediaTime, TimeBase};
+use lunalux_timebase::{ClockQuality, MediaTime, TimeBase};
 use st2110_core::audio;
 use st2110_core::rtp::{self, RtpHeader, FIXED_HEADER_LEN, MAX_CSRC};
 use st2110_core::scanline::Packetizer;
@@ -309,6 +309,9 @@ impl SenderSession {
             _ => None,
         };
 
+        // Decided before `config` moves into the core below.
+        let media_clock_referenced =
+            crate::sender_config::rtp_is_clock_time(&clock_at_start, config.rtp_from_clock);
         let core = Core {
             frames: frames_rx,
             tx,
@@ -323,12 +326,10 @@ impl SenderSession {
             frame_index: 0,
             epoch: None,
             // A disciplined clock means the RTP timeline is the reference
-            // clock's, not this session's. Captured here, from the
-            // caller's single reading, and never re-read.
-            media_clock_referenced: matches!(
-                clock_at_start.state,
-                ClockState::Locked | ClockState::Holdover
-            ),
+            // clock's, not this session's — and so does a sender asked to
+            // stamp from the clock regardless (OBS-10). Captured here,
+            // from the caller's single reading, and never re-read.
+            media_clock_referenced,
             next_report: None,
             offered: 0,
             rtp_packets: 0,
@@ -801,6 +802,26 @@ impl Core {
     ///
     /// Before the first frame there is no grid to wait on, so this always
     /// says "go ahead": the first submission is what defines the epoch.
+    /// Put this session's RTP timelines on the reference clock, if they
+    /// are to be the clock's time (`media_clock_referenced`), at the epoch
+    /// the first thing sent defines.
+    ///
+    /// ST 2110-10's media clock: the RTP timestamp *is* the reference
+    /// clock's time in ticks, so the timeline has no session-relative
+    /// component at all. Anchoring it here is what makes
+    /// `a=mediaclk:direct=0` true — and what lets a receiver locked to the
+    /// same grandmaster put our samples on its own timeline, which is the
+    /// whole reason the converter would embed our audio.
+    fn anchor(&mut self, epoch: MediaTime) {
+        if !self.media_clock_referenced {
+            return;
+        }
+        self.schedule.rtp_offset = rtp_offset_for_epoch(epoch, VIDEO_RTP_CLOCK_HZ);
+        if let Some(audio) = &mut self.audio {
+            audio.config.rtp_offset = rtp_offset_for_epoch(epoch, audio.config.format.sample_rate);
+        }
+    }
+
     fn wait_for_slot(&mut self, stop: &AtomicBool) -> bool {
         let Some(epoch) = self.epoch else {
             return false;
@@ -828,20 +849,7 @@ impl Core {
                 // The first frame defines the grid, a little in the future
                 // so that its own first packet is not already late.
                 let epoch = MediaTime(now.0 + STARTUP_LEAD.as_nanos() as i64);
-                if self.media_clock_referenced {
-                    // ST 2110-10's media clock: the RTP timestamp *is* the
-                    // reference clock's time in ticks, so the timeline has
-                    // no session-relative component at all. Anchoring it
-                    // here is what makes `a=mediaclk:direct=0` true — and
-                    // what lets a receiver locked to the same grandmaster
-                    // put our samples on its own timeline, which is the
-                    // whole reason the converter would embed our audio.
-                    self.schedule.rtp_offset = rtp_offset_for_epoch(epoch, VIDEO_RTP_CLOCK_HZ);
-                    if let Some(audio) = &mut self.audio {
-                        audio.config.rtp_offset =
-                            rtp_offset_for_epoch(epoch, audio.config.format.sample_rate);
-                    }
-                }
+                self.anchor(epoch);
                 self.epoch = Some(epoch);
                 epoch
             }
@@ -1097,9 +1105,15 @@ impl Core {
         // is not already late.
         let epoch = match self.epoch {
             Some(epoch) => epoch,
-            None if !self.config.send_video => *self
-                .epoch
-                .insert(MediaTime(now.0 + STARTUP_LEAD.as_nanos() as i64)),
+            None if !self.config.send_video => {
+                let epoch = MediaTime(now.0 + STARTUP_LEAD.as_nanos() as i64);
+                // Anchored exactly as a first frame anchors a sender with
+                // video. Before OBS-10 this arm did not, so an audio-only
+                // sender on a locked clock declared `mediaclk:direct=0`
+                // over a session-relative timeline.
+                self.anchor(epoch);
+                *self.epoch.insert(epoch)
+            }
             // With a video essence, the first frame defines the epoch and
             // audio starts from the same one. Until then there is nothing
             // for either essence to be relative to.

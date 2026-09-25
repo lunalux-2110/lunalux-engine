@@ -19,7 +19,7 @@ use lunalux_net::InterfaceSelector;
 use lunalux_sdp::model::{
     self, AddrType, ConnectionData, Direction, FilterMode, MediaClk, MediaClkKind,
     MediaDescription, MediaType, Origin, Rational, RtpMap, Sampling, SourceFilter,
-    StreamDescription, Timing, TpMode, TsRefClk, TsRefClkSource, VideoEncoding, VideoFmtp,
+    StreamDescription, Timing, TpMode, TsRefClk, VideoEncoding, VideoFmtp,
 };
 use lunalux_timebase::ClockQuality;
 use st2110_core::coded::{self, MAX_CODED_UNIT_BYTES};
@@ -176,6 +176,14 @@ pub struct CodedSenderConfig {
     pub packet_buffer_bytes: usize,
     pub packet_queue_capacity: usize,
     pub burst_period_ns: Option<u64>,
+    /// Whether the RTP timestamps are the clock's own time in ticks even
+    /// while it is free-running — exactly
+    /// [`SenderConfig::rtp_from_clock`](crate::SenderConfig::rtp_from_clock),
+    /// and for the reason given there: a compressed picture's sound leaves
+    /// as a second, audio-only session, and the two can only be paired by
+    /// `mediaclk` if both timelines are functions of the one clock.
+    /// A disciplined clock gets that whatever this says.
+    pub rtp_from_clock: bool,
 }
 
 impl CodedSenderConfig {
@@ -217,6 +225,7 @@ impl CodedSenderConfig {
             packet_buffer_bytes: 1500,
             packet_queue_capacity: 4096,
             burst_period_ns: None,
+            rtp_from_clock: false,
         };
         this.validate()?;
         Ok(this)
@@ -355,20 +364,14 @@ impl CodedSenderConfig {
         clock: &ClockQuality,
     ) -> StreamDescription {
         let group = *self.destination.ip();
-        let ts_refclk: Vec<TsRefClk> = self
-            .local_mac
-            .map(|mac| TsRefClk {
-                source: TsRefClkSource::LocalMac {
-                    mac: mac
-                        .iter()
-                        .map(|b| format!("{b:02x}"))
-                        .collect::<Vec<_>>()
-                        .join("-"),
-                },
-            })
+        // The clock is declared exactly as an uncompressed sender declares
+        // it (OBS-10): `ptp=` while it is disciplined, `localmac` while it
+        // is not, and one spelling of the MAC. Before, this wrote
+        // `localmac` whatever the clock said — a -22 flow from a
+        // PTP-locked machine claimed to be free-running.
+        let ts_refclk: Vec<TsRefClk> = crate::sender_config::ts_refclk_for(clock, self.local_mac)
             .into_iter()
             .collect();
-        let _ = clock;
 
         let media = MediaDescription {
             media_type: MediaType::Video,
@@ -407,7 +410,11 @@ impl CodedSenderConfig {
             ts_refclk,
             mediaclk: Some(MediaClk {
                 kind: MediaClkKind::Direct {
-                    offset: self.rtp_offset,
+                    offset: crate::sender_config::mediaclk_offset(
+                        clock,
+                        self.rtp_offset,
+                        self.rtp_from_clock,
+                    ),
                 },
             }),
             ssrc: Vec::new(),

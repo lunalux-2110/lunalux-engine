@@ -67,7 +67,7 @@ use lunalux_net::{
     reserve_realtime, spawn_tx, BufferPool, FlowId, PoolBuf, ThreadReservation, TxConfig, TxPacket,
     TxSender, TxSocket, TxSocketConfig,
 };
-use lunalux_timebase::{MediaTime, TimeBase};
+use lunalux_timebase::{ClockQuality, MediaTime, TimeBase};
 use st2110_core::coded::{self, UnitPacketizer};
 use st2110_core::rtp::{self, RtpHeader, FIXED_HEADER_LEN, MAX_CSRC};
 use st2110_core::VIDEO_RTP_CLOCK_HZ;
@@ -146,8 +146,15 @@ impl CodedSenderSession {
         config: CodedSenderConfig,
         plugin: &CodecPlugin,
         timebase: Arc<dyn TimeBase>,
+        // The one reading of the clock the caller also builds this
+        // sender's SDP from — the rule `SenderSession::spawn` states, for
+        // the reason it states (OBS-FIX-03): the file and the grid must
+        // not derive one fact from two readings.
+        clock_at_start: &ClockQuality,
     ) -> Result<(Self, CodedSenderHandles), StreamError> {
         config.validate()?;
+        let media_clock_referenced =
+            crate::sender_config::rtp_is_clock_time(clock_at_start, config.rtp_from_clock);
 
         // The encoder first: a codec that refuses this geometry should be
         // heard before a socket is opened, not after.
@@ -256,6 +263,7 @@ impl CodedSenderSession {
             ext_seq: 0,
             frame_index: 0,
             epoch: None,
+            media_clock_referenced,
         };
 
         let thread_stop = Arc::clone(&stop);
@@ -452,6 +460,10 @@ struct Core {
     ext_seq: u32,
     frame_index: u64,
     epoch: Option<MediaTime>,
+    /// Whether the RTP timeline is the reference clock's time in ticks
+    /// rather than this session's (OBS-10) — the uncompressed sender's
+    /// field of the same name, decided the same way.
+    media_clock_referenced: bool,
 }
 
 /// The sender thread body.
@@ -550,9 +562,21 @@ impl Core {
     /// Encode one frame, packetize it onto the grid, hand it to the pacer.
     fn send_frame(&mut self, arrived: Arrived) {
         let now = self.timebase.now();
-        let epoch = *self
-            .epoch
-            .get_or_insert_with(|| MediaTime(now.0 + STARTUP_LEAD.as_nanos() as i64));
+        let epoch = match self.epoch {
+            Some(epoch) => epoch,
+            None => {
+                let epoch = MediaTime(now.0 + STARTUP_LEAD.as_nanos() as i64);
+                // What makes the description's `a=mediaclk:direct=0` true
+                // when it says so: the RTP timestamp is the reference
+                // clock's time in ticks, with nothing session-relative in
+                // it — exactly as the uncompressed sender anchors (OBS-10).
+                if self.media_clock_referenced {
+                    self.schedule.rtp_offset =
+                        crate::sender::rtp_offset_for_epoch(epoch, VIDEO_RTP_CLOCK_HZ);
+                }
+                *self.epoch.insert(epoch)
+            }
+        };
 
         // Which slot this frame belongs in: normally the next, and after a
         // producer stall the first one still ahead of us. The grid does
