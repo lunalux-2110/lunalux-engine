@@ -1720,6 +1720,8 @@ version = "0.0.1"
 dependencies = [
  "clap",
  "libc",
+ "lunalux-codec-host",
+ "lunalux-codec-null",
  "lunalux-config",
  "lunalux-log",
  "lunalux-net",

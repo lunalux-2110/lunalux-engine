@@ -139,7 +139,8 @@ impl Layout {
 
     /// A named grid preset: `2x2`, `3x3`, `4x4`, or `1+5` — one large tile
     /// with five small ones around it, the arrangement a broadcast
-    /// multiviewer opens with.
+    /// multiviewer opens with — or `latency-pair`, two tiles side by side
+    /// for reading a compressed path's delay (LAT-01).
     ///
     /// Returns `None` for a name this does not know, so the caller can say
     /// what it does know rather than guess.
@@ -149,13 +150,14 @@ impl Layout {
             "3x3" => Some(Self::uniform(Some("3x3"), 3, 3, 9)),
             "4x4" => Some(Self::uniform(Some("4x4"), 4, 4, 16)),
             "1+5" => Some(Self::one_plus_five()),
+            "latency-pair" => Some(Self::latency_pair()),
             _ => None,
         }
     }
 
     /// Every preset name, in the order a `--help` should list them.
     pub fn preset_names() -> &'static [&'static str] {
-        &["2x2", "3x3", "4x4", "1+5"]
+        &["2x2", "3x3", "4x4", "1+5", "latency-pair"]
     }
 
     /// `count` tiles of a `columns` x `rows` grid, keyed `1`..`count` in
@@ -218,6 +220,43 @@ impl Layout {
             name: Some("1+5".to_string()),
             tiles,
             placement: Placement::Free,
+        }
+    }
+
+    /// Two tiles side by side: the uncompressed stream on the left, the
+    /// compressed one on the right (LAT-01).
+    ///
+    /// Made for `lunalux-pattern latency --codec`, which sends the same
+    /// frames both ways: with both tiles the same size and on one row, the
+    /// offset between their counters and bars is the compressed path's
+    /// delay, read straight across. The tiles are keyed `raw` and `coded`
+    /// so a command line can say which stream goes where (`--tile
+    /// raw=a.sdp --tile coded=b.sdp`) rather than trust the order.
+    fn latency_pair() -> Self {
+        let tiles = [
+            ("raw", "Uncompressed (2110-20)"),
+            ("coded", "Compressed (2110-22)"),
+        ]
+        .iter()
+        .enumerate()
+        .map(|(index, &(key, label))| LayoutTile {
+            key: key.to_string(),
+            label: label.to_string(),
+            rect: FracRect {
+                x: index as f32 * 0.5,
+                y: 0.0,
+                w: 0.5,
+                h: 1.0,
+            },
+        })
+        .collect();
+        Self {
+            name: Some("latency-pair".to_string()),
+            tiles,
+            placement: Placement::Grid {
+                columns: 2,
+                rows: 1,
+            },
         }
     }
 
@@ -781,6 +820,23 @@ mod tests {
         assert!(error.contains("right"), "{error}");
         let error = Composition::new(layout, vec![0, 5]).expect_err("no such tile");
         assert!(error.contains("tile 5"), "{error}");
+    }
+
+    /// Raw left, compressed right, the same size on one row — so the two
+    /// pictures a person compares are the same scale and read straight
+    /// across — and keyed so a command line names which is which.
+    #[test]
+    fn the_latency_pair_is_raw_beside_coded_at_the_same_size() {
+        let layout = Layout::preset("latency-pair").expect("a preset");
+        assert_eq!(layout.len(), 2);
+        assert_eq!(layout.index_of("raw"), Some(0));
+        assert_eq!(layout.index_of("coded"), Some(1));
+        let (lx, ly, lw, lh) = layout.cell(0, 1920, 540);
+        let (rx, ry, rw, rh) = layout.cell(1, 1920, 540);
+        assert_eq!((lw, lh), (rw, rh), "the same size");
+        assert_eq!(ly, ry, "on one row");
+        assert!(lx < rx, "raw on the left");
+        assert_eq!(lx + lw, rx, "and meeting with no seam");
     }
 
     #[test]
