@@ -16,10 +16,10 @@
 //! of the tiles was caught mid-update and the reading is thrown away
 //! rather than believed.
 //!
-//! Along the bottom edge there is a thin **bit-strip**: the counter again,
-//! as 24 black-or-white cells a machine can read without OCR. The eye is
-//! the acceptance; the strip is what lets a test (and, later, `probe`) say
-//! which frame a received picture is.
+//! Under the ruler there is a thin **bit-strip**: the counter again, as 24
+//! black-or-white cells a machine can read without OCR. The eye is the
+//! acceptance; the strip is what lets a test, or a snapshot of the wall,
+//! say which frame a picture is.
 //!
 //! # A pure function of stream position
 //!
@@ -37,6 +37,11 @@
 //! relies on colour — a compressed path that softens chroma still shows
 //! every mark. The overlay plate, if on, sits in the top-left corner above
 //! the numerals and never over them.
+//!
+//! **The bottom tenth of the frame is left black**, because that is where
+//! a multiviewer writes a tile's name — ours included, bottom-left. A strip
+//! or a ruler number under the label would be unreadable in exactly the
+//! place the pattern is meant to be read.
 
 use std::ops::Range;
 
@@ -70,6 +75,10 @@ pub const STRIP_BITS: u32 = 24;
 const STRIP_GUARDS: u32 = 1;
 /// Cells across the strip: the guards and the bits.
 pub const STRIP_CELLS: u32 = STRIP_BITS + 2 * STRIP_GUARDS;
+
+/// The strip ends this far down the frame, in percent: everything below
+/// it is left clear for a multiviewer's tile label.
+pub const STRIP_BOTTOM_PERCENT: u32 = 90;
 
 /// The smallest raster this pattern will draw itself into. Below it the
 /// numerals are a few pixels tall and nobody can read the offset, which
@@ -206,9 +215,11 @@ impl Latency {
             chars: TIMECODE_CHARS,
         };
 
-        // From the bottom up: the strip, the ruler's numbers, the ruler.
+        // From the bottom up, starting above the label band: the strip,
+        // the ruler's numbers, the ruler.
         let strip_h = (height / 45).max(4);
-        let strip_rows = (height - strip_h, height);
+        let strip_bottom = height * STRIP_BOTTOM_PERCENT / 100;
+        let strip_rows = (strip_bottom - strip_h, strip_bottom);
         let label_scale = (height / 216).max(1);
         let gap = 2 * label_scale;
         let label_y0 = strip_rows.0.saturating_sub(gap + GLYPH_ROWS * label_scale);
@@ -590,7 +601,8 @@ mod tests {
         assert!(latency.timecode.rows().end <= latency.track_rows.0);
         assert!(latency.track_rows.1 <= latency.label_y0);
         assert!(latency.label_y0 + GLYPH_ROWS * latency.label_scale <= latency.strip_rows.0);
-        assert_eq!(latency.strip_rows.1, 1080);
+        // The bottom tenth is the wall's, for the tile label.
+        assert_eq!(latency.strip_rows.1, 972);
         // And the default overlay plate (top-left) ends above the digits.
         assert!(latency.counter.y0 >= 120, "{}", latency.counter.y0);
     }

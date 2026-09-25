@@ -35,7 +35,7 @@ fn the_presets_and_the_format_are_printed_on_request() {
     let output = multiview(&["--list-layouts"]);
     assert!(output.status.success(), "{}", stderr(&output));
     let text = String::from_utf8_lossy(&output.stdout);
-    for preset in ["2x2", "3x3", "4x4", "1+5"] {
+    for preset in ["2x2", "3x3", "4x4", "1+5", "latency-pair"] {
         assert!(text.contains(preset), "{preset} is not in {text}");
     }
     assert!(

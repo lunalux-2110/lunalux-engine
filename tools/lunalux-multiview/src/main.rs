@@ -9,6 +9,8 @@
 //!                                        ...with streams put in named tiles
 //!   lunalux-multiview --synthetic 3 --duration 45     loopback, no hardware
 //!   lunalux-multiview --list-layouts                  what the presets are
+//!   lunalux-multiview --layout latency-pair --tile raw=a.sdp --tile coded=b.sdp
+//!                                        raw beside compressed (LAT-01)
 //! ```
 //!
 //! # What this is
@@ -148,8 +150,9 @@ const SNAPSHOT_WARMUP: std::time::Duration = std::time::Duration::from_millis(25
 #[derive(Parser)]
 #[command(name = "lunalux-multiview", version)]
 struct Cli {
-    /// A preset (`2x2`, `3x3`, `4x4`, `1+5`) or the path of a layout file.
-    /// `--list-layouts` prints the presets and the file format.
+    /// A preset (`2x2`, `3x3`, `4x4`, `1+5`, `latency-pair`) or the path of
+    /// a layout file. `--list-layouts` prints the presets and the file
+    /// format.
     #[arg(long, value_name = "PRESET|PATH", default_value = "2x2")]
     layout: String,
 
