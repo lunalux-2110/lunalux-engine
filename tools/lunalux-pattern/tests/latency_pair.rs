@@ -151,7 +151,7 @@ fn read_counter(data: &[u8]) -> Option<u64> {
     let luma = |index: u32| {
         let x = index * cell + cell / 2;
         let group = groups[(x / 2) as usize];
-        if x % 2 == 0 {
+        if x.is_multiple_of(2) {
             group.y0
         } else {
             group.y1

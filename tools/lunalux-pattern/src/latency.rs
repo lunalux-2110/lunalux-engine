@@ -316,7 +316,7 @@ impl Latency {
             set_luma(groups, x, TRACK_LUMA);
         }
         for boundary in 0..=self.steps {
-            let major = boundary % MAJOR_EVERY == 0;
+            let major = boundary.is_multiple_of(MAJOR_EVERY);
             let (luma, thickness) = if major {
                 (MAJOR_LUMA, self.line * 2)
             } else {
@@ -475,7 +475,7 @@ fn set_luma(groups: &mut [PixelGroup], x: u32, y: u16) {
     let Some(group) = groups.get_mut((x / 2) as usize) else {
         return;
     };
-    if x % 2 == 0 {
+    if x.is_multiple_of(2) {
         group.y0 = y;
     } else {
         group.y1 = y;
@@ -493,7 +493,11 @@ pub fn read_strip(row: &[PixelGroup], width: u32) -> Option<u64> {
     let cell = width / STRIP_CELLS;
     let luma = |x: u32| {
         let group = row.get((x / 2) as usize)?;
-        Some(if x % 2 == 0 { group.y0 } else { group.y1 })
+        Some(if x.is_multiple_of(2) {
+            group.y0
+        } else {
+            group.y1
+        })
     };
     let mid = (LUMA_BLACK + LUMA_WHITE) / 2;
     let centre = |index: u32| index * cell + cell / 2;
@@ -531,7 +535,7 @@ mod tests {
 
     fn luma(row: &[PixelGroup], x: u32) -> u16 {
         let group = row[(x / 2) as usize];
-        if x % 2 == 0 {
+        if x.is_multiple_of(2) {
             group.y0
         } else {
             group.y1
