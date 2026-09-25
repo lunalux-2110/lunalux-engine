@@ -1658,8 +1658,12 @@ function drawSource(node, source) {
   // No format means the device is not describing a stream — nothing to
   // hand a receiver, so the button says why instead of failing later.
   const sendable = !!source.format;
+  // OBS-10: a compressed flow says which codec it is, once, where the
+  // format is — it is the one fact that decides who can receive it.
+  const codec = compressedSubtype(source.media_type);
   const facts = sendable
-    ? `${source.format}${source.destination ? ' · ' + source.destination : ''}`
+    ? `${source.format}${codec ? ' · ' + codec : ''}` +
+      `${source.destination ? ' · ' + source.destination : ''}`
     : (source.note || 'not sending a picture');
   button.innerHTML =
     `<b>${escapeHtml(source.name)}</b>` +
@@ -1669,11 +1673,34 @@ function drawSource(node, source) {
   button.onclick = () => {
     PATCH_FROM = chosen
       ? null
-      : {node: node.key, nodeLabel: node.label, id: source.id, name: source.name};
+      : {node: node.key, nodeLabel: node.label, id: source.id, name: source.name,
+         mediaType: source.media_type || null};
     patchFromMissing = 0;
     renderConnections(CONNECTIONS);
   };
   return button;
+}
+
+// OBS-10: the codec a sender's media type names, or '' for uncompressed
+// video and for audio — `video/pyrowave` reads as `pyrowave`.
+function compressedSubtype(mediaType) {
+  if (!mediaType) return '';
+  const [kind, subtype] = mediaType.split('/');
+  return kind === 'video' && subtype && subtype.toLowerCase() !== 'raw' ? subtype : '';
+}
+
+// OBS-10: why this destination cannot take the chosen source, or '' when
+// it can. A receiver that lists what it takes (IS-04 `caps.media_types`)
+// and does not list the source's is never offered it: a converter handed a
+// PyroWave flow shows black. One that lists nothing is not judged, and
+// neither is a source that described nothing.
+function cannotDecode(destination, chosen) {
+  const takes = destination.media_types || [];
+  if (!chosen || !chosen.mediaType || !takes.length) return '';
+  const wanted = chosen.mediaType.toLowerCase();
+  if (takes.some((type) => type.toLowerCase() === wanted)) return '';
+  return `${destination.name} takes ${takes.join(', ')} only.\n` +
+    `${chosen.name} is ${chosen.mediaType}, which it cannot decode.`;
 }
 
 function drawDestination(node, destination) {
@@ -1746,7 +1773,7 @@ function drawDestination(node, destination) {
       ? 'Pick a source first.'
       : !node.can_be_routed
         ? `${node.label} does not take routing changes yet.`
-        : '';
+        : cannotDecode(destination, PATCH_FROM);
     take.disabled = !!refusal;
     take.title = refusal || (busy
       ? `Patch ${PATCH_FROM.name} to ${destination.name} instead`

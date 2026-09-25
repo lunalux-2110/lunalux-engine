@@ -94,6 +94,12 @@ pub struct SourceView {
     pub destination: Option<String>,
     /// One sentence about this sender when there is something to say.
     pub note: Option<String>,
+    /// What it sends, as a receiver's `caps.media_types` would list it —
+    /// `video/raw`, `video/pyrowave`, `audio/L24` — read off its transport
+    /// file (OBS-10). `None` when it described no stream. The page compares
+    /// this with each destination's [`DestinationView::media_types`] so a
+    /// compressed flow is never offered to a receiver that cannot decode it.
+    pub media_type: Option<String>,
 }
 
 /// One receiver, as something an operator can route *to*.
@@ -126,6 +132,10 @@ pub struct DestinationView {
     pub source_node: Option<String>,
     pub source_id: Option<String>,
     pub note: Option<String>,
+    /// What this receiver says it can be given — IS-04 `caps.media_types`,
+    /// verbatim (OBS-10). Empty when it declared nothing, which is not
+    /// judged: see [`lunalux_nmos::Receiver::accepts`].
+    pub media_types: Vec<String>,
 }
 
 /// A node's device, with its resources under it — the grouping the box
@@ -629,6 +639,21 @@ fn patch_between(
 
     let sender_name = listing_name(&sender.label, &sender.description).0;
 
+    // OBS-10: a stream the receiver says it cannot decode is refused before
+    // anything is switched on — a converter handed a PyroWave flow shows
+    // black, and starting a sender for that route would be a change with
+    // nothing to show for it. A sender that describes nothing while it is
+    // off is checked again once its transport file exists, below.
+    if let Ok(stream) = source_client.sent_stream(&sender) {
+        cannot_decode(
+            &receiver,
+            &stream.media_type(),
+            &sender_name,
+            source_node,
+            target_node,
+        )?;
+    }
+
     // **Routing starts the source** (M6-07). A sender that is switched off
     // used to be refused here — "start it, then patch it" — which is the
     // second click the owner asked why they had to make. It is switched on
@@ -677,10 +702,20 @@ fn patch_between(
         }
         Err(e) => return Err(undo(explain(source_node, &e))),
     };
-    let parsed_destination = lunalux_sdp::parse(&sdp)
+    let parsed_format = lunalux_sdp::parse(&sdp)
         .ok()
-        .and_then(|parsed| lunalux_nmos::StreamFormat::from_sdp(&sdp, &parsed.description))
-        .and_then(|format| format.destination);
+        .and_then(|parsed| lunalux_nmos::StreamFormat::from_sdp(&sdp, &parsed.description));
+    if let Some(format) = &parsed_format {
+        cannot_decode(
+            &receiver,
+            &format.media_type(),
+            &sender_name,
+            source_node,
+            target_node,
+        )
+        .map_err(undo)?;
+    }
+    let parsed_destination = parsed_format.and_then(|format| format.destination);
 
     // R-26, ADR 0020 §5: the transport file just fetched carries the
     // answer to the question that actually decides whether this patch can
@@ -1447,6 +1482,7 @@ fn read_node(node: &DiscoveredNode, is_self: bool) -> NodeView {
                         .ok()
                         .and_then(|f| f.destination())
                         .map(ToString::to_string),
+                    media_type: format.as_ref().ok().map(|f| f.media_type()),
                     // A sender with nothing plugged into it is the normal
                     // state of an idle bench, so it is described rather
                     // than reported as a failure.
@@ -1475,6 +1511,7 @@ fn read_node(node: &DiscoveredNode, is_self: bool) -> NodeView {
                     note: refusal
                         .as_ref()
                         .map(|error| format!("{error} {}", error.what_to_do())),
+                    media_types: receiver.media_types.clone(),
                 }
             })
             .collect();
@@ -1508,6 +1545,27 @@ fn read_node(node: &DiscoveredNode, is_self: bool) -> NodeView {
         ));
     }
     view
+}
+
+/// Refuse a route to a receiver that says it cannot take `media_type`
+/// (OBS-10) — in the words an operator acts on: what the receiver takes,
+/// what the sender is, and where such a flow can go instead.
+fn cannot_decode(
+    receiver: &lunalux_nmos::Receiver,
+    media_type: &str,
+    sender_name: &str,
+    source_node: &str,
+    target_node: &str,
+) -> Result<(), String> {
+    if receiver.accepts(media_type) {
+        return Ok(());
+    }
+    Err(format!(
+        "{} on {target_node} takes {} only.\n{sender_name} on {source_node} is {media_type}, \
+         which it cannot decode.\nRoute it to a receiver that lists {media_type}.",
+        listing_name(&receiver.label, &receiver.description).0,
+        receiver.media_types.join(", "),
+    ))
 }
 
 /// Fills in "which sender is sending there" across the whole list.
@@ -2439,6 +2497,44 @@ mod tests {
     /// The device's own grouping is what pairs the essences, ahead of
     /// anything read off a name — BCP-002-01 exists to answer exactly this
     /// question and the bench converter tags every resource with it.
+    /// OBS-10: the controller refuses a route to a receiver whose caps say
+    /// it cannot decode the stream — in words that name both ends and what
+    /// to do — and does not judge one that declared nothing.
+    #[test]
+    fn a_compressed_flow_is_refused_to_a_receiver_that_cannot_decode_it() {
+        let converter = lunalux_nmos::Receiver {
+            id: "r".into(),
+            description: "SDI 1".into(),
+            label: String::new(),
+            essence: Essence::Video,
+            device_id: "dev".into(),
+            group: None,
+            media_types: vec!["video/raw".into()],
+        };
+        let why = cannot_decode(
+            &converter,
+            "video/pyrowave",
+            "OBS Program",
+            "prawnstar",
+            "BMD_Unit_A",
+        )
+        .expect_err("a converter cannot decode PyroWave");
+        assert!(
+            why.contains("SDI 1 on BMD_Unit_A takes video/raw only"),
+            "{why}"
+        );
+        assert!(
+            why.contains("OBS Program on prawnstar is video/pyrowave"),
+            "{why}"
+        );
+        assert!(cannot_decode(&converter, "video/raw", "x", "a", "b").is_ok());
+        let silent = lunalux_nmos::Receiver {
+            media_types: Vec::new(),
+            ..converter
+        };
+        assert!(cannot_decode(&silent, "video/pyrowave", "x", "a", "b").is_ok());
+    }
+
     #[test]
     fn the_audio_that_follows_is_found_by_the_devices_own_grouping_first() {
         let receiver =
@@ -2452,6 +2548,7 @@ mod tests {
                     group: g.to_string(),
                     role: String::new(),
                 }),
+                media_types: Vec::new(),
             };
         // Two channels on one device, named so that a name-only reading
         // would have a choice to get wrong, and grouped so that the
@@ -2786,6 +2883,7 @@ mod tests {
             source_node: None,
             source_id: None,
             note: None,
+            media_types: Vec::new(),
         };
         let node = |key: &str, label: &str, destinations: Vec<DestinationView>| NodeView {
             key: key.into(),
@@ -3075,6 +3173,7 @@ mod tests {
                             format: Some("1920x1080p60".into()),
                             destination: Some("239.20.20.1:6000".into()),
                             note: None,
+                            media_type: Some("video/raw".into()),
                         }],
                         destinations: Vec::new(),
                     }],
@@ -3103,6 +3202,7 @@ mod tests {
                             source_node: None,
                             source_id: None,
                             note: None,
+                            media_types: Vec::new(),
                         }],
                     }],
                 },
@@ -3239,6 +3339,7 @@ mod tests {
                             format: Some("1920x1080p60".into()),
                             destination: None,
                             note: None,
+                            media_type: Some("video/raw".into()),
                         }],
                         destinations: Vec::new(),
                     }],
@@ -3267,6 +3368,7 @@ mod tests {
                             source_node: None,
                             source_id: None,
                             note: None,
+                            media_types: Vec::new(),
                         }],
                     }],
                 },

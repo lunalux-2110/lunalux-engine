@@ -83,8 +83,11 @@ pub fn declare_slots(node: &Node, config: &Config, machine_label: &str) {
         }
     }
 
+    // Read once per declaration rather than per slot: every slot opens the
+    // same viewer, which finds its decoders in the same place.
+    let media_types = crate::slots::decodable_media_types();
     for slot in &slots {
-        let registration = slot.registration(bindings.clone());
+        let registration = slot.registration(bindings.clone(), media_types.clone());
         // The only way this fails is a key this file wrote, and slot names
         // were checked for exactly that when they were saved
         // (`lunalux_config::parse_slot_list`) — so a failure here is a bug

@@ -40,7 +40,10 @@ The scenarios are the bugs this page has actually had:
   (UI-03, the owner's bench sequence);
 - a refused unpatch leaves the button live, not dead (UI-03);
 - an unpatch that works frees the row;
-- the panel's geometry does not depend on the chosen source's name (UI-02).
+- the panel's geometry does not depend on the chosen source's name (UI-02);
+- a compressed (PyroWave) source is never offered to a receiver whose caps
+  say it cannot decode it — the converter's Patch is disabled with the
+  reason, a LunaLux viewer with the decoder still patches (OBS-10).
 
 Add a scenario when a UI brief fixes a bug this would have caught.
 """
@@ -111,6 +114,24 @@ def fixture(pattern_name=SHORT_NAME):
              ]}]},
         ],
     }
+
+
+def fixture_compressed():
+    """The bench of OBS-10's acceptance: an OBS output sending PyroWave, a
+    converter whose SDI outputs take `video/raw` only, and a LunaLux viewer
+    slot on this Mac with the PyroWave decoder installed."""
+    state = fixture()
+    obs = {"id": "obs-video", "name": "OBS Program", "essence": "video",
+           "format": "1920x1080p60", "destination": "239.21.10.9:5004",
+           "also_called": None, "note": None, "media_type": "video/pyrowave"}
+    state["nodes"][1]["devices"][0]["sources"].append(obs)
+    for row in state["nodes"][2]["devices"][0]["destinations"]:
+        row["media_types"] = ["video/raw"]
+    state["nodes"][0]["devices"][0]["destinations"] = [
+        {"id": "wall", "name": "MultiviewTopLeft", "essence": "video", "receiving": False,
+         "source": None, "source_node": None, "source_id": None, "listening_to": None,
+         "also_called": None, "note": None, "media_types": ["video/raw", "video/pyrowave"]}]
+    return state
 
 
 # The fake server and the fetch it answers through. Runs before the page's
@@ -191,14 +212,17 @@ DRIVER = r"""
         text: row.querySelector('.port').textContent,
         height: row.getBoundingClientRect().height,
         buttons: [...row.querySelectorAll('button')].map((b) => ({
-          label: b.textContent, disabled: b.disabled,
+          label: b.textContent, disabled: b.disabled, title: b.title,
           background: getComputedStyle(b).backgroundColor,
           width: b.getBoundingClientRect().width})),
       };
     }
     const result = document.getElementById('connections-result');
+    const sources = [...document.querySelectorAll('#connections-sources button.port')]
+      .map((b) => b.textContent);
     return {
       rows,
+      sources,
       column: document.getElementById('connections-destinations').getBoundingClientRect().height,
       patchbay: document.querySelector('#connections-section .patchbay').getBoundingClientRect().height,
       result: result.classList.contains('hidden') ? null
@@ -267,6 +291,10 @@ SCENARIOS = [
      "steps": [{"press": {"row": "SDI 4", "button": "Unpatch"}}]},
     {"name": "unpatched", "fixture": fixture(),
      "steps": [{"press": {"row": "SDI 3", "button": "Unpatch"}}]},
+    {"name": "compressed-chosen", "fixture": fixture_compressed(),
+     "steps": [{"choose": "OBS Program"}]},
+    {"name": "raw-chosen-beside-caps", "fixture": fixture_compressed(),
+     "steps": [{"choose": SHORT_NAME}]},
 ]
 
 
@@ -436,6 +464,33 @@ def check(results, tokens):
         if [(b["label"], b["disabled"]) for b in after] != [("Patch", True)]:
             fail(s, f"SDI 3 should be free again (one disabled Patch); "
                     f"it offers {labels(s, 'SDI 3')}")
+
+    # OBS-10: a PyroWave source is not offered to a converter that takes
+    # video/raw only — its Patch is disabled and says why — while a viewer
+    # slot that lists video/pyrowave patches as usual, and the source row
+    # names its codec.
+    s = "compressed-chosen"
+    if s in ran:
+        refused = offers(s, "SDI 1", "Patch", enabled=False)
+        if refused and not refused["disabled"]:
+            fail(s, "SDI 1 takes video/raw only and is still offered the PyroWave source")
+        if refused and "cannot decode" not in refused.get("title", ""):
+            fail(s, f"SDI 1's disabled Patch does not say why (title: {refused.get('title')!r})")
+        if refused and refused["background"] == tokens["good"]:
+            fail(s, "SDI 1's refused Patch is still green")
+        green(s, "MultiviewTopLeft", offers(s, "MultiviewTopLeft", "Patch"))
+        for row in ("SDI 2", "SDI 3", "SDI 4"):
+            for button in buttons(s, row):
+                if button["label"] == "Patch" and not button["disabled"]:
+                    fail(s, f"{row} offers a live Patch for a stream it cannot decode")
+        if not any("pyrowave" in text for text in results[s].get("sources", [])):
+            fail(s, "the PyroWave source's row does not say it is PyroWave")
+
+    # …and uncompressed video is still offered everywhere it was.
+    s = "raw-chosen-beside-caps"
+    if s in ran:
+        green(s, "SDI 1", offers(s, "SDI 1", "Patch"))
+        green(s, "MultiviewTopLeft", offers(s, "MultiviewTopLeft", "Patch"))
 
     # The page is invariant to the chosen source's name (UI-02): every
     # character of a long name used to add height to every row.
