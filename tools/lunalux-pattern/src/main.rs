@@ -9,8 +9,10 @@
 
 mod channel_ident;
 mod color;
+mod compressed;
 mod ident;
 mod image;
+mod latency;
 mod overlay;
 mod parent_watch;
 mod patterns;
@@ -29,11 +31,15 @@ use lunalux_config::Config;
 use lunalux_net::InterfaceSelector;
 use lunalux_ptp_clock::HostClock;
 use lunalux_sdp::model::Rational;
-use lunalux_stream::{AudioConfig, Engine, SenderConfig, SenderStatsSnapshot, TxPacerSnapshot};
+use lunalux_stream::{
+    AudioConfig, CodedSenderStatsSnapshot, Engine, SenderConfig, SenderStatsSnapshot,
+    TxPacerSnapshot,
+};
 use lunalux_timebase::{SystemTimeBase, TimeBase};
 use st2110_core::format::{Colorimetry, VideoFormat};
 
 use channel_ident::ChannelIdent;
+use compressed::{Compressed, CompressedOpts};
 use overlay::{Overlay, OverlayPosition};
 use patterns::{FrameContext, Pattern};
 use st2110_core::audio::{AudioFormat, SampleFormat};
@@ -151,6 +157,27 @@ enum Command {
         bounce: bool,
         #[command(flatten)]
         audio: AudioOpts,
+        #[command(flatten)]
+        send: SendOpts,
+    },
+    /// A large frame counter and a bar that steps once per frame — for
+    /// reading the delay between two tiles of the same source.
+    ///
+    /// Send it with --codec and the same frames also leave compressed, so
+    /// a wall can show them raw beside compressed. Read the delay two
+    /// ways, and they must agree:
+    ///
+    /// - subtract the two counters;
+    /// - count the ruler steps between the two bars.
+    ///
+    /// The strip along the bottom edge is the counter again, for machines.
+    /// See scripts/lat01-latency-pair.sh for the one-line bench setup.
+    Latency {
+        /// Ruler steps before the bar wraps. At 60 fps the default sweeps
+        /// twice a second; a delay longer than a sweep is still read off
+        /// the counter.
+        #[arg(long, default_value_t = latency::DEFAULT_STEPS)]
+        steps: u32,
         #[command(flatten)]
         send: SendOpts,
     },
@@ -544,6 +571,35 @@ struct SendOpts {
     /// same media clock as the picture.
     #[arg(long, value_name = "PATH", conflicts_with_all = ["with_tone", "tone_freq", "tone_amplitude"])]
     audio_wav: Option<PathBuf>,
+    /// Also send these same frames compressed, as an ST 2110-22 stream
+    /// through this codec (by id or media subtype, e.g. `pyrowave`).
+    ///
+    /// Every frame is rendered once and handed to both senders, so the two
+    /// streams carry the same picture in the same frame slot. Show both in
+    /// a wall and the compressed path's delay is on the screen — `latency`
+    /// is the pattern made for reading it.
+    ///
+    /// Refused by name if no such codec loads. Without this flag nothing
+    /// about the uncompressed stream changes.
+    #[arg(long, value_name = "ID")]
+    codec: Option<String>,
+    /// Where to look for codec plugins, instead of this user's own codec
+    /// directory.
+    #[arg(long, value_name = "DIR", requires = "codec")]
+    codec_dir: Option<PathBuf>,
+    /// Where the compressed stream goes. Defaults to the next multicast
+    /// group, same port (or, for a unicast --dest, four ports along).
+    #[arg(long, value_name = "ADDR:PORT", requires = "codec")]
+    codec_dest: Option<SocketAddrV4>,
+    /// Where to write the compressed stream's SDP: a path, or `-` for
+    /// stdout. Defaults to beside --sdp-out, named for the codec
+    /// (`raw.sdp` → `raw-pyrowave.sdp`), or stdout after the raw SDP.
+    #[arg(long, value_name = "PATH", requires = "codec")]
+    codec_sdp_out: Option<String>,
+    /// Target bits per pixel for the codec. C-01 measured generator
+    /// content transparent at 0.4–1.1 and camera content usable at 4–6.
+    #[arg(long, value_name = "BPP", default_value_t = 4.0)]
+    codec_bpp: f64,
     /// Print what each phase of starting and stopping this sender cost, as
     /// one JSON object per line on stderr (P-04's instrument).
     ///
@@ -688,6 +744,17 @@ fn run(command: Command, config_path: Option<&Path>) -> Result<ExitCode, String>
                 &settings_path,
                 timing,
             );
+        }
+        Command::Latency { steps, send } => {
+            let (width, height) = require_size(&send)?;
+            let latency = latency::Latency::new(width, height, send.rate, steps)?;
+            (
+                Pattern::latency(latency, width, height),
+                width,
+                height,
+                send,
+                AudioPlan::FromFlags,
+            )
         }
         Command::Grid {
             pitch,
@@ -987,6 +1054,12 @@ fn run_send(
         }
     };
     let queue_capacity = config.frame_queue_capacity;
+    // Where the compressed twin goes, worked out before anything opens so
+    // the log header can name it.
+    let codec_destination = send.codec.as_ref().map(|_| {
+        send.codec_dest
+            .unwrap_or_else(|| compressed::default_destination(config.destination))
+    });
     // Opened before the session, so the header describes the run from its
     // first moment and the join itself is inside the file.
     if let Some(dest) = &send.log {
@@ -1003,7 +1076,12 @@ fn run_send(
             .maybe_setting("interface", interface.clone())
             .setting("destination", config.destination.to_string())
             .setting("geometry", format!("{width}x{height}@{}", send.rate))
-            .setting("ttl", settings.send_ttl(send.ttl).to_string()),
+            .setting("ttl", settings.send_ttl(send.ttl).to_string())
+            .maybe_setting("codec", send.codec.clone())
+            .maybe_setting(
+                "codec_destination",
+                codec_destination.map(|d| d.to_string()),
+            ),
         );
     }
     timing.mark("config");
@@ -1018,6 +1096,31 @@ fn run_send(
         .add_sender_with_audio(config, audio_source)
         .map_err(|e| e.to_string())?;
     timing.mark("add_sender");
+    // The compressed twin (LAT-01), on the same engine and so the same
+    // timebase: frame N goes in slot N on both. Started after the raw
+    // sender so a codec that cannot be found is refused before a single
+    // frame of either stream goes out — `engine` is dropped on the error
+    // path, which stops the raw session it already holds.
+    let compressed = match (&send.codec, codec_destination) {
+        (Some(codec), Some(destination)) => Some(Compressed::start(
+            &mut engine,
+            &CompressedOpts {
+                codec,
+                codec_dir: send.codec_dir.as_deref(),
+                destination,
+                interface: interface.as_deref(),
+                ttl: settings.send_ttl(send.ttl),
+                multicast_loop: send.multicast_loop,
+                bpp: send.codec_bpp,
+                name: &send.name,
+                format,
+                width,
+                height,
+                rate: send.rate,
+            },
+        )?),
+        _ => None,
+    };
 
     let overlay = send.overlay.position().map(|position| {
         let lines = [
@@ -1040,6 +1143,28 @@ fn run_send(
         sender.destination(),
         sender.name()
     );
+    if let Some(compressed) = &compressed {
+        let path = send.codec_sdp_out.clone().unwrap_or_else(|| {
+            compressed::default_sdp_out(send.sdp_out.as_deref(), &compressed.subtype)
+        });
+        let coded_sdp = compressed.sender.sdp();
+        match path.as_str() {
+            "-" => print!("{coded_sdp}"),
+            path => std::fs::write(path, &coded_sdp).map_err(|e| format!("{path}: {e}"))?,
+        }
+        lunalux_log::say!(
+            "pattern: + the same frames compressed, {} at {} bpp, to {} as '{}'{}",
+            compressed.subtype,
+            send.codec_bpp,
+            compressed.sender.destination(),
+            compressed.sender.name(),
+            if path == "-" {
+                String::new()
+            } else {
+                format!(" (SDP: {path})")
+            }
+        );
+    }
     if let Some(audio) = sender.audio() {
         // Named separately because it is a separate flow on a separate
         // port: an operator pointing a receiver at this stream needs both
@@ -1085,6 +1210,10 @@ fn run_send(
     timing.mark("frame_cache");
     let mut first_frame_marked = false;
     let mut slots_warned = false;
+    // LAT-01: what the two streams' frame-slot accounting looked like the
+    // last time it was checked. The pair is only a reference while the
+    // two agree; see `pair_misaligned`.
+    let mut pair_warned = false;
     // S-01: a late wave has an onset, a peak and a duration, none of which
     // survives being rounded to the next stats line. Watched from this
     // loop — the tool's own frame loop, not the pacer thread — and only
@@ -1104,6 +1233,26 @@ fn run_send(
             ident: channel_ident.as_ref(),
         };
         patterns::render_frame(&pattern, buf.fill_mut(), &ctx, &mut cache);
+        if let Some(compressed) = &compressed {
+            // The same frame, byte for byte, into the compressed sender —
+            // and **waited for, never skipped**. A frame this loop failed
+            // to hand over would not leave a gap on that stream: its
+            // sender would put the next frame in this one's slot, and from
+            // then on the two streams would be one frame apart at the
+            // source — exactly the offset this exists to measure, made up.
+            let coded = &compressed.sender;
+            let Some(mut copy) = wait_for(deadline, || coded.acquire()) else {
+                break;
+            };
+            copy.fill_mut().copy_from_slice(buf.fill_mut());
+            // Paced on its own queue as well as the raw one's, for the
+            // same reason: newest-wins would evict a frame rather than
+            // wait, and an evicted frame is a shifted stream.
+            while coded.queued() >= queue_capacity {
+                std::thread::sleep(Duration::from_micros(200));
+            }
+            let _ = coded.submit(copy);
+        }
         while sender.queued() >= queue_capacity {
             std::thread::sleep(Duration::from_micros(200));
         }
@@ -1149,6 +1298,29 @@ fn run_send(
                 &stats,
                 &sender.pacer(),
             );
+            if let Some(compressed) = &compressed {
+                let coded = compressed.sender.stats();
+                // The one thing that can make the pair lie about the
+                // compressed path's latency, said as soon as it happens and
+                // exactly once — the same promise the sync test makes.
+                if !pair_warned {
+                    if let Some(why) = pair_misaligned(&stats, &coded) {
+                        pair_warned = true;
+                        lunalux_log::say!(
+                            "pattern: WARNING — {why}, so the raw and compressed streams are no \
+                             longer the same frame in the same slot. A delay read off the wall \
+                             from now on includes this machine's own slip. Use a smaller --size \
+                             or --rate and start again."
+                        );
+                    }
+                }
+                compressed::print_stats(
+                    send.json,
+                    now.duration_since(start).as_secs_f64(),
+                    compressed.sender.name(),
+                    &coded,
+                );
+            }
             last_print = now;
         }
         if deadline.is_some_and(|dl| now >= dl) {
@@ -1179,6 +1351,54 @@ fn run_send(
     // operator carries away is complete the moment `pattern` returns.
     lunalux_log::stop();
     Ok(ExitCode::SUCCESS)
+}
+
+/// Spin (politely) until `get` hands something over, or the run's
+/// deadline passes. `None` only at the deadline: the caller is stopping
+/// anyway, and a frame loop that could not end would be worse than one
+/// missing its last frame.
+fn wait_for<T>(deadline: Option<Instant>, mut get: impl FnMut() -> Option<T>) -> Option<T> {
+    loop {
+        if let Some(value) = get() {
+            return Some(value);
+        }
+        if deadline.is_some_and(|dl| Instant::now() >= dl) {
+            return None;
+        }
+        std::thread::sleep(Duration::from_micros(200));
+    }
+}
+
+/// Why a raw/compressed pair is no longer frame-aligned at the source, or
+/// `None` while it still is.
+///
+/// Both senders put the producer's `N`th frame in slot `N` — until one of
+/// them does not. A skipped slot (this machine late to the grid) moves
+/// every later frame of that stream one slot on; a frame evicted from a
+/// full queue does the same. Either on one stream and not identically on
+/// the other is an offset the generator made, not the codec, and the
+/// pattern would show it as latency. Identical skips on both would leave
+/// the pair aligned, but "identical" cannot be proven from two counters
+/// taken at slightly different instants, so any slip at all is reported.
+fn pair_misaligned(raw: &SenderStatsSnapshot, coded: &CodedSenderStatsSnapshot) -> Option<String> {
+    if raw.slots_skipped > 0 || coded.slots_skipped > 0 {
+        return Some(format!(
+            "this machine missed frame slots (raw {}, compressed {})",
+            raw.slots_skipped, coded.slots_skipped
+        ));
+    }
+    let raw_evicted = raw.frames_dropped();
+    if raw_evicted > 0 || coded.frames_dropped_queue_full > 0 {
+        return Some(format!(
+            "frames were dropped before sending (raw {raw_evicted}, compressed {})",
+            coded.frames_dropped_queue_full
+        ));
+    }
+    // A frame the codec refused is not here: its slot is spent all the
+    // same, so the stream shows a repeated picture for a frame and stays
+    // aligned. It is on the stats line as `refused`, which is where a
+    // codec's health is read.
+    None
 }
 
 /// Sends an audio tone and nothing else.

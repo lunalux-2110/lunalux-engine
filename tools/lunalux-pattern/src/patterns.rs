@@ -48,6 +48,7 @@ use st2110_core::pgroup::{self, PixelGroup};
 
 use crate::channel_ident::ChannelIdent;
 use crate::color;
+use crate::latency::Latency;
 use crate::overlay::Overlay;
 use crate::sync_test::SyncTest;
 
@@ -87,6 +88,17 @@ pub enum Pattern {
         /// Legal black, full width.
         row: Vec<PixelGroup>,
         test: SyncTest,
+    },
+    /// The latency reference (LAT-01): a large counter and a bar that
+    /// steps once per frame, for reading the delay between two tiles of
+    /// the same source.
+    ///
+    /// Its still parts — the ruler and its numbers — vary down the frame,
+    /// so like [`Pattern::Image`] it keeps a whole frame of pgroups rather
+    /// than a row template; everything that moves is drawn per frame.
+    Latency {
+        pgroups: Vec<PixelGroup>,
+        latency: Latency,
     },
     Grid {
         /// A row lying on a horizontal line: solid, full width.
@@ -164,6 +176,13 @@ impl Pattern {
 
     pub fn image(pgroups: Vec<PixelGroup>) -> Self {
         Pattern::Image { pgroups }
+    }
+
+    /// The latency pattern, its still parts painted once here.
+    pub fn latency(latency: Latency, width: u32, height: u32) -> Self {
+        let mut pgroups = vec![PixelGroup::default(); (width / 2) as usize * height as usize];
+        latency.paint_static(&mut pgroups);
+        Pattern::Latency { pgroups, latency }
     }
 
     /// A grid of white lines over legal black, `pitch` pixels apart,
@@ -488,6 +507,9 @@ fn dirty_span(
     if let Pattern::SyncTest { test, .. } = pattern {
         add(test.dirty_span(row, cache.per_row, ctx.tick));
     }
+    if let Pattern::Latency { latency, .. } = pattern {
+        add(latency.dirty_span(row, cache.per_row, ctx.tick));
+    }
     if ctx.moving {
         add(moving_span(cache.per_row, row, ctx.tick));
     }
@@ -528,7 +550,7 @@ fn copy_template(
         | Pattern::SyncTest { row: template, .. } => {
             groups[span.clone()].copy_from_slice(&template[span]);
         }
-        Pattern::Image { pgroups } => {
+        Pattern::Image { pgroups } | Pattern::Latency { pgroups, .. } => {
             let start = source_row as usize * per_row;
             groups[span.clone()].copy_from_slice(&pgroups[start + span.start..start + span.end]);
         }
@@ -563,6 +585,9 @@ fn draw_dynamic(
     }
     if let Pattern::SyncTest { test, .. } = pattern {
         test.draw_row(groups, row, ctx.tick);
+    }
+    if let Pattern::Latency { latency, .. } = pattern {
+        latency.draw_row(groups, row, ctx.tick);
     }
     if ctx.moving {
         apply_moving_overlay(groups, row, ctx.tick);
@@ -838,6 +863,10 @@ mod tests {
             // half that moves.
             ("sync-test", sync_pattern(640, 360, false)),
             ("sync-test-bounce", sync_pattern(640, 360, true)),
+            // LAT-01: the bar is the one element whose span jumps a whole
+            // step sideways every frame, and wraps — the frame after the
+            // wrap is where a stale bar would be left standing.
+            ("latency", latency_pattern(640, 360)),
         ];
         for (name, pattern) in &patterns {
             let mut cache = FrameCache::new(pattern, 640, 360);
@@ -861,6 +890,11 @@ mod tests {
                 }
             }
         }
+    }
+
+    fn latency_pattern(width: u32, height: u32) -> Pattern {
+        let latency = Latency::new(width, height, 60, 4).expect("a readable geometry");
+        Pattern::latency(latency, width, height)
     }
 
     /// A channel ident at the tests' geometry, with the shape the bench
