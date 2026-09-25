@@ -1,0 +1,63 @@
+pattern: codec loaded: PyroWave (Metal) (pyrowave) 0.3.0 — video/pyrowave [/Users/engineer/Desktop/Project 2110/lunalux-codec-pyrowave/build/lunalux-codec-pyrowave.dylib]
+pattern: sending 1920x1080@60 to 127.0.0.1:20400 as 'lunalux-pattern'
+pattern: + the same frames compressed, pyrowave at 4 bpp, to 127.0.0.1:20404 as 'lunalux-pattern (pyrowave)' (SDP: fixtures/validation/lat-01-20260924-214602/coded.sdp)
+[    1.01s] lunalux-pattern: frames 61 sent / 0 dropped / 0 skipped | packets 264300 queued, 319274400 bytes | tx 257942 sent, 0 late, 1386 drops, 53.7/syscall | rtcp 2 sent, 0 dropped [unexplained drops]
+[    1.01s] lunalux-pattern: 1386 send errors (last: errno 61)
+[    1.01s] lunalux-pattern (pyrowave): frames 61 sent / 0 refused / 0 dropped / 0 skipped | 157.4 Mbps, 341 packets/frame | unpack 2.15 ms, encode 7.80 ms (worst 13.36)
+[    2.03s] lunalux-pattern: frames 122 sent / 0 dropped / 0 skipped | packets 528696 queued, 638664768 bytes | tx 521400 sent, 0 late, 1387 drops, 53.8/syscall | rtcp 3 sent, 0 dropped [unexplained drops]
+[    2.03s] lunalux-pattern: 1387 send errors (last: errno 61)
+[    2.03s] lunalux-pattern (pyrowave): frames 122 sent / 0 refused / 0 dropped / 0 skipped | 155.0 Mbps, 337 packets/frame | unpack 2.14 ms, encode 7.33 ms (worst 13.36)
+[    3.04s] lunalux-pattern: frames 183 sent / 0 dropped / 0 skipped | packets 791119 queued, 955671752 bytes | tx 784893 sent, 0 late, 1388 drops, 53.9/syscall | rtcp 4 sent, 0 dropped [unexplained drops]
+[    3.04s] lunalux-pattern: 1388 send errors (last: errno 61)
+[    3.04s] lunalux-pattern (pyrowave): frames 183 sent / 0 refused / 0 dropped / 0 skipped | 153.6 Mbps, 334 packets/frame | unpack 2.14 ms, encode 7.17 ms (worst 13.36)
+[    4.06s] lunalux-pattern: frames 244 sent / 0 dropped / 0 skipped | packets 1055550 queued, 1275104400 bytes | tx 1048504 sent, 0 late, 1388 drops, 53.9/syscall | rtcp 5 sent, 0 dropped [unexplained drops]
+[    4.06s] lunalux-pattern: 1388 send errors (last: errno 61)
+[    4.06s] lunalux-pattern (pyrowave): frames 244 sent / 0 refused / 0 dropped / 0 skipped | 153.9 Mbps, 335 packets/frame | unpack 2.14 ms, encode 7.11 ms (worst 13.36)
+[    5.08s] lunalux-pattern: frames 305 sent / 0 dropped / 0 skipped | packets 1317994 queued, 1592136752 bytes | tx 1311961 sent, 0 late, 1389 drops, 53.9/syscall | rtcp 6 sent, 0 dropped [unexplained drops]
+[    5.08s] lunalux-pattern: 1389 send errors (last: errno 61)
+[    5.08s] lunalux-pattern (pyrowave): frames 305 sent / 0 refused / 0 dropped / 0 skipped | 154.2 Mbps, 336 packets/frame | unpack 2.14 ms, encode 7.07 ms (worst 13.36)
+[    6.08s] lunalux-pattern: frames 365 sent / 0 dropped / 0 skipped | packets 1578306 queued, 1906593648 bytes | tx 1571162 sent, 0 late, 1389 drops, 53.9/syscall | rtcp 7 sent, 0 dropped [unexplained drops]
+[    6.08s] lunalux-pattern: 1389 send errors (last: errno 61)
+[    6.08s] lunalux-pattern (pyrowave): frames 365 sent / 0 refused / 0 dropped / 0 skipped | 154.5 Mbps, 337 packets/frame | unpack 2.14 ms, encode 7.04 ms (worst 13.36)
+[    7.09s] lunalux-pattern: frames 426 sent / 0 dropped / 0 skipped | packets 1840324 queued, 2223111392 bytes | tx 1834655 sent, 0 late, 1390 drops, 53.9/syscall | rtcp 8 sent, 0 dropped [unexplained drops]
+[    7.09s] lunalux-pattern: 1390 send errors (last: errno 61)
+[    7.09s] lunalux-pattern (pyrowave): frames 426 sent / 0 refused / 0 dropped / 0 skipped | 154.6 Mbps, 337 packets/frame | unpack 2.15 ms, encode 7.02 ms (worst 13.36)
+[    8.09s] lunalux-pattern: frames 486 sent / 0 dropped / 0 skipped | packets 2100184 queued, 2537022272 bytes | tx 2093856 sent, 0 late, 1390 drops, 54.0/syscall | rtcp 9 sent, 0 dropped [unexplained drops]
+[    8.09s] lunalux-pattern: 1390 send errors (last: errno 61)
+[    8.09s] lunalux-pattern (pyrowave): frames 486 sent / 0 refused / 0 dropped / 0 skipped | 154.5 Mbps, 337 packets/frame | unpack 2.15 ms, encode 7.01 ms (worst 13.36)
+[    9.09s] lunalux-pattern: frames 546 sent / 0 dropped / 0 skipped | packets 2360434 queued, 2851404272 bytes | tx 2353056 sent, 0 late, 1391 drops, 54.0/syscall | rtcp 10 sent, 0 dropped [unexplained drops]
+[    9.09s] lunalux-pattern: 1391 send errors (last: errno 61)
+[    9.09s] lunalux-pattern (pyrowave): frames 546 sent / 0 refused / 0 dropped / 0 skipped | 154.5 Mbps, 337 packets/frame | unpack 2.15 ms, encode 7.00 ms (worst 13.36)
+[   10.11s] lunalux-pattern: frames 607 sent / 0 dropped / 0 skipped | packets 2623534 queued, 3169229072 bytes | tx 2616667 sent, 0 late, 1391 drops, 54.0/syscall | rtcp 11 sent, 0 dropped [unexplained drops]
+[   10.11s] lunalux-pattern: 1391 send errors (last: errno 61)
+[   10.11s] lunalux-pattern (pyrowave): frames 607 sent / 0 refused / 0 dropped / 0 skipped | 154.7 Mbps, 338 packets/frame | unpack 2.15 ms, encode 6.98 ms (worst 13.36)
+[   11.13s] lunalux-pattern: frames 668 sent / 0 dropped / 0 skipped | packets 2886380 queued, 3486747040 bytes | tx 2880124 sent, 0 late, 1392 drops, 54.0/syscall | rtcp 12 sent, 0 dropped [unexplained drops]
+[   11.13s] lunalux-pattern: 1392 send errors (last: errno 61)
+[   11.13s] lunalux-pattern (pyrowave): frames 668 sent / 0 refused / 0 dropped / 0 skipped | 154.6 Mbps, 338 packets/frame | unpack 2.16 ms, encode 6.97 ms (worst 13.36)
+[   12.13s] lunalux-pattern: frames 728 sent / 0 dropped / 0 skipped | packets 3146141 queued, 3800538328 bytes | tx 3139325 sent, 0 late, 1392 drops, 54.0/syscall | rtcp 13 sent, 0 dropped [unexplained drops]
+[   12.13s] lunalux-pattern: 1392 send errors (last: errno 61)
+[   12.13s] lunalux-pattern (pyrowave): frames 728 sent / 0 refused / 0 dropped / 0 skipped | 154.4 Mbps, 337 packets/frame | unpack 2.16 ms, encode 6.96 ms (worst 13.36)
+[   13.14s] lunalux-pattern: frames 789 sent / 0 dropped / 0 skipped | packets 3408614 queued, 4117605712 bytes | tx 3402820 sent, 0 late, 1393 drops, 54.0/syscall | rtcp 14 sent, 0 dropped [unexplained drops]
+[   13.14s] lunalux-pattern: 1393 send errors (last: errno 61)
+[   13.14s] lunalux-pattern (pyrowave): frames 789 sent / 0 refused / 0 dropped / 0 skipped | 154.2 Mbps, 337 packets/frame | unpack 2.16 ms, encode 6.96 ms (worst 13.36)
+[   14.14s] lunalux-pattern: frames 849 sent / 0 dropped / 0 skipped | packets 3668524 queued, 4431576992 bytes | tx 3662021 sent, 0 late, 1393 drops, 54.0/syscall | rtcp 15 sent, 0 dropped [unexplained drops]
+[   14.14s] lunalux-pattern: 1393 send errors (last: errno 61)
+[   14.14s] lunalux-pattern (pyrowave): frames 849 sent / 0 refused / 0 dropped / 0 skipped | 154.3 Mbps, 337 packets/frame | unpack 2.16 ms, encode 6.96 ms (worst 13.36)
+[   15.16s] lunalux-pattern: frames 910 sent / 0 dropped / 0 skipped | packets 3932080 queued, 4749952640 bytes | tx 3925629 sent, 0 late, 1394 drops, 54.0/syscall | rtcp 16 sent, 0 dropped [unexplained drops]
+[   15.16s] lunalux-pattern: 1394 send errors (last: errno 61)
+[   15.16s] lunalux-pattern (pyrowave): frames 910 sent / 0 refused / 0 dropped / 0 skipped | 154.4 Mbps, 337 packets/frame | unpack 2.16 ms, encode 6.96 ms (worst 13.36)
+[   16.18s] lunalux-pattern: frames 971 sent / 0 dropped / 0 skipped | packets 4194823 queued, 5067346184 bytes | tx 4189087 sent, 0 late, 1394 drops, 54.0/syscall | rtcp 17 sent, 0 dropped [unexplained drops]
+[   16.18s] lunalux-pattern: 1394 send errors (last: errno 61)
+[   16.18s] lunalux-pattern (pyrowave): frames 971 sent / 0 refused / 0 dropped / 0 skipped | 154.3 Mbps, 337 packets/frame | unpack 2.16 ms, encode 6.95 ms (worst 13.36)
+[   17.18s] lunalux-pattern: frames 1031 sent / 0 dropped / 0 skipped | packets 4455434 queued, 5382164272 bytes | tx 4448287 sent, 0 late, 1395 drops, 54.0/syscall | rtcp 18 sent, 0 dropped [unexplained drops]
+[   17.18s] lunalux-pattern: 1395 send errors (last: errno 61)
+[   17.18s] lunalux-pattern (pyrowave): frames 1031 sent / 0 refused / 0 dropped / 0 skipped | 154.1 Mbps, 337 packets/frame | unpack 2.16 ms, encode 6.95 ms (worst 13.36)
+[   18.19s] lunalux-pattern: frames 1092 sent / 0 dropped / 0 skipped | packets 4718702 queued, 5700192016 bytes | tx 4711781 sent, 0 late, 1395 drops, 54.0/syscall | rtcp 19 sent, 0 dropped [unexplained drops]
+[   18.19s] lunalux-pattern: 1395 send errors (last: errno 61)
+[   18.19s] lunalux-pattern (pyrowave): frames 1092 sent / 0 refused / 0 dropped / 0 skipped | 153.8 Mbps, 336 packets/frame | unpack 2.16 ms, encode 6.94 ms (worst 13.36)
+[   19.21s] lunalux-pattern: frames 1153 sent / 0 dropped / 0 skipped | packets 4981135 queued, 6017211080 bytes | tx 4975391 sent, 0 late, 1396 drops, 54.0/syscall | rtcp 20 sent, 0 dropped [unexplained drops]
+[   19.21s] lunalux-pattern: 1396 send errors (last: errno 61)
+[   19.21s] lunalux-pattern (pyrowave): frames 1153 sent / 0 refused / 0 dropped / 0 skipped | 153.2 Mbps, 335 packets/frame | unpack 2.16 ms, encode 6.94 ms (worst 13.36)
+[   20.21s] lunalux-pattern: frames 1213 sent / 0 dropped / 0 skipped | packets 5240449 queued, 6330462392 bytes | tx 5234592 sent, 0 late, 1396 drops, 54.0/syscall | rtcp 21 sent, 0 dropped [unexplained drops]
+[   20.21s] lunalux-pattern: 1396 send errors (last: errno 61)
+[   20.21s] lunalux-pattern (pyrowave): frames 1213 sent / 0 refused / 0 dropped / 0 skipped | 152.8 Mbps, 334 packets/frame | unpack 2.16 ms, encode 6.93 ms (worst 13.36)
