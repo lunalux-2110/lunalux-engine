@@ -180,6 +180,11 @@ fn every_entry_point_stops_a_panic() {
              one line deeper, not missing",
         ),
         (
+            "lunalux_audio_receiver_info",
+            "copies a `Copy` struct read off the config at open; no allocation and \
+             nothing fallible between the null checks and the write",
+        ),
+        (
             "lunalux_sender_info",
             "copies a `Copy` struct read off the config at open; no allocation and \
              nothing fallible between the null checks and the write",
@@ -296,6 +301,17 @@ fn the_surface_is_the_documented_one() {
         // its route, one put away with its scene collection keeps it.
         // Recorded in the brief's SESSION-NOTES.
         "lunalux_node_leave",
+        // OBS-09: the audio *receiver*, O-04's named follow-up, for the OBS
+        // source. A pull API beside the video receiver's; the pairing is
+        // fed the video frames by the host (`note_video`) so the video
+        // receiver is untouched. Recorded in the brief's SESSION-NOTES.
+        "lunalux_audio_receiver_open_sdp",
+        "lunalux_audio_receiver_info",
+        "lunalux_audio_receiver_note_video",
+        "lunalux_audio_receiver_read",
+        "lunalux_audio_receiver_stats",
+        "lunalux_audio_receiver_sync_note",
+        "lunalux_audio_receiver_free",
     ];
     let mut actual: Vec<String> = entry_points()
         .into_iter()
