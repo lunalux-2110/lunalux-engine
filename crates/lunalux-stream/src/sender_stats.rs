@@ -248,8 +248,12 @@ impl SenderStatsSnapshot {
 /// Mirrors [`TxStatsSnapshot`] in atomics so a monitoring thread can read
 /// the transmit path's counters without holding the `TxSender`, which
 /// belongs to the session thread.
+///
+/// Shared with the compressed sender's counters (OBS-10), for the reason
+/// `stats::RxMirror` is shared by the receive paths: one transmit path,
+/// one mirror of it.
 #[derive(Debug, Default)]
-struct TxMirror {
+pub(crate) struct TxMirror {
     packets: AtomicU64,
     bytes: AtomicU64,
     packets_late: AtomicU64,
@@ -268,7 +272,7 @@ struct TxMirror {
 }
 
 impl TxMirror {
-    fn store(&self, s: TxStatsSnapshot) {
+    pub(crate) fn store(&self, s: TxStatsSnapshot) {
         self.packets.store(s.packets, Ordering::Relaxed);
         self.bytes.store(s.bytes, Ordering::Relaxed);
         self.packets_late.store(s.packets_late, Ordering::Relaxed);
@@ -289,7 +293,7 @@ impl TxMirror {
             .store(s.pool_exhausted, Ordering::Relaxed);
     }
 
-    fn load(&self) -> TxStatsSnapshot {
+    pub(crate) fn load(&self) -> TxStatsSnapshot {
         TxStatsSnapshot {
             packets: self.packets.load(Ordering::Relaxed),
             bytes: self.bytes.load(Ordering::Relaxed),

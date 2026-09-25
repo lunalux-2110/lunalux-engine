@@ -14,7 +14,7 @@
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-use lunalux_net::RxStatsSnapshot;
+use lunalux_net::{RxStatsSnapshot, TxStatsSnapshot};
 
 /// Take a counter's value.
 fn get(counter: &AtomicU64) -> u64 {
@@ -151,6 +151,10 @@ pub struct CodedSenderStats {
     /// teardown panel's, and "what is it costing *now*" is the one a
     /// thermal knee answers.
     encode_interval: Durations,
+    /// The transmit path's own counters, mirrored from the session thread
+    /// (OBS-10) exactly as the uncompressed sender mirrors its own — see
+    /// [`CodedSenderStatsSnapshot::tx`].
+    tx: crate::sender_stats::TxMirror,
 }
 
 impl CodedSenderStats {
@@ -198,6 +202,10 @@ impl CodedSenderStats {
     pub(crate) fn unpacked(&self, ns: u64) {
         self.unpack.record(ns);
     }
+    /// Refresh the mirrored transmit-path counters.
+    pub(crate) fn set_tx(&self, snapshot: TxStatsSnapshot) {
+        self.tx.store(snapshot);
+    }
     pub(crate) fn encoded(&self, ns: u64) {
         self.encode.record(ns);
         self.encode_interval.record(ns);
@@ -234,6 +242,7 @@ impl CodedSenderStats {
             stage_is_surface: self.stage_is_surface.load(Ordering::Relaxed),
             unpack: self.unpack.snapshot(),
             encode: self.encode.snapshot(),
+            tx: self.tx.load(),
         }
     }
 }
@@ -316,6 +325,15 @@ pub struct CodedSenderStatsSnapshot {
     pub unpack: DurationSnapshot,
     /// **Encode milliseconds**: mean and worst.
     pub encode: DurationSnapshot,
+    /// What the TX thread did with the packets this session queued: how
+    /// many it handed to the kernel, how many left later than the pacing
+    /// allows, and how many the kernel had no room for (OBS-10).
+    ///
+    /// The uncompressed sender has carried these since M4-02 and they are
+    /// its honesty counters (ADR 0008/0009); a compressed flow is paced by
+    /// the same pacer and owes the same answers. Refreshed once per frame
+    /// sent and finally at teardown, so the last snapshot is the whole run.
+    pub tx: TxStatsSnapshot,
 }
 
 impl CodedSenderStatsSnapshot {

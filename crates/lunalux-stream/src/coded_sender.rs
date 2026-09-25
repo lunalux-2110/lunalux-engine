@@ -489,8 +489,11 @@ fn run(mut core: Core, stop: Arc<AtomicBool>) {
     core.stats
         .frames_dropped_at_teardown(core.intake.discard_queued());
     core.drain_transmit();
-    let Core { tx, .. } = core;
-    tx.shutdown();
+    // Stopped from here so the mirrored counters are the final ones — the
+    // uncompressed sender's rule, for its reason: a packet the pacer was
+    // still holding becomes `drops_shutdown` during this call.
+    let Core { tx, stats, .. } = core;
+    stats.set_tx(tx.shutdown());
 }
 
 /// What one wait on the frame queue produced.
@@ -710,6 +713,9 @@ impl Core {
             }
         }
         self.stats.frame_sent();
+        // Once a frame: a dozen relaxed loads and stores against a frame
+        // that just cost milliseconds to encode.
+        self.stats.set_tx(self.tx.stats_snapshot());
     }
 
     /// Run the encoder over one frame, filling `coded` and `units`.

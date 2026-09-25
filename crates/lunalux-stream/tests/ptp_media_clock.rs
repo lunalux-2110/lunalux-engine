@@ -504,6 +504,19 @@ fn one_coded_sender_stops_and_its_neighbour_keeps_sending() {
             thread::sleep(Duration::from_millis(8));
         }
     });
-    assert!(second.stats().frames_sent > 0, "{:?}", second.stats());
+    // The first packet can reach the sink before the session has finished
+    // queuing the rest of its frame, so give the counters a moment.
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    let mut running = second.stats();
+    while (running.frames_sent == 0 || running.tx.packets == 0)
+        && std::time::Instant::now() < deadline
+    {
+        thread::sleep(Duration::from_millis(10));
+        running = second.stats();
+    }
+    assert!(running.frames_sent > 0, "{running:?}");
+    // The transmit path's own counters are mirrored for a compressed
+    // sender too (OBS-10): what the pacer handed the kernel is readable.
+    assert!(running.tx.packets > 0, "{running:?}");
     engine.shutdown();
 }
