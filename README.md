@@ -4,6 +4,8 @@ The core of [LunaLux 2110](https://lunalux-2110.com): an open, cross-platform
 suite for sending, receiving, and monitoring SMPTE ST 2110 video over IP —
 developed ARM-Mac-first, licensed MIT OR Apache-2.0.
 
+What's new is tracked in [CHANGELOG.md](CHANGELOG.md).
+
 One Cargo workspace, layered bottom-up:
 
 | Crate | What it is |
