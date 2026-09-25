@@ -34,6 +34,17 @@
 #define AUDIO_RING_MS 100
 
 /**
+ * The longest hole filled with silence, in milliseconds. Anything longer
+ * is the stream restarting, not packets lost, and starts a new run.
+ *
+ * Long enough to ride out a host that did not pull for most of a second
+ * (the session's queue holds [`QUEUE_MS`]; what it evicted comes back as
+ * a hole this size), short enough that a sender restarting a second later
+ * is not stitched onto its old timeline.
+ */
+#define LL_AUDIO_MAX_FILL_MS 1000
+
+/**
  * Success.
  */
 #define LL_OK 0
@@ -73,6 +84,30 @@
  * bug in the engine, not bad input.
  */
 #define LL_ERR_PANIC -5
+
+/**
+ * Whether a run's `present_ns` is aligned with the picture, and on what
+ * evidence.
+ */
+typedef enum {
+  /**
+   * There is no picture to align with: the description carries no video
+   * essence. `present_ns` is the arrival stamp, unadjusted.
+   */
+  LlAvAlignment_Unpaired = 0,
+  /**
+   * Aligned by what the description *declares* the sender's
+   * packetization contributes (`a=ptime` less `TROFF`), because nothing
+   * has been measured yet — no Sender Report from both essences, and no
+   * shared `mediaclk`. Usually within a millisecond or two of the truth,
+   * and never better than it.
+   */
+  LlAvAlignment_Declared = 1,
+  /**
+   * Aligned by the measured skew between the two essences.
+   */
+  LlAvAlignment_Measured = 2,
+} LlAvAlignment;
 
 /**
  * The SDP's declared colorimetry, as a value C can switch on.
@@ -127,6 +162,11 @@ typedef enum {
 } LlEssence;
 
 /**
+ * An opaque audio receiver handle, as C sees it.
+ */
+typedef struct LlAudioReceiver LlAudioReceiver;
+
+/**
  * An opaque engine handle, as C sees it.
  *
  * Deliberately **not** `repr(C)`: C only ever holds the pointer and hands
@@ -160,6 +200,145 @@ typedef struct LlReceiver LlReceiver;
  * pointer and hands it back.
  */
 typedef struct LlSender LlSender;
+
+/**
+ * What the audio essence is, read once from the SDP at open.
+ */
+typedef struct {
+  /**
+   * Samples per second per channel: 48000 for ST 2110-30.
+   */
+  uint32_t sample_rate;
+  /**
+   * Channels in the essence — 2 for an ordinary stereo sender, 16 for a
+   * converter's native shape. A host lays its read buffer out for this
+   * many, and says so to [`lunalux_audio_receiver_read`].
+   */
+  uint16_t channels;
+  /**
+   * Bits per sample on the wire: 16 (L16) or 24 (L24). What a host
+   * receives is float either way; this is for saying what the stream is.
+   */
+  uint16_t bits;
+  /**
+   * Sample frames per packet the description declares (`a=ptime`): 48
+   * at 1 ms, 6 at 125 µs.
+   */
+  uint32_t packet_frames;
+  /**
+   * Non-zero if the description also carries a video essence, so runs
+   * can be aligned with its picture. Zero means every run is
+   * [`LlAvAlignment::Unpaired`].
+   */
+  int32_t paired;
+} LlAudioInfo;
+
+/**
+ * One run of audio, as [`lunalux_audio_receiver_read`] wrote it.
+ */
+typedef struct {
+  /**
+   * Sample frames written: `frames * channels` floats.
+   */
+  size_t frames;
+  /**
+   * Channels per sample frame in what was written — the essence's own.
+   */
+  uint16_t channels;
+  /**
+   * Sample rate of what was written.
+   */
+  uint32_t sample_rate;
+  /**
+   * RTP timestamp (at `sample_rate`) of the first frame written.
+   */
+  uint32_t rtp_time;
+  /**
+   * When the first frame written reached us, nanoseconds on the engine's
+   * timebase — the clock `LlVideoFrame::arrival_ns` is on.
+   */
+  int64_t arrival_ns;
+  /**
+   * Where the first frame written belongs against the picture: the
+   * `arrival_ns` a video frame made at the same instant arrived with.
+   * See [`alignment`](Self::alignment) for how it was found.
+   */
+  int64_t present_ns;
+  /**
+   * How `present_ns` was found.
+   */
+  LlAvAlignment alignment;
+  /**
+   * Of `frames`, how many are silence standing in for packets that never
+   * arrived. Zero on a clean run.
+   */
+  size_t filled_frames;
+  /**
+   * Non-zero if this run does not continue the one before it — the first
+   * run, or the stream restarting — so it must be placed by its own
+   * `present_ns` rather than after the previous run.
+   */
+  int32_t resynced;
+} LlAudioRead;
+
+/**
+ * An audio session's counters, flattened for C.
+ */
+typedef struct {
+  /**
+   * Packets the session delivered to this handle's queue.
+   */
+  uint64_t packets_delivered;
+  /**
+   * Packets the network lost (sequence gaps, after the join).
+   */
+  uint64_t packets_lost;
+  /**
+   * Distinct gaps behind `packets_lost`.
+   */
+  uint64_t loss_events;
+  /**
+   * Packets the queue evicted because the host did not pull for longer
+   * than it holds (half a second). The *host* is behind, not the network.
+   */
+  uint64_t packets_dropped_consumer;
+  /**
+   * Packets that arrived after their place in the timeline had already
+   * been read, and were dropped.
+   */
+  uint64_t packets_late;
+  /**
+   * Sample frames handed to the host, fill included.
+   */
+  uint64_t frames_read;
+  /**
+   * Sample frames of silence standing in for audio that never arrived.
+   */
+  uint64_t frames_filled;
+  /**
+   * Holes filled — one long outage and many short ones differ.
+   */
+  uint64_t gaps_filled;
+  /**
+   * Times the timeline started again (the first run, and every hole too
+   * long to fill).
+   */
+  uint64_t resyncs;
+  /**
+   * How the latest run was aligned.
+   */
+  LlAvAlignment alignment;
+  /**
+   * The mean measured skew, nanoseconds: positive means the audio of an
+   * instant arrives later than the video of that instant. Zero unless
+   * `alignment` is [`LlAvAlignment::Measured`].
+   */
+  int64_t skew_mean_ns;
+  /**
+   * Skew measurements behind the mean.
+   */
+  uint64_t skew_samples;
+} LlAudioStats;
 
 /**
  * What a controller has asked of one of this app's receivers.
@@ -664,6 +843,113 @@ typedef struct {
 #ifdef __cplusplus
 extern "C" {
 #endif // __cplusplus
+
+/**
+ * Open a receiver on the audio essence `sdp` describes — its first
+ * `m=audio` section.
+ *
+ * The same description a video receiver was opened from, when it carries
+ * both: the two are independent sessions on one engine timebase, which is
+ * exactly what aligning them needs. A description with **no** audio
+ * section is refused with [`LL_ERR_CONFIG`] and a sentence saying so — a
+ * host that wants to know first reads it for an `m=audio` line.
+ *
+ * `iface` is as for `lunalux_receiver_open_sdp`.
+ *
+ * # Safety
+ *
+ * `engine` must be a live handle. `sdp` and `iface` must be null or
+ * NUL-terminated C strings. `out` must point to writable storage for one
+ * pointer.
+ */
+int32_t lunalux_audio_receiver_open_sdp(LlEngine *engine,
+                                        const char *sdp,
+                                        const char *iface,
+                                        LlAudioReceiver **out);
+
+/**
+ * What the audio essence is. Cannot fail on a live handle.
+ *
+ * # Safety
+ *
+ * `receiver` must be a live handle; `out` must point to writable storage
+ * for one [`LlAudioInfo`].
+ */
+int32_t lunalux_audio_receiver_info(const LlAudioReceiver *receiver, LlAudioInfo *out);
+
+/**
+ * Tell the pairing about a video frame the host has just taken.
+ *
+ * Call it with the `rtp_time` and `arrival_ns` of every frame
+ * `lunalux_receiver_try_recv_latest` hands over — the frames it *shows*,
+ * not the ones newest-wins skipped, is plenty. Without it the alignment
+ * stays [`LlAvAlignment::Declared`]. Cheap: two integers and a
+ * subtraction.
+ *
+ * # Safety
+ *
+ * `receiver` must be a live handle.
+ */
+int32_t lunalux_audio_receiver_note_video(const LlAudioReceiver *receiver,
+                                          uint32_t rtp_time,
+                                          int64_t arrival_ns);
+
+/**
+ * Copy the next contiguous run of audio into `out`.
+ *
+ * `out` holds `capacity_frames * channels` floats, interleaved, and
+ * `channels` must be the essence's own ([`LlAudioInfo::channels`]) — said
+ * back here so a buffer laid out for another count is refused by name
+ * rather than overrun. Returns [`LL_OK`] with `read` filled, or
+ * [`LL_AGAIN`] with `read` zeroed when nothing is waiting. Never blocks.
+ *
+ * Call it until it returns `LL_AGAIN`: a run ends at `capacity_frames`,
+ * at a restart of the stream, or when the queue is empty.
+ *
+ * # Safety
+ *
+ * `receiver` must be a live handle; `out` must point to writable storage
+ * for `capacity_frames * channels` floats; `read` must point to writable
+ * storage for one [`LlAudioRead`].
+ */
+int32_t lunalux_audio_receiver_read(const LlAudioReceiver *receiver,
+                                    float *out,
+                                    size_t capacity_frames,
+                                    uint16_t channels,
+                                    LlAudioRead *read);
+
+/**
+ * This session's counters, and the pairing's state, as of now.
+ *
+ * # Safety
+ *
+ * `receiver` must be a live handle; `out` must point to writable storage
+ * for one [`LlAudioStats`].
+ */
+int32_t lunalux_audio_receiver_stats(const LlAudioReceiver *receiver, LlAudioStats *out);
+
+/**
+ * One sentence on the A/V pairing: the measured skew and its basis, or
+ * exactly why there is none yet.
+ *
+ * Returns a string to free with `lunalux_string_free`, or null for a null
+ * handle.
+ *
+ * # Safety
+ *
+ * `receiver` must be null or a live handle.
+ */
+char *lunalux_audio_receiver_sync_note(const LlAudioReceiver *receiver);
+
+/**
+ * Stop this handle's sessions and release it. Null is a no-op.
+ *
+ * # Safety
+ *
+ * `receiver` must be a handle from [`lunalux_audio_receiver_open_sdp`]
+ * that has not already been freed, and must not be used afterwards.
+ */
+void lunalux_audio_receiver_free(LlAudioReceiver *receiver);
 
 /**
  * Create an engine on the system clock.

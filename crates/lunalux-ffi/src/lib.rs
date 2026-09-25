@@ -123,6 +123,7 @@
 #![deny(missing_docs)]
 
 mod audio;
+mod audio_receiver;
 mod engine;
 mod error;
 mod guard;
@@ -130,6 +131,12 @@ mod node;
 mod receiver;
 mod sender;
 
+pub use audio_receiver::{
+    lunalux_audio_receiver_free, lunalux_audio_receiver_info, lunalux_audio_receiver_note_video,
+    lunalux_audio_receiver_open_sdp, lunalux_audio_receiver_read, lunalux_audio_receiver_stats,
+    lunalux_audio_receiver_sync_note, LlAudioInfo, LlAudioRead, LlAudioReceiver, LlAudioStats,
+    LlAvAlignment, LL_AUDIO_MAX_FILL_MS,
+};
 pub use engine::{
     lunalux_engine_free, lunalux_engine_new, lunalux_engine_new_on_host_clock, lunalux_string_free,
     LlEngine,
