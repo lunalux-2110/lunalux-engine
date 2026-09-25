@@ -4,6 +4,8 @@ The core of [LunaLux 2110](https://lunalux-2110.com): an open, cross-platform
 suite for sending, receiving, and monitoring SMPTE ST 2110 video over IP —
 developed ARM-Mac-first, licensed MIT OR Apache-2.0.
 
+What's new is tracked in [CHANGELOG.md](CHANGELOG.md).
+
 One Cargo workspace, layered bottom-up:
 
 | Crate | What it is |
@@ -203,6 +205,14 @@ macOS, Vulkan or DX12 elsewhere. Where there is none they skip with a
 message saying the shader was **not** validated in that run, rather than
 passing quietly.
 
+## Installing on macOS (operators)
+
+A Mac operator installs one file: `LunaLux-<version>.pkg` from the repo's
+GitHub Releases page, double-clicked. The first double-click is blocked by
+Gatekeeper (expected — the build isn't notarized yet). The step-by-step for
+that, plus the developer, tarball, and from-source paths on both platforms,
+is in [docs/INSTALL.md](docs/INSTALL.md).
+
 ## Installing on Ubuntu (operators)
 
 An Ubuntu operator installs one file, the way a Mac operator installs the
@@ -221,6 +231,9 @@ icons. Bench starts at login. The install grants PTP what it needs
 via `the-brain`; `scripts/deb/README.md` has what is in it and why. The
 source build below stays the path for development and other distros, and
 the two never share a file.
+
+Detailed setup and installation steps for macOS and Linux live in
+[docs/INSTALL.md](docs/INSTALL.md).
 
 ## Running on Linux
 
