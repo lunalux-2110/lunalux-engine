@@ -116,6 +116,9 @@ impl Plan {
             // The shape a Blackmagic converter actually embeds.
             audio_channels: 16,
             audio_packet_time_us: 125,
+            codec: ptr::null(),
+            codec_dir: ptr::null(),
+            bpp_x1000: 0,
         }
     }
 }

@@ -1394,16 +1394,20 @@ impl Engine {
 
         let id = SessionId(self.next_id);
         let name = config.name.clone();
+        // One reading of the clock, used twice — what the SDP declares and
+        // whether the session anchors its RTP timeline — for the reason
+        // `add_sender_with_audio` gives.
+        let clock_at_start = self.timebase.quality();
         let (session, handles) = crate::coded_sender::CodedSenderSession::spawn(
             id,
             config.clone(),
             plugin,
             Arc::clone(&self.timebase),
+            &clock_at_start,
         )?;
         // Generated once the socket is open, because the address the flow
         // actually leaves from is only knowable then.
-        let description =
-            config.to_stream_description(*handles.local_addr.ip(), &self.timebase.quality());
+        let description = config.to_stream_description(*handles.local_addr.ip(), &clock_at_start);
 
         let stats = session.stats_handle();
         let thread_policy = session.thread_policy();
@@ -1597,6 +1601,23 @@ impl Engine {
     pub fn stop_coded_session(&mut self, id: SessionId) -> Option<CodedSessionStatsSnapshot> {
         let index = self.coded_sessions.iter().position(|s| s.id() == id)?;
         Some(self.coded_sessions.remove(index).stop())
+    }
+
+    /// Stop one **compressed sender** and wait for its thread, returning
+    /// its final counters.
+    ///
+    /// The coded twin of [`stop_sender`](Self::stop_sender), with the same
+    /// teardown: the frame in flight is finished rather than truncated.
+    /// Dropping the session drops its encoder instance, which is what
+    /// returns the plugin's per-instance resources.
+    ///
+    /// Before OBS-10 the only way to stop one was to stop the engine: every
+    /// caller so far owned an engine per compressed sender (the wall's
+    /// re-send, the pattern tool). A host holding one engine for all of its
+    /// sessions — the C ABI — needs to stop one and keep the others.
+    pub fn stop_coded_sender(&mut self, id: SessionId) -> Option<CodedSenderStatsSnapshot> {
+        let index = self.coded_senders.iter().position(|s| s.id() == id)?;
+        Some(self.coded_senders.remove(index).stop())
     }
 
     /// How many **compressed** receiver sessions this engine is running.

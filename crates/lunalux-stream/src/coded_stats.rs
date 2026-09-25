@@ -14,7 +14,7 @@
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-use lunalux_net::RxStatsSnapshot;
+use lunalux_net::{RxStatsSnapshot, TxStatsSnapshot};
 
 /// Take a counter's value.
 fn get(counter: &AtomicU64) -> u64 {
@@ -151,6 +151,15 @@ pub struct CodedSenderStats {
     /// teardown panel's, and "what is it costing *now*" is the one a
     /// thermal knee answers.
     encode_interval: Durations,
+    /// The same for the unpack pass (OBS-10): the session thread does
+    /// both, one after the other, so whether it keeps up is a question
+    /// about their sum — and a host judging that needs both halves for the
+    /// same interval.
+    unpack_interval: Durations,
+    /// The transmit path's own counters, mirrored from the session thread
+    /// (OBS-10) exactly as the uncompressed sender mirrors its own — see
+    /// [`CodedSenderStatsSnapshot::tx`].
+    tx: crate::sender_stats::TxMirror,
 }
 
 impl CodedSenderStats {
@@ -197,6 +206,11 @@ impl CodedSenderStats {
     }
     pub(crate) fn unpacked(&self, ns: u64) {
         self.unpack.record(ns);
+        self.unpack_interval.record(ns);
+    }
+    /// Refresh the mirrored transmit-path counters.
+    pub(crate) fn set_tx(&self, snapshot: TxStatsSnapshot) {
+        self.tx.store(snapshot);
     }
     pub(crate) fn encoded(&self, ns: u64) {
         self.encode.record(ns);
@@ -211,6 +225,7 @@ impl CodedSenderStats {
     pub fn take_interval(&self) -> CodedSenderInterval {
         CodedSenderInterval {
             encode: self.encode_interval.take(),
+            unpack: self.unpack_interval.take(),
         }
     }
 
@@ -234,6 +249,7 @@ impl CodedSenderStats {
             stage_is_surface: self.stage_is_surface.load(Ordering::Relaxed),
             unpack: self.unpack.snapshot(),
             encode: self.encode.snapshot(),
+            tx: self.tx.load(),
         }
     }
 }
@@ -252,6 +268,11 @@ pub struct CodedSenderInterval {
     /// Encode milliseconds for this interval alone: mean, worst and the
     /// count they were taken over. Zeroed at every tick.
     pub encode: DurationSnapshot,
+    /// Unpack milliseconds for the same interval (OBS-10) — zero for a
+    /// planar producer, whose frames are never unpacked. The session thread
+    /// spends `encode + unpack` on every frame, so that sum against the
+    /// frame period is whether it is keeping up.
+    pub unpack: DurationSnapshot,
 }
 
 /// A compressed sender's counters at one instant.
@@ -316,6 +337,15 @@ pub struct CodedSenderStatsSnapshot {
     pub unpack: DurationSnapshot,
     /// **Encode milliseconds**: mean and worst.
     pub encode: DurationSnapshot,
+    /// What the TX thread did with the packets this session queued: how
+    /// many it handed to the kernel, how many left later than the pacing
+    /// allows, and how many the kernel had no room for (OBS-10).
+    ///
+    /// The uncompressed sender has carried these since M4-02 and they are
+    /// its honesty counters (ADR 0008/0009); a compressed flow is paced by
+    /// the same pacer and owes the same answers. Refreshed once per frame
+    /// sent and finally at teardown, so the last snapshot is the whole run.
+    pub tx: TxStatsSnapshot,
 }
 
 impl CodedSenderStatsSnapshot {

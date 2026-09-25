@@ -31,6 +31,12 @@ path = "src/bin/app_macos.rs"
 # `kill(1)` would trade the exact errno this needs (EPERM vs ESRCH, which
 # are two different sentences to an operator) for a parsed error string.
 libc.workspace = true
+# OBS-10: which compressed streams this machine's viewer slots can really
+# decode, asked of the codec plugin host's own loader so a slot advertises
+# `video/pyrowave` exactly when the viewer it opens would find a decoder.
+# A workspace crate (MIT OR Apache-2.0); its only third-party dependency
+# is `libc`, already listed above.
+lunalux-codec-host.workspace = true
 lunalux-config.workspace = true
 lunalux-net.workspace = true
 lunalux-nmos.workspace = true

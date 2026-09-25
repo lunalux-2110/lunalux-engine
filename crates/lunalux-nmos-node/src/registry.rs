@@ -490,6 +490,7 @@ impl NodeRegistry {
                 current.core.label != registration.label
                     || current.core.description != registration.description
                     || current.interface_bindings != registration.interface_bindings
+                    || current.media_types != registration.advertised_media_types()
             }
         };
         let version = match (existing, changed) {
@@ -526,6 +527,7 @@ impl NodeRegistry {
                 interface_bindings: registration.interface_bindings.clone(),
                 subscription_sender_id: subscription,
                 active: is_active,
+                media_types: registration.advertised_media_types(),
             },
             staged,
             active,
@@ -756,6 +758,7 @@ fn check_key(given: &str, trimmed: &str) -> Result<(), NodeError> {
 mod tests {
     use super::*;
     use crate::resource::NodeInterface;
+    use serde_json::json;
 
     const SDP: &str = "v=0\r\n\
         o=- 1 1 IN IP4 10.0.0.5\r\n\
@@ -943,6 +946,34 @@ mod tests {
         assert_eq!(first, second, "the same sender must be the same resource");
     }
 
+    /// OBS-10: a receiver advertises what its host said it can decode,
+    /// `video/raw` when it said nothing, and a change to it is announced
+    /// like any other change a controller must re-read.
+    #[test]
+    fn a_receiver_advertises_the_media_types_its_host_declared() {
+        let mut registry = registry();
+        registry.register_receiver(&viewer("viewer:Left")).unwrap();
+        let caps =
+            |registry: &NodeRegistry| registry.receivers[0].receiver.to_json()["caps"].clone();
+        assert_eq!(caps(&registry)["media_types"], json!(["video/raw"]));
+
+        let before = registry.counters().receiver;
+        let decoding = ReceiverRegistration {
+            media_types: vec!["video/raw".into(), "video/pyrowave".into()],
+            ..viewer("viewer:Left")
+        };
+        registry.register_receiver(&decoding).unwrap();
+        assert_eq!(
+            caps(&registry)["media_types"],
+            json!(["video/raw", "video/pyrowave"])
+        );
+        assert_ne!(
+            registry.counters().receiver,
+            before,
+            "a new capability is a change a controller must hear about"
+        );
+    }
+
     #[test]
     fn every_resource_on_the_node_has_a_different_id() {
         let mut registry = registry();
@@ -967,6 +998,8 @@ mod tests {
             label: format!("Test Mac.viewer.{key}"),
             description: "A viewer window on this machine.".into(),
             interface_bindings: vec!["en7".into()],
+
+            media_types: Vec::new(),
         }
     }
 

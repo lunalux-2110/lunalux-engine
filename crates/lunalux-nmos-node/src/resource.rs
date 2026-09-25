@@ -972,6 +972,34 @@ pub struct ReceiverRegistration {
     /// Which of the node's interfaces this receiver listens on. Names must
     /// be ones the node advertises, exactly as for a sender.
     pub interface_bindings: Vec<String>,
+    /// The media types this receiver can be given, advertised as IS-04's
+    /// `caps.media_types` (OBS-10): `video/raw`, and `video/pyrowave` where
+    /// this machine has a PyroWave decoder the host will use.
+    ///
+    /// **Empty advertises `video/raw` alone**, which is what every LunaLux
+    /// receiver could take before compressed receive existed and what an
+    /// existing caller keeps meaning by saying nothing. A capability is
+    /// advertised only by the host that will honour it: a controller routes
+    /// by it, and a claim nothing decodes is a route that shows nothing.
+    pub media_types: Vec<String>,
+}
+
+impl ReceiverRegistration {
+    /// What [`media_types`](Self::media_types) advertises, with the empty
+    /// default spelled out.
+    pub fn advertised_media_types(&self) -> Vec<String> {
+        advertised(&self.media_types)
+    }
+}
+
+/// A receiver's advertised media types: what was declared, or `video/raw`
+/// for a registration that declared none.
+fn advertised(declared: &[String]) -> Vec<String> {
+    if declared.is_empty() {
+        vec!["video/raw".to_string()]
+    } else {
+        declared.to_vec()
+    }
 }
 
 /// Somewhere on this machine a stream can be routed to.
@@ -997,6 +1025,8 @@ pub struct ReceiverResource {
     /// `master_enable`, mirrored into IS-04 where a controller reading only
     /// the Node API can see it.
     pub active: bool,
+    /// What it can be given; see [`ReceiverRegistration::media_types`].
+    pub media_types: Vec<String>,
 }
 
 impl ReceiverResource {
@@ -1006,10 +1036,15 @@ impl ReceiverResource {
         object.insert("device_id".into(), json!(self.device_id.to_string()));
         object.insert("transport".into(), json!(TRANSPORT));
         object.insert("format".into(), json!("urn:x-nmos:format:video"));
-        // What this receiver can actually be given. Uncompressed video is
-        // what LunaLux's viewer renders; claiming anything else would be a
-        // capability a controller could route to and get nothing from.
-        object.insert("caps".into(), json!({ "media_types": ["video/raw"] }));
+        // What this receiver can actually be given, as its host declared
+        // it (OBS-10): uncompressed video always, and a codec's media type
+        // only where the host said it will decode one. Claiming anything
+        // else would be a capability a controller could route to and get
+        // nothing from.
+        object.insert(
+            "caps".into(),
+            json!({ "media_types": advertised(&self.media_types) }),
+        );
         object.insert(
             "interface_bindings".into(),
             Value::Array(

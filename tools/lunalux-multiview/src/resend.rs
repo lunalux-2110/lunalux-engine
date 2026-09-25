@@ -641,6 +641,7 @@ mod tests {
                 mean_ns: 9_000_000,
                 worst_ns: 12_000_000,
             },
+            ..Default::default()
         };
         emit_tick("pyrowave", Duration::from_secs(20), &stats, &interval);
         lunalux_log::stop();

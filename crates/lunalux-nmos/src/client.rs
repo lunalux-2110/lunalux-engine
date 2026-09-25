@@ -636,6 +636,20 @@ impl<T: HttpTransport> NmosClient<T> {
                     .unwrap_or_else(|| Essence::from_description(description)),
                 device_id: text(entry, "device_id"),
                 group: group_hint(entry),
+                // OBS-10: what it says it can be given, so a controller
+                // does not offer it a stream it cannot decode.
+                media_types: entry
+                    .get("caps")
+                    .and_then(|caps| caps.get("media_types"))
+                    .and_then(Value::as_array)
+                    .map(|types| {
+                        types
+                            .iter()
+                            .filter_map(Value::as_str)
+                            .map(str::to_string)
+                            .collect()
+                    })
+                    .unwrap_or_default(),
             });
         }
         Ok(receivers)

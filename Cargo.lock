@@ -1571,6 +1571,7 @@ version = "0.0.1"
 dependencies = [
  "clap",
  "libc",
+ "lunalux-codec-host",
  "lunalux-config",
  "lunalux-log",
  "lunalux-net",
@@ -1620,6 +1621,8 @@ dependencies = [
 name = "lunalux-ffi"
 version = "0.0.1"
 dependencies = [
+ "lunalux-codec-host",
+ "lunalux-codec-null",
  "lunalux-config",
  "lunalux-net",
  "lunalux-nmos-node",

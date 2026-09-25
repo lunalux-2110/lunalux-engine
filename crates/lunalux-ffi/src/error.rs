@@ -36,6 +36,17 @@ pub const LL_ERR_CONFIG: i32 = -3;
 /// interface, the group was refused, permission denied.
 pub const LL_ERR_OPEN: i32 = -4;
 
+/// A compressed essence was asked for and could not be had (OBS-10): no
+/// codec plugin answers to it in the codec directory, the one that does
+/// cannot encode (or decode), or it refused this configuration — a chroma
+/// or depth it does not do, a geometry it will not take. The sentence in
+/// [`lunalux_last_error`] names which, and what loaded instead.
+///
+/// Its own code rather than [`LL_ERR_CONFIG`] because the fix is somewhere
+/// else: a configuration error is fixed in the host's settings, and this
+/// one is usually fixed by installing a plugin.
+pub const LL_ERR_CODEC: i32 = -6;
+
 /// A Rust panic was caught at the boundary. Unwinding into C is undefined
 /// behaviour, so every entry point stops one here; seeing this code means a
 /// bug in the engine, not bad input.

@@ -426,6 +426,8 @@ mod tests {
             label: "Program".into(),
             description: "An OBS source".into(),
             interface_bindings: vec!["en7".into()],
+
+            media_types: Vec::new(),
         }
     }
 

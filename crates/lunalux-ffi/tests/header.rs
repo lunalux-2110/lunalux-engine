@@ -312,6 +312,21 @@ fn the_surface_is_the_documented_one() {
         "lunalux_audio_receiver_stats",
         "lunalux_audio_receiver_sync_note",
         "lunalux_audio_receiver_free",
+        // OBS-10: the compressed halves. The sender needs no new entry
+        // point to *send* ST 2110-22 — a codec is a field on its config —
+        // so these are the four things it could not say before: which
+        // codecs this machine has, a receiver that opens a compressed
+        // stream as well as a raw one, what a receiver is receiving, and
+        // the encoder's cost for the last interval (to refuse a rate it
+        // cannot sustain). Recorded in the brief's SESSION-NOTES.
+        "lunalux_codec_list",
+        "lunalux_receiver_open_sdp_with_codecs",
+        "lunalux_receiver_essence",
+        "lunalux_sender_take_interval",
+        // …and a receiver's registration that says what it can decode, so
+        // a controller does not route a PyroWave flow to a source with no
+        // decoder (nor withhold one from a source that has one).
+        "lunalux_node_register_receiver_accepting",
     ];
     let mut actual: Vec<String> = entry_points()
         .into_iter()

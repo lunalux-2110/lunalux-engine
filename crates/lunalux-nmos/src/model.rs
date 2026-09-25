@@ -304,9 +304,32 @@ pub struct Receiver {
     /// Which group of resources this receiver belongs to, when the device
     /// tagged it. See [`Sender::group`] and [`GroupHint`].
     pub group: Option<GroupHint>,
+    /// What this receiver says it can be given — IS-04's
+    /// `caps.media_types`, verbatim: `["video/raw"]` for a converter's SDI
+    /// output, `["video/raw", "video/pyrowave"]` for a LunaLux receiver
+    /// with a PyroWave decoder installed (OBS-10).
+    ///
+    /// **Empty means the receiver declared nothing**, which IS-04 permits
+    /// and which is read as "no opinion" rather than "accepts nothing":
+    /// see [`Receiver::accepts`].
+    pub media_types: Vec<String>,
 }
 
 impl Receiver {
+    /// Whether this receiver says it can take `media_type`.
+    ///
+    /// A receiver that declared no `caps.media_types` is not judged —
+    /// refusing to route to a device because it said too little would be
+    /// this controller inventing a constraint the device never stated.
+    /// Compared case-insensitively, as IANA media types are.
+    pub fn accepts(&self, media_type: &str) -> bool {
+        self.media_types.is_empty()
+            || self
+                .media_types
+                .iter()
+                .any(|declared| declared.eq_ignore_ascii_case(media_type))
+    }
+
     /// The name to put in front of a person: the description if the device
     /// gave one, else its label, else something that at least is not empty.
     pub fn display_name(&self) -> &str {
@@ -493,9 +516,22 @@ pub struct StreamFormat {
     /// The transport file verbatim. The bench saves this next to a run's
     /// results and hands it to `lunalux-stream` unchanged.
     pub sdp: String,
+    /// The `a=rtpmap` encoding: `raw` for ST 2110-20, a codec's media
+    /// subtype (`pyrowave`) for a compressed ST 2110-22 flow (OBS-10).
+    ///
+    /// What decides whether a receiver can take this sender at all: the
+    /// picture's geometry is the same either way, and a converter that
+    /// decodes only `video/raw` handed a PyroWave flow shows nothing.
+    pub encoding: String,
 }
 
 impl StreamFormat {
+    /// The IANA media type IS-04 spells this essence with, as a receiver's
+    /// `caps.media_types` lists it: `video/raw`, `video/pyrowave`.
+    pub fn media_type(&self) -> String {
+        format!("video/{}", self.encoding)
+    }
+
     /// Frames per second as a number, for arithmetic and display.
     pub fn fps(&self) -> f64 {
         if self.frame_rate.den == 0 {
@@ -563,6 +599,7 @@ impl StreamFormat {
             interlaced: fmtp.interlace,
             destination: video_destination(parsed),
             sdp: sdp_text.to_string(),
+            encoding: fmtp.encoding.encoding_name().to_string(),
         })
     }
 }
@@ -671,6 +708,15 @@ impl SentStream {
             SentStream::Audio(audio) => &audio.sdp,
         }
     }
+
+    /// The IANA media type, as a receiver's `caps.media_types` would list
+    /// it: `video/raw`, `video/pyrowave`, `audio/L24` (OBS-10).
+    pub fn media_type(&self) -> String {
+        match self {
+            SentStream::Video(video) => video.media_type(),
+            SentStream::Audio(audio) => format!("audio/{}", audio.encoding),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -685,6 +731,7 @@ mod tests {
             interlaced: false,
             destination: None,
             sdp: String::new(),
+            encoding: "raw".into(),
         }
     }
 
@@ -862,7 +909,36 @@ mod tests {
             essence: Essence::Video,
             device_id: String::new(),
             group: None,
+            media_types: Vec::new(),
         };
         assert_eq!(receiver.display_name(), "Input 1");
+    }
+
+    /// OBS-10: a converter that decodes only uncompressed video is not
+    /// offered a PyroWave flow, and a receiver that said nothing is not
+    /// judged.
+    #[test]
+    fn a_receiver_accepts_what_its_caps_say_and_nothing_else() {
+        let converter = Receiver {
+            id: "x".into(),
+            description: "SDI 1".into(),
+            label: String::new(),
+            essence: Essence::Video,
+            device_id: String::new(),
+            group: None,
+            media_types: vec!["video/raw".into()],
+        };
+        assert!(converter.accepts("video/raw"));
+        assert!(!converter.accepts("video/pyrowave"));
+        let silent = Receiver {
+            media_types: Vec::new(),
+            ..converter.clone()
+        };
+        assert!(silent.accepts("video/pyrowave"));
+        let lunalux = Receiver {
+            media_types: vec!["video/raw".into(), "video/PyroWave".into()],
+            ..converter
+        };
+        assert!(lunalux.accepts("video/pyrowave"));
     }
 }

@@ -355,6 +355,26 @@ pub struct SenderConfig {
     /// false and which picks a geometry small enough that the waste is
     /// bytes.
     pub send_video: bool,
+    /// Whether this session's RTP timestamps are **the clock's own time in
+    /// ticks** even while the clock is free-running (OBS-10).
+    ///
+    /// A disciplined clock always gets that (`rtp(t) = t x rate`, and
+    /// `a=mediaclk:direct=0`), whatever this says. A free-running one
+    /// ordinarily does not: its session's first frame is the reference
+    /// clock's epoch, which is a true statement about *one* session and
+    /// is what every sender did before this field existed.
+    ///
+    /// It stops being enough the moment one programme leaves as **two
+    /// sessions** — a compressed picture from a `CodedSenderSession` and
+    /// its sound from an audio-only one beside it, because the coded
+    /// session carries no audio essence. Each would take its own first
+    /// packet for its epoch, both files would say `direct=0` against the
+    /// same `localmac`, and a receiver pairing the two on that basis
+    /// (`AvSync`'s mediaclk fallback) would present the audio off by
+    /// however far apart the two sessions started. With this set, both
+    /// timelines are functions of the one clock they share, which makes
+    /// `direct=0` true for both of them rather than for each on its own.
+    pub rtp_from_clock: bool,
 }
 
 impl SenderConfig {
@@ -423,6 +443,7 @@ impl SenderConfig {
             burst_period_ns: None,
             audio: None,
             send_video: true,
+            rtp_from_clock: false,
         })
     }
 
@@ -539,6 +560,13 @@ impl SenderConfig {
     /// The RTP timestamp offset declared as `a=mediaclk:direct=`.
     pub fn with_rtp_offset(mut self, offset: u32) -> Self {
         self.rtp_offset = offset;
+        self
+    }
+
+    /// Stamp RTP timestamps from the clock's own time even while it is
+    /// free-running. See [`rtp_from_clock`](Self::rtp_from_clock).
+    pub fn with_rtp_from_clock(mut self, yes: bool) -> Self {
+        self.rtp_from_clock = yes;
         self
     }
 
@@ -719,7 +747,7 @@ impl SenderConfig {
             ts_refclk: ts_refclk.to_vec(),
             mediaclk: Some(MediaClk {
                 kind: MediaClkKind::Direct {
-                    offset: Self::mediaclk_offset(clock, self.rtp_offset),
+                    offset: mediaclk_offset(clock, self.rtp_offset, self.rtp_from_clock),
                 },
             }),
             // No `a=ssrc` line: the receivers this project cares about
@@ -775,7 +803,7 @@ impl SenderConfig {
             ts_refclk: ts_refclk.to_vec(),
             mediaclk: Some(MediaClk {
                 kind: MediaClkKind::Direct {
-                    offset: Self::mediaclk_offset(clock, audio.rtp_offset),
+                    offset: mediaclk_offset(clock, audio.rtp_offset, self.rtp_from_clock),
                 },
             }),
             ssrc: Vec::new(),
@@ -857,58 +885,80 @@ impl SenderConfig {
         }
     }
 
-    /// What this sender's clock is, in RFC 7273's vocabulary.
-    ///
-    /// `None` when we are free-running and cannot name the host — an
-    /// honest silence, because `localmac` without a MAC identifies
-    /// nothing. Everything else about the stream is still declared.
-    ///
-    /// A disciplined clock that can name its grandmaster says so
-    /// (`ptp=IEEE1588-2008:<gmid>:<domain>`), because that is the claim a
-    /// receiver can *check* against its own grandmaster — and checking it
-    /// is what `BMD_Unit_A` does before it will embed our audio
-    /// (NMOS-FIX-02). One that cannot name it falls back to
-    /// `ptp=traceable`, which is still true and still weaker.
+    /// What this sender's clock is, in RFC 7273's vocabulary. See
+    /// [`ts_refclk_for`], which the compressed sender shares.
     fn ts_refclk(&self, clock: &ClockQuality) -> Option<TsRefClk> {
-        let source = match clock.state {
-            ClockState::Locked | ClockState::Holdover => match &clock.grandmaster {
-                Some(gm) => TsRefClkSource::Ptp {
-                    version: gm.version.clone(),
-                    grandmaster: gm.identity.clone(),
-                    domain: gm.domain,
-                },
-                None => TsRefClkSource::PtpTraceable,
-            },
-            ClockState::FreeRunning => TsRefClkSource::LocalMac {
-                mac: format_mac(self.local_mac?),
-            },
-        };
-        Some(TsRefClk { source })
+        ts_refclk_for(clock, self.local_mac)
     }
+}
 
-    /// Whether this sender's RTP timestamps are a direct function of the
-    /// reference clock rather than of its own session epoch.
-    ///
-    /// True exactly when the clock is disciplined to a grandmaster. It
-    /// decides `a=mediaclk:direct=<offset>`, and the offset it decides is
-    /// **zero**, which is worth spelling out because it is the whole
-    /// mechanism:
-    ///
-    /// RFC 7273's `direct=<offset>` is the RTP timestamp at the reference
-    /// clock's own epoch. When the media clock is the grandmaster's,
-    /// `rtp(t) = t x rate` with `t` measured from that epoch, so the value
-    /// at the epoch is 0 — and the SDP then contains **no session-relative
-    /// number at all**. That is what makes the predicted and the running
-    /// file agree by construction rather than by care (OBS-FIX-03's
-    /// lesson): there is nothing left in it for the prediction to get
-    /// wrong. Free-running keeps today's behaviour, where the reference
-    /// clock's epoch *is* the session epoch and the configured offset is
-    /// the honest answer.
-    pub(crate) fn mediaclk_offset(clock: &ClockQuality, configured: u32) -> u32 {
-        match clock.state {
-            ClockState::Locked | ClockState::Holdover => 0,
-            ClockState::FreeRunning => configured,
-        }
+/// What a sender's clock is, in RFC 7273's vocabulary.
+///
+/// `None` when we are free-running and cannot name the host — an honest
+/// silence, because `localmac` without a MAC identifies nothing.
+/// Everything else about the stream is still declared.
+///
+/// A disciplined clock that can name its grandmaster says so
+/// (`ptp=IEEE1588-2008:<gmid>:<domain>`), because that is the claim a
+/// receiver can *check* against its own grandmaster — and checking it is
+/// what `BMD_Unit_A` does before it will embed our audio (NMOS-FIX-02).
+/// One that cannot name it falls back to `ptp=traceable`, which is still
+/// true and still weaker.
+///
+/// One function for both kinds of sender (OBS-10), because the question
+/// is about the clock and not the essence: the compressed sender used to
+/// write `localmac` whatever the clock said, in lower case, so a -22 flow
+/// from a PTP-locked machine declared itself free-running — and could
+/// never be paired by `mediaclk` with the audio beside it, because the two
+/// spellings of one MAC compare unequal.
+pub(crate) fn ts_refclk_for(clock: &ClockQuality, local_mac: Option<[u8; 6]>) -> Option<TsRefClk> {
+    let source = match clock.state {
+        ClockState::Locked | ClockState::Holdover => match &clock.grandmaster {
+            Some(gm) => TsRefClkSource::Ptp {
+                version: gm.version.clone(),
+                grandmaster: gm.identity.clone(),
+                domain: gm.domain,
+            },
+            None => TsRefClkSource::PtpTraceable,
+        },
+        ClockState::FreeRunning => TsRefClkSource::LocalMac {
+            mac: format_mac(local_mac?),
+        },
+    };
+    Some(TsRefClk { source })
+}
+
+/// Whether a sender's RTP timestamps are a direct function of the
+/// reference clock rather than of its own session epoch: true when the
+/// clock is disciplined to a grandmaster, or when the sender was asked to
+/// stamp from the clock regardless ([`SenderConfig::rtp_from_clock`]).
+///
+/// One reading of the clock decides it, the same reading that decides
+/// the description — see [`mediaclk_offset`].
+pub(crate) fn rtp_is_clock_time(clock: &ClockQuality, rtp_from_clock: bool) -> bool {
+    rtp_from_clock || matches!(clock.state, ClockState::Locked | ClockState::Holdover)
+}
+
+/// The offset `a=mediaclk:direct=<offset>` declares.
+///
+/// When the RTP timestamps are the clock's own time ([`rtp_is_clock_time`])
+/// the offset is **zero**, which is worth spelling out because it is the
+/// whole mechanism:
+///
+/// RFC 7273's `direct=<offset>` is the RTP timestamp at the reference
+/// clock's own epoch. When the media clock is the reference clock,
+/// `rtp(t) = t x rate` with `t` measured from that epoch, so the value at
+/// the epoch is 0 — and the SDP then contains **no session-relative number
+/// at all**. That is what makes the predicted and the running file agree
+/// by construction rather than by care (OBS-FIX-03's lesson): there is
+/// nothing left in it for the prediction to get wrong. Otherwise the
+/// reference clock's epoch *is* the session epoch and the configured
+/// offset is the honest answer.
+pub(crate) fn mediaclk_offset(clock: &ClockQuality, configured: u32, rtp_from_clock: bool) -> u32 {
+    if rtp_is_clock_time(clock, rtp_from_clock) {
+        0
+    } else {
+        configured
     }
 }
 

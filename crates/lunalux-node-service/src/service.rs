@@ -404,6 +404,9 @@ impl Service {
                 label: wire::optional_text(body, "label").unwrap_or_else(|| key.clone()),
                 description: wire::optional_text(body, "description").unwrap_or_default(),
                 interface_bindings: bindings.clone(),
+                // OBS-10: what the app says it can decode. Absent is the
+                // node's own default, `video/raw` alone.
+                media_types: wire::texts(body, "media_types"),
             };
             match service.node.register_receiver(&registration) {
                 Ok(uuid) => {

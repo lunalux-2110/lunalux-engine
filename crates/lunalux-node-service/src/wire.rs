@@ -133,6 +133,24 @@ pub fn optional_text(body: &Value, field: &str) -> Option<String> {
     text(body, field)
 }
 
+/// A list of strings a request may carry; absent, not a list, or holding
+/// something that is not a string is read as what it can be — the strings
+/// that are there — rather than refused.
+pub fn texts(body: &Value, field: &str) -> Vec<String> {
+    body.get(field)
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::trim)
+                .filter(|item| !item.is_empty())
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 /// A boolean field, defaulting rather than failing: every one of them has
 /// an unambiguous "no" and a client that omits it means that.
 pub fn flag(body: &Value, field: &str) -> bool {

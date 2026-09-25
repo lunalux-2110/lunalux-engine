@@ -913,6 +913,10 @@ fn connections_json(routing: &Routing) -> Value {
                     "format": source.format,
                     "destination": source.destination,
                     "note": source.note,
+                    // OBS-10: what it sends, beside what each destination
+                    // takes, so the page never offers a compressed flow to
+                    // a receiver that cannot decode it.
+                    "media_type": source.media_type,
                 })).collect::<Vec<_>>(),
                 "destinations": device.destinations.iter().map(|destination| json!({
                     "id": destination.id,
@@ -929,6 +933,7 @@ fn connections_json(routing: &Routing) -> Value {
                     "source_node": destination.source_node,
                     "source_id": destination.source_id,
                     "note": destination.note,
+                    "media_types": destination.media_types,
                 })).collect::<Vec<_>>(),
             })).collect::<Vec<_>>(),
         })).collect::<Vec<_>>(),
@@ -1318,6 +1323,7 @@ mod tests {
                         source_node: Some("this-mac".into()),
                         source_id: Some("sender-7".into()),
                         note: None,
+                        media_types: Vec::new(),
                     }],
                 }],
             }],

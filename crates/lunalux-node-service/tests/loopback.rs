@@ -352,6 +352,38 @@ fn a_source_that_registers_itself_appears_in_the_nodes_is04() {
     assert!(presence.note.contains("registered"), "{}", presence.note);
 }
 
+/// OBS-10: a source that will decode PyroWave says so, through the
+/// service, as the IS-04 `caps` a controller routes by — and one that says
+/// nothing is still `video/raw` alone.
+#[test]
+fn a_receiver_that_can_decode_pyrowave_advertises_it() {
+    let hosted = Hosted::start();
+    let client = obs(hosted.port);
+    client.register_receiver("plain", "Camera 4", "", None);
+    client.register_receiver_accepting(
+        "decoding",
+        "Camera 5",
+        "",
+        None,
+        &["video/raw", "video/pyrowave"],
+    );
+
+    until("both sources to reach the node", || {
+        hosted.advertised_receiver("Camera 4").is_some()
+            && hosted.advertised_receiver("Camera 5").is_some()
+    });
+    let plain = hosted.advertised_receiver("Camera 4").expect("registered");
+    assert_eq!(
+        plain["caps"]["media_types"],
+        serde_json::json!(["video/raw"])
+    );
+    let decoding = hosted.advertised_receiver("Camera 5").expect("registered");
+    assert_eq!(
+        decoding["caps"]["media_types"],
+        serde_json::json!(["video/raw", "video/pyrowave"])
+    );
+}
+
 /// The owner's requirement, end to end: *"the name of the source in OBS
 /// should enumerate in NMOS even if the user changes the source name after
 /// creation."*

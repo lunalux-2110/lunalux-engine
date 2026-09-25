@@ -105,6 +105,12 @@ struct Desired {
     /// Whether a controller may start and stop this sender over IS-05.
     /// Meaningless for a receiver.
     controllable: bool,
+    /// What a receiver can be given, advertised as IS-04 `caps.media_types`
+    /// (OBS-10). Empty is the node's default, `video/raw` alone, and is
+    /// not sent at all — so a registration that never mentions media types
+    /// is byte for byte what it was before they existed. Meaningless for a
+    /// sender, whose media type is read off its description.
+    media_types: Vec<String>,
     /// The attachment generation this registration was last accepted
     /// under. `None` means the service has not been told about it yet —
     /// which is also what every resource becomes after a reattach, and is
@@ -271,6 +277,25 @@ impl Client {
         description: &str,
         interface: Option<&str>,
     ) {
+        self.register_receiver_accepting(key, label, description, interface, &[]);
+    }
+
+    /// [`register_receiver`](Self::register_receiver), saying what the
+    /// receiver can be given (OBS-10): `["video/raw", "video/pyrowave"]`
+    /// for one that will decode PyroWave.
+    ///
+    /// Advertised as IS-04's `caps.media_types`, which is what a controller
+    /// routes by — so an app lists a codec's media type only when it will
+    /// really decode it. Empty advertises `video/raw` alone, exactly as
+    /// [`register_receiver`](Self::register_receiver) does.
+    pub fn register_receiver_accepting(
+        &self,
+        key: &str,
+        label: &str,
+        description: &str,
+        interface: Option<&str>,
+        media_types: &[&str],
+    ) {
         self.register(
             key,
             Desired {
@@ -280,6 +305,7 @@ impl Client {
                 interface: interface.map(str::to_string),
                 sdp: None,
                 controllable: false,
+                media_types: media_types.iter().map(|m| m.to_string()).collect(),
                 accepted: None,
                 gone: None,
             },
@@ -319,6 +345,7 @@ impl Client {
                 interface: interface.map(str::to_string),
                 sdp: Some(sdp.to_string()),
                 controllable,
+                media_types: Vec::new(),
                 accepted: None,
                 gone: None,
             },
@@ -340,7 +367,8 @@ impl Client {
                     && existing.description == wanted.description
                     && existing.interface == wanted.interface
                     && existing.sdp == wanted.sdp
-                    && existing.controllable == wanted.controllable => {}
+                    && existing.controllable == wanted.controllable
+                    && existing.media_types == wanted.media_types => {}
             Some(existing) => {
                 *existing = wanted;
                 drop(state);
@@ -826,7 +854,14 @@ fn run_task(shared: &Arc<Shared>, port: u16, token: &str, task: Task) -> Result<
                 "interface": desired.interface,
             });
             let route = match desired.kind {
-                Kind::Receiver => wire::RECEIVER,
+                Kind::Receiver => {
+                    // Only when there is something to say, so a receiver
+                    // that declares nothing registers exactly as before.
+                    if !desired.media_types.is_empty() {
+                        body["media_types"] = json!(desired.media_types);
+                    }
+                    wire::RECEIVER
+                }
                 Kind::Sender => {
                     // The two fields only a sender has. Written here
                     // rather than always, so a receiver's registration is
