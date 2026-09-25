@@ -157,29 +157,62 @@ fn read_counter(data: &[u8]) -> Option<u64> {
             group.y1
         }
     };
-    let mid = (64 + 940) / 2;
-    if luma(0) < mid || luma(CELLS - 1) < mid {
+    // Strict on purpose: the pattern draws legal white (940) and legal
+    // black (64) and nothing between, so a cell that is neither is not
+    // this pattern — the null codec's loss fill, 0x80 in every byte, is
+    // luma ~514 and must read as *nothing*, not as a row of ones.
+    let bit = |index: u32| match luma(index) {
+        y if y >= 800 => Some(1u64),
+        y if y <= 200 => Some(0u64),
+        _ => None,
+    };
+    if bit(0)? != 1 || bit(CELLS - 1)? != 1 {
         return None;
     }
-    Some((1..=24).fold(0u64, |value, index| {
-        value << 1 | u64::from(luma(index) >= mid)
-    }))
+    (1..=24).try_fold(0u64, |value, index| Some(value << 1 | bit(index)?))
 }
 
-/// Everything one stream delivered: counter → (RTP timestamp, bytes).
-fn collect(frames: &lunalux_stream::FrameReceiver, until: Instant) -> HashMap<u64, (u32, Vec<u8>)> {
-    let mut seen = HashMap::new();
+/// Everything one stream delivered — counter → (RTP timestamp, bytes) —
+/// and how many complete frames carried no readable strip, before the
+/// first readable one and after it.
+///
+/// **The join frame, and only the join frame, may be unreadable.** The
+/// receivers here bind after the pattern has started, so each joins its
+/// stream partway through a frame. The raw receiver reports that frame
+/// damaged. The compressed one has been seen (gate, 2026-09-24) to deliver
+/// it marked *complete*, with the units it never saw filled by the null
+/// codec's loss fill — a receive-side matter recorded in LAT-01's notes,
+/// not the generator's. So a first unreadable frame is tolerated and
+/// counted; an unreadable frame after a readable one is a failure.
+struct Collected {
+    frames: HashMap<u64, (u32, Vec<u8>)>,
+    unreadable_at_join: u32,
+    unreadable_after: u32,
+}
+
+fn collect(frames: &lunalux_stream::FrameReceiver, until: Instant) -> Collected {
+    let mut out = Collected {
+        frames: HashMap::new(),
+        unreadable_at_join: 0,
+        unreadable_after: 0,
+    };
     while Instant::now() < until {
         let Some(frame): Option<VideoFrame> = frames.recv_timeout(Duration::from_millis(50)) else {
             continue;
         };
         if !frame.is_complete() {
-            continue; // the join's partial frame
+            continue; // the join's partial frame, said so
         }
-        let counter = read_counter(&frame.data).expect("every frame of the pattern has a strip");
-        seen.insert(counter, (frame.rtp_time, frame.data.to_vec()));
+        match read_counter(&frame.data) {
+            Some(counter) => {
+                out.frames
+                    .insert(counter, (frame.rtp_time, frame.data.to_vec()));
+            }
+            None if out.frames.is_empty() => out.unreadable_at_join += 1,
+            None => out.unreadable_after += 1,
+        }
     }
-    seen
+    out
 }
 
 #[test]
@@ -259,6 +292,20 @@ fn the_raw_and_compressed_streams_carry_the_same_frame_in_the_same_slot() {
         "the pattern says the pair slipped:\n{stderr}"
     );
     engine.shutdown();
+
+    for (name, collected) in [("raw", &raw_frames), ("compressed", &coded_frames)] {
+        assert_eq!(
+            collected.unreadable_after, 0,
+            "{name}: a complete frame after the join carried no strip"
+        );
+        assert!(
+            collected.unreadable_at_join <= 1,
+            "{name}: {} unreadable frames at the join",
+            collected.unreadable_at_join
+        );
+    }
+    let raw_frames = raw_frames.frames;
+    let coded_frames = coded_frames.frames;
 
     // 1. The counter is the slot, on both streams.
     let ticks_per_frame = 90_000 / RATE;
