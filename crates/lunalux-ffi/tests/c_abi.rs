@@ -206,11 +206,13 @@ fn frames_cross_the_c_abi_and_arrive_intact() {
         frame_bytes: 0,
         colorimetry: LlColorimetry::Unspecified,
         interlaced: 0,
+        compressed: -1,
     };
     // SAFETY: a live handle and writable storage for one `LlStreamInfo`.
     assert_eq!(unsafe { lunalux_receiver_info(receiver, &mut info) }, LL_OK);
     assert_eq!((info.width, info.height), (WIDTH, HEIGHT));
     assert_eq!((info.fps_num, info.fps_den), (60, 1));
+    assert_eq!(info.compressed, 0, "an uncompressed stream says so");
     assert_eq!(
         info.colorimetry,
         LlColorimetry::Bt709,

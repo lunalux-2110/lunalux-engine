@@ -1620,6 +1620,8 @@ dependencies = [
 name = "lunalux-ffi"
 version = "0.0.1"
 dependencies = [
+ "lunalux-codec-host",
+ "lunalux-codec-null",
  "lunalux-config",
  "lunalux-net",
  "lunalux-nmos-node",

@@ -49,23 +49,56 @@
 //! That is the producer being ahead of the media clock, which is ordinary;
 //! the answer is to drop that frame and offer the next one, never to wait.
 //! Nothing here blocks, so a host's video thread may call all of it.
+//!
+//! # A compressed sender is the same sender (OBS-10)
+//!
+//! Name a codec in [`LlSenderConfig::codec`] and the flow leaves as ST
+//! 2110-22 instead of -20 — and **nothing else about this surface
+//! changes**. The host still acquires wire-native pgroup buffers and fills
+//! them exactly as it did; the session unpacks them into the planar
+//! samples a codec takes (ruling 8) and encodes them on its own thread.
+//! That is app-family invariant 2 — a producer learns nothing new because
+//! the essence is compressed — held at the C boundary too.
+//!
+//! Two things are different, and both are said rather than hidden:
+//!
+//! - **The sound is a second session.** The engine's compressed sender
+//!   carries video only, so a compressed sender with an
+//!   [`LlSenderConfig::audio_destination`] opens an audio-only session
+//!   beside it on the same engine, and [`lunalux_sender_audio_push`] feeds
+//!   that. Both sessions stamp their RTP timestamps from the one clock they
+//!   share (`rtp_from_clock`), so their two `a=mediaclk:direct=0` lines are
+//!   true of one timeline and a receiver pairs them as it would one
+//!   session's two essences. The description is still one file with two
+//!   media sections, and NMOS still sees two senders.
+//! - **Encoding costs time, and it is reported.** [`LlSenderStats`] carries
+//!   the encode and unpack milliseconds, and
+//!   [`lunalux_sender_take_interval`] gives a host the figure for the last
+//!   interval alone — which is what a host needs in order to *refuse* a
+//!   rate the codec cannot keep up with rather than watch it drop frames.
 
 use std::ffi::{c_char, c_void, CStr};
 use std::net::{Ipv4Addr, SocketAddrV4};
 use std::str::FromStr;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
+use lunalux_codec_host::{Chroma, CodecPlugin, Depth};
 use lunalux_net::InterfaceSelector;
-use lunalux_sdp::model::{MediaType, Rational};
-use lunalux_stream::{host_clock_identity, AudioConfig, FrameBuf, SenderConfig, SessionId};
+use lunalux_sdp::model::{MediaType, Rational, StreamDescription};
+use lunalux_stream::{
+    host_clock_identity, AudioConfig, CodedSender, CodedSenderConfig, Delivery, FrameBuf,
+    SenderConfig, SessionId, StreamError,
+};
 use lunalux_timebase::{SystemTimeBase, TimeBase};
 use st2110_core::audio::{AudioFormat, SampleFormat};
 use st2110_core::format::{Colorimetry, VideoFormat};
 
 use crate::audio::{AudioRing, RingSource};
+use crate::codec::{self, Wanted};
 use crate::engine::{into_token, lock, null_arg, LlEngine, SharedEngine};
 use crate::error::{
-    clear_error, set_error, LL_AGAIN, LL_ERR_CONFIG, LL_ERR_OPEN, LL_ERR_PANIC, LL_OK,
+    clear_error, set_error, LL_AGAIN, LL_ERR_CODEC, LL_ERR_CONFIG, LL_ERR_OPEN, LL_ERR_PANIC, LL_OK,
 };
 use crate::guard;
 use crate::receiver::{interface_selector, into_c_string, LlColorimetry};
@@ -86,13 +119,32 @@ pub struct LlSender {
     /// Kept so [`lunalux_sender_free`] can stop this handle's session, and
     /// so the `Engine` outlives every handle cut from it.
     engine: SharedEngine,
-    session: SessionId,
-    sender: lunalux_stream::Sender,
+    video: Video,
     info: LlSenderInfo,
     /// The buffer between the host's audio callback and this sender's
     /// audio essence, or `None` for a video-only sender. See
     /// [`crate::audio`] for the whole of its contract.
     audio: Option<Arc<AudioRing>>,
+}
+
+/// The session (or sessions) behind one handle.
+enum Video {
+    /// ST 2110-20, and its audio as an essence of the same session.
+    Raw {
+        session: SessionId,
+        sender: Box<lunalux_stream::Sender>,
+    },
+    /// ST 2110-22 (OBS-10). See the module docs on why the sound is a
+    /// second session.
+    Coded {
+        sender: Box<CodedSender>,
+        /// The programme's sound as an audio-only session, or `None` for a
+        /// video-only sender.
+        audio: Option<Box<lunalux_stream::Sender>>,
+        /// Frames the host handed over. Counted here because the engine's
+        /// compressed counters start at what the session did with them.
+        submitted: AtomicU64,
+    },
 }
 
 /// Which essence of a sender a description should describe.
@@ -195,6 +247,27 @@ pub struct LlSenderConfig {
     /// times as many datagrams as at 1 ms for the same audio. Pass zero
     /// unless something at the far end has told you otherwise.
     pub audio_packet_time_us: u32,
+    /// The codec to send the picture with (OBS-10): **null, empty or
+    /// `"raw"` is uncompressed ST 2110-20**, which is what every sender was
+    /// before this field. Anything else is a codec id or SDP media subtype
+    /// — `"pyrowave"` — and the flow leaves as ST 2110-22, advertised as
+    /// `video/<subtype>`.
+    ///
+    /// The plugin is loaded from [`codec_dir`](Self::codec_dir) at open (and
+    /// at describe). No plugin answering to the name, or one that cannot
+    /// encode, is [`LL_ERR_CODEC`] with a sentence naming the directory and
+    /// what did load there.
+    pub codec: *const c_char,
+    /// Where codec plugins are looked for. Null or empty is this user's own
+    /// codec directory (`~/Library/Application Support/LunaLux/codecs` on a
+    /// Mac). Ignored for an uncompressed sender.
+    pub codec_dir: *const c_char,
+    /// Target bits per pixel × 1000 for a compressed sender: `4000` is 4
+    /// bpp, camera content's working figure and the wall's `--resend-bpp`
+    /// default; `400` is where C-01 measured a luma ramp going
+    /// transparent. **Zero takes 4 bpp.** Ignored for an uncompressed
+    /// sender.
+    pub bpp_x1000: u32,
 }
 
 /// What a sender is, read once at open.
@@ -231,6 +304,11 @@ pub struct LlSenderInfo {
     /// The audio essence's sampling frequency, which is also its RTP clock
     /// rate. Zero on a video-only sender.
     pub audio_sample_rate: u32,
+    /// Non-zero if the picture leaves compressed (ST 2110-22). The frames a
+    /// host fills are the same wire-native pgroups either way; this is for
+    /// saying what the stream is, and for knowing the encode figures in
+    /// [`LlSenderStats`] mean something.
+    pub compressed: i32,
 }
 
 /// One frame buffer on loan from a sender's pool, and the token that owns
@@ -329,6 +407,42 @@ pub struct LlSenderStats {
     pub audio_buffer_frames: u32,
     /// The fullest the buffer has been, in sample frames.
     pub audio_buffer_peak_frames: u32,
+
+    /// Non-zero for a compressed sender, and the flag for reading the rest
+    /// of this block; every field below is zero on an uncompressed one.
+    pub compressed: i32,
+    /// **Encode time per frame, mean, nanoseconds**, over the whole run —
+    /// the number that says whether this machine can sustain the rate at
+    /// all. [`lunalux_sender_take_interval`] gives it for the last
+    /// interval alone, which is the one to act on.
+    pub encode_mean_ns: u64,
+    /// The worst single encode of the run, nanoseconds.
+    pub encode_worst_ns: u64,
+    /// Time per frame spent unpacking the host's pgroups into the planar
+    /// samples a codec takes (ruling 8), mean, nanoseconds. The engine's
+    /// own pixel format being paid for, reported beside the codec's time
+    /// and never folded into it.
+    pub unpack_mean_ns: u64,
+    /// Frames the codec refused to encode. A health signal: something is
+    /// wrong with the frame, the codec or the configuration.
+    pub frames_dropped_encode: u64,
+}
+
+/// What a compressed sender's encoder did in one interval (OBS-10) — the
+/// figure a cumulative mean cannot give.
+///
+/// A run's mean hides the minute the machine got hot (C-08), and a host
+/// that is going to refuse a rate its codec cannot sustain has to act on
+/// *now*, not on the average since it started.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct LlCodecInterval {
+    /// Frames encoded in the interval.
+    pub frames: u64,
+    /// Mean encode time over those frames, nanoseconds; zero if none.
+    pub mean_ns: u64,
+    /// The worst of them, nanoseconds.
+    pub worst_ns: u64,
 }
 
 /// The SDP a sender with this configuration **would** emit, without
@@ -402,7 +516,15 @@ pub unsafe extern "C" fn lunalux_sender_describe(
 
     let described = guard::catch(|| {
         let origin = origin_address(&read.interface);
-        let description = read.config.to_stream_description(origin, &quality);
+        let description = match &read.kind {
+            Kind::Raw(config) => config.to_stream_description(origin, &quality),
+            Kind::Coded { video, audio, .. } => combine(
+                video.to_stream_description(origin, &quality),
+                audio
+                    .as_ref()
+                    .map(|audio| audio.to_stream_description(origin, &quality)),
+            ),
+        };
         only(description, essence)
     });
     match described {
@@ -528,7 +650,16 @@ pub unsafe extern "C" fn lunalux_sender_sdp(
     }
     // SAFETY: checked non-null; the caller guarantees the handle is live.
     let handle = unsafe { &*sender };
-    match guard::catch(|| only(handle.sender.stream_description().clone(), essence)) {
+    let description = || match &handle.video {
+        Video::Raw { sender, .. } => sender.stream_description().clone(),
+        Video::Coded { sender, audio, .. } => combine(
+            sender.description().clone(),
+            audio
+                .as_ref()
+                .map(|audio| audio.stream_description().clone()),
+        ),
+    };
+    match guard::catch(|| only(description(), essence)) {
         Ok(Ok(text)) => {
             clear_error();
             into_c_string(text)
@@ -578,7 +709,10 @@ pub unsafe extern "C" fn lunalux_sender_acquire(
 
     // SAFETY: the caller contract — a live handle, borrowed for this call.
     let handle = unsafe { &*sender };
-    let taken = match guard::catch(|| handle.sender.acquire()) {
+    let taken = match guard::catch(|| match &handle.video {
+        Video::Raw { sender, .. } => sender.acquire(),
+        Video::Coded { sender, .. } => sender.acquire(),
+    }) {
         Ok(taken) => taken,
         Err(message) => return set_error(LL_ERR_PANIC, message),
     };
@@ -649,10 +783,18 @@ pub unsafe extern "C" fn lunalux_sender_submit(
         // `lunalux_sender_acquire`, handed back exactly once — the clear
         // above makes "exactly once" true even if C calls twice.
         let buf = unsafe { Box::from_raw(token.cast::<FrameBuf>()) };
-        handle.sender.submit(*buf)
+        match &handle.video {
+            Video::Raw { sender, .. } => sender.submit(*buf),
+            Video::Coded {
+                sender, submitted, ..
+            } => {
+                submitted.fetch_add(1, Ordering::Relaxed);
+                sender.submit(*buf)
+            }
+        }
     });
     match delivered {
-        Ok(lunalux_stream::Delivery::EvictedOldest) => {
+        Ok(Delivery::EvictedOldest) => {
             clear_error();
             LL_AGAIN
         }
@@ -720,7 +862,7 @@ pub unsafe extern "C" fn lunalux_sender_stats(
     // writability.
     let handle = unsafe { &*sender };
     let stats = match guard::catch(|| {
-        let snapshot = handle.sender.stats();
+        let mut stats = video_stats(&handle.video);
         let audio = handle
             .audio
             .as_ref()
@@ -729,24 +871,13 @@ pub unsafe extern "C" fn lunalux_sender_stats(
             .audio
             .as_ref()
             .map_or(0, |ring| ring.buffered_frames() as u32);
-        LlSenderStats {
-            frames_submitted: snapshot.frames_submitted,
-            frames_sent: snapshot.frames_sent,
-            frames_dropped_queue_full: snapshot.frames_dropped_queue_full,
-            slots_skipped: snapshot.slots_skipped,
-            packets_queued: snapshot.packets_queued,
-            packets_sent: snapshot.tx.packets,
-            payload_bytes: snapshot.payload_bytes,
-            packets_late: snapshot.tx.packets_late,
-            late_ns_max: snapshot.tx.late_ns_max,
-            drops_send_blocked: snapshot.tx.drops_send_blocked,
-            audio_frames_pushed: audio.0,
-            audio_frames_dropped: audio.1,
-            audio_frames_silence: audio.2,
-            audio_samples_clipped: audio.3,
-            audio_buffer_frames: buffered,
-            audio_buffer_peak_frames: audio.4 as u32,
-        }
+        stats.audio_frames_pushed = audio.0;
+        stats.audio_frames_dropped = audio.1;
+        stats.audio_frames_silence = audio.2;
+        stats.audio_samples_clipped = audio.3;
+        stats.audio_buffer_frames = buffered;
+        stats.audio_buffer_peak_frames = audio.4 as u32;
+        stats
     }) {
         Ok(stats) => stats,
         Err(message) => return set_error(LL_ERR_PANIC, message),
@@ -778,9 +909,71 @@ pub unsafe extern "C" fn lunalux_sender_free(sender: *mut LlSender) {
     // boxed, handed back exactly once.
     let owned = unsafe { Box::from_raw(sender) };
     let _ = guard::catch(|| {
-        lock(&owned.engine).stop_sender(owned.session);
+        let mut engine = lock(&owned.engine);
+        match &owned.video {
+            Video::Raw { session, .. } => {
+                engine.stop_sender(*session);
+            }
+            Video::Coded { sender, audio, .. } => {
+                engine.stop_coded_sender(sender.id());
+                if let Some(audio) = audio {
+                    engine.stop_sender(audio.id());
+                }
+            }
+        }
     });
     clear_error();
+}
+
+/// What this compressed sender's encoder did **since the last call**, and
+/// the start of the next interval (OBS-10).
+///
+/// For one periodic caller only — a host's once-a-second tick. Two
+/// callers would each see part of every interval and neither would see it
+/// whole. This is the figure to judge a codec's ability to keep up by: if
+/// [`LlCodecInterval::mean_ns`] is more than a frame period, the encoder
+/// is not sustaining the rate and frames are being skipped to hide it.
+///
+/// Returns [`LL_OK`], or [`LL_ERR_CONFIG`] on an uncompressed sender, which
+/// encodes nothing.
+///
+/// # Safety
+///
+/// `sender` must be a live handle; `out` must point to writable storage for
+/// one [`LlCodecInterval`].
+#[no_mangle]
+pub unsafe extern "C" fn lunalux_sender_take_interval(
+    sender: *const LlSender,
+    out: *mut LlCodecInterval,
+) -> i32 {
+    if sender.is_null() {
+        return null_arg("sender");
+    }
+    if out.is_null() {
+        return null_arg("out");
+    }
+    // SAFETY: both checked non-null; the caller guarantees liveness and
+    // writability.
+    let handle = unsafe { &*sender };
+    let Video::Coded { sender, .. } = &handle.video else {
+        return set_error(
+            LL_ERR_CONFIG,
+            "this sender is uncompressed and encodes nothing — name a `codec` to open a \
+             compressed one",
+        );
+    };
+    let interval = match guard::catch(|| sender.take_interval().encode) {
+        Ok(encode) => LlCodecInterval {
+            frames: encode.count,
+            mean_ns: encode.mean_ns,
+            worst_ns: encode.worst_ns,
+        },
+        Err(message) => return set_error(LL_ERR_PANIC, message),
+    };
+    clear_error();
+    // SAFETY: `out` checked non-null above.
+    unsafe { *out = interval };
+    LL_OK
 }
 
 /// Hand this sender a block of the host's audio.
@@ -852,6 +1045,74 @@ pub unsafe extern "C" fn lunalux_sender_audio_push(
 
 // ------------------------------------------------------------------ helpers
 
+/// This handle's video counters, flattened; the audio ring's are added by
+/// the caller.
+fn video_stats(video: &Video) -> LlSenderStats {
+    match video {
+        Video::Raw { sender, .. } => {
+            let snapshot = sender.stats();
+            LlSenderStats {
+                frames_submitted: snapshot.frames_submitted,
+                frames_sent: snapshot.frames_sent,
+                frames_dropped_queue_full: snapshot.frames_dropped_queue_full,
+                slots_skipped: snapshot.slots_skipped,
+                packets_queued: snapshot.packets_queued,
+                packets_sent: snapshot.tx.packets,
+                payload_bytes: snapshot.payload_bytes,
+                packets_late: snapshot.tx.packets_late,
+                late_ns_max: snapshot.tx.late_ns_max,
+                drops_send_blocked: snapshot.tx.drops_send_blocked,
+                ..LlSenderStats::default()
+            }
+        }
+        Video::Coded {
+            sender, submitted, ..
+        } => {
+            let snapshot = sender.stats();
+            LlSenderStats {
+                frames_submitted: submitted.load(Ordering::Relaxed),
+                frames_sent: snapshot.frames_sent,
+                frames_dropped_queue_full: snapshot.frames_dropped_queue_full,
+                slots_skipped: snapshot.slots_skipped,
+                packets_queued: snapshot.packets_queued,
+                packets_sent: snapshot.tx.packets,
+                // Coded payload, the -22 payload header excluded, as the
+                // raw figure excludes the -20 one.
+                payload_bytes: snapshot.coded_bytes,
+                packets_late: snapshot.tx.packets_late,
+                late_ns_max: snapshot.tx.late_ns_max,
+                drops_send_blocked: snapshot.tx.drops_send_blocked,
+                compressed: 1,
+                encode_mean_ns: snapshot.encode.mean_ns,
+                encode_worst_ns: snapshot.encode.worst_ns,
+                unpack_mean_ns: snapshot.unpack.mean_ns,
+                frames_dropped_encode: snapshot.frames_dropped_encode,
+                ..LlSenderStats::default()
+            }
+        }
+    }
+}
+
+/// A compressed picture's description with its sound's media section
+/// beside it: one file, two `m=` lines, exactly the shape an uncompressed
+/// sender's single session describes itself in.
+///
+/// Nothing is rewritten. The picture's session-level lines (`o=`, `s=`)
+/// stand for the file, and each media section carries its own `c=`,
+/// `a=source-filter`, `a=ts-refclk` and `a=mediaclk` — which is also what
+/// lets [`only`] cut either essence out as a complete file of its own.
+fn combine(mut video: StreamDescription, audio: Option<StreamDescription>) -> StreamDescription {
+    if let Some(audio) = audio {
+        video.media.extend(
+            audio
+                .media
+                .into_iter()
+                .filter(|media| media.media_type == MediaType::Audio),
+        );
+    }
+    video
+}
+
 /// One essence's description as SDP text.
 ///
 /// [`LlEssence::All`] is the description as it stands. The other two keep
@@ -888,8 +1149,20 @@ fn only(
 /// A configuration read across the wall, with the interface kept beside it
 /// because both the SDP's origin address and the session need it.
 struct Planned {
-    config: SenderConfig,
+    kind: Kind,
     interface: InterfaceSelector,
+}
+
+/// What kind of sender a configuration asked for.
+enum Kind {
+    Raw(SenderConfig),
+    /// A compressed picture, its sound as an audio-only session, and the
+    /// plugin that will encode it.
+    Coded {
+        video: Box<CodedSenderConfig>,
+        audio: Option<Box<SenderConfig>>,
+        plugin: CodecPlugin,
+    },
 }
 
 /// Read one [`LlSenderConfig`] into a `SenderConfig`, refusing anything
@@ -1006,48 +1279,223 @@ unsafe fn plan(config: &LlSenderConfig) -> Result<Planned, (i32, String)> {
         }
     }
 
-    Ok(Planned {
-        config: planned,
-        interface,
-    })
+    // SAFETY: the caller contract — null or NUL-terminated.
+    let kind = match unsafe { codec_name(config.codec) }? {
+        None => Kind::Raw(planned),
+        Some(name) => {
+            // SAFETY: the caller contract — null or NUL-terminated.
+            let dir = unsafe { codec::directory(config.codec_dir) }?;
+            let plugin = codec::resolve(&name, dir.as_deref(), Wanted::Encode)?;
+            let (video, audio) = compressed(planned, &plugin, config.bpp_x1000)?;
+            Kind::Coded {
+                video: Box::new(video),
+                audio: audio.map(Box::new),
+                plugin,
+            }
+        }
+    };
+
+    Ok(Planned { kind, interface })
+}
+
+/// The codec a configuration names, or `None` for uncompressed.
+///
+/// # Safety
+///
+/// `codec` must be null or a NUL-terminated C string.
+unsafe fn codec_name(codec: *const c_char) -> Result<Option<String>, (i32, String)> {
+    if codec.is_null() {
+        return Ok(None);
+    }
+    // SAFETY: the caller contract above.
+    let text = unsafe { CStr::from_ptr(codec) }
+        .to_str()
+        .map_err(|_| {
+            (
+                LL_ERR_CONFIG,
+                "the codec name is not valid UTF-8".to_string(),
+            )
+        })?
+        .trim();
+    if text.is_empty() || text.eq_ignore_ascii_case("raw") {
+        return Ok(None);
+    }
+    Ok(Some(text.to_string()))
+}
+
+/// The same sender, compressed: a picture configuration for the engine's
+/// `CodedSenderSession` and, when the raw plan carried sound, an
+/// audio-only session for it.
+///
+/// Everything the raw plan decided — name, interface, TTL, loopback, the
+/// clock identity — is carried across rather than decided again, so the
+/// two kinds of sender cannot disagree about any of it.
+fn compressed(
+    raw: SenderConfig,
+    plugin: &CodecPlugin,
+    bpp_x1000: u32,
+) -> Result<(CodedSenderConfig, Option<SenderConfig>), (i32, String)> {
+    let mut video = CodedSenderConfig::new(
+        raw.destination,
+        plugin.info().media_subtype.clone(),
+        raw.format,
+        raw.width,
+        raw.height,
+        raw.frame_rate,
+    )
+    .map_err(|e| (LL_ERR_CONFIG, e.to_string()))?;
+    video.name = raw.name.clone();
+    video.interface = raw.interface.clone();
+    video.ttl = raw.ttl;
+    video.multicast_loop = raw.multicast_loop;
+    video.local_mac = raw.local_mac;
+    // ADR 0026 decision 4: the codec carries 4:4:4, never 4:2:0. The host's
+    // frames are 4:2:2 pgroups; ruling 1 keeps those two questions apart,
+    // and the session converts between them.
+    video.chroma = Chroma::Yuv444;
+    video.depth = Depth::Ten;
+    if bpp_x1000 != 0 {
+        video.bpp_x1000 = bpp_x1000;
+    }
+    // One timeline for the picture and the sound — see the module docs.
+    video.rtp_from_clock = true;
+
+    let audio = match raw.audio.clone() {
+        None => None,
+        Some(essence) => Some(
+            SenderConfig::audio_only(essence)
+                .map_err(|e| (LL_ERR_CONFIG, e.to_string()))?
+                .with_name(format!("{} audio", raw.name))
+                .with_interface(raw.interface.clone())
+                .with_ttl(raw.ttl)
+                .with_multicast_loop(raw.multicast_loop)
+                .with_local_mac(raw.local_mac)
+                .with_rtp_from_clock(true),
+        ),
+    };
+    Ok((video, audio))
 }
 
 /// The fallible body of [`lunalux_sender_open`], in ordinary Rust.
 fn open(shared: &SharedEngine, read: Planned) -> Result<LlSender, (i32, String)> {
-    let audio_format = read.config.audio.as_ref().map(|audio| audio.format);
-    let info = LlSenderInfo {
-        width: read.config.width,
-        height: read.config.height,
-        fps_num: read.config.frame_rate.num,
-        fps_den: read.config.frame_rate.den,
-        frame_bytes: read.config.frame_bytes(),
-        row_bytes: read
-            .config
-            .format
-            .row_bytes(read.config.width)
-            .map_err(|e| (LL_ERR_CONFIG, e.to_string()))?,
-        rtcp_port: read.config.rtcp_port.unwrap_or(0),
-        audio_channels: audio_format.map_or(0, |format| format.channels),
-        audio_sample_rate: audio_format.map_or(0, |format| format.sample_rate),
-    };
+    match read.kind {
+        Kind::Raw(config) => open_raw(shared, config),
+        Kind::Coded {
+            video,
+            audio,
+            plugin,
+        } => open_coded(shared, *video, audio.map(|audio| *audio), &plugin),
+    }
+}
 
-    // The ring is created before the session, and the session is handed the
-    // other end of it: a sender with an audio essence emits from the first
-    // packet, and what it emits until the host pushes anything is silence —
-    // `lunalux-stream`'s own rule, deliberately a real stream rather than an
-    // absent one.
-    let ring = audio_format.map(|format| AudioRing::new(&format));
+/// The ring between a host's audio callback and a session, when there is
+/// audio, and the source the session pulls from.
+///
+/// Created before the session and handed the other end of it: a sender
+/// with an audio essence emits from the first packet, and what it emits
+/// until the host pushes anything is silence — `lunalux-stream`'s own rule,
+/// deliberately a real stream rather than an absent one.
+fn audio_ring(
+    format: Option<AudioFormat>,
+) -> (Option<Arc<AudioRing>>, Box<dyn lunalux_stream::AudioSource>) {
+    let ring = format.map(|format| AudioRing::new(&format));
     let source: Box<dyn lunalux_stream::AudioSource> = match &ring {
         Some(ring) => Box::new(RingSource::new(Arc::clone(ring))),
         None => Box::new(lunalux_stream::Silence),
     };
+    (ring, source)
+}
+
+fn open_raw(shared: &SharedEngine, config: SenderConfig) -> Result<LlSender, (i32, String)> {
+    let audio_format = config.audio.as_ref().map(|audio| audio.format);
+    let info = LlSenderInfo {
+        width: config.width,
+        height: config.height,
+        fps_num: config.frame_rate.num,
+        fps_den: config.frame_rate.den,
+        frame_bytes: config.frame_bytes(),
+        row_bytes: config
+            .format
+            .row_bytes(config.width)
+            .map_err(|e| (LL_ERR_CONFIG, e.to_string()))?,
+        rtcp_port: config.rtcp_port.unwrap_or(0),
+        audio_channels: audio_format.map_or(0, |format| format.channels),
+        audio_sample_rate: audio_format.map_or(0, |format| format.sample_rate),
+        compressed: 0,
+    };
+
+    let (ring, source) = audio_ring(audio_format);
     let sender = lock(shared)
-        .add_sender_with_audio(read.config, source)
+        .add_sender_with_audio(config, source)
         .map_err(|e| (LL_ERR_OPEN, e.to_string()))?;
     Ok(LlSender {
         engine: shared.clone(),
-        session: sender.id(),
-        sender,
+        video: Video::Raw {
+            session: sender.id(),
+            sender: Box::new(sender),
+        },
+        info,
+        audio: ring,
+    })
+}
+
+fn open_coded(
+    shared: &SharedEngine,
+    video: CodedSenderConfig,
+    audio: Option<SenderConfig>,
+    plugin: &CodecPlugin,
+) -> Result<LlSender, (i32, String)> {
+    let audio_format = audio
+        .as_ref()
+        .and_then(|config| config.audio.as_ref())
+        .map(|essence| essence.format);
+    let info = LlSenderInfo {
+        width: video.width,
+        height: video.height,
+        fps_num: video.frame_rate.num,
+        fps_den: video.frame_rate.den,
+        frame_bytes: video.frame_bytes(),
+        row_bytes: video
+            .format
+            .row_bytes(video.width)
+            .map_err(|e| (LL_ERR_CONFIG, e.to_string()))?,
+        // The compressed session sends no Sender Reports of its own.
+        rtcp_port: 0,
+        audio_channels: audio_format.map_or(0, |format| format.channels),
+        audio_sample_rate: audio_format.map_or(0, |format| format.sample_rate),
+        compressed: 1,
+    };
+
+    let (ring, source) = audio_ring(audio_format);
+    let mut engine = lock(shared);
+    let picture = engine
+        .add_coded_sender(video, plugin)
+        .map_err(|e| match e {
+            // The codec's own refusal, in its own words: a geometry, a chroma
+            // or a depth it will not take.
+            StreamError::Codec { .. } => (LL_ERR_CODEC, e.to_string()),
+            _ => (LL_ERR_OPEN, e.to_string()),
+        })?;
+    let sound = match audio {
+        None => None,
+        Some(config) => match engine.add_sender_with_audio(config, source) {
+            Ok(sound) => Some(Box::new(sound)),
+            Err(e) => {
+                // All or nothing: a picture left running with nowhere for
+                // its handle to go would be a stream nobody can stop.
+                engine.stop_coded_sender(picture.id());
+                return Err((LL_ERR_OPEN, format!("the sound would not start: {e}")));
+            }
+        },
+    };
+    drop(engine);
+    Ok(LlSender {
+        engine: shared.clone(),
+        video: Video::Coded {
+            sender: Box::new(picture),
+            audio: sound,
+            submitted: AtomicU64::new(0),
+        },
         info,
         audio: ring,
     })

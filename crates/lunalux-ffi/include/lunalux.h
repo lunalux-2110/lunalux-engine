@@ -79,6 +79,19 @@
 #define LL_ERR_OPEN -4
 
 /**
+ * A compressed essence was asked for and could not be had (OBS-10): no
+ * codec plugin answers to it in the codec directory, the one that does
+ * cannot encode (or decode), or it refused this configuration — a chroma
+ * or depth it does not do, a geometry it will not take. The sentence in
+ * [`lunalux_last_error`] names which, and what loaded instead.
+ *
+ * Its own code rather than [`LL_ERR_CONFIG`] because the fix is somewhere
+ * else: a configuration error is fixed in the host's settings, and this
+ * one is usually fixed by installing a plugin.
+ */
+#define LL_ERR_CODEC -6
+
+/**
  * A Rust panic was caught at the boundary. Unwinding into C is undefined
  * behaviour, so every entry point stops one here; seeing this code means a
  * bug in the engine, not bad input.
@@ -446,6 +459,13 @@ typedef struct {
    * decline such a stream with a message, not display it.
    */
   int32_t interlaced;
+  /**
+   * Non-zero if the stream is compressed (ST 2110-22) and is being
+   * decoded by a codec plugin (OBS-10). The frames are the same
+   * wire-native pgroups either way; this is for saying which it is —
+   * [`lunalux_receiver_essence`] has the sentence.
+   */
+  int32_t compressed;
 } LlStreamInfo;
 
 /**
@@ -549,9 +569,43 @@ typedef struct {
   uint64_t packets_lost;
   /**
    * Distinct gaps behind `packets_lost` — one long outage and a thousand
-   * scattered single drops are very different problems.
+   * scattered single drops are very different problems. Zero on a
+   * compressed stream, whose loss is counted in whole coded units
+   * (`units_lost`) instead.
    */
   uint64_t loss_events;
+  /**
+   * Non-zero for a compressed stream, and the flag for reading the rest
+   * of this block; every field below is zero on an uncompressed one.
+   */
+  int32_t compressed;
+  /**
+   * **Decode time per frame, mean, nanoseconds** — the codec's own work,
+   * and the number that says whether this machine can keep up with the
+   * stream.
+   */
+  uint64_t decode_mean_ns;
+  /**
+   * The worst single decode, nanoseconds.
+   */
+  uint64_t decode_worst_ns;
+  /**
+   * Time per frame spent packing the decoded planes back into pgroups,
+   * mean, nanoseconds: the engine's own pixel format being paid for,
+   * reported beside the codec's time and never folded into it.
+   */
+  uint64_t pack_mean_ns;
+  /**
+   * Frames the decoder refused outright — the codec saying it could not
+   * produce a picture at all, as distinct from a damaged one.
+   */
+  uint64_t frames_dropped_decode;
+  /**
+   * Coded units abandoned because a packet of theirs was lost, each one
+   * shown as the decoder's defined fill rather than a torn picture. The
+   * compressed stream's loss signal; join and teardown excluded.
+   */
+  uint64_t units_lost;
 } LlReceiverStats;
 
 /**
@@ -661,6 +715,33 @@ typedef struct {
    * unless something at the far end has told you otherwise.
    */
   uint32_t audio_packet_time_us;
+  /**
+   * The codec to send the picture with (OBS-10): **null, empty or
+   * `"raw"` is uncompressed ST 2110-20**, which is what every sender was
+   * before this field. Anything else is a codec id or SDP media subtype
+   * — `"pyrowave"` — and the flow leaves as ST 2110-22, advertised as
+   * `video/<subtype>`.
+   *
+   * The plugin is loaded from [`codec_dir`](Self::codec_dir) at open (and
+   * at describe). No plugin answering to the name, or one that cannot
+   * encode, is [`LL_ERR_CODEC`] with a sentence naming the directory and
+   * what did load there.
+   */
+  const char *codec;
+  /**
+   * Where codec plugins are looked for. Null or empty is this user's own
+   * codec directory (`~/Library/Application Support/LunaLux/codecs` on a
+   * Mac). Ignored for an uncompressed sender.
+   */
+  const char *codec_dir;
+  /**
+   * Target bits per pixel × 1000 for a compressed sender: `4000` is 4
+   * bpp, camera content's working figure and the wall's `--resend-bpp`
+   * default; `400` is where C-01 measured a luma ramp going
+   * transparent. **Zero takes 4 bpp.** Ignored for an uncompressed
+   * sender.
+   */
+  uint32_t bpp_x1000;
 } LlSenderConfig;
 
 /**
@@ -715,6 +796,13 @@ typedef struct {
    * rate. Zero on a video-only sender.
    */
   uint32_t audio_sample_rate;
+  /**
+   * Non-zero if the picture leaves compressed (ST 2110-22). The frames a
+   * host fills are the same wire-native pgroups either way; this is for
+   * saying what the stream is, and for knowing the encode figures in
+   * [`LlSenderStats`] mean something.
+   */
+  int32_t compressed;
 } LlSenderInfo;
 
 /**
@@ -838,7 +926,58 @@ typedef struct {
    * The fullest the buffer has been, in sample frames.
    */
   uint32_t audio_buffer_peak_frames;
+  /**
+   * Non-zero for a compressed sender, and the flag for reading the rest
+   * of this block; every field below is zero on an uncompressed one.
+   */
+  int32_t compressed;
+  /**
+   * **Encode time per frame, mean, nanoseconds**, over the whole run —
+   * the number that says whether this machine can sustain the rate at
+   * all. [`lunalux_sender_take_interval`] gives it for the last
+   * interval alone, which is the one to act on.
+   */
+  uint64_t encode_mean_ns;
+  /**
+   * The worst single encode of the run, nanoseconds.
+   */
+  uint64_t encode_worst_ns;
+  /**
+   * Time per frame spent unpacking the host's pgroups into the planar
+   * samples a codec takes (ruling 8), mean, nanoseconds. The engine's
+   * own pixel format being paid for, reported beside the codec's time
+   * and never folded into it.
+   */
+  uint64_t unpack_mean_ns;
+  /**
+   * Frames the codec refused to encode. A health signal: something is
+   * wrong with the frame, the codec or the configuration.
+   */
+  uint64_t frames_dropped_encode;
 } LlSenderStats;
+
+/**
+ * What a compressed sender's encoder did in one interval (OBS-10) — the
+ * figure a cumulative mean cannot give.
+ *
+ * A run's mean hides the minute the machine got hot (C-08), and a host
+ * that is going to refuse a rate its codec cannot sustain has to act on
+ * *now*, not on the average since it started.
+ */
+typedef struct {
+  /**
+   * Frames encoded in the interval.
+   */
+  uint64_t frames;
+  /**
+   * Mean encode time over those frames, nanoseconds; zero if none.
+   */
+  uint64_t mean_ns;
+  /**
+   * The worst of them, nanoseconds.
+   */
+  uint64_t worst_ns;
+} LlCodecInterval;
 
 #ifdef __cplusplus
 extern "C" {
@@ -950,6 +1089,37 @@ char *lunalux_audio_receiver_sync_note(const LlAudioReceiver *receiver);
  * that has not already been freed, and must not be used afterwards.
  */
 void lunalux_audio_receiver_free(LlAudioReceiver *receiver);
+
+/**
+ * Every codec plugin in `codec_dir` (null or empty: the user's own codec
+ * directory), one per line — what a settings panel fills a codec picker
+ * from, and what a source says when it cannot decode a stream.
+ *
+ * Each line is six tab-separated fields:
+ *
+ * | # | field | example | meaning |
+ * |---|-------|---------|---------|
+ * | 1 | kind | `codec` | `codec` for a plugin that loaded, `skipped` for a file that did not |
+ * | 2 | id | `pyrowave` | the codec id — the string a sender names it by |
+ * | 3 | subtype | `pyrowave` | the SDP media subtype, without `video/` |
+ * | 4 | encodes | `1` | `1` if it can encode (a sender can use it) |
+ * | 5 | decodes | `1` | `1` if it can decode (a receiver can use it) |
+ * | 6 | note | `PyroWave (pyrowave) 0.3.0 — video/pyrowave` | as a person reads it |
+ *
+ * A `skipped` line has fields 2–5 empty and carries in field 6 the path
+ * and why it did not load. **The empty string is a real answer** — no
+ * plugins and nothing skipped — and is not an error; a directory that
+ * does not exist is a `skipped` line saying so.
+ *
+ * Returns a string to free with `lunalux_string_free`, or null if the
+ * directory exists and could not be read (reason in
+ * `lunalux_last_error()`).
+ *
+ * # Safety
+ *
+ * `codec_dir` must be null or a NUL-terminated C string.
+ */
+char *lunalux_codec_list(const char *codec_dir);
 
 /**
  * Create an engine on the system clock.
@@ -1267,6 +1437,35 @@ int32_t lunalux_receiver_open_sdp(LlEngine *engine,
                                   LlReceiver **out);
 
 /**
+ * Open a receiver on the stream `sdp` describes, **compressed or not**
+ * (OBS-10).
+ *
+ * An uncompressed (`raw`) description opens exactly as
+ * [`lunalux_receiver_open_sdp`] would. A compressed one — any `a=rtpmap`
+ * encoding that is not `raw`, `video/pyrowave` being the one this project
+ * ships — is decoded through the codec plugin in `codec_dir` that answers
+ * to that media subtype. Null or empty `codec_dir` is this user's own
+ * codec directory. Either way the frames delivered are the same
+ * wire-native pgroups, so a host's display path does not change.
+ *
+ * Returns [`LL_OK`] with `*out` set, or leaves `*out` null and returns
+ * [`LL_ERR_SDP`], [`LL_ERR_CONFIG`] (a sampling, depth or geometry this
+ * path cannot take), [`LL_ERR_CODEC`] (no plugin decodes this subtype,
+ * or it refused the stream's configuration) or [`LL_ERR_OPEN`], with the
+ * sentence in `lunalux_last_error()`.
+ *
+ * # Safety
+ *
+ * As [`lunalux_receiver_open_sdp`]; `codec_dir` must be null or a
+ * NUL-terminated C string.
+ */
+int32_t lunalux_receiver_open_sdp_with_codecs(LlEngine *engine,
+                                              const char *sdp,
+                                              const char *iface,
+                                              const char *codec_dir,
+                                              LlReceiver **out);
+
+/**
  * What the stream declared itself to be. Cannot fail on a live handle.
  *
  * # Safety
@@ -1362,6 +1561,21 @@ char *lunalux_receiver_receive_path(const LlReceiver *receiver);
  * not already been freed, and must not be used afterwards.
  */
 void lunalux_receiver_free(LlReceiver *receiver);
+
+/**
+ * What this receiver is receiving, as a sentence a panel can show
+ * (OBS-10): `ST 2110-20, uncompressed`, or `ST 2110-22, decoded by
+ * PyroWave (pyrowave) 0.3.0 — video/pyrowave`.
+ *
+ * The "which is it" question a source owes its operator once there are
+ * two kinds of stream that look the same once decoded. Returns a string
+ * to free with `lunalux_string_free`, or null if the handle is null.
+ *
+ * # Safety
+ *
+ * `receiver` must be null or a live handle.
+ */
+char *lunalux_receiver_essence(const LlReceiver *receiver);
 
 /**
  * Every network interface on this host, one per line, in the kernel's own
@@ -1604,6 +1818,26 @@ int32_t lunalux_sender_stats(const LlSender *sender, LlSenderStats *out);
  * from it must have been submitted or released first.
  */
 void lunalux_sender_free(LlSender *sender);
+
+/**
+ * What this compressed sender's encoder did **since the last call**, and
+ * the start of the next interval (OBS-10).
+ *
+ * For one periodic caller only — a host's once-a-second tick. Two
+ * callers would each see part of every interval and neither would see it
+ * whole. This is the figure to judge a codec's ability to keep up by: if
+ * [`LlCodecInterval::mean_ns`] is more than a frame period, the encoder
+ * is not sustaining the rate and frames are being skipped to hide it.
+ *
+ * Returns [`LL_OK`], or [`LL_ERR_CONFIG`] on an uncompressed sender, which
+ * encodes nothing.
+ *
+ * # Safety
+ *
+ * `sender` must be a live handle; `out` must point to writable storage for
+ * one [`LlCodecInterval`].
+ */
+int32_t lunalux_sender_take_interval(const LlSender *sender, LlCodecInterval *out);
 
 /**
  * Hand this sender a block of the host's audio.

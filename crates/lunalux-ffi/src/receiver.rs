@@ -23,6 +23,22 @@
 //! Every acquired frame is released exactly once — that is the invariant a
 //! consumer's review must check.
 //!
+//! # A compressed stream is received through the same handle (OBS-10)
+//!
+//! [`lunalux_receiver_open_sdp_with_codecs`] opens whatever the SDP
+//! describes: an ST 2110-20 stream exactly as [`lunalux_receiver_open_sdp`]
+//! does, or an ST 2110-22 one (`a=rtpmap:<pt> pyrowave/90000`) through a
+//! codec plugin found by the media subtype the file declares. **What comes
+//! out is the same frame either way** — wire-native 4:2:2 10-bit pgroups,
+//! the same token, the same release — because the engine's compressed
+//! receiver packs what the codec decodes back into them. A host that can
+//! show one can show the other without learning anything, which is
+//! app-family invariant 2 at the C boundary.
+//!
+//! [`lunalux_receiver_open_sdp`] stays the uncompressed door it always was,
+//! and a compressed file handed to it is refused by name — with the door to
+//! use instead — rather than its bitstream being depacketized as pixels.
+//!
 //! # Nothing here takes the engine lock
 //!
 //! [`lunalux_receiver_try_recv_latest`] touches only the session's delivery
@@ -36,12 +52,18 @@ use std::ffi::{c_char, c_void, CStr, CString};
 use std::str::FromStr;
 
 use lunalux_net::InterfaceSelector;
-use lunalux_stream::{Receiver, SessionId, VideoFrame};
+use lunalux_sdp::model::{MediaType, StreamDescription};
+use lunalux_stream::{
+    CodedReceiver, CodedReceiverConfig, ConfigError, FrameReceiver, Receiver, SessionId,
+    StreamError, VideoFrame,
+};
 use st2110_core::format::{Colorimetry, ScanMode};
 
+use crate::codec::{self, Wanted};
 use crate::engine::{into_token, lock, null_arg, LlEngine, SharedEngine};
 use crate::error::{
-    clear_error, set_error, LL_AGAIN, LL_ERR_CONFIG, LL_ERR_OPEN, LL_ERR_PANIC, LL_ERR_SDP, LL_OK,
+    clear_error, set_error, LL_AGAIN, LL_ERR_CODEC, LL_ERR_CONFIG, LL_ERR_OPEN, LL_ERR_PANIC,
+    LL_ERR_SDP, LL_OK,
 };
 use crate::guard;
 
@@ -53,13 +75,38 @@ pub struct LlReceiver {
     /// Kept so [`lunalux_receiver_free`] can stop this handle's session,
     /// and so the `Engine` outlives every handle cut from it.
     engine: SharedEngine,
-    session: SessionId,
-    receiver: Receiver,
+    incoming: Incoming,
     /// Read off the `ReceiverConfig` at open and kept here rather than
     /// asked of the engine later: `Receiver` has no `config()` accessor,
     /// and adding one to `lunalux-stream` to serve this one consumer is
     /// exactly the engine-surface growth the brief asks us not to do.
     info: LlStreamInfo,
+}
+
+/// The session behind one receiver handle.
+enum Incoming {
+    Raw {
+        session: SessionId,
+        receiver: Receiver,
+    },
+    /// OBS-10: decoded through a codec plugin, delivered as the same
+    /// frames.
+    Coded {
+        receiver: CodedReceiver,
+        /// The plugin that decodes it, as a person reads it — for
+        /// [`lunalux_receiver_essence`].
+        codec: String,
+    },
+}
+
+impl Incoming {
+    /// The delivered frames, whichever kind of session makes them.
+    fn frames(&self) -> &FrameReceiver {
+        match self {
+            Incoming::Raw { receiver, .. } => receiver.frames(),
+            Incoming::Coded { receiver, .. } => receiver.frames(),
+        }
+    }
 }
 
 /// What the stream says it is, read once from the SDP at open.
@@ -93,6 +140,11 @@ pub struct LlStreamInfo {
     /// `segmented`). A host that only understands progressive frames should
     /// decline such a stream with a message, not display it.
     pub interlaced: i32,
+    /// Non-zero if the stream is compressed (ST 2110-22) and is being
+    /// decoded by a codec plugin (OBS-10). The frames are the same
+    /// wire-native pgroups either way; this is for saying which it is —
+    /// [`lunalux_receiver_essence`] has the sentence.
+    pub compressed: i32,
 }
 
 /// The SDP's declared colorimetry, as a value C can switch on.
@@ -211,8 +263,31 @@ pub struct LlReceiverStats {
     /// Packets detected missing from frames (summed sequence gaps).
     pub packets_lost: u64,
     /// Distinct gaps behind `packets_lost` — one long outage and a thousand
-    /// scattered single drops are very different problems.
+    /// scattered single drops are very different problems. Zero on a
+    /// compressed stream, whose loss is counted in whole coded units
+    /// (`units_lost`) instead.
     pub loss_events: u64,
+
+    /// Non-zero for a compressed stream, and the flag for reading the rest
+    /// of this block; every field below is zero on an uncompressed one.
+    pub compressed: i32,
+    /// **Decode time per frame, mean, nanoseconds** — the codec's own work,
+    /// and the number that says whether this machine can keep up with the
+    /// stream.
+    pub decode_mean_ns: u64,
+    /// The worst single decode, nanoseconds.
+    pub decode_worst_ns: u64,
+    /// Time per frame spent packing the decoded planes back into pgroups,
+    /// mean, nanoseconds: the engine's own pixel format being paid for,
+    /// reported beside the codec's time and never folded into it.
+    pub pack_mean_ns: u64,
+    /// Frames the decoder refused outright — the codec saying it could not
+    /// produce a picture at all, as distinct from a damaged one.
+    pub frames_dropped_decode: u64,
+    /// Coded units abandoned because a packet of theirs was lost, each one
+    /// shown as the decoder's defined fill rather than a torn picture. The
+    /// compressed stream's loss signal; join and teardown excluded.
+    pub units_lost: u64,
 }
 
 /// Open a receiver on the stream `sdp` describes.
@@ -286,8 +361,28 @@ fn open(
     interface: InterfaceSelector,
 ) -> Result<LlReceiver, (i32, String)> {
     let parsed = lunalux_sdp::parse(sdp_text).map_err(|e| (LL_ERR_SDP, e.to_string()))?;
-    let config = lunalux_stream::ReceiverConfig::from_stream_description(&parsed.description)
-        .map_err(|e| (LL_ERR_CONFIG, e.to_string()))?
+    open_raw(shared, &parsed.description, interface)
+}
+
+/// An ST 2110-20 receiver on `description`.
+fn open_raw(
+    shared: &SharedEngine,
+    description: &StreamDescription,
+    interface: InterfaceSelector,
+) -> Result<LlReceiver, (i32, String)> {
+    let config = lunalux_stream::ReceiverConfig::from_stream_description(description)
+        .map_err(|e| match e {
+            // The engine's refusal names the encoding and why reading it
+            // as pixels would be wrong; this adds the door to use instead.
+            ConfigError::NeedsCodec { .. } => (
+                LL_ERR_CONFIG,
+                format!(
+                    "{e}. Open it with lunalux_receiver_open_sdp_with_codecs, which decodes \
+                     it through a codec plugin."
+                ),
+            ),
+            _ => (LL_ERR_CONFIG, e.to_string()),
+        })?
         .with_interface(interface);
 
     let info = LlStreamInfo {
@@ -298,6 +393,7 @@ fn open(
         frame_bytes: config.frame_bytes(),
         colorimetry: config.format.colorimetry.into(),
         interlaced: i32::from(config.format.scan != ScanMode::Progressive),
+        compressed: 0,
     };
 
     let receiver = lock(shared)
@@ -305,8 +401,135 @@ fn open(
         .map_err(|e| (LL_ERR_OPEN, e.to_string()))?;
     Ok(LlReceiver {
         engine: shared.clone(),
-        session: receiver.id(),
-        receiver,
+        incoming: Incoming::Raw {
+            session: receiver.id(),
+            receiver,
+        },
+        info,
+    })
+}
+
+/// Open a receiver on the stream `sdp` describes, **compressed or not**
+/// (OBS-10).
+///
+/// An uncompressed (`raw`) description opens exactly as
+/// [`lunalux_receiver_open_sdp`] would. A compressed one — any `a=rtpmap`
+/// encoding that is not `raw`, `video/pyrowave` being the one this project
+/// ships — is decoded through the codec plugin in `codec_dir` that answers
+/// to that media subtype. Null or empty `codec_dir` is this user's own
+/// codec directory. Either way the frames delivered are the same
+/// wire-native pgroups, so a host's display path does not change.
+///
+/// Returns [`LL_OK`] with `*out` set, or leaves `*out` null and returns
+/// [`LL_ERR_SDP`], [`LL_ERR_CONFIG`] (a sampling, depth or geometry this
+/// path cannot take), [`LL_ERR_CODEC`] (no plugin decodes this subtype,
+/// or it refused the stream's configuration) or [`LL_ERR_OPEN`], with the
+/// sentence in `lunalux_last_error()`.
+///
+/// # Safety
+///
+/// As [`lunalux_receiver_open_sdp`]; `codec_dir` must be null or a
+/// NUL-terminated C string.
+#[no_mangle]
+pub unsafe extern "C" fn lunalux_receiver_open_sdp_with_codecs(
+    engine: *mut LlEngine,
+    sdp: *const c_char,
+    iface: *const c_char,
+    codec_dir: *const c_char,
+    out: *mut *mut LlReceiver,
+) -> i32 {
+    if out.is_null() {
+        return null_arg("out");
+    }
+    // Cleared first: a caller that ignores the return code must not find a
+    // pointer from a previous call here.
+    // SAFETY: checked non-null immediately above.
+    unsafe { *out = std::ptr::null_mut() };
+    if engine.is_null() {
+        return null_arg("engine");
+    }
+    if sdp.is_null() {
+        return null_arg("sdp");
+    }
+
+    // SAFETY: the caller contract — a live handle; NUL-terminated or null
+    // strings, every borrow ending before this function returns.
+    let shared = unsafe { (*engine).shared() }.clone();
+    let sdp_text = match unsafe { CStr::from_ptr(sdp) }.to_str() {
+        Ok(text) => text,
+        Err(_) => return set_error(LL_ERR_SDP, "SDP text is not valid UTF-8"),
+    };
+    let interface = match unsafe { interface_selector(iface) } {
+        Ok(selector) => selector,
+        Err(code) => return code,
+    };
+    let dir = match unsafe { codec::directory(codec_dir) } {
+        Ok(dir) => dir,
+        Err((code, message)) => return set_error(code, message),
+    };
+
+    let outcome = guard::catch(|| {
+        let parsed = lunalux_sdp::parse(sdp_text).map_err(|e| (LL_ERR_SDP, e.to_string()))?;
+        let compressed = parsed
+            .description
+            .media
+            .iter()
+            .find(|media| media.media_type == MediaType::Video)
+            .and_then(|media| media.video_format.as_ref())
+            .is_some_and(|fmtp| fmtp.encoding.needs_codec());
+        if compressed {
+            open_coded(&shared, &parsed.description, interface, dir.as_deref())
+        } else {
+            open_raw(&shared, &parsed.description, interface)
+        }
+    });
+    let opened = match outcome {
+        Ok(Ok(receiver)) => receiver,
+        Ok(Err((code, message))) => return set_error(code, message),
+        Err(message) => return set_error(LL_ERR_PANIC, message),
+    };
+
+    clear_error();
+    // SAFETY: `out` was checked non-null at the top of this function.
+    unsafe { *out = Box::into_raw(Box::new(opened)) };
+    LL_OK
+}
+
+/// An ST 2110-22 receiver on `description`, decoded by the plugin that
+/// answers to its media subtype.
+fn open_coded(
+    shared: &SharedEngine,
+    description: &StreamDescription,
+    interface: InterfaceSelector,
+    dir: Option<&std::path::Path>,
+) -> Result<LlReceiver, (i32, String)> {
+    let mut config = CodedReceiverConfig::from_stream_description(description)
+        .map_err(|e| (LL_ERR_CONFIG, e.to_string()))?;
+    config.interface = interface;
+    let plugin = codec::resolve(&config.media_subtype, dir, Wanted::Decode)?;
+    let info = LlStreamInfo {
+        width: config.width,
+        height: config.height,
+        fps_num: config.frame_rate.num,
+        fps_den: config.frame_rate.den,
+        frame_bytes: config.frame_bytes(),
+        colorimetry: config.format.colorimetry.into(),
+        interlaced: i32::from(config.format.scan != ScanMode::Progressive),
+        compressed: 1,
+    };
+    let receiver = lock(shared)
+        .add_coded_receiver(config, &plugin)
+        .map_err(|e| match e {
+            // The codec's own refusal, in its own words.
+            StreamError::Codec { .. } => (LL_ERR_CODEC, e.to_string()),
+            _ => (LL_ERR_OPEN, e.to_string()),
+        })?;
+    Ok(LlReceiver {
+        engine: shared.clone(),
+        incoming: Incoming::Coded {
+            receiver,
+            codec: plugin.info().to_string(),
+        },
         info,
     })
 }
@@ -413,7 +636,7 @@ pub unsafe extern "C" fn lunalux_receiver_try_recv_latest(
 
     // SAFETY: the caller contract — a live handle, borrowed for this call.
     let handle = unsafe { &*receiver };
-    let taken = match guard::catch(|| handle.receiver.frames().try_recv_latest()) {
+    let taken = match guard::catch(|| handle.incoming.frames().try_recv_latest()) {
         Ok(taken) => taken,
         Err(message) => return set_error(LL_ERR_PANIC, message),
     };
@@ -504,16 +727,41 @@ pub unsafe extern "C" fn lunalux_receiver_stats(
     // SAFETY: both checked non-null; caller guarantees liveness and
     // writability.
     let handle = unsafe { &*receiver };
-    let stats = match guard::catch(|| {
-        let snapshot = handle.receiver.stats();
-        LlReceiverStats {
-            frames_completed: snapshot.frames_completed,
-            frames_damaged: snapshot.frames_damaged,
-            frames_dropped_consumer: snapshot.frames_dropped_consumer,
-            frames_dropped_no_buffer: snapshot.frames_dropped_no_buffer,
-            packets_placed: snapshot.packets_placed,
-            packets_lost: snapshot.packets_lost,
-            loss_events: snapshot.loss_events,
+    let stats = match guard::catch(|| match &handle.incoming {
+        Incoming::Raw { receiver, .. } => {
+            let snapshot = receiver.stats();
+            LlReceiverStats {
+                frames_completed: snapshot.frames_completed,
+                frames_damaged: snapshot.frames_damaged,
+                frames_dropped_consumer: snapshot.frames_dropped_consumer,
+                frames_dropped_no_buffer: snapshot.frames_dropped_no_buffer,
+                packets_placed: snapshot.packets_placed,
+                packets_lost: snapshot.packets_lost,
+                loss_events: snapshot.loss_events,
+                ..LlReceiverStats::default()
+            }
+        }
+        Incoming::Coded { receiver, .. } => {
+            let snapshot = receiver.stats();
+            LlReceiverStats {
+                // The compressed session counts every frame it hands over
+                // as delivered, damaged or not; whole ones are the rest.
+                frames_completed: snapshot
+                    .frames_delivered
+                    .saturating_sub(snapshot.frames_damaged + snapshot.frames_damaged_at_teardown),
+                frames_damaged: snapshot.frames_damaged,
+                frames_dropped_consumer: snapshot.frames_dropped_consumer,
+                frames_dropped_no_buffer: snapshot.frames_dropped_no_buffer,
+                packets_placed: snapshot.packets_placed,
+                packets_lost: snapshot.packets_lost,
+                loss_events: 0,
+                compressed: 1,
+                decode_mean_ns: snapshot.decode.mean_ns,
+                decode_worst_ns: snapshot.decode.worst_ns,
+                pack_mean_ns: snapshot.pack.mean_ns,
+                frames_dropped_decode: snapshot.frames_dropped_decode,
+                units_lost: snapshot.units_lost,
+            }
         }
     }) {
         Ok(stats) => stats,
@@ -551,12 +799,16 @@ pub unsafe extern "C" fn lunalux_receiver_receive_path(receiver: *const LlReceiv
     // SAFETY: checked non-null; the caller guarantees the handle is live.
     let handle = unsafe { &*receiver };
     let described = guard::catch(|| {
-        let path = handle
-            .receiver
-            .receive_path()
+        let (path, note) = match &handle.incoming {
+            Incoming::Raw { receiver, .. } => {
+                (receiver.receive_path(), receiver.receive_path_note())
+            }
+            Incoming::Coded { receiver, .. } => (receiver.receive_path(), None),
+        };
+        let path = path
             .map(|p| p.describe().to_string())
             .unwrap_or_else(|| "no network source".to_string());
-        match handle.receiver.receive_path_note() {
+        match note {
             Some(note) => format!("{path} ({note})"),
             None => path,
         }
@@ -592,9 +844,51 @@ pub unsafe extern "C" fn lunalux_receiver_free(receiver: *mut LlReceiver) {
     // `lunalux_receiver_open_sdp` boxed, handed back exactly once.
     let owned = unsafe { Box::from_raw(receiver) };
     let _ = guard::catch(|| {
-        lock(&owned.engine).stop_session(owned.session);
+        let mut engine = lock(&owned.engine);
+        match &owned.incoming {
+            Incoming::Raw { session, .. } => {
+                engine.stop_session(*session);
+            }
+            Incoming::Coded { receiver, .. } => {
+                engine.stop_coded_session(receiver.id());
+            }
+        }
     });
     clear_error();
+}
+
+/// What this receiver is receiving, as a sentence a panel can show
+/// (OBS-10): `ST 2110-20, uncompressed`, or `ST 2110-22, decoded by
+/// PyroWave (pyrowave) 0.3.0 — video/pyrowave`.
+///
+/// The "which is it" question a source owes its operator once there are
+/// two kinds of stream that look the same once decoded. Returns a string
+/// to free with `lunalux_string_free`, or null if the handle is null.
+///
+/// # Safety
+///
+/// `receiver` must be null or a live handle.
+#[no_mangle]
+pub unsafe extern "C" fn lunalux_receiver_essence(receiver: *const LlReceiver) -> *mut c_char {
+    if receiver.is_null() {
+        null_arg("receiver");
+        return std::ptr::null_mut();
+    }
+    // SAFETY: checked non-null; the caller guarantees the handle is live.
+    let handle = unsafe { &*receiver };
+    match guard::catch(|| match &handle.incoming {
+        Incoming::Raw { .. } => "ST 2110-20, uncompressed".to_string(),
+        Incoming::Coded { codec, .. } => format!("ST 2110-22, decoded by {codec}"),
+    }) {
+        Ok(text) => {
+            clear_error();
+            into_c_string(text)
+        }
+        Err(message) => {
+            set_error(LL_ERR_PANIC, message);
+            std::ptr::null_mut()
+        }
+    }
 }
 
 /// Every network interface on this host, one per line, in the kernel's own
