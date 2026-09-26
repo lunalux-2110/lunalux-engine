@@ -21,6 +21,7 @@
 use std::collections::HashMap;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -42,6 +43,7 @@ use crate::results::ResultsStore;
 use crate::run::{self, RunContext, RunHandle, RunRequest, RunState};
 use crate::sdp_paste::{self, Understood};
 use crate::settings;
+use crate::started::StartedRows;
 use crate::status::{self, BenchStatus};
 use crate::watch::{self, WatchHandle, WatchState};
 
@@ -143,6 +145,12 @@ pub struct App {
     /// page asking another row how it is doing. The outer lock is held
     /// only long enough to clone the inner one out.
     demos: Mutex<HashMap<String, DemoRow>>,
+    /// The rows that were sending, and with what, kept across a restart
+    /// (N-11, [`crate::started`]).
+    started: StartedRows,
+    /// Whether this launch has started those rows again yet. Once per
+    /// process: after that the file only follows the operator.
+    resumed: AtomicBool,
     /// Spawns `viewer-dev` or `lunalux-pattern`, for a standalone Watch, a
     /// run whose test opens one, and a Demo sender. Shared so every path
     /// shares one "has the binary been built yet" check per binary.
@@ -410,6 +418,7 @@ impl App {
             settings.config.node_port(None),
         );
         let node_service = Arc::new(Service::new(Arc::clone(&node)));
+        let started = StartedRows::beside(&config_path);
         Arc::new(Self {
             node,
             node_service,
@@ -428,6 +437,8 @@ impl App {
             watch: Mutex::new(None),
             finished_watches: Mutex::new(HashMap::new()),
             demos: Mutex::new(HashMap::new()),
+            started,
+            resumed: AtomicBool::new(false),
             launcher,
             demo_arrival_budget,
             loopback_arrival_budget,
@@ -945,6 +956,7 @@ impl App {
             .collect();
         for name in gone {
             self.stop_demo_named(&name);
+            self.started.forget(&name);
         }
         // The group this machine sends on may have moved, and the sender's
         // declared transport file has to move with it or a controller
@@ -1084,6 +1096,7 @@ impl App {
         };
         if !change.transmitting {
             self.stop_demo_named(&row.name);
+            self.started.forget(&row.name);
             return;
         }
         // Already sending — an operator started it from the page a moment
@@ -1121,6 +1134,10 @@ impl App {
         for note in self.node_service.sweep() {
             lunalux_log::say!("lunalux-bench: {note}");
         }
+        // Before the controller's restored activations below, so a row an
+        // operator started comes back with the picture they chose; the
+        // controller's restore then finds it sending and agrees.
+        self.resume_started_rows();
         for change in self.node().due_activations() {
             self.apply_receiver_change(&change);
         }
@@ -1172,12 +1189,18 @@ impl App {
         std::thread::Builder::new()
             .name("bench-status".into())
             .spawn(move || loop {
-                app.refresh_status();
                 // The same loop notices a scheduled activation coming due
                 // and a viewer window an operator closed by hand (M6-04):
                 // both are things that happen to this machine's receivers
                 // with no request to hang them off.
+                //
+                // Before the status poll, which can spend seconds waiting on
+                // a converter that is not there: the first pass is the one
+                // that puts back what was on air before a restart (N-07,
+                // N-11), and every second of that is black on somebody's
+                // output.
                 app.reconcile_receivers();
+                app.refresh_status();
                 std::thread::sleep(POLL_INTERVAL);
             })
             .expect("a thread for the status poll");
@@ -1760,6 +1783,8 @@ impl App {
             node: Arc::clone(&self.node),
             interface_bindings,
         };
+        // Whichever door started it, a restart puts it back (N-11).
+        self.started.remember(&context.row.name, &request);
         *current = Some(demo::spawn(context, request));
         Ok(())
     }
@@ -1782,6 +1807,49 @@ impl App {
             return;
         };
         self.stop_demo_named(&row.name);
+        // The operator's Stop is deliberate, so a restart leaves it off.
+        self.started.forget(&row.name);
+    }
+
+    /// Starts again every row that was sending when this machine's last
+    /// Bench stopped (N-11). Once per launch; the reconcile tick calls it.
+    ///
+    /// A row that will not start is marked not sending on the node, the
+    /// way a controller's failed start is — a node advertising a sender
+    /// nothing is feeding is the bench-day lie this exists to end. It stays
+    /// in the list: nobody stopped it, and the next launch tries again.
+    fn resume_started_rows(&self) {
+        if self.resumed.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let rows = self.sender_rows();
+        for (name, page) in self.started.rows() {
+            let Some(row) = rows.iter().find(|row| row.name == name) else {
+                // Deleted from the settings file while Bench was not
+                // running. The reshape would have forgotten it; so does this.
+                self.started.forget(&name);
+                continue;
+            };
+            if self.demo_sending_named(&row.name) {
+                continue;
+            }
+            let started = DemoRequest::from_page(&page, row.index)
+                .and_then(|request| self.start_demo(row.index, request));
+            match started {
+                Ok(()) => lunalux_log::say!(
+                    "lunalux-bench: {} was sending when LunaLux last stopped, so it is sending again.",
+                    row.label
+                ),
+                Err(problem) => {
+                    self.node().sender_transmitting(&row.key, false);
+                    lunalux_log::say!(
+                        "lunalux-bench: {} was sending when LunaLux last stopped, and could not \
+                         start again: {problem}",
+                        row.label
+                    );
+                }
+            }
+        }
     }
 
     /// [`App::stop_demo`] for a row named rather than numbered — what a

@@ -18,7 +18,7 @@ use tiny_http::{Header, Request, Response, Server};
 use crate::app::{App, SlotState};
 use crate::catalog::{self, Requirement};
 use crate::connections::Routing;
-use crate::demo::{DemoRequest, DemoState, PatternRequest};
+use crate::demo::{DemoRequest, DemoState};
 use crate::discovery::Directory;
 use crate::results::ResultsStore;
 use crate::run::{RunRequest, RunState};
@@ -637,96 +637,7 @@ fn start_demo(app: &Arc<App>, body: &str) -> Result<Value, String> {
     let body: Value = serde_json::from_str(body)
         .map_err(|_| "The Test Pattern Sender panel sent something unreadable.".to_string())?;
     let row = sender_row(app, &body)?;
-    // Blank is a real answer, not a missing one: it means patch nothing,
-    // which is how this is started when the stream's destination is
-    // somebody else's to decide (M6-07).
-    let channel = body
-        .get("channel")
-        .and_then(Value::as_str)
-        .unwrap_or_default()
-        .trim()
-        .to_string();
-    let pattern = match body.get("pattern").and_then(Value::as_str) {
-        Some("bars") => PatternRequest::Bars {
-            level: body
-                .get("level")
-                .and_then(Value::as_u64)
-                .map(|v| v as u8)
-                .unwrap_or(100),
-        },
-        Some("solid") => {
-            let color = body
-                .get("color")
-                .and_then(Value::as_str)
-                .filter(|c| !c.trim().is_empty())
-                .ok_or("Solid needs a colour.")?
-                .to_string();
-            PatternRequest::Solid { color }
-        }
-        Some("gradient") => PatternRequest::Gradient,
-        Some("sync-test") => PatternRequest::SyncTest {
-            // Zero is how the page spells a blank box; the blip period
-            // has a default in `lunalux-pattern` and a blank field means
-            // "whatever that is".
-            period: body
-                .get("period")
-                .and_then(Value::as_u64)
-                .filter(|period| *period > 0),
-            bounce: body.get("bounce").and_then(Value::as_bool).unwrap_or(false),
-        },
-        Some("grid") => PatternRequest::Grid {
-            // What the request leaves out stays out, all the way to the
-            // command line: `lunalux-pattern` holds the grid's defaults,
-            // and a copy of them here would be a second opinion free to
-            // drift from it. A zero pitch is how the page spells a blank
-            // box; a zero *scroll* is a real answer ("hold it still"),
-            // which is why only one of the two is filtered.
-            pitch: body
-                .get("pitch")
-                .and_then(Value::as_u64)
-                .filter(|pitch| *pitch > 0)
-                .map(|pitch| pitch as u32),
-            scroll: body
-                .get("scroll")
-                .and_then(Value::as_i64)
-                .map(|scroll| scroll as i32),
-        },
-        Some("image") => {
-            let path = body
-                .get("image_path")
-                .and_then(Value::as_str)
-                .filter(|p| !p.trim().is_empty())
-                .ok_or("Image needs a file path on this machine.")?
-                .to_string();
-            PatternRequest::Image { path }
-        }
-        _ => return Err("No such pattern.".to_string()),
-    };
-    let request = DemoRequest {
-        pattern,
-        width: body.get("width").and_then(Value::as_u64).unwrap_or(1920) as u32,
-        height: body.get("height").and_then(Value::as_u64).unwrap_or(1080) as u32,
-        rate: body.get("rate").and_then(Value::as_u64).unwrap_or(60) as u32,
-        moving: body.get("moving").and_then(Value::as_bool).unwrap_or(false),
-        // Blank means this row's own group — row 1 to group 1, row 2 to
-        // group 2 — never the first one twice, which would be two
-        // generators interleaving their packets into one stream.
-        group_index: body
-            .get("group_index")
-            .and_then(Value::as_u64)
-            .unwrap_or(row as u64) as u32,
-        channel,
-        watch: body.get("watch").and_then(Value::as_bool).unwrap_or(false),
-        // Absent, null, or zero all mean "don't say anything about it",
-        // which is what an empty advanced field on the page sends — and
-        // is different from a number, which is an operator deliberately
-        // asking for a datagram size (TR-05).
-        payload_budget: body
-            .get("payload_budget")
-            .and_then(Value::as_u64)
-            .filter(|bytes| *bytes > 0)
-            .map(|bytes| bytes as usize),
-    };
+    let request = DemoRequest::from_page(&body, row)?;
     app.start_demo(row, request)?;
     Ok(json!({ "ok": true }))
 }

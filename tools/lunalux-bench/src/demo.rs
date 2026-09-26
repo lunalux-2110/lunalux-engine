@@ -59,6 +59,7 @@ use std::time::{Duration, Instant};
 use lunalux_config::MulticastRange;
 use lunalux_nmos::{NmosClient, StreamSource, TcpTransport};
 use lunalux_nmos_node::{Node, SenderRegistration};
+use serde_json::{json, Value};
 
 use crate::arrival;
 use crate::launcher::{Binary, LaunchedProcess, ProcessLauncher, ProcessState};
@@ -107,7 +108,7 @@ impl Default for ArrivalBudget {
 const POLL_INTERVAL: Duration = Duration::from_millis(400);
 
 /// The pattern an operator picked, and what it needs to be generated.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PatternRequest {
     Bars {
         level: u8,
@@ -190,7 +191,7 @@ impl PatternRequest {
 }
 
 /// What the Test Pattern Sender panel asked for.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DemoRequest {
     pub pattern: PatternRequest,
     pub width: u32,
@@ -223,6 +224,141 @@ pub struct DemoRequest {
     /// against the sending interface's MTU, in one place rather than two,
     /// and its refusal arrives here in this session's log.
     pub payload_budget: Option<usize>,
+}
+
+impl DemoRequest {
+    /// A request for row `row`, read from the JSON the Test Pattern Sender
+    /// panel's Start sends.
+    ///
+    /// Also how a restart reads back what a row was started with (N-11,
+    /// [`crate::started`]): that file is this shape written down by
+    /// [`DemoRequest::to_page`], so there is one reader for both.
+    pub(crate) fn from_page(body: &Value, row: usize) -> Result<Self, String> {
+        // Blank is a real answer, not a missing one: it means patch nothing,
+        // which is how this is started when the stream's destination is
+        // somebody else's to decide (M6-07).
+        let channel = body
+            .get("channel")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .trim()
+            .to_string();
+        let pattern = match body.get("pattern").and_then(Value::as_str) {
+            Some("bars") => PatternRequest::Bars {
+                level: body
+                    .get("level")
+                    .and_then(Value::as_u64)
+                    .map(|v| v as u8)
+                    .unwrap_or(100),
+            },
+            Some("solid") => {
+                let color = body
+                    .get("color")
+                    .and_then(Value::as_str)
+                    .filter(|c| !c.trim().is_empty())
+                    .ok_or("Solid needs a colour.")?
+                    .to_string();
+                PatternRequest::Solid { color }
+            }
+            Some("gradient") => PatternRequest::Gradient,
+            Some("sync-test") => PatternRequest::SyncTest {
+                // Zero is how the page spells a blank box; the blip period
+                // has a default in `lunalux-pattern` and a blank field means
+                // "whatever that is".
+                period: body
+                    .get("period")
+                    .and_then(Value::as_u64)
+                    .filter(|period| *period > 0),
+                bounce: body.get("bounce").and_then(Value::as_bool).unwrap_or(false),
+            },
+            Some("grid") => PatternRequest::Grid {
+                // What the request leaves out stays out, all the way to the
+                // command line: `lunalux-pattern` holds the grid's defaults,
+                // and a copy of them here would be a second opinion free to
+                // drift from it. A zero pitch is how the page spells a blank
+                // box; a zero *scroll* is a real answer ("hold it still"),
+                // which is why only one of the two is filtered.
+                pitch: body
+                    .get("pitch")
+                    .and_then(Value::as_u64)
+                    .filter(|pitch| *pitch > 0)
+                    .map(|pitch| pitch as u32),
+                scroll: body
+                    .get("scroll")
+                    .and_then(Value::as_i64)
+                    .map(|scroll| scroll as i32),
+            },
+            Some("image") => {
+                let path = body
+                    .get("image_path")
+                    .and_then(Value::as_str)
+                    .filter(|p| !p.trim().is_empty())
+                    .ok_or("Image needs a file path on this machine.")?
+                    .to_string();
+                PatternRequest::Image { path }
+            }
+            _ => return Err("No such pattern.".to_string()),
+        };
+        Ok(DemoRequest {
+            pattern,
+            width: body.get("width").and_then(Value::as_u64).unwrap_or(1920) as u32,
+            height: body.get("height").and_then(Value::as_u64).unwrap_or(1080) as u32,
+            rate: body.get("rate").and_then(Value::as_u64).unwrap_or(60) as u32,
+            moving: body.get("moving").and_then(Value::as_bool).unwrap_or(false),
+            // Blank means this row's own group — row 1 to group 1, row 2 to
+            // group 2 — never the first one twice, which would be two
+            // generators interleaving their packets into one stream.
+            group_index: body
+                .get("group_index")
+                .and_then(Value::as_u64)
+                .unwrap_or(row as u64) as u32,
+            channel,
+            watch: body.get("watch").and_then(Value::as_bool).unwrap_or(false),
+            // Absent, null, or zero all mean "don't say anything about it",
+            // which is what an empty advanced field on the page sends — and
+            // is different from a number, which is an operator deliberately
+            // asking for a datagram size (TR-05).
+            payload_budget: body
+                .get("payload_budget")
+                .and_then(Value::as_u64)
+                .filter(|bytes| *bytes > 0)
+                .map(|bytes| bytes as usize),
+        })
+    }
+
+    /// This request in the page's own JSON shape — what
+    /// [`DemoRequest::from_page`] reads back unchanged.
+    ///
+    /// What the request leaves out stays out, for the reason `from_page`
+    /// gives: `lunalux-pattern` holds those defaults.
+    pub(crate) fn to_page(&self) -> Value {
+        let mut page = json!({
+            "width": self.width,
+            "height": self.height,
+            "rate": self.rate,
+            "moving": self.moving,
+            "group_index": self.group_index,
+            "channel": self.channel,
+            "watch": self.watch,
+            "payload_budget": self.payload_budget,
+        });
+        let fields = match &self.pattern {
+            PatternRequest::Bars { level } => json!({ "pattern": "bars", "level": level }),
+            PatternRequest::Solid { color } => json!({ "pattern": "solid", "color": color }),
+            PatternRequest::Gradient => json!({ "pattern": "gradient" }),
+            PatternRequest::Image { path } => json!({ "pattern": "image", "image_path": path }),
+            PatternRequest::SyncTest { period, bounce } => {
+                json!({ "pattern": "sync-test", "period": period, "bounce": bounce })
+            }
+            PatternRequest::Grid { pitch, scroll } => {
+                json!({ "pattern": "grid", "pitch": pitch, "scroll": scroll })
+            }
+        };
+        if let (Some(page), Some(fields)) = (page.as_object_mut(), fields.as_object()) {
+            page.extend(fields.clone());
+        }
+        page
+    }
 }
 
 /// Where a demo session has got to.
@@ -1194,6 +1330,65 @@ fn capitalize(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// N-11: what a restart reads back is what the page sent, for every
+    /// pattern the page can start — so a row comes back with the picture
+    /// the operator chose, not a default one.
+    #[test]
+    fn every_request_survives_the_page_shape_unchanged() {
+        let base = DemoRequest {
+            pattern: PatternRequest::Gradient,
+            width: 1280,
+            height: 720,
+            rate: 50,
+            moving: true,
+            group_index: 3,
+            channel: "SDI 2".into(),
+            watch: true,
+            payload_budget: Some(8000),
+        };
+        for pattern in [
+            PatternRequest::Bars { level: 75 },
+            PatternRequest::Solid {
+                color: "#ff0000".into(),
+            },
+            PatternRequest::Gradient,
+            PatternRequest::Image {
+                path: "/tmp/slate.png".into(),
+            },
+            PatternRequest::SyncTest {
+                period: Some(500),
+                bounce: true,
+            },
+            PatternRequest::SyncTest {
+                period: None,
+                bounce: false,
+            },
+            PatternRequest::Grid {
+                pitch: Some(64),
+                scroll: Some(0),
+            },
+            PatternRequest::Grid {
+                pitch: None,
+                scroll: Some(-2),
+            },
+        ] {
+            let request = DemoRequest {
+                pattern,
+                ..base.clone()
+            };
+            let back = DemoRequest::from_page(&request.to_page(), 0).expect("readable");
+            assert_eq!(back, request);
+        }
+        let quiet = DemoRequest {
+            payload_budget: None,
+            ..base
+        };
+        assert_eq!(
+            DemoRequest::from_page(&quiet.to_page(), 0).expect("readable"),
+            quiet
+        );
+    }
 
     #[test]
     fn pattern_args_never_carry_a_duration_flag() {

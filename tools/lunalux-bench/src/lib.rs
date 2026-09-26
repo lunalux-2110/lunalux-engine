@@ -69,6 +69,7 @@ pub mod sdp_paste;
 pub mod server;
 pub mod settings;
 pub mod slots;
+mod started;
 pub mod startup;
 pub mod status;
 pub mod ui;

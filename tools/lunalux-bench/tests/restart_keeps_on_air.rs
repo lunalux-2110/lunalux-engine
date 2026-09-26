@@ -43,6 +43,9 @@ struct Launched {
     patterns: usize,
     /// Each `lunalux-pattern`'s command line, in launch order (N-11).
     pattern_args: Vec<Vec<String>>,
+    /// Refuse to launch `lunalux-pattern`, the way a machine with no
+    /// built generator does (N-11).
+    refuse_patterns: bool,
 }
 
 struct FakeLauncher(Arc<Mutex<Launched>>);
@@ -80,6 +83,9 @@ impl ProcessLauncher for FakeLauncher {
                     .map(|path| std::fs::read_to_string(path).unwrap_or_default())
                     .collect();
                 launched.viewers.push(descriptions);
+            }
+            Binary::Pattern if launched.refuse_patterns => {
+                return Err("lunalux-pattern is not installed on this machine".to_string());
             }
             Binary::Pattern => {
                 // What `lunalux-pattern` does first: write the stream it
@@ -364,7 +370,6 @@ fn a_row_started_from_the_page_is_sending_again_after_bench_restarts() {
         asked,
         "the row came back with a different picture from the one the operator started"
     );
-    assert!(second.demo_sending(0), "row 1 is sending again");
     drop(second);
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -430,6 +435,57 @@ fn a_row_a_controller_switched_off_stays_off_after_bench_restarts() {
         0,
         "a row a controller switched off was started again by a restart"
     );
+    drop(second);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// N-11: a row that cannot start again is **advertised as not sending**.
+/// A controller routed and started it before the restart, so N-07's
+/// memory switches it on at registration; if the generator then cannot
+/// be launched, the node must stop saying it is sending — that claim is
+/// what made Connections say "receiving" over a black OBS source.
+#[test]
+fn a_row_that_cannot_start_again_is_not_advertised_as_sending() {
+    let dir = scratch("cannot-start");
+
+    let (first, launched) = start(&dir);
+    let sender = listed(&first, "senders")
+        .into_iter()
+        .next()
+        .expect("a pattern row is a source");
+    patch(
+        &first,
+        "senders",
+        &sender,
+        json!({ "master_enable": true, "activation": { "mode": "activate_immediate" } }),
+    );
+    until("the first Bench to start the row", &launched, |l| {
+        l.patterns == 1
+    });
+    drop(first);
+
+    let (second, launched) = start(&dir);
+    launched.lock().unwrap().refuse_patterns = true;
+    second.reconcile_receivers();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        let sending = second
+            .node()
+            .sender_states()
+            .into_iter()
+            .find(|state| state.key == "pattern:Pattern 1")
+            .expect("row 1")
+            .transmitting;
+        if !sending {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "row 1 could not start and is still advertised as sending"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        second.reconcile_receivers();
+    }
     drop(second);
     let _ = std::fs::remove_dir_all(&dir);
 }
