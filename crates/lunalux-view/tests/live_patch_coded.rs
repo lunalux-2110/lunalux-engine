@@ -33,7 +33,7 @@
 
 mod support;
 
-use std::net::{Ipv4Addr, SocketAddrV4, UdpSocket};
+use std::net::{Ipv4Addr, SocketAddrV4};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -211,11 +211,11 @@ impl Drop for CodedSource {
     }
 }
 
+/// The same free port the wall's own synthetic tiles get: one outside the
+/// kernel's ephemeral range, so no sender's socket can take it between
+/// here and the tile binding it (TEST-02).
 fn free_port() -> u16 {
-    let probe = UdpSocket::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)).expect("a free port");
-    let port = probe.local_addr().expect("an address").port();
-    drop(probe);
-    port
+    lunalux_view::synthetic::free_port().expect("a free port")
 }
 
 /// The staged codec directory and the plugin out of it, in the shape a real

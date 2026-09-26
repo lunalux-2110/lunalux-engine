@@ -43,7 +43,7 @@
 
 use std::io;
 use std::net::{Ipv4Addr, SocketAddrV4, UdpSocket};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -319,20 +319,74 @@ fn send_loop(
     }
 }
 
-/// A UDP port nothing else is using: bind an ephemeral socket, note its
-/// port, let it go. A race in principle, unnoticeable in practice, and the
-/// alternative (a fixed port) collides with the developer's other windows
-/// for real.
+/// Where [`free_port`] looks: below every kernel's ephemeral range (Linux
+/// hands those out from 32768, macOS and Windows from 49152).
+const FREE_PORTS: std::ops::Range<u16> = 22_000..32_000;
+
+/// The next index into [`FREE_PORTS`] this process will try.
+static NEXT_FREE_PORT: AtomicUsize = AtomicUsize::new(0);
+
+/// A UDP port nothing else is using, for a receiver that will bind it
+/// *after* its sender has been aimed at it.
+///
+/// **Not an ephemeral port.** The port has to be let go between the
+/// asking and the binding, and a port from the ephemeral range is then
+/// fair game for every socket on the machine that connects or binds to 0
+/// — which every sender does. Under a parallel test gate that happened:
+/// `live_patch_coded` failed "bind failed: Address already in use"
+/// (TEST-02). A port below the ephemeral range is one the kernel never
+/// hands out by itself, so only somebody naming it can take it.
+///
+/// Callers in one process walk the range together, so they never get the
+/// same port twice; separate processes start at places spread by their
+/// pid, so two at once do not walk the same ports. Each port is still
+/// bound once before it is returned, so one somebody is already using is
+/// skipped.
 pub fn free_port() -> io::Result<u16> {
-    Ok(UdpSocket::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0))?
-        .local_addr()?
-        .port())
+    let span = FREE_PORTS.len();
+    let start = (std::process::id() as usize).wrapping_mul(64) % span;
+    for _ in 0..span {
+        let at = (start + NEXT_FREE_PORT.fetch_add(1, Ordering::Relaxed)) % span;
+        let port = FREE_PORTS.start + at as u16;
+        match UdpSocket::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, port)) {
+            Ok(_) => return Ok(port),
+            Err(e) if e.kind() == io::ErrorKind::AddrInUse => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::AddrInUse,
+        format!(
+            "every UDP port from {} to {} is in use",
+            FREE_PORTS.start,
+            FREE_PORTS.end - 1
+        ),
+    ))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use st2110_core::convert;
+
+    /// TEST-02: a free port is never one the kernel could hand another
+    /// socket on its own, and one process never gets the same one twice
+    /// while they are being handed out.
+    #[test]
+    fn free_ports_are_outside_the_ephemeral_range_and_never_repeat() {
+        let ports: Vec<u16> = (0..64).map(|_| free_port().expect("a free port")).collect();
+        for port in &ports {
+            assert!(
+                FREE_PORTS.contains(port),
+                "{port} is outside {FREE_PORTS:?}"
+            );
+            assert!(*port < 32_768, "{port} is in Linux's ephemeral range");
+        }
+        let mut distinct = ports.clone();
+        distinct.sort_unstable();
+        distinct.dedup();
+        assert_eq!(distinct.len(), ports.len(), "a port was handed out twice");
+    }
 
     #[test]
     fn the_pattern_is_eight_bars_of_the_documented_colours() {
