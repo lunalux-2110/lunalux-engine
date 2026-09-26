@@ -1259,7 +1259,10 @@ mod tests {
             drift_ppm: 0.0,
         };
         let wall = crate::source::start_growable(&[spec], 1, None).expect("a synthetic wall");
-        assert!(!every_source_ran_out(&wall), "a running stream has not run out");
+        assert!(
+            !every_source_ran_out(&wall),
+            "a running stream has not run out"
+        );
 
         // The patch the controller's unroute produces: every tile empty.
         let emptied = wall.patch(&[]).expect("unpatching the last tile");

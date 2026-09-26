@@ -43,6 +43,7 @@ use crate::run::{self, RunContext, RunHandle, RunRequest, RunState};
 use crate::sdp_paste::{self, Understood};
 use crate::settings;
 use crate::status::{self, BenchStatus};
+use crate::viewers::{self, Answer, Claimed, Feed, Happened, Via, Viewers};
 use crate::watch::{self, WatchHandle, WatchState};
 
 /// How often the bench status refreshes when nobody is running a test.
@@ -119,6 +120,15 @@ pub struct App {
     /// exactly the reason above: a row that vanishes when the window
     /// closes takes its snapshot link with it.
     finished_watches: Mutex<HashMap<String, WatchState>>,
+    /// Every viewer slot's window and what it is showing (V-05). Not the
+    /// Watch session above: a slot's window is its own process, opened by
+    /// the operator or by a route, and closed only by the operator.
+    viewers: Mutex<Viewers>,
+    /// The port this page is served on, fixed at startup — what a window
+    /// this machine starts is told to ask for its feed on. The settings'
+    /// own port can be changed by a Save and only takes effect on the next
+    /// start, so it is not the same thing.
+    page_port: u16,
     /// This machine's Test Pattern Sender rows — one continuous
     /// `lunalux-pattern` session each, optionally patched onto a box's
     /// receiver (M4-11, N of them at G-02, named at ADR 0024).
@@ -283,16 +293,32 @@ pub struct SlotState {
     /// What a controller on another machine sees (`crate::slots`).
     pub label: String,
     pub source: SlotSource,
-    /// The window's own state, when there is a window. `None` means this
-    /// slot has never been used this session.
-    pub phase: Option<watch::WatchPhase>,
-    pub message: Option<String>,
-    pub advice: Option<String>,
-    /// The results folder this slot's session wrote, for its snapshot.
-    pub run_id: Option<String>,
+    /// Whether this slot's window is open (V-05) — or one is on its way.
+    pub window_open: bool,
+    /// What the window said it could not do with what it was given.
+    pub problem: Option<String>,
     /// The one thing NMOS cannot express: a sentence about a route that
     /// arrived and could not be shown (M6-04).
     pub note: Option<String>,
+}
+
+/// When a window a slot needs may open (V-05).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Opening {
+    /// At once: a controller has just routed here.
+    Now,
+    /// On the status tick, once Bench has been up long enough — see
+    /// [`App::apply_receiver_change_then`].
+    OnTick,
+}
+
+/// What a slot's window is told when it asks (V-05): which slot it is,
+/// what the network calls it, and what to show.
+#[derive(Debug, Clone)]
+pub struct ViewerAnswer {
+    pub name: String,
+    pub label: String,
+    pub answer: Answer,
 }
 
 /// Whether `requested` actually asks to change `setting` from what
@@ -410,6 +436,7 @@ impl App {
             settings.config.node_port(None),
         );
         let node_service = Arc::new(Service::new(Arc::clone(&node)));
+        let page_port = settings.config.bench.port;
         Arc::new(Self {
             node,
             node_service,
@@ -427,6 +454,8 @@ impl App {
             receiving: Receiving::new(),
             watch: Mutex::new(None),
             finished_watches: Mutex::new(HashMap::new()),
+            viewers: Mutex::new(Viewers::new(std::time::Instant::now())),
+            page_port,
             demos: Mutex::new(HashMap::new()),
             launcher,
             demo_arrival_budget,
@@ -794,35 +823,31 @@ impl App {
             .into_iter()
             .map(|state| (state.key.clone(), state))
             .collect();
-        let watches: HashMap<String, WatchState> = self
-            .watch_states()
-            .into_iter()
-            .map(|state| (state.channel.clone(), state))
-            .collect();
         let notes = self.receiver_notes();
+        let now = std::time::Instant::now();
+        let viewers = self.viewers.lock().unwrap();
 
         declared
             .into_iter()
             .map(|slot| {
-                let watch = watches.get(&slot.name);
-                let live = watch.is_some_and(|w| !w.phase.is_finished());
+                let window = viewers.state(&slot.name, now);
                 // Which door this arrived through. NMOS is the authority
                 // on itself: if a controller has this receiver enabled,
-                // that is what the tile is showing, whatever else was
+                // that is what the window is showing, whatever else was
                 // pointed at it earlier.
                 let filled_by_nmos = routed.get(&slot.key).is_some_and(|r| r.receiving);
-                let source = match (filled_by_nmos, live) {
+                // A route the window could not show is no longer received,
+                // and is not this machine's own picture either.
+                let source = match (filled_by_nmos, window.feed.map(|feed| feed.via)) {
                     (true, _) => SlotSource::Nmos,
-                    (false, true) => SlotSource::Manual,
-                    (false, false) => SlotSource::Empty,
+                    (false, Some(Via::Manual)) => SlotSource::Manual,
+                    (false, _) => SlotSource::Empty,
                 };
                 SlotState {
                     label: slot.label,
                     source,
-                    phase: watch.map(|w| w.phase),
-                    message: watch.map(|w| w.message.clone()),
-                    advice: watch.and_then(|w| w.advice.clone()),
-                    run_id: watch.and_then(|w| w.run_id.clone()),
+                    window_open: window.open,
+                    problem: window.problem,
                     note: notes
                         .iter()
                         .find(|(who, _)| *who == slot.name)
@@ -852,27 +877,253 @@ impl App {
         let slot = self.find_slot(slot)?;
         // Understood before anything is stopped: text no viewer could open
         // must not cost the operator the picture that was already there.
-        let source = pasted_source(Some(&slot.name), sdp)?;
-        self.point_slot_at(&slot.name, Some(source));
+        pasted_source(Some(&slot.name), sdp)?;
+        self.feed_slot(
+            &slot.name,
+            Some(Feed {
+                sdp: sdp.to_string(),
+                via: Via::Manual,
+            }),
+        );
         self.note_receiver(&slot.name, None);
         Ok(format!("{} is showing the stream you gave it.", slot.name))
     }
 
     /// Empties a slot, whichever door filled it.
     ///
-    /// Closing the window is ADR 0018's "the receiver goes inactive rather
-    /// than being deleted": the slot is still a destination a controller
-    /// can route to a second later, which is exactly what makes it worth
-    /// having.
+    /// Its window, if it has one, stays open and shows NO SIGNAL (V-05):
+    /// only the operator closes a window. The receiver goes inactive rather
+    /// than being deleted (ADR 0018), so the slot is still a destination a
+    /// controller can route to a second later.
     pub fn clear_slot(&self, slot: &str) -> Result<String, String> {
         let slot = self.find_slot(slot)?;
-        let stopped = self.point_slot_at(&slot.name, None);
+        let stopped = self.feed_slot(&slot.name, None);
         let deactivated = self.node().receiver_closed(&slot.key);
         self.note_receiver(&slot.name, None);
         if !stopped && !deactivated {
             return Err(format!("{} is not showing anything.", slot.name));
         }
         Ok(format!("{} is empty again.", slot.name))
+    }
+
+    /// Shows `feed` in `slot`'s window from now on, or NO SIGNAL — and
+    /// opens a window for it if it has a picture and no window (M6-04's
+    /// "routing opens the window", kept as the controller convenience).
+    /// `true` if that changed what the slot shows.
+    fn feed_slot(&self, slot: &str, feed: Option<Feed>) -> bool {
+        self.feed_slot_then(slot, feed, Opening::Now)
+    }
+
+    /// [`App::feed_slot`], saying when a window it needs may open.
+    fn feed_slot_then(&self, slot: &str, feed: Option<Feed>, opening: Opening) -> bool {
+        let now = std::time::Instant::now();
+        let (changed, open) = {
+            let mut viewers = self.viewers.lock().unwrap();
+            let changed = viewers.set_feed(slot, feed, now);
+            let open = opening == Opening::Now && viewers.take_open(slot, now);
+            (changed, open)
+        };
+        if open {
+            self.open_window(slot);
+        }
+        changed
+    }
+
+    /// Starts a window for `slot`, which [`Viewers::take_open`] has
+    /// already reserved for this caller. Never with the viewers lock held:
+    /// finding the binary can mean building it.
+    fn open_window(&self, slot: &str) {
+        let interface = self.interface();
+        let mut args = vec![
+            "--slot".to_string(),
+            slot.to_string(),
+            "--engine-port".to_string(),
+            self.page_port.to_string(),
+        ];
+        if !interface.is_empty() {
+            args.push("--iface".to_string());
+            args.push(interface);
+        }
+        let last_words: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+        let heard = Arc::clone(&last_words);
+        let said_by = slot.to_string();
+        let on_stderr: crate::launcher::LineSink = Arc::new(move |line: String| {
+            lunalux_log::say!("lunalux-bench: {said_by}'s window: {line}");
+            *heard.lock().unwrap() = Some(line);
+        });
+        match self.launcher.spawn(
+            crate::launcher::Binary::Viewer,
+            &args,
+            on_stderr,
+            crate::launcher::ignore(),
+        ) {
+            Ok(process) => self
+                .viewers
+                .lock()
+                .unwrap()
+                .started(slot, process, last_words),
+            Err(problem) => {
+                self.viewers.lock().unwrap().could_not_start(slot);
+                self.node().receiver_closed(&crate::slots::key_for(slot));
+                self.note_receiver(
+                    slot,
+                    Some(format!("{slot}'s window could not be opened: {problem}")),
+                );
+            }
+        }
+    }
+
+    /// A window that is opening from the app icon and needs a slot to be
+    /// (V-05): the first slot with no window, or — when every slot has one
+    /// — a new slot with the next free `Viewer N` name, added to this
+    /// machine's settings and advertised at once.
+    ///
+    /// ADR 0033 §2's "an app icon is a request to the engine to create a
+    /// node", for the node Bench hosts today. The window that asked is the
+    /// slot's window from this moment.
+    pub fn open_viewer(&self, pid: u32) -> Result<ViewerAnswer, String> {
+        let config = self.config();
+        let declared = config.viewer_slots();
+        let now = std::time::Instant::now();
+        // Chosen and claimed under one lock, so two windows opened in the
+        // same instant are two slots rather than one slot and a refusal.
+        let free = {
+            let mut viewers = self.viewers.lock().unwrap();
+            let free = viewers.free_slot(&declared, now).cloned();
+            if let Some(name) = &free {
+                viewers.claim(name, pid, now);
+            }
+            free
+        };
+        let name = match free {
+            Some(name) => name,
+            None => {
+                let name = viewers::next_name(&declared);
+                let mut slots = declared.clone();
+                slots.push(name.clone());
+                self.set_viewer_slots(slots)?;
+                name
+            }
+        };
+        self.ask_viewer(&name, pid, None)
+    }
+
+    /// A slot's window asking what to show — and, by asking, saying it is
+    /// still open (V-05). `problem` is what it could not do with the last
+    /// answer, if anything.
+    pub fn ask_viewer(
+        &self,
+        name: &str,
+        pid: u32,
+        problem: Option<String>,
+    ) -> Result<ViewerAnswer, String> {
+        let slot = self.find_slot(name)?;
+        let answer = self.viewers.lock().unwrap().ask(
+            &slot.name,
+            pid,
+            problem.clone(),
+            std::time::Instant::now(),
+        );
+        if answer.claimed == Claimed::Yours {
+            if let Some(problem) = problem {
+                // A picture this window was given and cannot show is not
+                // being received, whatever the activation said. The feed
+                // stays, so the window keeps saying why rather than trying
+                // the same description again every half second.
+                self.node().receiver_closed(&slot.key);
+                self.note_receiver(
+                    &slot.name,
+                    Some(format!(
+                        "{} could not show what it was given: {problem}",
+                        slot.name
+                    )),
+                );
+            }
+        }
+        Ok(ViewerAnswer {
+            name: slot.name,
+            label: slot.label,
+            answer,
+        })
+    }
+
+    /// A slot's window closing. Only the window that holds the slot can let
+    /// it go; the next status tick then does what a closed window means.
+    pub fn release_viewer(&self, name: &str, pid: u32) -> bool {
+        self.viewers.lock().unwrap().release(name.trim(), pid)
+    }
+
+    /// Renames a slot from its own window (V-05). The window keeps its
+    /// place on the operator's desk, and the settings list keeps the slot's
+    /// place in the order.
+    ///
+    /// A new name is a new destination to the network, exactly as a rename
+    /// in Settings has been since M6-08: the node's identity is keyed by
+    /// the name, so a route to the old name does not follow and the window
+    /// shows NO SIGNAL until something is routed to the new one. The old
+    /// name's identity stays on file, so naming it back restores it.
+    pub fn rename_viewer(&self, name: &str, to: &str, pid: u32) -> Result<ViewerAnswer, String> {
+        let slot = self.find_slot(name)?;
+        let to = to.trim().to_string();
+        if to == slot.name {
+            return self.ask_viewer(&slot.name, pid, None);
+        }
+        let config = self.config();
+        let mut slots = config.viewer_slots();
+        if slots.contains(&to) {
+            return Err(format!(
+                "There is already a viewer called \"{to}\" on this machine."
+            ));
+        }
+        if let Some(place) = slots.iter_mut().find(|other| **other == slot.name) {
+            *place = to.clone();
+        }
+        // Checked before anything moves, so a name the settings file would
+        // refuse leaves the window and the slot exactly as they were.
+        check_slot_list(&slots)?;
+        self.viewers.lock().unwrap().rename(&slot.name, &to);
+        self.note_receiver(&slot.name, None);
+        self.set_viewer_slots(slots)?;
+        self.ask_viewer(&to, pid, None)
+    }
+
+    /// Asks for a window for a slot that has none, from the page (V-05).
+    pub fn open_slot_window(&self, name: &str) -> Result<String, String> {
+        let slot = self.find_slot(name)?;
+        let now = std::time::Instant::now();
+        let open = {
+            let mut viewers = self.viewers.lock().unwrap();
+            if !viewers.want_window(&slot.name, now) {
+                return Err(format!("{}'s window is already open.", slot.name));
+            }
+            viewers.take_open(&slot.name, now)
+        };
+        if open {
+            self.open_window(&slot.name);
+        }
+        Ok(format!("Opening {}.", slot.name))
+    }
+
+    /// Writes a new list of viewer slots and advertises it — the narrow
+    /// save a window opening or being renamed needs.
+    ///
+    /// Not [`App::save_settings`], for the reason [`App::set_logging`]
+    /// is not: that one refuses while a test runs or a pattern sends,
+    /// because a Save can change what this machine *is*. Opening a TV on
+    /// the desk changes nothing a running test measures, and an operator
+    /// who opens one mid-run must not be told no.
+    fn set_viewer_slots(&self, slots: Vec<String>) -> Result<(), String> {
+        check_slot_list(&slots)?;
+        let config = {
+            let mut settings = self.settings.lock().unwrap();
+            let mut config = settings.config.clone();
+            config.viewer.slots = slots;
+            config.write(&self.config_path).map_err(|e| e.to_string())?;
+            settings.config = config.clone();
+            config
+        };
+        self.reshape_slots(&config);
+        Ok(())
     }
 
     /// The declared slot of this name, or a sentence saying it is not one
@@ -924,7 +1175,10 @@ impl App {
             .map(str::to_string)
             .collect();
         for name in gone {
-            let _ = self.stop_watch(&name);
+            // Its window, if this machine started it, goes with it; one the
+            // operator opened is told it no longer has a slot the next
+            // time it asks, and closes (V-05).
+            self.viewers.lock().unwrap().forget(&name);
             self.note_receiver(&name, None);
         }
         crate::node::declare_slots(&self.node(), config, &self.machine_label);
@@ -968,6 +1222,16 @@ impl App {
     /// sentence is kept for the page as well, because "master_enable went
     /// false again" is not something an operator can act on.
     pub fn apply_receiver_change(&self, change: &ReceiverChange) {
+        self.apply_receiver_change_then(change, Opening::Now);
+    }
+
+    /// [`App::apply_receiver_change`], for a change the status tick found
+    /// rather than one a controller just made — a route put back after a
+    /// restart (N-07) or a scheduled one coming due. A window it needs
+    /// opens on the tick's own schedule, which waits out
+    /// [`viewers::STARTUP_GRACE`] so a window that outlived the last Bench
+    /// claims its slot before a second is opened for it (V-05).
+    fn apply_receiver_change_then(&self, change: &ReceiverChange, opening: Opening) {
         // Not every receiver on this node is Bench's. An application that
         // registered one through the node service owns its activations, and
         // they go to it rather than here (ADR 0022) — the routing split,
@@ -983,7 +1247,7 @@ impl App {
         let Some(slot) = crate::slots::name_of_key(&change.key).map(str::to_string) else {
             return;
         };
-        match self.show_receiver(&slot, change) {
+        match self.show_receiver(&slot, change, opening) {
             Ok(note) => self.note_receiver(&slot, note),
             Err(problem) => {
                 // The window did not open, so this machine is not
@@ -994,17 +1258,19 @@ impl App {
         }
     }
 
-    fn show_receiver(&self, slot: &str, change: &ReceiverChange) -> Result<Option<String>, String> {
-        // Whether it is going away or being pointed somewhere else, any
-        // window this receiver already has stops first — as part of the
-        // same act that starts the new one, so the slot never owns two
-        // viewer processes at once (R-35).
+    fn show_receiver(
+        &self,
+        slot: &str,
+        change: &ReceiverChange,
+        opening: Opening,
+    ) -> Result<Option<String>, String> {
+        // Unrouted: the window stays and shows NO SIGNAL (V-05).
         if !change.receiving {
-            self.point_slot_at(slot, None);
+            self.feed_slot(slot, None);
             return Ok(None);
         }
         let Some(sdp) = &change.sdp else {
-            self.point_slot_at(slot, None);
+            self.feed_slot(slot, None);
             // Transport parameters alone say which group to join and
             // nothing about what is in it, and a 2110 receiver cannot size
             // a picture it has not been told the shape of. This is a real
@@ -1023,17 +1289,23 @@ impl App {
                     .unwrap_or_else(|| "nowhere in particular".to_string()),
             ));
         };
-        let source = match pasted_source(Some(slot), sdp) {
-            Ok(source) => source,
-            Err(problem) => {
-                // A description this machine cannot open is not something
-                // to keep showing the old picture under: the controller
-                // has re-pointed this receiver, and the slot follows.
-                self.point_slot_at(slot, None);
-                return Err(problem);
-            }
-        };
-        self.point_slot_at(slot, Some(source));
+        if let Err(problem) = pasted_source(Some(slot), sdp) {
+            // A description this machine cannot open is not something to
+            // keep showing the old picture under: the controller has
+            // re-pointed this receiver, and the slot follows.
+            self.feed_slot(slot, None);
+            return Err(problem);
+        }
+        // A route to a slot whose window is open changes its picture; to
+        // one with no window, it opens one (M6-04, kept by V-05).
+        self.feed_slot_then(
+            slot,
+            Some(Feed {
+                sdp: sdp.clone(),
+                via: Via::Nmos,
+            }),
+            opening,
+        );
         Ok(Some(format!(
             "{} is showing {}.",
             slot,
@@ -1122,7 +1394,7 @@ impl App {
             lunalux_log::say!("lunalux-bench: {note}");
         }
         for change in self.node().due_activations() {
-            self.apply_receiver_change(&change);
+            self.apply_receiver_change_then(&change, Opening::OnTick);
         }
         for change in self.node().due_sender_activations() {
             self.apply_sender_change(&change);
@@ -1139,25 +1411,42 @@ impl App {
                 self.node().sender_transmitting(&row.key, false);
             }
         }
-        let watching: Vec<String> = self
-            .watch_states()
-            .iter()
-            .filter(|state| !state.phase.is_finished())
-            .map(|state| state.channel.clone())
-            .collect();
-        for receiver in self.node().receiver_states() {
-            let Some(slot) = crate::slots::name_of_key(&receiver.key) else {
-                continue;
-            };
-            if receiver.receiving && !watching.contains(&slot.to_string()) {
-                self.node().receiver_closed(&receiver.key);
-                self.note_receiver(
-                    slot,
-                    Some(format!(
-                        "{slot}'s window was closed, so nothing is being received there now."
-                    )),
-                );
+        // The windows (V-05): one the operator closed, one this machine
+        // started that never opened, and slots owed a window.
+        let now = std::time::Instant::now();
+        let (happened, due) = {
+            let mut viewers = self.viewers.lock().unwrap();
+            let happened = viewers.tick(now);
+            (happened, viewers.take_due(now))
+        };
+        for event in happened {
+            match event {
+                Happened::Closed { slot, was_showing } => {
+                    let key = crate::slots::key_for(&slot);
+                    if was_showing && self.node().receiver_closed(&key) {
+                        self.note_receiver(
+                            &slot,
+                            Some(format!(
+                                "{slot}'s window was closed, so nothing is being received there \
+                                 now."
+                            )),
+                        );
+                    }
+                }
+                Happened::CouldNotOpen { slot, why } => {
+                    self.node().receiver_closed(&crate::slots::key_for(&slot));
+                    self.note_receiver(
+                        &slot,
+                        Some(match why {
+                            Some(why) => format!("{slot}'s window could not open: {why}"),
+                            None => format!("{slot}'s window could not open."),
+                        }),
+                    );
+                }
             }
+        }
+        for slot in due {
+            self.open_window(&slot);
         }
     }
 
@@ -2223,6 +2512,18 @@ fn pasted_source(name: Option<&str>, sdp: &str) -> Result<watch::WatchSource, St
         name,
         sdp: sdp.to_string(),
     })
+}
+
+/// The rules a Save applies to `[viewer] slots`, applied to a list built
+/// here rather than typed — and one more that only a built list can break:
+/// a name with a comma in it would come back from the settings file as two
+/// slots.
+fn check_slot_list(slots: &[String]) -> Result<(), String> {
+    let parsed = lunalux_config::parse_slot_list(&slots.join(", "))?;
+    if parsed != slots {
+        return Err("A viewer's name cannot contain a comma.".to_string());
+    }
+    Ok(())
 }
 
 /// A path or a name, quoted, for use in a refusal — so a message reads

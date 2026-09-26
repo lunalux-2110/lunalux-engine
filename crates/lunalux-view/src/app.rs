@@ -985,7 +985,8 @@ impl Viewer {
                 NameField::Done => {
                     let name = naming.take().unwrap_or_default().trim().to_string();
                     let unchanged = title.as_deref() == Some(name.as_str());
-                    if let (Some(rename), false, false) = (rename.as_ref(), name.is_empty(), unchanged)
+                    if let (Some(rename), false, false) =
+                        (rename.as_ref(), name.is_empty(), unchanged)
                     {
                         rename(name);
                     }
@@ -1718,7 +1719,11 @@ fn draw_name_field(ctx: &egui::Context, typed: &mut String) -> NameField {
                 } else if !field.has_focus() {
                     field.request_focus();
                 }
-                ui.label(egui::RichText::new("Enter to save · Esc to cancel").small().weak());
+                ui.label(
+                    egui::RichText::new("Enter to save · Esc to cancel")
+                        .small()
+                        .weak(),
+                );
             });
         });
     outcome

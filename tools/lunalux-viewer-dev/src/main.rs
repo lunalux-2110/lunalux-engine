@@ -1,6 +1,12 @@
 //! `viewer-dev` — LunaLux's development viewer.
 //!
 //! ```text
+//!   viewer-dev                                       a viewer window: named,
+//!                                                    NO SIGNAL, routable
+//!   viewer-dev --slot Program                        ...the window of the
+//!                                                    slot called Program
+//!   viewer-dev --auto                                the configured device's
+//!                                                    live channel
 //!   viewer-dev fixtures/bmd_1080p60_colorbars.pcap   replay a capture
 //!   viewer-dev --sdp stream.sdp                      join a live stream
 //!   pbpaste | viewer-dev --sdp -                     ...one from the clipboard
@@ -55,6 +61,8 @@ use lunalux_view::autopick::{self, AutoSource};
 use lunalux_view::profile;
 use lunalux_view::snapshot::Snapshot;
 use lunalux_view::source::{self, SdpInput, SourceSpec};
+
+mod slot;
 
 /// Default synthetic geometry: 64x36. Small and non-broadcast on purpose —
 /// resolution independence is a manifesto point, and the cheapest way to
@@ -182,6 +190,28 @@ struct Cli {
     /// not a flag's.
     #[arg(long, value_name = "DIR")]
     codec_dir: Option<PathBuf>,
+
+    /// Be the window of this machine's viewer slot of this name (V-05): it
+    /// opens blank, shows whatever LunaLux routes to the slot, shows NO
+    /// SIGNAL when nothing is, and closes only when you close it.
+    ///
+    /// With no source named at all this is what happens anyway, with
+    /// LunaLux choosing the slot — the first without a window, or a new
+    /// `Viewer N`. LunaLux Bench starts a window this way when a controller
+    /// routes to a slot that has none.
+    #[arg(long, value_name = "NAME")]
+    slot: Option<String>,
+
+    /// The port LunaLux answers its viewer windows on — its page's port.
+    /// Defaults to the settings file's `[bench] port`.
+    #[arg(long, value_name = "PORT")]
+    engine_port: Option<u16>,
+
+    /// Open the configured device's live channel instead of a viewer
+    /// window: R-02's auto-pick, which was what a bare launch did before
+    /// V-05. A picker when several channels are live.
+    #[arg(long)]
+    auto: bool,
 
     /// Whose destination this window is — shown on the no-signal card so a
     /// black window can introduce itself ("Viewer 1 · LunaLux (10.0.0.100)").
@@ -365,12 +395,26 @@ fn run(cli: Cli) -> Result<(), String> {
         print!("{}", list_saved_streams(&library));
         return Ok(());
     }
-    // A double-clicked `LunaLux Viewer.app` produces exactly this argument
-    // shape — nothing beyond the binary's own name — which is the one case
-    // with no terminal to read an error, or ask a question, from (R-02).
-    // So does LunaLux Viewer's icon in a Linux app grid: its launcher's
-    // `Exec` is the bare binary, on purpose (LX-05).
-    let bundle_launch = std::env::args().count() <= 1;
+    // A viewer window (V-05): named on the command line, or — with no
+    // source named at all and no `--auto` — whichever slot LunaLux gives
+    // it. That is what a double-clicked `LunaLux Viewer.app` and LunaLux
+    // Viewer's icon in a Linux app grid produce (their launchers' `Exec`
+    // is the bare binary, on purpose — LX-05): a window, not a search for
+    // a source that closes when it finds none.
+    if let Some(which) = slot_window(&cli)? {
+        return slot::run(
+            which,
+            slot::Options {
+                port: settings.config.bench_port(cli.engine_port),
+                iface: settings.config.interface(cli.iface.as_deref()),
+                codec_dir: cli.codec_dir.clone(),
+                fullscreen: cli.fullscreen,
+            },
+        );
+    }
+    // The one other case with no terminal to read an error, or ask a
+    // question, from (R-02): `--auto` from a launcher.
+    let bundle_launch = !std::io::IsTerminal::is_terminal(&std::io::stderr());
     let specs = resolve(&cli, &settings.config, &library, bundle_launch)?;
     // Opened before the sources start, so the header describes the run
     // from its first moment and every stream joining is inside the file.
@@ -513,6 +557,32 @@ fn describe_ms(ns: Option<u64>) -> String {
         Some(ns) => format!("{:.1}ms", ns as f64 / 1e6),
         None => "--".to_string(),
     }
+}
+
+/// Whether this run is a viewer window (V-05) rather than a window on
+/// sources the command line names: `--slot`, or nothing named at all
+/// without `--auto`.
+fn slot_window(cli: &Cli) -> Result<Option<slot::Which>, String> {
+    let named = !cli.pcap.is_empty()
+        || !cli.sdp.is_empty()
+        || !cli.stream.is_empty()
+        || cli.synthetic
+        || cli.drift_test.is_some()
+        || cli.addr.is_some()
+        || cli.port.is_some()
+        || cli.width.is_some()
+        || cli.height.is_some();
+    if let Some(name) = &cli.slot {
+        if named || cli.auto {
+            return Err(
+                "--slot shows whatever LunaLux routes to that slot, so it takes no source of \
+                 its own: drop the other source flags, or drop --slot"
+                    .to_string(),
+            );
+        }
+        return Ok(Some(slot::Which::Slot(name.trim().to_string())));
+    }
+    Ok((!named && !cli.auto).then_some(slot::Which::Next))
 }
 
 /// Which sources the flags describe. Ambiguity is an error rather than a

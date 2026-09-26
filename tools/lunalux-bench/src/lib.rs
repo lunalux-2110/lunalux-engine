@@ -73,6 +73,8 @@ pub mod startup;
 pub mod status;
 pub mod ui;
 pub mod verdict;
+// V-05: one window per viewer slot, each a TV on the operator's desk.
+pub mod viewers;
 pub mod watch;
 
 /// The exact build this binary came from (`build.rs`: `git describe --tags

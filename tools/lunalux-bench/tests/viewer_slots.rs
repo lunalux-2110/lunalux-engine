@@ -73,10 +73,9 @@ struct FakeLauncher {
     /// is about. See [`FakeProcess`] for why dropping one does not
     /// decrement it.
     live: Arc<AtomicUsize>,
-    /// The `--sdp` set handed to each spawn, in order, so a test can see
-    /// that two filled slots went to *one* process as two streams rather
-    /// than to two processes (M4-14).
-    sdp_paths: Arc<Mutex<Vec<Vec<String>>>>,
+    /// The slot each spawn was a window for (`--slot`), in order — one
+    /// window per slot since V-05.
+    opened: Arc<Mutex<Vec<String>>>,
 }
 
 /// A stand-in for a real `viewer-dev`, and deliberately one that models
@@ -120,12 +119,12 @@ impl ProcessLauncher for FakeLauncher {
         assert_eq!(binary, Binary::Viewer);
         self.spawned.fetch_add(1, Ordering::Relaxed);
         self.live.fetch_add(1, Ordering::Relaxed);
-        self.sdp_paths.lock().unwrap().push(
+        self.opened.lock().unwrap().push(
             args.iter()
                 .zip(args.iter().skip(1))
-                .filter(|(flag, _)| *flag == "--sdp")
-                .map(|(_, path)| path.clone())
-                .collect(),
+                .find(|(flag, _)| *flag == "--slot")
+                .map(|(_, slot)| slot.clone())
+                .unwrap_or_default(),
         );
         Ok(Box::new(FakeProcess {
             killed: false,
@@ -144,7 +143,7 @@ struct Machine {
     directory: PathBuf,
     spawned: Arc<AtomicUsize>,
     live: Arc<AtomicUsize>,
-    sdp_paths: Arc<Mutex<Vec<Vec<String>>>>,
+    opened: Arc<Mutex<Vec<String>>>,
 }
 
 impl Machine {
@@ -152,7 +151,7 @@ impl Machine {
         let directory = temp_dir(name);
         let spawned = Arc::new(AtomicUsize::new(0));
         let live = Arc::new(AtomicUsize::new(0));
-        let sdp_paths = Arc::new(Mutex::new(Vec::new()));
+        let opened = Arc::new(Mutex::new(Vec::new()));
         let mut config = lunalux_config::Config::default();
         config.bench.results = directory.join("results");
         config.streams.directory = directory.join("streams");
@@ -165,7 +164,7 @@ impl Machine {
             Arc::new(FakeLauncher {
                 spawned: Arc::clone(&spawned),
                 live: Arc::clone(&live),
-                sdp_paths: Arc::clone(&sdp_paths),
+                opened: Arc::clone(&opened),
             }),
         );
         let page = serve_for_test(&app);
@@ -187,8 +186,34 @@ impl Machine {
             directory,
             spawned,
             live,
-            sdp_paths,
+            opened,
         }
+    }
+
+    /// The slots windows were opened for, sorted.
+    fn opened(&self) -> Vec<String> {
+        let mut opened = self.opened.lock().unwrap().clone();
+        opened.sort();
+        opened
+    }
+
+    /// Asks what `slot` should show, the way its window does (V-05) — as
+    /// process `pid`.
+    fn ask(&self, slot: &str, pid: u32) -> Value {
+        post(
+            &self.page,
+            "/api/viewers/ask",
+            &serde_json::json!({ "name": slot, "pid": pid }).to_string(),
+        )
+        .expect("the window's question answers")
+    }
+
+    /// The description `slot`'s window is told to show, or `None` for NO
+    /// SIGNAL.
+    fn window_shows(&self, slot: &str, pid: u32) -> Option<String> {
+        let asked = self.ask(slot, pid);
+        assert_eq!(asked["yours"], true, "{slot}: {asked}");
+        asked["feed"]["sdp"].as_str().map(str::to_string)
     }
 
     /// How many viewer processes this machine has running and has not
@@ -340,7 +365,8 @@ fn a_renamed_slot_is_a_new_destination_and_the_old_one_is_gone() {
 
 /// The brief's second acceptance criterion: one slot fed by hand and one
 /// routed here by a controller, at the same time, both visible and both
-/// named — *"one slot, two doors, same window tile"*.
+/// named — *"one slot, two doors"* — and since V-05, each in a window of
+/// its own.
 #[test]
 fn one_slot_fed_by_hand_and_one_routed_here_are_both_shown_by_name() {
     let machine = Machine::start("two-doors");
@@ -370,61 +396,29 @@ fn one_slot_fed_by_hand_and_one_routed_here_are_both_shown_by_name() {
         .expect("a controller must be able to route to a declared slot");
 
     // Both doors led to the same place: two filled slots, each saying
-    // which door it was. A watch starts on its own thread, so this waits
-    // for the window rather than assuming the button press was the whole
-    // of it.
+    // which door it was, each with its window open.
     let (confidence, program_slot) = wait_until(Duration::from_secs(10), || {
         let confidence = machine.slot("Confidence");
         let program_slot = machine.slot("Program");
-        (confidence["phase"] == "live" && program_slot["phase"] == "live")
+        (confidence["window"] == true && program_slot["window"] == true)
             .then_some((confidence, program_slot))
     })
-    .expect("both slots should have ended up showing something");
+    .expect("both slots should have ended up with a window");
     assert_eq!(confidence["source"], "manual", "{confidence}");
     assert_eq!(program_slot["source"], "nmos", "{program_slot}");
-    assert_eq!(confidence["live"], true, "{confidence}");
-    assert_eq!(program_slot["live"], true, "{program_slot}");
 
-    // Named on the card, and named the same way on the Watch list — the
-    // window's tiles are the slots, so one name serves all three views.
-    let watched: Vec<String> = get(&machine.page, "/api/watch").expect("the watch list answers")
-        ["channels"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .filter(|row| row["finished"] == false)
-        .map(|row| row["channel"].as_str().unwrap_or_default().to_string())
-        .collect();
-    assert!(
-        watched.contains(&"Program".to_string()) && watched.contains(&"Confidence".to_string()),
-        "the Watch list does not name both slots: {watched:?}"
-    );
-
-    // One window, however many slots (M4-14, unchanged by this brief):
-    // both streams went to the *same* process as two `--sdp` flags, not to
-    // one process per slot — on Darwin a second viewer process means a
-    // second capture tap, and taps are charged per interface rather than
-    // per flow.
-    assert!(
-        machine.spawned.load(Ordering::Relaxed) >= 1,
-        "no viewer ran"
-    );
-    let last = machine
-        .sdp_paths
-        .lock()
-        .unwrap()
-        .last()
-        .cloned()
-        .expect("a viewer was launched");
+    // **One window per slot** (V-05): separately draggable, separately
+    // named — two slots are two windows, each told its own picture.
+    assert_eq!(machine.opened(), ["Confidence", "Program"]);
     assert_eq!(
-        last.len(),
-        2,
-        "two filled slots must be two tiles in one window, not two windows: {last:?}"
+        machine.window_shows("Confidence", 101),
+        Some(OTHER_SDP.to_string())
     );
+    assert_eq!(machine.window_shows("Program", 102), Some(SDP.to_string()));
 
-    // Emptying one leaves the other showing, and the emptied slot is still
-    // a destination — ADR 0018's "closing the window sets the receiver
-    // inactive rather than deleting it".
+    // Emptying one leaves the other showing, the emptied slot is still a
+    // destination (ADR 0018), and **its window stays** on NO SIGNAL: only
+    // the operator closes a window.
     let cleared = post(
         &machine.page,
         "/api/slots/clear",
@@ -433,7 +427,14 @@ fn one_slot_fed_by_hand_and_one_routed_here_are_both_shown_by_name() {
     .expect("clearing answers");
     assert!(cleared["error"].is_null(), "{cleared}");
     assert_eq!(machine.slot("Program")["source"], "empty");
+    assert_eq!(machine.slot("Program")["window"], true);
+    assert_eq!(machine.window_shows("Program", 102), None);
     assert_eq!(machine.slot("Confidence")["source"], "manual");
+    assert_eq!(
+        machine.live_viewers(),
+        2,
+        "emptying a slot closed its window"
+    );
     assert!(
         !controller.receiver_active(&program).unwrap().enabled,
         "a controller must be told this machine stopped showing its stream"
@@ -445,11 +446,13 @@ fn one_slot_fed_by_hand_and_one_routed_here_are_both_shown_by_name() {
     );
 }
 
-/// A slot deleted while it is showing something takes its window with it.
+/// A slot deleted in Settings takes the window this machine opened for it
+/// with it, and a window the operator opened is told the slot is gone.
 ///
 /// The window belongs to the destination, not the other way round (ADR
-/// 0018) — so a tile left open for a destination this machine no longer
-/// offers would be a window with nothing on the page able to close it.
+/// 0018), and deleting a node is done in Settings (ADR 0033 §2) — so a
+/// window left running for a destination this machine no longer offers
+/// would be a process nothing on the page could stop.
 #[test]
 fn deleting_a_slot_that_is_showing_something_closes_it() {
     let machine = Machine::start("delete-live");
@@ -461,41 +464,37 @@ fn deleting_a_slot_that_is_showing_something_closes_it() {
     )
     .expect("the manual door answers")["error"]
         .is_null());
-    wait_until(Duration::from_secs(10), || {
-        (machine.slot("Confidence")["phase"] == "live").then_some(())
-    })
-    .expect("the slot should be showing something before it is deleted");
+    assert_eq!(
+        machine.live_viewers(),
+        1,
+        "showing a stream opened a window"
+    );
 
     assert!(machine.save_slots("Program")["error"].is_null());
 
     // Gone from the network…
     let advertised = machine.advertised();
     assert_eq!(advertised.len(), 1, "{advertised:?}");
-    // …and gone from this machine's screen, rather than left running with
+    // …and from this machine's screen, rather than left running with
     // nothing able to stop it.
-    let watching: Vec<String> = get(&machine.page, "/api/watch").expect("the watch list answers")
-        ["channels"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .filter(|row| row["finished"] == false)
-        .map(|row| row["channel"].as_str().unwrap_or_default().to_string())
-        .collect();
-    assert!(
-        !watching.contains(&"Confidence".to_string()),
-        "a deleted slot left its window open: {watching:?}"
+    assert_eq!(
+        machine.live_viewers(),
+        0,
+        "a deleted slot left its window open"
     );
+    // A window asking after it is told, in words.
+    let asked = machine.ask("Confidence", 101);
+    assert_eq!(asked["gone"], true, "{asked}");
 }
 
-/// V-05's acceptance at the machine level: **one source, several
-/// destinations**.
+/// **One source, several destinations** — the fan-out the multiviewer is
+/// built on, and V-05's (the earlier V-05, *"a second window said no
+/// signal"*) before this one.
 ///
-/// The owner patched one source to a second window and it said "no
-/// signal". Fan-out is not an edge case — it is the reason ST 2110 uses
-/// multicast at all, and it is the multiviewer's core operation. So: the
-/// same stream into three slots, through both doors (pasted by hand and
-/// routed by a controller), all three filled at once; emptying one leaves
-/// the others showing; and filling it again works.
+/// The same stream into three slots, through both doors (pasted by hand and
+/// routed by a controller): three windows, each showing it; emptying one
+/// leaves that window on NO SIGNAL and the others showing; filling it again
+/// puts the picture back in the window it already has.
 #[test]
 fn one_source_patched_to_three_slots_fills_all_three() {
     let machine = Machine::start("one-source-many-slots");
@@ -525,33 +524,23 @@ fn one_source_patched_to_three_slots_fills_all_three() {
         .patch_receiver(&program, StreamSource::Sdp(SDP), true)
         .expect("a controller must be able to route to a declared slot");
 
-    let live = |machine: &Machine| {
+    wait_until(Duration::from_secs(10), || {
         ["Program", "Confidence", "Preview"]
             .iter()
-            .all(|name| machine.slot(name)["phase"] == "live")
-    };
-    wait_until(Duration::from_secs(10), || live(&machine).then_some(()))
-        .expect("one source patched to three slots must fill all three");
+            .all(|name| machine.slot(name)["window"] == true)
+            .then_some(())
+    })
+    .expect("one source patched to three slots must open all three");
+    for (pid, name) in [(101, "Program"), (102, "Confidence"), (103, "Preview")] {
+        assert_eq!(
+            machine.window_shows(name, pid),
+            Some(SDP.to_string()),
+            "{name}"
+        );
+    }
+    assert_eq!(machine.live_viewers(), 3, "one window per slot (V-05)");
 
-    // One window, three tiles, one arriving flow: the viewer is asked for
-    // all three streams in one process, and `Engine::add_receivers` binds
-    // *one* socket for them and gives each slot its own consumer of that
-    // flow. Three processes — or three sockets — would be three taps and
-    // three copies of a stream that arrives once.
-    let last = machine
-        .sdp_paths
-        .lock()
-        .unwrap()
-        .last()
-        .cloned()
-        .expect("a viewer was launched");
-    assert_eq!(
-        last.len(),
-        3,
-        "three slots on one source must be three tiles in one window: {last:?}"
-    );
-
-    // Unpatching one leaves the others playing.
+    // Unpatching one leaves the others playing, and its own window open.
     let cleared = post(
         &machine.page,
         "/api/slots/clear",
@@ -560,15 +549,16 @@ fn one_source_patched_to_three_slots_fills_all_three() {
     .expect("clearing answers");
     assert!(cleared["error"].is_null(), "{cleared}");
     assert_eq!(machine.slot("Preview")["source"], "empty");
-    wait_until(Duration::from_secs(10), || {
-        (machine.slot("Program")["phase"] == "live"
-            && machine.slot("Confidence")["phase"] == "live")
-            .then_some(())
-    })
-    .expect("emptying one slot stopped the two still routed from the same source");
+    assert_eq!(machine.window_shows("Preview", 103), None);
+    assert_eq!(machine.window_shows("Program", 101), Some(SDP.to_string()));
+    assert_eq!(
+        machine.window_shows("Confidence", 102),
+        Some(SDP.to_string())
+    );
+    assert_eq!(machine.live_viewers(), 3);
 
-    // And re-patching it works — the same source, back into the slot it
-    // just left.
+    // And re-patching it works — the same source, back into the window it
+    // never left.
     let again = post(
         &machine.page,
         "/api/slots/show",
@@ -576,8 +566,12 @@ fn one_source_patched_to_three_slots_fills_all_three() {
     )
     .expect("the manual door answers");
     assert!(again["error"].is_null(), "{again}");
-    wait_until(Duration::from_secs(10), || live(&machine).then_some(()))
-        .expect("re-patching a source into a slot it had left must work");
+    assert_eq!(machine.window_shows("Preview", 103), Some(SDP.to_string()));
+    assert_eq!(
+        machine.spawned.load(Ordering::Relaxed),
+        3,
+        "a slot whose window is open gets its picture changed, not a second window"
+    );
 }
 
 /// R-35's acceptance, and the regression the owner watched live on
@@ -588,16 +582,13 @@ fn one_source_patched_to_three_slots_fills_all_three() {
 /// The old process's parent died and launchd adopted it, so nothing in
 /// the UI named it — the slot showed the new viewer — while it stayed
 /// joined to the same three multicast groups at 79% of a core, receiving
-/// every stream twice through one adapter. The sender's own stats measured
-/// what that cost: 2,165,532 late packets over the run, and the instant
-/// the ghost was killed, `late` froze at that number while 2.1M more
-/// packets went out with none.
+/// every stream twice through one adapter.
 ///
-/// So: patch a slot, re-patch it to a different source, re-patch it back,
-/// and count. Exactly one viewer process may survive each step, and it
-/// must be the current one.
+/// Since V-05 a re-patch starts no process at all: the window the slot
+/// already has is told its new picture. So: patch, re-patch to a different
+/// source, re-patch back — one window throughout, showing the current one.
 #[test]
-fn re_patching_a_slot_does_not_leave_the_old_viewer_running() {
+fn re_patching_a_slot_changes_the_picture_in_the_window_it_has() {
     let machine = Machine::start("repatch-reaps-the-old-viewer");
     assert!(machine.save_slots("Program")["error"].is_null());
 
@@ -609,10 +600,7 @@ fn re_patching_a_slot_does_not_leave_the_old_viewer_running() {
         )
         .expect("the manual door answers");
         assert!(answer["error"].is_null(), "{answer}");
-        wait_until(Duration::from_secs(10), || {
-            (machine.slot("Program")["phase"] == "live").then_some(())
-        })
-        .expect("the slot should end up showing what it was given");
+        assert_eq!(machine.window_shows("Program", 101), Some(sdp.to_string()));
     };
 
     show(SDP);
@@ -621,36 +609,23 @@ fn re_patching_a_slot_does_not_leave_the_old_viewer_running() {
         1,
         "the first patch opened no window"
     );
-
     // The re-patch: the same slot, a different source. This is the exact
     // act that orphaned pid 43599.
     show(OTHER_SDP);
-    assert_eq!(
-        machine.live_viewers(),
-        1,
-        "re-patching left the old viewer running — it is still joined to \
-         the old groups, and nothing in the UI names it"
-    );
-
-    // And again, back to where it started: an orphan per re-patch would
-    // show up here as two.
     show(SDP);
     assert_eq!(
         machine.live_viewers(),
         1,
-        "each re-patch leaves another viewer behind"
+        "re-patching left another viewer running"
+    );
+    assert_eq!(
+        machine.spawned.load(Ordering::Relaxed),
+        1,
+        "re-patching opened a window when the slot already had one"
     );
 
-    // It really did restart rather than quietly reusing one window, which
-    // is the other way this assertion could pass for the wrong reason.
-    assert!(
-        machine.spawned.load(Ordering::Relaxed) >= 3,
-        "the slot never actually re-pointed: {} spawns",
-        machine.spawned.load(Ordering::Relaxed)
-    );
-
-    // Emptying the slot takes the last one with it: no process outlives
-    // the slot that owned it.
+    // Emptying the slot is NO SIGNAL in the same window, not a window
+    // closing (V-05).
     let cleared = post(
         &machine.page,
         "/api/slots/clear",
@@ -658,22 +633,19 @@ fn re_patching_a_slot_does_not_leave_the_old_viewer_running() {
     )
     .expect("clearing answers");
     assert!(cleared["error"].is_null(), "{cleared}");
+    assert_eq!(machine.window_shows("Program", 101), None);
     assert_eq!(
         machine.live_viewers(),
-        0,
-        "clearing a slot left its viewer running"
+        1,
+        "clearing a slot closed its window"
     );
 }
 
-/// The same rule where it is hardest and where V-05 must not be
-/// regressed: three slots sharing **one** viewer process (M4-14 fan-out),
-/// and one of them re-patched.
-///
-/// The set is rebuilt, so the process is genuinely replaced — but there is
-/// still exactly one of it, showing three streams, and no ghost of the
-/// previous set left behind holding three multicast memberships open.
+/// The same rule during fan-out: three slots on one source, one of them
+/// re-patched. Three windows before, three after, and only the re-patched
+/// one's picture changed.
 #[test]
-fn re_patching_one_of_three_fanned_out_slots_still_leaves_one_viewer() {
+fn re_patching_one_of_three_fanned_out_slots_changes_only_that_window() {
     let machine = Machine::start("repatch-during-fan-out");
     assert!(machine.save_slots("Program, Confidence, Preview")["error"].is_null());
 
@@ -690,46 +662,17 @@ fn re_patching_one_of_three_fanned_out_slots_still_leaves_one_viewer() {
     for slot in ["Program", "Confidence", "Preview"] {
         show(slot, SDP);
     }
-    wait_until(Duration::from_secs(10), || {
-        ["Program", "Confidence", "Preview"]
-            .iter()
-            .all(|name| machine.slot(name)["phase"] == "live")
-            .then_some(())
-    })
-    .expect("three slots on one source must all fill");
-    assert_eq!(machine.live_viewers(), 1, "fan-out is one process (M4-14)");
+    assert_eq!(machine.live_viewers(), 3, "one window per slot (V-05)");
 
-    // Re-point the middle one somewhere else. The other two keep playing,
-    // in the same single window, and the window they were in goes.
     show("Confidence", OTHER_SDP);
-    wait_until(Duration::from_secs(10), || {
-        ["Program", "Confidence", "Preview"]
-            .iter()
-            .all(|name| machine.slot(name)["phase"] == "live")
-            .then_some(())
-    })
-    .expect("re-patching one slot must not stop the other two");
     assert_eq!(
-        machine.live_viewers(),
-        1,
-        "a re-patch during fan-out left the previous three-stream viewer \
-         running — the machine is now receiving everything twice"
+        machine.window_shows("Confidence", 102),
+        Some(OTHER_SDP.to_string())
     );
-
-    // Still one window with three tiles: this is the V-05 property, and
-    // R-35 must not have traded it for the reaping.
-    let last = machine
-        .sdp_paths
-        .lock()
-        .unwrap()
-        .last()
-        .cloned()
-        .expect("a viewer was launched");
-    assert_eq!(
-        last.len(),
-        3,
-        "three filled slots must still be three tiles in one window: {last:?}"
-    );
+    assert_eq!(machine.window_shows("Program", 101), Some(SDP.to_string()));
+    assert_eq!(machine.window_shows("Preview", 103), Some(SDP.to_string()));
+    assert_eq!(machine.live_viewers(), 3);
+    assert_eq!(machine.spawned.load(Ordering::Relaxed), 3);
 }
 
 /// Slots are configured, not conjured: nothing opens a window for a
@@ -772,6 +715,197 @@ fn a_slot_list_that_could_not_be_saved_is_refused_in_words() {
         machine.app.config().viewer_slots(),
         ["Viewer 1", "Viewer 2"]
     );
+}
+
+// ------------------------------------------------ V-05: a TV on the desk
+
+impl Machine {
+    /// What opening LunaLux Viewer from its icon does first: ask for a slot
+    /// to be — as process `pid`.
+    fn open_viewer(&self, pid: u32) -> Value {
+        post(
+            &self.page,
+            "/api/viewers/open",
+            &serde_json::json!({ "pid": pid }).to_string(),
+        )
+        .expect("opening a viewer answers")
+    }
+
+    fn receiver(&self, slot: &str) -> lunalux_nmos::Receiver {
+        self.controller()
+            .receivers()
+            .unwrap()
+            .into_iter()
+            .find(|r| r.label.ends_with(&format!(".viewer.{slot}")))
+            .unwrap_or_else(|| panic!("{slot} is not advertised"))
+    }
+}
+
+/// The owner's first step, as a test: open Viewer with nothing routed and
+/// get a named window that is already a destination on the network; open
+/// another and get the next name; and once every slot has a window, the
+/// next one is a new slot — written to the settings and advertised.
+#[test]
+fn opening_viewer_with_nothing_routed_is_a_named_window_on_the_network() {
+    let machine = Machine::start("open-viewer");
+
+    let first = machine.open_viewer(1);
+    assert_eq!(first["name"], "Viewer 1", "{first}");
+    assert_eq!(first["yours"], true, "{first}");
+    assert!(
+        first["feed"].is_null(),
+        "nothing is routed, so NO SIGNAL: {first}"
+    );
+    assert!(
+        first["label"]
+            .as_str()
+            .unwrap()
+            .ends_with(".viewer.Viewer 1"),
+        "{first}"
+    );
+    machine.receiver("Viewer 1");
+
+    assert_eq!(machine.open_viewer(2)["name"], "Viewer 2");
+    let third = machine.open_viewer(3);
+    assert_eq!(third["name"], "Viewer 3", "{third}");
+    assert_eq!(
+        machine.app.config().viewer_slots(),
+        ["Viewer 1", "Viewer 2", "Viewer 3"]
+    );
+    let saved = std::fs::read_to_string(machine.directory.join("config.toml")).unwrap();
+    assert!(
+        saved.contains("Viewer 3"),
+        "the new slot was not saved: {saved}"
+    );
+    machine.receiver("Viewer 3");
+    assert_eq!(machine.advertised().len(), 3);
+
+    // Every one of them the page lists with its window open, and none of
+    // them is a process this machine started: the operator opened them.
+    assert!(machine.slots().iter().all(|slot| slot["window"] == true));
+    assert_eq!(machine.spawned.load(Ordering::Relaxed), 0);
+}
+
+/// Patch to it → picture; unpatch → NO SIGNAL, and the window stays.
+#[test]
+fn a_route_changes_an_open_windows_picture_and_an_unroute_leaves_it_open() {
+    let machine = Machine::start("route-an-open-window");
+    assert_eq!(machine.open_viewer(1)["name"], "Viewer 1");
+    let controller = machine.controller();
+    let receiver = machine.receiver("Viewer 1");
+
+    controller
+        .patch_receiver(&receiver, StreamSource::Sdp(SDP), true)
+        .expect("a controller routes to an open window");
+    assert_eq!(machine.window_shows("Viewer 1", 1), Some(SDP.to_string()));
+    assert_eq!(
+        machine.spawned.load(Ordering::Relaxed),
+        0,
+        "a route to a slot whose window is open opened a second window"
+    );
+
+    controller
+        .disconnect_receiver(&receiver)
+        .expect("a controller unroutes");
+    assert_eq!(machine.window_shows("Viewer 1", 1), None, "NO SIGNAL");
+    assert_eq!(machine.slot("Viewer 1")["window"], true, "the window stays");
+    assert_eq!(machine.slot("Viewer 1")["source"], "empty");
+    assert_eq!(machine.spawned.load(Ordering::Relaxed), 0);
+    assert_eq!(machine.advertised().len(), 2);
+}
+
+/// Closing is the operator's act, and it is the only thing that takes a
+/// slot's window away: the receiver goes inactive, the destination stays.
+#[test]
+fn closing_a_window_stops_its_receiver_and_keeps_the_destination() {
+    let machine = Machine::start("close-a-window");
+    assert_eq!(machine.open_viewer(1)["name"], "Viewer 1");
+    let controller = machine.controller();
+    let receiver = machine.receiver("Viewer 1");
+    controller
+        .patch_receiver(&receiver, StreamSource::Sdp(SDP), true)
+        .unwrap();
+    assert_eq!(machine.window_shows("Viewer 1", 1), Some(SDP.to_string()));
+
+    let released = post(
+        &machine.page,
+        "/api/viewers/release",
+        &serde_json::json!({ "name": "Viewer 1", "pid": 1 }).to_string(),
+    )
+    .unwrap();
+    assert_eq!(released["released"], true, "{released}");
+    machine.app.reconcile_receivers();
+
+    assert!(!controller.receiver_active(&receiver).unwrap().enabled);
+    let slot = machine.slot("Viewer 1");
+    assert_eq!(slot["window"], false, "{slot}");
+    assert!(
+        slot["note"].as_str().unwrap_or_default().contains("closed"),
+        "the page says why nothing is received: {slot}"
+    );
+    assert_eq!(machine.advertised().len(), 2, "the destination stays");
+    // Nothing reopens it: the operator closed it.
+    machine.app.reconcile_receivers();
+    assert_eq!(machine.spawned.load(Ordering::Relaxed), 0);
+}
+
+/// One window, one slot: a second window cannot be a slot that is open.
+#[test]
+fn a_second_window_cannot_take_a_slot_that_is_open() {
+    let machine = Machine::start("one-window-a-slot");
+    assert_eq!(machine.open_viewer(1)["name"], "Viewer 1");
+    let second = machine.ask("Viewer 1", 2);
+    assert_eq!(second["yours"], false, "{second}");
+    assert_eq!(second["held_by"], 1, "{second}");
+}
+
+/// The name is editable from the window, lands in Settings in the slot's
+/// place, and is what the network calls the receiver from then on.
+#[test]
+fn a_window_renames_itself() {
+    let machine = Machine::start("rename-a-window");
+    assert_eq!(machine.open_viewer(1)["name"], "Viewer 1");
+    let rename = |to: &str| {
+        post(
+            &machine.page,
+            "/api/viewers/rename",
+            &serde_json::json!({ "name": "Viewer 1", "to": to, "pid": 1 }).to_string(),
+        )
+        .unwrap()
+    };
+
+    // Refused in words, with nothing moved: a name another slot has, and
+    // a name the settings file would read back as two.
+    assert!(rename("Viewer 2")["error"]
+        .as_str()
+        .unwrap()
+        .contains("already"));
+    assert!(rename("Left, Right")["error"]
+        .as_str()
+        .unwrap()
+        .contains("comma"));
+    assert_eq!(
+        machine.app.config().viewer_slots(),
+        ["Viewer 1", "Viewer 2"]
+    );
+
+    let renamed = rename("Program");
+    assert_eq!(renamed["name"], "Program", "{renamed}");
+    assert_eq!(
+        renamed["yours"], true,
+        "the window keeps its slot: {renamed}"
+    );
+    assert_eq!(machine.app.config().viewer_slots(), ["Program", "Viewer 2"]);
+    let labels: Vec<String> = machine.advertised().into_iter().map(|(l, _)| l).collect();
+    assert!(
+        labels.iter().any(|l| l.ends_with(".viewer.Program")),
+        "{labels:?}"
+    );
+    assert!(
+        !labels.iter().any(|l| l.ends_with(".viewer.Viewer 1")),
+        "{labels:?}"
+    );
+    assert_eq!(machine.slot("Program")["window"], true);
 }
 
 // ------------------------------------------------------------------ plumbing

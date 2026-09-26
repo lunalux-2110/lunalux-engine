@@ -1884,6 +1884,7 @@ dependencies = [
  "lunalux-pcap",
  "lunalux-stream",
  "lunalux-view",
+ "serde_json",
 ]
 
 [[package]]
