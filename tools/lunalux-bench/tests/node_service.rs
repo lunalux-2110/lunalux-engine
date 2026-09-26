@@ -105,11 +105,7 @@ fn labels(app: &Arc<App>) -> Vec<String> {
 }
 
 fn id_of(app: &Arc<App>, label: &str) -> Option<String> {
-    let body = app
-        .node()
-        .respond("GET", "/x-nmos/node/v1.3/receivers", None)
-        .response
-        .body;
+    let body = app.node().read("/x-nmos/node/v1.3/receivers").body;
     serde_json::from_str::<Value>(&body)
         .ok()?
         .as_array()?

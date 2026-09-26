@@ -107,12 +107,10 @@ fn start(directory: &Path) -> (Arc<App>, Arc<Mutex<Launched>>) {
 }
 
 fn listed(app: &App, kind: &str) -> Vec<String> {
-    let answer = app.node().respond(
-        "GET",
-        &format!("/x-nmos/connection/v1.1/single/{kind}"),
-        None,
-    );
-    serde_json::from_str::<Value>(&answer.response.body)
+    let answer = app
+        .node()
+        .read(&format!("/x-nmos/connection/v1.1/single/{kind}"));
+    serde_json::from_str::<Value>(&answer.body)
         .unwrap()
         .as_array()
         .unwrap()
@@ -129,7 +127,11 @@ fn patch(app: &App, kind: &str, id: &str, body: Value) {
         &format!("/x-nmos/connection/v1.1/single/{kind}/{id}/staged"),
         Some(&body.to_string()),
     );
-    assert_eq!(answer.response.status, 200, "{}", answer.response.body);
+    assert!(
+        (200..300).contains(&answer.response.status),
+        "{}",
+        answer.response.body
+    );
     for change in &answer.changes {
         app.apply_receiver_change(change);
     }
@@ -234,5 +236,61 @@ fn a_restarted_bench_puts_its_own_slots_and_rows_back_on_air() {
     assert!(program.receiving);
     assert_eq!(program.destination, Some(("239.21.10.4".to_string(), 5004)));
     drop(second);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// N-09: a **scheduled** activation reaches Bench's own slot and row even
+/// when something inside Bench reads the node as it comes due.
+///
+/// The node carries out a due activation for whoever reads it first. The
+/// registrar re-reads this machine's node on every tick
+/// (`lunalux_bench::node::resource_set`) and has no use for a route — so
+/// before N-09 a controller's activation that came due during that read
+/// was done *on the node* and then dropped: the node said routed, and no
+/// window opened. Bench's own timer must be the one that acts on it.
+#[test]
+fn a_scheduled_activation_reaches_bench_even_if_the_advertiser_reads_first() {
+    let dir = scratch("scheduled");
+    let (app, launched) = start(&dir);
+    let receiver = listed(&app, "receivers")
+        .into_iter()
+        .next()
+        .expect("the Program slot is a destination");
+    let sender = listed(&app, "senders")
+        .into_iter()
+        .next()
+        .expect("a pattern row is a source");
+
+    // A few hundred milliseconds out, so neither request carries out the
+    // other's: every request to the node first does whatever is due.
+    let soon = json!({ "mode": "activate_scheduled_relative", "requested_time": "0:300000000" });
+    patch(
+        &app,
+        "receivers",
+        &receiver,
+        json!({
+            "master_enable": true,
+            "transport_file": { "type": "application/sdp", "data": SDP },
+            "activation": soon,
+        }),
+    );
+    patch(
+        &app,
+        "senders",
+        &sender,
+        json!({ "master_enable": true, "activation": soon }),
+    );
+
+    std::thread::sleep(std::time::Duration::from_millis(400));
+    // Due now. The advertiser's tick lands first…
+    let _ = lunalux_bench::node::resource_set(&app.node());
+    // …then Bench's own.
+    app.reconcile_receivers();
+
+    until("the Program slot to open on the stream", &launched, |l| {
+        shows(l, SDP)
+    });
+    until("the pattern row to start", &launched, |l| l.patterns == 1);
+    drop(app);
     let _ = std::fs::remove_dir_all(&dir);
 }

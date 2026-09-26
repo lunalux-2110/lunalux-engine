@@ -185,11 +185,7 @@ impl Hosted {
 
     /// This machine's receivers, as a controller reading IS-04 sees them.
     fn advertised(&self) -> Vec<Value> {
-        let body = self
-            .node()
-            .respond("GET", "/x-nmos/node/v1.3/receivers", None)
-            .response
-            .body;
+        let body = self.node().read("/x-nmos/node/v1.3/receivers").body;
         serde_json::from_str::<Value>(&body)
             .expect("IS-04 answers JSON")
             .as_array()
@@ -205,11 +201,7 @@ impl Hosted {
 
     /// This machine's senders, as a controller reading IS-04 sees them.
     fn advertised_sender(&self, label: &str) -> Option<Value> {
-        let body = self
-            .node()
-            .respond("GET", "/x-nmos/node/v1.3/senders", None)
-            .response
-            .body;
+        let body = self.node().read("/x-nmos/node/v1.3/senders").body;
         serde_json::from_str::<Value>(&body)
             .expect("IS-04 answers JSON")
             .as_array()
@@ -1630,4 +1622,44 @@ fn a_source_that_registers_after_its_app_attached_still_gets_its_route_back() {
         heard.iter().all(|receiving| *receiving),
         "the source was never told to stop: {heard:?}"
     );
+}
+
+/// N-09: a **scheduled** route reaches the source even if the service
+/// itself reads the node as it comes due.
+///
+/// The node carries out a due activation for whoever reads it first, and
+/// an attach reads the node's own label to tell the app where it landed.
+/// Before N-09 that read took the route and dropped it: the node said the
+/// source was routed and the source was never told. The host's own timer
+/// must be the one that hands it over.
+#[test]
+fn a_scheduled_route_reaches_the_source_even_if_another_app_attaches_as_it_comes_due() {
+    let hosted = Hosted::start();
+    let client = obs(hosted.port);
+    client.register_receiver("3f2a", "Camera 4", "", None);
+    until("the source to reach the node", || {
+        hosted.advertised_receiver("Camera 4").is_some()
+    });
+    let id = hosted.advertised_receiver("Camera 4").unwrap()["id"]
+        .as_str()
+        .expect("an id")
+        .to_string();
+
+    // "In zero seconds": due the moment it is accepted.
+    hosted.patch(
+        &id,
+        json!({
+            "sender_id": "5b1e3c2a-7d4f-4e8a-9c1b-2a3d4e5f6071",
+            "master_enable": true,
+            "transport_file": { "type": "application/sdp", "data": SDP },
+            "activation": { "mode": "activate_scheduled_relative", "requested_time": "0:0" },
+        }),
+    );
+
+    // Another app attaches before the host's timer runs.
+    let other = Client::attach("some-other-app", "1", hosted.port);
+    until("the other app to attach", || other.presence().attached);
+
+    let heard = heard_until_receiving(&hosted, &client);
+    assert_eq!(heard.last(), Some(&true), "{heard:?}");
 }

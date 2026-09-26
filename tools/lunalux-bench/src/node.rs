@@ -295,15 +295,20 @@ pub fn build(config: &Config, config_path: &Path, port: u16) -> Arc<Node> {
 /// dependency on `lunalux-nmos-node`, a separation both crates' own docs
 /// are explicit about.
 ///
+/// Read with [`Node::read`], which carries out nothing: this runs on the
+/// registrar's every tick, and a scheduled activation coming due here would
+/// otherwise be done on the node and never reach a slot (N-09). Bench's own
+/// timer is what acts on it.
+///
 /// A node that cannot answer its own `self` route has nothing worth
 /// registering, and the set comes back with a null node rather than a
 /// guess; `lunalux_nmos::registration` refuses that by name instead of
 /// posting it.
 pub fn resource_set(node: &Node) -> ResourceSet {
     let read = |path: &str| -> Option<serde_json::Value> {
-        let answer = node.respond("GET", path, None);
-        (answer.response.status == 200)
-            .then(|| serde_json::from_str(&answer.response.body).ok())
+        let answer = node.read(path);
+        (answer.status == 200)
+            .then(|| serde_json::from_str(&answer.body).ok())
             .flatten()
     };
     let list = |path: &str| match read(path) {
@@ -525,10 +530,7 @@ mod tests {
     fn a_machine_with_no_interface_chosen_says_localhost_rather_than_guessing() {
         let dir = scratch("no-interface");
         let node = build(&Config::default(), &dir.join("config.toml"), 7811);
-        let body = node
-            .respond("GET", "/x-nmos/node/v1.3/self", None)
-            .response
-            .body;
+        let body = node.read("/x-nmos/node/v1.3/self").body;
         let self_resource: serde_json::Value = serde_json::from_str(&body).unwrap();
         assert_eq!(self_resource["api"]["endpoints"][0]["host"], "localhost");
         assert_eq!(self_resource["href"], "http://localhost:7811/");
@@ -567,10 +569,7 @@ mod tests {
         let dir = scratch("restart");
         let config_path = dir.join("config.toml");
         let id_of = |node: &Arc<Node>| {
-            let body = node
-                .respond("GET", "/x-nmos/node/v1.3/self", None)
-                .response
-                .body;
+            let body = node.read("/x-nmos/node/v1.3/self").body;
             let value: serde_json::Value = serde_json::from_str(&body).unwrap();
             value["id"].as_str().unwrap().to_string()
         };
@@ -637,10 +636,7 @@ mod tests {
         })
         .unwrap();
 
-        let body = node
-            .respond("GET", "/x-nmos/node/v1.3/senders", None)
-            .response
-            .body;
+        let body = node.read("/x-nmos/node/v1.3/senders").body;
         let senders: serde_json::Value = serde_json::from_str(&body).unwrap();
         assert_eq!(senders[0]["interface_bindings"], serde_json::json!([]));
         std::fs::remove_dir_all(dir).ok();
