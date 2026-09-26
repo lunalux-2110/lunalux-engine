@@ -1,16 +1,27 @@
 #!/bin/bash
-# Dev-channel updater for a build-from-source box: one command, no sudo.
+# Dev-channel updater for a build-from-source box: one command; sudo only
+# to grant the receive capabilities the .deb grants (LX-09).
 #
-#   bash scripts/linux-dev-update.sh           # pull, build, install
+#   bash scripts/linux-dev-update.sh           # pull, build, install, grant capabilities
 #   bash scripts/linux-dev-update.sh setup     # say what this machine needs, change nothing
 #   bash scripts/linux-dev-update.sh --no-pull # build and install what is already here
+#   bash scripts/linux-dev-update.sh --no-caps # ...and do not ask sudo for capabilities
 #
 # This is `dev-update.sh`'s counterpart, and it exists for the same reason:
 # so nobody hand-rolls the update loop on a dev machine ever again. It keeps
 # every one of that script's promises and changes only the mechanism.
 #
-#  - **No sudo, ever.** Binaries go to ~/.local/bin, which Ubuntu's own
-#    ~/.profile already puts on PATH. The Viewer's launcher and icon go to
+#  - **No sudo, except to grant capabilities, and only when asked for at a
+#    terminal.** Binaries go to ~/.local/bin, which Ubuntu's own
+#    ~/.profile already puts on PATH. The one exception is LX-09's: the
+#    receiving binaries need `cap_sys_nice` for SCHED_FIFO (and Bench its
+#    PTP capabilities), exactly as the .deb's postinst grants them, and a
+#    file capability needs root. Every install replaces the files, which
+#    erases their capabilities, so the grant runs after every install —
+#    through `sudo` when this runs in a terminal a person can answer, and
+#    as a printed line for them to run when it does not (an ssh one-shot).
+#    `--no-caps` skips it. Without the capabilities everything still runs,
+#    at ordinary priority. The Viewer's launcher and icon go to
 #    ~/.local/share/applications and ~/.local/share/icons (LX-05), so it is
 #    in the app grid with the Mac's icon. Uninstall is `rm` of those files.
 #  - **No release tarball**, because there is none for Linux: the Mac
@@ -171,7 +182,8 @@ if [ "${1:-}" = "setup" ]; then
     for b in "${BINARIES[@]}"; do
         b=$(installed_name "$b")
         if [ -x "$BIN_DIR/$b" ]; then
-            say "  $b  $("$BIN_DIR/$b" --version 2>/dev/null | head -1 || echo '?')"
+            caps=$(/usr/sbin/getcap "$BIN_DIR/$b" 2>/dev/null | sed 's/^[^ ]* //')
+            say "  $b  $("$BIN_DIR/$b" --version 2>/dev/null | head -1 || echo '?')${caps:+  [$caps]}"
         else
             say "  $b  (not installed)"
         fi
@@ -187,7 +199,13 @@ if [ "${1:-}" = "setup" ]; then
 fi
 
 PULL=1
-[ "${1:-}" = "--no-pull" ] && PULL=0
+CAPS=1
+for arg in "$@"; do
+    case "$arg" in
+        --no-pull) PULL=0 ;;
+        --no-caps) CAPS=0 ;;
+    esac
+done
 
 check_prereqs || die "install the prerequisites above and run this again"
 
@@ -250,6 +268,34 @@ for b in "${BINARIES[@]}"; do
         say "    $name"
     fi
 done
+
+# ------------------------------------------------------------ capabilities
+
+# LX-09: what the .deb's postinst grants, granted to the dev install too, so
+# a dev box measures the receive path an operator's box runs. cap_sys_nice
+# lets the RX loop and receive sessions take SCHED_FIFO; Bench also keeps
+# PTP-06's hardware-timestamp capabilities.
+CAP_COMMANDS=(
+    "setcap cap_net_admin,cap_net_bind_service,cap_sys_nice=ep $BIN_DIR/lunalux-bench"
+    "setcap cap_sys_nice=ep $BIN_DIR/lunalux-viewer-dev $BIN_DIR/lunalux-multiview $BIN_DIR/lunalux-probe"
+)
+if [ "$CAPS" = 1 ]; then
+    if ! command -v setcap >/dev/null 2>&1 && [ ! -x /usr/sbin/setcap ]; then
+        say "==> capabilities: setcap is not installed (sudo apt install libcap2-bin); receiving at ordinary priority"
+    elif [ -t 0 ] && [ -t 1 ]; then
+        say "==> granting real-time receive priority (sudo will ask for your password)"
+        for command in "${CAP_COMMANDS[@]}"; do
+            # shellcheck disable=SC2086
+            sudo /usr/sbin/setcap ${command#setcap } || say "    could not: $command"
+        done
+    else
+        say "==> capabilities: not granted (no terminal to ask for a password). To grant them:"
+        for command in "${CAP_COMMANDS[@]}"; do
+            say "      sudo /usr/sbin/$command"
+        done
+        say "    Until then the receive threads run at ordinary priority."
+    fi
+fi
 
 # ------------------------------------------------------- desktop launchers
 

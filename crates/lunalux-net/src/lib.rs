@@ -136,7 +136,7 @@ pub use rx::{
     RxStatsSnapshot, RxThread, DEFAULT_RECV_BUFFER_BYTES,
 };
 #[cfg(unix)]
-pub use sys::{reserve_realtime, ThreadReservation};
+pub use sys::{reserve_realtime, reserve_receive_thread, ThreadReservation};
 #[cfg(unix)]
 pub use tx::{
     spawn_tx, SendPath, TxConfig, TxPacerSnapshot, TxSender, TxSocket, TxSocketConfig, TxStats,

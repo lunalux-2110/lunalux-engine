@@ -183,12 +183,7 @@ pub fn run(opts: LiveOptions, settings: &Config) -> Result<bool, String> {
     // as the difference between a queue that stays near empty and one that
     // overflows on a busy machine.
     match receiver.thread_policy() {
-        Some(p) => lunalux_log::say!(
-            "probe live: session thread: {} µs reserved per {} µs period (constraint {} µs)",
-            p.computation_ns / 1_000,
-            p.period_ns / 1_000,
-            p.constraint_ns / 1_000
-        ),
+        Some(p) => lunalux_log::say!("probe live: session thread: {p}"),
         None => lunalux_log::say!(
             "probe live: session thread: ordinary priority (no reservation granted)"
         ),

@@ -1558,6 +1558,15 @@ mod darwin_send_batch {
 /// [`RxReceiver::thread_policy`](crate::RxReceiver::thread_policy) return
 /// `None` when the thread runs at ordinary priority — because the platform
 /// has no such band, or because the kernel refused.
+///
+/// **On Linux it is a `SCHED_FIFO` priority, not a reservation** (LX-09).
+/// Linux has no time-constraint band; what keeps a receive thread running
+/// on a busy machine there is the real-time FIFO class, which needs
+/// `CAP_SYS_NICE` (the .deb grants it, and `linux-dev-update.sh` does on a
+/// dev box) or an `RLIMIT_RTPRIO`. So on Linux the three durations are zero
+/// and [`fifo_priority`](Self::fifo_priority) carries what
+/// `pthread_getschedparam` says is in force — the readback, as here, never
+/// the request.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ThreadReservation {
     /// How often the reservation assumes the thread wants CPU.
@@ -1566,6 +1575,23 @@ pub struct ThreadReservation {
     pub computation_ns: u64,
     /// Deadline by which that computation must complete.
     pub constraint_ns: u64,
+    /// Linux: the `SCHED_FIFO` priority in force. `None` on Darwin.
+    pub fifo_priority: Option<u8>,
+}
+
+impl std::fmt::Display for ThreadReservation {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.fifo_priority {
+            Some(priority) => write!(f, "SCHED_FIFO priority {priority}"),
+            None => write!(
+                f,
+                "{} µs reserved per {} µs period (constraint {} µs)",
+                self.computation_ns / 1_000,
+                self.period_ns / 1_000,
+                self.constraint_ns / 1_000
+            ),
+        }
+    }
 }
 
 /// Ask for a real-time reservation for the calling RX thread.
@@ -1794,6 +1820,7 @@ pub(crate) fn read_thread_reservation() -> Option<ThreadReservation> {
         period_ns: darwin::ticks_to_ns(policy.period as u64),
         computation_ns: darwin::ticks_to_ns(policy.computation as u64),
         constraint_ns: darwin::ticks_to_ns(policy.constraint as u64),
+        fifo_priority: None,
     })
 }
 
@@ -1860,24 +1887,108 @@ pub(crate) fn thread_cpu_time() -> Option<(u64, u64)> {
     None
 }
 
+/// Linux: what the calling thread's scheduling class is now — `Some` only
+/// while it is `SCHED_FIFO`, so a thread that lost its class reads as
+/// having no reservation, exactly as a demoted Darwin thread does.
+#[cfg(target_os = "linux")]
+pub(crate) fn read_thread_reservation() -> Option<ThreadReservation> {
+    let mut policy: libc::c_int = 0;
+    let mut param = libc::sched_param { sched_priority: 0 };
+    // SAFETY: `pthread_self` is always valid for the calling thread, and
+    // both out-pointers are live locals of the types the call writes.
+    let rc = unsafe { libc::pthread_getschedparam(libc::pthread_self(), &mut policy, &mut param) };
+    if rc != 0 || policy != libc::SCHED_FIFO {
+        return None;
+    }
+    Some(ThreadReservation {
+        period_ns: 0,
+        computation_ns: 0,
+        constraint_ns: 0,
+        fifo_priority: Some(param.sched_priority.clamp(0, 99) as u8),
+    })
+}
+
+/// Linux: move the calling thread into `SCHED_FIFO` at `priority` and say
+/// what is in force afterwards (LX-09).
+///
+/// ADR 0009's honesty rule holds here as it does for Mach: a FIFO thread
+/// that never blocks starves everything below it on its core, so only a
+/// thread that genuinely waits — the RX loop in `poll`, a session between
+/// packets — is elevated. The kernel's RT throttle (95% by default) is the
+/// backstop under sustained overload, not the plan.
+///
+/// Refused without `CAP_SYS_NICE` or an `RLIMIT_RTPRIO` at least this high:
+/// the thread keeps its ordinary priority and the caller reports `None`.
+#[cfg(target_os = "linux")]
+fn request_fifo(priority: i32) -> Option<ThreadReservation> {
+    let param = libc::sched_param {
+        sched_priority: priority,
+    };
+    // SAFETY: the calling thread's own handle and a live parameter struct.
+    let rc = unsafe { libc::pthread_setschedparam(libc::pthread_self(), libc::SCHED_FIFO, &param) };
+    if rc != 0 {
+        return None;
+    }
+    read_thread_reservation()
+}
+
+/// The RX loop's FIFO priority on Linux: above the receive sessions it
+/// feeds, because the queue between them is the RX loop's to fill and a
+/// session that preempted it would be starving its own input.
+#[cfg(target_os = "linux")]
+pub(crate) const RX_LOOP_FIFO_PRIORITY: i32 = 30;
+
+/// A receive session's FIFO priority on Linux: below the RX loop (see
+/// [`RX_LOOP_FIFO_PRIORITY`]), above everything ordinary.
+#[cfg(target_os = "linux")]
+pub(crate) const RX_SESSION_FIFO_PRIORITY: i32 = 25;
+
+/// See the Darwin implementation. Linux asks for `SCHED_FIFO` (LX-09).
+#[cfg(target_os = "linux")]
+pub(crate) fn elevate_receive_thread(_flows: usize) -> Option<ThreadReservation> {
+    request_fifo(RX_LOOP_FIFO_PRIORITY)
+}
+
 /// See the Darwin implementation. Nowhere else has a reservation to lose.
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
 pub(crate) fn read_thread_reservation() -> Option<ThreadReservation> {
     None
 }
 
-/// Nothing to ask for: no platform this crate targets besides Darwin has an
-/// unprivileged real-time band worth reaching for from a library.
-#[cfg(not(target_os = "macos"))]
+/// Nothing to ask for on a platform with no real-time class this crate
+/// knows how to reach.
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
 pub(crate) fn elevate_receive_thread(_flows: usize) -> Option<ThreadReservation> {
     None
 }
 
 /// See the Darwin implementation. Elsewhere this is a no-op that says so,
 /// so a caller needs no `cfg` of its own.
+///
+/// **Still a no-op on Linux**, deliberately: this is also what a *sender's*
+/// pacer asks for, and a pacer spin-waits its last microseconds — exactly
+/// the thread `SCHED_FIFO` must not be given. Receive threads, which block,
+/// ask [`reserve_receive_thread`] instead.
 #[cfg(not(target_os = "macos"))]
 pub fn reserve_realtime(_period_ns: u64, _computation_ns: u64) -> Option<ThreadReservation> {
     None
+}
+
+/// The real-time treatment for a **receive** session thread (LX-09): the
+/// Mach reservation on Darwin — [`reserve_realtime`], unchanged — and
+/// `SCHED_FIFO` at [`RX_SESSION_FIFO_PRIORITY`] on Linux, where the
+/// reservation has no counterpart. Receive threads block between packets,
+/// which is the condition both classes demand.
+pub fn reserve_receive_thread(period_ns: u64, computation_ns: u64) -> Option<ThreadReservation> {
+    #[cfg(target_os = "linux")]
+    {
+        let _ = (period_ns, computation_ns);
+        request_fifo(RX_SESSION_FIFO_PRIORITY)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        reserve_realtime(period_ns, computation_ns)
+    }
 }
 
 #[cfg(all(test, target_os = "macos"))]

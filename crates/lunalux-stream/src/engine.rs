@@ -670,6 +670,8 @@ pub struct CodedReceiver {
     stats: Arc<CodedSessionStats>,
     receive_path: Option<ReceivePath>,
     thread_policy: Option<ThreadReservation>,
+    /// What the RX loop feeding this session is running under (LX-09).
+    rx_thread_policy: Option<ThreadReservation>,
     /// The flow slot this session holds on a growable shared RX thread,
     /// for [`Engine::leave_coded_receiver`] to give back (MV-05).
     ///
@@ -735,6 +737,13 @@ impl CodedReceiver {
     /// The real-time reservation in force on the session thread.
     pub fn thread_policy(&self) -> Option<ThreadReservation> {
         self.thread_policy
+    }
+
+    /// The real-time class in force on the RX loop that feeds this session
+    /// (LX-09) — a Mach reservation on Darwin, `SCHED_FIFO` on Linux, or
+    /// `None` at ordinary priority. Read back, never the request.
+    pub fn rx_thread_policy(&self) -> Option<ThreadReservation> {
+        self.rx_thread_policy
     }
 
     /// Which flow of a growable shared RX thread this session reads, or
@@ -1466,8 +1475,10 @@ impl Engine {
             config.packet_queue_capacity,
         )?;
         let receive_path = Some(source.receive_path());
+        let rx_thread_policy = source.thread_policy();
         let mut receiver = self.start_coded_receiver(prepared, source, FlowId(0))?;
         receiver.receive_path = receive_path;
+        receiver.rx_thread_policy = rx_thread_policy;
         Ok(receiver)
     }
 
@@ -1513,6 +1524,7 @@ impl Engine {
             stats,
             receive_path: None,
             thread_policy,
+            rx_thread_policy: None,
             flow: None,
             // Filled in by `join_coded_receiver` for a session on a shared
             // thread; a session on its own socket has no flow to read a
@@ -1585,8 +1597,10 @@ impl Engine {
         })?;
         let id = flow.flow();
         let link = flow.link();
+        let rx_thread_policy = self.rx_threads[group.thread].thread_policy();
         let mut receiver = self.start_coded_receiver(prepared, flow, id)?;
         receiver.receive_path = group.receive_path;
+        receiver.rx_thread_policy = rx_thread_policy;
         receiver.link = link;
         receiver.flow = Some(id);
         Ok(receiver)

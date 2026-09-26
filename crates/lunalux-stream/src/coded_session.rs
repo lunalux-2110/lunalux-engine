@@ -52,7 +52,7 @@ use std::time::{Duration, Instant};
 use lunalux_codec_host::{CodecFrameMut, CodecPlugin, Decoder};
 
 use crate::planar_stage::PlanarStage;
-use lunalux_net::{reserve_realtime, FlowId, RxPacket, ThreadReservation};
+use lunalux_net::{reserve_receive_thread, FlowId, RxPacket, ThreadReservation};
 use lunalux_timebase::{MediaTime, TimeBase};
 use st2110_core::coded::{self, UnitAssembler};
 use st2110_core::reassemble::{
@@ -285,7 +285,7 @@ impl CodedReceiverSession {
         let thread = thread::Builder::new()
             .name(format!("lunalux-coded-rx-{}", id.0))
             .spawn(move || {
-                let _ = policy_tx.send(reserve_realtime(
+                let _ = policy_tx.send(reserve_receive_thread(
                     RESERVATION_PERIOD.as_nanos() as u64,
                     RESERVATION_COMPUTATION.as_nanos() as u64,
                 ));

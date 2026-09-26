@@ -230,14 +230,19 @@ pub fn run(
         lunalux_log::say!("probe live: receive path: {path}");
     }
     match receiver.thread_policy() {
-        Some(p) => lunalux_log::say!(
-            "probe live: session thread: {} µs reserved per {} µs period (constraint {} µs)",
-            p.computation_ns / 1_000,
-            p.period_ns / 1_000,
-            p.constraint_ns / 1_000
-        ),
+        Some(p) => lunalux_log::say!("probe live: session thread: {p}"),
         None => lunalux_log::say!(
             "probe live: session thread: ordinary priority (no reservation granted)"
+        ),
+    }
+    // The RX loop's own, since LX-09 made it a separate question on Linux:
+    // the thread that drains the socket is the one a busy machine starves
+    // first, and whether it got SCHED_FIFO is what the dev install's
+    // capabilities decide.
+    match receiver.rx_thread_policy() {
+        Some(p) => lunalux_log::say!("probe live: rx thread: {p}"),
+        None => lunalux_log::say!(
+            "probe live: rx thread: ordinary priority (no real-time class granted)"
         ),
     }
 

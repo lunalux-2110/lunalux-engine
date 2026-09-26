@@ -48,7 +48,7 @@ use std::sync::{mpsc, Arc};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
-use lunalux_net::{reserve_realtime, FlowId, RxPacket, ThreadReservation};
+use lunalux_net::{reserve_receive_thread, FlowId, RxPacket, ThreadReservation};
 use lunalux_timebase::{MediaTime, TimeBase};
 use st2110_core::audio::{PacketOutcome, PacketTracker};
 use st2110_core::rtp;
@@ -165,7 +165,7 @@ impl AudioReceiverSession {
         let thread = thread::Builder::new()
             .name(format!("lunalux-audio-{}", id.0))
             .spawn(move || {
-                let _ = policy_tx.send(reserve_realtime(
+                let _ = policy_tx.send(reserve_receive_thread(
                     RESERVATION_PERIOD.as_nanos() as u64,
                     RESERVATION_COMPUTATION.as_nanos() as u64,
                 ));

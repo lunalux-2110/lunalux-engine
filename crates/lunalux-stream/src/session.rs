@@ -21,7 +21,7 @@ use std::sync::{mpsc, Arc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use lunalux_net::{reserve_realtime, FlowId, RxPacket, ThreadReservation};
+use lunalux_net::{reserve_receive_thread, FlowId, RxPacket, ThreadReservation};
 use lunalux_timebase::{MediaTime, TimeBase};
 use st2110_core::reassemble::{
     DiscardReason, FrameAssembler, FrameReport, PacketMeta, PacketOutcome,
@@ -182,7 +182,7 @@ impl ReceiverSession {
                 // while the RX thread carried on filling it. Best-effort,
                 // exactly like the RX thread's: a refusal leaves ordinary
                 // priority, which still receives, just more starvably.
-                let _ = policy_tx.send(reserve_realtime(
+                let _ = policy_tx.send(reserve_receive_thread(
                     RESERVATION_PERIOD.as_nanos() as u64,
                     RESERVATION_COMPUTATION.as_nanos() as u64,
                 ));
