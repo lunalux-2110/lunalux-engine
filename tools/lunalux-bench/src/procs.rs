@@ -250,7 +250,7 @@ fn basename(name: &str) -> &str {
     name.rsplit('/').next().unwrap_or(name)
 }
 
-fn is_lunalux(ucomm: &str) -> bool {
+pub(crate) fn is_lunalux(ucomm: &str) -> bool {
     let name = basename(ucomm);
     NAME_PREFIXES.iter().any(|prefix| name.starts_with(prefix))
 }

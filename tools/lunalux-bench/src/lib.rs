@@ -72,6 +72,7 @@ pub mod slots;
 pub mod startup;
 pub mod status;
 pub mod ui;
+pub mod utilization;
 pub mod verdict;
 pub mod watch;
 

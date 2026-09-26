@@ -1161,13 +1161,37 @@ impl App {
         }
     }
 
+    /// This machine's node label — the `<host>` every name carries.
+    pub fn machine_label(&self) -> &str {
+        &self.machine_label
+    }
+
+    /// What the live viewer session is showing, stream by stream — for the
+    /// utilization page's receiver rows (TOOL-06). Empty when no viewer is
+    /// open.
+    pub fn live_watch_sources(&self) -> Vec<watch::WatchSource> {
+        self.watch
+            .lock()
+            .unwrap()
+            .as_ref()
+            .filter(|handle| !handle.is_finished())
+            .map(|handle| handle.sources())
+            .unwrap_or_default()
+    }
+
     /// The file the Settings panel reads from and writes to.
     pub fn config_path(&self) -> PathBuf {
         self.config_path.clone()
     }
 
     /// Starts the background poll that keeps the status panel live.
+    ///
+    /// Also starts the utilization sampler (TOOL-06) — here rather than
+    /// beside this call, because both the CLI and the `.app` call this and
+    /// R-23 is what happens when one of them is left to remember a second
+    /// call.
     pub fn spawn_status_poller(self: &Arc<Self>) {
+        crate::utilization::spawn(Arc::clone(self));
         let app = Arc::clone(self);
         std::thread::Builder::new()
             .name("bench-status".into())

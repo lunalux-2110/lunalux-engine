@@ -175,6 +175,18 @@ pub fn flag(body: &Value, field: &str) -> bool {
 /// pool for the changes long poll already, and this is shorter.
 pub const PTP_SCAN: &str = "ptp-scan";
 
+/// `GET` — how busy this machine is: CPU, memory, GPU, and every network
+/// interface's bits per second in and out against its link speed, plus
+/// what the host's own senders and receivers account for (TOOL-06, ADR
+/// 0034 §4).
+///
+/// No token, for [`PTP`]'s reason: it reports the host, not anything an
+/// attachment owns. The service does not measure anything itself — it
+/// knows nothing about its host (ADR 0022) — so the body is the document
+/// the host last published, verbatim, and a `503` before the host's first
+/// measurement.
+pub const UTILIZATION: &str = "utilization";
+
 /// This machine's PTP clock, as the control channel reports it.
 pub fn ptp_status_json(status: &crate::ptp::PtpStatus) -> Value {
     json!({
