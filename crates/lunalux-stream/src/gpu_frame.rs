@@ -16,8 +16,54 @@
 use lunalux_timebase::MediaTime;
 use st2110_core::format::VideoFormat;
 
-use crate::frame::FrameIntegrity;
+use crate::frame::{FrameIntegrity, VideoFrame};
 use crate::planar_frame::PlanarFrame;
+
+/// What every delivered video frame says about itself, whatever its pixels
+/// are in (LX-09).
+///
+/// A display's statistics and an A/V skew measurement read these and
+/// nothing else, so one implementation of each serves a packed
+/// [`VideoFrame`] and a [`GpuVideoFrame`] alike — which is what keeps the
+/// GPU consumer's numbers the same numbers as the packed one's.
+pub trait DeliveredFrame {
+    fn width(&self) -> u32;
+    fn height(&self) -> u32;
+    /// RTP timestamp (90 kHz) of the frame.
+    fn rtp_time(&self) -> u32;
+    /// When the frame started arriving, on the session's timebase.
+    fn arrival(&self) -> MediaTime;
+    fn integrity(&self) -> FrameIntegrity;
+    /// Frames the session assembled before this one.
+    fn index(&self) -> u64;
+}
+
+macro_rules! delivered_frame {
+    ($t:ty) => {
+        impl DeliveredFrame for $t {
+            fn width(&self) -> u32 {
+                self.width
+            }
+            fn height(&self) -> u32 {
+                self.height
+            }
+            fn rtp_time(&self) -> u32 {
+                self.rtp_time
+            }
+            fn arrival(&self) -> MediaTime {
+                self.arrival
+            }
+            fn integrity(&self) -> FrameIntegrity {
+                self.integrity
+            }
+            fn index(&self) -> u64 {
+                self.index
+            }
+        }
+    };
+}
+delivered_frame!(VideoFrame);
+delivered_frame!(GpuVideoFrame);
 
 /// One decoded frame, as GPU-resident planes.
 #[derive(Debug)]

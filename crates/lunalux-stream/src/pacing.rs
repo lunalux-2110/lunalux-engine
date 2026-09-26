@@ -62,10 +62,14 @@ const TARGET_DELAY_PERIODS: i64 = 1;
 const NS_PER_SEC: f64 = 1_000_000_000.0;
 
 /// What the display should do this refresh.
+///
+/// Generic over the frame since LX-09 — a [`VideoFrame`] of packed bytes or
+/// a [`crate::GpuVideoFrame`] of GPU planes — because the pacer never looks
+/// inside one: it decides *when*, and a frame's pixels have no say in that.
 #[derive(Debug)]
-pub enum Tick {
+pub enum Tick<T = VideoFrame> {
     /// Put this frame on screen. Dropping it recycles its buffer, as ever.
-    Show(VideoFrame),
+    Show(T),
     /// Show the frame already on screen for another refresh. Either the
     /// schedule says the next frame is not due yet (an ordinary repeat on
     /// a stream slower than the display), or it is due and has not arrived
@@ -76,9 +80,9 @@ pub enum Tick {
     Idle,
 }
 
-impl Tick {
+impl<T> Tick<T> {
     /// The frame to display, if this tick produced a new one.
-    pub fn frame(&self) -> Option<&VideoFrame> {
+    pub fn frame(&self) -> Option<&T> {
         match self {
             Tick::Show(frame) => Some(frame),
             Tick::Repeat | Tick::Idle => None,
@@ -128,7 +132,7 @@ impl PacingStats {
 /// thread owns the window, is driven once per refresh, and holds at most
 /// one frame of its own.
 #[derive(Debug)]
-pub struct DisplayPacer {
+pub struct DisplayPacer<T = VideoFrame> {
     /// The rate the SDP declared, as a frame period in nanoseconds — the
     /// schedule to keep until the estimator has measured a real one.
     /// `None` for a receiver configured without an SDP.
@@ -139,12 +143,12 @@ pub struct DisplayPacer {
     next_due: Option<MediaTime>,
     /// The frame that will go up next, held out of the queue so the
     /// schedule — not the queue's contents — decides when it appears.
-    pending: Option<VideoFrame>,
+    pending: Option<T>,
     shown_anything: bool,
     stats: PacingStats,
 }
 
-impl DisplayPacer {
+impl<T> DisplayPacer<T> {
     /// A pacer for a stream whose SDP declared `frame_rate` (a zero
     /// numerator means it declared none).
     pub fn new(frame_rate: Rational) -> Self {
@@ -188,7 +192,7 @@ impl DisplayPacer {
     /// `now` must come from the same timebase the session stamps arrivals
     /// with — the engine's clock — because the schedule is anchored to a
     /// frame's arrival.
-    pub fn tick(&mut self, frames: &FrameReceiver, now: MediaTime) -> Tick {
+    pub fn tick(&mut self, frames: &FrameReceiver<T>, now: MediaTime) -> Tick<T> {
         let Some(period_ns) = self.period_ns() else {
             return self.tick_unpaced(frames);
         };
@@ -262,7 +266,7 @@ impl DisplayPacer {
     /// schedule to keep. Show the newest frame there is, which is what a
     /// display with no other information should do, and count what that
     /// passes over.
-    fn tick_unpaced(&mut self, frames: &FrameReceiver) -> Tick {
+    fn tick_unpaced(&mut self, frames: &FrameReceiver<T>) -> Tick<T> {
         let pending = self.pending.take();
         match frames.try_recv_latest() {
             Some((newest, discarded)) => {
@@ -282,7 +286,7 @@ impl DisplayPacer {
         }
     }
 
-    fn repeat_or_idle(&mut self) -> Tick {
+    fn repeat_or_idle(&mut self) -> Tick<T> {
         if self.shown_anything {
             self.stats.frames_repeated += 1;
             Tick::Repeat

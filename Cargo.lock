@@ -1863,6 +1863,7 @@ dependencies = [
  "lunalux-pcap",
  "lunalux-sdp",
  "lunalux-stream",
+ "lunalux-surface",
  "lunalux-timebase",
  "objc2 0.6.4",
  "objc2-io-surface",

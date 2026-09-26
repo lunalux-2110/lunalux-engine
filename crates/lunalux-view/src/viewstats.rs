@@ -23,7 +23,7 @@
 
 use std::time::{Duration, Instant};
 
-use lunalux_stream::{FrameIntegrity, VideoFrame};
+use lunalux_stream::{DeliveredFrame, FrameIntegrity};
 use st2110_core::VIDEO_RTP_CLOCK_HZ;
 
 /// How long the damaged-frame indicator stays lit after the last damaged
@@ -218,22 +218,22 @@ impl ViewStats {
     /// that were queued and are now stale. Those are counted through the
     /// index gap below rather than separately: the gap is the honest total,
     /// however the frames were lost.
-    pub fn record_frame(&mut self, frame: &VideoFrame, now: Instant) {
-        self.geometry = Some((frame.width, frame.height));
+    pub fn record_frame(&mut self, frame: &impl DeliveredFrame, now: Instant) {
+        self.geometry = Some((frame.width(), frame.height()));
         self.last_frame_at = Some(now);
         self.frames_shown += 1;
-        self.last_integrity = Some(frame.integrity);
+        self.last_integrity = Some(frame.integrity());
 
         if let Some(previous) = self.last_index {
             // `index` counts frames the session assembled, so a jump is
             // real loss between the session and this window.
-            let gap = frame.index.saturating_sub(previous).saturating_sub(1);
+            let gap = frame.index().saturating_sub(previous).saturating_sub(1);
             self.index_gaps += gap;
             self.largest_gap = self.largest_gap.max(gap);
         }
-        self.last_index = Some(frame.index);
+        self.last_index = Some(frame.index());
 
-        if let FrameIntegrity::Damaged { missing_packets } = frame.integrity {
+        if let FrameIntegrity::Damaged { missing_packets } = frame.integrity() {
             self.damaged_frames += 1;
             self.last_damage = Some((now, missing_packets));
         }
@@ -252,8 +252,8 @@ impl ViewStats {
         //     it, a viewer showing every third frame of a 30 fps stream
         //     confidently reports 10 fps — and blames the sender.
         if let Some((previous_rtp, previous_index)) = self.previous {
-            let ticks = frame.rtp_time.wrapping_sub(previous_rtp) as f64;
-            let frames = frame.index.saturating_sub(previous_index) as f64;
+            let ticks = frame.rtp_time().wrapping_sub(previous_rtp) as f64;
+            let frames = frame.index().saturating_sub(previous_index) as f64;
             if frames > 0.0 {
                 let period = ticks / frames;
                 if period > 0.0 && period <= MAX_FRAME_TICKS as f64 {
@@ -264,7 +264,7 @@ impl ViewStats {
                 }
             }
         }
-        self.previous = Some((frame.rtp_time, frame.index));
+        self.previous = Some((frame.rtp_time(), frame.index()));
     }
 
     /// Record that the window redrew.
@@ -367,6 +367,7 @@ impl Default for ViewStats {
 mod tests {
     use super::*;
     use lunalux_net::BufferPool;
+    use lunalux_stream::VideoFrame;
     use lunalux_timebase::MediaTime;
     use st2110_core::format::{Colorimetry, VideoFormat};
 

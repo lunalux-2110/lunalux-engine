@@ -98,7 +98,18 @@ impl GpuContext {
         // only the re-send is unavailable, which it says by name rather
         // than by failing to open a window. Metal has it, so on this
         // project's first target it is always there.
-        let wanted = wgpu::Features::TEXTURE_FORMAT_16BIT_NORM;
+        //
+        // LX-09: on Linux, also the dma-buf import a compressed stream's
+        // GPU planes arrive through (`planar_view`). Asked for, never
+        // required, by the same rule: without it those planes reach the
+        // window through host memory instead, which is slower and says so.
+        let wanted = wgpu::Features::TEXTURE_FORMAT_16BIT_NORM
+            | if cfg!(target_os = "linux") {
+                wgpu::Features::VULKAN_EXTERNAL_MEMORY_FD
+                    | wgpu::Features::VULKAN_EXTERNAL_MEMORY_DMA_BUF
+            } else {
+                wgpu::Features::empty()
+            };
         let required_features = adapter.features() & wanted;
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             label: Some("lunalux-viewer-dev"),

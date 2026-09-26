@@ -44,10 +44,10 @@ use std::sync::{Arc, Mutex};
 use lunalux_net::{FlowId, InterfaceSelector};
 use lunalux_sdp::model::Rational;
 use lunalux_stream::{
-    AudioReceiverConfig, AvSync, CodedReceiver, CodedReceiverConfig, Engine, Receiver,
-    ReceiverConfig, RtcpReceiverConfig, RxGroup, SessionStatsSnapshot, DEFAULT_FRAME_POOL_FRAMES,
-    DEFAULT_FRAME_QUEUE_CAPACITY, DEFAULT_PACKET_BUFFER_BYTES, DEFAULT_PACKET_POOL_BUFFERS,
-    DEFAULT_PACKET_QUEUE_CAPACITY,
+    AudioReceiverConfig, AvSync, CodedReceiver, CodedReceiverConfig, ConsumerFrames, Engine,
+    FrameReceiver, GpuVideoFrame, Receiver, ReceiverConfig, RtcpReceiverConfig, RxGroup,
+    SessionStatsSnapshot, StreamError, DEFAULT_FRAME_POOL_FRAMES, DEFAULT_FRAME_QUEUE_CAPACITY,
+    DEFAULT_PACKET_BUFFER_BYTES, DEFAULT_PACKET_POOL_BUFFERS, DEFAULT_PACKET_QUEUE_CAPACITY,
 };
 use lunalux_timebase::{SystemTimeBase, TimeBase};
 use st2110_core::format::{Colorimetry, VideoFormat};
@@ -275,10 +275,23 @@ impl RunningSource {
 
     /// The frames this stream is delivering. The same queue and the same
     /// `VideoFrame` either way.
+    ///
+    /// Empty for a compressed stream whose frames arrive on the GPU instead
+    /// — see [`gpu_frames`](Self::gpu_frames).
     pub fn frames(&self) -> &lunalux_stream::FrameReceiver {
         match &self.feed {
             Feed::Raw(receiver) => receiver.frames(),
             Feed::Coded(receiver) => receiver.frames(),
+        }
+    }
+
+    /// The decoded frames as GPU planes, for a compressed stream this
+    /// window took that way (LX-09, Linux); `None` otherwise, when
+    /// [`frames`](Self::frames) carries everything.
+    pub fn gpu_frames(&self) -> Option<&FrameReceiver<GpuVideoFrame>> {
+        match &self.feed {
+            Feed::Raw(_) => None,
+            Feed::Coded(receiver) => receiver.gpu_frames(),
         }
     }
 
@@ -1125,9 +1138,13 @@ pub fn start_growable(
             codecs.plugin_for(codec_dir.as_deref(), &config.media_subtype, &labels[index])?;
         let frame_rate = config.frame_rate;
         let receiver = match &group {
-            Some(group) => engine
-                .join_coded_receiver(group, (**config).clone(), &plugin)
-                .map_err(|e| format!("{}: {e}", labels[index]))?,
+            Some(group) => start_coded(
+                &mut engine,
+                Some(group),
+                (**config).clone(),
+                &plugin,
+                &labels[index],
+            )?,
             // No shared thread to join, because this set has no
             // uncompressed stream to have opened one: a standalone
             // compressed viewer (MV-02's case, and unchanged by MV-05), or a
@@ -1148,9 +1165,13 @@ pub fn start_growable(
                         specs.len()
                     );
                 }
-                engine
-                    .add_coded_receiver((**config).clone(), &plugin)
-                    .map_err(|e| format!("{}: {e}", labels[index]))?
+                start_coded(
+                    &mut engine,
+                    None,
+                    (**config).clone(),
+                    &plugin,
+                    &labels[index],
+                )?
             }
         };
         streams[index] = Some(RunningSource {
@@ -1270,9 +1291,7 @@ fn join_one(
                     let plugin =
                         codecs.plugin_for(codec_dir.as_deref(), &config.media_subtype, &label)?;
                     let frame_rate = config.frame_rate;
-                    let receiver = engine
-                        .join_coded_receiver(group, *config, &plugin)
-                        .map_err(|e| format!("{label}: {e}"))?;
+                    let receiver = start_coded(engine, Some(group), *config, &plugin, &label)?;
                     (Feed::Coded(Box::new(receiver)), frame_rate)
                 }
                 Prepared::Replay { .. } | Prepared::Done => {
@@ -1361,6 +1380,60 @@ fn start_audio(
 }
 
 #[allow(clippy::too_many_arguments)]
+/// How this platform's window takes a compressed stream's frames (LX-09).
+///
+/// **On Linux, as GPU planes**: the decoder writes dma-bufs and the window
+/// imports them, so nothing is read back across PCIe, converted on the CPU
+/// or uploaded again — the-brain measured that round trip at more than a
+/// frame interval at 1080p60. On macOS, packed frames as before: the Mac's
+/// window has no planar import yet, and a unified-memory Mac keeps up
+/// without one. `LUNALUX_CODED_CONSUMER=packed` takes the packed path on
+/// Linux too, for an A/B against the path this replaces.
+fn preferred_consumer() -> ConsumerFrames {
+    let forced_packed = std::env::var("LUNALUX_CODED_CONSUMER").is_ok_and(|v| v == "packed");
+    if cfg!(target_os = "linux") && !forced_packed {
+        ConsumerFrames::Gpu
+    } else {
+        ConsumerFrames::Packed
+    }
+}
+
+/// Start a compressed receiver the way this window takes its frames — and
+/// packed after all, said out loud, if the session refuses GPU frames
+/// (no GPU the plugin can share, or a plugin that does not take them).
+fn start_coded(
+    engine: &mut Engine,
+    group: Option<&RxGroup>,
+    mut config: CodedReceiverConfig,
+    plugin: &lunalux_codec_host::CodecPlugin,
+    label: &str,
+) -> Result<CodedReceiver, String> {
+    let attempt = |engine: &mut Engine, config: CodedReceiverConfig| match group {
+        Some(group) => engine.join_coded_receiver(group, config, plugin),
+        None => engine.add_coded_receiver(config, plugin),
+    };
+    config.consumer = preferred_consumer();
+    let packed_pool = config.frame_pool_frames;
+    if config.consumer == ConsumerFrames::Gpu {
+        // A window holds each frame until the GPU pass reading it has
+        // finished, on top of the queue and the pacer's one in hand — two
+        // more than a packed frame, which is released once uploaded.
+        config.frame_pool_frames = config.frame_pool_frames.max(8);
+    }
+    match attempt(engine, config.clone()) {
+        Ok(receiver) => Ok(receiver),
+        Err(StreamError::GpuFrames { reason }) => {
+            lunalux_log::say!(
+                "viewer-dev: {label}: decoding into host memory — GPU frames are unavailable ({reason})"
+            );
+            config.consumer = ConsumerFrames::Packed;
+            config.frame_pool_frames = packed_pool;
+            attempt(engine, config).map_err(|e| format!("{label}: {e}"))
+        }
+        Err(e) => Err(format!("{label}: {e}")),
+    }
+}
+
 fn prepare_pcap(
     path: &Path,
     sdp: Option<&Path>,

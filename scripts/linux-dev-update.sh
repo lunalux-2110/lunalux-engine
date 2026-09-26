@@ -275,9 +275,13 @@ done
 # a dev box measures the receive path an operator's box runs. cap_sys_nice
 # lets the RX loop and receive sessions take SCHED_FIFO; Bench also keeps
 # PTP-06's hardware-timestamp capabilities.
+# One file per command: setcap takes a capability set per file, so a list
+# of files after one set is refused.
 CAP_COMMANDS=(
     "setcap cap_net_admin,cap_net_bind_service,cap_sys_nice=ep $BIN_DIR/lunalux-bench"
-    "setcap cap_sys_nice=ep $BIN_DIR/lunalux-viewer-dev $BIN_DIR/lunalux-multiview $BIN_DIR/lunalux-probe"
+    "setcap cap_sys_nice=ep $BIN_DIR/lunalux-viewer-dev"
+    "setcap cap_sys_nice=ep $BIN_DIR/lunalux-multiview"
+    "setcap cap_sys_nice=ep $BIN_DIR/lunalux-probe"
 )
 if [ "$CAPS" = 1 ]; then
     if ! command -v setcap >/dev/null 2>&1 && [ ! -x /usr/sbin/setcap ]; then
