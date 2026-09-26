@@ -25,7 +25,7 @@
 use std::collections::HashMap;
 use std::net::{Ipv4Addr, SocketAddrV4, UdpSocket};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -113,6 +113,59 @@ fn free_port() -> u16 {
         .port()
 }
 
+/// Start `lunalux-pattern latency --codec null` to the two ports for
+/// `seconds`, writing its SDPs into `out`.
+fn pattern(codecs: &Scratch, out: &Scratch, raw_port: u16, coded_port: u16, seconds: f64) -> Child {
+    let settings = no_settings(out);
+    let raw_sdp = out.path().join("raw.sdp");
+    Command::new(pattern_bin())
+        .args(["--config", settings.to_str().unwrap(), "latency"])
+        .args(["--size", &format!("{WIDTH}x{HEIGHT}")])
+        .args(["--rate", &RATE.to_string()])
+        .args(["--dest", &format!("127.0.0.1:{raw_port}")])
+        .args(["--sdp-out", raw_sdp.to_str().unwrap()])
+        .args(["--codec", "null"])
+        .args(["--codec-dir", codecs.path().to_str().unwrap()])
+        .args(["--codec-dest", &format!("127.0.0.1:{coded_port}")])
+        .args(["--duration", &seconds.to_string()])
+        .args(["--overlay", "off"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("the pattern starts")
+}
+
+/// The raw and compressed SDPs a [`pattern`] run wrote into `out`. The
+/// compressed one lands beside the raw one, named for the codec — the
+/// default this test relies on rather than overrides.
+fn descriptions(out: &Scratch) -> (String, String) {
+    (
+        wait_for_file(&out.path().join("raw.sdp"), Duration::from_secs(10)),
+        wait_for_file(
+            &out.path().join("raw-lunalux-null.sdp"),
+            Duration::from_secs(10),
+        ),
+    )
+}
+
+fn raw_receiver_config(sdp: &str) -> ReceiverConfig {
+    ReceiverConfig::from_stream_description(
+        &lunalux_sdp::parse(sdp)
+            .expect("the raw SDP parses")
+            .description,
+    )
+    .expect("the raw stream is receivable")
+}
+
+fn coded_receiver_config(sdp: &str) -> CodedReceiverConfig {
+    CodedReceiverConfig::from_stream_description(
+        &lunalux_sdp::parse(sdp)
+            .expect("the compressed SDP parses")
+            .description,
+    )
+    .expect("the compressed stream is receivable")
+}
+
 /// A settings file that says nothing, so this machine's own settings
 /// (interface, send range) cannot steer the run.
 fn no_settings(scratch: &Scratch) -> PathBuf {
@@ -173,43 +226,39 @@ fn read_counter(data: &[u8]) -> Option<u64> {
 }
 
 /// Everything one stream delivered — counter → (RTP timestamp, bytes) —
-/// and how many complete frames carried no readable strip, before the
-/// first readable one and after it.
+/// and how many complete frames carried no readable strip.
 ///
-/// **The join frame, and only the join frame, may be unreadable.** The
-/// receivers here bind after the pattern has started, so each joins its
-/// stream partway through a frame. The raw receiver reports that frame
-/// damaged. The compressed one has been seen (gate, 2026-09-24) to deliver
-/// it marked *complete*, with the units it never saw filled by the null
-/// codec's loss fill — a receive-side matter recorded in LAT-01's notes,
-/// not the generator's. So a first unreadable frame is tolerated and
-/// counted; an unreadable frame after a readable one is a failure.
+/// **No frame may be unreadable.** The receivers are bound before the
+/// pattern sends its first packet (see the test), so neither joins a
+/// stream partway through a frame, and every complete frame is a whole
+/// one. That is the capture this test needs, not a nicety: the compressed
+/// receiver can deliver a mid-frame join marked *complete*, with the units
+/// it never saw filled by the null codec's loss fill (LAT-01's notes;
+/// caught red-handed by TEST-02, 1 run in 12 on the-brain — the top 12
+/// rows grey, the strip below them intact, so "frame 1 differs").
 struct Collected {
     frames: HashMap<u64, (u32, Vec<u8>)>,
-    unreadable_at_join: u32,
-    unreadable_after: u32,
+    unreadable: u32,
 }
 
 fn collect(frames: &lunalux_stream::FrameReceiver, until: Instant) -> Collected {
     let mut out = Collected {
         frames: HashMap::new(),
-        unreadable_at_join: 0,
-        unreadable_after: 0,
+        unreadable: 0,
     };
     while Instant::now() < until {
         let Some(frame): Option<VideoFrame> = frames.recv_timeout(Duration::from_millis(50)) else {
             continue;
         };
         if !frame.is_complete() {
-            continue; // the join's partial frame, said so
+            continue; // damaged, and said so: evidence of neither claim
         }
         match read_counter(&frame.data) {
             Some(counter) => {
                 out.frames
                     .insert(counter, (frame.rtp_time, frame.data.to_vec()));
             }
-            None if out.frames.is_empty() => out.unreadable_at_join += 1,
-            None => out.unreadable_after += 1,
+            None => out.unreadable += 1,
         }
     }
     out
@@ -218,62 +267,59 @@ fn collect(frames: &lunalux_stream::FrameReceiver, until: Instant) -> Collected 
 #[test]
 fn the_raw_and_compressed_streams_carry_the_same_frame_in_the_same_slot() {
     let codecs = Scratch::with_null_codec();
-    let out = Scratch::new("sdp");
-    let settings = no_settings(&out);
     let raw_port = free_port();
     let coded_port = free_port();
     // Somebody listening on the raw flow's RTCP port, so the sender's
     // reports are not answered with port-unreachable.
     let _rtcp = UdpSocket::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, raw_port + 1));
-    let raw_sdp = out.path().join("raw.sdp");
 
-    let mut pattern = Command::new(pattern_bin())
-        .args(["--config", settings.to_str().unwrap(), "latency"])
-        .args(["--size", &format!("{WIDTH}x{HEIGHT}")])
-        .args(["--rate", &RATE.to_string()])
-        .args(["--dest", &format!("127.0.0.1:{raw_port}")])
-        .args(["--sdp-out", raw_sdp.to_str().unwrap()])
-        .args(["--codec", "null"])
-        .args(["--codec-dir", codecs.path().to_str().unwrap()])
-        .args(["--codec-dest", &format!("127.0.0.1:{coded_port}")])
-        .args(["--duration", &SEND_SECONDS.to_string()])
-        .args(["--overlay", "off"])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("the pattern starts");
-
-    // The compressed SDP lands beside the raw one, named for the codec —
-    // the default this test relies on rather than overrides.
-    let raw_text = wait_for_file(&raw_sdp, Duration::from_secs(10));
-    let coded_text = wait_for_file(
-        &out.path().join("raw-lunalux-null.sdp"),
-        Duration::from_secs(10),
+    // **Receivers first, then the stream.** A receiver configured from the
+    // SDP of the run it receives binds after that run has started sending,
+    // and joins it partway through a frame — the one frame no receiver can
+    // vouch for (see `Collected`). So a run of no length describes the two
+    // streams first, the receivers bind from that description, and only
+    // then does the real run start, into sockets already waiting for it.
+    let described = Scratch::new("described");
+    let describing = pattern(&codecs, &described, raw_port, coded_port, 0.0);
+    let (raw_text, coded_text) = descriptions(&described);
+    let described_run = describing
+        .wait_with_output()
+        .expect("the describing run exits");
+    assert!(
+        described_run.status.success(),
+        "the describing run failed:\n{}",
+        String::from_utf8_lossy(&described_run.stderr)
     );
+    let raw_config = raw_receiver_config(&raw_text);
+    let coded_config = coded_receiver_config(&coded_text);
+    assert_eq!(coded_config.media_subtype, "lunalux-null");
 
     let timebase: Arc<dyn TimeBase> = Arc::new(SystemTimeBase::new());
     let mut engine = Engine::new(timebase);
-    let raw_config = ReceiverConfig::from_stream_description(
-        &lunalux_sdp::parse(&raw_text)
-            .expect("the raw SDP parses")
-            .description,
-    )
-    .expect("the raw stream is receivable");
     let raw = engine
-        .add_receiver(raw_config)
+        .add_receiver(raw_config.clone())
         .expect("the raw receiver binds");
     let registry = CodecRegistry::load_dir(codecs.path()).expect("the codec directory loads");
     let plugin = registry.find_by_id("null").expect("the null codec loads");
-    let coded_config = CodedReceiverConfig::from_stream_description(
-        &lunalux_sdp::parse(&coded_text)
-            .expect("the compressed SDP parses")
-            .description,
-    )
-    .expect("the compressed stream is receivable");
-    assert_eq!(coded_config.media_subtype, "lunalux-null");
     let coded = engine
-        .add_coded_receiver(coded_config, plugin)
+        .add_coded_receiver(coded_config.clone(), plugin)
         .expect("the compressed receiver binds");
+
+    let out = Scratch::new("sdp");
+    let mut pattern = pattern(&codecs, &out, raw_port, coded_port, SEND_SECONDS);
+    // What the real run says it is sending must be exactly what the
+    // receivers were built for, or they are proving nothing about it.
+    let (raw_text, coded_text) = descriptions(&out);
+    assert_eq!(
+        raw_receiver_config(&raw_text),
+        raw_config,
+        "the run describes a different raw stream from the one described before it"
+    );
+    assert_eq!(
+        coded_receiver_config(&coded_text),
+        coded_config,
+        "the run describes a different compressed stream from the one described before it"
+    );
 
     // Both consumers at once, so neither queue backs up behind the other.
     let until = Instant::now() + Duration::from_secs_f64(SEND_SECONDS - 1.0);
@@ -295,13 +341,8 @@ fn the_raw_and_compressed_streams_carry_the_same_frame_in_the_same_slot() {
 
     for (name, collected) in [("raw", &raw_frames), ("compressed", &coded_frames)] {
         assert_eq!(
-            collected.unreadable_after, 0,
-            "{name}: a complete frame after the join carried no strip"
-        );
-        assert!(
-            collected.unreadable_at_join <= 1,
-            "{name}: {} unreadable frames at the join",
-            collected.unreadable_at_join
+            collected.unreadable, 0,
+            "{name}: a complete frame carried no strip"
         );
     }
     let raw_frames = raw_frames.frames;
