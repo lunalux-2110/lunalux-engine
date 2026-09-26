@@ -555,9 +555,17 @@ impl Encoder {
                 codec: self.inner.codec_id.clone(),
                 what: "encode".to_string(),
             })?;
-        let abi_frame = frame.to_abi(&self.inner.codec_id)?;
+        if frame.is_surface() && self.inner.api.capabilities & abi::CAP_SURFACE == 0 {
+            return Err(CodecError::Unsupported {
+                codec: self.inner.codec_id.clone(),
+                what: "a GPU-resident frame (it did not declare CAP_SURFACE)".to_string(),
+            });
+        }
+        let mut dmabuf = [abi::DmabufPlane::default(); abi::MAX_SURFACES];
+        let abi_frame = frame.to_abi(&self.inner.codec_id, &mut dmabuf)?;
         // SAFETY: a validated entry point, a live instance, and a frame
-        // struct whose pointers borrow memory that outlives this call.
+        // struct whose pointers borrow memory that outlives this call —
+        // for a dma-buf frame, `dmabuf` included.
         let result = unsafe { begin(self.instance.as_ptr(), &abi_frame) };
         if result < 0 {
             return Err(self.call_failed("encode_begin", result));
@@ -723,9 +731,20 @@ impl Decoder {
                 codec: self.inner.codec_id.clone(),
                 what: "decode".to_string(),
             })?;
-        let mut abi_frame = out.as_abi(&self.inner.codec_id)?;
+        // A GPU-resident frame goes only to a plugin that said it takes one
+        // — refused here by name rather than left for the plugin to read a
+        // frame kind it never declared.
+        if out.is_surface() && self.inner.api.capabilities & abi::CAP_SURFACE == 0 {
+            return Err(CodecError::Unsupported {
+                codec: self.inner.codec_id.clone(),
+                what: "a GPU-resident frame (it did not declare CAP_SURFACE)".to_string(),
+            });
+        }
+        let mut dmabuf = [abi::DmabufPlane::default(); abi::MAX_SURFACES];
+        let mut abi_frame = out.as_abi(&self.inner.codec_id, &mut dmabuf)?;
         // SAFETY: a validated entry point, a live instance, and a frame
-        // struct whose pointers borrow memory `out` owns for this call.
+        // struct whose pointers borrow memory `out` owns for this call —
+        // and, for a dma-buf frame, into `dmabuf`, which outlives it.
         let result = unsafe { finish(self.instance.as_ptr(), &mut abi_frame) };
         if result < 0 {
             return Err(self.call_failed("decode_finish", result));

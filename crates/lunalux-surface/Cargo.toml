@@ -5,10 +5,17 @@ edition.workspace = true
 license.workspace = true
 repository.workspace = true
 authors.workspace = true
-description = "A GPU-shareable image buffer: IOSurface on Darwin, nothing yet elsewhere."
+description = "A GPU-shareable image buffer: IOSurface on Darwin, dma-buf planes on Linux."
 
 [dependencies]
 thiserror.workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies]
 libc.workspace = true
+
+# LX-09: the Linux planar frame is three dma-bufs, and on Linux the only
+# thing that hands out GPU-resident dma-bufs on an NVIDIA machine is the
+# Vulkan driver. See `src/linux.rs`, and the workspace manifest for the
+# dependency justification.
+[target.'cfg(target_os = "linux")'.dependencies]
+ash.workspace = true

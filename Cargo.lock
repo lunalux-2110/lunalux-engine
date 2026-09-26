@@ -1760,6 +1760,7 @@ dependencies = [
  "lunalux-pcap",
  "lunalux-sdp",
  "lunalux-stream",
+ "lunalux-surface",
  "lunalux-timebase",
  "png",
  "st2110-core",
@@ -1822,6 +1823,7 @@ dependencies = [
 name = "lunalux-surface"
 version = "0.0.1"
 dependencies = [
+ "ash",
  "libc",
  "thiserror 2.0.20",
 ]

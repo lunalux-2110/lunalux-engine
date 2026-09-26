@@ -184,6 +184,16 @@ enum Command {
         /// `probe codecs` to see what a directory loads.
         #[arg(long, value_name = "DIR")]
         codec_dir: Option<PathBuf>,
+        /// How a compressed stream's decoded frames are taken, which is
+        /// what the `decode` and `pack` figures measure.
+        ///
+        /// `auto` is what this platform's viewer does — GPU planes on Linux
+        /// (LX-09), packed frames on macOS. `gpu` leaves the decoded planes
+        /// on the GPU, so nothing is packed or read back; `packed` is the
+        /// path every consumer took before, and the one `--png-*` needs.
+        /// Ignored for an uncompressed stream.
+        #[arg(long, value_enum, default_value_t = cmd_live::Consumer::Auto)]
+        consumer: cmd_live::Consumer,
         /// Write this run's diagnostics to a JSON Lines file: `--log` for
         /// the default location under this machine's results folder, or
         /// `--log <path>` for a file of your choosing. Off unless asked
@@ -281,6 +291,7 @@ fn run(command: Command, config_path: Option<&Path>) -> Result<ExitCode, String>
             duration,
             no_audio,
             codec_dir,
+            consumer,
             log,
         } => {
             // The settings file is read only for `live` — the pcap
@@ -321,6 +332,7 @@ fn run(command: Command, config_path: Option<&Path>) -> Result<ExitCode, String>
                     duration_secs: duration,
                     no_audio,
                     codec_dir,
+                    consumer,
                 },
                 &settings.config,
             );

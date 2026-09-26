@@ -79,6 +79,23 @@ pub struct LiveOptions {
     /// and never a mode switch. `None` means the installed codec
     /// directory.
     pub codec_dir: Option<PathBuf>,
+    /// How a compressed stream's decoded frames are taken (LX-09). Ignored
+    /// for an uncompressed one.
+    pub consumer: Consumer,
+}
+
+/// Which consumer path a compressed `probe live` measures (LX-09).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub enum Consumer {
+    /// What this platform's viewer takes: GPU planes on Linux, packed
+    /// frames on macOS — so the numbers are the ones a window pays.
+    Auto,
+    /// Decoded frames left on the GPU (dma-bufs on Linux, IOSurfaces on
+    /// macOS). Nothing is packed and nothing is read back.
+    Gpu,
+    /// Decoded frames packed into ST 2110-20 pgroups in host memory — the
+    /// path every consumer took before LX-09, and what PNG snapshots need.
+    Packed,
 }
 
 /// Runs `probe live` to completion (or forever, without `--duration`).

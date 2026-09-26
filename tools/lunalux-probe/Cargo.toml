@@ -39,3 +39,9 @@ lunalux-codec-host.workspace = true
 # built artifact into a scratch directory and load it through the real
 # `dlopen`, exactly as `--codec-dir` does in production.
 lunalux-codec-null.workspace = true
+
+# LX-09: the name of the GPU a `--consumer gpu` run's dma-buf planes are
+# on, for the one line that says which path is being measured. Already
+# linked through lunalux-stream; named here because this crate calls it.
+[target.'cfg(target_os = "linux")'.dependencies]
+lunalux-surface.workspace = true

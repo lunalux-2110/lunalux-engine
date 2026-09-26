@@ -147,6 +147,43 @@ impl PlanarFramePool {
         })
     }
 
+    /// Allocate `frames` planar frames whose planes live on the GPU —
+    /// `IOSurface`s on Darwin, dma-bufs on Linux — or refuse by name.
+    ///
+    /// **LX-09's receive-side pool.** A compressed receiver whose consumer
+    /// takes GPU planes ([`crate::ConsumerFrames::Gpu`]) decodes into
+    /// these, in the codec's own chroma, and hands them over as they are.
+    /// Unlike [`new`](Self::new) this never falls back to host buffers:
+    /// see [`PlanarStage::new_gpu_resident`] for why that would be a lie.
+    pub fn gpu_resident(
+        width: u32,
+        height: u32,
+        chroma: PlanarChroma,
+        frames: usize,
+    ) -> Result<Self, StreamError> {
+        if frames == 0 {
+            return Err(StreamError::InvalidFramePool {
+                reason: "a frame pool of no frames",
+            });
+        }
+        let mut stages = Vec::with_capacity(frames);
+        for slot in 0..frames {
+            let mut stage = PlanarStage::new_gpu_resident(width, height, chroma)?;
+            stage.set_slot(slot);
+            stages.push(stage);
+        }
+        let geometry = stages[0].geometry();
+        Ok(Self {
+            shared: Arc::new(Shared {
+                free: Mutex::new(stages),
+                out: AtomicUsize::new(0),
+                geometry,
+                surfaces: true,
+                frames,
+            }),
+        })
+    }
+
     /// Take a frame to fill, or `None` if every one is out.
     ///
     /// Never blocks. A producer that gets `None` is ahead of the encoder
@@ -267,6 +304,21 @@ impl PlanarFrame {
             .map(|surfaces| surfaces.handles())
     }
 
+    /// The three dma-bufs behind this frame, or `None` when it is not a
+    /// GPU-resident one (LX-09).
+    ///
+    /// What a Linux consumer imports — the viewer as `wgpu` textures,
+    /// keyed on [`slot`](Self::slot) so each buffer is imported once for
+    /// the pool's life. Borrowed for as long as this frame is held: an
+    /// importer that keeps one duplicates the descriptor (a Vulkan import
+    /// consumes the one it is given), and must not read the buffer after
+    /// dropping the frame, because dropping it is what hands the planes
+    /// back to the decoder.
+    #[cfg(target_os = "linux")]
+    pub fn dmabuf_planes(&self) -> Option<&[lunalux_surface::DmaBufPlane; 3]> {
+        self.stage.as_ref().and_then(|stage| stage.dmabufs())
+    }
+
     /// Bytes in all three planes at the strides these planes actually
     /// have.
     ///
@@ -284,6 +336,11 @@ impl PlanarFrame {
     /// The stage itself, for the session that encodes from it.
     pub(crate) fn stage(&self) -> &PlanarStage {
         self.stage.as_ref().expect("a live frame holds its stage")
+    }
+
+    /// The stage, for the session that decodes into it (LX-09).
+    pub(crate) fn stage_mut(&mut self) -> &mut PlanarStage {
+        self.stage.as_mut().expect("a live frame holds its stage")
     }
 
     /// Read the three planes on the CPU, with their strides. Returns

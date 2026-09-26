@@ -66,8 +66,11 @@ use crate::error::StreamError;
 // Darwin branch of `new` builds one.
 #[cfg(target_os = "macos")]
 use lunalux_surface::{PlanarSurfaces, Surface, SurfaceDesc};
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 use st2110_core::planar::PLANAR_BYTES_PER_SAMPLE;
+
+#[cfg(target_os = "linux")]
+use lunalux_surface::{DmaBufPlane, PlanarDmaBufs, SurfaceDesc as DmaBufDesc};
 
 /// Three planes of full-range 16-bit samples, allocated once.
 pub(crate) struct PlanarStage {
@@ -88,6 +91,11 @@ enum Storage {
     Host([Vec<u8>; 3]),
     #[cfg(target_os = "macos")]
     Surfaces(Box<PlanarSurfaces>),
+    /// Three dma-bufs (LX-09): Linux's GPU-resident planes. Only
+    /// [`PlanarStage::new_gpu_resident`] makes one — every stage this
+    /// module made before LX-09 is exactly what it was.
+    #[cfg(target_os = "linux")]
+    DmaBufs(Box<PlanarDmaBufs>),
 }
 
 impl PlanarStage {
@@ -154,6 +162,65 @@ impl PlanarStage {
         })
     }
 
+    /// Allocate a stage whose planes live on the GPU, or say why not.
+    ///
+    /// **LX-09's receive side.** A decoder writing a frame a GPU consumer
+    /// will display should write it where that consumer can read it, not
+    /// into host memory the consumer then uploads again. So this never
+    /// falls back to host buffers: a caller that asked for GPU planes and
+    /// got host ones would be staging while believing it was not — the
+    /// lie MV-02's acceptance exists to catch. `IOSurface`s on Darwin,
+    /// dma-bufs on Linux, a named refusal anywhere else.
+    ///
+    /// The chroma is the codec's own: a plugin cannot convert chroma into
+    /// a surface without the staging copy this exists to avoid, so the
+    /// caller asks for the structure the codec produces.
+    pub(crate) fn new_gpu_resident(
+        width: u32,
+        height: u32,
+        chroma: PlanarChroma,
+    ) -> Result<Self, StreamError> {
+        #[cfg(target_os = "macos")]
+        {
+            let stage = Self::new(width, height, chroma, true)?;
+            if stage.is_surface() {
+                return Ok(stage);
+            }
+            Err(StreamError::GpuFrames {
+                reason: "the system would not allocate IOSurfaces for this raster".to_string(),
+            })
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let geometry = PlanarGeometry::new(width, height, chroma).map_err(|_| {
+                StreamError::InvalidFramePool {
+                    reason: "a raster that cannot be a planar frame",
+                }
+            })?;
+            let samples = geometry.plane_samples();
+            let rows = geometry.plane_rows();
+            let descs = [0, 1, 2]
+                .map(|i| DmaBufDesc::plane(samples[i], rows[i] as usize, PLANAR_BYTES_PER_SAMPLE));
+            let planes = PlanarDmaBufs::new(descs).map_err(|e| StreamError::GpuFrames {
+                reason: format!("no dma-buf planes on this machine: {e}"),
+            })?;
+            let strides = planes.strides();
+            Ok(Self {
+                geometry,
+                storage: Storage::DmaBufs(Box::new(planes)),
+                slot: 0,
+                strides,
+            })
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        {
+            let _ = (width, height, chroma);
+            Err(StreamError::GpuFrames {
+                reason: "this platform has no GPU-shareable frame kind".to_string(),
+            })
+        }
+    }
+
     /// Bytes in all three planes at the strides this stage actually has.
     ///
     /// What a codec handed this frame could emit at worst, which is what
@@ -211,6 +278,24 @@ impl PlanarStage {
                 let mut views: [&mut [u8]; 3] = [&mut y, &mut cb, &mut cr];
                 fill(&mut views, strides);
             }
+            #[cfg(target_os = "linux")]
+            Storage::DmaBufs(planes) => {
+                // Through host memory and the allocating device's queue:
+                // this door is the CPU's, and a GPU plane has no CPU
+                // mapping. Tightly packed rows, which is what the strides
+                // handed to `fill` say.
+                let planes = planes.planes();
+                let mut bufs = planes.each_ref().map(|p| vec![0u8; p.desc().bytes()]);
+                let tight = planes.each_ref().map(tight_stride);
+                {
+                    let [y, cb, cr] = &mut bufs;
+                    let mut views: [&mut [u8]; 3] = [y, cb, cr];
+                    fill(&mut views, tight);
+                }
+                for (plane, buf) in planes.iter().zip(&bufs) {
+                    let _ = plane.write(buf);
+                }
+            }
         }
     }
 
@@ -249,6 +334,21 @@ impl PlanarStage {
                 read(&views, strides);
                 true
             }
+            #[cfg(target_os = "linux")]
+            Storage::DmaBufs(planes) => {
+                // The diagnostic readback (a PNG, a test): a staging copy
+                // through the allocating device, tightly packed.
+                let planes = planes.planes();
+                let (Ok(y), Ok(cb), Ok(cr)) =
+                    (planes[0].read(), planes[1].read(), planes[2].read())
+                else {
+                    return false;
+                };
+                let _ = strides;
+                let views: [&[u8]; 3] = [&y, &cb, &cr];
+                read(&views, planes.each_ref().map(tight_stride));
+                true
+            }
         }
     }
 
@@ -272,6 +372,17 @@ impl PlanarStage {
         }
     }
 
+    /// The three dma-bufs behind this stage, or `None` when it is not a
+    /// GPU-resident one. Borrowed, never retained — an importer that keeps
+    /// one duplicates the descriptor.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn dmabufs(&self) -> Option<&[DmaBufPlane; 3]> {
+        match &self.storage {
+            Storage::Host(_) => None,
+            Storage::DmaBufs(planes) => Some(planes.planes()),
+        }
+    }
+
     /// Whether this stage's planes are platform surfaces.
     ///
     /// Reported in stats and asserted in tests: "the codec got surfaces" is
@@ -281,6 +392,8 @@ impl PlanarStage {
             Storage::Host(_) => false,
             #[cfg(target_os = "macos")]
             Storage::Surfaces(_) => true,
+            #[cfg(target_os = "linux")]
+            Storage::DmaBufs(_) => true,
         }
     }
 
@@ -347,6 +460,10 @@ impl PlanarStage {
                 ];
                 planar::unpack_to_planar(packed, width, height, &mut out).is_ok()
             }
+            // A GPU-resident stage is filled on the GPU by whoever made it
+            // for that (LX-09's decoder); never by the CPU pgroup pass.
+            #[cfg(target_os = "linux")]
+            Storage::DmaBufs(_) => false,
         }
     }
 
@@ -401,6 +518,9 @@ impl PlanarStage {
                 ];
                 planar::pack_from_planar(&planes, width, height, packed).is_ok()
             }
+            // Packing one would be the readback this stage exists to avoid.
+            #[cfg(target_os = "linux")]
+            Storage::DmaBufs(_) => false,
         }
     }
 
@@ -431,6 +551,11 @@ impl PlanarStage {
                 let [y, cb, cr] = surfaces.planes();
                 StageView::Surfaces([y, cb, cr])
             }
+            #[cfg(target_os = "linux")]
+            Storage::DmaBufs(planes) => {
+                let [y, cb, cr] = planes.planes();
+                StageView::DmaBufs([y, cb, cr])
+            }
         }
     }
 
@@ -460,8 +585,21 @@ impl PlanarStage {
                 let [y, cb, cr] = surfaces.planes_mut();
                 StageViewMut::Surfaces([y, cb, cr])
             }
+            #[cfg(target_os = "linux")]
+            Storage::DmaBufs(planes) => {
+                let [y, cb, cr] = planes.planes();
+                StageViewMut::DmaBufs([y, cb, cr])
+            }
         }
     }
+}
+
+/// Bytes in one tightly packed row of a GPU plane — what the diagnostic
+/// doors hand their callers, since the plane's own pitch is the GPU's.
+#[cfg(target_os = "linux")]
+fn tight_stride(plane: &DmaBufPlane) -> usize {
+    let desc = plane.desc();
+    desc.width * desc.bytes_per_element
 }
 
 /// A stage borrowed for reading, holding whatever the frame needs to borrow.
@@ -469,6 +607,8 @@ pub(crate) enum StageView<'a> {
     Host([Plane<'a>; 3]),
     #[cfg(target_os = "macos")]
     Surfaces([&'a Surface; 3]),
+    #[cfg(target_os = "linux")]
+    DmaBufs([&'a DmaBufPlane; 3]),
 }
 
 impl<'a> StageView<'a> {
@@ -478,6 +618,8 @@ impl<'a> StageView<'a> {
             StageView::Host(planes) => FrameStorage::HostPlanes(planes),
             #[cfg(target_os = "macos")]
             StageView::Surfaces(surfaces) => FrameStorage::Surfaces(surfaces),
+            #[cfg(target_os = "linux")]
+            StageView::DmaBufs(planes) => FrameStorage::DmaBufs(planes),
         }
     }
 }
@@ -487,6 +629,10 @@ pub(crate) enum StageViewMut<'a> {
     Host([PlaneMut<'a>; 3]),
     #[cfg(target_os = "macos")]
     Surfaces([&'a mut Surface; 3]),
+    /// Shared references: a dma-buf is written by the GPU, not through
+    /// Rust's `&mut`, and the stage owning it is what is borrowed mutably.
+    #[cfg(target_os = "linux")]
+    DmaBufs([&'a DmaBufPlane; 3]),
 }
 
 impl<'a> StageViewMut<'a> {
@@ -496,6 +642,8 @@ impl<'a> StageViewMut<'a> {
             StageViewMut::Host(planes) => FrameStorageMut::HostPlanes(planes),
             #[cfg(target_os = "macos")]
             StageViewMut::Surfaces(surfaces) => FrameStorageMut::Surfaces(surfaces),
+            #[cfg(target_os = "linux")]
+            StageViewMut::DmaBufs(planes) => FrameStorageMut::DmaBufs(planes),
         }
     }
 }
@@ -560,6 +708,8 @@ mod tests {
             FrameStorage::HostPlanes(planes) => assert_eq!(planes.len(), 3),
             #[cfg(target_os = "macos")]
             FrameStorage::Surfaces(surfaces) => assert_eq!(surfaces.len(), 3),
+            #[cfg(target_os = "linux")]
+            FrameStorage::DmaBufs(planes) => assert_eq!(planes.len(), 3),
         }
     }
 

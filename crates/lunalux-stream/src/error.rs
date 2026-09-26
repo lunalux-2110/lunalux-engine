@@ -222,6 +222,11 @@ pub enum StreamError {
         #[source]
         source: lunalux_codec_host::CodecError,
     },
+    /// A receiver asked for GPU-resident frames ([`crate::ConsumerFrames::Gpu`])
+    /// and this machine or this codec cannot give them (LX-09). Refused
+    /// when the session starts, never mid-stream.
+    #[error("GPU-resident frames: {reason}")]
+    GpuFrames { reason: String },
     #[cfg(target_os = "macos")]
     #[error("a {bytes}-byte GPU-shareable frame buffer: {source}")]
     MapSurface {
