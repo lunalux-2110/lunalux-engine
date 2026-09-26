@@ -341,13 +341,25 @@ fn audio_adds_its_pcm_rate_and_compressed_video_has_none() {
 /// gate machine's load is not ours to predict — except for the one thing
 /// that is easy to get badly wrong: this process's own CPU time, which on
 /// Apple Silicon is in mach ticks (125/3 ns each) and reads 24x too high
-/// if the timebase is skipped.
+/// if the timebase is skipped. It is checked against `getrusage` for the
+/// same process over a window that contains both readings, so a busy
+/// machine giving the spin less CPU changes both figures alike.
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 #[test]
 fn the_probe_reads_this_machine() {
+    fn rusage_ns() -> u64 {
+        // SAFETY: an all-zero `rusage` is a valid value, and `usage` is a
+        // valid out-pointer for the call.
+        let mut usage: libc::rusage = unsafe { std::mem::zeroed() };
+        unsafe { libc::getrusage(libc::RUSAGE_SELF, &mut usage) };
+        let ns = |t: libc::timeval| t.tv_sec as u64 * 1_000_000_000 + t.tv_usec as u64 * 1_000;
+        ns(usage.ru_utime) + ns(usage.ru_stime)
+    }
     let mut probe = Probe::new();
     let me = std::process::id();
     let own = |c: &Counters| c.processes.iter().find(|p| p.pid == me).map(|p| p.cpu_ns);
+
+    let before = rusage_ns();
     let first = probe.read();
     let spin = Instant::now();
     let mut x = 0u64;
@@ -355,6 +367,7 @@ fn the_probe_reads_this_machine() {
         x = std::hint::black_box(x.wrapping_add(1));
     }
     let second = probe.read();
+    let reference = rusage_ns() - before;
 
     assert!(second.cores >= 1);
     assert!(second.cpu.is_some(), "machine CPU ticks");
@@ -362,11 +375,11 @@ fn the_probe_reads_this_machine() {
         .memory
         .is_some_and(|m| m.total_bytes > 0 && m.used_bytes <= m.total_bytes));
     let used = own(&second).unwrap() - own(&first).expect("this process is listed");
-    // At least most of the 300 ms spin, and nowhere near 24x it. Linux
-    // counts in 10 ms ticks, so allow for that.
+    // Linux counts in 10 ms ticks; allow two of them either way.
+    let slack = 20_000_000;
     assert!(
-        (150_000_000..1_500_000_000).contains(&used),
-        "this process used {used} ns spinning 300 ms"
+        used <= reference + slack && used + slack >= reference / 2,
+        "the probe says this process used {used} ns; getrusage says {reference} ns"
     );
     for nic in &second.nics {
         assert!(
