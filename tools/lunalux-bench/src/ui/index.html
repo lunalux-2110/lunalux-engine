@@ -390,6 +390,24 @@
   #ptp-scan-table .who { font-family: ui-monospace, monospace; font-size: 12px; }
   #ptp-scan-table .who .hint { font-family: inherit; }
 
+  /* TOOL-06: how busy this machine is. Dense on purpose (the owner's
+     "why is it slow" is a glance, not a read): one row per interface with
+     each direction's rate and a bar against the link, red past the
+     threshold the server names; unknown is written, never drawn as 0. */
+  .run-indicator.hot { border-color: var(--bad); color: var(--bad); }
+  #util-nics td, #util-nics th, #util-sessions td, #util-processes td { white-space: nowrap; }
+  .util-dir { display: grid; grid-template-columns: 5.5em 3.2em minmax(60px, 1fr);
+              align-items: center; gap: 8px; }
+  .util-dir .bar { margin: 0; }
+  .util-dir .bar span { transition: none; }
+  .util-hot { color: var(--bad); font-weight: 600; }
+  .util-hot .bar span, .bar.util-hot span { background: var(--bad); }
+  .util-unknown { color: var(--dim); }
+  #section-utilization th.num { text-align: right; }
+  .util-note { font-size: 12px; color: var(--dim); margin: 8px 0 0; }
+  #section-utilization h3 { font-size: 13px; color: var(--dim); margin: 18px 0 0;
+                            text-transform: uppercase; letter-spacing: .5px; }
+
   /* Utility classes last, deliberately. `.hidden` and a class like `.chip`
      or `.mode` have the same specificity, so whichever is declared later
      wins — and every one of those rules sets its own `display`. Declared
@@ -421,6 +439,10 @@
        tab they are on — and when time is fine there is nothing to say, so
        this stays out of the way (`operator-ui-density`: no fact twice). -->
   <a href="#ptp" class="run-indicator hidden" id="ptp-indicator"></a>
+  <!-- TOOL-06: only when something is past what it can do — a CPU, a GPU
+       or one direction of a link over the red line — so "why is it slow"
+       has an answer on whichever tab is open. Quiet otherwise. -->
+  <a href="#utilization" class="run-indicator hot hidden" id="util-indicator"></a>
 </header>
 
 <!-- A stale tab must be unmistakable, not merely quiet (R-02): the owner
@@ -453,6 +475,7 @@
     <a href="#sender" data-section="sender">Test Pattern Sender</a>
     <a href="#ptp" data-section="ptp">PTP clock</a>
     <a href="#tests" data-section="tests">Tests</a>
+    <a href="#utilization" data-section="utilization">Utilization</a>
     <a href="#settings" data-section="settings">Settings</a>
   </nav>
 <main>
@@ -980,6 +1003,49 @@
   </section>
   </section>
 
+  <!-- TOOL-06 (ADR 0034 §4): this machine's load and bandwidth, live, from
+       the engine's own measurement — the same document /api/v1/utilization
+       serves to any automation and the network view reads per machine. -->
+  <section id="section-utilization" class="page">
+  <section>
+    <h2>Utilization</h2>
+    <div class="panel">
+      <p class="advice" id="util-waiting">Measuring…</p>
+      <div class="facts-grid hidden" id="util-facts">
+        <div class="fact"><span class="k">CPU</span><span class="v" id="util-cpu"></span></div>
+        <div class="fact"><span class="k">LunaLux CPU</span><span class="v" id="util-lunalux-cpu"></span></div>
+        <div class="fact"><span class="k" id="util-gpu-name">GPU</span><span class="v" id="util-gpu"></span></div>
+        <div class="fact"><span class="k">Memory</span><span class="v" id="util-memory"></span></div>
+      </div>
+
+      <h3>Network</h3>
+      <table id="util-nics">
+        <thead><tr><th>Interface</th><th>Link</th><th>In</th><th>Out</th></tr></thead>
+        <tbody id="util-nic-rows"></tbody>
+      </table>
+      <p class="util-note" id="util-other"></p>
+
+      <h3>LunaLux senders and receivers</h3>
+      <table id="util-sessions" class="hidden">
+        <thead><tr><th>Name</th><th></th><th class="num">Rate</th></tr></thead>
+        <tbody id="util-session-rows"></tbody>
+      </table>
+      <p class="util-note" id="util-sessions-empty">Nothing is sending or receiving.</p>
+      <p class="util-note hidden" id="util-estimated-note">
+        ≈ is the rate the stream's format fixes.<br>
+        Viewers do not report their own count yet.
+      </p>
+
+      <h3>Busiest processes</h3>
+      <table id="util-processes">
+        <thead><tr><th>Name</th><th class="num">PID</th><th class="num">CPU</th></tr></thead>
+        <tbody id="util-process-rows"></tbody>
+      </table>
+      <p class="util-note">100% is one whole core. LunaLux's own first, then the three busiest others.</p>
+    </div>
+  </section>
+  </section>
+
   <section id="section-settings" class="page">
   <section id="settings-section">
     <h2>Settings</h2>
@@ -1239,7 +1305,7 @@ const $ = (id) => document.getElementById(id);
 // against the whole document regardless of which `.page` is showing, or a
 // patch made from NMOS would not show up on Viewer until that tab was
 // reopened.
-const SECTIONS = ['nmos', 'viewer', 'sender', 'ptp', 'tests', 'settings'];
+const SECTIONS = ['nmos', 'viewer', 'sender', 'ptp', 'tests', 'utilization', 'settings'];
 const DEFAULT_SECTION = 'nmos';
 function currentSection() {
   const name = location.hash.replace(/^#/, '');
@@ -1262,6 +1328,7 @@ window.addEventListener('hashchange', () => {
   // PTP-04: arriving at the clock should not show up to four seconds of
   // staleness while the slow tick runs down.
   if (currentSectionShown === 'ptp' && was !== 'ptp') refreshPtp();
+  if (currentSectionShown === 'utilization' && was !== 'utilization') refreshUtilization();
 });
 
 // Whether the run engine has anything going, updated on every run poll —
@@ -3193,6 +3260,157 @@ function renderSettings(data) {
   markSettingsClean();
 }
 
+// ------------------------------------------------------------ utilization
+// TOOL-06. The server does every sum and every threshold (`hot_above`
+// comes with the numbers), so this only draws; `null` is "this machine
+// cannot say" and is written as such, never shown as zero.
+async function refreshUtilization() {
+  let data;
+  try {
+    const response = await fetch('/api/v1/utilization');
+    data = await response.json();
+  } catch (e) {
+    return;
+  }
+  if (changed('utilization', data, ['at_unix_ms', 'interval_ms'])) renderUtilization(data);
+}
+
+function formatBps(bps) {
+  if (bps === null || bps === undefined) return null;
+  if (bps >= 1e9) return (bps / 1e9).toFixed(2) + ' Gb/s';
+  if (bps >= 1e6) return Math.round(bps / 1e6) + ' Mb/s';
+  if (bps >= 1e3) return Math.round(bps / 1e3) + ' kb/s';
+  return Math.round(bps) + ' b/s';
+}
+function formatLink(bps) {
+  if (!bps) return null;
+  return bps >= 1e9 ? +(bps / 1e9).toFixed(1) + ' Gb/s' : Math.round(bps / 1e6) + ' Mb/s';
+}
+function formatBytes(bytes) {
+  return (bytes / 1073741824).toFixed(1);
+}
+function percent(fraction) {
+  return Math.round(fraction * 100) + '%';
+}
+const UNKNOWN = '<span class="util-unknown">unknown</span>';
+
+// One direction of one link: its rate, its share of the link and a bar,
+// all red past the line. A link with no speed has a rate and no fraction.
+function directionCell(bps, fraction, hotAbove) {
+  const hot = fraction !== null && fraction > hotAbove;
+  const share = fraction === null ? '' : percent(fraction);
+  const bar = fraction === null ? '<span></span>'
+    : `<div class="bar"><span style="width:${Math.min(100, fraction * 100)}%"></span></div>`;
+  return `<td><div class="util-dir${hot ? ' util-hot' : ''}">` +
+    `<span>${escapeHtml(formatBps(bps))}</span><span>${share}</span>${bar}</div></td>`;
+}
+
+// A fact tile: the figure, red when past the line.
+function setFact(id, text, hot) {
+  const el = $(id);
+  el.innerHTML = text;
+  el.classList.toggle('util-hot', !!hot);
+}
+
+function renderUtilization(data) {
+  const indicator = $('util-indicator');
+  if (!data || data.error || !data.cpu) {
+    $('util-waiting').textContent = (data && data.error) ? data.error : 'Measuring…';
+    $('util-waiting').classList.remove('hidden');
+    $('util-facts').classList.add('hidden');
+    indicator.classList.add('hidden');
+    return;
+  }
+  const hotAbove = data.hot_above;
+  $('util-waiting').classList.add('hidden');
+  $('util-facts').classList.remove('hidden');
+
+  const cpu = data.cpu.fraction;
+  setFact('util-cpu', cpu === null ? UNKNOWN : percent(cpu) + ` <small>of ${data.cpu.cores} cores</small>`,
+          cpu !== null && cpu > hotAbove);
+  const ours = data.cpu.lunalux_fraction;
+  setFact('util-lunalux-cpu', ours === null ? UNKNOWN : percent(ours), false);
+  const gpu = (data.gpus || [])[0];
+  $('util-gpu-name').textContent = gpu ? 'GPU · ' + gpu.name : 'GPU';
+  if (gpu && gpu.fraction !== null) {
+    const clock = gpu.clock_mhz === null ? '' : ` <small>${gpu.clock_mhz} MHz</small>`;
+    setFact('util-gpu', percent(gpu.fraction) + clock, gpu.fraction > hotAbove);
+  } else {
+    setFact('util-gpu', UNKNOWN, false);
+  }
+  const memory = data.memory;
+  setFact('util-memory', memory
+    ? `${formatBytes(memory.used_bytes)} <small>of ${formatBytes(memory.total_bytes)} GB</small>`
+    : UNKNOWN, false);
+
+  // Network: the media interface first (the server orders them).
+  const nicRows = $('util-nic-rows');
+  nicRows.innerHTML = '';
+  for (const nic of data.nics || []) {
+    const tr = document.createElement('tr');
+    tr.dataset.nic = nic.name;
+    const role = nic.role ? ` <span class="util-unknown">· ${escapeHtml(nic.role)}</span>` : '';
+    const link = formatLink(nic.link_bps);
+    tr.innerHTML = `<td${nic.hot ? ' class="util-hot"' : ''}><b>${escapeHtml(nic.name)}</b>${role}</td>` +
+      `<td>${link ? escapeHtml(link) : UNKNOWN}</td>` +
+      directionCell(nic.rx_bps, nic.rx_fraction, hotAbove) +
+      directionCell(nic.tx_bps, nic.tx_fraction, hotAbove);
+    nicRows.appendChild(tr);
+  }
+
+  // What LunaLux accounts for on the media interface, and what it does
+  // not — the traffic nobody on this page started.
+  const lunalux = data.lunalux || {};
+  const other = $('util-other');
+  if (lunalux.interface && lunalux.other_rx_bps !== null && lunalux.other_rx_bps !== undefined) {
+    other.innerHTML =
+      `LunaLux on ${escapeHtml(lunalux.interface)}: ` +
+      `${escapeHtml(formatBps(lunalux.rx_bps))} in, ${escapeHtml(formatBps(lunalux.tx_bps))} out.<br>` +
+      `Something else: ${escapeHtml(formatBps(lunalux.other_rx_bps))} in, ` +
+      `${escapeHtml(formatBps(lunalux.other_tx_bps))} out.`;
+    other.classList.remove('hidden');
+  } else {
+    other.textContent = lunalux.interface ? '' : 'No media interface is set, so LunaLux\'s share is not split out.';
+    other.classList.toggle('hidden', !!lunalux.interface);
+  }
+
+  const sessions = lunalux.sessions || [];
+  const sessionRows = $('util-session-rows');
+  sessionRows.innerHTML = '';
+  for (const session of sessions) {
+    const tr = document.createElement('tr');
+    const rate = session.bps === null ? UNKNOWN
+      : (session.estimated ? '≈ ' : '') + escapeHtml(formatBps(session.bps));
+    tr.innerHTML = `<td>${escapeHtml(session.label)}</td>` +
+      `<td class="util-unknown">${session.direction === 'out' ? 'sending' : 'receiving'}</td>` +
+      `<td class="num">${rate}</td>`;
+    sessionRows.appendChild(tr);
+  }
+  $('util-sessions').classList.toggle('hidden', sessions.length === 0);
+  $('util-sessions-empty').classList.toggle('hidden', sessions.length !== 0);
+  $('util-estimated-note').classList.toggle('hidden', !sessions.some((s) => s.estimated));
+
+  const processRows = $('util-process-rows');
+  processRows.innerHTML = '';
+  for (const p of data.processes || []) {
+    const tr = document.createElement('tr');
+    tr.innerHTML = `<td>${p.lunalux ? '<b>' + escapeHtml(p.name) + '</b>' : escapeHtml(p.name)}</td>` +
+      `<td class="num">${p.pid}</td><td class="num">${p.cpu_percent.toFixed(1)}%</td>`;
+    processRows.appendChild(tr);
+  }
+
+  // The header chip: what is past the line, named, from any tab.
+  const hot = [];
+  if (cpu !== null && cpu > hotAbove) hot.push('CPU ' + percent(cpu));
+  if (gpu && gpu.fraction !== null && gpu.fraction > hotAbove) hot.push('GPU ' + percent(gpu.fraction));
+  for (const nic of data.nics || []) {
+    if (nic.rx_fraction !== null && nic.rx_fraction > hotAbove) hot.push(`${nic.name} in ${percent(nic.rx_fraction)}`);
+    if (nic.tx_fraction !== null && nic.tx_fraction > hotAbove) hot.push(`${nic.name} out ${percent(nic.tx_fraction)}`);
+  }
+  indicator.textContent = hot.join(' · ');
+  indicator.classList.toggle('hidden', hot.length === 0);
+}
+
 // P-03: everything LunaLux is running on this machine, as the machine's
 // own process table sees it — not this page's memory of what it opened.
 async function refreshPs() {
@@ -4072,6 +4290,7 @@ $('settings-section').addEventListener('change', markSettingsDirty);
   await refreshDemo();
   await refreshSettings();
   await refreshPtp();
+  await refreshUtilization();
   await refreshPs();
   await renderHistory();
 
@@ -4109,6 +4328,11 @@ $('settings-section').addEventListener('change', markSettingsDirty);
   // a small JSON object read out of memory: no device, no network, no
   // shell round trip.
   poll(refreshPtp, () => ptpOnScreen() ? 1000 : 4000);
+  // TOOL-06: once a second while the page is on screen — the server
+  // measures at that rate and the numbers are the point — and slowly
+  // otherwise, only so the header chip can say something is past the
+  // line from whichever tab is open. One small in-memory JSON either way.
+  poll(refreshUtilization, () => currentSectionShown === 'utilization' ? 1000 : 5000);
 
   if (!PAGE_HIDDEN) startPolling(false);
 })();
