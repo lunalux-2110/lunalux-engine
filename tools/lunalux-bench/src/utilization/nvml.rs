@@ -4,7 +4,7 @@
 //! Loaded with `dlopen` rather than linked, the pattern the codec host
 //! already uses for plugins: the driver ships `libnvidia-ml.so.1`, a
 //! machine without an NVIDIA driver simply does not have it, and a binary
-//! linked against it would not start there at all. Five entry points, all
+//! linked against it would not start there at all. Six entry points, all
 //! plain C, all documented as thread-safe; nothing here is kept beyond the
 //! handles NVML hands out.
 
