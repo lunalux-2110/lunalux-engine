@@ -632,3 +632,153 @@ fn the_compressed_path_carries_a_pattern_through_the_named_codec() {
 
     println!("\ncodec acceptance: PASS ({})\n", info.codec_id);
 }
+
+/// **LX-09: the same pattern, through the same codec, taken as GPU planes.**
+///
+/// [`ConsumerFrames::Gpu`](lunalux_stream::ConsumerFrames::Gpu) hands a
+/// consumer the decoder's own planar samples in GPU-resident planes —
+/// dma-bufs on Linux, IOSurfaces on Darwin — instead of packed pgroups.
+/// Counters cannot say whether the pixels in those planes are the right
+/// ones; this reads them back through the diagnostic door and holds them to
+/// the packed path's quality floor, in the same 4:2:2 domain.
+///
+/// Runs against a real plugin only (`LUNALUX_CODEC_DIR`): the null codec is
+/// an identity over whatever bytes it was handed, and a 4:2:2 frame copied
+/// into 4:4:4 planes is a size mismatch, not a picture.
+#[test]
+fn the_gpu_consumer_path_decodes_the_same_picture() {
+    use lunalux_stream::{ConsumerFrames, GpuVideoFrame};
+    use st2110_core::planar::sample_to_code;
+
+    let (plugin, subtype, staged) = codec();
+    if staged.is_some() || !plugin.info().accepts_surface() {
+        println!(
+            "gpu consumer: skipped — needs a real plugin that takes GPU-resident frames \
+             (LUNALUX_CODEC_DIR); {} does not",
+            plugin.info().codec_id
+        );
+        return;
+    }
+
+    let rx_port = free_port();
+    let timebase: Arc<dyn TimeBase> = Arc::new(SystemTimeBase::new());
+    let mut engine = Engine::new(timebase);
+    let sender = engine
+        .add_coded_sender(sender_config(rx_port, &subtype), &plugin)
+        .expect("a compressed sender starts");
+    let parsed = lunalux_sdp::parse(&sender.sdp()).expect("the sender's SDP parses");
+    let mut config = CodedReceiverConfig::from_stream_description(&parsed.description)
+        .expect("the description is receivable");
+    config.consumer = ConsumerFrames::Gpu;
+    config.frame_pool_frames = 6;
+    config.frame_queue_capacity = 4;
+    config.packet_pool_buffers = 8192;
+    config.packet_queue_capacity = 8192;
+    let receiver = engine
+        .add_coded_receiver(config, &plugin)
+        .expect("a GPU-consumer receiver starts on a machine whose plugin takes GPU frames");
+    let stats = receiver.stats_handle();
+
+    // Read back and released one at a time: the pool is small on purpose,
+    // and holding every frame would be the consumer starving the decoder.
+    let mut decoded: Vec<(u64, Vec<u16>)> = Vec::new();
+    let mut take = |frame: GpuVideoFrame| {
+        assert_eq!((frame.width, frame.height), (WIDTH, HEIGHT));
+        let geometry = frame.planes.geometry();
+        let samples = geometry.plane_samples();
+        let mut components = Vec::new();
+        let read = frame.planes.read_planes(|planes, strides| {
+            let sample = |plane: usize, x: usize, y: usize| -> u16 {
+                let at = y * strides[plane] + x * 2;
+                sample_to_code(u16::from_le_bytes([
+                    planes[plane][at],
+                    planes[plane][at + 1],
+                ]))
+            };
+            // Chroma at luma's even columns: 4:2:2's siting, and what the
+            // packed path's downsample keeps.
+            let chroma_x = |x: usize| x * samples[1] / WIDTH as usize;
+            for y in 0..HEIGHT as usize {
+                for x in (0..WIDTH as usize).step_by(2) {
+                    components.extend_from_slice(&[
+                        sample(1, chroma_x(x), y),
+                        sample(0, x, y),
+                        sample(2, chroma_x(x), y),
+                        sample(0, x + 1, y),
+                    ]);
+                }
+            }
+        });
+        assert!(read, "the planes read back");
+        decoded.push((frame.index, components));
+    };
+
+    let frames = receiver
+        .gpu_frames()
+        .expect("a GPU consumer has GPU frames");
+    let mut submitted = 0u64;
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while submitted < FRAMES && Instant::now() < deadline {
+        while let Some(frame) = frames.try_recv() {
+            take(frame);
+        }
+        let Some(mut buf) = sender.acquire() else {
+            thread::sleep(Duration::from_micros(200));
+            continue;
+        };
+        let picture = pattern_frame(WIDTH, HEIGHT, submitted);
+        buf[..picture.len()].copy_from_slice(&picture);
+        while sender.queued() >= 2 {
+            thread::sleep(Duration::from_micros(200));
+        }
+        match sender.submit(buf) {
+            Delivery::Queued => submitted += 1,
+            Delivery::EvictedOldest => panic!("frame {submitted} cost an older one"),
+            Delivery::NoConsumer => break,
+        }
+    }
+    let settle = Instant::now() + SETTLE;
+    while Instant::now() < settle {
+        match frames.recv_timeout(Duration::from_millis(50)) {
+            Some(frame) => take(frame),
+            None => continue,
+        }
+    }
+    let rx = stats.snapshot();
+    engine.shutdown();
+
+    println!("\n=== gpu consumer ===");
+    println!("  frames delivered       {}", rx.frames_delivered);
+    println!(
+        "  decode ms              mean {:.3}  worst {:.3}",
+        rx.decode.mean_ms(),
+        rx.decode.worst_ms()
+    );
+    println!("  pack ms                {} recorded (none)", rx.pack.count);
+    assert!(!decoded.is_empty(), "no GPU frames arrived");
+    assert_eq!(rx.frames_dropped_decode, 0, "the decoder refused a frame");
+    assert_eq!(rx.pack.count, 0, "a GPU consumer's frames are never packed");
+
+    let max_worst: u16 = std::env::var("LUNALUX_CODEC_MAX_WORST_ERROR")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(4);
+    for (reported, (index, components_decoded)) in decoded.iter().enumerate() {
+        let reference = pattern_frame(WIDTH, HEIGHT, *index);
+        let (worst, psnr) = quality(&components(&reference, WIDTH, HEIGHT), components_decoded);
+        if reported < 3 {
+            println!(
+                "  frame {index:<3} worst error {worst:>4} / {MAX_COMPONENT}   PSNR {psnr:.1} dB"
+            );
+        }
+        // Frame N showing frame N-1's picture is the failure this caught
+        // first (LX-09): a plugin whose decode returned before its GPU
+        // write landed, read back through a LIFO pool that hands the same
+        // planes to every frame. It scores ~23 dB here, not a pass.
+        assert!(
+            worst <= max_worst,
+            "GPU frame {index}: worst component error {worst} exceeds {max_worst} (PSNR {psnr:.1} dB)"
+        );
+    }
+    println!("\ngpu consumer: PASS ({})\n", plugin.info().codec_id);
+}
