@@ -30,6 +30,7 @@
 //! `active` readable by a controller afterwards, and is the behaviour the
 //! bench converter has always had.
 
+use lunalux_sdp::model::MediaType;
 use serde_json::{json, Map, Value};
 
 use crate::uuid::Uuid;
@@ -665,7 +666,15 @@ pub(crate) struct StagedPatch {
 /// sends one bad parameter among five good ones gets a 400 and an unchanged
 /// receiver, rather than a receiver half-way to somewhere neither side
 /// asked for.
-pub(crate) fn apply_patch(current: &ConnectionState, body: &Value) -> Result<StagedPatch, String> {
+///
+/// `essence` is which kind of `m=` section this receiver takes — video for
+/// every receiver before N-10, audio for an OBS source's sound — and so
+/// which section of a transport file its parameters are read from.
+pub(crate) fn apply_patch(
+    current: &ConnectionState,
+    body: &Value,
+    essence: MediaType,
+) -> Result<StagedPatch, String> {
     let object = body
         .as_object()
         .ok_or_else(|| "A staged document has to be a JSON object.".to_string())?;
@@ -719,7 +728,7 @@ pub(crate) fn apply_patch(current: &ConnectionState, body: &Value) -> Result<Sta
     // at staging time rather than at activation is what makes `GET staged`
     // show a controller what it is about to commit to.
     if let Some(sdp) = state.sdp().map(str::to_string) {
-        resolve_from_transport_file(&mut state, &sdp);
+        resolve_from_transport_file(&mut state, &sdp, essence);
     }
     Ok(StagedPatch { state, requested })
 }
@@ -800,31 +809,36 @@ fn string_or_null(value: Option<&Value>) -> Result<Option<String>, String> {
 /// alone only where the SDP has nothing to say; where both speak, the
 /// transport file wins, because it describes the stream that actually
 /// exists and the parameters describe what somebody typed.
-fn resolve_from_transport_file(state: &mut ConnectionState, sdp: &str) {
+///
+/// Read from the first section of the receiver's own essence. A file with
+/// both — a LunaLux pattern's, carried to an audio receiver by a
+/// controller that follows the sound (NMOS-FIX-01) — names two groups, and
+/// the one this receiver joins is the one it will be listening on.
+fn resolve_from_transport_file(state: &mut ConnectionState, sdp: &str, essence: MediaType) {
     let Ok(parsed) = lunalux_sdp::parse(sdp) else {
         return;
     };
     let description = &parsed.description;
-    let Some(video) = description
+    let Some(section) = description
         .media
         .iter()
-        .find(|media| media.media_type == lunalux_sdp::model::MediaType::Video)
+        .find(|media| media.media_type == essence)
     else {
         return;
     };
-    if let Some(connection) = video
+    if let Some(connection) = section
         .connection
         .as_ref()
         .or(description.connection.as_ref())
     {
         state.params.multicast_ip = Some(connection.address.clone());
     }
-    state.params.destination_port = Port::Fixed(video.port);
+    state.params.destination_port = Port::Fixed(section.port);
     // `source-filter` is how an SDP names the machine sending, which is
     // exactly IS-05's `source_ip`. Absent is normal and means "any", and an
     // exclusion filter says which source *not* to take — neither is a
     // source address, so neither is written down as one.
-    state.params.source_ip = video
+    state.params.source_ip = section
         .source_filter
         .as_ref()
         .filter(|filter| filter.mode == lunalux_sdp::model::FilterMode::Incl)
@@ -915,7 +929,7 @@ mod tests {
         a=mediaclk:direct=0\r\n";
 
     fn patch(current: &ConnectionState, body: Value) -> Result<StagedPatch, String> {
-        apply_patch(current, &body)
+        apply_patch(current, &body, MediaType::Video)
     }
 
     #[test]
@@ -938,6 +952,57 @@ mod tests {
         assert_eq!(staged.params.source_ip.as_deref(), Some("10.0.0.100"));
         assert_eq!(staged.destination(), Some(("239.21.10.1".into(), 6000)));
         assert!(staged.master_enable);
+    }
+
+    /// A converter's `SDI 1/Audio` sender: its own file, sound only.
+    const AUDIO_SDP: &str = "v=0\r\n\
+        o=- 2 1 IN IP4 10.0.0.2\r\n\
+        s=SDI 1/Audio\r\n\
+        t=0 0\r\n\
+        m=audio 5004 RTP/AVP 97\r\n\
+        c=IN IP4 239.10.10.2/255\r\n\
+        a=source-filter:incl IN IP4 239.10.10.2 10.0.0.2\r\n\
+        a=rtpmap:97 L24/48000/16\r\n\
+        a=ptime:0.125\r\n\
+        a=mediaclk:direct=0\r\n";
+
+    fn staged_with(sdp: &str, essence: MediaType) -> ConnectionState {
+        apply_patch(
+            &ConnectionState::default(),
+            &json!({
+                "master_enable": true,
+                "transport_file": { "type": "application/sdp", "data": sdp },
+            }),
+            essence,
+        )
+        .unwrap()
+        .state
+    }
+
+    /// N-10: an audio receiver resolves its group from the file's sound.
+    /// Before, only `m=video` was read, and a receiver given an audio-only
+    /// file said it was listening to nothing — a row a controller could
+    /// not tell was routed.
+    #[test]
+    fn an_audio_receiver_reads_its_parameters_from_the_audio_section() {
+        let staged = staged_with(AUDIO_SDP, MediaType::Audio);
+        assert_eq!(staged.destination(), Some(("239.10.10.2".into(), 5004)));
+        assert_eq!(staged.params.source_ip.as_deref(), Some("10.0.0.2"));
+
+        // A file with both essences: each receiver takes its own group.
+        let both = format!("{SDP}{}", &AUDIO_SDP[AUDIO_SDP.find("m=audio").unwrap()..]);
+        assert_eq!(
+            staged_with(&both, MediaType::Audio).destination(),
+            Some(("239.10.10.2".into(), 5004))
+        );
+        assert_eq!(
+            staged_with(&both, MediaType::Video).destination(),
+            Some(("239.21.10.1".into(), 6000))
+        );
+
+        // And a video receiver given sound alone resolves nothing, as
+        // before: it has no section of its own to read.
+        assert_eq!(staged_with(AUDIO_SDP, MediaType::Video).destination(), None);
     }
 
     #[test]

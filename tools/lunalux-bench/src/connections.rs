@@ -2592,6 +2592,37 @@ mod tests {
         assert_eq!(companion(&renamed, &renamed[0], Essence::Audio), None);
     }
 
+    /// N-10: an OBS source registers its sound as `<name>/Audio`, the
+    /// converter's own shape, on the one device a LunaLux node hangs every
+    /// receiver off. Several sources and Bench's viewer slots share that
+    /// device, so the name is the only thing that can pair them — and it
+    /// must pair each picture with its own sound and a slot with none.
+    #[test]
+    fn an_obs_sources_sound_follows_its_own_picture_on_a_shared_device() {
+        let receiver = |id: &str, name: &str, description: &str, essence| lunalux_nmos::Receiver {
+            id: id.into(),
+            description: description.into(),
+            label: name.into(),
+            essence,
+            device_id: "machine".into(),
+            group: None,
+            media_types: Vec::new(),
+        };
+        let slot = "A viewer window on this machine.";
+        let all = vec![
+            receiver("v1", "Rack.viewer.Left", slot, Essence::Video),
+            receiver("c1", "Cam 1", "Cam 1", Essence::Video),
+            receiver("c2a", "Cam 2/Audio", "Cam 2/Audio", Essence::Audio),
+            receiver("c2", "Cam 2", "Cam 2", Essence::Video),
+            receiver("c1a", "Cam 1/Audio", "Cam 1/Audio", Essence::Audio),
+        ];
+        let follows =
+            |anchor: usize| companion(&all, &all[anchor], Essence::Audio).map(|r| r.id.as_str());
+        assert_eq!(follows(1), Some("c1a"));
+        assert_eq!(follows(3), Some("c2a"));
+        assert_eq!(follows(0), None, "a viewer slot has no sound to carry");
+    }
+
     /// R-26, ADR 0020 §5: the question that decides whether a patch can
     /// work is whether this machine's media interface can receive the
     /// multicast group the sender's transport file names — checked and

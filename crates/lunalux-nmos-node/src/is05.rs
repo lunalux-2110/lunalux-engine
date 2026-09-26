@@ -326,7 +326,11 @@ fn patch_staged(registry: &mut NodeRegistry, index: usize, body: Option<&str>) -
         }
     };
 
-    let staged = match connection::apply_patch(&registry.receivers[index].staged, &parsed) {
+    let staged = match connection::apply_patch(
+        &registry.receivers[index].staged,
+        &parsed,
+        registry.receivers[index].receiver.essence(),
+    ) {
         Ok(staged) => staged,
         Err(detail) => {
             return Answer::plain(ApiResponse::error(
@@ -771,6 +775,71 @@ mod tests {
             json!("urn:x-nmos:transport:rtp"),
             "IS-05 names the transport without IS-04's subclassification"
         );
+    }
+
+    /// N-10: an OBS source's sound is a receiver of its own. It says it is
+    /// audio in IS-04, takes a converter's audio-only transport file, hands
+    /// the host that file, and reads back the group it joined.
+    #[test]
+    fn an_audio_receiver_is_routed_by_an_audio_only_transport_file() {
+        const AUDIO: &str = "v=0\r\n\
+            o=- 2 1 IN IP4 10.0.0.2\r\n\
+            s=SDI 1/Audio\r\n\
+            t=0 0\r\n\
+            m=audio 5004 RTP/AVP 97\r\n\
+            c=IN IP4 239.10.10.2/64\r\n\
+            a=rtpmap:97 L24/48000/16\r\n\
+            a=ptime:0.125\r\n\
+            a=mediaclk:direct=0\r\n";
+        let mut registry = node();
+        registry
+            .register_receiver(&ReceiverRegistration {
+                key: "obs-source-audio".into(),
+                label: "Cam 1/Audio".into(),
+                description: "Cam 1/Audio".into(),
+                interface_bindings: vec!["en7".into()],
+                media_types: vec!["audio/L24".into(), "audio/L16".into()],
+            })
+            .unwrap();
+        let entry = registry.receivers.last().unwrap();
+        let listed = entry.receiver.to_json();
+        assert_eq!(listed["format"], "urn:x-nmos:format:audio");
+        assert_eq!(
+            listed["caps"]["media_types"],
+            json!(["audio/L24", "audio/L16"])
+        );
+        assert_eq!(
+            registry.receivers[0].receiver.to_json()["format"],
+            "urn:x-nmos:format:video",
+            "a receiver that declared nothing is still video"
+        );
+
+        let id = entry.receiver.core.id.to_string();
+        let body = json!({
+            "master_enable": true,
+            "transport_file": { "type": "application/sdp", "data": AUDIO },
+            "activation": { "mode": "activate_immediate" },
+        })
+        .to_string();
+        let answer = respond(
+            &mut registry,
+            "PATCH",
+            &format!("/x-nmos/connection/v1.1/single/receivers/{id}/staged"),
+            Some(&body),
+        );
+        assert_eq!(answer.response.status, 200);
+        let change = answer.change.expect("an activation asks the host to act");
+        assert_eq!(change.key, "obs-source-audio");
+        assert!(change.receiving);
+        assert_eq!(change.destination, Some(("239.10.10.2".into(), 5004)));
+        assert_eq!(change.sdp.as_deref(), Some(AUDIO));
+
+        let active = get(
+            &mut registry,
+            &format!("/x-nmos/connection/v1.1/single/receivers/{id}/active"),
+        );
+        assert_eq!(active["transport_params"][0]["multicast_ip"], "239.10.10.2");
+        assert_eq!(active["transport_params"][0]["destination_port"], 5004);
     }
 
     /// The whole point, in one test: our own client's PATCH — the one that
