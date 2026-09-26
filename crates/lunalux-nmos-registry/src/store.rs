@@ -14,8 +14,9 @@
 //!    is gone is worse than a registry with nothing in it, because a
 //!    controller believes it.
 //! 3. **A node is only registered for as long as it keeps saying so.** Its
-//!    health is a TAI second count, refreshed by heartbeats; a node that
-//!    stops is collected along with its resources
+//!    health is the moment it was last heard, refreshed by heartbeats and
+//!    reported as a TAI second count; a node that stops is collected, a
+//!    full expiry after it was last heard, along with its resources
 //!    ([`Store::collect_garbage`]).
 
 use std::collections::BTreeMap;
@@ -163,8 +164,13 @@ pub enum Registered {
 pub struct Store {
     /// Keyed by id, which IS-04 makes unique across every type.
     resources: BTreeMap<String, Entry>,
-    /// Node id to the TAI second of its last heartbeat.
-    health: BTreeMap<String, u64>,
+    /// Node id to the moment of its last heartbeat, to the nanosecond.
+    ///
+    /// Held whole rather than as the TAI second IS-04 reports, because
+    /// expiry is judged from it: in whole seconds a node heard just before
+    /// a second boundary is a second old just after it, and a one-second
+    /// expiry collected it milliseconds after it registered (TEST-02).
+    health: BTreeMap<String, Timestamp>,
     clock: UpdateClock,
 }
 
@@ -234,8 +240,7 @@ impl Store {
         // back after a restart does — must not be collected out from
         // under itself twelve seconds later.
         if kind == Kind::Node {
-            self.health
-                .insert(id.to_string(), Timestamp::now().seconds());
+            self.health.insert(id.to_string(), Timestamp::now());
         }
 
         self.resources.insert(
@@ -286,15 +291,15 @@ impl Store {
     /// invitation to create one, because a heartbeat carries no resource.
     pub fn heartbeat(&mut self, node_id: &str) -> Option<u64> {
         self.node_health_slot(node_id)?;
-        let now = Timestamp::now().seconds();
+        let now = Timestamp::now();
         self.health.insert(node_id.to_string(), now);
-        Some(now)
+        Some(now.seconds())
     }
 
     /// The health a node currently has, without refreshing it.
     pub fn health(&self, node_id: &str) -> Option<u64> {
         self.node_health_slot(node_id)?;
-        self.health.get(node_id).copied()
+        self.health.get(node_id).map(|heard| heard.seconds())
     }
 
     /// `Some(())` only for an id that is a registered node.
@@ -313,11 +318,18 @@ impl Store {
     /// its own: whoever asks the registry a question gets an answer about
     /// now, and a host with no clock thread is still correct.
     pub fn collect_garbage(&mut self, expiry_seconds: u64) -> Vec<String> {
-        let now = Timestamp::now().seconds();
+        self.collect_garbage_at(Timestamp::now(), expiry_seconds)
+    }
+
+    /// [`Store::collect_garbage`], judged at `now`: a node has lapsed when
+    /// a full `expiry_seconds` has passed since it was last heard, to the
+    /// nanosecond.
+    fn collect_garbage_at(&mut self, now: Timestamp, expiry_seconds: u64) -> Vec<String> {
+        let expiry = u128::from(expiry_seconds) * 1_000_000_000;
         let lapsed: Vec<String> = self
             .health
             .iter()
-            .filter(|(_, last)| now.saturating_sub(**last) >= expiry_seconds)
+            .filter(|(_, heard)| now.nanos_since(**heard) >= expiry)
             .map(|(node_id, _)| node_id.clone())
             .collect();
         for node_id in &lapsed {
@@ -506,7 +518,7 @@ mod tests {
     fn re_registering_a_node_refreshes_its_health_the_way_a_heartbeat_does() {
         let mut store = a_registered_node_with_a_device_and_a_sender();
         // Pretend the node registered long enough ago to be lapsing.
-        store.health.insert(NODE.to_string(), 0);
+        store.health.insert(NODE.to_string(), Timestamp::EPOCH);
         store.register(Kind::Node, NODE, node(NODE)).unwrap();
         assert!(
             store.collect_garbage(12).is_empty(),
@@ -538,6 +550,33 @@ mod tests {
         for kind in KINDS {
             assert!(store.list(kind).is_empty());
         }
+    }
+
+    /// OBS-11's gate flake, pinned: a one-second expiry judged in whole
+    /// seconds collected a node heard at 100.999 s at 101.000 s — one
+    /// millisecond later, before any heartbeat could have been due. Expiry
+    /// is a full `expiry_seconds` since the node was heard, to the
+    /// nanosecond, on whichever side of a second boundary that falls.
+    #[test]
+    fn expiry_is_a_full_interval_since_the_node_was_heard_not_a_second_boundary() {
+        let at = |text: &str| Timestamp::parse(text).expect("a timestamp");
+        let mut store = a_registered_node_with_a_device_and_a_sender();
+        store.health.insert(NODE.to_string(), at("100:999000000"));
+
+        for not_yet in ["101:0", "101:1000000", "101:998999999"] {
+            assert!(
+                store.collect_garbage_at(at(not_yet), 1).is_empty(),
+                "a node heard at 100:999000000 lapsed at {not_yet}, under a second later"
+            );
+        }
+        assert_eq!(store.list(Kind::Sender).len(), 1);
+
+        assert_eq!(
+            store.collect_garbage_at(at("101:999000000"), 1),
+            vec![NODE.to_string()],
+            "a full second after it was heard, it has lapsed"
+        );
+        assert!(store.list(Kind::Sender).is_empty());
     }
 
     #[test]
