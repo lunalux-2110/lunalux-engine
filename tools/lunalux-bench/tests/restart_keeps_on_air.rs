@@ -13,7 +13,9 @@
 //!
 //! No socket, no window, no generator: the node is driven the way Bench's
 //! own server drives it (a request in, each change handed to the App), and
-//! a fake launcher stands in for `viewer-dev` and `lunalux-pattern`.
+//! a fake launcher stands in for `viewer-dev` and `lunalux-pattern`. The
+//! window's own half — asking Bench what its slot should show (V-05) — is
+//! played by the test, through the same `App` call the page's route makes.
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -35,11 +37,11 @@ const SDP: &str = "v=0\r\n\
     exactframerate=60; colorimetry=BT709; PM=2110GPM; SSN=ST2110-20:2017; TP=2110TPN;\r\n\
     a=mediaclk:direct=0\r\n";
 
-/// What each start of Bench asked to launch: the binary, and the stream
-/// descriptions it was handed.
+/// What each start of Bench asked to launch: the slot each window was
+/// opened for, and how many generators.
 #[derive(Default)]
 struct Launched {
-    viewers: Vec<Vec<String>>,
+    viewers: Vec<String>,
     patterns: usize,
     /// Each `lunalux-pattern`'s command line, in launch order (N-11).
     pattern_args: Vec<Vec<String>>,
@@ -78,11 +80,8 @@ impl ProcessLauncher for FakeLauncher {
         let mut launched = self.0.lock().unwrap();
         match binary {
             Binary::Viewer => {
-                let descriptions = arg(args, "--sdp")
-                    .into_iter()
-                    .map(|path| std::fs::read_to_string(path).unwrap_or_default())
-                    .collect();
-                launched.viewers.push(descriptions);
+                let slot = arg(args, "--slot").first().map(|s| s.to_string());
+                launched.viewers.push(slot.unwrap_or_default());
             }
             Binary::Pattern if launched.refuse_patterns => {
                 return Err("lunalux-pattern is not installed on this machine".to_string());
@@ -150,23 +149,25 @@ fn patch(app: &App, kind: &str, id: &str, body: Value) {
     }
 }
 
-/// Waits for a launch: a slot opens its window on a thread of its own.
-fn until(what: &str, launched: &Mutex<Launched>, done: impl Fn(&Launched) -> bool) {
+/// Waits for something that happens on Bench's own timer.
+fn until(what: &str, mut done: impl FnMut() -> bool) {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
     while std::time::Instant::now() < deadline {
-        if done(&launched.lock().unwrap()) {
+        if done() {
             return;
         }
-        std::thread::sleep(std::time::Duration::from_millis(20));
+        std::thread::sleep(std::time::Duration::from_millis(50));
     }
     panic!("waited ten seconds for {what}");
 }
 
-fn shows(launched: &Launched, sdp: &str) -> bool {
-    launched
-        .viewers
-        .last()
-        .is_some_and(|descriptions| descriptions.iter().any(|d| d == sdp))
+/// A window was opened for Program, and — asked the way that window asks
+/// (V-05) — Program is showing `sdp`.
+fn shows(app: &App, launched: &Mutex<Launched>, sdp: &str) -> bool {
+    launched.lock().unwrap().viewers.last().map(String::as_str) == Some("Program")
+        && app
+            .ask_viewer("Program", 4242, None)
+            .is_ok_and(|asked| asked.answer.feed.is_some_and(|feed| feed.sdp == sdp))
 }
 
 fn scratch(name: &str) -> PathBuf {
@@ -207,11 +208,11 @@ fn a_restarted_bench_puts_its_own_slots_and_rows_back_on_air() {
         &sender,
         json!({ "master_enable": true, "activation": { "mode": "activate_immediate" } }),
     );
-    until("the first Bench to open the slot", &launched, |l| {
-        shows(l, SDP)
+    until("the first Bench to open the slot", || {
+        shows(&first, &launched, SDP)
     });
-    until("the first Bench to start the row", &launched, |l| {
-        l.patterns == 1
+    until("the first Bench to start the row", || {
+        launched.lock().unwrap().patterns == 1
     });
 
     // Quitting: the window and the generator go with the process, and
@@ -224,18 +225,17 @@ fn a_restarted_bench_puts_its_own_slots_and_rows_back_on_air() {
     }
     drop(first);
 
-    // The second Bench, same settings directory. Its first tick hands it
-    // what was on air; nobody has asked again.
+    // The second Bench, same settings directory. Its ticks hand it what
+    // was on air; nobody has asked again. The window waits out the startup
+    // grace (V-05), which is a window from before the restart's chance to
+    // claim its slot first — this test has none, so one is opened.
     let (second, launched) = start(&dir);
-    second.reconcile_receivers();
-
-    until(
-        "the Program slot to open on the same stream",
-        &launched,
-        |l| shows(l, SDP),
-    );
-    until("the pattern row to start again", &launched, |l| {
-        l.patterns == 1
+    until("the Program slot to open on the same stream", || {
+        second.reconcile_receivers();
+        shows(&second, &launched, SDP)
+    });
+    until("the pattern row to start again", || {
+        launched.lock().unwrap().patterns == 1
     });
     let program = second
         .node()
@@ -294,13 +294,15 @@ fn a_scheduled_activation_reaches_bench_even_if_the_advertiser_reads_first() {
     std::thread::sleep(std::time::Duration::from_millis(400));
     // Due now. The advertiser's tick lands first…
     let _ = lunalux_bench::node::resource_set(&app.node());
-    // …then Bench's own.
-    app.reconcile_receivers();
-
-    until("the Program slot to open on the stream", &launched, |l| {
-        shows(l, SDP)
+    // …then Bench's own, which keeps ticking: a window this early in
+    // Bench's life waits out the startup grace (V-05).
+    until("the Program slot to open on the stream", || {
+        app.reconcile_receivers();
+        shows(&app, &launched, SDP)
     });
-    until("the pattern row to start", &launched, |l| l.patterns == 1);
+    until("the pattern row to start", || {
+        launched.lock().unwrap().patterns == 1
+    });
     drop(app);
     let _ = std::fs::remove_dir_all(&dir);
 }

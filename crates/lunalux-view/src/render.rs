@@ -341,10 +341,15 @@ fn render_thread(
         // it takes *every* one of them ending to close the window — one
         // capture reaching its end is not a reason to stop showing the
         // others.
-        let sources_ended = sources
-            .streams()
-            .iter()
-            .all(|stream| !stream.frames().is_connected())
+        //
+        // **Only a replay can run out** (V-05). A live stream whose
+        // session stopped was unrouted: the patch that removed it stops
+        // its session before this thread has swapped to the set without
+        // it, so for a moment the wall's last tile reads as disconnected.
+        // Counting that as "every source ended" is what closed a wall the
+        // moment its last tile was unrouted. A window with nothing to show
+        // shows NO SIGNAL; only the operator closes it.
+        let sources_ended = every_source_ran_out(&sources)
             && views.iter().any(|view| view.stats.frames_shown() > 0);
         let time_up = deadline.is_some_and(|at| Instant::now() >= at);
         if sources_ended || time_up {
@@ -370,6 +375,21 @@ fn render_thread(
     // happens, and doing it in one place says so out loud.
     drain_remaining(&messages);
     stopped(counters, &notify, views, state, sources)
+}
+
+/// Whether every stream in this set has run out on its own — the rule
+/// that closes a window without anybody asking.
+///
+/// Only a capture replayed once can run out ([`RunningSource`]'s
+/// `ends_on_its_own`). A live stream that stopped was unrouted or lost,
+/// and either way the window stays up and says NO SIGNAL (V-05). An empty
+/// set has nothing that could have run out, so it never has.
+pub(crate) fn every_source_ran_out(sources: &RunningSources) -> bool {
+    !sources.is_empty()
+        && sources
+            .streams()
+            .iter()
+            .all(|stream| stream.ends_on_its_own() && !stream.frames().is_connected())
 }
 
 /// The one way this thread ends: hand the counters back, let go of
@@ -1342,6 +1362,42 @@ mod tests {
     /// The guarantee M3-05 paid for: a delta that never reaches the
     /// renderer — because the render thread stopped, or the channel closed
     /// mid-send — must not take the process down when it drops.
+    /// V-05's addendum, at the layer it lived in: unrouting a wall's last
+    /// tile stops that tile's session *before* the render thread has
+    /// swapped to the set without it, so for a moment the only stream the
+    /// window is drawing from reads as disconnected. That used to count as
+    /// "every source ended" and closed the wall.
+    #[test]
+    fn a_live_stream_that_was_unrouted_has_not_run_out() {
+        let spec = crate::source::SourceSpec::Synthetic {
+            width: 64,
+            height: 36,
+            fps: 30,
+            drift_ppm: 0.0,
+        };
+        let wall = crate::source::start_growable(&[spec], 1, None).expect("a synthetic wall");
+        assert!(
+            !every_source_ran_out(&wall),
+            "a running stream has not run out"
+        );
+
+        // The patch the controller's unroute produces: every tile empty.
+        let emptied = wall.patch(&[]).expect("unpatching the last tile");
+        assert!(
+            !wall.streams()[0].frames().is_connected(),
+            "the unrouted tile's session is stopped by the patch, which is the moment at issue"
+        );
+        assert!(
+            !every_source_ran_out(&wall),
+            "a stopped live tile is NO SIGNAL, not the end of the run"
+        );
+        assert!(
+            !every_source_ran_out(&emptied),
+            "a wall with every tile empty is waiting to be routed to"
+        );
+        emptied.shutdown();
+    }
+
     #[test]
     fn an_unapplied_texture_delta_can_be_dropped() {
         let mut delta = egui::epaint::textures::TexturesDelta::default();

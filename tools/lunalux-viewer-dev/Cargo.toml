@@ -25,3 +25,7 @@ lunalux-pcap.workspace = true
 lunalux-stream.workspace = true
 lunalux-log.workspace = true
 clap.workspace = true
+# V-05: a viewer window asks LunaLux what its slot should show, as JSON on
+# loopback. Already the workspace's JSON crate (MIT/Apache-2.0, the
+# ecosystem's standard); hand-parsing JSON would be the thing to justify.
+serde_json.workspace = true

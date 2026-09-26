@@ -567,10 +567,9 @@
     <h2>Viewer slots</h2>
     <div class="panel">
       <p class="advice">
-        The destinations this machine offers. Each one is a tile in one viewer window, and
-        takes a stream either way: routed here by any controller on the network, or fed
-        from the panel below. Change how many there are, and what they are called, in
-        <a href="#settings">Settings</a>.
+        The destinations this machine offers. Each one is a viewer window of its own.<br>
+        Route to it from any controller, or feed it from the panel below.<br>
+        Opening LunaLux Viewer opens the next one. Rename them in <a href="#settings">Settings</a>.
       </p>
       <div id="slot-list"></div>
     </div>
@@ -2101,7 +2100,7 @@ function renderStatus(status) {
 // presses anything.
 let SLOTS = [];
 const SLOT_SOURCE_WORDS = {
-  'empty': 'Empty',
+  'empty': 'No signal',
   'manual': 'Showing a stream set here',
   'nmos': 'Showing a stream routed here',
 };
@@ -2127,13 +2126,15 @@ function renderSlots(data) {
     const filled = slot.source !== 'empty';
     card.innerHTML = `
       <h3><span class="dot${filled ? ' live' : ''}"></span>${escapeHtml(slot.name)}</h3>
-      <p>${escapeHtml(SLOT_SOURCE_WORDS[slot.source] || slot.source)}</p>
+      <p>${escapeHtml(SLOT_SOURCE_WORDS[slot.source] || slot.source)} · ${
+        slot.window ? 'window open' : 'no window'}</p>
       <p class="qualified" title="What a controller on another machine calls this slot">${
         escapeHtml(slot.label)}</p>`;
-    if (slot.message) {
+    // What the window could not do with what it was given (V-05).
+    if (slot.problem) {
       const note = document.createElement('p');
       note.className = 'facts';
-      note.textContent = slot.message + (slot.advice ? ' ' + slot.advice : '');
+      note.textContent = slot.problem;
       card.appendChild(note);
     }
     // The one thing NMOS has no way to say: a route arrived here and this
@@ -2144,27 +2145,31 @@ function renderSlots(data) {
       note.textContent = slot.note;
       card.appendChild(note);
     }
+    const row = document.createElement('div');
+    row.className = 'row';
+    // Emptying leaves the window open on NO SIGNAL (V-05): only the
+    // operator closes a window, and they do it on the window.
     if (filled) {
-      const row = document.createElement('div');
-      row.className = 'row';
       const stop = document.createElement('button');
-      stop.textContent = 'Empty this slot';
+      stop.textContent = 'Empty';
       stop.onclick = async () => {
         stop.disabled = true;
         await postJSON('/api/slots/clear', {slot: slot.name});
         refreshSlots();
-        refreshWatch();
       };
       row.appendChild(stop);
-      card.appendChild(row);
     }
-    if (slot.snapshot_url) {
-      const img = document.createElement('img');
-      img.className = 'snapshot';
-      img.src = slot.snapshot_url;
-      img.alt = `What ${slot.name} looked like`;
-      card.appendChild(img);
+    if (!slot.window) {
+      const open = document.createElement('button');
+      open.textContent = 'Open window';
+      open.onclick = async () => {
+        open.disabled = true;
+        await postJSON('/api/slots/open', {slot: slot.name});
+        refreshSlots();
+      };
+      row.appendChild(open);
     }
+    if (row.children.length) card.appendChild(row);
     grid.appendChild(card);
   }
   container.appendChild(grid);

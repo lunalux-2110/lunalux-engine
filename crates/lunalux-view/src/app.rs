@@ -278,6 +278,17 @@ pub struct RunOptions {
     /// pass — the cost of the second is real, measured, and reported in
     /// the tool's panel rather than hidden.
     pub walls: Vec<Box<dyn crate::resend::WallSink>>,
+    /// Let the operator rename this window from inside it (V-05): the `n`
+    /// key opens a name field, and Enter hands what they typed here.
+    ///
+    /// `None` for every window whose name is not the operator's to change
+    /// — a dev viewer on an `--sdp`, a wall named by its layout file. A
+    /// viewer window is a destination with a name, and the name is edited
+    /// where the operator is looking: on the window. What renaming *means*
+    /// (a slot in the machine's settings, a receiver on its node) is the
+    /// caller's, which is why this is a callback; the window is retitled
+    /// by [`Patcher::retitle`] once the rename has actually happened.
+    pub rename: Option<Box<dyn Fn(String) + Send>>,
 }
 
 /// A window that resizes itself, so that "resizing does not disturb the
@@ -327,6 +338,11 @@ enum UserEvent {
     /// because it is much larger than the other two and every event is as
     /// big as the biggest.
     Patch(Box<Rebind>),
+    /// A [`Patcher`] has renamed this window.
+    Retitle(String),
+    /// A [`Patcher`] has something new for this window's empty card to
+    /// say (V-05).
+    Notes(Vec<String>),
 }
 
 /// A new set of streams for a window that is already open, and where they
@@ -394,6 +410,23 @@ impl Patcher {
             })))
             .is_ok()
     }
+
+    /// Call this window something else from now on — its title bar, and
+    /// the name its NO SIGNAL card leads with (V-05). `false` once the
+    /// window has gone.
+    pub fn retitle(&self, title: &str) -> bool {
+        self.proxy
+            .send_event(UserEvent::Retitle(title.to_string()))
+            .is_ok()
+    }
+
+    /// What this window's NO SIGNAL card says under its name, replacing
+    /// whatever it said before: how it can be routed to, or why it cannot
+    /// be yet (V-05). Short sentences, one per line. `false` once the
+    /// window has gone.
+    pub fn set_notes(&self, lines: Vec<String>) -> bool {
+        self.proxy.send_event(UserEvent::Notes(lines)).is_ok()
+    }
 }
 
 /// Run the viewer until the window closes, or until `options.duration`
@@ -413,6 +446,7 @@ pub fn run(sources: RunningSources, options: RunOptions) -> Result<RunReport, St
         on_start,
         close_as_if_clicked,
         walls,
+        rename,
     } = options;
     // No streams is a legal window (MV-01's review): a multiviewer whose
     // tiles are all empty draws its layout's no-signal cards and waits to
@@ -473,12 +507,21 @@ pub fn run(sources: RunningSources, options: RunOptions) -> Result<RunReport, St
     // away were already stopped by `RunningSources::patch`, on the patch
     // thread, one at a time; all that is left here is to say what they
     // measured and drop the handles.
-    let (retire_tx, retire_rx) = std::sync::mpsc::channel::<Arc<RunningSources>>();
+    //
+    // **Unless the set brought its own engine** (V-05). A viewer window is
+    // patched with a freshly started set per route rather than a snapshot
+    // of one engine, and the engine it replaced has nothing left using it:
+    // that one is shut down here, off both threads that may not wait, or
+    // its tap would outlive the route that opened it. The flag says which.
+    let (retire_tx, retire_rx) = std::sync::mpsc::channel::<Retired>();
     let retirement = std::thread::Builder::new()
         .name("lunalux-retire".into())
         .spawn(move || {
-            for retired in retire_rx {
-                let Some(retired) = Arc::into_inner(retired) else {
+            for Retired { sources, orphaned } in retire_rx {
+                if orphaned {
+                    sources.shutdown();
+                }
+                let Some(retired) = Arc::into_inner(sources) else {
                     // Only reachable if a reference outlived the handshake
                     // that exists to prevent exactly that. Harmless now —
                     // nothing is torn down here — but still worth saying.
@@ -552,6 +595,9 @@ pub fn run(sources: RunningSources, options: RunOptions) -> Result<RunReport, St
         stop_by: None,
         final_report: None,
         walls,
+        notes: Vec::new(),
+        rename,
+        naming: None,
     };
     if let Some(on_start) = on_start {
         on_start(Patcher {
@@ -684,7 +730,7 @@ struct Viewer {
     pending_patch: Option<Box<Rebind>>,
     /// Where retired stream sets go to be shut down — off this thread,
     /// because stopping N sessions joins N receive threads.
-    retire: std::sync::mpsc::Sender<Arc<RunningSources>>,
+    retire: std::sync::mpsc::Sender<Retired>,
     /// One per stream, parallel to `sources.streams()`. Empty while the
     /// render thread has them; taken back by [`Viewer::shutdown`].
     views: Vec<StreamView>,
@@ -739,6 +785,19 @@ struct Viewer {
     /// reflects sessions that were stopped before the window's egui/wgpu
     /// state was dropped, never the other way around.
     final_report: Option<RunReport>,
+    /// What the empty card says under the window's name ([`Patcher::set_notes`]).
+    notes: Vec<String>,
+    /// Where a rename typed into the window goes ([`RunOptions::rename`]).
+    rename: Option<Box<dyn Fn(String) + Send>>,
+    /// The name field, while it is open: what has been typed so far.
+    naming: Option<String>,
+}
+
+/// A stream set on its way to the retirement thread, and whether its
+/// engine has to be shut down there (see [`run`]).
+struct Retired {
+    sources: Arc<RunningSources>,
+    orphaned: bool,
 }
 
 impl Viewer {
@@ -886,6 +945,10 @@ impl Viewer {
             show_overlay,
             composition,
             tile_chrome,
+            title,
+            notes,
+            rename,
+            naming,
             ..
         } = self;
         let (Some(ui), Some(render), Some(sources)) =
@@ -928,10 +991,30 @@ impl Viewer {
                 &ui.egui_context,
                 sources,
                 &shown,
+                &Placard {
+                    name: title.as_deref(),
+                    notes,
+                    renamable: rename.is_some() && naming.is_none(),
+                },
                 who.identity.as_deref(),
                 who.iface.as_deref(),
                 now,
             );
+        }
+        if let Some(typed) = naming.as_mut() {
+            match draw_name_field(&ui.egui_context, typed) {
+                NameField::Editing => {}
+                NameField::Cancelled => *naming = None,
+                NameField::Done => {
+                    let name = naming.take().unwrap_or_default().trim().to_string();
+                    let unchanged = title.as_deref() == Some(name.as_str());
+                    if let (Some(rename), false, false) =
+                        (rename.as_ref(), name.is_empty(), unchanged)
+                    {
+                        rename(name);
+                    }
+                }
+            }
         }
         let output = ui.egui_context.end_pass();
         ui.egui_state
@@ -971,7 +1054,14 @@ impl Viewer {
             // The window has not opened yet (or has gone). Dropping the
             // set here would shut it down on this thread, so it goes to
             // the retirement thread like any other.
-            let _ = self.retire.send(Arc::new(rebind.sources));
+            let orphaned = self
+                .sources
+                .as_ref()
+                .is_none_or(|now| !now.shares_engine_with(&rebind.sources));
+            let _ = self.retire.send(Retired {
+                sources: Arc::new(rebind.sources),
+                orphaned,
+            });
             return;
         };
         let Rebind {
@@ -1143,12 +1233,30 @@ impl ApplicationHandler<UserEvent> for Viewer {
             }
             UserEvent::Render(FromRender::WantOverlay) => self.overlay_due = true,
             UserEvent::Patch(rebind) => self.apply_patch(rebind),
+            UserEvent::Retitle(title) => {
+                if let Some(ui) = self.window.as_ref() {
+                    ui.window.set_title(&title);
+                }
+                self.title = Some(title);
+                self.overlay_due = true;
+            }
+            UserEvent::Notes(lines) => {
+                self.notes = lines;
+                self.overlay_due = true;
+            }
             // The render thread has swapped to the new streams and let go
             // of the old ones, so this thread now holds the only reference
             // and can send them to be shut down somewhere that may block.
             UserEvent::Render(FromRender::Rebound) => {
                 if let Some(retired) = self.retiring.take() {
-                    let _ = self.retire.send(retired);
+                    let orphaned = self
+                        .sources
+                        .as_ref()
+                        .is_none_or(|now| !now.shares_engine_with(&retired));
+                    let _ = self.retire.send(Retired {
+                        sources: retired,
+                        orphaned,
+                    });
                 }
                 if let Some(pending) = self.pending_patch.take() {
                     self.apply_patch(pending);
@@ -1253,6 +1361,12 @@ impl ApplicationHandler<UserEvent> for Viewer {
             // render thread has been painting throughout — but it is the
             // one chance to keep the overlay's geometry up to date.
             WindowEvent::RedrawRequested => self.overlay_due = true,
+            // While the name field is open every key is typing, not a
+            // command — `q` in a name must not close the window. Escape
+            // is the field's own (egui reads it as "cancel").
+            WindowEvent::KeyboardInput { .. } if self.naming.is_some() => {
+                self.overlay_due = true;
+            }
             WindowEvent::KeyboardInput { event, .. } if event.state.is_pressed() => {
                 match event.logical_key.as_ref() {
                     Key::Named(NamedKey::Escape) => self.begin_shutdown(event_loop),
@@ -1265,6 +1379,10 @@ impl ApplicationHandler<UserEvent> for Viewer {
                         if let Some(render) = self.render.as_ref() {
                             render.send(ToRender::Snapshot);
                         }
+                    }
+                    Key::Character("n" | "N") if self.rename.is_some() => {
+                        self.naming = Some(self.title.clone().unwrap_or_default());
+                        self.overlay_due = true;
                     }
                     _ => {}
                 }
@@ -1477,17 +1595,39 @@ fn draw_tiles(
     }
 }
 
+/// What a viewer window says about itself on its NO SIGNAL card, beyond
+/// what its streams say (V-05).
+struct Placard<'a> {
+    /// The window's name, when it has one of its own.
+    name: Option<&'a str>,
+    /// [`Patcher::set_notes`]'s lines.
+    notes: &'a [String],
+    /// Whether to say that `n` renames it.
+    renamable: bool,
+}
+
 /// A centered card for every stream with no signal, over whatever is (or
 /// is not) on screen. Independent of the stats overlay's visibility.
+///
+/// **A window with no streams at all still gets a card** (V-05): a viewer
+/// window is a destination the operator opened, and before anything is
+/// routed to it — or after it was unrouted — it says its name and NO
+/// SIGNAL rather than being a black rectangle.
 fn draw_no_signal(
     ctx: &egui::Context,
     sources: &RunningSources,
     display: &[StreamDisplay],
+    placard: &Placard,
     identity: Option<&str>,
     iface: Option<&str>,
     now: Instant,
 ) {
     use crate::viewstats::SignalState;
+    if sources.is_empty() {
+        let lines = empty_card_lines(placard.name, placard.notes, placard.renamable);
+        draw_card(ctx, &[lines], identity);
+        return;
+    }
     let mut cards: Vec<Vec<String>> = Vec::new();
     for (stream, shown) in sources.streams().iter().zip(display) {
         let state = shown.stats.signal(now);
@@ -1514,6 +1654,18 @@ fn draw_no_signal(
     if cards.is_empty() {
         return;
     }
+    // The window's own notes go under the stream's card: a route that
+    // cannot be shown, or an engine that is not running, is worth saying
+    // while the picture is dark and not worth covering it while it is not.
+    if let Some(last) = cards.last_mut() {
+        last.extend(placard.notes.iter().cloned());
+    }
+    draw_card(ctx, &cards, identity);
+}
+
+/// The card itself: each entry's first line as a heading, the rest under
+/// it, and the identity line at the foot.
+fn draw_card(ctx: &egui::Context, cards: &[Vec<String>], identity: Option<&str>) {
     egui::Area::new(egui::Id::new("no-signal"))
         .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
         .show(ctx, |ui| {
@@ -1536,6 +1688,65 @@ fn draw_no_signal(
                 }
             });
         });
+}
+
+/// The lines of an empty viewer window's card — pure, like
+/// [`no_signal_lines`], so the words are testable without a window (V-05).
+///
+/// Short lines, one fact each: the name first, because a desk with three
+/// dark windows on it is told apart by name, and then only what the
+/// operator can act on.
+fn empty_card_lines(name: Option<&str>, notes: &[String], renamable: bool) -> Vec<String> {
+    let mut lines = vec![
+        name.unwrap_or("LunaLux Viewer").to_string(),
+        "NO SIGNAL".to_string(),
+        "Nothing is routed here.".to_string(),
+    ];
+    lines.extend(notes.iter().cloned());
+    if renamable {
+        lines.push("Press N to rename.".to_string());
+    }
+    lines
+}
+
+/// Where the name field has got to after one pass.
+enum NameField {
+    Editing,
+    Done,
+    Cancelled,
+}
+
+/// The name field `n` opens (V-05): one line of text over the picture,
+/// Enter to keep it and Escape to leave the name as it was.
+fn draw_name_field(ctx: &egui::Context, typed: &mut String) -> NameField {
+    let mut outcome = NameField::Editing;
+    egui::Area::new(egui::Id::new("name-field"))
+        .anchor(egui::Align2::CENTER_TOP, [0.0, 24.0])
+        .show(ctx, |ui| {
+            egui::Frame::window(ui.style()).show(ui, |ui| {
+                ui.label(egui::RichText::new("Name this viewer").strong());
+                let field = ui.add(egui::TextEdit::singleline(typed).desired_width(260.0));
+                let (enter, escape) = ui.input(|input| {
+                    (
+                        input.key_pressed(egui::Key::Enter),
+                        input.key_pressed(egui::Key::Escape),
+                    )
+                });
+                if escape {
+                    outcome = NameField::Cancelled;
+                } else if enter && field.lost_focus() {
+                    outcome = NameField::Done;
+                } else if !field.has_focus() {
+                    field.request_focus();
+                }
+                ui.label(
+                    egui::RichText::new("Enter to save · Esc to cancel")
+                        .small()
+                        .weak(),
+                );
+            });
+        });
+    outcome
 }
 
 /// The no-signal card's lines for one stream — pure, so the wording is
@@ -2029,6 +2240,29 @@ mod no_signal_tests {
             text.contains("packets received 15727868"),
             "a live counter distinguishes 'nothing arriving' from 'arriving but undecodable': {text}"
         );
+    }
+
+    /// V-05: a viewer window with nothing routed to it introduces itself
+    /// by name and says NO SIGNAL, rather than being a black rectangle.
+    #[test]
+    fn an_empty_viewer_window_says_its_name_and_no_signal() {
+        let notes = vec!["Route to it as Studio.viewer.Viewer 1".to_string()];
+        let lines = empty_card_lines(Some("Viewer 1"), &notes, true);
+        assert_eq!(
+            lines,
+            [
+                "Viewer 1",
+                "NO SIGNAL",
+                "Nothing is routed here.",
+                "Route to it as Studio.viewer.Viewer 1",
+                "Press N to rename.",
+            ]
+        );
+        // A window whose name is not the operator's to change does not
+        // offer to change it.
+        assert!(!empty_card_lines(None, &[], false)
+            .iter()
+            .any(|line| line.contains("rename")));
     }
 
     #[test]

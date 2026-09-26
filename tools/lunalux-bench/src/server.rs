@@ -26,6 +26,7 @@ use crate::settings;
 use crate::status::BenchStatus;
 use crate::ui;
 use crate::verdict::Verdict;
+use crate::viewers::Claimed;
 use crate::watch::WatchState;
 
 /// How many of a configured send range's groups the Test Pattern Sender panel offers —
@@ -163,9 +164,17 @@ fn handle(app: &Arc<App>, mut request: Request) {
         // This machine's viewer slots (M6-08). One list for both doors:
         // a slot filled by a controller and one filled from the panel
         // below it are the same tile, and read the same here.
-        "/api/slots" => Ok(slots_json(&app.slots(), &app.results())),
+        "/api/slots" => Ok(slots_json(&app.slots())),
         "/api/slots/show" => show_in_slot(app, &body),
         "/api/slots/clear" => clear_slot(app, &body),
+        "/api/slots/open" => open_slot_window(app, &body),
+        // V-05: a slot's window, asking for a slot, asking what to show,
+        // renaming itself and letting go. Loopback like the rest of this
+        // page — they are this machine's windows talking to its engine.
+        "/api/viewers/open" => open_viewer(app, &body),
+        "/api/viewers/ask" => ask_viewer(app, &body),
+        "/api/viewers/release" => release_viewer(app, &body),
+        "/api/viewers/rename" => rename_viewer(app, &body),
         "/api/watch" => Ok(watch_json(&app.watch_states(), &app.results())),
         "/api/watch/start" => start_watch(app, &body),
         "/api/watch/stop" => stop_watch(app, &body),
@@ -1042,22 +1051,98 @@ fn watch_json(states: &[WatchState], results: &ResultsStore) -> Value {
 /// controller on another machine will be looking at, and the operator who
 /// named the slot is the only person who can tell whether that reads
 /// right (M6-08).
-fn slots_json(slots: &[SlotState], results: &ResultsStore) -> Value {
+fn slots_json(slots: &[SlotState]) -> Value {
     json!({
         "slots": slots.iter().map(|slot| json!({
             "name": slot.name,
             "label": slot.label,
             "source": slot.source.as_str(),
-            "phase": slot.phase.map(|phase| phase.as_str()),
-            "live": slot.phase.is_some_and(|phase| !phase.is_finished()),
-            "message": slot.message,
-            "advice": slot.advice,
+            // V-05: each slot is a window of its own, open or not.
+            "window": slot.window_open,
+            "problem": slot.problem,
             "note": slot.note,
-            "snapshot_url": slot.run_id.as_ref().and_then(|id| {
-                results.has_snapshot(id).then(|| format!("/api/history/snapshot?id={id}"))
-            }),
         })).collect::<Vec<_>>(),
     })
+}
+
+/// What a slot's window is told (V-05) — see `crate::viewers`.
+fn viewer_json(answer: &crate::app::ViewerAnswer) -> Value {
+    let (yours, held_by) = match answer.answer.claimed {
+        Claimed::Yours => (true, None),
+        Claimed::Taken { by } => (false, Some(by)),
+    };
+    json!({
+        "name": answer.name,
+        "label": answer.label,
+        "yours": yours,
+        "held_by": held_by,
+        "feed": answer.answer.feed.as_ref().map(|feed| json!({
+            "sdp": feed.sdp,
+            "via": feed.via.as_str(),
+        })),
+    })
+}
+
+/// The window's process id, which is what a slot's claim is held by.
+fn pid_of(body: &Value) -> Result<u32, String> {
+    body.get("pid")
+        .and_then(Value::as_u64)
+        .and_then(|pid| u32::try_from(pid).ok())
+        .ok_or_else(|| "A viewer window must say which process it is.".to_string())
+}
+
+fn name_of(body: &Value) -> Result<&str, String> {
+    body.get("name")
+        .and_then(Value::as_str)
+        .ok_or_else(|| "No viewer was named.".to_string())
+}
+
+/// A window opening from the app icon asks for a slot to be.
+fn open_viewer(app: &Arc<App>, body: &str) -> Result<Value, String> {
+    let body: Value = serde_json::from_str(body).unwrap_or(Value::Null);
+    Ok(viewer_json(&app.open_viewer(pid_of(&body)?)?))
+}
+
+/// A slot's window asking what to show. A slot that is no longer one of
+/// this machine's is not an error to the window but an answer — it was
+/// deleted in Settings, and its window closes.
+fn ask_viewer(app: &Arc<App>, body: &str) -> Result<Value, String> {
+    let body: Value = serde_json::from_str(body).unwrap_or(Value::Null);
+    let problem = body
+        .get("problem")
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    match app.ask_viewer(name_of(&body)?, pid_of(&body)?, problem) {
+        Ok(answer) => Ok(viewer_json(&answer)),
+        Err(message) => Ok(json!({ "gone": true, "error": message })),
+    }
+}
+
+fn release_viewer(app: &Arc<App>, body: &str) -> Result<Value, String> {
+    let body: Value = serde_json::from_str(body).unwrap_or(Value::Null);
+    Ok(json!({ "released": app.release_viewer(name_of(&body)?, pid_of(&body)?) }))
+}
+
+fn rename_viewer(app: &Arc<App>, body: &str) -> Result<Value, String> {
+    let body: Value = serde_json::from_str(body).unwrap_or(Value::Null);
+    let to = body
+        .get("to")
+        .and_then(Value::as_str)
+        .ok_or("No new name was given.")?;
+    Ok(viewer_json(&app.rename_viewer(
+        name_of(&body)?,
+        to,
+        pid_of(&body)?,
+    )?))
+}
+
+fn open_slot_window(app: &Arc<App>, body: &str) -> Result<Value, String> {
+    let body: Value = serde_json::from_str(body).unwrap_or(Value::Null);
+    let slot = body
+        .get("slot")
+        .and_then(Value::as_str)
+        .ok_or("No slot was named.")?;
+    Ok(json!({ "ok": true, "message": app.open_slot_window(slot)? }))
 }
 
 /// The Test Pattern Sender panel's state, plus the destination groups it can offer —

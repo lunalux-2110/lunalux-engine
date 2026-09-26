@@ -266,6 +266,15 @@ impl RunningSource {
         &self.spec
     }
 
+    /// Whether this stream can run out on its own: a capture replayed
+    /// once. Nothing else ever ends by itself — a live join waits for its
+    /// sender however long it is gone, and a synthetic generator runs
+    /// until it is stopped — so a live stream that stops delivering is a
+    /// picture to show NO SIGNAL for, never a run that is over (V-05).
+    pub(crate) fn ends_on_its_own(&self) -> bool {
+        matches!(self.spec, SourceSpec::Pcap { looping: false, .. })
+    }
+
     pub fn receiver(&self) -> Option<&Receiver> {
         match &self.feed {
             Feed::Raw(receiver) => Some(receiver),
@@ -661,6 +670,18 @@ impl RunningSources {
             .collect();
         engine.shutdown();
         finals
+    }
+
+    /// Whether `other` is a snapshot of this same wall — the same engine
+    /// and RX thread — rather than a set that was started on its own.
+    ///
+    /// A window patched by [`RunningSources::patch`] only ever sees
+    /// snapshots of one engine, and retiring one must not stop anything.
+    /// A window handed a set from a fresh [`start`] (V-05's viewer window,
+    /// which starts a new engine per route) has an engine left over, and
+    /// that one has to be shut down or its tap outlives the route.
+    pub(crate) fn shares_engine_with(&self, other: &RunningSources) -> bool {
+        Arc::ptr_eq(&self.shared, &other.shared)
     }
 
     /// The engine, for the control plane only.
