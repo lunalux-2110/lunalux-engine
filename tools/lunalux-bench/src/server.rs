@@ -190,6 +190,19 @@ fn handle(app: &Arc<App>, mut request: Request) {
         // there. Still nothing automatic — this route exists only because
         // somebody pressed a button next to a row.
         "/api/ps/stop" => stop_process(&body),
+        // TOOL-06, and the first route under ADR 0033's documented
+        // automation prefix: the same document the node service serves,
+        // so the page, a controller and a script all read one thing.
+        "/api/v1/utilization" => {
+            return match app.node_service().utilization() {
+                Some(document) => respond_json(request, 200, &document),
+                None => respond_json(
+                    request,
+                    503,
+                    &json!({ "error": "not measured yet — ask again in a second" }),
+                ),
+            };
+        }
         _ => {
             let response = Response::from_string("not found").with_status_code(404);
             let _ = request.respond(response);

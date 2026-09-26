@@ -45,6 +45,15 @@ The scenarios are the bugs this page has actually had:
   say it cannot decode it — the converter's Patch is disabled with the
   reason, a LunaLux viewer with the decoder still patches (OBS-10).
 
+And the Utilization page (TOOL-06), from `/api/v1/utilization` fixtures:
+
+- 3 Gb/s in and 3 Gb/s out on a 10 Gb/s link reads 30 % each way (full
+  duplex, the owner's call), not red; a link with no speed says unknown;
+  a sender row is measured and a receiver row is marked ≈;
+- one direction past the server's `hot_above` is red — that direction
+  only — and the header chip names it from any tab;
+- before the first measurement the page says so instead of drawing zeros.
+
 Add a scenario when a UI brief fixes a bug this would have caught.
 """
 
@@ -172,6 +181,11 @@ window.fetch = async function (url, options) {
                         listening_to: null});
     return reply({message: `Unpatched ${row.name}.`});
   }
+  if (path === '/api/v1/utilization') {
+    const u = window.__FAKE.utilization;
+    if (u && u.status) return reply(u.body, u.status);
+    return reply(u || {error: 'no fixture'}, u ? 200 : 503);
+  }
   // Everything else on the page: an empty answer. The panel under test
   // does not depend on it, and the page tolerates it.
   return reply({});
@@ -201,7 +215,46 @@ DRIVER = r"""
   };
   const css = getComputedStyle(document.documentElement);
   const tokens = {good: colour(css.getPropertyValue('--good').trim()),
-                  bad: colour(css.getPropertyValue('--bad').trim())};
+                  bad: colour(css.getPropertyValue('--bad').trim()),
+                  accent: colour(css.getPropertyValue('--accent').trim())};
+
+  // TOOL-06: the Utilization page, read the way an operator reads it.
+  const shown = (id) => !document.getElementById(id).classList.contains('hidden')
+    && document.getElementById(id).getBoundingClientRect().height > 0;
+  const readUtilization = () => {
+    const cell = (td) => {
+      const dir = td.querySelector('.util-dir');
+      const bar = td.querySelector('.bar span');
+      return {text: td.textContent, hot: dir.classList.contains('util-hot'),
+              color: getComputedStyle(dir).color,
+              bar: bar ? getComputedStyle(bar).backgroundColor : null,
+              width: bar ? bar.style.width : null};
+    };
+    const nics = {};
+    for (const tr of document.querySelectorAll('#util-nic-rows tr')) {
+      const tds = tr.querySelectorAll('td');
+      nics[tr.dataset.nic] = {name: tds[0].textContent, nameColor: getComputedStyle(tds[0]).color,
+                              link: tds[1].textContent, in: cell(tds[2]), out: cell(tds[3])};
+    }
+    const fact = (id) => ({text: document.getElementById(id).textContent,
+                           color: getComputedStyle(document.getElementById(id)).color});
+    const panel = document.querySelector('#section-utilization .panel').getBoundingClientRect();
+    const table = document.getElementById('util-nics').getBoundingClientRect();
+    const indicator = document.getElementById('util-indicator');
+    return {
+      panel: 'utilization',
+      waiting: shown('util-waiting') ? document.getElementById('util-waiting').textContent : null,
+      facts: shown('util-facts') ? {cpu: fact('util-cpu'), lunalux: fact('util-lunalux-cpu'),
+                                    gpu: fact('util-gpu'), memory: fact('util-memory')} : null,
+      nics,
+      sessions: [...document.querySelectorAll('#util-session-rows tr')].map((tr) => tr.textContent),
+      estimated: shown('util-estimated-note'),
+      other: document.getElementById('util-other').textContent,
+      processes: [...document.querySelectorAll('#util-process-rows tr')].map((tr) => tr.textContent),
+      indicator: indicator.classList.contains('hidden') ? null : indicator.textContent,
+      overflows: table.right > panel.right + 1,
+    };
+  };
 
   const rowNamed = (name) => [...document.querySelectorAll('#connections-destinations .port-row')]
     .find((row) => row.querySelector('.port b').textContent === name);
@@ -233,6 +286,23 @@ DRIVER = r"""
 
   for (const scenario of SCENARIOS) {
     if (ONLY && scenario.name !== ONLY) continue;
+    if (scenario.panel === 'utilization') {
+      try {
+        window.__FAKE.utilization = scenario.utilization;
+        delete LAST_PAYLOAD.utilization;
+        const was = location.hash;
+        location.hash = '#utilization';
+        showSection();
+        await refreshUtilization();
+        results[scenario.name] = readUtilization();
+        // Back where the Connections scenarios expect to be: a hidden
+        // section measures zero height. Left alone for a screenshot.
+        if (!ONLY) { history.replaceState(null, '', was || '#'); showSection(); }
+      } catch (e) {
+        results[scenario.name] = {error: String(e && e.stack || e)};
+      }
+      continue;
+    }
     try {
       window.__FAKE.state = JSON.parse(JSON.stringify(scenario.fixture));
       PATCH_FROM = null;
@@ -281,6 +351,45 @@ DRIVER = r"""
 </script>
 """
 
+GB = 1_000_000_000
+
+
+def utilization(rx=3 * GB, tx=3 * GB, cpu=0.37, gpu=0.18):
+    """One `/api/v1/utilization` document: prawnstar, with en5 as the
+    media interface at 10 Gb/s and Wi-Fi (no link speed) as the node's."""
+    link = 10 * GB
+    frac = lambda bps: bps / link
+    return {
+        "host": "prawnstar", "at_unix_ms": 0, "interval_ms": 1000,
+        "hot_above": 0.9,
+        "cpu": {"fraction": cpu, "cores": 8, "lunalux_fraction": 0.12},
+        "memory": {"used_bytes": 12 * 1073741824, "total_bytes": 16 * 1073741824, "fraction": 0.75},
+        "gpus": [] if gpu is None else [{"name": "Apple M2", "fraction": gpu, "clock_mhz": None}],
+        "nics": [
+            {"name": "en5", "role": "media", "link_bps": link, "rx_bps": rx, "tx_bps": tx,
+             "rx_fraction": frac(rx), "tx_fraction": frac(tx),
+             "fraction": max(frac(rx), frac(tx)), "hot": max(frac(rx), frac(tx)) > 0.9},
+            {"name": "en0", "role": "node", "link_bps": None, "rx_bps": 2_400_000,
+             "tx_bps": 310_000, "rx_fraction": None, "tx_fraction": None,
+             "fraction": None, "hot": False},
+        ],
+        "lunalux": {
+            "interface": "en5", "rx_bps": 2_617_000_000, "tx_bps": 3 * GB,
+            "other_rx_bps": max(0, rx - 2_617_000_000), "other_tx_bps": max(0, tx - 3 * GB),
+            "sessions": [
+                {"label": "prawnstar.Bars", "kind": "sender", "direction": "out",
+                 "bps": 3 * GB, "estimated": False},
+                {"label": "Slot 1", "kind": "receiver", "direction": "in",
+                 "bps": 2_617_000_000, "estimated": True},
+            ],
+        },
+        "processes": [
+            {"pid": 501, "name": "lunalux-pattern", "cpu_percent": 84.2, "lunalux": True},
+            {"pid": 777, "name": "obs", "cpu_percent": 212.5, "lunalux": False},
+        ],
+    }
+
+
 SCENARIOS = [
     {"name": "nothing-chosen", "fixture": fixture(), "steps": []},
     {"name": "source-chosen", "fixture": fixture(), "steps": [{"choose": SHORT_NAME}]},
@@ -295,6 +404,11 @@ SCENARIOS = [
      "steps": [{"choose": "OBS Program"}]},
     {"name": "raw-chosen-beside-caps", "fixture": fixture_compressed(),
      "steps": [{"choose": SHORT_NAME}]},
+    {"name": "utilization-3in-3out", "panel": "utilization", "utilization": utilization()},
+    {"name": "utilization-hot", "panel": "utilization",
+     "utilization": utilization(rx=9_500_000_000, cpu=0.97, gpu=None)},
+    {"name": "utilization-measuring", "panel": "utilization",
+     "utilization": {"status": 503, "body": {"error": "not measured yet — ask again in a second"}}},
 ]
 
 
@@ -492,6 +606,86 @@ def check(results, tokens):
         green(s, "SDI 1", offers(s, "SDI 1", "Patch"))
         green(s, "MultiviewTopLeft", offers(s, "MultiviewTopLeft", "Patch"))
 
+    # TOOL-06: 3 in + 3 out on 10 Gb/s is 30 % each way, drawn in the
+    # accent colour, with the link named; Wi-Fi has no speed and says so.
+    s = "utilization-3in-3out"
+    if s in ran:
+        r = results[s]
+        en5 = r["nics"].get("en5")
+        if not en5:
+            fail(s, "en5 has no row")
+        else:
+            if "10 Gb/s" not in en5["link"]:
+                fail(s, f"en5's link reads {en5['link']!r}, not 10 Gb/s")
+            for way in ("in", "out"):
+                cell = en5[way]
+                if "3.00 Gb/s" not in cell["text"] or "30%" not in cell["text"]:
+                    fail(s, f"en5 {way} reads {cell['text']!r}, not 3.00 Gb/s at 30%")
+                if cell["hot"] or cell["bar"] == tokens["bad"]:
+                    fail(s, f"en5 {way} is red at 30%")
+                if cell["bar"] != tokens["accent"]:
+                    fail(s, f"en5 {way}'s bar is {cell['bar']}, not --accent")
+            if list(r["nics"])[0] != "en5":
+                fail(s, "the media interface is not the top row")
+        en0 = r["nics"].get("en0", {})
+        if "unknown" not in en0.get("link", ""):
+            fail(s, f"en0 has no link speed and reads {en0.get('link')!r}, not unknown")
+        if "%" in en0.get("in", {}).get("text", "%"):
+            fail(s, "en0 shows a percentage of a link speed nobody knows")
+        if r["indicator"] is not None:
+            fail(s, f"the header chip is up at 30%: {r['indicator']!r}")
+        sender = next((t for t in r["sessions"] if "Bars" in t), "")
+        receiver = next((t for t in r["sessions"] if "Slot 1" in t), "")
+        if "3.00 Gb/s" not in sender or "≈" in sender:
+            fail(s, f"the sender row is not a measured 3.00 Gb/s: {sender!r}")
+        if "≈ 2.62 Gb/s" not in receiver:
+            fail(s, f"the receiver row is not marked ≈: {receiver!r}")
+        if not r["estimated"]:
+            fail(s, "the note explaining ≈ is not shown")
+        if "Something else" not in r["other"] or "383 Mb/s in" not in r["other"]:
+            fail(s, f"the traffic LunaLux does not account for is not named: {r['other']!r}")
+        if not r["facts"] or "37%" not in r["facts"]["cpu"]["text"]:
+            fail(s, f"CPU does not read 37%: {r['facts']}")
+        elif "18%" not in r["facts"]["gpu"]["text"] or "MHz" in r["facts"]["gpu"]["text"]:
+            fail(s, f"a Mac GPU reads {r['facts']['gpu']['text']!r}, not 18% with no clock")
+        if not any("obs" in t for t in r["processes"]):
+            fail(s, "the busiest non-LunaLux process (OBS) is not named")
+
+    # Past the line: that direction, the interface name and the CPU go
+    # red, the quiet direction does not, and the chip names both.
+    s = "utilization-hot"
+    if s in ran:
+        r = results[s]
+        en5 = r["nics"].get("en5", {})
+        if not en5.get("in", {}).get("hot") or en5["in"]["color"] != tokens["bad"] \
+                or en5["in"]["bar"] != tokens["bad"]:
+            fail(s, f"en5 in at 95% is not red: {en5.get('in')}")
+        if en5.get("out", {}).get("hot") or en5.get("out", {}).get("bar") == tokens["bad"]:
+            fail(s, "en5 out at 30% went red with the other direction")
+        if en5.get("nameColor") != tokens["bad"]:
+            fail(s, "en5's name is not red while it is past the line")
+        if not r["facts"] or r["facts"]["cpu"]["color"] != tokens["bad"]:
+            fail(s, "CPU at 97% is not red")
+        elif "unknown" not in r["facts"]["gpu"]["text"]:
+            fail(s, f"a machine with no GPU counters reads {r['facts']['gpu']['text']!r}")
+        chip = r["indicator"] or ""
+        if "CPU 97%" not in chip or "en5 in 95%" not in chip:
+            fail(s, f"the header chip does not name what is past the line: {chip!r}")
+
+    s = "utilization-measuring"
+    if s in ran:
+        r = results[s]
+        if not r["waiting"] or "not measured yet" not in r["waiting"]:
+            fail(s, f"before a measurement the page does not say so: {r['waiting']!r}")
+        if r["facts"] is not None:
+            fail(s, "figures are drawn before anything was measured")
+        if r["indicator"] is not None:
+            fail(s, "the header chip is up with nothing measured")
+
+    for name in ran:
+        if results[name].get("panel") == "utilization" and results[name]["overflows"]:
+            fail(name, "the network table is wider than its panel")
+
     # The page is invariant to the chosen source's name (UI-02): every
     # character of a long name used to add height to every row.
     if {"source-chosen", "long-name-chosen"} <= ran:
@@ -513,6 +707,12 @@ def check(results, tokens):
 def summarise(results):
     for name, result in results.items():
         if "error" in result:
+            continue
+        if result.get("panel") == "utilization":
+            nics = " · ".join(
+                f"{nic} in {shape['in']['text'].strip()} / out {shape['out']['text'].strip()}"
+                for nic, shape in result["nics"].items())
+            print(f"  {name:<24} {result['waiting'] or nics}   chip {result['indicator']!r}")
             continue
         rows = " · ".join(
             f"{row} [{', '.join(b['label'] + ('×' if b['disabled'] else '') for b in shape['buttons'])}]"

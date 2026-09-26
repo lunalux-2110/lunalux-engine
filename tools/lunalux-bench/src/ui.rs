@@ -163,6 +163,29 @@ mod tests {
         }
     }
 
+    /// TOOL-06: the machine's load and bandwidth have a page of their own,
+    /// read from the automation API rather than a private route (ADR 0033
+    /// §4: Settings is the API's first client), and a chip that names
+    /// whatever is past the line from any tab.
+    #[test]
+    fn utilization_has_a_page_and_reads_the_automation_api() {
+        assert!(PAGE.contains("<a href=\"#utilization\" data-section=\"utilization\">"));
+        assert!(PAGE.contains("<section id=\"section-utilization\" class=\"page\">"));
+        assert!(PAGE.contains("'tests', 'utilization', 'settings'"));
+        assert!(PAGE.contains("fetch('/api/v1/utilization')"));
+        for control in [
+            "util-nic-rows",
+            "util-session-rows",
+            "util-process-rows",
+            "util-other",
+            "util-indicator",
+        ] {
+            assert!(PAGE.contains(control), "the page has no {control}");
+        }
+        // The threshold is the server's, not a second copy in the page.
+        assert!(PAGE.contains("data.hot_above"));
+    }
+
     /// PTP-04: the clock gets its own place in the nav and its own page,
     /// with the settings and the diagnostics on one surface.
     ///

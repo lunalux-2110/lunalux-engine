@@ -192,6 +192,9 @@ pub struct Service {
     /// The media network, for a scan with no PTP link named. The host
     /// sets it; the service never looks it up.
     media_interface: Mutex<Option<String>>,
+    /// The host's latest utilization document, served as-is on the
+    /// `utilization` route (TOOL-06).
+    utilization: Mutex<Option<Value>>,
     inner: Mutex<Inner>,
     /// Signalled whenever a parked long poll might have something to
     /// collect — a change arrived, or its attachment went away.
@@ -208,6 +211,7 @@ impl Service {
             node,
             ptp: Arc::new(crate::ptp::PtpSupervisor::new()),
             media_interface: Mutex::new(None),
+            utilization: Mutex::new(None),
             inner: Mutex::new(Inner::default()),
             changed: Condvar::new(),
             lease: DEFAULT_LEASE,
@@ -251,6 +255,30 @@ impl Service {
     pub fn set_media_interface(&self, name: Option<&str>) {
         if let Ok(mut slot) = self.media_interface.lock() {
             *slot = name.map(str::to_string).filter(|n| !n.trim().is_empty());
+        }
+    }
+
+    /// Replaces the document the `utilization` route serves. The host
+    /// measures (once a second); the service only answers.
+    pub fn publish_utilization(&self, document: Value) {
+        if let Ok(mut slot) = self.utilization.lock() {
+            *slot = Some(document);
+        }
+    }
+
+    /// The document last published, for a host serving the same thing on
+    /// its own API.
+    pub fn utilization(&self) -> Option<Value> {
+        self.utilization.lock().ok().and_then(|slot| slot.clone())
+    }
+
+    fn utilization_response(&self) -> ServiceResponse {
+        match self.utilization() {
+            Some(document) => ServiceResponse::ok(document),
+            None => ServiceResponse {
+                status: 503,
+                body: wire::error_json("not measured yet — ask again in a second", false),
+            },
         }
     }
 
@@ -301,6 +329,7 @@ impl Service {
             wire::RESOURCES,
             wire::PTP,
             wire::PTP_SCAN,
+            wire::UTILIZATION,
         ]
         .contains(&route);
         if !known {
@@ -327,7 +356,12 @@ impl Service {
             // ADR 0030 §9. Blocks for the length of the scan, like the
             // changes long poll above and for a shorter time.
             ("GET", wire::PTP_SCAN) => self.ptp_scan(query),
-            (_, wire::CHANGES | wire::RESOURCES | wire::PTP | wire::PTP_SCAN) => ServiceResponse {
+            // TOOL-06: no token, for the PTP route's reason.
+            ("GET", wire::UTILIZATION) => self.utilization_response(),
+            (
+                _,
+                wire::CHANGES | wire::RESOURCES | wire::PTP | wire::PTP_SCAN | wire::UTILIZATION,
+            ) => ServiceResponse {
                 status: 405,
                 body: wire::error_json("read this one with GET", false),
             },
@@ -1083,6 +1117,27 @@ mod tests {
             .into_iter()
             .map(|state| (state.key, state.label))
             .collect()
+    }
+
+    /// TOOL-06: the host measures, the service answers — with nothing
+    /// until the host's first measurement, then with exactly what the host
+    /// published, to anyone on the machine and with no token.
+    #[test]
+    fn utilization_is_what_the_host_last_published() {
+        let service = service();
+        let path = wire::url(wire::UTILIZATION, "");
+        let before = service.respond("GET", &path, None);
+        assert_eq!(before.status, 503, "{:?}", before.body);
+
+        service.publish_utilization(json!({ "host": "first", "cpu": { "fraction": 0.25 } }));
+        service.publish_utilization(json!({ "host": "second", "cpu": { "fraction": 0.5 } }));
+        let after = service.respond("GET", &path, None);
+        assert_eq!(after.status, 200, "{:?}", after.body);
+        assert_eq!(after.body["host"], "second");
+        assert_eq!(after.body["cpu"]["fraction"], 0.5);
+        assert_eq!(service.utilization(), Some(after.body));
+
+        assert_eq!(service.respond("POST", &path, Some("{}")).status, 405);
     }
 
     #[test]
