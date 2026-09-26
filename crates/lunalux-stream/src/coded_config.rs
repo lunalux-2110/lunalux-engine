@@ -65,6 +65,36 @@ pub enum ProducerFrames {
     Planar { chroma: Chroma },
 }
 
+/// What shape of frames a compressed receiver hands its consumer (LX-09).
+///
+/// The receive-side mirror of [`ProducerFrames`], and ruling 8 again from
+/// the other end. [`ConsumerFrames::Packed`] is what every consumer had
+/// before LX-09: the decoder writes planar samples into host memory and
+/// the session packs them into ST 2110-20 pgroups, because everything
+/// downstream of a [`crate::VideoFrame`] speaks wire bytes. On a discrete
+/// GPU that is two trips across PCIe and a CPU pass per frame — the
+/// bench measured 6.6 ms of pack alone on the-brain — for a consumer
+/// (a window, a wall) that puts the picture straight back on the GPU.
+///
+/// [`ConsumerFrames::Gpu`] is the other honest answer: the decoder writes
+/// the codec's own planar samples into GPU-resident planes (dma-bufs on
+/// Linux, `IOSurface`s on Darwin) and the consumer takes those, through
+/// [`crate::CodedReceiver::gpu_frames`], as [`crate::GpuVideoFrame`]s.
+/// Nothing is packed and nothing is copied back. The session refuses to
+/// start in this mode — by name — when the platform cannot allocate such
+/// planes or the plugin did not declare it takes them, so a consumer that
+/// asked for it knows before the first frame which path it is on.
+///
+/// A receiver is one or the other for its whole life, as a sender is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ConsumerFrames {
+    /// ST 2110-20 pgroups in a [`crate::VideoFrame`], packed by the session.
+    #[default]
+    Packed,
+    /// The codec's planar samples, left on the GPU.
+    Gpu,
+}
+
 /// The chroma structure a frame in `pixel` **actually is**.
 ///
 /// Ruling 1 (`codec-plugin.md`): `frame.chroma` is what the bytes are,
@@ -514,6 +544,9 @@ pub struct CodedReceiverConfig {
     pub packet_pool_buffers: usize,
     pub packet_buffer_bytes: usize,
     pub packet_queue_capacity: usize,
+    /// How decoded frames are handed over. [`ConsumerFrames::Packed`]
+    /// unless a consumer that can take GPU planes asks (LX-09).
+    pub consumer: ConsumerFrames,
 }
 
 impl CodedReceiverConfig {
@@ -619,6 +652,7 @@ impl CodedReceiverConfig {
             packet_pool_buffers: crate::DEFAULT_PACKET_POOL_BUFFERS,
             packet_buffer_bytes: crate::DEFAULT_PACKET_BUFFER_BYTES,
             packet_queue_capacity: crate::DEFAULT_PACKET_QUEUE_CAPACITY,
+            consumer: ConsumerFrames::Packed,
         })
     }
 

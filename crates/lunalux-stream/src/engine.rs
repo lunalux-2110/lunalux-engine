@@ -664,9 +664,14 @@ pub struct CodedReceiver {
     id: SessionId,
     name: String,
     frames: FrameReceiver,
+    /// The GPU-resident frames, for a receiver started in
+    /// [`ConsumerFrames::Gpu`](crate::ConsumerFrames::Gpu) mode (LX-09).
+    gpu_frames: Option<FrameReceiver<crate::GpuVideoFrame>>,
     stats: Arc<CodedSessionStats>,
     receive_path: Option<ReceivePath>,
     thread_policy: Option<ThreadReservation>,
+    /// What the RX loop feeding this session is running under (LX-09).
+    rx_thread_policy: Option<ThreadReservation>,
     /// The flow slot this session holds on a growable shared RX thread,
     /// for [`Engine::leave_coded_receiver`] to give back (MV-05).
     ///
@@ -701,6 +706,15 @@ impl CodedReceiver {
         &self.frames
     }
 
+    /// The decoded frames as GPU-resident planes, for a receiver whose
+    /// config asked for [`ConsumerFrames::Gpu`](crate::ConsumerFrames::Gpu)
+    /// (LX-09); `None` for a packed one. In that mode
+    /// [`frames`](Self::frames) stays connected and empty for the session's
+    /// life — every frame arrives here instead, and nothing is packed.
+    pub fn gpu_frames(&self) -> Option<&FrameReceiver<crate::GpuVideoFrame>> {
+        self.gpu_frames.as_ref()
+    }
+
     /// Counters as of now — including decode milliseconds and the
     /// separate accounts of what the network lost and what the codec
     /// refused.
@@ -723,6 +737,13 @@ impl CodedReceiver {
     /// The real-time reservation in force on the session thread.
     pub fn thread_policy(&self) -> Option<ThreadReservation> {
         self.thread_policy
+    }
+
+    /// The real-time class in force on the RX loop that feeds this session
+    /// (LX-09) — a Mach reservation on Darwin, `SCHED_FIFO` on Linux, or
+    /// `None` at ordinary priority. Read back, never the request.
+    pub fn rx_thread_policy(&self) -> Option<ThreadReservation> {
+        self.rx_thread_policy
     }
 
     /// Which flow of a growable shared RX thread this session reads, or
@@ -1441,7 +1462,11 @@ impl Engine {
         config: CodedReceiverConfig,
         plugin: &lunalux_codec_host::CodecPlugin,
     ) -> Result<CodedReceiver, StreamError> {
-        let socket = RxSocket::bind(&coded_socket_config_for(&config))?;
+        // The decoder and every frame first, the socket after (LX-09): see
+        // `PreparedCodedReceiver` for the startup loss the other order cost.
+        let prepared = crate::coded_session::PreparedCodedReceiver::new(config, plugin)?;
+        let config = prepared.config();
+        let socket = RxSocket::bind(&coded_socket_config_for(config))?;
         let pool = BufferPool::new(config.packet_pool_buffers, config.packet_buffer_bytes)?;
         let source = spawn_rx(
             vec![socket],
@@ -1450,11 +1475,11 @@ impl Engine {
             config.packet_queue_capacity,
         )?;
         let receive_path = Some(source.receive_path());
-        self.add_coded_receiver_with_source(config, source, FlowId(0), plugin)
-            .map(|mut receiver| {
-                receiver.receive_path = receive_path;
-                receiver
-            })
+        let rx_thread_policy = source.thread_policy();
+        let mut receiver = self.start_coded_receiver(prepared, source, FlowId(0))?;
+        receiver.receive_path = receive_path;
+        receiver.rx_thread_policy = rx_thread_policy;
+        Ok(receiver)
     }
 
     /// The same, reading `source` instead of a socket this engine opened.
@@ -1468,14 +1493,23 @@ impl Engine {
         flow: FlowId,
         plugin: &lunalux_codec_host::CodecPlugin,
     ) -> Result<CodedReceiver, StreamError> {
+        let prepared = crate::coded_session::PreparedCodedReceiver::new(config, plugin)?;
+        self.start_coded_receiver(prepared, source, flow)
+    }
+
+    fn start_coded_receiver<S: PacketSource + 'static>(
+        &mut self,
+        prepared: crate::coded_session::PreparedCodedReceiver,
+        source: S,
+        flow: FlowId,
+    ) -> Result<CodedReceiver, StreamError> {
         let id = SessionId(self.next_id);
-        let name = config.name.clone();
-        let (session, frames) = crate::coded_session::CodedReceiverSession::spawn(
+        let name = prepared.config().name.clone();
+        let (session, frames, gpu_frames) = crate::coded_session::CodedReceiverSession::start(
             id,
-            config,
+            prepared,
             source,
             flow,
-            plugin,
             Arc::clone(&self.timebase),
         )?;
         let stats = session.stats_handle();
@@ -1486,9 +1520,11 @@ impl Engine {
             id,
             name,
             frames,
+            gpu_frames,
             stats,
             receive_path: None,
             thread_policy,
+            rx_thread_policy: None,
             flow: None,
             // Filled in by `join_coded_receiver` for a session on a shared
             // thread; a session on its own socket has no flow to read a
@@ -1542,7 +1578,14 @@ impl Engine {
                 available: group.buffer_bytes,
             });
         }
-        let socket = coded_socket_config_for(&config);
+        if group.thread >= self.rx_threads.len() {
+            return Err(StreamError::NoSuchRxGroup);
+        }
+        // Decoder and frames before the flow joins (LX-09), so a live wall
+        // is not queueing a new tile's packets while its Vulkan decoder
+        // compiles — and a refusal leaves the shared thread untouched.
+        let prepared = crate::coded_session::PreparedCodedReceiver::new(config, plugin)?;
+        let socket = coded_socket_config_for(prepared.config());
         let rx_thread = self
             .rx_threads
             .get_mut(group.thread)
@@ -1554,8 +1597,10 @@ impl Engine {
         })?;
         let id = flow.flow();
         let link = flow.link();
-        let mut receiver = self.add_coded_receiver_with_source(config, flow, id, plugin)?;
+        let rx_thread_policy = self.rx_threads[group.thread].thread_policy();
+        let mut receiver = self.start_coded_receiver(prepared, flow, id)?;
         receiver.receive_path = group.receive_path;
+        receiver.rx_thread_policy = rx_thread_policy;
         receiver.link = link;
         receiver.flow = Some(id);
         Ok(receiver)

@@ -52,7 +52,7 @@ use std::time::{Duration, Instant};
 use lunalux_codec_host::{CodecFrameMut, CodecPlugin, Decoder};
 
 use crate::planar_stage::PlanarStage;
-use lunalux_net::{reserve_realtime, FlowId, RxPacket, ThreadReservation};
+use lunalux_net::{reserve_receive_thread, FlowId, RxPacket, ThreadReservation};
 use lunalux_timebase::{MediaTime, TimeBase};
 use st2110_core::coded::{self, UnitAssembler};
 use st2110_core::reassemble::{
@@ -60,10 +60,12 @@ use st2110_core::reassemble::{
 };
 use st2110_core::rtp;
 
-use crate::coded_config::CodedReceiverConfig;
+use crate::coded_config::{CodedReceiverConfig, ConsumerFrames};
 use crate::coded_stats::{CodedSessionStats, CodedSessionStatsSnapshot};
 use crate::error::StreamError;
 use crate::frame::{FrameBuf, FrameIntegrity, FramePool, VideoFrame};
+use crate::gpu_frame::GpuVideoFrame;
+use crate::planar_frame::PlanarFramePool;
 use crate::queue::{self, FrameReceiver, FrameSender};
 use crate::session::SessionId;
 use crate::source::PacketSource;
@@ -104,17 +106,33 @@ pub struct CodedReceiverSession {
     thread_policy: Option<ThreadReservation>,
 }
 
-impl CodedReceiverSession {
-    /// Start a compressed receiver reading `source`, decoding with
-    /// `plugin`.
-    pub(crate) fn spawn<S: PacketSource + 'static>(
-        id: SessionId,
+/// Everything a compressed receiver needs before its first packet, built
+/// and checked **before any socket exists** (LX-09).
+///
+/// The order is the fix for a startup loss the-brain's bench run showed:
+/// the engine used to bind the socket and start the RX thread first and
+/// create the decoder second, and a Vulkan decoder takes hundreds of
+/// milliseconds to come up (C-11 measured 0.6 s of pipeline compilation).
+/// Every packet that arrived meanwhile filled the RX queue with nobody
+/// draining it — 8 950 datagrams counted as receive drops on a stream
+/// that had lost nothing. Preparing first means a session's socket opens
+/// on a decoder that is ready, and a codec or a GPU that refuses is heard
+/// before anything has been joined.
+pub(crate) struct PreparedCodedReceiver {
+    config: CodedReceiverConfig,
+    decoder: Decoder,
+    stage: PlanarStage,
+    output: Output,
+    frames_rx: FrameReceiver,
+    gpu_rx: Option<FrameReceiver<GpuVideoFrame>>,
+}
+
+impl PreparedCodedReceiver {
+    /// Validate, create the decoder, allocate every frame.
+    pub(crate) fn new(
         config: CodedReceiverConfig,
-        source: S,
-        flow: FlowId,
         plugin: &CodecPlugin,
-        timebase: Arc<dyn TimeBase>,
-    ) -> Result<(Self, FrameReceiver), StreamError> {
+    ) -> Result<Self, StreamError> {
         config.validate()?;
 
         // The decoder before anything else, so a codec that refuses this
@@ -123,14 +141,122 @@ impl CodedReceiverSession {
             .decoder(config.codec_config())
             .map_err(|source| StreamError::Codec { source })?;
 
-        let pool = FramePool::for_geometry(
-            &config.format,
+        let (frames_tx, frames_rx) = queue::channel(config.frame_queue_capacity)?;
+        let (output, gpu_rx) = match config.consumer {
+            ConsumerFrames::Packed => (
+                Output::Packed {
+                    pool: FramePool::for_geometry(
+                        &config.format,
+                        config.width,
+                        config.height,
+                        config.frame_pool_frames,
+                    )?,
+                    tx: frames_tx,
+                },
+                None,
+            ),
+            ConsumerFrames::Gpu => {
+                if !plugin.info().accepts_surface() {
+                    return Err(StreamError::GpuFrames {
+                        reason: format!(
+                            "{} does not take GPU-resident frames on this platform",
+                            plugin.info().display_name
+                        ),
+                    });
+                }
+                let chroma =
+                    crate::coded_config::planar_chroma(config.chroma).ok_or_else(|| {
+                        StreamError::GpuFrames {
+                            reason: format!(
+                                "a codec configured {:?} has no planar frame shape here",
+                                config.chroma
+                            ),
+                        }
+                    })?;
+                let pool = PlanarFramePool::gpu_resident(
+                    config.width,
+                    config.height,
+                    chroma,
+                    // One the decoder writes, the queue's, and the ones a
+                    // display holds until its GPU pass has read them.
+                    config.frame_pool_frames,
+                )?;
+                let (tx, rx) = queue::channel(config.frame_queue_capacity)?;
+                (
+                    Output::Gpu {
+                        pool,
+                        tx,
+                        _packed: frames_tx,
+                    },
+                    Some(rx),
+                )
+            }
+        };
+
+        // Allocated here, where a failure is a session that does not start
+        // rather than a stream that stops.
+        let stage = PlanarStage::new(
             config.width,
             config.height,
-            config.frame_pool_frames,
+            // A decoder fills these planes and the session packs them
+            // back into wire bytes at its own edge (C-05's
+            // interpretation 1), so they are the wire's structure.
+            st2110_core::planar::PlanarChroma::Yuv422,
+            // Surfaces only when the codec is configured for the chroma
+            // these frames are in; otherwise it would have to convert one,
+            // which on a surface costs the staging copy the surface path
+            // exists to avoid. See `planar_stage`'s module docs.
+            config.frame_chroma() == config.chroma,
         )?;
-        let (frames_tx, frames_rx) = queue::channel(config.frame_queue_capacity)?;
+        Ok(Self {
+            config,
+            decoder,
+            stage,
+            output,
+            frames_rx,
+            gpu_rx,
+        })
+    }
 
+    /// The config this session will run with.
+    pub(crate) fn config(&self) -> &CodedReceiverConfig {
+        &self.config
+    }
+}
+
+/// Where a finished frame goes.
+enum Output {
+    /// Packed into a pooled `FrameBuf` and sent as a [`VideoFrame`].
+    Packed { pool: FramePool, tx: FrameSender },
+    /// Decoded into GPU-resident planes and sent as a [`GpuVideoFrame`]
+    /// (LX-09). The packed sender is held and never used, so a consumer of
+    /// [`CodedReceiver::frames`](crate::CodedReceiver::frames) sees a live
+    /// session with no packed frames rather than one that has ended.
+    Gpu {
+        pool: PlanarFramePool,
+        tx: FrameSender<GpuVideoFrame>,
+        _packed: FrameSender,
+    },
+}
+
+impl CodedReceiverSession {
+    /// Start a prepared compressed receiver reading `source`.
+    #[allow(clippy::type_complexity)]
+    pub(crate) fn start<S: PacketSource + 'static>(
+        id: SessionId,
+        prepared: PreparedCodedReceiver,
+        source: S,
+        flow: FlowId,
+        timebase: Arc<dyn TimeBase>,
+    ) -> Result<(Self, FrameReceiver, Option<FrameReceiver<GpuVideoFrame>>), StreamError> {
+        let PreparedCodedReceiver {
+            config,
+            decoder,
+            stage,
+            output,
+            frames_rx,
+            gpu_rx,
+        } = prepared;
         let stats = Arc::new(CodedSessionStats::default());
         let stop = Arc::new(AtomicBool::new(false));
         let name = config.name.clone();
@@ -141,25 +267,10 @@ impl CodedReceiverSession {
             payload_type: config.payload_type,
             timebase,
             decoder,
-            // Allocated here, where a failure is a session that does not
-            // start rather than a stream that stops.
-            stage: PlanarStage::new(
-                config.width,
-                config.height,
-                // A decoder fills these planes and the session packs them
-                // back into wire bytes at its own edge (C-05's
-                // interpretation 1), so they are the wire's structure.
-                st2110_core::planar::PlanarChroma::Yuv422,
-                // Surfaces only when the codec is configured for the chroma
-                // these frames are in; otherwise it would have to convert one,
-                // which on a surface costs the staging copy the surface path
-                // exists to avoid. See `planar_stage`'s module docs.
-                config.frame_chroma() == config.chroma,
-            )?,
+            stage,
             assembler: FrameAssembler::new(),
             units: UnitAssembler::new(config.max_coded_unit_bytes),
-            pool,
-            tx: frames_tx,
+            output,
             stats: Arc::clone(&stats),
             config,
             open: None,
@@ -174,7 +285,7 @@ impl CodedReceiverSession {
         let thread = thread::Builder::new()
             .name(format!("lunalux-coded-rx-{}", id.0))
             .spawn(move || {
-                let _ = policy_tx.send(reserve_realtime(
+                let _ = policy_tx.send(reserve_receive_thread(
                     RESERVATION_PERIOD.as_nanos() as u64,
                     RESERVATION_COMPUTATION.as_nanos() as u64,
                 ));
@@ -193,6 +304,7 @@ impl CodedReceiverSession {
                 thread_policy,
             },
             frames_rx,
+            gpu_rx,
         ))
     }
 
@@ -268,8 +380,7 @@ struct Core<S: PacketSource> {
     stage: PlanarStage,
     assembler: FrameAssembler,
     units: UnitAssembler,
-    pool: FramePool,
-    tx: FrameSender,
+    output: Output,
     stats: Arc<CodedSessionStats>,
     config: CodedReceiverConfig,
     open: Option<Open>,
@@ -505,7 +616,14 @@ impl<S: PacketSource> Core<S> {
             self.joining = false;
         }
 
-        let Some(mut buf) = self.pool.acquire() else {
+        if matches!(self.output, Output::Gpu { .. }) {
+            self.finish_gpu_frame(report, arrival, clean, missing, at_teardown);
+            return;
+        }
+        let Output::Packed { pool, .. } = &self.output else {
+            unreachable!("the GPU output returned above");
+        };
+        let Some(mut buf) = pool.acquire() else {
             // Every frame buffer is still held by the consumer or the
             // queue. Honest failure: count it, keep receiving — and still
             // finish the decoder's frame, so the next one does not begin
@@ -516,10 +634,11 @@ impl<S: PacketSource> Core<S> {
             return;
         };
 
-        let began = Instant::now();
-        let decoded = self.decode_into(&mut buf);
-        self.stats.decoded(began.elapsed().as_nanos() as u64);
-        if !decoded {
+        // Timed inside, decode and pack apart. It was timed here as well
+        // until LX-09, which recorded every frame's decode twice — once
+        // alone and once with the pack in it — so the "decode mean" the
+        // bench read was the codec plus half the pack.
+        if !self.decode_into(&mut buf) {
             self.stats.frame_dropped_decode();
             self.frame_index += 1;
             return;
@@ -549,7 +668,16 @@ impl<S: PacketSource> Core<S> {
         };
         self.frame_index += 1;
 
-        match self.tx.send(frame) {
+        let Output::Packed { tx, .. } = &self.output else {
+            unreachable!("the GPU output returned above");
+        };
+        let delivery = tx.send(frame);
+        self.count_delivery(delivery);
+        let _ = self.timebase.now();
+    }
+
+    fn count_delivery(&self, delivery: queue::Delivery) {
+        match delivery {
             queue::Delivery::Queued => self.stats.frame_delivered(),
             queue::Delivery::EvictedOldest => {
                 self.stats.frame_delivered();
@@ -557,7 +685,86 @@ impl<S: PacketSource> Core<S> {
             }
             queue::Delivery::NoConsumer => self.stats.frame_dropped_consumer(),
         }
-        let _ = self.timebase.now();
+    }
+
+    /// The GPU consumer's half of [`finish_frame`](Self::finish_frame)
+    /// (LX-09): decode straight into GPU-resident planes in the codec's own
+    /// chroma, and hand them over. No pack, and nothing comes back through
+    /// host memory — `pack` is never recorded on this path, so its mean
+    /// reads zero because it *is* zero.
+    fn finish_gpu_frame(
+        &mut self,
+        report: FrameReport,
+        arrival: MediaTime,
+        clean: bool,
+        missing: u32,
+        at_teardown: bool,
+    ) {
+        let Output::Gpu { pool, .. } = &self.output else {
+            return;
+        };
+        let Some(mut planes) = pool.acquire() else {
+            // Every GPU frame is held by the queue or by a display still
+            // reading one. Counted exactly as the packed path counts it.
+            self.stats.frame_dropped_no_buffer();
+            self.discard_decoder_frame();
+            self.frame_index += 1;
+            return;
+        };
+
+        let (width, height, chroma, depth) = (
+            self.config.width,
+            self.config.height,
+            self.config.chroma,
+            self.config.frame_depth(),
+        );
+        let began = Instant::now();
+        let decoded = {
+            let mut view = planes.stage_mut().write_view();
+            let mut out = CodecFrameMut {
+                width,
+                height,
+                chroma,
+                depth,
+                storage: view.storage(),
+            };
+            self.decoder.finish(&mut out).is_ok()
+        };
+        self.stats.decoded(began.elapsed().as_nanos() as u64);
+        if !decoded {
+            self.stats.frame_dropped_decode();
+            self.frame_index += 1;
+            return;
+        }
+
+        let integrity = if clean {
+            FrameIntegrity::Complete
+        } else {
+            if at_teardown {
+                self.stats.frame_damaged_at_teardown();
+            } else {
+                self.stats.frame_damaged();
+            }
+            FrameIntegrity::Damaged {
+                missing_packets: missing,
+            }
+        };
+        let frame = GpuVideoFrame {
+            planes,
+            format: self.config.format,
+            width,
+            height,
+            rtp_time: report.rtp_timestamp,
+            arrival,
+            integrity,
+            index: self.frame_index,
+        };
+        self.frame_index += 1;
+        let Output::Gpu { tx, .. } = &self.output else {
+            return;
+        };
+        let delivery = tx.send(frame);
+        self.count_delivery(delivery);
     }
 
     /// Ask the decoder for the frame, then hand back -20 wire bytes.

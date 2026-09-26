@@ -32,6 +32,9 @@ use crate::error::CodecError;
 #[cfg(target_os = "macos")]
 use lunalux_surface::Surface;
 
+#[cfg(target_os = "linux")]
+use lunalux_surface::DmaBufPlane;
+
 use crate::plugin::{Chroma, Depth};
 
 /// One plane of a frame being read.
@@ -59,6 +62,9 @@ pub enum FrameStorage<'a> {
     /// (ruling 5).
     #[cfg(target_os = "macos")]
     Surfaces(&'a [&'a Surface]),
+    /// One dma-buf per plane (ruling 10), the Linux GPU-resident kind.
+    #[cfg(target_os = "linux")]
+    DmaBufs(&'a [&'a DmaBufPlane]),
 }
 
 /// Where a frame being written is.
@@ -67,6 +73,11 @@ pub enum FrameStorageMut<'a> {
     HostPlanes(&'a mut [PlaneMut<'a>]),
     #[cfg(target_os = "macos")]
     Surfaces(&'a mut [&'a mut Surface]),
+    /// One dma-buf per plane (ruling 10), the Linux GPU-resident kind: the
+    /// decoder writes the host's GPU buffer and nothing crosses PCIe
+    /// (LX-09). Handed over only to a plugin that declared `CAP_SURFACE`.
+    #[cfg(target_os = "linux")]
+    DmaBufs(&'a [&'a DmaBufPlane]),
 }
 
 /// A frame handed to an encoder.
@@ -109,7 +120,26 @@ impl<'a> CodecFrame<'a> {
         }
     }
 
-    pub(crate) fn to_abi(&self, codec: &str) -> Result<abi::Frame, CodecError> {
+    /// Whether this frame is a GPU-resident one a plugin must have
+    /// declared `CAP_SURFACE` to be handed.
+    pub(crate) fn is_surface(&self) -> bool {
+        match self.storage {
+            FrameStorage::HostPlanes(_) => false,
+            #[cfg(target_os = "macos")]
+            FrameStorage::Surfaces(_) => true,
+            #[cfg(target_os = "linux")]
+            FrameStorage::DmaBufs(_) => true,
+        }
+    }
+
+    /// The C frame; `dmabuf` as for [`CodecFrameMut::as_abi`].
+    pub(crate) fn to_abi(
+        &self,
+        codec: &str,
+        dmabuf: &mut [abi::DmabufPlane; abi::MAX_SURFACES],
+    ) -> Result<abi::Frame, CodecError> {
+        #[cfg(not(target_os = "linux"))]
+        let _ = dmabuf;
         let mut frame = abi::Frame {
             kind: abi::FRAME_HOST_PLANES,
             width: self.width,
@@ -161,8 +191,51 @@ impl<'a> CodecFrame<'a> {
                     frame.surfaces[i] = surface.as_ptr();
                 }
             }
+            #[cfg(target_os = "linux")]
+            FrameStorage::DmaBufs(planes) => {
+                if planes.is_empty() {
+                    return Err(CodecError::EmptyFrame {
+                        codec: codec.to_string(),
+                    });
+                }
+                if planes.len() > abi::MAX_SURFACES {
+                    return Err(CodecError::TooManySurfaces {
+                        codec: codec.to_string(),
+                        found: planes.len(),
+                        max: abi::MAX_SURFACES,
+                    });
+                }
+                frame.kind = abi::FRAME_DMABUF;
+                describe_dmabufs(planes, dmabuf, &mut frame);
+            }
         }
         Ok(frame)
+    }
+}
+
+/// Fill ruling 10's descriptors for `planes` and point the frame at them.
+///
+/// `acquire_fence_fd` is -1 in both directions: every producer this engine
+/// has finishes its writes before handing a frame over (the diagnostic
+/// write door waits for its queue; a decode target is written by the
+/// plugin itself), which is exactly what -1 promises.
+#[cfg(target_os = "linux")]
+fn describe_dmabufs(
+    planes: &[&DmaBufPlane],
+    dmabuf: &mut [abi::DmabufPlane; abi::MAX_SURFACES],
+    frame: &mut abi::Frame,
+) {
+    use std::os::fd::AsRawFd;
+    for (i, plane) in planes.iter().enumerate() {
+        dmabuf[i] = abi::DmabufPlane {
+            fd: plane.fd().as_raw_fd(),
+            offset: plane.offset(),
+            pitch: plane.pitch(),
+            modifier: plane.modifier(),
+            acquire_fence_fd: -1,
+            ..abi::DmabufPlane::default()
+        };
+        frame.surfaces[i] = (&mut dmabuf[i] as *mut abi::DmabufPlane).cast();
     }
 }
 
@@ -184,7 +257,28 @@ impl<'a> CodecFrameMut<'a> {
         }
     }
 
-    pub(crate) fn as_abi(&mut self, codec: &str) -> Result<abi::Frame, CodecError> {
+    /// Whether this frame is a GPU-resident one a plugin must have
+    /// declared `CAP_SURFACE` to be handed.
+    pub(crate) fn is_surface(&self) -> bool {
+        match self.storage {
+            FrameStorageMut::HostPlanes(_) => false,
+            #[cfg(target_os = "macos")]
+            FrameStorageMut::Surfaces(_) => true,
+            #[cfg(target_os = "linux")]
+            FrameStorageMut::DmaBufs(_) => true,
+        }
+    }
+
+    /// The C frame. `dmabuf` is where a dma-buf frame's plane descriptors
+    /// live for the call: the frame points into it, so the caller owns it
+    /// for exactly as long as the frame is in the plugin's hands.
+    pub(crate) fn as_abi(
+        &mut self,
+        codec: &str,
+        dmabuf: &mut [abi::DmabufPlane; abi::MAX_SURFACES],
+    ) -> Result<abi::Frame, CodecError> {
+        #[cfg(not(target_os = "linux"))]
+        let _ = dmabuf;
         let mut frame = abi::Frame {
             kind: abi::FRAME_HOST_PLANES,
             width: self.width,
@@ -231,6 +325,23 @@ impl<'a> CodecFrameMut<'a> {
                 for (i, surface) in surfaces.iter().enumerate() {
                     frame.surfaces[i] = surface.as_ptr();
                 }
+            }
+            #[cfg(target_os = "linux")]
+            FrameStorageMut::DmaBufs(planes) => {
+                if planes.is_empty() {
+                    return Err(CodecError::EmptyFrame {
+                        codec: codec.to_string(),
+                    });
+                }
+                if planes.len() > abi::MAX_SURFACES {
+                    return Err(CodecError::TooManySurfaces {
+                        codec: codec.to_string(),
+                        found: planes.len(),
+                        max: abi::MAX_SURFACES,
+                    });
+                }
+                frame.kind = abi::FRAME_DMABUF;
+                describe_dmabufs(planes, dmabuf, &mut frame);
             }
         }
         Ok(frame)

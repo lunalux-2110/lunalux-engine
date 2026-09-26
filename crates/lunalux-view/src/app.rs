@@ -437,10 +437,7 @@ pub fn run(sources: RunningSources, options: RunOptions) -> Result<RunReport, St
     let views: Vec<StreamView> = sources
         .streams()
         .iter()
-        .map(|stream| StreamView {
-            pacer: DisplayPacer::new(stream.frame_rate()),
-            stats: ViewStats::new(),
-        })
+        .map(|stream| StreamView::new(stream.frame_rate()))
         .collect();
     let display = Arc::new(Mutex::new(
         sources
@@ -597,7 +594,33 @@ pub fn run(sources: RunningSources, options: RunOptions) -> Result<RunReport, St
 pub(crate) struct StreamView {
     /// Decides, each pass, whether a new frame goes up.
     pub pacer: DisplayPacer,
+    /// The same decision for a compressed stream whose frames arrive as
+    /// GPU planes (LX-09). A stream uses one pacer or the other for its
+    /// whole life; the idle one's counters stay zero.
+    pub gpu_pacer: DisplayPacer<lunalux_stream::GpuVideoFrame>,
     pub stats: ViewStats,
+}
+
+impl StreamView {
+    pub(crate) fn new(frame_rate: lunalux_sdp::model::Rational) -> Self {
+        Self {
+            pacer: DisplayPacer::new(frame_rate),
+            gpu_pacer: DisplayPacer::new(frame_rate),
+            stats: ViewStats::new(),
+        }
+    }
+
+    /// What the pacer this stream uses has done. The sum of both, which is
+    /// the one in use: the other has done nothing.
+    pub(crate) fn pacing(&self) -> PacingStats {
+        let (a, b) = (self.pacer.stats(), self.gpu_pacer.stats());
+        PacingStats {
+            frames_shown: a.frames_shown + b.frames_shown,
+            frames_repeated: a.frames_repeated + b.frames_repeated,
+            frames_skipped_pacing: a.frames_skipped_pacing + b.frames_skipped_pacing,
+            schedule_resyncs: a.schedule_resyncs + b.schedule_resyncs,
+        }
+    }
 }
 
 /// One stream's numbers as the overlay is about to say them: published by
@@ -961,10 +984,7 @@ impl Viewer {
         let views: Vec<StreamView> = sources
             .streams()
             .iter()
-            .map(|stream| StreamView {
-                pacer: DisplayPacer::new(stream.frame_rate()),
-                stats: ViewStats::new(),
-            })
+            .map(|stream| StreamView::new(stream.frame_rate()))
             .collect();
         let sources = Arc::new(sources);
         let composition = Arc::new(composition);
@@ -1100,7 +1120,7 @@ impl Viewer {
                 .map(|((label, session), view)| StreamReport {
                     label,
                     session,
-                    pacing: view.pacer.stats(),
+                    pacing: view.pacing(),
                     upload: view.stats.upload(),
                 })
                 .collect(),

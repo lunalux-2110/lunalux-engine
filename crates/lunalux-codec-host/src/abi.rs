@@ -69,6 +69,45 @@ pub const ERR_BACKEND: i32 = -9;
 // Frame storage kinds.
 pub const FRAME_HOST_PLANES: u32 = 0;
 pub const FRAME_IOSURFACE: u32 = 1;
+/// Ruling 10: the Linux GPU-resident kind. Each `surfaces[i]` points at one
+/// [`DmabufPlane`].
+pub const FRAME_DMABUF: u32 = 2;
+
+/// `lunalux_codec_dmabuf_plane` (ruling 10, ratified 2026-09-22).
+///
+/// Reached through `surfaces[i]`'s `void *`, which is why it carries its
+/// own size: no compiler checks the two sides agree about a struct nobody
+/// names in a signature.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DmabufPlane {
+    pub struct_size: u32,
+    /// Borrowed: the plugin never closes it.
+    pub fd: i32,
+    pub offset: u64,
+    /// Bytes per row, never samples.
+    pub pitch: u64,
+    /// DRM format modifier; the same on every plane of one frame.
+    pub modifier: u64,
+    /// A borrowed `sync_file`, or -1 when the producer's writes are done.
+    pub acquire_fence_fd: i32,
+    /// Must be 0.
+    pub reserved: i32,
+}
+
+impl Default for DmabufPlane {
+    fn default() -> Self {
+        Self {
+            struct_size: std::mem::size_of::<Self>() as u32,
+            fd: -1,
+            offset: 0,
+            pitch: 0,
+            modifier: 0,
+            acquire_fence_fd: -1,
+            reserved: 0,
+        }
+    }
+}
 
 /// `lunalux_codec_frame`.
 #[repr(C)]

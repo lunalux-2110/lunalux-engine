@@ -426,7 +426,7 @@ fn publish(display: &Mutex<Vec<StreamDisplay>>, sources: &RunningSources, views:
         .map(|(stream, view)| StreamDisplay {
             session: stream.stats(),
             stats: view.stats.clone(),
-            pacing: view.pacer.stats(),
+            pacing: view.pacing(),
         })
         .collect();
     // Poisoning is ignored for the same reason the frame queue ignores it:
@@ -446,6 +446,9 @@ fn publish(display: &Mutex<Vec<StreamDisplay>>, sources: &RunningSources, views:
 struct Tile {
     /// `None` until the first frame says what geometry to allocate for.
     unpacker: Option<Unpacker>,
+    /// A compressed stream's GPU planes, imported into this window (LX-09).
+    #[cfg(target_os = "linux")]
+    planes: crate::planar_view::TilePlanes,
     /// Rebuilt whenever this tile's texture is (re)allocated.
     bind_group: Option<wgpu::BindGroup>,
     /// Whether a frame has ever been unpacked into this tile, i.e. whether
@@ -457,6 +460,8 @@ impl Tile {
     fn new() -> Self {
         Self {
             unpacker: None,
+            #[cfg(target_os = "linux")]
+            planes: crate::planar_view::TilePlanes::new(),
             bind_group: None,
             has_picture: false,
         }
@@ -485,6 +490,9 @@ struct WindowState {
     /// Which tile of the layout each stream draws into (MV-01).
     composition: Arc<Composition>,
     blit: Blit,
+    /// The GPU consumer's conversion pass (LX-09).
+    #[cfg(target_os = "linux")]
+    planar: crate::planar_view::PlanarPass,
     egui_renderer: egui_wgpu::Renderer,
     /// The most recent overlay geometry, redrawn as-is on any pass the
     /// window thread did not manage to send a new one for.
@@ -555,6 +563,8 @@ impl WindowState {
             );
         }
         let blit = Blit::new(&gpu.device, format);
+        #[cfg(target_os = "linux")]
+        let planar = crate::planar_view::PlanarPass::new(&gpu.device);
         let egui_renderer =
             egui_wgpu::Renderer::new(&gpu.device, format, egui_wgpu::RendererOptions::default());
         Ok(Self {
@@ -565,6 +575,8 @@ impl WindowState {
             tiles: (0..streams.max(1)).map(|_| Tile::new()).collect(),
             composition,
             blit,
+            #[cfg(target_os = "linux")]
+            planar,
             egui_renderer,
             overlay: Vec::new(),
             pixels_per_point: 1.0,
@@ -724,6 +736,7 @@ impl WindowState {
         for (index, (stream, view)) in sources.streams().iter().zip(views.iter_mut()).enumerate() {
             view.stats.record_redraw(now);
             view.pacer.update(&sessions[index].rate);
+            view.gpu_pacer.update(&sessions[index].rate);
             self.advance_picture(index, stream, view, now, sources.audio());
         }
 
@@ -1025,6 +1038,13 @@ impl WindowState {
         audio: Option<&Arc<crate::audio::AudioMonitor>>,
     ) {
         let media_now = stream.timebase().now();
+        // A compressed stream whose frames arrive as GPU planes (LX-09):
+        // everything below is the packed path's, so it goes its own way.
+        #[cfg(target_os = "linux")]
+        if let Some(frames) = stream.gpu_frames() {
+            self.advance_gpu_picture(index, stream, frames, view, now, media_now, audio);
+            return;
+        }
         let Tick::Show(frame) = view.pacer.tick(stream.frames(), media_now) else {
             return;
         };
@@ -1120,6 +1140,103 @@ impl WindowState {
         let dispatched = Instant::now();
         view.stats
             .record_upload(uploaded - started, dispatched - uploaded);
+        tile.has_picture = true;
+    }
+
+    /// [`advance_picture`](Self::advance_picture) for GPU planes (LX-09):
+    /// the same pacing, statistics and A/V note, then one compute pass from
+    /// the decoder's dma-bufs into the tile's texture — no upload, which is
+    /// why the upload half of the recorded cost is zero.
+    #[cfg(target_os = "linux")]
+    #[allow(clippy::too_many_arguments)]
+    fn advance_gpu_picture(
+        &mut self,
+        index: usize,
+        stream: &RunningSource,
+        frames: &lunalux_stream::FrameReceiver<lunalux_stream::GpuVideoFrame>,
+        view: &mut StreamView,
+        now: Instant,
+        media_now: lunalux_timebase::MediaTime,
+        audio: Option<&Arc<crate::audio::AudioMonitor>>,
+    ) {
+        let Tick::Show(frame) = view.gpu_pacer.tick(frames, media_now) else {
+            return;
+        };
+        view.stats.record_frame(&frame, now);
+        if let Some(audio) = audio {
+            if audio.stream_index() == index {
+                audio.note_video(&frame);
+            }
+        }
+
+        let Self {
+            gpu,
+            tiles,
+            blit,
+            planar,
+            ..
+        } = self;
+        let tile = &mut tiles[index];
+        let reallocated = match tile.unpacker.as_mut() {
+            Some(unpacker)
+                if (unpacker.width(), unpacker.height()) == (frame.width, frame.height) =>
+            {
+                false
+            }
+            Some(unpacker) => {
+                if let Err(e) = unpacker.resize(&gpu.device, frame.width, frame.height) {
+                    lunalux_log::say!(
+                        "viewer-dev: {}: cannot display {}x{}: {e}",
+                        stream.label(),
+                        frame.width,
+                        frame.height
+                    );
+                    return;
+                }
+                true
+            }
+            None => match Unpacker::new(&gpu.device, frame.width, frame.height) {
+                Ok(unpacker) => {
+                    tile.unpacker = Some(unpacker);
+                    true
+                }
+                Err(e) => {
+                    lunalux_log::say!(
+                        "viewer-dev: {}: cannot display {}x{}: {e}",
+                        stream.label(),
+                        frame.width,
+                        frame.height
+                    );
+                    return;
+                }
+            },
+        };
+        let unpacker = tile.unpacker.as_ref().expect("just created or resized");
+        if reallocated {
+            tile.bind_group = Some(blit.bind_group(&gpu.device, unpacker.texture_view()));
+            tile.planes.invalidate();
+        }
+
+        let started = Instant::now();
+        let mut encoder = gpu
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("unpack_planar"),
+            });
+        if let Err(e) =
+            tile.planes
+                .record(gpu, planar, &mut encoder, unpacker, &frame, stream.label())
+        {
+            lunalux_log::say!("viewer-dev: {}: dropping a frame: {e}", stream.label());
+            return;
+        }
+        gpu.queue.submit([encoder.finish()]);
+        // The planes go back to the decoder when the frame drops, so it is
+        // held until the pass that reads them has finished — not merely
+        // been submitted.
+        gpu.queue.on_submitted_work_done(move || drop(frame));
+        view.stats
+            .record_upload(std::time::Duration::ZERO, started.elapsed());
         tile.has_picture = true;
     }
 }

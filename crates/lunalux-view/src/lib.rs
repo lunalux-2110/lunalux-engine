@@ -73,6 +73,8 @@ pub mod labels;
 /// and the fractional rectangles a custom layout file names.
 pub mod layout;
 pub mod parent_watch;
+#[cfg(target_os = "linux")]
+mod planar_view;
 pub mod profile;
 // The GPU thread P-02 moved the frame path onto. Internal: nothing
 // outside this crate should be reaching for it.

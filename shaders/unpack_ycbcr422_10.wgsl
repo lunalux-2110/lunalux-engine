@@ -184,3 +184,47 @@ fn unpack(@builtin(global_invocation_id) gid: vec3<u32>) {
 // a *perfect* tie (255 * (210-64)/876 = 42.5 with no remainder at all),
 // where nothing computed in finite precision can be said to be wrong.
 // Real picture content does not sit on those codes.
+
+// ---------------------------------------------------------------------
+// LX-09: the GPU consumer's entry point.
+//
+// A compressed stream on Linux arrives as the decoder's own planes —
+// full-range 16-bit samples (codec-plugin.md ruling 3) in three dma-bufs
+// the viewer imports as textures — rather than as pgroups in a buffer.
+// Same output, same colour conversion as `unpack` above (the function is
+// shared, so the two paths cannot disagree about a colour), with nothing
+// packed, read back or uploaded on the way.
+//
+// The planes are imported as `Rg8Unorm`: the driver exposes no DRM format
+// modifiers for any 16-bit format (C-11), so a 16-bit sample is read as
+// its two bytes, little-endian, and put back together here. unorm8 is
+// exact (k/255), so the rounding recovers each byte exactly.
+//
+// Chroma is read at its own resolution, so a 4:4:4 stream shows its full
+// chroma and a 4:2:2 or 4:2:0 one is sampled at the nearest site.
+// ---------------------------------------------------------------------
+
+@group(0) @binding(3) var plane_y: texture_2d<f32>;
+@group(0) @binding(4) var plane_cb: texture_2d<f32>;
+@group(0) @binding(5) var plane_cr: texture_2d<f32>;
+
+// One 16-bit sample as a 10-bit code: the top ten bits, which is
+// `st2110_core::planar::sample_to_code` — the conversion the packed path
+// applies to the same samples before its pgroups reach `unpack`.
+fn code_of(t: texture_2d<f32>, p: vec2<u32>) -> u32 {
+    let v = textureLoad(t, p, 0);
+    let sample = u32(round(v.r * 255.0)) | (u32(round(v.g * 255.0)) << 8u);
+    return sample >> 6u;
+}
+
+@compute @workgroup_size(8, 8)
+fn unpack_planar(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let size = textureDimensions(plane_y);
+    if gid.x >= size.x || gid.y >= size.y {
+        return;
+    }
+    let chroma = textureDimensions(plane_cb);
+    let c = vec2<u32>(gid.x * chroma.x / size.x, gid.y * chroma.y / size.y);
+    let rgb = ycbcr_to_rgb(code_of(plane_y, gid.xy), code_of(plane_cb, c), code_of(plane_cr, c));
+    textureStore(dst, vec2<i32>(gid.xy), vec4<f32>(rgb, 1.0));
+}

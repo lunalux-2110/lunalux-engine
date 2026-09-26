@@ -225,6 +225,9 @@ typedef enum lunalux_codec_result
  * existing value moves. */
 #define LUNALUX_CODEC_FRAME_HOST_PLANES 0u
 #define LUNALUX_CODEC_FRAME_IOSURFACE   1u
+/* RULING 10 (ADR 0029): the Linux one. Each `surfaces[i]` points at one
+ * `lunalux_codec_dmabuf_plane`, defined below the frame struct. */
+#define LUNALUX_CODEC_FRAME_DMABUF      2u
 
 /* Planes a frame may carry in host memory. Four covers Y/Cb/Cr plus
  * alpha; nothing this project transports needs more, and a fixed array
@@ -255,7 +258,8 @@ typedef enum lunalux_codec_result
  * and the chroma-subsampled height for chroma) of `strides[i]` bytes.
  * For IOSURFACE: `surfaces` holds one `IOSurfaceRef` per plane, borrowed
  * for the duration of the call — a plugin that wants one longer calls
- * `CFRetain` itself.
+ * `CFRetain` itself. For DMABUF: one `lunalux_codec_dmabuf_plane *` per
+ * plane, likewise borrowed (see that struct).
  *
  * `planes` is `uint8_t *` and not `const uint8_t *` because one struct
  * serves both directions and `decode_finish` writes through it. **An
@@ -277,8 +281,48 @@ typedef struct lunalux_codec_frame {
     uint32_t plane_count;     /* HOST_PLANES only; 0 otherwise */
     uint8_t *planes[LUNALUX_CODEC_MAX_PLANES];   /* HOST_PLANES only */
     size_t   strides[LUNALUX_CODEC_MAX_PLANES];  /* bytes per row */
-    void    *surfaces[LUNALUX_CODEC_MAX_SURFACES]; /* IOSURFACE only */
+    void    *surfaces[LUNALUX_CODEC_MAX_SURFACES]; /* IOSURFACE, DMABUF */
 } lunalux_codec_frame;
+
+/* One plane of a DMABUF frame (RULING 10; the struct C-11 built and the
+ * architect ratified on 2026-09-22, folded into this header by LX-09, the
+ * first engine host to hand one over).
+ *
+ *     lunalux_codec_dmabuf_plane planes[3] = { ... };
+ *     frame.kind = LUNALUX_CODEC_FRAME_DMABUF;
+ *     frame.plane_count = 0;
+ *     frame.surfaces[0] = &planes[0];   (and [1], [2])
+ *
+ * A dma-buf and not a GPU API handle, so the ABI names no GPU API
+ * (ADR 0029 section 1) and no pixel format: only a pitch, with the sample
+ * width implied by `depth` (RULING 3 -- 10-bit is one uint16_t normalized
+ * over the full 16-bit range) and the plane's extent by `width`, `height`
+ * and `chroma`, exactly as for host planes.
+ *
+ *  - `fd` is **borrowed** (section 4). The host owns and closes it; a
+ *    plugin that needs the buffer past the call duplicates it first.
+ *  - `modifier` is a property of the frame: every plane of one frame
+ *    carries the same value, and a plugin refuses a frame whose planes
+ *    disagree, by name.
+ *  - `acquire_fence_fd` is likewise per frame: -1 means the producer's
+ *    writes have completed; otherwise a borrowed sync_file the plugin
+ *    waits on before reading (Vulkan does not wait on a dma-buf's implicit
+ *    fence). For a decode target the host passes -1.
+ *  - `struct_size` is `sizeof(lunalux_codec_dmabuf_plane)`: this struct is
+ *    reached through a `void *`, where no compiler checks the two sides
+ *    agree, so a plugin refuses a size it does not know by name.
+ *
+ * A plugin advertises that it takes this kind by setting CAP_SURFACE in
+ * `describe` on Linux, only when it can import at runtime. */
+typedef struct lunalux_codec_dmabuf_plane {
+    uint32_t struct_size;      /* = sizeof(lunalux_codec_dmabuf_plane) */
+    int32_t  fd;               /* borrowed; the plugin never closes it */
+    uint64_t offset;           /* first byte of this plane in the buffer */
+    uint64_t pitch;            /* bytes per row, never samples */
+    uint64_t modifier;         /* DRM format modifier; per FRAME */
+    int32_t  acquire_fence_fd; /* sync_file, or -1; per FRAME; borrowed */
+    int32_t  reserved;         /* must be 0 */
+} lunalux_codec_dmabuf_plane;  /* 40 bytes, no implicit padding */
 
 /* ---------------------------------------------------------------- */
 /* Instance configuration                                            */

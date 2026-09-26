@@ -47,8 +47,8 @@ use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use lunalux_stream::{
-    AudioFrame, AudioReceiver, AudioSessionStatsSnapshot, AvSync, AvSyncSnapshot, RtcpReceiver,
-    RtcpStatsSnapshot, VideoFrame,
+    AudioFrame, AudioReceiver, AudioSessionStatsSnapshot, AvSync, AvSyncSnapshot, DeliveredFrame,
+    Essence, RtcpReceiver, RtcpStatsSnapshot,
 };
 
 /// The floor on how much audio the ring holds before the device is allowed
@@ -408,9 +408,9 @@ impl AudioMonitor {
     /// Takes the measurement's lock for the duration of two integer
     /// subtractions, at most once per displayed frame. The session threads
     /// — the hot path conventions.md's rule is about — never touch it.
-    pub fn note_video(&self, frame: &VideoFrame) {
+    pub fn note_video(&self, frame: &impl DeliveredFrame) {
         if let Ok(mut sync) = self.sync.lock() {
-            sync.note_video(frame);
+            sync.note(Essence::Video, frame.rtp_time(), frame.arrival());
         }
     }
 

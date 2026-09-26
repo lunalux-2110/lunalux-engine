@@ -156,6 +156,7 @@ mod drain;
 mod engine;
 mod error;
 mod frame;
+mod gpu_frame;
 mod latency;
 mod pacing;
 mod planar_frame;
@@ -186,7 +187,7 @@ pub use avsync::{
 };
 pub use coded_config::{
     frame_chroma, frame_depth, planar_chroma, CodedReceiverConfig, CodedSenderConfig,
-    ProducerFrames, CODED_SMPTE_STANDARD_NUMBER, DEFAULT_MAX_CODED_UNIT_BYTES,
+    ConsumerFrames, ProducerFrames, CODED_SMPTE_STANDARD_NUMBER, DEFAULT_MAX_CODED_UNIT_BYTES,
 };
 pub use coded_sender::CodedSenderSession;
 pub use coded_session::CodedReceiverSession;
@@ -206,6 +207,7 @@ pub use engine::{
 };
 pub use error::{ConfigError, StreamError};
 pub use frame::{FrameBuf, FrameIntegrity, FramePool, FrameStorageKind, VideoFrame};
+pub use gpu_frame::{DeliveredFrame, GpuVideoFrame};
 pub use latency::LatencySnapshot;
 pub use lunalux_net::{RxLoopSnapshot, ThreadReservation, TxPacerSnapshot};
 pub use pacing::{DisplayPacer, PacingStats, Tick};

@@ -18,7 +18,10 @@
 //! # Portability
 //!
 //! [`Surface`] exists on macOS only, which ADR 0025 states plainly: the
-//! surface kind is Darwin-specific, and so is the receive path already. On
+//! surface kind is Darwin-specific. Linux has its own GPU-resident kind
+//! since LX-09 — [`PlanarDmaBufs`], three dma-bufs, the engine's half of
+//! `codec-plugin.md` Ruling 10 — and it is planar-only: there is no Linux
+//! counterpart of a *linear* `Surface` because no Linux path needs one. On
 //! every other platform this crate compiles to its error type and nothing
 //! else, so a caller's `cfg` is about whether a surface can be *made*, not
 //! about whether the code builds.
@@ -32,6 +35,12 @@ mod darwin;
 
 #[cfg(target_os = "macos")]
 pub use darwin::{MappedSurface, Surface, SurfaceMap};
+
+#[cfg(target_os = "linux")]
+mod linux;
+
+#[cfg(target_os = "linux")]
+pub use linux::{dmabuf_device_name, DmaBufPlane, PlanarDmaBufs, DRM_FORMAT_MOD_LINEAR};
 
 /// Why a surface could not be created, adopted or mapped.
 ///

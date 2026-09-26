@@ -179,6 +179,24 @@ objc2-metal = { version = "0.3", features = [
     "MTLTexture",
     "objc2-io-surface",
 ] }
+# LX-09: Linux's GPU-resident planar frame (`lunalux-surface/src/linux.rs`).
+#
+# What for: allocating exportable dma-buf planes on the GPU (one small
+# Vulkan device per process), so a decoder writes a received frame straight
+# into memory the display imports — the Linux counterpart of IOSurface,
+# which on Darwin the OS allocates without anyone owning a GPU.
+#
+# Why not std / libc: Linux has no system call that hands out GPU-resident
+# memory; it comes from the GPU driver, and on NVIDIA that means Vulkan (or
+# GBM, which would add a system C library). Hand-written Vulkan FFI would
+# be the same bindings, worse.
+#
+# **Nothing new enters the tree**: `wgpu-hal` already depends on ash 0.38
+# with these default features (the `loaded` loader, `dlopen`ed at runtime,
+# so a machine without Vulkan still builds and runs) in every Linux build
+# of this workspace. MIT OR Apache-2.0; ash is the ecosystem's Vulkan
+# binding, maintained by the ash-rs project and the one wgpu itself uses.
+ash = "0.38"
 
 [profile.release]
 lto = "thin"

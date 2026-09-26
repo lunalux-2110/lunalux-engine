@@ -121,7 +121,14 @@ fn a_plugin_describes_itself_and_the_host_believes_exactly_what_it_said() {
     assert_eq!(info.plugin_version, "1.0.0");
     assert!(info.can_encode() && info.can_decode());
     assert!(info.accepts_host_planes());
-    assert!(info.accepts_surface(), "the ADR 0025 path is declared");
+    // The ADR 0025 path, declared where the fixture can honour it: an
+    // IOSurface on Darwin. On Linux the bit would mean a dma-buf, which an
+    // identity codec with no GPU device cannot import (LX-09).
+    assert_eq!(
+        info.accepts_surface(),
+        cfg!(target_os = "macos"),
+        "the surface path is declared exactly where it can be honoured"
+    );
     assert!(info.supports(Chroma::Yuv444, Depth::Ten));
     assert_eq!(
         info.to_string(),

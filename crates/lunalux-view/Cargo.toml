@@ -78,6 +78,12 @@ lunalux-log.workspace = true
 # production uses.
 lunalux-codec-null.workspace = true
 
+[target.'cfg(target_os = "linux")'.dependencies]
+# LX-09: a compressed stream's GPU planes are dma-bufs this crate imports
+# (`src/planar_view.rs`); the plane type and its fd/pitch/modifier come from
+# here. Already linked through lunalux-stream.
+lunalux-surface.workspace = true
+
 [target.'cfg(target_os = "macos")'.dependencies]
 cpal = "0.18"
 

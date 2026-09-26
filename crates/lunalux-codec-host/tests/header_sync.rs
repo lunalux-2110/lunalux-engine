@@ -19,7 +19,7 @@ use std::collections::BTreeMap;
 use std::mem::{align_of, offset_of, size_of};
 use std::process::Command;
 
-use lunalux_codec_host::abi::{CodecV1, Config, Frame};
+use lunalux_codec_host::abi::{CodecV1, Config, DmabufPlane, Frame};
 
 /// The C program: one `printf` per fact, in `name=value` lines.
 const PROBE: &str = r#"
@@ -57,6 +57,16 @@ int main(void) {
     OFF(lunalux_codec_frame, planes);
     OFF(lunalux_codec_frame, strides);
     OFF(lunalux_codec_frame, surfaces);
+
+    printf("frame.dmabuf=%u\n", (unsigned)LUNALUX_CODEC_FRAME_DMABUF);
+    SZ(lunalux_codec_dmabuf_plane); AL(lunalux_codec_dmabuf_plane);
+    OFF(lunalux_codec_dmabuf_plane, struct_size);
+    OFF(lunalux_codec_dmabuf_plane, fd);
+    OFF(lunalux_codec_dmabuf_plane, offset);
+    OFF(lunalux_codec_dmabuf_plane, pitch);
+    OFF(lunalux_codec_dmabuf_plane, modifier);
+    OFF(lunalux_codec_dmabuf_plane, acquire_fence_fd);
+    OFF(lunalux_codec_dmabuf_plane, reserved);
 
     SZ(lunalux_codec_config); AL(lunalux_codec_config);
     OFF(lunalux_codec_config, width);
@@ -222,6 +232,41 @@ fn the_rust_mirror_has_the_same_layout_as_the_c_header() {
         get("offset.lunalux_codec_frame.surfaces"),
         offset_of!(Frame, surfaces) as i64
     );
+
+    // Ruling 10's plane: 40 bytes, no implicit padding — the ratified
+    // text says so, and a mirror that disagreed would hand a plugin a
+    // pitch where it reads a modifier.
+    assert_eq!(
+        get("frame.dmabuf"),
+        lunalux_codec_host::abi::FRAME_DMABUF as i64
+    );
+    assert_eq!(get("size.lunalux_codec_dmabuf_plane"), 40);
+    assert_eq!(
+        get("size.lunalux_codec_dmabuf_plane"),
+        size_of::<DmabufPlane>() as i64
+    );
+    assert_eq!(
+        get("align.lunalux_codec_dmabuf_plane"),
+        align_of::<DmabufPlane>() as i64
+    );
+    for (key, offset) in [
+        ("struct_size", offset_of!(DmabufPlane, struct_size)),
+        ("fd", offset_of!(DmabufPlane, fd)),
+        ("offset", offset_of!(DmabufPlane, offset)),
+        ("pitch", offset_of!(DmabufPlane, pitch)),
+        ("modifier", offset_of!(DmabufPlane, modifier)),
+        (
+            "acquire_fence_fd",
+            offset_of!(DmabufPlane, acquire_fence_fd),
+        ),
+        ("reserved", offset_of!(DmabufPlane, reserved)),
+    ] {
+        assert_eq!(
+            get(&format!("offset.lunalux_codec_dmabuf_plane.{key}")),
+            offset as i64,
+            "dmabuf_plane.{key}"
+        );
+    }
 
     // Config.
     assert_eq!(get("size.lunalux_codec_config"), size_of::<Config>() as i64);

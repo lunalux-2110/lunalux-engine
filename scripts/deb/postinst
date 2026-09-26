@@ -40,13 +40,26 @@ installing_user() {
 # Bench. File capabilities are erased whenever the file is replaced, so
 # this must run on every upgrade too — it is why the ADR chose a format
 # with an install step.
+#
+# LX-09: CAP_SYS_NICE on everything that receives, so the RX loop and the
+# receive sessions can take SCHED_FIFO — the Linux counterpart of the Mac's
+# time-constraint reservation, which the Mac grants unprivileged. Without
+# it a busy machine starves the thread that drains the socket, and packets
+# die in the receiver's own queue (the-brain, 2026-09-26). Bench keeps its
+# PTP capabilities alongside.
 grant_capabilities() {
-    if setcap cap_net_admin,cap_net_bind_service=ep /usr/bin/lunalux-bench 2>/dev/null; then
+    if setcap cap_net_admin,cap_net_bind_service,cap_sys_nice=ep /usr/bin/lunalux-bench 2>/dev/null; then
         say "PTP: lunalux-bench may use hardware timestamps."
     else
         say "PTP: could not grant lunalux-bench its network capabilities."
         say "     PTP will use software timestamps. Everything else works."
     fi
+    for receiver in lunalux-viewer-dev lunalux-multiview lunalux-probe; do
+        if ! setcap cap_sys_nice=ep "/usr/bin/$receiver" 2>/dev/null; then
+            say "Receive: could not let $receiver run its receive threads at real-time priority."
+            say "     It receives at ordinary priority, which a busy machine can starve."
+        fi
+    done
 }
 
 # PTP-06: /dev/ptp* belongs to the `clock` group.

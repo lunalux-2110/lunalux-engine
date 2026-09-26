@@ -62,6 +62,7 @@ const MAX_SURFACES: usize = 3;
 
 const CAP_ENCODE: u32 = 1 << 0;
 const CAP_DECODE: u32 = 1 << 1;
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 const CAP_SURFACE: u32 = 1 << 2;
 const CAP_HOST_PLANES: u32 = 1 << 3;
 
@@ -85,6 +86,16 @@ const FRAME_HOST_PLANES: u32 = 0;
 /// a case this build cannot reach.
 #[cfg(target_os = "macos")]
 const FRAME_IOSURFACE: u32 = 1;
+
+/// What this fixture takes. **`CAP_SURFACE` on Darwin only**: the one
+/// surface kind it can read is an `IOSurface`, and on Linux the same bit
+/// means a dma-buf (ruling 10), which an identity codec with no GPU device
+/// cannot import. Claiming it there would have the host hand over frames
+/// this library could only refuse (LX-09).
+#[cfg(target_os = "macos")]
+const CAPABILITIES: u32 = CAP_ENCODE | CAP_DECODE | CAP_SURFACE | CAP_HOST_PLANES;
+#[cfg(not(target_os = "macos"))]
+const CAPABILITIES: u32 = CAP_ENCODE | CAP_DECODE | CAP_HOST_PLANES;
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
@@ -722,7 +733,7 @@ const PLUGIN_VERSION: &[u8] = b"1.0.0\0";
 /// as the ABI requires.
 static DESCRIPTION: CodecV1 = CodecV1 {
     abi_version: ABI_VERSION,
-    capabilities: CAP_ENCODE | CAP_DECODE | CAP_SURFACE | CAP_HOST_PLANES,
+    capabilities: CAPABILITIES,
     // An identity codec genuinely does not care what the bytes mean, so
     // declaring everything is honest rather than generous — and since
     // ruling 1 that includes **4:2:2**, which is what this engine's frames
@@ -770,7 +781,7 @@ static CHROMA_444_ONLY: CodecV1 = CodecV1 {
 const fn copy_of_description() -> CodecV1 {
     CodecV1 {
         abi_version: ABI_VERSION,
-        capabilities: CAP_ENCODE | CAP_DECODE | CAP_SURFACE | CAP_HOST_PLANES,
+        capabilities: CAPABILITIES,
         chroma_mask: CHROMA_444 | CHROMA_420 | CHROMA_422,
         depth_mask: DEPTH_8 | DEPTH_10 | DEPTH_12,
         codec_id: CODEC_ID.as_ptr().cast(),

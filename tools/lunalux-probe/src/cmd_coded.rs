@@ -76,10 +76,12 @@ use std::time::{Duration, Instant};
 use lunalux_codec_host::{CodecPlugin, CodecRegistry};
 use lunalux_config::Config;
 use lunalux_net::InterfaceSelector;
-use lunalux_stream::{CodedReceiverConfig, CodedSessionStatsSnapshot, Engine};
+use lunalux_stream::{
+    CodedReceiverConfig, CodedSessionStatsSnapshot, ConsumerFrames, Engine, StreamError,
+};
 use lunalux_timebase::{SystemTimeBase, TimeBase};
 
-use crate::cmd_live::{LiveOptions, SdpInput, MIN_POLL_INTERVAL};
+use crate::cmd_live::{Consumer, LiveOptions, SdpInput, MIN_POLL_INTERVAL};
 use crate::json;
 
 /// The version of the `coded` JSON object this build emits.
@@ -158,9 +160,49 @@ pub fn run(
     let subtype = config.media_subtype.clone();
     let timebase: Arc<dyn TimeBase> = Arc::new(SystemTimeBase::new());
     let mut engine = Engine::new(timebase);
-    let receiver = engine
-        .add_coded_receiver(config, plugin)
-        .map_err(|e| e.to_string())?;
+    let wants_png = opts.png_every.is_some() || opts.png_on_damage;
+    let gpu = match (opts.consumer, wants_png) {
+        (Consumer::Gpu, true) => {
+            return Err(
+                "--png-every/--png-on-damage need host pixels: use --consumer packed \
+                        (or auto) with them"
+                    .to_string(),
+            )
+        }
+        (Consumer::Gpu, false) => true,
+        (Consumer::Packed, _) => false,
+        // What the viewer on this platform takes (LX-09).
+        (Consumer::Auto, png) => cfg!(target_os = "linux") && !png,
+    };
+    config.consumer = if gpu {
+        ConsumerFrames::Gpu
+    } else {
+        ConsumerFrames::Packed
+    };
+    let receiver = match engine.add_coded_receiver(config.clone(), plugin) {
+        Ok(receiver) => receiver,
+        // `auto` settles for what the machine can do, and says so; an
+        // explicit `--consumer gpu` is refused rather than quietly
+        // measuring a different path than the one asked for.
+        Err(StreamError::GpuFrames { reason }) if opts.consumer == Consumer::Auto => {
+            lunalux_log::say!(
+                "probe live: GPU planes unavailable ({reason}); taking packed frames"
+            );
+            config.consumer = ConsumerFrames::Packed;
+            engine
+                .add_coded_receiver(config, plugin)
+                .map_err(|e| e.to_string())?
+        }
+        Err(e) => return Err(e.to_string()),
+    };
+    let gpu_frames = receiver.gpu_frames();
+    match gpu_frames {
+        Some(_) => lunalux_log::say!(
+            "probe live: consumer: GPU planes{} — nothing packed, nothing read back",
+            gpu_device_note()
+        ),
+        None => lunalux_log::say!("probe live: consumer: packed ST 2110-20 frames in host memory"),
+    }
     lunalux_log::say!(
         "probe live: joined \"{}\" (session {}) — video/{subtype}, decoding with {}",
         receiver.name(),
@@ -188,14 +230,19 @@ pub fn run(
         lunalux_log::say!("probe live: receive path: {path}");
     }
     match receiver.thread_policy() {
-        Some(p) => lunalux_log::say!(
-            "probe live: session thread: {} µs reserved per {} µs period (constraint {} µs)",
-            p.computation_ns / 1_000,
-            p.period_ns / 1_000,
-            p.constraint_ns / 1_000
-        ),
+        Some(p) => lunalux_log::say!("probe live: session thread: {p}"),
         None => lunalux_log::say!(
             "probe live: session thread: ordinary priority (no reservation granted)"
+        ),
+    }
+    // The RX loop's own, since LX-09 made it a separate question on Linux:
+    // the thread that drains the socket is the one a busy machine starves
+    // first, and whether it got SCHED_FIFO is what the dev install's
+    // capabilities decide.
+    match receiver.rx_thread_policy() {
+        Some(p) => lunalux_log::say!("probe live: rx thread: {p}"),
+        None => lunalux_log::say!(
+            "probe live: rx thread: ordinary priority (no real-time class granted)"
         ),
     }
 
@@ -213,8 +260,15 @@ pub fn run(
     // second of real loss on the join's side of the line.
 
     loop {
-        if let Some((frame, _skipped)) = receiver.frames().try_recv_latest() {
-            crate::cmd_live::maybe_write_png(opts, &frame)?;
+        match gpu_frames {
+            // Taken and dropped: dropping hands the planes back to the
+            // decoder, which is all a measuring consumer owes it.
+            Some(frames) => drop(frames.try_recv_latest()),
+            None => {
+                if let Some((frame, _skipped)) = receiver.frames().try_recv_latest() {
+                    crate::cmd_live::maybe_write_png(opts, &frame)?;
+                }
+            }
         }
         let now = Instant::now();
         if now.duration_since(last_print) >= stats_interval {
@@ -230,7 +284,11 @@ pub fn run(
         if deadline.is_some_and(|dl| now >= dl) {
             break;
         }
-        if !receiver.frames().is_connected() {
+        let connected = match gpu_frames {
+            Some(frames) => frames.is_connected(),
+            None => receiver.frames().is_connected(),
+        };
+        if !connected {
             break;
         }
         std::thread::sleep(poll_interval);
@@ -261,6 +319,20 @@ pub fn run(
     let final_stats = receiver.stats();
     print_stats(opts.json, elapsed, receiver.name(), &subtype, &final_stats);
     Ok(!has_unexplained_drops(&final_stats))
+}
+
+/// Which GPU the planes are on, for the consumer line.
+#[cfg(target_os = "linux")]
+fn gpu_device_note() -> String {
+    match lunalux_surface::dmabuf_device_name() {
+        Ok(name) => format!(" (dma-bufs on {name})"),
+        Err(_) => String::new(),
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn gpu_device_note() -> String {
+    " (IOSurfaces)".to_string()
 }
 
 /// Open the codec directory, saying everything the loader had to say
