@@ -266,12 +266,14 @@ pub struct Utilization {
 impl Utilization {
     /// Everything LunaLux's own sessions account for, out and in.
     pub fn lunalux_bps(&self) -> (f64, f64) {
+        // Folded from +0.0: an empty `f64` sum is -0.0, which a JSON
+        // reader prints as "-0".
         let sum = |direction| {
             self.sessions
                 .iter()
                 .filter(|s| s.direction == direction)
                 .filter_map(|s| s.bps)
-                .sum::<f64>()
+                .fold(0.0, |total, bps| total + bps)
         };
         (sum(Direction::In), sum(Direction::Out))
     }

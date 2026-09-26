@@ -11,6 +11,12 @@
 //! - **Interfaces**: `sysctl(NET_RT_IFLIST2)`, whose `if_data64` counters
 //!   are 64-bit. The 32-bit `if_data` that `getifaddrs` returns wraps every
 //!   3.4 seconds at 10 Gb/s — under a second at 40 — so it cannot be used.
+//! - **Link speed**: the active media (`SIOCGIFXMEDIA`, what `ifconfig`
+//!   prints as `10Gbase-T`), because `ifi_baudrate` is still a 32-bit
+//!   value inside the 64-bit struct: a 10 Gb/s link reports 4,294,967,295
+//!   and would read 2.6 Gb/s as 61 % busy (found against a live 1080p60
+//!   sender on en5). The baud rate is used only when it is not saturated
+//!   and the media says nothing (Wi-Fi's current rate).
 //! - **GPU**: the `IOAccelerator`'s `PerformanceStatistics` dictionary in
 //!   the I/O Registry (what `ioreg` shows). It has a utilization figure and
 //!   no clock; the clock is `powermetrics`' and needs root, so a Mac's GPU
@@ -20,7 +26,8 @@
 //! `lunalux-surface/src/darwin.rs`: system frameworks only, a SAFETY
 //! comment per block, nothing another module must uphold.
 
-use std::ffi::{c_char, c_int, c_void, CStr};
+use std::ffi::{c_char, c_int, c_ulong, c_void, CStr};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 
 use super::{Counters, CpuTicks, GpuReading, Memory, NicCounters, ProcessTime};
 
@@ -50,6 +57,8 @@ pub struct Probe {
     total: CpuTicks,
     page_size: u64,
     memory_total: Option<u64>,
+    /// A UDP socket for the media ioctl, which needs one to be asked on.
+    scratch: Option<OwnedFd>,
 }
 
 impl Probe {
@@ -69,6 +78,12 @@ impl Probe {
             total: CpuTicks::default(),
             page_size: u64::try_from(page_size).unwrap_or(16384),
             memory_total: sysctl_u64(c"hw.memsize"),
+            // SAFETY: plain socket creation; on success the descriptor is
+            // owned here and closed when `OwnedFd` drops.
+            scratch: {
+                let fd = unsafe { libc::socket(libc::AF_INET, libc::SOCK_DGRAM, 0) };
+                (fd >= 0).then(|| unsafe { OwnedFd::from_raw_fd(fd) })
+            },
         }
     }
 
@@ -80,7 +95,7 @@ impl Probe {
             cpu: self.cpu(),
             processes: self.processes(),
             memory: self.memory(),
-            nics: nics(),
+            nics: nics(self.scratch.as_ref()),
             gpus: gpus(),
         }
     }
@@ -215,7 +230,7 @@ fn sysctl_u64(name: &CStr) -> Option<u64> {
     (status == 0 && len == std::mem::size_of::<u64>()).then_some(value)
 }
 
-fn nics() -> Vec<NicCounters> {
+fn nics(scratch: Option<&OwnedFd>) -> Vec<NicCounters> {
     let mut mib = [libc::CTL_NET, libc::PF_ROUTE, 0, 0, libc::NET_RT_IFLIST2, 0];
     let mut len: usize = 0;
     // SAFETY: a null buffer asks only for the size needed.
@@ -270,7 +285,12 @@ fn nics() -> Vec<NicCounters> {
                 unsafe { std::ptr::read_unaligned(buffer[at..].as_ptr().cast()) };
             if let Some(name) = interface_name(u32::from(message.ifm_index)) {
                 let data = message.ifm_data;
-                let link_bps = Some(data.ifi_baudrate).filter(|&b| b > 0);
+                let link_bps = scratch
+                    .and_then(|fd| active_media(fd, &name))
+                    .and_then(media_speed)
+                    .or_else(|| {
+                        Some(data.ifi_baudrate).filter(|&b| b > 0 && b < u64::from(u32::MAX))
+                    });
                 if super::worth_a_row(&name, &addressed, link_bps) && !name.starts_with("lo") {
                     nics.push(NicCounters {
                         name,
@@ -284,6 +304,82 @@ fn nics() -> Vec<NicCounters> {
         at += msglen;
     }
     nics
+}
+
+/// `struct ifmediareq` — `<net/if.h>`, declared under `#pragma pack(4)`.
+#[repr(C, packed(4))]
+struct IfMediaReq {
+    name: [c_char; libc::IF_NAMESIZE],
+    current: c_int,
+    mask: c_int,
+    status: c_int,
+    active: c_int,
+    count: c_int,
+    ulist: *mut c_int,
+}
+
+/// `_IOWR('i', 72, struct ifmediareq)` — `<sys/sockio.h>`. The extended
+/// form: the compatible `SIOCGIFMEDIA` folds every subtype above 31 (25,
+/// 40 and 100 Gb/s among them) into `IFM_OTHER`.
+const SIOCGIFXMEDIA: c_ulong = 0xC02C_6948;
+
+const IFM_ETHER: c_int = 0x20;
+const IFM_NMASK: c_int = 0xe0;
+const IFM_AVALID: c_int = 0x1;
+const IFM_ACTIVE: c_int = 0x2;
+
+/// The active media word of an Ethernet interface with a working link, or
+/// `None` (Wi-Fi, no carrier, a virtual interface).
+fn active_media(scratch: &OwnedFd, name: &str) -> Option<c_int> {
+    let mut request = IfMediaReq {
+        name: [0; libc::IF_NAMESIZE],
+        current: 0,
+        mask: 0,
+        status: 0,
+        active: 0,
+        count: 0,
+        ulist: std::ptr::null_mut(),
+    };
+    let bytes = name.as_bytes();
+    if bytes.len() >= libc::IF_NAMESIZE {
+        return None;
+    }
+    for (slot, byte) in request.name.iter_mut().zip(bytes) {
+        *slot = *byte as c_char;
+    }
+    // SAFETY: `request` is the `ifmediareq` this ioctl reads the name from
+    // and writes the status words into; `count` is 0 and `ulist` null, so
+    // the kernel writes no media list anywhere. `scratch` is a live socket.
+    let rc = unsafe { libc::ioctl(scratch.as_raw_fd(), SIOCGIFXMEDIA, &mut request) };
+    let (status, active) = (request.status, request.active);
+    (rc == 0 && status & (IFM_AVALID | IFM_ACTIVE) == IFM_AVALID | IFM_ACTIVE).then_some(active)
+}
+
+/// An Ethernet media word's speed, from `<net/if_media.h>`'s subtypes.
+/// `None` for a subtype this does not know (`IFM_OTHER` among them) — an
+/// unknown link speed, not a guessed one.
+fn media_speed(word: c_int) -> Option<u64> {
+    if word & IFM_NMASK != IFM_ETHER {
+        return None;
+    }
+    // IFM_X_SUBTYPE, undone: five low bits and four extended ones.
+    let subtype = (word & 0x1f) | ((word & 0x000f_0000) >> 11);
+    let mbps: u64 = match subtype {
+        3 | 4 | 5 | 12 | 13 => 10,
+        6..=10 | 52 | 62 => 100,
+        11 | 14 | 15 | 16 | 24 | 25 | 41 => 1_000,
+        22 | 32 | 36 | 63 => 2_500,
+        23 | 64 | 69 | 70 => 5_000,
+        18..=21 | 26..=29 | 33..=35 | 42 | 59 => 10_000,
+        30 => 20_000,
+        40 | 53..=55 | 58 | 60 | 61 | 65..=68 | 71 | 86 => 25_000,
+        37 | 38 | 43..=45 | 72..=74 => 40_000,
+        39 | 56 | 57 | 75..=85 | 87 | 88 => 50_000,
+        51 => 56_000,
+        47..=50 | 89..=95 => 100_000,
+        _ => return None,
+    };
+    Some(mbps * 1_000_000)
 }
 
 fn interface_name(index: u32) -> Option<String> {
@@ -479,4 +575,38 @@ fn string(value: CFTypeRef) -> Option<String> {
             .to_string_lossy()
             .into_owned()
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `<net/if.h>` declares it under `#pragma pack(4)`: 16 + 5 x 4 + 8.
+    /// The ioctl number carries this size, so the two must agree.
+    #[test]
+    fn the_media_request_is_the_kernels_size() {
+        assert_eq!(std::mem::size_of::<IfMediaReq>(), 44);
+        assert_eq!((SIOCGIFXMEDIA >> 16) & 0x1fff, 44);
+    }
+
+    /// The subtype numbers are `<net/if_media.h>`'s, including the
+    /// extended ones only `SIOCGIFXMEDIA` returns.
+    #[test]
+    fn media_words_decode_to_their_link_speed() {
+        let x = |n: c_int| (n & 0x1f) | ((n & 0x1e0) << 11); // IFM_X_SUBTYPE
+        assert_eq!(media_speed(IFM_ETHER | 21), Some(10_000_000_000)); // 10GbaseT
+        assert_eq!(media_speed(IFM_ETHER | 16), Some(1_000_000_000)); // 1000baseT
+        assert_eq!(media_speed(IFM_ETHER | 6), Some(100_000_000)); // 100baseTX
+        assert_eq!(media_speed(IFM_ETHER | 22), Some(2_500_000_000)); // 2500baseT
+        assert_eq!(media_speed(IFM_ETHER | x(37)), Some(40_000_000_000)); // 40G-CR4
+        assert_eq!(media_speed(IFM_ETHER | x(55)), Some(25_000_000_000)); // 25G-SR
+        assert_eq!(media_speed(IFM_ETHER | x(48)), Some(100_000_000_000)); // 100G-SR4
+                                                                           // Full-duplex and other option bits do not change the answer.
+        assert_eq!(
+            media_speed(IFM_ETHER | 21 | 0x0010_0000),
+            Some(10_000_000_000)
+        );
+        assert_eq!(media_speed(IFM_ETHER | 31), None); // IFM_OTHER
+        assert_eq!(media_speed(0x80 | 21), None); // not Ethernet (802.11)
+    }
 }
