@@ -661,7 +661,36 @@ impl App {
         if self.nmos_would_start_now() {
             routing.message = None;
         }
+        // N-11: this machine's own sources, read again now rather than as
+        // they were at the controller's last walk up to five seconds ago —
+        // it is this node, in this process, so asking costs nothing. A row
+        // whose generator died a moment ago reads as idle, and whatever it
+        // was feeding reads as no signal, on the page's next poll.
+        for node in routing.nodes.iter_mut().filter(|node| node.is_self) {
+            for source in node.devices.iter_mut().flat_map(|d| d.sources.iter_mut()) {
+                if let Some(sending) = self.own_sender_sending(&source.id) {
+                    source.sending = Some(sending);
+                }
+            }
+        }
+        crate::connections::judge_signal(&mut routing);
         routing
+    }
+
+    /// Whether this machine's own sender `id` says it is sending, off its
+    /// IS-05 `active` document. [`Node::read`], so a read from the page
+    /// never carries out an activation that is due (N-09).
+    fn own_sender_sending(&self, id: &str) -> Option<bool> {
+        let answer = self.node().read(&format!(
+            "/x-nmos/connection/v1.1/single/senders/{id}/active"
+        ));
+        if answer.status != 200 {
+            return None;
+        }
+        serde_json::from_str::<serde_json::Value>(&answer.body)
+            .ok()?
+            .get("master_enable")?
+            .as_bool()
     }
 
     /// Which network NMOS discovery runs on and which one carries video,

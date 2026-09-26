@@ -828,6 +828,8 @@ fn connections_json(routing: &Routing) -> Value {
                     // takes, so the page never offers a compressed flow to
                     // a receiver that cannot decode it.
                     "media_type": source.media_type,
+                    // N-11: `true` sending, `false` idle, `null` cannot say.
+                    "sending": source.sending,
                 })).collect::<Vec<_>>(),
                 "destinations": device.destinations.iter().map(|destination| json!({
                     "id": destination.id,
@@ -843,6 +845,9 @@ fn connections_json(routing: &Routing) -> Value {
                     // above and comparing strings.
                     "source_node": destination.source_node,
                     "source_id": destination.source_id,
+                    // N-11: `false` is no signal — patched, and its source
+                    // says it is not sending. `null` is not judged.
+                    "signal": destination.signal,
                     "note": destination.note,
                     "media_types": destination.media_types,
                 })).collect::<Vec<_>>(),
@@ -1235,6 +1240,7 @@ mod tests {
                         source_id: Some("sender-7".into()),
                         note: None,
                         media_types: Vec::new(),
+                        signal: None,
                     }],
                 }],
             }],
