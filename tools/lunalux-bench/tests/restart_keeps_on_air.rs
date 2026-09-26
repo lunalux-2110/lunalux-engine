@@ -149,6 +149,19 @@ fn patch(app: &App, kind: &str, id: &str, body: Value) {
     }
 }
 
+/// N-11's shape of the same wait: the condition reads the launched set
+/// under its lock each time round.
+fn until_launched(what: &str, launched: &Mutex<Launched>, done: impl Fn(&Launched) -> bool) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while std::time::Instant::now() < deadline {
+        if done(&launched.lock().unwrap()) {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    panic!("waited ten seconds for {what}");
+}
+
 /// Waits for something that happens on Bench's own timer.
 fn until(what: &str, mut done: impl FnMut() -> bool) {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
@@ -351,7 +364,7 @@ fn a_row_started_from_the_page_is_sending_again_after_bench_restarts() {
     first
         .start_demo(0, page_request())
         .expect("the page can start row 1");
-    until("the first Bench to start the row", &launched, |l| {
+    until_launched("the first Bench to start the row", &launched, |l| {
         l.patterns == 1
     });
     let asked = picture(&launched.lock().unwrap().pattern_args[0]);
@@ -364,7 +377,7 @@ fn a_row_started_from_the_page_is_sending_again_after_bench_restarts() {
 
     let (second, launched) = start(&dir);
     second.reconcile_receivers();
-    until("the pattern row to start again", &launched, |l| {
+    until_launched("the pattern row to start again", &launched, |l| {
         l.patterns == 1
     });
     assert_eq!(
@@ -387,7 +400,7 @@ fn a_row_stopped_on_purpose_stays_stopped_after_bench_restarts() {
     first
         .start_demo(0, page_request())
         .expect("the page can start row 1");
-    until("the first Bench to start the row", &launched, |l| {
+    until_launched("the first Bench to start the row", &launched, |l| {
         l.patterns == 1
     });
     first.stop_demo(0);
@@ -414,7 +427,7 @@ fn a_row_a_controller_switched_off_stays_off_after_bench_restarts() {
     first
         .start_demo(0, page_request())
         .expect("the page can start row 1");
-    until("the first Bench to start the row", &launched, |l| {
+    until_launched("the first Bench to start the row", &launched, |l| {
         l.patterns == 1
     });
     let sender = listed(&first, "senders")
@@ -461,7 +474,7 @@ fn a_row_that_cannot_start_again_is_not_advertised_as_sending() {
         &sender,
         json!({ "master_enable": true, "activation": { "mode": "activate_immediate" } }),
     );
-    until("the first Bench to start the row", &launched, |l| {
+    until_launched("the first Bench to start the row", &launched, |l| {
         l.patterns == 1
     });
     drop(first);
