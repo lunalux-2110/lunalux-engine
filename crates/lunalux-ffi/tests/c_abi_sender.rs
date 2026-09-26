@@ -111,6 +111,7 @@ impl Plan {
             codec: ptr::null(),
             codec_dir: ptr::null(),
             bpp_x1000: 0,
+            frames: LL_FRAMES_PGROUPS,
         }
     }
 }
@@ -261,11 +262,18 @@ fn frames_packed_through_the_c_abi_arrive_intact() {
         audio_channels: 0,
         audio_sample_rate: 0,
         compressed: -1,
+        planar: -1,
+        surface_path: -1,
     };
     // SAFETY: a live handle and writable storage for one `LlSenderInfo`.
     assert_eq!(unsafe { lunalux_sender_info(sender, &mut info) }, LL_OK);
     assert_eq!((info.width, info.height), (WIDTH, HEIGHT));
     assert_eq!((info.fps_num, info.fps_den), (60, 1));
+    assert_eq!(
+        (info.compressed, info.planar, info.surface_path),
+        (0, 0, 0),
+        "an uncompressed sender takes pgroups and has no codec to hand surfaces"
+    );
     // 4:2:2 10-bit: five bytes carry two pixels, and a frame is that times
     // the rows. Spelled out rather than taken from the same code that
     // computed it.
@@ -511,6 +519,7 @@ fn the_sender_abi_refuses_the_c_mistakes() {
         codec: ptr::null(),
         codec_dir: ptr::null(),
         bpp_x1000: 0,
+        frames: LL_FRAMES_PGROUPS,
     };
     let mut sender: *mut LlSender = ptr::null_mut();
     // SAFETY: a live engine and a readable config whose strings outlive the
@@ -649,6 +658,8 @@ fn host_audio_crosses_the_c_abi_and_reaches_the_wire() {
         audio_channels: 0,
         audio_sample_rate: 0,
         compressed: -1,
+        planar: -1,
+        surface_path: -1,
     };
     // SAFETY: a live handle and writable storage for one info struct.
     assert_eq!(unsafe { lunalux_sender_info(sender, &mut info) }, LL_OK);

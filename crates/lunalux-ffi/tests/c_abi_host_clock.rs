@@ -119,6 +119,7 @@ impl Plan {
             codec: ptr::null(),
             codec_dir: ptr::null(),
             bpp_x1000: 0,
+            frames: LL_FRAMES_PGROUPS,
         }
     }
 }

@@ -327,6 +327,13 @@ fn the_surface_is_the_documented_one() {
         // a controller does not route a PyroWave flow to a source with no
         // decoder (nor withhold one from a source that has one).
         "lunalux_node_register_receiver_accepting",
+        // OBS-11: the planar door. A host whose pixels are planar already
+        // writes them straight into the frame the codec reads — on a Mac,
+        // its `IOSurface`s — instead of packing pgroups for the session to
+        // unpack. A fill call rather than an acquire/submit pair, so the
+        // surface's CPU lock never crosses this boundary. Recorded in the
+        // brief's SESSION-NOTES.
+        "lunalux_sender_fill_planar",
     ];
     let mut actual: Vec<String> = entry_points()
         .into_iter()

@@ -99,6 +99,25 @@
 #define LL_ERR_PANIC -5
 
 /**
+ * [`LlSenderConfig::frames`]: the host fills wire-native ST 2110-20 pixel
+ * groups through [`lunalux_sender_acquire`] and [`lunalux_sender_submit`].
+ * What every sender took before OBS-11, and the zero a host that has not
+ * heard of the field passes.
+ */
+#define LL_FRAMES_PGROUPS 0
+
+/**
+ * [`LlSenderConfig::frames`]: the host writes **planar 4:4:4** samples
+ * through [`lunalux_sender_fill_planar`] (OBS-11). Three full-size planes
+ * — Y, Cb, Cr — of native-endian 16-bit samples at the codec boundary's
+ * full-range scaling (`codec-plugin.md` ruling 3: a 10-bit sample `c` is
+ * `c << 6 | c >> 4`). A compressed sender only; the codec is configured
+ * 4:4:4 (ADR 0026 decision 4), so these frames are exactly what it takes
+ * and nothing converts them.
+ */
+#define LL_FRAMES_PLANAR_444 1
+
+/**
  * Whether a run's `present_ns` is aligned with the picture, and on what
  * evidence.
  */
@@ -742,6 +761,16 @@ typedef struct {
    * sender.
    */
   uint32_t bpp_x1000;
+  /**
+   * What shape of frame the host will hand over (OBS-11):
+   * [`LL_FRAMES_PGROUPS`] (zero) or [`LL_FRAMES_PLANAR_444`].
+   *
+   * Planar is for a **compressed** sender: an uncompressed one sends
+   * pgroups, which is what ST 2110-20 is, and refuses it with
+   * [`LL_ERR_CONFIG`] rather than converting on the host's behalf. Any
+   * other value is refused by name too.
+   */
+  uint32_t frames;
 } LlSenderConfig;
 
 /**
@@ -803,6 +832,21 @@ typedef struct {
    * [`LlSenderStats`] mean something.
    */
   int32_t compressed;
+  /**
+   * Non-zero if this sender takes planar frames through
+   * [`lunalux_sender_fill_planar`] — and then
+   * [`frame_bytes`](Self::frame_bytes) and [`row_bytes`](Self::row_bytes)
+   * are zero, because it has no pgroup buffer to describe.
+   */
+  int32_t planar;
+  /**
+   * Non-zero if the frames this sender hands its codec are platform
+   * surfaces (`IOSurface` on a Mac) — the path C-04 measured at 1.77 ms
+   * a 1080p frame. **Asserted, not assumed**: it needs the frames'
+   * chroma to be the codec's, and the system can refuse the allocation,
+   * in which case the frames are host memory and this says so.
+   */
+  int32_t surface_path;
 } LlSenderInfo;
 
 /**
@@ -833,6 +877,59 @@ typedef struct {
    */
   void *token;
 } LlSenderFrame;
+
+/**
+ * The three planes of one planar frame, lent to a host's
+ * [`LlPlanarFill`] for the length of that call (OBS-11).
+ *
+ * Every plane is full size — 4:4:4 — so each is `height` rows of `width`
+ * native-endian 16-bit samples, at the codec boundary's full-range scaling
+ * ([`LL_FRAMES_PLANAR_444`]). Rows are `strides[n]` bytes apart, which is
+ * what the system gave rather than `width * 2`: a surface's rows are
+ * padded, and writing at the arithmetic's stride shears the picture one
+ * row at a time.
+ *
+ * The planes are the frame the codec will read — on a Mac, the mapped
+ * `IOSurface`s — and whatever the last frame left in them. Write every
+ * sample of every row.
+ */
+typedef struct {
+  /**
+   * Y, Cb, Cr. Writable, and valid only until the fill function returns.
+   */
+  uint8_t *planes[3];
+  /**
+   * Bytes between the starts of two rows, per plane.
+   */
+  size_t strides[3];
+  /**
+   * Bytes behind each plane — `strides[n] * height` at least.
+   */
+  size_t lens[3];
+  /**
+   * Samples per row, in every plane.
+   */
+  uint32_t width;
+  /**
+   * Rows, in every plane.
+   */
+  uint32_t height;
+} LlPlanarFrame;
+
+/**
+ * A host's function that writes one planar frame (OBS-11).
+ *
+ * Called by [`lunalux_sender_fill_planar`] on the caller's own thread,
+ * before that call returns, with `user` exactly as it was passed. Return
+ * **zero** when the frame is written and should be sent; anything else
+ * gives the frame back unsent, and `lunalux_sender_fill_planar` returns
+ * that same value — so a host's reason for declining reaches the host's
+ * own caller untranslated.
+ *
+ * The frame's planes are valid only during the call. Do not keep them,
+ * and do not call back into this sender from inside it.
+ */
+typedef int32_t (*LlPlanarFill)(void *user, const LlPlanarFrame *frame);
 
 /**
  * A sender session's counters, flattened for C.
@@ -1822,6 +1919,39 @@ int32_t lunalux_sender_submit(LlSender *sender, LlSenderFrame *frame);
  * `data` must not be written afterwards.
  */
 void lunalux_sender_frame_release(LlSenderFrame *frame);
+
+/**
+ * Write one planar frame and send it (OBS-11): the planar door a sender
+ * opened with [`LL_FRAMES_PLANAR_444`] takes its frames through.
+ *
+ * Takes a frame from the sender's pool, lends its three planes to `fill`
+ * (see [`LlPlanarFill`] and [`LlPlanarFrame`]), and queues the frame for
+ * the encoder if `fill` returned zero. On a Mac the planes are the
+ * `IOSurface`s the codec is handed, mapped for exactly the length of the
+ * call — nothing is copied after the host's own write, and no lock
+ * outlives it.
+ *
+ * Returns:
+ * - [`LL_OK`] — the frame was written and queued. (A queue that was full
+ *   dropped its **oldest** frame to take this one, newest-wins; that is
+ *   counted in [`LlSenderStats::frames_dropped_queue_full`].)
+ * - [`LL_AGAIN`] — every frame is still with the encoder. **Not an
+ *   error**: the host is ahead of the codec, and the answer is to drop
+ *   this picture and offer the next. `fill` was not called.
+ * - whatever non-zero value `fill` returned, when it declined.
+ * - [`LL_ERR_CONFIG`] on a sender that takes pgroups, which has no planar
+ *   frames to lend.
+ * - [`LL_ERR_OPEN`] when the frame's surfaces would not map for writing —
+ *   a frame that is absent rather than late, which a host counts.
+ *
+ * Never blocks beyond `fill` itself.
+ *
+ * # Safety
+ *
+ * `sender` must be a live handle; `fill` must be a function safe to call
+ * with `user` on this thread.
+ */
+int32_t lunalux_sender_fill_planar(LlSender *sender, LlPlanarFill fill, void *user);
 
 /**
  * This session's counters as of now.

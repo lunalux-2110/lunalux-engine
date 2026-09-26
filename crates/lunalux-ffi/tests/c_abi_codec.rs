@@ -143,6 +143,7 @@ struct Plan {
     name: CString,
     codec: CString,
     codec_dir: CString,
+    frames: u32,
 }
 
 impl Plan {
@@ -153,7 +154,14 @@ impl Plan {
             name: CString::new("c-abi-codec").expect("no NUL"),
             codec: CString::new(codec).expect("no NUL"),
             codec_dir: dir.text.clone(),
+            frames: LL_FRAMES_PGROUPS,
         }
+    }
+
+    /// The same sender, taking planar 4:4:4 frames (OBS-11).
+    fn planar(mut self) -> Plan {
+        self.frames = LL_FRAMES_PLANAR_444;
+        self
     }
 
     fn with_audio(mut self, port: u16) -> Plan {
@@ -183,6 +191,7 @@ impl Plan {
             codec: self.codec.as_ptr(),
             codec_dir: self.codec_dir.as_ptr(),
             bpp_x1000: 0,
+            frames: self.frames,
         }
     }
 }
@@ -599,4 +608,312 @@ fn the_codec_list_names_what_loaded_and_what_did_not() {
     let listed = owned(unsafe { lunalux_codec_list(missing.as_ptr()) });
     assert!(listed.starts_with("skipped\t\t\t\t\t"), "{listed:?}");
     assert!(listed.contains("no codec directory"), "{listed:?}");
+}
+
+// ---------------------------------------------------------------------
+// The planar door (OBS-11)
+// ---------------------------------------------------------------------
+
+/// The 10-bit luma value a planar test frame carries at `(x, y)`. Distinct
+/// along a row and down a column, and never a flat field, so a plane swap,
+/// a stride error or an off-by-one row is a mismatch rather than a
+/// plausible picture.
+fn luma(x: u32, y: u32, number: u32) -> u16 {
+    (64 + (x * 3 + y * 7 + number * 11) % 876) as u16
+}
+
+/// What one fill writes: the frame number, and whether to decline instead.
+struct Painter {
+    number: u32,
+    decline_with: i32,
+    calls: u32,
+    /// The frame the last call was lent, as the host saw it.
+    seen: Option<(u32, u32, [usize; 3], [usize; 3])>,
+}
+
+/// A host's fill function, as C would write it: every sample of every row,
+/// at the strides it was given, at the codec boundary's full-range scaling
+/// (`c << 6 | c >> 4`).
+unsafe extern "C" fn paint(user: *mut std::ffi::c_void, frame: *const LlPlanarFrame) -> i32 {
+    // SAFETY: `user` is the `Painter` the test passed; `frame` is the one
+    // this call is lent, valid until it returns.
+    let (painter, frame) = unsafe { (&mut *user.cast::<Painter>(), &*frame) };
+    painter.calls += 1;
+    painter.seen = Some((frame.width, frame.height, frame.strides, frame.lens));
+    if painter.decline_with != LL_OK {
+        return painter.decline_with;
+    }
+    for plane in 0..3 {
+        for y in 0..frame.height {
+            // SAFETY: row `y` of plane `plane` is inside `lens[plane]`,
+            // which the test checks against the strides below.
+            let row = unsafe {
+                std::slice::from_raw_parts_mut(
+                    frame.planes[plane]
+                        .add(y as usize * frame.strides[plane])
+                        .cast::<u16>(),
+                    frame.width as usize,
+                )
+            };
+            for (x, sample) in row.iter_mut().enumerate() {
+                let c = match plane {
+                    0 => luma(x as u32, y, painter.number),
+                    // Chroma paired, so a 4:2:2 view of it is unambiguous
+                    // whichever of the two a downsample takes.
+                    1 => 256 + ((x as u16 / 2) % 256),
+                    _ => 768 - ((x as u16 / 2) % 256),
+                };
+                *sample = c << 6 | c >> 4;
+            }
+        }
+    }
+    LL_OK
+}
+
+fn fill_planar(sender: *mut LlSender, painter: &mut Painter) -> i32 {
+    // SAFETY: a live handle, and a fill function that is safe to call with
+    // this painter on this thread.
+    unsafe { lunalux_sender_fill_planar(sender, Some(paint), (painter as *mut Painter).cast()) }
+}
+
+fn sender_info(sender: *const LlSender) -> LlSenderInfo {
+    let mut info = std::mem::MaybeUninit::<LlSenderInfo>::uninit();
+    // SAFETY: a live handle and storage for one info.
+    assert_eq!(
+        unsafe { lunalux_sender_info(sender, info.as_mut_ptr()) },
+        LL_OK
+    );
+    // SAFETY: filled by the LL_OK above.
+    unsafe { info.assume_init() }
+}
+
+fn sender_stats(sender: *const LlSender) -> LlSenderStats {
+    let mut stats = LlSenderStats::default();
+    // SAFETY: a live handle and storage for one stats.
+    assert_eq!(unsafe { lunalux_sender_stats(sender, &mut stats) }, LL_OK);
+    stats
+}
+
+/// The luma of a received 4:2:2 10-bit frame, read out of its pixel
+/// groups: five bytes, big-endian, Cb Y0 Cr Y1. Spelled out here rather
+/// than borrowed from the engine, so the test and the code under test do
+/// not share a mistake.
+fn luma_of_pgroups(bytes: &[u8], width: u32, height: u32) -> Vec<u16> {
+    let row_bytes = (width as usize / 2) * 5;
+    let mut out = Vec::with_capacity((width * height) as usize);
+    for y in 0..height as usize {
+        for group in bytes[y * row_bytes..(y + 1) * row_bytes].chunks_exact(5) {
+            let bits = group
+                .iter()
+                .fold(0u64, |acc, byte| acc << 8 | u64::from(*byte));
+            out.push(((bits >> 20) & 0x3FF) as u16);
+            out.push((bits & 0x3FF) as u16);
+        }
+    }
+    out
+}
+
+/// **The acceptance of the planar door.** A compressed sender opened for
+/// planar frames through the C ABI, filled by a C-shaped function, over
+/// ST 2110-22 on loopback to a receiver opened from its own description —
+/// and the luma that went in comes back exactly, with **no unpack** on
+/// the way: the host's planes are what the codec read.
+///
+/// Luma only, as MV-02's `wall_round_trip` does it and for its reason: the
+/// null codec is an identity codec and cannot reshape 4:4:4 chroma into
+/// the receiver's 4:2:2, so its chroma is not a statement about this path.
+/// Chroma through a real codec is the OBS acceptance's through-OBS
+/// comparison.
+#[test]
+fn a_planar_frame_crosses_st2110_22_with_nothing_unpacked() {
+    let dir = CodecDir::new("planar");
+    let port = free_port_pair();
+    let engine = lunalux_engine_new();
+    assert!(!engine.is_null());
+
+    let plan = Plan::compressed(port, "null", &dir).planar();
+    let sender = open_sender(engine, &plan).unwrap_or_else(|(code, e)| panic!("{code}: {e}"));
+    let info = sender_info(sender);
+    assert_eq!((info.compressed, info.planar), (1, 1), "{info:?}");
+    assert_eq!(
+        (info.frame_bytes, info.row_bytes),
+        (0, 0),
+        "a planar sender has no pgroup buffer to describe: {info:?}"
+    );
+    // The surface path, asserted: 4:4:4 frames against a codec configured
+    // 4:4:4 are exactly the condition `planar_stage` hands surfaces for.
+    assert_eq!(
+        info.surface_path,
+        i32::from(cfg!(target_os = "macos")),
+        "{info:?}"
+    );
+
+    // The description is the one a packed compressed sender gives: the
+    // essence is what the codec produces, not what the host handed it.
+    let sdp = sender_sdp(sender, LlEssence::All);
+    assert!(sdp.contains("lunalux-null/90000"), "{sdp}");
+    assert!(sdp.contains("sampling=YCbCr-4:4:4"), "{sdp}");
+
+    let receiver = open_receiver(engine, &sdp, &dir).unwrap_or_else(|(c, e)| panic!("{c}: {e}"));
+
+    let mut painter = Painter {
+        number: 3,
+        decline_with: LL_OK,
+        calls: 0,
+        seen: None,
+    };
+    let expected: Vec<u16> = (0..HEIGHT)
+        .flat_map(|y| (0..WIDTH).map(move |x| luma(x, y, 3)))
+        .collect();
+    let deadline = Instant::now() + PATIENCE;
+    let mut matched = false;
+    while Instant::now() < deadline && !matched {
+        let code = fill_planar(sender, &mut painter);
+        assert!(
+            code == LL_OK || code == LL_AGAIN,
+            "{code}: {}",
+            last_error()
+        );
+        std::thread::sleep(Duration::from_millis(16));
+        while let Some(bytes) = take(receiver) {
+            let got = luma_of_pgroups(&bytes, WIDTH, HEIGHT);
+            if let Some(at) = got.iter().zip(&expected).position(|(a, b)| a != b) {
+                panic!(
+                    "luma differs at sample {at} (x {}, y {}): {} against {}",
+                    at as u32 % WIDTH,
+                    at as u32 / WIDTH,
+                    got[at],
+                    expected[at]
+                );
+            }
+            matched = true;
+        }
+    }
+    assert!(matched, "no whole frame arrived within {PATIENCE:?}");
+
+    // What the host was lent: the whole raster, every plane full size, at
+    // strides at least a row of 16-bit samples and lengths that hold them.
+    let (width, height, strides, lens) = painter.seen.expect("the fill was called");
+    assert_eq!((width, height), (WIDTH, HEIGHT));
+    for plane in 0..3 {
+        assert!(strides[plane] >= WIDTH as usize * 2, "{strides:?}");
+        assert!(lens[plane] >= strides[plane] * HEIGHT as usize, "{lens:?}");
+    }
+
+    // The point of the door, in the counters: frames encoded, and the
+    // unpack pass the packed path pays never run.
+    let deadline = Instant::now() + PATIENCE;
+    let mut stats = sender_stats(sender);
+    while stats.packets_sent == 0 && Instant::now() < deadline {
+        fill_planar(sender, &mut painter);
+        std::thread::sleep(Duration::from_millis(16));
+        stats = sender_stats(sender);
+    }
+    assert!(stats.frames_sent > 0 && stats.packets_sent > 0, "{stats:?}");
+    assert_eq!(
+        stats.frames_submitted,
+        u64::from(painter.calls),
+        "every fill that returned zero was submitted: {stats:?}"
+    );
+    assert!(stats.encode_mean_ns > 0, "{stats:?}");
+    assert_eq!(
+        stats.unpack_mean_ns, 0,
+        "a planar producer is never unpacked: {stats:?}"
+    );
+    let mut interval = LlCodecInterval::default();
+    // SAFETY: a live handle and storage for one interval.
+    assert_eq!(
+        unsafe { lunalux_sender_take_interval(sender, &mut interval) },
+        LL_OK
+    );
+    assert_eq!(interval.unpack_mean_ns, 0, "{interval:?}");
+
+    // SAFETY: each handle freed once, the engine last.
+    unsafe {
+        lunalux_receiver_free(receiver);
+        lunalux_sender_free(sender);
+        lunalux_engine_free(engine);
+    }
+}
+
+/// Every refusal the planar door can make, each by name — and a declined
+/// fill that sends nothing and gives its frame back.
+#[test]
+fn the_planar_door_refuses_what_it_cannot_do_by_name() {
+    let dir = CodecDir::new("planar-refusals");
+    let port = free_port_pair();
+    let engine = lunalux_engine_new();
+
+    // Planar frames on an uncompressed sender: ST 2110-20 is pgroups, and
+    // the engine does not convert on the host's behalf.
+    let raw = Plan {
+        codec: CString::new("raw").expect("no NUL"),
+        ..Plan::compressed(port, "null", &dir).planar()
+    };
+    let (code, why) = open_sender(engine, &raw).expect_err("planar and uncompressed");
+    assert_eq!(code, LL_ERR_CONFIG, "{why}");
+    assert!(why.contains("compressed sender"), "{why}");
+    // SAFETY: a config whose strings outlive the call; no engine needed.
+    let described = unsafe { lunalux_sender_describe(ptr::null(), &raw.config(), LlEssence::All) };
+    assert!(described.is_null(), "describe refuses it too");
+
+    // A frame shape nobody has heard of.
+    let mut odd = Plan::compressed(port, "null", &dir);
+    odd.frames = 7;
+    let (code, why) = open_sender(engine, &odd).expect_err("frames = 7");
+    assert_eq!(code, LL_ERR_CONFIG, "{why}");
+    assert!(why.contains("`frames` = 7"), "{why}");
+
+    // The pgroup door on a planar sender, and the planar door on a pgroup
+    // sender: each refused, naming the other, never an endless LL_AGAIN.
+    let planar = open_sender(engine, &Plan::compressed(port, "null", &dir).planar())
+        .unwrap_or_else(|(c, e)| panic!("{c}: {e}"));
+    let mut frame = LlSenderFrame {
+        data: ptr::null_mut(),
+        len: 0,
+        row_bytes: 0,
+        token: ptr::null_mut(),
+    };
+    // SAFETY: a live handle and storage for one frame.
+    let code = unsafe { lunalux_sender_acquire(planar, &mut frame) };
+    let why = last_error();
+    assert_eq!(code, LL_ERR_CONFIG, "{why}");
+    assert!(why.contains("lunalux_sender_fill_planar"), "{why}");
+    assert!(frame.token.is_null() && frame.data.is_null());
+
+    // A null fill function.
+    // SAFETY: a live handle; a null function is what is being refused.
+    let code = unsafe { lunalux_sender_fill_planar(planar, None, ptr::null_mut()) };
+    assert_eq!(code, LL_ERR_NULL_ARG, "{}", last_error());
+
+    // A fill that declines: its code comes back as it is, nothing is
+    // submitted, and the frame goes back to the pool — declining more
+    // times than the pool has frames still reaches the fill every time.
+    let mut painter = Painter {
+        number: 0,
+        decline_with: 42,
+        calls: 0,
+        seen: None,
+    };
+    for _ in 0..16 {
+        assert_eq!(fill_planar(planar, &mut painter), 42);
+    }
+    assert_eq!(painter.calls, 16, "a declined frame is given back");
+    assert_eq!(sender_stats(planar).frames_submitted, 0);
+    // SAFETY: freed once.
+    unsafe { lunalux_sender_free(planar) };
+
+    let packed = open_sender(engine, &Plan::compressed(port, "null", &dir))
+        .unwrap_or_else(|(c, e)| panic!("{c}: {e}"));
+    painter.decline_with = LL_OK;
+    let code = fill_planar(packed, &mut painter);
+    let why = last_error();
+    assert_eq!(code, LL_ERR_CONFIG, "{why}");
+    assert!(why.contains("LL_FRAMES_PLANAR_444"), "{why}");
+    assert_eq!(painter.calls, 16, "a refused door never calls the host");
+    // SAFETY: freed once each, the engine last.
+    unsafe {
+        lunalux_sender_free(packed);
+        lunalux_engine_free(engine);
+    }
 }

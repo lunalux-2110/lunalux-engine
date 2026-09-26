@@ -76,6 +76,30 @@
 //!   [`lunalux_sender_take_interval`] gives a host the figure for the last
 //!   interval alone — which is what a host needs in order to *refuse* a
 //!   rate the codec cannot keep up with rather than watch it drop frames.
+//!
+//! # A planar door, for a host whose pixels are planar already (OBS-11)
+//!
+//! Handing a codec pgroups costs a pass the codec does not want: the
+//! session unpacks them into planar samples (ruling 8), and because the
+//! frames are then 4:2:2 against a codec configured 4:4:4 they stay in
+//! host memory and the plugin converts again (`planar_stage`'s surface
+//! rule). OBS-10 measured the result on the M2 — 2 ms of unpack and 6.8–11
+//! ms of encode at 1080p60, against 1.77 ms for the wall, whose frames are
+//! planar 4:4:4 in `IOSurface`s from the start.
+//!
+//! A compressed sender opened with [`LL_FRAMES_PLANAR_444`] in
+//! [`LlSenderConfig::frames`] is the wall's path (MV-02's
+//! `ProducerFrames::Planar`) at the C boundary. The host writes planar
+//! 4:4:4 16-bit samples through [`lunalux_sender_fill_planar`], straight
+//! into the frame the codec will read — on a Mac, the `IOSurface`s
+//! themselves — and nothing unpacks or converts anywhere after that.
+//!
+//! It is a *fill* call rather than an acquire and a submit because a
+//! surface has to be locked for the CPU to write it, and a lock held across
+//! the C boundary is a lock a host can forget. The engine takes a frame,
+//! maps it, calls the host's function with the three planes, unmaps it and
+//! queues it — so the lock lives exactly as long as the host's write, and
+//! a host cannot submit a frame it did not finish or leave one mapped.
 
 use std::ffi::{c_char, c_void, CStr};
 use std::net::{Ipv4Addr, SocketAddrV4};
@@ -88,7 +112,7 @@ use lunalux_net::InterfaceSelector;
 use lunalux_sdp::model::{MediaType, Rational, StreamDescription};
 use lunalux_stream::{
     host_clock_identity, AudioConfig, CodedSender, CodedSenderConfig, Delivery, FrameBuf,
-    SenderConfig, SessionId, StreamError,
+    ProducerFrames, SenderConfig, SessionId, StreamError,
 };
 use lunalux_timebase::{SystemTimeBase, TimeBase};
 use st2110_core::audio::{AudioFormat, SampleFormat};
@@ -110,6 +134,21 @@ use crate::receiver::{interface_selector, into_c_string, LlColorimetry};
 /// gives: a format matrix nobody has interoperated against would be surface
 /// without evidence behind it.
 const AUDIO_SAMPLE_RATE: u32 = 48_000;
+
+/// [`LlSenderConfig::frames`]: the host fills wire-native ST 2110-20 pixel
+/// groups through [`lunalux_sender_acquire`] and [`lunalux_sender_submit`].
+/// What every sender took before OBS-11, and the zero a host that has not
+/// heard of the field passes.
+pub const LL_FRAMES_PGROUPS: u32 = 0;
+
+/// [`LlSenderConfig::frames`]: the host writes **planar 4:4:4** samples
+/// through [`lunalux_sender_fill_planar`] (OBS-11). Three full-size planes
+/// — Y, Cb, Cr — of native-endian 16-bit samples at the codec boundary's
+/// full-range scaling (`codec-plugin.md` ruling 3: a 10-bit sample `c` is
+/// `c << 6 | c >> 4`). A compressed sender only; the codec is configured
+/// 4:4:4 (ADR 0026 decision 4), so these frames are exactly what it takes
+/// and nothing converts them.
+pub const LL_FRAMES_PLANAR_444: u32 = 1;
 
 /// An opaque sender handle, as C sees it.
 ///
@@ -268,6 +307,14 @@ pub struct LlSenderConfig {
     /// transparent. **Zero takes 4 bpp.** Ignored for an uncompressed
     /// sender.
     pub bpp_x1000: u32,
+    /// What shape of frame the host will hand over (OBS-11):
+    /// [`LL_FRAMES_PGROUPS`] (zero) or [`LL_FRAMES_PLANAR_444`].
+    ///
+    /// Planar is for a **compressed** sender: an uncompressed one sends
+    /// pgroups, which is what ST 2110-20 is, and refuses it with
+    /// [`LL_ERR_CONFIG`] rather than converting on the host's behalf. Any
+    /// other value is refused by name too.
+    pub frames: u32,
 }
 
 /// What a sender is, read once at open.
@@ -309,6 +356,17 @@ pub struct LlSenderInfo {
     /// saying what the stream is, and for knowing the encode figures in
     /// [`LlSenderStats`] mean something.
     pub compressed: i32,
+    /// Non-zero if this sender takes planar frames through
+    /// [`lunalux_sender_fill_planar`] — and then
+    /// [`frame_bytes`](Self::frame_bytes) and [`row_bytes`](Self::row_bytes)
+    /// are zero, because it has no pgroup buffer to describe.
+    pub planar: i32,
+    /// Non-zero if the frames this sender hands its codec are platform
+    /// surfaces (`IOSurface` on a Mac) — the path C-04 measured at 1.77 ms
+    /// a 1080p frame. **Asserted, not assumed**: it needs the frames'
+    /// chroma to be the codec's, and the system can refuse the allocation,
+    /// in which case the frames are host memory and this says so.
+    pub surface_path: i32,
 }
 
 /// One frame buffer on loan from a sender's pool, and the token that owns
@@ -345,6 +403,48 @@ impl LlSenderFrame {
         }
     }
 }
+
+/// The three planes of one planar frame, lent to a host's
+/// [`LlPlanarFill`] for the length of that call (OBS-11).
+///
+/// Every plane is full size — 4:4:4 — so each is `height` rows of `width`
+/// native-endian 16-bit samples, at the codec boundary's full-range scaling
+/// ([`LL_FRAMES_PLANAR_444`]). Rows are `strides[n]` bytes apart, which is
+/// what the system gave rather than `width * 2`: a surface's rows are
+/// padded, and writing at the arithmetic's stride shears the picture one
+/// row at a time.
+///
+/// The planes are the frame the codec will read — on a Mac, the mapped
+/// `IOSurface`s — and whatever the last frame left in them. Write every
+/// sample of every row.
+#[repr(C)]
+#[derive(Debug)]
+pub struct LlPlanarFrame {
+    /// Y, Cb, Cr. Writable, and valid only until the fill function returns.
+    pub planes: [*mut u8; 3],
+    /// Bytes between the starts of two rows, per plane.
+    pub strides: [usize; 3],
+    /// Bytes behind each plane — `strides[n] * height` at least.
+    pub lens: [usize; 3],
+    /// Samples per row, in every plane.
+    pub width: u32,
+    /// Rows, in every plane.
+    pub height: u32,
+}
+
+/// A host's function that writes one planar frame (OBS-11).
+///
+/// Called by [`lunalux_sender_fill_planar`] on the caller's own thread,
+/// before that call returns, with `user` exactly as it was passed. Return
+/// **zero** when the frame is written and should be sent; anything else
+/// gives the frame back unsent, and `lunalux_sender_fill_planar` returns
+/// that same value — so a host's reason for declining reaches the host's
+/// own caller untranslated.
+///
+/// The frame's planes are valid only during the call. Do not keep them,
+/// and do not call back into this sender from inside it.
+pub type LlPlanarFill =
+    Option<unsafe extern "C" fn(user: *mut c_void, frame: *const LlPlanarFrame) -> i32>;
 
 /// A sender session's counters, flattened for C.
 ///
@@ -714,6 +814,14 @@ pub unsafe extern "C" fn lunalux_sender_acquire(
 
     // SAFETY: the caller contract — a live handle, borrowed for this call.
     let handle = unsafe { &*sender };
+    if handle.info.planar != 0 {
+        // Refused by name: the session would hand out nothing forever, and
+        // a host would read that as a codec that never keeps up.
+        return set_error(
+            LL_ERR_CONFIG,
+            "this sender takes planar frames — fill them with lunalux_sender_fill_planar",
+        );
+    }
     let taken = match guard::catch(|| match &handle.video {
         Video::Raw { sender, .. } => sender.acquire(),
         Video::Coded { sender, .. } => sender.acquire(),
@@ -844,6 +952,125 @@ pub unsafe extern "C" fn lunalux_sender_frame_release(frame: *mut LlSenderFrame)
         // above makes "exactly once" true even if C calls twice.
         drop(unsafe { Box::from_raw(token.cast::<FrameBuf>()) });
     });
+}
+
+/// Write one planar frame and send it (OBS-11): the planar door a sender
+/// opened with [`LL_FRAMES_PLANAR_444`] takes its frames through.
+///
+/// Takes a frame from the sender's pool, lends its three planes to `fill`
+/// (see [`LlPlanarFill`] and [`LlPlanarFrame`]), and queues the frame for
+/// the encoder if `fill` returned zero. On a Mac the planes are the
+/// `IOSurface`s the codec is handed, mapped for exactly the length of the
+/// call — nothing is copied after the host's own write, and no lock
+/// outlives it.
+///
+/// Returns:
+/// - [`LL_OK`] — the frame was written and queued. (A queue that was full
+///   dropped its **oldest** frame to take this one, newest-wins; that is
+///   counted in [`LlSenderStats::frames_dropped_queue_full`].)
+/// - [`LL_AGAIN`] — every frame is still with the encoder. **Not an
+///   error**: the host is ahead of the codec, and the answer is to drop
+///   this picture and offer the next. `fill` was not called.
+/// - whatever non-zero value `fill` returned, when it declined.
+/// - [`LL_ERR_CONFIG`] on a sender that takes pgroups, which has no planar
+///   frames to lend.
+/// - [`LL_ERR_OPEN`] when the frame's surfaces would not map for writing —
+///   a frame that is absent rather than late, which a host counts.
+///
+/// Never blocks beyond `fill` itself.
+///
+/// # Safety
+///
+/// `sender` must be a live handle; `fill` must be a function safe to call
+/// with `user` on this thread.
+#[no_mangle]
+pub unsafe extern "C" fn lunalux_sender_fill_planar(
+    sender: *mut LlSender,
+    fill: LlPlanarFill,
+    user: *mut c_void,
+) -> i32 {
+    if sender.is_null() {
+        return null_arg("sender");
+    }
+    let Some(fill) = fill else {
+        return null_arg("fill");
+    };
+    // SAFETY: the caller contract — a live handle, borrowed for this call.
+    let handle = unsafe { &*sender };
+    let (
+        Video::Coded {
+            sender, submitted, ..
+        },
+        true,
+    ) = (&handle.video, handle.info.planar != 0)
+    else {
+        return set_error(
+            LL_ERR_CONFIG,
+            "this sender takes pixel groups through lunalux_sender_acquire — open it with \
+             `frames` = LL_FRAMES_PLANAR_444 (and a codec) to fill planar frames",
+        );
+    };
+
+    let filled = guard::catch(|| {
+        let Some(mut frame) = sender.acquire_planar() else {
+            return Filled::NoFrame;
+        };
+        let (width, height) = (frame.geometry().width, frame.geometry().height);
+        let mut answer = None;
+        frame.write_planes(|planes, strides| {
+            let [y, cb, cr] = planes;
+            let lent = LlPlanarFrame {
+                planes: [y.as_mut_ptr(), cb.as_mut_ptr(), cr.as_mut_ptr()],
+                strides,
+                lens: [y.len(), cb.len(), cr.len()],
+                width,
+                height,
+            };
+            // SAFETY: the caller contract — `fill` is safe to call with
+            // `user` here. The planes it is lent are the mapped frame,
+            // valid until this closure returns, which is after `fill`
+            // does.
+            answer = Some(unsafe { fill(user, &lent) });
+        });
+        match answer {
+            // Dropping the frame on the two paths that do not send it is
+            // what gives it back to the pool.
+            None => Filled::Unmapped,
+            Some(code) if code != LL_OK => Filled::Declined(code),
+            Some(_) => {
+                submitted.fetch_add(1, Ordering::Relaxed);
+                sender.submit_planar(frame);
+                Filled::Sent
+            }
+        }
+    });
+    match filled {
+        Ok(Filled::Sent) => {
+            clear_error();
+            LL_OK
+        }
+        Ok(Filled::NoFrame) => {
+            clear_error();
+            LL_AGAIN
+        }
+        Ok(Filled::Declined(code)) => {
+            clear_error();
+            code
+        }
+        Ok(Filled::Unmapped) => set_error(
+            LL_ERR_OPEN,
+            "the frame's surfaces would not map for writing; nothing was sent",
+        ),
+        Err(message) => set_error(LL_ERR_PANIC, message),
+    }
+}
+
+/// What one [`lunalux_sender_fill_planar`] came to.
+enum Filled {
+    Sent,
+    NoFrame,
+    Declined(i32),
+    Unmapped,
 }
 
 /// This session's counters as of now.
@@ -1286,14 +1513,36 @@ unsafe fn plan(config: &LlSenderConfig) -> Result<Planned, (i32, String)> {
         }
     }
 
+    let planar = match config.frames {
+        LL_FRAMES_PGROUPS => false,
+        LL_FRAMES_PLANAR_444 => true,
+        other => {
+            return Err((
+                LL_ERR_CONFIG,
+                format!(
+                    "`frames` = {other} is not a frame shape this sender knows — \
+                     {LL_FRAMES_PGROUPS} is pixel groups, {LL_FRAMES_PLANAR_444} planar 4:4:4"
+                ),
+            ))
+        }
+    };
+
     // SAFETY: the caller contract — null or NUL-terminated.
     let kind = match unsafe { codec_name(config.codec) }? {
+        None if planar => {
+            return Err((
+                LL_ERR_CONFIG,
+                "planar frames are for a compressed sender — an uncompressed one sends ST \
+                 2110-20 pixel groups; name a `codec`, or leave `frames` at zero"
+                    .to_string(),
+            ))
+        }
         None => Kind::Raw(planned),
         Some(name) => {
             // SAFETY: the caller contract — null or NUL-terminated.
             let dir = unsafe { codec::directory(config.codec_dir) }?;
             let plugin = codec::resolve(&name, dir.as_deref(), Wanted::Encode)?;
-            let (video, audio) = compressed(planned, &plugin, config.bpp_x1000)?;
+            let (video, audio) = compressed(planned, &plugin, config.bpp_x1000, planar)?;
             Kind::Coded {
                 video: Box::new(video),
                 audio: audio.map(Box::new),
@@ -1341,6 +1590,7 @@ fn compressed(
     raw: SenderConfig,
     plugin: &CodecPlugin,
     bpp_x1000: u32,
+    planar: bool,
 ) -> Result<(CodedSenderConfig, Option<SenderConfig>), (i32, String)> {
     let mut video = CodedSenderConfig::new(
         raw.destination,
@@ -1361,6 +1611,14 @@ fn compressed(
     // and the session converts between them.
     video.chroma = Chroma::Yuv444;
     video.depth = Depth::Ten;
+    // OBS-11: a host that writes 4:4:4 itself hands the codec exactly what
+    // it is configured for, so the frames can be surfaces and nothing
+    // converts — MV-02's two lines, said here for a C host.
+    if planar {
+        video.producer = ProducerFrames::Planar {
+            chroma: Chroma::Yuv444,
+        };
+    }
     if bpp_x1000 != 0 {
         video.bpp_x1000 = bpp_x1000;
     }
@@ -1429,6 +1687,8 @@ fn open_raw(shared: &SharedEngine, config: SenderConfig) -> Result<LlSender, (i3
         audio_channels: audio_format.map_or(0, |format| format.channels),
         audio_sample_rate: audio_format.map_or(0, |format| format.sample_rate),
         compressed: 0,
+        planar: 0,
+        surface_path: 0,
     };
 
     let (ring, source) = audio_ring(audio_format);
@@ -1456,21 +1716,28 @@ fn open_coded(
         .as_ref()
         .and_then(|config| config.audio.as_ref())
         .map(|essence| essence.format);
-    let info = LlSenderInfo {
+    let planar = matches!(video.producer, ProducerFrames::Planar { .. });
+    let row_bytes = video
+        .format
+        .row_bytes(video.width)
+        .map_err(|e| (LL_ERR_CONFIG, e.to_string()))?;
+    let mut info = LlSenderInfo {
         width: video.width,
         height: video.height,
         fps_num: video.frame_rate.num,
         fps_den: video.frame_rate.den,
-        frame_bytes: video.frame_bytes(),
-        row_bytes: video
-            .format
-            .row_bytes(video.width)
-            .map_err(|e| (LL_ERR_CONFIG, e.to_string()))?,
+        // A planar sender has no pgroup buffer, and a size for one would
+        // invite a host to fill it.
+        frame_bytes: if planar { 0 } else { video.frame_bytes() },
+        row_bytes: if planar { 0 } else { row_bytes },
         // The compressed session sends no Sender Reports of its own.
         rtcp_port: 0,
         audio_channels: audio_format.map_or(0, |format| format.channels),
         audio_sample_rate: audio_format.map_or(0, |format| format.sample_rate),
         compressed: 1,
+        planar: i32::from(planar),
+        // Read from the running session below — the system decides.
+        surface_path: 0,
     };
 
     let (ring, source) = audio_ring(audio_format);
@@ -1496,6 +1763,7 @@ fn open_coded(
         },
     };
     drop(engine);
+    info.surface_path = i32::from(picture.surface_path());
     Ok(LlSender {
         engine: shared.clone(),
         video: Video::Coded {
