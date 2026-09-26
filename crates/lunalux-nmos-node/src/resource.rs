@@ -981,6 +981,12 @@ pub struct ReceiverRegistration {
     /// existing caller keeps meaning by saying nothing. A capability is
     /// advertised only by the host that will honour it: a controller routes
     /// by it, and a claim nothing decodes is a route that shows nothing.
+    ///
+    /// **All `audio/…` makes it an audio receiver** (N-10): IS-04's
+    /// `format` is `urn:x-nmos:format:audio`, and a transport file's
+    /// parameters are read from its `m=audio` section. That is how an OBS
+    /// source's sound is its own destination, as a converter's
+    /// `SDI 1/Audio` is.
     pub media_types: Vec<String>,
 }
 
@@ -989,6 +995,22 @@ impl ReceiverRegistration {
     /// default spelled out.
     pub fn advertised_media_types(&self) -> Vec<String> {
         advertised(&self.media_types)
+    }
+}
+
+/// Which essence a receiver takes, from what its host declared it can be
+/// given: audio when every type declared is `audio/…`, video otherwise —
+/// including the empty declaration, which means `video/raw`.
+fn essence_of(declared: &[String]) -> MediaType {
+    let audio = |media_type: &String| {
+        media_type
+            .get(..6)
+            .is_some_and(|kind| kind.eq_ignore_ascii_case("audio/"))
+    };
+    if !declared.is_empty() && declared.iter().all(audio) {
+        MediaType::Audio
+    } else {
+        MediaType::Video
     }
 }
 
@@ -1030,12 +1052,22 @@ pub struct ReceiverResource {
 }
 
 impl ReceiverResource {
+    /// Which kind of `m=` section this receiver takes; see
+    /// [`ReceiverRegistration::media_types`].
+    pub fn essence(&self) -> MediaType {
+        essence_of(&self.media_types)
+    }
+
     pub fn to_json(&self) -> Value {
         let mut object = Map::new();
         self.core.write_into(&mut object);
         object.insert("device_id".into(), json!(self.device_id.to_string()));
         object.insert("transport".into(), json!(TRANSPORT));
-        object.insert("format".into(), json!("urn:x-nmos:format:video"));
+        let format = match self.essence() {
+            MediaType::Audio => "urn:x-nmos:format:audio",
+            _ => "urn:x-nmos:format:video",
+        };
+        object.insert("format".into(), json!(format));
         // What this receiver can actually be given, as its host declared
         // it (OBS-10): uncompressed video always, and a codec's media type
         // only where the host said it will decode one. Claiming anything

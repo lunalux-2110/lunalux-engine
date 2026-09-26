@@ -216,7 +216,11 @@ impl NodeRegistry {
         let Some(patch) = self.memory.receiver(&key).cloned() else {
             return;
         };
-        match connection::apply_patch(&self.receivers[index].staged, &patch) {
+        match connection::apply_patch(
+            &self.receivers[index].staged,
+            &patch,
+            self.receivers[index].receiver.essence(),
+        ) {
             Ok(staged) if staged.requested == Some(ActivationMode::Immediate) => {
                 self.stage(index, staged.state);
                 let active = self.activate(index, ResourceVersion::now());
