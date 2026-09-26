@@ -43,7 +43,9 @@ The scenarios are the bugs this page has actually had:
 - the panel's geometry does not depend on the chosen source's name (UI-02);
 - a compressed (PyroWave) source is never offered to a receiver whose caps
   say it cannot decode it — the converter's Patch is disabled with the
-  reason, a LunaLux viewer with the decoder still patches (OBS-10).
+  reason, a LunaLux viewer with the decoder still patches (OBS-10);
+- a patched row whose source has stopped says NO SIGNAL in red, not
+  "receiving", and keeps its Unpatch; sources say sending or idle (N-11).
 
 And the Utilization page (TOOL-06), from `/api/v1/utilization` fixtures:
 
@@ -140,6 +142,19 @@ def fixture_compressed():
         {"id": "wall", "name": "MultiviewTopLeft", "essence": "video", "receiving": False,
          "source": None, "source_node": None, "source_id": None, "listening_to": None,
          "also_called": None, "note": None, "media_types": ["video/raw", "video/pyrowave"]}]
+    return state
+
+
+def fixture_no_signal():
+    """The bench-day finding (N-11): Mac B's Programme has stopped, and
+    SDI 3 and SDI 4 are still patched to it. This machine's pattern is
+    sending; SDI 2's source cannot be named, so it is not judged."""
+    state = fixture()
+    state["nodes"][0]["devices"][0]["sources"][0]["sending"] = True
+    state["nodes"][1]["devices"][0]["sources"][0]["sending"] = False
+    for row in state["nodes"][2]["devices"][0]["destinations"]:
+        if row["source_id"] == "programme":
+            row["signal"] = False
     return state
 
 
@@ -263,6 +278,7 @@ DRIVER = r"""
     for (const row of document.querySelectorAll('#connections-destinations .port-row')) {
       rows[row.querySelector('.port b').textContent] = {
         text: row.querySelector('.port').textContent,
+        stateColour: getComputedStyle(row.querySelector('.port span')).color,
         height: row.getBoundingClientRect().height,
         buttons: [...row.querySelectorAll('button')].map((b) => ({
           label: b.textContent, disabled: b.disabled, title: b.title,
@@ -409,6 +425,7 @@ SCENARIOS = [
      "utilization": utilization(rx=9_500_000_000, cpu=0.97, gpu=None)},
     {"name": "utilization-measuring", "panel": "utilization",
      "utilization": {"status": 503, "body": {"error": "not measured yet — ask again in a second"}}},
+    {"name": "source-stopped", "fixture": fixture_no_signal(), "steps": []},
 ]
 
 
@@ -685,6 +702,27 @@ def check(results, tokens):
     for name in ran:
         if results[name].get("panel") == "utilization" and results[name]["overflows"]:
             fail(name, "the network table is wider than its panel")
+    # N-11: patched is not receiving. A row whose source says it has
+    # stopped is NO SIGNAL in red, and can still be unpatched; a row whose
+    # source nobody can name is not judged; sources say sending or idle.
+    s = "source-stopped"
+    if s in ran:
+        rows = results[s]["rows"]
+        for row in ("SDI 3", "SDI 4"):
+            text = rows.get(row, {}).get("text", "")
+            if "no signal" not in text or "receiving" in text:
+                fail(s, f"{row}'s source has stopped and it says {text!r}")
+            if rows.get(row, {}).get("stateColour") != tokens["bad"]:
+                fail(s, f"{row}'s no signal is {rows.get(row, {}).get('stateColour')}, "
+                        f"not --bad {tokens['bad']}")
+            red(s, row, offers(s, row, "Unpatch"))
+        if "receiving" not in rows.get("SDI 2", {}).get("text", ""):
+            fail(s, "SDI 2's source cannot be named, and it was judged anyway")
+        sources = results[s].get("sources", [])
+        if not any(SHORT_NAME in t and "sending" in t for t in sources):
+            fail(s, f"this machine's pattern does not say it is sending: {sources}")
+        if not any("Programme" in t and "idle" in t for t in sources):
+            fail(s, f"Mac B's Programme does not say it is idle: {sources}")
 
     # The page is invariant to the chosen source's name (UI-02): every
     # character of a long name used to add height to every row.

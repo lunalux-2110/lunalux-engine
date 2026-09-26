@@ -100,6 +100,14 @@ pub struct SourceView {
     /// this with each destination's [`DestinationView::media_types`] so a
     /// compressed flow is never offered to a receiver that cannot decode it.
     pub media_type: Option<String>,
+    /// Whether it says it is sending — IS-05 `master_enable` on its
+    /// `active` document (N-11). `None` where the node has no connection
+    /// API to ask, which is not the same as idle.
+    ///
+    /// This machine's own senders are read again, live, every time the
+    /// page asks ([`crate::app::App::routing`]), so a generator that died
+    /// a second ago already reads as idle here.
+    pub sending: Option<bool>,
 }
 
 /// One receiver, as something an operator can route *to*.
@@ -136,6 +144,11 @@ pub struct DestinationView {
     /// verbatim (OBS-10). Empty when it declared nothing, which is not
     /// judged: see [`lunalux_nmos::Receiver::accepts`].
     pub media_types: Vec<String>,
+    /// Whether anything is feeding it (N-11): `Some(false)` is **no
+    /// signal** — patched, and the source it is patched to says it is not
+    /// sending. `None` while it is not patched, or when nobody on this
+    /// network can say, which is not judged. See [`judge_signal`].
+    pub signal: Option<bool>,
 }
 
 /// A node's device, with its resources under it — the grouping the box
@@ -1368,6 +1381,7 @@ fn run(shared: &Arc<Shared>, directory: &Arc<NodeDirectory>) {
             // discovery still knows about (R-29).
             attribute_sources(&mut routing);
             attribute_remembered(&mut routing, &remembered(shared));
+            judge_signal(&mut routing);
             publish(shared, &routing);
             if shared.stop.load(Ordering::Acquire) {
                 return;
@@ -1375,6 +1389,7 @@ fn run(shared: &Arc<Shared>, directory: &Arc<NodeDirectory>) {
         }
         attribute_sources(&mut routing);
         attribute_remembered(&mut routing, &remembered(shared));
+        judge_signal(&mut routing);
         publish(shared, &routing);
 
         let deadline = std::time::Instant::now() + POLL;
@@ -1457,6 +1472,7 @@ fn read_node(node: &DiscoveredNode, is_self: bool) -> NodeView {
     for device in &devices {
         let can_route = device.connection_api(&view.label);
         view.can_be_routed |= can_route.is_ok();
+        let asks = can_route.is_ok();
         let refusal = can_route.err();
 
         let sources = senders
@@ -1471,6 +1487,13 @@ fn read_node(node: &DiscoveredNode, is_self: bool) -> NodeView {
                 // (NMOS-FIX-01).
                 let format = client.sent_stream(sender);
                 let (name, also_called) = listing_name(&sender.label, &sender.description);
+                // Asked only of a device that has a connection API: one
+                // without it cannot say, and asking would cost every poll a
+                // request that is certain to fail.
+                let sending = asks
+                    .then(|| client.active(sender).ok())
+                    .flatten()
+                    .map(|state| state.transmitting);
                 SourceView {
                     id: sender.id.clone(),
                     name,
@@ -1487,6 +1510,7 @@ fn read_node(node: &DiscoveredNode, is_self: bool) -> NodeView {
                     // state of an idle bench, so it is described rather
                     // than reported as a failure.
                     note: format.err().map(|error| error.to_string()),
+                    sending,
                 }
             })
             .collect();
@@ -1512,6 +1536,7 @@ fn read_node(node: &DiscoveredNode, is_self: bool) -> NodeView {
                         .as_ref()
                         .map(|error| format!("{error} {}", error.what_to_do())),
                     media_types: receiver.media_types.clone(),
+                    signal: None,
                 }
             })
             .collect();
@@ -1671,6 +1696,57 @@ fn attribute_remembered(routing: &mut Routing, routes: &[Route]) {
     }
 }
 
+/// Says which patched destinations have **no signal** (N-11).
+///
+/// The bench-day finding: Bench relaunched without its pattern row, OBS
+/// went black, and this panel said the OBS source was "receiving" —
+/// because IS-05 `master_enable` on a receiver says it was *told* to
+/// listen, not that anything is arriving. The wall's rule is the one an
+/// operator expects: patched and nothing coming is NO SIGNAL.
+///
+/// No receiver on this network reports frames to a controller, so this
+/// judges from the other end of the wire: the source a destination is
+/// patched to (found by [`attribute_sources`], or remembered by
+/// [`attribute_remembered`]) says whether it is sending. A LunaLux sender
+/// is kept honest by its host (a generator that dies is marked idle), so
+/// for this machine's own sources this is as good as frames. A patched
+/// destination nobody can account for is left unjudged rather than
+/// called dead: a stream from outside NMOS is still a stream.
+///
+/// Called after attribution, and again after the App lays this machine's
+/// live sender states over the published view.
+pub(crate) fn judge_signal(routing: &mut Routing) {
+    let sending: Vec<(String, String, Option<bool>)> = routing
+        .nodes
+        .iter()
+        .flat_map(|node| {
+            node.devices.iter().flat_map(move |device| {
+                device
+                    .sources
+                    .iter()
+                    .map(move |source| (node.key.clone(), source.id.clone(), source.sending))
+            })
+        })
+        .collect();
+    for node in &mut routing.nodes {
+        for device in &mut node.devices {
+            for destination in &mut device.destinations {
+                destination.signal = if !destination.receiving {
+                    None
+                } else {
+                    match (&destination.source_node, &destination.source_id) {
+                        (Some(from), Some(id)) => sending
+                            .iter()
+                            .find(|(node, sender, _)| node == from && sender == id)
+                            .and_then(|(_, _, sending)| *sending),
+                        _ => None,
+                    }
+                };
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1810,6 +1886,17 @@ mod tests {
                 .find(|(id, _, _)| id == receiver)
                 .map(|(_, on, group)| (*on, group.clone()))
                 .unwrap_or((false, None))
+        }
+
+        /// Switches a sender on or off behind the controller's back — a
+        /// generator dying, or somebody else's panel (N-11).
+        fn set_sending(&self, sender: &str, on: bool) {
+            let mut state = self.state.lock().unwrap();
+            for (id, _, sending, _, _) in &mut state.senders {
+                if id == sender {
+                    *sending = on;
+                }
+            }
         }
 
         /// Makes every answer this node gives take `delay` — the node
@@ -2494,6 +2581,99 @@ mod tests {
         assert!(said.contains("SDI 1/Audio"), "{said}");
     }
 
+    /// N-11, the bench-day finding: a destination that is patched, and
+    /// whose source has stopped, says **no signal** rather than
+    /// "receiving". Patched means told to listen; it is not frames.
+    #[test]
+    fn a_patched_destination_whose_source_stops_has_no_signal() {
+        let a = FakeNode::start(
+            "Pattern Mac",
+            FakeState {
+                senders: vec![(
+                    "s1".into(),
+                    "Pattern 1".into(),
+                    true,
+                    "239.10.10.1".into(),
+                    5004,
+                )],
+                routable: true,
+                ..Default::default()
+            },
+        );
+        let b = FakeNode::start(
+            "Converter",
+            FakeState {
+                receivers: vec![("r1".into(), "SDI 1".into())],
+                routable: true,
+                ..Default::default()
+            },
+        );
+        let directory = Arc::new(NodeDirectory::for_test(vec![
+            (a.discovered("a"), false),
+            (b.discovered("b"), false),
+        ]));
+        let connections = Connections::start(Arc::clone(&directory));
+        wait_until(
+            || connections.routing().nodes.len() == 2,
+            Duration::from_secs(5),
+        );
+        connections
+            .patch(
+                "a",
+                "s1",
+                "b",
+                "r1",
+                &LocalMedia {
+                    usable: true,
+                    reason: None,
+                },
+            )
+            .expect("the patch must go through");
+
+        let signal = |connections: &Connections| {
+            let routing = connections.routing();
+            let node = routing.nodes.iter().find(|n| n.key == "b").unwrap();
+            node.devices[0].destinations[0].signal
+        };
+        connections.refresh_now();
+        wait_until(
+            || signal(&connections) == Some(true),
+            Duration::from_secs(5),
+        );
+
+        // The generator dies. The receiver is still patched.
+        a.set_sending("s1", false);
+        connections.refresh_now();
+        wait_until(
+            || signal(&connections) == Some(false),
+            Duration::from_secs(5),
+        );
+        let routing = connections.routing();
+        let source = &routing.nodes.iter().find(|n| n.key == "a").unwrap().devices[0].sources[0];
+        assert_eq!(source.sending, Some(false), "and the source reads as idle");
+        let destination =
+            &routing.nodes.iter().find(|n| n.key == "b").unwrap().devices[0].destinations[0];
+        assert!(destination.receiving, "still patched");
+    }
+
+    /// Only what can be accounted for is judged: a destination that is not
+    /// patched has nothing to lose, and one patched to a stream nobody on
+    /// this network describes may be fed from outside NMOS.
+    #[test]
+    fn signal_is_judged_only_where_a_source_can_say() {
+        let mut routing = routing_with_an_unattributed_receiver();
+        attribute_sources(&mut routing);
+        judge_signal(&mut routing);
+        assert_eq!(
+            routing.nodes[1].devices[0].destinations[0].signal, None,
+            "patched to something no source here describes: not judged"
+        );
+
+        routing.nodes[1].devices[0].destinations[0].receiving = false;
+        judge_signal(&mut routing);
+        assert_eq!(routing.nodes[1].devices[0].destinations[0].signal, None);
+    }
+
     /// The device's own grouping is what pairs the essences, ahead of
     /// anything read off a name — BCP-002-01 exists to answer exactly this
     /// question and the bench converter tags every resource with it.
@@ -2915,6 +3095,7 @@ mod tests {
             source_id: None,
             note: None,
             media_types: Vec::new(),
+            signal: None,
         };
         let node = |key: &str, label: &str, destinations: Vec<DestinationView>| NodeView {
             key: key.into(),
@@ -3205,6 +3386,7 @@ mod tests {
                             destination: Some("239.20.20.1:6000".into()),
                             note: None,
                             media_type: Some("video/raw".into()),
+                            sending: Some(true),
                         }],
                         destinations: Vec::new(),
                     }],
@@ -3234,6 +3416,7 @@ mod tests {
                             source_id: None,
                             note: None,
                             media_types: Vec::new(),
+                            signal: None,
                         }],
                     }],
                 },
@@ -3371,6 +3554,7 @@ mod tests {
                             destination: None,
                             note: None,
                             media_type: Some("video/raw".into()),
+                            sending: Some(true),
                         }],
                         destinations: Vec::new(),
                     }],
@@ -3400,6 +3584,7 @@ mod tests {
                             source_id: None,
                             note: None,
                             media_types: Vec::new(),
+                            signal: None,
                         }],
                     }],
                 },

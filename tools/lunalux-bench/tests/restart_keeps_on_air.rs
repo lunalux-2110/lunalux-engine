@@ -21,6 +21,7 @@ use std::sync::{Arc, Mutex};
 use serde_json::{json, Value};
 
 use lunalux_bench::app::App;
+use lunalux_bench::demo::{DemoRequest, PatternRequest};
 use lunalux_bench::launcher::{Binary, LaunchedProcess, LineSink, ProcessLauncher, ProcessState};
 
 const SDP: &str = "v=0\r\n\
@@ -40,6 +41,11 @@ const SDP: &str = "v=0\r\n\
 struct Launched {
     viewers: Vec<Vec<String>>,
     patterns: usize,
+    /// Each `lunalux-pattern`'s command line, in launch order (N-11).
+    pattern_args: Vec<Vec<String>>,
+    /// Refuse to launch `lunalux-pattern`, the way a machine with no
+    /// built generator does (N-11).
+    refuse_patterns: bool,
 }
 
 struct FakeLauncher(Arc<Mutex<Launched>>);
@@ -78,6 +84,9 @@ impl ProcessLauncher for FakeLauncher {
                     .collect();
                 launched.viewers.push(descriptions);
             }
+            Binary::Pattern if launched.refuse_patterns => {
+                return Err("lunalux-pattern is not installed on this machine".to_string());
+            }
             Binary::Pattern => {
                 // What `lunalux-pattern` does first: write the stream it
                 // is sending where Bench asked for it.
@@ -85,6 +94,7 @@ impl ProcessLauncher for FakeLauncher {
                     let _ = std::fs::write(out, SDP);
                 }
                 launched.patterns += 1;
+                launched.pattern_args.push(args.to_vec());
             }
         }
         Ok(Box::new(FakeProcess))
@@ -292,5 +302,190 @@ fn a_scheduled_activation_reaches_bench_even_if_the_advertiser_reads_first() {
     });
     until("the pattern row to start", &launched, |l| l.patterns == 1);
     drop(app);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// What an operator picks on the page: not the controller's default
+/// picture, so a restart that fell back to the default would show.
+fn page_request() -> DemoRequest {
+    DemoRequest {
+        pattern: PatternRequest::Grid {
+            pitch: Some(64),
+            scroll: Some(3),
+        },
+        width: 1280,
+        height: 720,
+        rate: 50,
+        moving: false,
+        group_index: 0,
+        channel: String::new(),
+        watch: false,
+        payload_budget: None,
+    }
+}
+
+/// The picture half of a pattern's command line — everything before the
+/// per-run paths (`--dest`, `--sdp-out`, …), which differ every launch.
+fn picture(args: &[String]) -> Vec<String> {
+    args.iter()
+        .take_while(|arg| *arg != "--dest")
+        .cloned()
+        .collect()
+}
+
+/// N-11, the bench-day finding (2026-09-26, 5c): a row the operator
+/// started **from the page** comes back after Bench restarts.
+///
+/// N-07 remembers only a controller's activations, on purpose, and the
+/// page's Start is not one. When Connections then routes that row to an
+/// OBS source, it finds the row already sending and does not switch it on
+/// again, so no controller activation is recorded for the sender at all.
+/// The route came back and the row did not. OBS went black after 2 s.
+#[test]
+fn a_row_started_from_the_page_is_sending_again_after_bench_restarts() {
+    let dir = scratch("page-started");
+
+    let (first, launched) = start(&dir);
+    first
+        .start_demo(0, page_request())
+        .expect("the page can start row 1");
+    until("the first Bench to start the row", &launched, |l| {
+        l.patterns == 1
+    });
+    let asked = picture(&launched.lock().unwrap().pattern_args[0]);
+
+    // Quitting: the generator goes with the process, and Bench says so.
+    for state in first.node().sender_states() {
+        first.node().sender_transmitting(&state.key, false);
+    }
+    drop(first);
+
+    let (second, launched) = start(&dir);
+    second.reconcile_receivers();
+    until("the pattern row to start again", &launched, |l| {
+        l.patterns == 1
+    });
+    assert_eq!(
+        picture(&launched.lock().unwrap().pattern_args[0]),
+        asked,
+        "the row came back with a different picture from the one the operator started"
+    );
+    drop(second);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The other half of the same rule: a row somebody *stopped* stays
+/// stopped. Only a deliberate stop forgets — the page's Stop here, a
+/// controller's disable below — never Bench quitting.
+#[test]
+fn a_row_stopped_on_purpose_stays_stopped_after_bench_restarts() {
+    let dir = scratch("page-stopped");
+
+    let (first, launched) = start(&dir);
+    first
+        .start_demo(0, page_request())
+        .expect("the page can start row 1");
+    until("the first Bench to start the row", &launched, |l| {
+        l.patterns == 1
+    });
+    first.stop_demo(0);
+    drop(first);
+
+    let (second, launched) = start(&dir);
+    second.reconcile_receivers();
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    assert_eq!(
+        launched.lock().unwrap().patterns,
+        0,
+        "a row the operator stopped was started again by a restart"
+    );
+    drop(second);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A controller switching a row off is a deliberate stop too.
+#[test]
+fn a_row_a_controller_switched_off_stays_off_after_bench_restarts() {
+    let dir = scratch("controller-stopped");
+
+    let (first, launched) = start(&dir);
+    first
+        .start_demo(0, page_request())
+        .expect("the page can start row 1");
+    until("the first Bench to start the row", &launched, |l| {
+        l.patterns == 1
+    });
+    let sender = listed(&first, "senders")
+        .into_iter()
+        .next()
+        .expect("a pattern row is a source");
+    patch(
+        &first,
+        "senders",
+        &sender,
+        json!({ "master_enable": false, "activation": { "mode": "activate_immediate" } }),
+    );
+    drop(first);
+
+    let (second, launched) = start(&dir);
+    second.reconcile_receivers();
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    assert_eq!(
+        launched.lock().unwrap().patterns,
+        0,
+        "a row a controller switched off was started again by a restart"
+    );
+    drop(second);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// N-11: a row that cannot start again is **advertised as not sending**.
+/// A controller routed and started it before the restart, so N-07's
+/// memory switches it on at registration; if the generator then cannot
+/// be launched, the node must stop saying it is sending — that claim is
+/// what made Connections say "receiving" over a black OBS source.
+#[test]
+fn a_row_that_cannot_start_again_is_not_advertised_as_sending() {
+    let dir = scratch("cannot-start");
+
+    let (first, launched) = start(&dir);
+    let sender = listed(&first, "senders")
+        .into_iter()
+        .next()
+        .expect("a pattern row is a source");
+    patch(
+        &first,
+        "senders",
+        &sender,
+        json!({ "master_enable": true, "activation": { "mode": "activate_immediate" } }),
+    );
+    until("the first Bench to start the row", &launched, |l| {
+        l.patterns == 1
+    });
+    drop(first);
+
+    let (second, launched) = start(&dir);
+    launched.lock().unwrap().refuse_patterns = true;
+    second.reconcile_receivers();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        let sending = second
+            .node()
+            .sender_states()
+            .into_iter()
+            .find(|state| state.key == "pattern:Pattern 1")
+            .expect("row 1")
+            .transmitting;
+        if !sending {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "row 1 could not start and is still advertised as sending"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        second.reconcile_receivers();
+    }
+    drop(second);
     let _ = std::fs::remove_dir_all(&dir);
 }
