@@ -83,10 +83,21 @@ impl Timestamp {
         })
     }
 
-    /// The whole seconds part — what node health is measured in, IS-04
+    /// The whole seconds part — what node health is reported in, IS-04
     /// health being a count of seconds rather than a full timestamp.
     pub fn seconds(self) -> u64 {
         self.seconds
+    }
+
+    /// Nanoseconds from `earlier` to this moment, zero if `earlier` is not
+    /// earlier.
+    ///
+    /// What expiry is judged in. Whole seconds are right for *reporting*
+    /// health and wrong for *judging* it: a node heard at 5.999 s and
+    /// judged at 6.001 s would read one second old after two milliseconds.
+    pub(crate) fn nanos_since(self, earlier: Timestamp) -> u128 {
+        let at = |t: Timestamp| u128::from(t.seconds) * 1_000_000_000 + u128::from(t.nanoseconds);
+        at(self).saturating_sub(at(earlier))
     }
 }
 
