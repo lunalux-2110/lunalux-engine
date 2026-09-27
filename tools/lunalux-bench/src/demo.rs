@@ -151,6 +151,79 @@ pub enum PatternRequest {
         /// and zero — a real answer, not a missing one — holds it still.
         scroll: Option<i32>,
     },
+    /// LAT-01's large frame counter and stepping bar — the picture for
+    /// reading the delay between two tiles of the same source. `None`
+    /// leaves the ruler's length to `lunalux-pattern`.
+    Latency {
+        steps: Option<u32>,
+    },
+}
+
+/// Which shape a row's audio takes on the wire (UI-04).
+///
+/// Two shapes, because two kinds of receiver: LunaLux and most software
+/// take the 2110-30 default, and the Blackmagic converter only *embeds*
+/// its native 16 channels at 125 µs whatever its caps advertise (bench,
+/// 2026-09-21) — `--tone-embed` on the command line.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ToneShape {
+    /// Stereo at a 1 ms packet time.
+    #[default]
+    Standard,
+    /// 16 channels at 125 µs, for SDI-embedding gear.
+    Embed,
+}
+
+impl ToneShape {
+    fn as_str(self) -> &'static str {
+        match self {
+            ToneShape::Standard => "standard",
+            ToneShape::Embed => "embed",
+        }
+    }
+
+    fn describe(self) -> &'static str {
+        match self {
+            ToneShape::Standard => "stereo, 1 ms",
+            ToneShape::Embed => "SDI embed, 16 ch, 125 µs",
+        }
+    }
+
+    fn from_page(value: Option<&str>) -> ToneShape {
+        match value {
+            Some("embed") => ToneShape::Embed,
+            _ => ToneShape::Standard,
+        }
+    }
+}
+
+/// A row's audio, which is orthogonal to its picture (UI-04, the owner:
+/// *"in my mind tone should be a checkbox on every pattern"*). `None` on
+/// [`DemoRequest::tone`] is tone off — a picture and no sound, which is
+/// what every row sent before this existed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ToneRequest {
+    /// The channel identification signal instead of a steady tone: channel
+    /// n beeps n times while the numeral n blinks on whichever picture was
+    /// chosen (AUD-01/AUD-02). The check that settled the converter's
+    /// channel map, with no terminal.
+    pub ident: bool,
+    pub shape: ToneShape,
+    /// Odd channels in antiphase — the wiring diagnostic. Meaningless with
+    /// `ident`, whose channels never sound at once.
+    pub antiphase: bool,
+}
+
+impl ToneRequest {
+    fn describe(&self) -> String {
+        let what = if self.ident { "channel ID" } else { "tone" };
+        let antiphase = if self.antiphase && !self.ident {
+            ", antiphase"
+        } else {
+            ""
+        };
+        format!("{what} ({}{antiphase})", self.shape.describe())
+    }
 }
 
 impl PatternRequest {
@@ -185,6 +258,9 @@ impl PatternRequest {
                     how.push_str(&format!("{scroll} rows/frame, "));
                 }
                 format!("scrolling grid, {how}{width}x{height}@{rate}")
+            }
+            PatternRequest::Latency { .. } => {
+                format!("latency counter, {width}x{height}@{rate}")
             }
         }
     }
@@ -224,9 +300,29 @@ pub struct DemoRequest {
     /// against the sending interface's MTU, in one place rather than two,
     /// and its refusal arrives here in this session's log.
     pub payload_budget: Option<usize>,
+    /// The row's audio, whatever the picture (UI-04). `None` is tone off.
+    ///
+    /// For the A/V sync test the beeps *are* the audio, so there this is
+    /// always `Some`, carries only a [`ToneShape`], and never asks for the
+    /// ident or antiphase — `lunalux-pattern` refuses a second essence
+    /// under the blips, and so does [`DemoRequest::from_page`].
+    pub tone: Option<ToneRequest>,
 }
 
 impl DemoRequest {
+    /// The picture's phrase with the sound's after it, for the line the
+    /// page and a controller's description show.
+    pub fn describe(&self) -> String {
+        let picture = self.pattern.describe(self.width, self.height, self.rate);
+        match (&self.pattern, &self.tone) {
+            (PatternRequest::SyncTest { .. }, Some(tone)) if tone.shape == ToneShape::Embed => {
+                format!("{picture}, beeps in {}", tone.shape.describe())
+            }
+            (PatternRequest::SyncTest { .. }, _) | (_, None) => picture,
+            (_, Some(tone)) => format!("{picture} + {}", tone.describe()),
+        }
+    }
+
     /// A request for row `row`, read from the JSON the Test Pattern Sender
     /// panel's Start sends.
     ///
@@ -288,6 +384,14 @@ impl DemoRequest {
                     .and_then(Value::as_i64)
                     .map(|scroll| scroll as i32),
             },
+            Some("latency") => PatternRequest::Latency {
+                // Blank is zero on the page, and means the tool's own ruler.
+                steps: body
+                    .get("steps")
+                    .and_then(Value::as_u64)
+                    .filter(|steps| *steps > 0)
+                    .map(|steps| steps as u32),
+            },
             Some("image") => {
                 let path = body
                     .get("image_path")
@@ -299,7 +403,35 @@ impl DemoRequest {
             }
             _ => return Err("No such pattern.".to_string()),
         };
+        // Channel ID implies tone: the ident *is* a tone, one channel at a
+        // time, so ticking it alone is the same request as ticking both.
+        let ident = body
+            .get("channel_id")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let tone_on = ident || body.get("tone").and_then(Value::as_bool).unwrap_or(false);
+        let shape = ToneShape::from_page(body.get("shape").and_then(Value::as_str));
+        let tone = match &pattern {
+            // The sync test's beeps are its audio and its whole point; the
+            // only thing about them the page may choose is their shape.
+            PatternRequest::SyncTest { .. } => Some(ToneRequest {
+                ident: false,
+                shape,
+                antiphase: false,
+            }),
+            _ if tone_on => Some(ToneRequest {
+                ident,
+                shape,
+                antiphase: !ident
+                    && body
+                        .get("antiphase")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false),
+            }),
+            _ => None,
+        };
         Ok(DemoRequest {
+            tone,
             pattern,
             width: body.get("width").and_then(Value::as_u64).unwrap_or(1920) as u32,
             height: body.get("height").and_then(Value::as_u64).unwrap_or(1080) as u32,
@@ -353,9 +485,19 @@ impl DemoRequest {
             PatternRequest::Grid { pitch, scroll } => {
                 json!({ "pattern": "grid", "pitch": pitch, "scroll": scroll })
             }
+            PatternRequest::Latency { steps } => json!({ "pattern": "latency", "steps": steps }),
         };
         if let (Some(page), Some(fields)) = (page.as_object_mut(), fields.as_object()) {
             page.extend(fields.clone());
+        }
+        // Only written when there is sound, so a row started before UI-04
+        // reads back — and is written back — exactly as it was.
+        if let (Some(page), Some(tone)) = (page.as_object_mut(), &self.tone) {
+            let sync = matches!(self.pattern, PatternRequest::SyncTest { .. });
+            page.insert("tone".into(), json!(!sync));
+            page.insert("channel_id".into(), json!(tone.ident));
+            page.insert("shape".into(), json!(tone.shape.as_str()));
+            page.insert("antiphase".into(), json!(tone.antiphase));
         }
         page
     }
@@ -445,15 +587,8 @@ impl DemoState {
             // point of a jumbo bench day, and invisible everywhere else
             // on the page.
             pattern: match request.payload_budget {
-                Some(budget) => format!(
-                    "{} · {budget}-byte payload",
-                    request
-                        .pattern
-                        .describe(request.width, request.height, request.rate)
-                ),
-                None => request
-                    .pattern
-                    .describe(request.width, request.height, request.rate),
+                Some(budget) => format!("{} · {budget}-byte payload", request.describe()),
+                None => request.describe(),
             },
             channel: request.channel.clone(),
             destination: String::new(),
@@ -540,6 +675,12 @@ impl DemoHandle {
     /// the wait exists to survive — a thread wedged on a device that has
     /// been unplugged must not wedge the button that stops it, and must
     /// not leave a generator running either.
+    /// Adds a line to this session's log, for what happens to it from
+    /// outside its own thread — a restart putting its routes back (UI-04).
+    pub fn note(&self, line: impl Into<String>) {
+        self.log(line);
+    }
+
     pub fn stop_and_wait(&self) {
         self.stop();
         let deadline = Instant::now() + STOP_TIMEOUT;
@@ -672,6 +813,10 @@ pub struct DemoContext {
     /// The node interfaces this machine's senders leave by, for the
     /// registration's `interface_bindings`.
     pub interface_bindings: Vec<String>,
+    /// Whether this machine's clock setting is PTP (UI-04): a row follows
+    /// it rather than carrying a flag of its own, so the stream is
+    /// launched with `--ptp` exactly when Settings says PTP is on.
+    pub ptp: bool,
 }
 
 /// Marks this machine's standing pattern sender as no longer sending,
@@ -752,6 +897,7 @@ fn run(context: &DemoContext, request: &DemoRequest, handle: &Arc<DemoHandle>) {
         &sdp_path,
         &context.interface,
         &context.row.stream,
+        context.ptp,
     );
 
     let stats_handle = Arc::clone(handle);
@@ -826,9 +972,7 @@ fn run(context: &DemoContext, request: &DemoRequest, handle: &Arc<DemoHandle>) {
         label: context.row.label.clone(),
         description: format!(
             "LunaLux test pattern on {destination} — {}",
-            request
-                .pattern
-                .describe(request.width, request.height, request.rate)
+            request.describe()
         ),
         sdp: sdp_text.clone(),
         interface_bindings: context.interface_bindings.clone(),
@@ -1203,6 +1347,7 @@ fn pattern_args(
     sdp_path: &Path,
     iface: &str,
     name: &str,
+    ptp: bool,
 ) -> Vec<String> {
     let mut args = Vec::new();
     match &request.pattern {
@@ -1246,7 +1391,48 @@ fn pattern_args(
                 args.push(scroll.to_string());
             }
         }
+        PatternRequest::Latency { steps } => {
+            args.push("latency".to_string());
+            if let Some(steps) = steps {
+                args.push("--steps".to_string());
+                args.push(steps.to_string());
+            }
+        }
     }
+    match (&request.pattern, &request.tone) {
+        // The blips' own essence, reshaped. Standard is the tool's own
+        // default and is not spelled, so a sync test with nothing chosen
+        // is the command line it always was.
+        (PatternRequest::SyncTest { .. }, Some(tone)) => {
+            if tone.shape == ToneShape::Embed {
+                args.extend(["--channels", "16", "--ptime-us", "125"].map(String::from));
+            }
+        }
+        (PatternRequest::SyncTest { .. }, None) | (_, None) => {}
+        (_, Some(tone)) => {
+            args.push("--with-tone".to_string());
+            if tone.shape == ToneShape::Embed {
+                args.push("--tone-embed".to_string());
+            }
+            if tone.ident {
+                args.push("--tone-ident".to_string());
+            } else if tone.antiphase {
+                args.push("--tone-antiphase".to_string());
+            }
+        }
+    }
+    if ptp {
+        // The machine's clock, which the node service keeps locked
+        // (ADR 0030). Not waited on for long: a row whose clock has not
+        // settled says so in its log and in its SDP, and sends.
+        args.push("--ptp".to_string());
+        args.push("--ptp-wait".to_string());
+        args.push("2".to_string());
+    }
+    // This row is already one of this machine's senders — Bench registers
+    // it under the row's own key — so the generator must not register a
+    // second one beside it.
+    args.push("--no-nmos".to_string());
     if !matches!(request.pattern, PatternRequest::Image { .. }) {
         args.push("--size".to_string());
         args.push(format!("{}x{}", request.width, request.height));
@@ -1272,6 +1458,38 @@ fn pattern_args(
         args.push(budget.to_string());
     }
     args
+}
+
+/// Which clock a transport file declares, in the words a row shows beside
+/// its stream (UI-04: *the row says which clock the stream declares*).
+///
+/// Read off the file the running sender wrote rather than off the clock
+/// setting, because the two can differ — PTP switched on and not yet
+/// locked is a free-running stream, and saying "PTP" there would be the
+/// claim this project never makes about timing.
+pub fn declared_clock(sdp: &str) -> String {
+    let refclk = sdp
+        .lines()
+        .find_map(|line| line.trim().strip_prefix("a=ts-refclk:"));
+    match refclk {
+        Some(clock) => match clock.strip_prefix("ptp=") {
+            Some("traceable") => "PTP (traceable)".to_string(),
+            Some(ptp) => {
+                // `IEEE1588-2008:<grandmaster>:<domain>`
+                let mut parts = ptp.splitn(3, ':');
+                let _version = parts.next();
+                match (parts.next(), parts.next()) {
+                    (Some(gm), Some(domain)) => {
+                        format!("PTP · grandmaster {gm} · domain {domain}")
+                    }
+                    (Some(gm), None) => format!("PTP · grandmaster {gm}"),
+                    _ => "PTP".to_string(),
+                }
+            }
+            None => "free-running (this machine's own clock)".to_string(),
+        },
+        None => "free-running (no clock named)".to_string(),
+    }
 }
 
 /// One `--json` stats line from `lunalux-pattern`, or `None` for a line
@@ -1357,6 +1575,7 @@ mod tests {
             channel: "SDI 2".into(),
             watch: true,
             payload_budget: Some(8000),
+            tone: None,
         };
         for pattern in [
             PatternRequest::Bars { level: 75 },
@@ -1383,16 +1602,49 @@ mod tests {
                 pitch: None,
                 scroll: Some(-2),
             },
+            PatternRequest::Latency { steps: Some(40) },
+            PatternRequest::Latency { steps: None },
         ] {
-            let request = DemoRequest {
-                pattern,
-                ..base.clone()
+            let sync = matches!(pattern, PatternRequest::SyncTest { .. });
+            // UI-04: every picture with every sound it can carry. The sync
+            // test's beeps are always its sound, so it is never `None`.
+            let tones: Vec<Option<ToneRequest>> = if sync {
+                vec![
+                    Some(ToneRequest::default()),
+                    Some(ToneRequest {
+                        shape: ToneShape::Embed,
+                        ..ToneRequest::default()
+                    }),
+                ]
+            } else {
+                vec![
+                    None,
+                    Some(ToneRequest::default()),
+                    Some(ToneRequest {
+                        ident: true,
+                        shape: ToneShape::Embed,
+                        antiphase: false,
+                    }),
+                    Some(ToneRequest {
+                        ident: false,
+                        shape: ToneShape::Standard,
+                        antiphase: true,
+                    }),
+                ]
             };
-            let back = DemoRequest::from_page(&request.to_page(), 0).expect("readable");
-            assert_eq!(back, request);
+            for tone in tones {
+                let request = DemoRequest {
+                    pattern: pattern.clone(),
+                    tone,
+                    ..base.clone()
+                };
+                let back = DemoRequest::from_page(&request.to_page(), 0).expect("readable");
+                assert_eq!(back, request);
+            }
         }
         let quiet = DemoRequest {
             payload_budget: None,
+            tone: None,
             ..base
         };
         assert_eq!(
@@ -1413,6 +1665,7 @@ mod tests {
             channel: "SDI 1".into(),
             watch: false,
             payload_budget: None,
+            tone: None,
         };
         let dest: SocketAddrV4 = "239.21.10.1:5004".parse().unwrap();
         let args = pattern_args(
@@ -1421,6 +1674,7 @@ mod tests {
             Path::new("/tmp/pattern.sdp"),
             "en5",
             "the-brain · Pattern 1",
+            false,
         );
         let at = args.iter().position(|a| a == "--name").expect("--name");
         assert_eq!(args[at + 1], "the-brain · Pattern 1");
@@ -1438,6 +1692,7 @@ mod tests {
             channel: "SDI 1".into(),
             watch: false,
             payload_budget: None,
+            tone: None,
         };
         let dest: SocketAddrV4 = "239.20.20.1:6000".parse().unwrap();
         let args = pattern_args(
@@ -1446,6 +1701,7 @@ mod tests {
             Path::new("/tmp/pattern.sdp"),
             "en5",
             "test · Pattern 1",
+            false,
         );
         assert!(
             !args.iter().any(|a| a == "--duration"),
@@ -1471,6 +1727,7 @@ mod tests {
             channel: "SDI 1".into(),
             watch: false,
             payload_budget: None,
+            tone: None,
         };
         let dest: SocketAddrV4 = "239.20.20.1:6000".parse().unwrap();
         let args = pattern_args(
@@ -1479,6 +1736,7 @@ mod tests {
             Path::new("/tmp/pattern.sdp"),
             "en5",
             "test · Pattern 1",
+            false,
         );
         assert_eq!(args[0], "image");
         assert_eq!(args[1], "/tmp/test.png");
@@ -1504,6 +1762,7 @@ mod tests {
             channel: String::new(),
             watch: false,
             payload_budget: None,
+            tone: None,
         };
         let dest: SocketAddrV4 = "239.20.20.1:6000".parse().unwrap();
         let args = pattern_args(
@@ -1512,6 +1771,7 @@ mod tests {
             Path::new("/tmp/pattern.sdp"),
             "en5",
             "test · Pattern 1",
+            false,
         );
         assert_eq!(args[0], "sync-test");
         assert!(args.contains(&"--period".to_string()));
@@ -1532,6 +1792,7 @@ mod tests {
             Path::new("/tmp/pattern.sdp"),
             "en5",
             "test · Pattern 1",
+            false,
         );
         assert_eq!(args[0], "sync-test");
         assert!(!args.contains(&"--period".to_string()), "{args:?}");
@@ -1573,6 +1834,7 @@ mod tests {
             channel: String::new(),
             watch: false,
             payload_budget: None,
+            tone: None,
         };
         let dest: SocketAddrV4 = "239.20.20.1:6000".parse().unwrap();
         let args = pattern_args(
@@ -1581,6 +1843,7 @@ mod tests {
             Path::new("/tmp/pattern.sdp"),
             "en5",
             "test · Pattern 1",
+            false,
         );
         assert_eq!(args[0], "grid");
         let pitch = args.iter().position(|a| a == "--pitch").expect("--pitch");
@@ -1601,6 +1864,7 @@ mod tests {
             Path::new("/tmp/pattern.sdp"),
             "en5",
             "test · Pattern 1",
+            false,
         );
         assert_eq!(args[0], "grid");
         assert!(
@@ -1624,18 +1888,19 @@ mod tests {
             channel: String::new(),
             watch: false,
             payload_budget: None,
+            tone: None,
         };
         let dest: SocketAddrV4 = "239.20.20.1:6000".parse().unwrap();
         let sdp = Path::new("/tmp/pattern.sdp");
 
-        let args = pattern_args(&request, dest, sdp, "en5", "test · Pattern 1");
+        let args = pattern_args(&request, dest, sdp, "en5", "test · Pattern 1", false);
         assert!(
             !args.iter().any(|a| a == "--payload-budget"),
             "a blank field must not become a flag: {args:?}"
         );
 
         request.payload_budget = Some(8000);
-        let args = pattern_args(&request, dest, sdp, "en5", "test · Pattern 1");
+        let args = pattern_args(&request, dest, sdp, "en5", "test · Pattern 1", false);
         let at = args
             .iter()
             .position(|a| a == "--payload-budget")
@@ -1699,6 +1964,7 @@ mod tests {
             channel: String::new(),
             watch: false,
             payload_budget: None,
+            tone: None,
         };
         Arc::new(DemoHandle {
             state: Mutex::new(DemoState::starting(&request)),
@@ -1825,6 +2091,245 @@ mod tests {
         assert!(
             started.elapsed() >= STOP_TIMEOUT,
             "it did not actually wait for the orderly teardown first"
+        );
+    }
+
+    // --- UI-04: tone is a checkbox on every pattern -------------------
+
+    fn page(extra: Value) -> Value {
+        let mut body = json!({ "pattern": "bars", "level": 100 });
+        body.as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        body
+    }
+
+    /// Channel ID is a kind of tone, so ticking it alone asks for tone;
+    /// and antiphase means nothing when only one channel sounds at a time.
+    #[test]
+    fn channel_id_implies_tone_and_drops_antiphase() {
+        let request = DemoRequest::from_page(
+            &page(json!({ "channel_id": true, "antiphase": true, "shape": "embed" })),
+            0,
+        )
+        .unwrap();
+        assert_eq!(
+            request.tone,
+            Some(ToneRequest {
+                ident: true,
+                shape: ToneShape::Embed,
+                antiphase: false,
+            })
+        );
+        // Tone off, whatever else the page left ticked underneath it.
+        let quiet =
+            DemoRequest::from_page(&page(json!({ "tone": false, "antiphase": true })), 0).unwrap();
+        assert_eq!(quiet.tone, None);
+    }
+
+    /// Every picture carries the audio flags the same way, and the numeral
+    /// goes on whichever picture it is — the CLI draws it on any of them.
+    #[test]
+    fn every_picture_takes_the_tone_flags() {
+        let dest: SocketAddrV4 = "239.1.1.1:5004".parse().unwrap();
+        for pattern in ["bars", "grid", "gradient", "latency"] {
+            let request = DemoRequest::from_page(
+                &json!({ "pattern": pattern, "channel_id": true, "shape": "embed" }),
+                0,
+            )
+            .unwrap();
+            let args = pattern_args(
+                &request,
+                dest,
+                Path::new("/tmp/p.sdp"),
+                "en5",
+                "test · Pattern 1",
+                false,
+            );
+            for flag in ["--with-tone", "--tone-embed", "--tone-ident"] {
+                assert!(args.iter().any(|a| a == flag), "{pattern}: {args:?}");
+            }
+            assert!(!args.iter().any(|a| a == "--tone-antiphase"), "{args:?}");
+        }
+        let steady = DemoRequest::from_page(
+            &json!({ "pattern": "solid", "color": "red", "tone": true, "antiphase": true }),
+            0,
+        )
+        .unwrap();
+        let args = pattern_args(
+            &steady,
+            dest,
+            Path::new("/tmp/p.sdp"),
+            "en5",
+            "test · Pattern 1",
+            false,
+        );
+        assert!(args.iter().any(|a| a == "--with-tone"), "{args:?}");
+        assert!(args.iter().any(|a| a == "--tone-antiphase"), "{args:?}");
+        assert!(!args.iter().any(|a| a == "--tone-embed"), "{args:?}");
+    }
+
+    /// The acceptance line: an A/V sync row with nothing new chosen sends
+    /// exactly what it sent before UI-04. The only new word on its command
+    /// line is `--no-nmos`, which changes nothing on the wire — it stops a
+    /// second, duplicate registration of a row Bench already advertises.
+    #[test]
+    fn a_sync_test_with_no_tone_choice_is_the_command_line_it_always_was() {
+        let dest: SocketAddrV4 = "239.1.1.1:5004".parse().unwrap();
+        let request = DemoRequest::from_page(
+            &json!({ "pattern": "sync-test", "period": 500, "bounce": true }),
+            0,
+        )
+        .unwrap();
+        let args = pattern_args(
+            &request,
+            dest,
+            Path::new("/tmp/p.sdp"),
+            "en5",
+            "test · Pattern 1",
+            false,
+        );
+        let before: Vec<String> = [
+            "sync-test",
+            "--period",
+            "500",
+            "--bounce",
+            "--size",
+            "1920x1080",
+            "--rate",
+            "60",
+            "--dest",
+            "239.1.1.1:5004",
+            "--sdp-out",
+            "/tmp/p.sdp",
+            "--iface",
+            "en5",
+            "--json",
+        ]
+        .map(String::from)
+        .to_vec();
+        // UI-04 added --no-nmos (registration, not the wire) and MV-09 added
+        // --name (the SDP's s=, not the wire): strip both, the rest is pinned.
+        let mut without_new = Vec::new();
+        let mut skip = false;
+        for a in &args {
+            if skip {
+                skip = false;
+                continue;
+            }
+            if a == "--no-nmos" {
+                continue;
+            }
+            if a == "--name" {
+                skip = true;
+                continue;
+            }
+            without_new.push(a.clone());
+        }
+        assert_eq!(without_new, before);
+        assert!(args.iter().any(|a| a == "--no-nmos"));
+        assert!(args.iter().any(|a| a == "--name"));
+
+        // Ticking tone on a sync test cannot add a second essence under the
+        // beeps (the CLI refuses one); the shape is all it may change.
+        let embedded = DemoRequest::from_page(
+            &json!({ "pattern": "sync-test", "tone": true, "channel_id": true, "shape": "embed" }),
+            0,
+        )
+        .unwrap();
+        let args = pattern_args(
+            &embedded,
+            dest,
+            Path::new("/tmp/p.sdp"),
+            "en5",
+            "test · Pattern 1",
+            false,
+        );
+        assert!(!args
+            .iter()
+            .any(|a| a.starts_with("--with-tone") || a == "--tone-ident"));
+        let channels = args
+            .iter()
+            .position(|a| a == "--channels")
+            .expect("--channels");
+        assert_eq!(args[channels + 1], "16");
+        let ptime = args
+            .iter()
+            .position(|a| a == "--ptime-us")
+            .expect("--ptime-us");
+        assert_eq!(args[ptime + 1], "125");
+    }
+
+    /// A row never carries a clock flag of its own: it follows Settings.
+    #[test]
+    fn ptp_follows_the_clock_setting() {
+        let dest: SocketAddrV4 = "239.1.1.1:5004".parse().unwrap();
+        let request = DemoRequest::from_page(&page(json!({})), 0).unwrap();
+        let free = pattern_args(
+            &request,
+            dest,
+            Path::new("/tmp/p.sdp"),
+            "en5",
+            "test · Pattern 1",
+            false,
+        );
+        assert!(!free.iter().any(|a| a == "--ptp"), "{free:?}");
+        let locked = pattern_args(
+            &request,
+            dest,
+            Path::new("/tmp/p.sdp"),
+            "en5",
+            "test · Pattern 1",
+            true,
+        );
+        assert!(locked.iter().any(|a| a == "--ptp"), "{locked:?}");
+    }
+
+    #[test]
+    fn the_latency_picture_is_in_the_list() {
+        let dest: SocketAddrV4 = "239.1.1.1:5004".parse().unwrap();
+        let request =
+            DemoRequest::from_page(&json!({ "pattern": "latency", "steps": 30 }), 0).unwrap();
+        assert_eq!(request.pattern, PatternRequest::Latency { steps: Some(30) });
+        let args = pattern_args(
+            &request,
+            dest,
+            Path::new("/tmp/p.sdp"),
+            "en5",
+            "test · Pattern 1",
+            false,
+        );
+        assert_eq!(args[0], "latency");
+        assert_eq!(args[1..3], ["--steps".to_string(), "30".to_string()]);
+        assert!(args.iter().any(|a| a == "--size"));
+    }
+
+    /// The clock line reads the file, not the setting.
+    #[test]
+    fn a_row_says_which_clock_its_stream_declares() {
+        assert_eq!(
+            declared_clock("v=0\r\na=ts-refclk:ptp=IEEE1588-2008:7C-2E-0D-FF-FE-1B-A4-74:127\r\n"),
+            "PTP · grandmaster 7C-2E-0D-FF-FE-1B-A4-74 · domain 127"
+        );
+        assert_eq!(
+            declared_clock("a=ts-refclk:localmac=64-4B-F0-14-1F-50\n"),
+            "free-running (this machine's own clock)"
+        );
+        assert_eq!(
+            declared_clock("a=ts-refclk:ptp=traceable"),
+            "PTP (traceable)"
+        );
+        assert_eq!(declared_clock("v=0\n"), "free-running (no clock named)");
+    }
+
+    #[test]
+    fn the_row_line_names_the_sound_after_the_picture() {
+        let request =
+            DemoRequest::from_page(&page(json!({ "channel_id": true, "shape": "embed" })), 0)
+                .unwrap();
+        assert_eq!(
+            request.describe(),
+            "100% colour bars, 1920x1080@60 + channel ID (SDI embed, 16 ch, 125 µs)"
         );
     }
 

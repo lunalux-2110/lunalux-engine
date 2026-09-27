@@ -43,6 +43,11 @@ lunalux-nmos.workspace = true
 lunalux-nmos-node.workspace = true
 lunalux-nmos-registry.workspace = true
 lunalux-node-service.workspace = true
+# UI-04: a pattern row's predicted transport file names the clock the row
+# will really declare — the host's PTP clock when Settings says PTP. The
+# page reader only, never a follower (ADR 0030 §1); already in the graph
+# through lunalux-node-service.
+lunalux-ptp-clock.workspace = true
 lunalux-sdp.workspace = true
 lunalux-stream.workspace = true
 lunalux-timebase.workspace = true

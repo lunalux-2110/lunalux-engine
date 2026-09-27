@@ -2225,7 +2225,7 @@ impl App {
         if let Some(previous) = current.take() {
             previous.reap();
         }
-        let (device, interface, results, send_groups, interface_bindings) = {
+        let (device, interface, results, send_groups, interface_bindings, ptp) = {
             let settings = self.settings.lock().unwrap();
             (
                 settings.device.clone(),
@@ -2233,6 +2233,7 @@ impl App {
                 settings.results.clone(),
                 settings.config.send.groups.clone(),
                 self.node.interface_names(),
+                settings.config.ptp.enabled,
             )
         };
         let context = demo::DemoContext {
@@ -2247,11 +2248,106 @@ impl App {
             arrival_budget: self.demo_arrival_budget,
             node: Arc::clone(&self.node),
             interface_bindings,
+            ptp,
         };
         // Whichever door started it, a restart puts it back (N-11).
         self.started.remember(&context.row.name, &request);
         *current = Some(demo::spawn(context, request));
         Ok(())
+    }
+
+    /// The page's Start: starts row `row`, or — when it is already
+    /// sending — restarts it with `request` and puts every route to it
+    /// back (UI-04).
+    ///
+    /// **A raster change is a new route** (MV-13's decision). A receiver
+    /// fits itself to the transport file it was patched with, so a live
+    /// session never has its format changed in place: the row stops, starts
+    /// again with a new SDP, and every receiver that was routed to it is
+    /// patched again with that SDP — the same PATCH a controller makes, so
+    /// every one of them re-fits exactly like a fresh route. The same holds
+    /// for sound switched on or off, which changes the file just as surely.
+    ///
+    /// Returns the sentence the page shows.
+    pub fn apply_demo(
+        self: &Arc<Self>,
+        row: usize,
+        request: DemoRequest,
+    ) -> Result<String, String> {
+        let Some(this) = self.sender_row(row) else {
+            return Err(format!("This machine has no sender {}.", row + 1));
+        };
+        if !self.demo_sending_named(&this.name) {
+            self.start_demo(row, request)?;
+            return Ok(format!("{} is starting.", this.name));
+        }
+        // Asked before the stop, while the routing view still shows who is
+        // listening. A route is found by what the receiver is listening
+        // to, and the group does not change with the picture.
+        let routes = routes_to_restore(&self.routing(), &this.label);
+        self.stop_demo_named(&this.name);
+        self.start_demo(row, request)?;
+        if routes.is_empty() {
+            return Ok(format!("{} restarted with the new settings.", this.name));
+        }
+        let count = routes.len();
+        let app = Arc::clone(self);
+        let name = this.name.clone();
+        std::thread::Builder::new()
+            .name("bench-reroute".into())
+            .spawn(move || app.restore_routes(&name, &routes))
+            .map_err(|e| format!("could not put the routes back: {e}"))?;
+        Ok(format!(
+            "{} restarted with the new settings. Patching {count} receiver{} again once it is \
+             sending.",
+            this.name,
+            if count == 1 { "" } else { "s" }
+        ))
+    }
+
+    /// Waits for row `name`'s new session to be on the wire with its new
+    /// transport file advertised, then patches each receiver in `routes`
+    /// onto it again, saying what happened in that row's own log.
+    fn restore_routes(&self, name: &str, routes: &[RouteBack]) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(20);
+        let handle = || {
+            let slot = self.demos.lock().unwrap().get(name).cloned()?;
+            let handle = slot.lock().unwrap().as_ref().map(Arc::clone);
+            handle
+        };
+        loop {
+            match handle().map(|h| h.snapshot().phase) {
+                Some(demo::DemoPhase::Live) => break,
+                Some(demo::DemoPhase::Starting) if std::time::Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(200));
+                }
+                // Stopped, failed or never came up: there is nothing to
+                // route to, and patching a receiver onto a stream that is
+                // not there is the wedge this project learned to avoid.
+                _ => {
+                    if let Some(h) = handle() {
+                        h.note("Not patching the receivers again: the new stream is not sending.");
+                    }
+                    return;
+                }
+            }
+        }
+        for route in routes {
+            let outcome = self.patch_connection(
+                &route.from_node,
+                &route.sender_id,
+                &route.to_node,
+                &route.receiver_id,
+            );
+            if let Some(h) = handle() {
+                h.note(match outcome {
+                    Ok(message) => format!("Patched again after the restart. {message}"),
+                    Err(problem) => {
+                        format!("Could not patch {} again: {problem}", route.receiver_name)
+                    }
+                });
+            }
+        }
     }
 
     /// Stops the Test Pattern Sender in row `row`, and does not return
@@ -2862,9 +2958,186 @@ impl Mode {
     }
 }
 
+/// One receiver a restarted row patches again (UI-04).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RouteBack {
+    from_node: String,
+    sender_id: String,
+    to_node: String,
+    receiver_id: String,
+    /// What to call the receiver in the row's log.
+    receiver_name: String,
+}
+
+/// Every receiver on the network listening to this machine's source
+/// labelled `label`, as the routing view sees it now.
+///
+/// Video receivers are enough where the destination also has audio: the
+/// patch follows the sound to its audio receiver itself (NMOS-FIX-01), so
+/// patching that one too would be the same PATCH twice. An audio receiver
+/// routed on its own, with nothing of the same node's video on this
+/// source, is patched in its own right.
+fn routes_to_restore(routing: &Routing, label: &str) -> Vec<RouteBack> {
+    let Some(this) = routing.nodes.iter().find(|node| node.is_self) else {
+        return Vec::new();
+    };
+    let ids: Vec<&str> = this
+        .devices
+        .iter()
+        .flat_map(|device| &device.sources)
+        .filter(|source| source.name == label)
+        .map(|source| source.id.as_str())
+        .collect();
+    let mut routes = Vec::new();
+    for node in &routing.nodes {
+        let listening: Vec<_> = node
+            .devices
+            .iter()
+            .flat_map(|device| &device.destinations)
+            .filter(|destination| {
+                destination.source_node.as_deref() == Some(this.key.as_str())
+                    && destination
+                        .source_id
+                        .as_deref()
+                        .is_some_and(|id| ids.contains(&id))
+            })
+            .collect();
+        let has_video = listening.iter().any(|d| d.essence != "audio");
+        for destination in listening {
+            if has_video && destination.essence == "audio" {
+                continue;
+            }
+            routes.push(RouteBack {
+                from_node: this.key.clone(),
+                sender_id: destination.source_id.clone().unwrap_or_default(),
+                to_node: node.key.clone(),
+                receiver_id: destination.id.clone(),
+                receiver_name: format!("{} on {}", destination.name, node.label),
+            });
+        }
+    }
+    routes
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // --- UI-04: a raster change is a new route --------------------------
+
+    fn source(id: &str, name: &str) -> crate::connections::SourceView {
+        crate::connections::SourceView {
+            id: id.into(),
+            name: name.into(),
+            also_called: None,
+            essence: "video".into(),
+            format: None,
+            destination: None,
+            note: None,
+            media_type: None,
+            sending: Some(true),
+        }
+    }
+
+    fn destination(
+        id: &str,
+        name: &str,
+        essence: &str,
+        from: Option<(&str, &str)>,
+    ) -> crate::connections::DestinationView {
+        crate::connections::DestinationView {
+            id: id.into(),
+            name: name.into(),
+            also_called: None,
+            essence: essence.into(),
+            receiving: from.is_some(),
+            listening_to: None,
+            source: None,
+            source_node: from.map(|(node, _)| node.to_string()),
+            source_id: from.map(|(_, id)| id.to_string()),
+            note: None,
+            media_types: Vec::new(),
+            signal: None,
+            signal_by: None,
+        }
+    }
+
+    fn node(
+        key: &str,
+        is_self: bool,
+        sources: Vec<crate::connections::SourceView>,
+        destinations: Vec<crate::connections::DestinationView>,
+    ) -> crate::connections::NodeView {
+        crate::connections::NodeView {
+            key: key.into(),
+            label: key.into(),
+            endpoint: String::new(),
+            is_self,
+            reachable: true,
+            can_be_routed: true,
+            note: None,
+            detail: None,
+            devices: vec![crate::connections::DeviceView {
+                id: format!("{key}-device"),
+                name: key.into(),
+                sources,
+                destinations,
+            }],
+        }
+    }
+
+    /// Every receiver listening to the restarted row comes back, on any
+    /// node, and nothing listening to anything else does. A converter's
+    /// audio receiver is left to the video patch, which follows the sound
+    /// itself; an audio receiver routed on its own is patched in its own
+    /// right.
+    #[test]
+    fn a_restarted_row_puts_back_every_route_to_it_and_no_other() {
+        let routing = Routing {
+            nodes: vec![
+                node(
+                    "me",
+                    true,
+                    vec![source("s1", "Mac.Bars"), source("s2", "Mac.Grid")],
+                    vec![],
+                ),
+                node(
+                    "box",
+                    false,
+                    vec![],
+                    vec![
+                        destination("v1", "SDI 1", "video", Some(("me", "s1"))),
+                        destination("a1", "SDI 1/Audio", "audio", Some(("me", "s1"))),
+                        destination("v2", "SDI 2", "video", Some(("me", "s2"))),
+                        destination("v3", "SDI 3", "video", None),
+                    ],
+                ),
+                node(
+                    "wall",
+                    false,
+                    vec![],
+                    vec![destination("t1", "Tile 1", "video", Some(("me", "s1")))],
+                ),
+                node(
+                    "desk",
+                    false,
+                    vec![],
+                    vec![destination("m1", "Monitor", "audio", Some(("me", "s1")))],
+                ),
+            ],
+            ..Routing::default()
+        };
+        let routes = routes_to_restore(&routing, "Mac.Bars");
+        let got: Vec<(&str, &str)> = routes
+            .iter()
+            .map(|r| (r.to_node.as_str(), r.receiver_id.as_str()))
+            .collect();
+        assert_eq!(got, [("box", "v1"), ("wall", "t1"), ("desk", "m1")]);
+        assert!(routes
+            .iter()
+            .all(|r| r.from_node == "me" && r.sender_id == "s1"));
+        assert!(routes_to_restore(&routing, "Mac.Nothing").is_empty());
+    }
 
     /// R-24's third finding, the half about *this* machine. A media NIC
     /// that comes back on a different DHCP lease leaves the node

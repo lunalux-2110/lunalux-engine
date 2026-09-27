@@ -664,8 +664,10 @@ fn start_demo(app: &Arc<App>, body: &str) -> Result<Value, String> {
         .map_err(|_| "The Test Pattern Sender panel sent something unreadable.".to_string())?;
     let row = sender_row(app, &body)?;
     let request = DemoRequest::from_page(&body, row)?;
-    app.start_demo(row, request)?;
-    Ok(json!({ "ok": true }))
+    // On a row that is already sending, this is the page's Apply: a new
+    // format is a new stream, and its routes are put back (UI-04).
+    let message = app.apply_demo(row, request)?;
+    Ok(json!({ "ok": true, "message": message }))
 }
 
 /// Below this many usable BPF devices, a busy bench runs out (R-40). One
@@ -1276,6 +1278,14 @@ fn demo_json(app: &Arc<App>) -> Value {
     json!({
         "senders": senders,
         "groups": groups,
+        // What a row's sound defaults to when tone is ticked (UI-04): the
+        // shape a converter embeds when this machine has one to patch,
+        // the 2110-30 default when it does not.
+        "default_shape": if config.device.endpoint().is_some() { "embed" } else { "standard" },
+        // The clock every row follows (a row never has its own flag), for
+        // the line an idle row shows. A running row says what its stream
+        // actually declares instead.
+        "clock_setting": if config.ptp.enabled { "PTP" } else { "free-running" },
     })
 }
 
@@ -1293,6 +1303,9 @@ fn demo_state_json(state: &DemoState) -> Value {
         // The SDP this demo's sender wrote (R-20) — what an operator
         // pastes into a third-party receiver, or saves as a stream.
         "sdp": state.sdp,
+        // Which clock that file declares (UI-04), read off the file rather
+        // than the setting, so an unlocked PTP clock reads as what it is.
+        "clock": state.sdp.as_deref().map(crate::demo::declared_clock),
         "watch": state.watch,
         "stats": state.stats.map(|s| json!({
             "elapsed_s": s.elapsed_s,

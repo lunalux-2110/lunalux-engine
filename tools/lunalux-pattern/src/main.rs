@@ -7,6 +7,7 @@
 //! (M4-02) — the same pacing and RTCP every other sender in this project
 //! gets, none of it reimplemented here.
 
+mod advertise;
 mod channel_ident;
 mod color;
 mod compressed;
@@ -16,6 +17,7 @@ mod latency;
 mod overlay;
 mod parent_watch;
 mod patterns;
+mod stop_signal;
 mod sync_test;
 mod tone;
 mod wav;
@@ -322,6 +324,67 @@ struct ToneSendOpts {
     name: String,
     #[command(flatten)]
     ptp: PtpOpts,
+    #[command(flatten)]
+    nmos: NmosOpts,
+}
+
+/// Advertising this stream on the machine's node, so a controller can
+/// route from it (UI-04). On unless `--no-nmos`.
+#[derive(Args)]
+struct NmosOpts {
+    /// What a controller calls this stream, before this machine's name:
+    /// `--label "Channel ID"` shows up in Connections as
+    /// `<machine>.Channel ID`. Defaults to `Pattern <dest>`. The same label
+    /// next time is the same source, so a saved route still finds it.
+    #[arg(long, value_name = "NAME")]
+    label: Option<String>,
+    /// Do not advertise this stream over NMOS. It still sends, and its SDP
+    /// still works by hand; nothing can route from it in Connections.
+    #[arg(long)]
+    no_nmos: bool,
+    /// The port of this machine's node service: LunaLux Bench's page port,
+    /// not the NMOS node's (ADR 0022). Defaults to the settings file's
+    /// `[bench] port`.
+    #[arg(long, value_name = "PORT")]
+    node_service_port: Option<u16>,
+}
+
+impl NmosOpts {
+    /// Registers `sdp` on the machine's node for as long as the returned
+    /// presence is held, or `None` under `--no-nmos`. `suffix` tells a
+    /// second stream from the same run apart (the compressed twin).
+    fn advertise(
+        &self,
+        settings: &Config,
+        destination: SocketAddrV4,
+        suffix: Option<&str>,
+        description: String,
+        sdp: String,
+        interface: Option<String>,
+    ) -> Option<advertise::Presence> {
+        if self.no_nmos {
+            return None;
+        }
+        let base = self
+            .label
+            .clone()
+            .filter(|label| !label.trim().is_empty())
+            .unwrap_or_else(|| advertise::default_label(destination));
+        let label = match suffix {
+            Some(suffix) => format!("{} ({suffix})", base.trim()),
+            None => base.trim().to_string(),
+        };
+        // Advertised as on the wire, so a stop must take it off the node
+        // at once rather than a lease later.
+        stop_signal::install();
+        Some(advertise::Presence::attach(advertise::Advert {
+            label,
+            description,
+            sdp,
+            interface,
+            port: settings.bench_port(self.node_service_port),
+        }))
+    }
 }
 
 /// Locking this sender's media clock to **the machine's** PTP clock.
@@ -482,6 +545,8 @@ struct SendOpts {
     name: Option<String>,
     #[command(flatten)]
     ptp: PtpOpts,
+    #[command(flatten)]
+    nmos: NmosOpts,
     /// Where to burn in the sender identity and running clock, or `off` to
     /// disable it. `off` reproduces this pattern's pre-overlay pixels
     /// exactly, which is what the golden-vector self-interop tests rely
@@ -1175,12 +1240,27 @@ fn run_send(
         Some("-") | None => print!("{sdp}"),
         Some(path) => std::fs::write(path, &sdp).map_err(|e| format!("{path}: {e}"))?,
     }
+    // Held for the whole run: dropping it is what takes the stream off the
+    // machine's node when the pattern stops.
+    let _advertised = send.nmos.advertise(
+        settings,
+        sender.destination(),
+        None,
+        format!(
+            "LunaLux test pattern, {width}x{height}@{} to {}",
+            send.rate,
+            sender.destination()
+        ),
+        sdp.clone(),
+        interface.clone(),
+    );
     lunalux_log::say!(
         "pattern: sending {width}x{height}@{} to {} as '{}'",
         send.rate,
         sender.destination(),
         sender.name()
     );
+    let mut _advertised_coded = None;
     if let Some(compressed) = &compressed {
         let path = send.codec_sdp_out.clone().unwrap_or_else(|| {
             compressed::default_sdp_out(send.sdp_out.as_deref(), &compressed.subtype)
@@ -1190,6 +1270,20 @@ fn run_send(
             "-" => print!("{coded_sdp}"),
             path => std::fs::write(path, &coded_sdp).map_err(|e| format!("{path}: {e}"))?,
         }
+        // Its own source, beside the raw one: the pair is two streams, and
+        // a wall reading the delay routes each of them separately.
+        _advertised_coded = send.nmos.advertise(
+            settings,
+            compressed.sender.destination(),
+            Some(&compressed.subtype),
+            format!(
+                "LunaLux test pattern, compressed ({}), to {}",
+                compressed.subtype,
+                compressed.sender.destination()
+            ),
+            coded_sdp.clone(),
+            interface.clone(),
+        );
         lunalux_log::say!(
             "pattern: + the same frames compressed, {} at {} bpp, to {} as '{}'{}",
             compressed.subtype,
@@ -1361,7 +1455,7 @@ fn run_send(
             }
             last_print = now;
         }
-        if deadline.is_some_and(|dl| now >= dl) {
+        if deadline.is_some_and(|dl| now >= dl) || stop_signal::requested() {
             break;
         }
     }
@@ -1400,7 +1494,8 @@ fn wait_for<T>(deadline: Option<Instant>, mut get: impl FnMut() -> Option<T>) ->
         if let Some(value) = get() {
             return Some(value);
         }
-        if deadline.is_some_and(|dl| Instant::now() >= dl) {
+        // A stop asked for by signal is a deadline that has already passed.
+        if deadline.is_some_and(|dl| Instant::now() >= dl) || stop_signal::requested() {
             return None;
         }
         std::thread::sleep(Duration::from_micros(200));
@@ -1507,6 +1602,17 @@ fn run_tone(
         Some("-") | None => print!("{sdp}"),
         Some(path) => std::fs::write(path, &sdp).map_err(|e| format!("{path}: {e}"))?,
     }
+    let _advertised = send.nmos.advertise(
+        settings,
+        sender.destination(),
+        None,
+        format!(
+            "LunaLux {freq} Hz tone, {format}, to {}",
+            sender.destination()
+        ),
+        sdp.clone(),
+        interface.clone(),
+    );
     lunalux_log::say!(
         "pattern: sending a {freq} Hz tone, {format}, to {} as '{}'",
         sender.destination(),
@@ -1555,7 +1661,7 @@ fn run_tone(
             );
             last_print = now;
         }
-        if deadline.is_some_and(|dl| now >= dl) {
+        if deadline.is_some_and(|dl| now >= dl) || stop_signal::requested() {
             break;
         }
     }

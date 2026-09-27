@@ -1580,6 +1580,7 @@ dependencies = [
  "lunalux-nmos-registry",
  "lunalux-node-service",
  "lunalux-ports",
+ "lunalux-ptp-clock",
  "lunalux-sdp",
  "lunalux-stream",
  "lunalux-timebase",
@@ -1737,12 +1738,15 @@ dependencies = [
  "lunalux-config",
  "lunalux-log",
  "lunalux-net",
+ "lunalux-nmos-node",
+ "lunalux-node-service",
  "lunalux-ports",
  "lunalux-ptp-clock",
  "lunalux-sdp",
  "lunalux-stream",
  "lunalux-timebase",
  "png",
+ "serde_json",
  "st2110-core",
 ]
 

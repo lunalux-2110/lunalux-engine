@@ -19,6 +19,11 @@ lunalux-stream.workspace = true
 # tool must never run one of its own (ADR 0030 §1), so what this links is
 # a page reader, not a PTP client.
 lunalux-ptp-clock.workspace = true
+# UI-04: a pattern started from a terminal or a script registers itself on
+# this machine's node, so Connections can route from it. An existing
+# workspace crate (ADR 0022's registration client, the one the OBS output
+# and the multiviewer's re-send use), not a new external dependency.
+lunalux-node-service.workspace = true
 lunalux-timebase.workspace = true
 clap.workspace = true
 png.workspace = true
@@ -41,3 +46,8 @@ lunalux-ports.workspace = true
 # built artifact into a scratch directory and the pattern binary loads it
 # through the real `dlopen`, exactly as `--codec-dir` does in production.
 lunalux-codec-null.workspace = true
+# UI-04's `advertise_nmos` hosts a real node and registration service on
+# loopback and runs this binary against it — the shape the multiviewer's
+# `resend_nmos.rs` uses.
+lunalux-nmos-node.workspace = true
+serde_json.workspace = true

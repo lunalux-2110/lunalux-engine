@@ -168,6 +168,8 @@ fn run(pattern_command: &str, duration_secs: f64) {
             sdp_path.to_str().unwrap(),
             "--duration",
             &(duration_secs + 5.0).to_string(),
+            // Not on anybody's node: a test is not a source (UI-04).
+            "--no-nmos",
             "--interval",
             "0.5",
             "--moving",
@@ -309,6 +311,8 @@ fn multicast_bars_reaches_a_joined_receiver_on_loopback() {
             "--multicast-loop",
             "--duration",
             &(duration_secs + 5.0).to_string(),
+            // Not on anybody's node: a test is not a source (UI-04).
+            "--no-nmos",
             "--interval",
             "0.5",
         ])
