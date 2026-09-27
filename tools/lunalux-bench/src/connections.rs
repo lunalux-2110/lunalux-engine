@@ -2813,6 +2813,47 @@ mod tests {
         assert_eq!((own.signal, own.signal_by), (None, None));
     }
 
+    /// N-14: an audio row (OBS's `<uuid>-audio`, N-10) is judged from its
+    /// own report exactly like a video one — `judge_from_receivers` matches
+    /// by destination id alone and never looks at `essence`, so nothing
+    /// here needed to change for audio rows to start being judged the
+    /// moment their receivers start reporting.
+    #[test]
+    fn an_audio_destination_is_judged_from_its_receivers_report_too() {
+        use lunalux_node_service::ReceiverReport;
+
+        let destination = DestinationView {
+            id: "obs-source-audio".into(),
+            name: "Cam 1/Audio".into(),
+            also_called: None,
+            essence: "audio".into(),
+            receiving: true,
+            listening_to: None,
+            source: Some("Cam 1/Audio".into()),
+            source_node: Some("a".into()),
+            source_id: Some("s1-audio".into()),
+            note: None,
+            media_types: Vec::new(),
+            signal: None,
+            signal_by: None,
+        };
+        let mut routing = routing_with_an_unattributed_receiver();
+        routing.nodes[0].devices[0].destinations = vec![destination];
+
+        let no_packets = ReceiverReport {
+            listening: Some(Duration::from_secs(5)),
+            last_frame_age: Some(Duration::from_millis(2_100)),
+            ..ReceiverReport::NOT_LISTENING
+        };
+        let reports = HashMap::from([("obs-source-audio".to_string(), no_packets)]);
+        judge_from_receivers(&mut routing, &reports);
+        judge_signal(&mut routing);
+
+        let own = &routing.nodes[0].devices[0].destinations[0];
+        assert_eq!(own.signal, Some(false), "no packet for 2s+: no signal");
+        assert_eq!(own.signal_by, Some(SignalBy::Receiver));
+    }
+
     /// The device's own grouping is what pairs the essences, ahead of
     /// anything read off a name — BCP-002-01 exists to answer exactly this
     /// question and the bench converter tags every resource with it.

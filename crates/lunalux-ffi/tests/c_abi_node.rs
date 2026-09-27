@@ -802,3 +802,49 @@ fn a_source_reports_what_it_gets_through_the_c_abi() {
         lunalux_node_detach(node);
     }
 }
+
+/// N-14: an audio receiver reports the same way a video one does, through
+/// its own entry point — a null handle means "showing nothing", exactly as
+/// [`lunalux_node_receiver_report`] treats a null video receiver, and it is
+/// the same key an OBS source's `<uuid>-audio` receiver reports under.
+#[test]
+fn an_audio_source_reports_what_it_gets_through_the_c_abi() {
+    let machine = Machine::start();
+    let node = attach(machine.port);
+    assert_eq!(register(node, "3f2a-audio", "Camera 4/Audio"), LL_OK);
+    until("the source to reach the node", || {
+        machine.id_of("Camera 4/Audio").is_some()
+    });
+
+    let key = CString::new("3f2a-audio").unwrap();
+    // SAFETY: a live handle, a NUL-terminated key, and a null receiver,
+    // which the function documents as "showing nothing".
+    let reported = unsafe { lunalux_node_receiver_report_audio(node, key.as_ptr(), ptr::null()) };
+    assert_eq!(reported, LL_OK, "{}", last_error());
+    until("the report to reach the node service", || {
+        machine
+            .service
+            .receiver_report("lunalux-obs:3f2a-audio")
+            .is_some()
+    });
+    let report = machine
+        .service
+        .receiver_report("lunalux-obs:3f2a-audio")
+        .expect("filed");
+    assert!(!report.is_listening());
+    assert_eq!(report.signal(), Some(false));
+
+    // SAFETY: each call passes a null where the contract forbids one, which
+    // is what is being tested; nothing is dereferenced.
+    unsafe {
+        assert_ne!(
+            lunalux_node_receiver_report_audio(ptr::null(), key.as_ptr(), ptr::null()),
+            LL_OK
+        );
+        assert_ne!(
+            lunalux_node_receiver_report_audio(node, ptr::null(), ptr::null()),
+            LL_OK
+        );
+        lunalux_node_detach(node);
+    }
+}

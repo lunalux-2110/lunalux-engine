@@ -948,3 +948,119 @@ fn pasted_sdp_is_watched_with_no_device_anywhere_in_the_chain() {
     .unwrap();
     let _ = std::fs::remove_dir_all(&results);
 }
+
+/// N-14: a Watch window's own report makes its Utilization row measured,
+/// the same as a slot window's counters do (`viewer_slots.rs`'s
+/// `a_windows_counters_become_its_slots_report_of_what_it_gets`) — before
+/// any report has arrived the row is still the SDP-format estimate TOOL-06
+/// always gave it.
+#[test]
+fn a_watch_windows_report_makes_its_utilization_row_measured() {
+    let results = temp_dir("watch-reports");
+    let launcher = Arc::new(FakeLauncher {
+        spawned: Arc::new(AtomicUsize::new(0)),
+        sdp_paths: Arc::new(Mutex::new(Vec::new())),
+        writes_snapshot: false,
+        fails: false,
+    });
+
+    let mut config = lunalux_config::Config::default();
+    config.network.interface = Some(loopback_interface_name());
+    config.bench.results = results.to_path_buf();
+    let app =
+        lunalux_bench::app::App::new_with_launcher(config, results.join("config.toml"), launcher);
+    let page = serve_for_test(&app);
+
+    let sdp = "v=0\r\no=- 1 1 IN IP4 10.99.0.1\r\ns=TB bridge pattern\r\nt=0 0\r\n\
+               m=video 5004 RTP/AVP 96\r\nc=IN IP4 239.10.10.1/64\r\n\
+               a=rtpmap:96 raw/90000\r\n\
+               a=fmtp:96 sampling=YCbCr-4:2:2; depth=10; width=1280; height=720; \
+               exactframerate=60; colorimetry=BT709; PM=2110GPM; SSN=ST2110-20:2017; \
+               TP=2110TPN;\r\na=mediaclk:direct=0\r\n";
+    let started = post(
+        &page,
+        "/api/watch/start",
+        &serde_json::json!({ "sdp": sdp }).to_string(),
+    )
+    .unwrap();
+    assert_eq!(started["ok"], Value::Bool(true), "{started}");
+    wait_until(Duration::from_secs(5), || {
+        let watch = get(&page, "/api/watch")?;
+        let row = watch["channels"]
+            .as_array()?
+            .iter()
+            .find(|w| w["channel"] == "TB bridge pattern")?
+            .clone();
+        (row["phase"] == "live").then_some(())
+    })
+    .expect("the pasted stream never went live");
+
+    lunalux_bench::utilization::spawn(Arc::clone(&app));
+    let session = |document: &Value| {
+        document["lunalux"]["sessions"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|s| s["label"] == "TB bridge pattern")
+            .cloned()
+    };
+    let estimated = wait_until(Duration::from_secs(10), || {
+        session(&get(&page, "/api/v1/utilization")?)
+    })
+    .expect("the pasted stream's row never appeared");
+    assert_eq!(
+        estimated["estimated"],
+        Value::Bool(true),
+        "no report yet, so this is still the SDP's own estimate: {estimated}"
+    );
+    assert!(estimated["report"].is_null(), "{estimated}");
+
+    let reported = post(
+        &page,
+        "/api/watch/report",
+        &serde_json::json!({
+            "reports": [{
+                "key": "TB bridge pattern",
+                "counters": {
+                    "payload_bytes": 4_000_000u64,
+                    "packets": 2_800u64,
+                    "frames": 60u64,
+                    "packets_lost": 0u64,
+                    "frames_damaged": 0u64,
+                },
+            }],
+        })
+        .to_string(),
+    )
+    .unwrap();
+    assert_eq!(reported, serde_json::json!({}));
+
+    let measured = wait_until(Duration::from_secs(10), || {
+        session(&get(&page, "/api/v1/utilization")?)
+            .filter(|s| s["estimated"] == Value::Bool(false))
+    })
+    .expect("the row never turned measured after a report arrived");
+    assert!(measured["report"].is_object(), "{measured}");
+    assert_eq!(measured["report"]["packets_lost"], 0);
+
+    // A key nothing here is watching is filed nowhere — a stray or stale
+    // report can never be mistaken for one of this window's own channels.
+    let ignored = post(
+        &page,
+        "/api/watch/report",
+        &serde_json::json!({
+            "reports": [{ "key": "not a channel anyone opened", "counters": null }],
+        })
+        .to_string(),
+    )
+    .unwrap();
+    assert_eq!(ignored, serde_json::json!({}));
+
+    post(
+        &page,
+        "/api/watch/stop",
+        r#"{"channel":"TB bridge pattern"}"#,
+    )
+    .unwrap();
+    let _ = std::fs::remove_dir_all(&results);
+}

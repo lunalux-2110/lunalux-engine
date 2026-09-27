@@ -487,6 +487,40 @@ fn counters_json(stream: &RunningSource) -> Value {
     }
 }
 
+/// Reports every stream's counters to the engine on the same half-second
+/// beat a slot window asks with, for a Watch window (`viewer-dev --sdp`,
+/// N-14). There is nothing to ask — a Watch window already knows what to
+/// show — so this only tells the engine what arrived, keyed by each
+/// stream's own [`RunningSource::label`] (the SDP's session name), which
+/// is the same channel name `lunalux-bench`'s watch module gave it.
+///
+/// Best effort and silent, forever, on its own thread: a Watch window run
+/// by hand with no engine behind it works exactly as it always has. This
+/// only makes its Utilization row measured when `lunalux-bench` is there
+/// to read the report, and a report for a channel no Watch session is
+/// currently showing is simply ignored on the other end
+/// (`App::report_watch`).
+pub fn spawn_watch_reporter(port: u16, streams: Vec<Arc<RunningSource>>) {
+    if streams.is_empty() {
+        return;
+    }
+    std::thread::Builder::new()
+        .name("watch-report".into())
+        .spawn(move || loop {
+            let reports: Vec<Value> = streams
+                .iter()
+                .map(|stream| json!({ "key": stream.label(), "counters": counters_json(stream) }))
+                .collect();
+            let _ = post(
+                port,
+                "/api/watch/report",
+                &json!({ "reports": reports }).to_string(),
+            );
+            std::thread::sleep(ASK_EVERY);
+        })
+        .expect("a thread for the watch report");
+}
+
 fn text(value: &Value, field: &str) -> String {
     value
         .get(field)

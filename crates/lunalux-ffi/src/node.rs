@@ -45,6 +45,8 @@
 //!
 //! /* Every tick, while it shows something (N-13); NULL when it shows nothing. */
 //! lunalux_node_receiver_report(node, key, receiver);
+//! /* An audio receiver's own key reports the same way (N-14). */
+//! lunalux_node_receiver_report_audio(node, audio_key, audio_receiver);
 //!
 //! lunalux_node_remove(node, key);   /* the operator deleted it: route forgotten */
 //! lunalux_node_leave(node, key);    /* put away, to come back: route kept */
@@ -506,6 +508,38 @@ pub unsafe extern "C" fn lunalux_node_receiver_report(
     node: *const LlNode,
     key: *const c_char,
     receiver: *const crate::receiver::LlReceiver,
+) -> i32 {
+    // SAFETY: the caller contract — a live handle and a NUL-terminated
+    // string, checked for null inside `with_key`; `receiver` null or live,
+    // and only read for the length of this call.
+    unsafe {
+        with_key(node, key, |client, key| {
+            let counters = receiver.as_ref().map(|receiver| receiver.counters());
+            client.receiver_counters(key, counters);
+        })
+    }
+}
+
+/// Report what one of this app's *audio* receivers is getting (N-14): the
+/// audio twin of [`lunalux_node_receiver_report`], for a receiver key such
+/// as OBS's `<uuid>-audio` (N-10). Call it on every tick, with `receiver`
+/// null the moment it shows nothing at all.
+///
+/// There is no video-style frame on this path, so "last frame" becomes
+/// "last packet": [`crate::audio_receiver::LlAudioReceiver::counters`]
+/// carries packets delivered where a video receiver would carry frames,
+/// and the same 2 s no-signal rule applies unchanged.
+///
+/// # Safety
+///
+/// `node` must be a live handle; `key` must be a NUL-terminated C string;
+/// `receiver` must be null or a live audio receiver handle, borrowed only
+/// for this call.
+#[no_mangle]
+pub unsafe extern "C" fn lunalux_node_receiver_report_audio(
+    node: *const LlNode,
+    key: *const c_char,
+    receiver: *const crate::audio_receiver::LlAudioReceiver,
 ) -> i32 {
     // SAFETY: the caller contract — a live handle and a NUL-terminated
     // string, checked for null inside `with_key`; `receiver` null or live,

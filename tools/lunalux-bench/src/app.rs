@@ -131,6 +131,11 @@ pub struct App {
     /// these turn them into the report the node service files for that
     /// slot's receiver.
     viewer_meters: Mutex<HashMap<String, lunalux_node_service::Meter>>,
+    /// What a standalone Watch window says it is receiving, by channel
+    /// label (N-14): the same idea as `viewer_meters`, for `viewer-dev
+    /// --sdp`, which is not a viewer slot and asks nothing of `self.viewers`
+    /// — it already knows what to show, and only reports what arrived.
+    watch_meters: Mutex<HashMap<String, lunalux_node_service::Meter>>,
     /// The port this page is served on, fixed at startup — what a window
     /// this machine starts is told to ask for its feed on. The settings'
     /// own port can be changed by a Save and only takes effect on the next
@@ -473,6 +478,7 @@ impl App {
             finished_watches: Mutex::new(HashMap::new()),
             viewers: Mutex::new(Viewers::new(std::time::Instant::now())),
             viewer_meters: Mutex::new(HashMap::new()),
+            watch_meters: Mutex::new(HashMap::new()),
             page_port,
             demos: Mutex::new(HashMap::new()),
             started,
@@ -1528,6 +1534,7 @@ impl App {
             self.open_window(&slot);
         }
         self.forget_windowless_reports(now);
+        self.forget_stale_watch_reports();
     }
 
     /// A slot whose window has gone reports nothing any more (N-13): what
@@ -1553,9 +1560,68 @@ impl App {
         }
     }
 
+    /// A channel a Watch window is no longer showing reports nothing any
+    /// more (N-14): the session ended, or the set of channels it shows
+    /// changed underneath it (M4-14 restarts the one process rather than
+    /// opening a second window on a re-pick). Mirrors
+    /// `forget_windowless_reports` for viewer slots.
+    fn forget_stale_watch_reports(&self) {
+        let gone: Vec<String> = {
+            let watch = self.watch.lock().unwrap();
+            self.watch_meters
+                .lock()
+                .unwrap()
+                .keys()
+                .filter(|key| {
+                    watch
+                        .as_ref()
+                        .is_none_or(|handle| handle.is_finished() || !handle.watches(key))
+                })
+                .cloned()
+                .collect()
+        };
+        for key in gone {
+            self.watch_meters.lock().unwrap().remove(&key);
+            self.node_service
+                .clear_receiver_report(&crate::utilization::watch_report_key(&key));
+        }
+    }
+
     /// This machine's node label — the `<host>` every name carries.
     pub fn machine_label(&self) -> &str {
         &self.machine_label
+    }
+
+    /// A standalone Watch window reporting what one of its channels is
+    /// receiving (N-14) — `ask_viewer`'s counters idea, without a slot to
+    /// claim: a Watch window already knows what to show, and only reports
+    /// what arrived. `key` is the channel's own label
+    /// ([`watch::WatchSource::label`]), the one [`Self::live_watch_sources`]
+    /// gives out and the utilization sampler looks the report up by.
+    ///
+    /// Filed only while a live Watch session is actually showing this
+    /// channel, so a stray report — an old process still running after
+    /// Bench restarted, or one for a channel this session has since
+    /// dropped — cannot be taken for this session's own.
+    pub fn report_watch(&self, key: &str, counters: Option<lunalux_node_service::Counters>) {
+        let showing = self
+            .watch
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|handle| !handle.is_finished() && handle.watches(key));
+        if !showing {
+            return;
+        }
+        let now = std::time::Instant::now();
+        let report = {
+            let mut meters = self.watch_meters.lock().unwrap();
+            let meter = meters.entry(key.to_string()).or_default();
+            meter.sample(now, counters);
+            meter.report(now)
+        };
+        self.node_service
+            .report_receiver(&crate::utilization::watch_report_key(key), report);
     }
 
     /// What the live viewer session is showing, stream by stream — for the

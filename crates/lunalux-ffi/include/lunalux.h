@@ -1587,6 +1587,27 @@ int32_t lunalux_node_receiver_report(const LlNode *node,
                                      const LlReceiver *receiver);
 
 /**
+ * Report what one of this app's *audio* receivers is getting (N-14): the
+ * audio twin of [`lunalux_node_receiver_report`], for a receiver key such
+ * as OBS's `<uuid>-audio` (N-10). Call it on every tick, with `receiver`
+ * null the moment it shows nothing at all.
+ *
+ * There is no video-style frame on this path, so "last frame" becomes
+ * "last packet": [`crate::audio_receiver::LlAudioReceiver::counters`]
+ * carries packets delivered where a video receiver would carry frames,
+ * and the same 2 s no-signal rule applies unchanged.
+ *
+ * # Safety
+ *
+ * `node` must be a live handle; `key` must be a NUL-terminated C string;
+ * `receiver` must be null or a live audio receiver handle, borrowed only
+ * for this call.
+ */
+int32_t lunalux_node_receiver_report_audio(const LlNode *node,
+                                           const char *key,
+                                           const LlAudioReceiver *receiver);
+
+/**
  * Take what a controller is now asking of the resource under `key`.
  *
  * [`LL_OK`] fills `out` and owes exactly one

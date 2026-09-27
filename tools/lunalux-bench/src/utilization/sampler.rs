@@ -236,13 +236,25 @@ pub fn sessions(app: &App) -> Vec<SessionTraffic> {
         });
     }
     for source in app.live_watch_sources() {
-        let (label, amount) = match &source {
-            WatchSource::Pasted { name, sdp } => {
-                (name.clone(), Amount::Format(super::format_bps(sdp)))
-            }
-            // A device channel's description stays in the results folder,
-            // not in memory; its rate is in the interface total.
-            WatchSource::Channel(name) => (name.clone(), Amount::Format(None)),
+        let label = source.label().to_string();
+        // N-14: a Watch window reports the same half-second ask a slot
+        // window does (`crate::app::App::report_watch`), under its own
+        // `watch:` key so it never collides with an NMOS receiver's. Once
+        // that report has arrived the row is measured, same as any other
+        // receiver; until then (a window that just opened, or an older
+        // `viewer-dev` that does not report) it falls back to the estimate
+        // its stream's format gives.
+        let amount = match app
+            .node_service()
+            .receiver_report(&watch_report_key(&label))
+        {
+            Some(report) => Amount::Reported(report),
+            None => match &source {
+                WatchSource::Pasted { sdp, .. } => Amount::Format(super::format_bps(sdp)),
+                // A device channel's description stays in the results
+                // folder, not in memory; its rate is in the interface total.
+                WatchSource::Channel(_) => Amount::Format(None),
+            },
         };
         sessions.push(SessionTraffic {
             key: format!("receiver:{label}"),
@@ -254,6 +266,14 @@ pub fn sessions(app: &App) -> Vec<SessionTraffic> {
         });
     }
     sessions
+}
+
+/// The node-service key a Watch window's channel reports under (N-14):
+/// namespaced so it can never collide with an NMOS receiver's own key, and
+/// looked up by the same channel label [`crate::watch::WatchSource::label`]
+/// gives and `App::report_watch` files reports under.
+pub(crate) fn watch_report_key(label: &str) -> String {
+    format!("watch:{label}")
 }
 
 /// Starts the once-a-second sampler for the life of the process.

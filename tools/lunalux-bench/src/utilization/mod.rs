@@ -72,6 +72,7 @@ mod rate;
 mod sampler;
 
 pub use rate::{format_bps, WIRE_HEADER_BYTES};
+pub(crate) use sampler::watch_report_key;
 pub use sampler::{spawn, Sampler};
 
 /// Above this fraction of what it can do, a CPU, a GPU or a direction of a

@@ -425,6 +425,14 @@ fn run(cli: Cli) -> Result<(), String> {
     for stream in sources.streams() {
         lunalux_log::say!("viewer-dev: {}", stream.description());
     }
+    // N-14: the same half-second report a slot window makes, so this
+    // window's Utilization row is measured too rather than estimated from
+    // its stream's declared format. Harmless with no engine behind it, or
+    // one not currently watching these channels (best effort, silent).
+    slot::spawn_watch_reporter(
+        settings.config.bench_port(cli.engine_port),
+        sources.streams().to_vec(),
+    );
 
     let duration = cli
         .duration
