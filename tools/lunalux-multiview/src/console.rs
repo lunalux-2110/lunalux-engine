@@ -72,14 +72,15 @@ fn detached() -> bool {
         // Closed altogether: nobody is reading.
         return true;
     }
-    goes_nowhere_read(stat.st_mode as u32)
+    goes_nowhere_read(stat.st_mode)
 }
 
 /// The rule [`detached`] applies, on a descriptor's mode bits: a
 /// character device (that is not a terminal — checked first) or a socket.
-fn goes_nowhere_read(mode: u32) -> bool {
-    let kind = mode & libc::S_IFMT as u32;
-    kind == libc::S_IFCHR as u32 || kind == libc::S_IFSOCK as u32
+/// In `mode_t` throughout, which is 16 bits on macOS and 32 on Linux.
+fn goes_nowhere_read(mode: libc::mode_t) -> bool {
+    let kind = mode & libc::S_IFMT;
+    kind == libc::S_IFCHR || kind == libc::S_IFSOCK
 }
 
 /// Keep the newest `KEEP - 1` files, so this launch's makes `KEEP`.
@@ -165,7 +166,7 @@ mod tests {
     /// and keeps the words. `/dev/null` and a journal socket do not.
     #[test]
     fn only_output_nobody_reads_is_rescued() {
-        let mode = |kind: libc::mode_t| (kind | 0o644) as u32;
+        let mode = |kind: libc::mode_t| kind | 0o644;
         assert!(goes_nowhere_read(mode(libc::S_IFCHR)), "/dev/null");
         assert!(goes_nowhere_read(mode(libc::S_IFSOCK)), "the journal");
         assert!(!goes_nowhere_read(mode(libc::S_IFIFO)), "a pipe");
