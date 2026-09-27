@@ -102,25 +102,11 @@ impl Slot {
 
 /// What a viewer slot on this machine can be given (OBS-10): uncompressed
 /// video, and the media type of every codec plugin in the operator's codec
-/// directory that decodes.
-///
-/// Asked of the codec host's own loader, because the viewer a routed slot
-/// opens resolves its decoder the same way from the same directory — so a
-/// slot advertises `video/pyrowave` exactly when that viewer would find a
-/// PyroWave decoder, and a controller is never offered a route that opens a
-/// window saying there is no codec. A directory that cannot be read
-/// advertises uncompressed video alone.
+/// directory that decodes — the viewer a routed slot opens finds its
+/// decoder there. The codec host owns the rule, because the wall's tiles
+/// (MV-07) advertise by the same one.
 pub fn decodable_media_types() -> Vec<String> {
-    let mut types = vec!["video/raw".to_string()];
-    if let Ok(registry) = lunalux_codec_host::CodecRegistry::load(None) {
-        for plugin in registry.plugins() {
-            let media_type = format!("video/{}", plugin.info().media_subtype);
-            if plugin.info().can_decode() && !types.contains(&media_type) {
-                types.push(media_type);
-            }
-        }
-    }
-    types
+    lunalux_codec_host::decodable_media_types(None)
 }
 
 /// The slots this machine offers, in the order the operator listed them.

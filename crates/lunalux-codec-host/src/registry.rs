@@ -198,6 +198,38 @@ impl CodecRegistry {
     pub fn find_by_id(&self, codec_id: &str) -> Option<&CodecPlugin> {
         self.plugins.iter().find(|p| p.info().codec_id == codec_id)
     }
+
+    /// What a receiver that decodes through this registry can be given:
+    /// `video/raw`, then `video/<subtype>` for every plugin that decodes,
+    /// each once, in load order. See [`decodable_media_types`].
+    pub fn decodable_media_types(&self) -> Vec<String> {
+        let mut types = vec!["video/raw".to_string()];
+        for plugin in &self.plugins {
+            let media_type = format!("video/{}", plugin.info().media_subtype);
+            if plugin.info().can_decode() && !types.contains(&media_type) {
+                types.push(media_type);
+            }
+        }
+        types
+    }
+}
+
+/// What a receiver on this machine can be given, as IS-04 `caps.media_types`
+/// (OBS-10, MV-07): uncompressed video, and the media type of every codec
+/// plugin in `override_dir` — or the operator's codec directory when it is
+/// `None` — that decodes.
+///
+/// Every LunaLux receiver that advertises itself on a node asks this, and
+/// asks the same loader its own decoder is found by. So a receiver
+/// advertises `video/pyrowave` exactly when a stream routed to it would
+/// find a PyroWave decoder, and a controller is never offered a route that
+/// ends in "no codec". A directory that cannot be read advertises
+/// uncompressed video alone. Bench's viewer slots and the wall's tiles both
+/// call this; a new receiver should too.
+pub fn decodable_media_types(override_dir: Option<&Path>) -> Vec<String> {
+    CodecRegistry::load(override_dir)
+        .map(|registry| registry.decodable_media_types())
+        .unwrap_or_else(|_| CodecRegistry::empty().decodable_media_types())
 }
 
 #[cfg(test)]

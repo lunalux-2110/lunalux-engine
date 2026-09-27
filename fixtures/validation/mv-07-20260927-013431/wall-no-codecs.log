@@ -1,0 +1,7 @@
+lunalux-multiview: tiles accept video/raw
+viewer-dev: rendering on Apple M2 (IntegratedGpu, metal backend, driver unreported)
+lunalux-multiview: NMOS: registered with this machine's node. · It is advertised as LunaLux (127.0.0.1).
+lunalux-multiview: tile Tile 1 ← multiview.Tile 1
+lunalux-multiview: cannot show that — lunalux multiview — multiview.PGM: this stream is `video/pyrowave` and no plugin here decodes it. Loaded: nothing. A plugin is a dylib in the codec directory; --codec-dir points at another one.
+lunalux-multiview: tile Tile 1 ← multiview.Tile 1
+lunalux-multiview: cannot show that — lunalux multiview — multiview.PGM: this stream is `video/pyrowave` and no plugin here decodes it. Loaded: nothing. A plugin is a dylib in the codec directory; --codec-dir points at another one.

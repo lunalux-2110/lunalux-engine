@@ -1,0 +1,12 @@
+lunalux-bench: This machine is set up for loopback, so it is not announcing itself to the network. Other machines cannot route video here until the NMOS link names a real interface. Everything on this machine still works.
+LunaLux Bench
+  settings  fixtures/validation/mv-07-20260927-013431/config.toml
+  device    not set yet — name one in Settings
+  interface lo0
+  results   fixtures/validation/mv-07-20260927-013431
+  ptp       off — streams will declare localmac
+  nmos node 127.0.0.1:8251 (this machine, as an IS-04 node)
+
+  open http://127.0.0.1:8009
+
+No device control address is set — sending, receiving, and loopback all still work.
