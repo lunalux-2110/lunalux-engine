@@ -819,8 +819,7 @@ fn an_audio_source_reports_what_it_gets_through_the_c_abi() {
     let key = CString::new("3f2a-audio").unwrap();
     // SAFETY: a live handle, a NUL-terminated key, and a null receiver,
     // which the function documents as "showing nothing".
-    let reported =
-        unsafe { lunalux_node_receiver_report_audio(node, key.as_ptr(), ptr::null()) };
+    let reported = unsafe { lunalux_node_receiver_report_audio(node, key.as_ptr(), ptr::null()) };
     assert_eq!(reported, LL_OK, "{}", last_error());
     until("the report to reach the node service", || {
         machine

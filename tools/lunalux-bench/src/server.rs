@@ -178,6 +178,10 @@ fn handle(app: &Arc<App>, mut request: Request) {
         "/api/watch" => Ok(watch_json(&app.watch_states(), &app.results())),
         "/api/watch/start" => start_watch(app, &body),
         "/api/watch/stop" => stop_watch(app, &body),
+        // N-14: a standalone Watch window's own half-second report, the
+        // same idea as `/api/viewers/ask`'s counters but with nothing to
+        // ask — the window already knows what to show.
+        "/api/watch/report" => report_watch(app, &body),
         "/api/demo" => Ok(demo_json(app)),
         "/api/demo/start" => start_demo(app, &body),
         "/api/demo/stop" => stop_demo(app, &body),
@@ -1160,6 +1164,32 @@ fn ask_viewer(app: &Arc<App>, body: &str) -> Result<Value, String> {
         Ok(answer) => Ok(viewer_json(&answer)),
         Err(message) => Ok(json!({ "gone": true, "error": message })),
     }
+}
+
+/// A standalone Watch window's own half-second report (N-14): the same
+/// shape a slot window's ask carries its counters in, but one-way — a
+/// Watch window already knows what to show, so there is nothing to answer.
+/// Every channel the window's process is showing goes in one request, the
+/// way `lunalux-viewer-dev`'s `slot::Follow` sends one window's counters.
+///
+/// A key this machine's Watch session is not currently showing is quietly
+/// ignored (`App::report_watch`): a channel just dropped from the set, or
+/// a stray process left over from an earlier one.
+fn report_watch(app: &Arc<App>, body: &str) -> Result<Value, String> {
+    let body: Value = serde_json::from_str(body).unwrap_or(Value::Null);
+    for entry in body
+        .get("reports")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+    {
+        let Some(key) = entry.get("key").and_then(Value::as_str) else {
+            continue;
+        };
+        let counters = entry.get("counters").and_then(counters_of);
+        app.report_watch(key, counters);
+    }
+    Ok(json!({}))
 }
 
 /// A window's running totals, as `viewer-dev`'s `counters_json` spells
