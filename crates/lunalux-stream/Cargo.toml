@@ -26,6 +26,8 @@ lunalux-surface.workspace = true
 lunalux-codec-host.workspace = true
 
 [dev-dependencies]
+# TEST-03: every loopback test takes its ports from the one allocator.
+lunalux-ports.workspace = true
 # The manual-advance clock timebase-trait.md rule 4 promises: replaying a
 # capture through a session must not depend on real time.
 lunalux-timebase = { workspace = true, features = ["mock"] }

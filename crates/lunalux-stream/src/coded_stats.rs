@@ -385,6 +385,7 @@ pub struct CodedSessionStats {
     frames_dropped_no_buffer: AtomicU64,
     frames_dropped_consumer: AtomicU64,
     frames_dropped_decode: AtomicU64,
+    frames_dropped_partial_start: AtomicU64,
     packets_placed: AtomicU64,
     packets_lost: AtomicU64,
     packets_lost_at_join: AtomicU64,
@@ -425,6 +426,9 @@ impl CodedSessionStats {
     }
     pub(crate) fn frame_dropped_decode(&self) {
         add(&self.frames_dropped_decode, 1);
+    }
+    pub(crate) fn frame_dropped_partial_start(&self) {
+        add(&self.frames_dropped_partial_start, 1);
     }
     pub(crate) fn packet_placed(&self, coded_len: usize) {
         add(&self.packets_placed, 1);
@@ -483,6 +487,7 @@ impl CodedSessionStats {
             frames_dropped_no_buffer: get(&self.frames_dropped_no_buffer),
             frames_dropped_consumer: get(&self.frames_dropped_consumer),
             frames_dropped_decode: get(&self.frames_dropped_decode),
+            frames_dropped_partial_start: get(&self.frames_dropped_partial_start),
             packets_placed: get(&self.packets_placed),
             packets_lost: get(&self.packets_lost),
             packets_lost_at_join: get(&self.packets_lost_at_join),
@@ -527,6 +532,14 @@ pub struct CodedSessionStatsSnapshot {
     /// frame: damage is the contracted outcome of loss, and this is the
     /// codec saying it could not produce a picture at all.
     pub frames_dropped_decode: u64,
+    /// Frames abandoned because the session started mid-frame and could
+    /// not know what it had missed — the raw session's counter, with the
+    /// same meaning (TEST-03, ratified on TEST-02's review): while still
+    /// joining, a frame whose first payload is not unit 0's start is
+    /// dropped, never delivered `Complete` with its leading units left to
+    /// the decoder's fill. A lifecycle artifact (frame-model.md policy 6),
+    /// so not read by [`has_unexplained_drops`](Self::has_unexplained_drops).
+    pub frames_dropped_partial_start: u64,
     pub packets_placed: u64,
     /// Packets the sequence numbers prove never arrived.
     ///
@@ -562,13 +575,15 @@ pub struct CodedSessionStatsSnapshot {
     /// health check built on this number failed on the first frame of
     /// every stream it ever joined.
     pub units_lost: u64,
-    /// Coded units abandoned while the session was still joining: the
-    /// units whose leading fragments went past before this receiver
-    /// existed, which can never be completed and are not evidence of
-    /// anything. The compressed twin of `packets_lost_at_join`, and the
-    /// larger number of the two — a unit is many packets, so arriving
-    /// mid-frame costs whole units where it costs the -20 path only the
-    /// packets it did not see.
+    /// Coded units abandoned while the session was still joining: loss
+    /// in the join transient, not evidence of anything about the stream.
+    /// The compressed twin of `packets_lost_at_join`.
+    ///
+    /// Since TEST-03 the frame a receiver arrives in the middle of is
+    /// dropped whole at its start (`frames_dropped_partial_start`), and
+    /// none of its units is opened, so arriving mid-frame no longer
+    /// lands here. What does is loss in the frames after it that the
+    /// same transient still reaches.
     pub units_lost_at_join: u64,
     /// The unit still open when the teardown flush ran — this session
     /// stopping, not the stream misbehaving, exactly as

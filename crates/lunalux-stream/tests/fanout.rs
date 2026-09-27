@@ -32,6 +32,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use lunalux_net::{list_interfaces, InterfaceSelector};
+use lunalux_ports::free_port;
 use lunalux_stream::{Engine, Receiver, ReceiverConfig};
 use lunalux_timebase::{SystemTimeBase, TimeBase};
 use st2110_core::rtp::{RtpHeader, MAX_CSRC};
@@ -115,15 +116,6 @@ fn config_for(dest: SocketAddrV4, interface: Option<&str>) -> ReceiverConfig {
         config = config.with_interface(InterfaceSelector::Name(name.to_string()));
     }
     config
-}
-
-/// A port nothing else is using.
-fn free_port() -> u16 {
-    UdpSocket::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0))
-        .expect("bind probe socket")
-        .local_addr()
-        .expect("probe socket has an address")
-        .port()
 }
 
 /// A sender that keeps emitting frames until it is dropped.

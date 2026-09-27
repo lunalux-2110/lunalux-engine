@@ -124,14 +124,20 @@ fn answer(service: &Arc<Service>, mut stream: TcpStream) {
 
 /// A scratch codec directory, removed when it drops; holding the null
 /// codec when `with_decoder`.
+static NEXT_CODEC_DIR: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 struct CodecDir(PathBuf);
 
 impl CodecDir {
     fn new(with_decoder: bool) -> Self {
+        // A per-process counter as well as the kind: two tests asking for the
+        // same kind at once got one directory, and each started by deleting
+        // it (TEST-03).
         let dir = std::env::temp_dir().join(format!(
-            "lunalux-mv07-{}-{}",
+            "lunalux-mv07-{}-{}-{}",
             std::process::id(),
-            if with_decoder { "decoder" } else { "empty" }
+            if with_decoder { "decoder" } else { "empty" },
+            NEXT_CODEC_DIR.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
         ));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("a codec directory");

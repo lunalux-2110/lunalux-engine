@@ -36,6 +36,7 @@ use std::net::{Ipv4Addr, SocketAddrV4, UdpSocket};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use lunalux_ports::free_ports;
 use lunalux_sdp::model::Rational;
 use lunalux_stream::{
     AudioConfig, AudioReceiverConfig, AudioSessionStatsSnapshot, AudioSource, Engine, SenderConfig,
@@ -116,31 +117,6 @@ impl AudioSource for Tone {
 // ---------------------------------------------------------------------
 // Harness
 // ---------------------------------------------------------------------
-
-/// A run of consecutive free UDP ports: the sender wants up to four
-/// (video RTP, video RTCP, audio RTP, audio RTCP) at fixed offsets from
-/// the first.
-///
-/// A race in principle, unnoticeable in practice, and the alternative — a
-/// hard-coded run — collides with other test runs for real.
-fn free_port_run(count: u16) -> u16 {
-    for _ in 0..64 {
-        let probe =
-            UdpSocket::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)).expect("bind probe socket");
-        let port = probe.local_addr().expect("probe has an address").port();
-        drop(probe);
-        if port.checked_add(count).is_none() {
-            continue;
-        }
-        let all_free = (0..count).all(|offset| {
-            UdpSocket::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, port + offset)).is_ok()
-        });
-        if all_free {
-            return port;
-        }
-    }
-    panic!("no run of {count} free ports on this host");
-}
 
 /// Bind a plain socket so datagrams sent there are not refused.
 ///
@@ -383,7 +359,7 @@ fn assert_clean(run: &Run, min_packets: u64) {
 /// acceptance run, at a length CI can afford on every commit.
 #[test]
 fn an_audio_sender_feeds_an_audio_receiver_sample_for_sample() {
-    let port = free_port_run(4);
+    let port = free_ports(4);
     let run = run_loopback(audio_only_config(port), Duration::from_secs(2));
     report(
         "2110-30 L24/48k/2ch loopback tone",
@@ -412,7 +388,7 @@ fn an_audio_sender_feeds_an_audio_receiver_sample_for_sample() {
 /// tests and wrong on a wire.
 #[test]
 fn an_l16_essence_round_trips_too() {
-    let port = free_port_run(4);
+    let port = free_ports(4);
     let format = AudioFormat::new(st2110_core::audio::SampleFormat::L16, 48_000, 2)
         .expect("a sendable format");
     let config = SenderConfig::audio_only(
@@ -443,7 +419,7 @@ fn an_l16_essence_round_trips_too() {
 /// neither one's packets disturbing the other's.
 #[test]
 fn a_sender_emits_both_essences_from_one_description() {
-    let port = free_port_run(4);
+    let port = free_ports(4);
     let config = SenderConfig::new(
         SocketAddrV4::new(Ipv4Addr::LOCALHOST, port),
         VideoFormat::ycbcr422_10(Colorimetry::Bt709),
@@ -567,7 +543,7 @@ fn a_sender_emits_both_essences_from_one_description() {
 #[test]
 #[ignore = "takes 30 s; run in --release for the acceptance record"]
 fn the_acceptance_run_is_thirty_seconds_of_clean_tone() {
-    let port = free_port_run(4);
+    let port = free_ports(4);
     let run = run_loopback(
         audio_only_config(port),
         Duration::from_secs(ACCEPTANCE_SECS),

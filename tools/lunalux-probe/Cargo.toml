@@ -33,6 +33,8 @@ lunalux-log.workspace = true
 lunalux-codec-host.workspace = true
 
 [dev-dependencies]
+# TEST-03: every loopback test takes its ports from the one allocator.
+lunalux-ports.workspace = true
 # The null codec is a `cdylib`, and naming it here is what makes cargo
 # build that dylib before these tests run — the same reason
 # `lunalux-stream` names it. Nothing links against it; the tests stage the

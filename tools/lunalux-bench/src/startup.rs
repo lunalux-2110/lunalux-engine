@@ -452,6 +452,7 @@ fn bring_up_registry(
 mod tests {
     use super::*;
     use lunalux_config::Config;
+    use lunalux_ports::free_port;
     use std::path::PathBuf;
 
     fn scratch(name: &str) -> PathBuf {
@@ -638,16 +639,6 @@ mod tests {
         );
 
         std::fs::remove_file(&path).ok();
-    }
-
-    /// A free TCP port, taken and given back. The registry and the node
-    /// both bind for real in these tests, so a hardcoded number would make
-    /// them fail on a machine that happens to be running Bench.
-    fn free_port() -> u16 {
-        let probe = std::net::TcpListener::bind("127.0.0.1:0").expect("a free port");
-        let port = probe.local_addr().expect("it has an address").port();
-        drop(probe);
-        port
     }
 
     /// R-33's reproduction, end to end: the owner's exact sequence, driven

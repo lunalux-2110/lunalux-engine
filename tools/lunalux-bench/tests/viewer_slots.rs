@@ -21,7 +21,7 @@
 //! `watch_smoke.rs` uses).
 
 use std::io::{Read, Write};
-use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
+use std::net::{Ipv4Addr, SocketAddr, TcpStream};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -34,6 +34,7 @@ use lunalux_bench::launcher::{Binary, LaunchedProcess, LineSink, ProcessLauncher
 use lunalux_nmos::{NmosClient, StreamSource, TcpTransport};
 
 mod support;
+use lunalux_ports::free_port;
 use support::{serve_for_test, wait_until};
 
 /// A stream description of the shape `lunalux-pattern` writes — what a
@@ -918,16 +919,6 @@ fn temp_dir(name: &str) -> PathBuf {
     ));
     std::fs::create_dir_all(&dir).unwrap();
     dir
-}
-
-/// A port nothing is using. The node has to be *built* with the port it
-/// serves on — the port ends up in every URL it publishes — so binding
-/// zero and reading it back afterwards is not open to us.
-fn free_port() -> u16 {
-    let listener = TcpListener::bind("127.0.0.1:0").expect("a free port");
-    let port = listener.local_addr().unwrap().port();
-    drop(listener);
-    port
 }
 
 fn request(base: &str, path: &str, body: Option<&str>) -> Option<String> {

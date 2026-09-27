@@ -1,0 +1,12 @@
+[package]
+name = "lunalux-ports"
+description = "Local ports a receiver can be aimed at before it binds them, without racing the kernel."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+# std only, on purpose: every test crate in the workspace takes this as a
+# dev-dependency, and lunalux-view's synthetic source uses it in product.
+[dependencies]

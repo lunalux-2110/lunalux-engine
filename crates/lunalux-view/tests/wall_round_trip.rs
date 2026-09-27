@@ -65,6 +65,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use lunalux_codec_host::{Chroma, CodecRegistry};
+use lunalux_ports::free_port;
 use lunalux_sdp::model::Rational;
 use lunalux_stream::{CodedReceiverConfig, CodedSenderConfig, Engine, ProducerFrames, VideoFrame};
 use lunalux_timebase::{SystemTimeBase, TimeBase};
@@ -104,13 +105,6 @@ fn gpu(what: &str) -> Option<GpuContext> {
         }
         Err(e) => panic!("the GPU refused to start up: {e}"),
     }
-}
-
-/// The same free port the wall's own synthetic tiles get: one outside the
-/// kernel's ephemeral range, so no sender's socket can take it between
-/// here and the tile binding it (TEST-02).
-fn free_port() -> u16 {
-    lunalux_view::synthetic::free_port().expect("a free port")
 }
 
 /// A source frame with structure in both directions, so a flipped row, a

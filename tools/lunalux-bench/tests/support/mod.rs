@@ -19,7 +19,7 @@
 //! silenced per call site.
 #![allow(dead_code)]
 
-use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::net::{SocketAddr, TcpStream};
 use std::sync::mpsc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -27,17 +27,7 @@ use std::time::{Duration, Instant};
 use lunalux_bench::app::App;
 use lunalux_bench::node::{self, Actions};
 use lunalux_nmos_node::Node;
-
-/// A port nothing is listening on, at the moment this returns — not a
-/// guarantee it stays free, which is exactly the race [`serve_for_test`]
-/// works around.
-pub fn free_port() -> u16 {
-    TcpListener::bind("127.0.0.1:0")
-        .expect("bind an ephemeral port")
-        .local_addr()
-        .expect("read back the bound address")
-        .port()
-}
+pub use lunalux_ports::free_port;
 
 /// Polls `attempt` every 50 ms until it returns `Some` or `patience` runs
 /// out.

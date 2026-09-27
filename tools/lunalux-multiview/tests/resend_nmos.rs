@@ -26,7 +26,7 @@
 #![cfg(target_os = "macos")]
 
 use std::io::{Read, Write};
-use std::net::{Ipv4Addr, SocketAddrV4, TcpListener, TcpStream, UdpSocket};
+use std::net::{Ipv4Addr, SocketAddrV4, TcpListener, TcpStream};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -45,19 +45,13 @@ mod nmos_sender;
 #[path = "../src/resend.rs"]
 #[allow(dead_code)]
 mod resend;
+use lunalux_ports::free_port;
 
 /// Small: this test is about control, and an identity codec emits the
 /// whole planar frame. 160x90 is 86 400 bytes a frame, which a loopback
 /// socket carries without the pool sizing becoming the subject.
 const WIDTH: u32 = 160;
 const HEIGHT: u32 = 90;
-
-fn free_port() -> u16 {
-    let probe = UdpSocket::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)).expect("a free port");
-    let port = probe.local_addr().expect("an address").port();
-    drop(probe);
-    port
-}
 
 /// Where the null codec's dylib was built for this run.
 fn codec_dir() -> std::path::PathBuf {

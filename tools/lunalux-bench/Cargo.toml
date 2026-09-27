@@ -65,3 +65,7 @@ objc2-foundation.workspace = true
 [[test]]
 name = "smoke"
 path = "tests/smoke.rs"
+
+[dev-dependencies]
+# TEST-03: every loopback test takes its ports from the one allocator.
+lunalux-ports.workspace = true

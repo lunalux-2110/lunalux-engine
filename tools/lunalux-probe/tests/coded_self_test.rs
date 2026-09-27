@@ -12,7 +12,7 @@
 //! not only the session.
 
 use std::io::{BufRead, BufReader, Read as _};
-use std::net::{Ipv4Addr, SocketAddrV4, UdpSocket};
+use std::net::{Ipv4Addr, SocketAddrV4};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -21,6 +21,7 @@ use std::thread;
 use std::time::Duration;
 
 use lunalux_codec_host::{CodecPlugin, CodecRegistry};
+use lunalux_ports::free_port;
 use lunalux_sdp::model::Rational;
 use lunalux_stream::{CodedSenderConfig, Delivery, Engine};
 use lunalux_timebase::{SystemTimeBase, TimeBase};
@@ -123,14 +124,6 @@ fn plugin_from(dir: &CodecDir) -> CodecPlugin {
 // ---------------------------------------------------------------------
 // The stream
 // ---------------------------------------------------------------------
-
-fn free_port() -> u16 {
-    UdpSocket::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0))
-        .expect("a free port")
-        .local_addr()
-        .expect("an address")
-        .port()
-}
 
 /// One deterministic wire-native 4:2:2 10-bit frame. Content does not
 /// matter here — this test checks counters, not pixels

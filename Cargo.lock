@@ -1579,6 +1579,7 @@ dependencies = [
  "lunalux-nmos-node",
  "lunalux-nmos-registry",
  "lunalux-node-service",
+ "lunalux-ports",
  "lunalux-sdp",
  "lunalux-stream",
  "lunalux-timebase",
@@ -1628,6 +1629,7 @@ dependencies = [
  "lunalux-net",
  "lunalux-nmos-node",
  "lunalux-node-service",
+ "lunalux-ports",
  "lunalux-ptp-clock",
  "lunalux-sdp",
  "lunalux-stream",
@@ -1658,6 +1660,7 @@ dependencies = [
  "lunalux-net",
  "lunalux-nmos-node",
  "lunalux-node-service",
+ "lunalux-ports",
  "lunalux-sdp",
  "lunalux-stream",
  "lunalux-timebase",
@@ -1672,6 +1675,7 @@ version = "0.0.1"
 dependencies = [
  "libc",
  "lunalux-log",
+ "lunalux-ports",
  "lunalux-stream",
  "lunalux-timebase",
  "socket2",
@@ -1729,6 +1733,7 @@ dependencies = [
  "lunalux-config",
  "lunalux-log",
  "lunalux-net",
+ "lunalux-ports",
  "lunalux-ptp-clock",
  "lunalux-sdp",
  "lunalux-stream",
@@ -1749,6 +1754,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "lunalux-ports"
+version = "0.0.1"
+
+[[package]]
 name = "lunalux-probe"
 version = "0.0.1"
 dependencies = [
@@ -1759,6 +1768,7 @@ dependencies = [
  "lunalux-log",
  "lunalux-net",
  "lunalux-pcap",
+ "lunalux-ports",
  "lunalux-sdp",
  "lunalux-stream",
  "lunalux-surface",
@@ -1812,6 +1822,7 @@ dependencies = [
  "lunalux-codec-null",
  "lunalux-net",
  "lunalux-pcap",
+ "lunalux-ports",
  "lunalux-sdp",
  "lunalux-surface",
  "lunalux-timebase",
@@ -1862,6 +1873,7 @@ dependencies = [
  "lunalux-net",
  "lunalux-nmos",
  "lunalux-pcap",
+ "lunalux-ports",
  "lunalux-sdp",
  "lunalux-stream",
  "lunalux-surface",

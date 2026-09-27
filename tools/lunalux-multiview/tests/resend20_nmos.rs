@@ -26,7 +26,7 @@
 #![cfg(target_os = "macos")]
 
 use std::io::{Read, Write};
-use std::net::{Ipv4Addr, SocketAddrV4, TcpListener, TcpStream, UdpSocket};
+use std::net::{Ipv4Addr, SocketAddrV4, TcpListener, TcpStream};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -48,6 +48,7 @@ mod resend;
 #[path = "../src/resend20.rs"]
 #[allow(dead_code)]
 mod resend20;
+use lunalux_ports::free_port;
 
 /// Small: this test is about control, and an uncompressed 160x90 frame is
 /// 72 000 bytes, which a loopback socket carries without the pool sizing
@@ -58,13 +59,6 @@ const HEIGHT: u32 = 90;
 /// What a controller calls the two walls here.
 const RAW: &str = "multiview.PGM raw";
 const CODED: &str = "multiview.PGM";
-
-fn free_port() -> u16 {
-    let probe = UdpSocket::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)).expect("a free port");
-    let port = probe.local_addr().expect("an address").port();
-    drop(probe);
-    port
-}
 
 /// Where the null codec's dylib was built for this run — needed only by
 /// the *compressed* re-send, which the independence test runs beside this

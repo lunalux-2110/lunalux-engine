@@ -433,7 +433,9 @@ fn has_audio(text: &str) -> bool {
 ///   never the stream's fault. The -20 path excludes it for the same
 ///   reason.
 /// - **the lifecycle artifacts** — what was lost before the first frame
-///   arrived and what the session's own stop cost. Nothing here excludes
+///   arrived (since TEST-03 that includes `frames_dropped_partial_start`,
+///   the frame the session joined part-way through, dropped whole as the
+///   -20 path drops it) and what the session's own stop cost. Nothing here excludes
 ///   them, because since C-07 they were never in these counters to begin
 ///   with: the session keeps `units_lost_at_join`,
 ///   `packets_lost_at_join`, `units_lost_at_teardown` and
@@ -484,6 +486,10 @@ fn print_stats(
             .field("frames_dropped_decode", s.frames_dropped_decode)
             .field("frames_dropped_no_buffer", s.frames_dropped_no_buffer)
             .field("frames_dropped_consumer", s.frames_dropped_consumer)
+            .field(
+                "frames_dropped_partial_start",
+                s.frames_dropped_partial_start,
+            )
             .field("packets_placed", s.packets_placed)
             .field("packets_lost", s.packets_lost)
             .field("units_decoded", s.units_decoded)
@@ -519,7 +525,8 @@ fn render_text(
     let seconds = elapsed.as_secs_f64().max(1e-9);
     format!(
         "[{:>8.2}s] {name} (video/{media_subtype}): frames {} delivered / {} damaged \
-         ({} at_teardown) / {} decode-refused / {} dropped (consumer {}, no_buffer {}) | \
+         ({} at_teardown) / {} decode-refused / {} dropped (consumer {}, no_buffer {}, \
+         partial_start {}) | \
          packets {} placed / {} lost ({} at_join) | \
          units {} decoded / {} lost ({} at_join, {} at_teardown) / {} refused | \
          {:.1} Mbps coded | \
@@ -531,9 +538,10 @@ fn render_text(
         s.frames_damaged,
         s.frames_damaged_at_teardown,
         s.frames_dropped_decode,
-        s.frames_dropped_no_buffer + s.frames_dropped_consumer,
+        s.frames_dropped_no_buffer + s.frames_dropped_consumer + s.frames_dropped_partial_start,
         s.frames_dropped_consumer,
         s.frames_dropped_no_buffer,
+        s.frames_dropped_partial_start,
         s.packets_placed,
         s.packets_lost,
         s.packets_lost_at_join,
@@ -614,7 +622,7 @@ fn render_json(
          \"units_lost\":{},\"units_refused\":{},\"coded_bytes\":{},\
          \"packets_lost_at_join\":{},\"units_lost_at_join\":{},\
          \"units_lost_at_teardown\":{},\"frames_damaged_at_teardown\":{},\
-         \"rx\":{},\"decode\":{},\"pack\":{}}}}}\n",
+         \"frames_dropped_partial_start\":{},\"rx\":{},\"decode\":{},\"pack\":{}}}}}\n",
         elapsed.as_millis() as u64,
         json::escape(name),
         json::escape(media_subtype),
@@ -637,6 +645,7 @@ fn render_json(
         s.units_lost_at_join,
         s.units_lost_at_teardown,
         s.frames_damaged_at_teardown,
+        s.frames_dropped_partial_start,
         rx_json(&s.rx),
         duration_json(&s.decode),
         duration_json(&s.pack),
@@ -763,18 +772,27 @@ mod tests {
             packets_lost_at_join: 4,
             units_lost_at_teardown: 1,
             frames_damaged_at_teardown: 1,
+            frames_dropped_partial_start: 1,
             ..snapshot()
         };
         assert!(
             !has_unexplained_drops(&s),
             "a session whose only losses were starting and stopping is a clean run"
         );
+        // TEST-03: the frame it joined part-way through, on the line and in
+        // the JSON under the -20 path's name.
+        let text = render_text(Duration::from_secs(1), "cam", "pyrowave", &s);
+        assert!(text.contains("partial_start 1)"), "{text}");
         // And the run still *says* what those cost, rather than hiding it.
         let line = render_json(Duration::from_secs(1), "cam", "pyrowave", &s);
         assert!(line.contains("\"units_lost_at_join\":19"), "{line}");
         assert!(line.contains("\"packets_lost_at_join\":4"), "{line}");
         assert!(line.contains("\"units_lost_at_teardown\":1"), "{line}");
         assert!(line.contains("\"frames_damaged_at_teardown\":1"), "{line}");
+        assert!(
+            line.contains("\"frames_dropped_partial_start\":1"),
+            "{line}"
+        );
     }
 
     /// **The two must move independently.** Real mid-stream loss fails

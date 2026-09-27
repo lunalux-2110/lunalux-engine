@@ -250,16 +250,18 @@ pub struct CodecDir {
     path: std::path::PathBuf,
 }
 
+static NEXT_CODEC_DIR: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 #[allow(dead_code)]
 impl CodecDir {
     pub fn with_null(name: &str) -> Self {
+        // A per-process counter, not the clock: macOS's clock has microsecond
+        // resolution, so two tests starting together got one directory and
+        // the first to finish deleted the other's codec (TEST-03).
         let path = std::env::temp_dir().join(format!(
             "lunalux-mv02-round-trip-{}-{}",
             std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_nanos())
-                .unwrap_or(0)
+            NEXT_CODEC_DIR.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
         ));
         std::fs::create_dir_all(&path).expect("a scratch codec directory");
         std::fs::copy(

@@ -43,6 +43,14 @@
 //! A decoder that refuses outright is a fourth thing
 //! (`frames_dropped_decode`) and is counted apart from all of them,
 //! because that one is the codec's doing and not the network's.
+//!
+//! **Joining mid-frame is none of these** (TEST-03). A receiver that
+//! arrives part-way through a frame proves no gap — it never saw the
+//! packets before its first — so, while still joining, a frame whose first
+//! payload is not unit 0's start is dropped whole and counted
+//! (`frames_dropped_partial_start`), exactly as the -20 session drops one
+//! that does not start at the image origin. Decoded, it would come out
+//! `Complete` over the decoder's fill.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
@@ -363,6 +371,10 @@ enum Open {
     /// A frame is open and its arrival instant is known. Coded units go to
     /// the decoder as they complete; the pixels appear at `finish`.
     Filling { arrival: MediaTime },
+    /// The session joined this frame part-way through (TEST-03): counted
+    /// as `frames_dropped_partial_start` when it started, its payloads go
+    /// nowhere, and it is never delivered.
+    Abandoned,
 }
 
 /// Everything one compressed receiver thread owns.
@@ -484,7 +496,7 @@ impl<S: PacketSource> Core<S> {
         match step.packet {
             PacketOutcome::Place { starts_frame } => {
                 if starts_frame {
-                    self.start_frame(packet.rx_time);
+                    self.start_frame(packet.rx_time, &payload.header);
                 }
                 self.place(&payload);
             }
@@ -496,7 +508,7 @@ impl<S: PacketSource> Core<S> {
         }
     }
 
-    fn start_frame(&mut self, arrival: MediaTime) {
+    fn start_frame(&mut self, arrival: MediaTime, first: &coded::CodedHeader) {
         // Any unit still open belonged to the frame that just ended.
         //
         // This is the site the join transient actually arrives through:
@@ -507,6 +519,24 @@ impl<S: PacketSource> Core<S> {
         let orphaned = u64::from(self.units.start_frame());
         self.units_abandoned(orphaned, false);
         self.units_this_frame = 0;
+
+        // The raw session's rule (`starts_at_image_origin`), in this
+        // payload's terms (TEST-03). A session that joined a stream
+        // mid-frame has no way to know what it missed: sequence numbers
+        // only prove loss *between* two packets it saw. The first packet
+        // it sees opens a frame, and when that packet is not unit 0's
+        // start the units before it went past before this receiver
+        // existed. Decoded anyway, the frame came out `Complete` with its
+        // top rows the decoder's fill — measured on the-brain as ~1 in 12
+        // joins under light load (TEST-02, `latency_pair`). While joining,
+        // such a frame is dropped rather than delivered looking whole.
+        // Past the join, a missing head is ordinary loss the sequence
+        // numbers prove, and the frame is delivered `Damaged` as before.
+        if self.joining && !(first.unit == 0 && first.unit_start) {
+            self.stats.frame_dropped_partial_start();
+            self.open = Some(Open::Abandoned);
+            return;
+        }
         self.open = Some(Open::Filling { arrival });
     }
 
@@ -538,10 +568,11 @@ impl<S: PacketSource> Core<S> {
     /// Rebuild coded units out of this payload and hand the complete ones
     /// to the decoder.
     fn place(&mut self, payload: &coded::CodedPayload<'_>) {
-        if self.open.is_none() {
-            // A payload for a frame the assembler has not opened. The
-            // lifecycle owns that judgement; nothing to do but not
-            // corrupt the unit assembler's state with it.
+        if !matches!(self.open, Some(Open::Filling { .. })) {
+            // A payload for a frame the assembler has not opened, or one
+            // abandoned at its start. The lifecycle owns that judgement;
+            // nothing to do but not corrupt the unit assembler's state
+            // with it.
             return;
         }
         self.stats.packet_placed(payload.data.len());
@@ -570,8 +601,13 @@ impl<S: PacketSource> Core<S> {
     /// 7), not a stream-health signal, so its damage and its one orphaned
     /// unit are counted separately from ordinary loss.
     fn finish_frame(&mut self, report: FrameReport, at_teardown: bool) {
-        let Some(Open::Filling { arrival }) = self.open.take() else {
-            return;
+        // An abandoned frame still counts toward the join below — its
+        // missing packets are the join's, and it is one of the frames the
+        // join is bounded by — exactly as the -20 session's does.
+        let arrival = match self.open.take() {
+            Some(Open::Filling { arrival }) => Some(arrival),
+            Some(Open::Abandoned) => None,
+            None => return,
         };
         // Captured before anything below can change it, exactly as the
         // -20 session does: this frame's loss belongs to the join if the
@@ -611,10 +647,14 @@ impl<S: PacketSource> Core<S> {
         // whose consumer had stalled marked "still joining" — quietly
         // charging real loss to the join — until the bound above rescued
         // it 64 frames later.
-        let clean = report.is_complete() && self.units_this_frame > 0;
+        let clean = arrival.is_some() && report.is_complete() && self.units_this_frame > 0;
         if was_joining && (clean || self.frames_seen_while_joining > MAX_JOINING_FRAMES) {
             self.joining = false;
         }
+        // Already counted where it was abandoned, and never delivered.
+        let Some(arrival) = arrival else {
+            return;
+        };
 
         if matches!(self.output, Output::Gpu { .. }) {
             self.finish_gpu_frame(report, arrival, clean, missing, at_teardown);
