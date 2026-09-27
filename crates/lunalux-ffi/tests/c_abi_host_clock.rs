@@ -120,6 +120,8 @@ impl Plan {
             codec_dir: ptr::null(),
             bpp_x1000: 0,
             frames: LL_FRAMES_PGROUPS,
+            frame_queue_frames: 0,
+            audio_ring_ms: 0,
         }
     }
 }

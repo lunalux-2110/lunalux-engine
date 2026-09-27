@@ -94,6 +94,8 @@ impl Plan {
             codec_dir: ptr::null(),
             bpp_x1000: 0,
             frames: LL_FRAMES_PGROUPS,
+            frame_queue_frames: 0,
+            audio_ring_ms: 0,
         }
     }
 }
@@ -246,6 +248,7 @@ fn frames_packed_through_the_c_abi_arrive_intact() {
         compressed: -1,
         planar: -1,
         surface_path: -1,
+        realtime: LlThreadReservation::default(),
     };
     // SAFETY: a live handle and writable storage for one `LlSenderInfo`.
     assert_eq!(unsafe { lunalux_sender_info(sender, &mut info) }, LL_OK);
@@ -502,6 +505,8 @@ fn the_sender_abi_refuses_the_c_mistakes() {
         codec_dir: ptr::null(),
         bpp_x1000: 0,
         frames: LL_FRAMES_PGROUPS,
+        frame_queue_frames: 0,
+        audio_ring_ms: 0,
     };
     let mut sender: *mut LlSender = ptr::null_mut();
     // SAFETY: a live engine and a readable config whose strings outlive the
@@ -642,6 +647,7 @@ fn host_audio_crosses_the_c_abi_and_reaches_the_wire() {
         compressed: -1,
         planar: -1,
         surface_path: -1,
+        realtime: LlThreadReservation::default(),
     };
     // SAFETY: a live handle and writable storage for one info struct.
     assert_eq!(unsafe { lunalux_sender_info(sender, &mut info) }, LL_OK);

@@ -108,7 +108,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use lunalux_codec_host::{Chroma, CodecPlugin, Depth};
-use lunalux_net::InterfaceSelector;
+use lunalux_net::{InterfaceSelector, ThreadReservation};
 use lunalux_sdp::model::{MediaType, Rational, StreamDescription};
 use lunalux_stream::{
     host_clock_identity, AudioConfig, CodedSender, CodedSenderConfig, Delivery, FrameBuf,
@@ -315,6 +315,30 @@ pub struct LlSenderConfig {
     /// [`LL_ERR_CONFIG`] rather than converting on the host's behalf. Any
     /// other value is refused by name too.
     pub frames: u32,
+    /// Frames to hold in this sender's delivery queue before the newest
+    /// evicts the oldest, and a matching pool of buffers to fill them from
+    /// (OBS-15). **Zero takes the engine's own default** — three queued,
+    /// which is what every sender used before this field existed — and the
+    /// pool is sized two frames deeper than the queue either way, the same
+    /// margin [`lunalux_stream::SenderConfig::with_frame_buffers`]'s own
+    /// doc names: something has to be left for the producer to fill.
+    ///
+    /// A deeper queue is latency, not correctness: it exists so a host
+    /// whose own render thread stalls for a few frame periods sends the
+    /// picture it made late rather than none at all, at the cost of that
+    /// many frame periods of extra delay.
+    pub frame_queue_frames: u32,
+    /// How much audio the ring between this host's callback and the
+    /// sender holds, milliseconds (OBS-15). **Zero takes the engine's own
+    /// default** ([`crate::audio::AUDIO_RING_MS`]). Ignored on a
+    /// video-only sender.
+    ///
+    /// This is capacity, not the steady delay a host actually runs at —
+    /// see the ring's own docs. A host that means to hold more audio
+    /// banked ahead of the wire (OBS-15's *Audio safety margin*) needs
+    /// both: this, so the ring has room for it, and its own buffering
+    /// ahead of [`lunalux_sender_audio_push`] to actually fill it.
+    pub audio_ring_ms: u32,
 }
 
 /// What a sender is, read once at open.
@@ -367,6 +391,61 @@ pub struct LlSenderInfo {
     /// chroma to be the codec's, and the system can refuse the allocation,
     /// in which case the frames are host memory and this says so.
     pub surface_path: i32,
+    /// The real-time scheduling reservation actually in force on this
+    /// sender's own thread, read back from the kernel at open (OBS-15).
+    /// Fixed for the life of the sender — this is what a host logs at
+    /// start and shows in a diagnostics panel.
+    pub realtime: LlThreadReservation,
+}
+
+/// A real-time scheduling reservation, or the honest absence of one — the
+/// C mirror of [`lunalux_net::ThreadReservation`] (see its own docs for what
+/// each platform's fields mean and why a refusal is ordinary rather than an
+/// error).
+///
+/// This crate does not compose the sentence a host shows an operator: what
+/// "not granted" should tell someone to do about it depends on the host
+/// (OBS's process, a Viewer's, a headless service's), so the raw numbers
+/// cross here and the words are the host's to choose — the same division of
+/// labour [`LlSenderStats`] draws for every other figure.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct LlThreadReservation {
+    /// Non-zero if a reservation is in force. Zero means ordinary
+    /// priority — because the platform has no such band, or because the
+    /// kernel refused it — and every field below is zero too.
+    pub granted: i32,
+    /// How often the reservation assumes the thread wants CPU,
+    /// microseconds. Zero on Linux, where scheduling is a fixed priority
+    /// rather than a period.
+    pub period_us: u32,
+    /// CPU time reserved within each period, microseconds. Zero on Linux.
+    pub computation_us: u32,
+    /// Deadline by which that computation must complete, microseconds.
+    /// Zero on Linux.
+    pub constraint_us: u32,
+    /// Linux: the `SCHED_FIFO` priority in force. `-1` when not
+    /// applicable — not granted, or a platform with no such thing (every
+    /// Mac this plugin runs on).
+    pub fifo_priority: i32,
+}
+
+impl From<Option<ThreadReservation>> for LlThreadReservation {
+    fn from(policy: Option<ThreadReservation>) -> Self {
+        match policy {
+            None => LlThreadReservation {
+                fifo_priority: -1,
+                ..LlThreadReservation::default()
+            },
+            Some(policy) => LlThreadReservation {
+                granted: 1,
+                period_us: (policy.period_ns / 1_000) as u32,
+                computation_us: (policy.computation_ns / 1_000) as u32,
+                constraint_us: (policy.constraint_ns / 1_000) as u32,
+                fifo_priority: policy.fifo_priority.map_or(-1, i32::from),
+            },
+        }
+    }
 }
 
 /// One frame buffer on loan from a sender's pool, and the token that owns
@@ -1385,6 +1464,11 @@ fn only(
 struct Planned {
     kind: Kind,
     interface: InterfaceSelector,
+    /// `config.audio_ring_ms`, resolved to the engine's default when the
+    /// host asked for zero. Carried apart from `kind` because the ring is
+    /// built in [`open_raw`]/[`open_coded`] from the audio *format*, not
+    /// from a `SenderConfig` field — see [`audio_ring`].
+    audio_ring_ms: usize,
 }
 
 /// What kind of sender a configuration asked for.
@@ -1513,6 +1597,17 @@ unsafe fn plan(config: &LlSenderConfig) -> Result<Planned, (i32, String)> {
         }
     }
 
+    // OBS-15: a host's own choice of how deep a stall on its side this
+    // sender should absorb before it starts dropping the newest frame in
+    // favour of an older one it already queued. Zero keeps the engine's own
+    // default (`SenderConfig::new`'s pool of 5, queue of 3) untouched. The
+    // pool is sized two frames deeper than the queue either way — the same
+    // margin the default keeps, and what `validate` requires.
+    if config.frame_queue_frames != 0 {
+        let queue = config.frame_queue_frames as usize;
+        planned = planned.with_frame_buffers(queue + 2, queue);
+    }
+
     let planar = match config.frames {
         LL_FRAMES_PGROUPS => false,
         LL_FRAMES_PLANAR_444 => true,
@@ -1551,7 +1646,16 @@ unsafe fn plan(config: &LlSenderConfig) -> Result<Planned, (i32, String)> {
         }
     };
 
-    Ok(Planned { kind, interface })
+    let audio_ring_ms = if config.audio_ring_ms == 0 {
+        crate::audio::AUDIO_RING_MS
+    } else {
+        config.audio_ring_ms as usize
+    };
+    Ok(Planned {
+        kind,
+        interface,
+        audio_ring_ms,
+    })
 }
 
 /// The codec a configuration names, or `None` for uncompressed.
@@ -1606,6 +1710,12 @@ fn compressed(
     video.ttl = raw.ttl;
     video.multicast_loop = raw.multicast_loop;
     video.local_mac = raw.local_mac;
+    // OBS-15: a host's own frame-buffer sizing, carried the same way as
+    // everything else in this list — decided once, on the raw plan, so a
+    // compressed sender cannot disagree with what an uncompressed one
+    // would have used.
+    video.frame_pool_frames = raw.frame_pool_frames;
+    video.frame_queue_capacity = raw.frame_queue_capacity;
     // ADR 0026 decision 4: the codec carries 4:4:4, never 4:2:0. The host's
     // frames are 4:2:2 pgroups; ruling 1 keeps those two questions apart,
     // and the session converts between them.
@@ -1643,13 +1753,20 @@ fn compressed(
 
 /// The fallible body of [`lunalux_sender_open`], in ordinary Rust.
 fn open(shared: &SharedEngine, read: Planned) -> Result<LlSender, (i32, String)> {
+    let audio_ring_ms = read.audio_ring_ms;
     match read.kind {
-        Kind::Raw(config) => open_raw(shared, config),
+        Kind::Raw(config) => open_raw(shared, config, audio_ring_ms),
         Kind::Coded {
             video,
             audio,
             plugin,
-        } => open_coded(shared, *video, audio.map(|audio| *audio), &plugin),
+        } => open_coded(
+            shared,
+            *video,
+            audio.map(|audio| *audio),
+            &plugin,
+            audio_ring_ms,
+        ),
     }
 }
 
@@ -1662,8 +1779,9 @@ fn open(shared: &SharedEngine, read: Planned) -> Result<LlSender, (i32, String)>
 /// deliberately a real stream rather than an absent one.
 fn audio_ring(
     format: Option<AudioFormat>,
+    ring_ms: usize,
 ) -> (Option<Arc<AudioRing>>, Box<dyn lunalux_stream::AudioSource>) {
-    let ring = format.map(|format| AudioRing::new(&format));
+    let ring = format.map(|format| AudioRing::new(&format, ring_ms));
     let source: Box<dyn lunalux_stream::AudioSource> = match &ring {
         Some(ring) => Box::new(RingSource::new(Arc::clone(ring))),
         None => Box::new(lunalux_stream::Silence),
@@ -1671,9 +1789,13 @@ fn audio_ring(
     (ring, source)
 }
 
-fn open_raw(shared: &SharedEngine, config: SenderConfig) -> Result<LlSender, (i32, String)> {
+fn open_raw(
+    shared: &SharedEngine,
+    config: SenderConfig,
+    audio_ring_ms: usize,
+) -> Result<LlSender, (i32, String)> {
     let audio_format = config.audio.as_ref().map(|audio| audio.format);
-    let info = LlSenderInfo {
+    let mut info = LlSenderInfo {
         width: config.width,
         height: config.height,
         fps_num: config.frame_rate.num,
@@ -1689,12 +1811,14 @@ fn open_raw(shared: &SharedEngine, config: SenderConfig) -> Result<LlSender, (i3
         compressed: 0,
         planar: 0,
         surface_path: 0,
+        realtime: LlThreadReservation::default(),
     };
 
-    let (ring, source) = audio_ring(audio_format);
+    let (ring, source) = audio_ring(audio_format, audio_ring_ms);
     let sender = lock(shared)
         .add_sender_with_audio(config, source)
         .map_err(|e| (LL_ERR_OPEN, e.to_string()))?;
+    info.realtime = sender.thread_policy().into();
     Ok(LlSender {
         engine: shared.clone(),
         video: Video::Raw {
@@ -1711,6 +1835,7 @@ fn open_coded(
     video: CodedSenderConfig,
     audio: Option<SenderConfig>,
     plugin: &CodecPlugin,
+    audio_ring_ms: usize,
 ) -> Result<LlSender, (i32, String)> {
     let audio_format = audio
         .as_ref()
@@ -1738,9 +1863,10 @@ fn open_coded(
         planar: i32::from(planar),
         // Read from the running session below — the system decides.
         surface_path: 0,
+        realtime: LlThreadReservation::default(),
     };
 
-    let (ring, source) = audio_ring(audio_format);
+    let (ring, source) = audio_ring(audio_format, audio_ring_ms);
     let mut engine = lock(shared);
     let picture = engine
         .add_coded_sender(video, plugin)
@@ -1764,6 +1890,7 @@ fn open_coded(
     };
     drop(engine);
     info.surface_path = i32::from(picture.surface_path());
+    info.realtime = picture.thread_policy().into();
     Ok(LlSender {
         engine: shared.clone(),
         video: Video::Coded {
