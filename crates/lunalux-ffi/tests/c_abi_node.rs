@@ -699,9 +699,12 @@ fn a_sender_registers_and_a_controller_starts_it_through_the_c_abi() {
 #[test]
 fn a_host_can_say_which_engine_and_which_bench() {
     let engine = text(lunalux_version());
+    // A `git describe` string, as Bench's `/api/status` says it — or, in a
+    // tree with no git (a source tarball, or `scripts/linux-gate.sh`, which
+    // does not copy `.git`), the crate version `lunalux-log` falls back to.
     assert!(
-        engine.starts_with('v'),
-        "a `git describe` string, as Bench's `/api/status` says it: {engine:?}"
+        engine.starts_with('v') || engine == env!("CARGO_PKG_VERSION"),
+        "a `git describe` string or the no-git fallback: {engine:?}"
     );
     assert_eq!(engine, lunalux_log::BUILD, "the same string Bench bakes");
     assert_eq!(
