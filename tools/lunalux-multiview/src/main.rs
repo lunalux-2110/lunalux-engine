@@ -69,22 +69,22 @@
 //! The wall's raster is its own (`--resend-size`), not the window's, so
 //! resizing the window does not disturb the stream.
 //!
-//! # The wall's words (MV-04), and why the window differs from the wire
+//! # The wall's words: the same on the window and on the wire (MV-09)
 //!
-//! The re-send carries each tile's **label**, and `NO SIGNAL` where
-//! nothing is feeding one, burnt into the picture — UMD text is most of
-//! what makes a wall useful to an operator, and `--resend-labels off`
-//! turns it back into MV-02's bare picture for a downstream that burns in
-//! its own.
+//! Every tile carries a **UMD** — the routed source in big type
+//! (`the-brain · Pattern 1`), the tile's own name small above it, and just
+//! the tile's name when nothing is routed — with `NO SIGNAL` across a
+//! tile with no picture. UMD text is most of what makes a wall useful to
+//! an operator, and `--resend-labels off` takes it off one output for a
+//! downstream that burns in its own.
 //!
-//! The text on the wire is **not** the text in the window, and that is
-//! deliberate rather than a bug to file. The window's labels are egui's:
-//! anti-aliased, styled, laid out in RGBA8 in *window* coordinates, and
-//! free to move when somebody drags a corner. The wire's are a 5x7 bitmap
-//! font rasterised straight into the Y/Cb/Cr planes at the wall's own
-//! fixed raster, because this path keeps 10 bits end to end and a detour
-//! through the window's RGBA8 would spend them. Same words, two
-//! rasterisers, two sets of constraints — see `lunalux_view::labels`.
+//! **The wire carries exactly what the window shows**: the same words,
+//! laid out by the same painter in the same font, at the same share of
+//! each tile. MV-04 had two rasterisers — egui for the window, a 5x7
+//! bitmap for the wire — and the owner's SDI monitor showed the
+//! difference. See `lunalux_view::labels` for the one of each there is
+//! now, and `compose.rs` for how the painted words reach the 10-bit
+//! planes as legal Y′CbCr without costing the pictures a bit.
 //!
 //! ```text
 //!   lunalux-multiview --synthetic 3 --resend --resend-dest 239.20.2.1:20000
@@ -366,14 +366,14 @@ struct Cli {
     #[arg(long)]
     resend_idle: bool,
 
-    /// Burn each tile's name — and `NO SIGNAL` where nothing is feeding
-    /// one — into the re-sent picture (MV-04).
+    /// Burn the tiles' UMDs — and `NO SIGNAL` where nothing is feeding
+    /// one — into the re-sent picture: the same words, font and places as
+    /// the window's (MV-04, MV-09).
     ///
     /// **On, because a multiviewer output without UMD text is
     /// unfinished**; the bare wall is the special case, for a downstream
-    /// that burns in its own text. The window's labels are egui's and are
-    /// unaffected either way: the window and the wire are allowed to
-    /// differ, and here they do.
+    /// that burns in its own text. The window's own UMDs follow the wall's
+    /// Labels switch, not this.
     #[arg(long, value_name = "on|off", default_value_t = true,
           action = clap::ArgAction::Set, value_parser = on_or_off)]
     resend_labels: bool,
@@ -447,8 +447,9 @@ struct Cli {
     #[arg(long)]
     resend20_idle: bool,
 
-    /// Burn each tile's name — and `NO SIGNAL` where nothing is feeding
-    /// one — into the uncompressed picture (MV-04).
+    /// Burn the tiles' UMDs — and `NO SIGNAL` where nothing is feeding
+    /// one — into the uncompressed picture, as the window shows them
+    /// (MV-04, MV-09).
     #[arg(long, value_name = "on|off", default_value_t = true,
           action = clap::ArgAction::Set, value_parser = on_or_off)]
     resend20_labels: bool,

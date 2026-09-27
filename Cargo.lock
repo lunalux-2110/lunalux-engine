@@ -1614,6 +1614,7 @@ dependencies = [
 name = "lunalux-config"
 version = "0.0.1"
 dependencies = [
+ "libc",
  "lunalux-net",
  "thiserror 2.0.20",
 ]
@@ -1872,6 +1873,7 @@ dependencies = [
  "libc",
  "lunalux-codec-host",
  "lunalux-codec-null",
+ "lunalux-config",
  "lunalux-log",
  "lunalux-net",
  "lunalux-nmos",

@@ -208,86 +208,73 @@ fn clear(@builtin(global_invocation_id) gid: vec3<u32>) {
 }
 
 // ---------------------------------------------------------------------
-// MV-04: the wall's words, burnt into the planes.
+// MV-09: the wall's words — the same UMDs the window draws.
 // ---------------------------------------------------------------------
 //
-// A multiviewer without UMD text is unfinished — the label is most of what
-// makes a wall useful to an operator — and the window's egui overlay
-// cannot supply it: egui draws RGBA8 in *window* coordinates, and this
-// path's whole claim is 10-bit YCbCr end to end at the wall's own raster.
-// So the text is rasterised here instead, in the same pass, into the same
-// planes, one dispatch per run of text.
+// MV-04 rasterised its own 5x7 bitmap text here, and the owner saw an SDI
+// monitor that did not match the window: a different font, and only the
+// tile's name. Now the words are painted *once* by the window's own
+// painter (`crate::labels`, egui's shapes and font), at the wall's raster,
+// into an RGBA8 texture; the host copies that texture into the buffer at
+// binding(1) on the GPU, and this entry point burns every opaque pixel of
+// it into the planes. The picture under a transparent pixel is untouched.
 //
-// # How a string reaches the GPU
+// # The `Tile` block, read as the words
 //
-// The font (`st2110_core::font`) stays on the host, and what is uploaded
-// is the *already looked-up* glyph rows for this run's characters: entry
-// `c * 7 + r` of the storage buffer is row `r` of character `c`, five bits
-// wide. So the shader carries no font table, a label of any text costs the
-// same, and — because a label's bytes are rewritten only when its text
-// changes — a run of frames showing the same wall uploads nothing at all.
+//   dst_w, dst_h   the wall raster (the whole of it; dst_x/dst_y are 0)
+//   src_pgroups    the words buffer's row pitch, in u32s (the copy's row
+//                  alignment makes it at least the width)
 //
-// The buffer bound at binding(1) is the tile source for `compose` and the
-// glyph rows for this entry point. Reusing the binding rather than adding
-// one is what lets all three entry points share a pipeline layout, which
-// is what lets them share a single compute pass (`clear_source` is the
-// same trick).
+// # From egui's RGBA to legal 10-bit Y′CbCr
 //
-// # The `Tile` block, read as a label
+// egui paints gamma-coded R′G′B′ — the same coding video carries — so the
+// BT.709 matrix applies to it directly, no transfer function either way.
+// Narrow range: Y′ 64..940, C 64..960 around 512. A UMD is a black plate
+// with grey-scale text on it, so what reaches the planes is legal black,
+// grey and near-white with neutral chroma, and a coloured painter would
+// still be legal.
 //
-//   dst_x, dst_y, dst_w, dst_h  the plate's rectangle in the wall raster,
-//                               clamped to it by the host
-//   src_w                       characters in the run
-//   src_h                       scale: wall pixels per logical glyph pixel
-//   src_pgroups                 luma code for lit pixels (the text)
+// # Opaque or not
 //
-// Everything about *where* a label sits and what it looks like is decided
-// on the host (`crate::labels`), because those are product choices and
-// belong somewhere a person can find them and change them.
+// The plates are opaque and square, and the text sits on them, so every
+// pixel of a UMD is fully opaque; only the plate's anti-aliased outer edge
+// is partly so. Half is the line: at or above it the painted colour is
+// the pixel, below it the picture is — a hard edge, which is what a UMD
+// plate on a broadcast multiviewer is.
 
-const GLYPH_COLS: u32 = 5u;
-const GLYPH_ROWS: u32 = 7u;
-// One column of gap between characters, one row above and below the text.
-const CHAR_PITCH: u32 = 6u;
-const PLATE_MARGIN: u32 = 1u;
+// Rec. 709 luma weights.
+const KR: f32 = 0.2126;
+const KB: f32 = 0.0722;
 
-// The plate the text sits on. Legal black, like the wall's own background
-// — a label is meant to be read against the picture, and a plate blacker
-// than black is the same illegal level the clear pass exists to avoid.
-const PLATE_LUMA: u32 = LUMA_BLACK;
-
-// One invocation per pixel of the plate.
+// One invocation per wall pixel.
 @compute @workgroup_size(8, 8)
-fn label(@builtin(global_invocation_id) gid: vec3<u32>) {
+fn overlay(@builtin(global_invocation_id) gid: vec3<u32>) {
     if gid.x >= tile.dst_w || gid.y >= tile.dst_h {
         return;
     }
-
-    let scale = max(tile.src_h, 1u);
-    // Plate-relative logical coordinates. Signed, because the margin puts
-    // the text's origin inside the plate and the first margin-worth of
-    // pixels are therefore before it.
-    let content_x = i32(gid.x / scale) - i32(PLATE_MARGIN);
-    let content_y = i32(gid.y / scale) - i32(PLATE_MARGIN);
-
-    var lit = false;
-    if content_x >= 0 && content_y >= 0 && u32(content_y) < GLYPH_ROWS {
-        let char_index = u32(content_x) / CHAR_PITCH;
-        let col_in_char = u32(content_x) % CHAR_PITCH;
-        // `col_in_char == GLYPH_COLS` is the gap between two characters.
-        if char_index < tile.src_w && col_in_char < GLYPH_COLS {
-            // `src` is this run's glyph rows, not a tile's bytes; see above.
-            let bits = src[char_index * GLYPH_ROWS + u32(content_y)];
-            lit = (bits & (1u << (GLYPH_COLS - 1u - col_in_char))) != 0u;
-        }
+    // Rgba8Unorm, little-endian: R in the low byte.
+    let px = src[gid.y * tile.src_pgroups + gid.x];
+    let a = (px >> 24u) & 0xFFu;
+    if a < 128u {
+        return;
     }
+    // egui's colours are premultiplied; undo it, so a nearly-opaque edge
+    // pixel is not drawn darker than its plate.
+    let alpha = f32(a) / 255.0;
+    let r = min(f32(px & 0xFFu) / 255.0 / alpha, 1.0);
+    let g = min(f32((px >> 8u) & 0xFFu) / 255.0 / alpha, 1.0);
+    let b = min(f32((px >> 16u) & 0xFFu) / 255.0 / alpha, 1.0);
 
-    let luma = select(PLATE_LUMA, tile.src_pgroups, lit);
-    let at = vec2<i32>(i32(tile.dst_x + gid.x), i32(tile.dst_y + gid.y));
-    textureStore(plane_y, at, vec4<f32>(code_to_unorm(luma), 0.0, 0.0, 1.0));
-    // Neutral chroma: the text is grey-scale, and writing the plate's
-    // chroma too is what stops a label inheriting the colour of whatever
-    // picture it was drawn over.
-    textureStore(plane_cb, at, vec4<f32>(code_to_unorm(CHROMA_ZERO), 0.0, 0.0, 1.0));
-    textureStore(plane_cr, at, vec4<f32>(code_to_unorm(CHROMA_ZERO), 0.0, 0.0, 1.0));
+    let luma = KR * r + (1.0 - KR - KB) * g + KB * b;
+    let cb = (b - luma) / (2.0 * (1.0 - KB));
+    let cr = (r - luma) / (2.0 * (1.0 - KR));
+
+    let y_code = u32(round(64.0 + 876.0 * luma));
+    let cb_code = u32(round(512.0 + 896.0 * cb));
+    let cr_code = u32(round(512.0 + 896.0 * cr));
+
+    let at = vec2<i32>(i32(gid.x), i32(gid.y));
+    textureStore(plane_y, at, vec4<f32>(code_to_unorm(y_code), 0.0, 0.0, 1.0));
+    textureStore(plane_cb, at, vec4<f32>(code_to_unorm(cb_code), 0.0, 0.0, 1.0));
+    textureStore(plane_cr, at, vec4<f32>(code_to_unorm(cr_code), 0.0, 0.0, 1.0));
 }

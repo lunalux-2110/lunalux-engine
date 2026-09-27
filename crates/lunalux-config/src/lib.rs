@@ -169,6 +169,41 @@ pub const DEFAULT_SENDER_ROWS: [&str; 2] = ["Pattern 1", "Pattern 2"];
 /// (`goals/app-family.md`), not a constant.
 pub const MAX_SENDER_ROWS: usize = 16;
 
+/// What joins a machine to a stream's name in [`Config::stream_name`]:
+/// `the-brain · Pattern 1`. A wall reads it back to know the host is
+/// already in a name, so it is one constant rather than two spellings.
+pub const STREAM_NAME_SEPARATOR: &str = " · ";
+
+/// This machine's host name, without its domain — `prawnstar`, not
+/// `prawnstar.localdomain` — or `None` when the system will not say.
+///
+/// `gethostname(3)` rather than a subprocess: a sender naming itself should
+/// not fork, and std has no portable host name.
+pub fn host_name() -> Option<String> {
+    let mut buffer = [0u8; 256];
+    // SAFETY: `gethostname` writes at most `len` bytes into a buffer this
+    // function owns, and the length passed is that buffer's.
+    let status = unsafe { libc::gethostname(buffer.as_mut_ptr().cast(), buffer.len()) };
+    if status != 0 {
+        return None;
+    }
+    let end = buffer.iter().position(|&b| b == 0).unwrap_or(buffer.len());
+    let full = String::from_utf8_lossy(&buffer[..end]).to_string();
+    short_host(&full)
+}
+
+/// A host name without its domain; `None` for one that is empty or a bare
+/// address (an address is a worse name than none — the stream's own
+/// address is already beside it where it matters).
+fn short_host(full: &str) -> Option<String> {
+    let full = full.trim();
+    if full.is_empty() || full.parse::<Ipv4Addr>().is_ok() {
+        return None;
+    }
+    let short = full.split('.').next().unwrap_or(full).trim();
+    (!short.is_empty() && short != "localhost").then(|| short.to_string())
+}
+
 /// The character that separates names in either of the two name lists
 /// this file holds — `[viewer] slots` and `[sender] rows`.
 ///
@@ -877,6 +912,34 @@ impl Config {
             return chosen.to_string();
         }
         format!("LunaLux ({address})")
+    }
+
+    /// What this machine is called in the name a stream carries (ADR 0033
+    /// §5, MV-09): `the-brain` in `the-brain · Pattern 1`.
+    ///
+    /// The node label, when an operator has given one — that is already
+    /// where they say which machine this is — and otherwise the machine's
+    /// own host name without its domain. Only when the system will not say
+    /// even that is it the generic `LunaLux`.
+    ///
+    /// **Not the node label's default**, which stays `LunaLux (<address>)`
+    /// as `configuration.md` ratified: that is an identity a controller's
+    /// list shows, and this is words burnt into a picture, where an
+    /// operator reading a wall across a gallery wants the name they call
+    /// the machine by.
+    pub fn host_label(&self) -> String {
+        let chosen = self.node.label.trim();
+        if !chosen.is_empty() {
+            return chosen.to_string();
+        }
+        host_name().unwrap_or_else(|| "LunaLux".to_string())
+    }
+
+    /// The name a stream from this machine goes by when nobody named it
+    /// (MV-09): `<host> · <thing>`, the spelling ADR 0033 §5 gives, so
+    /// that two machines' `Pattern 1` are told apart at a glance on a wall.
+    pub fn stream_name(&self, thing: &str) -> String {
+        format!("{}{STREAM_NAME_SEPARATOR}{thing}", self.host_label())
     }
 
     /// The viewer slots this machine offers, in the order they are listed.

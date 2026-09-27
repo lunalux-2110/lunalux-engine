@@ -10,3 +10,7 @@ authors.workspace = true
 [dependencies]
 lunalux-net.workspace = true
 thiserror.workspace = true
+# MV-09: `gethostname(3)`, for the machine's name in a stream's name.
+# Already a workspace dependency (lunalux-net's own ioctls), rust-lang
+# owned, MIT OR Apache-2.0; std has no host name at all.
+libc.workspace = true

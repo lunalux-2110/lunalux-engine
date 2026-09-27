@@ -19,6 +19,10 @@ lunalux-stream.workspace = true
 # own SDP says which one it needs.
 lunalux-codec-host.workspace = true
 lunalux-timebase.workspace = true
+# MV-09: the one spelling of "<host> · <thing>" a wall reads back to know
+# a stream's name already carries its machine. A workspace crate, already
+# in every tool this one is in.
+lunalux-config.workspace = true
 # R-02: launching with no arguments (LunaLux Viewer.app double-clicked)
 # picks the configured device's one live channel automatically, the same
 # NMOS control-plane calls `lunalux-bench` already makes.

@@ -73,7 +73,7 @@ impl Tenant {
     /// Something an operator put in this tile from the command line.
     pub fn by_hand(spec: SourceSpec) -> Self {
         Self {
-            source: spec.describe(),
+            source: lunalux_view::labels::source_name(&spec),
             spec,
             routed: false,
         }
@@ -425,10 +425,13 @@ fn patch_loop(
             };
             match (change.receiving, change.sdp) {
                 (true, Some(sdp)) => {
-                    let source = source_words(&sdp);
+                    let spec = wall.spec_for_sdp(format!("routed to {}", tile.key()), sdp);
+                    // The words the wall itself draws for this tile (MV-09),
+                    // so the page and the picture say the same thing.
+                    let source = lunalux_view::labels::source_name(&spec);
                     lunalux_log::say!("lunalux-multiview: tile {} ← {source}", tile.label());
                     filled[index] = Some(Tenant {
-                        spec: wall.spec_for_sdp(format!("routed to {}", tile.key()), sdp),
+                        spec,
                         routed: true,
                         source,
                     });
@@ -487,31 +490,6 @@ fn patch_loop(
                 lunalux_log::say!("lunalux-multiview: cannot show that — {problem}");
             }
         }
-    }
-}
-
-/// What a routed stream is, in words, from its SDP: the session's name
-/// and where it arrives — `Pattern 1 · 239.21.10.1:5004`. The activation's
-/// own label is the *tile's*, so it cannot say this.
-fn source_words(sdp: &str) -> String {
-    let Ok(parsed) = lunalux_sdp::parse(sdp) else {
-        return "a routed stream".to_string();
-    };
-    let description = parsed.description;
-    let media = description.media.first();
-    let address = media
-        .and_then(|m| m.connection.as_ref())
-        .or(description.connection.as_ref())
-        .map(|c| c.address.split('/').next().unwrap_or_default().to_string());
-    let name = description.session_name.trim();
-    let name = if name.is_empty() || name == "-" {
-        "a routed stream"
-    } else {
-        name
-    };
-    match (address, media.map(|m| m.port)) {
-        (Some(address), Some(port)) => format!("{name} · {address}:{port}"),
-        _ => name.to_string(),
     }
 }
 
@@ -695,16 +673,20 @@ mod tests {
         }
     }
 
-    /// The page says what a tile shows by the stream's own name and
-    /// address, not by the tile's label, which is all an activation
-    /// carries.
+    /// The page says what a routed tile shows in the words the wall draws
+    /// on it (MV-09) — the stream's own name, not the tile's label, which
+    /// is all an activation carries.
     #[test]
-    fn a_routed_tile_is_described_by_its_streams_sdp() {
-        let sdp = "v=0\r\no=- 1 1 IN IP4 10.0.0.12\r\ns=Pattern 1\r\nt=0 0\r\n\
+    fn a_routed_tile_is_named_as_the_wall_names_it() {
+        let wall = Wall::new(Layout::preset("2x2").expect("a preset"), None, None);
+        let sdp = "v=0\r\no=- 1 1 IN IP4 10.0.0.12\r\ns=the-brain · Pattern 1\r\nt=0 0\r\n\
                    m=video 5004 RTP/AVP 96\r\nc=IN IP4 239.21.10.1/64\r\n\
                    a=rtpmap:96 raw/90000\r\n";
-        assert_eq!(source_words(sdp), "Pattern 1 · 239.21.10.1:5004");
-        assert_eq!(source_words("not an sdp"), "a routed stream");
+        let spec = wall.spec_for_sdp("routed".into(), sdp.into());
+        assert_eq!(
+            lunalux_view::labels::source_name(&spec),
+            "the-brain · Pattern 1"
+        );
     }
 
     /// And a wall told no interface passes none on, rather than inventing

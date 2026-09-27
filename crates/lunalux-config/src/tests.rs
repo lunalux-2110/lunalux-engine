@@ -1287,3 +1287,41 @@ fn ptp_on_with_no_interface_anywhere_is_blocking() {
     assert!(problem.blocking);
     assert!(problem.message.contains("PTP is on"), "{}", problem.message);
 }
+
+// ------------------------------------------------------------- MV-09 hosts
+
+#[test]
+fn a_streams_name_carries_the_machine_the_operator_named() {
+    let mut config = Config::default();
+    config.node.label = "Rack 3 Mac".into();
+    assert_eq!(config.host_label(), "Rack 3 Mac");
+    assert_eq!(config.stream_name("Pattern 1"), "Rack 3 Mac · Pattern 1");
+}
+
+#[test]
+fn an_unnamed_machine_is_called_by_its_host_name() {
+    let config = Config::default();
+    let label = config.host_label();
+    assert!(!label.is_empty());
+    assert!(!label.contains('.'), "no domain: {label}");
+    assert_eq!(
+        config.stream_name("Pattern 1"),
+        format!("{label} · Pattern 1")
+    );
+}
+
+#[test]
+fn a_host_name_loses_its_domain_and_an_address_is_not_a_name() {
+    assert_eq!(
+        super::short_host("prawnstar.localdomain").as_deref(),
+        Some("prawnstar")
+    );
+    assert_eq!(
+        super::short_host("lab-brat.local").as_deref(),
+        Some("lab-brat")
+    );
+    assert_eq!(super::short_host("the-brain").as_deref(), Some("the-brain"));
+    assert_eq!(super::short_host("10.0.0.5"), None);
+    assert_eq!(super::short_host("localhost"), None);
+    assert_eq!(super::short_host("  "), None);
+}

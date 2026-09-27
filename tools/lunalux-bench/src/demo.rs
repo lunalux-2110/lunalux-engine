@@ -746,7 +746,13 @@ fn run(context: &DemoContext, request: &DemoRequest, handle: &Arc<DemoHandle>) {
     }
 
     let sdp_path = folder.path.join("pattern.sdp");
-    let args = pattern_args(request, destination, &sdp_path, &context.interface);
+    let args = pattern_args(
+        request,
+        destination,
+        &sdp_path,
+        &context.interface,
+        &context.row.stream,
+    );
 
     let stats_handle = Arc::clone(handle);
     let on_stdout = Arc::new(move |line: String| {
@@ -1196,6 +1202,7 @@ fn pattern_args(
     destination: SocketAddrV4,
     sdp_path: &Path,
     iface: &str,
+    name: &str,
 ) -> Vec<String> {
     let mut args = Vec::new();
     match &request.pattern {
@@ -1253,6 +1260,10 @@ fn pattern_args(
     args.push("--iface".to_string());
     args.push(iface.to_string());
     args.push("--json".to_string());
+    // The row's own stream name, which the node already advertised in its
+    // predicted SDP — the file the real sender writes must say the same.
+    args.push("--name".to_string());
+    args.push(name.to_string());
     if request.moving {
         args.push("--moving".to_string());
     }
@@ -1391,6 +1402,31 @@ mod tests {
     }
 
     #[test]
+    fn pattern_args_name_the_stream_as_the_row_advertised_it() {
+        let request = DemoRequest {
+            pattern: PatternRequest::Bars { level: 100 },
+            width: 1920,
+            height: 1080,
+            rate: 60,
+            moving: false,
+            group_index: 0,
+            channel: "SDI 1".into(),
+            watch: false,
+            payload_budget: None,
+        };
+        let dest: SocketAddrV4 = "239.21.10.1:5004".parse().unwrap();
+        let args = pattern_args(
+            &request,
+            dest,
+            Path::new("/tmp/pattern.sdp"),
+            "en5",
+            "the-brain · Pattern 1",
+        );
+        let at = args.iter().position(|a| a == "--name").expect("--name");
+        assert_eq!(args[at + 1], "the-brain · Pattern 1");
+    }
+
+    #[test]
     fn pattern_args_never_carry_a_duration_flag() {
         let request = DemoRequest {
             pattern: PatternRequest::Bars { level: 100 },
@@ -1404,7 +1440,13 @@ mod tests {
             payload_budget: None,
         };
         let dest: SocketAddrV4 = "239.20.20.1:6000".parse().unwrap();
-        let args = pattern_args(&request, dest, Path::new("/tmp/pattern.sdp"), "en5");
+        let args = pattern_args(
+            &request,
+            dest,
+            Path::new("/tmp/pattern.sdp"),
+            "en5",
+            "test · Pattern 1",
+        );
         assert!(
             !args.iter().any(|a| a == "--duration"),
             "a demo sender must run until killed: {args:?}"
@@ -1431,7 +1473,13 @@ mod tests {
             payload_budget: None,
         };
         let dest: SocketAddrV4 = "239.20.20.1:6000".parse().unwrap();
-        let args = pattern_args(&request, dest, Path::new("/tmp/pattern.sdp"), "en5");
+        let args = pattern_args(
+            &request,
+            dest,
+            Path::new("/tmp/pattern.sdp"),
+            "en5",
+            "test · Pattern 1",
+        );
         assert_eq!(args[0], "image");
         assert_eq!(args[1], "/tmp/test.png");
         assert!(!args.contains(&"--size".to_string()));
@@ -1458,7 +1506,13 @@ mod tests {
             payload_budget: None,
         };
         let dest: SocketAddrV4 = "239.20.20.1:6000".parse().unwrap();
-        let args = pattern_args(&request, dest, Path::new("/tmp/pattern.sdp"), "en5");
+        let args = pattern_args(
+            &request,
+            dest,
+            Path::new("/tmp/pattern.sdp"),
+            "en5",
+            "test · Pattern 1",
+        );
         assert_eq!(args[0], "sync-test");
         assert!(args.contains(&"--period".to_string()));
         assert!(args.contains(&"750".to_string()));
@@ -1472,7 +1526,13 @@ mod tests {
             period: None,
             bounce: false,
         };
-        let args = pattern_args(&request, dest, Path::new("/tmp/pattern.sdp"), "en5");
+        let args = pattern_args(
+            &request,
+            dest,
+            Path::new("/tmp/pattern.sdp"),
+            "en5",
+            "test · Pattern 1",
+        );
         assert_eq!(args[0], "sync-test");
         assert!(!args.contains(&"--period".to_string()), "{args:?}");
         assert!(!args.contains(&"--bounce".to_string()), "{args:?}");
@@ -1515,7 +1575,13 @@ mod tests {
             payload_budget: None,
         };
         let dest: SocketAddrV4 = "239.20.20.1:6000".parse().unwrap();
-        let args = pattern_args(&request, dest, Path::new("/tmp/pattern.sdp"), "en5");
+        let args = pattern_args(
+            &request,
+            dest,
+            Path::new("/tmp/pattern.sdp"),
+            "en5",
+            "test · Pattern 1",
+        );
         assert_eq!(args[0], "grid");
         let pitch = args.iter().position(|a| a == "--pitch").expect("--pitch");
         assert_eq!(args[pitch + 1], "96");
@@ -1529,7 +1595,13 @@ mod tests {
             pitch: None,
             scroll: None,
         };
-        let args = pattern_args(&request, dest, Path::new("/tmp/pattern.sdp"), "en5");
+        let args = pattern_args(
+            &request,
+            dest,
+            Path::new("/tmp/pattern.sdp"),
+            "en5",
+            "test · Pattern 1",
+        );
         assert_eq!(args[0], "grid");
         assert!(
             !args.iter().any(|a| a == "--pitch" || a == "--scroll"),
@@ -1556,14 +1628,14 @@ mod tests {
         let dest: SocketAddrV4 = "239.20.20.1:6000".parse().unwrap();
         let sdp = Path::new("/tmp/pattern.sdp");
 
-        let args = pattern_args(&request, dest, sdp, "en5");
+        let args = pattern_args(&request, dest, sdp, "en5", "test · Pattern 1");
         assert!(
             !args.iter().any(|a| a == "--payload-budget"),
             "a blank field must not become a flag: {args:?}"
         );
 
         request.payload_budget = Some(8000);
-        let args = pattern_args(&request, dest, sdp, "en5");
+        let args = pattern_args(&request, dest, sdp, "en5", "test · Pattern 1");
         let at = args
             .iter()
             .position(|a| a == "--payload-budget")
