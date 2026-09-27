@@ -1485,6 +1485,28 @@ int32_t lunalux_node_leave(const LlNode *node, const char *key);
 int32_t lunalux_node_receiver_closed(const LlNode *node, const char *key);
 
 /**
+ * Say what the receiver registered under `key` is getting (N-13): the
+ * counters of `receiver`, the session showing it — or, with `receiver`
+ * null, that it is receiving nothing at all.
+ *
+ * Call it on every tick; it only reads the session's counters and writes
+ * them down. Once a second the client reports every receiver together,
+ * and a controller then judges **no signal** from what arrived rather than
+ * from the sender's word — a source patched to a live sender that gets
+ * nothing (a network fault) reads no signal instead of "receiving".
+ * Never blocks; a Bench too old to take reports ignores them.
+ *
+ * # Safety
+ *
+ * `node` must be a live handle; `key` must be a NUL-terminated C string;
+ * `receiver` must be null or a live receiver handle, borrowed only for
+ * this call.
+ */
+int32_t lunalux_node_receiver_report(const LlNode *node,
+                                     const char *key,
+                                     const LlReceiver *receiver);
+
+/**
  * Take what a controller is now asking of the resource under `key`.
  *
  * [`LL_OK`] fills `out` and owes exactly one

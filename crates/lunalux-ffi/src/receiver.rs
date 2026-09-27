@@ -99,6 +99,39 @@ enum Incoming {
     },
 }
 
+impl LlReceiver {
+    /// What this receiver has taken in so far, as the node service's
+    /// report of what it is getting counts it (N-13).
+    ///
+    /// A compressed session's own frame count is every frame delivered,
+    /// damaged or not — the same "frames arrived" the uncompressed one's
+    /// whole-plus-damaged is.
+    pub(crate) fn counters(&self) -> lunalux_node_service::Counters {
+        match &self.incoming {
+            Incoming::Raw { receiver, .. } => {
+                let stats = receiver.stats();
+                lunalux_node_service::Counters {
+                    payload_bytes: stats.rx.bytes,
+                    packets: stats.rx.packets,
+                    frames: stats.frames_completed + stats.frames_damaged,
+                    packets_lost: stats.packets_lost,
+                    frames_damaged: stats.frames_damaged,
+                }
+            }
+            Incoming::Coded { receiver, .. } => {
+                let stats = receiver.stats();
+                lunalux_node_service::Counters {
+                    payload_bytes: stats.rx.bytes,
+                    packets: stats.rx.packets,
+                    frames: stats.frames_delivered,
+                    packets_lost: stats.packets_lost,
+                    frames_damaged: stats.frames_damaged,
+                }
+            }
+        }
+    }
+}
+
 impl Incoming {
     /// The delivered frames, whichever kind of session makes them.
     fn frames(&self) -> &FrameReceiver {

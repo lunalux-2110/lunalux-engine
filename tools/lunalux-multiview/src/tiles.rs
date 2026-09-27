@@ -32,10 +32,10 @@ use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::Duration;
 
-use lunalux_node_service::Client;
+use lunalux_node_service::{Client, Counters};
 use lunalux_view::app::Patcher;
 use lunalux_view::layout::{Composition, Layout};
-use lunalux_view::source::{self, SdpInput, SourceSpec};
+use lunalux_view::source::{self, RunningSource, SdpInput, SourceSpec};
 
 /// How often the patch thread asks the node service what it has been told.
 ///
@@ -274,6 +274,7 @@ fn patch_loop(
     let said_by = std::time::Instant::now() + Duration::from_secs(3);
     while !stop.load(Ordering::Relaxed) {
         std::thread::sleep(POLL);
+        report_tiles(wall, client, patcher, &filled);
         if !said_presence {
             let presence = client.presence();
             if presence.attached || std::time::Instant::now() >= said_by {
@@ -351,6 +352,54 @@ fn patch_loop(
                 // actually receive. Say which, and leave the wall alone
                 // rather than tearing down the tiles that are working.
                 lunalux_log::say!("lunalux-multiview: cannot show that — {problem}");
+            }
+        }
+    }
+}
+
+/// What every tile is getting, sampled for the node service (N-13): the
+/// running totals of the stream drawn in it, or nothing for a tile with
+/// nothing in it. The client turns them into each tile's once-a-second
+/// report, so a controller sees a tile patched to a live sender that
+/// receives nothing as **no signal** rather than as "receiving".
+///
+/// A tile is matched to its stream by what it asked for, not by position:
+/// a tile a controller described that this machine could not receive has
+/// no stream, and says so, rather than borrowing its neighbour's.
+fn report_tiles(wall: &Wall, client: &Client, patcher: &Patcher, filled: &[Option<Tenant>]) {
+    let showing = patcher.showing();
+    for (tile, tenant) in wall.layout().tiles().iter().zip(filled) {
+        let counters = tenant.as_ref().and_then(|tenant| {
+            showing
+                .streams()
+                .iter()
+                .find(|stream| stream.spec() == &tenant.spec)
+                .map(|stream| counters(stream))
+        });
+        client.receiver_counters(tile.key(), counters);
+    }
+}
+
+/// One stream's running totals. A compressed stream's own counters where
+/// it has them: its frame count is every frame delivered, damaged or not,
+/// where the shared snapshot's mapping would count a damaged one twice.
+fn counters(stream: &RunningSource) -> Counters {
+    match stream.coded_stats() {
+        Some(coded) => Counters {
+            payload_bytes: coded.rx.bytes,
+            packets: coded.rx.packets,
+            frames: coded.frames_delivered,
+            packets_lost: coded.packets_lost,
+            frames_damaged: coded.frames_damaged,
+        },
+        None => {
+            let stats = stream.stats();
+            Counters {
+                payload_bytes: stats.rx.bytes,
+                packets: stats.rx.packets,
+                frames: stats.frames_completed + stats.frames_damaged,
+                packets_lost: stats.packets_lost,
+                frames_damaged: stats.frames_damaged,
             }
         }
     }

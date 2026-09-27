@@ -43,6 +43,9 @@
 //!         }
 //! }
 //!
+//! /* Every tick, while it shows something (N-13); NULL when it shows nothing. */
+//! lunalux_node_receiver_report(node, key, receiver);
+//!
 //! lunalux_node_remove(node, key);   /* the operator deleted it: route forgotten */
 //! lunalux_node_leave(node, key);    /* put away, to come back: route kept */
 //! lunalux_node_detach(node);        /* on unload: everything left, routes kept */
@@ -480,6 +483,39 @@ pub unsafe extern "C" fn lunalux_node_receiver_closed(
 ) -> i32 {
     // SAFETY: the caller contract, checked and borrowed as above.
     unsafe { with_key(node, key, |client, key| client.receiver_closed(key)) }
+}
+
+/// Say what the receiver registered under `key` is getting (N-13): the
+/// counters of `receiver`, the session showing it — or, with `receiver`
+/// null, that it is receiving nothing at all.
+///
+/// Call it on every tick; it only reads the session's counters and writes
+/// them down. Once a second the client reports every receiver together,
+/// and a controller then judges **no signal** from what arrived rather than
+/// from the sender's word — a source patched to a live sender that gets
+/// nothing (a network fault) reads no signal instead of "receiving".
+/// Never blocks; a Bench too old to take reports ignores them.
+///
+/// # Safety
+///
+/// `node` must be a live handle; `key` must be a NUL-terminated C string;
+/// `receiver` must be null or a live receiver handle, borrowed only for
+/// this call.
+#[no_mangle]
+pub unsafe extern "C" fn lunalux_node_receiver_report(
+    node: *const LlNode,
+    key: *const c_char,
+    receiver: *const crate::receiver::LlReceiver,
+) -> i32 {
+    // SAFETY: the caller contract — a live handle and a NUL-terminated
+    // string, checked for null inside `with_key`; `receiver` null or live,
+    // and only read for the length of this call.
+    unsafe {
+        with_key(node, key, |client, key| {
+            let counters = receiver.as_ref().map(|receiver| receiver.counters());
+            client.receiver_counters(key, counters);
+        })
+    }
 }
 
 /// Take what a controller is now asking of the resource under `key`.
