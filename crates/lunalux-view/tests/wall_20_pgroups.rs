@@ -160,7 +160,7 @@ fn wall_as_pgroups(frame: &PlanarFrame, width: u32, height: u32) -> Vec<u8> {
 
 /// A pool, a compositor and a frame, wired together the way the tool wires
 /// them.
-fn wall(context: &GpuContext, tiles_in_layout: usize) -> (PlanarFramePool, WallCompositor) {
+fn wall(context: &GpuContext) -> (PlanarFramePool, WallCompositor) {
     let pool = PlanarFramePool::new(WIDTH, HEIGHT, PlanarChroma::Yuv444, true, 1)
         .expect("a planar pool allocates");
     assert!(
@@ -168,7 +168,7 @@ fn wall(context: &GpuContext, tiles_in_layout: usize) -> (PlanarFramePool, WallC
         "the compositor composes into IOSurfaces or not at all — without them this test proves \
          nothing about the path the tool takes"
     );
-    let compositor = WallCompositor::new(&context.device, WIDTH, HEIGHT, 1, 1, tiles_in_layout)
+    let compositor = WallCompositor::new(&context.device, WIDTH, HEIGHT, 1, 1)
         .expect("the wall compositor builds");
     (pool, compositor)
 }
@@ -196,7 +196,14 @@ fn compose(context: &GpuContext, compositor: &mut WallCompositor, tiles: &[TileS
             label: Some("wall_20_pgroups"),
         });
     compositor
-        .record(&context.device, &context.queue, &mut encoder, 0, tiles, &[])
+        .record(
+            &context.device,
+            &context.queue,
+            &mut encoder,
+            0,
+            tiles,
+            false,
+        )
         .expect("the wall composes");
     context.queue.submit([encoder.finish()]);
     gpu::wait_for_gpu(&context.device);
@@ -208,7 +215,7 @@ fn a_tile_composed_one_to_one_leaves_as_the_pgroups_it_arrived_as() {
         return;
     };
 
-    let (pool, mut compositor) = wall(&context, 1);
+    let (pool, mut compositor) = wall(&context);
     let frame = pool.acquire().expect("one frame");
     bind(&context, &mut compositor, &frame);
 
@@ -279,7 +286,7 @@ fn a_resampled_tile_keeps_its_luma_exactly_and_its_chroma_to_the_floor() {
         return;
     };
 
-    let (pool, mut compositor) = wall(&context, 1);
+    let (pool, mut compositor) = wall(&context);
     let frame = pool.acquire().expect("one frame");
     bind(&context, &mut compositor, &frame);
 

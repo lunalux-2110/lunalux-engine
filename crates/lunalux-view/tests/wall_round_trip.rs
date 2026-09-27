@@ -71,7 +71,6 @@ use lunalux_stream::{CodedReceiverConfig, CodedSenderConfig, Engine, ProducerFra
 use lunalux_timebase::{SystemTimeBase, TimeBase};
 use lunalux_view::compose::{TileSource, WallCompositor};
 use lunalux_view::gpu::{self, GpuContext, GpuError};
-use lunalux_view::labels::plate_luma;
 use lunalux_view::unpack::Unpacker;
 use st2110_core::convert::LUMA_WHITE;
 use st2110_core::format::{Colorimetry, VideoFormat};
@@ -86,9 +85,14 @@ const RATE: u32 = 30;
 /// one each frame.
 const FRAMES: usize = 12;
 
-/// What the wall's one tile is called. Short, and every character is in
-/// the font — a label is not the place to discover a missing glyph.
-const LABEL: &str = "PGM";
+/// Where the wall's words are painted in this test: a plate of legal black
+/// with a block of white inside it — the two things a UMD is made of, at
+/// known pixels (MV-09's words texture, written directly).
+const LABEL_RECT: (u32, u32, u32, u32) = (8, HEIGHT - 40, 80, 30);
+const TEXT_RECT: (u32, u32, u32, u32) = (16, HEIGHT - 32, 40, 14);
+
+/// Legal black: what a black-painted plate becomes (`LUMA_BLACK`).
+const PLATE_LUMA: u16 = 64;
 
 fn gpu(what: &str) -> Option<GpuContext> {
     match GpuContext::headless() {
@@ -212,7 +216,7 @@ fn a_composed_wall_survives_the_whole_re_send_and_comes_back_matching() {
         .expect("a compressed receiver starts");
 
     // The compositor, over the sender's own pool.
-    let mut compositor = WallCompositor::new(&context.device, WIDTH, HEIGHT, slots, 1, 1)
+    let mut compositor = WallCompositor::new(&context.device, WIDTH, HEIGHT, slots, 1)
         .expect("the wall compositor builds");
     let packed = source_frame(WIDTH, HEIGHT);
     let mut unpacker = Unpacker::new(&context.device, WIDTH, HEIGHT).expect("valid geometry");
@@ -220,21 +224,40 @@ fn a_composed_wall_survives_the_whole_re_send_and_comes_back_matching() {
         .upload(&context.queue, &packed)
         .expect("the frame matches the geometry");
 
-    // MV-04: the wall carries its tile's name. The reference planes are
-    // read back *after* the text pass, so the pixel comparison below
-    // covers the label too — a label that failed to survive encode, the
-    // wire or decode is a mismatch like any other.
-    let mut labels = Vec::new();
-    lunalux_view::labels::runs_for_tile(
-        0,
-        LABEL,
-        true,
-        (0, 0, WIDTH, HEIGHT),
-        (WIDTH, HEIGHT),
-        &mut labels,
+    // MV-09: the wall carries words, painted into the compositor's words
+    // texture. The reference planes are read back *after* the words are
+    // burnt in, so the pixel comparison below covers them too — words that
+    // failed to survive encode, the wire or decode are a mismatch like any
+    // other.
+    let mut rgba = vec![0u8; (WIDTH * HEIGHT * 4) as usize];
+    let inside = |rect: (u32, u32, u32, u32), x: u32, y: u32| {
+        (rect.0..rect.0 + rect.2).contains(&x) && (rect.1..rect.1 + rect.3).contains(&y)
+    };
+    for y in 0..HEIGHT {
+        for x in 0..WIDTH {
+            let at = ((y * WIDTH + x) * 4) as usize;
+            if inside(TEXT_RECT, x, y) {
+                rgba[at..at + 4].copy_from_slice(&[255, 255, 255, 255]);
+            } else if inside(LABEL_RECT, x, y) {
+                rgba[at..at + 4].copy_from_slice(&[0, 0, 0, 255]);
+            }
+        }
+    }
+    context.queue.write_texture(
+        compositor.overlay_texture().as_image_copy(),
+        &rgba,
+        wgpu::TexelCopyBufferLayout {
+            offset: 0,
+            bytes_per_row: Some(WIDTH * 4),
+            rows_per_image: Some(HEIGHT),
+        },
+        wgpu::Extent3d {
+            width: WIDTH,
+            height: HEIGHT,
+            depth_or_array_layers: 1,
+        },
     );
-    assert_eq!(labels.len(), 1, "a fed tile draws one run");
-    let label_rect = labels[0].rect;
+    let label_rect = LABEL_RECT;
 
     // One reference, because every frame composes the same source — and
     // read out of the surface rather than predicted, so what is compared
@@ -281,7 +304,7 @@ fn a_composed_wall_survives_the_whole_re_send_and_comes_back_matching() {
                     src_height: HEIGHT,
                     dst: (0, 0, WIDTH, HEIGHT),
                 }],
-                &labels,
+                true,
             )
             .expect("the wall composes");
         context.queue.submit([encoder.finish()]);
@@ -419,11 +442,11 @@ fn a_composed_wall_survives_the_whole_re_send_and_comes_back_matching() {
         label_rect
     );
     assert!(
-        label_luma.contains(&(plate_luma() as u16)),
+        label_luma.contains(&PLATE_LUMA),
         "the label's plate is not in the delivered frame: {label_luma:?}"
     );
     eprintln!(
-        "MV-04: the label {LABEL:?} survived the round trip — {} distinct luma codes in its \
+        "MV-09: the painted words survived the round trip — {} distinct luma codes in its \
          {}x{} plate",
         label_luma.len(),
         label_rect.2,

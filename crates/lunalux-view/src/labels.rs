@@ -1,370 +1,423 @@
-//! Where the wall's words go, and what they look like.
+//! A tile's words — its UMD — decided once and drawn by one renderer, on
+//! the window and on the wire alike (MV-09).
 //!
-//! MV-02 re-sent the pictures and not the labels: the compositor reads
-//! tile *wire bytes* to keep 10 bits end to end, and the window's labels
-//! are egui's — RGBA8, in window coordinates, on the other side of a
-//! colour conversion this path does not have. So the wall gets its own
-//! text, rasterised into the Y/Cb/Cr planes at the wall's raster by the
-//! compose shader's `label` entry point.
+//! # Why one renderer
 //!
-//! # The window and the wire are allowed to differ
+//! MV-04 gave the wire its own text: a 5x7 bitmap font burnt into the
+//! planes, beside the window's egui labels, on the argument that the two
+//! outputs had different constraints. The owner, at the bench day, on an
+//! SDI monitor fed by the re-send: *"The output of it looks different over
+//! 2110 than on the Mac window. The font is different and it only says
+//! TILE 1 TILE 2 … vs the tile and the name of the source. So the UMDs
+//! should be part of the layout and can't just be ignored."*
 //!
-//! They do differ, deliberately, and it is not a bug to file:
+//! So there is now one of everything:
 //!
-//! - The **window** keeps its egui overlay — anti-aliased, styled, laid
-//!   out in window coordinates, and free to change with the window's size
-//!   because nothing downstream depends on it.
-//! - The **wire** carries these glyphs instead: a 5x7 bitmap font burnt
-//!   into the planes at the wall's own fixed raster, which is what a
-//!   downstream monitor, converter or recorder will see.
+//! - **one set of words** — [`Umd`], built from a tile's slot name and what
+//!   is routed to it ([`source_name`]);
+//! - **one style**, sized from the tile's own height ([`UmdStyle`]), so a
+//!   UMD takes the same share of its tile whatever raster it is drawn at;
+//! - **one painter** — [`paint_umd`] and [`paint_no_signal`], egui shapes
+//!   and egui's font.
 //!
-//! Same words, two rasterisers, because the two outputs have genuinely
-//! different constraints. What must not differ is the *text*, and both
-//! read it from the same [`crate::layout::LayoutTile::label`].
+//! The window calls the painter in window points. The wall calls the very
+//! same painter in wall pixels, in a pass of its own laid out on the window
+//! thread (`app.rs`), which the render thread paints into an RGBA texture
+//! and the compositor blends into the 10-bit planes as legal Y′CbCr
+//! (`compose.rs`). The text on an SDI monitor is the text in the window,
+//! in the same font, in the same place.
+//!
+//! # What a tile says
+//!
+//! | Tile | Big line | Small line |
+//! |---|---|---|
+//! | routed | the source — `the-brain · Pattern 1` | the slot — `Tile 1` |
+//! | unrouted | the slot — `Tile 1` | — |
+//!
+//! "The tile name from the layout is the *slot* name, shown small; the
+//! routed source is the big text" — and an unrouted tile says its slot
+//! name and nothing else, with NO SIGNAL across its middle.
 //!
 //! # This module is the style sheet
 //!
-//! Everything here between the two rules below is a **product choice** —
-//! where a label sits in its tile, how big it is, what an unfed tile says.
-//! None of it is forced by the format, the codec or the GPU, and all of it
-//! is the sort of thing an operator will eventually have an opinion about.
-//! It lives in one place so that opinion costs one edit.
+//! Everything below is a **product choice** — sizes, colours, where the
+//! plate sits. None of it is forced by the format, and all of it is the
+//! sort of thing an operator will have an opinion about; it lives in one
+//! place so that opinion costs one edit, and moves both outputs at once.
 
-use st2110_core::convert::{LUMA_BLACK, LUMA_WHITE};
-use st2110_core::font::{glyph, GLYPH_COLS, GLYPH_ROWS};
+use crate::source::SourceSpec;
+
+pub use lunalux_config::STREAM_NAME_SEPARATOR;
 
 // --- product choices -------------------------------------------------
 
-/// Cell pixels per logical glyph pixel: the scale that decides how big a
-/// label is. Tied to the cell's *smaller* dimension so a wide, short tile
-/// does not get text too tall to fit in it.
-///
-/// At 180, a 2x2 wall at 1080p (540-tall cells) draws 3x glyphs — 21 px of
-/// text — which is legible on a monitor across a gallery and small enough
-/// to stay out of the picture's way.
-const CELL_PER_GLYPH_PIXEL: u32 = 180;
+/// The big line's height as a share of the tile's height. At 1080p a 2x2
+/// wall's tiles are 540 tall, which makes this 30 px: legible on a monitor
+/// across a gallery, and out of the picture's way.
+const TEXT_SHARE: f32 = 0.055;
 
-/// Gap between the tile's edge and the label's plate, in logical pixels.
-const INSET: u32 = 2;
+/// The small line, as a share of the big one.
+const SMALL_SHARE: f32 = 0.62;
 
-/// What an unfed tile says, and how much bigger it is drawn than the
-/// tile's own label — this is the line an operator reads from across the
-/// room to see that a source is missing.
-const NO_SIGNAL_TEXT: &str = "NO SIGNAL";
-const NO_SIGNAL_SCALE: u32 = 2;
+/// The NO SIGNAL line, as a multiple of the big one: it is read from
+/// further away than a name is.
+const NO_SIGNAL_SCALE: f32 = 1.6;
 
-/// Lit pixels are reference white, the plate behind them legal black.
-/// Both are legal 10-bit narrow-range codes: a label is part of the
-/// picture now, and a scope downstream will be looking at it.
-const TEXT_LUMA: u32 = LUMA_WHITE as u32;
+/// Padding inside the plate, and the plate's distance from the tile's
+/// edge, as shares of the big line's height.
+const PAD_SHARE: f32 = 0.28;
+const INSET_SHARE: f32 = 0.3;
 
-// --- geometry the shader also knows ----------------------------------
+/// What an unfed tile says across its middle.
+pub const NO_SIGNAL_TEXT: &str = "NO SIGNAL";
 
-/// One blank column between characters. **Must match `CHAR_PITCH` in
-/// `compose_wall_ycbcr444_10.wgsl`** — the host sizes the plate with it
-/// and the shader lays the characters out with it.
-const CHAR_PITCH: u32 = GLYPH_COLS + 1;
-/// Blank logical pixels around the text inside its plate. **Must match
-/// `PLATE_MARGIN` in the shader**, for the same reason.
-const PLATE_MARGIN: u32 = 1;
+/// The plate: opaque black, square — legal black on the wire (RGB 0 is
+/// Y′ 64), and nothing for a blend to bleed at the corners.
+const PLATE: egui::Color32 = egui::Color32::BLACK;
+/// The big line: near-white rather than peak, so the burnt-in text sits
+/// inside legal range with room to spare after a codec's ringing.
+const BIG_INK: egui::Color32 = egui::Color32::from_gray(0xEB);
+/// The small line: a step down, so the eye goes to the source first.
+const SMALL_INK: egui::Color32 = egui::Color32::from_gray(0xA8);
 
-/// Runs of text one tile can contribute: its label, and its no-signal
-/// line. Fixes each run's cache index, so a buffer and its bind group
-/// survive from frame to frame.
-pub const RUNS_PER_TILE: usize = 2;
+// --- the words ---------------------------------------------------------
 
-/// One run of text to burn into the wall: a tile's label, or the
-/// no-signal line of a tile with nothing feeding it.
-///
-/// Borrowed for the duration of a `compose::WallCompositor` call — the
-/// text belongs to the layout, and nothing here should own a second copy
-/// of it. Not an intra-doc link: that module is Darwin-only and this one
-/// is not, so the link would dangle on the other leg.
-pub struct LabelRun<'a> {
-    /// Cache index, stable per (tile, line): what the compositor keys this
-    /// run's glyph buffer and bind groups under.
-    pub index: usize,
-    /// The words, as the layout spells them. Upper-cased on the way to
-    /// the font, which defines no lowercase glyphs.
-    pub text: &'a str,
-    /// Characters actually drawn — fewer than `text` has when the tile is
-    /// too narrow for all of them.
-    pub chars: u32,
-    /// The plate's rectangle in the wall raster, clamped to it.
-    pub rect: (u32, u32, u32, u32),
-    /// Wall pixels per logical glyph pixel.
-    pub scale: u32,
-    /// Luma code for lit pixels.
-    pub luma: u32,
+/// What one tile says.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Umd {
+    /// The tile's own name, from the layout: `Tile 1`, `Program`.
+    pub slot: String,
+    /// What is routed to it, when anything is: `the-brain · Pattern 1`.
+    pub source: Option<String>,
 }
 
-/// The scale a tile of this size draws its label at.
-fn scale_for(cell_w: u32, cell_h: u32) -> u32 {
-    (cell_w.min(cell_h) / CELL_PER_GLYPH_PIXEL).max(1)
-}
-
-/// The plate's size in wall pixels for `chars` characters at `scale`.
-///
-/// The width is the text's own — `chars * CHAR_PITCH` would count a
-/// trailing gap after the last character that nothing draws.
-fn plate_size(chars: u32, scale: u32) -> (u32, u32) {
-    let text_w = chars * CHAR_PITCH - (CHAR_PITCH - GLYPH_COLS);
-    (
-        (text_w + 2 * PLATE_MARGIN) * scale,
-        (GLYPH_ROWS + 2 * PLATE_MARGIN) * scale,
-    )
-}
-
-/// How many of `text`'s characters fit in `avail` wall pixels at `scale`.
-fn chars_that_fit(text: &str, avail: u32, scale: u32) -> u32 {
-    let wanted = text.chars().count() as u32;
-    for chars in (1..=wanted).rev() {
-        if plate_size(chars, scale).0 <= avail {
-            return chars;
-        }
+impl Umd {
+    /// The big line: the source when there is one, the slot when not.
+    pub fn big(&self) -> &str {
+        self.source.as_deref().unwrap_or(&self.slot)
     }
-    0
+
+    /// The small line: the slot, under a source — and nothing on a tile
+    /// that is only saying its slot already.
+    pub fn small(&self) -> Option<&str> {
+        self.source.as_ref().map(|_| self.slot.as_str())
+    }
 }
 
-/// Every run of text one tile contributes, appended to `out`.
+/// What a stream is called on a wall (MV-09).
 ///
-/// `cell` is the tile's rectangle in the wall raster and `wall` the wall's
-/// own size; a run is skipped rather than clipped when the cell has no
-/// room for it, because half a word burnt into a picture is worse than
-/// none. A tile with a picture contributes its label; a tile with nothing
-/// feeding it contributes its label *and* the no-signal line, which is
-/// what the window's no-signal card shows in the same place.
-pub fn runs_for_tile<'a>(
-    tile: usize,
-    label: &'a str,
-    has_picture: bool,
-    cell: (u32, u32, u32, u32),
-    wall: (u32, u32),
-    out: &mut Vec<LabelRun<'a>>,
-) {
-    let (cell_x, cell_y, cell_w, cell_h) = cell;
-    if cell_w == 0 || cell_h == 0 {
-        return;
-    }
-    let scale = scale_for(cell_w, cell_h);
-    let inset = INSET * scale;
-
-    // The label: bottom-left of its own tile, the corner a multiviewer's
-    // UMD has always been in.
-    let avail = cell_w.saturating_sub(2 * inset);
-    let chars = chars_that_fit(label, avail, scale);
-    if chars > 0 {
-        let (w, h) = plate_size(chars, scale);
-        if h + 2 * inset <= cell_h {
-            let x = cell_x + inset;
-            let y = cell_y + cell_h - inset - h;
-            if let Some(rect) = clamp(x, y, w, h, wall) {
-                out.push(LabelRun {
-                    index: tile * RUNS_PER_TILE,
-                    text: label,
-                    chars,
-                    rect,
-                    scale,
-                    luma: TEXT_LUMA,
+/// - A stream described by an SDP is its session name (`s=`). A LunaLux
+///   sender's already names its machine (`the-brain · Pattern 1`, see
+///   `lunalux_config::Config::stream_name`) and is used as it is; any
+///   other is followed by the address it comes from, which is what tells
+///   two converters' identical names apart.
+/// - One with no usable name is its address.
+/// - A synthetic stream and a replayed capture say so.
+pub fn source_name(spec: &SourceSpec) -> String {
+    match spec {
+        SourceSpec::Live {
+            sdp: Some(sdp),
+            addr,
+            port,
+            ..
+        } => {
+            let Ok(parsed) = lunalux_sdp::parse(&sdp.text) else {
+                return sdp.what.clone();
+            };
+            let description = parsed.description;
+            let origin = description.origin.unicast_address.trim().to_string();
+            let origin = (!origin.is_empty() && origin != "0.0.0.0").then_some(origin);
+            let media = description.media.first();
+            let destination = media
+                .and_then(|m| m.connection.as_ref())
+                .or(description.connection.as_ref())
+                .map(|c| c.address.split('/').next().unwrap_or_default().to_string())
+                .or(addr.map(|a| a.to_string()))
+                .map(|group| match port.or(media.map(|m| m.port)) {
+                    Some(port) => format!("{group}:{port}"),
+                    None => group,
                 });
-            }
+            named(
+                description.session_name.trim(),
+                origin.or(destination).as_deref(),
+            )
+        }
+        SourceSpec::Live {
+            sdp: None,
+            addr,
+            port,
+            ..
+        } => match (addr, port) {
+            (Some(addr), Some(port)) => format!("{addr}:{port}"),
+            (Some(addr), None) => addr.to_string(),
+            _ => "a live stream".to_string(),
+        },
+        SourceSpec::Synthetic { .. } => "synthetic".to_string(),
+        SourceSpec::Pcap { path, .. } => path
+            .file_name()
+            .map(|name| name.to_string_lossy().to_string())
+            .unwrap_or_else(|| "a capture".to_string()),
+    }
+}
+
+/// A session name and where it comes from, as the wall says them.
+fn named(session: &str, from: Option<&str>) -> String {
+    let usable = !session.is_empty() && session != "-";
+    match (usable, from) {
+        // Already carries its machine: say it as it is.
+        (true, _) if session.contains(STREAM_NAME_SEPARATOR) => session.to_string(),
+        (true, Some(from)) => format!("{session}{STREAM_NAME_SEPARATOR}{from}"),
+        (true, None) => session.to_string(),
+        (false, Some(from)) => from.to_string(),
+        (false, None) => "a routed stream".to_string(),
+    }
+}
+
+// --- the style ---------------------------------------------------------
+
+/// A UMD's sizes, in whatever unit the tile is measured in — points in
+/// the window, pixels on the wire.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct UmdStyle {
+    pub big: f32,
+    pub small: f32,
+    pub pad: f32,
+    pub inset: f32,
+}
+
+impl UmdStyle {
+    /// The style for a tile `cell_height` tall. `floor` is the smallest
+    /// big line worth drawing: a window dragged small still gets text it
+    /// can read, where a wall's raster never needs the floor at all.
+    pub fn for_cell(cell_height: f32, floor: f32) -> Self {
+        let big = (cell_height * TEXT_SHARE).max(floor);
+        Self {
+            big,
+            small: big * SMALL_SHARE,
+            pad: big * PAD_SHARE,
+            inset: big * INSET_SHARE,
         }
     }
+}
 
-    if has_picture {
-        return;
-    }
+// --- the painter ---------------------------------------------------------
 
-    // The no-signal line: centred in the tile, bigger, because it is read
-    // from further away than a label is.
-    //
-    // **Never truncated.** A label cut short is still the tile's name and
-    // an operator can work out the rest; `NO SIGNAL` cut short is `NO S`,
-    // which reads as a bug rather than as a state. So the words drop to
-    // whatever scale fits them whole, and a tile too small even at 1x
-    // says nothing at all — an empty tile is its own honest answer.
-    let chars = NO_SIGNAL_TEXT.chars().count() as u32;
-    let Some((scale, w, h)) = (1..=scale * NO_SIGNAL_SCALE).rev().find_map(|scale| {
-        let (w, h) = plate_size(chars, scale);
-        let fits = w + 2 * INSET * scale <= cell_w && h + 2 * INSET * scale <= cell_h;
-        fits.then_some((scale, w, h))
-    }) else {
-        return;
+/// One line, cut to `width` with an ellipsis rather than overflowing the
+/// tile.
+fn line(
+    painter: &egui::Painter,
+    text: &str,
+    size: f32,
+    color: egui::Color32,
+    width: f32,
+) -> std::sync::Arc<egui::Galley> {
+    let mut job = egui::text::LayoutJob::simple_singleline(
+        text.to_string(),
+        egui::FontId::proportional(size),
+        color,
+    );
+    job.wrap = egui::text::TextWrapping {
+        max_width: width.max(1.0),
+        max_rows: 1,
+        break_anywhere: true,
+        overflow_character: Some('…'),
     };
-    let x = cell_x + (cell_w - w) / 2;
-    let y = cell_y + (cell_h - h) / 2;
-    if let Some(rect) = clamp(x, y, w, h, wall) {
-        out.push(LabelRun {
-            index: tile * RUNS_PER_TILE + 1,
-            text: NO_SIGNAL_TEXT,
-            chars,
-            rect,
-            scale,
-            luma: TEXT_LUMA,
-        });
-    }
+    painter.layout_job(job)
 }
 
-/// A rectangle trimmed to the wall, or `None` if nothing of it is inside.
+/// Draw `umd` in the bottom-left of `cell` — the corner a multiviewer's
+/// UMD has always been in: a plate, the small line above the big one.
 ///
-/// The shader writes every pixel its dispatch covers, so a rectangle that
-/// ran off the raster would be a store outside the plane rather than a
-/// label with its end cut off. The host is where that is decided.
-fn clamp(x: u32, y: u32, w: u32, h: u32, wall: (u32, u32)) -> Option<(u32, u32, u32, u32)> {
-    let (wall_w, wall_h) = wall;
-    if x >= wall_w || y >= wall_h {
-        return None;
+/// Drawn by the window in points and by the wall in pixels, with the same
+/// arithmetic; that is the whole of "the same font and placement".
+pub fn paint_umd(painter: &egui::Painter, cell: egui::Rect, umd: &Umd, style: UmdStyle) {
+    let room = (cell.width() - 2.0 * (style.inset + style.pad)).max(1.0);
+    if cell.height() < style.big + 2.0 * (style.inset + style.pad) {
+        // No room for even the big line: an empty tile is its own answer.
+        return;
     }
-    let w = w.min(wall_w - x);
-    let h = h.min(wall_h - y);
-    (w > 0 && h > 0).then_some((x, y, w, h))
+    let big = line(painter, umd.big(), style.big, BIG_INK, room);
+    let small = umd
+        .small()
+        .map(|text| line(painter, text, style.small, SMALL_INK, room));
+    let text_w = big.size().x.max(small.as_ref().map_or(0.0, |s| s.size().x));
+    let text_h = big.size().y + small.as_ref().map_or(0.0, |s| s.size().y);
+    let plate = egui::Rect::from_min_size(
+        egui::pos2(
+            cell.min.x + style.inset,
+            cell.max.y - style.inset - text_h - 2.0 * style.pad,
+        ),
+        egui::vec2(text_w + 2.0 * style.pad, text_h + 2.0 * style.pad),
+    );
+    painter.rect_filled(plate, 0.0, PLATE);
+    let mut at = plate.min + egui::vec2(style.pad, style.pad);
+    if let Some(small) = small {
+        let height = small.size().y;
+        painter.galley(at, small, SMALL_INK);
+        at.y += height;
+    }
+    painter.galley(at, big, BIG_INK);
 }
 
-/// This run's glyph rows, packed as the shader indexes them: entry
-/// `c * GLYPH_ROWS + r` is row `r` of character `c`.
-///
-/// Writes into `out` rather than returning a `Vec` because a label's rows
-/// are rebuilt only when its text changes, and the buffer they are built
-/// into is the compositor's, kept across frames.
-pub fn pack_glyph_rows(text: &str, chars: u32, out: &mut Vec<u32>) {
-    out.clear();
-    for ch in text.chars().take(chars as usize) {
-        for row in glyph(ch.to_ascii_uppercase()) {
-            out.push(u32::from(row));
+/// Draw NO SIGNAL across the middle of `cell`, on its own plate — what
+/// the wire says for a tile with no picture. Shrunk to fit rather than
+/// cut: `NO S` reads as a fault, `NO SIGNAL` smaller reads as a state.
+pub fn paint_no_signal(painter: &egui::Painter, cell: egui::Rect, style: UmdStyle) {
+    let mut size = style.big * NO_SIGNAL_SCALE;
+    let galley = loop {
+        let galley = painter.layout_no_wrap(
+            NO_SIGNAL_TEXT.to_string(),
+            egui::FontId::proportional(size),
+            BIG_INK,
+        );
+        let fits = galley.size().x + 2.0 * (style.pad + style.inset) <= cell.width();
+        if fits || size <= style.big * 0.5 {
+            break galley;
         }
+        size *= 0.85;
+    };
+    if galley.size().x + 2.0 * style.pad > cell.width() {
+        return;
     }
-}
-
-/// The plate's background luma, for a test that wants to say what a label
-/// is drawn *on* without reaching into the shader.
-pub const fn plate_luma() -> u32 {
-    LUMA_BLACK as u32
+    let plate = egui::Rect::from_center_size(
+        cell.center(),
+        galley.size() + egui::vec2(2.0 * style.pad, 2.0 * style.pad),
+    );
+    painter.rect_filled(plate, 0.0, PLATE);
+    painter.galley(
+        plate.min + egui::vec2(style.pad, style.pad),
+        galley,
+        BIG_INK,
+    );
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::source::SdpInput;
 
-    const WALL: (u32, u32) = (1920, 1080);
-
-    fn runs(label: &str, has_picture: bool, cell: (u32, u32, u32, u32)) -> Vec<LabelRun<'_>> {
-        let mut out = Vec::new();
-        runs_for_tile(0, label, has_picture, cell, WALL, &mut out);
-        out
-    }
-
-    #[test]
-    fn a_fed_tile_gets_one_run_in_its_own_bottom_left_corner() {
-        let cell = (960, 540, 960, 540);
-        let out = runs("PGM", true, cell);
-        assert_eq!(out.len(), 1);
-        let run = &out[0];
-        assert_eq!(run.index, 0);
-        assert_eq!(run.chars, 3);
-        let (x, y, w, h) = run.rect;
-        assert!(
-            x > cell.0 && x < cell.0 + cell.2,
-            "inside the cell's x span"
-        );
-        assert!(y + h <= cell.1 + cell.3, "above the cell's bottom edge");
-        assert!(y > cell.1 + cell.3 / 2, "in the bottom half");
-        assert!(w > 0);
-    }
-
-    #[test]
-    fn an_unfed_tile_says_so_as_well_as_naming_itself() {
-        let out = runs("CAM 4", false, (0, 0, 960, 540));
-        assert_eq!(out.len(), 2);
-        assert_eq!(out[0].text, "CAM 4");
-        assert_eq!(out[1].text, NO_SIGNAL_TEXT);
-        assert_eq!(out[1].index, 1);
-        assert!(
-            out[1].scale > out[0].scale,
-            "the no-signal line is drawn bigger than the label"
-        );
-    }
-
-    #[test]
-    fn a_label_too_long_for_its_tile_is_shortened_rather_than_overflowing() {
-        let cell = (0, 0, 160, 120);
-        let out = runs("A VERY LONG TILE NAME INDEED", true, cell);
-        let run = &out[0];
-        assert!(run.chars < 28, "truncated to {}", run.chars);
-        assert!(run.chars > 0);
-        assert!(run.rect.0 + run.rect.2 <= cell.2, "stays inside the cell");
-    }
-
-    /// `NO S` reads as a bug; `NO SIGNAL` smaller reads as a state.
-    #[test]
-    fn the_no_signal_line_shrinks_rather_than_truncating() {
-        let wanted = NO_SIGNAL_TEXT.chars().count() as u32;
-        // Wide enough for the words at 1x and nowhere near 2x.
-        let out = runs("CAM", false, (0, 0, 70, 40));
-        let no_signal = out
-            .iter()
-            .find(|run| run.text == NO_SIGNAL_TEXT)
-            .expect("an unfed tile says so");
-        assert_eq!(
-            no_signal.chars, wanted,
-            "the no-signal line was cut to {} of {wanted} characters",
-            no_signal.chars
-        );
-    }
-
-    /// And when even 1x will not fit, it says nothing rather than
-    /// something misleading.
-    #[test]
-    fn a_tile_too_small_for_the_whole_no_signal_line_omits_it() {
-        let out = runs("C", false, (0, 0, 40, 30));
-        assert!(
-            out.iter().all(|run| run.text != NO_SIGNAL_TEXT),
-            "a tile too narrow for the words drew some of them anyway"
-        );
-    }
-
-    #[test]
-    fn a_tile_with_no_room_for_text_gets_none() {
-        assert!(runs("PGM", true, (0, 0, 8, 4)).is_empty());
-    }
-
-    #[test]
-    fn a_run_never_leaves_the_wall() {
-        // A cell hanging off the right edge: the layout allows it, the
-        // planes do not.
-        let mut out = Vec::new();
-        runs_for_tile(0, "EDGE", true, (1800, 900, 400, 300), WALL, &mut out);
-        for run in &out {
-            let (x, y, w, h) = run.rect;
-            assert!(x + w <= WALL.0 && y + h <= WALL.1, "{:?}", run.rect);
+    fn live(sdp: &str) -> SourceSpec {
+        SourceSpec::Live {
+            sdp: Some(SdpInput {
+                what: "test".to_string(),
+                text: sdp.to_string(),
+            }),
+            addr: None,
+            port: None,
+            width: None,
+            height: None,
+            payload_type: None,
+            iface: None,
+            codec_dir: None,
         }
     }
 
+    fn sdp(origin: &str, name: &str) -> String {
+        format!(
+            "v=0\r\no=- 1 1 IN IP4 {origin}\r\ns={name}\r\nt=0 0\r\n\
+             m=video 5004 RTP/AVP 96\r\nc=IN IP4 239.21.10.1/64\r\n\
+             a=rtpmap:96 raw/90000\r\n"
+        )
+    }
+
+    /// The owner's two machines' patterns, told apart.
     #[test]
-    fn glyph_rows_are_packed_as_the_shader_indexes_them() {
-        let mut rows = Vec::new();
-        pack_glyph_rows("ab", 2, &mut rows);
-        assert_eq!(rows.len(), 2 * GLYPH_ROWS as usize);
-        // Lowercase reaches the font upper-cased, or every glyph would be
-        // a gap.
-        assert_eq!(rows[0], u32::from(glyph('A')[0]));
-        assert_eq!(rows[GLYPH_ROWS as usize], u32::from(glyph('B')[0]));
-        assert!(rows.iter().any(|&bits| bits != 0));
+    fn a_lunalux_stream_is_shown_by_the_name_it_carries() {
+        let a = source_name(&live(&sdp("10.0.0.12", "the-brain · Pattern 1")));
+        let b = source_name(&live(&sdp("10.0.0.100", "prawnstar · Pattern 1")));
+        assert_eq!(a, "the-brain · Pattern 1");
+        assert_eq!(b, "prawnstar · Pattern 1");
+        assert_ne!(a, b);
+    }
+
+    /// A stream from somewhere else names itself however it likes — two
+    /// converters both called `Output 1` are told apart by where they are.
+    #[test]
+    fn any_other_stream_is_its_name_and_where_it_comes_from() {
+        assert_eq!(
+            source_name(&live(&sdp("10.0.0.2", "Output 1"))),
+            "Output 1 · 10.0.0.2"
+        );
+        assert_eq!(
+            source_name(&live(&sdp("0.0.0.0", "-"))),
+            "239.21.10.1:5004",
+            "no name and no origin: where it is"
+        );
     }
 
     #[test]
-    fn packing_honours_the_truncation_the_geometry_decided() {
-        let mut rows = Vec::new();
-        pack_glyph_rows("LONG NAME", 4, &mut rows);
-        assert_eq!(rows.len(), 4 * GLYPH_ROWS as usize);
+    fn a_routed_tile_says_its_source_big_and_its_slot_small() {
+        let routed = Umd {
+            slot: "Tile 1".into(),
+            source: Some("the-brain · Pattern 1".into()),
+        };
+        assert_eq!(routed.big(), "the-brain · Pattern 1");
+        assert_eq!(routed.small(), Some("Tile 1"));
     }
 
-    /// The plate is sized for what the shader draws: the last character
-    /// has no gap after it.
+    /// "TILE n is what an unrouted tile says, nothing else."
     #[test]
-    fn the_plate_hugs_the_text() {
-        let (w, _) = plate_size(1, 1);
-        assert_eq!(w, GLYPH_COLS + 2 * PLATE_MARGIN);
-        let (w2, _) = plate_size(2, 1);
-        assert_eq!(w2, GLYPH_COLS * 2 + 1 + 2 * PLATE_MARGIN);
+    fn an_unrouted_tile_says_its_slot_and_nothing_else() {
+        let empty = Umd {
+            slot: "Tile 3".into(),
+            source: None,
+        };
+        assert_eq!(empty.big(), "Tile 3");
+        assert_eq!(empty.small(), None);
+    }
+
+    /// Same share of the tile, whatever the unit: a UMD on a 4K wall is
+    /// twice the pixels of one at 1080p and the same size on the picture.
+    #[test]
+    fn a_umd_takes_the_same_share_of_its_tile_at_any_raster() {
+        let hd = UmdStyle::for_cell(540.0, 0.0);
+        let uhd = UmdStyle::for_cell(1080.0, 0.0);
+        assert!((uhd.big - 2.0 * hd.big).abs() < 1e-3);
+        assert!((hd.big - 29.7).abs() < 0.1, "{}", hd.big);
+        // A window dragged small keeps a readable floor.
+        assert_eq!(UmdStyle::for_cell(40.0, 11.0).big, 11.0);
+    }
+
+    /// The painter, run: a routed tile's plate sits in its bottom-left
+    /// corner, inside the tile, and carries two lines.
+    #[test]
+    fn the_plate_sits_in_the_bottom_left_of_its_own_tile() {
+        let ctx = egui::Context::default();
+        let cell = egui::Rect::from_min_size(egui::pos2(960.0, 540.0), egui::vec2(960.0, 540.0));
+        ctx.begin_pass(egui::RawInput::default());
+        {
+            let painter = ctx.layer_painter(egui::LayerId::background());
+            paint_umd(
+                &painter,
+                cell,
+                &Umd {
+                    slot: "Tile 4".into(),
+                    source: Some("the-brain · Pattern 1".into()),
+                },
+                UmdStyle::for_cell(cell.height(), 0.0),
+            );
+        }
+        let mut output = ctx.end_pass();
+        // epaint panics on a texture delta dropped unapplied (M3-05).
+        output.textures_delta.clear();
+        let plates: Vec<egui::Rect> = output
+            .shapes
+            .iter()
+            .filter_map(|clipped| match &clipped.shape {
+                egui::Shape::Rect(rect) => Some(rect.rect),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(plates.len(), 1, "one plate");
+        let plate = plates[0];
+        assert!(cell.contains_rect(plate), "{plate:?} inside {cell:?}");
+        assert!(plate.left() - cell.left() < 20.0, "at the left");
+        assert!(cell.bottom() - plate.bottom() < 20.0, "at the bottom");
+        let texts = output
+            .shapes
+            .iter()
+            .filter(|clipped| matches!(clipped.shape, egui::Shape::Text(_)))
+            .count();
+        assert_eq!(texts, 2, "a big line and a small one");
     }
 }

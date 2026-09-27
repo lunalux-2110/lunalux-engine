@@ -637,6 +637,7 @@ pub fn run(sources: RunningSources, options: RunOptions) -> Result<RunReport, St
     let composition = Arc::new(
         composition.unwrap_or_else(|| Composition::in_order(Layout::grid(streams), streams)),
     );
+    let wall_rasters = rasters_of(&walls);
     let mut app = Viewer {
         views,
         proxy,
@@ -683,6 +684,8 @@ pub fn run(sources: RunningSources, options: RunOptions) -> Result<RunReport, St
         naming: None,
         wall: wall.map(crate::chrome::WallUi::new),
         modifiers: winit::keyboard::ModifiersState::empty(),
+        wall_rasters,
+        wall_words: egui::Context::default(),
     };
     if let Some(on_start) = on_start {
         on_start(Patcher {
@@ -881,6 +884,12 @@ struct Viewer {
     /// Which modifier keys are down, for ⌘Q and ⌘, — winit reports them
     /// as their own event rather than on each key.
     modifiers: winit::keyboard::ModifiersState,
+    /// The rasters the wall is being re-sent at, so its words can be laid
+    /// out at each (MV-09). Empty when nothing is re-sent.
+    wall_rasters: Vec<(u32, u32)>,
+    /// The context the wall's words are laid out in — its own, because its
+    /// screen is a re-send's raster, not this window.
+    wall_words: egui::Context,
 }
 
 /// A stream set on its way to the retirement thread, and whether its
@@ -1046,6 +1055,8 @@ impl Viewer {
             rename,
             naming,
             wall,
+            wall_rasters,
+            wall_words: wall_words_ctx,
             ..
         } = self;
         let (Some(ui), Some(render), Some(sources)) =
@@ -1170,6 +1181,26 @@ impl Viewer {
             // here, and dropping one unapplied is exactly the M3-05 abort.
             textures: Textures(output.textures_delta),
         });
+
+        // The wall's words, at each raster it is re-sent at (MV-09): the
+        // same words, painter and style as the UMDs just drawn above, in
+        // the wall's pixels rather than the window's points.
+        if *tile_chrome {
+            let mut done: Vec<(u32, u32)> = Vec::new();
+            for &raster in wall_rasters.iter() {
+                if done.contains(&raster) {
+                    continue;
+                }
+                done.push(raster);
+                let (primitives, textures) =
+                    wall_words(wall_words_ctx, raster, sources, &shown, composition, now);
+                render.send(ToRender::WallWords {
+                    raster,
+                    primitives,
+                    textures: Textures(textures),
+                });
+            }
+        }
     }
 
     /// Take a new set of streams for a window that is already open.
@@ -1626,12 +1657,17 @@ impl ApplicationHandler<UserEvent> for Viewer {
             }
             UserEvent::Fullscreen(on) => self.set_fullscreen(on),
             UserEvent::Close => self.begin_shutdown(event_loop),
-            UserEvent::Walls(sinks) => match self.render.as_ref() {
-                Some(render) => render.send(ToRender::Walls(sinks)),
-                // Not open yet: the render thread will be handed these
-                // with everything else it starts with.
-                None => self.walls = sinks,
-            },
+            UserEvent::Walls(sinks) => {
+                // The words are laid out at whatever rasters the wall is
+                // now re-sent at (MV-09).
+                self.wall_rasters = rasters_of(&sinks);
+                match self.render.as_ref() {
+                    Some(render) => render.send(ToRender::Walls(sinks)),
+                    // Not open yet: the render thread will be handed these
+                    // with everything else it starts with.
+                    None => self.walls = sinks,
+                }
+            }
             // The render thread has swapped to the new streams and let go
             // of the old ones, so this thread now holds the only reference
             // and can send them to be shut down somewhere that may block.
@@ -1926,10 +1962,11 @@ fn draw_tiles(
 
         let state = stream.map(|(_, shown)| shown.stats.signal(now));
         let card = match (stream, state) {
-            // Nothing was ever patched here. Say so in its own words.
+            // Nothing is routed here: NO SIGNAL, as the wire says it
+            // (MV-09). The tile's name is its UMD's, bottom-left.
             (None, _) => Some(vec![
-                format!("{} — empty", tile.label()),
-                "no stream patched to this tile".to_string(),
+                crate::labels::NO_SIGNAL_TEXT.to_string(),
+                "Nothing is routed to this tile.".to_string(),
             ]),
             (Some((stream, shown)), Some(state)) if state != SignalState::Live => {
                 Some(no_signal_lines(
@@ -2004,40 +2041,85 @@ fn draw_tiles(
         if !chrome.labels {
             continue;
         }
-        egui::Area::new(egui::Id::new(("tile-umd", index)))
-            .fixed_pos(egui::pos2(rect.min.x + 4.0, rect.max.y - 4.0))
-            .pivot(egui::Align2::LEFT_BOTTOM)
-            .constrain_to(rect)
-            .show(ctx, |ui| {
-                ui.set_max_width((w - 8.0).max(40.0));
-                egui::Frame::NONE
-                    .fill(egui::Color32::from_black_alpha(0xB0))
-                    .inner_margin(egui::Margin::symmetric(5, 2))
-                    .corner_radius(3.0)
-                    .show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 6.0;
-                            ui.label(
-                                egui::RichText::new(tile.label())
-                                    .color(egui::Color32::from_gray(0xF0))
-                                    .strong(),
-                            );
-                            // Only when it adds something: a tile called
-                            // `Camera 1` showing `Camera 1` does not need
-                            // to say it twice.
-                            if let Some((stream, _)) = stream {
-                                if stream.label() != tile.label() {
-                                    ui.label(
-                                        egui::RichText::new(stream.label())
-                                            .color(egui::Color32::from_gray(0xB0))
-                                            .small(),
-                                    );
-                                }
-                            }
-                        });
-                    });
-            });
+        // The UMD: the same painter, the same style and the same words the
+        // wire's are drawn with (MV-09) — sized from the tile, with a floor
+        // so a window dragged small keeps text it can read.
+        let umd = crate::labels::Umd {
+            slot: tile.label().to_string(),
+            source: stream.map(|(stream, _)| crate::labels::source_name(stream.spec())),
+        };
+        crate::labels::paint_umd(
+            &ctx.layer_painter(egui::LayerId::new(
+                egui::Order::Background,
+                egui::Id::new("tile-umds"),
+            )),
+            rect,
+            &umd,
+            crate::labels::UmdStyle::for_cell(rect.height(), UMD_FLOOR_POINTS),
+        );
     }
+}
+
+/// The rasters a set of re-sends is composed at.
+fn rasters_of(walls: &[Box<dyn crate::resend::WallSink>]) -> Vec<(u32, u32)> {
+    walls.iter().map(|wall| wall.raster()).collect()
+}
+
+/// The smallest big line a window's UMD is drawn at, in points: below
+/// this a tile's name stops being something to read.
+const UMD_FLOOR_POINTS: f32 = 11.0;
+
+/// The wall's words at `raster` (MV-09): every tile's UMD, and NO SIGNAL
+/// where a tile has no picture, laid out by the same painter the window's
+/// UMDs are, in the wall's own pixels, for the render thread to paint and
+/// burn into that raster's re-send.
+fn wall_words(
+    ctx: &egui::Context,
+    raster: (u32, u32),
+    sources: &RunningSources,
+    display: &[StreamDisplay],
+    composition: &Composition,
+    now: Instant,
+) -> (Vec<egui::ClippedPrimitive>, egui::TexturesDelta) {
+    use crate::viewstats::SignalState;
+    let (width, height) = raster;
+    let input = egui::RawInput {
+        screen_rect: Some(egui::Rect::from_min_size(
+            egui::Pos2::ZERO,
+            egui::vec2(width as f32, height as f32),
+        )),
+        // A 4K wall's big line is ~60 px; the atlas must be able to hold it.
+        max_texture_side: Some(8192),
+        ..Default::default()
+    };
+    let layout = composition.layout();
+    ctx.begin_pass(input);
+    {
+        let painter = ctx.layer_painter(egui::LayerId::background());
+        for (index, tile) in layout.tiles().iter().enumerate() {
+            let (x, y, w, h) = layout.cell(index, width, height);
+            if w < 1.0 || h < 1.0 {
+                continue;
+            }
+            let cell = egui::Rect::from_min_size(egui::pos2(x, y), egui::vec2(w, h));
+            let stream = composition
+                .stream_in_tile(index)
+                .and_then(|s| Some((sources.streams().get(s)?, display.get(s)?)));
+            let style = crate::labels::UmdStyle::for_cell(h, 0.0);
+            let fed = stream.is_some_and(|(_, shown)| shown.stats.signal(now) == SignalState::Live);
+            if !fed {
+                crate::labels::paint_no_signal(&painter, cell, style);
+            }
+            let umd = crate::labels::Umd {
+                slot: tile.label().to_string(),
+                source: stream.map(|(stream, _)| crate::labels::source_name(stream.spec())),
+            };
+            crate::labels::paint_umd(&painter, cell, &umd, style);
+        }
+    }
+    let output = ctx.end_pass();
+    let primitives = ctx.tessellate(output.shapes, output.pixels_per_point);
+    (primitives, output.textures_delta)
 }
 
 /// The wall's two switches, as the tiles are drawn (MV-10).

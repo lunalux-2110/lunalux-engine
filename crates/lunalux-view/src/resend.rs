@@ -75,8 +75,6 @@ use lunalux_stream::PlanarFrame;
 
 #[cfg(target_os = "macos")]
 use crate::compose::{ComposeError, TileSource, WallCompositor};
-#[cfg(target_os = "macos")]
-use crate::labels::LabelRun;
 
 /// Where a composed wall goes, and whether it wants one right now.
 ///
@@ -232,18 +230,14 @@ pub struct Resend {
 #[cfg(target_os = "macos")]
 impl Resend {
     /// Build the compositor this sink needs.
-    ///
-    /// `label_tiles` is the layout's tile count, which is not `streams`:
-    /// an unfed tile has no stream and still carries words (MV-04).
     pub fn new(
         device: &wgpu::Device,
         sink: Box<dyn WallSink>,
         streams: usize,
-        label_tiles: usize,
     ) -> Result<Self, ComposeError> {
         let (width, height) = sink.raster();
         let slots = sink.slots();
-        let compositor = WallCompositor::new(device, width, height, slots, streams, label_tiles)?;
+        let compositor = WallCompositor::new(device, width, height, slots, streams)?;
         Ok(Self {
             sink,
             compositor,
@@ -275,8 +269,14 @@ impl Resend {
     }
 
     /// A different set of streams is being shown.
-    pub fn rebind(&mut self, device: &wgpu::Device, streams: usize, label_tiles: usize) {
-        self.compositor.invalidate_all(device, streams, label_tiles);
+    pub fn rebind(&mut self, device: &wgpu::Device, streams: usize) {
+        self.compositor.invalidate_all(device, streams);
+    }
+
+    /// Where the wall's words are painted before [`Self::pass`] burns
+    /// them in (MV-09).
+    pub fn overlay_view(&self) -> &wgpu::TextureView {
+        self.compositor.overlay_view()
     }
 
     /// Compose one wall and, if an earlier one has finished on the GPU,
@@ -291,7 +291,7 @@ impl Resend {
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         tiles: &[TileSource<'_>],
-        labels: &[LabelRun<'_>],
+        words: bool,
     ) {
         // Deliver first: a frame that finished during the last pass should
         // reach the encoder now rather than waiting for this one's work.
@@ -351,7 +351,7 @@ impl Resend {
         });
         if let Err(e) = self
             .compositor
-            .record(device, queue, &mut encoder, slot, tiles, labels)
+            .record(device, queue, &mut encoder, slot, tiles, words)
         {
             self.complain(&format!("the wall could not be composed: {e}"));
             self.stats.failed += 1;

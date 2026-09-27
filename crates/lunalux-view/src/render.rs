@@ -117,6 +117,14 @@ pub enum ToRender {
     /// off, or reconfigured while the window stays up. The compositors are
     /// rebuilt here against the wall as it stands.
     Walls(Vec<Box<dyn crate::resend::WallSink>>),
+    /// The wall's words at one raster (MV-09): the tiles' UMDs, laid out
+    /// on the window thread by the painter the window's own UMDs use, at
+    /// a re-send's raster, for this thread to paint and burn in.
+    WallWords {
+        raster: (u32, u32),
+        primitives: Vec<egui::ClippedPrimitive>,
+        textures: Textures,
+    },
     /// The `s` key: write another snapshot.
     Snapshot,
     /// Finish the pass in flight and stop.
@@ -538,6 +546,114 @@ struct WindowState {
     /// rather than storing ones nothing will ever read.
     #[cfg(target_os = "macos")]
     resends: Vec<Resend>,
+    /// What paints the wall's words, and what it was last given (MV-09).
+    #[cfg(target_os = "macos")]
+    words: WallWords,
+}
+
+/// The wall's words on this thread: their own egui renderer — their own
+/// font atlas, laid out by their own context on the window thread, so its
+/// texture ids are not the window's — and the newest layout per raster.
+#[cfg(target_os = "macos")]
+struct WallWords {
+    renderer: egui_wgpu::Renderer,
+    by_raster: Vec<((u32, u32), Vec<egui::ClippedPrimitive>)>,
+    freed: Vec<egui::TextureId>,
+}
+
+#[cfg(target_os = "macos")]
+impl WallWords {
+    fn new(device: &wgpu::Device) -> Self {
+        Self {
+            renderer: egui_wgpu::Renderer::new(
+                device,
+                crate::compose::OVERLAY_FORMAT,
+                egui_wgpu::RendererOptions::default(),
+            ),
+            by_raster: Vec::new(),
+            freed: Vec::new(),
+        }
+    }
+
+    /// Take a new layout for `raster`, and the texture changes it came
+    /// with.
+    fn take(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        raster: (u32, u32),
+        primitives: Vec<egui::ClippedPrimitive>,
+        textures: &egui::epaint::textures::TexturesDelta,
+    ) {
+        #[allow(clippy::iter_over_hash_type)]
+        for (id, deltas) in &textures.set {
+            for delta in deltas {
+                self.renderer.update_texture(device, queue, *id, delta);
+            }
+        }
+        self.freed.extend(textures.free.iter().copied());
+        match self.by_raster.iter_mut().find(|(at, _)| *at == raster) {
+            Some((_, held)) => *held = primitives,
+            None => self.by_raster.push((raster, primitives)),
+        }
+    }
+
+    /// Paint the newest words for `raster` into `target`, cleared first.
+    /// `false` when there are none yet — the window has not laid any out.
+    fn paint(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        raster: (u32, u32),
+        target: &wgpu::TextureView,
+    ) -> bool {
+        let Some((_, primitives)) = self.by_raster.iter().find(|(at, _)| *at == raster) else {
+            return false;
+        };
+        let screen = egui_wgpu::ScreenDescriptor {
+            size_in_pixels: [raster.0, raster.1],
+            pixels_per_point: 1.0,
+        };
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("wall words"),
+        });
+        let jobs = self
+            .renderer
+            .update_buffers(device, queue, &mut encoder, primitives, &screen);
+        {
+            let mut pass = encoder
+                .begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("wall words"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: target,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            // Transparent: what nothing is painted on
+                            // leaves the picture alone.
+                            load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    depth_stencil_attachment: None,
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                    multiview_mask: None,
+                })
+                .forget_lifetime();
+            self.renderer.render(&mut pass, primitives, &screen);
+        }
+        queue.submit(jobs.into_iter().chain([encoder.finish()]));
+        true
+    }
+
+    /// Release what egui has finished with, after the paints that might
+    /// have used it.
+    fn release(&mut self) {
+        for id in self.freed.drain(..) {
+            self.renderer.free_texture(&id);
+        }
+    }
 }
 
 impl WindowState {
@@ -559,7 +675,7 @@ impl WindowState {
         let resends = {
             let mut built = Vec::with_capacity(walls.len());
             for sink in walls {
-                match Resend::new(&gpu.device, sink, streams, composition.layout().len()) {
+                match Resend::new(&gpu.device, sink, streams) {
                     Ok(resend) => {
                         let (width, height) = resend.raster();
                         lunalux_log::say!(
@@ -586,6 +702,8 @@ impl WindowState {
                     .to_string(),
             );
         }
+        #[cfg(target_os = "macos")]
+        let words = WallWords::new(&gpu.device);
         let blit = Blit::new(&gpu.device, format);
         #[cfg(target_os = "linux")]
         let planar = crate::planar_view::PlanarPass::new(&gpu.device);
@@ -606,6 +724,8 @@ impl WindowState {
             pixels_per_point: 1.0,
             freed: Vec::new(),
             no_drawable: false,
+            #[cfg(target_os = "macos")]
+            words,
             #[cfg(target_os = "macos")]
             resends,
         })
@@ -661,11 +781,7 @@ impl WindowState {
                     // new tiles once they have pictures.
                     #[cfg(target_os = "macos")]
                     for resend in self.resends.iter_mut() {
-                        resend.rebind(
-                            &self.gpu.device,
-                            fresh_views.len().max(1),
-                            composition.layout().len(),
-                        );
+                        resend.rebind(&self.gpu.device, fresh_views.len().max(1));
                     }
                     self.composition = composition;
                     *views = fresh_views;
@@ -678,6 +794,24 @@ impl WindowState {
                     notify(FromRender::Rebound);
                 }
                 Ok(ToRender::Walls(sinks)) => self.replace_walls(sinks, views.len()),
+                Ok(ToRender::WallWords {
+                    raster,
+                    primitives,
+                    textures,
+                }) => {
+                    #[cfg(target_os = "macos")]
+                    self.words.take(
+                        &self.gpu.device,
+                        &self.gpu.queue,
+                        raster,
+                        primitives,
+                        &textures.0,
+                    );
+                    // Nowhere to burn them in off Darwin (ADR 0025).
+                    #[cfg(not(target_os = "macos"))]
+                    let _ = (raster, primitives);
+                    drop(textures);
+                }
                 Ok(ToRender::Snapshot) => {
                     if let Some(snapshot) = snapshot.as_mut() {
                         snapshot.retrigger();
@@ -704,12 +838,7 @@ impl WindowState {
     fn replace_walls(&mut self, sinks: Vec<Box<dyn crate::resend::WallSink>>, streams: usize) {
         self.resends.clear();
         for sink in sinks {
-            match Resend::new(
-                &self.gpu.device,
-                sink,
-                streams.max(1),
-                self.composition.layout().len(),
-            ) {
+            match Resend::new(&self.gpu.device, sink, streams.max(1)) {
                 Ok(resend) => {
                     let (width, height) = resend.raster();
                     lunalux_log::say!(
@@ -909,6 +1038,7 @@ impl WindowState {
             tiles: window_tiles,
             composition,
             resends,
+            words: words_state,
             ..
         } = self;
 
@@ -942,33 +1072,20 @@ impl WindowState {
                 })
                 .collect();
 
-            // The words, placed by *tile* rather than by stream: a tile
-            // with nothing routed to it has no stream and still has a name
-            // to say and a no-signal line to show.
-            let mut labels = Vec::new();
-            if resend.labels() {
-                let layout = composition.layout();
-                for (tile, placed) in layout.tiles().iter().enumerate() {
-                    let (x, y, w, h) = layout.cell(tile, width, height);
-                    if w < 1.0 || h < 1.0 {
-                        continue;
-                    }
-                    let fed = composition
-                        .stream_in_tile(tile)
-                        .and_then(|stream| window_tiles.get(stream))
-                        .is_some_and(|tile| tile.has_picture);
-                    crate::labels::runs_for_tile(
-                        tile,
-                        placed.label(),
-                        fed,
-                        (x as u32, y as u32, w as u32, h as u32),
-                        (width, height),
-                        &mut labels,
-                    );
-                }
-            }
-            resend.pass(&gpu.device, &gpu.queue, &tiles, &labels);
+            // The words: the window laid them out at this raster, with the
+            // painter its own UMDs use (MV-09), and they are painted here
+            // and burnt in after the pictures — when this output carries
+            // words at all.
+            let words = resend.labels()
+                && words_state.paint(
+                    &gpu.device,
+                    &gpu.queue,
+                    (width, height),
+                    resend.overlay_view(),
+                );
+            resend.pass(&gpu.device, &gpu.queue, &tiles, words);
         }
+        words_state.release();
     }
 
     /// The other platforms' re-send: there is not one. ADR 0025 puts
