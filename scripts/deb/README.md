@@ -27,13 +27,12 @@ The operator never types `setcap`, `usermod` or `apt install avahi`.
 |---|---|
 | `postinst`, `prerm`, `postrm` | `DEBIAN/` — `maint-common.sh` is pasted into each at `#LUNALUX_COMMON#` |
 | `lunalux-bench.service` | `/usr/lib/systemd/user/` |
-| `lunalux-bench-open` | `/usr/bin/` — what Bench's launcher runs |
-| `org.lunalux.bench.desktop` | `/usr/share/applications/` — Bench in the app grid, the TV icon |
 | `70-lunalux-ptp.rules` | `/usr/lib/udev/rules.d/` |
 
-Beside them, from `scripts/assets/linux/`: the Viewer and Multiviewer
-launchers (LX-05) and the `hicolor` icons. Every launcher's `Exec` is made
-absolute (`/usr/bin/...`) at build time.
+Beside them, from `scripts/assets/linux/`: the launchers — Viewer and
+Multiviewer (LX-05), Bench and the `lunalux-bench-open` it runs (LX-07,
+shared with the source build) — and the `hicolor` icons. Every launcher's
+`Exec` is made absolute (`/usr/bin/...`) at build time.
 
 ## Bench on Linux
 
@@ -41,6 +40,11 @@ Bench is a background server and a browser page. The service runs it for
 the logged-in desktop user, tied to the graphical session so that viewers it
 opens get a screen. The app-grid launcher starts the service if it is not
 running, waits for the page, and opens it. It never starts a second Bench.
+
+A Bench started outside the desktop (over ssh) has no screen for a viewer
+(LX-07). It says so in Connections rather than opening nothing, and the
+launcher replaces it with the service's: it hands the user manager the
+desktop's display, asks that Bench to stop, and restarts the service.
 
 ## Removing
 
@@ -62,8 +66,11 @@ They share no file. Three things meet:
 - **PATH**: in a terminal, `~/.local/bin` comes first.
 - **App grid**: `~/.local/share/applications` replaces `/usr/share/applications`
   for launchers of the same name, so the dev Viewer launcher wins.
-- **Bench's port**: the package's Bench starts at login. To run a dev Bench
-  instead, on that account only: `systemctl --user mask --now lunalux-bench.service`.
+- **Bench's service**: the source build installs its own
+  `~/.config/systemd/user/lunalux-bench.service` (LX-07), which outranks the
+  package's for that account, so the Bench that starts at login is the dev
+  one. Remove that file (and `systemctl --user daemon-reload`) to go back
+  to the package's.
 
 `linux-dev-update.sh setup` reports all three when the package is installed.
 

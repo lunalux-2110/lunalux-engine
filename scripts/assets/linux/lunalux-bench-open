@@ -1,0 +1,124 @@
+#!/bin/bash
+# LunaLux Bench's app-grid launcher (LX-06, LX-07): open the page of the
+# Bench the systemd user service runs. It never starts a second Bench — a
+# second one could not have the port anyway — it asks the service to be
+# running (a no-op when it already is), waits for the page to answer, and
+# opens it in the default browser.
+#
+# Installed beside `lunalux-bench` by both installs: /usr/bin by the .deb,
+# ~/.local/bin by linux-dev-update.sh, each with its own
+# org.lunalux.bench.desktop to run it. It has no terminal: anything that
+# goes wrong is said in a dialog (zenity, as the viewer does), falling back
+# to a desktop notification and then stderr.
+#
+# LX-07: Bench runs inside the desktop session. On the bench day of
+# 2026-09-26 a Bench started over ssh (no WAYLAND_DISPLAY, no DISPLAY)
+# held the port, accepted routes and could open no viewer. This launcher
+# runs on the desktop, so it has the display: it hands it to the user
+# manager, and a Bench that says it has none (`has_display` in
+# /api/status) is asked to stop and started again by the service, where
+# it can open windows.
+set -u
+
+UNIT=lunalux-bench.service
+# The Bench beside this script, so the .deb's launcher opens the .deb's
+# Bench and a source build's opens its own.
+BENCH="$(dirname "$(readlink -f "$0")")/lunalux-bench"
+# Long enough for a first start on a box that has never run Bench (it
+# writes its settings file and brings up its NMOS node first). Short
+# enough that a Bench that is not coming is reported, not waited on.
+WAIT_SECONDS=15
+
+tell() {
+    local message="$1"
+    if command -v zenity >/dev/null 2>&1; then
+        zenity --error --title="LunaLux Bench" --no-wrap --text="$message" 2>/dev/null && return
+    fi
+    if command -v notify-send >/dev/null 2>&1; then
+        notify-send --app-name="LunaLux Bench" --icon=org.lunalux.bench \
+            "LunaLux Bench" "$message" 2>/dev/null && return
+    fi
+    printf 'lunalux-bench-open: %s\n' "$message" >&2
+}
+
+# The desktop's display, for the service's Bench and every viewer it
+# opens. The desktop normally does this at login; doing it again costs
+# nothing and covers a session that did not.
+display_vars=()
+for var in WAYLAND_DISPLAY DISPLAY XAUTHORITY; do
+    [ -n "${!var:-}" ] && display_vars+=("$var")
+done
+if [ "${#display_vars[@]}" -gt 0 ]; then
+    systemctl --user import-environment "${display_vars[@]}" 2>/dev/null
+fi
+
+# A masked unit (an account that opted out) or no user manager at all
+# are not fatal here: something else may be serving the page, and
+# whether the page answers is the only thing that matters.
+systemctl --user start "$UNIT" 2>/dev/null
+
+# The page's address comes from Bench itself, so a port changed in
+# Settings is followed without this script knowing where settings live.
+if ! url="$("$BENCH" --check 2>/dev/null)" || [ -z "$url" ]; then
+    tell "LunaLux Bench could not read its settings.
+
+Run this in a terminal to see why:
+    lunalux-bench --check"
+    exit 1
+fi
+hostport="${url#http://}"
+host="${hostport%%:*}"
+port="${hostport##*:}"
+
+answers() {
+    # bash's /dev/tcp: no curl or netcat to depend on.
+    (exec 3<>"/dev/tcp/$host/$port") 2>/dev/null
+}
+
+# One request to the page's API, the reply on stdout. HTTP/1.0, so the
+# server closes when it has answered.
+get() {
+    (
+        exec 3<>"/dev/tcp/$host/$port" || exit 1
+        printf 'GET %s HTTP/1.0\r\nHost: %s\r\n\r\n' "$1" "$hostport" >&3
+        timeout 3 cat <&3
+    ) 2>/dev/null
+}
+
+wait_for_page() {
+    local deadline=$((SECONDS + WAIT_SECONDS))
+    until answers; do
+        [ "$SECONDS" -ge "$deadline" ] && return 1
+        sleep 0.25
+    done
+}
+
+not_answering() {
+    tell "LunaLux Bench is not answering at $url.
+
+See what it said:
+    journalctl --user -u $UNIT -n 30"
+    exit 1
+}
+
+wait_for_page || not_answering
+
+if [ "${#display_vars[@]}" -gt 0 ] && [[ "$(get /api/status)" == *'"has_display":false'* ]]; then
+    # A Bench that cannot open a window, and this launcher is on a desktop
+    # that can: replace it with the service's.
+    get /api/shutdown >/dev/null
+    deadline=$((SECONDS + 5))
+    while answers && [ "$SECONDS" -lt "$deadline" ]; do
+        sleep 0.25
+    done
+    systemctl --user restart "$UNIT" 2>/dev/null
+    wait_for_page || not_answering
+    if [[ "$(get /api/status)" == *'"has_display":false'* ]]; then
+        tell "LunaLux Bench is running, but it has no display to open viewers on.
+
+See how it was started:
+    systemctl --user status $UNIT"
+    fi
+fi
+
+exec xdg-open "$url"

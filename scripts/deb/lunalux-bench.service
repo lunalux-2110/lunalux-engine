@@ -4,8 +4,10 @@
 # (`systemctl --global enable`), so each person who logs in to the desktop
 # gets their own Bench, on their own settings, with no root at run time.
 #
-# To opt one account out (a dev box running its own Bench from
-# ~/.local/bin, which wants the same port):
+# A source build (scripts/linux-dev-update.sh) installs this same file,
+# ExecStart pointed at ~/.local/bin, to ~/.config/systemd/user, where it
+# outranks this one for that account (LX-07). To opt an account out
+# entirely:
 #     systemctl --user mask --now lunalux-bench.service
 # `disable` is not enough: the enable is global, and only a mask overrides
 # it for one account.

@@ -8,7 +8,9 @@ What a Linux desktop needs for LunaLux to appear with the **same icons** the Mac
 | `org.lunalux.viewer.desktop` | **LunaLux Viewer** in the app grid. `Exec` is the bare binary, so a click is the same zero-argument launch as a double-clicked `LunaLux Viewer.app`: it opens the configured device's stream, and it asks or explains in a dialog (zenity) rather than failing where nobody can see. |
 | `org.lunalux.multiview.desktop` | **LunaLux Multiviewer**, hidden from the grid (`NoDisplay=true`) because the Mac has no multiviewer app to match. It exists so a wall's window gets the family icon in the dock rather than a generic cog. Making it visible is one line. |
 | `icons/<N>x<N>/org.lunalux.viewer.png` | The Viewer's artwork (the cat watching the TV), for the `hicolor` theme. |
-| `icons/<N>x<N>/org.lunalux.bench.png` | Bench's artwork (the TV), for its launcher. The launcher itself is in `../../deb/`, because it opens the Bench the `.deb`'s service runs (LX-06). |
+| `org.lunalux.bench.desktop` | **LunaLux Bench** in the app grid (LX-06, LX-07). Runs `lunalux-bench-open`. |
+| `lunalux-bench-open` | Starts Bench's user service if it is not running, waits for the page and opens it in the browser. Installed beside `lunalux-bench`, which it asks for the page's address. A Bench with no display (started over ssh) is replaced by the service's. The service itself is `../../deb/lunalux-bench.service`; the source build installs a copy pointed at `~/.local/bin`. |
+| `icons/<N>x<N>/org.lunalux.bench.png` | Bench's artwork (the TV), for its launcher. |
 
 **Names are the mechanism.** GNOME finds a window's icon by matching the window's
 Wayland `app_id` (X11: `WM_CLASS`) to a `.desktop` file of that name. The windows claim
@@ -17,7 +19,7 @@ Wayland `app_id` (X11: `WM_CLASS`) to a `.desktop` file of that name. The window
 rename the others.
 
 **Who installs them.** `scripts/linux-dev-update.sh` installs these into
-`~/.local/share/{applications,icons}`. It rewrites `Exec` to the absolute path of the
+`~/.local/share/{applications,icons}` (and `lunalux-bench-open` into `~/.local/bin`). It rewrites `Exec` to the absolute path of the
 binary it installed, because a session's `PATH` is not guaranteed to hold `~/.local/bin`.
 The `.deb` (LX-06, `scripts/build-deb.sh`) ships them under `/usr/share` with `Exec`
 made absolute too (`/usr/bin/...`). A bare name would resolve through the session's
