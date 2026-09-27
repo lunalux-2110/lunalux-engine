@@ -27,8 +27,15 @@
 # `rx_throughput`/`tx_throughput`, `sender_loopback`,
 # `self_interop::..._for_45_seconds`, `multistream_receive`) — both are
 # `#[ignore]`d for reasons unrelated to this brief and stay opt-in.
+# TOOL-07: a machine-wide lock, so a second gate started while this one is
+# already running *waits* instead of racing it for CPU — the measured cause
+# of spurious failures like codec_acceptance's "the producer kept up"
+# (TEST-03). Taken before the pgrep preflight below, so two gates queue
+# here rather than both passing that check and starting together.
 set -uo pipefail
 cd "$(dirname "$0")/.." || exit 1
+source scripts/lib-gate-lock.sh
+gate_lock_acquire
 
 # ---------------------------------------------------------------- preflight
 # T-01's real finding: the suite is fast (~20s warm, ~2min cold) and every
@@ -37,7 +44,9 @@ cd "$(dirname "$0")/.." || exit 1
 # (syspolicyd) degrading under load. Measured on this Mac: a freshly linked
 # binary's first exec costs ~0.18s idle and 15-37s under contention, and a
 # gate links ~77 of them. So: refuse to start into a fight we know we lose.
-# GATE_ANYWAY=1 overrides, for the rare deliberate case.
+# GATE_ANYWAY=1 overrides, for the rare deliberate case. (The gate lock
+# above already keeps two *gates* from racing; this still catches a
+# foreign, non-gate cargo/rustc — e.g. a manual `cargo build`.)
 if [ "${GATE_ANYWAY:-}" != "1" ]; then
     # BSD pgrep: -x takes one full-match regex; a comma list matches nothing.
     OTHERS=$(pgrep -x 'cargo|rustc' 2>/dev/null | wc -l | tr -d ' ')

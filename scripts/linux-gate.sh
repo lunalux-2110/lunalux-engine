@@ -25,6 +25,11 @@
 # - The remote gate refuses to start if another cargo/rustc is running
 #   there. That is deliberate: two sessions gating the same box is the
 #   measured cause of 20-40 minute runs, and this box is shared.
+# - TOOL-07: this box also holds a machine-wide gate lock across the
+#   whole trip (test-gate.sh + clippy), so a second session's
+#   linux-gate.sh *waits* for this one instead of contending with it —
+#   the same lock scripts/test-gate.sh takes locally, held on the remote
+#   box instead. See scripts/lib-gate-lock.sh.
 # - `.git` is not copied. The remote tree is a build scratch, not a
 #   checkout: commit locally, sync, gate.
 set -uo pipefail
@@ -55,17 +60,39 @@ rsync -a --delete \
 # `bash -l` so rustup's ~/.cargo/bin is on PATH: a non-login SSH command
 # on Ubuntu gets a PATH without it, which is how you get "cargo: not
 # found" on a box that plainly has cargo.
-echo "==> gate on $HOST ($REMOTE)"
+#
+# TOOL-07: the gate and the clippy step run in ONE ssh session, both under
+# the same machine-wide gate lock (scripts/lib-gate-lock.sh, synced over
+# with the rest of scripts/) — so a second session's linux-gate.sh queues
+# behind this whole trip, not just the test half. The remote test-gate.sh
+# gets GATE_LOCK_HELD=1 so it does not try to acquire the lock again
+# itself: flock does not nest across separate opens of the same file, and
+# a nested acquire here would deadlock this session against itself. Two
+# exit codes cross back as marker lines, because one ssh call only hands
+# us one final status.
+echo "==> gate + clippy on $HOST ($REMOTE) (queues behind the machine's gate lock if another session holds it)"
+GATE_LOG="$(mktemp)"
 ssh -o BatchMode=yes "$HOST" \
-    "bash -lc 'cd ~/$REMOTE && CARGO_TARGET_DIR=\$HOME/$REMOTE/target bash scripts/test-gate.sh'"
-STATUS=$?
+    "bash -lc '
+        cd ~/$REMOTE &&
+        export CARGO_TARGET_DIR=\$HOME/$REMOTE/target &&
+        source scripts/lib-gate-lock.sh &&
+        gate_lock_acquire &&
+        {
+            GATE_LOCK_HELD=1 bash scripts/test-gate.sh
+            echo TOOL07_GATE_STATUS:\$?
+            cargo clippy --workspace --all-targets --all-features -- -D warnings
+            echo TOOL07_CLIPPY_STATUS:\$?
+        }
+    '" | tee "$GATE_LOG"
 
-# Run whatever the tests said: a clippy failure is worth knowing about in
-# the same trip, and it shares the gate's target/, so it is mostly warm.
-echo "==> clippy on $HOST ($REMOTE)"
-ssh -o BatchMode=yes "$HOST" \
-    "bash -lc 'cd ~/$REMOTE && CARGO_TARGET_DIR=\$HOME/$REMOTE/target cargo clippy --workspace --all-targets --all-features -- -D warnings'"
-CLIPPY=$?
+STATUS=$(grep -o 'TOOL07_GATE_STATUS:[0-9]*' "$GATE_LOG" | tail -1 | cut -d: -f2)
+CLIPPY=$(grep -o 'TOOL07_CLIPPY_STATUS:[0-9]*' "$GATE_LOG" | tail -1 | cut -d: -f2)
+rm -f "$GATE_LOG"
+# A missing marker (dropped connection, failed lock acquire) reads as a
+# failure, not a silent pass.
+STATUS="${STATUS:-1}"
+CLIPPY="${CLIPPY:-1}"
 
 echo "==> $HOST gate exit: $STATUS, clippy exit: $CLIPPY"
 if [ "$STATUS" -ne 0 ]; then
