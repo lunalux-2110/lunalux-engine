@@ -984,14 +984,22 @@ fn reopen_args(cli: &Cli, id: Option<&str>) -> Vec<String> {
         args.push("--wall".to_string());
         args.push(id.to_string());
     }
+    // The housekeeping this run was given goes along: a wall reopened
+    // without its codec directory would reopen with its outputs failed.
+    let absolute = |path: &PathBuf| {
+        std::fs::canonicalize(path)
+            .unwrap_or_else(|_| path.clone())
+            .display()
+            .to_string()
+    };
     if let Some(config) = &cli.config {
-        args.push("--config".to_string());
-        args.push(
-            std::fs::canonicalize(config)
-                .unwrap_or_else(|_| config.clone())
-                .display()
-                .to_string(),
-        );
+        args.extend(["--config".to_string(), absolute(config)]);
+    }
+    if let Some(dir) = &cli.codec_dir {
+        args.extend(["--codec-dir".to_string(), absolute(dir)]);
+    }
+    if let Some(port) = cli.node_service_port {
+        args.extend(["--node-service-port".to_string(), port.to_string()]);
     }
     args
 }
@@ -1378,6 +1386,36 @@ mod tests {
         let given = |id: &str| typed.iter().any(|t| t == id);
         let cli = Cli::try_parse_from(["lunalux-multiview", "--wall", "1"]).expect("parses");
         assert_eq!(overrides(&cli, &given, true).expect("fine"), json!({}));
+    }
+
+    /// What a login item and "Restart the wall" run: this wall, and the
+    /// housekeeping it was opened with — never this run's overrides.
+    #[test]
+    fn a_wall_reopens_as_itself_with_its_housekeeping() {
+        let cli = Cli::try_parse_from([
+            "lunalux-multiview",
+            "--codec-dir",
+            "/tmp",
+            "--node-service-port",
+            "7890",
+            "--resend-size",
+            "1280x720",
+        ])
+        .expect("parses");
+        let args = reopen_args(&cli, Some("2"));
+        let tmp = std::fs::canonicalize("/tmp")
+            .expect("/tmp is there")
+            .display()
+            .to_string();
+        let expected = [
+            "--wall",
+            "2",
+            "--codec-dir",
+            &tmp,
+            "--node-service-port",
+            "7890",
+        ];
+        assert_eq!(args[1..], expected.map(String::from));
     }
 
     #[test]
