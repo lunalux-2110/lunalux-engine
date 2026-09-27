@@ -392,7 +392,11 @@ mod macos {
 
     /// Open Bench, a line, Quit — the same two things in the app menu and
     /// the menu-bar item.
-    fn bench_menu(mtm: MainThreadMarker, delegate: &AppDelegate, with_keys: bool) -> Retained<NSMenu> {
+    fn bench_menu(
+        mtm: MainThreadMarker,
+        delegate: &AppDelegate,
+        with_keys: bool,
+    ) -> Retained<NSMenu> {
         let (open_key, quit_key) = if with_keys { ("o", "q") } else { ("", "") };
         let menu = NSMenu::new(mtm);
         menu.addItem(&menu_item(

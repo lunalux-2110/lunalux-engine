@@ -591,7 +591,10 @@ mod tests {
     fn a_bench_with_neither_display_variable_has_no_display_for_a_viewer() {
         use std::ffi::OsStr;
         let why = no_display_in(None, None).expect("nothing to open a window on");
-        assert!(why.starts_with("this machine has no display for a viewer"), "{why}");
+        assert!(
+            why.starts_with("this machine has no display for a viewer"),
+            "{why}"
+        );
         assert!(no_display_in(Some(OsStr::new("")), Some(OsStr::new(""))).is_some());
         assert_eq!(no_display_in(Some(OsStr::new("wayland-0")), None), None);
         assert_eq!(no_display_in(None, Some(OsStr::new(":0"))), None);
