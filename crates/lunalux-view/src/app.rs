@@ -1962,12 +1962,22 @@ fn draw_tiles(
 
         let state = stream.map(|(_, shown)| shown.stats.signal(now));
         let card = match (stream, state) {
-            // Nothing is routed here: NO SIGNAL, as the wire says it
-            // (MV-09). The tile's name is its UMD's, bottom-left.
-            (None, _) => Some(vec![
-                crate::labels::NO_SIGNAL_TEXT.to_string(),
-                "Nothing is routed to this tile.".to_string(),
-            ]),
+            // Nothing is routed here: NO SIGNAL, drawn by the painter the
+            // wire's is (MV-09), so the window and an SDI monitor show the
+            // same thing. The tile's name is its UMD's, bottom-left. The
+            // cards below are for a *routed* stream that is not arriving,
+            // where the window has more to say than the wire does.
+            (None, _) => {
+                crate::labels::paint_no_signal(
+                    &ctx.layer_painter(egui::LayerId::new(
+                        egui::Order::Background,
+                        egui::Id::new("tile-umds"),
+                    )),
+                    rect,
+                    crate::labels::UmdStyle::for_cell(rect.height(), UMD_FLOOR_POINTS),
+                );
+                None
+            }
             (Some((stream, shown)), Some(state)) if state != SignalState::Live => {
                 Some(no_signal_lines(
                     stream.label(),
