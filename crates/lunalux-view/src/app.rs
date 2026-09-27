@@ -2193,6 +2193,89 @@ mod tests {
     }
 }
 
+/// MV-13: a tile whose routed stream's raster changes — a new SDP on
+/// re-route, or any other event that hands the tile frames of a different
+/// geometry — must end up exactly as if it had just been freshly routed:
+/// aspect-correct, centred, letterboxed. `advance_picture`
+/// ([`crate::render`]) reallocates [`crate::unpack::Unpacker`] whenever a
+/// frame's dimensions differ from what it is currently holding; what this
+/// checks is that doing so **really is** indistinguishable from a fresh
+/// route, rather than merely updating the numbers `letterbox` reads.
+#[cfg(test)]
+mod raster_change_tests {
+    use super::letterbox;
+    use crate::gpu::{GpuContext, GpuError};
+    use crate::unpack::Unpacker;
+
+    fn gpu(what: &str) -> Option<GpuContext> {
+        match GpuContext::headless() {
+            Ok(context) => {
+                eprintln!("{what}: running on {}", context.describe());
+                Some(context)
+            }
+            Err(GpuError::NoAdapter { backends }) => {
+                eprintln!(
+                    "SKIPPING {what}: no wgpu adapter on this machine (enabled backends: \
+                     {backends}). The raster-change path was NOT validated in this run."
+                );
+                None
+            }
+            Err(e) => panic!("the GPU refused to start up: {e}"),
+        }
+    }
+
+    fn frame_of(width: u32, height: u32) -> Vec<u8> {
+        vec![0u8; st2110_core::scanline::frame_bytes(width, height).expect("a valid test geometry")]
+    }
+
+    #[test]
+    fn a_tile_follows_1080p_to_720p_and_back_like_a_fresh_route_each_time() {
+        let Some(gpu) = gpu("a_tile_follows_1080p_to_720p_and_back_like_a_fresh_route_each_time")
+        else {
+            return;
+        };
+        // A cell that is not 16:9, so a stale (frozen) geometry would show
+        // up as the wrong letterbox bars, not merely as the wrong scale —
+        // 1080p and 720p share an aspect ratio, so the bars alone would
+        // otherwise hide a tile that never actually resized.
+        let cell = (0.0, 0.0, 700.0, 500.0);
+
+        // One tile, routed once, and then patched through the brief's own
+        // repro: 1080p, stopped and become 720p, started again at 1080p.
+        let mut tile = Unpacker::new(&gpu.device, 1920, 1080).expect("the tile's first route");
+
+        for (width, height) in [(1920u32, 1080u32), (1280, 720), (1920, 1080)] {
+            tile.resize(&gpu.device, width, height)
+                .unwrap_or_else(|e| panic!("resizing the tile to {width}x{height}: {e}"));
+            let fresh =
+                Unpacker::new(&gpu.device, width, height).expect("a fresh route to this geometry");
+
+            assert_eq!(
+                (tile.width(), tile.height(), tile.frame_bytes()),
+                (fresh.width(), fresh.height(), fresh.frame_bytes()),
+                "{width}x{height}: a tile that changed raster mid-route reports different \
+                 geometry than a fresh route to the same raster would"
+            );
+            assert_eq!(
+                letterbox(tile.width(), tile.height(), cell),
+                letterbox(fresh.width(), fresh.height(), cell),
+                "{width}x{height}: a tile that changed raster mid-route letterboxes \
+                 differently than a fresh route would"
+            );
+
+            // Not just the numbers `letterbox` reads: the tile must really
+            // have reallocated for the new geometry, so it takes exactly
+            // that geometry's frame and nothing sized for the one before.
+            let frame = frame_of(width, height);
+            assert!(
+                tile.upload(&gpu.queue, &frame).is_ok(),
+                "{width}x{height}: a tile that changed raster mid-route would not accept a \
+                 frame of its own, current geometry"
+            );
+        }
+    }
+}
+
 #[cfg(test)]
 mod no_signal_tests {
     use super::*;
