@@ -755,3 +755,50 @@ fn a_host_can_say_which_engine_and_which_bench() {
         lunalux_node_detach(node);
     }
 }
+
+/// N-13 through the C door: a source reports what it is getting on every
+/// tick, the client carries it to the machine's node service, and a source
+/// showing nothing (a null receiver) is filed as receiving nothing — no
+/// signal, by its own account. Nulls where a handle or key must be are
+/// refused, as everywhere else.
+#[test]
+fn a_source_reports_what_it_gets_through_the_c_abi() {
+    let machine = Machine::start();
+    let node = attach(machine.port);
+    assert_eq!(register(node, "3f2a", "Camera 4"), LL_OK);
+    until("the source to reach the node", || {
+        machine.id_of("Camera 4").is_some()
+    });
+
+    let key = CString::new("3f2a").unwrap();
+    // SAFETY: a live handle, a NUL-terminated key, and a null receiver,
+    // which the function documents as "showing nothing".
+    let reported = unsafe { lunalux_node_receiver_report(node, key.as_ptr(), ptr::null()) };
+    assert_eq!(reported, LL_OK, "{}", last_error());
+    until("the report to reach the node service", || {
+        machine
+            .service
+            .receiver_report("lunalux-obs:3f2a")
+            .is_some()
+    });
+    let report = machine
+        .service
+        .receiver_report("lunalux-obs:3f2a")
+        .expect("filed");
+    assert!(!report.is_listening());
+    assert_eq!(report.signal(), Some(false));
+
+    // SAFETY: each call passes a null where the contract forbids one, which
+    // is what is being tested; nothing is dereferenced.
+    unsafe {
+        assert_ne!(
+            lunalux_node_receiver_report(ptr::null(), key.as_ptr(), ptr::null()),
+            LL_OK
+        );
+        assert_ne!(
+            lunalux_node_receiver_report(node, ptr::null(), ptr::null()),
+            LL_OK
+        );
+        lunalux_node_detach(node);
+    }
+}

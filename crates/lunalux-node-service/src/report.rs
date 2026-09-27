@@ -1,0 +1,500 @@
+//! What a receiver says it is actually getting (N-13).
+//!
+//! Before this, nothing told a controller what a receiver received. IS-05
+//! `master_enable` on a receiver says it was *told* to listen; N-11 judged
+//! "no signal" from the far end, off the sender's own `master_enable`; and
+//! TOOL-06 estimated a receiver row's rate from its SDP. A receiver patched
+//! to a live sender that gets nothing — a network fault, a switch that
+//! dropped the group — read "receiving" on all three.
+//!
+//! So a receiver now reports, once a second, what arrived: bytes and frames
+//! per second, packets lost, frames damaged, and how long ago its last
+//! frame was. Every receiver kind reports the same way — a viewer window,
+//! a wall tile, an OBS source — because every one of them has the same
+//! session counters, and this module is the one place those counters are
+//! turned into the report.
+//!
+//! # Counters in, a report out
+//!
+//! A receiver hands a [`Meter`] its session's running totals
+//! ([`Counters`]) as often as it likes — a frame tick, a half-second ask —
+//! and the meter keeps the two facts the totals alone cannot give: *when*
+//! the frame count last moved, and the rate over the last second. The
+//! report is read off the meter whenever it is due
+//! ([`Meter::report`]), so how often a receiver samples and how often it
+//! reports are independent: sampling faster only makes the last-frame age
+//! sharper.
+//!
+//! # A report ages in transit
+//!
+//! A report is true *as of when it was made*. The node service keeps each
+//! one with the moment it arrived and hands it on [`aged`](ReceiverReport::aged)
+//! by the time since, so a receiver that stopped reporting altogether — a
+//! window that hung, an app that was killed — reads as having had no frame
+//! for longer and longer, not as frozen at its last good second.
+
+use std::time::{Duration, Instant};
+
+use serde_json::{json, Value};
+
+/// Patched and no frame for this long is **no signal** — the wall's rule
+/// (MV-01) and N-11's, now judged by the receiver itself.
+pub const NO_SIGNAL_AFTER: Duration = Duration::from_secs(2);
+
+/// How often a receiver's report is sent. Once a second is what the brief
+/// asked for, and it is the utilization sampler's cadence, so a row's rate
+/// and a NIC's rate describe the same second.
+pub const REPORT_EVERY: Duration = Duration::from_secs(1);
+
+/// A report older than this carries no rate: whatever was arriving when it
+/// was made, nobody has said it still is.
+const RATE_GOES_STALE: Duration = Duration::from_secs(3);
+
+/// Ethernet (14), IPv4 (20) and UDP (8) headers — what a UDP payload count
+/// is short of the bytes a NIC counter moves, per packet. The RTP header is
+/// already inside the payload a receiver counts.
+pub const WIRE_OVERHEAD_BYTES: u64 = 42;
+
+/// A receiving session's running totals, as its own counters keep them.
+///
+/// Totals rather than rates, because every receiver already has totals and
+/// none of them agrees on a sampling interval. A total going *down* is a
+/// new session (the stream was changed or rejoined), and the meter starts
+/// again rather than reporting a negative rate.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Counters {
+    /// UDP payload bytes received — RTP header included, IP and UDP not.
+    pub payload_bytes: u64,
+    /// Datagrams received.
+    pub packets: u64,
+    /// Frames delivered, whole or damaged.
+    pub frames: u64,
+    /// Packets found missing.
+    pub packets_lost: u64,
+    /// Frames delivered with holes in them.
+    pub frames_damaged: u64,
+}
+
+impl Counters {
+    fn went_backwards_from(&self, before: &Counters) -> bool {
+        self.payload_bytes < before.payload_bytes
+            || self.packets < before.packets
+            || self.frames < before.frames
+            || self.packets_lost < before.packets_lost
+            || self.frames_damaged < before.frames_damaged
+    }
+}
+
+/// What one receiver is getting, as of one moment.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ReceiverReport {
+    /// How long the receiver has been listening to the stream it is on.
+    /// `None` when it is not listening to anything at all — a window with
+    /// nothing routed, or one whose stream could not be opened.
+    pub listening: Option<Duration>,
+    /// Bytes per second over the last second, **as the wire carries them**
+    /// (payload plus [`WIRE_OVERHEAD_BYTES`] per packet), so the figure
+    /// compares with a NIC's counter.
+    pub bytes_per_s: f64,
+    /// Frames per second over the last second, whole or damaged.
+    pub frames_per_s: f64,
+    /// Packets lost since it began listening to this stream.
+    pub packets_lost: u64,
+    /// Frames damaged since it began listening to this stream.
+    pub frames_damaged: u64,
+    /// How long ago the last frame arrived. `None` when no frame has
+    /// arrived on this stream yet.
+    pub last_frame_age: Option<Duration>,
+}
+
+impl ReceiverReport {
+    /// What a receiver listening to nothing reports.
+    pub const NOT_LISTENING: ReceiverReport = ReceiverReport {
+        listening: None,
+        bytes_per_s: 0.0,
+        frames_per_s: 0.0,
+        packets_lost: 0,
+        frames_damaged: 0,
+        last_frame_age: None,
+    };
+
+    /// Whether frames are arriving, by the receiver's own account.
+    ///
+    /// - `Some(true)` — a frame within [`NO_SIGNAL_AFTER`].
+    /// - `Some(false)` — **no signal**: listening to nothing, or listening
+    ///   and no frame for [`NO_SIGNAL_AFTER`] (counted from the join when
+    ///   no frame has come yet).
+    /// - `None` — joined less than [`NO_SIGNAL_AFTER`] ago and no frame
+    ///   yet: too early to say, and a caller falls back to whatever else it
+    ///   knows rather than calling a stream that is still arriving dead.
+    pub fn signal(&self) -> Option<bool> {
+        let Some(listening) = self.listening else {
+            return Some(false);
+        };
+        match self.last_frame_age {
+            Some(age) => Some(age < NO_SIGNAL_AFTER),
+            None if listening >= NO_SIGNAL_AFTER => Some(false),
+            None => None,
+        }
+    }
+
+    /// Whether the receiver is listening to a stream at all. Distinct from
+    /// [`signal`](Self::signal)`== Some(false)`: a receiver with no stream
+    /// open has no signal, but a caller that knows a stream was routed to
+    /// it may want to say "could not open" rather than "nothing arriving".
+    pub fn is_listening(&self) -> bool {
+        self.listening.is_some()
+    }
+
+    /// This report as it stands `elapsed` after it was made: every age
+    /// longer by that much, and the rates gone once it is too old to vouch
+    /// for them.
+    pub fn aged(&self, elapsed: Duration) -> ReceiverReport {
+        let stale = elapsed >= RATE_GOES_STALE;
+        ReceiverReport {
+            listening: self.listening.map(|d| d + elapsed),
+            last_frame_age: self.last_frame_age.map(|d| d + elapsed),
+            bytes_per_s: if stale { 0.0 } else { self.bytes_per_s },
+            frames_per_s: if stale { 0.0 } else { self.frames_per_s },
+            ..*self
+        }
+    }
+
+    /// Bits per second, the unit a utilization document speaks.
+    pub fn bits_per_s(&self) -> f64 {
+        self.bytes_per_s * 8.0
+    }
+}
+
+/// The report, as it crosses the node service and as the utilization
+/// document carries it. Durations in milliseconds; `null` where the report
+/// says "none" — never a zero standing in for one.
+pub fn report_json(report: &ReceiverReport) -> Value {
+    json!({
+        "listening_ms": report.listening.map(millis),
+        "bytes_per_s": report.bytes_per_s.round(),
+        "frames_per_s": (report.frames_per_s * 100.0).round() / 100.0,
+        "packets_lost": report.packets_lost,
+        "frames_damaged": report.frames_damaged,
+        "last_frame_age_ms": report.last_frame_age.map(millis),
+        "signal": report.signal(),
+    })
+}
+
+/// Reads back what [`report_json`] wrote. A field that is missing or the
+/// wrong shape is read as the report's "none" — a receiver that sends less
+/// than this knows is still believed about what it did send.
+pub fn report_of(value: &Value) -> ReceiverReport {
+    let duration = |field: &str| {
+        value
+            .get(field)
+            .and_then(Value::as_u64)
+            .map(Duration::from_millis)
+    };
+    let rate = |field: &str| {
+        value
+            .get(field)
+            .and_then(Value::as_f64)
+            .filter(|r| r.is_finite() && *r >= 0.0)
+            .unwrap_or(0.0)
+    };
+    let count = |field: &str| value.get(field).and_then(Value::as_u64).unwrap_or(0);
+    ReceiverReport {
+        listening: duration("listening_ms"),
+        bytes_per_s: rate("bytes_per_s"),
+        frames_per_s: rate("frames_per_s"),
+        packets_lost: count("packets_lost"),
+        frames_damaged: count("frames_damaged"),
+        last_frame_age: duration("last_frame_age_ms"),
+    }
+}
+
+fn millis(duration: Duration) -> u64 {
+    u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
+}
+
+/// One receiver's counters, turned into [`ReceiverReport`]s.
+///
+/// Fed with [`sample`](Self::sample) as often as the receiver likes; read
+/// with [`report`](Self::report) when a report is due.
+#[derive(Debug, Clone, Default)]
+pub struct Meter {
+    stream: Option<Stream>,
+}
+
+#[derive(Debug, Clone)]
+struct Stream {
+    /// When this stream was joined — or, for a meter first fed mid-stream,
+    /// when it was first heard of.
+    since: Instant,
+    /// The totals at `since`, so loss and damage count from the join.
+    at_join: Counters,
+    /// The newest sample.
+    latest: (Instant, Counters),
+    /// When the frame count last moved.
+    last_frame: Option<Instant>,
+    /// The start of the rate window.
+    base: (Instant, Counters),
+    /// The rate over the last complete window: bytes/s (wire), frames/s.
+    rate: Option<(f64, f64)>,
+}
+
+impl Meter {
+    /// A meter that has heard nothing — it reports "not listening" until
+    /// it is fed.
+    pub fn new() -> Meter {
+        Meter::default()
+    }
+
+    /// Records what the receiver's counters say `now`. `None` is "not
+    /// listening to anything", which ends the stream the meter was
+    /// following.
+    pub fn sample(&mut self, now: Instant, counters: Option<Counters>) {
+        let Some(counters) = counters else {
+            self.stream = None;
+            return;
+        };
+        let fresh = |since: Instant| Stream {
+            since,
+            at_join: counters,
+            latest: (now, counters),
+            last_frame: None,
+            base: (now, counters),
+            rate: None,
+        };
+        let stream = match &mut self.stream {
+            Some(stream) if !counters.went_backwards_from(&stream.latest.1) => stream,
+            // Heard of for the first time, or a new session under the same
+            // receiver: counting starts again from here.
+            _ => {
+                self.stream = Some(fresh(now));
+                return;
+            }
+        };
+        if counters.frames > stream.latest.1.frames {
+            stream.last_frame = Some(now);
+        }
+        stream.latest = (now, counters);
+        let (base_at, base) = stream.base;
+        let span = now.saturating_duration_since(base_at);
+        if span >= REPORT_EVERY {
+            let seconds = span.as_secs_f64();
+            let bytes = (counters.payload_bytes - base.payload_bytes)
+                + (counters.packets - base.packets) * WIRE_OVERHEAD_BYTES;
+            let frames = counters.frames - base.frames;
+            stream.rate = Some((bytes as f64 / seconds, frames as f64 / seconds));
+            stream.base = (now, counters);
+        }
+    }
+
+    /// The report as of `now`.
+    pub fn report(&self, now: Instant) -> ReceiverReport {
+        let Some(stream) = &self.stream else {
+            return ReceiverReport::NOT_LISTENING;
+        };
+        let (bytes_per_s, frames_per_s) = stream.rate.unwrap_or((0.0, 0.0));
+        let report = ReceiverReport {
+            listening: Some(stream.latest.0.saturating_duration_since(stream.since)),
+            bytes_per_s,
+            frames_per_s,
+            packets_lost: stream.latest.1.packets_lost - stream.at_join.packets_lost,
+            frames_damaged: stream.latest.1.frames_damaged - stream.at_join.frames_damaged,
+            last_frame_age: stream
+                .last_frame
+                .map(|at| stream.latest.0.saturating_duration_since(at)),
+        };
+        // Made as of the newest sample and aged from there, so a receiver
+        // that stops sampling ages exactly as one that stops reporting.
+        report.aged(now.saturating_duration_since(stream.latest.0))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn counters(frames: u64) -> Counters {
+        Counters {
+            payload_bytes: frames * 1_000,
+            packets: frames * 10,
+            frames,
+            packets_lost: 0,
+            frames_damaged: 0,
+        }
+    }
+
+    #[test]
+    fn a_meter_that_has_heard_nothing_is_not_listening() {
+        let report = Meter::new().report(Instant::now());
+        assert_eq!(report, ReceiverReport::NOT_LISTENING);
+        assert_eq!(report.signal(), Some(false));
+        assert!(!report.is_listening());
+    }
+
+    #[test]
+    fn frames_arriving_are_a_signal_with_a_rate() {
+        let t0 = Instant::now();
+        let mut meter = Meter::new();
+        // 50 frames a second, sampled every 100 ms, for two seconds.
+        for tick in 0..=20u64 {
+            meter.sample(
+                t0 + Duration::from_millis(tick * 100),
+                Some(counters(tick * 5)),
+            );
+        }
+        let report = meter.report(t0 + Duration::from_secs(2));
+        assert_eq!(report.signal(), Some(true), "{report:?}");
+        assert_eq!(report.last_frame_age, Some(Duration::ZERO));
+        assert!((report.frames_per_s - 50.0).abs() < 0.01, "{report:?}");
+        // 5 frames × (1000 payload + 10 packets × 42) per 100 ms.
+        assert!(
+            (report.bytes_per_s - 71_000.0).abs() < 1.0,
+            "wire bytes, headers included: {report:?}"
+        );
+    }
+
+    /// The acceptance case in miniature: the sender is killed, the counters
+    /// stop, and the receiver's own report says no signal two seconds after
+    /// its last frame — however often it happens to be sampled.
+    #[test]
+    fn frames_stopping_is_no_signal_two_seconds_after_the_last() {
+        let t0 = Instant::now();
+        let mut meter = Meter::new();
+        for tick in 0..=10u64 {
+            meter.sample(t0 + Duration::from_millis(tick * 100), Some(counters(tick)));
+        }
+        // The last frame arrived at t0+1s. Sampling carries on every
+        // 100 ms and finds nothing new; the first report to say no signal
+        // is the one two seconds after that frame.
+        let mut first_dead = None;
+        for tick in 11..=40u64 {
+            let now = t0 + Duration::from_millis(tick * 100);
+            meter.sample(now, Some(counters(10)));
+            if first_dead.is_none() && meter.report(now).signal() == Some(false) {
+                first_dead = Some(tick * 100);
+            }
+        }
+        assert_eq!(first_dead, Some(3_000));
+        let now = t0 + Duration::from_secs(4);
+        assert_eq!(
+            meter.report(now).last_frame_age,
+            Some(Duration::from_secs(3))
+        );
+        assert_eq!(
+            meter.report(now).frames_per_s,
+            0.0,
+            "the last window had no frames"
+        );
+    }
+
+    #[test]
+    fn a_receiver_that_stops_sampling_ages_all_the_same() {
+        let t0 = Instant::now();
+        let mut meter = Meter::new();
+        meter.sample(t0, Some(counters(0)));
+        meter.sample(t0 + Duration::from_millis(500), Some(counters(25)));
+        // Nothing sampled after that — a hung window.
+        let report = meter.report(t0 + Duration::from_millis(2_600));
+        assert_eq!(report.last_frame_age, Some(Duration::from_millis(2_100)));
+        assert_eq!(report.signal(), Some(false));
+    }
+
+    #[test]
+    fn a_fresh_join_is_not_called_dead_before_its_first_frame_is_due() {
+        let t0 = Instant::now();
+        let mut meter = Meter::new();
+        meter.sample(t0, Some(counters(0)));
+        meter.sample(t0 + Duration::from_millis(800), Some(counters(0)));
+        assert_eq!(
+            meter.report(t0 + Duration::from_millis(800)).signal(),
+            None,
+            "too early to say"
+        );
+        meter.sample(t0 + Duration::from_secs(2), Some(counters(0)));
+        assert_eq!(
+            meter.report(t0 + Duration::from_secs(2)).signal(),
+            Some(false),
+            "joined two seconds ago and nothing has come"
+        );
+    }
+
+    #[test]
+    fn loss_and_damage_count_from_the_join_and_a_new_session_starts_again() {
+        let t0 = Instant::now();
+        let mut meter = Meter::new();
+        // Heard of mid-stream, with totals already on the counters.
+        let mut c = Counters {
+            packets_lost: 40,
+            frames_damaged: 3,
+            ..counters(100)
+        };
+        meter.sample(t0, Some(c));
+        c.frames += 5;
+        c.packets_lost += 7;
+        c.frames_damaged += 1;
+        meter.sample(t0 + Duration::from_millis(100), Some(c));
+        let report = meter.report(t0 + Duration::from_millis(100));
+        assert_eq!((report.packets_lost, report.frames_damaged), (7, 1));
+
+        // The stream is changed: a new session, whose totals start low.
+        meter.sample(t0 + Duration::from_millis(200), Some(counters(1)));
+        let report = meter.report(t0 + Duration::from_millis(200));
+        assert_eq!((report.packets_lost, report.frames_damaged), (0, 0));
+        assert_eq!(report.listening, Some(Duration::ZERO));
+        assert_eq!(report.last_frame_age, None);
+    }
+
+    #[test]
+    fn listening_to_nothing_ends_the_stream() {
+        let t0 = Instant::now();
+        let mut meter = Meter::new();
+        meter.sample(t0, Some(counters(1)));
+        meter.sample(t0 + Duration::from_millis(100), None);
+        assert_eq!(
+            meter.report(t0 + Duration::from_millis(100)),
+            ReceiverReport::NOT_LISTENING
+        );
+    }
+
+    #[test]
+    fn an_aged_report_loses_its_rate_once_nobody_vouches_for_it() {
+        let report = ReceiverReport {
+            listening: Some(Duration::from_secs(10)),
+            bytes_per_s: 1e9,
+            frames_per_s: 60.0,
+            packets_lost: 1,
+            frames_damaged: 0,
+            last_frame_age: Some(Duration::from_millis(10)),
+        };
+        let soon = report.aged(Duration::from_millis(900));
+        assert_eq!(soon.bytes_per_s, 1e9);
+        assert_eq!(soon.last_frame_age, Some(Duration::from_millis(910)));
+        assert_eq!(soon.signal(), Some(true));
+        let late = report.aged(Duration::from_secs(3));
+        assert_eq!((late.bytes_per_s, late.frames_per_s), (0.0, 0.0));
+        assert_eq!(late.signal(), Some(false));
+    }
+
+    #[test]
+    fn a_report_survives_the_wire_whole() {
+        let report = ReceiverReport {
+            listening: Some(Duration::from_millis(12_345)),
+            bytes_per_s: 327_000_000.0,
+            frames_per_s: 59.94,
+            packets_lost: 12,
+            frames_damaged: 2,
+            last_frame_age: Some(Duration::from_millis(16)),
+        };
+        assert_eq!(report_of(&report_json(&report)), report);
+        assert_eq!(
+            report_of(&report_json(&ReceiverReport::NOT_LISTENING)),
+            ReceiverReport::NOT_LISTENING
+        );
+        let json = report_json(&report);
+        assert_eq!(json["signal"], true);
+        assert_eq!(
+            report_json(&ReceiverReport::NOT_LISTENING)["listening_ms"],
+            Value::Null
+        );
+    }
+}

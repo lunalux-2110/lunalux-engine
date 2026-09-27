@@ -1699,3 +1699,136 @@ fn a_scheduled_route_reaches_the_source_even_if_another_app_attaches_as_it_comes
     let heard = heard_until_receiving(&hosted, &client);
     assert_eq!(heard.last(), Some(&true), "{heard:?}");
 }
+
+/// N-13: what a receiver is getting reaches the node service by itself,
+/// once a second, from nothing but the counters the app feeds its client —
+/// and a receiver whose frames stop reads **no signal** from its own
+/// report, two seconds after its last frame, with nobody asking the sender.
+#[test]
+fn a_receivers_own_report_says_when_its_frames_stop() {
+    use lunalux_node_service::Counters;
+
+    let hosted = Hosted::start();
+    let client = obs(hosted.port);
+    client.register_receiver("3f2a", "Camera 4", "", None);
+    until("the source to reach the node", || {
+        hosted.advertised_receiver("Camera 4").is_some()
+    });
+    let key = "lunalux-obs:3f2a";
+
+    // A frame tick's worth of feeding: 60 frames a second.
+    let mut frames = 0u64;
+    let feed = |frames: u64| {
+        client.receiver_counters(
+            "3f2a",
+            Some(Counters {
+                payload_bytes: frames * 4_000_000,
+                packets: frames * 4_000,
+                frames,
+                packets_lost: 0,
+                frames_damaged: 0,
+            }),
+        )
+    };
+    let started = Instant::now();
+    while started.elapsed() < Duration::from_millis(1_500) {
+        frames += 1;
+        feed(frames);
+        std::thread::sleep(Duration::from_millis(16));
+    }
+    until("a report to arrive with a rate in it", || {
+        hosted
+            .service
+            .receiver_report(key)
+            .is_some_and(|report| report.frames_per_s > 30.0)
+    });
+    let report = hosted.service.receiver_report(key).expect("reported");
+    assert_eq!(report.signal(), Some(true), "{report:?}");
+    assert!(report.bytes_per_s > 1e8, "{report:?}");
+
+    // The sender is killed: the counters stop, and the app keeps ticking.
+    let stopped = Instant::now();
+    let mut no_signal_after = None;
+    while stopped.elapsed() < Duration::from_secs(5) {
+        feed(frames);
+        if hosted
+            .service
+            .receiver_report(key)
+            .is_some_and(|report| report.signal() == Some(false))
+        {
+            no_signal_after = Some(stopped.elapsed());
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(16));
+    }
+    let after = no_signal_after.expect("the report never said no signal");
+    assert!(
+        after <= Duration::from_millis(2_300),
+        "no signal took {after:?} from the last frame"
+    );
+
+    // Off the node, and what it said goes with it.
+    client.remove("3f2a");
+    until("the report to be forgotten", || {
+        hosted.service.receiver_report(key).is_none()
+    });
+}
+
+/// A report about a key the app does not own is not filed, and does not
+/// cost the reports beside it.
+#[test]
+fn a_report_is_filed_only_for_the_apps_own_receivers() {
+    let hosted = Hosted::start();
+    let token = {
+        let (status, body) = raw_post(
+            hosted.port,
+            wire::ATTACH,
+            json!({ "app": "lunalux-obs", "instance": "1" }),
+        );
+        assert_eq!(status, 200);
+        body["token"].as_str().unwrap().to_string()
+    };
+    let (status, _) = raw_post(
+        hosted.port,
+        wire::RECEIVER,
+        json!({ "token": token, "key": "mine", "label": "Mine" }),
+    );
+    assert_eq!(status, 200);
+    let (status, body) = raw_post(
+        hosted.port,
+        wire::RECEIVER_REPORT,
+        json!({ "token": token, "reports": [
+            { "key": "mine", "listening_ms": 5000, "last_frame_age_ms": 20, "frames_per_s": 50.0 },
+            { "key": "yours", "listening_ms": 5000, "last_frame_age_ms": 20 },
+        ]}),
+    );
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["filed"], 1);
+    assert_eq!(body["not_ours"], json!(["yours"]));
+    let report = hosted
+        .service
+        .receiver_report("lunalux-obs:mine")
+        .expect("filed");
+    assert_eq!(report.signal(), Some(true));
+    assert_eq!(hosted.service.receiver_reports().len(), 1);
+}
+
+fn raw_post(port: u16, route: &str, body: Value) -> (u16, Value) {
+    let mut stream = TcpStream::connect(("127.0.0.1", port)).expect("connect");
+    let body = body.to_string();
+    let request = format!(
+        "POST {} HTTP/1.1\r\nHost: x\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+        wire::url(route, ""),
+        body.len()
+    );
+    stream.write_all(request.as_bytes()).expect("write");
+    let mut reply = String::new();
+    stream.read_to_string(&mut reply).expect("read");
+    let (head, json) = reply.split_once("\r\n\r\n").expect("http");
+    let status = head
+        .split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse().ok())
+        .expect("status");
+    (status, serde_json::from_str(json).unwrap_or(Value::Null))
+}

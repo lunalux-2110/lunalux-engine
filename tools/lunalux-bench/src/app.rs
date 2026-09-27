@@ -126,6 +126,11 @@ pub struct App {
     /// Watch session above: a slot's window is its own process, opened by
     /// the operator or by a route, and closed only by the operator.
     viewers: Mutex<Viewers>,
+    /// What each slot's window says it is receiving, by slot key (N-13):
+    /// a window sends its stream's running totals every time it asks, and
+    /// these turn them into the report the node service files for that
+    /// slot's receiver.
+    viewer_meters: Mutex<HashMap<String, lunalux_node_service::Meter>>,
     /// The port this page is served on, fixed at startup — what a window
     /// this machine starts is told to ask for its feed on. The settings'
     /// own port can be changed by a Save and only takes effect on the next
@@ -467,6 +472,7 @@ impl App {
             watch: Mutex::new(None),
             finished_watches: Mutex::new(HashMap::new()),
             viewers: Mutex::new(Viewers::new(std::time::Instant::now())),
+            viewer_meters: Mutex::new(HashMap::new()),
             page_port,
             demos: Mutex::new(HashMap::new()),
             started,
@@ -705,6 +711,16 @@ impl App {
                 }
             }
         }
+        // N-13: and this machine's own receivers, judged by what they
+        // report arriving rather than by what their sources claim — the
+        // only judgment that sees a patched receiver getting nothing.
+        let reports: HashMap<String, lunalux_node_service::ReceiverReport> = self
+            .node_service
+            .receiver_reports()
+            .into_iter()
+            .filter_map(|(key, report)| Some((self.node().receiver_id(&key)?.to_string(), report)))
+            .collect();
+        crate::connections::judge_from_receivers(&mut routing, &reports);
         crate::connections::judge_signal(&mut routing);
         routing
     }
@@ -1048,26 +1064,40 @@ impl App {
                 name
             }
         };
-        self.ask_viewer(&name, pid, None)
+        self.ask_viewer(&name, pid, None, None)
     }
 
     /// A slot's window asking what to show — and, by asking, saying it is
     /// still open (V-05). `problem` is what it could not do with the last
     /// answer, if anything.
+    ///
+    /// `counters` is what the window's stream has delivered so far (N-13):
+    /// `None` from a window too old to say, `Some(None)` from one receiving
+    /// nothing. The slot's receiver reports what they add up to.
     pub fn ask_viewer(
         &self,
         name: &str,
         pid: u32,
         problem: Option<String>,
+        counters: Option<Option<lunalux_node_service::Counters>>,
     ) -> Result<ViewerAnswer, String> {
         let slot = self.find_slot(name)?;
-        let answer = self.viewers.lock().unwrap().ask(
-            &slot.name,
-            pid,
-            problem.clone(),
-            std::time::Instant::now(),
-        );
+        let now = std::time::Instant::now();
+        let answer = self
+            .viewers
+            .lock()
+            .unwrap()
+            .ask(&slot.name, pid, problem.clone(), now);
         if answer.claimed == Claimed::Yours {
+            if let Some(counters) = counters {
+                let report = {
+                    let mut meters = self.viewer_meters.lock().unwrap();
+                    let meter = meters.entry(slot.key.clone()).or_default();
+                    meter.sample(now, counters);
+                    meter.report(now)
+                };
+                self.node_service.report_receiver(&slot.key, report);
+            }
             if let Some(problem) = problem {
                 // A picture this window was given and cannot show is not
                 // being received, whatever the activation said. The feed
@@ -1109,7 +1139,7 @@ impl App {
         let slot = self.find_slot(name)?;
         let to = to.trim().to_string();
         if to == slot.name {
-            return self.ask_viewer(&slot.name, pid, None);
+            return self.ask_viewer(&slot.name, pid, None, None);
         }
         let config = self.config();
         let mut slots = config.viewer_slots();
@@ -1127,7 +1157,7 @@ impl App {
         self.viewers.lock().unwrap().rename(&slot.name, &to);
         self.note_receiver(&slot.name, None);
         self.set_viewer_slots(slots)?;
-        self.ask_viewer(&to, pid, None)
+        self.ask_viewer(&to, pid, None, None)
     }
 
     /// Asks for a window for a slot that has none, from the page (V-05).
@@ -1496,6 +1526,30 @@ impl App {
         }
         for slot in due {
             self.open_window(&slot);
+        }
+        self.forget_windowless_reports(now);
+    }
+
+    /// A slot whose window has gone reports nothing any more (N-13): what
+    /// its window last said was true of a window, and there is none. The
+    /// slot's receiver then goes back to being judged the old way — which,
+    /// for a slot with no window, is that it is not receiving at all.
+    fn forget_windowless_reports(&self, now: std::time::Instant) {
+        let gone: Vec<String> = {
+            let viewers = self.viewers.lock().unwrap();
+            self.viewer_meters
+                .lock()
+                .unwrap()
+                .keys()
+                .filter(|key| {
+                    crate::slots::name_of_key(key).is_none_or(|name| !viewers.state(name, now).open)
+                })
+                .cloned()
+                .collect()
+        };
+        for key in gone {
+            self.viewer_meters.lock().unwrap().remove(&key);
+            self.node_service.clear_receiver_report(&key);
         }
     }
 

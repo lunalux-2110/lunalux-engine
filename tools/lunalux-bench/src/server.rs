@@ -664,9 +664,10 @@ fn start_demo(app: &Arc<App>, body: &str) -> Result<Value, String> {
     Ok(json!({ "ok": true }))
 }
 
-/// Below this many usable BPF devices, a busy bench runs out: each source,
-/// the PTP follower and a probe holds one (R-40).
-const BPF_DEVICES_WANTED: u32 = 8;
+/// Below this many usable BPF devices, a busy bench runs out (R-40). One
+/// number, shared with the utilization document another machine reads it
+/// from (N-13).
+use crate::utilization::BPF_DEVICES_WANTED;
 
 /// This machine's BPF capture devices, and the one warning line the PTP
 /// page and this machine's Connections row show when there are too few.
@@ -907,6 +908,9 @@ fn connections_json(routing: &Routing) -> Value {
                     // N-11: `false` is no signal — patched, and its source
                     // says it is not sending. `null` is not judged.
                     "signal": destination.signal,
+                    // N-13: which end said so — the receiver's own frames,
+                    // or the sender's word.
+                    "signal_by": destination.signal_by.map(|by| by.as_str()),
                     "note": destination.note,
                     "media_types": destination.media_types,
                 })).collect::<Vec<_>>(),
@@ -1149,10 +1153,29 @@ fn ask_viewer(app: &Arc<App>, body: &str) -> Result<Value, String> {
         .get("problem")
         .and_then(Value::as_str)
         .map(str::to_string);
-    match app.ask_viewer(name_of(&body)?, pid_of(&body)?, problem) {
+    // N-13: absent from a window older than the report; `null` from one
+    // receiving nothing.
+    let counters = body.get("counters").map(counters_of);
+    match app.ask_viewer(name_of(&body)?, pid_of(&body)?, problem, counters) {
         Ok(answer) => Ok(viewer_json(&answer)),
         Err(message) => Ok(json!({ "gone": true, "error": message })),
     }
+}
+
+/// A window's running totals, as `viewer-dev`'s `counters_json` spells
+/// them — the node service's `Counters`, field for field. `None` for
+/// `null`, or for anything that is not an object: a window that cannot say
+/// what it is receiving is receiving nothing anyone can vouch for.
+fn counters_of(value: &Value) -> Option<lunalux_node_service::Counters> {
+    let object = value.as_object()?;
+    let count = |field: &str| object.get(field).and_then(Value::as_u64).unwrap_or(0);
+    Some(lunalux_node_service::Counters {
+        payload_bytes: count("payload_bytes"),
+        packets: count("packets"),
+        frames: count("frames"),
+        packets_lost: count("packets_lost"),
+        frames_damaged: count("frames_damaged"),
+    })
 }
 
 fn release_viewer(app: &Arc<App>, body: &str) -> Result<Value, String> {
@@ -1397,6 +1420,7 @@ mod tests {
                         note: None,
                         media_types: Vec::new(),
                         signal: None,
+                        signal_by: None,
                     }],
                 }],
             }],

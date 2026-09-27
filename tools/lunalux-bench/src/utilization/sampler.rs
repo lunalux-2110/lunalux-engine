@@ -115,6 +115,7 @@ impl Sampler {
             node_interface: context.node_interface.clone(),
             sessions: session_rates,
             processes,
+            bpf_devices_usable: context.bpf_devices_usable,
         })
     }
 
@@ -141,6 +142,7 @@ impl Sampler {
                         (bps, false)
                     }
                     Amount::Format(bps) => (bps, true),
+                    Amount::Reported(report) => (Some(report.bits_per_s()), false),
                 };
                 SessionRate {
                     label: session.label.clone(),
@@ -148,6 +150,11 @@ impl Sampler {
                     direction: session.direction,
                     bps,
                     estimated,
+                    report: match session.amount {
+                        Amount::Reported(report) => Some(report),
+                        _ => None,
+                    },
+                    id: session.id.clone(),
                 }
             })
             .collect();
@@ -204,6 +211,28 @@ pub fn sessions(app: &App) -> Vec<SessionTraffic> {
             amount: Amount::WireBytes(
                 stats.payload_bytes + stats.tx_packets * super::WIRE_HEADER_BYTES,
             ),
+            id: None,
+        });
+    }
+    // N-13: every receiver on this machine's node that has said what it is
+    // getting — viewer windows, wall tiles, OBS sources — is a measured row.
+    let labels: HashMap<String, String> = app
+        .node()
+        .receiver_states()
+        .into_iter()
+        .map(|state| (state.key, state.label))
+        .collect();
+    for (key, report) in app.node_service().receiver_reports() {
+        let Some(label) = labels.get(&key) else {
+            continue;
+        };
+        sessions.push(SessionTraffic {
+            key: format!("receiver:{key}"),
+            label: label.clone(),
+            kind: "receiver",
+            direction: Direction::In,
+            amount: Amount::Reported(report),
+            id: app.node().receiver_id(&key).map(|id| id.to_string()),
         });
     }
     for source in app.live_watch_sources() {
@@ -221,6 +250,7 @@ pub fn sessions(app: &App) -> Vec<SessionTraffic> {
             kind: "receiver",
             direction: Direction::In,
             amount,
+            id: None,
         });
     }
     sessions
@@ -242,6 +272,7 @@ pub fn spawn(app: Arc<App>) {
                     host: app.machine_label().to_string(),
                     media_interface: config.interface(None),
                     node_interface: config.node_interface(),
+                    bpf_devices_usable: lunalux_net::bpf_devices_usable(),
                 };
                 let counters = probe.read();
                 let traffic = sessions(&app);

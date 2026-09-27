@@ -40,6 +40,7 @@
 //!   remove ──────────────► take it off the node, keep its identity
 //!   receiver-closed ─────► "I could not show it after all"
 //!   sender-transmitting ─► "it is (not) on the wire"
+//!   receiver-report ─────► "this is what my receivers are getting" (1 Hz)
 //!   changes  ◄───────────  the long poll: what a controller has asked for
 //!   resources ◄──────────  everything, for a resync
 //!   detach ──────────────► give the lease back now
@@ -72,12 +73,14 @@
 mod client;
 mod http;
 pub mod ptp;
+pub mod report;
 mod service;
 pub mod wire;
 
 pub use client::{Client, Presence};
 pub use http::{Fault, Reply};
 pub use ptp::{PtpSettings, PtpStatus, PtpSupervisor};
+pub use report::{Counters, Meter, ReceiverReport};
 pub use service::{
     AttachmentSummary, Service, ServiceResponse, DEFAULT_LEASE, DEFAULT_MAX_WAIT,
     DEFAULT_MAX_WAITERS,

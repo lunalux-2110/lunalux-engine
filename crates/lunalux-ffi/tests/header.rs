@@ -166,6 +166,11 @@ fn every_entry_point_stops_a_panic() {
             "the same: `with_key` guards, and the entry point is the null checks around it",
         ),
         (
+            "lunalux_node_receiver_report",
+            "the same: `with_key` guards, and the receiver's counters are read inside \
+             its closure",
+        ),
+        (
             "lunalux_node_change_release",
             "guards the drop itself; the pointer handling around it cannot panic",
         ),
@@ -345,6 +350,13 @@ fn the_surface_is_the_documented_one() {
         // brief's SESSION-NOTES.
         "lunalux_version",
         "lunalux_node_host_version",
+        // N-13: a source says what it is getting — its receiver's counters,
+        // read on every tick and reported once a second — so a controller
+        // judges no signal from the frames that arrived rather than from
+        // the sender's word. A call that takes the receiver handle rather
+        // than a stats struct, so `LlReceiverStats` keeps its layout.
+        // Recorded in the brief's SESSION-NOTES.
+        "lunalux_node_receiver_report",
     ];
     let mut actual: Vec<String> = entry_points()
         .into_iter()

@@ -179,7 +179,7 @@ fn until(what: &str, mut done: impl FnMut() -> bool) {
 fn shows(app: &App, launched: &Mutex<Launched>, sdp: &str) -> bool {
     launched.lock().unwrap().viewers.last().map(String::as_str) == Some("Program")
         && app
-            .ask_viewer("Program", 4242, None)
+            .ask_viewer("Program", 4242, None, None)
             .is_ok_and(|asked| asked.answer.feed.is_some_and(|feed| feed.sdp == sdp))
 }
 

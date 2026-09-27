@@ -27,9 +27,21 @@
 //! difference. A sender row is *measured*: `lunalux-pattern` reports its
 //! own payload and packet counts, and the headers each packet carries on
 //! the wire are added so the figure compares with the NIC's. A receiver
-//! row is *estimated* from its stream's format — uncompressed video's rate
-//! is fixed by its SDP — and marked so, because viewer windows do not yet
-//! report what they receive (a follow-up after V-05).
+//! row is *measured* too since N-13: every receiver on this machine's node
+//! — a viewer window, a wall tile, an OBS source — reports what it gets
+//! through the node service, headers included, and its row carries that
+//! report (frames per second, loss, damage, how long since its last
+//! frame). Only a Watch window, which is not a receiver on the node, is
+//! still *estimated* from its stream's format and marked so.
+//!
+//! # What this machine can receive with
+//!
+//! The document also says how many BPF capture devices this machine can
+//! open (macOS; `null` elsewhere). Each receiving process holds one, and a
+//! machine that runs out drops its next receiver onto the socket path,
+//! which loses packets (R-40) — so a network view reading another
+//! machine's document can warn about it the way that machine's own page
+//! does.
 //!
 //! # Where the numbers come from
 //!
@@ -42,6 +54,8 @@
 use std::collections::HashMap;
 
 use serde_json::{json, Value};
+
+use lunalux_node_service::report::{report_json, ReceiverReport};
 
 #[cfg(target_os = "macos")]
 mod darwin;
@@ -159,6 +173,9 @@ pub enum Amount {
     /// estimate. `None` for a stream whose rate its format does not fix
     /// (compressed video).
     Format(Option<f64>),
+    /// What the receiver itself reported getting (N-13) — measured, with
+    /// the rest of its report beside the rate.
+    Reported(ReceiverReport),
 }
 
 /// One of this engine's senders or receivers, as the sampler is told about
@@ -172,6 +189,11 @@ pub struct SessionTraffic {
     pub kind: &'static str,
     pub direction: Direction,
     pub amount: Amount,
+    /// The NMOS id of the receiver this row is (N-13), so a network view
+    /// reading another machine's document can lay the row's report over
+    /// the destination a controller lists. `None` for anything that is not
+    /// a receiver on the node.
+    pub id: Option<String>,
 }
 
 /// What the sampler needs to know about the machine that is not a counter.
@@ -185,7 +207,14 @@ pub struct Context {
     /// The interface the NMOS node is published on, when it is set apart
     /// from media (ADR 0020).
     pub node_interface: Option<String>,
+    /// How many BPF capture devices this process may open — `None` where
+    /// there is no BPF receive path (off Darwin). See the module docs.
+    pub bpf_devices_usable: Option<u32>,
 }
+
+/// Below this many usable BPF devices a busy machine runs out: each
+/// receiving process, the PTP follower and a probe holds one (R-40).
+pub const BPF_DEVICES_WANTED: u32 = 8;
 
 /// One interface over one interval.
 #[derive(Debug, Clone, PartialEq)]
@@ -238,6 +267,11 @@ pub struct SessionRate {
     pub bps: Option<f64>,
     /// From the format rather than counted.
     pub estimated: bool,
+    /// A receiver's own report of what it is getting (N-13), when it made
+    /// one.
+    pub report: Option<ReceiverReport>,
+    /// See [`SessionTraffic::id`].
+    pub id: Option<String>,
 }
 
 /// The machine over the last interval: what the page, the API and the log
@@ -261,6 +295,8 @@ pub struct Utilization {
     pub sessions: Vec<SessionRate>,
     /// LunaLux processes first, busiest first, then the busiest others.
     pub processes: Vec<ProcessRate>,
+    /// See [`Context::bpf_devices_usable`].
+    pub bpf_devices_usable: Option<u32>,
 }
 
 impl Utilization {
@@ -358,11 +394,23 @@ impl Utilization {
                 "other_tx_bps": media.map(|m| (m.tx_bps - lunalux_tx).max(0.0).round()),
                 "sessions": self.sessions.iter().map(|s| json!({
                     "label": s.label,
+                    "id": s.id,
                     "kind": s.kind,
                     "direction": s.direction.as_str(),
                     "bps": s.bps.map(f64::round),
                     "estimated": s.estimated,
+                    // N-13: frames per second, loss, damage, last-frame
+                    // age and the signal the receiver judges from them.
+                    // Absent from a sender and from an estimated row.
+                    "report": s.report.as_ref().map(report_json),
                 })).collect::<Vec<_>>(),
+            },
+            // What this machine can receive with (N-13, R-40): a network
+            // view warns below `bpf_devices_wanted` as the machine's own
+            // page does. `null` off Darwin.
+            "receive": {
+                "bpf_devices_usable": self.bpf_devices_usable,
+                "bpf_devices_wanted": BPF_DEVICES_WANTED,
             },
             "processes": self.processes.iter().map(|p| json!({
                 "pid": p.pid,
@@ -431,13 +479,31 @@ impl Utilization {
                 .emit();
         }
         for session in &self.sessions {
-            lunalux_log::event("session_rate")
+            let mut event = lunalux_log::event("session_rate")
                 .about(&session.label)
                 .field("kind", session.kind)
                 .field("direction", session.direction.as_str())
                 .field("bps", opt(session.bps))
-                .field("estimated", session.estimated)
-                .emit();
+                .field("estimated", session.estimated);
+            if let Some(report) = &session.report {
+                let millis = |d: Option<std::time::Duration>| {
+                    d.map_or(lunalux_log::Value::Null, |d| {
+                        lunalux_log::Value::U64(u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+                    })
+                };
+                event = event
+                    .field("frames_per_s", report.frames_per_s)
+                    .field("packets_lost", report.packets_lost)
+                    .field("frames_damaged", report.frames_damaged)
+                    .field("last_frame_age_ms", millis(report.last_frame_age))
+                    .field(
+                        "signal",
+                        report
+                            .signal()
+                            .map_or(lunalux_log::Value::Null, lunalux_log::Value::Bool),
+                    );
+            }
+            event.emit();
         }
         for process in &self.processes {
             lunalux_log::event("process_cpu")

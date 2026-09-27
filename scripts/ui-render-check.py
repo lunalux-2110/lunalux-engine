@@ -264,6 +264,11 @@ DRIVER = r"""
                                     gpu: fact('util-gpu'), memory: fact('util-memory')} : null,
       nics,
       sessions: [...document.querySelectorAll('#util-session-rows tr')].map((tr) => tr.textContent),
+      // N-13: the middle cell — receiving, fps and loss, or no signal.
+      sessionStates: [...document.querySelectorAll('#util-session-rows tr')].map((tr) => ({
+        label: tr.querySelector('td').textContent,
+        text: tr.querySelectorAll('td')[1].textContent,
+        color: getComputedStyle(tr.querySelectorAll('td')[1]).color})),
       estimated: shown('util-estimated-note'),
       other: document.getElementById('util-other').textContent,
       processes: [...document.querySelectorAll('#util-process-rows tr')].map((tr) => tr.textContent),
@@ -414,6 +419,29 @@ def utilization(rx=3 * GB, tx=3 * GB, cpu=0.37, gpu=0.18):
     }
 
 
+def utilization_reported():
+    """N-13: this machine's receivers reporting what they get — a viewer
+    window with frames and some loss, an OBS source getting nothing — beside
+    a Watch window, which is not on the node and is still estimated."""
+    doc = utilization()
+    report = lambda signal, fps, lost, age: {
+        "listening_ms": 60_000, "bytes_per_s": 327_000_000 if signal else 0,
+        "frames_per_s": fps, "packets_lost": lost, "frames_damaged": 0,
+        "last_frame_age_ms": age, "signal": signal}
+    doc["lunalux"]["sessions"] = [
+        {"label": "prawnstar.Bars", "kind": "sender", "direction": "out",
+         "bps": 3 * GB, "estimated": False},
+        {"label": "prawnstar.viewer.Program", "kind": "receiver", "direction": "in",
+         "bps": 2_616_000_000, "estimated": False, "report": report(True, 59.94, 3, 16)},
+        {"label": "OBS Camera 4", "kind": "receiver", "direction": "in",
+         "bps": 0, "estimated": False, "report": report(False, 0, 0, 4_200)},
+        {"label": "Watch: SDI 1", "kind": "receiver", "direction": "in",
+         "bps": 2_617_000_000, "estimated": True},
+    ]
+    doc["receive"] = {"bpf_devices_usable": 8, "bpf_devices_wanted": 8}
+    return doc
+
+
 # R-40: what /api/status says on a Mac whose boot daemon predates
 # provisioning (server.rs's bpf_json).
 BPF_WARNING = ("Only 4 BPF capture devices are usable on this machine. Receivers past that "
@@ -438,6 +466,8 @@ SCENARIOS = [
     {"name": "utilization-3in-3out", "panel": "utilization", "utilization": utilization()},
     {"name": "utilization-hot", "panel": "utilization",
      "utilization": utilization(rx=9_500_000_000, cpu=0.97, gpu=None)},
+    {"name": "utilization-receivers-report", "panel": "utilization",
+     "utilization": utilization_reported()},
     {"name": "utilization-measuring", "panel": "utilization",
      "utilization": {"status": 503, "body": {"error": "not measured yet — ask again in a second"}}},
     {"name": "source-stopped", "fixture": fixture_no_signal(), "steps": []},
@@ -719,6 +749,30 @@ def check(results, tokens):
         chip = r["indicator"] or ""
         if "CPU 97%" not in chip or "en5 in 95%" not in chip:
             fail(s, f"the header chip does not name what is past the line: {chip!r}")
+
+    # N-13: a receiver that reports is measured (no ≈) and says what it is
+    # getting in one cell; one getting nothing says no signal in red; only
+    # the Watch row is still estimated, and the note says so.
+    s = "utilization-receivers-report"
+    if s in ran:
+        r = results[s]
+        state = {row["label"]: row for row in r["sessionStates"]}
+        viewer = next((t for t in r["sessions"] if "Program" in t), "")
+        if "≈" in viewer or "2.62 Gb/s" not in viewer:
+            fail(s, f"the reporting viewer is not a measured rate: {viewer!r}")
+        program = state.get("prawnstar.viewer.Program", {})
+        if program.get("text") != "60 fps · 3 lost":
+            fail(s, f"the viewer's state reads {program.get('text')!r}, not '60 fps · 3 lost'")
+        if program.get("color") == tokens["bad"]:
+            fail(s, "a receiver getting frames is red")
+        obs = state.get("OBS Camera 4", {})
+        if obs.get("text") != "no signal" or obs.get("color") != tokens["bad"]:
+            fail(s, f"the OBS source getting nothing is not a red 'no signal': {obs}")
+        watch = next((t for t in r["sessions"] if "Watch" in t), "")
+        if "≈" not in watch:
+            fail(s, f"the Watch row lost its ≈: {watch!r}")
+        if not r["estimated"]:
+            fail(s, "the ≈ note is gone while a Watch row is still estimated")
 
     s = "utilization-measuring"
     if s in ran:
