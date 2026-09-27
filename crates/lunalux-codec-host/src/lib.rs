@@ -67,4 +67,4 @@ mod registry;
 pub use error::CodecError;
 pub use frame::{CodecFrame, CodecFrameMut, FrameStorage, FrameStorageMut, Plane, PlaneMut};
 pub use plugin::{Chroma, CodecConfig, CodecInfo, CodecPlugin, Decoder, Depth, Encoder};
-pub use registry::{CodecRegistry, LoadNote, PLUGIN_EXTENSION};
+pub use registry::{decodable_media_types, CodecRegistry, LoadNote, PLUGIN_EXTENSION};

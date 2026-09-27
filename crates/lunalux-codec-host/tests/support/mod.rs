@@ -58,9 +58,14 @@ impl CodecDir {
 
     /// An empty codec directory, unique to this call.
     pub fn empty() -> Self {
+        // A counter as well as the time: two tests in one binary run on
+        // parallel threads, and this clock can hand both the same reading
+        // — one would then delete the other's directory when it dropped.
+        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         let path = std::env::temp_dir().join(format!(
-            "lunalux-codecdir-{}-{}",
+            "lunalux-codecdir-{}-{}-{}",
             std::process::id(),
+            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|d| d.as_nanos())

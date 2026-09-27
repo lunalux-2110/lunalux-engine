@@ -180,8 +180,17 @@ impl Node {
     /// host present, an app has no NMOS presence but still works".
     pub fn attach(wall: Wall, port: u16, filled: Vec<Option<Tenant>>) -> Self {
         let client = Arc::new(Client::attach(APP, &std::process::id().to_string(), port));
+        // What a tile can be given (MV-07): asked of the codec directory a
+        // routed tile finds its decoder in, the way Bench's viewer slots
+        // ask it. Without it a tile advertised `video/raw` alone, and a
+        // controller greyed out the PyroWave sender this wall decodes.
+        // Read once, at start: a codec installed later is advertised from
+        // the next start.
+        let media_types = lunalux_codec_host::decodable_media_types(wall.codec_dir.as_deref());
+        lunalux_log::say!("lunalux-multiview: tiles accept {}", media_types.join(", "));
+        let accepted: Vec<&str> = media_types.iter().map(String::as_str).collect();
         for tile in wall.layout().tiles() {
-            client.register_receiver(
+            client.register_receiver_accepting(
                 tile.key(),
                 &label_for(tile.label()),
                 &format!(
@@ -189,6 +198,7 @@ impl Node {
                     wall.title()
                 ),
                 wall.iface.as_deref(),
+                &accepted,
             );
         }
         // Deliberately nothing else is reported here. A receiver that has
@@ -250,6 +260,11 @@ impl Drop for Node {
     /// promise every other client of the service makes (R-35).
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
+        // Our end of the channel goes first: a patch thread still parked
+        // for a window that never opened wakes to a closed channel and
+        // ends, instead of the join below waiting on it for ever.
+        let (closed, _) = mpsc::channel();
+        drop(std::mem::replace(&mut self.patcher, closed));
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
         }
