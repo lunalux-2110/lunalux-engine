@@ -959,3 +959,86 @@ fn get(base: &str, path: &str) -> Option<Value> {
 fn post(base: &str, path: &str, body: &str) -> Option<Value> {
     serde_json::from_str(&request(base, path, Some(body))?).ok()
 }
+
+/// N-13: a window says what its stream has delivered every time it asks,
+/// and the slot's receiver reports it through the node service — frames
+/// arriving, then, once they stop, **no signal** two seconds after the
+/// last one, from the window's own counters and nobody else's. Closing the
+/// window takes the report away.
+#[test]
+fn a_windows_counters_become_its_slots_report_of_what_it_gets() {
+    let machine = Machine::start("window-reports");
+    assert_eq!(machine.open_viewer(1)["name"], "Viewer 1");
+    let key = "viewer:Viewer 1";
+    let ask = |frames: u64| {
+        post(
+            &machine.page,
+            "/api/viewers/ask",
+            &serde_json::json!({
+                "name": "Viewer 1", "pid": 1,
+                "counters": {
+                    "payload_bytes": frames * 4_000_000, "packets": frames * 4_000,
+                    "frames": frames, "packets_lost": 0, "frames_damaged": 0,
+                },
+            })
+            .to_string(),
+        )
+        .expect("the window's question answers")
+    };
+
+    // Half-second asks, as the window makes them, with frames arriving.
+    let mut frames = 0;
+    for _ in 0..4 {
+        frames += 30;
+        ask(frames);
+        std::thread::sleep(Duration::from_millis(500));
+    }
+    ask(frames + 30);
+    let report = machine
+        .app
+        .node_service()
+        .receiver_report(key)
+        .expect("the slot reports");
+    assert_eq!(report.signal(), Some(true), "{report:?}");
+    assert!(report.frames_per_s > 30.0, "{report:?}");
+
+    // The sender dies: the window keeps asking and its counters stand
+    // still.
+    let stopped = std::time::Instant::now();
+    wait_until(Duration::from_secs(5), || {
+        ask(frames + 30);
+        std::thread::sleep(Duration::from_millis(100));
+        machine
+            .app
+            .node_service()
+            .receiver_report(key)
+            .filter(|report| report.signal() == Some(false))
+    })
+    .expect("the slot's own report never said no signal");
+    assert!(
+        stopped.elapsed() <= Duration::from_millis(2_700),
+        "no signal took {:?}",
+        stopped.elapsed()
+    );
+
+    // A window receiving nothing at all says `null`, and that is no signal
+    // too.
+    post(
+        &machine.page,
+        "/api/viewers/ask",
+        &serde_json::json!({ "name": "Viewer 1", "pid": 1, "counters": null }).to_string(),
+    )
+    .unwrap();
+    let report = machine.app.node_service().receiver_report(key).unwrap();
+    assert!(!report.is_listening());
+
+    // Closed: what it said goes with it.
+    post(
+        &machine.page,
+        "/api/viewers/release",
+        &serde_json::json!({ "name": "Viewer 1", "pid": 1 }).to_string(),
+    )
+    .unwrap();
+    machine.app.reconcile_receivers();
+    assert!(machine.app.node_service().receiver_report(key).is_none());
+}

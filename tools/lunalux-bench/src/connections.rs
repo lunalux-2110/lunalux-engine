@@ -44,6 +44,7 @@
 //! date and `/api/connections` only ever reads what it published, which is
 //! the same shape `discovery.rs` and `status.rs` already use.
 
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::JoinHandle;
@@ -149,6 +150,30 @@ pub struct DestinationView {
     /// sending. `None` while it is not patched, or when nobody on this
     /// network can say, which is not judged. See [`judge_signal`].
     pub signal: Option<bool>,
+    /// Which end of the wire [`Self::signal`] was judged from (N-13): the
+    /// receiver's own report of the frames it is getting, where it has one,
+    /// or the sender's word that it is sending. `None` when not judged.
+    pub signal_by: Option<SignalBy>,
+}
+
+/// Who said whether a destination has a signal (N-13).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SignalBy {
+    /// The receiver itself, from the frames it reports arriving — the
+    /// truth, and the only judgment that sees a network fault.
+    Receiver,
+    /// The sender it is patched to, from IS-05 `master_enable` — what N-11
+    /// had, and what a destination with no report still gets.
+    Sender,
+}
+
+impl SignalBy {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            SignalBy::Receiver => "receiver",
+            SignalBy::Sender => "sender",
+        }
+    }
 }
 
 /// A node's device, with its resources under it — the grouping the box
@@ -1537,6 +1562,7 @@ fn read_node(node: &DiscoveredNode, is_self: bool) -> NodeView {
                         .map(|error| format!("{error} {}", error.what_to_do())),
                     media_types: receiver.media_types.clone(),
                     signal: None,
+                    signal_by: None,
                 }
             })
             .collect();
@@ -1696,6 +1722,36 @@ fn attribute_remembered(routing: &mut Routing, routes: &[Route]) {
     }
 }
 
+/// Lays this machine's receivers' own reports over its destinations
+/// (N-13): a patched destination whose receiver has said what it is getting
+/// is judged by that — frames within two seconds or not — and marked
+/// [`SignalBy::Receiver`], which [`judge_signal`] then leaves alone.
+///
+/// `reports` is by receiver id. Only this machine's own node: a report is
+/// filed on the node service, which is loopback-only (ADR 0020 §4), so
+/// another machine's receivers are still judged from their senders until
+/// the network view reads their utilization documents (N-12). A report
+/// too young to say (joined, no frame yet) leaves the old judgment in
+/// place.
+pub(crate) fn judge_from_receivers(
+    routing: &mut Routing,
+    reports: &HashMap<String, lunalux_node_service::ReceiverReport>,
+) {
+    for node in routing.nodes.iter_mut().filter(|node| node.is_self) {
+        for destination in node
+            .devices
+            .iter_mut()
+            .flat_map(|d| d.destinations.iter_mut())
+        {
+            let judged = reports.get(&destination.id).and_then(|r| r.signal());
+            if let (true, Some(signal)) = (destination.receiving, judged) {
+                destination.signal = Some(signal);
+                destination.signal_by = Some(SignalBy::Receiver);
+            }
+        }
+    }
+}
+
 /// Says which patched destinations have **no signal** (N-11).
 ///
 /// The bench-day finding: Bench relaunched without its pattern row, OBS
@@ -1715,6 +1771,14 @@ fn attribute_remembered(routing: &mut Routing, routes: &[Route]) {
 ///
 /// Called after attribution, and again after the App lays this machine's
 /// live sender states over the published view.
+///
+/// **N-13: the receiver's word first.** A destination whose own receiver
+/// has reported what it is getting has already been judged from that
+/// report ([`SignalBy::Receiver`], laid on by the App for this machine's
+/// receivers) and is left as it is: frames arriving are a signal whatever
+/// the sender claims, and a sender claiming to send is no signal if the
+/// frames are not arriving. Only a destination with no report falls back
+/// to the sender's word, as it did before.
 pub(crate) fn judge_signal(routing: &mut Routing) {
     let sending: Vec<(String, String, Option<bool>)> = routing
         .nodes
@@ -1731,17 +1795,22 @@ pub(crate) fn judge_signal(routing: &mut Routing) {
     for node in &mut routing.nodes {
         for device in &mut node.devices {
             for destination in &mut device.destinations {
-                destination.signal = if !destination.receiving {
-                    None
-                } else {
-                    match (&destination.source_node, &destination.source_id) {
-                        (Some(from), Some(id)) => sending
-                            .iter()
-                            .find(|(node, sender, _)| node == from && sender == id)
-                            .and_then(|(_, _, sending)| *sending),
-                        _ => None,
-                    }
+                if !destination.receiving {
+                    destination.signal = None;
+                    destination.signal_by = None;
+                    continue;
+                }
+                if destination.signal_by == Some(SignalBy::Receiver) {
+                    continue;
+                }
+                destination.signal = match (&destination.source_node, &destination.source_id) {
+                    (Some(from), Some(id)) => sending
+                        .iter()
+                        .find(|(node, sender, _)| node == from && sender == id)
+                        .and_then(|(_, _, sending)| *sending),
+                    _ => None,
                 };
+                destination.signal_by = destination.signal.map(|_| SignalBy::Sender);
             }
         }
     }
@@ -2674,6 +2743,76 @@ mod tests {
         assert_eq!(routing.nodes[1].devices[0].destinations[0].signal, None);
     }
 
+    /// N-13: this machine's own destination, patched to its own source
+    /// that *says* it is sending, reads **no signal** when its receiver
+    /// reports no frames — the network fault N-11 could not see — and says
+    /// which end judged it. A report too young to say leaves the sender's
+    /// word; another machine's destination is not judged from a report
+    /// this machine does not have.
+    #[test]
+    fn a_receivers_own_report_outranks_its_senders_word() {
+        use lunalux_node_service::ReceiverReport;
+
+        let destination = |id: &str| DestinationView {
+            id: id.into(),
+            name: id.into(),
+            also_called: None,
+            essence: "video".into(),
+            receiving: true,
+            listening_to: None,
+            source: Some("Demo on Pattern Mac".into()),
+            source_node: Some("a".into()),
+            source_id: Some("s1".into()),
+            note: None,
+            media_types: Vec::new(),
+            signal: None,
+            signal_by: None,
+        };
+        let mut routing = routing_with_an_unattributed_receiver();
+        routing.nodes[0].devices[0].destinations =
+            vec![destination("viewer"), destination("joining")];
+        routing.nodes[1].devices[0].destinations = vec![destination("remote")];
+
+        let getting_nothing = ReceiverReport {
+            listening: Some(Duration::from_secs(20)),
+            last_frame_age: Some(Duration::from_millis(2_500)),
+            ..ReceiverReport::NOT_LISTENING
+        };
+        let just_joined = ReceiverReport {
+            listening: Some(Duration::from_millis(300)),
+            ..ReceiverReport::NOT_LISTENING
+        };
+        let reports = HashMap::from([
+            ("viewer".to_string(), getting_nothing),
+            ("joining".to_string(), just_joined),
+            ("remote".to_string(), getting_nothing),
+        ]);
+        judge_from_receivers(&mut routing, &reports);
+        judge_signal(&mut routing);
+
+        let own = &routing.nodes[0].devices[0].destinations;
+        assert_eq!(own[0].signal, Some(false), "frames stopped: no signal");
+        assert_eq!(own[0].signal_by, Some(SignalBy::Receiver));
+        assert_eq!(
+            own[1].signal,
+            Some(true),
+            "too early to say: the sender's word"
+        );
+        assert_eq!(own[1].signal_by, Some(SignalBy::Sender));
+        let remote = &routing.nodes[1].devices[0].destinations[0];
+        assert_eq!(
+            remote.signal_by,
+            Some(SignalBy::Sender),
+            "not this machine's"
+        );
+
+        // Unpatched: nothing to judge, whatever was said before.
+        routing.nodes[0].devices[0].destinations[0].receiving = false;
+        judge_signal(&mut routing);
+        let own = &routing.nodes[0].devices[0].destinations[0];
+        assert_eq!((own.signal, own.signal_by), (None, None));
+    }
+
     /// The device's own grouping is what pairs the essences, ahead of
     /// anything read off a name — BCP-002-01 exists to answer exactly this
     /// question and the bench converter tags every resource with it.
@@ -3096,6 +3235,7 @@ mod tests {
             note: None,
             media_types: Vec::new(),
             signal: None,
+            signal_by: None,
         };
         let node = |key: &str, label: &str, destinations: Vec<DestinationView>| NodeView {
             key: key.into(),
@@ -3417,6 +3557,7 @@ mod tests {
                             note: None,
                             media_types: Vec::new(),
                             signal: None,
+                            signal_by: None,
                         }],
                     }],
                 },
@@ -3585,6 +3726,7 @@ mod tests {
                             note: None,
                             media_types: Vec::new(),
                             signal: None,
+                            signal_by: None,
                         }],
                     }],
                 },

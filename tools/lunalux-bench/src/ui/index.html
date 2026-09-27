@@ -408,6 +408,7 @@
   .util-hot { color: var(--bad); font-weight: 600; }
   .util-hot .bar span, .bar.util-hot span { background: var(--bad); }
   .util-unknown { color: var(--dim); }
+  #util-session-rows .no-signal { color: var(--bad); }
   #section-utilization th.num { text-align: right; }
   .util-note { font-size: 12px; color: var(--dim); margin: 8px 0 0; }
   #section-utilization h3 { font-size: 13px; color: var(--dim); margin: 18px 0 0;
@@ -1037,7 +1038,7 @@
       <p class="util-note" id="util-sessions-empty">Nothing is sending or receiving.</p>
       <p class="util-note hidden" id="util-estimated-note">
         ≈ is the rate the stream's format fixes.<br>
-        Viewers do not report their own count yet.
+        Watch windows do not report their own count.
       </p>
 
       <h3>Busiest processes</h3>
@@ -1821,7 +1822,11 @@ function drawDestination(node, destination) {
     : noSignal ? `no signal · patched to ${from}` : `receiving ${from}`;
   info.innerHTML =
     `<b>${escapeHtml(destination.name)}</b>` +
-    `<span class="${noSignal ? 'no-signal' : destination.receiving ? 'routed' : ''}">` +
+    `<span class="${noSignal ? 'no-signal' : destination.receiving ? 'routed' : ''}"` +
+    // N-13: which end said so, for whoever wonders.
+    (destination.signal_by === 'receiver' ? ' title="From the frames this receiver reports."'
+      : destination.signal_by === 'sender' ? ' title="From the source\'s word that it is sending."' : '') +
+    `>` +
     `${escapeHtml(destination.essence)} · ${escapeHtml(routed)}</span>` +
     (destination.also_called ? `<span>${escapeHtml(destination.also_called)}</span>` : '') +
     (destination.note ? `<span>${escapeHtml(destination.note)}</span>` : '');
@@ -3408,8 +3413,20 @@ function renderUtilization(data) {
     const tr = document.createElement('tr');
     const rate = session.bps === null ? UNKNOWN
       : (session.estimated ? '≈ ' : '') + escapeHtml(formatBps(session.bps));
+    // N-13: a receiver that reports what it gets says whether frames are
+    // arriving, at what rate, and what it lost — once, in this cell.
+    const report = session.report;
+    let state = session.direction === 'out' ? 'sending' : 'receiving';
+    let stateClass = 'util-unknown';
+    if (report && report.signal === false) {
+      state = 'no signal';
+      stateClass = 'no-signal';
+    } else if (report && report.signal === true) {
+      state = `${Math.round(report.frames_per_s)} fps` +
+        (report.packets_lost ? ` · ${report.packets_lost} lost` : '');
+    }
     tr.innerHTML = `<td>${escapeHtml(session.label)}</td>` +
-      `<td class="util-unknown">${session.direction === 'out' ? 'sending' : 'receiving'}</td>` +
+      `<td class="${stateClass}">${escapeHtml(state)}</td>` +
       `<td class="num">${rate}</td>`;
     sessionRows.appendChild(tr);
   }

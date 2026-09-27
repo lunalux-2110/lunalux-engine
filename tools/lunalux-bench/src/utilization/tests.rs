@@ -9,6 +9,7 @@ fn context() -> Context {
         host: "prawnstar".to_string(),
         media_interface: Some("en5".to_string()),
         node_interface: Some("en0".to_string()),
+        bpf_devices_usable: Some(5),
     }
 }
 
@@ -248,6 +249,49 @@ fn lunalux_rows_are_measured_or_marked_estimated_and_the_rest_is_other() {
     assert_eq!(json["lunalux"]["other_rx_bps"], 4e8);
     assert_eq!(json["lunalux"]["sessions"][0]["direction"], "out");
     assert_eq!(json["lunalux"]["sessions"][1]["estimated"], true);
+}
+
+/// N-13: a receiver that reports what it gets is a measured row — its own
+/// rate, not its format's — and carries the rest of its report, so a
+/// network view reading this document can say "no signal" for it without
+/// asking anything else. The document also says what the machine can
+/// receive with.
+#[test]
+fn a_receiver_that_reports_is_measured_and_carries_its_report() {
+    let report = lunalux_node_service::ReceiverReport {
+        listening: Some(Duration::from_secs(30)),
+        bytes_per_s: 327e6,
+        frames_per_s: 59.94,
+        packets_lost: 12,
+        frames_damaged: 1,
+        last_frame_age: Some(Duration::from_secs(3)),
+    };
+    let reported = SessionTraffic {
+        amount: Amount::Reported(report),
+        ..receiver(None)
+    };
+    let u = interval(Counters::default(), Counters::default(), [&[], &[reported]]);
+    assert_eq!(u.sessions[0].bps, Some(327e6 * 8.0));
+    assert!(!u.sessions[0].estimated, "measured: no ≈");
+    let json = u.to_json();
+    let row = &json["lunalux"]["sessions"][0];
+    assert_eq!(row["estimated"], false);
+    assert_eq!(row["report"]["frames_per_s"], 59.94);
+    assert_eq!(row["report"]["packets_lost"], 12);
+    assert_eq!(row["report"]["last_frame_age_ms"], 3000);
+    assert_eq!(
+        row["report"]["signal"], false,
+        "three seconds since a frame"
+    );
+    assert_eq!(json["receive"]["bpf_devices_usable"], 5);
+    assert_eq!(json["receive"]["bpf_devices_wanted"], BPF_DEVICES_WANTED);
+    // An estimated row has no report to carry.
+    let estimated = interval(
+        Counters::default(),
+        Counters::default(),
+        [&[], &[receiver(Some(1e9))]],
+    );
+    assert!(estimated.to_json()["lunalux"]["sessions"][0]["report"].is_null());
 }
 
 #[test]

@@ -37,7 +37,7 @@ use serde_json::{json, Value};
 
 use lunalux_view::app::{self, Patcher};
 use lunalux_view::layout::{Composition, Layout};
-use lunalux_view::source::{self, SdpInput, SourceSpec};
+use lunalux_view::source::{self, RunningSource, RunningSources, SdpInput, SourceSpec};
 
 /// How often the window asks the engine what to show. The engine's side of
 /// the same number is `lunalux_bench::viewers::ASK_EVERY`; a window that
@@ -80,7 +80,7 @@ pub fn run(which: Which, options: Options) -> Result<(), String> {
     // already has one — a route arriving as a window from a previous run
     // claims its slot again — leaves without ever appearing.
     let first = match &which {
-        Which::Slot(name) => engine.ask(name, pid, None),
+        Which::Slot(name) => engine.ask(name, pid, None, Value::Null),
         Which::Next => engine.open(pid),
     };
     // A window named on the command line that cannot be that slot says so
@@ -121,6 +121,7 @@ pub fn run(which: Which, options: Options) -> Result<(), String> {
             iface: options.iface.clone(),
             codec_dir: options.codec_dir.clone(),
             showing: None,
+            receiving: None,
             problem: None,
             report: false,
             said: Vec::new(),
@@ -183,6 +184,10 @@ struct Follow {
     /// The description the window is showing, so an answer that has not
     /// changed changes nothing.
     showing: Option<String>,
+    /// The stream set the window was given for it, kept to read its
+    /// counters (N-13) — the same set the window draws from, not a second
+    /// join. `None` while nothing is being received.
+    receiving: Option<RunningSources>,
     /// What went wrong with the description being shown, for the card.
     problem: Option<String>,
     /// Whether the engine has yet to hear about `problem`. Told once.
@@ -212,7 +217,8 @@ impl Follow {
             Some(name) => {
                 let report = self.problem.clone().filter(|_| self.report);
                 self.report = false;
-                self.engine.ask(name, self.pid, report)
+                let counters = self.counters();
+                self.engine.ask(name, self.pid, report, counters)
             }
             None => self.engine.open(self.pid),
         };
@@ -295,6 +301,7 @@ impl Follow {
             Ok(sources) => {
                 self.problem = None;
                 self.report = false;
+                self.receiving = (!sources.is_empty()).then(|| sources.clone());
                 sources
             }
             Err(problem) => {
@@ -304,6 +311,7 @@ impl Follow {
                 self.problem = Some(problem);
                 self.report = true;
                 self.showing = sdp.map(str::to_string);
+                self.receiving = None;
                 return self.show_nothing(patcher);
             }
         };
@@ -316,6 +324,17 @@ impl Follow {
             sources,
             Composition::in_order(Layout::grid(streams), streams),
         )
+    }
+
+    /// What this window's stream has delivered so far, for the engine to
+    /// turn into the slot's report of what it is getting (N-13). `null`
+    /// when nothing is being received — nothing routed, or a stream that
+    /// could not be opened — which the engine reads as no signal.
+    fn counters(&self) -> Value {
+        match self.receiving.as_ref().and_then(|s| s.streams().first()) {
+            Some(stream) => counters_json(stream),
+            None => Value::Null,
+        }
     }
 
     fn show_nothing(&self, patcher: &Patcher) -> bool {
@@ -388,10 +407,16 @@ impl Engine {
         self.post("/api/viewers/open", &json!({ "pid": pid }))
     }
 
-    fn ask(&self, name: &str, pid: u32, problem: Option<String>) -> Result<Heard, String> {
+    fn ask(
+        &self,
+        name: &str,
+        pid: u32,
+        problem: Option<String>,
+        counters: Value,
+    ) -> Result<Heard, String> {
         self.post(
             "/api/viewers/ask",
-            &json!({ "name": name, "pid": pid, "problem": problem }),
+            &json!({ "name": name, "pid": pid, "problem": problem, "counters": counters }),
         )
     }
 
@@ -430,6 +455,35 @@ impl Engine {
                 .and_then(Value::as_str)
                 .map(str::to_string),
         }))
+    }
+}
+
+/// One stream's running totals, spelled as the engine's `/api/viewers/ask`
+/// reads them (`lunalux-bench`'s `counters_of`): the node service's
+/// `Counters`, field for field.
+///
+/// A compressed stream's own counters where it has them — its frame count
+/// is every frame delivered, damaged or not, where the shared snapshot's
+/// mapping would count a damaged one twice.
+fn counters_json(stream: &RunningSource) -> Value {
+    match stream.coded_stats() {
+        Some(coded) => json!({
+            "payload_bytes": coded.rx.bytes,
+            "packets": coded.rx.packets,
+            "frames": coded.frames_delivered,
+            "packets_lost": coded.packets_lost,
+            "frames_damaged": coded.frames_damaged,
+        }),
+        None => {
+            let stats = stream.stats();
+            json!({
+                "payload_bytes": stats.rx.bytes,
+                "packets": stats.rx.packets,
+                "frames": stats.frames_completed + stats.frames_damaged,
+                "packets_lost": stats.packets_lost,
+                "frames_damaged": stats.frames_damaged,
+            })
+        }
     }
 }
 
