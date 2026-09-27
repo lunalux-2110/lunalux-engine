@@ -474,9 +474,12 @@ struct SendOpts {
     /// Enable multicast loopback (`IP_MULTICAST_LOOP`); off by default.
     #[arg(long)]
     multicast_loop: bool,
-    /// Sender name, used in the generated SDP's `s=` line.
-    #[arg(long, default_value = "lunalux-pattern")]
-    name: String,
+    /// Sender name, used in the generated SDP's `s=` line. Defaults to this
+    /// machine and the pattern — `the-brain · Bars` — so that two machines'
+    /// patterns on one wall are told apart at a glance (MV-09). The machine
+    /// is the node label from the settings file, or the host name.
+    #[arg(long)]
+    name: Option<String>,
     #[command(flatten)]
     ptp: PtpOpts,
     /// Where to burn in the sender identity and running clock, or `off` to
@@ -665,7 +668,35 @@ fn main() -> ExitCode {
     }
 }
 
-fn run(command: Command, config_path: Option<&Path>) -> Result<ExitCode, String> {
+impl Command {
+    /// What this pattern is called when nobody named it, and the options
+    /// that name goes into.
+    ///
+    /// `None` for the tone, which has no picture to be a tile on a wall and
+    /// keeps its own name.
+    fn naming(&mut self) -> Option<(&'static str, &mut SendOpts)> {
+        Some(match self {
+            Command::Bars { send, .. } => ("Bars", send),
+            Command::Solid { send, .. } => ("Solid", send),
+            Command::Gradient { send } => ("Gradient", send),
+            Command::Image { send, .. } => ("Image", send),
+            Command::Tone { .. } => return None,
+            Command::SyncTest { send, .. } => ("Sync test", send),
+            Command::Latency { send, .. } => ("Latency", send),
+            Command::Grid { send, .. } => ("Grid", send),
+        })
+    }
+}
+
+impl SendOpts {
+    /// The name the sender goes by — `--name`, or the default [`run`]
+    /// filled in from the settings.
+    fn name(&self) -> &str {
+        self.name.as_deref().unwrap_or("lunalux-pattern")
+    }
+}
+
+fn run(mut command: Command, config_path: Option<&Path>) -> Result<ExitCode, String> {
     let mut timing = StartupTiming::begin();
     // Read, never written: a CLI tool should not leave a settings file
     // behind as a side effect of sending one test pattern. LunaLux Bench,
@@ -677,6 +708,13 @@ fn run(command: Command, config_path: Option<&Path>) -> Result<ExitCode, String>
     let settings_path = settings.path.clone();
     let settings = &settings.config;
     timing.mark("settings");
+
+    // MV-09: an unnamed pattern is this machine's pattern, and says so.
+    if let Some((kind, send)) = command.naming() {
+        if send.name.is_none() {
+            send.name = Some(settings.stream_name(kind));
+        }
+    }
 
     let (pattern, width, height, send, audio_plan) = match command {
         Command::Bars { level, send } => {
@@ -995,7 +1033,7 @@ fn run_send(
         Rational::new(send.rate, 1),
     )
     .map_err(|e| e.to_string())?
-    .with_name(&send.name)
+    .with_name(send.name())
     .with_ttl(settings.send_ttl(send.ttl));
     let interface = settings.interface(send.iface.as_deref());
     if let Some(iface) = &interface {
@@ -1112,7 +1150,7 @@ fn run_send(
                 ttl: settings.send_ttl(send.ttl),
                 multicast_loop: send.multicast_loop,
                 bpp: send.codec_bpp,
-                name: &send.name,
+                name: send.name(),
                 format,
                 width,
                 height,
@@ -1124,7 +1162,7 @@ fn run_send(
 
     let overlay = send.overlay.position().map(|position| {
         let lines = [
-            send.name.clone(),
+            send.name().to_string(),
             format!("{} {}", hostname(), sender.local_addr().ip()),
             format!("TO {}", sender.destination()),
             format!("{width}X{height} @ {}  {}", send.rate, format.pixel),

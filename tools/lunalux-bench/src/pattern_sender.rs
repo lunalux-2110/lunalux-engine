@@ -144,6 +144,13 @@ pub struct Row {
     pub key: String,
     /// What a controller elsewhere sees: `Rack 3 Mac.Bars`.
     pub label: String,
+    /// What the stream calls itself — its SDP's `s=` — and so what a
+    /// multiviewer tile showing it says: `the-brain · Bars` (MV-09, ADR
+    /// 0033 §5). The machine is the node label when one was given and the
+    /// host name when not, which is why this is not `label`: a controller
+    /// list's `LunaLux (10.0.0.5).Bars` is an identity, and this is words
+    /// on a wall across a gallery.
+    pub stream: String,
 }
 
 /// The rows this machine offers, in the order the operator listed them.
@@ -162,6 +169,7 @@ pub fn declared(config: &Config, machine: &str) -> Vec<Row> {
             index,
             key: key_for(&name),
             label: label_for(machine, &name),
+            stream: config.stream_name(&name),
             name,
         })
         .collect()
@@ -300,10 +308,12 @@ pub fn registration(config: &Config, node: &Node, row: &Row) -> Result<SenderReg
         lunalux_sdp::model::Rational::new(DEFAULT_RATE, 1),
     )
     .map_err(|e| e.to_string())?
-    // The stream's own name is the operator's, unqualified: inside one
-    // machine's transport file there is only one machine, and `o=`/`s=`
-    // carry the address already.
-    .with_name(&row.name)
+    // The stream's own name carries the machine (MV-09): a multiviewer
+    // shows a routed tile by its `s=`, and on a wall with two machines'
+    // `Pattern 1` on it, an unqualified name is two identical tiles. The
+    // running `lunalux-pattern` is started with the same `--name`
+    // (`demo::pattern_args`), so the predicted file and the real one agree.
+    .with_name(&row.stream)
     .with_ttl(config.send_ttl(None))
     .with_local_mac(found.as_ref().and_then(|interface| interface.mac));
     if let Some(name) = interface {
@@ -409,6 +419,25 @@ mod tests {
         ));
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    /// MV-09: the stream names its machine, so a wall showing two
+    /// machines' `Pattern 1` shows two different names. The controller's
+    /// label keeps ADR 0024's spelling; the stream's `s=` is the wall's.
+    #[test]
+    fn a_rows_stream_is_named_for_its_machine() {
+        let mut config = Config::default();
+        config.node.label = "the-brain".into();
+        let rows = declared(&config, "the-brain");
+        assert_eq!(rows[0].stream, "the-brain · Pattern 1");
+        assert_eq!(
+            rows[0].label, "the-brain.Pattern 1",
+            "ADR 0024's label, unchanged"
+        );
+        let registration =
+            registration(&config, &node(), &rows[0]).expect("the default settings can send");
+        let parsed = lunalux_sdp::parse(&registration.sdp).expect("a readable transport file");
+        assert_eq!(parsed.description.session_name, "the-brain · Pattern 1");
     }
 
     /// A controller has to be able to read what a sender will put on the
