@@ -240,9 +240,15 @@ fn frames_cross_the_c_abi_and_arrive_intact() {
     // path's own note carries.
     // SAFETY: a live handle.
     let fallback = unsafe { lunalux_receiver_capture_fallback(receiver) };
+    // This session names no interface, so on Darwin it *is* a fallback (a
+    // tap must be bound to one) — which is what keeps the branch below
+    // tested rather than hoped for.
+    if cfg!(target_os = "macos") {
+        assert!(!fallback.is_null(), "{path_text}");
+    }
     if fallback.is_null() {
         assert!(
-            !path_text.contains("BPF requested but unavailable"),
+            !path_text.contains("BPF unavailable:"),
             "a fallback the structural answer missed: {path_text}"
         );
     } else {

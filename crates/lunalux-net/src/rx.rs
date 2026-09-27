@@ -2584,9 +2584,11 @@ fn select_backend(
         Err(reason) => Ok((
             Backend::Sockets(sockets),
             socket_receive_path(),
+            // Sentences, not a parenthesis: since R-40 this is what an OBS
+            // source's status line shows the operator, fix included.
             Some(format!(
-                "BPF requested but unavailable ({reason}); receiving on the UDP socket \
-                 path instead"
+                "BPF unavailable: {}. Receiving on the UDP socket path instead.",
+                reason.trim_end_matches('.')
             )),
         )),
     }
