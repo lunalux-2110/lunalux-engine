@@ -82,8 +82,16 @@ impl Page {
 }
 
 impl Drop for Page {
+    /// Stop serving, and wait for the workers to finish what they have.
+    ///
+    /// One `unblock` per worker: `tiny_http` wakes exactly one waiting
+    /// thread per call, so a single call left two of three workers parked
+    /// for ever and the join below never returned — a wall whose window
+    /// had closed stayed running, holding its port and its tiles.
     fn drop(&mut self) {
-        self.server.unblock();
+        for _ in 0..self.workers.len() {
+            self.server.unblock();
+        }
         for worker in self.workers.drain(..) {
             let _ = worker.join();
         }
@@ -186,4 +194,27 @@ fn sdp(request: Request, sdp: Option<String>) {
         None => Response::from_string("that output is not running").with_status_code(404),
     };
     let _ = request.respond(response);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A wall's page must let go the moment the wall closes. With one
+    /// `unblock` for three workers the drop never returned, and a wall
+    /// whose window had closed kept running (MV-10's own restart found it).
+    #[test]
+    fn a_page_closes_promptly() {
+        let (handle, _control) = Handle::detached();
+        let page = Page::serve(handle, 0, Duration::ZERO).expect("serves");
+        let (done_tx, done) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            drop(page);
+            let _ = done_tx.send(());
+        });
+        assert!(
+            done.recv_timeout(Duration::from_secs(5)).is_ok(),
+            "the page did not close"
+        );
+    }
 }

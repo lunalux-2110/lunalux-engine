@@ -120,7 +120,7 @@ pub struct Setup {
 }
 
 /// What the page, the API and the menu send the control thread.
-enum Command {
+pub enum Command {
     Describe(Sender<Value>),
     Apply(Value, Sender<Result<Value, String>>),
     Restart(Sender<Result<Value, String>>),
@@ -175,6 +175,14 @@ impl Handle {
         let (tx, rx) = mpsc::channel();
         self.tx.send(Command::Sdp(which, tx)).ok()?;
         rx.recv_timeout(Duration::from_secs(5)).ok().flatten()
+    }
+
+    /// A handle nothing answers, and the other end of it — for a test of
+    /// something that only needs to hold one.
+    #[cfg(test)]
+    pub fn detached() -> (Self, Receiver<Command>) {
+        let (tx, rx) = mpsc::channel();
+        (Self { tx }, rx)
     }
 
     /// The window is open; this is how to reach it.
