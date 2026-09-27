@@ -86,12 +86,17 @@ struct CodecDir {
     text: CString,
 }
 
+static NEXT_CODEC_DIR: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 impl CodecDir {
     fn new(tag: &str) -> Self {
+        // A per-process counter, not the clock: an Instant's own elapsed time
+        // is ~0, so two tests starting together got one directory and
+        // the first to finish deleted the other's codec (TEST-03).
         let path = std::env::temp_dir().join(format!(
             "lunalux-ffi-codecs-{tag}-{}-{}",
             std::process::id(),
-            Instant::now().elapsed().as_nanos()
+            NEXT_CODEC_DIR.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
         ));
         std::fs::create_dir_all(&path).expect("a scratch codec directory");
         let file = null_codec_path();
