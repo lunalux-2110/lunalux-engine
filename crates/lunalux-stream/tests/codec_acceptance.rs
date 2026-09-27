@@ -35,7 +35,7 @@
 
 mod support;
 
-use std::net::{Ipv4Addr, SocketAddrV4, UdpSocket};
+use std::net::{Ipv4Addr, SocketAddrV4};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -43,6 +43,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use lunalux_codec_host::{CodecPlugin, CodecRegistry};
+use lunalux_ports::free_port;
 use lunalux_sdp::model::Rational;
 use lunalux_stream::{CodedReceiverConfig, CodedSenderConfig, Delivery, Engine, VideoFrame};
 use lunalux_timebase::{SystemTimeBase, TimeBase};
@@ -227,13 +228,6 @@ fn codec() -> (CodecPlugin, String, Option<support::CodecDir>) {
 // ---------------------------------------------------------------------
 // Harness
 // ---------------------------------------------------------------------
-
-fn free_port() -> u16 {
-    let probe = UdpSocket::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)).expect("a free port");
-    let port = probe.local_addr().expect("an address").port();
-    drop(probe);
-    port
-}
 
 fn sender_config(to: u16, subtype: &str) -> CodedSenderConfig {
     let mut config = CodedSenderConfig::new(

@@ -18,12 +18,12 @@
 //! About a second on loopback. No hardware.
 
 use std::ffi::{CStr, CString};
-use std::net::{Ipv4Addr, SocketAddrV4, UdpSocket};
 use std::path::{Path, PathBuf};
 use std::ptr;
 use std::time::{Duration, Instant};
 
 use lunalux_ffi::*;
+use lunalux_ports::free_ports;
 
 const WIDTH: u32 = 320;
 const HEIGHT: u32 = 64;
@@ -53,22 +53,6 @@ fn owned(text: *mut std::ffi::c_char) -> String {
     // SAFETY: as above — the matching free, exactly once.
     unsafe { lunalux_string_free(text) };
     copy
-}
-
-fn free_port_pair() -> u16 {
-    for _ in 0..64 {
-        let probe =
-            UdpSocket::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)).expect("bind probe socket");
-        let port = probe.local_addr().expect("probe has an address").port();
-        drop(probe);
-        if port < u16::MAX - 3
-            && (0..4)
-                .all(|n| UdpSocket::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, port + n)).is_ok())
-        {
-            return port;
-        }
-    }
-    panic!("no run of free ports on this host");
 }
 
 /// The null codec's dylib, found beside this test binary where cargo built
@@ -322,7 +306,7 @@ fn take(receiver: *mut LlReceiver) -> Option<Vec<u8>> {
 #[test]
 fn a_frame_crosses_st2110_22_through_both_halves_of_the_abi_unchanged() {
     let dir = CodecDir::new("loop");
-    let port = free_port_pair();
+    let port = free_ports(4);
     let engine = lunalux_engine_new();
     assert!(!engine.is_null());
 
@@ -442,7 +426,7 @@ fn a_frame_crosses_st2110_22_through_both_halves_of_the_abi_unchanged() {
 #[test]
 fn a_compressed_programme_describes_its_sound_beside_it_on_one_clock() {
     let dir = CodecDir::new("audio");
-    let port = free_port_pair();
+    let port = free_ports(4);
     let engine = lunalux_engine_new();
     let plan = Plan::compressed(port, "lunalux-null", &dir).with_audio(port);
 
@@ -516,7 +500,7 @@ fn a_compressed_programme_describes_its_sound_beside_it_on_one_clock() {
 fn every_compressed_refusal_says_what_and_where() {
     let dir = CodecDir::new("refusals");
     let empty = CodecDir::empty("none");
-    let port = free_port_pair();
+    let port = free_ports(4);
     let engine = lunalux_engine_new();
 
     // No plugin answers to the name: the directory and what did load.
@@ -727,7 +711,7 @@ fn luma_of_pgroups(bytes: &[u8], width: u32, height: u32) -> Vec<u16> {
 #[test]
 fn a_planar_frame_crosses_st2110_22_with_nothing_unpacked() {
     let dir = CodecDir::new("planar");
-    let port = free_port_pair();
+    let port = free_ports(4);
     let engine = lunalux_engine_new();
     assert!(!engine.is_null());
 
@@ -841,7 +825,7 @@ fn a_planar_frame_crosses_st2110_22_with_nothing_unpacked() {
 #[test]
 fn the_planar_door_refuses_what_it_cannot_do_by_name() {
     let dir = CodecDir::new("planar-refusals");
-    let port = free_port_pair();
+    let port = free_ports(4);
     let engine = lunalux_engine_new();
 
     // Planar frames on an uncompressed sender: ST 2110-20 is pgroups, and

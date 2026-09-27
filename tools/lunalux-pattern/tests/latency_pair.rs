@@ -31,6 +31,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use lunalux_codec_host::{CodecRegistry, PLUGIN_EXTENSION};
+use lunalux_ports::{free_port, free_ports};
 use lunalux_stream::{CodedReceiverConfig, Engine, ReceiverConfig, VideoFrame};
 use lunalux_timebase::{SystemTimeBase, TimeBase};
 use st2110_core::pgroup::{self, PixelGroup};
@@ -103,14 +104,6 @@ impl Drop for Scratch {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.0);
     }
-}
-
-fn free_port() -> u16 {
-    UdpSocket::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0))
-        .expect("a free port")
-        .local_addr()
-        .expect("an address")
-        .port()
 }
 
 /// Start `lunalux-pattern latency --codec null` to the two ports for
@@ -267,7 +260,7 @@ fn collect(frames: &lunalux_stream::FrameReceiver, until: Instant) -> Collected 
 #[test]
 fn the_raw_and_compressed_streams_carry_the_same_frame_in_the_same_slot() {
     let codecs = Scratch::with_null_codec();
-    let raw_port = free_port();
+    let raw_port = free_ports(2); // and its RTCP, bound below
     let coded_port = free_port();
     // Somebody listening on the raw flow's RTCP port, so the sender's
     // reports are not answered with port-unreachable.

@@ -37,6 +37,8 @@ st2110-core.workspace = true
 clap.workspace = true
 
 [dev-dependencies]
+# TEST-03: every loopback test takes its ports from the one allocator.
+lunalux-ports.workspace = true
 # The layout-file tests parse the shipped example layouts with the same
 # parser the tool uses, rather than asserting against a copy of them.
 lunalux-view.workspace = true

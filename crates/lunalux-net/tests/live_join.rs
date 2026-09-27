@@ -22,16 +22,10 @@ use lunalux_net::{
     BufferPool, FlowId, FlowJoin, InterfaceSelector, ReceivePathPreference, RxConfig, RxFlow,
     RxSocket, RxSocketConfig,
 };
+use lunalux_ports::free_port;
 use lunalux_timebase::{SystemTimeBase, TimeBase};
 
 const HOST: Ipv4Addr = Ipv4Addr::LOCALHOST;
-
-fn free_port() -> u16 {
-    let probe = UdpSocket::bind((HOST, 0)).expect("a free port");
-    let port = probe.local_addr().expect("an address").port();
-    drop(probe);
-    port
-}
 
 fn socket_config(port: u16) -> RxSocketConfig {
     RxSocketConfig {

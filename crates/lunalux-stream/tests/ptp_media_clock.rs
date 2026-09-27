@@ -26,6 +26,7 @@ use std::thread;
 use std::time::Duration;
 
 use lunalux_codec_host::{Chroma, CodecPlugin};
+use lunalux_ports::free_port;
 use lunalux_sdp::model::Rational;
 use lunalux_stream::{AudioConfig, CodedSenderConfig, Delivery, Engine, SenderConfig};
 use lunalux_timebase::{
@@ -106,13 +107,6 @@ impl TimeBase for FakeGrandmaster {
 /// rule, written out independently of the implementation it is checking.
 fn expected_rtp(media_ns: i64, rate_hz: i64) -> u32 {
     ((media_ns as i128 * rate_hz as i128).div_euclid(1_000_000_000)).rem_euclid(1i128 << 32) as u32
-}
-
-fn free_port() -> u16 {
-    let probe = UdpSocket::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)).expect("bind probe");
-    let port = probe.local_addr().expect("probe address").port();
-    drop(probe);
-    port
 }
 
 /// Runs a sender on `timebase` into a loopback socket and returns the

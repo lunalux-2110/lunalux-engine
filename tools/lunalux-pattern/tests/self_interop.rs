@@ -18,11 +18,12 @@
 //! what this test actually polices.
 
 use std::io::{BufRead, BufReader, Read as _};
-use std::net::{Ipv4Addr, SocketAddrV4, UdpSocket};
+use std::net::Ipv4Addr;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 
 use lunalux_net::list_interfaces;
+use lunalux_ports::free_port;
 
 const WIDTH: u32 = 320;
 const HEIGHT: u32 = 180;
@@ -54,14 +55,6 @@ fn probe_bin() -> PathBuf {
         path.display()
     );
     path
-}
-
-fn free_port() -> u16 {
-    UdpSocket::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0))
-        .expect("bind probe port")
-        .local_addr()
-        .expect("bound socket has an address")
-        .port()
 }
 
 fn scratch_dir(name: &str) -> PathBuf {

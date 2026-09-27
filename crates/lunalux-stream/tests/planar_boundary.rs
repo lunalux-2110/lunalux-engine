@@ -24,13 +24,14 @@
 
 mod support;
 
-use std::net::{Ipv4Addr, SocketAddrV4, UdpSocket};
+use std::net::{Ipv4Addr, SocketAddrV4};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
 use lunalux_codec_host::CodecPlugin;
+use lunalux_ports::free_port;
 use lunalux_sdp::model::Rational;
 use lunalux_stream::{CodedReceiverConfig, CodedSenderConfig, Delivery, Engine, VideoFrame};
 use lunalux_timebase::{SystemTimeBase, TimeBase};
@@ -40,13 +41,6 @@ const WIDTH: u32 = 320;
 const HEIGHT: u32 = 64;
 const RATE: u32 = 60;
 const FRAMES: u64 = 6;
-
-fn free_port() -> u16 {
-    let probe = UdpSocket::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)).expect("a free port");
-    let port = probe.local_addr().expect("an address").port();
-    drop(probe);
-    port
-}
 
 /// Fill a frame so every byte proves which frame it is.
 fn fill_frame(buf: &mut [u8], number: u64) {

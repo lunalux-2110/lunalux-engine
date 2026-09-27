@@ -19,7 +19,7 @@
     target_os = "dragonfly"
 ))]
 
-use std::net::{Ipv4Addr, SocketAddrV4, UdpSocket};
+use lunalux_ports::free_port;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -32,14 +32,6 @@ fn pattern_bin() -> &'static str {
 /// starts is pointed at one.
 fn no_settings_file() -> std::path::PathBuf {
     std::env::temp_dir().join("lunalux-tests-deliberately-absent-settings.toml")
-}
-
-fn free_port() -> u16 {
-    UdpSocket::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0))
-        .expect("bind a port")
-        .local_addr()
-        .expect("bound socket has an address")
-        .port()
 }
 
 /// Polls `child` with the non-blocking `try_wait` (which also reaps it)

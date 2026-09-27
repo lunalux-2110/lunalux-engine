@@ -40,6 +40,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use lunalux_net::ThreadReservation;
+use lunalux_ports::free_port;
 use lunalux_stream::{
     DrainSnapshot, Engine, FrameIntegrity, ReceiverConfig, SessionStatsSnapshot, STALL_THRESHOLD,
 };
@@ -410,16 +411,6 @@ impl fmt::Display for SessionReport {
 // ---------------------------------------------------------------------
 // The harness
 // ---------------------------------------------------------------------
-
-/// A loopback port nothing else is using. Bound and released, which leaves
-/// a small race the session below simply loses noisily if it is unlucky.
-fn free_port() -> u16 {
-    UdpSocket::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0))
-        .expect("bind for a free port")
-        .local_addr()
-        .expect("local_addr")
-        .port()
-}
 
 fn sdp(port: u16) -> String {
     format!(

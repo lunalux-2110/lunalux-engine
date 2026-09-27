@@ -41,6 +41,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use lunalux_codec_host::{Chroma, CodecPlugin, CodecRegistry, Depth};
+use lunalux_ports::free_port;
 use lunalux_sdp::model::Rational;
 use lunalux_stream::{CodedSenderConfig, Delivery, Engine};
 use lunalux_timebase::{SystemTimeBase, TimeBase};
@@ -209,13 +210,6 @@ impl Drop for CodedSource {
         }
         self.engine.shutdown();
     }
-}
-
-/// The same free port the wall's own synthetic tiles get: one outside the
-/// kernel's ephemeral range, so no sender's socket can take it between
-/// here and the tile binding it (TEST-02).
-fn free_port() -> u16 {
-    lunalux_view::synthetic::free_port().expect("a free port")
 }
 
 /// The staged codec directory and the plugin out of it, in the shape a real

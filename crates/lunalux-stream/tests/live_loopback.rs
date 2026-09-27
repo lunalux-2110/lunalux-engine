@@ -16,6 +16,7 @@ use std::net::{Ipv4Addr, SocketAddrV4, UdpSocket};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use lunalux_ports::free_port;
 use lunalux_stream::{Engine, ReceiverConfig};
 use lunalux_timebase::{SystemTimeBase, TimeBase};
 use st2110_core::rtp::{RtpHeader, MAX_CSRC};
@@ -56,17 +57,6 @@ fn sdp(port: u16) -> String {
          a=fmtp:{PAYLOAD_TYPE} sampling=YCbCr-4:2:2; depth=10; width={WIDTH}; \
          height={HEIGHT}; exactframerate=60\r\n"
     )
-}
-
-/// A port nothing else is using: bind an ephemeral socket, note its port, let
-/// it go. A race in principle, unnoticeable in practice, and the alternative
-/// (a hard-coded port) collides with other test runs for real.
-fn free_port() -> u16 {
-    UdpSocket::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0))
-        .expect("bind probe socket")
-        .local_addr()
-        .expect("probe socket has an address")
-        .port()
 }
 
 #[test]

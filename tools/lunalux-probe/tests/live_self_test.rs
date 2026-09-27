@@ -14,6 +14,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
+use lunalux_ports::free_port;
 use st2110_core::rtp::{self, RtpHeader, MAX_CSRC};
 use st2110_core::scanline::{self, Packetizer};
 
@@ -42,17 +43,6 @@ fn frame_bytes(frame: u32) -> Vec<u8> {
     (0..len)
         .map(|i| (i as u32).wrapping_mul(7).wrapping_add(frame * 31) as u8)
         .collect()
-}
-
-/// A port nothing else is using: bind an ephemeral socket, note its port,
-/// let it go. A race in principle, unnoticeable in practice — the same
-/// trick `lunalux-stream`'s loopback test uses.
-fn free_port() -> u16 {
-    UdpSocket::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0))
-        .expect("bind probe socket")
-        .local_addr()
-        .expect("probe socket has an address")
-        .port()
 }
 
 fn write_sdp(dir: &std::path::Path, port: u16) -> PathBuf {

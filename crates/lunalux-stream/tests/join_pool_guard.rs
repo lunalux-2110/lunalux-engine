@@ -21,21 +21,12 @@
 
 mod support;
 
-use std::net::{Ipv4Addr, SocketAddrV4, UdpSocket};
 use std::sync::Arc;
 
 use lunalux_codec_host::CodecRegistry;
+use lunalux_ports::free_port;
 use lunalux_stream::{CodedReceiverConfig, Engine, ReceiverConfig, StreamError};
 use lunalux_timebase::{SystemTimeBase, TimeBase};
-
-const HOST: Ipv4Addr = Ipv4Addr::LOCALHOST;
-
-fn free_port() -> u16 {
-    let probe = UdpSocket::bind(SocketAddrV4::new(HOST, 0)).expect("a free port");
-    let port = probe.local_addr().expect("an address").port();
-    drop(probe);
-    port
-}
 
 /// A receivable uncompressed description on a loopback port, with
 /// `MAXUDP` if one is wanted.

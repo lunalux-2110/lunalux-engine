@@ -19,6 +19,7 @@ use std::ptr;
 use std::time::{Duration, Instant};
 
 use lunalux_ffi::*;
+use lunalux_ports::free_ports;
 
 /// Small enough to be quick, large enough that a frame crosses several
 /// packets and exercises packetization rather than a single-datagram
@@ -40,25 +41,6 @@ fn last_error() -> String {
     unsafe { CStr::from_ptr(lunalux_last_error()) }
         .to_string_lossy()
         .into_owned()
-}
-
-/// A pair of adjacent free UDP ports: RTP on the first, RTCP on the second
-/// — the pairing a LunaLux sender declares (ADR 0010 decision 2).
-fn free_port_pair() -> u16 {
-    for _ in 0..64 {
-        let probe =
-            UdpSocket::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)).expect("bind probe socket");
-        let port = probe.local_addr().expect("probe has an address").port();
-        drop(probe);
-        if port < u16::MAX && UdpSocket::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, port)).is_ok()
-        {
-            if let Ok(next) = UdpSocket::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, port + 1)) {
-                drop(next);
-                return port;
-            }
-        }
-    }
-    panic!("no adjacent free port pair on this host");
 }
 
 /// The destination and the strings behind a config, kept alive together:
@@ -221,7 +203,7 @@ fn send_one(sender: *mut LlSender, number: u64) -> bool {
 ///   want of a buffer at either end.
 #[test]
 fn frames_packed_through_the_c_abi_arrive_intact() {
-    let plan = Plan::on(free_port_pair());
+    let plan = Plan::on(free_ports(2));
     let config = plan.config();
     let engine = lunalux_engine_new();
     assert!(!engine.is_null(), "engine: {}", last_error());
@@ -386,7 +368,7 @@ fn frames_packed_through_the_c_abi_arrive_intact() {
 /// leaked and nothing blocked. Releasing the held buffers brings them back.
 #[test]
 fn an_exhausted_pool_is_ll_again_and_nothing_else() {
-    let plan = Plan::on(free_port_pair());
+    let plan = Plan::on(free_ports(2));
     let config = plan.config();
     let engine = lunalux_engine_new();
     let mut sender: *mut LlSender = ptr::null_mut();
@@ -537,7 +519,7 @@ fn the_sender_abi_refuses_the_c_mistakes() {
 
     // An interface nothing on this machine is called. The configuration is
     // fine; the session will not start — two different codes, deliberately.
-    let plan = Plan::on(free_port_pair());
+    let plan = Plan::on(free_ports(2));
     let nowhere = CString::new("en-nowhere").expect("no interior NUL");
     config = plan.config();
     config.interface = nowhere.as_ptr();
@@ -633,7 +615,7 @@ fn host_block(from: u32, frames: usize, channels: usize) -> Vec<f32> {
 /// being tested is the boundary the plugin crosses, which is the send half.
 #[test]
 fn host_audio_crosses_the_c_abi_and_reaches_the_wire() {
-    let port = free_port_pair();
+    let port = free_ports(4);
     let plan = Plan::on(port).with_audio(port);
     let config = plan.config();
     let engine = lunalux_engine_new();
@@ -833,7 +815,7 @@ fn host_audio_crosses_the_c_abi_and_reaches_the_wire() {
 /// and never a pause.
 #[test]
 fn a_full_audio_buffer_refuses_the_block_and_never_makes_the_host_wait() {
-    let port = free_port_pair();
+    let port = free_ports(4);
     let plan = Plan::on(port).with_audio(port);
     let config = plan.config();
     let engine = lunalux_engine_new();
@@ -905,7 +887,7 @@ fn a_full_audio_buffer_refuses_the_block_and_never_makes_the_host_wait() {
 /// crashes and not silence.
 #[test]
 fn an_essence_a_sender_does_not_carry_is_refused_by_name() {
-    let plan = Plan::on(free_port_pair());
+    let plan = Plan::on(free_ports(2));
     let config = plan.config();
     let engine = lunalux_engine_new();
     let mut sender: *mut LlSender = ptr::null_mut();
@@ -1000,7 +982,7 @@ fn every_transport_file_declares_this_machine_s_free_running_clock() {
             .join("-")
     );
 
-    let plan = Plan::on(free_port_pair());
+    let plan = Plan::on(free_ports(2));
     let config = plan.config();
 
     // The prediction: the file a standing sender is advertised by, before

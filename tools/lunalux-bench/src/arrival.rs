@@ -159,6 +159,7 @@ pub fn sample(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use lunalux_ports::free_port;
     use std::net::UdpSocket;
 
     #[test]
@@ -348,15 +349,6 @@ mod tests {
             arrival.is_arriving(),
             "a receiver on the same port hid the group from the sampler: {arrival:?}"
         );
-    }
-
-    /// A free UDP port, taken and given back, so two of these tests running
-    /// beside each other do not sample one another's traffic.
-    fn free_port() -> u16 {
-        let probe = UdpSocket::bind("127.0.0.1:0").unwrap();
-        let port = probe.local_addr().unwrap().port();
-        drop(probe);
-        port
     }
 
     #[test]

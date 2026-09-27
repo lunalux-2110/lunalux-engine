@@ -20,7 +20,7 @@
 //! Loopback only, a few seconds, inside the bench-run cap.
 
 use std::ffi::{CStr, CString};
-use std::net::{Ipv4Addr, SocketAddrV4, UdpSocket};
+use std::net::{Ipv4Addr, SocketAddrV4};
 use std::ptr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -28,6 +28,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use lunalux_ffi::*;
+use lunalux_ports::free_ports;
 use lunalux_sdp::model::Rational;
 use lunalux_stream::{AudioConfig, AudioSource, Delivery, Engine, SenderConfig};
 use lunalux_timebase::{SystemTimeBase, TimeBase};
@@ -60,24 +61,6 @@ impl AudioSource for Ramp {
     }
 }
 
-/// Four adjacent free ports: video, its RTCP, audio, its RTCP.
-fn free_port_quad() -> u16 {
-    for _ in 0..128 {
-        let probe = UdpSocket::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)).unwrap();
-        let port = probe.local_addr().unwrap().port() & !1;
-        drop(probe);
-        if port > u16::MAX - 4 {
-            continue;
-        }
-        let all_free = (0..4)
-            .all(|i| UdpSocket::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, port + i)).is_ok());
-        if all_free {
-            return port;
-        }
-    }
-    panic!("no four adjacent free ports on this host");
-}
-
 struct Source {
     engine: Engine,
     sender: lunalux_stream::Sender,
@@ -85,7 +68,7 @@ struct Source {
 }
 
 fn start_source() -> Source {
-    let port = free_port_quad();
+    let port = free_ports(4);
     let destination = SocketAddrV4::new(Ipv4Addr::LOCALHOST, port);
     let config = SenderConfig::new(
         destination,
@@ -420,7 +403,7 @@ fn null_arguments_are_refused_not_dereferenced() {
 /// says so rather than failing somewhere less legible.
 #[test]
 fn a_description_without_audio_is_refused_by_name() {
-    let port = free_port_quad();
+    let port = free_ports(4);
     let config = SenderConfig::new(
         SocketAddrV4::new(Ipv4Addr::LOCALHOST, port),
         VideoFormat::ycbcr422_10(Colorimetry::Bt709),

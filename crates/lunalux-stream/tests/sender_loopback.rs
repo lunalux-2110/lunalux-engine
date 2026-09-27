@@ -39,6 +39,7 @@ use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
+use lunalux_ports::free_ports;
 use lunalux_sdp::model::Rational;
 use lunalux_stream::{
     Delivery, Engine, RateState, ReceiverConfig, SenderConfig, SenderStatsSnapshot,
@@ -95,28 +96,6 @@ fn verify_frame(data: &[u8]) -> Result<u64, String> {
 // ---------------------------------------------------------------------
 // Harness
 // ---------------------------------------------------------------------
-
-/// A pair of adjacent free UDP ports: RTP on the first, RTCP on the
-/// second, which is the pairing the sender declares (ADR 0010 decision 2).
-///
-/// A race in principle, unnoticeable in practice, and the alternative — a
-/// hard-coded pair — collides with other test runs for real.
-fn free_port_pair() -> u16 {
-    for _ in 0..64 {
-        let probe =
-            UdpSocket::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)).expect("bind probe socket");
-        let port = probe.local_addr().expect("probe has an address").port();
-        drop(probe);
-        if port < u16::MAX && UdpSocket::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, port)).is_ok()
-        {
-            if let Ok(next) = UdpSocket::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, port + 1)) {
-                drop(next);
-                return port;
-            }
-        }
-    }
-    panic!("no adjacent free port pair on this host");
-}
 
 /// Bind a plain socket to a port so that datagrams sent there are not
 /// refused.
@@ -350,7 +329,7 @@ fn run_loopback(config: SenderConfig, duration: Duration) -> Run {
 /// as the acceptance run at a size CI can afford on every commit.
 #[test]
 fn a_sender_session_feeds_a_receiver_session_byte_for_byte() {
-    let port = free_port_pair();
+    let port = free_ports(2);
     let config = sender_config(port, 64, 4, Rational::new(60, 1));
     let run = run_loopback(config, Duration::from_secs(2));
     report(
@@ -418,7 +397,7 @@ fn a_sender_session_feeds_a_receiver_session_byte_for_byte() {
 fn a_jumbo_payload_budget_round_trips_through_our_own_receiver() {
     const BUDGET: usize = 8000;
 
-    let port = free_port_pair();
+    let port = free_ports(2);
     let config = sender_config(port, 1358, 12, Rational::new(30, 1))
         .with_payload_budget(BUDGET)
         .with_packet_buffers(1024, BUDGET + 64, 512);
@@ -484,7 +463,7 @@ fn a_jumbo_payload_budget_round_trips_through_our_own_receiver() {
 /// what a third-party receiver will act on.
 #[test]
 fn the_sender_publishes_a_description_that_says_what_it_is() {
-    let port = free_port_pair();
+    let port = free_ports(2);
     let timebase: Arc<dyn TimeBase> = Arc::new(SystemTimeBase::new());
     let mut engine = Engine::new(timebase);
     let sender = engine
@@ -525,7 +504,7 @@ fn the_sender_publishes_a_description_that_says_what_it_is() {
 /// promised, carrying this stream's SSRC.
 #[test]
 fn sender_reports_arrive_on_the_paired_port() {
-    let port = free_port_pair();
+    let port = free_ports(2);
     let listener = UdpSocket::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, port + 1))
         .expect("the RTCP port is free");
     listener
@@ -595,7 +574,7 @@ fn sender_reports_arrive_on_the_paired_port() {
 /// lifecycle rule).
 #[test]
 fn stopping_a_sender_finishes_its_frame_and_counts_what_it_drops() {
-    let port = free_port_pair();
+    let port = free_ports(2);
     let timebase: Arc<dyn TimeBase> = Arc::new(SystemTimeBase::new());
     let mut engine = Engine::new(timebase);
     // Four frames a second and a shallow submit queue: the sender takes
@@ -651,7 +630,7 @@ fn stopping_a_sender_finishes_its_frame_and_counts_what_it_drops() {
 /// its newest, and says so.
 #[test]
 fn a_producer_that_outruns_the_clock_loses_the_oldest_frame() {
-    let port = free_port_pair();
+    let port = free_ports(2);
     let _sink = bind_sink(port);
     let timebase: Arc<dyn TimeBase> = Arc::new(SystemTimeBase::new());
     let mut engine = Engine::new(timebase);
@@ -720,7 +699,7 @@ fn several_senders(engine: &mut Engine) -> (Vec<UdpSocket>, Vec<lunalux_stream::
     let mut sinks = Vec::with_capacity(SENDERS);
     let mut senders = Vec::with_capacity(SENDERS);
     for _ in 0..SENDERS {
-        let port = free_port_pair();
+        let port = free_ports(2);
         sinks.push(bind_sink(port));
         senders.push(one_sender(engine, port));
     }
@@ -805,7 +784,7 @@ fn senders_stop_together_rather_than_one_after_another() {
     let mut kept = Vec::with_capacity(SENDERS);
     for _ in 0..SENDERS {
         let mut engine = Engine::new(Arc::clone(&timebase));
-        let port = free_port_pair();
+        let port = free_ports(2);
         kept.push((bind_sink(port), one_sender(&mut engine, port)));
         engines.push(engine);
     }
@@ -849,7 +828,7 @@ fn acceptance_1080p60_loopback_for_45_seconds() {
         );
     }
 
-    let port = free_port_pair();
+    let port = free_ports(2);
     let config = sender_config(port, 1920, 1080, Rational::new(60, 1));
     let expected_fps = 60.0;
     let run = run_loopback(config, Duration::from_secs(ACCEPTANCE_SECS));

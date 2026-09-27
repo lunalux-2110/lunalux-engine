@@ -29,11 +29,12 @@
 //! cargo test --release -p lunalux-stream --test av_sync_loopback -- --ignored --nocapture
 //! ```
 
-use std::net::{Ipv4Addr, SocketAddrV4, UdpSocket};
+use std::net::{Ipv4Addr, SocketAddrV4};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use lunalux_ports::free_ports;
 use lunalux_sdp::model::Rational;
 use lunalux_stream::{
     AudioReceiverConfig, AudioSessionStatsSnapshot, AudioSource, AvSync, AvSyncSnapshot, Engine,
@@ -120,27 +121,6 @@ impl AudioSource for Tone {
 // Harness
 // ---------------------------------------------------------------------
 
-/// A run of consecutive free UDP ports. The sender wants four at fixed
-/// offsets from the first (video RTP, video RTCP, audio RTP, audio RTCP).
-fn free_port_run(count: u16) -> u16 {
-    for _ in 0..64 {
-        let probe =
-            UdpSocket::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)).expect("bind probe socket");
-        let port = probe.local_addr().expect("probe has an address").port();
-        drop(probe);
-        if port.checked_add(count).is_none() {
-            continue;
-        }
-        let all_free = (0..count).all(|offset| {
-            UdpSocket::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, port + offset)).is_ok()
-        });
-        if all_free {
-            return port;
-        }
-    }
-    panic!("no run of {count} free ports on this host");
-}
-
 /// How far a second [`AvSync`], fed exactly the same packets but never shown
 /// a Sender Report, disagreed with the one reading the reports.
 ///
@@ -218,7 +198,7 @@ fn run_loopback(
     rtcp_interval_ns: u64,
     fallbacks: &[Rewrite],
 ) -> Run {
-    let port = free_port_run(4);
+    let port = free_ports(4);
     let config = SenderConfig::new(
         SocketAddrV4::new(Ipv4Addr::LOCALHOST, port),
         VideoFormat::ycbcr422_10(Colorimetry::Bt709),
@@ -699,7 +679,7 @@ fn a_sender_with_no_rtcp_is_paired_by_its_description() {
 /// The same run, with no RTCP session at all: [`AvSync`] must fall back to
 /// the shared `mediaclk` the description declares.
 fn run_fallback(duration: Duration, warmup: Duration) -> AvSyncSnapshot {
-    let port = free_port_run(4);
+    let port = free_ports(4);
     let config = SenderConfig::new(
         SocketAddrV4::new(Ipv4Addr::LOCALHOST, port),
         VideoFormat::ycbcr422_10(Colorimetry::Bt709),

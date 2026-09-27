@@ -46,6 +46,8 @@ lunalux-ptp-clock.workspace = true
 st2110-core.workspace = true
 
 [dev-dependencies]
+# TEST-03: every loopback test takes its ports from the one allocator.
+lunalux-ports.workspace = true
 # OBS-10: the identity codec, built as a real dylib beside the test binary
 # and loaded through the real loader, so the compressed halves of this ABI
 # are tested with no GPU and no real codec in the room.

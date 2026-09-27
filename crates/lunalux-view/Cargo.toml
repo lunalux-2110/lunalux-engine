@@ -11,6 +11,8 @@ authors.workspace = true
 st2110-core.workspace = true
 lunalux-sdp.workspace = true
 lunalux-net.workspace = true
+# TEST-03: the synthetic source's receive port, from the one allocator.
+lunalux-ports.workspace = true
 lunalux-stream.workspace = true
 # MV-02: a window can show a *compressed* stream. The decoder is a plugin
 # found at runtime (ADR 0015 — the engine ships no codec), and the stream's

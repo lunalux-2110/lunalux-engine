@@ -34,6 +34,7 @@ use std::time::{Duration, Instant};
 
 use lunalux_codec_host::{CodecPlugin, CodecRegistry};
 use lunalux_net::{BufferPool, FlowId, RxPacket, RxStatsSnapshot};
+use lunalux_ports::free_port;
 use lunalux_sdp::model::Rational;
 use lunalux_stream::{
     CodedReceiverConfig, CodedSenderConfig, CodedSessionStatsSnapshot, Delivery, Engine,
@@ -59,13 +60,6 @@ const FRAMES: u64 = 12;
 // ---------------------------------------------------------------------
 // One captured compressed stream
 // ---------------------------------------------------------------------
-
-fn free_port() -> u16 {
-    let probe = UdpSocket::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)).expect("a free port");
-    let port = probe.local_addr().expect("an address").port();
-    drop(probe);
-    port
-}
 
 fn frame_bytes(phase: u64) -> Vec<u8> {
     let row = WIDTH as usize / PGROUP_PIXELS * PGROUP_BYTES;

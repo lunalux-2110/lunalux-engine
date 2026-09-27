@@ -25,6 +25,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use lunalux_ffi::*;
+use lunalux_ports::free_ports;
 use lunalux_sdp::model::Rational;
 use lunalux_stream::{Delivery, Engine, SenderConfig};
 use lunalux_timebase::{SystemTimeBase, TimeBase};
@@ -69,25 +70,6 @@ fn verify_frame(data: &[u8]) -> Result<u64, String> {
     }
 }
 
-/// A pair of adjacent free UDP ports: RTP on the first, RTCP on the second
-/// — the pairing the sender declares (ADR 0010 decision 2).
-fn free_port_pair() -> u16 {
-    for _ in 0..64 {
-        let probe =
-            UdpSocket::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)).expect("bind probe socket");
-        let port = probe.local_addr().expect("probe has an address").port();
-        drop(probe);
-        if port < u16::MAX && UdpSocket::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, port)).is_ok()
-        {
-            if let Ok(next) = UdpSocket::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, port + 1)) {
-                drop(next);
-                return port;
-            }
-        }
-    }
-    panic!("no adjacent free port pair on this host");
-}
-
 /// A sender on loopback, and the SDP that describes it.
 ///
 /// Held together because the RTCP sink must outlive the run: on a unicast
@@ -102,7 +84,7 @@ struct Source {
 }
 
 fn start_source(rate: Rational) -> Source {
-    let port = free_port_pair();
+    let port = free_ports(2);
     let config = SenderConfig::new(
         SocketAddrV4::new(Ipv4Addr::LOCALHOST, port),
         VideoFormat::ycbcr422_10(Colorimetry::Bt709),

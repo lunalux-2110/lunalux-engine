@@ -22,6 +22,8 @@ socket2.workspace = true
 socket2.workspace = true
 
 [dev-dependencies]
+# TEST-03: every loopback test takes its ports from the one allocator.
+lunalux-ports.workspace = true
 # L-01: `tests/no_alloc_steady_state.rs` makes every measurement twice,
 # once with the run log open, so "logging a run costs the media path
 # nothing" is proved on the RX and TX threads themselves rather than

@@ -34,6 +34,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use lunalux_codec_host::{Chroma, CodecPlugin, Depth};
+use lunalux_ports::free_port;
 use lunalux_sdp::model::Rational;
 use lunalux_stream::{
     CodedReceiverConfig, CodedSenderConfig, Delivery, Engine, FrameIntegrity, VideoFrame,
@@ -105,13 +106,6 @@ fn verify_frame(data: &[u8]) -> Result<u64, String> {
 // ---------------------------------------------------------------------
 // Harness
 // ---------------------------------------------------------------------
-
-fn free_port() -> u16 {
-    let probe = UdpSocket::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)).expect("a free port");
-    let port = probe.local_addr().expect("an address").port();
-    drop(probe);
-    port
-}
 
 /// A UDP forwarder that can be told to eat particular datagrams.
 ///

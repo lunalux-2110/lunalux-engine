@@ -16,7 +16,7 @@
 //! and the disagreement is recorded here rather than papered over —
 //! `transport_file_lives_where_is04_says_it_does` has the detail.
 
-use std::net::{Ipv4Addr, SocketAddr, TcpListener};
+use std::net::{Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -25,6 +25,7 @@ use lunalux_bench::node;
 use lunalux_config::Config;
 use lunalux_nmos::{HttpTransport, Method, NmosClient, StreamSource, TcpTransport};
 use lunalux_nmos_node::{Node, SenderRegistration};
+use lunalux_ports::free_port;
 
 /// A transport file of the shape `lunalux-pattern` writes.
 const SDP: &str = "v=0\r\n\
@@ -37,17 +38,6 @@ const SDP: &str = "v=0\r\n\
     a=fmtp:96 sampling=YCbCr-4:2:2; depth=10; width=1920; height=1080; \
     exactframerate=60; colorimetry=BT709; PM=2110GPM; SSN=ST2110-20:2017; TP=2110TPN;\r\n\
     a=mediaclk:direct=0\r\n";
-
-/// A port nothing is using, found by asking the kernel for one and letting
-/// it go. The node has to be *built* with the port it will serve on — the
-/// port ends up in every URL it publishes — so binding zero and reading it
-/// back afterwards is not open to us.
-fn free_port() -> u16 {
-    let listener = TcpListener::bind("127.0.0.1:0").expect("a free port");
-    let port = listener.local_addr().unwrap().port();
-    drop(listener);
-    port
-}
 
 fn scratch(name: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!(

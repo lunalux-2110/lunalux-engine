@@ -106,14 +106,7 @@ fn fetch_version(port: u16) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn free_port() -> u16 {
-        TcpListener::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap()
-            .port()
-    }
+    use lunalux_ports::free_port;
 
     /// A stub that answers `/api/status` the shape `server.rs` does, with
     /// whatever version string the test wants — enough to drive `look`
