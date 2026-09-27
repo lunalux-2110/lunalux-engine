@@ -113,6 +113,8 @@ fn pattern(codecs: &Scratch, out: &Scratch, raw_port: u16, coded_port: u16, seco
     let raw_sdp = out.path().join("raw.sdp");
     Command::new(pattern_bin())
         .args(["--config", settings.to_str().unwrap(), "latency"])
+        // Not on anybody's node: a test is not a source (UI-04).
+        .arg("--no-nmos")
         .args(["--size", &format!("{WIDTH}x{HEIGHT}")])
         .args(["--rate", &RATE.to_string()])
         .args(["--dest", &format!("127.0.0.1:{raw_port}")])
@@ -393,6 +395,8 @@ fn a_codec_that_is_not_there_is_refused_by_name_and_nothing_is_sent() {
 
     let output = Command::new(pattern_bin())
         .args(["--config", settings.to_str().unwrap(), "latency"])
+        // Not on anybody's node: a test is not a source (UI-04).
+        .arg("--no-nmos")
         .args(["--size", &format!("{WIDTH}x{HEIGHT}")])
         .args(["--rate", &RATE.to_string()])
         .args(["--dest", &format!("127.0.0.1:{port}")])

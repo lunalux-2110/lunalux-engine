@@ -110,6 +110,8 @@ fn spawn_pattern_reporting_to(
             sdp_path.to_str().unwrap(),
             "--duration",
             "20",
+            // Not on anybody's node: a test is not a source (UI-04).
+            "--no-nmos",
             "--watch-parent",
             &watch_parent.to_string(),
         ])
