@@ -101,6 +101,19 @@ engine library crates in `crates/`, CLI tools in `tools/`.
   clock blows past cold-run territory. If you see a slow gate: check for
   stray builds first, `du -sh target` second, and only then suspect a
   test.
+- **Only one gate runs on a machine at a time (TOOL-07).**
+  `scripts/test-gate.sh` and `scripts/linux-gate.sh` both take a
+  machine-wide lock (`scripts/lib-gate-lock.sh`: `flock` under `/tmp`, or
+  `mkdir` on macOS where `flock` isn't installed) for their whole run. A
+  second gate started while one is already running **waits** instead of
+  contending with it for CPU — two sessions' gates racing was the
+  measured cause of `codec_acceptance`'s "the producer kept up" flake
+  (TEST-03): nextest's `threads-required` override only schedules within
+  one run, so it cannot see a *neighbouring* gate. A waiting gate prints
+  who holds the lock and a line every 30s; `GATE_ANYWAY=1` skips the lock
+  too. `linux-gate.sh` holds the same lock on the remote box across both
+  the test run and its clippy step, so two sessions' Linux gates queue
+  there as well.
 
 - **A Bench UI change is checked with `python3 scripts/ui-render-check.py`**
   (TOOL-02) — run it; do not write another headless-browser driver.
