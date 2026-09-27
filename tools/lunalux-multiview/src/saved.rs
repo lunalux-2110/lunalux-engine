@@ -444,6 +444,16 @@ fn group(value: &Value, field: &str) -> Result<Ipv4Addr, String> {
             "`{field}`: {address} is not somewhere a stream can be sent"
         ));
     }
+    // UI-05: any group may be typed, but not the local network control
+    // block (RFC 5771) — every host on the segment receives 224.0.0.x and
+    // no switch prunes it, so a picture sent there floods the segment. A
+    // unicast address stays allowed: a loopback run re-sends to 127.0.0.1.
+    if address.octets()[..3] == [224, 0, 0] {
+        return Err(format!(
+            "`{field}`: {address} is a network control group that every machine on the \
+             segment receives. Pick a group outside 224.0.0.x — 239.x.y.z is the usual choice."
+        ));
+    }
     Ok(address)
 }
 
@@ -675,6 +685,35 @@ mod tests {
                 .unwrap_or(0)
         ));
         WallStore::beside(&dir.join("config.toml"))
+    }
+
+    /// UI-05: a re-send goes to any group typed — the owner's per-machine
+    /// convention, any port — or to a unicast address for a loopback run,
+    /// but never into the 224.0.0.x control block.
+    #[test]
+    fn a_resend_takes_any_group_typed_but_not_the_control_block() {
+        let mut wall = WallSettings::new(Some("1"));
+        wall.apply(
+            &serde_json::json!({ "resend": { "group": "239.21.155.40", "port": 20010 } }),
+            Unknown::Refuse,
+        )
+        .expect("any multicast group");
+        assert_eq!(
+            wall.resend.group,
+            "239.21.155.40".parse::<Ipv4Addr>().unwrap()
+        );
+        wall.apply(
+            &serde_json::json!({ "resend20": { "group": "127.0.0.1" } }),
+            Unknown::Refuse,
+        )
+        .expect("a loopback re-send");
+        let refused = wall
+            .apply(
+                &serde_json::json!({ "resend": { "group": "224.0.0.251" } }),
+                Unknown::Refuse,
+            )
+            .expect_err("mDNS's group");
+        assert!(refused.contains("network control group"), "{refused}");
     }
 
     #[test]
