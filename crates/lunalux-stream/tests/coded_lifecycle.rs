@@ -517,3 +517,199 @@ fn a_clean_coded_run_reports_an_empty_source_account() {
     let stats = replay(&plugin, &sdp, &datagrams);
     assert_eq!(stats.rx, RxStatsSnapshot::default(), "{stats:?}");
 }
+
+// ---------------------------------------------------------------------
+// MV-08: a tile recovers from a loss burst on its own
+// ---------------------------------------------------------------------
+
+/// One whole, marked, single-packet -22 datagram at `ext_seq` — MV-08's
+/// interloper: a second sender's own last packet before an operator kills
+/// it, valid on the wire and decodable, matching `like`'s payload type and
+/// SSRC so the receiver has no other reason to refuse it.
+///
+/// The coded bytes are the null codec's own tiny packet format (offset +
+/// declared length + body, `lunalux-codec-null`'s `decode_packet`), not
+/// garbage: an ill-formed one would be refused and counted as
+/// `units_refused` instead of decoded, which would test the codec's
+/// bounds-checking rather than MV-08's fix.
+fn interloper_datagram(like: &[u8], ext_seq: u32, rtp_timestamp: u32) -> Vec<u8> {
+    let rtp = st2110_core::rtp::parse(like).expect("the capture is RTP");
+    let coded_header = st2110_core::coded::CodedHeader::whole_unit((ext_seq >> 16) as u16, 0, true);
+
+    let mut coded_body = [0u8; 16];
+    coded_body[4..8].copy_from_slice(&8u32.to_le_bytes()); // declared = 8, offset = 0
+
+    let mut payload_buf = [0u8; 64];
+    let payload_len = st2110_core::coded::build_into(&mut payload_buf, &coded_header, &coded_body)
+        .expect("the payload builds");
+
+    let rtp_header = st2110_core::rtp::RtpHeader {
+        marker: true,
+        payload_type: rtp.header.payload_type,
+        sequence_number: ext_seq as u16,
+        timestamp: rtp_timestamp,
+        ssrc: rtp.header.ssrc,
+        csrc: [0; st2110_core::rtp::MAX_CSRC],
+        csrc_count: 0,
+        extension: None,
+        padding_len: None,
+    };
+    let mut datagram = vec![0u8; 128];
+    let len = st2110_core::rtp::build_into(
+        &mut datagram,
+        &rtp_header,
+        None,
+        &payload_buf[..payload_len],
+    )
+    .expect("the datagram builds");
+    datagram.truncate(len);
+    datagram
+}
+
+/// A [`PacketSource`] that hands over `phase1` immediately and withholds
+/// `phase2` until `release_phase2_after` — the real bench shape MV-08's
+/// fix is timed against: packets that keep the session's source "still
+/// running" (so its drain loop never gives up and exits) without any of
+/// them advancing the frame lifecycle, for long enough that
+/// `coded_session::STALL_TIMEOUT` must fire before anything in `phase2`
+/// can ever be placed.
+struct StallReplay {
+    phase1: VecDeque<RxPacket>,
+    phase2: VecDeque<RxPacket>,
+    release_phase2_after: Instant,
+}
+
+impl PacketSource for StallReplay {
+    fn try_recv(&mut self) -> Option<RxPacket> {
+        if let Some(packet) = self.phase1.pop_front() {
+            return Some(packet);
+        }
+        if Instant::now() < self.release_phase2_after {
+            return None;
+        }
+        self.phase2.pop_front()
+    }
+    fn is_running(&self) -> bool {
+        !self.phase1.is_empty() || !self.phase2.is_empty()
+    }
+    fn stats_snapshot(&self) -> RxStatsSnapshot {
+        RxStatsSnapshot::default()
+    }
+    fn queued(&self) -> usize {
+        self.phase1.len() + self.phase2.len()
+    }
+}
+
+/// [`replay_with_source_stats`]'s shape, but through [`StallReplay`]
+/// instead of a flat list: `datagrams[..split]` arrive at once,
+/// `datagrams[split..]` only after a real wall-clock delay comfortably
+/// past `STALL_TIMEOUT`.
+fn replay_with_stall(
+    plugin: &CodecPlugin,
+    sdp: &str,
+    datagrams: &[Vec<u8>],
+    split: usize,
+) -> CodedSessionStatsSnapshot {
+    let parsed = lunalux_sdp::parse(sdp).expect("the sender's SDP parses");
+    let mut config =
+        CodedReceiverConfig::from_stream_description(&parsed.description).expect("receivable");
+    config.frame_pool_frames = 16;
+    config.frame_queue_capacity = 16;
+
+    let pool = BufferPool::new(datagrams.len().max(1), 2048).expect("one buffer per datagram");
+    let mut phase1 = VecDeque::new();
+    let mut phase2 = VecDeque::new();
+    for (index, datagram) in datagrams.iter().enumerate() {
+        let mut data = pool.acquire().expect("one buffer per datagram");
+        data.fill_mut()[..datagram.len()].copy_from_slice(datagram);
+        data.set_len(datagram.len());
+        let packet = RxPacket {
+            data,
+            rx_time: MediaTime(index as i64 * 100_000),
+            flow: FlowId(0),
+        };
+        if index < split {
+            phase1.push_back(packet);
+        } else {
+            phase2.push_back(packet);
+        }
+    }
+
+    let timebase: Arc<dyn TimeBase> = Arc::new(SystemTimeBase::new());
+    let mut engine = Engine::new(timebase);
+    let source = StallReplay {
+        phase1,
+        phase2,
+        // Comfortably past `coded_session::STALL_TIMEOUT` (500ms), so the
+        // watchdog has fired well before phase 2 arrives — the assertion
+        // is that phase 2 gets placed *at all*, not a race against it.
+        release_phase2_after: Instant::now() + Duration::from_millis(800),
+    };
+    let receiver = engine
+        .add_coded_receiver_with_source(config, source, FlowId(0), plugin)
+        .expect("a compressed session starts");
+    let stats = receiver.stats_handle();
+    let queue = receiver.into_frames();
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while queue.is_connected() && Instant::now() < deadline {
+        while queue.try_recv().is_some() {}
+        thread::sleep(Duration::from_millis(2));
+    }
+    while queue.try_recv().is_some() {}
+    engine.shutdown();
+    stats.snapshot()
+}
+
+/// **MV-08's reproduction and acceptance.** A second sender's packet
+/// leaves the frame lifecycle's sequence tracking pinned to a number
+/// close enough to the real stream's own — inside the reassembler's
+/// reorder window — that on the bench every packet the real sender went
+/// on to send read as a straggler forever: 60 frames delivered, then
+/// nothing, `packets_lost` stuck at 0, and the tile needed the receiver
+/// restarted. This is that shape, built exactly rather than hoped for: one
+/// whole real frame, one interloper packet 2 000 sequence numbers ahead
+/// (comfortably under the reassembler's 4096-packet reorder window, so
+/// nothing here is the *other*, already-handled kind of resync), then a
+/// real wall-clock gap, then the rest of the real capture. Without
+/// `coded_session::Core::check_stall` forcing
+/// [`FrameAssembler::force_resync`](st2110_core::reassemble::FrameAssembler::force_resync),
+/// nothing after the interloper's packet is ever placed and this session
+/// delivers exactly the one frame it had before the interloper arrived.
+#[test]
+fn a_tile_recovers_from_a_stall_left_by_an_interloper_that_stopped() {
+    let (_dir, plugin) = codec();
+    let (sdp, datagrams) = capture(&plugin);
+    let first_end = first_frame_end(&datagrams);
+
+    let last_of_first_frame = &datagrams[first_end];
+    let last_rtp = st2110_core::rtp::parse(last_of_first_frame).expect("the capture is RTP");
+    let last_coded = st2110_core::coded::parse(last_rtp.payload).expect("and -22");
+    let real_highest = st2110_core::reassemble::ext_seq(
+        last_coded.header.ext_seq_num,
+        last_rtp.header.sequence_number,
+    );
+
+    let interloper_ext_seq = real_highest.wrapping_add(2_000);
+    let interloper = interloper_datagram(
+        last_of_first_frame,
+        interloper_ext_seq,
+        last_rtp.header.timestamp.wrapping_add(90_000),
+    );
+
+    let mut packets: Vec<Vec<u8>> = datagrams[..=first_end].to_vec();
+    packets.push(interloper);
+    packets.extend(datagrams[first_end + 1..].iter().cloned());
+    let split = first_end + 2; // the first real frame, plus the interloper's packet
+
+    let recovered = replay_with_stall(&plugin, &sdp, &packets, split);
+    assert!(
+        recovered.sequence_resyncs > 0,
+        "the watchdog must have forced a resync: {recovered:?}"
+    );
+    assert!(
+        recovered.frames_delivered > 1,
+        "frames must resume once the stall is forced open, not stay wedged at the one frame \
+         before the interloper: {recovered:?}"
+    );
+}

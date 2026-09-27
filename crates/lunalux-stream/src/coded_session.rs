@@ -98,6 +98,32 @@ const MAX_JOINING_FRAMES: u32 = 64;
 /// How long the thread sleeps when its source has nothing.
 const IDLE_SLEEP: Duration = Duration::from_micros(200);
 
+/// How long a packet can arrive on this flow without one being *placed*
+/// before this session concludes its sequence space is wedged rather than
+/// merely reordering, and forces [`FrameAssembler::force_resync`].
+///
+/// **MV-08's bug, found on the bench 2026-09-26.** A second sender briefly
+/// shared this flow's multicast group; once it stopped, every packet the
+/// real sender went on to send read as a straggler for a sequence space
+/// that had moved on without it — inside the reassembler's own reorder
+/// window (`st2110_core::reassemble::DEFAULT_REORDER_WINDOW`), so nothing
+/// about the frame lifecycle's own
+/// resync logic ever fired. `lunalux-probe` on the same machine kept
+/// receiving the real stream live; this session's log showed 60 frames
+/// and then nothing, `packets_lost` stuck at 0 because nothing was ever
+/// charged as forward loss — every later packet was discarded as a
+/// duplicate or a straggler instead. A raw (-20) receiver on a flow that
+/// busy self-heals long before ten seconds pass, simply because it blows
+/// past a 4096-packet reorder window on packet count alone; a compressed
+/// stream's much lower packet rate can sit inside that same window
+/// indefinitely, so this session watches the wall clock instead.
+///
+/// One second is generous next to a 2110-22 flow's own frame period (at
+/// most a few tens of milliseconds), so a session that is placing packets
+/// normally never comes close to it, and it is what MV-08's reproduction
+/// needs to see the tile resume.
+const STALL_TIMEOUT: Duration = Duration::from_millis(500);
+
 const RESERVATION_PERIOD: Duration = Duration::from_micros(500);
 /// As for the compressed sender: this thread runs a decoder, which C-01
 /// measured at ~1 ms per 1080p frame, so it declares what it uses.
@@ -286,6 +312,8 @@ impl CodedReceiverSession {
             units_this_frame: 0,
             joining: true,
             frames_seen_while_joining: 0,
+            last_placed: Instant::now(),
+            resyncs_seen: 0,
         };
 
         let thread_stop = Arc::clone(&stop);
@@ -421,6 +449,15 @@ struct Core<S: PacketSource> {
     /// the bound that stops "still joining" from hiding real loss
     /// forever. See [`MAX_JOINING_FRAMES`].
     frames_seen_while_joining: u32,
+    /// When a packet on this flow was last *placed* — not merely
+    /// received, since a wedged sequence space (MV-08) keeps packets
+    /// arriving that are all discarded. Read by [`Core::check_stall`]
+    /// against [`STALL_TIMEOUT`].
+    last_placed: Instant,
+    /// [`FrameAssembler::resyncs`] as of the last time it was mirrored
+    /// into `stats`, so only the change since is added (the -20 session's
+    /// own `note_resyncs`, unchanged in shape).
+    resyncs_seen: u64,
 }
 
 /// The session thread body.
@@ -479,6 +516,8 @@ impl<S: PacketSource> Core<S> {
             return;
         };
 
+        self.check_stall();
+
         // The frame lifecycle, unchanged: the -22 payload carries the same
         // extended sequence number -20's does, and the same marker bit
         // closes the frame.
@@ -489,6 +528,7 @@ impl<S: PacketSource> Core<S> {
             parsed_rtp.header.marker,
         );
         let step = self.assembler.push(meta);
+        self.note_resyncs();
 
         if let Some(report) = step.finished_before {
             self.finish_frame(report, false);
@@ -499,12 +539,45 @@ impl<S: PacketSource> Core<S> {
                     self.start_frame(packet.rx_time, &payload.header);
                 }
                 self.place(&payload);
+                self.last_placed = Instant::now();
             }
             PacketOutcome::Discard(DiscardReason::Duplicate)
             | PacketOutcome::Discard(DiscardReason::TooLate) => {}
         }
         if let Some(report) = step.finished_with {
             self.finish_frame(report, false);
+        }
+    }
+
+    /// MV-08's fix: if a packet on this flow has not been *placed* for
+    /// [`STALL_TIMEOUT`], this session's sequence space is not merely
+    /// reordering — force the frame lifecycle to forget it and start
+    /// fresh from whatever arrives next, exactly as it would for the very
+    /// first packet it ever saw.
+    ///
+    /// Checked once per accepted packet rather than on a timer of its own:
+    /// this session already runs on a thread that only ever wakes up for
+    /// packets or its own idle sleep, and a packet passing through this
+    /// point is the only evidence "the source is still delivering data"
+    /// this module has. A source gone genuinely quiet leaves `last_placed`
+    /// stale too, but nothing calls here to notice — correctly, since a
+    /// quiet source is a different condition (no signal) with its own
+    /// handling, not this one.
+    fn check_stall(&mut self) {
+        if self.last_placed.elapsed() < STALL_TIMEOUT {
+            return;
+        }
+        if let Some(report) = self.assembler.force_resync() {
+            self.finish_frame(report, false);
+        }
+        self.note_resyncs();
+    }
+
+    fn note_resyncs(&mut self) {
+        let resyncs = self.assembler.resyncs();
+        if resyncs != self.resyncs_seen {
+            self.stats.sequence_resyncs(resyncs - self.resyncs_seen);
+            self.resyncs_seen = resyncs;
         }
     }
 

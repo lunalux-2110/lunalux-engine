@@ -399,6 +399,7 @@ pub struct CodedSessionStats {
     units_lost_at_teardown: AtomicU64,
     units_refused: AtomicU64,
     coded_bytes: AtomicU64,
+    sequence_resyncs: AtomicU64,
     /// The packet source's own counters, mirrored the same way the -20
     /// and -30 sessions mirror theirs (C-08). One packet-source contract,
     /// one mirror of it — `crate::stats::RxMirror` is shared rather than
@@ -467,6 +468,9 @@ impl CodedSessionStats {
     pub(crate) fn unit_refused(&self) {
         add(&self.units_refused, 1);
     }
+    pub(crate) fn sequence_resyncs(&self, n: u64) {
+        add(&self.sequence_resyncs, n);
+    }
     /// Refresh the mirrored packet-source counters.
     pub(crate) fn set_rx(&self, snapshot: RxStatsSnapshot) {
         self.rx.store(snapshot);
@@ -501,6 +505,7 @@ impl CodedSessionStats {
             units_lost_at_teardown: get(&self.units_lost_at_teardown),
             units_refused: get(&self.units_refused),
             coded_bytes: get(&self.coded_bytes),
+            sequence_resyncs: get(&self.sequence_resyncs),
             rx: self.rx.load(),
             decode: self.decode.snapshot(),
             pack: self.pack.snapshot(),
@@ -597,6 +602,12 @@ pub struct CodedSessionStatsSnapshot {
     pub units_refused: u64,
     /// Coded bytes received, payload headers excluded.
     pub coded_bytes: u64,
+    /// Sequence-space restarts seen — the -20 path's counter of the same
+    /// name, unchanged in meaning, plus one kind of resync the -20 path
+    /// has no need of: a wall-clock watchdog forcing one because packets
+    /// kept arriving with nothing being placed (MV-08), rather than a
+    /// jump the sequence numbers alone proved was a restart.
+    pub sequence_resyncs: u64,
     /// The packet source's own counters, as of the session thread's last
     /// refresh — the same field, fed the same way, that
     /// `SessionStatsSnapshot::rx` has carried on the -20 path since

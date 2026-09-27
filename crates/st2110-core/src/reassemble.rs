@@ -402,6 +402,29 @@ impl FrameAssembler {
         self.resyncs
     }
 
+    /// Forget the sequence space, as if the next packet pushed were the
+    /// first this assembler had ever seen (see [`push`](Self::push)'s
+    /// `self.highest` check): closes whatever frame is open — reported as
+    /// it stands, exactly like [`flush`](Self::flush) — and counts as a
+    /// resync ([`resyncs`](Self::resyncs)).
+    ///
+    /// For a caller with evidence this module cannot see on its own. A run
+    /// of packets landing inside the reorder window forever (MV-08: a
+    /// second sender briefly sharing the multicast group left `highest`
+    /// pinned to a sequence number close enough to the real stream's own
+    /// that every packet after it reads as reordering rather than a
+    /// restart) looks identical, from sequence numbers alone, to ordinary
+    /// reordering that is about to resolve — that is the whole reason
+    /// [`DEFAULT_REORDER_WINDOW`] exists rather than resyncing on every
+    /// late packet. A caller that also watches a wall clock and sees no
+    /// packet placed for far longer than any real reordering takes has
+    /// proof this module doesn't have, and this is how it acts on it.
+    pub fn force_resync(&mut self) -> Option<FrameReport> {
+        self.resyncs += 1;
+        self.highest = None;
+        self.close_open_frame()
+    }
+
     /// Whether a frame is currently being filled.
     pub fn is_frame_open(&self) -> bool {
         self.open.is_some()
@@ -1063,6 +1086,74 @@ mod tests {
     fn reorder_window_is_clamped_to_the_forward_gap_limit() {
         let asm = FrameAssembler::with_reorder_window(u32::MAX);
         assert_eq!(asm.reorder_window(), MAX_FORWARD_GAP);
+    }
+
+    #[test]
+    fn force_resync_closes_the_open_frame_and_counts_itself() {
+        let mut asm = FrameAssembler::new();
+        // Two packets into an otherwise-unfinished frame: still open when
+        // the watchdog fires.
+        feed(&mut asm, PacketMeta::new(0, 0, 900, false));
+        feed(&mut asm, PacketMeta::new(0, 1, 900, false));
+        assert!(asm.is_frame_open());
+
+        let report = asm.force_resync().expect("the open frame is reported");
+        assert_eq!(report.packets, 2);
+        assert!(!report.marker_seen, "closed by the watchdog, not a marker");
+        assert!(!asm.is_frame_open());
+        assert_eq!(asm.resyncs(), 1);
+
+        // A packet whose sequence number is well within the old reorder
+        // window — exactly the class of packet this exists for — starts a
+        // fresh frame instead of being read as a duplicate or a straggler.
+        let step = asm.push(PacketMeta::new(0, 1, 90_900, false));
+        assert_eq!(step.packet, PacketOutcome::Place { starts_frame: true });
+        assert_eq!(asm.resyncs(), 1, "one call, one resync, not two");
+    }
+
+    #[test]
+    fn force_resync_with_nothing_open_reports_nothing() {
+        let mut asm = FrameAssembler::new();
+        assert_eq!(asm.force_resync(), None);
+        assert_eq!(
+            asm.resyncs(),
+            1,
+            "still counted, even with no frame to close"
+        );
+
+        let step = asm.push(PacketMeta::new(0, 0, 900, true));
+        assert!(
+            step.finished_with.is_some(),
+            "the marker closed it on its own"
+        );
+        assert!(!asm.is_frame_open());
+    }
+
+    #[test]
+    fn a_stall_inside_the_reorder_window_never_recovers_without_force_resync() {
+        // The MV-08 shape: an interloper's packet ran the sequence number
+        // far ahead and closed its own frame clean, so nothing is left
+        // open and `highest` simply sits pinned there — inside the
+        // reorder window, so the real stream's own, much lower numbers
+        // are read as stragglers for a frame that is already gone, and
+        // nothing about pushing more of them ever changes that.
+        let mut asm = FrameAssembler::with_reorder_window(8_000);
+        let step = asm.push(PacketMeta::new(0, 5_001, 900, true));
+        assert!(
+            step.finished_with.is_some(),
+            "a whole one-packet frame closes on its own marker"
+        );
+        assert!(!asm.is_frame_open());
+
+        for _ in 0..5 {
+            let step = asm.push(PacketMeta::new(0, 1, 900, true));
+            assert_eq!(step.packet, PacketOutcome::Discard(DiscardReason::TooLate));
+        }
+
+        // The watchdog is the only way out.
+        asm.force_resync();
+        let step = asm.push(PacketMeta::new(0, 1, 900, true));
+        assert_eq!(step.packet, PacketOutcome::Place { starts_frame: true });
     }
 
     #[test]
