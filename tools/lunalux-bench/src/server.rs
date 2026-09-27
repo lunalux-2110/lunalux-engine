@@ -664,6 +664,40 @@ fn start_demo(app: &Arc<App>, body: &str) -> Result<Value, String> {
     Ok(json!({ "ok": true }))
 }
 
+/// Below this many usable BPF devices, a busy bench runs out: each source,
+/// the PTP follower and a probe holds one (R-40).
+const BPF_DEVICES_WANTED: u32 = 8;
+
+/// This machine's BPF capture devices, and the one warning line the PTP
+/// page and this machine's Connections row show when there are too few.
+/// `usable` is `None` off Darwin, which has no BPF path to warn about.
+fn bpf_json(usable: Option<u32>, fix: &str) -> Value {
+    let warning = usable.filter(|n| *n < BPF_DEVICES_WANTED).map(|n| {
+        let few = match n {
+            0 => "No BPF capture devices are usable on this machine.".to_string(),
+            1 => "Only 1 BPF capture device is usable on this machine.".to_string(),
+            n => format!("Only {n} BPF capture devices are usable on this machine."),
+        };
+        format!(
+            "{few} Receivers past that fall back to the socket path and lose packets. \
+             Run once: {fix}"
+        )
+    });
+    json!({ "usable": usable, "warning": warning })
+}
+
+/// The setup command, naming the copy inside this Bench's own bundle when
+/// it has one (`scripts/lib-build.sh` puts it in `Contents/Resources`).
+fn bpf_setup_command() -> String {
+    const SCRIPT: &str = "setup-macos-bpf-capture.sh";
+    std::env::current_exe()
+        .ok()
+        .and_then(|exe| Some(exe.parent()?.parent()?.join("Resources").join(SCRIPT)))
+        .filter(|path| path.is_file())
+        .map(|path| format!("sudo bash '{}'", path.display()))
+        .unwrap_or_else(|| format!("sudo bash {SCRIPT}"))
+}
+
 fn status_json(status: &BenchStatus, discovered: &Directory, app: &Arc<App>) -> Value {
     // One reading of it, so every field below describes the same moment —
     // and one pass over the registrar's lock rather than seven.
@@ -686,6 +720,9 @@ fn status_json(status: &BenchStatus, discovered: &Directory, app: &Arc<App>) -> 
         "advice": status.advice,
         "detail": status.detail,
         "arrival_paused": status.arrival_paused,
+        // R-40: capture devices this machine may open, busy or not. 256
+        // access(2) calls, no opens: counting takes no device from anyone.
+        "bpf": bpf_json(lunalux_net::bpf_devices_usable(), &bpf_setup_command()),
         "channels": status.channels.iter().map(|c| json!({
             "name": c.name,
             "sender_id": c.sender_id,
@@ -1292,6 +1329,27 @@ fn query_value(query: &str, key: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    /// R-40: one warning line below eight usable devices, none at eight,
+    /// and nothing to say where there is no BPF path at all.
+    #[test]
+    fn too_few_bpf_devices_is_one_warning_line() {
+        let four = super::bpf_json(Some(4), "FIX");
+        assert_eq!(four["usable"], 4);
+        assert_eq!(
+            four["warning"],
+            "Only 4 BPF capture devices are usable on this machine. Receivers past that fall \
+             back to the socket path and lose packets. Run once: FIX"
+        );
+        assert!(super::bpf_json(Some(0), "FIX")["warning"]
+            .as_str()
+            .unwrap()
+            .starts_with("No BPF capture devices are usable"));
+        assert!(super::bpf_json(Some(8), "FIX")["warning"].is_null());
+        assert!(super::bpf_json(Some(33), "FIX")["warning"].is_null());
+        let linux = super::bpf_json(None, "FIX");
+        assert!(linux["usable"].is_null() && linux["warning"].is_null());
+    }
+
     use super::*;
     use crate::run::Phase;
     use crate::watch::WatchPhase;
