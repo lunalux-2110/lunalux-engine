@@ -675,6 +675,12 @@ impl DemoHandle {
     /// the wait exists to survive — a thread wedged on a device that has
     /// been unplugged must not wedge the button that stops it, and must
     /// not leave a generator running either.
+    /// Adds a line to this session's log, for what happens to it from
+    /// outside its own thread — a restart putting its routes back (UI-04).
+    pub fn note(&self, line: impl Into<String>) {
+        self.log(line);
+    }
+
     pub fn stop_and_wait(&self) {
         self.stop();
         let deadline = Instant::now() + STOP_TIMEOUT;

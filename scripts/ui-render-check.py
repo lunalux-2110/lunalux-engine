@@ -47,6 +47,18 @@ The scenarios are the bugs this page has actually had:
 - a patched row whose source has stopped says NO SIGNAL in red, not
   "receiving", and keeps its Unpatch; sources say sending or idle (N-11).
 
+And the Test Pattern Sender (UI-04), from `/api/demo` fixtures:
+
+- every picture in the list has the one audio block; the sync test's Tone
+  is ticked and locked (its beeps are its sound), every other picture's is
+  the operator's;
+- ticking Channel ID ticks Tone, and Start posts both; the block is folded
+  away while tone is off;
+- the shape hint says what each shape is for, and Tone starts in SDI embed
+  on a machine with a converter configured;
+- a sending row offers Apply, not Start, and says which clock its stream
+  declares.
+
 And the Utilization page (TOOL-06), from `/api/v1/utilization` fixtures:
 
 - 3 Gb/s in and 3 Gb/s out on a 10 Gb/s link reads 30 % each way (full
@@ -196,6 +208,11 @@ window.fetch = async function (url, options) {
                         listening_to: null});
     return reply({message: `Unpatched ${row.name}.`});
   }
+  if (path === '/api/demo') return reply(window.__FAKE.demo || {senders: [], groups: []});
+  if (path === '/api/demo/start' && method === 'POST') {
+    window.__FAKE.started = body;
+    return reply({ok: true, message: 'Pattern 1 is starting.'});
+  }
   if (path === '/api/v1/utilization') {
     const u = window.__FAKE.utilization;
     if (u && u.status) return reply(u.body, u.status);
@@ -311,8 +328,75 @@ DRIVER = r"""
     };
   };
 
+  // UI-04: one pattern row's card, read the way an operator reads it.
+  const card = (index) => DEMO_CARDS[index || 0];
+  const visible = (el) => !!el && !el.closest('.hidden') && el.getBoundingClientRect().height > 0;
+  const readCard = (c) => {
+    const f = (name) => $f(c, name);
+    return {
+      pattern: f('demo-pattern').value,
+      block: visible(f('demo-audio')),
+      tone: {checked: f('demo-tone').checked, disabled: f('demo-tone').disabled},
+      ident: {checked: f('demo-channel-id').checked, disabled: f('demo-channel-id').disabled},
+      options: visible(f('demo-audio-options')),
+      shape: f('demo-shape').value,
+      hint: f('demo-shape-hint').textContent,
+      advanced: visible(f('demo-audio-advanced')),
+      note: f('demo-audio-note').textContent,
+      start: f('demo-start').textContent,
+      where: f('demo-where').textContent,
+      blocks: c.querySelectorAll('.audio-block').length,
+      picker: visible(f('demo-color-pick')),
+    };
+  };
+  const readSender = () => ({panel: 'sender', cards: DEMO_CARDS.map(readCard),
+                              started: window.__FAKE.started || null});
+
   for (const scenario of SCENARIOS) {
     if (ONLY && scenario.name !== ONLY) continue;
+    if (scenario.panel === 'sender') {
+      const was = location.hash;
+      try {
+        window.__FAKE.demo = JSON.parse(JSON.stringify(scenario.demo));
+        window.__FAKE.started = null;
+        location.hash = '#sender';
+        showSection();
+        DEMO_SHAPE = null;
+        delete LAST_PAYLOAD.demo;
+        renderDemo(JSON.parse(JSON.stringify(scenario.demo)));
+        const pictures = {};
+        for (const step of scenario.steps) {
+          const c = card(step.card);
+          if (step.pattern) {
+            $f(c, 'demo-pattern').value = step.pattern;
+            $f(c, 'demo-pattern').onchange();
+          } else if (step.click) {
+            $f(c, step.click).click();
+          } else if (step.select) {
+            $f(c, step.select.field).value = step.select.value;
+            $f(c, step.select.field).onchange();
+          } else if (step.everyPicture) {
+            for (const option of [...$f(c, 'demo-pattern').options]) {
+              $f(c, 'demo-pattern').value = option.value;
+              $f(c, 'demo-pattern').onchange();
+              pictures[option.value] = readCard(c);
+            }
+          } else if (step.start) {
+            $f(c, 'demo-start').click();
+            await sleep(500);
+          }
+        }
+        results[scenario.name] = {...readSender(), pictures};
+      } catch (e) {
+        results[scenario.name] = {error: String(e && e.stack || e)};
+      } finally {
+        // Back where the Connections scenarios expect to be, even when
+        // this one threw — a hidden section measures zero height. Left
+        // alone for a screenshot.
+        if (!ONLY) { history.replaceState(null, '', was || '#'); showSection(); }
+      }
+      continue;
+    }
     if (scenario.panel === 'utilization') {
       try {
         window.__FAKE.utilization = scenario.utilization;
@@ -449,7 +533,42 @@ BPF_WARNING = ("Only 4 BPF capture devices are usable on this machine. Receivers
                "setup-macos-bpf-capture.sh")
 
 
+def demo(default_shape="embed", live=False):
+    """`/api/demo`: one pattern row on a machine whose clock setting is PTP.
+    `default_shape` is what the server says when a converter is configured
+    (embed) or not (standard); `live` puts a stream on the row."""
+    state = None
+    if live:
+        state = {"phase": "live", "finished": False, "message": "Sending.",
+                 "advice": None, "pattern": "100% colour bars, 1920x1080@60",
+                 "channel": "", "destination": "239.21.10.1:5004", "sdp": "v=0\n",
+                 "clock": "PTP · grandmaster 7C-2E-0D-FF-FE-1B-A4-74 · domain 127",
+                 "watch": False, "stats": None, "log": []}
+    return {"senders": [{"index": 0, "name": "Pattern 1", "label": "prawnstar.Pattern 1",
+                         "group_index": 0, "destination": "239.21.10.1:5004",
+                         "state": state}],
+            "groups": [{"index": 0, "address": "239.21.10.1:5004"}],
+            "default_shape": default_shape, "clock_setting": "PTP"}
+
+
+PICTURES = ["bars", "grid", "sync-test", "gradient", "latency", "solid", "image"]
+
+
 SCENARIOS = [
+    {"name": "sender-every-picture", "panel": "sender", "demo": demo(),
+     "steps": [{"card": 0, "everyPicture": True}]},
+    {"name": "sender-channel-id", "panel": "sender", "demo": demo(),
+     "steps": [{"card": 0, "click": "demo-channel-id"}, {"card": 0, "start": True}]},
+    {"name": "sender-shape-hint", "panel": "sender", "demo": demo("standard"),
+     "steps": [{"card": 0, "click": "demo-tone"}]},
+    {"name": "sender-shape-embed", "panel": "sender", "demo": demo("standard"),
+     "steps": [{"card": 0, "click": "demo-tone"},
+               {"card": 0, "select": {"field": "demo-shape", "value": "embed"}}]},
+    {"name": "sender-tone-off", "panel": "sender", "demo": demo(),
+     "steps": [{"card": 0, "click": "demo-channel-id"}, {"card": 0, "click": "demo-tone"}]},
+    {"name": "sender-sync-and-back", "panel": "sender", "demo": demo(),
+     "steps": [{"card": 0, "pattern": "sync-test"}, {"card": 0, "pattern": "grid"}]},
+    {"name": "sender-live", "panel": "sender", "demo": demo(live=True), "steps": []},
     {"name": "nothing-chosen", "fixture": fixture(), "steps": []},
     {"name": "source-chosen", "fixture": fixture(), "steps": [{"choose": SHORT_NAME}]},
     {"name": "long-name-chosen", "fixture": fixture(LONG_NAME), "steps": [{"choose": LONG_NAME}]},
@@ -597,6 +716,87 @@ def check(results, tokens):
             fail(name, f"the scenario did not run: {result['error'].splitlines()[0]}")
         else:
             ran.add(name)
+
+    # UI-04: tone is a checkbox on every pattern.
+    s = "sender-every-picture"
+    if s in ran:
+        pictures = results[s]["pictures"]
+        missing = [p for p in PICTURES if p not in pictures]
+        if missing:
+            fail(s, f"not in the pattern list: {missing}")
+        for picture, c in pictures.items():
+            if not c["block"] or c["blocks"] != 1:
+                fail(s, f"{picture} does not show exactly one audio block ({c['blocks']})")
+            if picture == "sync-test":
+                if not (c["tone"]["checked"] and c["tone"]["disabled"]):
+                    fail(s, f"the sync test's Tone is not ticked and locked: {c['tone']}")
+                if not c["ident"]["disabled"] or c["ident"]["checked"]:
+                    fail(s, "Channel ID is offered under the sync test's beeps")
+                if not c["options"]:
+                    fail(s, "the sync test hides the shape of its beeps")
+            else:
+                if c["tone"]["disabled"] or c["ident"]["disabled"]:
+                    fail(s, f"{picture}'s audio checkboxes are disabled")
+                if c["tone"]["checked"]:
+                    fail(s, f"{picture} starts with tone on; tone defaults off")
+                if c["options"]:
+                    fail(s, f"{picture}'s audio options are open with tone off")
+        if "solid" in pictures and not pictures["solid"]["picker"]:
+            fail(s, "Solid has no colour picker")
+
+    s = "sender-channel-id"
+    if s in ran:
+        c = results[s]["cards"][0]
+        if not c["tone"]["checked"]:
+            fail(s, "ticking Channel ID did not tick Tone")
+        if not c["options"]:
+            fail(s, "Channel ID is on and the shape is folded away")
+        if c["advanced"]:
+            fail(s, "antiphase is offered beside Channel ID, where it means nothing")
+        if "number" not in c["note"]:
+            fail(s, f"Channel ID does not say the number shows on the picture: {c['note']!r}")
+        if c["shape"] != "embed":
+            fail(s, f"a machine with a converter starts tone in {c['shape']!r}, not embed")
+        posted = results[s]["started"] or {}
+        for field, want in (("tone", True), ("channel_id", True), ("shape", "embed")):
+            if posted.get(field) != want:
+                fail(s, f"Start posted {field}={posted.get(field)!r}, not {want!r}")
+
+    s = "sender-shape-hint"
+    if s in ran:
+        c = results[s]["cards"][0]
+        if c["shape"] != "standard":
+            fail(s, f"with no converter, tone starts in {c['shape']!r}, not standard")
+        if "most software" not in c["hint"]:
+            fail(s, f"the standard shape's hint says {c['hint']!r}")
+        if not c["advanced"]:
+            fail(s, "antiphase (advanced) is not offered for a plain tone")
+    s = "sender-shape-embed"
+    if s in ran:
+        c = results[s]["cards"][0]
+        if "converter" not in c["hint"] or "silence" not in c["hint"]:
+            fail(s, f"the embed shape's hint says {c['hint']!r}")
+    s = "sender-tone-off"
+    if s in ran:
+        c = results[s]["cards"][0]
+        if c["tone"]["checked"] or c["ident"]["checked"]:
+            fail(s, "unticking Tone left Channel ID (or Tone) ticked")
+        if c["options"]:
+            fail(s, "tone is off and its options are still open")
+    s = "sender-sync-and-back"
+    if s in ran:
+        c = results[s]["cards"][0]
+        if c["tone"]["checked"] or c["tone"]["disabled"]:
+            fail(s, f"leaving the sync test left Tone forced: {c['tone']}")
+    s = "sender-live"
+    if s in ran:
+        c = results[s]["cards"][0]
+        if c["start"] != "Apply":
+            fail(s, f"a sending row offers {c['start']!r}, not Apply")
+        if "PTP · grandmaster" not in c["where"]:
+            fail(s, f"a sending row does not say its clock: {c['where']!r}")
+    if "sender-shape-hint" in ran and "clock: PTP" not in results["sender-shape-hint"]["cards"][0]["where"]:
+        fail("sender-shape-hint", "an idle row does not say which clock it will declare")
 
     # R-40: too few BPF devices is one amber line, on this Mac's row, and
     # only when /api/status says so.
@@ -830,6 +1030,11 @@ def check(results, tokens):
 def summarise(results):
     for name, result in results.items():
         if "error" in result:
+            continue
+        if result.get("panel") == "sender":
+            c = result["cards"][0] if result["cards"] else {}
+            print(f"  {name:<24} tone {c.get('tone')} · ident {c.get('ident')} · "
+                  f"shape {c.get('shape')} · {c.get('start')}")
             continue
         if result.get("panel") == "utilization":
             nics = " · ".join(

@@ -369,6 +369,11 @@
   /* A grandmaster has ten fields and an operator wants two of them most
      days, so the rest folds away (`operator-ui-density`: let them shrink
      what they are not working on). */
+  /* UI-04: one audio block per pattern row, whatever the picture. */
+  .audio-block { margin-top: 14px; padding-top: 10px; border-top: 1px solid var(--edge); }
+  .audio-block .row { margin-top: 0; }
+  .audio-block .field { margin-top: 8px; }
+  .audio-block details.fold { margin-top: 8px; padding: 6px 10px; }
   details.fold { margin-top: 14px; border: 1px solid var(--edge);
                  border-radius: 10px; padding: 8px 12px; }
   details.fold > summary { cursor: pointer; font-size: 13px; color: var(--dim); }
@@ -688,6 +693,7 @@
             <option value="grid">Scrolling grid</option>
             <option value="sync-test">A/V sync test (beep and flash)</option>
             <option value="gradient">Gradient</option>
+            <option value="latency">Latency counter</option>
             <option value="solid">Solid colour</option>
             <option value="image">Image file</option>
           </select>
@@ -701,7 +707,10 @@
         </div>
         <div class="field hidden" data-f="demo-color-field">
           <label>Colour</label>
-          <input data-f="demo-color" type="text" placeholder="white, or #RRGGBB" value="white">
+          <div class="row" style="margin-top:0;">
+            <input data-f="demo-color-pick" type="color" value="#ffffff" title="Pick a colour">
+            <input data-f="demo-color" type="text" placeholder="white, or #RRGGBB" value="white" style="flex:1;">
+          </div>
         </div>
         <div class="field hidden" data-f="demo-image-field">
           <label>Image file on this Mac</label>
@@ -711,9 +720,8 @@
           <label>Blip spacing (ms)</label>
           <input data-f="demo-sync-period" type="number" min="50" step="50" value="1000">
           <span class="hint">Three beeps at one pitch, then a fourth an octave up, with a
-            circle lighting on each. This is the only pattern that sends sound as well as
-            picture, and the point is the two arriving together — so whatever you watch it
-            on has to be playing the audio.</span>
+            circle lighting on each.<br>The point is the two arriving together — so whatever
+            you watch it on has to be playing the audio.</span>
         </div>
         <div class="field hidden" data-f="demo-bounce-field">
           <label>Bouncing ball</label>
@@ -733,6 +741,32 @@
           <span class="hint">How far the grid moves down each frame. Negative scrolls up;
             0 holds it still. Movement is what makes a repeated or dropped frame visible
             to the eye — a still pattern hides both.</span>
+        </div>
+      </div>
+      <p class="hint hidden" data-f="demo-latency-hint" style="font-size:11px; color:var(--dim); margin:6px 0 0;">
+        A big frame counter and a bar that steps once a frame.<br>
+        Send it to two tiles and read the delay between them.</p>
+      <div class="audio-block" data-f="demo-audio">
+        <div class="row">
+          <label><input data-f="demo-tone" type="checkbox"> Tone</label>
+          <label><input data-f="demo-channel-id" type="checkbox"> Channel ID</label>
+          <span class="hint" data-f="demo-audio-note" style="font-size:11px; color:var(--dim);"></span>
+        </div>
+        <div data-f="demo-audio-options" class="hidden">
+          <div class="field">
+            <label>Shape</label>
+            <select data-f="demo-shape">
+              <option value="standard">Standard (stereo, 1 ms)</option>
+              <option value="embed">SDI embed (16 ch, 125 µs)</option>
+            </select>
+            <span class="hint" data-f="demo-shape-hint"></span>
+          </div>
+          <details class="fold" data-f="demo-audio-advanced">
+            <summary>Advanced</summary>
+            <label><input data-f="demo-antiphase" type="checkbox"> Antiphase (odd channels inverted)</label>
+            <span class="hint" style="display:block; font-size:11px; color:var(--dim);">A wiring check.<br>
+              A mono monitor summing a pair hears silence.</span>
+          </details>
         </div>
       </div>
       <div class="settings" style="margin-top:14px;" data-f="demo-geometry-fields">
@@ -2998,6 +3032,41 @@ function updateDemoFields(card) {
   $f(card, 'demo-sync-period-field').classList.toggle('hidden', pattern !== 'sync-test');
   $f(card, 'demo-bounce-field').classList.toggle('hidden', pattern !== 'sync-test');
   $f(card, 'demo-geometry-fields').classList.toggle('hidden', pattern === 'image');
+  $f(card, 'demo-latency-hint').classList.toggle('hidden', pattern !== 'latency');
+  updateDemoAudio(card);
+}
+
+// UI-04: sound is a checkbox on every picture (the owner: "in my mind tone
+// should be a checkbox on every pattern"). One block per row, folded away
+// while tone is off. The operator's own ticks are kept on the card, so a
+// trip through the sync test — whose beeps force Tone on — hands them back.
+const SHAPE_HINTS = {
+  standard: 'For LunaLux and most software receivers.',
+  embed: 'What an SDI converter embeds.<br>The Blackmagic box plays stereo as silence.',
+};
+
+function updateDemoAudio(card) {
+  const sync = $f(card, 'demo-pattern').value === 'sync-test';
+  const tone = $f(card, 'demo-tone');
+  const ident = $f(card, 'demo-channel-id');
+  if (sync) {
+    // The beeps are this picture's sound: always on, and nothing else can
+    // go underneath them. Only their shape is the operator's.
+    tone.checked = true;
+    ident.checked = false;
+  } else {
+    // Channel ID is a kind of tone, so it ticks Tone with it.
+    ident.checked = !!card._ident;
+    tone.checked = !!card._tone || ident.checked;
+  }
+  tone.disabled = sync;
+  ident.disabled = sync;
+  $f(card, 'demo-audio-options').classList.toggle('hidden', !tone.checked);
+  $f(card, 'demo-audio-advanced').classList.toggle('hidden', sync || ident.checked);
+  $f(card, 'demo-audio-note').textContent = sync
+    ? 'The beeps are this pattern\'s sound.'
+    : ident.checked ? 'Channel n beeps n times. The number shows on the picture.' : '';
+  $f(card, 'demo-shape-hint').innerHTML = SHAPE_HINTS[$f(card, 'demo-shape').value] || '';
 }
 
 function renderDemoGroups(card, groups) {
@@ -3018,7 +3087,7 @@ function renderDemoGroups(card, groups) {
 
 // Builds one sender's card, wires its buttons, and returns it. Called once
 // per row, the first time the page learns how many rows there are.
-function buildDemoCard(sender) {
+function buildDemoCard(sender, defaults) {
   const row = sender.index;
   const card = $('demo-sender-template').content.firstElementChild.cloneNode(true);
   card.dataset.row = row;
@@ -3029,6 +3098,27 @@ function buildDemoCard(sender) {
   $f(card, 'demo-title').textContent = sender.name;
   $f(card, 'demo-sdp-name').value = sender.name;
   $f(card, 'demo-pattern').onchange = () => updateDemoFields(card);
+  // Tone defaults off; when ticked it starts in the shape this machine's
+  // converter embeds, if it has one configured.
+  $f(card, 'demo-shape').value = (defaults && defaults.default_shape) || 'standard';
+  $f(card, 'demo-tone').onchange = () => {
+    card._tone = $f(card, 'demo-tone').checked;
+    if (!card._tone) card._ident = false;
+    updateDemoAudio(card);
+  };
+  $f(card, 'demo-channel-id').onchange = () => {
+    card._ident = $f(card, 'demo-channel-id').checked;
+    updateDemoAudio(card);
+  };
+  $f(card, 'demo-shape').onchange = () => updateDemoAudio(card);
+  // The picker and the box are one colour: the box still takes a name.
+  $f(card, 'demo-color-pick').oninput = () => {
+    $f(card, 'demo-color').value = $f(card, 'demo-color-pick').value;
+  };
+  $f(card, 'demo-color').oninput = () => {
+    const typed = $f(card, 'demo-color').value.trim();
+    if (/^#[0-9a-f]{6}$/i.test(typed)) $f(card, 'demo-color-pick').value = typed;
+  };
   updateDemoFields(card);
 
   $f(card, 'demo-sdp-copy').onclick = () => copy($f(card, 'demo-sdp').value, 'SDP copied.');
@@ -3059,7 +3149,7 @@ function renderDemo(data) {
     list.innerHTML = '';
     DEMO_CARDS.length = 0;
     for (const sender of senders) {
-      const card = buildDemoCard(sender);
+      const card = buildDemoCard(sender, data);
       DEMO_CARDS.push(card);
       list.appendChild(card);
     }
@@ -3069,18 +3159,28 @@ function renderDemo(data) {
     const card = DEMO_CARDS[sender.index];
     if (!card) continue;
     renderDemoGroups(card, data.groups);
-    renderDemoSender(card, sender);
+    renderDemoSender(card, sender, data.clock_setting);
     if (sender.state && !sender.state.finished) DEMO_LIVE = true;
   }
 }
 
-function renderDemoSender(card, sender) {
+function renderDemoSender(card, sender, clockSetting) {
   const state = sender.state;
   const live = !!(state && !state.finished);
+  // The clock: what the running stream's own file declares, or — before
+  // there is one — what the clock setting will make it declare. A row
+  // never has a clock switch of its own.
   $f(card, 'demo-where').textContent = live
     ? 'Sending on ' + (state.destination || sender.destination)
-    : 'Offered to controllers as "' + sender.label + '" on ' + sender.destination;
-  $f(card, 'demo-start').classList.toggle('hidden', live);
+      + (state.clock ? ' · ' + state.clock : '')
+    : 'Offered to controllers as "' + sender.label + '" on ' + sender.destination
+      + (clockSetting ? ' · clock: ' + clockSetting : '');
+  // While sending, Start becomes Apply: new settings restart the stream
+  // with a new SDP and patch its receivers again (a raster change is a
+  // new route).
+  $f(card, 'demo-start').textContent = live ? 'Apply' : 'Start';
+  $f(card, 'demo-start').title = live
+    ? 'Restart with these settings. Receivers routed to it are patched again.' : '';
   $f(card, 'demo-stop').classList.toggle('hidden', !live);
 
   const running = $f(card, 'demo-running');
@@ -3173,7 +3273,14 @@ async function startDemo(card) {
       group_index: Number($f(card, 'demo-group').value) || 0,
       channel,
       watch: $f(card, 'demo-watch').checked,
+      // UI-04: the row's sound. Channel ID implies tone; the server holds
+      // that rule too, so a hand-written request cannot break it.
+      tone: $f(card, 'demo-tone').checked,
+      channel_id: $f(card, 'demo-channel-id').checked,
+      shape: $f(card, 'demo-shape').value,
+      antiphase: $f(card, 'demo-antiphase').checked,
     });
+    if (answer && answer.message) toast(answer.message);
     if (!answer || !answer.error) refreshDemo();
   } finally {
     button.disabled = false;
