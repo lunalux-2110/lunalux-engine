@@ -847,6 +847,42 @@ fn with_no_service_there_is_no_presence_and_nothing_blocks() {
     );
 }
 
+/// OBS-12: an app is told which build hosts the node, over the wire, so it
+/// can show that beside its own version — and a host that never said
+/// (a Bench older than the `version` line) is "unknown", not a failure.
+#[test]
+fn an_app_is_told_which_build_hosts_the_node() {
+    let hosted = Hosted::with_service(|node| {
+        let service = Service::new(node);
+        service.set_host_version("v0.3.0-144-gd6fddb4");
+        service
+    });
+    let client = obs(hosted.port);
+    until("the app to attach", || client.presence().attached);
+    assert_eq!(
+        client.presence().host_version.as_deref(),
+        Some("v0.3.0-144-gd6fddb4")
+    );
+    drop(client);
+    hosted.close();
+
+    let silent = Hosted::start();
+    let client = obs(silent.port);
+    until("the app to attach", || client.presence().attached);
+    assert_eq!(client.presence().host_version, None);
+    drop(client);
+    silent.close();
+
+    // Not attached at all: no version, whatever was heard before.
+    let free = {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("a free port");
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
+        port
+    };
+    assert_eq!(obs(free).presence().host_version, None);
+}
+
 /// The service that arrives late: an app started before Bench puts itself
 /// on the node as soon as there is a node to be on, with no help from the
 /// person using it.

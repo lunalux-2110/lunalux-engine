@@ -727,6 +727,48 @@ pub unsafe extern "C" fn lunalux_node_presence(
     }
 }
 
+/// Which build hosts this machine's node — LunaLux Bench today — as its
+/// attach reply said it (OBS-12), and which loopback port it is on.
+///
+/// Returns an owned string to free with `lunalux_string_free`, or null
+/// when that is not known: this app is not attached right now, or the
+/// host is older than the `version` line and did not say. Null is not an
+/// error — [`lunalux_node_presence`]'s `attached` tells the two apart.
+/// Writes the port this app dials to `port` (when it is not null) either
+/// way, so a host can say where it looked.
+///
+/// # Safety
+///
+/// `node` must be a live handle. `port` must be null or point to writable
+/// storage for one `uint16_t`.
+#[no_mangle]
+pub unsafe extern "C" fn lunalux_node_host_version(
+    node: *const LlNode,
+    port: *mut u16,
+) -> *mut c_char {
+    if node.is_null() {
+        null_arg("node");
+        return std::ptr::null_mut();
+    }
+    // SAFETY: the caller contract — a live handle, borrowed for this call.
+    let client = unsafe { &(*node).client };
+    match guard::catch(|| (client.port(), client.presence().host_version)) {
+        Ok((dialled, version)) => {
+            if !port.is_null() {
+                // SAFETY: checked non-null; the caller guarantees it is
+                // writable.
+                unsafe { *port = dialled };
+            }
+            clear_error();
+            version.map_or(std::ptr::null_mut(), |v| c_string(&v).into_raw())
+        }
+        Err(message) => {
+            set_error(LL_ERR_PANIC, message);
+            std::ptr::null_mut()
+        }
+    }
+}
+
 // ------------------------------------------------------------------ helpers
 
 /// The loopback port this machine's node service is on, from the settings

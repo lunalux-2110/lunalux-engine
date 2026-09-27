@@ -1281,6 +1281,18 @@ void lunalux_engine_free(LlEngine *engine);
 void lunalux_string_free(char *text);
 
 /**
+ * Which engine this is: the `git describe` string of the build a host
+ * linked — the same form LunaLux Bench reports on `/api/status`, e.g.
+ * `v0.3.0-144-gd6fddb4` — so a host can show both and a person can see
+ * whether they agree.
+ *
+ * Never null, and never to be freed: the string lives as long as the
+ * library does. It is fixed when this library is built, so a host linked
+ * against a stale build says so.
+ */
+const char *lunalux_version(void);
+
+/**
  * Why the last call on this thread failed.
  *
  * # Safety
@@ -1540,6 +1552,24 @@ void lunalux_node_change_release(LlNodeChange *change);
  * writable storage for one `int32_t`.
  */
 char *lunalux_node_presence(const LlNode *node, int32_t *attached);
+
+/**
+ * Which build hosts this machine's node — LunaLux Bench today — as its
+ * attach reply said it (OBS-12), and which loopback port it is on.
+ *
+ * Returns an owned string to free with `lunalux_string_free`, or null
+ * when that is not known: this app is not attached right now, or the
+ * host is older than the `version` line and did not say. Null is not an
+ * error — [`lunalux_node_presence`]'s `attached` tells the two apart.
+ * Writes the port this app dials to `port` (when it is not null) either
+ * way, so a host can say where it looked.
+ *
+ * # Safety
+ *
+ * `node` must be a live handle. `port` must be null or point to writable
+ * storage for one `uint16_t`.
+ */
+char *lunalux_node_host_version(const LlNode *node, uint16_t *port);
 
 /**
  * Open a receiver on the stream `sdp` describes.

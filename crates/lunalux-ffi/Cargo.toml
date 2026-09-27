@@ -28,6 +28,11 @@ lunalux-codec-host.workspace = true
 # crates under the same permissive licence; neither adds a third-party
 # dependency to what a GPLv2 consumer links.
 lunalux-config.workspace = true
+# OBS-12: `BUILD`, the `git describe` string this workspace bakes once for
+# every tool, so `lunalux_version` says which engine a host linked with the
+# same words Bench says it in. A workspace crate; everything it depends on
+# (lunalux-net, lunalux-stream, thiserror) is already linked here.
+lunalux-log.workspace = true
 lunalux-net.workspace = true
 lunalux-node-service.workspace = true
 lunalux-sdp.workspace = true
@@ -59,3 +64,5 @@ lunalux-sdp.workspace = true
 # added to what a GPLv2 consumer builds.
 lunalux-nmos-node.workspace = true
 serde_json.workspace = true
+# OBS-12: the landmine test holds `lunalux_version` to `BUILD` itself.
+lunalux-log.workspace = true

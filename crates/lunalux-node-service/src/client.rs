@@ -139,6 +139,10 @@ pub struct Presence {
     pub attached: bool,
     /// What the machine's node calls itself, when there is one.
     pub node_label: Option<String>,
+    /// The build of whatever hosts the machine's node — Bench today —
+    /// as its attach reply said it (OBS-12). `None` when not attached, or
+    /// when the host is older than the `version` line and did not say.
+    pub host_version: Option<String>,
     /// The whole truth in a few short lines, ready to put in a properties
     /// panel. Never empty.
     pub note: String,
@@ -154,6 +158,8 @@ struct State {
     /// What the service prefixes this app's keys with, learned at attach.
     namespace: String,
     node_label: Option<String>,
+    /// The host's build, learned at attach (OBS-12).
+    host_version: Option<String>,
     /// Bumped on every attachment. A resource whose `accepted` generation
     /// is not this one has to be registered again.
     generation: u64,
@@ -488,6 +494,9 @@ impl Client {
         let state = self.shared.lock();
         let attached = state.token.is_some();
         let node_label = state.node_label.clone();
+        // Only while attached: a version from an attachment that has since
+        // gone would name a Bench that may no longer be the one running.
+        let host_version = state.host_version.clone().filter(|_| attached);
         let problem = state.fault.clone();
         let note = if attached {
             let mut note = format!(
@@ -543,6 +552,7 @@ impl Client {
         Presence {
             attached,
             node_label,
+            host_version,
             note,
             problem,
         }
@@ -688,6 +698,13 @@ fn attach_once(shared: &Arc<Shared>, port: u16, app: &str, instance: &str) -> Re
                 .get("node_label")
                 .and_then(Value::as_str)
                 .map(str::to_string);
+            // Absent from a Bench older than OBS-12: unknown, not wrong.
+            state.host_version = reply
+                .body
+                .get("version")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+                .filter(|version| !version.is_empty());
             state.fault = None;
             state.absence = Absence::NotYet;
             // Everything this app has is new to this attachment, whether it
