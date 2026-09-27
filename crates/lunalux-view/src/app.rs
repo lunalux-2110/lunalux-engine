@@ -289,6 +289,12 @@ pub struct RunOptions {
     /// caller's, which is why this is a callback; the window is retitled
     /// by [`Patcher::retitle`] once the rename has actually happened.
     pub rename: Option<Box<dyn Fn(String) + Send>>,
+    /// Behave as an operator's wall (MV-10): a menu on ⌘, / F1 and on the
+    /// top-left hot corner in fullscreen, a pointer that hides when still,
+    /// Escape that leaves fullscreen rather than quitting, and a quit that
+    /// asks first while tiles are showing pictures. `None` is every window
+    /// before MV-10 — a `viewer-dev` window keeps Escape-quits.
+    pub wall: Option<crate::chrome::WallChrome>,
 }
 
 /// A window that resizes itself, so that "resizing does not disturb the
@@ -343,6 +349,10 @@ enum UserEvent {
     /// A [`Patcher`] has something new for this window's empty card to
     /// say (V-05).
     Notes(Vec<String>),
+    /// A [`Patcher`] wants the window in or out of fullscreen (MV-10).
+    Fullscreen(bool),
+    /// A [`Patcher`] has a new set of re-sends for the wall (MV-10).
+    Walls(Vec<Box<dyn crate::resend::WallSink>>),
 }
 
 /// A new set of streams for a window that is already open, and where they
@@ -427,6 +437,29 @@ impl Patcher {
     pub fn set_notes(&self, lines: Vec<String>) -> bool {
         self.proxy.send_event(UserEvent::Notes(lines)).is_ok()
     }
+
+    /// Put the window in or out of fullscreen (MV-10) — what the wall's
+    /// settings page does when the operator ticks the box there rather
+    /// than pressing a key on the window. `false` once the window has
+    /// gone.
+    pub fn set_fullscreen(&self, on: bool) -> bool {
+        self.proxy.send_event(UserEvent::Fullscreen(on)).is_ok()
+    }
+
+    /// Replace the wall's re-sends, all of them, with these (MV-10): an
+    /// output switched on or off, or reconfigured, while the window stays
+    /// up. The compositors are rebuilt on the render thread against the
+    /// wall as it stands; an empty list composes nothing. `false` once the
+    /// window has gone.
+    ///
+    /// The caller keeps whatever the replaced sinks were feeding alive
+    /// until the swap has happened — the render thread may still be
+    /// finishing a frame for one — and should have stopped it wanting
+    /// frames first, so that the one it is replaced by is not sharing a
+    /// destination with it for a frame.
+    pub fn set_walls(&self, walls: Vec<Box<dyn crate::resend::WallSink>>) -> bool {
+        self.proxy.send_event(UserEvent::Walls(walls)).is_ok()
+    }
 }
 
 /// Run the viewer until the window closes, or until `options.duration`
@@ -447,13 +480,25 @@ pub fn run(sources: RunningSources, options: RunOptions) -> Result<RunReport, St
         close_as_if_clicked,
         walls,
         rename,
+        wall,
     } = options;
     // No streams is a legal window (MV-01's review): a multiviewer whose
     // tiles are all empty draws its layout's no-signal cards and waits to
     // be routed to — and, since MV-02, re-sends the honest empty wall
     // while it waits. What used to happen instead was a refusal, which
     // made "every tile empty" the one wall state this tool could not show.
-    let event_loop = EventLoop::<UserEvent>::with_user_event()
+    #[cfg_attr(not(target_os = "macos"), allow(unused_mut))]
+    let mut builder = EventLoop::<UserEvent>::with_user_event();
+    // A wall takes ⌘Q itself (MV-10), so that quitting a wall with pictures
+    // on it can ask first. winit's default menu binds ⌘Q to `terminate:`,
+    // which ends the process from inside AppKit with no chance to ask and
+    // none to take the tiles off the node — so a wall goes without it.
+    #[cfg(target_os = "macos")]
+    if wall.is_some() {
+        use winit::platform::macos::EventLoopBuilderExtMacOS;
+        builder.with_default_menu(false);
+    }
+    let event_loop = builder
         .build()
         .map_err(|e| format!("creating the event loop: {e}"))?;
     // Wait, not Poll: this thread has nothing to do between events now
@@ -598,6 +643,8 @@ pub fn run(sources: RunningSources, options: RunOptions) -> Result<RunReport, St
         notes: Vec::new(),
         rename,
         naming: None,
+        wall: wall.map(crate::chrome::WallUi::new),
+        modifiers: winit::keyboard::ModifiersState::empty(),
     };
     if let Some(on_start) = on_start {
         on_start(Patcher {
@@ -791,6 +838,11 @@ struct Viewer {
     rename: Option<Box<dyn Fn(String) + Send>>,
     /// The name field, while it is open: what has been typed so far.
     naming: Option<String>,
+    /// The operator's wall, when this window is one (MV-10).
+    wall: Option<crate::chrome::WallUi>,
+    /// Which modifier keys are down, for ⌘Q and ⌘, — winit reports them
+    /// as their own event rather than on each key.
+    modifiers: winit::keyboard::ModifiersState,
 }
 
 /// A stream set on its way to the retirement thread, and whether its
@@ -916,6 +968,12 @@ impl Viewer {
             small: false,
         });
 
+        // The wall's settings say what the window now is, so a relaunch
+        // that restored fullscreen reads back as fullscreen on its page.
+        if let Some(wall) = self.wall.as_ref() {
+            wall.chrome.state.set_fullscreen(self.fullscreen);
+        }
+
         // Come to the front. A viewer that opens behind the terminal it
         // was launched from is occluded, which on macOS means the
         // compositor hands out no drawable at all and the window stays
@@ -949,6 +1007,7 @@ impl Viewer {
             notes,
             rename,
             naming,
+            wall,
             ..
         } = self;
         let (Some(ui), Some(render), Some(sources)) =
@@ -978,6 +1037,19 @@ impl Viewer {
         // is missing, and a stack of four identical cards in the middle of
         // the window cannot (MV-01).
         if *tile_chrome {
+            // MV-10's two switches: the UMDs, and the debug block. A window
+            // that is not a wall has no switches and keeps its labels.
+            let (labels, stats) = match wall.as_ref() {
+                Some(wall) => (wall.chrome.state.labels(), wall.chrome.state.stats()),
+                None => (true, false),
+            };
+            let meters = match wall.as_mut() {
+                Some(wall) if stats => {
+                    record_meters(&mut wall.meters, sources, &shown, now);
+                    Some(&wall.meters)
+                }
+                _ => None,
+            };
             draw_tiles(
                 &ui.egui_context,
                 sources,
@@ -985,6 +1057,7 @@ impl Viewer {
                 composition,
                 who.iface.as_deref(),
                 now,
+                TileChrome { labels, meters },
             );
         } else {
             draw_no_signal(
@@ -1013,6 +1086,36 @@ impl Viewer {
                     {
                         rename(name);
                     }
+                }
+            }
+        }
+        // The wall's menu and its quit prompt go over everything else.
+        if let Some(wall) = wall.as_mut() {
+            if wall.menu.is_some() {
+                let items = wall.chrome.menu.items();
+                let header = title.as_deref().unwrap_or("LunaLux Multiview");
+                let (chosen, rect) = crate::chrome::draw_menu(
+                    &ui.egui_context,
+                    header,
+                    &wall.chrome.state,
+                    &items,
+                    crate::chrome::menu_hint(),
+                );
+                wall.menu_rect = rect;
+                wall.pending.extend(chosen);
+            }
+            if wall.confirm_quit {
+                let name = title.as_deref().unwrap_or("this wall");
+                let lines = crate::chrome::quit_prompt(name, sources.len());
+                match crate::chrome::draw_quit_confirm(&ui.egui_context, &lines) {
+                    Some(true) => {
+                        wall.confirm_quit = false;
+                        wall.pending.push(crate::chrome::MenuChoice::Window(
+                            crate::chrome::WindowItem::QuitNow,
+                        ));
+                    }
+                    Some(false) => wall.confirm_quit = false,
+                    None => {}
                 }
             }
         }
@@ -1220,6 +1323,245 @@ impl Viewer {
     }
 }
 
+/// The operator's wall (MV-10): its keys, its pointer and its menu.
+///
+/// Kept apart from the viewer's own handling so that a window which is not
+/// a wall runs exactly the code it ran before MV-10 — Escape and `q` still
+/// quit a `viewer-dev` window.
+impl Viewer {
+    /// A window event, seen by the wall first. Returns whether the wall
+    /// dealt with it, in which case the viewer's own handling is skipped.
+    fn wall_event(&mut self, event_loop: &ActiveEventLoop, event: &WindowEvent) -> bool {
+        match event {
+            WindowEvent::ModifiersChanged(modifiers) => {
+                self.modifiers = modifiers.state();
+                false
+            }
+            WindowEvent::CursorMoved { position, .. } => {
+                let Some(ui) = self.window.as_ref() else {
+                    return false;
+                };
+                let point = position.to_logical::<f64>(ui.window.scale_factor());
+                let fullscreen = ui.window.fullscreen().is_some();
+                let Some(wall) = self.wall.as_mut() else {
+                    return false;
+                };
+                wall.last_moved = Instant::now();
+                wall.pointer = Some((point.x, point.y));
+                if wall.cursor_hidden {
+                    ui.window.set_cursor_visible(true);
+                    wall.cursor_hidden = false;
+                }
+                // The hot corner is a fullscreen thing: a window has a
+                // title bar in that corner, and a menu that opened every
+                // time the pointer crossed it would be a menu in the way.
+                if fullscreen
+                    && wall.menu.is_none()
+                    && crate::chrome::in_hot_corner(point.x, point.y)
+                {
+                    wall.menu = Some(crate::chrome::MenuOpen { by_corner: true });
+                }
+                self.overlay_due = true;
+                false
+            }
+            WindowEvent::CursorLeft { .. } => {
+                if let Some(wall) = self.wall.as_mut() {
+                    wall.pointer = None;
+                }
+                false
+            }
+            // Asking first, when there are pictures up: the red button is
+            // as easy to hit by accident as ⌘Q.
+            WindowEvent::CloseRequested => {
+                self.request_quit(event_loop);
+                true
+            }
+            WindowEvent::KeyboardInput { event, .. } if self.naming.is_none() => {
+                if !event.state.is_pressed() {
+                    return false;
+                }
+                // ⌘ on a Mac, Ctrl elsewhere: the platform's own command key.
+                let command = if cfg!(target_os = "macos") {
+                    self.modifiers.super_key()
+                } else {
+                    self.modifiers.control_key()
+                };
+                let confirming = self.wall.as_ref().is_some_and(|wall| wall.confirm_quit);
+                if confirming {
+                    // The prompt's own buttons and keys (egui reads Enter
+                    // and Escape there); nothing else acts while it is up.
+                    self.overlay_due = true;
+                    return true;
+                }
+                match event.logical_key.as_ref() {
+                    Key::Named(NamedKey::F1) => self.toggle_menu(),
+                    Key::Character(",") if command => self.toggle_menu(),
+                    Key::Character("q" | "Q") if command => self.request_quit(event_loop),
+                    // Plain `q` quit a wall before MV-10; on a wall it now
+                    // does nothing, because nothing short of the command
+                    // key should take a wall off the air.
+                    Key::Character("q" | "Q") => {}
+                    Key::Named(NamedKey::F11) => self.toggle_fullscreen(),
+                    Key::Character("f" | "F")
+                        if cfg!(target_os = "macos")
+                            && self.modifiers.super_key()
+                            && self.modifiers.control_key() =>
+                    {
+                        self.toggle_fullscreen()
+                    }
+                    // Escape closes the menu if it is open, and otherwise
+                    // leaves fullscreen. It never quits a wall: that is the
+                    // owner's "I hit escape, I think it quit".
+                    Key::Named(NamedKey::Escape) => {
+                        let menu_open = self.wall.as_ref().is_some_and(|wall| wall.menu.is_some());
+                        if menu_open {
+                            self.toggle_menu();
+                        } else {
+                            self.set_fullscreen(false);
+                        }
+                    }
+                    // Everything else — `h`, `s` — is the viewer's.
+                    _ => return false,
+                }
+                self.overlay_due = true;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// The wall's housekeeping, once per trip round the loop: what the menu
+    /// and the prompt asked for, the pointer, the hot corner's menu.
+    /// Returns whether the run is ending.
+    fn tend_wall(&mut self, event_loop: &ActiveEventLoop, now: Instant) -> bool {
+        let pending = match self.wall.as_mut() {
+            Some(wall) => std::mem::take(&mut wall.pending),
+            None => return false,
+        };
+        for choice in pending {
+            use crate::chrome::{MenuChoice, WindowItem};
+            match choice {
+                MenuChoice::Window(WindowItem::Labels) => {
+                    if let Some(wall) = self.wall.as_ref() {
+                        let state = &wall.chrome.state;
+                        state.set_labels(!state.labels());
+                    }
+                }
+                MenuChoice::Window(WindowItem::Stats) => {
+                    if let Some(wall) = self.wall.as_ref() {
+                        let state = &wall.chrome.state;
+                        state.set_stats(!state.stats());
+                    }
+                }
+                MenuChoice::Window(WindowItem::Fullscreen) => self.toggle_fullscreen(),
+                MenuChoice::Window(WindowItem::Quit) => self.request_quit(event_loop),
+                MenuChoice::Window(WindowItem::QuitNow) => {
+                    self.begin_shutdown(event_loop);
+                    return true;
+                }
+                MenuChoice::Tool(id) => {
+                    if let Some(wall) = self.wall.as_ref() {
+                        wall.chrome.menu.choose(&id);
+                    }
+                }
+            }
+            self.overlay_due = true;
+        }
+
+        let (Some(ui), Some(wall)) = (self.window.as_ref(), self.wall.as_mut()) else {
+            return false;
+        };
+        let fullscreen = ui.window.fullscreen().is_some();
+        // A menu the hot corner opened goes when the pointer leaves it.
+        if let (Some(crate::chrome::MenuOpen { by_corner: true }), Some(rect), Some((x, y))) =
+            (wall.menu, wall.menu_rect, wall.pointer)
+        {
+            if crate::chrome::left_menu(rect, x, y) {
+                wall.menu = None;
+                wall.menu_rect = None;
+                self.overlay_due = true;
+            }
+        }
+        let still_for = now.saturating_duration_since(wall.last_moved);
+        let hide = crate::chrome::cursor_should_hide(fullscreen, wall.needs_pointer(), still_for);
+        if hide != wall.cursor_hidden {
+            ui.window.set_cursor_visible(!hide);
+            wall.cursor_hidden = hide;
+        }
+        false
+    }
+
+    fn toggle_menu(&mut self) {
+        if let Some(wall) = self.wall.as_mut() {
+            wall.menu = match wall.menu {
+                Some(_) => None,
+                None => Some(crate::chrome::MenuOpen { by_corner: false }),
+            };
+            wall.menu_rect = None;
+            if wall.cursor_hidden {
+                if let Some(ui) = self.window.as_ref() {
+                    ui.window.set_cursor_visible(true);
+                }
+                wall.cursor_hidden = false;
+            }
+        }
+        self.overlay_due = true;
+    }
+
+    fn toggle_fullscreen(&mut self) {
+        let on = self
+            .window
+            .as_ref()
+            .is_some_and(|ui| ui.window.fullscreen().is_some());
+        self.set_fullscreen(!on);
+    }
+
+    /// Into or out of fullscreen — borderless on the monitor the window is
+    /// on, as `--fullscreen` opens it — and say so to whoever saves it.
+    fn set_fullscreen(&mut self, on: bool) {
+        if let Some(ui) = self.window.as_ref() {
+            ui.window
+                .set_fullscreen(on.then_some(winit::window::Fullscreen::Borderless(None)));
+            if !on {
+                // Out of fullscreen, the pointer is always there: a
+                // window's pointer is the operator's, not the wall's.
+                ui.window.set_cursor_visible(true);
+            }
+        }
+        self.fullscreen = on;
+        if let Some(wall) = self.wall.as_mut() {
+            wall.chrome.state.set_fullscreen(on);
+            if !on {
+                wall.cursor_hidden = false;
+                // The hot corner's menu belongs to fullscreen.
+                if wall.menu.is_some_and(|menu| menu.by_corner) {
+                    wall.menu = None;
+                }
+            }
+        }
+        self.overlay_due = true;
+    }
+
+    /// Quit — after asking, if there are pictures on the wall.
+    fn request_quit(&mut self, event_loop: &ActiveEventLoop) {
+        let showing = self.sources.as_ref().map_or(0, |sources| sources.len());
+        match self.wall.as_mut() {
+            Some(wall) if showing > 0 => {
+                wall.confirm_quit = true;
+                wall.menu = None;
+                if wall.cursor_hidden {
+                    if let Some(ui) = self.window.as_ref() {
+                        ui.window.set_cursor_visible(true);
+                    }
+                    wall.cursor_hidden = false;
+                }
+                self.overlay_due = true;
+            }
+            _ => self.begin_shutdown(event_loop),
+        }
+    }
+}
+
 impl ApplicationHandler<UserEvent> for Viewer {
     /// The two things that reach this loop from off-thread: a probe
     /// wake-up, whose whole content is how long it waited to get here, and
@@ -1244,6 +1586,13 @@ impl ApplicationHandler<UserEvent> for Viewer {
                 self.notes = lines;
                 self.overlay_due = true;
             }
+            UserEvent::Fullscreen(on) => self.set_fullscreen(on),
+            UserEvent::Walls(sinks) => match self.render.as_ref() {
+                Some(render) => render.send(ToRender::Walls(sinks)),
+                // Not open yet: the render thread will be handed these
+                // with everything else it starts with.
+                None => self.walls = sinks,
+            },
             // The render thread has swapped to the new streams and let go
             // of the old ones, so this thread now holds the only reference
             // and can send them to be shut down somewhere that may block.
@@ -1308,6 +1657,9 @@ impl ApplicationHandler<UserEvent> for Viewer {
             self.begin_shutdown(event_loop);
             return;
         }
+        if self.wall.is_some() && self.tend_wall(event_loop, now) {
+            return;
+        }
         if self.overlay_due || now >= self.next_overlay {
             self.overlay_due = false;
             self.next_overlay = now + OVERLAY_FALLBACK_INTERVAL;
@@ -1316,6 +1668,11 @@ impl ApplicationHandler<UserEvent> for Viewer {
         let mut wake_at = self.next_overlay;
         if let Some(at) = self.close_at {
             wake_at = wake_at.min(at);
+        }
+        if let Some(wall) = self.wall.as_ref() {
+            if !wall.cursor_hidden {
+                wake_at = wake_at.min(wall.last_moved + crate::chrome::CURSOR_HIDES_AFTER);
+            }
         }
         if let (Some(stress), Some(ui)) = (self.resize_stress.as_mut(), self.window.as_ref()) {
             if let Some(size) = stress.due(now) {
@@ -1341,6 +1698,10 @@ impl ApplicationHandler<UserEvent> for Viewer {
         // mouse instead.
         let _ = ui.egui_state.on_window_event(&ui.window, &event);
 
+        if self.wall.is_some() && self.wall_event(event_loop, &event) {
+            return;
+        }
+
         match event {
             WindowEvent::CloseRequested => self.begin_shutdown(event_loop),
             WindowEvent::Resized(size) => {
@@ -1354,6 +1715,14 @@ impl ApplicationHandler<UserEvent> for Viewer {
                 // resize is a reason to lay it out again now rather than
                 // at the next tick.
                 self.overlay_due = true;
+                // Going in or out of fullscreen is a resize, whichever way
+                // it was asked for — the green button on a Mac included —
+                // so this is where the wall learns what it now is.
+                if let (Some(ui), Some(wall)) = (self.window.as_ref(), self.wall.as_ref()) {
+                    let on = ui.window.fullscreen().is_some();
+                    self.fullscreen = on;
+                    wall.chrome.state.set_fullscreen(on);
+                }
             }
             // macOS asks for these while a window is being live-resized,
             // when its own tracking loop is running and `about_to_wait`
@@ -1489,6 +1858,7 @@ fn draw_tiles(
     composition: &Composition,
     iface: Option<&str>,
     now: Instant,
+    chrome: TileChrome<'_>,
 ) {
     use crate::viewstats::SignalState;
 
@@ -1559,6 +1929,42 @@ fn draw_tiles(
                 });
         }
 
+        // MV-10's debug block: where the tile's stream comes from, and how
+        // it has been lately. Top-left, where the UMD is not.
+        if let (Some(meters), Some((stream, _))) = (chrome.meters, stream) {
+            let (destination, origin) = crate::chrome::source_endpoint(stream.spec());
+            let lines = crate::chrome::debug_lines(
+                destination.as_deref(),
+                origin.as_deref(),
+                meters.window(stream.description()),
+                stream.is_coded(),
+            );
+            egui::Area::new(egui::Id::new(("tile-debug", index)))
+                .fixed_pos(egui::pos2(rect.min.x + 4.0, rect.min.y + 4.0))
+                .pivot(egui::Align2::LEFT_TOP)
+                .constrain_to(rect)
+                .show(ctx, |ui| {
+                    ui.set_max_width((w - 8.0).max(40.0));
+                    egui::Frame::NONE
+                        .fill(egui::Color32::from_black_alpha(0xC0))
+                        .inner_margin(egui::Margin::symmetric(5, 3))
+                        .corner_radius(3.0)
+                        .show(ui, |ui| {
+                            for line in &lines {
+                                ui.label(
+                                    egui::RichText::new(line.as_str())
+                                        .monospace()
+                                        .size(11.0)
+                                        .color(egui::Color32::from_gray(0xE0)),
+                                );
+                            }
+                        });
+                });
+        }
+
+        if !chrome.labels {
+            continue;
+        }
         egui::Area::new(egui::Id::new(("tile-umd", index)))
             .fixed_pos(egui::pos2(rect.min.x + 4.0, rect.max.y - 4.0))
             .pivot(egui::Align2::LEFT_BOTTOM)
@@ -1593,6 +1999,34 @@ fn draw_tiles(
                     });
             });
     }
+}
+
+/// The wall's two switches, as the tiles are drawn (MV-10).
+struct TileChrome<'a> {
+    /// Whether each tile's UMD strip is drawn.
+    labels: bool,
+    /// Each tile's recent counters, when the debug block is on.
+    meters: Option<&'a crate::chrome::TileMeters>,
+}
+
+/// Take one reading of every stream's counters for the debug block, and
+/// forget streams that have left the wall.
+fn record_meters(
+    meters: &mut crate::chrome::TileMeters,
+    sources: &RunningSources,
+    shown: &[StreamDisplay],
+    now: Instant,
+) {
+    let mut keys = Vec::with_capacity(sources.len());
+    for (stream, display) in sources.streams().iter().zip(shown) {
+        let key = stream.description();
+        meters.record(
+            key,
+            crate::chrome::sample(stream, &display.session, display.stats.upload(), now),
+        );
+        keys.push(key);
+    }
+    meters.keep_only(&keys);
 }
 
 /// What a viewer window says about itself on its NO SIGNAL card, beyond

@@ -52,6 +52,9 @@ pub mod app;
 /// measured A/V skew beside the picture.
 pub mod audio;
 pub mod autopick;
+/// MV-10: the operator's wall — its menu, hot corner, hiding pointer, quit
+/// prompt and per-tile debug block.
+pub mod chrome;
 /// MV-02: the composed wall as three 10-bit planes, written on the GPU
 /// straight into the frames the codec encodes. Darwin-only for the reason
 /// `interop` below is: every entry point that does work writes into plane
