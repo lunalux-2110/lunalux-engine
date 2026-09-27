@@ -1,0 +1,7 @@
+lunalux-multiview: synthetic 1920x1080@60 — loopback 127.0.0.1:22224
+lunalux-multiview: synthetic 1920x1080@60 — loopback 127.0.0.1:22225
+lunalux-multiview: codec loaded: PyroWave (Metal) (pyrowave) 0.4.0 — video/pyrowave [/Users/engineer/Desktop/Project 2110/lunalux-codec-pyrowave/build/lunalux-codec-pyrowave.dylib]
+lunalux-multiview: re-sending the wall as pyrowave to 127.0.0.1:46948 (1280x720 60 fps, 4 bpp, 4:4:4 10-bit, surface path)
+viewer-dev: rendering on Apple M2 (IntegratedGpu, metal backend, driver unreported)
+lunalux-multiview: composing the wall at 1280x720, 4:4:4 10-bit planar, straight into the sender's surfaces
+lunalux-multiview: re-send — NMOS: registered with this machine's node. · It is advertised as LunaLux (127.0.0.1).
