@@ -171,6 +171,11 @@ fn every_entry_point_stops_a_panic() {
              its closure",
         ),
         (
+            "lunalux_node_receiver_report_audio",
+            "the same: `with_key` guards, and the audio receiver's counters are read \
+             inside its closure",
+        ),
+        (
             "lunalux_node_change_release",
             "guards the drop itself; the pointer handling around it cannot panic",
         ),
@@ -357,6 +362,11 @@ fn the_surface_is_the_documented_one() {
         // than a stats struct, so `LlReceiverStats` keeps its layout.
         // Recorded in the brief's SESSION-NOTES.
         "lunalux_node_receiver_report",
+        // N-14: an audio receiver's own entry point, for a key such as
+        // OBS's `<uuid>-audio` — the same shape, over `LlAudioReceiver`
+        // rather than `LlReceiver`, since the two are unrelated types.
+        // Recorded in the brief's SESSION-NOTES.
+        "lunalux_node_receiver_report_audio",
     ];
     let mut actual: Vec<String> = entry_points()
         .into_iter()

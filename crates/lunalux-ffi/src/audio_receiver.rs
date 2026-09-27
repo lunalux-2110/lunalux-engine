@@ -628,6 +628,27 @@ impl LlAudioReceiver {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
+
+    /// This session's counters, in the shape every receiver reports through
+    /// the node service (N-13): [`lunalux_node_service::Counters`].
+    ///
+    /// There is no video-style frame here, so "last frame" becomes "last
+    /// packet" (N-14): `frames` carries packets delivered, which is exactly
+    /// what the meter needs to say a stalled sound is no signal within the
+    /// same 2 s. `frames_damaged` is filled gaps — a delivered run standing
+    /// in silence for one, the audio reading of a frame delivered with a
+    /// hole in it.
+    pub(crate) fn counters(&self) -> lunalux_node_service::Counters {
+        let session = self.receiver.stats();
+        let gaps_filled = self.state().reader.stats.gaps_filled;
+        lunalux_node_service::Counters {
+            payload_bytes: session.rx.bytes,
+            packets: session.rx.packets,
+            frames: session.packets_delivered,
+            packets_lost: session.packets_lost_net(),
+            frames_damaged: gaps_filled,
+        }
+    }
 }
 
 impl State {
