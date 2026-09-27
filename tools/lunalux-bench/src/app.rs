@@ -2341,7 +2341,7 @@ impl App {
             );
             if let Some(h) = handle() {
                 h.note(match outcome {
-                    Ok(message) => format!("Patched {} again: {message}", route.receiver_name),
+                    Ok(message) => format!("Patched again after the restart. {message}"),
                     Err(problem) => {
                         format!("Could not patch {} again: {problem}", route.receiver_name)
                     }

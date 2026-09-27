@@ -17,6 +17,7 @@ mod latency;
 mod overlay;
 mod parent_watch;
 mod patterns;
+mod stop_signal;
 mod sync_test;
 mod tone;
 mod wav;
@@ -373,6 +374,9 @@ impl NmosOpts {
             Some(suffix) => format!("{} ({suffix})", base.trim()),
             None => base.trim().to_string(),
         };
+        // Advertised as on the wire, so a stop must take it off the node
+        // at once rather than a lease later.
+        stop_signal::install();
         Some(advertise::Presence::attach(advertise::Advert {
             label,
             description,
@@ -1413,7 +1417,7 @@ fn run_send(
             }
             last_print = now;
         }
-        if deadline.is_some_and(|dl| now >= dl) {
+        if deadline.is_some_and(|dl| now >= dl) || stop_signal::requested() {
             break;
         }
     }
@@ -1452,7 +1456,8 @@ fn wait_for<T>(deadline: Option<Instant>, mut get: impl FnMut() -> Option<T>) ->
         if let Some(value) = get() {
             return Some(value);
         }
-        if deadline.is_some_and(|dl| Instant::now() >= dl) {
+        // A stop asked for by signal is a deadline that has already passed.
+        if deadline.is_some_and(|dl| Instant::now() >= dl) || stop_signal::requested() {
             return None;
         }
         std::thread::sleep(Duration::from_micros(200));
@@ -1618,7 +1623,7 @@ fn run_tone(
             );
             last_print = now;
         }
-        if deadline.is_some_and(|dl| now >= dl) {
+        if deadline.is_some_and(|dl| now >= dl) || stop_signal::requested() {
             break;
         }
     }

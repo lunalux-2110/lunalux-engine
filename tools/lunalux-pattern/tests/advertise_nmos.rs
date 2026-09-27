@@ -219,3 +219,42 @@ fn no_nmos_registers_nothing() {
     assert!(status.success());
     assert!(host.senders().is_empty(), "{:?}", host.senders());
 }
+
+/// Scripts stop a pattern with `kill` and people with Ctrl-C. Either way it
+/// leaves the node at once — not a 30-second lease later, claiming all the
+/// while to be sending — and it exits cleanly.
+#[test]
+fn a_killed_pattern_leaves_the_node_at_once() {
+    let host = Hosted::start();
+    let mut child = Command::new(pattern_bin())
+        .env("LUNALUX_CONFIG", no_settings_file())
+        .args(["grid", "--size", "64x36", "--rate", "30"])
+        .args(["--dest", &format!("127.0.0.1:{}", free_port())])
+        .args(["--sdp-out", "-", "--label", "Stopped by kill"])
+        .args(["--node-service-port", &host.port.to_string()])
+        .args(["--duration", "30", "--overlay", "off"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn lunalux-pattern");
+    until("the pattern to appear on the node", || {
+        host.sender("Rack 3 Mac.Stopped by kill").is_some()
+    });
+
+    let killed = Instant::now();
+    let status = Command::new("kill")
+        .args(["-TERM", &child.id().to_string()])
+        .status()
+        .expect("run kill");
+    assert!(status.success());
+    let exit = child.wait().expect("the pattern exits");
+    assert!(exit.success(), "a first SIGTERM is a clean stop: {exit:?}");
+    until("the killed pattern to leave the node", || {
+        host.sender("Rack 3 Mac.Stopped by kill").is_none()
+    });
+    assert!(
+        killed.elapsed() < Duration::from_secs(5),
+        "it left the node {:?} after the kill — a lease's worth, not at once",
+        killed.elapsed()
+    );
+}

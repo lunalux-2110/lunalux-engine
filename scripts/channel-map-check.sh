@@ -6,8 +6,19 @@
 # Sends a PTP-locked pattern whose audio is the per-channel
 # identification signal (`--tone-ident`): channel n announces itself as n
 # beeps, one channel at a time, WITH the number n blinked large on the
-# picture at the same time. Patches it onto BMD_Unit_A's SDI 1 and then
+# picture at the same time. Routes it onto BMD_Unit_A's SDI 1 and then
 # HOLDS until you press Ctrl-C.
+#
+# The route is made by the engine, not by this script (UI-04): the
+# pattern advertises itself on this machine's node as
+# "<machine>.Channel ID", and the engine's Connections makes the route
+# exactly as its Patch button would — audio following video onto
+# SDI 1/Audio. With no engine running it falls back to patching the box
+# directly (scripts/ptp02-patch.py), and says so.
+#
+# The same signal needs no script at all now: LunaLux Settings → Test
+# Pattern Sender, tick Channel ID, Shape "SDI embed", Start, and route it
+# to SDI 1 from Connections.
 #
 # The measurement is the point and it is yours. Everything a machine can
 # check is checked and printed above the pause, but "which stream channel
@@ -46,6 +57,8 @@ IFACE="${2:-en5}"
 # script's reset/unpatch path gets driven against a stand-in during
 # development instead of only at the bench.
 BOX="${LUNALUX_BOX:-http://10.0.0.2:8090}"
+# This machine's engine, whose Connections makes the route.
+ENGINE="${LUNALUX_ENGINE:-http://127.0.0.1:7810}"
 CONN="$BOX/x-nmos/connection/v1.1/single/receivers"
 VID=15ca603c-a351-5d90-86c0-8d965fe6110b   # SDI 1
 AUD=80f27354-3665-54d1-a157-ec3c6337db28   # SDI 1/Audio
@@ -98,6 +111,7 @@ echo "==> starting a PTP-locked ident pattern on $IFACE -> $GROUP"
 # that carve, then silently declines to embed it (bench, 2026-09-21).
 "$PATTERN" bars --size 1920x1080 --rate 60 --iface "$IFACE" \
     --dest "$GROUP:5004" --with-tone --tone-embed --tone-ident --ptp --ptp-wait 20 \
+    --label "Channel ID" \
     --sdp-out "$WORK/pattern.sdp" > "$OUT/pattern.log" 2>&1 &
 PATTERN_PID=$!
 
@@ -118,8 +132,18 @@ if ! grep -q "ts-refclk:ptp=" "$OUT/pattern.sdp"; then
 fi
 
 echo
-echo "==> patching SDI 1 (video) and SDI 1/Audio, separately"
-python3 scripts/ptp02-patch.py "$OUT/pattern.sdp" | tee "$OUT/patch.log" || exit 1
+echo "==> routing it to SDI 1 from Connections"
+python3 scripts/route-in-connections.py "Channel ID" "$VID" "$ENGINE" | tee "$OUT/patch.log"
+ROUTED=${PIPESTATUS[0]}
+if [ "$ROUTED" = 2 ]; then
+    # The engine (or either end) was not there to ask. The hand path is
+    # still a first-class path: patch the box directly, as this script
+    # always did.
+    echo "==> no route from Connections, so patching SDI 1 (video) and SDI 1/Audio directly"
+    python3 scripts/ptp02-patch.py "$OUT/pattern.sdp" | tee -a "$OUT/patch.log" || exit 1
+elif [ "$ROUTED" != 0 ]; then
+    exit 1
+fi
 
 # ------------------------------------------------------------- the table
 cat > "$OUT/channel-map.md" <<TABLE
