@@ -339,6 +339,12 @@ fn the_surface_is_the_documented_one() {
         // rather than a match on the receive path's sentence. Recorded in
         // the brief's SESSION-NOTES.
         "lunalux_receiver_capture_fallback",
+        // OBS-12: which engine a host linked, and which build hosts the
+        // node it attached to — so a panel can show both beside its own
+        // version and an operator can see a stale build. Recorded in the
+        // brief's SESSION-NOTES.
+        "lunalux_version",
+        "lunalux_node_host_version",
     ];
     let mut actual: Vec<String> = entry_points()
         .into_iter()

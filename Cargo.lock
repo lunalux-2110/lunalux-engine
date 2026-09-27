@@ -1624,6 +1624,7 @@ dependencies = [
  "lunalux-codec-host",
  "lunalux-codec-null",
  "lunalux-config",
+ "lunalux-log",
  "lunalux-net",
  "lunalux-nmos-node",
  "lunalux-node-service",

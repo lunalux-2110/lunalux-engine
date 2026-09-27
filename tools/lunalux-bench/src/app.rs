@@ -444,6 +444,9 @@ impl App {
             settings.config.node_port(None),
         );
         let node_service = Arc::new(Service::new(Arc::clone(&node)));
+        // OBS-12: every app that attaches is told which Bench it reached,
+        // the same string `/api/status` reports.
+        node_service.set_host_version(crate::VERSION);
         let started = StartedRows::beside(&config_path);
         let page_port = settings.config.bench.port;
         Arc::new(Self {

@@ -179,6 +179,26 @@ pub unsafe extern "C" fn lunalux_string_free(text: *mut std::ffi::c_char) {
     drop(unsafe { std::ffi::CString::from_raw(text) });
 }
 
+/// Which engine this is: the `git describe` string of the build a host
+/// linked — the same form LunaLux Bench reports on `/api/status`, e.g.
+/// `v0.3.0-144-gd6fddb4` — so a host can show both and a person can see
+/// whether they agree.
+///
+/// Never null, and never to be freed: the string lives as long as the
+/// library does. It is fixed when this library is built, so a host linked
+/// against a stale build says so.
+#[no_mangle]
+pub extern "C" fn lunalux_version() -> *const std::ffi::c_char {
+    static VERSION: std::sync::OnceLock<std::ffi::CString> = std::sync::OnceLock::new();
+    guard::catch(|| {
+        VERSION
+            .get_or_init(|| std::ffi::CString::new(lunalux_log::BUILD).unwrap_or_default())
+            .as_ptr()
+    })
+    // Never null, as promised: after a panic, the empty string.
+    .unwrap_or(c"".as_ptr())
+}
+
 /// Reject a null handle with a named argument, uniformly.
 pub(crate) fn null_arg(what: &str) -> i32 {
     set_error(LL_ERR_NULL_ARG, format!("{what} must not be null"))

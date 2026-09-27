@@ -690,3 +690,65 @@ fn a_sender_registers_and_a_controller_starts_it_through_the_c_abi() {
     // SAFETY: the handle from `attach`, detached exactly once.
     unsafe { lunalux_node_detach(node) };
 }
+
+/// OBS-12: the three versions a panel shows, as C reads them. The engine's
+/// own is a `git describe` string that is never null and never empty; the
+/// host's is what the attach reply said, null when there is no attachment
+/// — and the port is written either way, so the panel can say where it
+/// looked.
+#[test]
+fn a_host_can_say_which_engine_and_which_bench() {
+    let engine = text(lunalux_version());
+    assert!(
+        engine.starts_with('v'),
+        "a `git describe` string, as Bench's `/api/status` says it: {engine:?}"
+    );
+    assert_eq!(engine, lunalux_log::BUILD, "the same string Bench bakes");
+    assert_eq!(
+        lunalux_version(),
+        lunalux_version(),
+        "one string for the library's life, not a new one per call"
+    );
+
+    let machine = Machine::with_service(|node| {
+        let service = Service::new(node);
+        service.set_host_version("v0.3.0-144-gd6fddb4");
+        service
+    });
+    let node = attach(machine.port);
+    let mut attached = 0;
+    until("the plugin to attach", || {
+        // SAFETY: a live handle and a writable out-param.
+        let note = unsafe { lunalux_node_presence(node, &mut attached) };
+        // SAFETY: the string that call returned, freed once.
+        unsafe { lunalux_string_free(note) };
+        attached == 1
+    });
+    let mut port = 0u16;
+    // SAFETY: a live handle and a writable out-param.
+    let version = unsafe { lunalux_node_host_version(node, &mut port) };
+    assert_eq!(text(version), "v0.3.0-144-gd6fddb4");
+    assert_eq!(port, machine.port);
+    // SAFETY: the string that call returned, freed once; the handle from
+    // `attach`, detached once.
+    unsafe {
+        lunalux_string_free(version);
+        lunalux_node_detach(node);
+    }
+
+    let free = {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("a free port");
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
+        port
+    };
+    let node = attach(free);
+    let mut port = 0u16;
+    // SAFETY: as above.
+    unsafe {
+        assert!(lunalux_node_host_version(node, &mut port).is_null());
+        assert_eq!(port, free);
+        assert!(lunalux_node_host_version(ptr::null(), ptr::null_mut()).is_null());
+        lunalux_node_detach(node);
+    }
+}

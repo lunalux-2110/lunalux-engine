@@ -23,7 +23,8 @@ use lunalux_nmos_node::{ReceiverChange, SenderChange};
 pub const PREFIX: &str = "/node-service/v1";
 
 /// `POST` — begin an attachment and take a lease. `{app, instance}` in,
-/// `{token, lease_seconds, node_label}` out.
+/// `{token, lease_seconds, node_label, version}` out — `version` the
+/// host's own build, absent when the host did not say (OBS-12).
 pub const ATTACH: &str = "attach";
 
 /// `POST` — register or update a receiver. Idempotent under its key.

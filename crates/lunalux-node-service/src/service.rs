@@ -195,6 +195,9 @@ pub struct Service {
     /// The host's latest utilization document, served as-is on the
     /// `utilization` route (TOOL-06).
     utilization: Mutex<Option<Value>>,
+    /// The host's own build, told to every app that attaches (OBS-12).
+    /// The host sets it; absent, the attach reply leaves it out.
+    host_version: Mutex<Option<String>>,
     inner: Mutex<Inner>,
     /// Signalled whenever a parked long poll might have something to
     /// collect — a change arrived, or its attachment went away.
@@ -212,6 +215,7 @@ impl Service {
             ptp: Arc::new(crate::ptp::PtpSupervisor::new()),
             media_interface: Mutex::new(None),
             utilization: Mutex::new(None),
+            host_version: Mutex::new(None),
             inner: Mutex::new(Inner::default()),
             changed: Condvar::new(),
             lease: DEFAULT_LEASE,
@@ -255,6 +259,18 @@ impl Service {
     pub fn set_media_interface(&self, name: Option<&str>) {
         if let Ok(mut slot) = self.media_interface.lock() {
             *slot = name.map(str::to_string).filter(|n| !n.trim().is_empty());
+        }
+    }
+
+    /// The host's own build — its `git describe` string, the one its
+    /// status page reports — for the attach reply's `version`, so an app
+    /// can show beside its own which build it attached to (OBS-12).
+    ///
+    /// Told once by the host, for `set_media_interface`'s reason: the
+    /// service knows nothing about its host (ADR 0022).
+    pub fn set_host_version(&self, version: &str) {
+        if let Ok(mut slot) = self.host_version.lock() {
+            *slot = Some(version.trim().to_string()).filter(|v| !v.is_empty());
         }
     }
 
@@ -409,7 +425,7 @@ impl Service {
         });
         drop(inner);
 
-        ServiceResponse::ok(json!({
+        let mut reply = json!({
             "token": token,
             "lease_seconds": self.lease.as_secs(),
             "node_label": self.node_label(),
@@ -417,7 +433,13 @@ impl Service {
             // client can read its own resources back out of an activation
             // under the key it registered rather than the node's.
             "namespace": announced,
-        }))
+        });
+        // Left out rather than sent empty when the host never said: the
+        // contract's absence is "unknown", which is what it is.
+        if let Some(version) = self.host_version.lock().ok().and_then(|slot| slot.clone()) {
+            reply["version"] = json!(version);
+        }
+        ServiceResponse::ok(reply)
     }
 
     fn register_receiver(&self, body: &Value) -> ServiceResponse {
@@ -1117,6 +1139,22 @@ mod tests {
             .into_iter()
             .map(|state| (state.key, state.label))
             .collect()
+    }
+
+    /// OBS-12: the attach reply carries the host's build when the host
+    /// said it, and leaves `version` out — rather than sending it empty —
+    /// when it did not.
+    #[test]
+    fn the_attach_reply_says_which_build_hosts_it() {
+        let service = service();
+        let body = json!({ "app": "lunalux-obs", "instance": "1" });
+        let before = post(&service, wire::ATTACH, body.clone());
+        assert_eq!(before.status, 200, "{:?}", before.body);
+        assert!(before.body.get("version").is_none(), "{:?}", before.body);
+
+        service.set_host_version("v0.3.0-144-gd6fddb4\n");
+        let after = post(&service, wire::ATTACH, body);
+        assert_eq!(after.body["version"], "v0.3.0-144-gd6fddb4");
     }
 
     /// TOOL-06: the host measures, the service answers — with nothing
