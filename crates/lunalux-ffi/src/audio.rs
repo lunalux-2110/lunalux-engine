@@ -70,7 +70,10 @@ use std::sync::Arc;
 use lunalux_stream::AudioSource;
 use st2110_core::audio::AudioFormat;
 
-/// How much audio the ring holds.
+/// The default size of the ring, milliseconds — what a sender gets when a
+/// host does not ask for a particular one (OBS-15's `audio_ring_ms` field
+/// on [`crate::sender::LlSenderConfig`] carries a host's own choice; this
+/// is what zero there means).
 ///
 /// Sized against what a host actually delivers rather than against a
 /// latency target: OBS hands an output 1024 sample frames at a time, which
@@ -122,10 +125,11 @@ unsafe impl Send for AudioRing {}
 unsafe impl Sync for AudioRing {}
 
 impl AudioRing {
-    /// A ring holding [`AUDIO_RING_MS`] of `format`.
-    pub(crate) fn new(format: &AudioFormat) -> Arc<AudioRing> {
+    /// A ring holding `ring_ms` of `format` — see [`AUDIO_RING_MS`] for what
+    /// a host asking for the default gets.
+    pub(crate) fn new(format: &AudioFormat, ring_ms: usize) -> Arc<AudioRing> {
         let channels = usize::from(format.channels).max(1);
-        let capacity_frames = (format.sample_rate as usize * AUDIO_RING_MS / 1000)
+        let capacity_frames = (format.sample_rate as usize * ring_ms / 1000)
             .max(channels)
             .max(1);
         Arc::new(AudioRing {
@@ -285,7 +289,7 @@ mod tests {
     use st2110_core::audio::SampleFormat;
 
     fn ring() -> Arc<AudioRing> {
-        AudioRing::new(&AudioFormat::l24_48k_stereo())
+        AudioRing::new(&AudioFormat::l24_48k_stereo(), AUDIO_RING_MS)
     }
 
     #[test]

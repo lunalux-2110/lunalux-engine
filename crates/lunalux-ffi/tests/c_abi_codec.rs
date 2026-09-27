@@ -181,6 +181,8 @@ impl Plan {
             codec_dir: self.codec_dir.as_ptr(),
             bpp_x1000: 0,
             frames: self.frames,
+            frame_queue_frames: 0,
+            audio_ring_ms: 0,
         }
     }
 }

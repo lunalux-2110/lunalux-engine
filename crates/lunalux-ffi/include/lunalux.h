@@ -18,7 +18,10 @@
 #include <stdlib.h>
 
 /**
- * How much audio the ring holds.
+ * The default size of the ring, milliseconds — what a sender gets when a
+ * host does not ask for a particular one (OBS-15's `audio_ring_ms` field
+ * on [`crate::sender::LlSenderConfig`] carries a host's own choice; this
+ * is what zero there means).
  *
  * Sized against what a host actually delivers rather than against a
  * latency target: OBS hands an output 1024 sample frames at a time, which
@@ -771,7 +774,77 @@ typedef struct {
    * other value is refused by name too.
    */
   uint32_t frames;
+  /**
+   * Frames to hold in this sender's delivery queue before the newest
+   * evicts the oldest, and a matching pool of buffers to fill them from
+   * (OBS-15). **Zero takes the engine's own default** — three queued,
+   * which is what every sender used before this field existed — and the
+   * pool is sized two frames deeper than the queue either way, the same
+   * margin [`lunalux_stream::SenderConfig::with_frame_buffers`]'s own
+   * doc names: something has to be left for the producer to fill.
+   *
+   * A deeper queue is latency, not correctness: it exists so a host
+   * whose own render thread stalls for a few frame periods sends the
+   * picture it made late rather than none at all, at the cost of that
+   * many frame periods of extra delay.
+   */
+  uint32_t frame_queue_frames;
+  /**
+   * How much audio the ring between this host's callback and the
+   * sender holds, milliseconds (OBS-15). **Zero takes the engine's own
+   * default** ([`crate::audio::AUDIO_RING_MS`]). Ignored on a
+   * video-only sender.
+   *
+   * This is capacity, not the steady delay a host actually runs at —
+   * see the ring's own docs. A host that means to hold more audio
+   * banked ahead of the wire (OBS-15's *Audio safety margin*) needs
+   * both: this, so the ring has room for it, and its own buffering
+   * ahead of [`lunalux_sender_audio_push`] to actually fill it.
+   */
+  uint32_t audio_ring_ms;
 } LlSenderConfig;
+
+/**
+ * A real-time scheduling reservation, or the honest absence of one — the
+ * C mirror of [`lunalux_net::ThreadReservation`] (see its own docs for what
+ * each platform's fields mean and why a refusal is ordinary rather than an
+ * error).
+ *
+ * This crate does not compose the sentence a host shows an operator: what
+ * "not granted" should tell someone to do about it depends on the host
+ * (OBS's process, a Viewer's, a headless service's), so the raw numbers
+ * cross here and the words are the host's to choose — the same division of
+ * labour [`LlSenderStats`] draws for every other figure.
+ */
+typedef struct {
+  /**
+   * Non-zero if a reservation is in force. Zero means ordinary
+   * priority — because the platform has no such band, or because the
+   * kernel refused it — and every field below is zero too.
+   */
+  int32_t granted;
+  /**
+   * How often the reservation assumes the thread wants CPU,
+   * microseconds. Zero on Linux, where scheduling is a fixed priority
+   * rather than a period.
+   */
+  uint32_t period_us;
+  /**
+   * CPU time reserved within each period, microseconds. Zero on Linux.
+   */
+  uint32_t computation_us;
+  /**
+   * Deadline by which that computation must complete, microseconds.
+   * Zero on Linux.
+   */
+  uint32_t constraint_us;
+  /**
+   * Linux: the `SCHED_FIFO` priority in force. `-1` when not
+   * applicable — not granted, or a platform with no such thing (every
+   * Mac this plugin runs on).
+   */
+  int32_t fifo_priority;
+} LlThreadReservation;
 
 /**
  * What a sender is, read once at open.
@@ -847,6 +920,13 @@ typedef struct {
    * in which case the frames are host memory and this says so.
    */
   int32_t surface_path;
+  /**
+   * The real-time scheduling reservation actually in force on this
+   * sender's own thread, read back from the kernel at open (OBS-15).
+   * Fixed for the life of the sender — this is what a host logs at
+   * start and shows in a diagnostics panel.
+   */
+  LlThreadReservation realtime;
 } LlSenderInfo;
 
 /**
