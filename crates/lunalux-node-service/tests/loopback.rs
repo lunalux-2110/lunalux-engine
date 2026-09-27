@@ -1458,6 +1458,35 @@ fn a_routed_source_is_still_routed_after_obs_quits_and_opens_again() {
     );
 }
 
+/// MV-10: an app that crashed and was opened again **inside its old
+/// lease** — the old attachment is still there, nothing has swept it —
+/// takes its keys over (newest registrant wins) and is routed where it
+/// was. A wall killed and reopened within thirty seconds came back with
+/// every tile empty while the node still said they were routed.
+#[test]
+fn a_routed_source_is_still_routed_when_its_app_returns_inside_the_old_lease() {
+    let hosted = Hosted::start();
+    let crashed = obs(hosted.port);
+    crashed.register_receiver("3f2a", "Camera 4", "", None);
+    route_camera_4(&hosted, &crashed);
+    // The crash: nothing detaches. Forgotten rather than dropped, because
+    // dropping is a clean quit.
+    std::mem::forget(crashed);
+
+    // Registered after the attachment's first resync, as a wall does —
+    // its tiles are registered once its layout is read, a moment after it
+    // attached — so the resync cannot be what carries the route back.
+    let client = obs(hosted.port);
+    until("the app to attach", || client.presence().attached);
+    std::thread::sleep(Duration::from_millis(300));
+    client.register_receiver("3f2a", "Camera 4", "", None);
+    let heard = heard_until_receiving(&hosted, &client);
+    assert!(
+        heard.iter().all(|receiving| *receiving),
+        "the source was never told to stop: {heard:?}"
+    );
+}
+
 /// The crash: OBS is killed, nothing detaches, the lease runs out and the
 /// source goes off the node. A lapse says nothing about what the operator
 /// wanted, so it is *leaving*: when the source registers again, it is

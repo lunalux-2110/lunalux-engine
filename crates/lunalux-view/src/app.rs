@@ -423,6 +423,19 @@ impl Patcher {
             .is_ok()
     }
 
+    /// A handle on the window alone — its title, its fullscreen, its
+    /// re-sends, closing it — for a thread that must never patch it
+    /// (MV-10: the wall's settings thread).
+    ///
+    /// Not a clone of this `Patcher`, because a clone keeps the set of
+    /// streams it was made with alive: the window could then never let go
+    /// of that set once it has been replaced, and says so in the log.
+    pub fn window(&self) -> WindowHandle {
+        WindowHandle {
+            proxy: self.proxy.clone(),
+        }
+    }
+
     /// Call this window something else from now on — its title bar, and
     /// the name its NO SIGNAL card leads with (V-05). `false` once the
     /// window has gone.
@@ -438,6 +451,22 @@ impl Patcher {
     /// window has gone.
     pub fn set_notes(&self, lines: Vec<String>) -> bool {
         self.proxy.send_event(UserEvent::Notes(lines)).is_ok()
+    }
+}
+
+/// The window, and nothing about its streams: what a thread that must not
+/// patch it may do to it (MV-10). See [`Patcher::window`].
+#[derive(Clone)]
+pub struct WindowHandle {
+    proxy: EventLoopProxy<UserEvent>,
+}
+
+impl WindowHandle {
+    /// See [`Patcher::retitle`].
+    pub fn retitle(&self, title: &str) -> bool {
+        self.proxy
+            .send_event(UserEvent::Retitle(title.to_string()))
+            .is_ok()
     }
 
     /// Put the window in or out of fullscreen (MV-10) — what the wall's

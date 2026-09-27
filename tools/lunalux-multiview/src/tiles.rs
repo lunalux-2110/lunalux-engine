@@ -425,15 +425,12 @@ fn patch_loop(
             };
             match (change.receiving, change.sdp) {
                 (true, Some(sdp)) => {
-                    lunalux_log::say!(
-                        "lunalux-multiview: tile {} ← {}",
-                        tile.label(),
-                        change.label
-                    );
+                    let source = source_words(&sdp);
+                    lunalux_log::say!("lunalux-multiview: tile {} ← {source}", tile.label());
                     filled[index] = Some(Tenant {
                         spec: wall.spec_for_sdp(format!("routed to {}", tile.key()), sdp),
                         routed: true,
-                        source: change.label.clone(),
+                        source,
                     });
                     changed = true;
                 }
@@ -490,6 +487,31 @@ fn patch_loop(
                 lunalux_log::say!("lunalux-multiview: cannot show that — {problem}");
             }
         }
+    }
+}
+
+/// What a routed stream is, in words, from its SDP: the session's name
+/// and where it arrives — `Pattern 1 · 239.21.10.1:5004`. The activation's
+/// own label is the *tile's*, so it cannot say this.
+fn source_words(sdp: &str) -> String {
+    let Ok(parsed) = lunalux_sdp::parse(sdp) else {
+        return "a routed stream".to_string();
+    };
+    let description = parsed.description;
+    let media = description.media.first();
+    let address = media
+        .and_then(|m| m.connection.as_ref())
+        .or(description.connection.as_ref())
+        .map(|c| c.address.split('/').next().unwrap_or_default().to_string());
+    let name = description.session_name.trim();
+    let name = if name.is_empty() || name == "-" {
+        "a routed stream"
+    } else {
+        name
+    };
+    match (address, media.map(|m| m.port)) {
+        (Some(address), Some(port)) => format!("{name} · {address}:{port}"),
+        _ => name.to_string(),
     }
 }
 
@@ -671,6 +693,18 @@ mod tests {
             ),
             other => panic!("a routed stream must be a live one: {other:?}"),
         }
+    }
+
+    /// The page says what a tile shows by the stream's own name and
+    /// address, not by the tile's label, which is all an activation
+    /// carries.
+    #[test]
+    fn a_routed_tile_is_described_by_its_streams_sdp() {
+        let sdp = "v=0\r\no=- 1 1 IN IP4 10.0.0.12\r\ns=Pattern 1\r\nt=0 0\r\n\
+                   m=video 5004 RTP/AVP 96\r\nc=IN IP4 239.21.10.1/64\r\n\
+                   a=rtpmap:96 raw/90000\r\n";
+        assert_eq!(source_words(sdp), "Pattern 1 · 239.21.10.1:5004");
+        assert_eq!(source_words("not an sdp"), "a routed stream");
     }
 
     /// And a wall told no interface passes none on, rather than inventing

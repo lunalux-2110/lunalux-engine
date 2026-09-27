@@ -815,7 +815,22 @@ mod tests {
             "another wall is free"
         );
         drop(first);
-        assert!(store.claim("1").expect("asks").is_some(), "released");
+        // Released at once — unless another thread of this test binary is
+        // spawning a process at that moment: the child holds a copy of
+        // every descriptor until its exec closes it, and a copy holds an
+        // flock. So "released" is allowed a moment, as the wall's own
+        // claim-wait allows it.
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        let released = loop {
+            if store.claim("1").expect("asks").is_some() {
+                break true;
+            }
+            if std::time::Instant::now() > until {
+                break false;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        };
+        assert!(released, "released");
         let _ = std::fs::remove_dir_all(store.dir().parent().unwrap());
     }
 

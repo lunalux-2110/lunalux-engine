@@ -46,7 +46,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 
-use lunalux_view::app::Patcher;
+use lunalux_view::app::WindowHandle;
 use lunalux_view::chrome::{ChromeState, MenuItem, MenuKind, WallMenu};
 use lunalux_view::layout::Layout;
 use lunalux_view::resend::WallSink;
@@ -127,7 +127,7 @@ enum Command {
     Sdp(&'static str, Sender<Option<String>>),
     Menu(String),
     /// The window is open; this is how to reach it.
-    Window(Patcher),
+    Window(WindowHandle),
     Page(u16),
     Stop,
 }
@@ -178,7 +178,7 @@ impl Handle {
     }
 
     /// The window is open; this is how to reach it.
-    pub fn window_opened(&self, patcher: Patcher) {
+    pub fn window_opened(&self, patcher: WindowHandle) {
         let _ = self.tx.send(Command::Window(patcher));
     }
 
@@ -337,7 +337,9 @@ struct Controller {
     /// Why an output that should be on is not, by field.
     problems: BTreeMap<&'static str, String>,
     retired: Vec<Retired>,
-    patcher: Option<Patcher>,
+    /// The window, once it is open — never a `Patcher`, which would keep
+    /// the wall's first set of streams alive for as long as this thread.
+    patcher: Option<WindowHandle>,
     page_port: Option<u16>,
     menu: Arc<Mutex<Vec<MenuItem>>>,
     /// Settings changed on the page that take effect when the wall opens.
@@ -539,6 +541,20 @@ impl Controller {
         {
             return Err(OUTPUTS_UNAVAILABLE.to_string());
         }
+        let outputs_change = changed.iter().any(|f| f == "resend" || f == "resend20");
+        if outputs_change && self.patcher.is_none() {
+            // The window still has the sinks it was started with on their
+            // way to it; replacing their senders now could tear one down
+            // under a render thread about to pick it up.
+            return Err("The wall is still opening. Try again in a moment.".to_string());
+        }
+        if changed.iter().any(|f| f == "layout" || f == "tile_names") && self.tiles.is_none() {
+            return Err(
+                "This wall was opened with --no-nmos, so its tiles are fixed for this \
+                        run. Open it without --no-nmos to change its layout."
+                    .to_string(),
+            );
+        }
         if changed.iter().any(|f| f == "open_at_login") && !next.is_saved() {
             return Err(
                 "Only a saved wall can open at login. This one was opened from the \
@@ -602,11 +618,18 @@ impl Controller {
                 Some(layout) => layout,
                 None => self.wall.layout().clone(),
             };
-            self.wall = self.wall.with_layout(layout).named(
-                &self.settings.name,
-                &self.settings.key_prefix(),
-                &self.settings.label_prefix(),
-            );
+            let wall = self.wall.with_layout(layout);
+            // A wall opened from the command line keeps its old title until
+            // somebody names it; a saved wall is always called its name.
+            self.wall = if self.saved.is_some() || name_changed {
+                wall.named(
+                    &self.settings.name,
+                    &self.settings.key_prefix(),
+                    &self.settings.label_prefix(),
+                )
+            } else {
+                wall
+            };
             if let Some(tiles) = &self.tiles {
                 let _ = tiles.send(tiles::Change::Wall(self.wall.clone()));
             }

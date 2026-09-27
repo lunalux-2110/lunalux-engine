@@ -468,15 +468,7 @@ fn main() -> ExitCode {
     if let Some(parent_pid) = cli.watch_parent {
         lunalux_view::parent_watch::watch(parent_pid);
     }
-    // Which flags were typed, as opposed to defaulted: a flag given with
-    // `--wall` wins for that run, and a default must not.
-    let typed: Vec<String> = matches
-        .ids()
-        .filter(|id| {
-            matches.value_source(id.as_str()) == Some(clap::parser::ValueSource::CommandLine)
-        })
-        .map(|id| id.as_str().to_string())
-        .collect();
+    let typed = typed_arguments(&matches);
     let outcome = run(cli, &typed);
     if let Err(message) = &outcome {
         if lunalux_log::is_on() {
@@ -505,6 +497,33 @@ const HOUSEKEEPING: [&str; 6] = [
     "codec_dir",
 ];
 
+/// Which flags were typed, as opposed to left at their defaults: a flag
+/// given with `--wall` wins for that run, and a default must not.
+///
+/// Arguments only: clap also reports the struct's own group (`Cli`) as
+/// present, and a group is not something anybody typed — counting it made
+/// every launch look like one from the command line.
+fn typed_arguments(matches: &clap::ArgMatches) -> Vec<String> {
+    let arguments: Vec<String> = Cli::command()
+        .get_arguments()
+        .map(|arg| arg.get_id().as_str().to_string())
+        .collect();
+    matches
+        .ids()
+        .map(|id| id.as_str().to_string())
+        .filter(|id| {
+            arguments.contains(id)
+                && matches.value_source(id) == Some(clap::parser::ValueSource::CommandLine)
+        })
+        .collect()
+}
+
+/// Whether this launch opens a saved wall: `--wall`, or nothing typed but
+/// housekeeping — which is what the app icon and a login item do.
+fn opens_saved(wall: Option<&str>, typed: &[String]) -> bool {
+    wall.is_some() || typed.iter().all(|id| HOUSEKEEPING.contains(&id.as_str()))
+}
+
 fn run(cli: Cli, typed: &[String]) -> Result<(), String> {
     if cli.list_layouts {
         print!("{}", layout_help());
@@ -519,7 +538,7 @@ fn run(cli: Cli, typed: &[String]) -> Result<(), String> {
         lunalux_log::say!("lunalux-multiview: {} — {warning}", settings.path.display());
     }
 
-    let as_saved = cli.wall.is_some() || typed.iter().all(|id| HOUSEKEEPING.contains(&id.as_str()));
+    let as_saved = opens_saved(cli.wall.as_deref(), typed);
     let given = |id: &str| typed.iter().any(|typed| typed == id);
 
     // Which wall, and what it is for this run.
@@ -712,7 +731,7 @@ fn run(cli: Cli, typed: &[String]) -> Result<(), String> {
                 let to_patch_thread = node.as_ref().map(tiles::Node::patcher_sender);
                 let to_control = control.handle();
                 Box::new(move |patcher: app::Patcher| {
-                    to_control.window_opened(patcher.clone());
+                    to_control.window_opened(patcher.window());
                     if let Some(to_patch_thread) = to_patch_thread {
                         let _ = to_patch_thread.send(patcher);
                     }
@@ -1307,4 +1326,78 @@ fn layout_help() -> String {
          \x20   tile 0.75   0.6666 0.25  0.3334  cam3  Camera 3\n",
         Layout::preset_names().join(", "),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn launch(args: &[&str]) -> (Option<String>, Vec<String>) {
+        let matches = Cli::command()
+            .try_get_matches_from(std::iter::once("lunalux-multiview").chain(args.iter().copied()))
+            .expect("the arguments parse");
+        let cli = Cli::from_arg_matches(&matches).expect("into the struct");
+        (cli.wall, typed_arguments(&matches))
+    }
+
+    fn saved(args: &[&str]) -> bool {
+        let (wall, typed) = launch(args);
+        opens_saved(wall.as_deref(), &typed)
+    }
+
+    /// The icon, a login item, and a test pointed at a machine of its own
+    /// all open a saved wall. MV-10's first run on a real Mac opened a
+    /// command-line wall here instead, because clap counts the `Cli` group
+    /// as typed.
+    #[test]
+    fn a_bare_launch_opens_a_saved_wall() {
+        assert!(saved(&[]));
+        assert!(saved(&["--config", "/tmp/x.toml", "--codec-dir", "/tmp"]));
+        assert!(saved(&["--wall", "2"]));
+        assert!(saved(&["--wall", "Studio A", "--resend-size", "1280x720"]));
+    }
+
+    #[test]
+    fn the_flags_this_tool_always_took_still_mean_a_wall_built_from_them() {
+        assert!(!saved(&["--synthetic", "3"]));
+        assert!(!saved(&["--layout", "3x3"]));
+        assert!(!saved(&["--no-nmos"]));
+        assert!(!saved(&["--resend", "--resend-dest", "239.1.1.1:5000"]));
+        assert!(!saved(&["--config", "/tmp/x.toml", "--layout", "2x2"]));
+    }
+
+    /// A default is not a choice: only what was typed overrides a saved
+    /// wall.
+    #[test]
+    fn only_typed_flags_count() {
+        let (_, typed) = launch(&["--wall", "1", "--resend-size", "1280x720"]);
+        assert!(typed.contains(&"resend_size".to_string()));
+        assert!(!typed.contains(&"resend_dest".to_string()), "{typed:?}");
+        assert!(!typed.contains(&"layout".to_string()), "{typed:?}");
+        let (_, typed) = launch(&["--wall", "1"]);
+        let given = |id: &str| typed.iter().any(|t| t == id);
+        let cli = Cli::try_parse_from(["lunalux-multiview", "--wall", "1"]).expect("parses");
+        assert_eq!(overrides(&cli, &given, true).expect("fine"), json!({}));
+    }
+
+    #[test]
+    fn a_flag_with_wall_is_an_override_for_this_run() {
+        let args = [
+            "lunalux-multiview",
+            "--wall",
+            "1",
+            "--resend-size",
+            "1280x720",
+            "--labels",
+            "off",
+        ];
+        let cli = Cli::try_parse_from(args).expect("parses");
+        let (_, typed) = launch(&args[1..]);
+        let given = |id: &str| typed.iter().any(|t| t == id);
+        let patch = overrides(&cli, &given, true).expect("fine");
+        assert_eq!(
+            patch,
+            json!({ "labels": false, "resend": { "size": "1280x720" } })
+        );
+    }
 }

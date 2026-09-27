@@ -506,10 +506,16 @@ impl Service {
                 return ServiceResponse::refused(problem);
             }
             let node_key = format!("{}:{}", inner.attachments[index].namespace, key);
-            take_ownership(inner, index, &node_key, Kind::Receiver);
+            let new_here = take_ownership(inner, index, &node_key, Kind::Receiver);
 
             let (bindings, note) = service.bindings_for(wire::optional_text(body, "interface"));
-            let arriving = !service.receiver_on_node(&node_key);
+            // Told what it came back to when the resource is new to this
+            // attachment — arriving on the node, or taken over from an
+            // attachment that crashed and has not lapsed yet (MV-10: a wall
+            // killed and reopened inside its lease came back with every
+            // tile empty while the node still had them routed). A second
+            // registration by the same attachment — a rename — is not.
+            let arriving = new_here || !service.receiver_on_node(&node_key);
             let registration = ReceiverRegistration {
                 key: node_key.clone(),
                 label: wire::optional_text(body, "label").unwrap_or_else(|| key.clone()),
@@ -549,10 +555,10 @@ impl Service {
                 );
             };
             let node_key = format!("{}:{}", inner.attachments[index].namespace, key);
-            take_ownership(inner, index, &node_key, Kind::Sender);
+            let new_here = take_ownership(inner, index, &node_key, Kind::Sender);
 
             let (bindings, note) = service.bindings_for(wire::optional_text(body, "interface"));
-            let arriving = !service.sender_on_node(&node_key);
+            let arriving = new_here || !service.sender_on_node(&node_key);
             let registration = SenderRegistration {
                 key: node_key.clone(),
                 label: wire::optional_text(body, "label").unwrap_or_else(|| key.clone()),
@@ -1071,7 +1077,10 @@ pub struct AttachmentSummary {
 /// must follow the live process rather than wait for a dead one's lease to
 /// run out. Newest registrant wins, and the resource itself never moves —
 /// same key, same identity, a restamped label.
-fn take_ownership(inner: &mut Inner, index: usize, node_key: &str, kind: Kind) {
+/// Make `node_key` this attachment's, taking it from any other. Returns
+/// whether it is new to this attachment — which is when the attachment has
+/// to be told what the node already believes about it.
+fn take_ownership(inner: &mut Inner, index: usize, node_key: &str, kind: Kind) -> bool {
     for (other, attachment) in inner.attachments.iter_mut().enumerate() {
         if other != index {
             attachment.resources.retain(|(key, _)| key != node_key);
@@ -1079,9 +1088,11 @@ fn take_ownership(inner: &mut Inner, index: usize, node_key: &str, kind: Kind) {
         }
     }
     let resources = &mut inner.attachments[index].resources;
-    if !resources.iter().any(|(key, _)| key == node_key) {
-        resources.push((node_key.to_string(), kind));
+    if resources.iter().any(|(key, _)| key == node_key) {
+        return false;
     }
+    resources.push((node_key.to_string(), kind));
+    true
 }
 
 fn release_ownership(inner: &mut Inner, index: usize, node_key: &str) {
