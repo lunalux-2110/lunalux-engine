@@ -23,7 +23,10 @@
 # The dev launchers in ~/.local/share/applications have the same names as
 # the packaged ones, and win (that is how the desktop resolves them). So
 # for steps 2-3 they are moved aside, and put back when this ends,
-# Ctrl-C included. Nothing else of the dev install is touched.
+# Ctrl-C included. So is the dev Bench's own user service (LX-07): in
+# ~/.config/systemd/user it outranks the package's, so it is stopped and
+# set aside before the install and put back, and started again, at the
+# end. Nothing else of the dev install is touched.
 #
 # Every answer and reading lands in fixtures/validation/lx-06-deb/<stamp>/.
 # No step waits more than 45 s on the machine; the waiting is on you.
@@ -36,6 +39,7 @@ STAMP="$(date +%Y%m%d-%H%M%S)"
 OUT="fixtures/validation/lx-06-deb/$STAMP"
 RDIR="lunalux-lx06"
 ASIDE="$RDIR/dev-launchers-aside"
+UNIT_ASIDE="$RDIR/dev-unit-aside"
 BENCH_URL="http://127.0.0.1:7810"
 
 ssh -o ConnectTimeout=5 -o BatchMode=yes "$HOST" true 2>/dev/null || {
@@ -66,6 +70,10 @@ B="$RDIR/$(basename "$DEB_B")"
 
 restore_launchers() {
     ssh "$HOST" "[ -d $ASIDE ] && mv -f $ASIDE/*.desktop ~/.local/share/applications/ 2>/dev/null; rmdir $ASIDE 2>/dev/null" 2>/dev/null
+    ssh "$HOST" "[ -f $UNIT_ASIDE/lunalux-bench.service ] || exit 0
+        mv -f $UNIT_ASIDE/lunalux-bench.service ~/.config/systemd/user/ && rmdir $UNIT_ASIDE
+        systemctl --user daemon-reload
+        systemctl --user is-active --quiet graphical-session.target && systemctl --user restart lunalux-bench.service" 2>/dev/null
 }
 trap 'restore_launchers; echo; echo "==> $OUT"; ls -1 "$OUT" | sed "s/^/    /"' EXIT
 trap 'exit 130' INT TERM
@@ -119,6 +127,11 @@ snapshot 0-before.txt
 # ------------------------------------------------------------ 1. install
 echo ""
 echo "==> 1/5  installing $(basename "$DEB_A") on $HOST (your password, once)"
+ssh "$HOST" "[ -f ~/.config/systemd/user/lunalux-bench.service ] || exit 0
+    systemctl --user stop lunalux-bench.service
+    mkdir -p $UNIT_ASIDE && mv -f ~/.config/systemd/user/lunalux-bench.service $UNIT_ASIDE/
+    systemctl --user daemon-reload
+    echo '   (your dev Bench service is stopped and set aside until this ends)'"
 ssh -t "$HOST" "sudo apt-get install -y ./$A 2>&1 | tee $RDIR/1-install.txt" || {
     echo "install failed"; exit 1; }
 scp -q "$HOST:$RDIR/1-install.txt" "$OUT/"
