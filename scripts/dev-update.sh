@@ -13,13 +13,14 @@
 #    by downloads: a CLI fetch carries no com.apple.quarantine, so
 #    Gatekeeper's "malware" dialog never fires. (Belt anyway: we strip
 #    the attribute after unpacking.)
-#  - It does not touch BPF. The capture permission is machine-state — the
-#    org.lunalux.chmodbpf LaunchDaemon and access_bpf group the .pkg set
-#    up once — and it survives every update and reboot. If this machine
-#    has never had the .pkg, run it once (the last password ceremony this
-#    machine will ever need), or: sudo bash setup-macos-bpf-capture.sh
-#    from the unpacked tarball. Without it, receive falls back to the
-#    socket path and still works.
+#  - It does not touch BPF, but it checks it on every run (R-40). The
+#    capture permission is machine-state — the org.lunalux.chmodbpf
+#    LaunchDaemon and access_bpf group — and this install owns none of it:
+#    the .pkg's Uninstall used to take it away, leaving this install on the
+#    socket fallback (84 % loss at 1080p60 on the 2026-09-26 bench day).
+#    When the daemon is missing or predates R-40's provisioning, this
+#    prints the one sudo line that fixes it. It never runs sudo itself:
+#    it is passwordless on purpose.
 #  - Uninstall is: rm -rf ~/Applications/LunaLux. Nothing else to forget.
 #
 # Needs: `gh` authenticated against the repo once per machine
@@ -43,18 +44,30 @@ TAG=$(gh release view --repo "$REPO" --json tagName -q .tagName)
 WANT="${TAG#v}"
 HAVE=$(cat "$DEST/VERSION" 2>/dev/null || echo "none")
 
+# R-40: say when this Mac cannot give the dev install BPF capture, and the
+# one line that fixes it. Silent when all is well.
+bpf_check() {
+    local plist=/Library/LaunchDaemons/org.lunalux.chmodbpf.plist problem=""
+    if [ ! -e "$plist" ]; then
+        problem="BPF capture is not set up on this Mac (no chmodbpf daemon)."
+    elif ! grep -q 'bpf\$i' "$plist"; then
+        problem="The BPF daemon predates R-40: it grants only the devices that exist at boot."
+    elif ! id -Gn | tr ' ' '\n' | grep -qx access_bpf; then
+        problem="$(id -un) is not in the access_bpf group."
+    fi
+    [ -n "$problem" ] || return 0
+    echo "dev-update: $problem"
+    echo "  Receiving falls back to the socket path and loses packets at 1080p60."
+    echo "  Fix, once:  sudo bash '$DEST/setup-macos-bpf-capture.sh'"
+    echo "  (then log out and back in if you were just added to access_bpf)"
+}
+
 if [ "${1:-}" = "setup" ]; then
     echo "dev-update will keep $DEST at the latest release of $REPO."
     echo "Installed: $HAVE  ·  Latest: $WANT"
     echo
     echo "One-time notes for this machine:"
-    if [ -e "/Library/LaunchDaemons/org.lunalux.chmodbpf.plist" ]; then
-        echo "  - BPF capture permission: already set up (chmodbpf daemon present)."
-    else
-        echo "  - BPF capture permission: NOT set up. Either run the .pkg once,"
-        echo "    or after the first update: sudo bash '$DEST/setup-macos-bpf-capture.sh'"
-        echo "    (Without it, receiving still works over the socket path.)"
-    fi
+    echo "  - BPF capture permission: checked after the update, below."
     if [ -d "/Applications/LunaLux Bench.app" ]; then
         echo "  - /Applications has a .pkg-installed copy. Two copies confuse"
         echo "    Spotlight and 'open -a'; run 'LunaLux Uninstall' once to retire it."
@@ -64,6 +77,7 @@ fi
 
 if [ "$HAVE" = "$WANT" ]; then
     echo "dev-update: already at $WANT."
+    bpf_check
     exit 0
 fi
 
@@ -98,3 +112,4 @@ if [ -n "$BENCH_WAS_UP" ]; then
     open "$DEST/LunaLux Bench.app"
     echo "dev-update: LunaLux Bench relaunched."
 fi
+bpf_check

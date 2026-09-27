@@ -102,7 +102,14 @@ if [ "$UNINSTALL" -eq 1 ]; then
     done
     echo "Removed $apps_removed of ${#APPS[@]} apps."
 
-    if [ -f "$LAUNCH_DAEMON" ]; then
+    # R-40: a dev install (scripts/dev-update.sh) uses this daemon and has
+    # none of its own; keep it, as LunaLux Uninstall.app does by default.
+    DEV_INSTALL="$HOME/Applications/LunaLux"
+    if [ -f "$LAUNCH_DAEMON" ] && [ -d "$DEV_INSTALL" ] && [ "$(pwd -P)" != "$(cd "$DEV_INSTALL" && pwd -P)" ]; then
+        echo "==> Keeping the BPF-permission LaunchDaemon: your dev install at"
+        echo "    $DEV_INSTALL uses it, and would lose capture access without it."
+        echo "    To remove it anyway: sudo launchctl bootout system $LAUNCH_DAEMON && sudo rm $LAUNCH_DAEMON"
+    elif [ -f "$LAUNCH_DAEMON" ]; then
         echo "==> Removing the BPF-permission LaunchDaemon (needs your password)"
         sudo launchctl bootout system "$LAUNCH_DAEMON" 2>/dev/null || true
         if sudo rm -f "$LAUNCH_DAEMON"; then
@@ -193,6 +200,19 @@ echo "high-rate ST 2110 streams. This step needs your password."
 sudo bash setup-macos-bpf-capture.sh
 
 echo "==> Verifying"
+
+# R-40: the devices are provisioned, not found — count them. Fewer than 8
+# means a busy bench (sources, the PTP follower, a probe) runs out.
+bpf_usable=0
+for dev in /dev/bpf*; do
+    [ "$(stat -f '%Sg %Sp' "$dev")" = "access_bpf crw-rw----" ] && bpf_usable=$((bpf_usable + 1))
+done
+if [ "$bpf_usable" -ge 8 ]; then
+    echo "$bpf_usable BPF devices are group-accessible."
+else
+    echo "Only $bpf_usable BPF devices are group-accessible (want 32). Re-run:"
+    echo "  sudo bash setup-macos-bpf-capture.sh"
+fi
 
 # macOS ships no `timeout(1)`; bound the wait ourselves so a quiet network
 # (permission fine, just no packets in 5s) can't hang the installer.

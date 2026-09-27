@@ -2,10 +2,24 @@
 # One-time macOS setup: allow packet capture without sudo.
 #
 # Grants the current user read/write access to the BPF capture devices
-# (/dev/bpf*) via an `access_bpf` group plus a LaunchDaemon that re-applies
-# the group/mode at every boot (BPF device nodes are recreated on boot).
-# This is the same mechanism Wireshark's "ChmodBPF" package installs; we
-# self-host it so nothing else is pulled in.
+# (/dev/bpf*) via an `access_bpf` group plus a LaunchDaemon that provisions
+# them at every boot. This is the same mechanism Wireshark's "ChmodBPF"
+# package installs; we self-host it so nothing else is pulled in.
+#
+# PROVISIONED, NOT FOUND (R-40). macOS creates /dev/bpfN lazily: a node
+# appears only when something opens the one before it, and a node created
+# that way is root-only. A daemon that chmods whatever exists at boot
+# therefore grants the four or so nodes that happen to exist, and the
+# fifth capture gets EACCES — on bench day that was an OBS source losing
+# 84 % of its packets on the socket fallback. So the daemon first opens
+# /dev/bpf0 .. /dev/bpf31 as root, which makes the kernel create each
+# one, and only then chgrps and chmods them all.
+#
+# 32 devices: one per open capture (each receiving session, the PTP
+# follower, a probe, tcpdump). Eight is a busy bench; 32 is four times
+# that. Wireshark's ChmodBPF provisions 256 (the kernel's own ceiling,
+# `debug.bpf_maxdevices`) — raise the 32 in the plist below if a machine
+# ever needs more. Nothing else in LunaLux depends on the number.
 #
 # Scope: this grants PACKET CAPTURE ONLY — not general root. Deliberately
 # preferred over a NOPASSWD sudoers entry for tcpdump, which would be
@@ -34,7 +48,12 @@ echo "Creating access_bpf group (if missing) and adding ${TARGET_USER}..."
 dseditgroup -o create access_bpf 2>/dev/null || true
 dseditgroup -o edit -a "${TARGET_USER}" -t user access_bpf
 
-echo "Installing LaunchDaemon to set BPF device permissions at boot..."
+echo "Installing LaunchDaemon to provision the BPF devices at every boot..."
+# The plist is the one definition of what provisioning does: the .pkg's
+# postinstall is built from this block (scripts/package.sh extracts it
+# between the markers), and "apply now" below runs the plist's own
+# command. XML-escaped, so `&lt;` is `<` and `&amp;&amp;` is `&&`.
+# >>> chmodbpf daemon
 cat > /Library/LaunchDaemons/org.lunalux.chmodbpf.plist <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -46,7 +65,7 @@ cat > /Library/LaunchDaemons/org.lunalux.chmodbpf.plist <<'PLIST'
     <array>
         <string>/bin/sh</string>
         <string>-c</string>
-        <string>chgrp access_bpf /dev/bpf* &amp;&amp; chmod g+rw /dev/bpf*</string>
+        <string>i=0; while [ $i -lt 32 ]; do ( : &lt;/dev/bpf$i ) 2&gt;/dev/null; i=$((i + 1)); done; chgrp access_bpf /dev/bpf* &amp;&amp; chmod g+rw /dev/bpf*</string>
     </array>
     <key>RunAtLoad</key>
     <true/>
@@ -56,12 +75,26 @@ PLIST
 chown root:wheel /Library/LaunchDaemons/org.lunalux.chmodbpf.plist
 chmod 644 /Library/LaunchDaemons/org.lunalux.chmodbpf.plist
 
-echo "Applying now (and loading the daemon for future boots)..."
+echo "Provisioning now (and loading the daemon for future boots)..."
+# Out first: a daemon loaded from an older plist keeps running the old
+# definition, and `bootstrap` over it fails as "already loaded".
+launchctl bootout system/org.lunalux.chmodbpf 2>/dev/null || true
 launchctl bootstrap system /Library/LaunchDaemons/org.lunalux.chmodbpf.plist 2>/dev/null || \
     launchctl load -w /Library/LaunchDaemons/org.lunalux.chmodbpf.plist 2>/dev/null || true
-chgrp access_bpf /dev/bpf* && chmod g+rw /dev/bpf*
+# The daemon runs at load, but asynchronously; run its command here too so
+# the count below is of what is true now. PlistBuddy, not `plutil -extract
+# raw`, which is macOS 12+ (the deployment target is 11).
+/bin/sh -c "$(/usr/libexec/PlistBuddy -c 'Print :ProgramArguments:2' \
+    /Library/LaunchDaemons/org.lunalux.chmodbpf.plist)" 2>/dev/null
+# <<< chmodbpf daemon
+
+usable=0
+for dev in /dev/bpf*; do
+    [ "$(stat -f '%Sg %Sp' "$dev")" = "access_bpf crw-rw----" ] && usable=$((usable + 1))
+done
 
 echo
-echo "Done. ${TARGET_USER} is in access_bpf and /dev/bpf* is group-accessible."
-echo "IMPORTANT: restart VS Code / your terminal so the new group membership"
-echo "takes effect, then verify WITHOUT sudo:   tcpdump -i en0 -c 1"
+echo "Done. ${TARGET_USER} is in access_bpf and ${usable} BPF devices are group-accessible."
+echo "IMPORTANT: if ${TARGET_USER} was not in access_bpf before, log out and back"
+echo "in so the new group membership reaches every app (OBS included), then"
+echo "verify WITHOUT sudo:   tcpdump -i en0 -c 1"

@@ -147,13 +147,24 @@ fi
 # '/'." on success, which duly appeared above the real result. Redirecting
 # the whole block means a command added here later cannot reintroduce that,
 # rather than relying on whoever adds it to remember.
+#
+# `keep-capture` (R-40) leaves the capture permission — the chmodbpf
+# daemon and the access_bpf group — in place. The launcher passes it when
+# a dev install (~/Applications/LunaLux) is on this Mac and the operator
+# chose to keep it working: that install has no daemon of its own, and
+# removing this one left it on the socket fallback losing 84 % of a
+# 1080p60 at the 2026-09-26 bench day.
+keep_capture=""
+[ "${1:-}" = "keep-capture" ] && keep_capture="yes"
 {
     rm -rf "/Applications/LunaLux Bench.app" "/Applications/LunaLux Viewer.app" \
         "/Applications/LunaLux Uninstall.app"
     rm -f /usr/local/bin/lunalux-probe /usr/local/bin/lunalux-pattern
-    launchctl bootout system /Library/LaunchDaemons/org.lunalux.chmodbpf.plist
-    rm -f /Library/LaunchDaemons/org.lunalux.chmodbpf.plist
-    dscl . -delete /Groups/access_bpf
+    if [ -z "$keep_capture" ]; then
+        launchctl bootout system /Library/LaunchDaemons/org.lunalux.chmodbpf.plist
+        rm -f /Library/LaunchDaemons/org.lunalux.chmodbpf.plist
+        dscl . -delete /Groups/access_bpf
+    fi
     pkgutil --forget org.lunalux.pkg
 } >/dev/null 2>&1
 
@@ -167,19 +178,24 @@ fi
 add_leftover() { leftovers="${leftovers:+$leftovers; }$1"; }
 leftovers=""
 for path in "/Applications/LunaLux Bench.app" "/Applications/LunaLux Viewer.app" \
-            /usr/local/bin/lunalux-probe /usr/local/bin/lunalux-pattern \
-            /Library/LaunchDaemons/org.lunalux.chmodbpf.plist; do
+            /usr/local/bin/lunalux-probe /usr/local/bin/lunalux-pattern; do
     [ -e "$path" ] && add_leftover "$path"
 done
 for exe in "${LUNALUX_EXES[@]}"; do
     pgrep -x "$exe" >/dev/null 2>&1 && add_leftover "$exe (still running)"
 done
-if dscl . -read /Groups/access_bpf >/dev/null 2>&1; then
-    add_leftover "the access_bpf group"
+if [ -z "$keep_capture" ]; then
+    [ -e /Library/LaunchDaemons/org.lunalux.chmodbpf.plist ] &&
+        add_leftover /Library/LaunchDaemons/org.lunalux.chmodbpf.plist
+    if dscl . -read /Groups/access_bpf >/dev/null 2>&1; then
+        add_leftover "the access_bpf group"
+    fi
 fi
 
 if [ -n "$leftovers" ]; then
     printf 'LunaLux was mostly removed, but this is still here: %s' "$leftovers"
+elif [ -n "$keep_capture" ]; then
+    printf 'LunaLux has been removed. Capture permission was kept for your dev install.'
 else
     printf 'LunaLux has been fully removed.'
 fi
@@ -205,7 +221,26 @@ HELPER="$(cd "$(dirname "$0")" && pwd)/do-uninstall.sh"
 # what it actually achieved rather than assuming. Show that, so a partial
 # uninstall never hides behind a dialog claiming success.
 PROMPT="LunaLux Uninstall needs your password. It will quit LunaLux if it is running, then remove the apps, tools, capture-permission group, and LaunchDaemon it installed."
-if RESULT="$(osascript -e "do shell script \"/bin/bash '$HELPER'\" with administrator privileges with prompt \"$PROMPT\"")"; then
+MODE=""
+
+# R-40: a dev install (scripts/dev-update.sh) has no capture permission of
+# its own — it uses this one. Say so before removing it, and keep it by
+# default: the uninstall that silently took it away cost a bench day an
+# OBS source on the socket fallback.
+DEV="$HOME/Applications/LunaLux"
+if [ -d "$DEV" ]; then
+    if CHOICE="$(osascript -e "button returned of (display dialog \"Your dev install at ~/Applications/LunaLux uses this capture permission.\n\nRemove it, and your dev install will lose capture access.\" with title \"LunaLux Uninstall\" buttons {\"Cancel\", \"Remove it too\", \"Keep it\"} default button \"Keep it\" cancel button \"Cancel\" with icon caution)")"; then
+        if [ "$CHOICE" = "Keep it" ]; then
+            MODE=" keep-capture"
+            PROMPT="LunaLux Uninstall needs your password. It will quit LunaLux if it is running, then remove the apps and tools it installed. Capture permission stays, for your dev install."
+        fi
+    else
+        osascript -e 'display dialog "Uninstall was cancelled." with title "LunaLux Uninstall" buttons {"OK"} default button 1'
+        exit 0
+    fi
+fi
+
+if RESULT="$(osascript -e "do shell script \"/bin/bash '$HELPER'$MODE\" with administrator privileges with prompt \"$PROMPT\"")"; then
     [ -n "$RESULT" ] || RESULT="LunaLux has been removed."
     osascript -e "display dialog \"$RESULT\" with title \"LunaLux Uninstall\" buttons {\"OK\"} default button 1"
 else
@@ -357,35 +392,22 @@ else
     fi
 fi
 
-echo "Installing LaunchDaemon to set BPF device permissions at boot..."
-cat >/Library/LaunchDaemons/org.lunalux.chmodbpf.plist <<'PLIST'
-<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-    <key>Label</key>
-    <string>org.lunalux.chmodbpf</string>
-    <key>ProgramArguments</key>
-    <array>
-        <string>/bin/sh</string>
-        <string>-c</string>
-        <string>chgrp access_bpf /dev/bpf* &amp;&amp; chmod g+rw /dev/bpf*</string>
-    </array>
-    <key>RunAtLoad</key>
-    <true/>
-</dict>
-</plist>
-PLIST
-chown root:wheel /Library/LaunchDaemons/org.lunalux.chmodbpf.plist
-chmod 644 /Library/LaunchDaemons/org.lunalux.chmodbpf.plist
-
-echo "Applying now (and loading the daemon for future boots)..."
-launchctl bootstrap system /Library/LaunchDaemons/org.lunalux.chmodbpf.plist 2>/dev/null || \
-    launchctl load -w /Library/LaunchDaemons/org.lunalux.chmodbpf.plist 2>/dev/null || true
-chgrp access_bpf /dev/bpf* 2>/dev/null && chmod g+rw /dev/bpf* 2>/dev/null
+echo "Installing LaunchDaemon to provision the BPF devices at every boot..."
+POSTINSTALL
+# R-40: the daemon, and provisioning now, are setup-macos-bpf-capture.sh's
+# own block, copied in at build time — one definition of what boot runs,
+# so the .pkg and the dev install can never provision differently.
+DAEMON_BLOCK="$(sed -n '/^# >>> chmodbpf daemon$/,/^# <<< chmodbpf daemon$/p' \
+    scripts/setup-macos-bpf-capture.sh)"
+if ! grep -q "/dev/bpf\$i" <<<"$DAEMON_BLOCK"; then
+    echo "error: could not find the chmodbpf daemon block in setup-macos-bpf-capture.sh" >&2
+    exit 1
+fi
+printf '%s\n' "$DAEMON_BLOCK" >>"$SCRIPTS_DIR/postinstall"
+cat >>"$SCRIPTS_DIR/postinstall" <<'POSTINSTALL'
 
 if [ -n "$TARGET_USER" ]; then
-    echo "Done. ${TARGET_USER} is in access_bpf and /dev/bpf* is group-accessible."
+    echo "Done. ${TARGET_USER} is in access_bpf and /dev/bpf0-31 are group-accessible."
     echo "Log out and back in for the new group membership to take effect."
 else
     echo "Done, except for the per-account grant noted above."
