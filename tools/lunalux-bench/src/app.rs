@@ -19,7 +19,7 @@
 //! would be a bench measuring one machine and reporting another.
 
 use std::collections::HashMap;
-use std::net::{Ipv4Addr, SocketAddr};
+use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -1445,8 +1445,15 @@ impl App {
         if self.demo_sending_named(&row.name) {
             return;
         }
-        if let Err(problem) = self.start_demo(row.index, crate::pattern_sender::request(row.index))
-        {
+        // The row starts where it told the controller it would: the
+        // destination in its own transport file, which after an operator
+        // typed a group (UI-05) is that group rather than the range's.
+        let mut request = crate::pattern_sender::request(row.index);
+        request.destination = change
+            .destination
+            .as_ref()
+            .and_then(|(group, port)| Some(SocketAddrV4::new(group.parse().ok()?, *port)));
+        if let Err(problem) = self.start_demo(row.index, request) {
             self.node().sender_transmitting(&change.key, false);
             eprintln!(
                 "lunalux-bench: a controller asked for {}: {problem}",
@@ -2211,6 +2218,19 @@ impl App {
         let row = self
             .sender_row(row)
             .ok_or_else(|| format!("This machine has no sender {}.", row + 1))?;
+        // UI-05: a group the operator typed is refused when another sender
+        // on this node already advertises it — two generators on one group
+        // and port are one broken stream. The range's own groups are one
+        // per row and cannot clash, so only a typed one is checked.
+        if let Some(destination) = request.destination {
+            let taken = crate::groups::advertised(&self.node);
+            if let Some(other) = crate::groups::in_use(&taken, destination, &row.label) {
+                return Err(format!(
+                    "{destination} is already in use on this machine by {other}. Pick another \
+                     group or port."
+                ));
+            }
+        }
         let slot = self.demo_slot(&row.name);
         let mut current = slot.lock().unwrap();
         if current.as_ref().is_some_and(|demo| !demo.is_finished()) {

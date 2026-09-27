@@ -276,8 +276,12 @@ pub struct DemoRequest {
     pub moving: bool,
     /// Which of the settings file's configured send groups to use — an
     /// index into `send.groups`, the same range the Settings panel shows
-    /// as "Multicast groups we send on".
+    /// as "Multicast groups we send on". Used only when `destination` is
+    /// `None`.
     pub group_index: u32,
+    /// Where the operator typed that this row should send, when it is not
+    /// one of the range's groups (UI-05). `Some` wins over `group_index`.
+    pub destination: Option<SocketAddrV4>,
     /// The box's receiver to patch, e.g. `"SDI 1"` — freeform, the same
     /// way "Point a receiver at a stream" already takes it, because the
     /// bench has no list of the box's receivers to offer as a picker (only
@@ -330,6 +334,25 @@ impl DemoRequest {
     /// [`crate::started`]): that file is this shape written down by
     /// [`DemoRequest::to_page`], so there is one reader for both.
     pub(crate) fn from_page(body: &Value, row: usize) -> Result<Self, String> {
+        Self::from_page_on(body, row, lunalux_config::MulticastRange::default().port)
+    }
+
+    /// [`DemoRequest::from_page`], with the port a destination typed as a
+    /// bare group takes — the send range's, so a row typed `239.21.155.7`
+    /// sends on the same port as every other row on this machine (UI-05).
+    pub(crate) fn from_page_on(
+        body: &Value,
+        row: usize,
+        default_port: u16,
+    ) -> Result<Self, String> {
+        // UI-05: any group the operator typed. Blank or absent is the row's
+        // own group from the send range, which is what `group_index` says.
+        let destination = match body.get("destination").and_then(Value::as_str) {
+            Some(text) if !text.trim().is_empty() => {
+                Some(crate::groups::parse(text, default_port)?)
+            }
+            _ => None,
+        };
         // Blank is a real answer, not a missing one: it means patch nothing,
         // which is how this is started when the stream's destination is
         // somebody else's to decide (M6-07).
@@ -444,6 +467,7 @@ impl DemoRequest {
                 .get("group_index")
                 .and_then(Value::as_u64)
                 .unwrap_or(row as u64) as u32,
+            destination,
             channel,
             watch: body.get("watch").and_then(Value::as_bool).unwrap_or(false),
             // Absent, null, or zero all mean "don't say anything about it",
@@ -470,6 +494,7 @@ impl DemoRequest {
             "rate": self.rate,
             "moving": self.moving,
             "group_index": self.group_index,
+            "destination": self.destination.map(|d| d.to_string()),
             "channel": self.channel,
             "watch": self.watch,
             "payload_budget": self.payload_budget,
@@ -860,7 +885,10 @@ pub fn spawn(context: DemoContext, request: DemoRequest) -> Arc<DemoHandle> {
 }
 
 fn run(context: &DemoContext, request: &DemoRequest, handle: &Arc<DemoHandle>) {
-    let Some(destination) = context.send_groups.socket(request.group_index) else {
+    let Some(destination) = request
+        .destination
+        .or_else(|| context.send_groups.socket(request.group_index))
+    else {
         return fail(
             handle,
             &format!(
@@ -1572,6 +1600,7 @@ mod tests {
             rate: 50,
             moving: true,
             group_index: 3,
+            destination: None,
             channel: "SDI 2".into(),
             watch: true,
             payload_budget: Some(8000),
@@ -1662,6 +1691,7 @@ mod tests {
             rate: 60,
             moving: false,
             group_index: 0,
+            destination: None,
             channel: "SDI 1".into(),
             watch: false,
             payload_budget: None,
@@ -1689,6 +1719,7 @@ mod tests {
             rate: 60,
             moving: true,
             group_index: 0,
+            destination: None,
             channel: "SDI 1".into(),
             watch: false,
             payload_budget: None,
@@ -1724,6 +1755,7 @@ mod tests {
             rate: 30,
             moving: false,
             group_index: 0,
+            destination: None,
             channel: "SDI 1".into(),
             watch: false,
             payload_budget: None,
@@ -1759,6 +1791,7 @@ mod tests {
             rate: 60,
             moving: false,
             group_index: 0,
+            destination: None,
             channel: String::new(),
             watch: false,
             payload_budget: None,
@@ -1831,6 +1864,7 @@ mod tests {
             rate: 60,
             moving: false,
             group_index: 0,
+            destination: None,
             channel: String::new(),
             watch: false,
             payload_budget: None,
@@ -1885,6 +1919,7 @@ mod tests {
             rate: 60,
             moving: false,
             group_index: 0,
+            destination: None,
             channel: String::new(),
             watch: false,
             payload_budget: None,
@@ -1961,6 +1996,7 @@ mod tests {
             rate: 60,
             moving: false,
             group_index: 0,
+            destination: None,
             channel: String::new(),
             watch: false,
             payload_budget: None,

@@ -211,6 +211,9 @@ window.fetch = async function (url, options) {
   if (path === '/api/demo') return reply(window.__FAKE.demo || {senders: [], groups: []});
   if (path === '/api/demo/start' && method === 'POST') {
     window.__FAKE.started = body;
+    // As the server does (UI-05): the row now advertises what was typed.
+    const row = window.__FAKE.demo && window.__FAKE.demo.senders[body.row || 0];
+    if (row && body.destination) row.destination = body.destination;
     return reply({ok: true, message: 'Pattern 1 is starting.'});
   }
   if (path === '/api/v1/utilization') {
@@ -347,6 +350,11 @@ DRIVER = r"""
       where: f('demo-where').textContent,
       blocks: c.querySelectorAll('.audio-block').length,
       picker: visible(f('demo-color-pick')),
+      // UI-05: where it sends — a box anything can be typed in, and the
+      // range offered beside it.
+      destination: {type: f('demo-group').type, value: f('demo-group').value,
+                    offers: f('demo-group').list
+                      ? [...f('demo-group').list.options].map((o) => o.value) : []},
     };
   };
   const readSender = () => ({panel: 'sender', cards: DEMO_CARDS.map(readCard),
@@ -372,6 +380,12 @@ DRIVER = r"""
             $f(c, 'demo-pattern').onchange();
           } else if (step.click) {
             $f(c, step.click).click();
+          } else if (step.type) {
+            $f(c, step.type.field).value = step.type.value;
+            $f(c, step.type.field).dispatchEvent(new Event('input'));
+          } else if (step.refresh) {
+            // The page's own poll arriving while the operator is typing.
+            renderDemo(JSON.parse(JSON.stringify(scenario.demo)));
           } else if (step.select) {
             $f(c, step.select.field).value = step.select.value;
             $f(c, step.select.field).onchange();
@@ -533,6 +547,16 @@ BPF_WARNING = ("Only 4 BPF capture devices are usable on this machine. Receivers
                "setup-macos-bpf-capture.sh")
 
 
+def demo_on_base(advertised=None):
+    """`/api/demo` on a machine whose send range starts at the owner's
+    per-machine convention, 239.21.155.1. `advertised` is where the row
+    says it sends when that is not the range's first group (UI-05)."""
+    base = demo()
+    base["groups"] = [{"index": n, "address": f"239.21.155.{n + 1}:5004"} for n in range(3)]
+    base["senders"][0]["destination"] = advertised or "239.21.155.1:5004"
+    return base
+
+
 def demo(default_shape="embed", live=False):
     """`/api/demo`: one pattern row on a machine whose clock setting is PTP.
     `default_shape` is what the server says when a converter is configured
@@ -569,6 +593,11 @@ SCENARIOS = [
     {"name": "sender-sync-and-back", "panel": "sender", "demo": demo(),
      "steps": [{"card": 0, "pattern": "sync-test"}, {"card": 0, "pattern": "grid"}]},
     {"name": "sender-live", "panel": "sender", "demo": demo(live=True), "steps": []},
+    {"name": "sender-destination-typed", "panel": "sender", "demo": demo_on_base(),
+     "steps": [{"card": 0, "type": {"field": "demo-group", "value": "239.44.7.19:20000"}},
+               {"card": 0, "refresh": True}, {"card": 0, "start": True}]},
+    {"name": "sender-destination-follows-row", "panel": "sender",
+     "demo": demo_on_base("239.21.155.77:5004"), "steps": []},
     {"name": "nothing-chosen", "fixture": fixture(), "steps": []},
     {"name": "source-chosen", "fixture": fixture(), "steps": [{"choose": SHORT_NAME}]},
     {"name": "long-name-chosen", "fixture": fixture(LONG_NAME), "steps": [{"choose": LONG_NAME}]},
@@ -795,6 +824,24 @@ def check(results, tokens):
             fail(s, f"a sending row offers {c['start']!r}, not Apply")
         if "PTP · grandmaster" not in c["where"]:
             fail(s, f"a sending row does not say its clock: {c['where']!r}")
+    # UI-05: the multicast group is mine to choose.
+    s = "sender-destination-typed"
+    if s in ran:
+        d = results[s]["cards"][0]["destination"]
+        if d["type"] != "text":
+            fail(s, f"the destination is a {d['type']!r}, not a box anything can be typed in")
+        if d["offers"][:2] != ["239.21.155.1:5004", "239.21.155.2:5004"]:
+            fail(s, f"the list does not offer this machine's range: {d['offers']}")
+        if d["value"] != "239.44.7.19:20000":
+            fail(s, f"a refresh replaced what was typed with {d['value']!r}")
+        posted = results[s]["started"] or {}
+        if posted.get("destination") != "239.44.7.19:20000":
+            fail(s, f"Start posted destination={posted.get('destination')!r}")
+    s = "sender-destination-follows-row"
+    if s in ran:
+        d = results[s]["cards"][0]["destination"]
+        if d["value"] != "239.21.155.77:5004":
+            fail(s, f"an idle row shows {d['value']!r}, not the group it advertises")
     if "sender-shape-hint" in ran and "clock: PTP" not in results["sender-shape-hint"]["cards"][0]["where"]:
         fail("sender-shape-hint", "an idle row does not say which clock it will declare")
 

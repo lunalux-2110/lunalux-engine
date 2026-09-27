@@ -261,6 +261,7 @@ pub fn request(index: usize) -> DemoRequest {
         rate: DEFAULT_RATE,
         moving: false,
         group_index: index as u32,
+        destination: None,
         channel: String::new(),
         watch: false,
         // A controller asked for this machine's pattern, not for an
