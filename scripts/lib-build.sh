@@ -102,11 +102,11 @@ lunalux_build_stage() {
     # the brief, not a fork of it.
     echo "==> Building macOS app bundles"
 
-    # LSUIElement=true for the Bench: it is a menu-bar-only agent with no Dock
-    # icon or window of its own (app_macos.rs sets the same policy at
-    # runtime; declaring it here too means Finder never shows a flash of a
-    # Dock icon before that call runs). The viewer is a normal windowed app.
-    _lunalux_build_app_bundle "$STAGE" "lunalux-bench-app" "lunalux-bench-app" "LunaLux Bench" "org.lunalux.bench" "true" "scripts/assets/icons/bench.png"
+    # Both are Dock apps (LSUIElement=false). The Bench was a menu-bar-only
+    # agent until LX-07; on the bench day of 2026-09-26 the owner could not
+    # find it in the Dock or quit it, so it is an ordinary app now, whose
+    # page is its window (app_macos.rs sets the same policy at runtime).
+    _lunalux_build_app_bundle "$STAGE" "lunalux-bench-app" "lunalux-bench-app" "LunaLux Bench" "org.lunalux.bench" "false" "scripts/assets/icons/bench.png"
     _lunalux_build_app_bundle "$STAGE" "viewer-dev" "lunalux-viewer-dev" "LunaLux Viewer" "org.lunalux.viewer" "false" "scripts/assets/icons/viewer.png"
 
     # So LunaLux Bench.app can point at a real, runnable path when it explains
