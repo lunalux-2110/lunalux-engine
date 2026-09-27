@@ -713,6 +713,8 @@ fn status_json(status: &BenchStatus, discovered: &Directory, app: &Arc<App>) -> 
         // apart share a Cargo.toml version, and telling them apart is the
         // whole point (R-02, M4-10's stale-bench bug).
         "version": crate::VERSION,
+        // LX-07: which machine this page is, for its tab title.
+        "machine": crate::node::tab_name(&app.config()),
         "endpoint": status.endpoint,
         "interface": {
             "name": status.interface_name,

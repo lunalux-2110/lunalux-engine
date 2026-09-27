@@ -208,6 +208,35 @@ pub fn machine_label(config: &Config) -> String {
     config.node_label(&host(config))
 }
 
+/// What the page's tab calls this machine (LX-07): `node.label` if the
+/// operator set one, and otherwise the computer's own name — `the-brain`,
+/// `prawnstar` — rather than [`machine_label`]'s generated
+/// `LunaLux (<address>)`, because an operator with three machines' pages
+/// open tells the tabs apart by the name they gave the computer.
+pub(crate) fn tab_name(config: &Config) -> String {
+    let chosen = config.node.label.trim();
+    if !chosen.is_empty() {
+        return chosen.to_string();
+    }
+    short_hostname().unwrap_or_else(|| machine_label(config))
+}
+
+/// `gethostname(3)` up to its first dot: macOS answers
+/// `prawnstar.localdomain` or `prawnstar.local`, and the tab wants
+/// `prawnstar`. `libc` is already this crate's dependency (R-24).
+fn short_hostname() -> Option<String> {
+    let mut buf = [0u8; 256];
+    // SAFETY: `buf` is a valid, correctly sized buffer for the duration of
+    // the call; `gethostname` writes at most `buf.len()` bytes into it.
+    if unsafe { libc::gethostname(buf.as_mut_ptr().cast(), buf.len()) } != 0 {
+        return None;
+    }
+    let len = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+    let name = String::from_utf8_lossy(&buf[..len]);
+    let short = name.split('.').next().unwrap_or_default().trim();
+    (!short.is_empty()).then(|| short.to_string())
+}
+
 /// Builds this machine's node from its settings.
 ///
 /// `config_path` is only used to place the identity state file *beside* the
@@ -459,6 +488,20 @@ mod tests {
             std::env::temp_dir().join(format!("lunalux-bench-node-{}-{name}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    /// LX-07: the tab is the operator's name for the machine when they
+    /// chose one, and the computer's own short name otherwise — never the
+    /// generated `LunaLux (<address>)`, and never with a `.local` tail.
+    #[test]
+    fn the_tab_names_the_machine() {
+        let mut config = Config::default();
+        config.node.label = " Studio A wall ".to_string();
+        assert_eq!(tab_name(&config), "Studio A wall");
+
+        let short = short_hostname().expect("this machine has a name");
+        assert!(!short.is_empty() && !short.contains('.'), "{short:?}");
+        assert_eq!(tab_name(&Config::default()), short);
     }
 
     /// ADR 0020 §3, and the acceptance criterion R-30 was cut for: a
