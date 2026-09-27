@@ -282,6 +282,57 @@ impl Layout {
         self.tiles.iter().position(|tile| tile.key == key)
     }
 
+    /// Call one tile something else, keeping its key — and so its NMOS
+    /// identity (MV-10: a tile renamed on the wall's settings page).
+    /// `false` when no tile has that key.
+    ///
+    /// The label is taken as given apart from line breaks and `#`, which
+    /// the file format could not carry back: a label that would not
+    /// survive [`to_text`](Self::to_text) is not one to hand a wall.
+    pub fn relabel(&mut self, key: &str, label: &str) -> bool {
+        let clean: String = label
+            .chars()
+            .filter(|ch| !matches!(ch, '#' | '\n' | '\r'))
+            .collect();
+        let clean = clean.trim();
+        match self.tiles.iter_mut().find(|tile| tile.key == key) {
+            Some(tile) if !clean.is_empty() => {
+                tile.label = clean.to_string();
+                true
+            }
+            Some(_) => false,
+            None => false,
+        }
+    }
+
+    /// This layout written in the file format [`parse`](Self::parse) reads
+    /// (MV-10): what a wall's settings page shows an operator to edit, so
+    /// that a preset is a starting point for a custom layout rather than a
+    /// dead end.
+    ///
+    /// Reading it back gives the same keys, labels and rectangles; a grid
+    /// comes back as the rectangles it divides into, which place to the
+    /// same pixel to within the rounding the format already allows.
+    pub fn to_text(&self) -> String {
+        let mut text = String::new();
+        if let Some(name) = &self.name {
+            text.push_str(&format!("name {name}\n"));
+        }
+        for tile in &self.tiles {
+            let rect = tile.rect;
+            text.push_str(&format!(
+                "tile {} {} {} {} {} {}\n",
+                fraction(rect.x),
+                fraction(rect.y),
+                fraction(rect.w),
+                fraction(rect.h),
+                tile.key,
+                tile.label
+            ));
+        }
+        text
+    }
+
     /// The rectangle of a `width` x `height` window that the `index`th
     /// tile gets, in physical pixels.
     ///
@@ -423,6 +474,18 @@ impl Layout {
             tiles,
             placement: Placement::Free,
         })
+    }
+}
+
+/// A fraction as a layout file writes it: four places, trailing zeros
+/// dropped, so a half reads `0.5` and a third `0.3333`.
+fn fraction(value: f32) -> String {
+    let text = format!("{value:.4}");
+    let text = text.trim_end_matches('0').trim_end_matches('.');
+    if text.is_empty() || text == "-0" {
+        "0".to_string()
+    } else {
+        text.to_string()
     }
 }
 
@@ -638,6 +701,53 @@ impl std::error::Error for LayoutError {}
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// MV-10: the text a settings page shows is a layout file that reads
+    /// back as the same wall — every preset included.
+    #[test]
+    fn a_layout_written_out_reads_back_as_the_same_tiles() {
+        for name in Layout::preset_names() {
+            let preset = Layout::preset(name).expect("a preset");
+            let text = preset.to_text();
+            let back = Layout::parse(&text)
+                .unwrap_or_else(|e| panic!("{name} does not read back: {e}\n{text}"));
+            assert_eq!(back.name(), preset.name(), "{name}");
+            assert_eq!(back.len(), preset.len(), "{name}");
+            for (a, b) in preset.tiles().iter().zip(back.tiles()) {
+                assert_eq!((a.key(), a.label()), (b.key(), b.label()), "{name}");
+                for (x, y) in [
+                    (a.rect().x, b.rect().x),
+                    (a.rect().y, b.rect().y),
+                    (a.rect().w, b.rect().w),
+                    (a.rect().h, b.rect().h),
+                ] {
+                    assert!((x - y).abs() < 0.0001, "{name}: {x} vs {y}");
+                }
+                // And to the pixel, on the raster a wall is most often sent at.
+                let i = preset.index_of(a.key()).expect("the tile");
+                let (pa, pb) = (preset.cell(i, 1920, 1080), back.cell(i, 1920, 1080));
+                assert!(
+                    (pa.0 - pb.0).abs() <= 1.0 && (pa.2 - pb.2).abs() <= 1.0,
+                    "{name}"
+                );
+            }
+        }
+    }
+
+    /// MV-10: a tile renamed on the settings page keeps its key.
+    #[test]
+    fn a_tile_is_renamed_without_changing_what_it_is() {
+        let mut layout = Layout::preset("2x2").expect("a preset");
+        assert!(layout.relabel("2", "Camera 2 # the wide one"));
+        let tile = &layout.tiles()[1];
+        assert_eq!((tile.key(), tile.label()), ("2", "Camera 2  the wide one"));
+        assert!(!layout.relabel("nine", "Nope"), "no such tile");
+        assert!(!layout.relabel("1", "  "), "a blank name is not a name");
+        assert_eq!(layout.tiles()[0].label(), "Tile 1");
+        // And the name survives the file format.
+        let back = Layout::parse(&layout.to_text()).expect("reads back");
+        assert_eq!(back.tiles()[1].label(), "Camera 2  the wide one");
+    }
 
     #[test]
     fn a_grid_preset_divides_the_window_exactly() {

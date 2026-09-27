@@ -353,6 +353,8 @@ enum UserEvent {
     Fullscreen(bool),
     /// A [`Patcher`] has a new set of re-sends for the wall (MV-10).
     Walls(Vec<Box<dyn crate::resend::WallSink>>),
+    /// A [`Patcher`] is closing the window (MV-10).
+    Close,
 }
 
 /// A new set of streams for a window that is already open, and where they
@@ -459,6 +461,13 @@ impl Patcher {
     /// destination with it for a frame.
     pub fn set_walls(&self, walls: Vec<Box<dyn crate::resend::WallSink>>) -> bool {
         self.proxy.send_event(UserEvent::Walls(walls)).is_ok()
+    }
+
+    /// Close the window, exactly as the operator closing it does but
+    /// without asking (MV-10: a wall restarting itself to take a setting
+    /// that only applies when it opens). `false` once it has gone.
+    pub fn close(&self) -> bool {
+        self.proxy.send_event(UserEvent::Close).is_ok()
     }
 }
 
@@ -1587,6 +1596,7 @@ impl ApplicationHandler<UserEvent> for Viewer {
                 self.overlay_due = true;
             }
             UserEvent::Fullscreen(on) => self.set_fullscreen(on),
+            UserEvent::Close => self.begin_shutdown(event_loop),
             UserEvent::Walls(sinks) => match self.render.as_ref() {
                 Some(render) => render.send(ToRender::Walls(sinks)),
                 // Not open yet: the render thread will be handed these

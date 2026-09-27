@@ -117,21 +117,59 @@
 //! untouched: these are two senders, not one path with a flag.
 //!
 //! Audio is deliberately not here; it has its own brief waiting.
+//!
+//! # An application, not a command (MV-10)
+//!
+//! Opened with no arguments — from `LunaLux Multiview.app`, the Linux app
+//! grid, or a login item — the multiviewer is a **saved wall**: it opens
+//! the first saved wall that is not already open (or makes `Multiview 1`),
+//! exactly as it was left — layout, names, labels, fullscreen, outputs —
+//! and serves its own settings page and API:
+//!
+//! ```text
+//!   lunalux-multiview                     the next saved wall, as it was
+//!   lunalux-multiview --wall 2            wall 2 (or --wall "Studio A")
+//!   lunalux-multiview --wall 1 --resend-size 1280x720
+//!                                         wall 1, at 720p for this run only
+//! ```
+//!
+//! Every setting on its page is a flag here and the other way round
+//! (`resend.size` is `--resend-size`), and a flag given with `--wall` wins
+//! for that run without changing what is saved. A run with the flags this
+//! tool has always taken and no `--wall` is what it always was: a wall
+//! built from its flags, saving nothing — with a settings page of its own
+//! all the same, on a port clear of the saved walls'.
+//!
+//! See `saved` (where a wall lives), `control` (how a running wall is
+//! changed), `page` (the page and the API), `autostart` (open at login)
+//! and `console` (where the words go when there is no terminal).
 
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::sync::Arc;
+use std::time::Duration;
 
-use clap::Parser;
+use clap::{CommandFactory, FromArgMatches, Parser};
 use lunalux_config::Config;
 use lunalux_view::app;
+use lunalux_view::chrome::{ChromeState, WallChrome};
 use lunalux_view::layout::Layout;
 use lunalux_view::snapshot::Snapshot;
 use lunalux_view::source::{self, SdpInput, SourceSpec};
+use serde_json::{json, Value};
 
+mod autostart;
+mod clock;
+mod console;
+mod control;
 mod nmos_sender;
+mod page;
 mod resend;
 mod resend20;
+mod saved;
 mod tiles;
+
+use saved::{Unknown, WallSettings, WallStore};
 
 /// Synthetic streams default to 1080p60 here, unlike `viewer-dev`'s
 /// deliberately odd 64x36: the question this tool is opened to answer is
@@ -150,11 +188,42 @@ const SNAPSHOT_WARMUP: std::time::Duration = std::time::Duration::from_millis(25
 #[derive(Parser)]
 #[command(name = "lunalux-multiview", version)]
 struct Cli {
+    /// Open this saved wall, by number or by name (MV-10). With no
+    /// arguments at all the next saved wall that is not open is opened,
+    /// which is what the app icon and a login item do.
+    #[arg(long, value_name = "ID|NAME")]
+    wall: Option<String>,
+
+    /// What the wall is called: its window, its page, its menu.
+    #[arg(long, value_name = "NAME")]
+    name: Option<String>,
+
     /// A preset (`2x2`, `3x3`, `4x4`, `1+5`, `latency-pair`) or the path of
     /// a layout file. `--list-layouts` prints the presets and the file
     /// format.
     #[arg(long, value_name = "PRESET|PATH", default_value = "2x2")]
     layout: String,
+
+    /// Draw each tile's name on it — on the window, and burnt into the
+    /// outputs that carry labels.
+    #[arg(long, value_name = "on|off", action = clap::ArgAction::Set, value_parser = on_or_off)]
+    labels: Option<bool>,
+
+    /// Draw the debug block on each tile: where its stream comes from, what
+    /// it lost and damaged in the last ten seconds, what decoding costs.
+    #[arg(long, value_name = "on|off", action = clap::ArgAction::Set, value_parser = on_or_off)]
+    stats: Option<bool>,
+
+    /// The port the wall's settings page and API are served on. Saved
+    /// walls start at 7820 (wall 1) and count up; a wall opened from the
+    /// command line looks from 7840.
+    #[arg(long, value_name = "PORT")]
+    page_port: Option<u16>,
+
+    /// Wait this long for a saved wall that is still open to close, before
+    /// giving up on it — how a wall restarting itself takes its own place.
+    #[arg(long, value_name = "SECONDS", hide = true)]
+    claim_wait: Option<f64>,
 
     /// Print the layout presets and the custom-layout file format, and
     /// exit.
@@ -391,11 +460,24 @@ struct Cli {
 }
 
 fn main() -> ExitCode {
-    let cli = Cli::parse();
+    let matches = Cli::command().get_matches();
+    let cli = match Cli::from_arg_matches(&matches) {
+        Ok(cli) => cli,
+        Err(e) => e.exit(),
+    };
     if let Some(parent_pid) = cli.watch_parent {
         lunalux_view::parent_watch::watch(parent_pid);
     }
-    let outcome = run(cli);
+    // Which flags were typed, as opposed to defaulted: a flag given with
+    // `--wall` wins for that run, and a default must not.
+    let typed: Vec<String> = matches
+        .ids()
+        .filter(|id| {
+            matches.value_source(id.as_str()) == Some(clap::parser::ValueSource::CommandLine)
+        })
+        .map(|id| id.as_str().to_string())
+        .collect();
+    let outcome = run(cli, &typed);
     if let Err(message) = &outcome {
         if lunalux_log::is_on() {
             lunalux_log::event("failed").message(message.clone()).emit();
@@ -411,24 +493,108 @@ fn main() -> ExitCode {
     }
 }
 
-fn run(cli: Cli) -> Result<(), String> {
+/// Flags that say nothing about what the wall is, so giving only these
+/// still opens a saved wall — `--config` above all, which is how a test
+/// gets a machine of its own.
+const HOUSEKEEPING: [&str; 6] = [
+    "config",
+    "log",
+    "watch_parent",
+    "claim_wait",
+    "node_service_port",
+    "codec_dir",
+];
+
+fn run(cli: Cli, typed: &[String]) -> Result<(), String> {
     if cli.list_layouts {
         print!("{}", layout_help());
         return Ok(());
     }
 
-    // Read, never written: this is a developer's tool and should not leave
-    // a settings file behind (ADR 0017 — only an app the user launched
-    // deliberately may create one).
+    // Read, never written: this file is the machine's, and a wall has no
+    // business creating it (ADR 0017). A saved wall's own settings are
+    // its own file, beside this one.
     let settings = Config::open(cli.config.as_deref()).map_err(|e| e.to_string())?;
     for warning in &settings.warnings {
         lunalux_log::say!("lunalux-multiview: {} — {warning}", settings.path.display());
     }
 
-    let layout = resolve_layout(&cli.layout)?;
-    let iface = settings.config.interface(cli.iface.as_deref());
-    let wall = tiles::Wall::new(layout, iface.clone(), cli.codec_dir.clone());
-    let filled = initial_tiles(&cli, &wall)?;
+    let as_saved = cli.wall.is_some() || typed.iter().all(|id| HOUSEKEEPING.contains(&id.as_str()));
+    let given = |id: &str| typed.iter().any(|typed| typed == id);
+
+    // Which wall, and what it is for this run.
+    let (mut wall_settings, saved) = if as_saved {
+        let store = WallStore::beside(&settings.path);
+        let (on_disk, lock, created) = open_saved(&store, cli.wall.as_deref(), &cli)?;
+        let mut running = on_disk.clone();
+        running
+            .apply(&overrides(&cli, &given, true)?, Unknown::Refuse)
+            .map_err(|e| format!("{e} (from the command line)"))?;
+        if created {
+            store.save(&on_disk)?;
+        }
+        (
+            running,
+            Some(control::Saved {
+                store,
+                on_disk,
+                lock,
+            }),
+        )
+    } else {
+        let mut scratch = WallSettings::new(None);
+        scratch
+            .apply(&overrides(&cli, &|_| true, false)?, Unknown::Refuse)
+            .map_err(|e| format!("{e} (from the command line)"))?;
+        (scratch, None)
+    };
+
+    // No terminal — the Dock, the app grid, a login item — means no
+    // window for these words either; they go to the results folder.
+    let results = settings.config.results_dir(None);
+    let console =
+        console::to_results_when_detached(&results, wall_settings.id.as_deref().unwrap_or("cli"));
+    lunalux_log::say!(
+        "lunalux-multiview: {} ({})",
+        wall_settings.name,
+        match &saved {
+            Some(saved) => format!(
+                "saved in {}",
+                saved
+                    .store
+                    .path(wall_settings.id.as_deref().unwrap_or_default())
+                    .display()
+            ),
+            None => "opened from the command line; nothing is saved".to_string(),
+        }
+    );
+
+    let layout = match &saved {
+        Some(saved) => control::resolve_layout(
+            &wall_settings.layout,
+            Some(&saved.store),
+            &wall_settings.tile_names,
+        )?,
+        None => {
+            let mut layout = resolve_layout(&cli.layout)?;
+            for (key, name) in &wall_settings.tile_names {
+                layout.relabel(key, name);
+            }
+            layout
+        }
+    };
+    let iface = settings
+        .config
+        .interface(wall_settings.interface.as_deref());
+    let mut wall = tiles::Wall::new(layout, iface.clone(), cli.codec_dir.clone());
+    if saved.is_some() {
+        wall = wall.named(
+            &wall_settings.name,
+            &wall_settings.key_prefix(),
+            &wall_settings.label_prefix(),
+        );
+    }
+    let filled = initial_tiles(&cli, &wall, &wall_settings)?;
 
     if let Some(dest) = &cli.log {
         start_log(dest.as_deref(), &settings, &wall, &filled);
@@ -439,14 +605,16 @@ fn run(cli: Cli) -> Result<(), String> {
     // to while it is running, and each patch joins a flow onto this one
     // RX thread rather than building a second engine. Sized from the
     // layout rather than from the tiles filled today, because a wall
-    // opens on two and gets routed to on nine.
+    // opens on two and gets routed to on nine — and, since MV-10, from
+    // the largest layout this wall may be switched to while it runs.
     // The interface goes with the headroom (RX-01): a wall opened with
     // every tile empty — `--layout` and no `--sdp`, waiting for a
     // controller — has no socket to say which interface its tap belongs
     // to, and this is the answer it does know about itself. Without it
     // such a wall opened no tap at all and refused the first stream
     // routed to it, which is the one thing it exists to accept.
-    let sources = source::start_growable(&specs, wall.layout().len(), iface.as_deref())?;
+    let room = wall.layout().len().max(ROOM_FOR_RELAYOUT);
+    let sources = source::start_growable(&specs, room, iface.as_deref())?;
     for stream in sources.streams() {
         lunalux_log::say!("lunalux-multiview: {}", stream.description());
     }
@@ -454,11 +622,14 @@ fn run(cli: Cli) -> Result<(), String> {
     // The tiles go on the machine's node before the window opens, so a
     // controller can route to a wall that is still starting up rather than
     // finding nothing there for the first second of its life.
+    let node_service_port = settings.config.bench_port(cli.node_service_port);
+    let board: tiles::Board = Arc::default();
     let node = (!cli.no_nmos).then(|| {
         tiles::Node::attach(
             wall.clone(),
-            settings.config.bench_port(cli.node_service_port),
+            node_service_port,
             filled.clone(),
+            Arc::clone(&board),
         )
     });
 
@@ -470,59 +641,98 @@ fn run(cli: Cli) -> Result<(), String> {
         .map(|secs| std::time::Duration::from_secs_f64(secs.max(0.0)))
         .unwrap_or(SNAPSHOT_WARMUP);
 
-    // Started before the window, so that a codec that is missing or a
-    // socket that will not open is a sentence on the terminal rather than
-    // a window that opens and quietly sends nothing.
-    let resend = match cli.resend {
-        true => Some(start_resend(&cli, &settings)?),
-        false => None,
-    };
-    // The same, for the wall anything can watch. Started after the
-    // compressed one so that a run asking for both reports its senders in
-    // the order the flags read.
-    let resend20 = match cli.resend20 {
-        true => Some(start_resend20(&cli, &settings)?),
-        false => None,
-    };
+    // The outputs start before the window, so that a codec that is
+    // missing or a socket that will not open is a sentence before anything
+    // opens — fatal for a wall opened with `--resend` on the command line,
+    // said on the page for a saved wall, which opens whatever happens.
+    let chrome = Arc::new(ChromeState::new(
+        wall_settings.labels,
+        wall_settings.stats,
+        wall_settings.fullscreen,
+    ));
+    let fullscreen = wall_settings.fullscreen;
+    let page_port = wall_settings.page_port;
+    let reopen = reopen_args(&cli, wall_settings.id.as_deref());
+    let (control, walls) = control::Control::start(control::Setup {
+        settings: std::mem::replace(&mut wall_settings, WallSettings::new(None)),
+        saved,
+        wall: wall.clone(),
+        tiles: node.as_ref().map(tiles::Node::changer),
+        board,
+        chrome: Arc::clone(&chrome),
+        context: control::Context {
+            node_service_port,
+            codec_dir: cli.codec_dir.clone(),
+            machine_interface: settings.config.interface(cli.iface.as_deref()),
+            resend_key: cli.resend_key.clone(),
+            resend20_key: cli.resend20_key.clone(),
+            no_resend_nmos: cli.no_resend_nmos,
+            no_resend20_nmos: cli.no_resend20_nmos,
+            resend_idle: cli.resend_idle,
+            resend20_idle: cli.resend20_idle,
+            config_path: settings.path.clone(),
+            reopen,
+        },
+        outputs_must_start: !as_saved,
+    })?;
+    write_sdps(&cli, &control.handle())?;
 
+    let page = page::Page::serve(
+        control.handle(),
+        cli.page_port.unwrap_or(page_port),
+        Duration::from_secs_f64(cli.claim_wait.unwrap_or(0.0).clamp(0.0, 60.0)),
+    );
+    match &page {
+        Ok(page) => control.handle().page_opened(page.port()),
+        // A wall with no page is still a wall: said, and it opens.
+        Err(problem) => lunalux_log::say!("lunalux-multiview: no settings page — {problem}"),
+    }
+    if let Some(path) = &console {
+        lunalux_log::say!(
+            "lunalux-multiview: this wall's words go to {}",
+            path.display()
+        );
+    }
+
+    let menu = control.menu();
     let report = app::run(
         sources,
         app::RunOptions {
             duration,
             snapshot: cli.snapshot.clone().map(|path| Snapshot::new(path, warmup)),
             who: app::WindowIdentity {
-                identity: node
-                    .as_ref()
-                    .and_then(|node| node.identity())
-                    .or_else(|| resend.as_ref().and_then(resend::Resend::identity))
-                    .or_else(|| resend20.as_ref().and_then(resend20::ReSend20::identity)),
+                identity: node.as_ref().and_then(|node| node.identity()),
                 iface,
             },
             composition: Some(composition),
             title: Some(wall.title()),
             app_id: Some(app::MULTIVIEW_APP_ID.to_string()),
-            fullscreen: cli.fullscreen,
-            on_start: node.as_ref().map(|node| {
-                let to_patch_thread = node.patcher_sender();
-                Box::new(move |patcher| {
-                    let _ = to_patch_thread.send(patcher);
+            fullscreen,
+            on_start: Some({
+                let to_patch_thread = node.as_ref().map(tiles::Node::patcher_sender);
+                let to_control = control.handle();
+                Box::new(move |patcher: app::Patcher| {
+                    to_control.window_opened(patcher.clone());
+                    if let Some(to_patch_thread) = to_patch_thread {
+                        let _ = to_patch_thread.send(patcher);
+                    }
                 }) as Box<dyn FnOnce(app::Patcher) + Send>
             }),
-            // One sink per re-send asked for, in flag order. Each is
-            // composed into separately — they own different frames — and a
-            // run with neither composes nothing at all.
-            walls: resend
-                .as_ref()
-                .map(resend::Resend::sink)
-                .into_iter()
-                .chain(resend20.as_ref().map(resend20::ReSend20::sink))
-                .collect(),
+            walls,
+            wall: Some(WallChrome {
+                state: chrome,
+                menu,
+            }),
             ..Default::default()
         },
-    )?;
+    );
 
-    // Dropped before the report is printed, so the tiles have come off
-    // the machine's node by the time this process says it is finished.
+    // The page goes first, so nothing can ask for a change while the wall
+    // is coming down; then the outputs' numbers are said and they are
+    // taken off the node; the tiles last, once the window has gone.
+    drop(page);
+    let (resend, resend20) = control.stop();
+    let report = report?;
     drop(node);
     report_run(&report);
     if let Some(resend) = &resend {
@@ -539,110 +749,241 @@ fn run(cli: Cli) -> Result<(), String> {
     Ok(())
 }
 
-/// Configure the wall's own sender from the command line, and start it.
-fn start_resend(cli: &Cli, settings: &lunalux_config::Loaded) -> Result<resend::Resend, String> {
-    let (width, height) = parse_geometry(&cli.resend_size)?;
-    let destination = cli
-        .resend_dest
-        .parse::<std::net::SocketAddrV4>()
-        .map_err(|_| {
-            format!(
-                "`{}` should be a destination like 239.20.2.1:20000",
-                cli.resend_dest
-            )
-        })?;
-    if cli.resend_bpp <= 0.0 {
-        return Err(format!(
-            "--resend-bpp {} is not a bit rate; C-01 measured generator content transparent at              0.4–1.1 and camera content usable at 4–6",
-            cli.resend_bpp
-        ));
+/// How many tiles' worth of receive room a wall opens with, whatever its
+/// layout: enough for a 4x4, so a wall switched from a 2x2 to a 4x4 on its
+/// page has room to be routed to on every tile. Room is a count of flows a
+/// tap may carry, not memory held for them.
+const ROOM_FOR_RELAYOUT: usize = 16;
+
+/// Which saved wall to open, claimed for this process: the one `which`
+/// names, or with none named the first that is not open anywhere, or a
+/// new one. Returns whether it was created just now.
+fn open_saved(
+    store: &WallStore,
+    which: Option<&str>,
+    cli: &Cli,
+) -> Result<(WallSettings, saved::WallLock, bool), String> {
+    let wait = Duration::from_secs_f64(cli.claim_wait.unwrap_or(0.0).clamp(0.0, 60.0));
+    let claim = |id: &str| -> Result<Option<saved::WallLock>, String> {
+        let until = std::time::Instant::now() + wait;
+        loop {
+            if let Some(lock) = store.claim(id)? {
+                return Ok(Some(lock));
+            }
+            if std::time::Instant::now() >= until {
+                return Ok(None);
+            }
+            std::thread::sleep(Duration::from_millis(200));
+        }
+    };
+    if let Some(which) = which {
+        let (wall, created) = match store.find(which)? {
+            Some(wall) => (wall, false),
+            None if which.trim().parse::<u16>().is_ok_and(|n| n > 0) => {
+                (WallSettings::new(Some(which.trim())), true)
+            }
+            None => {
+                let names: Vec<String> = store
+                    .list()
+                    .iter()
+                    .map(|wall| {
+                        format!("{} ({})", wall.name, wall.id.as_deref().unwrap_or_default())
+                    })
+                    .collect();
+                return Err(format!(
+                    "there is no saved wall called `{which}`. This machine has {}. A number \
+                     opens (or makes) that wall.",
+                    if names.is_empty() {
+                        "none yet".to_string()
+                    } else {
+                        names.join(", ")
+                    }
+                ));
+            }
+        };
+        let id = wall.id.clone().unwrap_or_default();
+        return match claim(&id)? {
+            Some(lock) => Ok((wall, lock, created)),
+            None => Err(format!(
+                "{} is already open — its settings are at http://127.0.0.1:{}/",
+                wall.name, wall.page_port
+            )),
+        };
     }
-
-    let resend = resend::Resend::start(&resend::ReSendOptions {
-        destination,
-        // `--resend-iface` first: a multiviewer whose inputs arrive on one
-        // network and whose output leaves on another is an ordinary
-        // topology, and nothing here should force them together.
-        interface: cli
-            .resend_iface
-            .clone()
-            .or_else(|| settings.config.interface(cli.iface.as_deref())),
-        width,
-        height,
-        fps: cli.resend_fps.max(1),
-        bpp_x1000: (cli.resend_bpp * 1000.0).round() as u32,
-        codec_dir: cli.codec_dir.clone(),
-        codec: cli.codec.clone(),
-        key: cli.resend_key.clone(),
-        label: cli.resend_label.clone(),
-        labels: cli.resend_labels,
-        no_nmos: cli.no_resend_nmos,
-        node_service_port: settings.config.bench_port(cli.node_service_port),
-        start_enabled: !cli.resend_idle,
-    })?;
-
-    if let Some(path) = &cli.resend_sdp {
-        let sdp = resend.sdp();
-        if path.as_os_str() == "-" {
-            println!("{sdp}");
-        } else {
-            std::fs::write(path, &sdp).map_err(|e| format!("writing {}: {e}", path.display()))?;
-            lunalux_log::say!("lunalux-multiview: wrote {}", path.display());
+    // The icon: the first saved wall nobody has open, as it was left.
+    for wall in store.list() {
+        let id = wall.id.clone().unwrap_or_default();
+        if let Some(lock) = store.claim(&id)? {
+            return Ok((wall, lock, false));
         }
     }
-    Ok(resend)
+    // Every saved wall is open (or there are none): a new one, the way a
+    // second click on Viewer's icon opens a second window (V-05).
+    let id = store.next_id();
+    let lock = store
+        .claim(&id)?
+        .ok_or_else(|| format!("wall {id} is being opened by another process"))?;
+    Ok((WallSettings::new(Some(&id)), lock, true))
 }
 
-/// Configure the wall's uncompressed sender from the command line, and
-/// start it.
-fn start_resend20(
-    cli: &Cli,
-    settings: &lunalux_config::Loaded,
-) -> Result<resend20::ReSend20, String> {
-    let (width, height) = parse_geometry(&cli.resend20_size)?;
-    let destination = cli
-        .resend20_dest
-        .parse::<std::net::SocketAddrV4>()
-        .map_err(|_| {
-            format!(
-                "`{}` should be a destination like 239.20.2.2:20002",
-                cli.resend20_dest
-            )
-        })?;
-    // Two senders on one address and port would interleave two pictures
-    // into one flow, and the far end would see a wall tearing between
-    // compressed and raw. Caught here, by name, rather than at a
-    // receiver's confusion.
-    if cli.resend && cli.resend_dest == cli.resend20_dest {
-        return Err(format!(
-            "--resend and --resend20 are both sending to {}, and they are two different streams. \
-             Give the uncompressed wall its own destination.",
-            cli.resend20_dest
-        ));
+/// The command line's say about the wall's settings, as a change to them.
+///
+/// `given` says which flags count: every one for a wall built from its
+/// flags, only the typed ones for a saved wall — the flag wins for this
+/// run, and a flag left at its default has said nothing.
+fn overrides(cli: &Cli, given: &dyn Fn(&str) -> bool, saved: bool) -> Result<Value, String> {
+    let mut patch = json!({});
+    if given("name") {
+        if let Some(name) = &cli.name {
+            patch["name"] = json!(name);
+        }
+    }
+    if given("layout") && saved {
+        // A layout file named on the command line is the caller's path,
+        // relative to where they are, not to the walls directory.
+        let path = std::path::Path::new(&cli.layout);
+        patch["layout"] = match Layout::preset(&cli.layout) {
+            Some(_) => json!(cli.layout),
+            None => json!(std::fs::canonicalize(path)
+                .unwrap_or_else(|_| path.to_path_buf())
+                .display()
+                .to_string()),
+        };
+    }
+    if given("iface") {
+        if let Some(iface) = &cli.iface {
+            patch["interface"] = json!(iface);
+        }
+    }
+    if given("fullscreen") && (cli.fullscreen || !saved) {
+        patch["fullscreen"] = json!(cli.fullscreen);
+    }
+    for (id, value) in [("labels", cli.labels), ("stats", cli.stats)] {
+        if given(id) {
+            if let Some(on) = value {
+                patch[id] = json!(on);
+            }
+        }
+    }
+    if given("page_port") {
+        if let Some(port) = cli.page_port {
+            patch["page_port"] = json!(port);
+        }
     }
 
-    let resend20 = resend20::ReSend20::start(&resend20::ReSend20Options {
-        destination,
-        // `--resend20-iface` first, for the reason `--resend-iface` exists:
-        // a multiviewer whose inputs arrive on one network and whose
-        // outputs leave on another is an ordinary topology.
-        interface: cli
-            .resend20_iface
-            .clone()
-            .or_else(|| settings.config.interface(cli.iface.as_deref())),
-        width,
-        height,
-        fps: cli.resend20_fps.max(1),
-        key: cli.resend20_key.clone(),
-        label: cli.resend20_label.clone(),
-        labels: cli.resend20_labels,
-        no_nmos: cli.no_resend20_nmos,
-        node_service_port: settings.config.bench_port(cli.node_service_port),
-        start_enabled: !cli.resend20_idle,
-    })?;
+    let mut resend = serde_json::Map::new();
+    if given("resend") && (cli.resend || !saved) {
+        resend.insert("enabled".into(), json!(cli.resend));
+    }
+    if given("resend_dest") {
+        let (group, port) = destination(&cli.resend_dest, "239.20.2.1:20000")?;
+        resend.insert("group".into(), json!(group));
+        resend.insert("port".into(), json!(port));
+    }
+    if given("resend_size") {
+        resend.insert("size".into(), json!(cli.resend_size));
+    }
+    if given("resend_fps") {
+        resend.insert("fps".into(), json!(cli.resend_fps));
+    }
+    if given("resend_bpp") {
+        if cli.resend_bpp <= 0.0 {
+            return Err(format!(
+                "--resend-bpp {} is not a bit rate; C-01 measured generator content transparent \
+                 at 0.4–1.1 and camera content usable at 4–6",
+                cli.resend_bpp
+            ));
+        }
+        resend.insert("bpp".into(), json!(cli.resend_bpp));
+    }
+    if given("codec") {
+        resend.insert("codec".into(), json!(cli.codec));
+    }
+    if given("resend_iface") {
+        if let Some(iface) = &cli.resend_iface {
+            resend.insert("interface".into(), json!(iface));
+        }
+    }
+    if given("resend_label") {
+        resend.insert("label".into(), json!(cli.resend_label));
+    }
+    if given("resend_labels") {
+        resend.insert("labels".into(), json!(cli.resend_labels));
+    }
+    if !resend.is_empty() {
+        patch["resend"] = Value::Object(resend);
+    }
 
-    if let Some(path) = &cli.resend20_sdp {
-        let sdp = resend20.sdp();
+    let mut resend20 = serde_json::Map::new();
+    if given("resend20") && (cli.resend20 || !saved) {
+        resend20.insert("enabled".into(), json!(cli.resend20));
+    }
+    if given("resend20_dest") {
+        let (group, port) = destination(&cli.resend20_dest, "239.20.2.2:20002")?;
+        resend20.insert("group".into(), json!(group));
+        resend20.insert("port".into(), json!(port));
+    }
+    if given("resend20_size") {
+        resend20.insert("size".into(), json!(cli.resend20_size));
+    }
+    if given("resend20_fps") {
+        resend20.insert("fps".into(), json!(cli.resend20_fps));
+    }
+    if given("resend20_iface") {
+        if let Some(iface) = &cli.resend20_iface {
+            resend20.insert("interface".into(), json!(iface));
+        }
+    }
+    if given("resend20_label") {
+        resend20.insert("label".into(), json!(cli.resend20_label));
+    }
+    if given("resend20_labels") {
+        resend20.insert("labels".into(), json!(cli.resend20_labels));
+    }
+    if !resend20.is_empty() {
+        patch["resend20"] = Value::Object(resend20);
+    }
+    Ok(patch)
+}
+
+/// `group:port`, said as the flag has always said a bad one.
+fn destination(text: &str, example: &str) -> Result<(String, u16), String> {
+    let address = text
+        .parse::<std::net::SocketAddrV4>()
+        .map_err(|_| format!("`{text}` should be a destination like {example}"))?;
+    Ok((address.ip().to_string(), address.port()))
+}
+
+/// This executable, and the arguments that open this wall again — what a
+/// login item runs and what "Restart the wall" runs.
+fn reopen_args(cli: &Cli, id: Option<&str>) -> Vec<String> {
+    let exe = std::env::current_exe()
+        .map(|path| path.display().to_string())
+        .unwrap_or_else(|_| "lunalux-multiview".to_string());
+    let mut args = vec![exe];
+    if let Some(id) = id {
+        args.push("--wall".to_string());
+        args.push(id.to_string());
+    }
+    if let Some(config) = &cli.config {
+        args.push("--config".to_string());
+        args.push(
+            std::fs::canonicalize(config)
+                .unwrap_or_else(|_| config.clone())
+                .display()
+                .to_string(),
+        );
+    }
+    args
+}
+
+/// `--resend-sdp` and `--resend20-sdp`: each running output's SDP, where
+/// the command line asked for it.
+fn write_sdps(cli: &Cli, control: &control::Handle) -> Result<(), String> {
+    for (asked, which) in [(&cli.resend_sdp, "resend"), (&cli.resend20_sdp, "resend20")] {
+        let (Some(path), Some(sdp)) = (asked, control.sdp(which)) else {
+            continue;
+        };
         if path.as_os_str() == "-" {
             println!("{sdp}");
         } else {
@@ -650,7 +991,7 @@ fn start_resend20(
             lunalux_log::say!("lunalux-multiview: wrote {}", path.display());
         }
     }
-    Ok(resend20)
+    Ok(())
 }
 
 /// What the uncompressed re-send did — what left on the wire, and **the
@@ -742,7 +1083,11 @@ fn resolve_layout(what: &str) -> Result<Layout, String> {
 ///
 /// `--tile` is placed first, because it named where it wanted to go;
 /// `--sdp` then fills whatever is left, in layout order.
-fn initial_tiles(cli: &Cli, wall: &tiles::Wall) -> Result<Vec<Option<tiles::Tenant>>, String> {
+fn initial_tiles(
+    cli: &Cli,
+    wall: &tiles::Wall,
+    settings: &WallSettings,
+) -> Result<Vec<Option<tiles::Tenant>>, String> {
     let mut filled: Vec<Option<tiles::Tenant>> = vec![None; wall.layout().len()];
 
     for assignment in &cli.tile {
@@ -814,7 +1159,11 @@ fn initial_tiles(cli: &Cli, wall: &tiles::Wall) -> Result<Vec<Option<tiles::Tena
     // with no way for anything to ever arrive in it and no output either:
     // that is a window that can only ever be black, which is a typo rather
     // than an intention.
-    if filled.iter().all(Option::is_none) && cli.no_nmos && !cli.resend && !cli.resend20 {
+    if filled.iter().all(Option::is_none)
+        && cli.no_nmos
+        && !settings.resend.enabled
+        && !settings.resend20.enabled
+    {
         return Err(
             "nothing to show, nothing that could route anything here, and nothing being sent \
              out: give --sdp, --tile or --synthetic, drop --no-nmos so a controller can fill \

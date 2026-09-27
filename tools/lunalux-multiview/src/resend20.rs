@@ -58,7 +58,6 @@ use lunalux_stream::{
     Engine, PlanarFrame, PlanarFramePool, Sender, SenderConfig, SenderStatsSnapshot,
     DEFAULT_PLANAR_POOL_FRAMES,
 };
-use lunalux_timebase::{SystemTimeBase, TimeBase};
 use lunalux_view::resend::{ComposeStats, WallSink};
 use st2110_core::format::{Colorimetry, VideoFormat};
 use st2110_core::planar::{
@@ -110,9 +109,16 @@ pub struct ReSend20 {
     /// Dropped before the worker is joined, which is what ends it.
     to_worker: Option<mpsc::Sender<PlanarFrame>>,
     worker: Option<JoinHandle<()>>,
+    /// The sender's NMOS presence, which lives as long as it.
     node: Option<crate::nmos_sender::SenderPresence>,
     raster: (u32, u32),
-    labels: bool,
+    /// Shared with every sink, read every frame (MV-10) — see `Resend`.
+    labels: Arc<AtomicBool>,
+    /// Held by every sink: see `Resend::released`.
+    lease: Arc<()>,
+    destination: SocketAddrV4,
+    fps: u32,
+    clock: String,
 }
 
 impl ReSend20 {
@@ -123,7 +129,10 @@ impl ReSend20 {
     /// will not open, and the one this path adds — a machine that would
     /// not give us platform surfaces to compose into.
     pub fn start(options: &ReSend20Options) -> Result<Self, String> {
-        let timebase: Arc<dyn TimeBase> = Arc::new(SystemTimeBase::new());
+        // This machine's PTP clock when it has one (MV-10) — which is what
+        // a converter or an LED processor receiving this needs: a -20 flow
+        // on a free-running clock is the one they refuse.
+        let (timebase, clock) = crate::clock::timebase();
         let mut engine = Engine::new(timebase);
         let sender = engine
             .add_sender(sender_config(options)?)
@@ -194,7 +203,7 @@ impl ReSend20 {
 
         lunalux_log::say!(
             "lunalux-multiview: re-sending the wall as uncompressed ST 2110-20 to {} ({}x{} {} \
-             fps, 4:2:2 10-bit — any -20 receiver can watch it, no codec anywhere)",
+             fps, 4:2:2 10-bit — any -20 receiver can watch it, no codec anywhere), {clock}",
             options.destination,
             options.width,
             options.height,
@@ -213,7 +222,11 @@ impl ReSend20 {
             worker: Some(worker),
             node,
             raster: (options.width, options.height),
-            labels: options.labels,
+            labels: Arc::new(AtomicBool::new(options.labels)),
+            lease: Arc::new(()),
+            destination: options.destination,
+            fps: options.fps,
+            clock,
         })
     }
 
@@ -235,8 +248,47 @@ impl ReSend20 {
             submitted: Arc::clone(&self.submitted),
             compose: Arc::clone(&self.compose),
             raster: self.raster,
-            labels: self.labels,
+            labels: Arc::clone(&self.labels),
+            _lease: Arc::clone(&self.lease),
         })
+    }
+
+    /// Burn the wall's words in, or stop (MV-10).
+    pub fn set_labels(&self, on: bool) {
+        self.labels.store(on, Ordering::Relaxed);
+    }
+
+    /// Stop composing into this sender, ahead of taking it down.
+    pub fn stop_frames(&self) {
+        self.enabled.store(false, Ordering::Relaxed);
+    }
+
+    /// Whether every sink this re-send handed out has been let go of.
+    pub fn released(&self) -> bool {
+        Arc::strong_count(&self.lease) == 1
+    }
+
+    /// Where the wall is going.
+    pub fn destination(&self) -> SocketAddrV4 {
+        self.destination
+    }
+
+    /// The raster and rate it is going at.
+    pub fn format(&self) -> (u32, u32, u32) {
+        (self.raster.0, self.raster.1, self.fps)
+    }
+
+    /// Which clock it runs on, in a sentence.
+    pub fn clock(&self) -> &str {
+        &self.clock
+    }
+
+    /// What the machine's node says about this sender — how a controller
+    /// finds it, or why nothing can — for the wall's page.
+    pub fn nmos(&self) -> Option<String> {
+        self.node
+            .as_ref()
+            .and_then(crate::nmos_sender::SenderPresence::identity)
     }
 
     /// Counters as of now — what actually left on the wire.
@@ -267,20 +319,10 @@ impl ReSend20 {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    /// Whether the transmission is on right now. Read by the acceptance
-    /// harness, which drives IS-05 and has to see the sender agree.
-    #[allow(dead_code)]
+    /// Whether the transmission is on right now — off when a controller
+    /// stopped it over IS-05.
     pub fn enabled(&self) -> bool {
         self.enabled.load(Ordering::Relaxed)
-    }
-
-    /// The line the no-signal card and the log show about this sender's
-    /// NMOS presence.
-    #[allow(dead_code)]
-    pub fn identity(&self) -> Option<String> {
-        self.node
-            .as_ref()
-            .and_then(crate::nmos_sender::SenderPresence::identity)
     }
 }
 
@@ -394,7 +436,9 @@ struct Sink20 {
     submitted: Arc<AtomicU64>,
     compose: Arc<Mutex<ComposeStats>>,
     raster: (u32, u32),
-    labels: bool,
+    labels: Arc<AtomicBool>,
+    /// The re-send's lease: see `ReSend20::released`.
+    _lease: Arc<()>,
 }
 
 impl WallSink for Sink20 {
@@ -403,7 +447,7 @@ impl WallSink for Sink20 {
     }
 
     fn labels(&self) -> bool {
-        self.labels
+        self.labels.load(Ordering::Relaxed)
     }
 
     fn slots(&self) -> usize {

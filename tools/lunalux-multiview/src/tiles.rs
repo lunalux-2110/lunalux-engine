@@ -27,8 +27,8 @@
 //!   a layout file as well.
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, Sender};
-use std::sync::Arc;
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
@@ -64,12 +64,16 @@ pub struct Tenant {
     /// True when a controller put this here, so a later deactivation is
     /// this stream's own and may take it away again.
     routed: bool,
+    /// What the tile is showing, in words: the sender's label for a routed
+    /// stream, what the command line named for one put here by hand.
+    source: String,
 }
 
 impl Tenant {
     /// Something an operator put in this tile from the command line.
     pub fn by_hand(spec: SourceSpec) -> Self {
         Self {
+            source: spec.describe(),
             spec,
             routed: false,
         }
@@ -93,6 +97,15 @@ pub struct Wall {
     /// *compressed* stream to it (MV-02). `None` is the operator's own
     /// codec directory.
     codec_dir: Option<std::path::PathBuf>,
+    /// What this wall's tile keys start with on the machine's node (MV-10):
+    /// nothing for the first wall, which keeps the keys every wall had
+    /// before there could be two, and `wall2/` and so on after it.
+    key_prefix: String,
+    /// What a controller's list calls this wall's tiles: `multiview` for
+    /// the first wall, `multiview2` for the second.
+    label_prefix: String,
+    /// What the window is called, when the wall has a name of its own.
+    name: Option<String>,
 }
 
 impl Wall {
@@ -105,6 +118,26 @@ impl Wall {
             layout: Arc::new(layout),
             iface,
             codec_dir,
+            key_prefix: String::new(),
+            label_prefix: "multiview".to_string(),
+            name: None,
+        }
+    }
+
+    /// The same wall under a saved wall's identity and name (MV-10).
+    pub fn named(mut self, name: &str, key_prefix: &str, label_prefix: &str) -> Self {
+        self.name = Some(name.to_string());
+        self.key_prefix = key_prefix.to_string();
+        self.label_prefix = label_prefix.to_string();
+        self
+    }
+
+    /// The same wall with a different layout: tiles whose keys survive are
+    /// the same tiles, with the same routes.
+    pub fn with_layout(&self, layout: Layout) -> Self {
+        Self {
+            layout: Arc::new(layout),
+            ..self.clone()
         }
     }
 
@@ -118,10 +151,29 @@ impl Wall {
 
     /// What the window is called.
     pub fn title(&self) -> String {
+        if let Some(name) = &self.name {
+            return name.clone();
+        }
         match self.layout.name() {
             Some(name) => format!("LunaLux Multiviewer — {name}"),
             None => format!("LunaLux Multiviewer — {} tiles", self.layout.len()),
         }
+    }
+
+    /// A tile's key on the machine's node.
+    fn node_key(&self, key: &str) -> String {
+        format!("{}{key}", self.key_prefix)
+    }
+
+    /// What a controller calls a tile.
+    ///
+    /// The literal middle word is M6-08's argument, carried over: a
+    /// controller shows every node's receivers in one flat list, and
+    /// `multiview.PGM` says what kind of destination it is without anyone
+    /// having to know what `PGM` means on this machine. The machine's own
+    /// name is prefixed by the node itself, so it is not repeated here.
+    fn node_label(&self, label: &str) -> String {
+        format!("{}.{label}", self.label_prefix)
     }
 
     /// Turn "what is in each tile" into the sources to start and the
@@ -162,11 +214,36 @@ impl Wall {
     }
 }
 
+/// What one tile is showing, for the wall's settings page and its API.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TileStatus {
+    pub key: String,
+    pub label: String,
+    /// What is in it, in words; `None` for an empty tile.
+    pub source: Option<String>,
+    /// Whether a controller put it there (rather than the command line).
+    pub routed: bool,
+    pub packets: u64,
+    pub lost: u64,
+    pub damaged: u64,
+}
+
+/// Every tile's [`TileStatus`], published by the patch thread for anyone
+/// who asks — the settings page reads it without reaching into the wall.
+pub type Board = Arc<Mutex<Vec<TileStatus>>>;
+
+/// Something to do to the tiles while the wall is up (MV-10).
+pub enum Change {
+    /// A new layout, or the same one with tiles renamed.
+    Wall(Wall),
+}
+
 /// This wall's tiles, advertised on the machine's node.
 pub struct Node {
     client: Arc<Client>,
     stop: Arc<AtomicBool>,
     patcher: Sender<Patcher>,
+    changes: Sender<Change>,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -178,7 +255,7 @@ impl Node {
     /// a wall with no NMOS presence and a sentence saying so — and the
     /// manual door still works, which is the whole of ADR 0022's "with no
     /// host present, an app has no NMOS presence but still works".
-    pub fn attach(wall: Wall, port: u16, filled: Vec<Option<Tenant>>) -> Self {
+    pub fn attach(wall: Wall, port: u16, filled: Vec<Option<Tenant>>, board: Board) -> Self {
         let client = Arc::new(Client::attach(APP, &std::process::id().to_string(), port));
         // What a tile can be given (MV-07): asked of the codec directory a
         // routed tile finds its decoder in, the way Bench's viewer slots
@@ -188,19 +265,7 @@ impl Node {
         // the next start.
         let media_types = lunalux_codec_host::decodable_media_types(wall.codec_dir.as_deref());
         lunalux_log::say!("lunalux-multiview: tiles accept {}", media_types.join(", "));
-        let accepted: Vec<&str> = media_types.iter().map(String::as_str).collect();
-        for tile in wall.layout().tiles() {
-            client.register_receiver_accepting(
-                tile.key(),
-                &label_for(tile.label()),
-                &format!(
-                    "A tile of the LunaLux multiviewer on this machine ({})",
-                    wall.title()
-                ),
-                wall.iface.as_deref(),
-                &accepted,
-            );
-        }
+        register(&client, &wall, &media_types);
         // Deliberately nothing else is reported here. A receiver that has
         // just been registered is already not receiving, and saying so
         // before the registration has reached the service is a race that
@@ -209,6 +274,8 @@ impl Node {
 
         let stop = Arc::new(AtomicBool::new(false));
         let (patcher_tx, patcher_rx) = mpsc::channel::<Patcher>();
+        let (changes_tx, changes_rx) = mpsc::channel::<Change>();
+        publish(&board, &wall, &filled, None);
         let thread = {
             let client = Arc::clone(&client);
             let stop = Arc::clone(&stop);
@@ -220,7 +287,13 @@ impl Node {
                     let Ok(patcher) = patcher_rx.recv() else {
                         return;
                     };
-                    patch_loop(&wall, &client, &stop, &patcher, filled);
+                    let mut tiles = Tiles {
+                        wall,
+                        media_types,
+                        filled,
+                        board,
+                    };
+                    patch_loop(&mut tiles, &client, &stop, &patcher, &changes_rx);
                 })
                 .ok()
         };
@@ -228,8 +301,16 @@ impl Node {
             client,
             stop,
             patcher: patcher_tx,
+            changes: changes_tx,
             thread,
         }
+    }
+
+    /// How to change the tiles while the wall is up — a new layout, or
+    /// tiles renamed (MV-10). Never blocks: the patch thread applies a
+    /// change on its next turn, which is a quarter of a second at most.
+    pub fn changer(&self) -> Sender<Change> {
+        self.changes.clone()
     }
 
     /// The line the no-signal card shows about this machine's NMOS
@@ -265,20 +346,51 @@ impl Drop for Node {
         // ends, instead of the join below waiting on it for ever.
         let (closed, _) = mpsc::channel();
         drop(std::mem::replace(&mut self.patcher, closed));
+        let (closed, _) = mpsc::channel();
+        drop(std::mem::replace(&mut self.changes, closed));
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
         }
     }
 }
 
+/// Advertise every tile of `wall` on the node — or re-advertise it, which
+/// is how a renamed tile's new label reaches a controller: same key, same
+/// NMOS resource, new label.
+fn register(client: &Client, wall: &Wall, media_types: &[String]) {
+    let accepted: Vec<&str> = media_types.iter().map(String::as_str).collect();
+    for tile in wall.layout().tiles() {
+        client.register_receiver_accepting(
+            &wall.node_key(tile.key()),
+            &wall.node_label(tile.label()),
+            &format!(
+                "A tile of the LunaLux multiviewer on this machine ({})",
+                wall.title()
+            ),
+            wall.iface.as_deref(),
+            &accepted,
+        );
+    }
+}
+
+/// What the patch thread keeps between turns.
+struct Tiles {
+    wall: Wall,
+    media_types: Vec<String>,
+    /// One entry per tile of `wall`, in layout order.
+    filled: Vec<Option<Tenant>>,
+    board: Board,
+}
+
 /// A controller's activations, reconciled onto the wall until the window
-/// goes away.
+/// goes away — and, since MV-10, the operator's changes to the tiles
+/// themselves.
 fn patch_loop(
-    wall: &Wall,
+    tiles: &mut Tiles,
     client: &Client,
     stop: &AtomicBool,
     patcher: &Patcher,
-    mut filled: Vec<Option<Tenant>>,
+    changes: &Receiver<Change>,
 ) {
     // Said once, attached or not. "This machine has no node service
     // running, so nothing can route to these tiles" is exactly as
@@ -289,7 +401,7 @@ fn patch_loop(
     let said_by = std::time::Instant::now() + Duration::from_secs(3);
     while !stop.load(Ordering::Relaxed) {
         std::thread::sleep(POLL);
-        report_tiles(wall, client, patcher, &filled);
+        report_tiles(tiles, client, patcher);
         if !said_presence {
             let presence = client.presence();
             if presence.attached || std::time::Instant::now() >= said_by {
@@ -299,8 +411,16 @@ fn patch_loop(
         }
 
         let mut changed = false;
+        while let Ok(Change::Wall(wall)) = changes.try_recv() {
+            relayout(tiles, client, wall);
+            changed = true;
+        }
+
+        let wall = &tiles.wall;
+        let filled = &mut tiles.filled;
         for (index, tile) in wall.layout().tiles().iter().enumerate() {
-            let Some(change) = client.take_change(tile.key()) else {
+            let node_key = wall.node_key(tile.key());
+            let Some(change) = client.take_change(&node_key) else {
                 continue;
             };
             match (change.receiving, change.sdp) {
@@ -313,6 +433,7 @@ fn patch_loop(
                     filled[index] = Some(Tenant {
                         spec: wall.spec_for_sdp(format!("routed to {}", tile.key()), sdp),
                         routed: true,
+                        source: change.label.clone(),
                     });
                     changed = true;
                 }
@@ -326,7 +447,7 @@ fn patch_loop(
                          SDP, so there is nothing to decode; the tile stays as it was",
                         tile.label()
                     );
-                    client.receiver_closed(tile.key());
+                    client.receiver_closed(&node_key);
                 }
                 (false, _) => {
                     // Only a stream a controller put here may be taken away
@@ -338,7 +459,7 @@ fn patch_loop(
                         Some(true) => {
                             filled[index] = None;
                             lunalux_log::say!("lunalux-multiview: tile {} cleared", tile.label());
-                            client.receiver_closed(tile.key());
+                            client.receiver_closed(&node_key);
                             changed = true;
                         }
                         Some(false) => lunalux_log::say!(
@@ -346,7 +467,7 @@ fn patch_loop(
                              it was put there by hand, so it stays; route a stream here to replace it",
                             tile.label()
                         ),
-                        None => client.receiver_closed(tile.key()),
+                        None => client.receiver_closed(&node_key),
                     }
                 }
             }
@@ -355,7 +476,7 @@ fn patch_loop(
             continue;
         }
 
-        match rebuild(wall, patcher.showing().as_ref(), &filled) {
+        match rebuild(&tiles.wall, patcher.showing().as_ref(), &tiles.filled) {
             Ok((sources, composition)) => {
                 if !patcher.patch(sources, composition) {
                     // The window has gone. Nothing left to patch.
@@ -372,6 +493,70 @@ fn patch_loop(
     }
 }
 
+/// Take a new layout while the wall is up (MV-10).
+///
+/// A tile is its key: one whose key is in both layouts keeps what it was
+/// showing and its route, wherever it now sits and whatever it is now
+/// called. A tile that is gone is put away rather than deleted — its
+/// route is kept by the node, so going from a 3x3 to a 2x2 and back
+/// brings tiles 5 to 9 back routed, which is what an operator trying
+/// layouts on a live wall expects. New tiles arrive empty.
+fn relayout(tiles: &mut Tiles, client: &Client, wall: Wall) {
+    let old = std::mem::replace(&mut tiles.wall, wall);
+    let mut filled = vec![None; tiles.wall.layout().len()];
+    for (index, tile) in old.layout().tiles().iter().enumerate() {
+        match tiles.wall.layout().index_of(tile.key()) {
+            Some(to) => filled[to] = tiles.filled.get_mut(index).and_then(Option::take),
+            None => client.leave(&old.node_key(tile.key())),
+        }
+    }
+    tiles.filled = filled;
+    register(client, &tiles.wall, &tiles.media_types);
+    lunalux_log::say!(
+        "lunalux-multiview: the wall is now {} tiles ({})",
+        tiles.wall.layout().len(),
+        tiles
+            .wall
+            .layout()
+            .tiles()
+            .iter()
+            .map(|tile| tile.label())
+            .collect::<Vec<_>>()
+            .join(", ")
+    );
+}
+
+/// Put every tile's status on the board.
+fn publish(
+    board: &Board,
+    wall: &Wall,
+    filled: &[Option<Tenant>],
+    counters: Option<&[Option<Counters>]>,
+) {
+    let statuses = wall
+        .layout()
+        .tiles()
+        .iter()
+        .enumerate()
+        .map(|(index, tile)| {
+            let tenant = filled.get(index).and_then(Option::as_ref);
+            let meter = counters.and_then(|c| c.get(index).copied().flatten());
+            TileStatus {
+                key: tile.key().to_string(),
+                label: tile.label().to_string(),
+                source: tenant.map(|tenant| tenant.source.clone()),
+                routed: tenant.is_some_and(|tenant| tenant.routed),
+                packets: meter.map_or(0, |m| m.packets),
+                lost: meter.map_or(0, |m| m.packets_lost),
+                damaged: meter.map_or(0, |m| m.frames_damaged),
+            }
+        })
+        .collect();
+    *board
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = statuses;
+}
+
 /// What every tile is getting, sampled for the node service (N-13): the
 /// running totals of the stream drawn in it, or nothing for a tile with
 /// nothing in it. The client turns them into each tile's once-a-second
@@ -381,9 +566,10 @@ fn patch_loop(
 /// A tile is matched to its stream by what it asked for, not by position:
 /// a tile a controller described that this machine could not receive has
 /// no stream, and says so, rather than borrowing its neighbour's.
-fn report_tiles(wall: &Wall, client: &Client, patcher: &Patcher, filled: &[Option<Tenant>]) {
+fn report_tiles(tiles: &Tiles, client: &Client, patcher: &Patcher) {
     let showing = patcher.showing();
-    for (tile, tenant) in wall.layout().tiles().iter().zip(filled) {
+    let mut all = Vec::with_capacity(tiles.filled.len());
+    for (tile, tenant) in tiles.wall.layout().tiles().iter().zip(&tiles.filled) {
         let counters = tenant.as_ref().and_then(|tenant| {
             showing
                 .streams()
@@ -391,8 +577,10 @@ fn report_tiles(wall: &Wall, client: &Client, patcher: &Patcher, filled: &[Optio
                 .find(|stream| stream.spec() == &tenant.spec)
                 .map(|stream| counters(stream))
         });
-        client.receiver_counters(tile.key(), counters);
+        client.receiver_counters(&tiles.wall.node_key(tile.key()), counters);
+        all.push(counters);
     }
+    publish(&tiles.board, &tiles.wall, &tiles.filled, Some(&all));
 }
 
 /// One stream's running totals. A compressed stream's own counters where
@@ -448,17 +636,6 @@ fn rebuild(
     // An empty set is fine: every tile empty is a wall waiting to be
     // routed to, which a controller clearing the last tile produces.
     Ok((showing.patch(&specs)?, composition))
-}
-
-/// What a controller calls this tile.
-///
-/// The literal middle word is M6-08's argument, carried over: a controller
-/// shows every node's receivers in one flat list, and `multiview.PGM` says
-/// what kind of destination it is without anyone having to know what `PGM`
-/// means on this machine. The machine's own name is prefixed by the node
-/// itself, so it is not repeated here.
-fn label_for(label: &str) -> String {
-    format!("multiview.{label}")
 }
 
 #[cfg(test)]

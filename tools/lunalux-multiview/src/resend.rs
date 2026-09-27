@@ -51,7 +51,6 @@ use lunalux_stream::{
     CodedSender, CodedSenderConfig, CodedSenderInterval, CodedSenderStatsSnapshot, Engine,
     PlanarFrame, ProducerFrames,
 };
-use lunalux_timebase::{SystemTimeBase, TimeBase};
 use lunalux_view::resend::{ComposeStats, WallSink};
 
 use crate::nmos_sender::{Advert, SenderPresence};
@@ -103,9 +102,23 @@ pub struct Resend {
     /// pass so the end-of-run panel has it without reaching across a
     /// thread boundary.
     compose: Arc<Mutex<ComposeStats>>,
+    /// The sender's NMOS presence, which lives as long as it.
     node: Option<SenderPresence>,
     raster: (u32, u32),
-    labels: bool,
+    /// Whether the wall's words are burnt in. Shared with every sink this
+    /// re-send hands out, so switching labels off on the wall's page takes
+    /// them off the wire at the next frame rather than at the next start
+    /// (MV-10).
+    labels: Arc<AtomicBool>,
+    /// Held by every sink this re-send hands out. When this is the only
+    /// holder left, the render thread has let go of the sinks and the
+    /// sender can be torn down without a frame in flight into it (MV-10).
+    lease: Arc<()>,
+    /// Where it goes, at what rate, and on which clock — for the wall's
+    /// page.
+    destination: SocketAddrV4,
+    fps: u32,
+    clock: String,
     /// What the flow calls itself (`pyrowave`), carried so every sink
     /// this re-send hands out can name it in its tick.
     media_subtype: String,
@@ -127,7 +140,9 @@ impl Resend {
     pub fn start(options: &ReSendOptions) -> Result<Self, String> {
         let (registry, plugin) = load_codec(options)?;
 
-        let timebase: Arc<dyn TimeBase> = Arc::new(SystemTimeBase::new());
+        // This machine's PTP clock when it has one (MV-10): the SDP names
+        // whichever clock this is, because the engine reads it off here.
+        let (timebase, clock) = crate::clock::timebase();
         let mut engine = Engine::new(timebase);
         let sender = engine
             .add_coded_sender(sender_config(options, &plugin)?, &plugin)
@@ -178,7 +193,7 @@ impl Resend {
 
         lunalux_log::say!(
             "lunalux-multiview: re-sending the wall as {} to {} ({}x{} {} fps, {} bpp, 4:4:4 \
-             10-bit, surface path)",
+             10-bit, surface path), {clock}",
             plugin.info().media_subtype,
             options.destination,
             options.width,
@@ -195,7 +210,11 @@ impl Resend {
             compose: Arc::new(Mutex::new(ComposeStats::default())),
             node,
             raster: (options.width, options.height),
-            labels: options.labels,
+            labels: Arc::new(AtomicBool::new(options.labels)),
+            lease: Arc::new(()),
+            destination: options.destination,
+            fps: options.fps,
+            clock,
             media_subtype: plugin.info().media_subtype.clone(),
             tick: Arc::new(Mutex::new(TickClock {
                 started: Instant::now(),
@@ -219,10 +238,56 @@ impl Resend {
             submitted: Arc::clone(&self.submitted),
             compose: Arc::clone(&self.compose),
             raster: self.raster,
-            labels: self.labels,
+            labels: Arc::clone(&self.labels),
             media_subtype: self.media_subtype.clone(),
             tick: Arc::clone(&self.tick),
+            _lease: Arc::clone(&self.lease),
         })
+    }
+
+    /// Burn the wall's words in, or stop (MV-10). Takes effect at the next
+    /// composed frame.
+    pub fn set_labels(&self, on: bool) {
+        self.labels.store(on, Ordering::Relaxed);
+    }
+
+    /// Stop composing into this sender, ahead of taking it down: the
+    /// render thread stops asking it for frames at its next pass.
+    pub fn stop_frames(&self) {
+        self.enabled.store(false, Ordering::Relaxed);
+    }
+
+    /// Whether every sink this re-send handed out has been let go of — the
+    /// render thread's cue, read from here, that tearing it down now cannot
+    /// catch a frame on its way in.
+    pub fn released(&self) -> bool {
+        Arc::strong_count(&self.lease) == 1
+    }
+
+    /// Where the wall is going.
+    pub fn destination(&self) -> SocketAddrV4 {
+        self.destination
+    }
+
+    /// The raster and rate it is going at.
+    pub fn format(&self) -> (u32, u32, u32) {
+        (self.raster.0, self.raster.1, self.fps)
+    }
+
+    /// Which clock it runs on, in a sentence.
+    pub fn clock(&self) -> &str {
+        &self.clock
+    }
+
+    /// What the machine's node says about this sender — how a controller
+    /// finds it, or why nothing can — for the wall's page.
+    pub fn nmos(&self) -> Option<String> {
+        self.node.as_ref().and_then(SenderPresence::identity)
+    }
+
+    /// What the flow calls itself (`pyrowave`).
+    pub fn media_subtype(&self) -> &str {
+        &self.media_subtype
     }
 
     /// Counters as of now — the C-01 panel's numbers for this sender.
@@ -244,19 +309,10 @@ impl Resend {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    /// Whether the transmission is on right now.
-    ///
-    /// Read by the acceptance harness, which drives an IS-05 enable and
-    /// disable and has to be able to see the sender agree.
-    #[allow(dead_code)]
+    /// Whether the transmission is on right now — off when a controller
+    /// stopped it over IS-05.
     pub fn enabled(&self) -> bool {
         self.enabled.load(Ordering::Relaxed)
-    }
-
-    /// The line the no-signal card and the log show about this sender's
-    /// NMOS presence.
-    pub fn identity(&self) -> Option<String> {
-        self.node.as_ref().and_then(SenderPresence::identity)
     }
 }
 
@@ -268,11 +324,11 @@ struct Sink {
     submitted: Arc<AtomicU64>,
     compose: Arc<Mutex<ComposeStats>>,
     raster: (u32, u32),
-    /// Fixed for the sink's life, like the raster: a flow whose burnt-in
-    /// text came and went mid-stream is not something a downstream
-    /// recorder should have to cope with. `--resend-labels` is a start-up
-    /// choice, not a control-plane one.
-    labels: bool,
+    /// Whether the wall's words are burnt in. Read every frame since
+    /// MV-10: the operator switching labels off on the wall's page is a
+    /// deliberate act, and the stream should do it then — not a start-up
+    /// choice that needs the output restarted to take effect.
+    labels: Arc<AtomicBool>,
     /// What the flow calls itself, for the tick's message line.
     media_subtype: String,
     /// When this sender last wrote a periodic tick to the run log, and
@@ -281,6 +337,8 @@ struct Sink {
     /// Shared with every clone of the sink so a wall with more than one
     /// of them still writes one tick per interval rather than one each.
     tick: Arc<Mutex<TickClock>>,
+    /// The re-send's lease: see [`Resend::released`].
+    _lease: Arc<()>,
 }
 
 /// The cadence state behind [`Sink`]'s periodic tick.
@@ -393,7 +451,7 @@ impl WallSink for Sink {
     }
 
     fn labels(&self) -> bool {
-        self.labels
+        self.labels.load(Ordering::Relaxed)
     }
 
     fn slots(&self) -> usize {
