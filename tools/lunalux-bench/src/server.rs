@@ -715,6 +715,10 @@ fn status_json(status: &BenchStatus, discovered: &Directory, app: &Arc<App>) -> 
         "version": crate::VERSION,
         // LX-07: which machine this page is, for its tab title.
         "machine": crate::node::tab_name(&app.config()),
+        // LX-07: whether a viewer window could open here. The app-grid
+        // launcher reads it to replace a Bench started outside the desktop
+        // session (`scripts/assets/linux/lunalux-bench-open`).
+        "has_display": crate::launcher::no_display().is_none(),
         "endpoint": status.endpoint,
         "interface": {
             "name": status.interface_name,
