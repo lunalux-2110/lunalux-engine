@@ -1,7 +1,7 @@
 # App icons
 
-`bench.png`, `viewer.png`, `uninstall.png` — one 1024x1024 PNG per shipped
-`.app`. `scripts/lib-build.sh`'s `lunalux_build_icns` turns each into that
+`bench.png`, `viewer.png`, `multiview.png`, `uninstall.png` — one 1024x1024
+PNG per shipped `.app`. `scripts/lib-build.sh`'s `lunalux_build_icns` turns each into that
 app's `.icns` at build time via `sips` + `iconutil`, no extra tooling.
 
 **These are generated, not hand-drawn.** The source of truth is the owner's
@@ -12,6 +12,7 @@ Icon Composer artwork in the sibling meta repo — one bundle per app:
 | Bench | `lunalux-meta/icon/LunaLuxIcon.icon` (a television) |
 | Viewer | `lunalux-meta/icon/LunaLuxViewIcon.icon` (a cat watching it) |
 | Uninstall | `lunalux-meta/icon/LunaLuxUninstall.icon` (it, in a recycling bin) |
+| Multiview | *none yet* — a placeholder (MV-10): four of Bench's televisions, two by two |
 
 A `.icon` bundle is an Xcode input, and this project builds with shell
 scripts, so `make-masters.swift` reproduces the composition each
@@ -29,6 +30,18 @@ To regenerate after editing any of the artwork:
         scripts/assets/icons/viewer.png    0.02585 0.00909 0.08783 0.69
     /tmp/mkicon "$ICON/LunaLuxUninstall.icon/Assets/2110 Trash 2.png" \
         scripts/assets/icons/uninstall.png 0.02585 0.00909 0.08783 0.72
+
+Multiview has no artwork of its own yet. Its placeholder is Bench's
+television tiled two by two by `make-wall-art.swift`, then flattened like
+the others:
+
+    swiftc -O scripts/assets/icons/make-wall-art.swift -o /tmp/mkwall
+    /tmp/mkwall "$ICON/LunaLuxIcon.icon/Assets/2110 tv 2.png" /tmp/wall-art.png
+    /tmp/mkicon /tmp/wall-art.png scripts/assets/icons/multiview.png \
+        0.02585 0.00909 0.08783 0.56
+
+When the owner draws the real one, flatten it the way the others are and
+drop the result in as `multiview.png`; nothing else changes.
 
 The colour is the shared `fill` from all three `icon.json` files: the three
 are a family, distinguished by their artwork rather than by tinting. (An

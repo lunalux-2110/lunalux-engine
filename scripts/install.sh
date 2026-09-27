@@ -35,14 +35,14 @@ for arg in "$@"; do
     esac
 done
 
-BINARIES=(lunalux-probe lunalux-pattern lunalux-viewer-dev lunalux-bench)
+BINARIES=(lunalux-probe lunalux-pattern lunalux-viewer-dev lunalux-multiview lunalux-bench)
 # R-02: the double-clickable apps. ~/Applications with --user (created if
 # it does not exist — Finder and Launchpad both already look there), or
 # the usual /Applications otherwise. Either way this is optional: an
 # operator who would rather just drag "LunaLux Bench.app" and
 # "LunaLux Viewer.app" out of this folder into Applications by hand can
 # do that instead of running this script at all for this part.
-APPS=("LunaLux Bench.app" "LunaLux Viewer.app")
+APPS=("LunaLux Bench.app" "LunaLux Viewer.app" "LunaLux Multiview.app")
 if [ "$PREFIX" = "$HOME/.local/bin" ]; then
     APP_PREFIX="$HOME/Applications"
 else
@@ -67,7 +67,7 @@ if [ "$UNINSTALL" -eq 1 ]; then
     # goes on to report a clean removal. The same list `scripts/package.sh`'s
     # `.pkg` uninstaller kills for the same reason — kept in sync with it by
     # hand, since neither is generated from the other.
-    LUNALUX_EXES=(lunalux-bench-app lunalux-viewer-dev lunalux-bench lunalux-probe lunalux-pattern)
+    LUNALUX_EXES=(lunalux-bench-app lunalux-viewer-dev lunalux-multiview lunalux-bench lunalux-probe lunalux-pattern)
     was_running=""
     for exe in "${LUNALUX_EXES[@]}"; do
         if pkill -x "$exe" 2>/dev/null; then

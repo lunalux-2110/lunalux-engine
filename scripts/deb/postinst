@@ -122,7 +122,7 @@ case "$1" in
         join_clock_group
         apply_udev_rule
         start_service
-        say "Open LunaLux Bench or LunaLux Viewer from your apps."
+        say "Open LunaLux Bench, LunaLux Viewer or LunaLux Multiview from your apps."
         ;;
     abort-upgrade|abort-remove|abort-deconfigure)
         ;;

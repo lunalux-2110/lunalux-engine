@@ -26,8 +26,8 @@ through Settings, is the only route, and the **Open Anyway** button
 only appears there *after* you've hit the block once in step 2 — so
 don't go looking for it first.
 
-The installer places **LunaLux Bench** and **LunaLux Viewer** in
-Applications, two command-line tools in `/usr/local/bin`, and grants
+The installer places **LunaLux Bench**, **LunaLux Viewer** and
+**LunaLux Multiview** in Applications, two command-line tools in `/usr/local/bin`, and grants
 one-time packet-capture permission (ADR 0012) as part of the same
 install — the one password prompt macOS asks for covers all of it.
 

@@ -341,4 +341,4 @@ case ":$PATH:" in
        say "      export PATH=\"$BIN_DIR:\$PATH\"" ;;
 esac
 say "Try:  lunalux-viewer-dev --synthetic --duration 10"
-say "      ...or LunaLux Viewer in the app grid (Super, then type LunaLux)."
+say "      ...or LunaLux Viewer or LunaLux Multiview in the app grid (Super, then type LunaLux)."
