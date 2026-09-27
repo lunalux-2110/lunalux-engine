@@ -203,6 +203,7 @@ fn sender(bytes: u64) -> SessionTraffic {
         kind: "sender",
         direction: Direction::Out,
         amount: Amount::WireBytes(bytes),
+        id: None,
     }
 }
 
@@ -213,6 +214,7 @@ fn receiver(bps: Option<f64>) -> SessionTraffic {
         kind: "receiver",
         direction: Direction::In,
         amount: Amount::Format(bps),
+        id: None,
     }
 }
 
@@ -268,6 +270,7 @@ fn a_receiver_that_reports_is_measured_and_carries_its_report() {
     };
     let reported = SessionTraffic {
         amount: Amount::Reported(report),
+        id: Some("7c1e0d6a-0000-4000-8000-000000000001".to_string()),
         ..receiver(None)
     };
     let u = interval(Counters::default(), Counters::default(), [&[], &[reported]]);
@@ -276,6 +279,10 @@ fn a_receiver_that_reports_is_measured_and_carries_its_report() {
     let json = u.to_json();
     let row = &json["lunalux"]["sessions"][0];
     assert_eq!(row["estimated"], false);
+    assert_eq!(
+        row["id"], "7c1e0d6a-0000-4000-8000-000000000001",
+        "a network view lines the row up with the destination by id"
+    );
     assert_eq!(row["report"]["frames_per_s"], 59.94);
     assert_eq!(row["report"]["packets_lost"], 12);
     assert_eq!(row["report"]["last_frame_age_ms"], 3000);

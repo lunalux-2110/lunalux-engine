@@ -154,6 +154,7 @@ impl Sampler {
                         Amount::Reported(report) => Some(report),
                         _ => None,
                     },
+                    id: session.id.clone(),
                 }
             })
             .collect();
@@ -210,6 +211,7 @@ pub fn sessions(app: &App) -> Vec<SessionTraffic> {
             amount: Amount::WireBytes(
                 stats.payload_bytes + stats.tx_packets * super::WIRE_HEADER_BYTES,
             ),
+            id: None,
         });
     }
     // N-13: every receiver on this machine's node that has said what it is
@@ -230,6 +232,7 @@ pub fn sessions(app: &App) -> Vec<SessionTraffic> {
             kind: "receiver",
             direction: Direction::In,
             amount: Amount::Reported(report),
+            id: app.node().receiver_id(&key).map(|id| id.to_string()),
         });
     }
     for source in app.live_watch_sources() {
@@ -247,6 +250,7 @@ pub fn sessions(app: &App) -> Vec<SessionTraffic> {
             kind: "receiver",
             direction: Direction::In,
             amount,
+            id: None,
         });
     }
     sessions

@@ -189,6 +189,11 @@ pub struct SessionTraffic {
     pub kind: &'static str,
     pub direction: Direction,
     pub amount: Amount,
+    /// The NMOS id of the receiver this row is (N-13), so a network view
+    /// reading another machine's document can lay the row's report over
+    /// the destination a controller lists. `None` for anything that is not
+    /// a receiver on the node.
+    pub id: Option<String>,
 }
 
 /// What the sampler needs to know about the machine that is not a counter.
@@ -265,6 +270,8 @@ pub struct SessionRate {
     /// A receiver's own report of what it is getting (N-13), when it made
     /// one.
     pub report: Option<ReceiverReport>,
+    /// See [`SessionTraffic::id`].
+    pub id: Option<String>,
 }
 
 /// The machine over the last interval: what the page, the API and the log
@@ -387,6 +394,7 @@ impl Utilization {
                 "other_tx_bps": media.map(|m| (m.tx_bps - lunalux_tx).max(0.0).round()),
                 "sessions": self.sessions.iter().map(|s| json!({
                     "label": s.label,
+                    "id": s.id,
                     "kind": s.kind,
                     "direction": s.direction.as_str(),
                     "bps": s.bps.map(f64::round),
