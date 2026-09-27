@@ -50,9 +50,10 @@ To remove everything this installed: `./uninstall.sh` (or
 ## Using it
 
 **LunaLux Bench** — double-click it in Applications. It picks a free port,
-starts the bench server, and opens your browser on it; a menu-bar item
-says it's running and stops it cleanly on Quit (no orphaned process left
-holding the port). If a different build of Bench is already running, it
+starts the bench server, and opens your browser on it. It sits in the
+Dock while it runs: click the icon to open the page again, and quit it
+like any app (⌘Q, or Quit from the Dock or its menu-bar item) — that
+stops the bench cleanly, with no orphaned process left holding the port. If a different build of Bench is already running, it
 asks rather than silently sharing the port with it.
 
 **LunaLux Viewer** — double-click it in Applications. It opens on

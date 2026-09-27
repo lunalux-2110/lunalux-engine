@@ -21,9 +21,16 @@
 #    through `sudo` when this runs in a terminal a person can answer, and
 #    as a printed line for them to run when it does not (an ssh one-shot).
 #    `--no-caps` skips it. Without the capabilities everything still runs,
-#    at ordinary priority. The Viewer's launcher and icon go to
-#    ~/.local/share/applications and ~/.local/share/icons (LX-05), so it is
-#    in the app grid with the Mac's icon. Uninstall is `rm` of those files.
+#    at ordinary priority. The launchers and icons go to
+#    ~/.local/share/applications and ~/.local/share/icons (LX-05), so
+#    Viewer and Bench are in the app grid with the Mac's icons.
+#  - **Bench runs as the .deb's does (LX-07)**: a systemd user service,
+#    ~/.config/systemd/user/lunalux-bench.service, tied to the desktop
+#    session so the viewers it opens have a screen. Each update restarts it
+#    on the new build when the desktop is up, and replaces a Bench started
+#    any other way (over ssh, from a terminal). The Bench launcher starts
+#    the service and opens the page. Uninstall is `rm` of those files and
+#    `systemctl --user disable --now lunalux-bench.service`.
 #  - **No release tarball**, because there is none for Linux: the Mac
 #    updates *to* a build, and this box updates *by* building. That is the
 #    whole difference. `gh` is not required (though it is used to clone if
@@ -72,6 +79,8 @@ installed_name() {
 
 APPS_DIR="${LUNALUX_APPS_DIR:-$HOME/.local/share/applications}"
 ICONS_DIR="${LUNALUX_ICONS_DIR:-$HOME/.local/share/icons}"
+UNIT_DIR="${LUNALUX_UNIT_DIR:-$HOME/.config/systemd/user}"
+UNIT=lunalux-bench.service
 
 say() { printf '%s\n' "$*"; }
 die() { printf 'linux-dev-update: %s\n' "$*" >&2; exit 1; }
@@ -160,8 +169,8 @@ if [ "${1:-}" = "setup" ]; then
         say "Operator .deb: lunalux $(dpkg-query -W -f='${Version}' lunalux) is installed too, in /usr/bin."
         say "  In a terminal, your $BIN_DIR copies come first on PATH."
         say "  In the app grid, your launchers replace the packaged ones of the same name."
-        say "  The package's Bench starts at login and holds Bench's port. To run your own instead:"
-        say "    systemctl --user mask --now lunalux-bench.service"
+        say "  Bench: your $UNIT_DIR/$UNIT replaces the package's for this account,"
+        say "  so the Bench that starts at login is yours."
         say ""
     fi
     if [ -d "$CHECKOUT/.git" ]; then
@@ -188,10 +197,18 @@ if [ "${1:-}" = "setup" ]; then
             say "  $b  (not installed)"
         fi
     done
-    if [ -f "$APPS_DIR/org.lunalux.viewer.desktop" ]; then
-        say "  LunaLux Viewer in the app grid ($APPS_DIR)"
+    for app in viewer bench; do
+        name="LunaLux ${app^}"
+        if [ -f "$APPS_DIR/org.lunalux.$app.desktop" ]; then
+            say "  $name in the app grid ($APPS_DIR)"
+        else
+            say "  $name in the app grid  (not installed)"
+        fi
+    done
+    if [ -f "$UNIT_DIR/$UNIT" ] && [ ! -L "$UNIT_DIR/$UNIT" ]; then
+        say "  Bench service: $UNIT_DIR/$UNIT ($(systemctl --user is-active "$UNIT" 2>/dev/null || echo unknown))"
     else
-        say "  LunaLux Viewer in the app grid  (not installed)"
+        say "  Bench service  (not installed)"
     fi
     say ""
     say "Nothing was changed. Run without 'setup' to update."
@@ -331,6 +348,65 @@ if [ -d "$ASSETS" ]; then
     command -v update-desktop-database >/dev/null 2>&1 \
         && update-desktop-database -q "$APPS_DIR" 2>/dev/null || true
     touch "$ICONS_DIR/hicolor" 2>/dev/null || true
+    # What Bench's launcher runs (LX-07): beside lunalux-bench, which is
+    # how it finds the Bench to ask for the page's address.
+    cp "$ASSETS/lunalux-bench-open" "$BIN_DIR/.lunalux-bench-open.new"
+    chmod +x "$BIN_DIR/.lunalux-bench-open.new"
+    mv -f "$BIN_DIR/.lunalux-bench-open.new" "$BIN_DIR/lunalux-bench-open"
+    say "    lunalux-bench-open (to $BIN_DIR)"
+fi
+
+# ----------------------------------------------------------- Bench service
+
+# LX-07: Bench as the .deb runs it — a user service in the desktop session
+# — so a Bench this script leaves running can open viewers. On the bench day
+# of 2026-09-26, a Bench started over ssh had no display: it accepted
+# routes and opened nothing. The unit is the .deb's own, pointed at this
+# build. In ~/.config it outranks the package's copy in /usr/lib for this
+# account, so a box with both runs this one; it also replaces a mask an
+# earlier version of this script told a dev box to make.
+TEMPLATE="$CHECKOUT/scripts/deb/$UNIT"
+# An installed Bench, by its command line: this build, the package's, or
+# either by bare name. Never a Bench a test or a gate runs out of a
+# target/ directory on this box.
+INSTALLED_BENCH="^($BIN_DIR/|/usr/bin/)?lunalux-bench( |\$)"
+if [ -f "$TEMPLATE" ] && command -v systemctl >/dev/null 2>&1; then
+    say "==> installing Bench's service to $UNIT_DIR"
+    mkdir -p "$UNIT_DIR"
+    {
+        say "# Written by scripts/linux-dev-update.sh from scripts/deb/$UNIT;"
+        say "# only ExecStart differs. Re-written by every update."
+        sed -E "s|^ExecStart=/usr/bin/lunalux-bench|ExecStart=$BIN_DIR/lunalux-bench|" "$TEMPLATE"
+    } > "$UNIT_DIR/.$UNIT.new"
+    mv -f "$UNIT_DIR/.$UNIT.new" "$UNIT_DIR/$UNIT"
+    if ! systemctl --user daemon-reload 2>/dev/null; then
+        say "    no user manager to talk to from here (log in to the desktop, then run this again)."
+    else
+        systemctl --user enable --quiet "$UNIT" 2>/dev/null || true
+        if systemctl --user is-active --quiet graphical-session.target 2>/dev/null; then
+            # The desktop is up: run the new build there now. A Bench that
+            # is not the service's (started over ssh or from a terminal)
+            # is stopped first — it holds the port the service needs.
+            systemctl --user stop "$UNIT" 2>/dev/null || true
+            if pkill -u "$(id -u)" -f "$INSTALLED_BENCH" 2>/dev/null; then
+                say "    stopped a Bench that was running outside the service"
+                for _ in $(seq 1 20); do
+                    pgrep -u "$(id -u)" -f "$INSTALLED_BENCH" >/dev/null || break
+                    sleep 0.25
+                done
+            fi
+            if systemctl --user start "$UNIT"; then
+                say "    Bench is running in the desktop session ($COMMIT)"
+            else
+                say "    Bench did not start: journalctl --user -u $UNIT -n 30"
+            fi
+        else
+            say "    nobody is logged in to the desktop: Bench starts at the next desktop login."
+            if pgrep -u "$(id -u)" -f "$INSTALLED_BENCH" >/dev/null; then
+                say "    A Bench is running now outside the desktop session; it cannot open viewers."
+            fi
+        fi
+    fi
 fi
 
 say ""
@@ -340,5 +416,5 @@ case ":$PATH:" in
     *) say "NOTE: $BIN_DIR is not on this shell's PATH — log in again, or"
        say "      export PATH=\"$BIN_DIR:\$PATH\"" ;;
 esac
-say "Try:  lunalux-viewer-dev --synthetic --duration 10"
-say "      ...or LunaLux Viewer in the app grid (Super, then type LunaLux)."
+say "Try:  LunaLux Bench or LunaLux Viewer in the app grid (Super, then type LunaLux)."
+say "      ...or lunalux-viewer-dev --synthetic --duration 10"

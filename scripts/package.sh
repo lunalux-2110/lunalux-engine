@@ -107,7 +107,7 @@ set -u
 
 # Stop anything still running FIRST. Deleting a running binary on macOS
 # does not stop it: the process holds the inode and keeps going. Bench is
-# a menu-bar agent serving a local web page, so without this an uninstall
+# an app serving a local web page, so without this an uninstall
 # leaves 127.0.0.1 still answering, the port still held, and capture
 # possibly still live — while the dialog claims everything is gone.
 #

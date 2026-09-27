@@ -57,6 +57,41 @@ pub(crate) fn operator_package() -> &'static str {
     Layout::HOST.package_name()
 }
 
+/// Why a viewer window cannot open on this machine at all, or `None` when
+/// it can.
+///
+/// LX-07. On the bench day of 2026-09-26 a Bench started over ssh — no
+/// `WAYLAND_DISPLAY`, no `DISPLAY` — accepted routes and then failed to open
+/// any viewer: the route flipped back to unpatched with no message. A
+/// window this machine starts inherits Bench's environment, so a Bench with
+/// no display can say so before it tries. macOS has no equivalent: its
+/// window server is the login session, not a variable.
+pub(crate) fn no_display() -> Option<&'static str> {
+    if cfg!(target_os = "macos") {
+        return None;
+    }
+    no_display_in(
+        std::env::var_os("WAYLAND_DISPLAY").as_deref(),
+        std::env::var_os("DISPLAY").as_deref(),
+    )
+}
+
+/// [`no_display`] on the two variables it reads, so a test can hand it
+/// both cases without touching this process's environment.
+fn no_display_in(
+    wayland: Option<&std::ffi::OsStr>,
+    x11: Option<&std::ffi::OsStr>,
+) -> Option<&'static str> {
+    let set = |value: Option<&std::ffi::OsStr>| value.is_some_and(|v| !v.is_empty());
+    if set(wayland) || set(x11) {
+        return None;
+    }
+    Some(
+        "this machine has no display for a viewer. LunaLux Bench is running outside the \
+         desktop session. Open LunaLux Bench from the app grid to run it on the desktop.",
+    )
+}
+
 impl Layout {
     /// The one this build's operator package uses.
     const HOST: Layout = if cfg!(target_os = "macos") {
@@ -410,6 +445,15 @@ impl ProcessLauncher for SystemProcessLauncher {
         on_stderr: LineSink,
         on_stdout: LineSink,
     ) -> Result<Box<dyn LaunchedProcess>, String> {
+        // LX-07: a Bench with no display says so, rather than starting a
+        // window that exits before it opens. Here, in the real launcher,
+        // so that a slot's window and a Watch window both say it, and a
+        // test's fake launcher is not asked about a screen it never uses.
+        if binary == Binary::Viewer {
+            if let Some(why) = no_display() {
+                return Err(why.to_string());
+            }
+        }
         let path = ensure_binary(binary, on_stderr.as_ref())?;
         let full_args = with_log(
             with_watch_parent(args, std::process::id()),
@@ -542,6 +586,19 @@ impl LaunchedProcess for SystemProcess {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_bench_with_neither_display_variable_has_no_display_for_a_viewer() {
+        use std::ffi::OsStr;
+        let why = no_display_in(None, None).expect("nothing to open a window on");
+        assert!(
+            why.starts_with("this machine has no display for a viewer"),
+            "{why}"
+        );
+        assert!(no_display_in(Some(OsStr::new("")), Some(OsStr::new(""))).is_some());
+        assert_eq!(no_display_in(Some(OsStr::new("wayland-0")), None), None);
+        assert_eq!(no_display_in(None, Some(OsStr::new(":0"))), None);
+    }
 
     #[test]
     fn every_launch_is_told_who_to_watch() {

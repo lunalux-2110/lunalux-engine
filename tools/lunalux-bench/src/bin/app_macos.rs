@@ -14,8 +14,9 @@
 //!    never a spawned child. That is what makes "quit the app" and "the
 //!    server is gone, no orphan process holding the port" the same fact:
 //!    there is nothing left to leak once this process exits.
-//! 3. Open the default browser on the page, and put a menu-bar item up
-//!    that says it is running and can stop it.
+//! 3. Open the default browser on the page, and be an app: in the Dock
+//!    while it runs, the page again when it is opened again, and gone on
+//!    ⌘Q or Quit (LX-07). A menu-bar item offers the same two things.
 //!
 //! macOS only: on every other OS this binary is a one-line stub so
 //! `cargo build --workspace` stays green on Linux CI (`Cargo.toml` gates
@@ -50,15 +51,14 @@ mod macos {
     use std::time::Duration;
 
     use objc2::rc::Retained;
-    use objc2::runtime::AnyObject;
-    use objc2::{
-        define_class, msg_send, sel, AnyThread, DefinedClass, MainThreadMarker, MainThreadOnly,
-    };
+    use objc2::runtime::{AnyObject, ProtocolObject};
+    use objc2::{define_class, msg_send, sel, DefinedClass, MainThreadMarker, MainThreadOnly};
     use objc2_app_kit::{
         NSAlert, NSAlertFirstButtonReturn, NSAlertSecondButtonReturn, NSAlertStyle, NSApplication,
-        NSApplicationActivationPolicy, NSMenu, NSMenuItem, NSStatusBar, NSVariableStatusItemLength,
+        NSApplicationActivationPolicy, NSApplicationDelegate, NSMenu, NSMenuItem, NSStatusBar,
+        NSVariableStatusItemLength,
     };
-    use objc2_foundation::{NSObject, NSObjectProtocol, NSString};
+    use objc2_foundation::{NSNotification, NSObject, NSObjectProtocol, NSString};
 
     use lunalux_bench::app::App;
     use lunalux_config::Config;
@@ -107,7 +107,10 @@ mod macos {
             std::process::exit(0);
         };
 
-        let owns_server = matches!(action, Action::Serve(_));
+        // The server this process runs, kept so that quitting can take it
+        // off the network the way `/api/shutdown` does. `None` when this
+        // launch adopted a Bench that was already running.
+        let mut served: Option<std::sync::Arc<App>> = None;
         let port = match action {
             Action::Serve(port) => {
                 let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port);
@@ -154,6 +157,7 @@ mod macos {
                 // forever, so a binding would drop here and withdraw the
                 // advertisement seconds after making it.
                 std::mem::forget(nmos.advertisement);
+                served = Some(std::sync::Arc::clone(&app));
                 std::thread::Builder::new()
                     .name("bench-app-server".into())
                     .spawn(move || {
@@ -174,7 +178,7 @@ mod macos {
 
         let url = format!("http://127.0.0.1:{port}");
         open_url(&url);
-        run_menu_bar(mtm, url, owns_server)
+        run_app(mtm, url, port, served)
     }
 
     /// Looks at the configured port and decides what to do, asking the
@@ -291,105 +295,156 @@ mod macos {
         let _ = std::process::Command::new("/usr/bin/open").arg(url).spawn();
     }
 
-    /// The instance variables the menu's action target needs: just enough
-    /// to answer its own three menu items.
+    /// What the app's delegate needs to answer the Dock, the menus and
+    /// Quit.
     struct Ivars {
         url: String,
-        /// Whether quitting should stop a server this process owns, or
-        /// merely close this menu-bar wrapper around one it does not.
-        owns_server: bool,
+        port: u16,
+        /// The server this process runs, or `None` when it adopted one
+        /// that was already running.
+        served: Option<std::sync::Arc<App>>,
     }
 
     define_class!(
         // SAFETY: NSObject has no subclassing requirements, and this type
         // implements no `Drop` that would need to run before dealloc.
         #[unsafe(super(NSObject))]
+        #[thread_kind = MainThreadOnly]
         #[ivars = Ivars]
-        struct MenuActions;
+        struct AppDelegate;
 
-        impl MenuActions {
-            #[unsafe(method(openBrowser:))]
-            fn open_browser(&self, _sender: Option<&AnyObject>) {
+        impl AppDelegate {
+            #[unsafe(method(openBench:))]
+            fn open_bench(&self, _sender: Option<&AnyObject>) {
                 open_url(&self.ivars().url);
-            }
-
-            #[unsafe(method(quit:))]
-            fn quit(&self, _sender: Option<&AnyObject>) {
-                // Whether or not this process owns the server, exiting is
-                // the whole of "stop it cleanly": if it owns the server,
-                // exiting closes the socket with nothing left running; if
-                // it merely adopted one, exiting touches nothing that was
-                // never this process's to own.
-                let _ = self.ivars().owns_server;
-                std::process::exit(0);
             }
         }
 
-        unsafe impl NSObjectProtocol for MenuActions {}
+        unsafe impl NSObjectProtocol for AppDelegate {}
+
+        unsafe impl NSApplicationDelegate for AppDelegate {
+            /// LX-07: opening the app again while it runs — a click on its
+            /// Dock icon, a double click in Finder, `open -a` — opens the
+            /// page again. There is no window to bring forward; the page is
+            /// the window.
+            #[unsafe(method(applicationShouldHandleReopen:hasVisibleWindows:))]
+            fn should_handle_reopen(&self, _sender: &NSApplication, _visible: bool) -> bool {
+                open_url(&self.ivars().url);
+                false
+            }
+
+            /// Every way of quitting — ⌘Q, the app menu, the Dock's Quit, the
+            /// menu-bar item, logging out — comes through here, so Bench is
+            /// stopped the same way each time. Quitting the app quits Bench
+            /// (LX-07: on the bench day it "ignored Quit"): a Bench this app
+            /// adopted is asked to stop too, because to the operator there
+            /// is one LunaLux Bench and they just quit it.
+            #[unsafe(method(applicationWillTerminate:))]
+            fn will_terminate(&self, _notification: &NSNotification) {
+                match &self.ivars().served {
+                    // What `/api/shutdown` does before it exits (N-04,
+                    // ADR 0030): AppKit's exit runs no destructors, so the
+                    // registry and the clock are let go deliberately or a
+                    // clean quit looks like a crash to everything reading
+                    // them.
+                    Some(app) => {
+                        app.leave_registry();
+                        app.stop_ptp();
+                    }
+                    None => request_shutdown(self.ivars().port),
+                }
+            }
+        }
     );
 
-    impl MenuActions {
-        fn new(url: String, owns_server: bool) -> Retained<Self> {
-            let this = Self::alloc().set_ivars(Ivars { url, owns_server });
+    impl AppDelegate {
+        fn new(
+            mtm: MainThreadMarker,
+            url: String,
+            port: u16,
+            served: Option<std::sync::Arc<App>>,
+        ) -> Retained<Self> {
+            let this = Self::alloc(mtm).set_ivars(Ivars { url, port, served });
             unsafe { msg_send![super(this), init] }
         }
     }
 
+    /// A menu item. `target: None` sends the action up the responder chain,
+    /// which is how `terminate:` reaches the application.
     fn menu_item(
         mtm: MainThreadMarker,
         title: &str,
         selector: objc2::runtime::Sel,
-        target: &MenuActions,
+        key: &str,
+        target: Option<&AnyObject>,
     ) -> Retained<NSMenuItem> {
         let item = unsafe {
             NSMenuItem::initWithTitle_action_keyEquivalent(
                 NSMenuItem::alloc(mtm),
                 &NSString::from_str(title),
                 Some(selector),
-                &NSString::from_str(""),
+                &NSString::from_str(key),
             )
         };
-        unsafe { item.setTarget(Some(target)) };
+        unsafe { item.setTarget(target) };
         item
     }
 
-    /// Puts the menu bar item up and runs the AppKit event loop until the
-    /// operator quits — the "menu-bar item... says it is running and can
-    /// stop it" half of the brief.
-    fn run_menu_bar(mtm: MainThreadMarker, url: String, owns_server: bool) {
-        let app = NSApplication::sharedApplication(mtm);
-        // No Dock icon, no main window, no application menu bar of its
-        // own: this app's entire visible presence is the status item.
-        app.setActivationPolicy(NSApplicationActivationPolicy::Accessory);
+    /// Open Bench, a line, Quit — the same two things in the app menu and
+    /// the menu-bar item.
+    fn bench_menu(
+        mtm: MainThreadMarker,
+        delegate: &AppDelegate,
+        with_keys: bool,
+    ) -> Retained<NSMenu> {
+        let (open_key, quit_key) = if with_keys { ("o", "q") } else { ("", "") };
+        let menu = NSMenu::new(mtm);
+        menu.addItem(&menu_item(
+            mtm,
+            "Open Bench",
+            sel!(openBench:),
+            open_key,
+            Some(delegate),
+        ));
+        menu.addItem(&NSMenuItem::separatorItem(mtm));
+        menu.addItem(&menu_item(
+            mtm,
+            "Quit LunaLux Bench",
+            sel!(terminate:),
+            quit_key,
+            None,
+        ));
+        menu
+    }
 
-        let actions = MenuActions::new(url.clone(), owns_server);
+    /// Runs the app until the operator quits it.
+    ///
+    /// LX-07: a Dock app, not a menu-bar agent. On the bench day of
+    /// 2026-09-26 Bench was "not in my Dock" and could not be quit — an
+    /// agent has no Dock icon and no app menu, so ⌘Q went nowhere, and a
+    /// status item alone is easy to lose behind a MacBook's notch. The
+    /// status item stays as a second way in.
+    fn run_app(mtm: MainThreadMarker, url: String, port: u16, served: Option<std::sync::Arc<App>>) {
+        let app = NSApplication::sharedApplication(mtm);
+        app.setActivationPolicy(NSApplicationActivationPolicy::Regular);
+
+        let delegate = AppDelegate::new(mtm, url, port, served);
+        app.setDelegate(Some(ProtocolObject::from_ref(&*delegate)));
+
+        // The app menu: the first item of the main menu, which macOS titles
+        // with the app's own name whatever this one says.
+        let main_menu = NSMenu::new(mtm);
+        let app_item = NSMenuItem::new(mtm);
+        app_item.setSubmenu(Some(&bench_menu(mtm, &delegate, true)));
+        main_menu.addItem(&app_item);
+        app.setMainMenu(Some(&main_menu));
 
         let status_bar = NSStatusBar::systemStatusBar();
         let item = status_bar.statusItemWithLength(NSVariableStatusItemLength);
         if let Some(button) = item.button(mtm) {
-            let label = if owns_server {
-                "LunaLux Bench"
-            } else {
-                "LunaLux Bench (already running)"
-            };
-            button.setTitle(&NSString::from_str(label));
+            button.setTitle(&NSString::from_str("LunaLux Bench"));
         }
-
-        let menu = NSMenu::new(mtm);
-        menu.addItem(&menu_item(
-            mtm,
-            "Open in Browser",
-            sel!(openBrowser:),
-            &actions,
-        ));
-        menu.addItem(&NSMenuItem::separatorItem(mtm));
-        let quit_label = if owns_server {
-            "Quit (stops the server)"
-        } else {
-            "Quit"
-        };
-        menu.addItem(&menu_item(mtm, quit_label, sel!(quit:), &actions));
-        item.setMenu(Some(&menu));
+        item.setMenu(Some(&bench_menu(mtm, &delegate, false)));
 
         app.run();
     }

@@ -2718,6 +2718,9 @@ function escapeHtml(text) {
 
 async function refreshStatus() {
   const data = await getJSON('/api/status');
+  // LX-07: the tab says which machine this is — three machines' pages
+  // open side by side are otherwise three tabs called "LunaLux Bench".
+  if (data && data.machine) document.title = 'LunaLux Bench — ' + data.machine;
   if (changed('status', data, ['checked_at'])) renderStatus(data);
 }
 async function refreshRun() {

@@ -133,17 +133,18 @@ for i in "${!BUILT[@]}"; do
     install -m 0755 "$src" "$ROOT/usr/bin/${SHIPPED[$i]}"
     strip --strip-unneeded "$ROOT/usr/bin/${SHIPPED[$i]}"
 done
-install -m 0755 scripts/deb/lunalux-bench-open "$ROOT/usr/bin/"
+install -m 0755 scripts/assets/linux/lunalux-bench-open "$ROOT/usr/bin/"
 install -m 0644 scripts/deb/lunalux-bench.service "$ROOT/usr/lib/systemd/user/"
 install -m 0644 scripts/deb/70-lunalux-ptp.rules "$ROOT/usr/lib/udev/rules.d/"
 
-# LX-05's launchers, plus Bench's own (which lives with the service it
-# opens). Exec is made absolute, as linux-dev-update.sh does for its
+# The launchers: LX-05's, and Bench's (shared with linux-dev-update.sh
+# since LX-07, so a source build has Bench in the app grid too). Exec is
+# made absolute, as linux-dev-update.sh does for its
 # copies: a bare name resolves through the session's PATH, and on a box
 # that also has a source build ~/.local/bin comes first — the packaged
 # launcher would start the dev binary. Nothing else in them changes; the
 # names the tests pin (file name, Icon, StartupWMClass) are untouched.
-for entry in scripts/assets/linux/*.desktop scripts/deb/org.lunalux.bench.desktop; do
+for entry in scripts/assets/linux/*.desktop; do
     sed -E 's|^Exec=([^/ ][^ ]*)|Exec=/usr/bin/\1|' "$entry" \
         >"$ROOT/usr/share/applications/$(basename "$entry")"
     chmod 0644 "$ROOT/usr/share/applications/$(basename "$entry")"
