@@ -1563,7 +1563,10 @@ fn run_tone(
         settings,
         sender.destination(),
         None,
-        format!("LunaLux {freq} Hz tone, {format}, to {}", sender.destination()),
+        format!(
+            "LunaLux {freq} Hz tone, {format}, to {}",
+            sender.destination()
+        ),
         sdp.clone(),
         interface.clone(),
     );

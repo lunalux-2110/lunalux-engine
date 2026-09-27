@@ -259,6 +259,9 @@ pub fn request(index: usize) -> DemoRequest {
         // experiment: the default budget is the one every MTU on the
         // network can carry.
         payload_budget: None,
+        // A controller asked for this machine's pattern; sound is the
+        // operator's choice on the page, and nobody made it.
+        tone: None,
     }
 }
 
@@ -311,25 +314,20 @@ pub fn registration(config: &Config, node: &Node, row: &Row) -> Result<SenderReg
     }
 
     // The clock this machine's real sender will declare, asked of the same
-    // timebase it will use — a predicted SDP that guessed at `ts-refclk`
+    // clock it will use — a predicted SDP that guessed at `ts-refclk`
     // would be a claim about timing, which is the one thing this project
     // does not guess at.
     //
-    // Still free-running after PTP-02, and accurately so: Bench launches
-    // `lunalux-pattern` without `--ptp` (see `demo.rs`'s argv), so the
-    // pattern this registration describes really does free-run. The two
-    // agree because both are false, not because either is careful.
-    //
-    // **Adding `--ptp` to that argv without changing this is the
-    // OBS-FIX-03 bug**, and it is worse here than a missing MAC was,
-    // because the claim would be about a lock. Note what it would take:
-    // this process has no follower, so it cannot *name* the grandmaster,
-    // and `ptp=traceable` would be claiming a lock nobody has yet
-    // (ADR 0027 §5). A Bench that launches PTP patterns needs to run a
-    // follower of its own, or to advertise only the running sender's own
-    // file. Neither is a line of code, which is why PTP-02 did not take
-    // the shortcut.
-    let clock = SystemTimeBase::new().quality();
+    // UI-04 closes what PTP-02 left open here. A row follows this machine's
+    // clock setting (`demo.rs` launches `lunalux-pattern --ptp` exactly
+    // when Settings says PTP), and the follower lives in the machine's node
+    // service now (ADR 0030), so this process *can* name the grandmaster:
+    // it reads the same shared clock the pattern will send on, and says
+    // what that clock says — locked to a named grandmaster, or honestly
+    // free-running while it is still acquiring. It never claims a lock the
+    // clock does not have (the OBS-FIX-03 bug, ADR 0027 §5). This is still
+    // a prediction; the running stream's own file replaces it.
+    let clock = row_clock(config);
     Ok(SenderRegistration {
         key: row.key.clone(),
         label: row.label.clone(),
@@ -342,6 +340,22 @@ pub fn registration(config: &Config, node: &Node, row: &Row) -> Result<SenderReg
         // The whole point: a controller may start and stop these.
         controllable: true,
     })
+}
+
+/// The clock a row started now would declare: this machine's PTP clock
+/// when the clock setting is PTP and its shared clock can be read, and the
+/// system clock otherwise — which is also what a row whose PTP clock
+/// cannot be read would be refused down to, since `lunalux-pattern --ptp`
+/// will not send on a clock nobody is keeping.
+fn row_clock(config: &Config) -> lunalux_timebase::ClockQuality {
+    if config.ptp.enabled {
+        if let Ok(clock) = lunalux_ptp_clock::HostClock::open() {
+            if clock.read().is_ok() {
+                return clock.timebase().quality();
+            }
+        }
+    }
+    SystemTimeBase::new().quality()
 }
 
 /// Declares this machine's pattern senders on its node.

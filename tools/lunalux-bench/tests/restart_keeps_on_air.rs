@@ -336,6 +336,7 @@ fn page_request() -> DemoRequest {
         channel: String::new(),
         watch: false,
         payload_budget: None,
+        tone: None,
     }
 }
 

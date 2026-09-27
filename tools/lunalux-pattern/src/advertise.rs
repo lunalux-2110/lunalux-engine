@@ -169,10 +169,7 @@ fn keep(advert: &Advert, stop: &AtomicBool) {
                 );
             } else {
                 // Short lines, and the good news first: it is sending.
-                eprintln!(
-                    "pattern: NMOS — {}",
-                    presence.note.replace('\n', " · ")
-                );
+                eprintln!("pattern: NMOS — {}", presence.note.replace('\n', " · "));
             }
         }
         std::thread::sleep(POLL);
@@ -203,6 +200,9 @@ mod tests {
     /// The sending side's label spelling, the same a Bench row uses.
     #[test]
     fn a_label_says_whose_it_is() {
-        assert_eq!(label_for("Rack 3 Mac", "Channel ID"), "Rack 3 Mac.Channel ID");
+        assert_eq!(
+            label_for("Rack 3 Mac", "Channel ID"),
+            "Rack 3 Mac.Channel ID"
+        );
     }
 }

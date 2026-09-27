@@ -1580,6 +1580,7 @@ dependencies = [
  "lunalux-nmos-registry",
  "lunalux-node-service",
  "lunalux-ports",
+ "lunalux-ptp-clock",
  "lunalux-sdp",
  "lunalux-stream",
  "lunalux-timebase",

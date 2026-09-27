@@ -2225,7 +2225,7 @@ impl App {
         if let Some(previous) = current.take() {
             previous.reap();
         }
-        let (device, interface, results, send_groups, interface_bindings) = {
+        let (device, interface, results, send_groups, interface_bindings, ptp) = {
             let settings = self.settings.lock().unwrap();
             (
                 settings.device.clone(),
@@ -2233,6 +2233,7 @@ impl App {
                 settings.results.clone(),
                 settings.config.send.groups.clone(),
                 self.node.interface_names(),
+                settings.config.ptp.enabled,
             )
         };
         let context = demo::DemoContext {
@@ -2247,6 +2248,7 @@ impl App {
             arrival_budget: self.demo_arrival_budget,
             node: Arc::clone(&self.node),
             interface_bindings,
+            ptp,
         };
         // Whichever door started it, a restart puts it back (N-11).
         self.started.remember(&context.row.name, &request);
