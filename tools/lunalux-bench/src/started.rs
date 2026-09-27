@@ -150,6 +150,7 @@ mod tests {
             rate: 50,
             moving: false,
             group_index: 1,
+            destination: None,
             channel: "SDI 1".into(),
             watch: true,
             payload_budget: None,

@@ -663,7 +663,7 @@ fn start_demo(app: &Arc<App>, body: &str) -> Result<Value, String> {
     let body: Value = serde_json::from_str(body)
         .map_err(|_| "The Test Pattern Sender panel sent something unreadable.".to_string())?;
     let row = sender_row(app, &body)?;
-    let request = DemoRequest::from_page(&body, row)?;
+    let request = DemoRequest::from_page_on(&body, row, app.config().send.groups.port)?;
     // On a row that is already sending, this is the page's Apply: a new
     // format is a new stream, and its routes are put back (UI-04).
     let message = app.apply_demo(row, request)?;
@@ -1263,6 +1263,10 @@ fn demo_json(app: &Arc<App>) -> Value {
     // whether or not anything has ever been started in it: a row is a
     // source this machine advertises, so a page that hid the empty ones
     // would be hiding something a controller can already see.
+    // UI-05: where each row says it sends, read from what the node
+    // advertises — after an operator typed a group, that group, even once
+    // the row has stopped, because it is what a controller would start.
+    let advertised = crate::groups::advertised(&app.node());
     let senders: Vec<Value> = app
         .sender_rows()
         .iter()
@@ -1276,7 +1280,12 @@ fn demo_json(app: &Arc<App>) -> Value {
                 "name": row.name,
                 "label": row.label,
                 "group_index": row.index,
-                "destination": crate::pattern_sender::destination(&config, row.index).to_string(),
+                "destination": advertised
+                    .iter()
+                    .find(|(label, _)| *label == row.label)
+                    .map(|(_, destination)| *destination)
+                    .unwrap_or_else(|| crate::pattern_sender::destination(&config, row.index))
+                    .to_string(),
                 "state": state.as_ref().map(demo_state_json),
             })
         })

@@ -333,6 +333,7 @@ fn page_request() -> DemoRequest {
         rate: 50,
         moving: false,
         group_index: 0,
+        destination: None,
         channel: String::new(),
         watch: false,
         payload_budget: None,

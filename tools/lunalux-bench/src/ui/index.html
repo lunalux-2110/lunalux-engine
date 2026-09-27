@@ -785,10 +785,12 @@
       </div>
       <div class="settings" style="margin-top:14px;">
         <div class="field">
-          <label>Destination group</label>
-          <select data-f="demo-group"></select>
-          <span class="hint">Give each sender its own group. Two senders on one group
-            interleave their packets, and neither stream decodes.</span>
+          <label>Destination</label>
+          <input data-f="demo-group" type="text" autocomplete="off" spellcheck="false">
+          <datalist data-f="demo-group-list"></datalist>
+          <span class="hint">Any multicast group, like 239.21.155.1:5004.
+            The list offers this machine's send range.<br>
+            Give each sender its own group.</span>
         </div>
         <div class="field">
           <label>Patch onto this receiver (optional)</label>
@@ -1227,6 +1229,8 @@
             <input id="set-send-ttl" type="number" min="1" max="255" style="max-width:8em;">
           </div>
           <p class="hint" id="set-send-describes"></p>
+          <p class="hint">Pattern rows suggest these groups, one per row.<br>
+            Any other group can be typed on the row itself.</p>
         </fieldset>
         <fieldset>
           <legend>Multicast groups we receive on</legend>
@@ -3072,20 +3076,26 @@ function updateDemoAudio(card) {
   $f(card, 'demo-shape-hint').innerHTML = SHAPE_HINTS[$f(card, 'demo-shape').value] || '';
 }
 
-function renderDemoGroups(card, groups) {
-  const picker = $f(card, 'demo-group');
-  const chosen = picker.value;
-  picker.innerHTML = '';
-  for (const group of groups || []) {
-    const option = document.createElement('option');
-    option.value = group.index;
-    option.textContent = group.address;
-    picker.appendChild(option);
+// UI-05: the destination is typed — any multicast group — and the send
+// range is only a list of suggestions. The box follows what the row
+// advertises until the operator types in it, and then keeps what they typed.
+function renderDemoGroups(card, groups, sender) {
+  const list = $f(card, 'demo-group-list');
+  const addresses = (groups || []).map((group) => group.address);
+  if (list.dataset.addresses !== addresses.join(',')) {
+    list.dataset.addresses = addresses.join(',');
+    list.innerHTML = '';
+    for (const address of addresses) {
+      const option = document.createElement('option');
+      option.value = address;
+      list.appendChild(option);
+    }
   }
-  // Keep what the operator picked; otherwise this row's own group, which
-  // is the one its NMOS sender already advertises.
-  const want = (chosen !== '' && chosen !== null) ? chosen : String(card.dataset.group);
-  if ([...picker.options].some((o) => o.value === want)) picker.value = want;
+  const box = $f(card, 'demo-group');
+  if (!card._groupTyped && document.activeElement !== box) {
+    const live = sender.state && !sender.state.finished;
+    box.value = (live && sender.state.destination) || sender.destination || '';
+  }
 }
 
 // Builds one sender's card, wires its buttons, and returns it. Called once
@@ -3095,6 +3105,10 @@ function buildDemoCard(sender, defaults) {
   const card = $('demo-sender-template').content.firstElementChild.cloneNode(true);
   card.dataset.row = row;
   card.dataset.group = sender.group_index;
+  // A datalist is found by id, and every row has its own.
+  $f(card, 'demo-group-list').id = 'demo-groups-' + row;
+  $f(card, 'demo-group').setAttribute('list', 'demo-groups-' + row);
+  $f(card, 'demo-group').oninput = () => { card._groupTyped = true; };
   // The operator's own name on this machine's own page: the machine in
   // front of it (ADR 0024's `<machine>.<row>`) is for somebody reading a
   // flat list of every machine's sources, which this is not.
@@ -3161,7 +3175,7 @@ function renderDemo(data) {
   for (const sender of senders) {
     const card = DEMO_CARDS[sender.index];
     if (!card) continue;
-    renderDemoGroups(card, data.groups);
+    renderDemoGroups(card, data.groups, sender);
     renderDemoSender(card, sender, data.clock_setting);
     if (sender.state && !sender.state.finished) DEMO_LIVE = true;
   }
@@ -3273,7 +3287,9 @@ async function startDemo(card) {
       // treats a missing or zero budget as "say nothing about it" and
       // lets lunalux-pattern pick.
       payload_budget: Number($f(card, 'demo-payload-budget').value) || 0,
-      group_index: Number($f(card, 'demo-group').value) || 0,
+      // UI-05: where it goes, as typed. Blank is the row's own group.
+      group_index: Number(card.dataset.group) || 0,
+      destination: $f(card, 'demo-group').value.trim(),
       channel,
       watch: $f(card, 'demo-watch').checked,
       // UI-04: the row's sound. Channel ID implies tone; the server holds
@@ -3284,7 +3300,11 @@ async function startDemo(card) {
       antiphase: $f(card, 'demo-antiphase').checked,
     });
     if (answer && answer.message) toast(answer.message);
-    if (!answer || !answer.error) refreshDemo();
+    if (!answer || !answer.error) {
+      // Started: the row now advertises what was typed, so follow it again.
+      card._groupTyped = false;
+      refreshDemo();
+    }
   } finally {
     button.disabled = false;
   }
