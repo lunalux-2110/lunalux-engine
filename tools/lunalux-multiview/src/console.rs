@@ -4,7 +4,8 @@
 //! Opened from the Dock, the app grid or a login item, the wall has no
 //! terminal: on a Mac its output would go nowhere at all, and the fix for
 //! that must not be a Terminal window, which is what the owner saw. So a
-//! wall with no terminal writes everything it would have printed — every
+//! wall whose output goes nowhere anybody reads writes everything it would
+//! have printed — every
 //! `say!`, every library's warning, a panic's message — to a plain text
 //! file in the results folder, beside the run logs:
 //!
@@ -22,12 +23,12 @@ use std::path::{Path, PathBuf};
 /// How many of these files a machine keeps.
 const KEEP: usize = 20;
 
-/// Send this process's stdout and stderr to a file, if stderr is not a
-/// terminal. Returns the file, for the page to name. `who` goes in the
-/// file name (`1` for wall 1, `cli` for a wall opened from the command
-/// line).
+/// Send this process's stdout and stderr to a file, if nobody launched it
+/// somewhere its words can be read. Returns the file, for the page to
+/// name. `who` goes in the file name (`1` for wall 1, `cli` for a wall
+/// opened from the command line).
 pub fn to_results_when_detached(results: &Path, who: &str) -> Option<PathBuf> {
-    if std::io::stderr().is_terminal() {
+    if !detached() {
         return None;
     }
     let dir = lunalux_log::log_dir(results);
@@ -48,6 +49,37 @@ pub fn to_results_when_detached(results: &Path, who: &str) -> Option<PathBuf> {
         libc::dup2(file.as_raw_fd(), libc::STDERR_FILENO);
     }
     Some(path)
+}
+
+/// Whether stderr goes nowhere a person reads.
+///
+/// **Not** simply "not a terminal". A script that pipes the wall's output,
+/// a test reading its refusals, `2> run.txt` — all of those are not
+/// terminals and all of them are someone reading; taking the words from
+/// them broke every test that checks what a mistake is told, and would
+/// have broken every bench script that keeps a wall's output. What a
+/// launch from the Dock, Finder or a login item gets is `/dev/null` (a
+/// character device that is not a terminal), and what a Linux desktop
+/// session gives an app is a socket into the journal; those are the two
+/// the words are rescued from.
+fn detached() -> bool {
+    if std::io::stderr().is_terminal() {
+        return false;
+    }
+    // SAFETY: `fstat` on a standard descriptor into a zeroed struct.
+    let mut stat: libc::stat = unsafe { std::mem::zeroed() };
+    if unsafe { libc::fstat(libc::STDERR_FILENO, &mut stat) } != 0 {
+        // Closed altogether: nobody is reading.
+        return true;
+    }
+    goes_nowhere_read(stat.st_mode as u32)
+}
+
+/// The rule [`detached`] applies, on a descriptor's mode bits: a
+/// character device (that is not a terminal — checked first) or a socket.
+fn goes_nowhere_read(mode: u32) -> bool {
+    let kind = mode & libc::S_IFMT as u32;
+    kind == libc::S_IFCHR as u32 || kind == libc::S_IFSOCK as u32
 }
 
 /// Keep the newest `KEEP - 1` files, so this launch's makes `KEEP`.
@@ -127,6 +159,17 @@ mod tests {
         let stamp = stamp();
         assert_eq!(stamp.len(), "2026-09-27T14-02-11Z".len(), "{stamp}");
         assert!(!stamp.contains(':'));
+    }
+
+    /// A pipe or a file is somebody reading — a script, a test, `2>` —
+    /// and keeps the words. `/dev/null` and a journal socket do not.
+    #[test]
+    fn only_output_nobody_reads_is_rescued() {
+        let mode = |kind: libc::mode_t| (kind | 0o644) as u32;
+        assert!(goes_nowhere_read(mode(libc::S_IFCHR)), "/dev/null");
+        assert!(goes_nowhere_read(mode(libc::S_IFSOCK)), "the journal");
+        assert!(!goes_nowhere_read(mode(libc::S_IFIFO)), "a pipe");
+        assert!(!goes_nowhere_read(mode(libc::S_IFREG)), "a file");
     }
 
     #[test]
