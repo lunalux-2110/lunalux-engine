@@ -825,6 +825,58 @@ pub unsafe extern "C" fn lunalux_receiver_receive_path(receiver: *const LlReceiv
     }
 }
 
+/// Why this session is *not* on the BPF path it wanted, or null when it is
+/// not on a fallback.
+///
+/// R-40: the socket fallback on Darwin loses most of a 1080p60 (84 % on
+/// the 2026-09-26 bench day), and the reason was only in the log. A host
+/// shows this where the operator looks — the OBS source's status line —
+/// and it carries the fix (`sudo bash …/setup-macos-bpf-capture.sh`).
+/// Structural, not a string match on [`lunalux_receiver_receive_path`]:
+/// a note on a socket path exists only when BPF was preferred and could
+/// not be had; a socket path chosen on purpose (or off Darwin) has none.
+///
+/// Null with no error set means "not on a fallback", including for a
+/// compressed session, which reports no fallback yet. Otherwise a string
+/// to free with `lunalux_string_free`. Null with an error set means the
+/// handle was null.
+///
+/// # Safety
+///
+/// `receiver` must be null or a live handle.
+#[no_mangle]
+pub unsafe extern "C" fn lunalux_receiver_capture_fallback(
+    receiver: *const LlReceiver,
+) -> *mut c_char {
+    if receiver.is_null() {
+        null_arg("receiver");
+        return std::ptr::null_mut();
+    }
+    // SAFETY: checked non-null; the caller guarantees the handle is live.
+    let handle = unsafe { &*receiver };
+    let reason = guard::catch(|| match &handle.incoming {
+        Incoming::Raw { receiver, .. } => match receiver.receive_path() {
+            Some(path) if !path.is_link_layer() => receiver.receive_path_note().map(str::to_string),
+            _ => None,
+        },
+        Incoming::Coded { .. } => None,
+    });
+    match reason {
+        Ok(Some(text)) => {
+            clear_error();
+            into_c_string(text)
+        }
+        Ok(None) => {
+            clear_error();
+            std::ptr::null_mut()
+        }
+        Err(message) => {
+            set_error(LL_ERR_PANIC, message);
+            std::ptr::null_mut()
+        }
+    }
+}
+
 /// Stop this handle's session and release it.
 ///
 /// Frames already taken stay valid until their own release: a token owns

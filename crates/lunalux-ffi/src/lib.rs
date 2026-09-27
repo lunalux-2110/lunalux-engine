@@ -165,8 +165,8 @@ pub use sender::{
 
 pub use receiver::{
     lunalux_interface_has_default_route, lunalux_interface_list, lunalux_media_interface,
-    lunalux_receiver_essence, lunalux_receiver_free, lunalux_receiver_info,
-    lunalux_receiver_open_sdp, lunalux_receiver_open_sdp_with_codecs,
+    lunalux_receiver_capture_fallback, lunalux_receiver_essence, lunalux_receiver_free,
+    lunalux_receiver_info, lunalux_receiver_open_sdp, lunalux_receiver_open_sdp_with_codecs,
     lunalux_receiver_receive_path, lunalux_receiver_stats, lunalux_receiver_try_recv_latest,
     lunalux_video_frame_release, LlColorimetry, LlReceiver, LlReceiverStats, LlStreamInfo,
     LlVideoFrame,
