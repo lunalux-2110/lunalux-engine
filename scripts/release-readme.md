@@ -100,9 +100,11 @@ which are root-only until granted otherwise.
 `install.sh` runs `setup-macos-bpf-capture.sh`, which:
 
 - adds your account to a new `access_bpf` group, and
-- installs a small LaunchDaemon (`org.lunalux.chmodbpf`) that keeps
-  `/dev/bpf*` readable by that group across reboots (macOS recreates those
-  device files at every boot with root-only permissions).
+- installs a small LaunchDaemon (`org.lunalux.chmodbpf`) that, at every
+  boot, creates `/dev/bpf0`–`/dev/bpf31` and makes them readable by that
+  group. macOS creates those device files lazily, one at a time and
+  root-only, so granting only the ones that exist at boot runs out after
+  four or so captures.
 
 This grants **packet capture only** — nothing that runs as root, and
 nothing beyond what Wireshark's own "ChmodBPF" installer grants. It is not

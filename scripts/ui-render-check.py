@@ -231,6 +231,7 @@ DRIVER = r"""
   const css = getComputedStyle(document.documentElement);
   const tokens = {good: colour(css.getPropertyValue('--good').trim()),
                   bad: colour(css.getPropertyValue('--bad').trim()),
+                  warn: colour(css.getPropertyValue('--warn').trim()),
                   accent: colour(css.getPropertyValue('--accent').trim())};
 
   // TOOL-06: the Utilization page, read the way an operator reads it.
@@ -292,6 +293,11 @@ DRIVER = r"""
     return {
       rows,
       sources,
+      // R-40: the too-few-BPF-devices line, wherever it landed.
+      warnings: [...document.querySelectorAll('#connections-section .bpf-warning')].map((p) => ({
+        text: p.textContent, color: getComputedStyle(p).color,
+        self: !!p.closest('#connections-destinations') &&
+          p.closest('details').querySelector('summary').textContent.includes('this Mac')})),
       column: document.getElementById('connections-destinations').getBoundingClientRect().height,
       patchbay: document.querySelector('#connections-section .patchbay').getBoundingClientRect().height,
       result: result.classList.contains('hidden') ? null
@@ -321,6 +327,8 @@ DRIVER = r"""
     }
     try {
       window.__FAKE.state = JSON.parse(JSON.stringify(scenario.fixture));
+      // What /api/status said about this machine (R-40's BPF line).
+      STATUS = scenario.status || null;
       PATCH_FROM = null;
       patchFromMissing = 0;
       const result = document.getElementById('connections-result');
@@ -406,6 +414,13 @@ def utilization(rx=3 * GB, tx=3 * GB, cpu=0.37, gpu=0.18):
     }
 
 
+# R-40: what /api/status says on a Mac whose boot daemon predates
+# provisioning (server.rs's bpf_json).
+BPF_WARNING = ("Only 4 BPF capture devices are usable on this machine. Receivers past that "
+               "fall back to the socket path and lose packets. Run once: sudo bash "
+               "setup-macos-bpf-capture.sh")
+
+
 SCENARIOS = [
     {"name": "nothing-chosen", "fixture": fixture(), "steps": []},
     {"name": "source-chosen", "fixture": fixture(), "steps": [{"choose": SHORT_NAME}]},
@@ -426,6 +441,8 @@ SCENARIOS = [
     {"name": "utilization-measuring", "panel": "utilization",
      "utilization": {"status": 503, "body": {"error": "not measured yet — ask again in a second"}}},
     {"name": "source-stopped", "fixture": fixture_no_signal(), "steps": []},
+    {"name": "too-few-bpf-devices", "fixture": fixture(), "steps": [],
+     "status": {"bpf": {"usable": 4, "warning": BPF_WARNING}}},
 ]
 
 
@@ -550,6 +567,20 @@ def check(results, tokens):
             fail(name, f"the scenario did not run: {result['error'].splitlines()[0]}")
         else:
             ran.add(name)
+
+    # R-40: too few BPF devices is one amber line, on this Mac's row, and
+    # only when /api/status says so.
+    s = "too-few-bpf-devices"
+    if s in ran:
+        warnings = results[s].get("warnings", [])
+        if [w["text"] for w in warnings] != [BPF_WARNING]:
+            fail(s, f"expected the one BPF line, got {[w['text'] for w in warnings]}")
+        elif not warnings[0]["self"]:
+            fail(s, "the BPF line is not on this Mac's destinations row")
+        elif warnings[0]["color"] != tokens["warn"]:
+            fail(s, f"the BPF line is {warnings[0]['color']}, not --warn {tokens['warn']}")
+    if "nothing-chosen" in ran and results["nothing-chosen"].get("warnings"):
+        fail("nothing-chosen", "a BPF line with nothing in /api/status to say")
 
     # Nothing chosen: a free row's only action is a disabled Patch, not in
     # go-green; a busy row's is red Unpatch.

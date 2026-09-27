@@ -1432,6 +1432,10 @@ impl RxReceiver {
     /// fallback happens, and it says so — with the syscall that refused
     /// and what a human can do about it — rather than leaving a bench run
     /// to be explained by its loss figures.
+    ///
+    /// On a socket path, a note means exactly that: BPF was preferred and
+    /// could not be had. A socket path chosen on purpose carries none.
+    /// `lunalux_receiver_capture_fallback` (the C ABI, R-40) relies on it.
     pub fn receive_path_note(&self) -> Option<&str> {
         self.path_note.as_deref()
     }
@@ -2580,9 +2584,11 @@ fn select_backend(
         Err(reason) => Ok((
             Backend::Sockets(sockets),
             socket_receive_path(),
+            // Sentences, not a parenthesis: since R-40 this is what an OBS
+            // source's status line shows the operator, fix included.
             Some(format!(
-                "BPF requested but unavailable ({reason}); receiving on the UDP socket \
-                 path instead"
+                "BPF unavailable: {}. Receiving on the UDP socket path instead.",
+                reason.trim_end_matches('.')
             )),
         )),
     }

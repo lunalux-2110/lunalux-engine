@@ -235,6 +235,33 @@ fn frames_cross_the_c_abi_and_arrive_intact() {
     unsafe { lunalux_string_free(path) };
     println!("receive path: {path_text}");
 
+    // R-40: the fallback, asked for structurally, agrees with the sentence.
+    // A BPF session has none; a fallback's reason is the one the receive
+    // path's own note carries.
+    // SAFETY: a live handle.
+    let fallback = unsafe { lunalux_receiver_capture_fallback(receiver) };
+    // This session names no interface, so on Darwin it *is* a fallback (a
+    // tap must be bound to one) — which is what keeps the branch below
+    // tested rather than hoped for.
+    if cfg!(target_os = "macos") {
+        assert!(!fallback.is_null(), "{path_text}");
+    }
+    if fallback.is_null() {
+        assert!(
+            !path_text.contains("BPF unavailable:"),
+            "a fallback the structural answer missed: {path_text}"
+        );
+    } else {
+        // SAFETY: the string this library just returned, not yet freed.
+        let reason = unsafe { CStr::from_ptr(fallback) }
+            .to_string_lossy()
+            .into_owned();
+        // SAFETY: freeing the string this library returned, exactly once.
+        unsafe { lunalux_string_free(fallback) };
+        assert!(!path_text.starts_with("BPF tap"), "{path_text}");
+        assert!(path_text.contains(&reason), "{path_text} / {reason}");
+    }
+
     let stop = Arc::new(AtomicBool::new(false));
     let producer_stop = Arc::clone(&stop);
     let mut complete = 0u32;
@@ -621,6 +648,7 @@ fn null_arguments_are_refused_not_dereferenced() {
             LL_ERR_NULL_ARG
         );
         assert!(lunalux_receiver_receive_path(ptr::null()).is_null());
+        assert!(lunalux_receiver_capture_fallback(ptr::null()).is_null());
 
         // The frees are no-ops on null: a C consumer's cleanup path runs
         // whether or not the thing was ever created.

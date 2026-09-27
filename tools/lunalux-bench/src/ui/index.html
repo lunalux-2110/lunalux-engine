@@ -306,6 +306,8 @@
     background: var(--panel); color: var(--dim); border-color: var(--edge);
   }
   .empty-note { color: var(--dim); font-size: 12px; margin: 4px 0 0; }
+  /* R-40: too few BPF devices on this machine — one amber line. */
+  .bpf-warning { color: var(--warn); }
   /* R-34: the persistent reminder of what is about to be patched, so the
      operator working their way down a long destination list never has to
      scroll back up to check what they picked. */
@@ -1669,6 +1671,15 @@ function drawNode(node, which) {
     const note = document.createElement('p');
     note.className = 'empty-note';
     note.textContent = node.note;
+    group.appendChild(note);
+  }
+  // R-40: this machine has too few BPF devices for a busy bench — a
+  // receiver routed here past them falls back and loses packets. Once, on
+  // the destinations side, where routing to it is the decision.
+  if (node.is_self && which === 'destinations' && STATUS && STATUS.bpf && STATUS.bpf.warning) {
+    const note = document.createElement('p');
+    note.className = 'empty-note bpf-warning';
+    note.textContent = STATUS.bpf.warning;
     group.appendChild(note);
   }
   // What this machine has to say about its own destinations — the one
@@ -3905,6 +3916,11 @@ function renderPtp(status) {
   // question, and this is where it is answered.
   if (status.timestamp_note) {
     mech += '<br>' + escapeHtml(status.timestamp_note);
+  }
+  // R-40: too few BPF devices, and the follower is one of the captures
+  // that runs them out. One line, this machine's.
+  if (STATUS && STATUS.bpf && STATUS.bpf.warning) {
+    mech += '<br><span class="bpf-warning">' + escapeHtml(STATUS.bpf.warning) + '</span>';
   }
   $('ptp-mechanism').innerHTML = mech;
 

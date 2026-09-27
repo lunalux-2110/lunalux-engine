@@ -334,6 +334,11 @@ fn the_surface_is_the_documented_one() {
         // surface's CPU lock never crosses this boundary. Recorded in the
         // brief's SESSION-NOTES.
         "lunalux_sender_fill_planar",
+        // R-40: whether a session is on the socket fallback, and why — so
+        // the OBS source's status line can say so in red. Structural
+        // rather than a match on the receive path's sentence. Recorded in
+        // the brief's SESSION-NOTES.
+        "lunalux_receiver_capture_fallback",
     ];
     let mut actual: Vec<String> = entry_points()
         .into_iter()

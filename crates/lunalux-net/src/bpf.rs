@@ -606,20 +606,29 @@ fn word_align(x: usize) -> usize {
     (x + 3) & !3
 }
 
+/// Devices the boot daemon provisions (`scripts/setup-macos-bpf-capture.sh`,
+/// R-40). Only the error text uses it: the scan below still tries all
+/// [`MAX_BPF_DEVICES`].
+const PROVISIONED_BPF_DEVICES: u32 = 32;
+
 /// Open the first `/dev/bpf*` this process may have.
 ///
-/// Darwin creates device nodes on demand, so "no free device" and "not
-/// permitted" are both normal answers on a host where something else is
-/// already capturing or where the `access_bpf` grant was never installed.
-/// Both come back as an error naming what to do about it.
+/// Darwin creates device nodes on demand — and root-only — so "all busy",
+/// "not permitted" and "missing" are all normal answers, often at once: on
+/// the 2026-09-26 bench day four group-accessible devices were busy, the
+/// fifth was root-only and the rest did not exist. Reporting the *last*
+/// error said "No such file or directory", which hid both real ones, so
+/// every answer is tallied and [`no_device_message`] says what it adds up
+/// to.
 fn open_device() -> io::Result<(OwnedFd, String)> {
-    let mut last: Option<io::Error> = None;
+    let mut scan = DeviceScan::default();
     for index in 0..MAX_BPF_DEVICES {
         let path = format!("/dev/bpf{index}");
         let c_path = CString::new(path.clone()).expect("no interior NUL in a formatted path");
         // Read/write, then read-only: some ioctls historically want write
         // access, but a read-only grant is enough to receive and is what a
         // careful administrator would hand out.
+        let mut failed = None;
         for mode in [libc::O_RDWR, libc::O_RDONLY] {
             // SAFETY: `c_path` is a live NUL-terminated string for the
             // duration of the call; `open` takes no other pointer.
@@ -630,23 +639,135 @@ fn open_device() -> io::Result<(OwnedFd, String)> {
                 return Ok((unsafe { OwnedFd::from_raw_fd(fd) }, path));
             }
             let err = io::Error::last_os_error();
-            let busy = matches!(
+            let done = matches!(
                 err.raw_os_error(),
                 Some(libc::EBUSY) | Some(libc::ENXIO) | Some(libc::ENOENT)
             );
-            if busy {
-                last = Some(err);
-                break; // this node is taken; try the next index
+            failed = Some(err);
+            if done {
+                break; // no other mode will do better on this node
             }
-            last = Some(err);
+        }
+        if let Some(err) = failed {
+            scan.record(index, &err);
         }
     }
-    Err(io::Error::other(format!(
-        "no usable /dev/bpf* device ({}). On macOS, packet capture needs the access_bpf group \
-         grant (ADR 0012) — run setup-macos-bpf-capture.sh once with sudo (this install's \
-         install.sh already does, unless it was skipped), then try again.",
-        last.map_or_else(|| "none exist".to_string(), |e| e.to_string())
-    )))
+    Err(io::Error::other(no_device_message(&scan, &setup_command())))
+}
+
+/// What every `/dev/bpfN` answered, when none could be opened.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct DeviceScan {
+    /// `EBUSY`: exists, this process may open it, another capture has it.
+    busy: u32,
+    /// `EACCES`/`EPERM`: exists, root-only (or this process is not in
+    /// `access_bpf`).
+    denied: u32,
+    /// The first denied device — the one a busy host would have used next.
+    first_denied: Option<u32>,
+    /// Exists and failed some other way: the first such device and error.
+    other: Option<(u32, i32)>,
+}
+
+impl DeviceScan {
+    fn record(&mut self, index: u32, err: &io::Error) {
+        match err.raw_os_error() {
+            // Absent: never created, or past the kernel's limit.
+            Some(libc::ENOENT) | Some(libc::ENXIO) => {}
+            Some(libc::EBUSY) => self.busy += 1,
+            Some(libc::EACCES) | Some(libc::EPERM) => {
+                self.denied += 1;
+                self.first_denied.get_or_insert(index);
+            }
+            code => {
+                self.other.get_or_insert((index, code.unwrap_or(0)));
+            }
+        }
+    }
+}
+
+/// The one sentence a person can act on, for a scan that found nothing.
+///
+/// `fix` is the command to run ([`setup_command`]); a parameter so the
+/// wording can be pinned by a test without depending on what is installed.
+fn no_device_message(scan: &DeviceScan, fix: &str) -> String {
+    let provision = format!(
+        "Run once: {fix} (it provisions {PROVISIONED_BPF_DEVICES} group-accessible devices)."
+    );
+    let relogin =
+        format!("Run once: {fix}, then log out and back in (group membership applies at login).");
+    // A provisioned machine with every device held still shows a
+    // root-only one past the end: opening the last node makes the kernel
+    // create the next, root-only. That one is not the problem, so enough
+    // busy devices is "in use" whatever else the scan found.
+    let mut said = match (scan.busy, scan.denied) {
+        (0, 0) if scan.other.is_none() => format!("no BPF devices exist. {provision}"),
+        (0, 0) => "no BPF device could be opened.".to_string(),
+        (busy, _) if busy >= PROVISIONED_BPF_DEVICES => format!(
+            "all {busy} BPF devices are in use. Close another capture (tcpdump, Wireshark, \
+             another LunaLux receiver)."
+        ),
+        (busy, 0) => format!("all {busy} BPF devices are in use. {provision}"),
+        (0, 1) => {
+            format!("1 BPF device exists but it is not group-accessible to this process. {relogin}")
+        }
+        (0, denied) => format!(
+            "{denied} BPF devices exist but none is group-accessible to this process. {relogin}"
+        ),
+        (busy, _) => format!(
+            "all {busy} group-accessible BPF devices are in use, and /dev/bpf{} is not \
+             group-accessible. {provision}",
+            scan.first_denied.unwrap_or(busy)
+        ),
+    };
+    if let Some((index, code)) = scan.other {
+        said.push_str(&format!(
+            " (/dev/bpf{index}: {})",
+            io::Error::from_raw_os_error(code)
+        ));
+    }
+    said
+}
+
+/// The setup command, with the path of a copy this machine has: the
+/// .pkg's (inside the Bench app) or the dev install's. Bare when neither
+/// is found, which still names the script.
+fn setup_command() -> String {
+    const SCRIPT: &str = "setup-macos-bpf-capture.sh";
+    let mut candidates = vec![std::path::PathBuf::from(format!(
+        "/Applications/LunaLux Bench.app/Contents/Resources/{SCRIPT}"
+    ))];
+    if let Some(home) = std::env::var_os("HOME") {
+        candidates.push(
+            std::path::Path::new(&home)
+                .join("Applications/LunaLux")
+                .join(SCRIPT),
+        );
+    }
+    match candidates.iter().find(|p| p.is_file()) {
+        Some(path) => format!("sudo bash '{}'", path.display()),
+        None => format!("sudo bash {SCRIPT}"),
+    }
+}
+
+/// How many `/dev/bpfN` this process is permitted to open, busy or not.
+///
+/// What Bench warns on (R-40): each open capture — a receiver, the PTP
+/// follower, a probe — holds one, so a machine with fewer than eight runs
+/// out on a busy bench and the next receiver falls back to the socket
+/// path. `access(2)`, not `open(2)`: a count must not take a device from
+/// anyone, and a device another capture holds is still one this machine
+/// has.
+pub(crate) fn usable_devices() -> u32 {
+    (0..MAX_BPF_DEVICES)
+        .filter(|index| {
+            let c_path = CString::new(format!("/dev/bpf{index}"))
+                .expect("no interior NUL in a formatted path");
+            // SAFETY: `c_path` is a live NUL-terminated string for the
+            // duration of the call; `access` takes no other pointer.
+            unsafe { libc::access(c_path.as_ptr(), libc::R_OK) == 0 }
+        })
+        .count() as u32
 }
 
 fn set_nonblocking(fd: RawFd) -> io::Result<()> {
@@ -1217,6 +1338,97 @@ pub(crate) fn compile_filter(
 mod tests {
     use super::*;
     use crate::link::{unwrap_frame, AF_INET};
+
+    /// R-40's landmine: the bench-day scan — four busy, the fifth
+    /// root-only, the rest missing — used to come out as "No such file or
+    /// directory", the last error seen. It must name both real problems
+    /// and the fix.
+    #[test]
+    fn a_busy_host_with_a_root_only_device_says_both_and_the_fix() {
+        let mut scan = DeviceScan::default();
+        let busy = io::Error::from_raw_os_error(libc::EBUSY);
+        let denied = io::Error::from_raw_os_error(libc::EACCES);
+        let missing = io::Error::from_raw_os_error(libc::ENOENT);
+        for index in 0..4 {
+            scan.record(index, &busy);
+        }
+        scan.record(4, &denied);
+        for index in 5..MAX_BPF_DEVICES {
+            scan.record(index, &missing);
+        }
+        let said = no_device_message(&scan, "sudo bash setup-macos-bpf-capture.sh");
+        assert_eq!(
+            said,
+            "all 4 group-accessible BPF devices are in use, and /dev/bpf4 is not \
+             group-accessible. Run once: sudo bash setup-macos-bpf-capture.sh (it provisions 32 \
+             group-accessible devices)."
+        );
+        assert!(!said.contains("No such file"), "{said}");
+    }
+
+    #[test]
+    fn every_device_busy_says_how_many() {
+        let busy = io::Error::from_raw_os_error(libc::EBUSY);
+        let mut scan = DeviceScan::default();
+        for index in 0..32 {
+            scan.record(index, &busy);
+        }
+        assert_eq!(
+            no_device_message(&scan, "FIX"),
+            "all 32 BPF devices are in use. Close another capture (tcpdump, Wireshark, another \
+             LunaLux receiver)."
+        );
+        let mut few = DeviceScan::default();
+        for index in 0..4 {
+            few.record(index, &busy);
+        }
+        assert_eq!(
+            no_device_message(&few, "FIX"),
+            "all 4 BPF devices are in use. Run once: FIX (it provisions 32 group-accessible \
+             devices)."
+        );
+    }
+
+    /// Measured on a provisioned Mac: holding all 33 devices made the
+    /// kernel create a root-only /dev/bpf33. That is not a setup problem.
+    #[test]
+    fn a_provisioned_machine_with_every_device_held_says_in_use() {
+        let mut scan = DeviceScan::default();
+        for index in 0..33 {
+            scan.record(index, &io::Error::from_raw_os_error(libc::EBUSY));
+        }
+        scan.record(33, &io::Error::from_raw_os_error(libc::EACCES));
+        assert_eq!(
+            no_device_message(&scan, "FIX"),
+            "all 33 BPF devices are in use. Close another capture (tcpdump, Wireshark, another \
+             LunaLux receiver)."
+        );
+    }
+
+    #[test]
+    fn root_only_devices_say_not_group_accessible() {
+        let mut scan = DeviceScan::default();
+        for index in 0..4 {
+            scan.record(index, &io::Error::from_raw_os_error(libc::EACCES));
+        }
+        assert_eq!(
+            no_device_message(&scan, "FIX"),
+            "4 BPF devices exist but none is group-accessible to this process. Run once: \
+             FIX, then log out and back in (group membership applies at login)."
+        );
+    }
+
+    #[test]
+    fn nothing_there_says_no_bpf_devices_exist() {
+        let mut scan = DeviceScan::default();
+        for index in 0..MAX_BPF_DEVICES {
+            scan.record(index, &io::Error::from_raw_os_error(libc::ENOENT));
+        }
+        assert_eq!(
+            no_device_message(&scan, "FIX"),
+            "no BPF devices exist. Run once: FIX (it provisions 32 group-accessible devices)."
+        );
+    }
 
     /// The one number in this module that cannot be derived at runtime:
     /// the iterator needs a minimum header size before it can read

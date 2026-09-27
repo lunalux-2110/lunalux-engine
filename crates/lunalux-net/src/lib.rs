@@ -143,3 +143,21 @@ pub use tx::{
     TxStatsSnapshot, DEFAULT_BURST_PERIOD_NS, DEFAULT_MULTICAST_TTL, DEFAULT_SEND_BUFFER_BYTES,
     DEFAULT_SPIN_MARGIN_NS,
 };
+
+/// How many `/dev/bpf*` capture devices this process may open, busy or not
+/// — `None` where there is no BPF receive path (off Darwin).
+///
+/// Each open capture holds one device, and macOS creates them lazily and
+/// root-only, so a machine whose boot daemon did not provision them runs
+/// out after four or so and the next receiver falls back to the socket
+/// path (R-40). Bench warns below eight.
+pub fn bpf_devices_usable() -> Option<u32> {
+    #[cfg(target_os = "macos")]
+    {
+        Some(bpf::usable_devices())
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        None
+    }
+}
