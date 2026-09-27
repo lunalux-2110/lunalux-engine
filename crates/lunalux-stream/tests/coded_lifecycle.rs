@@ -5,7 +5,7 @@
 //!   CodedSender ──▶ lo0 ──▶ captured datagrams
 //!                                  │
 //!                     replayed ────┼──── whole          → clean
-//!                     through the  ├──── head removed   → the join's cost
+//!                     through the  ├──── head removed   → the join's cost (one frame)
 //!                     real session └──── hole punched   → real loss
 //! ```
 //!
@@ -258,9 +258,57 @@ fn first_frame_end(datagrams: &[Vec<u8>]) -> usize {
         .expect("the capture contains a whole frame")
 }
 
+/// The first datagram of the first frame that starts a coded unit other
+/// than unit 0 — where a receiver lands when it joins between two units.
+fn first_later_unit_start(datagrams: &[Vec<u8>], first_end: usize) -> usize {
+    datagrams[..first_end]
+        .iter()
+        .position(|d| {
+            let rtp = st2110_core::rtp::parse(d).expect("the capture is RTP");
+            let payload = st2110_core::coded::parse(rtp.payload).expect("and -22");
+            payload.header.unit_start && payload.header.unit > 0
+        })
+        .expect("the first frame is more than one unit")
+}
+
 // ---------------------------------------------------------------------
 // The three runs
 // ---------------------------------------------------------------------
+
+/// **TEST-03: the join that looked whole.** A receiver that joins exactly
+/// between two coded units sees nothing wrong: every unit it receives is
+/// whole, and the sequence numbers prove no gap. Before TEST-03 that frame
+/// was decoded, its leading units left to the codec's fill, and delivered
+/// `Complete` — `latency_pair` caught it as a grey-topped frame, about one
+/// join in twelve on the-brain (TEST-02). The -22 header says which unit a
+/// payload is, so the session can see that the frame's first payload is not
+/// unit 0's start, and drops the frame as the -20 session does.
+#[test]
+fn a_join_between_two_units_drops_that_frame_instead_of_calling_it_complete() {
+    let (_dir, plugin) = codec();
+    let (sdp, datagrams) = capture(&plugin);
+    let first_end = first_frame_end(&datagrams);
+    let whole = replay(&plugin, &sdp, &datagrams);
+
+    let boundary = first_later_unit_start(&datagrams, first_end);
+    let joined = replay(&plugin, &sdp, &datagrams[boundary..]);
+    assert_eq!(joined.frames_dropped_partial_start, 1, "{joined:?}");
+    assert_eq!(
+        joined.frames_delivered,
+        whole.frames_delivered - 1,
+        "the frame it joined is not delivered at all, and every later one is: \
+         {joined:?} against {whole:?}"
+    );
+    assert_eq!(joined.frames_damaged, 0, "{joined:?}");
+    assert_eq!(
+        joined.packets_lost_at_join, 0,
+        "nothing was missing after it: {joined:?}"
+    );
+    assert!(
+        !joined.has_unexplained_drops(),
+        "a join is a lifecycle artifact, not a health problem: {joined:?}"
+    );
+}
 
 #[test]
 fn the_join_the_stop_and_real_loss_are_three_different_numbers() {
@@ -278,6 +326,10 @@ fn the_join_the_stop_and_real_loss_are_three_different_numbers() {
     assert_eq!(whole.units_lost, 0, "{whole:?}");
     assert_eq!(whole.packets_lost_at_join, 0, "{whole:?}");
     assert_eq!(
+        whole.frames_dropped_partial_start, 0,
+        "a replay that starts at a frame's first packet starts at unit 0: {whole:?}"
+    );
+    assert_eq!(
         whole.units_lost_at_join, 0,
         "a replay that starts at the first packet of a frame never joined mid-frame: {whole:?}"
     );
@@ -290,16 +342,30 @@ fn the_join_the_stop_and_real_loss_are_three_different_numbers() {
     // --- 2. The same stream, joined mid-frame -------------------------
     //
     // Exactly what a receiver does when it is pointed at a stream that is
-    // already running: the leading fragments of the units in flight went
-    // past before it existed, and those units can never be completed.
+    // already running: the head of the frame in flight went past before it
+    // existed. Since TEST-03 that frame is dropped whole at its start, as
+    // the -20 session drops one (`frames_dropped_partial_start`), instead
+    // of being decoded with its missing units charged to the join and
+    // delivered `Complete` over the decoder's fill. So the join costs
+    // exactly that one frame, named as the join's, and no unit at all:
+    // none of the dropped frame's units is ever opened.
     let joined_late = replay(&plugin, &sdp, &datagrams[first_end / 2..]);
-    assert!(
-        joined_late.units_lost_at_join > 0,
-        "joining mid-frame must cost units, and they must be named as the join's: {joined_late:?}"
+    assert_eq!(
+        joined_late.frames_dropped_partial_start, 1,
+        "joining mid-frame must cost the frame it joined, named as the join's: {joined_late:?}"
+    );
+    assert_eq!(
+        joined_late.frames_delivered,
+        whole.frames_delivered - 1,
+        "and only that frame: {joined_late:?} against {whole:?}"
+    );
+    assert_eq!(
+        joined_late.units_lost_at_join, 0,
+        "a frame dropped at its start opens no unit to lose: {joined_late:?}"
     );
     assert_eq!(
         joined_late.units_lost, 0,
-        "and none of them may reach the health counter: {joined_late:?}"
+        "and nothing may reach the health counter: {joined_late:?}"
     );
     assert!(
         !joined_late.has_unexplained_drops(),
