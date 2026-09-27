@@ -335,7 +335,7 @@ DRIVER = r"""
     const f = (name) => $f(c, name);
     return {
       pattern: f('demo-pattern').value,
-      block: visible(f('demo-audio')),
+      block: visible(c.querySelector('.audio-block')),
       tone: {checked: f('demo-tone').checked, disabled: f('demo-tone').disabled},
       ident: {checked: f('demo-channel-id').checked, disabled: f('demo-channel-id').disabled},
       options: visible(f('demo-audio-options')),
