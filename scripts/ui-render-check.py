@@ -212,7 +212,7 @@ window.fetch = async function (url, options) {
   if (path === '/api/demo/start' && method === 'POST') {
     window.__FAKE.started = body;
     // As the server does (UI-05): the row now advertises what was typed.
-    const row = window.__FAKE.demo && window.__FAKE.demo.senders[body.row || 0];
+    const row = window.__FAKE.demo && window.__FAKE.demo.senders[body.sender || 0];
     if (row && body.destination) row.destination = body.destination;
     return reply({ok: true, message: 'Pattern 1 is starting.'});
   }
