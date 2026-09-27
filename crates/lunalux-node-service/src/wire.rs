@@ -54,6 +54,19 @@ pub const RECEIVER_CLOSED: &str = "receiver-closed";
 /// `POST` — this sender did or did not reach the wire.
 pub const SENDER_TRANSMITTING: &str = "sender-transmitting";
 
+/// `POST` — what this attachment's receivers are getting (N-13).
+/// `{token, reports: [{key, listening_ms, bytes_per_s, frames_per_s,
+/// packets_lost, frames_damaged, last_frame_age_ms}]}` — every receiver in
+/// one request, once a second ([`crate::report::REPORT_EVERY`]). A report's
+/// fields are [`crate::report::report_json`]'s; `key` is the app's own, as
+/// on every other route. A key the attachment does not own is skipped and
+/// listed in the answer's `not_ours`, never a refusal of the rest.
+///
+/// Sent by the writer of a living client, so it renews the lease like
+/// every other call that says the app is alive; the long poll still does
+/// not.
+pub const RECEIVER_REPORT: &str = "receiver-report";
+
 /// `GET` — the long poll. `?token=…&wait=<seconds>`.
 pub const CHANGES: &str = "changes";
 

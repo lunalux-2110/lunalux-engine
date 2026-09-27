@@ -354,6 +354,20 @@ impl Node {
             .collect()
     }
 
+    /// The id a controller knows the receiver under `key` by, while it is
+    /// on the node. `None` for a key with no receiver registered.
+    ///
+    /// What lets a host line up something it knows by key — a receiver's
+    /// own report of what it is getting (N-13) — with a destination a
+    /// controller lists by id.
+    pub fn receiver_id(&self, key: &str) -> Option<Uuid> {
+        self.lock()
+            .receivers
+            .iter()
+            .find(|entry| entry.key == key)
+            .map(|entry| entry.receiver.core.id)
+    }
+
     /// Advertises a sender, or updates the one already registered under
     /// this key. Returns its id — the same id on every launch.
     ///

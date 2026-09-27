@@ -18,6 +18,7 @@
 //! A host sizes its worker pool for that cap and its page stays responsive
 //! however many apps are listening.
 
+use std::collections::HashMap;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -27,6 +28,7 @@ use lunalux_nmos_node::{
     Node, ReceiverChange, ReceiverRegistration, SenderChange, SenderRegistration,
 };
 
+use crate::report::ReceiverReport;
 use crate::wire;
 
 /// How long an attachment lives without being heard from.
@@ -198,6 +200,10 @@ pub struct Service {
     /// The host's own build, told to every app that attaches (OBS-12).
     /// The host sets it; absent, the attach reply leaves it out.
     host_version: Mutex<Option<String>>,
+    /// What each receiver on the node last said it is getting (N-13), by
+    /// node key, with the moment it was heard — so it can be handed on
+    /// aged by the time since.
+    reports: Mutex<HashMap<String, (ReceiverReport, Instant)>>,
     inner: Mutex<Inner>,
     /// Signalled whenever a parked long poll might have something to
     /// collect — a change arrived, or its attachment went away.
@@ -216,6 +222,7 @@ impl Service {
             media_interface: Mutex::new(None),
             utilization: Mutex::new(None),
             host_version: Mutex::new(None),
+            reports: Mutex::new(HashMap::new()),
             inner: Mutex::new(Inner::default()),
             changed: Condvar::new(),
             lease: DEFAULT_LEASE,
@@ -288,6 +295,52 @@ impl Service {
         self.utilization.lock().ok().and_then(|slot| slot.clone())
     }
 
+    /// Files what one of the host's own receivers is getting (N-13) — the
+    /// in-process twin of the `receiver-report` route, for a receiver the
+    /// host registered on the node itself (Bench's viewer windows).
+    pub fn report_receiver(&self, node_key: &str, report: ReceiverReport) {
+        self.file_report(node_key.to_string(), report, Instant::now());
+    }
+
+    /// Forgets what the receiver under `node_key` last said — it has
+    /// stopped listening, and what it said while it was is no longer true.
+    pub fn clear_receiver_report(&self, node_key: &str) {
+        self.reports_lock().remove(node_key);
+    }
+
+    /// What the receiver under `node_key` last said, aged to now. `None`
+    /// when it has said nothing, which is not the same as no signal.
+    pub fn receiver_report(&self, node_key: &str) -> Option<ReceiverReport> {
+        let now = Instant::now();
+        self.reports_lock()
+            .get(node_key)
+            .map(|(report, at)| report.aged(now.saturating_duration_since(*at)))
+    }
+
+    /// Every receiver that has said what it is getting, by node key, aged
+    /// to now — for the host's own view of this machine (Connections, the
+    /// utilization document).
+    pub fn receiver_reports(&self) -> Vec<(String, ReceiverReport)> {
+        let now = Instant::now();
+        let mut all: Vec<(String, ReceiverReport)> = self
+            .reports_lock()
+            .iter()
+            .map(|(key, (report, at))| {
+                (key.clone(), report.aged(now.saturating_duration_since(*at)))
+            })
+            .collect();
+        all.sort_by(|a, b| a.0.cmp(&b.0));
+        all
+    }
+
+    fn file_report(&self, node_key: String, report: ReceiverReport, at: Instant) {
+        self.reports_lock().insert(node_key, (report, at));
+    }
+
+    fn reports_lock(&self) -> MutexGuard<'_, HashMap<String, (ReceiverReport, Instant)>> {
+        self.reports.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
     fn utilization_response(&self) -> ServiceResponse {
         match self.utilization() {
             Some(document) => ServiceResponse::ok(document),
@@ -340,6 +393,7 @@ impl Service {
             wire::REMOVE,
             wire::RECEIVER_CLOSED,
             wire::SENDER_TRANSMITTING,
+            wire::RECEIVER_REPORT,
             wire::DETACH,
             wire::CHANGES,
             wire::RESOURCES,
@@ -362,6 +416,7 @@ impl Service {
             ("POST", wire::REMOVE) => self.remove(&parsed),
             ("POST", wire::RECEIVER_CLOSED) => self.receiver_closed(&parsed),
             ("POST", wire::SENDER_TRANSMITTING) => self.sender_transmitting(&parsed),
+            ("POST", wire::RECEIVER_REPORT) => self.file_receiver_reports(&parsed),
             ("POST", wire::DETACH) => self.detach(&parsed),
             ("GET", wire::CHANGES) => self.changes(query),
             ("GET", wire::RESOURCES) => self.resources(query),
@@ -570,6 +625,36 @@ impl Service {
                     "this attachment did not register a sender under that key",
                 ),
             }
+        })
+    }
+
+    /// What this attachment's receivers are getting (N-13): `{token,
+    /// reports: [{key, …report}]}`, every receiver in one request. A key
+    /// this attachment does not own is skipped and named, not a refusal of
+    /// the rest — one tile deleted a moment ago must not cost the wall's
+    /// other fifteen their second.
+    fn file_receiver_reports(&self, body: &Value) -> ServiceResponse {
+        self.with_attachment(body, |service, inner, index| {
+            let now = Instant::now();
+            let mut filed = 0usize;
+            let mut not_ours = Vec::new();
+            for item in body
+                .get("reports")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+            {
+                match service.owned_key(item, inner, index) {
+                    Some(node_key)
+                        if inner.attachments[index].owns(&node_key) == Some(Kind::Receiver) =>
+                    {
+                        service.file_report(node_key, crate::report::report_of(item), now);
+                        filed += 1;
+                    }
+                    _ => not_ours.push(wire::text(item, "key").unwrap_or_default()),
+                }
+            }
+            ServiceResponse::ok(json!({ "filed": filed, "not_ours": not_ours }))
         })
     }
 
@@ -865,6 +950,9 @@ impl Service {
     /// it never touches what the node remembers (N-07); the second half is
     /// where leaving and removal part.
     fn take_off(&self, node_key: &str, kind: Kind, departure: Departure) -> bool {
+        // A resource off the node reports nothing any more, whichever way
+        // it went.
+        self.clear_receiver_report(node_key);
         match kind {
             Kind::Sender => self.node.sender_transmitting(node_key, false),
             Kind::Receiver => self.node.receiver_closed(node_key),

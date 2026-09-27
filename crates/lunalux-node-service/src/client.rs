@@ -32,13 +32,14 @@ use std::net::{Shutdown, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 
 use lunalux_nmos_node::{ReceiverChange, SenderChange};
 
 use crate::http::{self, Fault};
+use crate::report::{self, Counters, Meter, REPORT_EVERY};
 use crate::wire;
 
 /// How long the client asks the service to hold a long poll.
@@ -178,6 +179,12 @@ struct State {
     /// because the two sides of the wire already keep them apart, and an
     /// app asking for one kind must never be handed the other.
     sender_changes: BTreeMap<String, SenderChange>,
+    /// What each receiver is getting (N-13), fed by the app as often as it
+    /// likes and read once a second when the reports go.
+    meters: BTreeMap<String, Meter>,
+    /// When the last reports went, so they go once a second however often
+    /// the app feeds its meters.
+    reported_at: Option<Instant>,
     /// The last thing that went wrong, for the log and for a refusal
     /// shown while attached.
     fault: Option<String>,
@@ -426,6 +433,7 @@ impl Client {
         }
         state.changes.remove(key);
         state.sender_changes.remove(key);
+        state.meters.remove(key);
         drop(state);
         self.shared.work.notify_all();
     }
@@ -438,6 +446,41 @@ impl Client {
     /// claimed to work.
     pub fn receiver_closed(&self, key: &str) {
         self.report(Report::ReceiverClosed(key.to_string()));
+    }
+
+    /// What the receiver registered under `key` has received so far — its
+    /// session's running totals — or `None` when it is listening to
+    /// nothing (N-13).
+    ///
+    /// Call it as often as is convenient: every frame tick is fine, and
+    /// sampling often only makes the last-frame age sharper. It never
+    /// blocks and never sends anything itself; the writer reports every
+    /// receiver's meter together, once a second, and a controller reading
+    /// this machine's node sees what each one is actually getting — so a
+    /// receiver patched to a live sender that gets nothing reads **no
+    /// signal**, not "receiving".
+    pub fn receiver_counters(&self, key: &str, counters: Option<Counters>) {
+        let now = Instant::now();
+        let mut state = self.shared.lock();
+        // Only a receiver this app still has: a meter fed after its
+        // resource went would report on a key the service no longer files.
+        let first = match state.desired.get(key) {
+            Some(desired) if desired.kind == Kind::Receiver && desired.gone.is_none() => {
+                !state.meters.contains_key(key)
+            }
+            _ => return,
+        };
+        state
+            .meters
+            .entry(key.to_string())
+            .or_default()
+            .sample(now, counters);
+        drop(state);
+        // The first meter is news to a writer idling on its 60-second wait;
+        // after that it wakes itself on the report cadence.
+        if first {
+            self.shared.work.notify_all();
+        }
     }
 
     /// Reports whether a sender is really on the wire.
@@ -663,8 +706,16 @@ fn write_loop(shared: &Arc<Shared>, port: u16, app: &str, instance: &str) {
             }
             // Everything the app has asked for has been done. The poller is
             // renewing the lease; there is nothing to do but wait to be
-            // asked for something.
-            None => wait(shared, &shared.work, Duration::from_secs(60)),
+            // asked for something — or for the receivers' next report.
+            None => {
+                let due = report_due(&shared.lock(), Instant::now());
+                wait(
+                    shared,
+                    &shared.work,
+                    due.unwrap_or(Duration::from_secs(60))
+                        .max(Duration::from_millis(10)),
+                )
+            }
         }
     }
 }
@@ -807,6 +858,8 @@ enum Task {
     Resync {
         generation: u64,
     },
+    /// Every receiver's meter, read now (N-13).
+    ReceiverReports(Vec<(String, report::ReceiverReport)>),
 }
 
 /// What the writer does next, in the one order these tasks can be done in.
@@ -853,7 +906,39 @@ fn next_task(shared: &Arc<Shared>) -> Option<Task> {
     // Registered everything; now find out what the node already believes
     // about it all, which is the half of the resync that catches an
     // activation that happened while this app was away.
-    (!state.resynced).then_some(Task::Resync { generation })
+    if !state.resynced {
+        return Some(Task::Resync { generation });
+    }
+    // Last, and only once a second: what the receivers are getting is a
+    // steady trickle, never in the way of a registration or an edge.
+    let now = Instant::now();
+    if report_due(&state, now) == Some(Duration::ZERO) {
+        let reports = state
+            .meters
+            .iter()
+            .filter(|(key, _)| {
+                state
+                    .desired
+                    .get(*key)
+                    .is_some_and(|desired| desired.accepted == Some(generation))
+            })
+            .map(|(key, meter)| (key.clone(), meter.report(now)))
+            .collect();
+        return Some(Task::ReceiverReports(reports));
+    }
+    None
+}
+
+/// How long until the receivers' reports are next due: `None` when there
+/// are no meters to report, `Some(ZERO)` when it is now.
+fn report_due(state: &State, now: Instant) -> Option<Duration> {
+    if state.meters.is_empty() {
+        return None;
+    }
+    Some(match state.reported_at {
+        Some(at) => (at + REPORT_EVERY).saturating_duration_since(now),
+        None => Duration::ZERO,
+    })
 }
 
 fn run_task(shared: &Arc<Shared>, port: u16, token: &str, task: Task) -> Result<(), ()> {
@@ -957,6 +1042,33 @@ fn run_task(shared: &Arc<Shared>, port: u16, token: &str, task: Task) -> Result<
             state.reports.retain(|queued| *queued != report);
             if !reply.is_success() {
                 state.fault = Some(reply.message());
+            }
+            Ok(())
+        }
+        Task::ReceiverReports(reports) => {
+            // Marked as sent before the request, so a service that refuses
+            // or is slow costs one report and not a spin.
+            shared.lock().reported_at = Some(Instant::now());
+            if reports.is_empty() {
+                return Ok(());
+            }
+            let body = json!({
+                "token": token,
+                "reports": reports
+                    .iter()
+                    .map(|(key, meter)| {
+                        let mut item = report::report_json(meter);
+                        item["key"] = json!(key);
+                        item
+                    })
+                    .collect::<Vec<_>>(),
+            });
+            let reply = post(shared, port, wire::RECEIVER_REPORT, &body)?;
+            // A Bench older than N-13 has no such route. That is not a
+            // fault worth a sentence in the app — the node simply judges
+            // its signal the old way — so it is left out of `fault`.
+            if !reply.is_success() && reply.status != 404 {
+                shared.lock().fault = Some(reply.message());
             }
             Ok(())
         }
