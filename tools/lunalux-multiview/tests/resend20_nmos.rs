@@ -39,6 +39,9 @@ use lunalux_node_service::Service;
 // has no library target to depend on, and copying the modules would be
 // testing a copy — so they are included, and the parts the *tool* uses but
 // a control test does not are allowed to look unused here.
+#[path = "../src/clock.rs"]
+#[allow(dead_code)]
+mod clock;
 #[path = "../src/nmos_sender.rs"]
 #[allow(dead_code)]
 mod nmos_sender;

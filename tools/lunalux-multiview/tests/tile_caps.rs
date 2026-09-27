@@ -186,7 +186,7 @@ fn advertised(codec_dir: &Path) -> Vec<Value> {
         None,
         Some(codec_dir.to_path_buf()),
     );
-    let node = tiles::Node::attach(wall, host.port, vec![None; 4]);
+    let node = tiles::Node::attach(wall, host.port, vec![None; 4], Arc::default());
     let deadline = Instant::now() + Duration::from_secs(8);
     let found = loop {
         let found = host.tiles();

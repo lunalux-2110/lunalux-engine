@@ -54,8 +54,8 @@ LUNALUX_SHIP_NAMES=(lunalux-probe lunalux-pattern lunalux-viewer-dev lunalux-mul
 # lunalux_build_stage <stage-dir>
 #
 # Builds every shipping binary --release, ad-hoc signs it, and populates
-# <stage-dir>/bin/* (all four CLI binaries) and <stage-dir>/*.app (the
-# Bench and Viewer bundles). Overwrites <stage-dir> if it already exists.
+# <stage-dir>/bin/* (the CLI binaries) and <stage-dir>/*.app (the Bench,
+# Viewer and Multiview bundles). Overwrites <stage-dir> if it already exists.
 lunalux_build_stage() {
     local STAGE="$1"
 
@@ -108,6 +108,12 @@ lunalux_build_stage() {
     # Dock icon before that call runs). The viewer is a normal windowed app.
     _lunalux_build_app_bundle "$STAGE" "lunalux-bench-app" "lunalux-bench-app" "LunaLux Bench" "org.lunalux.bench" "true" "scripts/assets/icons/bench.png"
     _lunalux_build_app_bundle "$STAGE" "viewer-dev" "lunalux-viewer-dev" "LunaLux Viewer" "org.lunalux.viewer" "false" "scripts/assets/icons/viewer.png"
+    # MV-10: the multiviewer is an app too — a Dock icon, a window, no
+    # terminal — around the same `lunalux-multiview` binary the tarball's
+    # bin/ carries. Opened with no arguments it opens the next saved wall
+    # as it was left. The bundle id is the window's Linux app id as well
+    # (lunalux_view::app::MULTIVIEW_APP_ID).
+    _lunalux_build_app_bundle "$STAGE" "lunalux-multiview" "lunalux-multiview" "LunaLux Multiview" "org.lunalux.multiview" "false" "scripts/assets/icons/multiview.png"
 
     # So LunaLux Bench.app can point at a real, runnable path when it explains
     # the packet-capture permission an operator who only dragged the .app

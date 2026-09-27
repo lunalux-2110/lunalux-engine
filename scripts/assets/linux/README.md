@@ -6,7 +6,8 @@ What a Linux desktop needs for LunaLux to appear with the **same icons** the Mac
 | File | What it is |
 |---|---|
 | `org.lunalux.viewer.desktop` | **LunaLux Viewer** in the app grid. `Exec` is the bare binary, so a click is the same zero-argument launch as a double-clicked `LunaLux Viewer.app`: it opens the configured device's stream, and it asks or explains in a dialog (zenity) rather than failing where nobody can see. |
-| `org.lunalux.multiview.desktop` | **LunaLux Multiviewer**, hidden from the grid (`NoDisplay=true`) because the Mac has no multiviewer app to match. It exists so a wall's window gets the family icon in the dock rather than a generic cog. Making it visible is one line. |
+| `org.lunalux.multiview.desktop` | **LunaLux Multiview** in the app grid (MV-10), the counterpart of `LunaLux Multiview.app`. `Exec` is the bare binary: a click opens the next saved wall that is not already open, as it was left, or makes `Multiview 1`. A second click with every saved wall open makes the next wall (V-05's rule for Viewer windows). |
+| `icons/<N>x<N>/org.lunalux.multiview.png` | Multiview's icon: a placeholder until the owner draws one — four of Bench's televisions, two by two (`../icons/make-wall-art.swift`). |
 | `icons/<N>x<N>/org.lunalux.viewer.png` | The Viewer's artwork (the cat watching the TV), for the `hicolor` theme. |
 | `icons/<N>x<N>/org.lunalux.bench.png` | Bench's artwork (the TV), for its launcher. The launcher itself is in `../../deb/`, because it opens the Bench the `.deb`'s service runs (LX-06). |
 
@@ -23,10 +24,11 @@ The `.deb` (LX-06, `scripts/build-deb.sh`) ships them under `/usr/share` with `E
 made absolute too (`/usr/bin/...`). A bare name would resolve through the session's
 `PATH`, where `~/.local/bin` comes first on a box that also has a source build.
 
-**The icons are generated.** The masters are `../icons/viewer.png` and `../icons/bench.png`,
-the same files that become the Mac's `.icns`. After changing one, regenerate on a Mac:
+**The icons are generated.** The masters are `../icons/viewer.png`, `../icons/bench.png` and
+`../icons/multiview.png`, the same files that become the Mac's `.icns`. After changing one,
+regenerate on a Mac:
 
-    for app in viewer bench; do
+    for app in viewer bench multiview; do
         for n in 48 128 256 512; do
             sips -z $n $n scripts/assets/icons/$app.png \
                 --out scripts/assets/linux/icons/${n}x${n}/org.lunalux.$app.png

@@ -1,0 +1,439 @@
+<!doctype html>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>LunaLux Multiview</title>
+<style>
+  /* Everything inline, like Bench's page: a wall's settings must open on
+     a machine with no route to the internet. Dark by default. */
+  :root {
+    color-scheme: dark light;
+    --bg: #14161a; --panel: #1c1f26; --edge: #2b303b; --ink: #e9edf5;
+    --dim: #98a2b8; --good: #4ade80; --bad: #f87171; --warn: #fbbf24;
+    --accent: #7dd3fc; --action-ink: #08121b;
+  }
+  @media (prefers-color-scheme: light) {
+    :root {
+      --bg: #f4f6fa; --panel: #ffffff; --edge: #d9dfeb; --ink: #131720;
+      --dim: #5b6577; --good: #15803d; --bad: #b91c1c; --warn: #a16207;
+      --accent: #0369a1; --action-ink: #ffffff;
+    }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--ink);
+         font: 14px/1.45 -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; }
+  header { padding: 14px 22px; border-bottom: 1px solid var(--edge);
+           display: flex; align-items: baseline; gap: 14px; flex-wrap: wrap; }
+  header h1 { font-size: 17px; margin: 0; }
+  header .where { color: var(--dim); font-size: 12px; }
+  .statusbar { padding: 10px 22px; border-bottom: 1px solid var(--edge); font-size: 15px; }
+  main { max-width: 880px; padding: 18px 22px; }
+  details.panel { background: var(--panel); border: 1px solid var(--edge);
+                  border-radius: 12px; padding: 12px 16px; margin-bottom: 14px; }
+  details.panel > summary { cursor: pointer; font-size: 12px; text-transform: uppercase;
+                            letter-spacing: .08em; color: var(--dim); font-weight: 600;
+                            display: flex; gap: 10px; align-items: center; list-style: none; }
+  details.panel > summary::-webkit-details-marker { display: none; }
+  details.panel > summary::before { content: "▸"; }
+  details.panel[open] > summary::before { content: "▾"; }
+  summary .state { text-transform: none; letter-spacing: 0; font-weight: 500; }
+  .row { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; margin-top: 10px; }
+  .grid { display: grid; grid-template-columns: max-content 1fr; gap: 8px 12px;
+          align-items: center; margin-top: 10px; }
+  .grid label { color: var(--dim); font-size: 13px; }
+  input[type=text], input[type=number], select, textarea {
+    font: inherit; color: var(--ink); background: var(--bg);
+    border: 1px solid var(--edge); border-radius: 7px; padding: 5px 8px; }
+  input.short { width: 90px; } input.mid { width: 160px; }
+  textarea { width: 100%; min-height: 150px; font-family: ui-monospace, monospace; font-size: 12px; }
+  button { font: inherit; color: var(--ink); background: var(--panel);
+           border: 1px solid var(--edge); border-radius: 7px; padding: 5px 12px; cursor: pointer; }
+  button:hover { border-color: var(--accent); }
+  button:disabled { opacity: .45; cursor: not-allowed; }
+  button.go { background: var(--good); color: var(--action-ink); border-color: transparent; font-weight: 600; }
+  button.stop { background: var(--bad); color: var(--action-ink); border-color: transparent; font-weight: 600; }
+  button.primary { background: var(--accent); color: var(--action-ink); border-color: transparent; font-weight: 600; }
+  .check { display: inline-flex; gap: 6px; align-items: center; margin-right: 18px; }
+  .dim { color: var(--dim); } .small { font-size: 12px; }
+  .good { color: var(--good); } .bad { color: var(--bad); } .warn { color: var(--warn); }
+  .problem { color: var(--bad); margin-top: 8px; white-space: pre-line; }
+  .problem:empty { display: none; }
+  .note { color: var(--warn); margin-top: 8px; white-space: pre-line; }
+  .note:empty { display: none; }
+  table { width: 100%; border-collapse: collapse; margin-top: 8px; font-size: 13px; }
+  th, td { text-align: left; padding: 5px 6px; border-bottom: 1px solid var(--edge); }
+  th { color: var(--dim); font-weight: 600; }
+  td.num { text-align: right; font-family: ui-monospace, monospace; font-variant-numeric: tabular-nums; }
+  td input[type=text] { width: 100%; }
+  .dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%;
+         background: var(--dim); margin-right: 6px; }
+  .dot.on { background: var(--good); } .dot.off { background: var(--dim); }
+  .dot.fail { background: var(--bad); } .dot.held { background: var(--warn); }
+  code { font-family: ui-monospace, monospace; font-size: 12px; }
+  footer { color: var(--dim); font-size: 12px; padding: 4px 22px 22px; }
+  footer code { word-break: break-all; }
+</style>
+
+<header>
+  <h1 id="title">LunaLux Multiview</h1>
+  <span class="where" id="where"></span>
+</header>
+<div class="statusbar" id="status">Connecting to the wall…</div>
+
+<main>
+  <details class="panel" open id="p-wall">
+    <summary>Wall</summary>
+    <div class="grid">
+      <label for="name">Name</label>
+      <div class="row" style="margin:0">
+        <input type="text" class="mid" id="name" data-form="wall">
+        <button id="save-name">Save</button>
+      </div>
+    </div>
+    <div class="row">
+      <label class="check"><input type="checkbox" id="labels"> Labels</label>
+      <label class="check"><input type="checkbox" id="stats"> Debug stats</label>
+      <label class="check"><input type="checkbox" id="fullscreen"> Fullscreen</label>
+      <label class="check"><input type="checkbox" id="open_at_login"> Open at login</label>
+    </div>
+    <div class="problem" id="wall-problem"></div>
+    <div class="note small dim" id="wall-note"></div>
+  </details>
+
+  <details class="panel" open id="p-tiles">
+    <summary>Tiles <span class="state dim" id="tiles-state"></span></summary>
+    <div class="row">
+      <label for="layout" class="dim">Layout</label>
+      <select id="layout" data-form="layout"></select>
+      <button id="use-layout">Use</button>
+      <span class="small dim">Tiles that keep their key keep their route.</span>
+    </div>
+    <table>
+      <thead><tr><th>Key</th><th>Name</th><th>Showing</th><th class="num">Lost</th><th class="num">Damaged</th></tr></thead>
+      <tbody id="tiles"></tbody>
+    </table>
+    <div class="row"><button id="save-names">Save names</button></div>
+    <details style="margin-top:10px">
+      <summary class="small dim" style="cursor:pointer">Edit the layout as text</summary>
+      <p class="small dim">One tile a line: <code>tile x y w h key name</code>. Fractions of the window.</p>
+      <textarea id="layout-text" data-form="layout-text" spellcheck="false"></textarea>
+      <div class="row"><button id="save-layout-text">Save layout</button></div>
+    </details>
+    <div class="problem" id="tiles-problem"></div>
+  </details>
+
+  <details class="panel" open id="p-resend">
+    <summary>Compressed output · ST 2110-22 <span class="state" id="resend-state"></span></summary>
+    <div class="row">
+      <button id="resend-toggle">…</button>
+      <span class="small dim" id="resend-live" style="white-space:pre-line"></span>
+    </div>
+    <div class="grid" data-output="resend">
+      <label>Multicast group</label>
+      <div><input type="text" class="mid" data-field="group" data-form="resend">
+           port <input type="number" class="short" data-field="port" data-form="resend"></div>
+      <label>Size</label>
+      <div><select data-field="size-pick" data-form="resend"></select>
+           <input type="text" class="mid" data-field="size" data-form="resend" placeholder="WIDTHxHEIGHT">
+           at <input type="number" class="short" data-field="fps" data-form="resend"> fps</div>
+      <label>Codec</label>
+      <div><select data-field="codec" data-form="resend"></select>
+           at <input type="number" step="0.1" class="short" data-field="bpp" data-form="resend"> bits a pixel</div>
+      <label>Interface</label>
+      <div><select data-field="interface" data-form="resend"></select></div>
+      <label>NMOS name</label>
+      <div><input type="text" class="mid" data-field="label" data-form="resend">
+           <label class="check"><input type="checkbox" data-field="labels" data-form="resend"> Burn in labels</label></div>
+    </div>
+    <div class="row"><button id="resend-apply">Apply</button></div>
+    <div class="problem" id="resend-problem"></div>
+  </details>
+
+  <details class="panel" id="p-resend20">
+    <summary>Uncompressed output · ST 2110-20 <span class="state" id="resend20-state"></span></summary>
+    <div class="row">
+      <button id="resend20-toggle">…</button>
+      <span class="small dim" id="resend20-live" style="white-space:pre-line"></span>
+    </div>
+    <p class="small dim">For converters and receivers with no codec. Costs about 4.5 ms of CPU a frame at 1080p.</p>
+    <div class="grid" data-output="resend20">
+      <label>Multicast group</label>
+      <div><input type="text" class="mid" data-field="group" data-form="resend20">
+           port <input type="number" class="short" data-field="port" data-form="resend20"></div>
+      <label>Size</label>
+      <div><select data-field="size-pick" data-form="resend20"></select>
+           <input type="text" class="mid" data-field="size" data-form="resend20" placeholder="WIDTHxHEIGHT">
+           at <input type="number" class="short" data-field="fps" data-form="resend20"> fps</div>
+      <label>Interface</label>
+      <div><select data-field="interface" data-form="resend20"></select></div>
+      <label>NMOS name</label>
+      <div><input type="text" class="mid" data-field="label" data-form="resend20">
+           <label class="check"><input type="checkbox" data-field="labels" data-form="resend20"> Burn in labels</label></div>
+    </div>
+    <div class="row"><button id="resend20-apply">Apply</button></div>
+    <div class="problem" id="resend20-problem"></div>
+  </details>
+
+  <details class="panel" id="p-network">
+    <summary>Network</summary>
+    <div class="grid">
+      <label>Tiles received on</label>
+      <div><select id="interface" data-form="network"></select></div>
+      <label>Settings page port</label>
+      <div><input type="number" class="short" id="page_port" data-form="network"></div>
+    </div>
+    <div class="row"><button id="save-network">Save</button>
+      <span class="small dim">These take effect when the wall reopens.</span></div>
+    <div class="row" id="restart-row" hidden>
+      <button class="primary" id="restart">Restart the wall</button>
+      <span class="small warn">Saved changes are waiting for a restart.</span>
+    </div>
+    <p class="small dim" id="clock"></p>
+    <div class="problem" id="network-problem"></div>
+  </details>
+</main>
+
+<footer>
+  <div id="file"></div>
+  <div>Automation: <code>GET</code> and <code>PATCH</code> <code id="api"></code> — the same JSON this page uses.</div>
+</footer>
+
+<script>
+"use strict";
+let wall = null;
+// Which forms the operator is editing: those are not refreshed under them.
+const dirty = new Set();
+const $ = (id) => document.getElementById(id);
+const fields = (form) => [...document.querySelectorAll(`[data-form="${form}"]`)];
+
+for (const el of document.querySelectorAll("[data-form]")) {
+  el.addEventListener("input", () => dirty.add(el.dataset.form));
+}
+
+async function load() {
+  try {
+    const r = await fetch("/api/v1/wall", { cache: "no-store" });
+    if (!r.ok) throw new Error(`the wall answered ${r.status}`);
+    render(await r.json());
+  } catch (e) {
+    $("status").innerHTML = `<span class="bad">The wall is not answering.</span> It may have been closed.`;
+  }
+}
+
+async function change(patch, problemId, form) {
+  const problem = $(problemId);
+  problem.textContent = "";
+  try {
+    const r = await fetch("/api/v1/wall", {
+      method: "PATCH", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(patch),
+    });
+    const body = await r.json();
+    if (!r.ok) { problem.textContent = body.error || `Refused (${r.status}).`; return false; }
+    if (form) dirty.delete(form);
+    render(body);
+    return true;
+  } catch (e) {
+    problem.textContent = "The wall is not answering.";
+    return false;
+  }
+}
+
+function options(select, values, current, extra) {
+  const all = [...(extra || []), ...values];
+  select.innerHTML = all.map(([value, text]) =>
+    `<option value="${esc(value)}"${value === current ? " selected" : ""}>${esc(text)}</option>`).join("");
+  if (!all.some(([value]) => value === current)) {
+    select.insertAdjacentHTML("beforeend",
+      `<option value="${esc(current)}" selected>${esc(current)}</option>`);
+  }
+}
+
+function esc(text) {
+  return String(text ?? "").replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
+}
+
+function render(next) {
+  wall = next;
+  const w = wall.wall;
+  document.title = `${w.name} — LunaLux Multiview`;
+  $("title").textContent = w.name;
+  $("where").textContent = wall.saved
+    ? `Wall ${w.id} on this machine`
+    : "Opened from the command line. Changes last until it closes.";
+  $("api").textContent = `${location.origin}/api/v1/wall`;
+  $("file").textContent = wall.file ? `Saved in ${wall.file}` : "";
+
+  // The one line that says what the wall is doing.
+  const showing = wall.tiles.filter((t) => t.source).length;
+  const outs = ["resend", "resend20"]
+    .filter((k) => wall.outputs[k].state === "sending")
+    .map((k) => k === "resend" ? "compressed output on" : "uncompressed output on");
+  $("status").textContent =
+    `${wall.tiles.length} tiles · ${showing} showing a picture` +
+    (outs.length ? ` · ${outs.join(" · ")}` : "") +
+    (wall.window.open ? "" : " · window opening");
+
+  // Wall.
+  if (!dirty.has("wall")) $("name").value = w.name;
+  $("labels").checked = w.labels;
+  $("stats").checked = w.stats;
+  $("fullscreen").checked = wall.window.fullscreen;
+  $("open_at_login").checked = w.open_at_login;
+  $("open_at_login").disabled = !wall.saved;
+  const notes = [];
+  if (w.open_at_login && !wall.open_at_login_installed) notes.push("Open at login is on, but its login item is missing.");
+  if (wall.this_run_differs_from_saved.length) notes.push(
+    `This run was opened with command-line flags for: ${wall.this_run_differs_from_saved.join(", ")}.\nThe saved wall keeps its own values.`);
+  $("wall-note").textContent = notes.join("\n");
+
+  // Tiles.
+  $("tiles-state").textContent = `${showing} of ${wall.tiles.length} showing`;
+  if (!dirty.has("layout")) {
+    const presets = wall.choices.presets.map((p) => [p, p]);
+    options($("layout"), presets, w.layout);
+  }
+  if (!dirty.has("names")) {
+    $("tiles").innerHTML = wall.tiles.map((t) => `<tr>
+      <td><code>${esc(t.key)}</code></td>
+      <td><input type="text" data-key="${esc(t.key)}" value="${esc(t.label)}"></td>
+      <td>${t.source ? `<span class="dot on"></span>${esc(t.source)}` : `<span class="dim">NO SIGNAL · nothing routed</span>`}</td>
+      <td class="num">${t.source ? t.lost : ""}</td>
+      <td class="num">${t.source ? t.damaged : ""}</td></tr>`).join("");
+    for (const input of $("tiles").querySelectorAll("input")) {
+      input.addEventListener("input", () => dirty.add("names"));
+    }
+  } else {
+    // Keep what is being typed; refresh only what the tiles are showing.
+    const rows = $("tiles").querySelectorAll("tr");
+    wall.tiles.forEach((t, i) => {
+      const cells = rows[i] && rows[i].children;
+      if (!cells || cells.length < 5) return;
+      cells[2].innerHTML = t.source ? `<span class="dot on"></span>${esc(t.source)}` : `<span class="dim">NO SIGNAL · nothing routed</span>`;
+      cells[3].textContent = t.source ? t.lost : "";
+      cells[4].textContent = t.source ? t.damaged : "";
+    });
+  }
+  if (!dirty.has("layout-text")) $("layout-text").value = wall.layout_text;
+
+  // Outputs.
+  for (const key of ["resend", "resend20"]) renderOutput(key);
+
+  // Network.
+  if (!dirty.has("network")) {
+    const ifaces = wall.choices.interfaces.map((i) => [i, i]);
+    options($("interface"), ifaces, w.interface || "", [["", "This machine's (LunaLux Settings)"]]);
+    $("page_port").value = w.page_port;
+  }
+  $("restart-row").hidden = !wall.restart_needed.length;
+  $("clock").textContent = wall.clock;
+}
+
+function renderOutput(key) {
+  const o = wall.wall[key];
+  const s = wall.outputs[key];
+  const available = wall.choices.outputs_available;
+  const dot = { sending: "on", "stopped by a controller": "held", failed: "fail", off: "off" }[s.state] || "off";
+  $(`${key}-state`).innerHTML = `<span class="dot ${dot}"></span>${esc(available ? s.state : "needs macOS")}`;
+  const toggle = $(`${key}-toggle`);
+  const running = s.state === "sending" || s.state === "stopped by a controller";
+  toggle.textContent = running ? "Turn off" : "Turn on";
+  toggle.className = running ? "stop" : "go";
+  toggle.disabled = !available;
+  $(`${key}-live`).textContent = running
+    ? `${s.media || ""} ${s.size} ${s.fps} fps → ${s.destination} · ${s.frames_sent} frames · ${s.clock || ""}` +
+      (s.nmos ? `\n${s.nmos}` : "")
+    : "";
+  const problem = $(`${key}-problem`);
+  if (!available) problem.textContent = wall.choices.outputs_unavailable_because;
+  else if (s.problem) problem.textContent = s.problem;
+  if (running && s.sdp) {
+    $(`${key}-live`).insertAdjacentHTML("beforeend", ` · <a href="${esc(s.sdp)}">SDP</a>`);
+  }
+  if (dirty.has(key)) return;
+  const get = (f) => document.querySelector(`[data-form="${key}"][data-field="${f}"]`);
+  get("group").value = o.group;
+  get("port").value = o.port;
+  const sizes = wall.choices.sizes.map((z) => [z, z]);
+  options(get("size-pick"), sizes, sizes.some(([z]) => z === o.size) ? o.size : "", [["", "Other…"]]);
+  get("size").value = o.size;
+  get("fps").value = o.fps;
+  if (key === "resend") {
+    const codecs = wall.choices.codecs.map((c) => [c, c]);
+    options(get("codec"), codecs, o.codec);
+    get("bpp").value = o.bpp;
+  }
+  const ifaces = wall.choices.interfaces.map((i) => [i, i]);
+  options(get("interface"), ifaces, o.interface || "", [["", "Same as the tiles"]]);
+  get("label").value = o.label;
+  get("labels").checked = o.labels;
+}
+
+function outputPatch(key) {
+  const get = (f) => document.querySelector(`[data-form="${key}"][data-field="${f}"]`);
+  const out = {
+    group: get("group").value.trim(),
+    port: Number(get("port").value),
+    size: get("size").value.trim(),
+    fps: Number(get("fps").value),
+    interface: get("interface").value || null,
+    label: get("label").value.trim(),
+    labels: get("labels").checked,
+  };
+  if (key === "resend") {
+    out.codec = get("codec").value;
+    out.bpp = Number(get("bpp").value);
+  }
+  return out;
+}
+
+// Switches apply the moment they are clicked.
+for (const id of ["labels", "stats", "fullscreen", "open_at_login"]) {
+  $(id).addEventListener("change", (e) => change({ [id]: e.target.checked }, "wall-problem"));
+}
+$("save-name").addEventListener("click", () => change({ name: $("name").value }, "wall-problem", "wall"));
+$("use-layout").addEventListener("click", () => change({ layout: $("layout").value }, "tiles-problem", "layout"));
+$("save-names").addEventListener("click", () => {
+  const names = {};
+  for (const input of $("tiles").querySelectorAll("input[data-key]")) names[input.dataset.key] = input.value;
+  change({ tile_names: Object.assign({}, wall.wall.tile_names, names) }, "tiles-problem", "names");
+});
+$("save-layout-text").addEventListener("click", () =>
+  change({ layout_text: $("layout-text").value }, "tiles-problem", "layout-text"));
+for (const key of ["resend", "resend20"]) {
+  const pick = document.querySelector(`[data-form="${key}"][data-field="size-pick"]`);
+  pick.addEventListener("change", () => {
+    if (pick.value) document.querySelector(`[data-form="${key}"][data-field="size"]`).value = pick.value;
+  });
+  $(`${key}-apply`).addEventListener("click", async () => {
+    const button = $(`${key}-apply`);
+    button.disabled = true;
+    await change({ [key]: outputPatch(key) }, `${key}-problem`, key);
+    button.disabled = false;
+  });
+  $(`${key}-toggle`).addEventListener("click", async () => {
+    const button = $(`${key}-toggle`);
+    const running = ["sending", "stopped by a controller"].includes(wall.outputs[key].state);
+    button.disabled = true;
+    // Turning an output on takes whatever is in its fields, so what the
+    // operator typed is what starts.
+    const patch = running ? { enabled: false } : Object.assign(outputPatch(key), { enabled: true });
+    await change({ [key]: patch }, `${key}-problem`, key);
+    button.disabled = false;
+  });
+}
+$("save-network").addEventListener("click", () => change({
+  interface: $("interface").value || null,
+  page_port: Number($("page_port").value),
+}, "network-problem", "network"));
+$("restart").addEventListener("click", async () => {
+  $("restart").disabled = true;
+  const r = await fetch("/api/v1/wall/restart", { method: "POST" });
+  if (!r.ok) { $("network-problem").textContent = (await r.json()).error; $("restart").disabled = false; return; }
+  $("status").textContent = "Restarting the wall…";
+  // The page comes back with the wall; if the port moved, it says so there.
+  setTimeout(() => location.reload(), 4000);
+});
+
+load();
+setInterval(load, 2000);
+</script>

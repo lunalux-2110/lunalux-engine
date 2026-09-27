@@ -1,0 +1,1163 @@
+//! What the wall is running, and the one place that changes it (MV-10).
+//!
+//! Three doors reach a running wall's settings — its settings page, its
+//! `/api/v1/wall` API, and the menu in its window — and all three come
+//! here, to one thread that owns the running state outright:
+//!
+//! ```text
+//!   page / API ─▶ Command::Apply(patch) ─┐
+//!   window menu ─▶ Command::Menu(id) ────┼─▶ control thread ─▶ outputs (start, stop, restart)
+//!   window keys ─▶ ChromeState ──────────┘        │           ─▶ tiles (layout, names)
+//!                    (watched, not sent)          │           ─▶ window (title, fullscreen, sinks)
+//!                                                 └─▶ walls/<id>.json
+//! ```
+//!
+//! One owner rather than a lock around shared state because the changes
+//! have side effects that must not interleave: stopping an output and
+//! starting its replacement on the same group is a sequence, and two of
+//! them racing would put two senders on one destination.
+//!
+//! # What is saved
+//!
+//! A saved wall keeps two copies of its settings: what is **running**,
+//! and what is **on disk**. They differ exactly when the command line
+//! overrode something for this run (`--wall 1 --resend-size 1280x720`):
+//! the flag wins for this run and the file keeps what the operator saved.
+//! A change from the page or the menu is applied to both, because that is
+//! the operator deciding — the owner's "a flag given on the command line
+//! wins for that run", and not beyond it.
+//!
+//! # Changes are all or nothing, as far as they can be
+//!
+//! A change is validated whole before anything happens (a typo in one
+//! field refuses the lot). Then the one kind of side effect that can fail
+//! for reasons outside the request — starting an output: no codec, no
+//! surfaces, a socket that will not open — goes first, and a failure
+//! there refuses the change with the reason and puts the output back as
+//! it was. Everything after that cannot fail in ways worth refusing for.
+
+use std::collections::BTreeMap;
+use std::net::SocketAddrV4;
+use std::path::PathBuf;
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+use serde_json::{json, Value};
+
+use lunalux_view::app::WindowHandle;
+use lunalux_view::chrome::{ChromeState, MenuItem, MenuKind, WallMenu};
+use lunalux_view::layout::Layout;
+use lunalux_view::resend::WallSink;
+
+use crate::resend::{ReSendOptions, Resend};
+use crate::resend20::{ReSend20, ReSend20Options};
+use crate::saved::{Unknown, WallLock, WallSettings, WallStore};
+use crate::tiles;
+
+/// How often the control thread looks at the window's switches when
+/// nothing has been asked of it.
+const TICK: Duration = Duration::from_millis(250);
+
+/// How long a replaced output is given to be let go of by the render
+/// thread before it is set aside instead of torn down.
+const RELEASE_WAIT: Duration = Duration::from_secs(2);
+
+/// Whether this build can send the wall anywhere: the compositor the
+/// outputs draw through is built on macOS only (ADR 0025, T-02).
+pub const OUTPUTS_AVAILABLE: bool = cfg!(target_os = "macos");
+
+/// Why an output cannot be switched on here.
+pub const OUTPUTS_UNAVAILABLE: &str = "The wall's outputs need macOS for now: the compositor they \
+     are drawn through is built there only (ADR 0025). This wall still receives and shows.";
+
+/// Everything the control thread needs that is not a setting.
+pub struct Context {
+    /// Where the machine's node registration service answers.
+    pub node_service_port: u16,
+    pub codec_dir: Option<PathBuf>,
+    /// The interface the machine's settings name, for an output told none.
+    pub machine_interface: Option<String>,
+    /// Keys the outputs are registered under, before the wall's prefix.
+    pub resend_key: String,
+    pub resend20_key: String,
+    pub no_resend_nmos: bool,
+    pub no_resend20_nmos: bool,
+    /// Whether outputs start transmitting or wait for a controller.
+    pub resend_idle: bool,
+    pub resend20_idle: bool,
+    /// The machine's settings file, for the page's "where is this saved".
+    pub config_path: PathBuf,
+    /// This executable and the arguments to reopen this wall with, for
+    /// the page's "Restart the wall".
+    pub reopen: Vec<String>,
+}
+
+/// A saved wall's disk half: where it lives, what the file says, and the
+/// claim that makes this process the only one with it open.
+pub struct Saved {
+    pub store: WallStore,
+    pub on_disk: WallSettings,
+    pub lock: WallLock,
+}
+
+/// What a start-up asks for.
+pub struct Setup {
+    pub settings: WallSettings,
+    pub saved: Option<Saved>,
+    /// The tiles as the wall opened with them — layout, names, identity.
+    pub wall: tiles::Wall,
+    /// How to change the tiles while the wall is up; `None` with no NMOS.
+    pub tiles: Option<Sender<tiles::Change>>,
+    pub board: tiles::Board,
+    pub chrome: Arc<ChromeState>,
+    pub context: Context,
+    /// Whether an output that will not start is the end of the run (a wall
+    /// opened from the command line, where `--resend` was asked for) or a
+    /// sentence on the page (a saved wall, which opens whatever happens).
+    pub outputs_must_start: bool,
+}
+
+/// What the page, the API and the menu send the control thread.
+pub enum Command {
+    Describe(Sender<Value>),
+    Apply(Value, Sender<Result<Value, String>>),
+    Restart(Sender<Result<Value, String>>),
+    Sdp(&'static str, Sender<Option<String>>),
+    Menu(String),
+    /// The window is open; this is how to reach it.
+    Window(WindowHandle),
+    Page(u16),
+    Stop,
+}
+
+/// A handle on the control thread, cheap to clone: the page's workers and
+/// the menu each hold one.
+#[derive(Clone)]
+pub struct Handle {
+    tx: Sender<Command>,
+}
+
+impl Handle {
+    /// The wall as the page and the API see it.
+    pub fn describe(&self) -> Option<Value> {
+        let (tx, rx) = mpsc::channel();
+        self.tx.send(Command::Describe(tx)).ok()?;
+        rx.recv_timeout(Duration::from_secs(5)).ok()
+    }
+
+    /// Change what `patch` names. Waits for the answer, because the
+    /// answer is the point: an automation system asked for an output at
+    /// 4K and needs to know whether it got one.
+    pub fn apply(&self, patch: Value) -> Result<Value, String> {
+        let (tx, rx) = mpsc::channel();
+        self.tx
+            .send(Command::Apply(patch, tx))
+            .map_err(|_| "the wall is closing".to_string())?;
+        rx.recv_timeout(Duration::from_secs(30))
+            .map_err(|_| "the wall did not answer in time".to_string())?
+    }
+
+    /// Close this wall and open it again, for the settings that only take
+    /// effect when it opens.
+    pub fn restart(&self) -> Result<Value, String> {
+        let (tx, rx) = mpsc::channel();
+        self.tx
+            .send(Command::Restart(tx))
+            .map_err(|_| "the wall is closing".to_string())?;
+        rx.recv_timeout(Duration::from_secs(10))
+            .map_err(|_| "the wall did not answer in time".to_string())?
+    }
+
+    /// An output's SDP, while it is running.
+    pub fn sdp(&self, which: &'static str) -> Option<String> {
+        let (tx, rx) = mpsc::channel();
+        self.tx.send(Command::Sdp(which, tx)).ok()?;
+        rx.recv_timeout(Duration::from_secs(5)).ok().flatten()
+    }
+
+    /// A handle nothing answers, and the other end of it — for a test of
+    /// something that only needs to hold one.
+    #[cfg(test)]
+    pub fn detached() -> (Self, Receiver<Command>) {
+        let (tx, rx) = mpsc::channel();
+        (Self { tx }, rx)
+    }
+
+    /// The window is open; this is how to reach it.
+    pub fn window_opened(&self, patcher: WindowHandle) {
+        let _ = self.tx.send(Command::Window(patcher));
+    }
+
+    /// The settings page is up, on this port.
+    pub fn page_opened(&self, port: u16) {
+        let _ = self.tx.send(Command::Page(port));
+    }
+}
+
+/// The running control thread.
+pub struct Control {
+    handle: Handle,
+    menu: Arc<Mutex<Vec<MenuItem>>>,
+    thread: Option<JoinHandle<Controller>>,
+}
+
+impl Control {
+    /// Start the wall's outputs as its settings say, then the thread that
+    /// keeps them. Returns the sinks the window composes into from its
+    /// first frame.
+    pub fn start(setup: Setup) -> Result<(Self, Vec<Box<dyn WallSink>>), String> {
+        let menu = Arc::new(Mutex::new(Vec::new()));
+        let mut controller = Controller {
+            settings: setup.settings,
+            saved: setup.saved,
+            wall: setup.wall,
+            tiles: setup.tiles,
+            board: setup.board,
+            chrome: Arc::clone(&setup.chrome),
+            seen: setup.chrome.generation(),
+            context: setup.context,
+            resend: None,
+            resend20: None,
+            problems: BTreeMap::new(),
+            retired: Vec::new(),
+            patcher: None,
+            page_port: None,
+            menu: Arc::clone(&menu),
+            restart_needed: Vec::new(),
+            codecs: Vec::new(),
+            restarting: false,
+        };
+        controller.codecs = available_codecs(controller.context.codec_dir.as_deref());
+
+        for which in [Which::Resend, Which::Resend20] {
+            if !controller.output(which).enabled {
+                continue;
+            }
+            if let Err(problem) = controller.start_output(which) {
+                if setup.outputs_must_start {
+                    return Err(problem);
+                }
+                lunalux_log::say!("lunalux-multiview: {problem}");
+                controller.problems.insert(which.field(), problem);
+            }
+        }
+        controller.reconcile_login_item();
+        controller.refresh_menu();
+        let sinks = controller.sinks();
+
+        let (tx, rx) = mpsc::channel();
+        let thread = std::thread::Builder::new()
+            .name("lunalux-multiview-control".into())
+            .spawn(move || {
+                controller.run(&rx);
+                controller
+            })
+            .map_err(|e| format!("starting the wall's control thread: {e}"))?;
+        Ok((
+            Self {
+                handle: Handle { tx },
+                menu,
+                thread: Some(thread),
+            },
+            sinks,
+        ))
+    }
+
+    pub fn handle(&self) -> Handle {
+        self.handle.clone()
+    }
+
+    /// The menu lines the window shows, answered from what the control
+    /// thread last published, so the window thread never waits for it.
+    pub fn menu(&self) -> Box<dyn WallMenu> {
+        Box::new(Menu {
+            items: Arc::clone(&self.menu),
+            tx: self.handle.tx.clone(),
+        })
+    }
+
+    /// Stop the thread and hand back the outputs, so their numbers can be
+    /// printed before they are taken down.
+    pub fn stop(mut self) -> (Option<Resend>, Option<ReSend20>) {
+        let _ = self.handle.tx.send(Command::Stop);
+        match self.thread.take().map(JoinHandle::join) {
+            Some(Ok(mut controller)) => (controller.resend.take(), controller.resend20.take()),
+            _ => (None, None),
+        }
+    }
+}
+
+/// The wall's two outputs, by the name their settings go by.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Which {
+    Resend,
+    Resend20,
+}
+
+impl Which {
+    fn field(self) -> &'static str {
+        match self {
+            Which::Resend => "resend",
+            Which::Resend20 => "resend20",
+        }
+    }
+
+    fn describe(self) -> &'static str {
+        match self {
+            Which::Resend => "Compressed output (ST 2110-22)",
+            Which::Resend20 => "Uncompressed output (ST 2110-20)",
+        }
+    }
+}
+
+/// An output that has been replaced and is waiting for the render thread
+/// to let go of it before it is taken down.
+enum Retired {
+    Resend(Resend),
+    Resend20(ReSend20),
+}
+
+impl Retired {
+    fn released(&self) -> bool {
+        match self {
+            Retired::Resend(r) => r.released(),
+            Retired::Resend20(r) => r.released(),
+        }
+    }
+}
+
+/// The control thread's state.
+struct Controller {
+    /// What is running.
+    settings: WallSettings,
+    saved: Option<Saved>,
+    wall: tiles::Wall,
+    tiles: Option<Sender<tiles::Change>>,
+    board: tiles::Board,
+    chrome: Arc<ChromeState>,
+    /// The chrome generation last saved.
+    seen: u64,
+    context: Context,
+    resend: Option<Resend>,
+    resend20: Option<ReSend20>,
+    /// Why an output that should be on is not, by field.
+    problems: BTreeMap<&'static str, String>,
+    retired: Vec<Retired>,
+    /// The window, once it is open — never a `Patcher`, which would keep
+    /// the wall's first set of streams alive for as long as this thread.
+    patcher: Option<WindowHandle>,
+    page_port: Option<u16>,
+    menu: Arc<Mutex<Vec<MenuItem>>>,
+    /// Settings changed on the page that take effect when the wall opens.
+    restart_needed: Vec<String>,
+    codecs: Vec<String>,
+    restarting: bool,
+}
+
+impl Controller {
+    fn run(&mut self, commands: &Receiver<Command>) {
+        loop {
+            match commands.recv_timeout(TICK) {
+                Ok(Command::Describe(reply)) => {
+                    let _ = reply.send(self.describe());
+                }
+                Ok(Command::Apply(patch, reply)) => {
+                    let answer = self.apply(&patch).map(|()| self.describe());
+                    let _ = reply.send(answer);
+                }
+                Ok(Command::Restart(reply)) => {
+                    let _ = reply.send(self.restart().map(|()| self.describe()));
+                }
+                Ok(Command::Sdp(which, reply)) => {
+                    let sdp = match which {
+                        "resend" => self.resend.as_ref().map(Resend::sdp),
+                        "resend20" => self.resend20.as_ref().map(ReSend20::sdp),
+                        _ => None,
+                    };
+                    let _ = reply.send(sdp);
+                }
+                Ok(Command::Menu(id)) => self.menu_choice(&id),
+                Ok(Command::Window(patcher)) => {
+                    // Whatever the page changed while the window was still
+                    // opening, the window now catches up with.
+                    patcher.set_walls(self.sinks());
+                    self.patcher = Some(patcher);
+                }
+                Ok(Command::Page(port)) => {
+                    self.page_port = Some(port);
+                    self.refresh_menu();
+                }
+                Ok(Command::Stop) | Err(RecvTimeoutError::Disconnected) => return,
+                Err(RecvTimeoutError::Timeout) => {}
+            }
+            self.follow_the_window();
+            self.retired.retain(|old| !old.released());
+        }
+    }
+
+    // -------------------------------------------------------- the window
+
+    /// The window's switches changed — a key, the menu — so the outputs
+    /// follow and the file remembers.
+    fn follow_the_window(&mut self) {
+        let generation = self.chrome.generation();
+        if generation == self.seen {
+            return;
+        }
+        self.seen = generation;
+        let window = json!({
+            "labels": self.chrome.labels(),
+            "stats": self.chrome.stats(),
+            "fullscreen": self.chrome.fullscreen(),
+        });
+        // Only what actually moved is saved: a wall opened `--fullscreen`
+        // reports fullscreen when its window opens, and that is this run's
+        // flag, not something the operator did to the saved wall.
+        let Ok(changed) = self.settings.apply(&window, Unknown::Refuse) else {
+            return;
+        };
+        if changed.is_empty() {
+            return;
+        }
+        let mut patch = serde_json::Map::new();
+        for field in &changed {
+            if let Some(value) = window.get(field) {
+                patch.insert(field.clone(), value.clone());
+            }
+        }
+        self.follow_labels();
+        self.save(&Value::Object(patch));
+        self.refresh_menu();
+    }
+
+    /// Put each output's burnt-in words where the wall's switch and the
+    /// output's own say.
+    fn follow_labels(&self) {
+        let on = self.settings.labels;
+        if let Some(resend) = &self.resend {
+            resend.set_labels(on && self.settings.resend.labels);
+        }
+        if let Some(resend20) = &self.resend20 {
+            resend20.set_labels(on && self.settings.resend20.labels);
+        }
+    }
+
+    fn menu_choice(&mut self, id: &str) {
+        let outcome = match id {
+            "resend" | "resend20" => {
+                let on = !self.running(if id == "resend" {
+                    Which::Resend
+                } else {
+                    Which::Resend20
+                });
+                self.apply(&json!({ id: { "enabled": on } }))
+            }
+            "page" => {
+                self.open_page();
+                Ok(())
+            }
+            _ => Ok(()),
+        };
+        if let Err(problem) = outcome {
+            lunalux_log::say!("lunalux-multiview: {problem}");
+        }
+        self.refresh_menu();
+    }
+
+    /// The settings page, in the machine's browser.
+    fn open_page(&self) {
+        let Some(port) = self.page_port else {
+            return;
+        };
+        let url = format!("http://127.0.0.1:{port}/");
+        let opener = if cfg!(target_os = "macos") {
+            "open"
+        } else {
+            "xdg-open"
+        };
+        if let Err(e) = std::process::Command::new(opener).arg(&url).spawn() {
+            lunalux_log::say!("lunalux-multiview: could not open {url} ({opener}: {e})");
+        }
+    }
+
+    fn refresh_menu(&self) {
+        let mut items = Vec::new();
+        for which in [Which::Resend, Which::Resend20] {
+            let output = self.output(which);
+            let (kind, detail) = if !OUTPUTS_AVAILABLE {
+                (
+                    MenuKind::Unavailable,
+                    Some("Needs macOS for now.".to_string()),
+                )
+            } else {
+                let running = self.running(which);
+                let detail = match (running, self.problems.get(which.field())) {
+                    (false, Some(problem)) => Some(first_sentence(problem)),
+                    (true, _) if !self.transmitting(which) => {
+                        Some("Stopped by a controller.".to_string())
+                    }
+                    _ => Some(format!(
+                        "{}x{} {} → {}:{}",
+                        output.width, output.height, output.fps, output.group, output.port
+                    )),
+                };
+                (MenuKind::Toggle(running), detail)
+            };
+            items.push(MenuItem {
+                id: which.field().to_string(),
+                label: which.describe().to_string(),
+                detail,
+                kind,
+            });
+        }
+        if let Some(port) = self.page_port {
+            items.push(MenuItem {
+                id: "page".to_string(),
+                label: "Settings…".to_string(),
+                detail: Some(format!("http://127.0.0.1:{port}/")),
+                kind: MenuKind::Action,
+            });
+        }
+        *self.menu.lock().unwrap_or_else(|p| p.into_inner()) = items;
+    }
+
+    // ------------------------------------------------------------ changes
+
+    fn apply(&mut self, patch: &Value) -> Result<(), String> {
+        let mut patch = patch.clone();
+        // A layout typed on the page arrives as text and is saved as the
+        // wall's own layout file before the setting names it.
+        if let Some(text) = patch
+            .as_object_mut()
+            .and_then(|fields| fields.remove("layout_text"))
+        {
+            let file = self.save_layout_text(&text)?;
+            patch["layout"] = json!(file);
+        }
+
+        let mut next = self.settings.clone();
+        let changed = next.apply(&patch, Unknown::Refuse)?;
+        if changed.is_empty() {
+            return Ok(());
+        }
+
+        if (changed.iter().any(|f| f == "resend" || f == "resend20"))
+            && !OUTPUTS_AVAILABLE
+            && (next.resend.enabled || next.resend20.enabled)
+        {
+            return Err(OUTPUTS_UNAVAILABLE.to_string());
+        }
+        let outputs_change = changed.iter().any(|f| f == "resend" || f == "resend20");
+        if outputs_change && self.patcher.is_none() {
+            // The window still has the sinks it was started with on their
+            // way to it; replacing their senders now could tear one down
+            // under a render thread about to pick it up.
+            return Err("The wall is still opening. Try again in a moment.".to_string());
+        }
+        if changed.iter().any(|f| f == "layout" || f == "tile_names") && self.tiles.is_none() {
+            return Err(
+                "This wall was opened with --no-nmos, so its tiles are fixed for this \
+                        run. Open it without --no-nmos to change its layout."
+                    .to_string(),
+            );
+        }
+        if changed.iter().any(|f| f == "open_at_login") && !next.is_saved() {
+            return Err(
+                "Only a saved wall can open at login. This one was opened from the \
+                        command line; open it with --wall to save it."
+                    .to_string(),
+            );
+        }
+        // The layout is checked before anything moves, because a layout
+        // that does not read is a typo in the request.
+        let layout = if changed.iter().any(|f| f == "layout" || f == "tile_names") {
+            Some(self.layout_for(&next)?)
+        } else {
+            None
+        };
+
+        // Outputs first: the one side effect that fails for reasons of the
+        // world rather than of the request. One that will not start puts
+        // back every output this change had already moved, as it was.
+        let before = self.settings.clone();
+        let mut moved: Vec<Which> = Vec::new();
+        for which in [Which::Resend, Which::Resend20] {
+            if !changed.iter().any(|f| f == which.field()) {
+                continue;
+            }
+            *self.output_mut(which) = next_output(&next, which).clone();
+            moved.push(which);
+            if let Err(problem) = self.restart_output(which) {
+                for back in moved {
+                    *self.output_mut(back) = next_output(&before, back).clone();
+                    if let Err(again) = self.restart_output(back) {
+                        self.problems.insert(back.field(), again);
+                    }
+                }
+                self.refresh_menu();
+                return Err(problem);
+            }
+        }
+
+        // Nothing below here refuses.
+        let name_changed = changed.iter().any(|f| f == "name");
+        self.settings = next;
+
+        if changed.iter().any(|f| f == "labels") {
+            self.chrome.set_labels(self.settings.labels);
+        }
+        if changed.iter().any(|f| f == "stats") {
+            self.chrome.set_stats(self.settings.stats);
+        }
+        // The window's own report of these comes back through the
+        // chrome; it is the page's change, already applied here, so it is
+        // not a reason to save twice.
+        self.seen = self.chrome.generation();
+        self.follow_labels();
+        if changed.iter().any(|f| f == "fullscreen") {
+            if let Some(patcher) = &self.patcher {
+                patcher.set_fullscreen(self.settings.fullscreen);
+            }
+        }
+        if name_changed || layout.is_some() {
+            let layout = match layout {
+                Some(layout) => layout,
+                None => self.wall.layout().clone(),
+            };
+            let wall = self.wall.with_layout(layout);
+            // A wall opened from the command line keeps its old title until
+            // somebody names it; a saved wall is always called its name.
+            self.wall = if self.saved.is_some() || name_changed {
+                wall.named(
+                    &self.settings.name,
+                    &self.settings.key_prefix(),
+                    &self.settings.label_prefix(),
+                )
+            } else {
+                wall
+            };
+            if let Some(tiles) = &self.tiles {
+                let _ = tiles.send(tiles::Change::Wall(self.wall.clone()));
+            }
+            if let Some(patcher) = &self.patcher {
+                patcher.retitle(&self.wall.title());
+            }
+        }
+        for field in ["interface", "page_port"] {
+            if changed.iter().any(|f| f == field) && !self.restart_needed.iter().any(|f| f == field)
+            {
+                self.restart_needed.push(field.to_string());
+            }
+        }
+        let mut problem = None;
+        if changed.iter().any(|f| f == "open_at_login") {
+            if let Err(e) = self.set_login_item() {
+                problem = Some(e);
+            }
+        }
+        self.save(&patch);
+        self.refresh_menu();
+        match problem {
+            Some(problem) => Err(problem),
+            None => Ok(()),
+        }
+    }
+
+    /// Write the page's change into the file, over what the file says —
+    /// never the running settings whole, which may carry this run's flags.
+    fn save(&mut self, patch: &Value) {
+        let Some(saved) = self.saved.as_mut() else {
+            return;
+        };
+        if let Err(problem) = saved.on_disk.apply(patch, Unknown::Refuse) {
+            lunalux_log::say!("lunalux-multiview: not saved: {problem}");
+            return;
+        }
+        if let Err(problem) = saved.store.save(&saved.on_disk) {
+            lunalux_log::say!("lunalux-multiview: not saved: {problem}");
+        }
+    }
+
+    fn save_layout_text(&self, text: &Value) -> Result<String, String> {
+        let text = text
+            .as_str()
+            .ok_or("`layout_text` is the layout file's text")?;
+        Layout::parse(text).map_err(|e| format!("That layout does not read: {e}"))?;
+        let path = match (&self.saved, self.settings.id.as_deref()) {
+            (Some(saved), Some(id)) => saved.store.layout_path(id),
+            _ => std::env::temp_dir().join(format!("lunalux-multiview-{}.lmv", std::process::id())),
+        };
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        std::fs::write(&path, text).map_err(|e| format!("writing {}: {e}", path.display()))?;
+        // Saved walls name their own layout file relatively, so the walls
+        // directory can be copied to another machine whole.
+        Ok(match (&self.saved, path.file_name()) {
+            (Some(_), Some(name)) => name.to_string_lossy().to_string(),
+            _ => path.display().to_string(),
+        })
+    }
+
+    /// The layout `settings` describe: the preset or file, with the tile
+    /// names over it.
+    fn layout_for(&self, settings: &WallSettings) -> Result<Layout, String> {
+        let store = self.saved.as_ref().map(|saved| &saved.store);
+        resolve_layout(&settings.layout, store, &settings.tile_names)
+    }
+
+    fn restart(&mut self) -> Result<(), String> {
+        if self.restarting {
+            return Ok(());
+        }
+        let Some(program) = self.context.reopen.first() else {
+            return Err("this wall does not know how it was started".to_string());
+        };
+        std::process::Command::new(program)
+            .args(&self.context.reopen[1..])
+            .arg("--claim-wait")
+            .arg("10")
+            .spawn()
+            .map_err(|e| format!("could not start the wall again: {e}"))?;
+        self.restarting = true;
+        // Let go of the wall's claim now, so the new process can take it
+        // the moment this one is gone; and close the window, which ends
+        // this process the ordinary way — tiles and outputs taken off the
+        // node, not left for their leases.
+        if let Some(saved) = self.saved.take() {
+            drop(saved.lock);
+            self.saved = Some(Saved {
+                store: saved.store,
+                on_disk: saved.on_disk,
+                lock: WallLock::none(),
+            });
+        }
+        if let Some(patcher) = &self.patcher {
+            patcher.close();
+        }
+        Ok(())
+    }
+
+    // ------------------------------------------------------------ outputs
+
+    fn output(&self, which: Which) -> &crate::saved::Output {
+        match which {
+            Which::Resend => &self.settings.resend,
+            Which::Resend20 => &self.settings.resend20,
+        }
+    }
+
+    fn output_mut(&mut self, which: Which) -> &mut crate::saved::Output {
+        match which {
+            Which::Resend => &mut self.settings.resend,
+            Which::Resend20 => &mut self.settings.resend20,
+        }
+    }
+
+    fn running(&self, which: Which) -> bool {
+        match which {
+            Which::Resend => self.resend.is_some(),
+            Which::Resend20 => self.resend20.is_some(),
+        }
+    }
+
+    fn transmitting(&self, which: Which) -> bool {
+        match which {
+            Which::Resend => self.resend.as_ref().is_some_and(Resend::enabled),
+            Which::Resend20 => self.resend20.as_ref().is_some_and(ReSend20::enabled),
+        }
+    }
+
+    /// The sinks the window composes into, one per running output.
+    fn sinks(&self) -> Vec<Box<dyn WallSink>> {
+        self.resend
+            .as_ref()
+            .map(Resend::sink)
+            .into_iter()
+            .chain(self.resend20.as_ref().map(ReSend20::sink))
+            .collect()
+    }
+
+    /// Stop an output if it is running, and start it again as its settings
+    /// now say if they say it is on.
+    fn restart_output(&mut self, which: Which) -> Result<(), String> {
+        self.problems.remove(which.field());
+        self.stop_output(which);
+        if self.output(which).enabled {
+            self.start_output(which)?;
+            if let Some(patcher) = &self.patcher {
+                patcher.set_walls(self.sinks());
+            }
+        }
+        Ok(())
+    }
+
+    /// Take an output down without a frame in flight into it: stop it
+    /// wanting frames, hand the window the sinks without it, wait for the
+    /// render thread to let go of it, and only then drop it.
+    fn stop_output(&mut self, which: Which) {
+        let old = match which {
+            Which::Resend => self.resend.take().map(|old| {
+                old.stop_frames();
+                Retired::Resend(old)
+            }),
+            Which::Resend20 => self.resend20.take().map(|old| {
+                old.stop_frames();
+                Retired::Resend20(old)
+            }),
+        };
+        let Some(old) = old else {
+            return;
+        };
+        if let Some(patcher) = &self.patcher {
+            patcher.set_walls(self.sinks());
+            let until = Instant::now() + RELEASE_WAIT;
+            while !old.released() && Instant::now() < until {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+        if old.released() || self.patcher.is_none() {
+            drop(old);
+        } else {
+            // The render thread still has it — it is closing, or wedged.
+            // Dropping it now could wait for ever on a frame that thread
+            // will never hand back, so it is set aside instead.
+            self.retired.push(old);
+        }
+    }
+
+    fn start_output(&mut self, which: Which) -> Result<(), String> {
+        if !OUTPUTS_AVAILABLE {
+            return Err(OUTPUTS_UNAVAILABLE.to_string());
+        }
+        let output = self.output(which).clone();
+        let labels = self.settings.labels && output.labels;
+        let interface = output
+            .interface
+            .clone()
+            .or_else(|| self.settings.interface.clone())
+            .or_else(|| self.context.machine_interface.clone());
+        let destination = SocketAddrV4::new(output.group, output.port);
+        let prefix = self.settings.key_prefix();
+        match which {
+            Which::Resend => {
+                let resend = Resend::start(&ReSendOptions {
+                    destination,
+                    interface,
+                    width: output.width,
+                    height: output.height,
+                    fps: output.fps,
+                    bpp_x1000: (output.bpp * 1000.0).round() as u32,
+                    codec_dir: self.context.codec_dir.clone(),
+                    codec: output.codec.clone(),
+                    key: format!("{prefix}{}", self.context.resend_key),
+                    label: output.label.clone(),
+                    no_nmos: self.context.no_resend_nmos,
+                    node_service_port: self.context.node_service_port,
+                    start_enabled: !self.context.resend_idle,
+                    labels,
+                })
+                .map_err(|e| format!("The compressed output did not start: {e}"))?;
+                self.resend = Some(resend);
+            }
+            Which::Resend20 => {
+                let resend20 = ReSend20::start(&ReSend20Options {
+                    destination,
+                    interface,
+                    width: output.width,
+                    height: output.height,
+                    fps: output.fps,
+                    key: format!("{prefix}{}", self.context.resend20_key),
+                    label: output.label.clone(),
+                    no_nmos: self.context.no_resend20_nmos,
+                    node_service_port: self.context.node_service_port,
+                    start_enabled: !self.context.resend20_idle,
+                    labels,
+                })
+                .map_err(|e| format!("The uncompressed output did not start: {e}"))?;
+                self.resend20 = Some(resend20);
+            }
+        }
+        Ok(())
+    }
+
+    // ------------------------------------------------------ login items
+
+    fn set_login_item(&self) -> Result<(), String> {
+        let Some(id) = self.settings.id.as_deref() else {
+            return Ok(());
+        };
+        crate::autostart::set(
+            id,
+            &self.settings.name,
+            &self.context.reopen,
+            self.settings.open_at_login,
+        )
+        .map(|_| ())
+    }
+
+    /// At start, make the login item match the setting: an app that moved
+    /// or was updated leaves an item pointing at the old place.
+    fn reconcile_login_item(&self) {
+        if self.settings.id.is_none() {
+            return;
+        }
+        if let Err(problem) = self.set_login_item() {
+            lunalux_log::say!("lunalux-multiview: {problem}");
+        }
+    }
+
+    // ------------------------------------------------------------ status
+
+    fn describe(&self) -> Value {
+        let tiles = self.board.lock().unwrap_or_else(|p| p.into_inner()).clone();
+        let differs: Vec<String> = match &self.saved {
+            Some(saved) => {
+                let (running, on_disk) = (self.settings.to_json(), saved.on_disk.to_json());
+                running
+                    .as_object()
+                    .map(|fields| {
+                        fields
+                            .keys()
+                            .filter(|key| running.get(*key) != on_disk.get(*key))
+                            .cloned()
+                            .collect()
+                    })
+                    .unwrap_or_default()
+            }
+            None => Vec::new(),
+        };
+        let file = self.saved.as_ref().and_then(|saved| {
+            self.settings
+                .id
+                .as_deref()
+                .map(|id| saved.store.path(id).display().to_string())
+        });
+        json!({
+            "wall": self.settings.to_json(),
+            "saved": self.saved.is_some(),
+            "file": file,
+            "walls": self.saved.as_ref().map(|saved| saved.store.dir().display().to_string()),
+            "config": self.context.config_path.display().to_string(),
+            "this_run_differs_from_saved": differs,
+            "restart_needed": self.restart_needed,
+            "page": self.page_port.map(|port| json!({
+                "port": port,
+                "url": format!("http://127.0.0.1:{port}/"),
+            })),
+            "window": {
+                "open": self.patcher.is_some(),
+                "fullscreen": self.chrome.fullscreen(),
+                "title": self.wall.title(),
+            },
+            "tiles": tiles.iter().map(|tile| json!({
+                "key": tile.key,
+                "label": tile.label,
+                "nmos_label": format!("{}.{}", self.settings.label_prefix(), tile.label),
+                "source": tile.source,
+                "routed": tile.routed,
+                "packets": tile.packets,
+                "lost": tile.lost,
+                "damaged": tile.damaged,
+            })).collect::<Vec<_>>(),
+            "layout_text": self.wall.layout().to_text(),
+            "outputs": {
+                "resend": self.output_status(Which::Resend),
+                "resend20": self.output_status(Which::Resend20),
+            },
+            "clock": crate::clock::describe(),
+            "open_at_login_installed": self.settings.id.as_deref().is_some_and(crate::autostart::is_set),
+            "choices": {
+                "presets": Layout::preset_names(),
+                "sizes": crate::saved::SIZES
+                    .iter()
+                    .map(|(w, h)| format!("{w}x{h}"))
+                    .collect::<Vec<_>>(),
+                "codecs": self.codecs,
+                "interfaces": interface_names(),
+                "outputs_available": OUTPUTS_AVAILABLE,
+                "outputs_unavailable_because": (!OUTPUTS_AVAILABLE).then_some(OUTPUTS_UNAVAILABLE),
+            },
+            "version": lunalux_log::BUILD,
+        })
+    }
+
+    fn output_status(&self, which: Which) -> Value {
+        let state = if self.running(which) {
+            if self.transmitting(which) {
+                "sending"
+            } else {
+                "stopped by a controller"
+            }
+        } else if self.problems.contains_key(which.field()) {
+            "failed"
+        } else {
+            "off"
+        };
+        let (destination, format, clock, frames, nmos) = match which {
+            Which::Resend => match &self.resend {
+                Some(r) => (
+                    Some(r.destination().to_string()),
+                    Some(r.format()),
+                    Some(r.clock().to_string()),
+                    Some(r.stats().frames_sent),
+                    r.nmos(),
+                ),
+                None => (None, None, None, None, None),
+            },
+            Which::Resend20 => match &self.resend20 {
+                Some(r) => (
+                    Some(r.destination().to_string()),
+                    Some(r.format()),
+                    Some(r.clock().to_string()),
+                    Some(r.stats().frames_sent),
+                    r.nmos(),
+                ),
+                None => (None, None, None, None, None),
+            },
+        };
+        json!({
+            "state": state,
+            "problem": self.problems.get(which.field()),
+            "destination": destination,
+            "size": format.map(|(w, h, _)| format!("{w}x{h}")),
+            "fps": format.map(|(_, _, fps)| fps),
+            "clock": clock,
+            "frames_sent": frames,
+            "nmos": nmos,
+            "media": match which {
+                Which::Resend => self.resend.as_ref().map(|r| format!("video/{}", r.media_subtype())),
+                Which::Resend20 => self.resend20.as_ref().map(|_| "video/raw".to_string()),
+            },
+            "sdp": self.running(which).then(|| format!("/api/v1/wall/sdp/{}", which.field())),
+        })
+    }
+}
+
+/// The settings an output is to have after a change.
+fn next_output(next: &WallSettings, which: Which) -> &crate::saved::Output {
+    match which {
+        Which::Resend => &next.resend,
+        Which::Resend20 => &next.resend20,
+    }
+}
+
+/// The first sentence of a message, for a menu line with room for one.
+fn first_sentence(text: &str) -> String {
+    let end = text.find(". ").map_or(text.len(), |at| at + 1);
+    let sentence = &text[..end];
+    if sentence.chars().count() > 90 {
+        let short: String = sentence.chars().take(88).collect();
+        format!("{short}…")
+    } else {
+        sentence.to_string()
+    }
+}
+
+/// A layout setting resolved: a preset by name, else a file (relative ones
+/// inside the walls directory), with the saved tile names over it.
+pub fn resolve_layout(
+    layout: &str,
+    store: Option<&WallStore>,
+    names: &BTreeMap<String, String>,
+) -> Result<Layout, String> {
+    let mut resolved = match Layout::preset(layout) {
+        Some(preset) => preset,
+        None => {
+            let path = match store {
+                Some(store) => store.resolve(layout),
+                None => PathBuf::from(layout),
+            };
+            if !path.exists() && !layout.contains(['/', '.']) {
+                return Err(format!(
+                    "`{layout}` is not a layout preset and not a file. The presets are {}.",
+                    Layout::preset_names().join(", ")
+                ));
+            }
+            Layout::read(&path).map_err(|e| e.to_string())?
+        }
+    };
+    for (key, name) in names {
+        // A name for a tile this layout does not have is kept in the file
+        // — the operator may switch back to a layout that does — and
+        // simply has nothing to rename here.
+        resolved.relabel(key, name);
+    }
+    Ok(resolved)
+}
+
+fn available_codecs(dir: Option<&std::path::Path>) -> Vec<String> {
+    match lunalux_codec_host::CodecRegistry::load(dir) {
+        Ok(registry) => registry
+            .plugins()
+            .iter()
+            .map(|plugin| plugin.info().codec_id.clone())
+            .collect(),
+        Err(_) => Vec::new(),
+    }
+}
+
+fn interface_names() -> Vec<String> {
+    lunalux_net::list_interfaces()
+        .map(|all| {
+            all.into_iter()
+                .filter(|iface| iface.flags.is_up && !iface.ipv4.is_empty())
+                .map(|iface| iface.name)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// The window's half of the menu: reads what the control thread
+/// published, and hands clicks back to it.
+struct Menu {
+    items: Arc<Mutex<Vec<MenuItem>>>,
+    tx: Sender<Command>,
+}
+
+impl WallMenu for Menu {
+    fn items(&self) -> Vec<MenuItem> {
+        self.items.lock().unwrap_or_else(|p| p.into_inner()).clone()
+    }
+
+    fn choose(&self, id: &str) {
+        let _ = self.tx.send(Command::Menu(id.to_string()));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_menu_line_gets_the_first_sentence_of_a_problem() {
+        assert_eq!(
+            first_sentence("No codec was found. Loaded: nothing. A plugin is a dylib."),
+            "No codec was found."
+        );
+        assert_eq!(first_sentence("Short"), "Short");
+        let long = "x".repeat(200);
+        assert!(first_sentence(&long).chars().count() <= 89);
+    }
+
+    #[test]
+    fn saved_tile_names_rename_a_preset_and_survive_a_layout_without_them() {
+        let mut names = BTreeMap::new();
+        names.insert("1".to_string(), "Program".to_string());
+        names.insert("9".to_string(), "Ninth".to_string());
+        let quad = resolve_layout("2x2", None, &names).expect("a preset");
+        assert_eq!(quad.tiles()[0].label(), "Program");
+        assert_eq!(quad.tiles()[1].label(), "Tile 2");
+        let nine = resolve_layout("3x3", None, &names).expect("a preset");
+        assert_eq!(nine.tiles()[8].label(), "Ninth");
+    }
+
+    #[test]
+    fn a_layout_that_is_neither_preset_nor_file_is_named() {
+        let problem = resolve_layout("2x3", None, &BTreeMap::new()).expect_err("a typo");
+        assert!(problem.contains("2x3"), "{problem}");
+        assert!(problem.contains("2x2"), "{problem}");
+    }
+}

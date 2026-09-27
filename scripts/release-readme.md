@@ -18,7 +18,8 @@ kept for developers and scripted setups.
 ```
 
 Copies the CLI binaries below to `/usr/local/bin`, copies **LunaLux
-Bench.app** and **LunaLux Viewer.app** to `/Applications`, grants this
+Bench.app**, **LunaLux Viewer.app** and **LunaLux Multiview.app** to
+`/Applications`, grants this
 Mac's one-time packet-capture permission, and checks it all worked. Needs
 your password once, for the permission step. Add `--user` to install the
 CLI to `~/.local/bin` and the apps to `~/Applications` instead (no admin
@@ -26,8 +27,9 @@ rights needed for either copy; the capture-permission step still asks for
 your password, since that part is a machine-wide setting no matter who
 installs).
 
-Prefer to skip the script? Drag **LunaLux Bench.app** and
-**LunaLux Viewer.app** straight into `/Applications` yourself — they are
+Prefer to skip the script? Drag **LunaLux Bench.app**,
+**LunaLux Viewer.app** and **LunaLux Multiview.app** straight into
+`/Applications` yourself — they are
 ad-hoc signed and quarantine-cleared the same way either path ends up, and
 double-clicking a freshly-downloaded one still needs the one-time
 Gatekeeper override `install.sh` otherwise handles for you: macOS blocks
@@ -58,9 +60,18 @@ whichever video channel this machine's configured device is currently
 sending, or asks which one if more than one is live, or explains what's
 missing (no device configured, nothing transmitting) if it can't tell.
 
-Both remain full command-line tools too — `lunalux-bench` and
-`lunalux-viewer-dev` in the table below are the exact same binaries the
-apps wrap, for scripting or development.
+**LunaLux Multiview** — double-click it in Applications. It opens your
+wall as you left it: layout, names, fullscreen, outputs. Nothing routed
+yet is fine — every tile says NO SIGNAL and is already on the network,
+waiting to be routed to.
+Press ⌘, (or F1) for its menu. **Settings…** there opens the wall's own
+page, where the layout, the tile names and the wall's 2110 outputs are
+set — and "Open at login", to bring it back by itself.
+Esc leaves fullscreen. ⌘Q quits, and asks first while tiles show pictures.
+
+All remain full command-line tools too — `lunalux-bench`,
+`lunalux-viewer-dev` and `lunalux-multiview` in the table below are the
+exact same binaries the apps wrap, for scripting or development.
 
 ## What's here
 
@@ -70,6 +81,7 @@ apps wrap, for scripting or development.
 | `lunalux-probe` | CLI analyzer: pcap or live ST 2110 streams → stats and PNG frame dumps. |
 | `lunalux-pattern` | Test-pattern / static-image ST 2110 sender. |
 | `lunalux-viewer-dev` | A stream in a window — pcap replay or live, one or several at once. |
+| `lunalux-multiview` | A wall of streams in a layout, routable over NMOS, re-sent as 2110 if asked. `--wall N` opens a saved wall; its page is on 7819+N. |
 
 Things to try first:
 

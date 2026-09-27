@@ -35,6 +35,21 @@ lunalux-net.workspace = true
 lunalux-timebase.workspace = true
 st2110-core.workspace = true
 clap.workspace = true
+# MV-10: the wall is an application with a settings page and an API of its
+# own. None of these is new to the workspace:
+# - `tiny_http` serves the page and `/api/v1/wall`, exactly as it serves
+#   Bench's (M2-08 chose it; loopback only, a few worker threads).
+# - `serde_json` is the API's body and the saved wall's file — one shape
+#   for both, so the file, the page and an automation system agree.
+# - `libc` for `flock` (one process per saved wall, released by the kernel
+#   when a wall dies) and `dup2` (a wall with no terminal writes its words
+#   to the results folder).
+# - `lunalux-ptp-clock` so the outputs run on this machine's PTP clock when
+#   it has one (ADR 0030: PTP is a machine service; the wall follows it).
+tiny_http.workspace = true
+serde_json.workspace = true
+libc.workspace = true
+lunalux-ptp-clock.workspace = true
 
 [dev-dependencies]
 # TEST-03: every loopback test takes its ports from the one allocator.
@@ -49,4 +64,3 @@ lunalux-view.workspace = true
 # than about pixels.
 lunalux-nmos-node.workspace = true
 lunalux-codec-null.workspace = true
-serde_json.workspace = true

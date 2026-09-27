@@ -113,6 +113,10 @@ pub enum ToRender {
         composition: Arc<Composition>,
         views: Vec<StreamView>,
     },
+    /// The wall's re-sends, replaced whole (MV-10): an output switched on,
+    /// off, or reconfigured while the window stays up. The compositors are
+    /// rebuilt here against the wall as it stands.
+    Walls(Vec<Box<dyn crate::resend::WallSink>>),
     /// The `s` key: write another snapshot.
     Snapshot,
     /// Finish the pass in flight and stop.
@@ -673,6 +677,7 @@ impl WindowState {
                     *sources = fresh;
                     notify(FromRender::Rebound);
                 }
+                Ok(ToRender::Walls(sinks)) => self.replace_walls(sinks, views.len()),
                 Ok(ToRender::Snapshot) => {
                     if let Some(snapshot) = snapshot.as_mut() {
                         snapshot.retrigger();
@@ -684,6 +689,49 @@ impl WindowState {
                 Err(TryRecvError::Disconnected) => return true,
                 Err(TryRecvError::Empty) => return false,
             }
+        }
+    }
+
+    /// Swap the re-sends for `sinks` (MV-10).
+    ///
+    /// The old ones go first, frames in flight and all: the tool stopped
+    /// them wanting frames before it sent this, and keeps what they were
+    /// feeding alive until after, so nothing they held is torn down under
+    /// the GPU. A sink whose compositor cannot be built is said and
+    /// skipped rather than taking the window down with it — the operator
+    /// asked for an output, not for the picture to go.
+    #[cfg(target_os = "macos")]
+    fn replace_walls(&mut self, sinks: Vec<Box<dyn crate::resend::WallSink>>, streams: usize) {
+        self.resends.clear();
+        for sink in sinks {
+            match Resend::new(
+                &self.gpu.device,
+                sink,
+                streams.max(1),
+                self.composition.layout().len(),
+            ) {
+                Ok(resend) => {
+                    let (width, height) = resend.raster();
+                    lunalux_log::say!(
+                        "lunalux-multiview: composing the wall at {width}x{height}, 4:4:4 10-bit \
+                         planar, straight into the sender's surfaces"
+                    );
+                    self.resends.push(resend);
+                }
+                Err(e) => lunalux_log::say!("lunalux-multiview: the wall cannot be composed: {e}"),
+            }
+        }
+    }
+
+    /// The same, where there is no compositor to build (ADR 0025): said,
+    /// not silently dropped.
+    #[cfg(not(target_os = "macos"))]
+    fn replace_walls(&mut self, sinks: Vec<Box<dyn crate::resend::WallSink>>, _streams: usize) {
+        if !sinks.is_empty() {
+            lunalux_log::say!(
+                "lunalux-multiview: the wall cannot be composed: re-send needs the IOSurface \
+                 compositor, which is built on macOS only (ADR 0025)"
+            );
         }
     }
 

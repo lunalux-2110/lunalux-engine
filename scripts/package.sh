@@ -1,6 +1,6 @@
 #!/bin/bash
 # Builds dist/LunaLux-<version>.pkg: a double-clickable macOS installer.
-# It installs LunaLux Bench.app / LunaLux Viewer.app to /Applications,
+# It installs LunaLux Bench.app / Viewer.app / Multiview.app to /Applications,
 # lunalux-probe / lunalux-pattern to /usr/local/bin, an uninstaller app,
 # and grants BPF packet-capture permission (ADR 0012) via a postinstall
 # script — which runs as root because a .pkg's postinstall always does,
@@ -41,9 +41,9 @@ echo "==> Staging the .pkg payload"
 mkdir -p "$PAYLOAD/Applications" "$PAYLOAD/usr/local/bin"
 cp -R "$STAGE/LunaLux Bench.app" "$PAYLOAD/Applications/"
 cp -R "$STAGE/LunaLux Viewer.app" "$PAYLOAD/Applications/"
+cp -R "$STAGE/LunaLux Multiview.app" "$PAYLOAD/Applications/"
 # lunalux-probe / lunalux-pattern only: developer convenience per the
-# brief, not required for the operator path (which is the two .apps
-# above). lunalux-bench / lunalux-viewer-dev CLIs stay tarball-only.
+# brief, not required for the operator path (which is the .apps above). lunalux-bench / lunalux-viewer-dev CLIs stay tarball-only.
 cp "$STAGE/bin/lunalux-probe" "$PAYLOAD/usr/local/bin/"
 cp "$STAGE/bin/lunalux-pattern" "$PAYLOAD/usr/local/bin/"
 chmod +x "$PAYLOAD/usr/local/bin/lunalux-probe" "$PAYLOAD/usr/local/bin/lunalux-pattern"
@@ -158,7 +158,7 @@ keep_capture=""
 [ "${1:-}" = "keep-capture" ] && keep_capture="yes"
 {
     rm -rf "/Applications/LunaLux Bench.app" "/Applications/LunaLux Viewer.app" \
-        "/Applications/LunaLux Uninstall.app"
+        "/Applications/LunaLux Multiview.app" "/Applications/LunaLux Uninstall.app"
     rm -f /usr/local/bin/lunalux-probe /usr/local/bin/lunalux-pattern
     if [ -z "$keep_capture" ]; then
         launchctl bootout system /Library/LaunchDaemons/org.lunalux.chmodbpf.plist
@@ -178,6 +178,7 @@ keep_capture=""
 add_leftover() { leftovers="${leftovers:+$leftovers; }$1"; }
 leftovers=""
 for path in "/Applications/LunaLux Bench.app" "/Applications/LunaLux Viewer.app" \
+            "/Applications/LunaLux Multiview.app" \
             /usr/local/bin/lunalux-probe /usr/local/bin/lunalux-pattern; do
     [ -e "$path" ] && add_leftover "$path"
 done
@@ -220,7 +221,7 @@ HELPER="$(cd "$(dirname "$0")" && pwd)/do-uninstall.sh"
 # `do shell script` hands back the helper's stdout, and the helper reports
 # what it actually achieved rather than assuming. Show that, so a partial
 # uninstall never hides behind a dialog claiming success.
-PROMPT="LunaLux Uninstall needs your password. It will quit LunaLux if it is running, then remove the apps, tools, capture-permission group, and LaunchDaemon it installed."
+PROMPT="LunaLux Uninstall needs your password. It will quit LunaLux if it is running, then remove the apps, tools, capture-permission group, and LaunchDaemon it installed, and any wall set to open at login."
 MODE=""
 
 # R-40: a dev install (scripts/dev-update.sh) has no capture permission of
@@ -240,7 +241,21 @@ if [ -d "$DEV" ]; then
     fi
 fi
 
+# MV-10: a wall set to open at login is a LaunchAgent in this user's own
+# Library, pointing at the Multiview app this removes — left behind, it
+# would fail quietly at every login. Only the ones pointing at *this*
+# install go; a dev install's walls (~/Applications/LunaLux) keep theirs.
+remove_login_items() {
+    for item in "$HOME"/Library/LaunchAgents/org.lunalux.multiview.*.plist; do
+        [ -f "$item" ] || continue
+        if grep -q "<string>/Applications/LunaLux Multiview.app/" "$item"; then
+            rm -f "$item"
+        fi
+    done
+}
+
 if RESULT="$(osascript -e "do shell script \"/bin/bash '$HELPER'$MODE\" with administrator privileges with prompt \"$PROMPT\"")"; then
+    remove_login_items
     [ -n "$RESULT" ] || RESULT="LunaLux has been removed."
     osascript -e "display dialog \"$RESULT\" with title \"LunaLux Uninstall\" buttons {\"OK\"} default button 1"
 else
@@ -426,7 +441,7 @@ cat >"$RESOURCES_DIR/welcome.html" <<HTML
 streams on this Mac.</p>
 <p>This installer adds:</p>
 <ul>
-<li><b>LunaLux Bench</b> and <b>LunaLux Viewer</b>, in Applications</li>
+<li><b>LunaLux Bench</b>, <b>LunaLux Viewer</b> and <b>LunaLux Multiview</b>, in Applications</li>
 <li>Two command-line tools, in /usr/local/bin</li>
 <li>One-time permission to capture packets &mdash; needed for full-rate video</li>
 </ul>
@@ -441,9 +456,10 @@ cat >"$RESOURCES_DIR/readme.html" <<HTML
 <ul>
 <li>Open <b>LunaLux Bench</b> from Applications to test a stream.</li>
 <li>Open <b>LunaLux Viewer</b> to watch one.</li>
+<li>Open <b>LunaLux Multiview</b> for a wall of them. Its menu is &#8984;, &mdash; Settings is in there.</li>
 </ul>
-<p>No Terminal needed for either.</p>
-<p>To remove everything &mdash; both apps, the command-line tools, and the
+<p>No Terminal needed for any of them.</p>
+<p>To remove everything &mdash; the apps, the command-line tools, and the
 capture permission &mdash; open <b>LunaLux Uninstall</b>, also in
 Applications.</p>
 </body></html>
