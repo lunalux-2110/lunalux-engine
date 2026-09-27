@@ -768,11 +768,15 @@ fn restarting_a_row_reaps_the_generator_it_had() {
     let _ = std::fs::remove_dir_all(app.results().root());
 }
 
+/// UI-04: Start on a row that is already sending is the page's **Apply** —
+/// it restarts the row with the new settings (a raster change is a new
+/// route) rather than being refused. What G-02 guarded is unchanged: there
+/// is never a second generator on the row's group, before or after.
 #[test]
-fn starting_a_second_demo_in_the_same_row_while_it_is_live_is_refused() {
+fn starting_a_row_that_is_live_restarts_it_with_one_generator() {
     let device = ReceiverDevice::start();
     let launcher = Arc::new(FakeLauncher::new(true));
-    let app = start_app(&device, launcher);
+    let app = start_app(&device, Arc::clone(&launcher));
     let page = serve_for_test(&app);
 
     post(&page, "/api/demo/start", start_demo_body()).unwrap();
@@ -784,14 +788,30 @@ fn starting_a_second_demo_in_the_same_row_while_it_is_live_is_refused() {
         "the first demo never went live",
     );
 
-    let again = post(&page, "/api/demo/start", start_demo_body()).unwrap();
+    let again = post(&page, "/api/demo/start", &start_row_body(0, "grid", 0)).unwrap();
+    assert!(again["error"].is_null(), "{again}");
     assert!(
-        again["error"]
+        again["message"]
             .as_str()
             .unwrap_or_default()
-            .contains("already"),
+            .contains("restarted"),
         "{again}"
     );
+    expect_phase(
+        &page,
+        wait_until(Duration::from_secs(20), || {
+            let state = sender_state(&page, 0)?;
+            (state["phase"] == "live" && state["pattern"].as_str()?.contains("grid")).then_some(())
+        }),
+        "the restarted row never went live with its new picture",
+    );
+    assert_eq!(
+        launcher.processes_alive.load(Ordering::Relaxed),
+        1,
+        "an Apply left more than one generator on this row's group"
+    );
+    assert_eq!(launcher.spawned.load(Ordering::Relaxed), 2);
+
     // A row this machine does not have is refused by name, rather than
     // silently becoming row 0.
     let nowhere = post(
