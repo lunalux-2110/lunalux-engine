@@ -547,7 +547,10 @@ pub(crate) fn bar_lines(
     }
     // V-06: a new window, on the key every Mac app has it on.
     let new_window = new_window_id(tool);
-    if let Some(line) = tool.iter().find(|line| Some(line.id.as_str()) == new_window) {
+    if let Some(line) = tool
+        .iter()
+        .find(|line| Some(line.id.as_str()) == new_window)
+    {
         lines.push(item(
             &line.label,
             BarKey::Command('n'),
@@ -879,9 +882,47 @@ pub(crate) fn debug_lines(
     lines
 }
 
+/// The debug block's raster line (V-06): the raster the stream is sent
+/// at, and the pixels this window actually has for it — the answer to
+/// "is it really 4K?". The picture is letterboxed into the tile, so the
+/// second figure is the tile's size in device pixels, and the scale says
+/// how far the picture was shrunk (or grown) to fit.
+pub(crate) fn raster_line(stream: Option<(u32, u32)>, tile: (u32, u32)) -> String {
+    let (tw, th) = tile;
+    match stream {
+        None => format!("raster — · tile {tw}x{th} px"),
+        Some((w, h)) if w == 0 || h == 0 => format!("raster — · tile {tw}x{th} px"),
+        Some((w, h)) => {
+            let scale = (f64::from(tw) / f64::from(w)).min(f64::from(th) / f64::from(h));
+            if (scale - 1.0).abs() < 0.005 {
+                format!("raster {w}x{h} · shown 1:1")
+            } else {
+                format!(
+                    "raster {w}x{h} · tile {tw}x{th} px ({:.0} %)",
+                    scale * 100.0
+                )
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// V-06: "is it really 4K?" has an answer on the window.
+    #[test]
+    fn the_raster_line_says_what_is_sent_and_what_it_is_shown_at() {
+        assert_eq!(
+            raster_line(Some((3840, 2160)), (1920, 1080)),
+            "raster 3840x2160 · tile 1920x1080 px (50 %)"
+        );
+        assert_eq!(
+            raster_line(Some((1920, 1080)), (1920, 1080)),
+            "raster 1920x1080 · shown 1:1"
+        );
+        assert_eq!(raster_line(None, (960, 540)), "raster — · tile 960x540 px");
+    }
 
     fn at(start: Instant, ms: u64) -> Instant {
         start + Duration::from_millis(ms)

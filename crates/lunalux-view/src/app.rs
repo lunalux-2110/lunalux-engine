@@ -698,9 +698,7 @@ impl Desk {
     /// [`RunOptions::on_start`] is not used here; this return value is the
     /// same handle.
     pub fn open(&self, sources: RunningSources, options: RunOptions) -> Option<Patcher> {
-        let key = self
-            .next
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let key = self.next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let showing = Arc::new(sources.clone());
         self.proxy
             .send_event(HostEvent::Open(
@@ -822,9 +820,12 @@ fn retirement() -> Result<
                     sources.shutdown();
                 } else if leave {
                     // An empty patch is every stream of this set leaving
-                    // the shared engine. A set that cannot be patched has
-                    // no shared engine to leave.
-                    let _ = sources.patch(&[]);
+                    // the shared engine, and no sound is its sound
+                    // stopping. A set that cannot be patched has no shared
+                    // engine to leave.
+                    let _ = sources
+                        .patch(&[])
+                        .and_then(|left| left.with_sound(None, None));
                 }
                 let Some(retired) = Arc::into_inner(sources) else {
                     // Only reachable if a reference outlived the handshake
@@ -1469,6 +1470,11 @@ impl Viewer {
                     meters,
                 },
             );
+            // A window's own notes (V-06: a viewer window is a one-tile
+            // wall): what cannot be done here and why, over the top.
+            if !notes.is_empty() {
+                draw_notes(&ui.egui_context, notes);
+            }
         } else {
             draw_no_signal(
                 &ui.egui_context,
@@ -2026,11 +2032,9 @@ impl Viewer {
                 }
                 MenuChoice::Tool(id) => {
                     let new_window = self.wall.as_ref().is_some_and(|wall| {
-                        wall.chrome
-                            .menu
-                            .items()
-                            .iter()
-                            .any(|item| item.id == id && item.kind == crate::chrome::MenuKind::NewWindow)
+                        wall.chrome.menu.items().iter().any(|item| {
+                            item.id == id && item.kind == crate::chrome::MenuKind::NewWindow
+                        })
                     });
                     if new_window {
                         self.new_window();
@@ -2391,7 +2395,9 @@ impl Viewer {
 
     /// Whether this window is showing any picture, for the quit prompt.
     fn showing(&self) -> bool {
-        self.sources.as_ref().is_some_and(|sources| !sources.is_empty())
+        self.sources
+            .as_ref()
+            .is_some_and(|sources| !sources.is_empty())
     }
 }
 
@@ -3019,14 +3025,20 @@ fn draw_tiles(
 
         // MV-10's debug block: where the tile's stream comes from, and how
         // it has been lately. Top-left, where the UMD is not.
-        if let (Some(meters), Some((stream, _))) = (chrome.meters, stream) {
+        if let (Some(meters), Some((stream, shown))) = (chrome.meters, stream) {
             let (destination, origin) = crate::chrome::source_endpoint(stream.spec());
-            let lines = crate::chrome::debug_lines(
+            let mut lines = crate::chrome::debug_lines(
                 destination.as_deref(),
                 origin.as_deref(),
                 meters.window(stream.description()),
                 stream.is_coded(),
             );
+            // V-06: the raster sent, and the pixels there are to show it.
+            let pixels = ctx.pixels_per_point();
+            lines.push(crate::chrome::raster_line(
+                shown.stats.geometry(),
+                ((w * pixels).round() as u32, (h * pixels).round() as u32),
+            ));
             egui::Area::new(egui::Id::new(("tile-debug", index)))
                 .fixed_pos(egui::pos2(rect.min.x + 4.0, rect.min.y + 4.0))
                 .pivot(egui::Align2::LEFT_TOP)
@@ -3252,6 +3264,31 @@ fn draw_card(ctx: &egui::Context, cards: &[Vec<String>], identity: Option<&str>)
                     ui.label(egui::RichText::new(identity).small().weak());
                 }
             });
+        });
+}
+
+/// A window's notes ([`Patcher::set_notes`]) on a window drawn tile by
+/// tile: short, small, top centre, where the MENU button and a tile's
+/// debug block are not.
+fn draw_notes(ctx: &egui::Context, notes: &[String]) {
+    egui::Area::new(egui::Id::new("window-notes"))
+        .anchor(egui::Align2::CENTER_TOP, [0.0, 8.0])
+        .order(egui::Order::Foreground)
+        .interactable(false)
+        .show(ctx, |ui| {
+            egui::Frame::NONE
+                .fill(egui::Color32::from_black_alpha(0xC0))
+                .inner_margin(egui::Margin::symmetric(8, 4))
+                .corner_radius(3.0)
+                .show(ui, |ui| {
+                    for line in notes {
+                        ui.label(
+                            egui::RichText::new(line.as_str())
+                                .size(12.0)
+                                .color(egui::Color32::from_gray(0xE8)),
+                        );
+                    }
+                });
         });
 }
 

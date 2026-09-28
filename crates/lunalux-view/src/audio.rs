@@ -332,6 +332,8 @@ pub struct AudioMonitor {
     /// thread only pairs it with that stream's frames.
     stream_index: usize,
     label: String,
+    /// How many channels the essence carries, for a pair selector.
+    essence_channels: u16,
 }
 
 /// The parts of the output the pump thread publishes and the overlay reads.
@@ -349,6 +351,10 @@ struct OutState {
     /// Sample frames the device's callback asks for at a time, published by
     /// the callback itself. Zero until it has run once.
     block_frames: AtomicU32,
+    /// Which pair of the essence's channels goes to the device's first two
+    /// (V-06, OBS-09's selector): 0 is channels 1–2, 1 is 3–4. Read by the
+    /// callback once per block.
+    pair: AtomicU32,
 }
 
 impl AudioMonitor {
@@ -369,6 +375,7 @@ impl AudioMonitor {
     ) -> Arc<Self> {
         let out = Arc::new(OutState::default());
         let stop = Arc::new(AtomicBool::new(false));
+        let essence_channels = audio.format().channels;
         let monitor = Arc::new(Self {
             sync: Mutex::new(sync),
             out: Arc::clone(&out),
@@ -378,6 +385,7 @@ impl AudioMonitor {
             pump: Mutex::new(None),
             stream_index,
             label,
+            essence_channels,
         });
 
         let pump_monitor = Arc::clone(&monitor);
@@ -426,6 +434,24 @@ impl AudioMonitor {
                 .unwrap_or_else(|poisoned| poisoned.into_inner().snapshot()),
             out: self.out.snapshot(),
         }
+    }
+
+    /// Play this pair of the essence's channels — 0 for 1–2, 1 for 3–4 —
+    /// from the next block on (V-06). A pair past the essence's last
+    /// channel plays the channels it wraps round to, never silence.
+    pub fn set_pair(&self, pair: u32) {
+        self.out.pair.store(pair, Ordering::Relaxed);
+    }
+
+    /// How many channels the essence carries — twice the pairs there are
+    /// to choose from, rounded up.
+    pub fn essence_channels(&self) -> u16 {
+        self.essence_channels
+    }
+
+    /// The pair [`AudioMonitor::set_pair`] last chose.
+    pub fn pair(&self) -> u32 {
+        self.out.pair.load(Ordering::Relaxed)
     }
 
     /// Stop the pump thread, which closes the sound device with it.
@@ -741,13 +767,17 @@ mod device {
                 }
                 let got = ring.pop_into(&mut staging[..wanted]);
                 let _ = got;
+                // The pair the operator chose (V-06): where the device's
+                // first channel reads from in each essence frame.
+                let first = playing.pair.load(Ordering::Relaxed) as usize * 2;
                 for (frame, slot) in data.chunks_mut(device_channel_count).enumerate() {
                     for (channel, sample) in slot.iter_mut().enumerate() {
                         // Fewer essence channels than the device has: the
                         // essence's channels repeat across the device's,
                         // so stereo content out of a mono essence is the
                         // same sound in both ears rather than one silent.
-                        *sample = staging[frame * essence_channels + channel % essence_channels];
+                        *sample = staging
+                            [frame * essence_channels + (first + channel) % essence_channels];
                     }
                 }
             },
