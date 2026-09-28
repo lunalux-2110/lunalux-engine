@@ -13,15 +13,18 @@
 //! either way — video frames *and* the audio grid, which stepped forward
 //! would otherwise owe a month of packets at line rate.
 
+mod support;
+
 use std::net::{Ipv4Addr, SocketAddrV4, UdpSocket};
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use lunalux_codec_host::{Chroma, CodecPlugin};
 use lunalux_ports::free_port;
 use lunalux_sdp::model::Rational;
-use lunalux_stream::{AudioConfig, Delivery, Engine, SenderConfig};
+use lunalux_stream::{AudioConfig, CodedSenderConfig, Delivery, Engine, SenderConfig};
 use lunalux_timebase::{
     ClockQuality, ClockState, GrandmasterId, MediaTime, SystemTimeBase, TimeBase,
 };
@@ -160,10 +163,7 @@ impl Run {
     /// Packets in `[stepped_at + from, stepped_at + to)`.
     fn after<'a>(&self, packets: &'a [Seen], from: Duration, to: Duration) -> Vec<&'a Seen> {
         let (lo, hi) = (self.stepped_at + from, self.stepped_at + to);
-        packets
-            .iter()
-            .filter(|p| p.at >= lo && p.at < hi)
-            .collect()
+        packets.iter().filter(|p| p.at >= lo && p.at < hi).collect()
     }
 }
 
@@ -286,7 +286,11 @@ fn a_sender_does_not_catch_up_a_clock_that_steps_forward() {
     );
     // And no burst right at the step either.
     let burst = run.after(&run.audio, Duration::ZERO, Duration::from_millis(100));
-    assert!(burst.len() <= 200, "{} audio packets in the step's first 100 ms", burst.len());
+    assert!(
+        burst.len() <= 200,
+        "{} audio packets in the step's first 100 ms",
+        burst.len()
+    );
 }
 
 /// A sender whose RTP timestamps *are* the reference clock's time (PTP
@@ -298,13 +302,98 @@ fn a_locked_sender_re_anchors_its_rtp_to_the_stepped_clock() {
     let clock = SteppableClock::new(true);
     let run = run_through_a_step(clock, -5_000_000_000, false, Duration::from_millis(600));
 
-    let video = run.after(&run.video, Duration::from_millis(100), Duration::from_millis(600));
-    assert!(frames(&video) >= 20, "{} frames after the step", frames(&video));
-    let first = video.iter().find(|p| p.marker).expect("a frame after the step");
+    let video = run.after(
+        &run.video,
+        Duration::from_millis(100),
+        Duration::from_millis(600),
+    );
+    assert!(
+        frames(&video) >= 20,
+        "{} frames after the step",
+        frames(&video)
+    );
+    let first = video
+        .iter()
+        .find(|p| p.marker)
+        .expect("a frame after the step");
     // Within a sixth of a second of the clock's own reading as it
     // arrived; left on the old timeline it would be 5 s (450 000 ticks)
     // out.
     let expected = expected_rtp(first.clock_ns, 90_000);
     let off = ticks_apart(first.timestamp, expected);
-    assert!(off < 15_000, "RTP {} is {off} ticks from the clock's {expected}", first.timestamp);
+    assert!(
+        off < 15_000,
+        "RTP {} is {off} ticks from the clock's {expected}",
+        first.timestamp
+    );
+}
+
+/// The compressed sender (PyroWave from OBS, through the null codec here)
+/// has its own grid and its own TX thread, and survives the same step.
+#[test]
+fn a_compressed_sender_keeps_its_cadence_when_the_clock_steps_back() {
+    let clock = SteppableClock::new(false);
+    let sink = Capture::start(Arc::clone(&clock));
+    let mut config = CodedSenderConfig::new(
+        sink.addr(),
+        "lunalux-null",
+        VideoFormat::ycbcr422_10(Colorimetry::Bt709),
+        320,
+        64,
+        Rational::new(60, 1),
+    )
+    .expect("a compressed sender configuration");
+    config.name = "clock-step coded".to_string();
+    config.chroma = Chroma::Yuv444;
+    config.payload_budget = 1200;
+    config.packet_buffer_bytes = 1500;
+    config.local_mac = Some([0x64, 0x4b, 0xf0, 0x14, 0x1f, 0x50]);
+
+    let plugin = CodecPlugin::load(&support::null_codec_path()).expect("the null codec loads");
+    let timebase: Arc<dyn TimeBase> = clock.clone();
+    let mut engine = Engine::new(timebase);
+    let sender = engine
+        .add_coded_sender(config, &plugin)
+        .expect("the compressed sender starts");
+
+    let stop = AtomicBool::new(false);
+    let stepped_at = thread::scope(|scope| {
+        let stop = &stop;
+        scope.spawn(move || {
+            while !stop.load(Ordering::Acquire) {
+                match sender.acquire() {
+                    Some(buf) => {
+                        sender.submit(buf);
+                    }
+                    None => thread::sleep(Duration::from_micros(200)),
+                }
+                thread::sleep(Duration::from_millis(8));
+            }
+        });
+        thread::sleep(Duration::from_millis(400));
+        clock.step(-A_MONTH_NS);
+        let stepped_at = Instant::now();
+        thread::sleep(Duration::from_millis(700));
+        stop.store(true, Ordering::Release);
+        stepped_at
+    });
+    engine.shutdown();
+    let run = Run {
+        video: sink.finish(),
+        audio: Vec::new(),
+        stepped_at,
+    };
+
+    let after = run.after(
+        &run.video,
+        Duration::from_millis(100),
+        Duration::from_millis(600),
+    );
+    let mut stamps: Vec<u32> = after.iter().map(|p| p.timestamp).collect();
+    stamps.dedup();
+    assert!(
+        stamps.len() >= 20,
+        "{} coded frames in the half second after the clock stepped back",
+        stamps.len()
+    );
 }
