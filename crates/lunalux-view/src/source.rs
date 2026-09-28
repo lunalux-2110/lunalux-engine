@@ -302,7 +302,7 @@ impl RunningSource {
     }
 
     /// The decoded frames as GPU planes, for a compressed stream this
-    /// window took that way (LX-09, Linux); `None` otherwise, when
+    /// window took that way (LX-09 on Linux, V-06 on macOS); `None` otherwise, when
     /// [`frames`](Self::frames) carries everything.
     pub fn gpu_frames(&self) -> Option<&FrameReceiver<GpuVideoFrame>> {
         match &self.feed {
@@ -1408,18 +1408,18 @@ fn start_audio(
 }
 
 #[allow(clippy::too_many_arguments)]
-/// How this platform's window takes a compressed stream's frames (LX-09).
+/// How this platform's window takes a compressed stream's frames (LX-09,
+/// V-06).
 ///
-/// **On Linux, as GPU planes**: the decoder writes dma-bufs and the window
-/// imports them, so nothing is read back across PCIe, converted on the CPU
-/// or uploaded again — the-brain measured that round trip at more than a
-/// frame interval at 1080p60. On macOS, packed frames as before: the Mac's
-/// window has no planar import yet, and a unified-memory Mac keeps up
-/// without one. `LUNALUX_CODED_CONSUMER=packed` takes the packed path on
-/// Linux too, for an A/B against the path this replaces.
+/// **As GPU planes**: the decoder writes dma-bufs (Linux) or `IOSurface`s
+/// (macOS) and the window imports them, so nothing is packed on the CPU,
+/// read back or uploaded again — the-brain measured that round trip at
+/// more than a frame interval at 1080p60, and on a unified-memory Mac it
+/// was CPU work for nothing. `LUNALUX_CODED_CONSUMER=packed` takes the
+/// packed path instead, for an A/B against the path this replaces.
 fn preferred_consumer() -> ConsumerFrames {
     let forced_packed = std::env::var("LUNALUX_CODED_CONSUMER").is_ok_and(|v| v == "packed");
-    if cfg!(target_os = "linux") && !forced_packed {
+    if cfg!(any(target_os = "linux", target_os = "macos")) && !forced_packed {
         ConsumerFrames::Gpu
     } else {
         ConsumerFrames::Packed
