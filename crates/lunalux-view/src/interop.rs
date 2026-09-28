@@ -145,8 +145,15 @@ impl PlaneTextures {
             // to the opaque CF type objc2 uses for one, which carries no
             // data of its own.
             let surface: &IOSurfaceRef = unsafe { &*handle.cast::<IOSurfaceRef>() };
-            textures
-                .push(unsafe { import_plane(device, surface, PLANE_NAMES[index], width, height)? });
+            textures.push(unsafe {
+                import_plane(
+                    device,
+                    surface,
+                    PLANE_NAMES[index],
+                    (width, height),
+                    Access::Written,
+                )?
+            });
         }
 
         let textures: [wgpu::Texture; 3] = textures
@@ -173,6 +180,49 @@ fn plane_view(texture: &wgpu::Texture) -> wgpu::TextureView {
     })
 }
 
+/// A decoded plane, read-only, as the viewer's `unpack_planar` pass reads
+/// it (V-06): the same `IOSurface` memory the decoder wrote, adopted as a
+/// sampled texture of this device.
+///
+/// **`Rg8Unorm`, not `R16Unorm`**, for the Linux import's reason: the
+/// shader entry both platforms run reads a 16-bit sample as its two bytes
+/// and puts them back together, so the colour conversion is one function
+/// whatever the platform. Metal only asks that the texture's texel be the
+/// surface's element size, and two bytes is two bytes. It also means this
+/// import needs no optional feature, where the compositor's writable
+/// `R16Unorm` needs `TEXTURE_FORMAT_16BIT_NORM`.
+///
+/// # Safety
+///
+/// `handle` must be a live `IOSurfaceRef` of at least `width` x `height`
+/// at two bytes per element. Metal retains the surface for the returned
+/// texture's life, so the texture may outlive the frame that lent the
+/// handle — but the pixels are only the frame's while the frame is held.
+pub(crate) unsafe fn import_decoded_plane(
+    device: &wgpu::Device,
+    handle: *mut c_void,
+    plane: &'static str,
+    width: u32,
+    height: u32,
+) -> Result<wgpu::Texture, InteropError> {
+    if handle.is_null() {
+        return Err(InteropError::NotASurface);
+    }
+    // SAFETY: the caller promises a live IOSurfaceRef; the cast is to the
+    // opaque CF type objc2 uses for one.
+    let surface: &IOSurfaceRef = unsafe { &*handle.cast::<IOSurfaceRef>() };
+    unsafe { import_plane(device, surface, plane, (width, height), Access::Read) }
+}
+
+/// What a plane texture is for, which decides its format and usage.
+#[derive(Clone, Copy)]
+enum Access {
+    /// The compositor writes it: `R16Unorm`, storage and sampled.
+    Written,
+    /// The viewer reads a decoded plane: `Rg8Unorm`, sampled only.
+    Read,
+}
+
 /// One plane: `IOSurface` → `MTLTexture` → hal texture → `wgpu::Texture`.
 ///
 /// # Safety
@@ -183,13 +233,31 @@ unsafe fn import_plane(
     device: &wgpu::Device,
     surface: &IOSurfaceRef,
     plane: &'static str,
-    width: u32,
-    height: u32,
+    (width, height): (u32, u32),
+    access: Access,
 ) -> Result<wgpu::Texture, InteropError> {
     let refused = || InteropError::TextureRefused {
         plane,
         width,
         height,
+    };
+    let (format, mtl_format, mtl_usage, usage, label) = match access {
+        // Read as well as written: the compositor writes, and a snapshot or
+        // a test reads the same texels back without a second import.
+        Access::Written => (
+            PLANE_FORMAT,
+            MTLPixelFormat::R16Unorm,
+            MTLTextureUsage::ShaderRead | MTLTextureUsage::ShaderWrite,
+            wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::TEXTURE_BINDING,
+            "wall plane",
+        ),
+        Access::Read => (
+            wgpu::TextureFormat::Rg8Unorm,
+            MTLPixelFormat::RG8Unorm,
+            MTLTextureUsage::ShaderRead,
+            wgpu::TextureUsages::TEXTURE_BINDING,
+            "decoded plane",
+        ),
     };
 
     // SAFETY: `as_hal` hands out the backend device for as long as the
@@ -199,13 +267,11 @@ unsafe fn import_plane(
 
     let descriptor = MTLTextureDescriptor::new();
     descriptor.setTextureType(MTLTextureType::Type2D);
-    descriptor.setPixelFormat(MTLPixelFormat::R16Unorm);
+    descriptor.setPixelFormat(mtl_format);
     descriptor.setWidth(width as usize);
     descriptor.setHeight(height as usize);
     descriptor.setMipmapLevelCount(1);
-    // Read as well as written: the compositor writes, and a snapshot or a
-    // test reads the same texels back without a second import.
-    descriptor.setUsage(MTLTextureUsage::ShaderRead | MTLTextureUsage::ShaderWrite);
+    descriptor.setUsage(mtl_usage);
     // An IOSurface is memory both processors address, which is what
     // `Shared` means — and what makes the plugin's own texture over the
     // same surface see what this one wrote.
@@ -228,7 +294,7 @@ unsafe fn import_plane(
     let hal_texture = unsafe {
         wgpu::hal::metal::Device::texture_from_raw(
             raw,
-            PLANE_FORMAT,
+            format,
             MTLTextureType::Type2D,
             1,
             1,
@@ -241,7 +307,7 @@ unsafe fn import_plane(
     };
 
     let descriptor = wgpu::TextureDescriptor {
-        label: Some("wall plane"),
+        label: Some(label),
         size: wgpu::Extent3d {
             width,
             height,
@@ -250,8 +316,8 @@ unsafe fn import_plane(
         mip_level_count: 1,
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
-        format: PLANE_FORMAT,
-        usage: wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::TEXTURE_BINDING,
+        format,
+        usage,
         view_formats: &[],
     };
     // SAFETY: the hal texture was made from this device's own MTLDevice,

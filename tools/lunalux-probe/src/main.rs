@@ -188,7 +188,7 @@ enum Command {
         /// what the `decode` and `pack` figures measure.
         ///
         /// `auto` is what this platform's viewer does — GPU planes on Linux
-        /// (LX-09), packed frames on macOS. `gpu` leaves the decoded planes
+        /// (LX-09) and macOS (V-06). `gpu` leaves the decoded planes
         /// on the GPU, so nothing is packed or read back; `packed` is the
         /// path every consumer took before, and the one `--png-*` needs.
         /// Ignored for an uncompressed stream.
