@@ -835,16 +835,25 @@ impl App {
     /// Points a receiver on one node at a sender on another — the whole
     /// point of the controller, and the one operation in LunaLux where
     /// neither end was typed by anybody.
+    ///
+    /// `follow_audio: false` routes the picture alone (UI-06).
     pub fn patch_connection(
         &self,
         from_node: &str,
         sender_id: &str,
         to_node: &str,
         receiver_id: &str,
+        follow_audio: bool,
     ) -> Result<String, String> {
         let local_media = self.local_media();
-        self.connections()?
-            .patch(from_node, sender_id, to_node, receiver_id, &local_media)
+        self.connections()?.patch(
+            from_node,
+            sender_id,
+            to_node,
+            receiver_id,
+            &local_media,
+            follow_audio,
+        )
     }
 
     /// Whether this machine's own media interface can receive multicast
@@ -2588,11 +2597,15 @@ impl App {
             }
         }
         for route in routes {
+            let follow_audio = self
+                .connections()
+                .is_ok_and(|c| c.route_carried_audio(&route.to_node, &route.receiver_id));
             let outcome = self.patch_connection(
                 &route.from_node,
                 &route.sender_id,
                 &route.to_node,
                 &route.receiver_id,
+                follow_audio,
             );
             if let Some(h) = handle() {
                 h.note(match outcome {

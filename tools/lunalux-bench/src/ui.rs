@@ -930,6 +930,42 @@ mod tests {
         assert!(PAGE.contains("$('patch-from-chip-clear').onclick"));
     }
 
+    /// UI-06, bench 2026-09-27: after the OBS output switched codec,
+    /// Patch stayed greyed until another source was clicked and back —
+    /// the choice kept the media type it had when it was clicked. Every
+    /// render now reads the chosen source again from what the poll says.
+    #[test]
+    fn the_chosen_source_is_judged_by_what_it_sends_now() {
+        let start = PAGE
+            .find("function renderConnections(data) {")
+            .expect("renderConnections exists");
+        let end = start
+            + PAGE[start..]
+                .find("\nfunction stillThere(")
+                .expect("renderConnections ends before stillThere");
+        assert!(
+            PAGE[start..end].contains("PATCH_FROM = rejudged(PATCH_FROM);"),
+            "the choice must be re-read on every render"
+        );
+        assert!(PAGE.contains("mediaType: source.media_type || null};"));
+    }
+
+    /// UI-06: a pictures-only page (Video) patches without moving the
+    /// audio; Both, the default, carries it (NMOS-FIX-01). The choice is
+    /// this browser's, so two engineers each keep their own.
+    #[test]
+    fn a_video_only_page_leaves_the_audio_where_it_is() {
+        assert!(
+            draw_destination().contains("follow_audio: ESSENCES === 'both',"),
+            "the patch says whether the sound follows"
+        );
+        assert!(PAGE.contains("data-essences=\"both\""));
+        assert!(PAGE.contains("data-essences=\"video\""));
+        assert!(PAGE.contains("data-essences=\"audio\""));
+        assert!(PAGE.contains("localStorage.getItem(ESSENCES_KEY)"));
+        assert!(PAGE.contains("return ESSENCE_CHOICES.includes(saved) ? saved : 'both';"));
+    }
+
     /// R-34: "do not keep two competing patch affordances" — the bottom
     /// bar's single Patch button and its "Start again" clear are gone now
     /// that every destination row carries its own.
