@@ -498,8 +498,10 @@ impl Controller {
                     (true, _) if !self.transmitting(which) => {
                         Some("Stopped by a controller.".to_string())
                     }
+                    // "to", not an arrow: the window's font has no "→",
+                    // and drew it as a box (MV-17's snapshot).
                     _ => Some(format!(
-                        "{}x{} {} → {}:{}",
+                        "{}x{} {} to {}:{}",
                         output.width, output.height, output.fps, output.group, output.port
                     )),
                 };
@@ -517,7 +519,8 @@ impl Controller {
                 id: "page".to_string(),
                 label: "Settings…".to_string(),
                 detail: Some(format!("http://127.0.0.1:{port}/")),
-                kind: MenuKind::Action,
+                // What ⌘, (Ctrl+,) and the menu bar's Settings… open (MV-17).
+                kind: MenuKind::Settings,
             });
         }
         *self.menu.lock().unwrap_or_else(|p| p.into_inner()) = items;

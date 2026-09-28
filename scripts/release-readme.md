@@ -65,9 +65,11 @@ missing (no device configured, nothing transmitting) if it can't tell.
 wall as you left it: layout, names, fullscreen, outputs. Nothing routed
 yet is fine — every tile says NO SIGNAL and is already on the network,
 waiting to be routed to.
-Press ⌘, (or F1) for its menu. **Settings…** there opens the wall's own
-page, where the layout, the tile names and the wall's 2110 outputs are
-set — and "Open at login", to bring it back by itself.
+Its menu is the **⚙ MENU** button, top-left. It shows for the first
+30 seconds, then whenever the pointer moves near that corner. F1 opens it too.
+⌘, opens the wall's own page — also **Settings…** in the menu bar.
+There you set the layout, the tile names and the wall's 2110 outputs,
+and "Open at login", to bring it back by itself.
 Esc leaves fullscreen. ⌘Q quits, and asks first while tiles show pictures.
 
 All remain full command-line tools too — `lunalux-bench`,
