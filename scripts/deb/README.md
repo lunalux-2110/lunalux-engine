@@ -48,10 +48,20 @@ desktop's display, asks that Bench to stop, and restarts the service.
 
 ## Removing
 
-`apt remove lunalux` stops Bench for every logged-in account, and stops
-anything else still running from `/usr/bin`. A source build in
+`apt remove lunalux` stops Bench for every logged-in account (and with it
+every window and sender Bench started), and closes anything else still
+running from `/usr/bin`: a viewer opened from the app grid, a probe in a
+terminal. It says what it stopped and closed, by account. A source build in
 `~/.local/bin` is left alone. Then it deletes the files and reverts the udev
-rule. It leaves two things, and says so:
+rule.
+
+The package's binaries carry file capabilities, which makes their
+`/proc/<pid>/` entries unreadable to the account that runs them — only
+root can see which binary a process is running. `prerm` runs as root, so
+this is no obstacle to it; a script that looks for LunaLux processes as the
+operator must read command lines (`ps -eo args`) instead (LX-12).
+
+`apt remove` leaves two things, and says so:
 
 - **`clock` group membership.** It is the system's own group, and harmless.
   To leave it: `sudo gpasswd -d <account> clock`.
@@ -73,6 +83,13 @@ They share no file. Three things meet:
   to the package's.
 
 `linux-dev-update.sh setup` reports all three when the package is installed.
+
+They also share one settings folder, `~/.config/lunalux` — right for an
+operator moving from one to the other, since routes and sending rows carry
+over. It is why a freshly installed package can open a window at once: the
+node remembers what a controller routed, and routes it again.
+`scripts/lx06-deb-check.sh` sets that memory aside for its run, so the
+check starts from a known state.
 
 ## Hosting
 

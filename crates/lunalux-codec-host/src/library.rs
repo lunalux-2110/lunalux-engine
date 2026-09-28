@@ -88,7 +88,10 @@ impl Drop for Library {
     fn drop(&mut self) {
         // SAFETY: opened by `dlopen` above and closed exactly once. Every
         // instance created through this library holds an `Arc` to it, so
-        // by construction nothing from it is alive at this point.
+        // by construction nothing from it is alive at this point. Under
+        // the GPU lock: unloading a plugin runs its destructors, which may
+        // unload a GPU driver another thread is starting up in (LX-12).
+        let _gpu = crate::gpu_start_up();
         unsafe { libc::dlclose(self.handle.as_ptr()) };
     }
 }

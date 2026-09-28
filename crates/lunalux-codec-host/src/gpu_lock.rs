@@ -1,4 +1,4 @@
-//! One GPU-API start-up at a time, process-wide (LX-12).
+//! One GPU-API start-up or tear-down at a time, process-wide (LX-12).
 //!
 //! A codec plugin is free to create a GPU instance of its own — PyroWave's
 //! `describe` creates and destroys a throwaway Vulkan instance to probe for
@@ -13,28 +13,76 @@
 //! wgpu, and the loader calling through a null pointer (bench day,
 //! 2026-09-27).
 //!
-//! The fix is the plainest one: every place this process can create or
-//! destroy a GPU instance holds this lock while it does. The host takes it
-//! around a plugin's load and `describe`, its `*_create` and its
-//! `*_destroy`; the window takes it around its wgpu start-up. Start-up is
-//! a few hundred milliseconds at worst and happens once per window or
-//! per stream, so serializing it costs nothing an operator could see. The
-//! hot calls — `packet`, `finish`, `begin`, `take` — never take it.
+//! Tear-down is as unsafe as start-up. Measured on the same box: with only
+//! the start-ups serialized, a wgpu context dropped while the plugin was
+//! starting still crashed or hung 22 runs in 100 ("double free or
+//! corruption"); with tear-down serialized as well, none did.
+//!
+//! So every place this process creates or destroys a GPU instance, a
+//! device or a codec library holds this lock while it does. The host takes
+//! it around a plugin's load and `describe`, its `*_create` and
+//! `*_destroy`, and the library's `dlclose`; the window takes it around its
+//! wgpu start-up and around letting its GPU state go. Either costs a few
+//! hundred milliseconds at worst, once per window or per stream, so
+//! serializing them costs nothing an operator could see. The hot calls —
+//! `packet`, `finish`, `begin`, `take`, and every frame the window draws —
+//! never take it.
+//!
+//! **Reentrant on one thread**, because tear-downs nest: a window letting
+//! its GPU state go also drops the wall re-send's encoder, whose own drop
+//! takes the lock again.
 
-use std::sync::{Mutex, MutexGuard};
+use std::marker::PhantomData;
+use std::sync::{Condvar, Mutex};
+use std::thread::{self, ThreadId};
 
-static GPU_START_UP: Mutex<()> = Mutex::new(());
+struct Holder {
+    thread: Option<ThreadId>,
+    depth: usize,
+}
 
-/// Hold this while creating or destroying a GPU instance or device.
+static HOLDER: Mutex<Holder> = Mutex::new(Holder {
+    thread: None,
+    depth: 0,
+});
+static RELEASED: Condvar = Condvar::new();
+
+/// Held while this thread starts up or tears down GPU state; see the
+/// module docs. Released on drop, on the thread that took it (it is not
+/// `Send`).
+#[must_use = "the lock is released as soon as this is dropped"]
+pub struct GpuStartUp {
+    _this_thread: PhantomData<*const ()>,
+}
+
+/// Wait until no other thread is starting up or tearing down GPU state,
+/// and hold that until the returned guard drops.
 ///
-/// Not reentrant: a caller holding it must not call into the host's
-/// load, create or destroy paths, which take it themselves. A panic while
-/// holding it poisons nothing that matters — the lock guards no data — so
-/// a poisoned lock is simply taken.
-pub fn gpu_start_up() -> MutexGuard<'static, ()> {
-    GPU_START_UP
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
+/// Reentrant: a thread that already holds it gets it again at once. A
+/// panic while holding it poisons nothing that matters — the lock guards
+/// no data — so a poisoned lock is simply taken.
+pub fn gpu_start_up() -> GpuStartUp {
+    let me = thread::current().id();
+    let mut holder = HOLDER.lock().unwrap_or_else(|p| p.into_inner());
+    while holder.thread.is_some_and(|t| t != me) {
+        holder = RELEASED.wait(holder).unwrap_or_else(|p| p.into_inner());
+    }
+    holder.thread = Some(me);
+    holder.depth += 1;
+    GpuStartUp {
+        _this_thread: PhantomData,
+    }
+}
+
+impl Drop for GpuStartUp {
+    fn drop(&mut self) {
+        let mut holder = HOLDER.lock().unwrap_or_else(|p| p.into_inner());
+        holder.depth -= 1;
+        if holder.depth == 0 {
+            holder.thread = None;
+            RELEASED.notify_one();
+        }
+    }
 }
 
 #[cfg(test)]
@@ -44,8 +92,10 @@ mod tests {
     use std::sync::Arc;
 
     #[test]
-    fn a_second_start_up_waits_for_the_first() {
+    fn a_second_thread_waits_for_the_first_and_the_holder_may_nest() {
         let first = gpu_start_up();
+        // Nesting on the same thread does not wait on itself.
+        let nested = gpu_start_up();
         let entered = Arc::new(AtomicBool::new(false));
         let second = {
             let entered = Arc::clone(&entered);
@@ -56,9 +106,11 @@ mod tests {
         };
         // Long enough for an unserialized second thread to have got in.
         std::thread::sleep(std::time::Duration::from_millis(50));
+        drop(nested);
+        std::thread::sleep(std::time::Duration::from_millis(50));
         assert!(
             !entered.load(Ordering::SeqCst),
-            "the second start-up ran alongside the first"
+            "the second thread got in while the first still held it"
         );
         drop(first);
         second.join().unwrap();

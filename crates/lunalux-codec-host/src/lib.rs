@@ -67,6 +67,6 @@ mod registry;
 
 pub use error::CodecError;
 pub use frame::{CodecFrame, CodecFrameMut, FrameStorage, FrameStorageMut, Plane, PlaneMut};
-pub use gpu_lock::gpu_start_up;
+pub use gpu_lock::{gpu_start_up, GpuStartUp};
 pub use plugin::{Chroma, CodecConfig, CodecInfo, CodecPlugin, Decoder, Depth, Encoder};
 pub use registry::{decodable_media_types, CodecRegistry, LoadNote, PLUGIN_EXTENSION};
