@@ -135,6 +135,10 @@ pub enum Happened {
     Closed { slot: String, was_showing: bool },
     /// A window this machine started exited without ever opening.
     CouldNotOpen { slot: String, why: Option<String> },
+    /// A window this machine started had opened, and then stopped on its
+    /// own with an error or a crash (LX-12) — not the operator closing it,
+    /// which exits cleanly. `why` is said in Connections.
+    Stopped { slot: String, why: String },
 }
 
 /// Whether a window may be the one showing a slot.
@@ -373,14 +377,31 @@ impl Viewers {
             // A child is reaped first, so that a window this machine
             // started and the operator closed counts as closed below.
             if let Some(child) = entry.child.as_mut() {
-                if let ProcessState::Exited { .. } = child.process.poll() {
+                if let ProcessState::Exited { code } = child.process.poll() {
                     let child = entry.child.take().expect("just matched");
+                    let last_words = child.last_words.lock().unwrap().clone();
                     if !child.claimed && entry.claim.is_none() {
                         happened.push(Happened::CouldNotOpen {
                             slot: name.clone(),
-                            why: child.last_words.lock().unwrap().clone(),
+                            why: why_it_stopped(code, last_words),
                         });
                         entry.feed = None;
+                        continue;
+                    }
+                    // LX-12: a window that had opened and then died is not
+                    // one the operator closed. Said as what happened, at
+                    // once, rather than read three seconds later as a
+                    // close.
+                    if code != Some(0) {
+                        happened.push(Happened::Stopped {
+                            slot: name.clone(),
+                            why: why_it_stopped(code, last_words).unwrap_or_else(|| {
+                                format!("it exited with status {}.", code.unwrap_or(-1))
+                            }),
+                        });
+                        entry.feed = None;
+                        entry.claim = None;
+                        entry.problem = None;
                         continue;
                     }
                 }
@@ -415,6 +436,24 @@ impl Slot {
             .is_some_and(|claim| now.saturating_duration_since(claim.seen) < CLAIM_TTL)
             || self.child.is_some()
             || self.opening
+    }
+}
+
+/// What to say about a window that stopped, given how it exited and the
+/// last line it wrote.
+///
+/// No exit code means a signal ended it. The window's own last line is
+/// then whatever it was doing — "codec loaded", not a reason — so the
+/// sentence is the crash itself (LX-12: the bench-day viewer died in the
+/// Vulkan loader, and its last words were the codec's name).
+fn why_it_stopped(code: Option<i32>, last_words: Option<String>) -> Option<String> {
+    match code {
+        None => Some(
+            "the viewer crashed. Open the window again from Connections; \
+             if it keeps happening, the crash report names where."
+                .to_string(),
+        ),
+        Some(_) => last_words,
     }
 }
 
@@ -616,6 +655,49 @@ mod tests {
             }]
         );
         assert!(viewers.tick(now).is_empty(), "no retry loop");
+    }
+
+    #[test]
+    fn a_started_window_that_crashes_after_opening_says_so() {
+        let mut viewers = Viewers::new(Instant::now());
+        let now = up(&viewers);
+        viewers.set_feed("Viewer 1", Some(feed(Via::Nmos)), now);
+        let (process, state) = child();
+        let words = Arc::new(Mutex::new(Some("codec loaded: PyroWave".to_string())));
+        viewers.started("Viewer 1", process, words);
+        viewers.ask("Viewer 1", 42, None, now);
+        *state.lock().unwrap() = ProcessState::Exited { code: None };
+        let happened = viewers.tick(now);
+        let [Happened::Stopped { slot, why }] = happened.as_slice() else {
+            panic!("a crash is not a close: {happened:?}");
+        };
+        assert_eq!(slot, "Viewer 1");
+        assert!(why.starts_with("the viewer crashed"), "{why}");
+        assert!(
+            !why.contains("codec loaded"),
+            "last words are not a reason: {why}"
+        );
+        assert!(!viewers.state("Viewer 1", now).open);
+        assert!(viewers.tick(now).is_empty(), "said once, and not reopened");
+    }
+
+    #[test]
+    fn a_started_window_that_fails_after_opening_says_its_own_words() {
+        let mut viewers = Viewers::new(Instant::now());
+        let now = up(&viewers);
+        viewers.set_feed("Viewer 1", Some(feed(Via::Nmos)), now);
+        let (process, state) = child();
+        let words = Arc::new(Mutex::new(Some("no GPU adapter".to_string())));
+        viewers.started("Viewer 1", process, words);
+        viewers.ask("Viewer 1", 42, None, now);
+        *state.lock().unwrap() = ProcessState::Exited { code: Some(1) };
+        assert_eq!(
+            viewers.tick(now),
+            [Happened::Stopped {
+                slot: "Viewer 1".into(),
+                why: "no GPU adapter".into()
+            }]
+        );
     }
 
     #[test]

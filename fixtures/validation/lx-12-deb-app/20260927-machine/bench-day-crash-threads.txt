@@ -1,0 +1,105 @@
+ProblemType: Crash
+Architecture: amd64
+Date: Sun Sep 27 18:07:29 2026
+ProcCmdline: /usr/bin/lunalux-viewer-dev --slot Da\ Brain --engine-port 7810 --iface ens6 --watch-parent 1056094
+Stacktrace:
+ #0  0x0000000000000000 in ?? ()
+ #1  0x000079187a739649 in ?? () from /usr/lib/x86_64-linux-gnu/libvulkan.so.1
+ #2  0x000079187a74819a in ?? () from /usr/lib/x86_64-linux-gnu/libvulkan.so.1
+ #3  0x000079187a754424 in vkEnumerateInstanceExtensionProperties () from /usr/lib/x86_64-linux-gnu/libvulkan.so.1
+ #4  0x00005aaf236cf1bc in ?? ()
+ #5  0x00005aaf236cd0d1 in ?? ()
+ #6  0x00005aaf236cd73a in ?? ()
+ #7  0x00005aaf23597a70 in ?? ()
+ #8  0x00005aaf235fd9b6 in ?? ()
+ #9  0x00005aaf2352dd25 in ?? ()
+ #10 0x00005aaf2307d90e in ?? ()
+ #11 0x00005aaf230d5bd0 in ?? ()
+ #12 0x00005aaf2309ffe1 in ?? ()
+ #13 0x00005aaf234a56f0 in ?? ()
+ #14 0x00005aaf23494aa4 in ?? ()
+ #15 0x00005aaf23482f03 in ?? ()
+ #16 0x00005aaf234874f9 in ?? ()
+ #17 0x00005aaf2334cb97 in ?? ()
+ #18 0x00005aaf234c3685 in ?? ()
+ #19 0x000079187ae2a601 in __libc_start_call_main (main=main@entry=0x5aaf234c3660, argc=argc@entry=9, argv=argv@entry=0x7fffae9ce9f8) at ../sysdeps/nptl/libc_start_call_main.h:59
+ #20 0x000079187ae2a718 in __libc_start_main_impl (main=0x5aaf234c3660, argc=9, argv=0x7fffae9ce9f8, init=<optimized out>, fini=<optimized out>, rtld_fini=<optimized out>, stack_end=0x7fffae9ce9e8) at ../csu/libc-start.c:360
+ No locals.
+ #21 0x00005aaf22d5d605 in ?? ()
+StacktraceTop:
+ ?? ()
+ ?? () from /usr/lib/x86_64-linux-gnu/libvulkan.so.1
+ ?? () from /usr/lib/x86_64-linux-gnu/libvulkan.so.1
+ vkEnumerateInstanceExtensionProperties () from /usr/lib/x86_64-linux-gnu/libvulkan.so.1
+ ?? ()
+ThreadStacktrace:
+ .
+ Thread 3 (Thread 0x79187aacf6c0 (LWP 1056761)):
+ #0  syscall () at ../sysdeps/unix/sysv/linux/x86_64/syscall.S:38
+ No locals.
+ #1  0x00005aaf230591a7 in ?? ()
+ #2  0x00005aaf23053365 in ?? ()
+ #3  0x00005aaf2305fbfb in ?? ()
+ #4  0x00005aaf233536b4 in ?? ()
+ #5  0x000079187aea3dfa in start_thread (arg=<optimized out>) at ./nptl/pthread_create.c:454
+ #6  0x000079187af375cc in __GI___clone3 () at ../sysdeps/unix/sysv/linux/x86_64/clone3.S:78
+ No locals.
+ .
+ Thread 2 (Thread 0x79187adff6c0 (LWP 1056756)):
+ #0  0x00007918722e3bf0 in ?? () from /usr/lib/x86_64-linux-gnu/libnvidia-glcore.so.595.91.07
+ #1  0x00007918727c57b5 in ?? () from /usr/lib/x86_64-linux-gnu/libnvidia-glcore.so.595.91.07
+ #2  0x00007918727ce670 in ?? () from /usr/lib/x86_64-linux-gnu/libnvidia-glcore.so.595.91.07
+ #3  0x00007918721fee29 in ?? () from /usr/lib/x86_64-linux-gnu/libnvidia-glcore.so.595.91.07
+ #4  0x0000791878ec03b7 in ?? () from /usr/lib/x86_64-linux-gnu/libGLX_nvidia.so.0
+ #5  0x0000791878ec0538 in ?? () from /usr/lib/x86_64-linux-gnu/libGLX_nvidia.so.0
+ #6  0x0000791878eea034 in ?? () from /usr/lib/x86_64-linux-gnu/libGLX_nvidia.so.0
+ #7  0x0000791878f09583 in ?? () from /usr/lib/x86_64-linux-gnu/libGLX_nvidia.so.0
+ #8  0x0000791878f0a8c2 in vk_icdNegotiateLoaderICDInterfaceVersion () from /usr/lib/x86_64-linux-gnu/libGLX_nvidia.so.0
+ #9  0x000079187a7387c0 in ?? () from /usr/lib/x86_64-linux-gnu/libvulkan.so.1
+ #10 0x000079187a75510b in vkCreateInstance () from /usr/lib/x86_64-linux-gnu/libvulkan.so.1
+ #11 0x000079187a7a8ab1 in probe_runtime_support () from /home/engineer/Library/Application Support/LunaLux/codecs/lunalux-codec-pyrowave.so
+ #12 0x000079187a7a8e4d in probe_once () from /home/engineer/Library/Application Support/LunaLux/codecs/lunalux-codec-pyrowave.so
+ #13 0x000079187aea9514 in __pthread_once_slow (once_control=0x79187a8cc564 <g_probe_once>, init_routine=0x79187a7a8e40 <probe_once>) at ./nptl/pthread_once.c:116
+ #14 0x000079187aea9589 in ___pthread_once (once_control=<optimized out>, init_routine=<optimized out>) at ./nptl/pthread_once.c:143
+ #15 0x000079187a7a8e7b in llp_dmabuf_runtime_supported () from /home/engineer/Library/Application Support/LunaLux/codecs/lunalux-codec-pyrowave.so
+ #16 0x000079187a7a5bdd in settle_capabilities () from /home/engineer/Library/Application Support/LunaLux/codecs/lunalux-codec-pyrowave.so
+ #17 0x000079187aea9514 in __pthread_once_slow (once_control=0x79187a8cc384 <g_describe_once>, init_routine=0x79187a7a5bd0 <settle_capabilities>) at ./nptl/pthread_once.c:116
+ #18 0x000079187aea9589 in ___pthread_once (once_control=<optimized out>, init_routine=<optimized out>) at ./nptl/pthread_once.c:143
+ #19 0x000079187a7a5c0b in lunalux_codec_describe_v1 () from /home/engineer/Library/Application Support/LunaLux/codecs/lunalux-codec-pyrowave.so
+ #20 0x00005aaf22f8a269 in ?? ()
+ #21 0x00005aaf22f89400 in ?? ()
+ #22 0x00005aaf22f88ce3 in ?? ()
+ #23 0x00005aaf230b0a27 in ?? ()
+ #24 0x00005aaf23499d4b in ?? ()
+ #25 0x00005aaf2348c104 in ?? ()
+ #26 0x00005aaf234838a6 in ?? ()
+ #27 0x00005aaf2348ecf2 in ?? ()
+ #28 0x00005aaf233536b4 in ?? ()
+ #29 0x000079187aea3dfa in start_thread (arg=<optimized out>) at ./nptl/pthread_create.c:454
+ #30 0x000079187af375cc in __GI___clone3 () at ../sysdeps/unix/sysv/linux/x86_64/clone3.S:78
+ No locals.
+ .
+ Thread 1 (Thread 0x79187b02ccc0 (LWP 1056752)):
+ #0  0x0000000000000000 in ?? ()
+ #1  0x000079187a739649 in ?? () from /usr/lib/x86_64-linux-gnu/libvulkan.so.1
+ #2  0x000079187a74819a in ?? () from /usr/lib/x86_64-linux-gnu/libvulkan.so.1
+ #3  0x000079187a754424 in vkEnumerateInstanceExtensionProperties () from /usr/lib/x86_64-linux-gnu/libvulkan.so.1
+ #4  0x00005aaf236cf1bc in ?? ()
+ #5  0x00005aaf236cd0d1 in ?? ()
+ #6  0x00005aaf236cd73a in ?? ()
+ #7  0x00005aaf23597a70 in ?? ()
+ #8  0x00005aaf235fd9b6 in ?? ()
+ #9  0x00005aaf2352dd25 in ?? ()
+ #10 0x00005aaf2307d90e in ?? ()
+ #11 0x00005aaf230d5bd0 in ?? ()
+ #12 0x00005aaf2309ffe1 in ?? ()
+ #13 0x00005aaf234a56f0 in ?? ()
+ #14 0x00005aaf23494aa4 in ?? ()
+ #15 0x00005aaf23482f03 in ?? ()
+ #16 0x00005aaf234874f9 in ?? ()
+ #17 0x00005aaf2334cb97 in ?? ()
+ #18 0x00005aaf234c3685 in ?? ()
+ #19 0x000079187ae2a601 in __libc_start_call_main (main=main@entry=0x5aaf234c3660, argc=argc@entry=9, argv=argv@entry=0x7fffae9ce9f8) at ../sysdeps/nptl/libc_start_call_main.h:59
+ #20 0x000079187ae2a718 in __libc_start_main_impl (main=0x5aaf234c3660, argc=9, argv=0x7fffae9ce9f8, init=<optimized out>, fini=<optimized out>, rtld_fini=<optimized out>, stack_end=0x7fffae9ce9e8) at ../csu/libc-start.c:360
+ No locals.
+ #21 0x00005aaf22d5d605 in ?? ()

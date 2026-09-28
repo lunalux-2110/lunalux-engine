@@ -53,6 +53,8 @@ impl GpuContext {
     /// A device with no surface: what the parity test and any offline
     /// conversion wants.
     pub fn headless() -> Result<Self, GpuError> {
+        // Under the process's GPU start-up lock, as a window's is (LX-12).
+        let _gpu_start_up = lunalux_codec_host::gpu_start_up();
         let instance = wgpu::Instance::new(instance_descriptor());
         Self::from_instance(instance, None)
     }

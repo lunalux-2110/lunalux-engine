@@ -432,7 +432,13 @@ fn stopped<S>(
     // waiting, or the loop is gone) leaves nobody to receive these; the
     // counters are then simply lost, which is what the timeout chose.
     let _ = counters.send(views);
-    drop(state);
+    // The window's GPU device and surface go under the process's GPU lock
+    // (LX-12): a decoder starting for a route that arrived as the window
+    // closed must not create its instance while this one is torn down.
+    {
+        let _gpu = lunalux_codec_host::gpu_start_up();
+        drop(state);
+    }
     drop(sources);
     notify(FromRender::Stopped);
 }

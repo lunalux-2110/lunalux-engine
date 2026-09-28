@@ -347,6 +347,10 @@ impl CodecPlugin {
     /// is not a plugin, a plugin from a version we do not speak, a plugin
     /// whose flags and entry points disagree.
     pub fn load(path: &Path) -> Result<Self, CodecError> {
+        // LX-12: opening the library runs its initializers and `describe`
+        // may create a GPU instance (PyroWave's dma-buf probe does), so
+        // neither may overlap a window's wgpu start-up.
+        let _gpu = crate::gpu_start_up();
         let library = Library::open(path)?;
         // SAFETY: the one symbol this host ever looks up, whose signature
         // is fixed by the committed header and cross-checked against it by
@@ -410,8 +414,12 @@ impl CodecPlugin {
         let abi_config = config.to_abi();
         // SAFETY: a validated entry point, given a pointer to a config
         // that outlives the call. The plugin either returns an instance or
-        // null, both handled.
-        let raw = unsafe { create(&abi_config) };
+        // null, both handled. Under the GPU start-up lock: an encoder
+        // builds a device (LX-12, `gpu_lock`).
+        let raw = {
+            let _gpu = crate::gpu_start_up();
+            unsafe { create(&abi_config) }
+        };
         let instance = NonNull::new(raw).ok_or_else(|| CodecError::Configure {
             codec: self.info.codec_id.clone(),
             geometry: config.geometry(),
@@ -434,8 +442,11 @@ impl CodecPlugin {
             .decoder_create
             .ok_or_else(|| self.cannot("decode"))?;
         let abi_config = config.to_abi();
-        // SAFETY: as for `encoder`.
-        let raw = unsafe { create(&abi_config) };
+        // SAFETY: as for `encoder`, lock included.
+        let raw = {
+            let _gpu = crate::gpu_start_up();
+            unsafe { create(&abi_config) }
+        };
         let instance = NonNull::new(raw).ok_or_else(|| CodecError::Configure {
             codec: self.info.codec_id.clone(),
             geometry: config.geometry(),
@@ -659,7 +670,10 @@ impl Drop for Encoder {
         if let Some(destroy) = self.inner.api.encoder_destroy {
             // SAFETY: a live instance from this plugin, destroyed exactly
             // once — this type has no `Clone`, so there is no second owner
-            // that could destroy it again.
+            // that could destroy it again. Under the GPU start-up lock:
+            // tearing a device down can unload the driver another thread
+            // is starting up in (LX-12).
+            let _gpu = crate::gpu_start_up();
             unsafe { destroy(self.instance.as_ptr()) };
         }
     }
@@ -767,7 +781,8 @@ impl Decoder {
 impl Drop for Decoder {
     fn drop(&mut self) {
         if let Some(destroy) = self.inner.api.decoder_destroy {
-            // SAFETY: as for `Encoder::drop`.
+            // SAFETY: as for `Encoder::drop`, lock included.
+            let _gpu = crate::gpu_start_up();
             unsafe { destroy(self.instance.as_ptr()) };
         }
     }

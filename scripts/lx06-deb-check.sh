@@ -1,12 +1,13 @@
 #!/bin/bash
 # LX-06: the Ubuntu .deb installed, used, upgraded and removed on the-brain,
-# with the owner's eyes on the screen.
+# with the owner's eyes on the screen. LX-12 added step 4 (the bench-day
+# crash) and a known starting state.
 #
 #   bash scripts/lx06-deb-check.sh [host] [media-iface]
 #
 # Run it on this Mac, in a real terminal, while you can see the-brain's
 # monitor. apt needs your password on the-brain; it asks through this
-# terminal (ssh -t), up to three times: install, upgrade, remove.
+# terminal (ssh -t), up to four times: install, upgrade, remove, purge.
 #
 # The steps:
 #   1. Install the .deb. Check that the grants were made for you: the
@@ -14,19 +15,38 @@
 #   2. Open LunaLux Bench from the app grid (the TV). Turn PTP on in
 #      Settings. The check reads back "hardware" timestamps and a lock,
 #      and what DNS-SD found.
-#   3. Open LunaLux Viewer from the app grid (the cat).
-#   4. Upgrade to a newer build of the same .deb. The capabilities are
+#   3. Open LunaLux Viewer from the app grid (the cat): its Dock icon, and
+#      no endless busy cursor. The check says which binary the grid ran.
+#   4. Route a slot over NMOS (IS-05, as a controller would), then restart
+#      the service three times. Each time the slot's window comes back,
+#      with no crash — the bench day's "internal error" (LX-12).
+#   5. Upgrade to a newer build of the same .deb. The capabilities are
 #      back on the new file and PTP is still hardware.
-#   5. Remove it. Nothing left running, no files in /usr, and your
-#      source build in ~/.local is byte-for-byte what it was.
+#   6. Remove it, the way an operator does (`apt remove`). The windows the
+#      package had open close, and nothing of it is left running. Then
+#      **purge** it (`apt purge`), so the box is left with no trace of the
+#      package — not even dpkg's record of its configuration.
+#
+# A known starting state. The dev install and the package share one
+# settings folder (~/.config/lunalux) — right for an operator upgrading,
+# wrong for a check, where the package would inherit the dev install's
+# routes and restart its sending rows (bench day, 2026-09-27). So for the
+# check, the routing memory (nmos-node-state.active.json) and the started
+# rows (pattern-rows.started.json) are set aside, and put back at the end.
+# The settings themselves (config.toml: PTP, interface, slots) are kept.
 #
 # The dev launchers in ~/.local/share/applications have the same names as
 # the packaged ones, and win (that is how the desktop resolves them). So
-# for steps 2-3 they are moved aside, and put back when this ends,
-# Ctrl-C included. So is the dev Bench's own user service (LX-07): in
-# ~/.config/systemd/user it outranks the package's, so it is stopped and
-# set aside before the install and put back, and started again, at the
-# end. Nothing else of the dev install is touched.
+# they are moved aside before the install — early, so the desktop has
+# long forgotten them by step 2 — and put back when this ends. So is the
+# dev Bench's own user service (LX-07): in ~/.config/systemd/user it
+# outranks the package's. Everything set aside comes back on any exit,
+# Ctrl-C included. Nothing else of the dev install is touched.
+#
+# Processes are read by their command line (`ps`), never by
+# /proc/<pid>/exe: the package's binaries carry file capabilities, which
+# makes their /proc entries unreadable to the owner's own account. Before
+# LX-12 this check could not see a single packaged process.
 #
 # Every answer and reading lands in fixtures/validation/lx-06-deb/<stamp>/.
 # No step waits more than 45 s on the machine; the waiting is on you.
@@ -40,6 +60,8 @@ OUT="fixtures/validation/lx-06-deb/$STAMP"
 RDIR="lunalux-lx06"
 ASIDE="$RDIR/dev-launchers-aside"
 UNIT_ASIDE="$RDIR/dev-unit-aside"
+STATE_ASIDE="$RDIR/dev-state-aside"
+STATE_FILES="nmos-node-state.active.json pattern-rows.started.json"
 BENCH_URL="http://127.0.0.1:7810"
 
 ssh -o ConnectTimeout=5 -o BatchMode=yes "$HOST" true 2>/dev/null || {
@@ -68,14 +90,24 @@ scp -q "$DEB_A" "$DEB_B" "$HOST:$RDIR/" || exit 1
 A="$RDIR/$(basename "$DEB_A")"
 B="$RDIR/$(basename "$DEB_B")"
 
-restore_launchers() {
+# Everything set aside for the check, put back. Safe to run twice, and on
+# a check that stopped before setting anything aside.
+restore_dev() {
     ssh "$HOST" "[ -d $ASIDE ] && mv -f $ASIDE/*.desktop ~/.local/share/applications/ 2>/dev/null; rmdir $ASIDE 2>/dev/null" 2>/dev/null
+    # The state the package wrote during the check goes; the dev
+    # install's own comes back (or none, if it had none).
+    ssh "$HOST" "[ -d $STATE_ASIDE ] || exit 0
+        for f in $STATE_FILES; do
+            rm -f ~/.config/lunalux/\$f
+            [ -f $STATE_ASIDE/\$f ] && mv -f $STATE_ASIDE/\$f ~/.config/lunalux/
+        done
+        rmdir $STATE_ASIDE" 2>/dev/null
     ssh "$HOST" "[ -f $UNIT_ASIDE/lunalux-bench.service ] || exit 0
         mv -f $UNIT_ASIDE/lunalux-bench.service ~/.config/systemd/user/ && rmdir $UNIT_ASIDE
         systemctl --user daemon-reload
         systemctl --user is-active --quiet graphical-session.target && systemctl --user restart lunalux-bench.service" 2>/dev/null
 }
-trap 'restore_launchers; echo; echo "==> $OUT"; ls -1 "$OUT" | sed "s/^/    /"' EXIT
+trap 'restore_dev; echo; echo "==> $OUT"; ls -1 "$OUT" | sed "s/^/    /"' EXIT
 trap 'exit 130' INT TERM
 
 ask() {
@@ -96,8 +128,8 @@ echo "## groups (database, then this login)"; id -nG "$USER"; id -nG
 echo "## /dev/ptp2";    getfacl -p /dev/ptp2 2>&1
 echo "## service";      systemctl --user is-enabled lunalux-bench.service 2>&1
                         systemctl --user is-active lunalux-bench.service 2>&1
-echo "## processes";    for l in /proc/[0-9]*/exe; do t=$(readlink "$l" 2>/dev/null) || continue
-                            case "$t" in *lunalux*|*viewer-dev*) p=${l#/proc/}; echo "${p%/exe} $t";; esac; done
+echo "## processes (command lines: /usr/bin is the package, ~/.local/bin the dev install)"
+ps -eo pid=,args= | grep -E '(/|^ *[0-9]+ )(lunalux-[a-z-]+|viewer-dev)( |$)' | grep -v -E 'grep|bash -s' || echo "none"
 echo "## port 7810";    ss -ltnp 2>/dev/null | grep ':7810 ' || echo "nothing listening"
 echo "## launchers";    ls -l /usr/share/applications/org.lunalux.* ~/.local/share/applications/org.lunalux.* 2>&1
 echo "## dev install (sha256)"
@@ -105,33 +137,51 @@ sha256sum ~/.local/bin/lunalux-* ~/.local/bin/viewer-dev ~/.local/share/applicat
 SNAP
 }
 
+# Crashes of anything LunaLux since the check began: the kernel logs
+# every segfault, readable by the owner's account (adm).
+crashes_since() {
+    ssh "$HOST" "journalctl -k --since '$1' --no-pager -o short 2>/dev/null | grep -E 'lunalux|viewer-dev' | grep -E 'segfault|general protection|trap' || true"
+}
+
 ptp_json() { ssh "$HOST" "curl -s --max-time 3 $BENCH_URL/node-service/v1/ptp"; }
 
 {
-    echo "# LX-06 check, $STAMP"
+    echo "# LX-06/LX-12 check, $STAMP"
     echo "# host: $HOST ($(ssh "$HOST" 'lsb_release -ds; uname -r' | tr '\n' ' '))"
     echo "# packages: $(basename "$DEB_A"), $(basename "$DEB_B")"
     echo "# commit: $VERSION_RAW"
+    echo "# ends with: apt remove (step 6), then apt purge"
     echo ""
 } > "$ANSWERS"
+CHECK_START=$(ssh "$HOST" "date '+%Y-%m-%d %H:%M:%S'")
 
 # ------------------------------------------------------------- 0. before
-echo "==> 0/5  before: what is on $HOST now"
-ssh "$HOST" "dpkg-query -W lunalux >/dev/null 2>&1" && {
+echo "==> 0/6  before: what is on $HOST now"
+ssh "$HOST" "dpkg-query -W -f='\${Status}' lunalux 2>/dev/null | grep -q 'ok installed'" && {
     echo "   lunalux is already installed there; this check starts from a box without it."
-    echo "   Remove it first:  ssh -t $HOST sudo apt remove -y lunalux"
+    echo "   Remove it first:  ssh -t $HOST sudo apt purge -y lunalux"
     exit 1
 }
 snapshot 0-before.txt
 
+echo "   Setting your dev install aside for the check (all of it comes back at the end):"
+ssh "$HOST" "if [ -f ~/.config/systemd/user/lunalux-bench.service ]; then
+        systemctl --user stop lunalux-bench.service
+        mkdir -p $UNIT_ASIDE && mv -f ~/.config/systemd/user/lunalux-bench.service $UNIT_ASIDE/
+        systemctl --user daemon-reload
+        echo '     - the dev Bench service, stopped'
+    fi
+    mkdir -p $STATE_ASIDE
+    for f in $STATE_FILES; do
+        [ -f ~/.config/lunalux/\$f ] && mv -f ~/.config/lunalux/\$f $STATE_ASIDE/ && echo \"     - ~/.config/lunalux/\$f (routes / started rows)\"
+    done
+    mkdir -p $ASIDE && mv -f ~/.local/share/applications/org.lunalux.*.desktop $ASIDE/ 2>/dev/null \
+        && echo '     - the dev launchers (LunaLux Bench / Viewer / Multiview in the grid)'
+    true"
+
 # ------------------------------------------------------------ 1. install
 echo ""
-echo "==> 1/5  installing $(basename "$DEB_A") on $HOST (your password, once)"
-ssh "$HOST" "[ -f ~/.config/systemd/user/lunalux-bench.service ] || exit 0
-    systemctl --user stop lunalux-bench.service
-    mkdir -p $UNIT_ASIDE && mv -f ~/.config/systemd/user/lunalux-bench.service $UNIT_ASIDE/
-    systemctl --user daemon-reload
-    echo '   (your dev Bench service is stopped and set aside until this ends)'"
+echo "==> 1/6  installing $(basename "$DEB_A") on $HOST (your password, once)"
 ssh -t "$HOST" "sudo apt-get install -y ./$A 2>&1 | tee $RDIR/1-install.txt" || {
     echo "install failed"; exit 1; }
 scp -q "$HOST:$RDIR/1-install.txt" "$OUT/"
@@ -140,13 +190,12 @@ snapshot 1-installed.txt
 echo ""
 sed -n '/## capabilities/,/## service/p' "$OUT/1-installed.txt" | sed 's/^/   /'
 sed -n '/## service/,/## processes/p' "$OUT/1-installed.txt" | sed 's/^/   /'
-ask "1. apt finished without an error, and asked you nothing else to do by hand?"
+crashes_since "$CHECK_START" | tee "$OUT/1-crashes.txt" | sed 's/^/   CRASH: /'
+ask "1. apt finished without an error, no \"internal error\" dialog, and nothing to do by hand?"
 
 # ------------------------------------------------ 2. Bench from the grid
 echo ""
-echo "==> 2/5  LunaLux Bench from the app grid"
-ssh "$HOST" "mkdir -p $ASIDE && mv -f ~/.local/share/applications/org.lunalux.*.desktop $ASIDE/ 2>/dev/null; true"
-echo "   (your dev launchers are moved aside until this ends)"
+echo "==> 2/6  LunaLux Bench from the app grid"
 cat <<T
 
   On $HOST's screen: press Super, type LunaLux.
@@ -190,69 +239,191 @@ ask "2b. The Bench page shows PTP locked on hardware timestamps, and the devices
 
 # ------------------------------------------------ 3. Viewer from the grid
 echo ""
-echo "==> 3/5  LunaLux Viewer from the app grid"
+echo "==> 3/6  LunaLux Viewer from the app grid"
 cat <<T
 
   Press Super, type LunaLux, click LunaLux Viewer (the cat).
-    - It opens the configured device's stream, or explains in a dialog why not.
-    - The window has the cat icon in the dock.
+    - A window opens, named, showing NO SIGNAL until something is routed.
+    - The cat icon is in the Dock while it is open.
+    - The mouse pointer is a normal arrow within a few seconds, not a
+      spinner that never stops.
 T
-ask "3. LunaLux Viewer opened from the grid, with the cat icon?"
-ssh "$HOST" 'for l in /proc/[0-9]*/exe; do t=$(readlink $l 2>/dev/null); case "$t" in */lunalux-viewer-dev) echo "${l#/proc/} $t";; esac; done' > "$OUT/3-viewer-process.txt"
-echo "   the viewer that ran: $(cat "$OUT/3-viewer-process.txt")"
+ask "3. Viewer opened from the grid, with the cat in the Dock and no endless spinner?"
+ssh "$HOST" "ps -eo pid=,args= | grep -E 'lunalux-viewer-dev' | grep -v grep" > "$OUT/3-viewer-process.txt"
+echo "   the viewer that ran:"
+sed 's/^/     /' "$OUT/3-viewer-process.txt"
+if grep -q '/.local/bin/' "$OUT/3-viewer-process.txt"; then
+    echo "   NOTE: the grid started your source build (~/.local/bin), not the package's."
+    echo "         Step 3's answer is about the dev copy. Recorded."
+    echo "   NOTE: the grid ran the dev copy (~/.local/bin)" >> "$OUT/3-viewer-process.txt"
+elif ! grep -q '/usr/bin/lunalux-viewer-dev' "$OUT/3-viewer-process.txt"; then
+    echo "   NOTE: no viewer is running now."
+fi
 
-# ------------------------------------------------------------ 4. upgrade
+# ------------------------------------ 4. a routed slot, and a restart
+# The bench-day crash: a service restart with a route waiting, so the
+# window's GPU start-up and the codec's start at the same moment (LX-12).
+# Routed through IS-05, as a controller does, because that is what the
+# node remembers across a restart. A PyroWave stream when this account
+# has the codec (the crash needed it), otherwise uncompressed. The group
+# is a quiet one: the window shows NO SIGNAL, which is the point — it is
+# the start-up that crashed, not the picture.
 echo ""
-echo "==> 4/5  upgrading to $(basename "$DEB_B") (your password)"
-ssh -t "$HOST" "sudo apt-get install -y ./$B 2>&1 | tee $RDIR/4-upgrade.txt" || {
+echo "==> 4/6  a slot routed over NMOS, then the service restarted three times"
+ROUTE_START=$(ssh "$HOST" "date '+%Y-%m-%d %H:%M:%S'")
+ssh "$HOST" "python3 - $RIFACE" > "$OUT/4-route.txt" 2>&1 <<'PY'
+import glob, json, os, subprocess, sys, urllib.request
+
+iface = sys.argv[1]
+def get(url):
+    with urllib.request.urlopen(url, timeout=3) as r:
+        return json.load(r)
+addr = subprocess.run(["ip", "-4", "-o", "addr", "show", iface], capture_output=True,
+                      text=True).stdout.split()[3].split("/")[0]
+status = get("http://127.0.0.1:7810/api/status")
+port = next(n["port"] for n in status["nodes"]["found"] if n.get("is_self"))
+# A slot with no window: the window step 3 opened took the first free one,
+# and it outlives a restart of the service — the restart has to be what
+# starts the window, as it did on the bench day.
+free = [s for s in get("http://127.0.0.1:7810/api/slots")["slots"] if not s["window"]]
+if not free:
+    sys.exit("every slot has a window open; close one (or add a slot in Settings) and re-run")
+slot = free[0]
+receiver = next(r for r in get(f"http://{addr}:{port}/x-nmos/node/v1.3/receivers")
+                if r["label"] == slot["label"])
+pyrowave = glob.glob(os.path.expanduser("~/Library/Application Support/LunaLux/codecs/*pyrowave*"))
+encoding, fmtp = (("pyrowave", "sampling=YCbCr-4:4:4;width=1920;height=1080;exactframerate=60;"
+                   "depth=10;colorimetry=BT709;SSN=ST2110-22:2019;TP=2110TPW")
+                  if pyrowave else
+                  ("raw", "sampling=YCbCr-4:2:2;width=1920;height=1080;exactframerate=60;"
+                   "depth=10;colorimetry=BT709;PM=2110GPM;SSN=ST2110-20:2017;TP=2110TPN"))
+sdp = "\r\n".join([
+    "v=0", f"o=- 1 0 IN IP4 {addr}", "s=LX-12 check (a quiet group)", "t=0 0",
+    "m=video 5004 RTP/AVP 97", "c=IN IP4 239.21.99.12/64",
+    f"a=source-filter: incl IN IP4 239.21.99.12 {addr}",
+    f"a=rtpmap:97 {encoding}/90000", f"a=fmtp:97 {fmtp}",
+    "a=ts-refclk:localmac=00-00-00-00-00-00", "a=mediaclk:direct=0", "a=sendonly", ""])
+body = json.dumps({"master_enable": True, "activation": {"mode": "activate_immediate"},
+                   "transport_file": {"type": "application/sdp", "data": sdp}}).encode()
+req = urllib.request.Request(
+    f"http://{addr}:{port}/x-nmos/connection/v1.1/single/receivers/{receiver['id']}/staged",
+    data=body, method="PATCH", headers={"Content-Type": "application/json"})
+with urllib.request.urlopen(req, timeout=5) as r:
+    print(f"slot={slot['name']}")
+    print(f"receiver={receiver['id']} patched: HTTP {r.status}, {encoding}")
+PY
+SLOT=$(sed -n 's/^slot=//p' "$OUT/4-route.txt")
+sed 's/^/   /' "$OUT/4-route.txt"
+if [ -z "$SLOT" ]; then
+    echo "   could not route a slot; step 4 skipped (see 4-route.txt)"
+else
+    cat <<T
+
+  On $HOST's screen: a window called "$SLOT" opens (NO SIGNAL — the group
+  is a quiet one). Watch it: the check now restarts LunaLux three times.
+  Each time the window closes and comes back. No "internal error" dialog.
+T
+    for round in 1 2 3; do
+        sleep 4
+        ssh "$HOST" "systemctl --user restart lunalux-bench.service"
+        # Bench waits 4 s before reopening a restored route; then the
+        # window has to stay up.
+        came_back=""
+        for _ in $(seq 1 20); do
+            sleep 1
+            pid=$(ssh "$HOST" "pgrep -f -- '/usr/bin/lunalux-viewer-dev --slot $SLOT' | head -1")
+            [ -n "$pid" ] && { came_back=$pid; break; }
+        done
+        sleep 5
+        alive=$( [ -n "$came_back" ] && ssh "$HOST" "kill -0 $came_back 2>/dev/null && echo yes" )
+        echo "   restart $round: window $( [ -n "$came_back" ] && echo "came back (pid $came_back)" || echo "did NOT come back"), $( [ "$alive" = yes ] && echo "still up 5 s later" || echo "NOT up 5 s later")" \
+            | tee -a "$OUT/4-restarts.txt"
+    done
+    crashes_since "$ROUTE_START" | tee "$OUT/4-crashes.txt" | sed 's/^/   CRASH: /'
+    [ -s "$OUT/4-crashes.txt" ] || echo "   no crash in the kernel log since the route" | tee -a "$OUT/4-restarts.txt"
+    ssh "$HOST" "curl -s --max-time 3 $BENCH_URL/api/slots" > "$OUT/4-slots.json"
+    ask "4. The \"$SLOT\" window came back after each restart, and no error dialog appeared?"
+fi
+
+# ------------------------------------------------------------ 5. upgrade
+echo ""
+echo "==> 5/6  upgrading to $(basename "$DEB_B") (your password)"
+ssh -t "$HOST" "sudo apt-get install -y ./$B 2>&1 | tee $RDIR/5-upgrade.txt" || {
     echo "upgrade failed"; exit 1; }
-scp -q "$HOST:$RDIR/4-upgrade.txt" "$OUT/"
+scp -q "$HOST:$RDIR/5-upgrade.txt" "$OUT/"
 sleep 3
-snapshot 4-upgraded.txt
+snapshot 5-upgraded.txt
 echo "   Waiting for PTP to lock again (at most 45 s)..."
 for _ in $(seq 1 45); do
-    ptp_json > "$OUT/4-ptp.json" 2>/dev/null
-    grep -q '"locked": *true' "$OUT/4-ptp.json" && break
+    ptp_json > "$OUT/5-ptp.json" 2>/dev/null
+    grep -q '"locked": *true' "$OUT/5-ptp.json" && break
     sleep 1
 done
 echo "   inode before -> after, and capabilities after:"
 grep 'lunalux-bench$' "$OUT/1-installed.txt" | awk '{print "     before: inode " $1}'
-grep 'lunalux-bench$' "$OUT/4-upgraded.txt" | awk '{print "     after:  inode " $1}'
-sed -n '/## capabilities/,/## groups/p' "$OUT/4-upgraded.txt" | grep bench | sed 's/^/     /'
-python3 -m json.tool "$OUT/4-ptp.json" 2>/dev/null | grep -E '"(mechanism|state|locked)"' | sed 's/^/   /'
-ask "4. After the upgrade, is Bench's page back, with PTP still locked on hardware?"
+grep 'lunalux-bench$' "$OUT/5-upgraded.txt" | awk '{print "     after:  inode " $1}'
+sed -n '/## capabilities/,/## groups/p' "$OUT/5-upgraded.txt" | grep bench | sed 's/^/     /'
+python3 -m json.tool "$OUT/5-ptp.json" 2>/dev/null | grep -E '"(mechanism|state|locked)"' | sed 's/^/   /'
+ask "5. After the upgrade, is Bench's page back, with PTP still locked on hardware?"
 
-# ------------------------------------------------------------- 5. remove
+# ------------------------------------------------------------- 6. remove
+# Nothing is closed by hand first: closing the package's windows is the
+# prerm's job, and this is where it is checked. The dev install stays
+# set aside until the owner has looked, so its own windows cannot be
+# mistaken for the package's.
 echo ""
-echo "==> 5/5  removing (your password)"
-ssh "$HOST" "pkill -x lunalux-viewer-dev" 2>/dev/null
-ssh -t "$HOST" "sudo apt-get remove -y lunalux 2>&1 | tee $RDIR/5-remove.txt" || {
+echo "==> 6/6  apt remove (your password), as an operator would"
+ssh "$HOST" "ps -eo pid=,args= | grep -E '^ *[0-9]+ /usr/bin/lunalux-' | grep -v grep" > "$OUT/6-running-before-remove.txt"
+echo "   running from the package before the removal:"
+sed 's/^/     /' "$OUT/6-running-before-remove.txt"
+ssh -t "$HOST" "sudo apt-get remove -y lunalux 2>&1 | tee $RDIR/6-remove.txt" || {
     echo "remove failed"; exit 1; }
-scp -q "$HOST:$RDIR/5-remove.txt" "$OUT/"
-restore_launchers
+scp -q "$HOST:$RDIR/6-remove.txt" "$OUT/"
 sleep 2
-snapshot 5-removed.txt
+snapshot 6-removed.txt
+sed -n '/## processes/,/## port/p' "$OUT/6-removed.txt" | sed 's/^/   /'
+cat <<T
+
+  On $HOST's screen: every LunaLux window the package had open has
+  closed — the "${SLOT:-routed slot's}" window, and the viewer you
+  opened from the grid.
+  (A browser tab showing the Bench page stays: it is the browser's.)
+  Super, type LunaLux: nothing is there (your dev launchers are still
+  set aside).
+T
+ask "6. The package's windows closed, and nothing LunaLux is left in the grid?"
+
+echo ""
+echo "   apt purge (your password): no record of the package left at all"
+ssh -t "$HOST" "sudo apt-get purge -y lunalux 2>&1 | tee $RDIR/6-purge.txt" || echo "   purge failed"
+scp -q "$HOST:$RDIR/6-purge.txt" "$OUT/" 2>/dev/null
+ssh "$HOST" "dpkg-query -W -f='\${Status}\n' lunalux 2>&1" | sed 's/^/   dpkg says: /' | tee "$OUT/6-purged.txt"
+crashes_since "$CHECK_START" > "$OUT/6-crashes-whole-check.txt"
+echo "   crashes in the whole check: $( [ -s "$OUT/6-crashes-whole-check.txt" ] && wc -l < "$OUT/6-crashes-whole-check.txt" || echo none)"
+
+# ----------------------------------------------- the dev install, back
+restore_dev
+sleep 2
+snapshot 7-dev-restored.txt
 echo "   dev install, before vs after:"
 if diff <(sed -n '/## dev install/,$p' "$OUT/0-before.txt") \
-        <(sed -n '/## dev install/,$p' "$OUT/5-removed.txt") > "$OUT/5-dev-diff.txt"; then
-    echo "     identical, byte for byte" | tee -a "$OUT/5-dev-diff.txt"
+        <(sed -n '/## dev install/,$p' "$OUT/7-dev-restored.txt") > "$OUT/7-dev-diff.txt"; then
+    echo "     identical, byte for byte" | tee -a "$OUT/7-dev-diff.txt"
 else
-    sed 's/^/     /' "$OUT/5-dev-diff.txt"
+    sed 's/^/     /' "$OUT/7-dev-diff.txt"
 fi
 ssh "$HOST" 'export PATH=$HOME/.cargo/bin:$PATH
     echo "## dev bench:";  ~/.local/bin/lunalux-bench --check
     echo "## dev viewer:"; ~/.local/bin/lunalux-viewer-dev --version
     echo "## dev build:";  cd ~/lunalux-engine && timeout 45 cargo build --release --bin lunalux-probe 2>&1 | tail -2' \
-    > "$OUT/5-dev-still-works.txt" 2>&1
-sed 's/^/   /' "$OUT/5-dev-still-works.txt"
-sed -n '/## processes/,/## launchers/p' "$OUT/5-removed.txt" | sed 's/^/   /'
+    > "$OUT/7-dev-still-works.txt" 2>&1
+sed 's/^/   /' "$OUT/7-dev-still-works.txt"
 cat <<T
 
-  On $HOST's screen: Super, type LunaLux.
-    - LunaLux Bench is gone from the grid.
-    - LunaLux Viewer is still there: that is your dev copy's launcher, put back.
+  Your dev install is back: its launchers, its Bench service, its routes
+  and its sending rows. Super, type LunaLux: your dev copies are there.
 T
-ask "5. Bench gone, nothing of the package left running, your dev LunaLux still there?"
+ask "7. Your dev LunaLux is back as you left it?"
 echo ""
-echo "   To install it again for daily use:"
+echo "   To install the package again for daily use:"
 echo "     ssh -t $HOST sudo apt install ./$A"

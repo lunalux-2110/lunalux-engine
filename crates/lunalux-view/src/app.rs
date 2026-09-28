@@ -932,12 +932,35 @@ impl Viewer {
             use winit::platform::wayland::WindowAttributesExtWayland;
             attributes = attributes.with_name(self.app_id.as_str(), self.app_id.as_str());
         }
+        // LX-12: finish the launch the desktop started. An icon click hands
+        // the process a token (`XDG_ACTIVATION_TOKEN` on Wayland,
+        // `DESKTOP_STARTUP_ID` on X11) and waits for the window to redeem
+        // it; until one does, GNOME shows a busy cursor and keeps the
+        // launch pending rather than giving the app its Dock entry. The
+        // environment is only read, never cleared: other threads are
+        // already running, and a token a child inherited would be one the
+        // compositor has already seen used, which it ignores.
+        #[cfg(target_os = "linux")]
+        {
+            use winit::platform::startup_notify::{
+                EventLoopExtStartupNotify, WindowAttributesExtStartupNotify,
+            };
+            if let Some(token) = event_loop.read_token_from_env() {
+                attributes = attributes.with_activation_token(token);
+            }
+        }
         let window = Arc::new(
             event_loop
                 .create_window(attributes)
                 .map_err(|e| format!("creating the window: {e}"))?,
         );
 
+        // The GPU start-up happens under the process's one GPU start-up
+        // lock (LX-12): a codec plugin starting a decoder on another
+        // thread — a route that arrived as the window opened — must not
+        // create its Vulkan instance while this one is being created. On
+        // the-brain that race was a segfault inside the Vulkan loader.
+        let gpu_start_up = lunalux_codec_host::gpu_start_up();
         // The instance is built with the event loop's display handle
         // because GLES/Wayland needs it to present; on Metal and Vulkan it
         // is unused but harmless.
@@ -951,6 +974,7 @@ impl Viewer {
             .create_surface(Arc::clone(&window))
             .map_err(|e| format!("creating a surface for the window: {e}"))?;
         let gpu = GpuContext::for_surface(instance, &surface).map_err(|e| e.to_string())?;
+        drop(gpu_start_up);
         lunalux_log::say!("viewer-dev: rendering on {}", gpu.describe());
 
         let size = window.inner_size();

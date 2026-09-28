@@ -1,0 +1,380 @@
+===== stress-before.txt
+/tmp/lx12/stress.sh: line 6: 1133312 Segmentation fault         (core dumped) "$bin" "$codecs" > /dev/null 2>&1
+run 1: exit 139
+/tmp/lx12/stress.sh: line 6: 1133322 Segmentation fault         (core dumped) "$bin" "$codecs" > /dev/null 2>&1
+run 2: exit 139
+/tmp/lx12/stress.sh: line 6: 1133331 Segmentation fault         (core dumped) "$bin" "$codecs" > /dev/null 2>&1
+run 3: exit 139
+/tmp/lx12/stress.sh: line 6: 1133341 Segmentation fault         (core dumped) "$bin" "$codecs" > /dev/null 2>&1
+run 4: exit 139
+/tmp/lx12/stress.sh: line 6: 1133352 Segmentation fault         (core dumped) "$bin" "$codecs" > /dev/null 2>&1
+run 5: exit 139
+/tmp/lx12/stress.sh: line 6: 1133361 Segmentation fault         (core dumped) "$bin" "$codecs" > /dev/null 2>&1
+run 6: exit 139
+/tmp/lx12/stress.sh: line 6: 1133371 Segmentation fault         (core dumped) "$bin" "$codecs" > /dev/null 2>&1
+run 7: exit 139
+/tmp/lx12/stress.sh: line 6: 1133380 Segmentation fault         (core dumped) "$bin" "$codecs" > /dev/null 2>&1
+run 8: exit 139
+/tmp/lx12/stress.sh: line 6: 1133391 Segmentation fault         (core dumped) "$bin" "$codecs" > /dev/null 2>&1
+run 9: exit 139
+/tmp/lx12/stress.sh: line 6: 1133402 Segmentation fault         (core dumped) "$bin" "$codecs" > /dev/null 2>&1
+run 10: exit 139
+/tmp/lx12/stress.sh: line 6: 1133411 Segmentation fault         (core dumped) "$bin" "$codecs" > /dev/null 2>&1
+run 11: exit 139
+/tmp/lx12/stress.sh: line 6: 1133421 Segmentation fault         (core dumped) "$bin" "$codecs" > /dev/null 2>&1
+run 12: exit 139
+/tmp/lx12/stress.sh: line 6: 1133431 Segmentation fault         (core dumped) "$bin" "$codecs" > /dev/null 2>&1
+run 13: exit 139
+/tmp/lx12/stress.sh: line 6: 1133440 Segmentation fault         (core dumped) "$bin" "$codecs" > /dev/null 2>&1
+run 14: exit 139
+/tmp/lx12/stress.sh: line 6: 1133450 Segmentation fault         (core dumped) "$bin" "$codecs" > /dev/null 2>&1
+run 15: exit 139
+/tmp/lx12/stress.sh: line 6: 1133459 Segmentation fault         (core dumped) "$bin" "$codecs" > /dev/null 2>&1
+run 16: exit 139
+/tmp/lx12/stress.sh: line 6: 1133470 Segmentation fault         (core dumped) "$bin" "$codecs" > /dev/null 2>&1
+run 17: exit 139
+/tmp/lx12/stress.sh: line 6: 1133479 Segmentation fault         (core dumped) "$bin" "$codecs" > /dev/null 2>&1
+run 18: exit 139
+/tmp/lx12/stress.sh: line 6: 1133488 Segmentation fault         (core dumped) "$bin" "$codecs" > /dev/null 2>&1
+run 19: exit 139
+/tmp/lx12/stress.sh: line 6: 1133498 Segmentation fault         (core dumped) "$bin" "$codecs" > /dev/null 2>&1
+run 20: exit 139
+/tmp/lx12/stress.sh: line 6: 1133507 Segmentation fault         (core dumped) "$bin" "$codecs" > /dev/null 2>&1
+run 21: exit 139
+/tmp/lx12/stress.sh: line 6: 1133517 Segmentation fault         (core dumped) "$bin" "$codecs" > /dev/null 2>&1
+run 22: exit 139
+/tmp/lx12/stress.sh: line 6: 1133527 Segmentation fault         (core dumped) "$bin" "$codecs" > /dev/null 2>&1
+run 23: exit 139
+/tmp/lx12/stress.sh: line 6: 1133536 Segmentation fault         (core dumped) "$bin" "$codecs" > /dev/null 2>&1
+run 24: exit 139
+/tmp/lx12/stress.sh: line 6: 1133546 Segmentation fault         (core dumped) "$bin" "$codecs" > /dev/null 2>&1
+run 25: exit 139
+/tmp/lx12/stress.sh: line 6: 1133556 Segmentation fault         (core dumped) "$bin" "$codecs" > /dev/null 2>&1
+run 26: exit 139
+/tmp/lx12/stress.sh: line 6: 1133565 Segmentation fault         (core dumped) "$bin" "$codecs" > /dev/null 2>&1
+run 27: exit 139
+/tmp/lx12/stress.sh: line 6: 1133575 Segmentation fault         (core dumped) "$bin" "$codecs" > /dev/null 2>&1
+run 28: exit 139
+/tmp/lx12/stress.sh: line 6: 1133584 Segmentation fault         (core dumped) "$bin" "$codecs" > /dev/null 2>&1
+run 29: exit 139
+/tmp/lx12/stress.sh: line 6: 1133595 Segmentation fault         (core dumped) "$bin" "$codecs" > /dev/null 2>&1
+run 30: exit 139
+/tmp/lx12/stress.sh: line 6: 1133604 Segmentation fault         (core dumped) "$bin" "$codecs" > /dev/null 2>&1
+run 31: exit 139
+/tmp/lx12/stress.sh: line 6: 1133613 Segmentation fault         (core dumped) "$bin" "$codecs" > /dev/null 2>&1
+run 32: exit 139
+/tmp/lx12/stress.sh: line 6: 1133625 Segmentation fault         (core dumped) "$bin" "$codecs" > /dev/null 2>&1
+run 33: exit 139
+/tmp/lx12/stress.sh: line 6: 1133635 Segmentation fault         (core dumped) "$bin" "$codecs" > /dev/null 2>&1
+run 34: exit 139
+/tmp/lx12/stress.sh: line 6: 1133644 Segmentation fault         (core dumped) "$bin" "$codecs" > /dev/null 2>&1
+run 35: exit 139
+/tmp/lx12/stress.sh: line 6: 1133654 Segmentation fault         (core dumped) "$bin" "$codecs" > /dev/null 2>&1
+run 36: exit 139
+/tmp/lx12/stress.sh: line 6: 1133663 Segmentation fault         (core dumped) "$bin" "$codecs" > /dev/null 2>&1
+run 37: exit 139
+/tmp/lx12/stress.sh: line 6: 1133673 Segmentation fault         (core dumped) "$bin" "$codecs" > /dev/null 2>&1
+run 38: exit 139
+/tmp/lx12/stress.sh: line 6: 1133683 Segmentation fault         (core dumped) "$bin" "$codecs" > /dev/null 2>&1
+run 39: exit 139
+/tmp/lx12/stress.sh: line 6: 1133692 Segmentation fault         (core dumped) "$bin" "$codecs" > /dev/null 2>&1
+run 40: exit 139
+/tmp/lx12/stress.sh: line 6: 1133702 Segmentation fault         (core dumped) "$bin" "$codecs" > /dev/null 2>&1
+run 41: exit 139
+/tmp/lx12/stress.sh: line 6: 1133711 Segmentation fault         (core dumped) "$bin" "$codecs" > /dev/null 2>&1
+run 42: exit 139
+/tmp/lx12/stress.sh: line 6: 1133722 Segmentation fault         (core dumped) "$bin" "$codecs" > /dev/null 2>&1
+run 43: exit 139
+/tmp/lx12/stress.sh: line 6: 1133731 Segmentation fault         (core dumped) "$bin" "$codecs" > /dev/null 2>&1
+run 44: exit 139
+/tmp/lx12/stress.sh: line 6: 1133740 Segmentation fault         (core dumped) "$bin" "$codecs" > /dev/null 2>&1
+run 45: exit 139
+/tmp/lx12/stress.sh: line 6: 1133750 Segmentation fault         (core dumped) "$bin" "$codecs" > /dev/null 2>&1
+run 46: exit 139
+/tmp/lx12/stress.sh: line 6: 1133760 Segmentation fault         (core dumped) "$bin" "$codecs" > /dev/null 2>&1
+run 47: exit 139
+/tmp/lx12/stress.sh: line 6: 1133770 Segmentation fault         (core dumped) "$bin" "$codecs" > /dev/null 2>&1
+run 48: exit 139
+/tmp/lx12/stress.sh: line 6: 1133779 Segmentation fault         (core dumped) "$bin" "$codecs" > /dev/null 2>&1
+run 49: exit 139
+/tmp/lx12/stress.sh: line 6: 1133788 Segmentation fault         (core dumped) "$bin" "$codecs" > /dev/null 2>&1
+run 50: exit 139
+/tmp/lx12/stress.sh: line 6: 1133799 Segmentation fault         (core dumped) "$bin" "$codecs" > /dev/null 2>&1
+run 51: exit 139
+/tmp/lx12/stress.sh: line 6: 1133808 Segmentation fault         (core dumped) "$bin" "$codecs" > /dev/null 2>&1
+run 52: exit 139
+/tmp/lx12/stress.sh: line 6: 1133817 Segmentation fault         (core dumped) "$bin" "$codecs" > /dev/null 2>&1
+run 53: exit 139
+/tmp/lx12/stress.sh: line 6: 1133827 Segmentation fault         (core dumped) "$bin" "$codecs" > /dev/null 2>&1
+run 54: exit 139
+/tmp/lx12/stress.sh: line 6: 1133837 Segmentation fault         (core dumped) "$bin" "$codecs" > /dev/null 2>&1
+run 55: exit 139
+/tmp/lx12/stress.sh: line 6: 1133847 Segmentation fault         (core dumped) "$bin" "$codecs" > /dev/null 2>&1
+run 56: exit 139
+/tmp/lx12/stress.sh: line 6: 1133856 Segmentation fault         (core dumped) "$bin" "$codecs" > /dev/null 2>&1
+run 57: exit 139
+/tmp/lx12/stress.sh: line 6: 1133865 Segmentation fault         (core dumped) "$bin" "$codecs" > /dev/null 2>&1
+run 58: exit 139
+/tmp/lx12/stress.sh: line 6: 1133875 Segmentation fault         (core dumped) "$bin" "$codecs" > /dev/null 2>&1
+run 59: exit 139
+/tmp/lx12/stress.sh: line 6: 1133885 Segmentation fault         (core dumped) "$bin" "$codecs" > /dev/null 2>&1
+run 60: exit 139
+/tmp/lx12/stress.sh: line 6: 1133895 Segmentation fault         (core dumped) "$bin" "$codecs" > /dev/null 2>&1
+run 61: exit 139
+/tmp/lx12/stress.sh: line 6: 1133904 Segmentation fault         (core dumped) "$bin" "$codecs" > /dev/null 2>&1
+run 62: exit 139
+/tmp/lx12/stress.sh: line 6: 1133913 Segmentation fault         (core dumped) "$bin" "$codecs" > /dev/null 2>&1
+run 63: exit 139
+/tmp/lx12/stress.sh: line 6: 1133924 Segmentation fault         (core dumped) "$bin" "$codecs" > /dev/null 2>&1
+run 64: exit 139
+/tmp/lx12/stress.sh: line 6: 1133933 Segmentation fault         (core dumped) "$bin" "$codecs" > /dev/null 2>&1
+run 65: exit 139
+/tmp/lx12/stress.sh: line 6: 1133942 Segmentation fault         (core dumped) "$bin" "$codecs" > /dev/null 2>&1
+run 66: exit 139
+/tmp/lx12/stress.sh: line 6: 1133952 Segmentation fault         (core dumped) "$bin" "$codecs" > /dev/null 2>&1
+run 67: exit 139
+/tmp/lx12/stress.sh: line 6: 1133962 Segmentation fault         (core dumped) "$bin" "$codecs" > /dev/null 2>&1
+run 68: exit 139
+/tmp/lx12/stress.sh: line 6: 1133972 Segmentation fault         (core dumped) "$bin" "$codecs" > /dev/null 2>&1
+run 69: exit 139
+/tmp/lx12/stress.sh: line 6: 1133981 Segmentation fault         (core dumped) "$bin" "$codecs" > /dev/null 2>&1
+run 70: exit 139
+/tmp/lx12/stress.sh: line 6: 1133990 Segmentation fault         (core dumped) "$bin" "$codecs" > /dev/null 2>&1
+run 71: exit 139
+/tmp/lx12/stress.sh: line 6: 1134001 Segmentation fault         (core dumped) "$bin" "$codecs" > /dev/null 2>&1
+run 72: exit 139
+/tmp/lx12/stress.sh: line 6: 1134010 Segmentation fault         (core dumped) "$bin" "$codecs" > /dev/null 2>&1
+run 73: exit 139
+/tmp/lx12/stress.sh: line 6: 1134020 Segmentation fault         (core dumped) "$bin" "$codecs" > /dev/null 2>&1
+run 74: exit 139
+/tmp/lx12/stress.sh: line 6: 1134029 Segmentation fault         (core dumped) "$bin" "$codecs" > /dev/null 2>&1
+run 75: exit 139
+/tmp/lx12/stress.sh: line 6: 1134039 Segmentation fault         (core dumped) "$bin" "$codecs" > /dev/null 2>&1
+run 76: exit 139
+/tmp/lx12/stress.sh: line 6: 1134049 Segmentation fault         (core dumped) "$bin" "$codecs" > /dev/null 2>&1
+run 77: exit 139
+/tmp/lx12/stress.sh: line 6: 1134058 Segmentation fault         (core dumped) "$bin" "$codecs" > /dev/null 2>&1
+run 78: exit 139
+/tmp/lx12/stress.sh: line 6: 1134068 Segmentation fault         (core dumped) "$bin" "$codecs" > /dev/null 2>&1
+run 79: exit 139
+/tmp/lx12/stress.sh: line 6: 1134078 Segmentation fault         (core dumped) "$bin" "$codecs" > /dev/null 2>&1
+run 80: exit 139
+/tmp/lx12/stress.sh: line 6: 1134088 Segmentation fault         (core dumped) "$bin" "$codecs" > /dev/null 2>&1
+run 81: exit 139
+/tmp/lx12/stress.sh: line 6: 1134137 Segmentation fault         (core dumped) "$bin" "$codecs" > /dev/null 2>&1
+run 82: exit 139
+/tmp/lx12/stress.sh: line 6: 1134146 Segmentation fault         (core dumped) "$bin" "$codecs" > /dev/null 2>&1
+run 83: exit 139
+/tmp/lx12/stress.sh: line 6: 1134155 Segmentation fault         (core dumped) "$bin" "$codecs" > /dev/null 2>&1
+run 84: exit 139
+/tmp/lx12/stress.sh: line 6: 1134166 Segmentation fault         (core dumped) "$bin" "$codecs" > /dev/null 2>&1
+run 85: exit 139
+/tmp/lx12/stress.sh: line 6: 1134175 Segmentation fault         (core dumped) "$bin" "$codecs" > /dev/null 2>&1
+run 86: exit 139
+/tmp/lx12/stress.sh: line 6: 1134185 Segmentation fault         (core dumped) "$bin" "$codecs" > /dev/null 2>&1
+run 87: exit 139
+/tmp/lx12/stress.sh: line 6: 1134194 Segmentation fault         (core dumped) "$bin" "$codecs" > /dev/null 2>&1
+run 88: exit 139
+/tmp/lx12/stress.sh: line 6: 1134204 Segmentation fault         (core dumped) "$bin" "$codecs" > /dev/null 2>&1
+run 89: exit 139
+/tmp/lx12/stress.sh: line 6: 1134214 Segmentation fault         (core dumped) "$bin" "$codecs" > /dev/null 2>&1
+run 90: exit 139
+/tmp/lx12/stress.sh: line 6: 1134223 Segmentation fault         (core dumped) "$bin" "$codecs" > /dev/null 2>&1
+run 91: exit 139
+/tmp/lx12/stress.sh: line 6: 1134233 Segmentation fault         (core dumped) "$bin" "$codecs" > /dev/null 2>&1
+run 92: exit 139
+/tmp/lx12/stress.sh: line 6: 1134243 Segmentation fault         (core dumped) "$bin" "$codecs" > /dev/null 2>&1
+run 93: exit 139
+/tmp/lx12/stress.sh: line 6: 1134252 Segmentation fault         (core dumped) "$bin" "$codecs" > /dev/null 2>&1
+run 94: exit 139
+/tmp/lx12/stress.sh: line 6: 1134262 Segmentation fault         (core dumped) "$bin" "$codecs" > /dev/null 2>&1
+run 95: exit 139
+/tmp/lx12/stress.sh: line 6: 1134271 Segmentation fault         (core dumped) "$bin" "$codecs" > /dev/null 2>&1
+run 96: exit 139
+/tmp/lx12/stress.sh: line 6: 1134281 Segmentation fault         (core dumped) "$bin" "$codecs" > /dev/null 2>&1
+run 97: exit 139
+/tmp/lx12/stress.sh: line 6: 1134291 Segmentation fault         (core dumped) "$bin" "$codecs" > /dev/null 2>&1
+run 98: exit 139
+/tmp/lx12/stress.sh: line 6: 1134300 Segmentation fault         (core dumped) "$bin" "$codecs" > /dev/null 2>&1
+run 99: exit 139
+/tmp/lx12/stress.sh: line 6: 1134309 Segmentation fault         (core dumped) "$bin" "$codecs" > /dev/null 2>&1
+run 100: exit 139
+/tmp/lx12/stress.sh: line 6: 1134319 Segmentation fault         (core dumped) "$bin" "$codecs" > /dev/null 2>&1
+run 101: exit 139
+/tmp/lx12/stress.sh: line 6: 1134329 Segmentation fault         (core dumped) "$bin" "$codecs" > /dev/null 2>&1
+run 102: exit 139
+/tmp/lx12/stress.sh: line 6: 1134339 Segmentation fault         (core dumped) "$bin" "$codecs" > /dev/null 2>&1
+run 103: exit 139
+/tmp/lx12/stress.sh: line 6: 1134348 Segmentation fault         (core dumped) "$bin" "$codecs" > /dev/null 2>&1
+run 104: exit 139
+/tmp/lx12/stress.sh: line 6: 1134357 Segmentation fault         (core dumped) "$bin" "$codecs" > /dev/null 2>&1
+run 105: exit 139
+/tmp/lx12/stress.sh: line 6: 1134368 Segmentation fault         (core dumped) "$bin" "$codecs" > /dev/null 2>&1
+run 106: exit 139
+/tmp/lx12/stress.sh: line 6: 1134377 Segmentation fault         (core dumped) "$bin" "$codecs" > /dev/null 2>&1
+run 107: exit 139
+/tmp/lx12/stress.sh: line 6: 1134387 Segmentation fault         (core dumped) "$bin" "$codecs" > /dev/null 2>&1
+run 108: exit 139
+/tmp/lx12/stress.sh: line 6: 1134396 Segmentation fault         (core dumped) "$bin" "$codecs" > /dev/null 2>&1
+run 109: exit 139
+/tmp/lx12/stress.sh: line 6: 1134451 Segmentation fault         (core dumped) "$bin" "$codecs" > /dev/null 2>&1
+run 110: exit 139
+/tmp/lx12/stress.sh: line 6: 1134461 Segmentation fault         (core dumped) "$bin" "$codecs" > /dev/null 2>&1
+run 111: exit 139
+/tmp/lx12/stress.sh: line 6: 1134470 Segmentation fault         (core dumped) "$bin" "$codecs" > /dev/null 2>&1
+run 112: exit 139
+/tmp/lx12/stress.sh: line 6: 1134479 Segmentation fault         (core dumped) "$bin" "$codecs" > /dev/null 2>&1
+run 113: exit 139
+/tmp/lx12/stress.sh: line 6: 1134490 Segmentation fault         (core dumped) "$bin" "$codecs" > /dev/null 2>&1
+run 114: exit 139
+/tmp/lx12/stress.sh: line 6: 1134499 Segmentation fault         (core dumped) "$bin" "$codecs" > /dev/null 2>&1
+run 115: exit 139
+/tmp/lx12/stress.sh: line 6: 1134509 Segmentation fault         (core dumped) "$bin" "$codecs" > /dev/null 2>&1
+run 116: exit 139
+/tmp/lx12/stress.sh: line 6: 1134518 Segmentation fault         (core dumped) "$bin" "$codecs" > /dev/null 2>&1
+run 117: exit 139
+/tmp/lx12/stress.sh: line 6: 1134528 Segmentation fault         (core dumped) "$bin" "$codecs" > /dev/null 2>&1
+run 118: exit 139
+/tmp/lx12/stress.sh: line 6: 1134538 Segmentation fault         (core dumped) "$bin" "$codecs" > /dev/null 2>&1
+run 119: exit 139
+/tmp/lx12/stress.sh: line 6: 1134547 Segmentation fault         (core dumped) "$bin" "$codecs" > /dev/null 2>&1
+run 120: exit 139
+/tmp/lx12/stress.sh: line 6: 1134557 Segmentation fault         (core dumped) "$bin" "$codecs" > /dev/null 2>&1
+run 121: exit 139
+/tmp/lx12/stress.sh: line 6: 1134566 Segmentation fault         (core dumped) "$bin" "$codecs" > /dev/null 2>&1
+run 122: exit 139
+/tmp/lx12/stress.sh: line 6: 1134576 Segmentation fault         (core dumped) "$bin" "$codecs" > /dev/null 2>&1
+run 123: exit 139
+/tmp/lx12/stress.sh: line 6: 1134586 Segmentation fault         (core dumped) "$bin" "$codecs" > /dev/null 2>&1
+run 124: exit 139
+/tmp/lx12/stress.sh: line 6: 1134595 Segmentation fault         (core dumped) "$bin" "$codecs" > /dev/null 2>&1
+run 125: exit 139
+/tmp/lx12/stress.sh: line 6: 1134604 Segmentation fault         (core dumped) "$bin" "$codecs" > /dev/null 2>&1
+run 126: exit 139
+/tmp/lx12/stress.sh: line 6: 1134664 Segmentation fault         (core dumped) "$bin" "$codecs" > /dev/null 2>&1
+run 127: exit 139
+/tmp/lx12/stress.sh: line 6: 1134673 Segmentation fault         (core dumped) "$bin" "$codecs" > /dev/null 2>&1
+run 128: exit 139
+/tmp/lx12/stress.sh: line 6: 1134683 Segmentation fault         (core dumped) "$bin" "$codecs" > /dev/null 2>&1
+run 129: exit 139
+/tmp/lx12/stress.sh: line 6: 1134692 Segmentation fault         (core dumped) "$bin" "$codecs" > /dev/null 2>&1
+run 130: exit 139
+/tmp/lx12/stress.sh: line 6: 1134702 Segmentation fault         (core dumped) "$bin" "$codecs" > /dev/null 2>&1
+run 131: exit 139
+/tmp/lx12/stress.sh: line 6: 1134712 Segmentation fault         (core dumped) "$bin" "$codecs" > /dev/null 2>&1
+run 132: exit 139
+/tmp/lx12/stress.sh: line 6: 1134723 Segmentation fault         (core dumped) "$bin" "$codecs" > /dev/null 2>&1
+run 133: exit 139
+/tmp/lx12/stress.sh: line 6: 1134733 Segmentation fault         (core dumped) "$bin" "$codecs" > /dev/null 2>&1
+run 134: exit 139
+/tmp/lx12/stress.sh: line 6: 1134743 Segmentation fault         (core dumped) "$bin" "$codecs" > /dev/null 2>&1
+run 135: exit 139
+/tmp/lx12/stress.sh: line 6: 1134752 Segmentation fault         (core dumped) "$bin" "$codecs" > /dev/null 2>&1
+run 136: exit 139
+/tmp/lx12/stress.sh: line 6: 1134762 Segmentation fault         (core dumped) "$bin" "$codecs" > /dev/null 2>&1
+run 137: exit 139
+/tmp/lx12/stress.sh: line 6: 1134771 Segmentation fault         (core dumped) "$bin" "$codecs" > /dev/null 2>&1
+run 138: exit 139
+/tmp/lx12/stress.sh: line 6: 1134781 Segmentation fault         (core dumped) "$bin" "$codecs" > /dev/null 2>&1
+run 139: exit 139
+/tmp/lx12/stress.sh: line 6: 1134791 Segmentation fault         (core dumped) "$bin" "$codecs" > /dev/null 2>&1
+run 140: exit 139
+/tmp/lx12/stress.sh: line 6: 1134800 Segmentation fault         (core dumped) "$bin" "$codecs" > /dev/null 2>&1
+run 141: exit 139
+/tmp/lx12/stress.sh: line 6: 1134810 Segmentation fault         (core dumped) "$bin" "$codecs" > /dev/null 2>&1
+run 142: exit 139
+/tmp/lx12/stress.sh: line 6: 1134819 Segmentation fault         (core dumped) "$bin" "$codecs" > /dev/null 2>&1
+run 143: exit 139
+/tmp/lx12/stress.sh: line 6: 1134829 Segmentation fault         (core dumped) "$bin" "$codecs" > /dev/null 2>&1
+run 144: exit 139
+/tmp/lx12/stress.sh: line 6: 1134839 Segmentation fault         (core dumped) "$bin" "$codecs" > /dev/null 2>&1
+run 145: exit 139
+/tmp/lx12/stress.sh: line 6: 1134848 Segmentation fault         (core dumped) "$bin" "$codecs" > /dev/null 2>&1
+run 146: exit 139
+/tmp/lx12/stress.sh: line 6: 1134858 Segmentation fault         (core dumped) "$bin" "$codecs" > /dev/null 2>&1
+run 147: exit 139
+/tmp/lx12/stress.sh: line 6: 1134868 Segmentation fault         (core dumped) "$bin" "$codecs" > /dev/null 2>&1
+run 148: exit 139
+/tmp/lx12/stress.sh: line 6: 1134877 Segmentation fault         (core dumped) "$bin" "$codecs" > /dev/null 2>&1
+run 149: exit 139
+/tmp/lx12/stress.sh: line 6: 1134887 Segmentation fault         (core dumped) "$bin" "$codecs" > /dev/null 2>&1
+run 150: exit 139
+/tmp/lx12/stress.sh: line 6: 1134896 Segmentation fault         (core dumped) "$bin" "$codecs" > /dev/null 2>&1
+run 151: exit 139
+/tmp/lx12/stress.sh: line 6: 1134906 Segmentation fault         (core dumped) "$bin" "$codecs" > /dev/null 2>&1
+run 152: exit 139
+/tmp/lx12/stress.sh: line 6: 1134916 Segmentation fault         (core dumped) "$bin" "$codecs" > /dev/null 2>&1
+run 153: exit 139
+/tmp/lx12/stress.sh: line 6: 1134925 Segmentation fault         (core dumped) "$bin" "$codecs" > /dev/null 2>&1
+run 154: exit 139
+/tmp/lx12/stress.sh: line 6: 1134935 Segmentation fault         (core dumped) "$bin" "$codecs" > /dev/null 2>&1
+run 155: exit 139
+/tmp/lx12/stress.sh: line 6: 1134946 Segmentation fault         (core dumped) "$bin" "$codecs" > /dev/null 2>&1
+run 156: exit 139
+/tmp/lx12/stress.sh: line 6: 1134996 Segmentation fault         (core dumped) "$bin" "$codecs" > /dev/null 2>&1
+run 157: exit 139
+/tmp/lx12/stress.sh: line 6: 1135006 Segmentation fault         (core dumped) "$bin" "$codecs" > /dev/null 2>&1
+run 158: exit 139
+/tmp/lx12/stress.sh: line 6: 1135016 Segmentation fault         (core dumped) "$bin" "$codecs" > /dev/null 2>&1
+run 159: exit 139
+/tmp/lx12/stress.sh: line 6: 1135025 Segmentation fault         (core dumped) "$bin" "$codecs" > /dev/null 2>&1
+run 160: exit 139
+/tmp/lx12/stress.sh: line 6: 1135036 Segmentation fault         (core dumped) "$bin" "$codecs" > /dev/null 2>&1
+run 161: exit 139
+/tmp/lx12/stress.sh: line 6: 1135045 Segmentation fault         (core dumped) "$bin" "$codecs" > /dev/null 2>&1
+run 162: exit 139
+/tmp/lx12/stress.sh: line 6: 1135055 Segmentation fault         (core dumped) "$bin" "$codecs" > /dev/null 2>&1
+run 163: exit 139
+===== stress-2.txt
+/tmp/lx12/stress.sh: line 7: 1141654 Aborted                    (core dumped) timeout -s KILL 20 "$bin" "$codecs" "$mode" > /dev/null 2>&1
+run 1: exit 134
+run 2: hung
+run 6: hung
+/tmp/lx12/stress.sh: line 7: 1142088 Aborted                    (core dumped) timeout -s KILL 20 "$bin" "$codecs" "$mode" > /dev/null 2>&1
+run 9: exit 134
+/tmp/lx12/stress.sh: line 7: 1142222 Aborted                    (core dumped) timeout -s KILL 20 "$bin" "$codecs" "$mode" > /dev/null 2>&1
+run 14: exit 134
+/tmp/lx12/stress.sh: line 7: 1142266 Aborted                    (core dumped) timeout -s KILL 20 "$bin" "$codecs" "$mode" > /dev/null 2>&1
+run 16: exit 134
+/tmp/lx12/stress.sh: line 7: 1142392 Aborted                    (core dumped) timeout -s KILL 20 "$bin" "$codecs" "$mode" > /dev/null 2>&1
+run 24: exit 134
+/tmp/lx12/stress.sh: line 7: 1142466 Aborted                    (core dumped) timeout -s KILL 20 "$bin" "$codecs" "$mode" > /dev/null 2>&1
+run 28: exit 134
+/tmp/lx12/stress.sh: line 7: 1142592 Aborted                    (core dumped) timeout -s KILL 20 "$bin" "$codecs" "$mode" > /dev/null 2>&1
+run 33: exit 134
+run 37: hung
+run 39: hung
+/tmp/lx12/stress.sh: line 7: 1143421 Aborted                    (core dumped) timeout -s KILL 20 "$bin" "$codecs" "$mode" > /dev/null 2>&1
+run 40: exit 134
+/tmp/lx12/stress.sh: line 7: 1143464 Aborted                    (core dumped) timeout -s KILL 20 "$bin" "$codecs" "$mode" > /dev/null 2>&1
+run 42: exit 134
+run 54: hung
+/tmp/lx12/stress.sh: line 7: 1143755 Aborted                    (core dumped) timeout -s KILL 20 "$bin" "$codecs" "$mode" > /dev/null 2>&1
+run 55: exit 134
+/tmp/lx12/stress.sh: line 7: 1143786 Aborted                    (core dumped) timeout -s KILL 20 "$bin" "$codecs" "$mode" > /dev/null 2>&1
+run 56: exit 134
+/tmp/lx12/stress.sh: line 7: 1143844 Aborted                    (core dumped) timeout -s KILL 20 "$bin" "$codecs" "$mode" > /dev/null 2>&1
+run 59: exit 134
+run 80: hung
+/tmp/lx12/stress.sh: line 7: 1144695 Aborted                    (core dumped) timeout -s KILL 20 "$bin" "$codecs" "$mode" > /dev/null 2>&1
+run 82: exit 134
+/tmp/lx12/stress.sh: line 7: 1144728 Aborted                    (core dumped) timeout -s KILL 20 "$bin" "$codecs" "$mode" > /dev/null 2>&1
+run 83: exit 134
+/tmp/lx12/stress.sh: line 7: 1144942 Aborted                    (core dumped) timeout -s KILL 20 "$bin" "$codecs" "$mode" > /dev/null 2>&1
+run 97: exit 134
+/tmp/lx12/stress.sh: line 7: 1144986 Aborted                    (core dumped) timeout -s KILL 20 "$bin" "$codecs" "$mode" > /dev/null 2>&1
+run 99: exit 134
+/tmp/lx12/race-after race: 16 crashed, 6 hung, 78 clean, of 100
+/tmp/lx12/race-before2 codec-first: 0 crashed, 0 hung, 100 clean, of 100
+===== stress-3.txt
+/tmp/lx12/race-after3 race: 0 crashed, 0 hung, 100 clean, of 100
+===== hold.txt
+done
+===== exitprobe.txt
+/tmp/lx12/exitprobe.sh: line 3: 1144411 Aborted                    (core dumped) timeout -s KILL 20 /tmp/lx12/race-after "$C" race > /tmp/lx12/ep.out 2> /tmp/lx12/ep.err
+run 6: exit 134, printed: [] stderr: [double free or corruption (out)]
+/tmp/lx12/exitprobe.sh: line 3: 1144560 Segmentation fault         (core dumped) timeout -s KILL 20 /tmp/lx12/race-after "$C" race > /tmp/lx12/ep.out 2> /tmp/lx12/ep.err
+run 15: exit 139, printed: [] stderr: []
+/tmp/lx12/exitprobe.sh: line 3: 1144636 Aborted                    (core dumped) timeout -s KILL 20 /tmp/lx12/race-after "$C" race > /tmp/lx12/ep.out 2> /tmp/lx12/ep.err
+run 19: exit 134, printed: [] stderr: [double free or corruption (out)]
+done
