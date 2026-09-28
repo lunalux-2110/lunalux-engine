@@ -1,5 +1,5 @@
 #!/bin/bash
-# Builds every shipping LunaLux binary --release, ad-hoc signs it, and
+# Builds every shipping LunaLux binary --release, signs it (R-45), and
 # bundles the set with the BPF setup script, install/uninstall scripts and
 # a README into dist/lunalux-<version>-macos-arm64.tar.gz.
 #

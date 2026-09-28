@@ -358,8 +358,7 @@ LAUNCHER
 
     # Executable first, then the assembled bundle — codesign seals
     # Resources at sign time, and Gatekeeper checks the .app as a whole.
-    codesign -s - --force --timestamp=none "$launcher"
-    codesign -s - --force --timestamp=none "$app_dir"
+    lunalux_sign "$launcher" "$app_dir"
 }
 build_uninstall_app "$PAYLOAD/Applications/LunaLux Uninstall.app"
 

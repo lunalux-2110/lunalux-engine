@@ -111,6 +111,15 @@ mv "$DEST.new" "$DEST"
 rm -rf "$DEST.old"
 
 echo "dev-update: $WANT installed at $DEST"
+# R-45: whether macOS will remember this machine's answers for this build.
+# A build signed with the release Mac's "LunaLux Dev" certificate keeps the
+# Local Network grant from the last one; an ad-hoc one is a new app to
+# macOS, and it asks again.
+if codesign -dv "$DEST/LunaLux Bench.app" 2>&1 | grep -q '^Signature=adhoc'; then
+    echo "dev-update: this build is signed ad hoc, so macOS may ask about the local"
+    echo "  network again. The Mac that builds releases needs, once:"
+    echo "  bash scripts/make-signing-identity.sh"
+fi
 if [ -n "$BENCH_WAS_UP" ]; then
     open "$DEST/LunaLux Bench.app"
     echo "dev-update: LunaLux Bench relaunched."
