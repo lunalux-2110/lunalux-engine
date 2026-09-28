@@ -3145,6 +3145,10 @@ function buildDemoCard(sender, defaults) {
   );
   $f(card, 'demo-start').onclick = () => startDemo(card);
   $f(card, 'demo-stop').onclick = () => stopDemo(card);
+  // Any edit may make — or unmake — a change worth applying. Listened for
+  // on the card, after each field's own handler has run.
+  card.addEventListener('input', () => updateApplyOffer(card));
+  card.addEventListener('change', () => updateApplyOffer(card));
   return card;
 }
 
@@ -3221,7 +3225,12 @@ function renderDemoSender(card, sender, clockSetting) {
   if (live && state.request && card._filledFrom !== state.started_at) {
     card._filledFrom = state.started_at;
     fillDemoCard(card, state.request);
+    // What it is sending, as this card spells it: the baseline a change
+    // is measured against (UI-07).
+    card._running = demoRequestKey(card);
   }
+  card._live = live;
+  if (!live) card._running = null;
   // The clock: what the running stream's own file declares, or — before
   // there is one — what the clock setting will make it declare. A row
   // never has a clock switch of its own.
@@ -3232,12 +3241,9 @@ function renderDemoSender(card, sender, clockSetting) {
     : 'Offered to controllers as "' + sender.label + '" on ' + sender.destination
       + (clockSetting ? ' · clock: ' + clockSetting : '');
   // While sending, Start becomes Apply: new settings restart the stream
-  // with a new SDP and patch its receivers again (a raster change is a
-  // new route).
-  $f(card, 'demo-start').textContent = live ? 'Apply' : 'Start';
-  $f(card, 'demo-start').title = live
-    ? 'Restart with these settings. Receivers routed to it are patched again.' : '';
-  $f(card, 'demo-stop').classList.toggle('hidden', !live);
+  // with a new SDP, and its receivers get that SDP before it starts (a
+  // description change is a new route).
+  updateApplyOffer(card);
 
   const running = $f(card, 'demo-running');
   if (!state) { running.classList.add('hidden'); return; }
@@ -3287,6 +3293,69 @@ async function refreshDemo() {
   if (changed('demo', data)) renderDemo(data);
 }
 
+// UI-07: what this card would ask the row to send, as the page spells it —
+// one function for Start/Apply's post and for "has anything changed?", so
+// the two can never disagree about what a change is.
+function demoRequestFromCard(card) {
+  const pattern = $f(card, 'demo-pattern').value;
+  const channel = $f(card, 'demo-channel').value.trim();
+  return {
+    pattern,
+    level: Number($f(card, 'demo-level').value) || 100,
+    color: $f(card, 'demo-color').value.trim(),
+    image_path: $f(card, 'demo-image-path').value.trim(),
+    // A blank pitch means "whatever lunalux-pattern's own default is",
+    // which is why the server drops a zero one.
+    pitch: Number($f(card, 'demo-pitch').value) || 0,
+    // Same blank-means-default rule as pitch: `lunalux-pattern` holds
+    // the sync signal's timing and this page does not repeat it.
+    period: Number($f(card, 'demo-sync-period').value) || 0,
+    bounce: $f(card, 'demo-bounce').checked,
+    // A scroll of 0 is a real answer — "hold the grid still" — so it
+    // cannot use the same blank-means-default trick as pitch. An empty
+    // box sends null, which the server reads as "you pick".
+    scroll: $f(card, 'demo-scroll').value.trim() === '' ? null : Number($f(card, 'demo-scroll').value),
+    width: Number($f(card, 'demo-width').value) || 1920,
+    height: Number($f(card, 'demo-height').value) || 1080,
+    rate: Number($f(card, 'demo-rate').value) || 60,
+    moving: $f(card, 'demo-moving').checked,
+    // Blank is the answer "use the default", not a zero: the server
+    // treats a missing or zero budget as "say nothing about it" and
+    // lets lunalux-pattern pick.
+    payload_budget: Number($f(card, 'demo-payload-budget').value) || 0,
+    // UI-05: where it goes, as typed. Blank is the row's own group.
+    group_index: Number(card.dataset.group) || 0,
+    destination: $f(card, 'demo-group').value.trim(),
+    channel,
+    watch: $f(card, 'demo-watch').checked,
+    // UI-04: the row's sound. Channel ID implies tone; the server holds
+    // that rule too, so a hand-written request cannot break it.
+    tone: $f(card, 'demo-tone').checked,
+    channel_id: $f(card, 'demo-channel-id').checked,
+    shape: $f(card, 'demo-shape').value,
+    antiphase: $f(card, 'demo-antiphase').checked,
+  };
+}
+
+// The request as one comparable string.
+function demoRequestKey(card) { return JSON.stringify(demoRequestFromCard(card)); }
+
+// UI-07: on a sending row, Apply is offered when — and only when — what the
+// card would send differs from what the row is sending. Every setting that
+// reaches the request counts: picture, raster, rate, sound, Channel ID,
+// shape, destination. Nothing changed, nothing to apply.
+function updateApplyOffer(card) {
+  const button = $f(card, 'demo-start');
+  const live = !!card._live;
+  const changed = live && card._running != null && demoRequestKey(card) !== card._running;
+  button.textContent = live ? 'Apply' : 'Start';
+  button.disabled = !!card._posting || (live && !changed);
+  button.title = !live ? ''
+    : changed ? 'Restart with these settings. Receivers routed to it get the new description first.'
+    : 'Sending with these settings. Change one to apply it.';
+  $f(card, 'demo-stop').classList.toggle('hidden', !live);
+}
+
 async function startDemo(card) {
   const pattern = $f(card, 'demo-pattern').value;
   // Blank is a real answer — "patch nothing" — and has been since M6-07:
@@ -3301,48 +3370,15 @@ async function startDemo(card) {
   if (pattern === 'image' && !$f(card, 'demo-image-path').value.trim()) {
     toast('Image needs a file path on this machine.'); return;
   }
-  const button = $f(card, 'demo-start');
-  button.disabled = true;
+  card._posting = true;
+  updateApplyOffer(card);
   try {
-    const answer = await postJSON('/api/demo/start', {
-      // Which of this machine's senders this card is. Everything else
-      // here is that sender's own settings.
-      sender: Number(card.dataset.row),
-      pattern,
-      level: Number($f(card, 'demo-level').value) || 100,
-      color: $f(card, 'demo-color').value.trim(),
-      image_path: $f(card, 'demo-image-path').value.trim(),
-      // A blank pitch means "whatever lunalux-pattern's own default is",
-      // which is why the server drops a zero one.
-      pitch: Number($f(card, 'demo-pitch').value) || 0,
-      // Same blank-means-default rule as pitch: `lunalux-pattern` holds
-      // the sync signal's timing and this page does not repeat it.
-      period: Number($f(card, 'demo-sync-period').value) || 0,
-      bounce: $f(card, 'demo-bounce').checked,
-      // A scroll of 0 is a real answer — "hold the grid still" — so it
-      // cannot use the same blank-means-default trick as pitch. An empty
-      // box sends null, which the server reads as "you pick".
-      scroll: $f(card, 'demo-scroll').value.trim() === '' ? null : Number($f(card, 'demo-scroll').value),
-      width: Number($f(card, 'demo-width').value) || 1920,
-      height: Number($f(card, 'demo-height').value) || 1080,
-      rate: Number($f(card, 'demo-rate').value) || 60,
-      moving: $f(card, 'demo-moving').checked,
-      // Blank is the answer "use the default", not a zero: the server
-      // treats a missing or zero budget as "say nothing about it" and
-      // lets lunalux-pattern pick.
-      payload_budget: Number($f(card, 'demo-payload-budget').value) || 0,
-      // UI-05: where it goes, as typed. Blank is the row's own group.
-      group_index: Number(card.dataset.group) || 0,
-      destination: $f(card, 'demo-group').value.trim(),
-      channel,
-      watch: $f(card, 'demo-watch').checked,
-      // UI-04: the row's sound. Channel ID implies tone; the server holds
-      // that rule too, so a hand-written request cannot break it.
-      tone: $f(card, 'demo-tone').checked,
-      channel_id: $f(card, 'demo-channel-id').checked,
-      shape: $f(card, 'demo-shape').value,
-      antiphase: $f(card, 'demo-antiphase').checked,
-    });
+    const answer = await postJSON('/api/demo/start', Object.assign(
+      // Which of this machine's senders this card is. Everything else is
+      // that sender's own settings.
+      { sender: Number(card.dataset.row) },
+      demoRequestFromCard(card),
+    ));
     if (answer && answer.message) toast(answer.message);
     if (!answer || !answer.error) {
       // Started: the row now advertises what was typed, so follow it again.
@@ -3350,7 +3386,8 @@ async function startDemo(card) {
       refreshDemo();
     }
   } finally {
-    button.disabled = false;
+    card._posting = false;
+    updateApplyOffer(card);
   }
 }
 

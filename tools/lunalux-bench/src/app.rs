@@ -23,7 +23,7 @@ use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use lunalux_config::{Config, SavedStream, StreamLibrary};
 use lunalux_net::find_interface;
@@ -2262,6 +2262,15 @@ impl App {
         if let Some(previous) = current.take() {
             previous.reap();
         }
+        let context = self.demo_context(row);
+        // Whichever door started it, a restart puts it back (N-11).
+        self.started.remember(&context.row.name, &request);
+        *current = Some(demo::spawn(context, request));
+        Ok(())
+    }
+
+    /// Everything a session of row `row` runs with, as the settings stand.
+    fn demo_context(&self, row: crate::pattern_sender::Row) -> demo::DemoContext {
         let (device, interface, results, send_groups, interface_bindings, ptp) = {
             let settings = self.settings.lock().unwrap();
             (
@@ -2273,7 +2282,7 @@ impl App {
                 settings.config.ptp.enabled,
             )
         };
-        let context = demo::DemoContext {
+        demo::DemoContext {
             row,
             device,
             interface,
@@ -2287,24 +2296,30 @@ impl App {
             interface_bindings,
             ptp,
             ptp_lock_wait: *self.ptp_lock_wait.lock().unwrap(),
-        };
-        // Whichever door started it, a restart puts it back (N-11).
-        self.started.remember(&context.row.name, &request);
-        *current = Some(demo::spawn(context, request));
-        Ok(())
+        }
     }
 
-    /// The page's Start: starts row `row`, or — when it is already
-    /// sending — restarts it with `request` and puts every route to it
-    /// back (UI-04).
+    /// The page's Start and Apply: starts row `row` with `request`,
+    /// restarting it first when it is already sending, and — **routes
+    /// first** (UI-07) — hands every receiver it feeds the new transport
+    /// file *before* the new stream starts.
     ///
-    /// **A raster change is a new route** (MV-13's decision). A receiver
-    /// fits itself to the transport file it was patched with, so a live
-    /// session never has its format changed in place: the row stops, starts
-    /// again with a new SDP, and every receiver that was routed to it is
-    /// patched again with that SDP — the same PATCH a controller makes, so
-    /// every one of them re-fits exactly like a fresh route. The same holds
-    /// for sound switched on or off, which changes the file just as surely.
+    /// **A description change is a new route** (MV-13's decision, UI-04's
+    /// Apply). A receiver fits itself to the transport file it was patched
+    /// with, so a live session never has its format changed in place: the
+    /// row stops, every receiver routed to it is patched with the new file,
+    /// and the row starts. Raster, rate, picture, sound on or off, Channel
+    /// ID, shape, destination — anything that changes the file is the same
+    /// operation, and an idle row's Start is too, because a receiver still
+    /// holds whatever description it was last patched with.
+    ///
+    /// The order is the fix. UI-04 started the new stream first and
+    /// patched after its arrival check: 15–20 s of a 720p stream decoded
+    /// as 1080p on a converter (bench day 2026-09-27), and Stop + Start
+    /// re-patched nothing at all, so a stereo description played a 16-ch
+    /// stream. Now no receiver holds the old description while the new
+    /// stream flows. The file comes from `lunalux-pattern --sdp-only`, and
+    /// is checked against the real one once it exists.
     ///
     /// Returns the sentence the page shows.
     pub fn apply_demo(
@@ -2315,18 +2330,91 @@ impl App {
         let Some(this) = self.sender_row(row) else {
             return Err(format!("This machine has no sender {}.", row + 1));
         };
-        if !self.demo_sending_named(&this.name) {
-            self.start_demo(row, request)?;
-            return Ok(format!("{} is starting.", this.name));
-        }
+        let live = self.demo_sending_named(&this.name);
         // Asked before the stop, while the routing view still shows who is
         // listening. A route is found by what the receiver is listening
-        // to, and the group does not change with the picture.
+        // to, and the group does not change with the picture. An idle row
+        // is still listened to: a receiver keeps its route when the sender
+        // stops.
         let routes = routes_to_restore(&self.routing(), &this.label);
-        self.stop_demo_named(&this.name);
-        self.start_demo(row, request)?;
+        let restarted = if live { "restarted" } else { "is starting" };
         if routes.is_empty() {
-            return Ok(format!("{} restarted with the new settings.", this.name));
+            if live {
+                self.stop_demo_named(&this.name);
+            }
+            self.start_demo(row, request)?;
+            return Ok(format!("{} {restarted} with these settings.", this.name));
+        }
+        // Described before the stop: `--sdp-only` sends nothing, and the
+        // old stream keeps the picture up while it runs.
+        let predicted = match demo::predict_sdp(&self.demo_context(this.clone()), &request) {
+            Ok(sdp) => sdp,
+            Err(problem) => return self.apply_patching_after(&this, request, routes, &problem),
+        };
+        let began = Instant::now();
+        if live {
+            self.stop_demo_named(&this.name);
+        }
+        let stopped = began.elapsed();
+        let outcomes = self.repatch_all(&routes, &predicted);
+        let patched = began.elapsed() - stopped;
+        self.start_demo(row, request)?;
+        let ok = outcomes.iter().filter(|o| o.is_ok()).count();
+        if let Some(handle) = self.demo_handle_named(&this.name) {
+            let took = if live {
+                format!(
+                    "{} to stop the old one, {} to patch",
+                    millis(stopped),
+                    millis(patched)
+                )
+            } else {
+                format!("{} to patch", millis(patched))
+            };
+            handle.note(format!(
+                "Routes first: {ok} of {} receiver{} patched with the new description before the \
+                 stream started ({took}).",
+                routes.len(),
+                if routes.len() == 1 { "" } else { "s" },
+            ));
+            for (route, outcome) in routes.iter().zip(&outcomes) {
+                handle.note(match outcome {
+                    Ok(message) => message.clone(),
+                    Err(problem) => format!("Could not patch {}: {problem}", route.receiver_name),
+                });
+            }
+        }
+        let app = Arc::clone(self);
+        let name = this.name.clone();
+        std::thread::Builder::new()
+            .name("bench-apply-check".into())
+            .spawn(move || app.confirm_description(&name, &predicted, &routes, began, live))
+            .map_err(|e| format!("could not check the new stream: {e}"))?;
+        Ok(format!(
+            "{} {restarted}. Its {ok} receiver{} had the new description first.",
+            this.name,
+            if ok == 1 { "" } else { "s" }
+        ))
+    }
+
+    /// UI-04's order, for when the new file cannot be had in advance:
+    /// restart, then patch every route once the stream is up. Slower, and
+    /// said so in the row's log, but never worse than not patching.
+    fn apply_patching_after(
+        self: &Arc<Self>,
+        this: &crate::pattern_sender::Row,
+        request: DemoRequest,
+        routes: Vec<RouteBack>,
+        problem: &str,
+    ) -> Result<String, String> {
+        if self.demo_sending_named(&this.name) {
+            self.stop_demo_named(&this.name);
+        }
+        self.start_demo(this.index, request)?;
+        if let Some(handle) = self.demo_handle_named(&this.name) {
+            handle.note(format!(
+                "The new description could not be had before starting ({problem}), so the \
+                 receivers are patched once the stream is up instead."
+            ));
         }
         let count = routes.len();
         let app = Arc::clone(self);
@@ -2336,11 +2424,100 @@ impl App {
             .spawn(move || app.restore_routes(&name, &routes))
             .map_err(|e| format!("could not put the routes back: {e}"))?;
         Ok(format!(
-            "{} restarted with the new settings. Patching {count} receiver{} again once it is \
-             sending.",
+            "{} restarted. Patching {count} receiver{} again once it is sending.",
             this.name,
             if count == 1 { "" } else { "s" }
         ))
+    }
+
+    /// Every route handed `sdp`, all at once: each re-patch waits on its
+    /// own device to settle, and the stream is off until the last one is
+    /// through, so one after another would add their waits to the black.
+    fn repatch_all(&self, routes: &[RouteBack], sdp: &str) -> Vec<Result<String, String>> {
+        let connections = match self.connections() {
+            Ok(connections) => connections,
+            Err(problem) => return routes.iter().map(|_| Err(problem.clone())).collect(),
+        };
+        let local_media = self.local_media();
+        std::thread::scope(|scope| {
+            let running: Vec<_> = routes
+                .iter()
+                .map(|route| {
+                    let connections = &connections;
+                    let local_media = &local_media;
+                    scope.spawn(move || {
+                        connections.repatch(
+                            &route.from_node,
+                            &route.sender_id,
+                            &route.to_node,
+                            &route.receiver_id,
+                            sdp,
+                            local_media,
+                        )
+                    })
+                })
+                .collect();
+            running
+                .into_iter()
+                .map(|done| {
+                    done.join()
+                        .unwrap_or_else(|_| Err("the re-patch thread panicked".into()))
+                })
+                .collect()
+        })
+    }
+
+    /// Once row `name`'s new stream has written its transport file, says
+    /// how long the receivers were without a stream, and patches them
+    /// again should the real file not be the one they were given — the
+    /// clock locking in between is the case this exists for.
+    fn confirm_description(
+        &self,
+        name: &str,
+        predicted: &str,
+        routes: &[RouteBack],
+        began: Instant,
+        was_live: bool,
+    ) {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let written = loop {
+            let Some(handle) = self.demo_handle_named(name) else {
+                return;
+            };
+            let state = handle.snapshot();
+            if let Some(sdp) = state.sdp {
+                break (handle, sdp);
+            }
+            if state.phase.is_finished() || Instant::now() >= deadline {
+                handle.note("The new stream never started, so nothing is sending to the receivers patched for it.");
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        let (handle, real) = written;
+        handle.note(format!(
+            "The new stream was on the wire {} after {}.",
+            millis(began.elapsed()),
+            if was_live {
+                "the old one began to stop"
+            } else {
+                "Start"
+            }
+        ));
+        if !demo::same_stream(predicted, &real) {
+            handle.note(
+                "Its description is not the one the receivers were given (the clock changed in \
+                 between?), so they are patched again with the real one.",
+            );
+            self.restore_routes(name, routes);
+        }
+    }
+
+    /// The session in row `name`'s slot, if there is one.
+    fn demo_handle_named(&self, name: &str) -> Option<Arc<demo::DemoHandle>> {
+        let slot = self.demos.lock().unwrap().get(name).cloned()?;
+        let handle = slot.lock().unwrap().as_ref().map(Arc::clone);
+        handle
     }
 
     /// Restarts on PTP every row that had to start free-running, once this
@@ -3033,6 +3210,16 @@ impl Mode {
             ));
         }
         said
+    }
+}
+
+/// A duration as a row's log says it: milliseconds under a second, else
+/// seconds to a tenth.
+fn millis(d: Duration) -> String {
+    if d < Duration::from_secs(1) {
+        format!("{} ms", d.as_millis())
+    } else {
+        format!("{:.1} s", d.as_secs_f64())
     }
 }
 
