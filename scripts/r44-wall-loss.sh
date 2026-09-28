@@ -128,6 +128,8 @@ def netif(path):
     # "Key : value" lines for that interface.
     counts, cur = {}, None
     for line in open(path):
+        if re.fullmatch(r"[0-9A-F-]{36}", line.strip()):
+            continue
         if not line.startswith("\t"):
             cur = line.strip()
         elif cur == ifname and ":" in line:
