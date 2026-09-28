@@ -203,6 +203,48 @@ macOS, Vulkan or DX12 elsewhere. Where there is none they skip with a
 message saying the shader was **not** validated in that run, rather than
 passing quietly.
 
+## macOS: prompts that are asked once
+
+**Where results go.**
+A binary run from `target/` writes into this checkout's `fixtures/validation`.
+An installed one (an `.app`, `~/Applications/LunaLux`, launchd) always writes to
+`~/Library/Application Support/LunaLux/results`.
+That holds even when `config.toml` names the checkout.
+Before R-45, the installed wall wrote its log onto the Desktop, and macOS asked about the Desktop after every build.
+
+**One signing identity per release Mac.**
+Every build used to be signed ad hoc, so each install looked like a new app to macOS.
+The Local Network prompt came back every time.
+Run this once, in a terminal, on the Mac that runs `scripts/release.sh`:
+
+```sh
+bash scripts/make-signing-identity.sh
+```
+
+It puts a self-signed "LunaLux Dev" certificate in the login keychain.
+`scripts/lib-build.sh` signs with it from then on.
+Every build then has the same designated requirement, so macOS keeps its answers.
+Without the identity, the build is signed ad hoc and prints a note saying so.
+`dev-update.sh` also says so after installing an ad-hoc build.
+
+**Clearing prompts that have piled up (lab-brat, 2026-09-27).**
+Those prompts belong to old ad-hoc builds.
+Answering them changes nothing for a signed build.
+
+1. Quit the LunaLux apps.
+2. Click **Don't Allow** on each Desktop prompt still on screen.
+3. Clear the old Desktop answers, in Terminal:
+   ```sh
+   for id in org.lunalux.bench org.lunalux.multiview org.lunalux.viewer; do
+     tccutil reset SystemPolicyDesktopFolder "$id"
+   done
+   ```
+4. Install a signed build (`dev-update.sh`).
+   Open LunaLux, and allow **local network** once when asked.
+5. Check it in System Settings → Privacy & Security → Local Network.
+   LunaLux should be listed and on.
+   Stale LunaLux rows under Files and Folders can be removed with the − button.
+
 ## Installing on Ubuntu (operators)
 
 An Ubuntu operator installs one file, the way a Mac operator installs the

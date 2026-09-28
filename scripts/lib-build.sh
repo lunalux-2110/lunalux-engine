@@ -1,5 +1,5 @@
 # Shared by scripts/release.sh (tarball) and scripts/package.sh (.pkg):
-# builds every shipping LunaLux binary --release, ad-hoc signs it, and
+# builds every shipping LunaLux binary --release, signs it (R-45), and
 # assembles the .app bundles into a staging directory. Sourced, not run
 # directly — the caller does `source scripts/lib-build.sh`, gets back
 # $VERSION, $BUNDLE_VERSION and $MACOSX_DEPLOYMENT_TARGET, then calls
@@ -43,6 +43,40 @@ BUNDLE_VERSION=$(printf '%s' "$VERSION" | grep -oE '^[0-9]+(\.[0-9]+){0,2}' || t
 # Silicon Mac. Intel Macs are out of scope.
 export MACOSX_DEPLOYMENT_TARGET="11.0"
 
+# --- signing identity (R-45) --------------------------------------------------
+# Every build used to be signed ad hoc, whose designated requirement is the
+# build's own hash: to macOS each install was a new app, so the Local
+# Network prompt (and any folder prompt) came back after every fleet
+# install. Signed with this Mac's "LunaLux Dev" certificate
+# (scripts/make-signing-identity.sh, made once), every build's requirement
+# is `identifier <id> and certificate leaf = H"<cert>"`, and macOS keeps an
+# answer from one build to the next. No identity: ad hoc, as before, and
+# said so.
+#
+# Chosen by the certificate's hash rather than its name, so a keychain
+# holding two certificates of the same name signs rather than refusing
+# as ambiguous.
+LUNALUX_SIGNING_IDENTITY="${LUNALUX_SIGNING_IDENTITY:-LunaLux Dev}"
+LUNALUX_SIGN_AS=$(security find-identity -p codesigning 2>/dev/null \
+    | awk -v name="\"$LUNALUX_SIGNING_IDENTITY\"" '$0 ~ name { print $2; exit }')
+if [ -n "$LUNALUX_SIGN_AS" ]; then
+    echo "==> Signing as \"$LUNALUX_SIGNING_IDENTITY\" ($LUNALUX_SIGN_AS)"
+else
+    LUNALUX_SIGN_AS="-"
+    echo "note: no \"$LUNALUX_SIGNING_IDENTITY\" code-signing identity in the keychain, so this" >&2
+    echo "      build is signed ad hoc: macOS will treat it as a new app and ask for the" >&2
+    echo "      local network (and any folder) again on every machine it is installed on." >&2
+    echo "      Once, on this Mac: bash scripts/make-signing-identity.sh" >&2
+fi
+
+# lunalux_sign <path>... — the one signing command every build step uses.
+lunalux_sign() {
+    local path
+    for path in "$@"; do
+        codesign -s "$LUNALUX_SIGN_AS" --force --timestamp=none "$path"
+    done
+}
+
 # Cargo package name -> (built binary name, name shipped to operators).
 # viewer-dev's crate and binary names differ (see
 # tools/lunalux-viewer-dev/Cargo.toml's explicit [[bin]]); everything else
@@ -53,7 +87,7 @@ LUNALUX_SHIP_NAMES=(lunalux-probe lunalux-pattern lunalux-viewer-dev lunalux-mul
 
 # lunalux_build_stage <stage-dir>
 #
-# Builds every shipping binary --release, ad-hoc signs it, and populates
+# Builds every shipping binary --release, signs it, and populates
 # <stage-dir>/bin/* (the CLI binaries) and <stage-dir>/*.app (the Bench,
 # Viewer and Multiview bundles). Overwrites <stage-dir> if it already exists.
 lunalux_build_stage() {
@@ -69,7 +103,7 @@ lunalux_build_stage() {
     rm -rf "$STAGE"
     mkdir -p "$STAGE/bin"
 
-    echo "==> Ad-hoc signing and staging binaries"
+    echo "==> Signing and staging binaries"
     local i src dst
     for i in "${!LUNALUX_BUILT_NAMES[@]}"; do
         src="target/release/${LUNALUX_BUILT_NAMES[$i]}"
@@ -79,7 +113,7 @@ lunalux_build_stage() {
             exit 1
         fi
         cp "$src" "$dst"
-        codesign -s - --force --timestamp=none "$dst"
+        lunalux_sign "$dst"
     done
 
     echo "==> Verifying the deployment target landed in each binary"
@@ -122,7 +156,7 @@ lunalux_build_stage() {
     # sign time, so adding a file afterwards without re-signing leaves the
     # bundle's own signature invalid.
     cp scripts/setup-macos-bpf-capture.sh "$STAGE/LunaLux Bench.app/Contents/Resources/"
-    codesign -s - --force --timestamp=none "$STAGE/LunaLux Bench.app"
+    lunalux_sign "$STAGE/LunaLux Bench.app"
 }
 
 # lunalux_build_icns <master-1024px.png> <out.icns>
@@ -202,11 +236,10 @@ ${icon_key}</dict>
 </plist>
 PLIST
 
-    # Ad-hoc sign the executable, then the assembled bundle as a whole —
-    # the same technique, extended: Gatekeeper checks a bundle's signature
-    # at the .app level, not just the binary inside it.
-    codesign -s - --force --timestamp=none "$contents/MacOS/${ship_exe}"
-    codesign -s - --force --timestamp=none "$app_dir"
+    # Sign the executable, then the assembled bundle as a whole —
+    # Gatekeeper and the privacy prompts judge a bundle's signature at the
+    # .app level, not just the binary inside it.
+    lunalux_sign "$contents/MacOS/${ship_exe}" "$app_dir"
 
     local minos
     minos=$(otool -l "$contents/MacOS/${ship_exe}" | awk '/minos/ { print $2; exit }')

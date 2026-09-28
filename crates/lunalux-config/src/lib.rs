@@ -979,14 +979,27 @@ impl Config {
 
     /// Where results go. Falls back to discovery if the file has nothing,
     /// which is the case for a `Config::default()` built in a test.
+    ///
+    /// An installed binary never writes into a development checkout
+    /// (R-45): a file that names a repository's `fixtures/validation` —
+    /// written there by a development build's first run, since the settings
+    /// file is one per machine — is honoured by development builds and
+    /// read as this machine's own results folder by an installed one.
+    /// Otherwise the installed wall's log lands in
+    /// `~/Desktop/Project 2110/…` and macOS asks, on every build, whether
+    /// LunaLux may read the Desktop.
     pub fn results_dir(&self, flag: Option<&Path>) -> PathBuf {
         if let Some(path) = flag {
             return path.to_path_buf();
         }
-        if !self.bench.results.as_os_str().is_empty() {
-            return self.bench.results.clone();
+        let stored = &self.bench.results;
+        if stored.as_os_str().is_empty() {
+            return discover_results_dir();
         }
-        discover_results_dir()
+        if is_repository_results(stored) && !running_from_build_tree() {
+            return installed_results_dir();
+        }
+        stored.clone()
     }
 
     /// Where saved streams live. Falls back to discovery for the same
@@ -1109,18 +1122,73 @@ fn pick_interface(interfaces: &[Interface], default_routes: &[String]) -> Option
 /// rather than invention: a developer's runs keep landing where their
 /// analysis sessions look for them, and an installed copy with no
 /// repository around it still has somewhere sensible to write.
+///
+/// Only a binary run out of a Cargo build tree looks (R-45). An installed
+/// one — inside an `.app`, under `~/Applications/LunaLux`, started by
+/// launchd — never goes looking in whatever folder it was started from:
+/// that folder may be the Desktop, and merely checking for a
+/// `fixtures/validation` there is enough to make macOS ask.
 pub fn discover_results_dir() -> PathBuf {
-    if let Ok(cwd) = std::env::current_dir() {
-        for base in cwd.ancestors().take(5) {
-            let candidate = base.join("fixtures").join("validation");
-            if candidate.is_dir() {
-                return candidate;
+    if running_from_build_tree() {
+        if let Ok(cwd) = std::env::current_dir() {
+            for base in cwd.ancestors().take(5) {
+                let candidate = base.join("fixtures").join("validation");
+                if candidate.is_dir() {
+                    return candidate;
+                }
             }
         }
     }
+    installed_results_dir()
+}
+
+/// This machine's own results folder: `results` in the platform's data
+/// directory (`~/Library/Application Support/LunaLux/results` on macOS).
+fn installed_results_dir() -> PathBuf {
     data_dir()
         .map(|dir| dir.join("results"))
         .unwrap_or_else(|| PathBuf::from("lunalux-results"))
+}
+
+/// Whether this process is a development build: its executable sits in a
+/// Cargo build tree (`…/target/debug/…`, `…/target/release/…`, or under
+/// a target triple). Everything else — an `.app`, `~/Applications/
+/// LunaLux/bin`, `~/.local/bin`, a `.deb` — is an installed copy.
+pub fn running_from_build_tree() -> bool {
+    std::env::current_exe()
+        .map(|exe| in_build_tree(&exe))
+        .unwrap_or(false)
+}
+
+fn in_build_tree(exe: &Path) -> bool {
+    // The binary's own folder, and up to three above it: `target/debug`,
+    // `target/debug/deps` (a test), `target/<triple>/release`.
+    exe.ancestors().skip(1).take(4).any(|dir| {
+        let profile = dir.file_name().and_then(|name| name.to_str());
+        let parent = dir
+            .parent()
+            .and_then(|p| p.file_name())
+            .and_then(|n| n.to_str());
+        matches!(profile, Some("debug" | "release"))
+            && (parent == Some("target")
+                || dir
+                    .parent()
+                    .and_then(Path::parent)
+                    .and_then(|p| p.file_name())
+                    .and_then(|n| n.to_str())
+                    == Some("target"))
+    })
+}
+
+/// Whether `path` is a development checkout's evidence folder — the
+/// `fixtures/validation` a development build's first run discovers.
+fn is_repository_results(path: &Path) -> bool {
+    let mut components = path.components().rev();
+    matches!(
+        (components.next(), components.next()),
+        (Some(last), Some(parent))
+            if last.as_os_str() == "validation" && parent.as_os_str() == "fixtures"
+    )
 }
 
 /// Where a first run should keep saved streams: beside the settings file

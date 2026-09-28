@@ -1325,3 +1325,58 @@ fn a_host_name_loses_its_domain_and_an_address_is_not_a_name() {
     assert_eq!(super::short_host("localhost"), None);
     assert_eq!(super::short_host("  "), None);
 }
+
+/// R-45: only a binary in a Cargo build tree is a development build.
+#[test]
+fn a_build_tree_is_target_debug_or_release_and_nothing_else() {
+    for dev in [
+        "/Users/me/Desktop/Project 2110/lunalux-engine/target/debug/lunalux-multiview",
+        "/Users/me/src/lunalux-engine/target/release/lunalux-bench",
+        "/Users/me/src/lunalux-engine/target/debug/deps/lunalux_config-0123abcd",
+        "/home/me/lunalux-engine/target/aarch64-apple-darwin/release/lunalux-pattern",
+    ] {
+        assert!(super::in_build_tree(Path::new(dev)), "{dev}");
+    }
+    for installed in [
+        "/Users/me/Applications/LunaLux/LunaLux Multiview.app/Contents/MacOS/lunalux-multiview",
+        "/Users/me/Applications/LunaLux/bin/lunalux-bench",
+        "/Applications/LunaLux Bench.app/Contents/MacOS/lunalux-bench-app",
+        "/home/me/.local/bin/lunalux-bench",
+        "/usr/bin/lunalux-multiview",
+        // A folder merely called `release` is not a build tree.
+        "/Users/me/Downloads/release/bin/lunalux-bench",
+    ] {
+        assert!(!super::in_build_tree(Path::new(installed)), "{installed}");
+    }
+}
+
+#[test]
+fn a_repositorys_evidence_folder_is_recognised_by_its_last_two_names() {
+    assert!(super::is_repository_results(Path::new(
+        "/Users/me/Desktop/Project 2110/lunalux-engine/fixtures/validation"
+    )));
+    assert!(super::is_repository_results(Path::new(
+        "/Users/me/Desktop/Project 2110/lunalux-engine/fixtures/validation/"
+    )));
+    assert!(!super::is_repository_results(Path::new(
+        "/Users/me/Library/Application Support/LunaLux/results"
+    )));
+    assert!(!super::is_repository_results(Path::new(
+        "/Volumes/Evidence/validation"
+    )));
+}
+
+/// A test binary is a development build, so a stored repository folder is
+/// used as it is — the development half of R-45's rule, which is what
+/// keeps bench scripts' runs landing where analysis sessions look.
+#[test]
+fn a_development_build_keeps_a_stored_repository_folder() {
+    let mut config = Config::default();
+    let repo = PathBuf::from("/Users/me/src/lunalux-engine/fixtures/validation");
+    config.bench.results = repo.clone();
+    assert!(super::running_from_build_tree());
+    assert_eq!(config.results_dir(None), repo);
+    // Any other stored folder is used by everyone.
+    config.bench.results = PathBuf::from("/Volumes/Evidence");
+    assert_eq!(config.results_dir(None), PathBuf::from("/Volumes/Evidence"));
+}
