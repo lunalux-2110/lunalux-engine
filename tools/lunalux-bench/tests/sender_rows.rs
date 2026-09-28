@@ -2,9 +2,10 @@
 //! *sources* from the Settings panel, and a controller on the network sees
 //! the reshape without anything restarting.
 //!
-//! `viewer_slots.rs` for the other direction, deliberately to the letter —
-//! ADR 0024 chose `[sender] rows` to be exactly `[viewer] slots`, so the
-//! two properties that file pins are the two this one pins:
+//! ADR 0024 chose `[sender] rows` to be exactly what `[viewer] slots` was
+//! for the other direction (M6-08, until V-06 moved viewer windows into
+//! LunaLux Viewer), so the two properties pinned here are the two that
+//! were pinned for slots:
 //!
 //! 1. **A sender exists before it is sending** (M6-07, ADR 0018) — the
 //!    machine advertises exactly the rows that were declared, and a row
@@ -229,7 +230,7 @@ fn growing_two_rows_into_four_keeps_the_two_that_were_already_there() {
 
 /// ADR 0024 §2 keys a row on its name, so this is the deliberate
 /// consequence rather than an oversight: a rename is a *new source*, and a
-/// controller has to be told. Exactly what renaming a viewer slot does.
+/// controller has to be told. Exactly what renaming a viewer slot did.
 #[test]
 fn a_renamed_row_is_a_new_source_and_the_old_one_is_gone() {
     let machine = Machine::start("rename");

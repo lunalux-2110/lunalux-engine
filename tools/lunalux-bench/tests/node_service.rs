@@ -6,9 +6,9 @@
 //! **Bench being the host** (ADR 0022): the routes really are on the page's
 //! loopback server under the versioned prefix, a long poll parked there
 //! does not stop the page answering, an activation is routed to the
-//! application that registered the resource instead of to Bench's own
-//! viewer slots, and a lease that runs out is swept by the timer Bench
-//! already had.
+//! application that registered the resource, and a lease that runs out is
+//! swept by the timer Bench already had. Every receiver on the node is an
+//! application's since V-06: Bench declares none of its own.
 //!
 //! The client here is the real one — the same code the OBS plugin runs
 //! through `lunalux-ffi` — so what is being tested is the seam, not a
@@ -115,13 +115,16 @@ fn id_of(app: &Arc<App>, label: &str) -> Option<String> {
 }
 
 /// N-03's first acceptance line, through the real host: an application
-/// registers a receiver, and this machine's node advertises it — beside the
-/// viewer slots Bench declared itself, without disturbing them.
+/// registers a receiver, and this machine's node advertises it — the only
+/// receiver there, since Bench declares none of its own (V-06).
 #[test]
 fn an_app_registers_with_the_node_bench_is_hosting() {
     let (app, page, dir) = bench("registers");
-    let slots = labels(&app).len();
-    assert!(slots > 0, "Bench declares its own viewer slots");
+    assert_eq!(
+        labels(&app),
+        Vec::<String>::new(),
+        "Bench declares no receivers"
+    );
 
     let client = Client::attach("lunalux-obs", "1", port_of(&page));
     client.register_receiver("3f2a", "Camera 4", "An OBS source on this machine", None);
@@ -129,11 +132,7 @@ fn an_app_registers_with_the_node_bench_is_hosting() {
     until("the source to reach the node", || {
         labels(&app).contains(&"Camera 4".to_string())
     });
-    assert_eq!(
-        labels(&app).len(),
-        slots + 1,
-        "the app's receiver joins this machine's own rather than replacing them"
-    );
+    assert_eq!(labels(&app), ["Camera 4"]);
 
     // …and is visible to a controller as one of this machine's receivers,
     // which is the whole point: Bench's own Connections panel reads its own
@@ -147,9 +146,27 @@ fn an_app_registers_with_the_node_bench_is_hosting() {
     std::fs::remove_dir_all(dir).ok();
 }
 
+/// V-06's contract with LunaLux Viewer: a window registers as
+/// `window/<id>` from the app `lunalux-viewer`, and the node files it under
+/// `lunalux-viewer:window/<id>` — the key Bench's one-time slot move
+/// re-keys old slot identities to, so the two must agree.
+#[test]
+fn a_viewer_window_is_filed_under_the_key_the_slot_move_writes() {
+    let (app, page, dir) = bench("viewer-window");
+    let client = Client::attach("lunalux-viewer", "1", port_of(&page));
+    client.register_receiver("window/1", "viewer.Pikachu", "", None);
+    until("the window to reach the node", || {
+        app.node()
+            .receiver_states()
+            .iter()
+            .any(|state| state.key == lunalux_bench::viewer_app::window_key("1"))
+    });
+    drop(client);
+    std::fs::remove_dir_all(dir).ok();
+}
+
 /// The routing split (ADR 0022): an activation for an application's
-/// resource goes to that application, and Bench does not try to open one of
-/// its own viewer windows for it.
+/// resource goes to that application.
 #[test]
 fn an_activation_for_an_apps_receiver_goes_to_the_app_not_to_bench() {
     let (app, page, dir) = bench("routing");
@@ -180,14 +197,6 @@ fn an_activation_for_an_apps_receiver_goes_to_the_app_not_to_bench() {
     for change in &answer.changes {
         app.apply_receiver_change(change);
     }
-
-    // Bench said nothing to its operator about a viewer slot, because this
-    // is not one: no window was opened and no note was written.
-    assert_eq!(
-        app.receiver_notes(),
-        Vec::new(),
-        "Bench treated another application's receiver as its own"
-    );
 
     let mut arrived = None;
     until("the activation to reach the app", || {

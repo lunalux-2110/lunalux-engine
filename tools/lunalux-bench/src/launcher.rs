@@ -293,6 +293,13 @@ impl Layout {
 /// a plain `cargo build` binary (no such structure around it) never gets a
 /// false hit here.
 fn bundle_container_dir(exe: &Path) -> Option<PathBuf> {
+    Some(app_bundle(exe)?.parent()?.to_path_buf())
+}
+
+/// The `.app` bundle `exe` is the executable of —
+/// `.../Something.app/Contents/MacOS/exe` gives `.../Something.app` — or
+/// `None` for anything else.
+fn app_bundle(exe: &Path) -> Option<&Path> {
     let macos_dir = exe.parent()?;
     if macos_dir.file_name()? != "MacOS" {
         return None;
@@ -305,7 +312,7 @@ fn bundle_container_dir(exe: &Path) -> Option<PathBuf> {
     if app_dir.extension().and_then(|e| e.to_str()) != Some("app") {
         return None;
     }
-    Some(app_dir.parent()?.to_path_buf())
+    Some(app_dir)
 }
 
 /// Whether `cargo_toml` (the contents of a `Cargo.toml`, if one was found
@@ -394,6 +401,18 @@ pub trait ProcessLauncher: Send + Sync {
         on_stderr: LineSink,
         on_stdout: LineSink,
     ) -> Result<Box<dyn LaunchedProcess>, String>;
+
+    /// Opens `binary` as an application of its own (V-06: *Open Viewer*
+    /// on this page) — the way the operator would from its icon: no
+    /// arguments, not watching this process, not stopped when it stops.
+    /// One already running comes forward on its own.
+    ///
+    /// The default is a plain [`ProcessLauncher::spawn`] with no
+    /// arguments, which is what a test's fake launcher records; the real
+    /// launcher overrides it.
+    fn open_app(&self, binary: Binary) -> Result<(), String> {
+        self.spawn(binary, &[], ignore(), ignore()).map(drop)
+    }
 }
 
 /// Appends `--watch-parent <this_pid>` to `args` — P-03: every process
@@ -447,7 +466,7 @@ impl ProcessLauncher for SystemProcessLauncher {
     ) -> Result<Box<dyn LaunchedProcess>, String> {
         // LX-07: a Bench with no display says so, rather than starting a
         // window that exits before it opens. Here, in the real launcher,
-        // so that a slot's window and a Watch window both say it, and a
+        // so that every window this starts says it, and a
         // test's fake launcher is not asked about a screen it never uses.
         if binary == Binary::Viewer {
             if let Some(why) = no_display() {
@@ -479,6 +498,49 @@ impl ProcessLauncher for SystemProcessLauncher {
             stream_lines(stderr, Arc::clone(&on_stderr));
         }
         Ok(Box::new(SystemProcess { child }))
+    }
+
+    fn open_app(&self, binary: Binary) -> Result<(), String> {
+        if binary == Binary::Viewer {
+            if let Some(why) = no_display() {
+                return Err(why.to_string());
+            }
+        }
+        let path = ensure_binary(binary, &|line: String| {
+            lunalux_log::say!("lunalux-bench: {line}");
+        })?;
+        // An installed app opens through Launch Services, exactly as its
+        // Dock icon would: a running one comes forward, and it is nobody's
+        // child. Anything else — a developer's build, the `.deb`'s binary
+        // — starts bare, in a process group of its own so a Ctrl-C to a
+        // terminal Bench does not reach it.
+        let mut command = match app_bundle(&path).filter(|_| cfg!(target_os = "macos")) {
+            Some(bundle) => {
+                let mut open = Command::new("open");
+                open.arg(bundle);
+                open
+            }
+            None => Command::new(&path),
+        };
+        #[cfg(unix)]
+        std::os::unix::process::CommandExt::process_group(&mut command, 0);
+        let mut child = command
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|e| {
+                format!(
+                    "could not start {} ({}): {e}",
+                    binary.what(),
+                    path.display()
+                )
+            })?;
+        // Reaped when it exits, so it never lingers as a zombie of ours.
+        std::thread::spawn(move || {
+            let _ = child.wait();
+        });
+        Ok(())
     }
 }
 
@@ -598,6 +660,23 @@ mod tests {
         assert!(no_display_in(Some(OsStr::new("")), Some(OsStr::new(""))).is_some());
         assert_eq!(no_display_in(Some(OsStr::new("wayland-0")), None), None);
         assert_eq!(no_display_in(None, Some(OsStr::new(":0"))), None);
+    }
+
+    /// V-06: *Open Viewer* opens an installed Viewer through its bundle,
+    /// as its Dock icon would; a bare binary has none.
+    #[test]
+    fn an_installed_apps_bundle_is_found_from_its_executable() {
+        let exe = Path::new("/Applications/LunaLux Viewer.app/Contents/MacOS/lunalux-viewer-dev");
+        assert_eq!(
+            app_bundle(exe),
+            Some(Path::new("/Applications/LunaLux Viewer.app"))
+        );
+        assert_eq!(
+            bundle_container_dir(exe),
+            Some(PathBuf::from("/Applications"))
+        );
+        assert_eq!(app_bundle(Path::new("/usr/bin/lunalux-viewer-dev")), None);
+        assert_eq!(app_bundle(Path::new("target/release/viewer-dev")), None);
     }
 
     #[test]

@@ -277,6 +277,12 @@ window.fetch = async function (url, options) {
     if (row && body.destination) row.destination = body.destination;
     return reply({ok: true, message: 'Pattern 1 is starting.'});
   }
+  // V-06: the Viewer card — Viewer's own page, and Open Viewer.
+  if (path === '/api/viewer') return reply({page: 'http://127.0.0.1:7900/'});
+  if (path === '/api/viewer/open' && method === 'POST') {
+    window.__FAKE.viewerOpened = (window.__FAKE.viewerOpened || 0) + 1;
+    return reply({ok: true, message: 'Opening LunaLux Viewer.'});
+  }
   if (path === '/api/v1/utilization') {
     const u = window.__FAKE.utilization;
     if (u && u.status) return reply(u.body, u.status);
@@ -525,6 +531,35 @@ DRIVER = r"""
         // Back where the Connections scenarios expect to be, even when
         // this one threw — a hidden section measures zero height. Left
         // alone for a screenshot.
+        if (!ONLY) { history.replaceState(null, '', was || '#'); showSection(); }
+      }
+      continue;
+    }
+    if (scenario.panel === 'viewer') {
+      const was = location.hash;
+      try {
+        window.__FAKE.viewerOpened = 0;
+        location.hash = '#viewer';
+        showSection();
+        await refreshViewerCard();
+        const open = document.getElementById('viewer-open');
+        open.click();
+        await sleep(100);
+        const link = document.getElementById('viewer-settings');
+        const card = document.getElementById('viewer-card');
+        results[scenario.name] = {
+          panel: 'viewer',
+          advice: card.querySelector('.advice').textContent.trim(),
+          open: {label: open.textContent.trim(), disabled: open.disabled,
+                 background: getComputedStyle(open).backgroundColor},
+          link: {label: link.textContent.trim(), href: link.getAttribute('href'),
+                 target: link.getAttribute('target')},
+          opened: window.__FAKE.viewerOpened,
+          slotsOnPage: document.querySelectorAll('#slot-list, #slot-target, #set-slots').length,
+        };
+      } catch (e) {
+        results[scenario.name] = {error: String(e && e.stack || e)};
+      } finally {
         if (!ONLY) { history.replaceState(null, '', was || '#'); showSection(); }
       }
       continue;
@@ -813,6 +848,8 @@ SCENARIOS = [
      "fixture": fixture_tall(), "steps": [{"choose": "Pattern 3"}]},
     {"name": "too-few-bpf-devices", "fixture": fixture(), "steps": [],
      "status": {"bpf": {"usable": 4, "warning": BPF_WARNING}}},
+    # V-06: Viewer is an application; this page opens it and links to it.
+    {"name": "viewer-card", "panel": "viewer"},
 ]
 
 
@@ -937,6 +974,24 @@ def check(results, tokens):
             fail(name, f"the scenario did not run: {result['error'].splitlines()[0]}")
         else:
             ran.add(name)
+
+    # V-06: one short line, a green Open Viewer that asks the engine, and a
+    # link to Viewer's own page — and no viewer slots left anywhere.
+    s = "viewer-card"
+    if s in ran:
+        r = results[s]
+        if r["advice"] != "Viewer windows are made in LunaLux Viewer.":
+            fail(s, f"the card says {r['advice']!r}")
+        if r["open"]["label"] != "Open Viewer" or r["open"]["disabled"]:
+            fail(s, f"Open Viewer is {r['open']}")
+        if r["open"]["background"] != tokens["good"]:
+            fail(s, f"Open Viewer is {r['open']['background']}, not --good {tokens['good']}")
+        if r["opened"] != 1:
+            fail(s, f"Open Viewer asked the engine {r['opened']} times, not once")
+        if r["link"]["label"] != "Viewer settings" or r["link"]["href"] != "http://127.0.0.1:7900/":
+            fail(s, f"the Viewer settings link is {r['link']}")
+        if r["slotsOnPage"]:
+            fail(s, f"{r['slotsOnPage']} viewer-slot controls are still on the page")
 
     # UI-04: tone is a checkbox on every pattern.
     s = "sender-every-picture"
@@ -1390,6 +1445,11 @@ def summarise(results):
             c = result["cards"][0] if result["cards"] else {}
             print(f"  {name:<24} tone {c.get('tone')} · ident {c.get('ident')} · "
                   f"shape {c.get('shape')} · {c.get('start')}")
+            continue
+        if result.get("panel") == "viewer":
+            print(f"  {name:<24} {result['open']['label']} ({result['open']['background']}) · "
+                  f"{result['link']['label']} → {result['link']['href']} · "
+                  f"asked {result['opened']}")
             continue
         if result.get("panel") == "utilization":
             nics = " · ".join(

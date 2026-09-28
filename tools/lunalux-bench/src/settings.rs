@@ -216,24 +216,12 @@ fn settings_json(config: &Config) -> Value {
             "follows_media": config.interface(None).unwrap_or_default(),
             "domain": config.ptp.domain,
         },
-        // The destinations this machine offers (M6-08). Sent as the one
-        // comma-separated line the file itself holds, plus the qualified
-        // labels the rest of the network will see — a reshape is the one
-        // settings change whose effect is entirely on other people's
-        // screens, so the panel shows what those screens will say.
-        "viewer": {
-            "slots": config.viewer.to_setting(),
-            "labels": config
-                .viewer_slots()
-                .iter()
-                .map(|name| crate::slots::label_for(&config.node_label(&node_address(config)), name))
-                .collect::<Vec<_>>(),
-        },
-        // The sources this machine offers (ADR 0024), sent exactly as the
-        // destinations above are — the one comma-separated line the file
-        // holds, plus the qualified labels the rest of the network will
-        // see. The same reason: a reshape's effect is on other people's
-        // screens, so the panel shows what those screens will say.
+        // The sources this machine offers (ADR 0024): the one
+        // comma-separated line the file holds, plus the qualified labels the
+        // rest of the network will see — a reshape's effect is on other
+        // people's screens, so the panel shows what those screens will say.
+        // (No destinations: V-06 moved viewer windows into LunaLux Viewer,
+        // and `[viewer] slots` is only read once, to move them there.)
         "sender": {
             "rows": config.sender.to_setting(),
             "labels": config
@@ -351,17 +339,11 @@ pub fn parse(body: &Value, current: &Config) -> Result<Config, String> {
                     })?;
         }
     }
-    if let Some(viewer) = body.get("viewer") {
-        if let Some(slots) = string_field(viewer, "slots")? {
-            // One parser for the file and the panel: a slot list the panel
-            // accepts and the file refuses (or the reverse) would be a
-            // machine that cannot reopen its own settings.
-            config.viewer.slots = lunalux_config::parse_slot_list(&slots)?;
-        }
-    }
     if let Some(sender) = body.get("sender") {
         if let Some(rows) = string_field(sender, "rows")? {
-            // One parser for the file and the panel, for the reason above.
+            // One parser for the file and the panel: a list the panel
+            // accepts and the file refuses (or the reverse) would be a
+            // machine that cannot reopen its own settings.
             config.sender.rows = lunalux_config::parse_row_list(&rows)?;
         }
     }
