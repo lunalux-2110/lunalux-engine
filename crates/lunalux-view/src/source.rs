@@ -302,8 +302,8 @@ impl RunningSource {
     }
 
     /// The decoded frames as GPU planes, for a compressed stream this
-    /// window took that way (LX-09 on Linux, V-06 on macOS); `None` otherwise, when
-    /// [`frames`](Self::frames) carries everything.
+    /// window took that way (LX-09 on Linux, V-06 on macOS); `None`
+    /// otherwise, when [`frames`](Self::frames) carries everything.
     pub fn gpu_frames(&self) -> Option<&FrameReceiver<GpuVideoFrame>> {
         match &self.feed {
             Feed::Raw(_) => None,

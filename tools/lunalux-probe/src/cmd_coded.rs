@@ -171,8 +171,8 @@ pub fn run(
         }
         (Consumer::Gpu, false) => true,
         (Consumer::Packed, _) => false,
-        // What the viewer on this platform takes (LX-09).
-        (Consumer::Auto, png) => cfg!(target_os = "linux") && !png,
+        // What the viewer on this platform takes (LX-09, V-06).
+        (Consumer::Auto, png) => cfg!(any(target_os = "linux", target_os = "macos")) && !png,
     };
     config.consumer = if gpu {
         ConsumerFrames::Gpu
