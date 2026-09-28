@@ -347,6 +347,7 @@ DRIVER = r"""
       advanced: visible(f('demo-audio-advanced')),
       note: f('demo-audio-note').textContent,
       start: f('demo-start').textContent,
+      startDisabled: f('demo-start').disabled,
       where: f('demo-where').textContent,
       message: {text: f('demo-message').textContent,
                 color: getComputedStyle(f('demo-message')).color},
@@ -383,14 +384,16 @@ DRIVER = r"""
           } else if (step.click) {
             $f(c, step.click).click();
           } else if (step.type) {
+            // Bubbling, as a browser's own is: the card listens for any
+            // edit to decide whether Apply is offered (UI-07).
             $f(c, step.type.field).value = step.type.value;
-            $f(c, step.type.field).dispatchEvent(new Event('input'));
+            $f(c, step.type.field).dispatchEvent(new Event('input', {bubbles: true}));
           } else if (step.refresh) {
             // The page's own poll arriving while the operator is typing.
             renderDemo(JSON.parse(JSON.stringify(scenario.demo)));
           } else if (step.select) {
             $f(c, step.select.field).value = step.select.value;
-            $f(c, step.select.field).onchange();
+            $f(c, step.select.field).dispatchEvent(new Event('change', {bubbles: true}));
           } else if (step.everyPicture) {
             for (const option of [...$f(c, 'demo-pattern').options]) {
               $f(c, 'demo-pattern').value = option.value;
@@ -589,6 +592,12 @@ GRID_720P = {"pattern": "grid", "pitch": 64, "scroll": 3, "width": 1280, "height
              "channel": "", "watch": False, "payload_budget": None}
 
 
+# UI-07: a row sending the Channel ID in stereo — the bench day's first
+# step, before the operator asked for SDI embed.
+IDENT_STEREO = {**GRID_720P, "tone": True, "channel_id": True, "shape": "standard",
+                "antiphase": False}
+
+
 SCENARIOS = [
     {"name": "sender-every-picture", "panel": "sender", "demo": demo(),
      "steps": [{"card": 0, "everyPicture": True}]},
@@ -608,6 +617,18 @@ SCENARIOS = [
      "demo": demo(live=True, request=GRID_720P),
      "steps": [{"card": 0, "type": {"field": "demo-rate", "value": "50"}},
                {"card": 0, "refresh": True}, {"card": 0, "start": True}]},
+    # UI-07: Apply is offered exactly when the card differs from what the
+    # row is sending — a change of shape alone is one.
+    {"name": "sender-live-nothing-to-apply", "panel": "sender",
+     "demo": demo(live=True, request=IDENT_STEREO), "steps": []},
+    {"name": "sender-apply-on-shape-change", "panel": "sender",
+     "demo": demo(live=True, request=IDENT_STEREO),
+     "steps": [{"card": 0, "select": {"field": "demo-shape", "value": "embed"}},
+               {"card": 0, "refresh": True}, {"card": 0, "start": True}]},
+    {"name": "sender-apply-change-undone", "panel": "sender",
+     "demo": demo(live=True, request=IDENT_STEREO),
+     "steps": [{"card": 0, "select": {"field": "demo-shape", "value": "embed"}},
+               {"card": 0, "select": {"field": "demo-shape", "value": "standard"}}]},
     {"name": "sender-not-sending", "panel": "sender",
      "demo": demo(live=True, request=GRID_720P,
                   not_sending="lunalux-pattern is running but nothing has left it for 2 s."),
@@ -843,6 +864,30 @@ def check(results, tokens):
             fail(s, f"a sending row offers {c['start']!r}, not Apply")
         if "PTP · grandmaster" not in c["where"]:
             fail(s, f"a sending row does not say its clock: {c['where']!r}")
+    s = "sender-live-nothing-to-apply"
+    if s in ran:
+        c = results[s]["cards"][0]
+        if c["start"] != "Apply" or not c["startDisabled"]:
+            fail(s, f"a row sending what the card says offers {c['start']!r} "
+                    f"(disabled={c['startDisabled']}), not a disabled Apply")
+        if c["shape"] != "standard" or not c["ident"]["checked"]:
+            fail(s, f"the card does not show the running stereo Channel ID: {c['shape']!r}")
+    s = "sender-apply-on-shape-change"
+    if s in ran:
+        c = results[s]["cards"][0]
+        if c["start"] != "Apply" or c["startDisabled"]:
+            fail(s, f"a shape change does not offer Apply ({c['start']!r}, "
+                    f"disabled={c['startDisabled']})")
+        posted = results[s]["started"] or {}
+        for field, want in (("shape", "embed"), ("channel_id", True), ("tone", True),
+                            ("width", 1280), ("pattern", "grid")):
+            if posted.get(field) != want:
+                fail(s, f"Apply posted {field}={posted.get(field)!r}, not {want!r}")
+    s = "sender-apply-change-undone"
+    if s in ran:
+        c = results[s]["cards"][0]
+        if not c["startDisabled"]:
+            fail(s, "a change taken back still offers Apply")
     # N-15: Apply on a row this page did not start changes only what the
     # operator changed — the bench day sent 1080p bars instead of the grid.
     s = "sender-restarted-apply-keeps-request"
