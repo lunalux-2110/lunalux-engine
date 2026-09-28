@@ -68,6 +68,15 @@ const ACCEPTANCE_SECS: u64 = 45;
 const WARMUP: Duration = Duration::from_millis(1_000);
 const ACCEPTANCE_WARMUP: Duration = Duration::from_millis(2_500);
 
+/// TEST-04: `the_mediaclk_fallback_measures_the_same_stream_the_same_way`'s
+/// own warm-up. It is already isolated by `.config/nextest.toml`'s
+/// `threads-required` — reserving every test-thread before it starts — but
+/// that reservation cannot preempt a neighbour still finishing as it opens,
+/// only stop new ones from joining. This gives that boundary strictly more
+/// room to clear before statistics reset, at double [`WARMUP`]'s cost
+/// (extra ~1s, this test only) rather than by loosening what it accepts.
+const MEDIACLK_FALLBACK_WARMUP: Duration = Duration::from_millis(2_000);
+
 /// Sender Report interval for the always-on tests: four a second instead of
 /// the shipped one, purely so a CI run does not spend three seconds waiting
 /// for its first pair of reports. It changes what is *measured* not at all —
@@ -611,7 +620,7 @@ fn the_mediaclk_fallback_measures_the_same_stream_the_same_way() {
         64,
         4,
         Duration::from_secs(2),
-        WARMUP,
+        MEDIACLK_FALLBACK_WARMUP,
         FAST_RTCP_INTERVAL_NS,
         &[&honest, &video_a_frame_off, &audio_a_packet_off],
     );

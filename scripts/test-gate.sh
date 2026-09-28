@@ -68,16 +68,23 @@ GATE_T0=$(date +%s)
 STATUS=0
 
 if command -v cargo-nextest >/dev/null 2>&1; then
-    echo "==> cargo nextest run --workspace --all-features"
-    cargo nextest run --workspace --all-features || STATUS=$?
+    echo "==> cargo nextest run --workspace --all-features --no-fail-fast"
+    cargo nextest run --workspace --all-features --no-fail-fast || STATUS=$?
 else
     echo "==> cargo-nextest not on PATH; falling back to cargo test (brew install cargo-nextest for the faster path)"
     echo "==> cargo test --workspace --all-features --no-fail-fast"
     cargo test --workspace --all-features --no-fail-fast || STATUS=$?
 fi
 
-echo "==> cargo test --doc --workspace --all-features"
-cargo test --doc --workspace --all-features || STATUS=$?
+# TEST-04: plain `cargo test` (which is what doc-tests always run as, since
+# nextest doesn't execute them) stops at the very first failing crate's doc
+# example and never runs the rest of the workspace's — proven here by
+# breaking lunalux-config's first doc-test: without this flag the run
+# reported only that one crate and exited, five more crates' doc-tests
+# (lunalux-log, lunalux-net, lunalux-nmos, lunalux-stream, st2110-core)
+# never executed at all. Same fix, same reason, as the nextest line above.
+echo "==> cargo test --doc --workspace --all-features --no-fail-fast"
+cargo test --doc --workspace --all-features --no-fail-fast || STATUS=$?
 
 GATE_T1=$(date +%s)
 GATE_ELAPSED=$((GATE_T1 - GATE_T0))

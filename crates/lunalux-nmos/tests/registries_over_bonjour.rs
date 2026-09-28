@@ -31,7 +31,10 @@ use lunalux_nmos::{DiscoveredNode, NodeBrowser};
 const LONG_STANDIN: &str = "_lunaluxregl._tcp";
 const SHORT_STANDIN: &str = "_lunaluxregs._tcp";
 
-const PATIENCE: Duration = Duration::from_secs(10);
+/// TEST-04: matches `discovery_over_bonjour`'s `PATIENCE` — the same
+/// daemon, the same gate, the same reason to give it a busy machine's
+/// honest wall clock rather than an idle one's.
+const PATIENCE: Duration = Duration::from_secs(30);
 
 fn usable_interface() -> Option<InterfaceIndex> {
     lunalux_net::list_interfaces()
