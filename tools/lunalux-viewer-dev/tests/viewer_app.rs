@@ -73,6 +73,7 @@ fn launch(config: &Path) -> Option<(Child, u16)> {
         }
     }
     let _ = child.kill();
+    let _ = child.wait();
     panic!("Viewer's page did not come up in 15 s: {said:?}");
 }
 
@@ -118,6 +119,7 @@ fn exits_cleanly(child: &mut Child) {
         std::thread::sleep(Duration::from_millis(100));
     }
     let _ = child.kill();
+    let _ = child.wait();
     panic!("Viewer did not quit within 15 s");
 }
 
