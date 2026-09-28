@@ -2826,17 +2826,21 @@ impl App {
             return Err(refusals.join(" "));
         }
 
-        // Resolve the results directory before writing it down, so the
-        // file records where evidence actually goes rather than an empty
-        // setting that run would rediscover.
+        // Resolve an empty results directory before writing it down, so
+        // the file records where evidence goes rather than an empty setting
+        // every run would rediscover. A folder the file already names is
+        // kept as it is: an installed Bench reads a development checkout's
+        // folder as this machine's own (R-45), and writing that back would
+        // move a development build's evidence too. What is created is the
+        // folder this build will actually write to — never the checkout on
+        // an installed one, which is what made macOS ask about the Desktop.
         let mut requested = requested;
-        requested.bench.results = requested.results_dir(None);
-        std::fs::create_dir_all(&requested.bench.results).map_err(|e| {
-            format!(
-                "Results cannot go in {}: {e}",
-                requested.bench.results.display()
-            )
-        })?;
+        if requested.bench.results.as_os_str().is_empty() {
+            requested.bench.results = requested.results_dir(None);
+        }
+        let effective = requested.results_dir(None);
+        std::fs::create_dir_all(&effective)
+            .map_err(|e| format!("Results cannot go in {}: {e}", effective.display()))?;
         requested
             .write(&self.config_path)
             .map_err(|e| e.to_string())?;
