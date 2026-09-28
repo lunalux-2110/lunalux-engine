@@ -18,7 +18,8 @@
 #    LaunchDaemon and access_bpf group — and this install owns none of it:
 #    the .pkg's Uninstall used to take it away, leaving this install on the
 #    socket fallback (84 % loss at 1080p60 on the 2026-09-26 bench day).
-#    When the daemon is missing or predates R-40's provisioning, this
+#    When the daemon is missing or predates R-40's provisioning or R-44's
+#    buffer ceiling (`debug.bpf_maxbufsize`, raised at boot), this
 #    prints the one sudo line that fixes it. It never runs sudo itself:
 #    it is passwordless on purpose.
 #  - Uninstall is: rm -rf ~/Applications/LunaLux. Nothing else to forget.
@@ -52,6 +53,8 @@ bpf_check() {
         problem="BPF capture is not set up on this Mac (no chmodbpf daemon)."
     elif ! grep -q 'bpf\$i' "$plist"; then
         problem="The BPF daemon predates R-40: it grants only the devices that exist at boot."
+    elif ! grep -q 'bpf_maxbufsize' "$plist"; then
+        problem="The BPF daemon predates R-44: capture buffers stay at macOS's 512 KiB, too small for a wall."
     elif ! id -Gn | tr ' ' '\n' | grep -qx access_bpf; then
         problem="$(id -un) is not in the access_bpf group."
     fi

@@ -399,7 +399,12 @@ if [ -z "$TARGET_USER" ] || [ "$TARGET_USER" = "root" ]; then
     TARGET_USER=""
 else
     echo "Creating access_bpf group (if missing) and adding ${TARGET_USER}..."
-    dseditgroup -o create access_bpf 2>/dev/null
+    # Only when missing: `dseditgroup -o create` on an existing group asks
+    # "overwrite, y or n" on stdin, so a second install would stop on a
+    # prompt nobody can see (R-42 fixed the setup script; R-44, this).
+    if ! dscl . -read /Groups/access_bpf >/dev/null 2>&1; then
+        dseditgroup -o create access_bpf
+    fi
     if ! dseditgroup -o edit -a "${TARGET_USER}" -t user access_bpf; then
         echo "Could not add ${TARGET_USER} to access_bpf (a managed Mac may"
         echo "forbid this). LunaLux is installed and works at ordinary rates;"
@@ -423,6 +428,7 @@ cat >>"$SCRIPTS_DIR/postinstall" <<'POSTINSTALL'
 
 if [ -n "$TARGET_USER" ]; then
     echo "Done. ${TARGET_USER} is in access_bpf and /dev/bpf0-31 are group-accessible."
+    echo "Capture buffer ceiling: $(( $(sysctl -n debug.bpf_maxbufsize) / 1024 / 1024 )) MiB, raised at every boot."
     echo "Log out and back in for the new group membership to take effect."
 else
     echo "Done, except for the per-account grant noted above."

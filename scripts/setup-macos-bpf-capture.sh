@@ -15,6 +15,14 @@
 # /dev/bpf0 .. /dev/bpf31 as root, which makes the kernel create each
 # one, and only then chgrps and chmods them all.
 #
+# THE BUFFER CEILING (R-44). macOS caps a capture buffer at
+# `debug.bpf_maxbufsize`, 512 KiB out of the box — ~0.76 ms of a 4-tile
+# wall's 5.5 Gb/s. The same daemon raises it at every boot (a sysctl does
+# not survive a reboot) to the kernel's own ceiling, `debug.bpf_bufsize_cap`
+# (32 MiB on macOS 26; the value is read, not assumed). It is only a
+# ceiling: nothing is allocated until a capture asks, and LunaLux asks for
+# what its flows need (`lunalux-net`'s bpf.rs).
+#
 # 32 devices: one per open capture (each receiving session, the PTP
 # follower, a probe, tcpdump). Eight is a busy bench; 32 is four times
 # that. Wireshark's ChmodBPF provisions 256 (the kernel's own ceiling,
@@ -73,7 +81,7 @@ cat > /Library/LaunchDaemons/org.lunalux.chmodbpf.plist <<'PLIST'
     <array>
         <string>/bin/sh</string>
         <string>-c</string>
-        <string>i=0; while [ $i -lt 32 ]; do ( : &lt;/dev/bpf$i ) 2&gt;/dev/null; i=$((i + 1)); done; chgrp access_bpf /dev/bpf* &amp;&amp; chmod g+rw /dev/bpf*</string>
+        <string>i=0; while [ $i -lt 32 ]; do ( : &lt;/dev/bpf$i ) 2&gt;/dev/null; i=$((i + 1)); done; chgrp access_bpf /dev/bpf* &amp;&amp; chmod g+rw /dev/bpf*; sysctl -w debug.bpf_maxbufsize=$(sysctl -n debug.bpf_bufsize_cap 2&gt;/dev/null || echo 16777216) &gt;/dev/null</string>
     </array>
     <key>RunAtLoad</key>
     <true/>
@@ -101,7 +109,10 @@ for dev in /dev/bpf*; do
     [ "$(stat -f '%Sg %Sp' "$dev")" = "access_bpf crw-rw----" ] && usable=$((usable + 1))
 done
 
+maxbuf=$(sysctl -n debug.bpf_maxbufsize 2>/dev/null || echo 0)
+
 echo
+echo "Capture buffer ceiling: $((maxbuf / 1024 / 1024)) MiB (debug.bpf_maxbufsize, raised at every boot)."
 if [ "$usable" -gt "$PROVISIONED" ]; then
     echo "Done. ${TARGET_USER} is in access_bpf. ${PROVISIONED} provisioned (${usable} group-accessible in total — the kernel had already made $((usable - PROVISIONED)) more)."
 else
