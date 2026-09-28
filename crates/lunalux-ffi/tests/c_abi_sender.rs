@@ -96,6 +96,7 @@ impl Plan {
             frames: LL_FRAMES_PGROUPS,
             frame_queue_frames: 0,
             audio_ring_ms: 0,
+            audio_only: 0,
         }
     }
 }
@@ -507,6 +508,7 @@ fn the_sender_abi_refuses_the_c_mistakes() {
         frames: LL_FRAMES_PGROUPS,
         frame_queue_frames: 0,
         audio_ring_ms: 0,
+        audio_only: 0,
     };
     let mut sender: *mut LlSender = ptr::null_mut();
     // SAFETY: a live engine and a readable config whose strings outlive the
@@ -1234,4 +1236,115 @@ fn describing_without_an_engine_is_free_running() {
     // SAFETY: the pointer describe returned, freed once.
     unsafe { lunalux_string_free(described) };
     assert!(sdp.contains("a=ts-refclk:localmac"), "{sdp}");
+}
+
+/// OBS-17: *Send video* off, *Send audio* on — the sound alone. The
+/// description carries no picture, the video view of it is refused, and
+/// the sound reaches the wire with no frame ever submitted: an audio-only
+/// session starts its own clock, where a sender carrying video waits for
+/// the first frame to define the epoch.
+#[test]
+fn an_audio_only_sender_sends_the_sound_with_no_picture() {
+    let port = free_ports(4);
+    let plan = Plan::on(port).with_audio(port);
+    let mut config = plan.config();
+    config.audio_only = 1;
+    let engine = lunalux_engine_new();
+
+    let mut sender: *mut LlSender = ptr::null_mut();
+    // SAFETY: a live engine, one readable config, writable storage.
+    assert_eq!(
+        unsafe { lunalux_sender_open(engine, &config, &mut sender) },
+        LL_OK,
+        "open: {}",
+        last_error()
+    );
+
+    // SAFETY: a live handle.
+    let all = unsafe { lunalux_sender_sdp(sender, LlEssence::All) };
+    assert!(!all.is_null(), "sdp: {}", last_error());
+    // SAFETY: the string this library just returned, not yet freed.
+    let text = unsafe { CStr::from_ptr(all) }
+        .to_string_lossy()
+        .into_owned();
+    // SAFETY: freeing the string this library returned, exactly once.
+    unsafe { lunalux_string_free(all) };
+    assert!(text.contains("m=audio"), "{text}");
+    assert!(
+        !text.contains("m=video"),
+        "no picture is described:\n{text}"
+    );
+    assert!(
+        unsafe { lunalux_sender_sdp(sender, LlEssence::Video) }.is_null(),
+        "there is no video view of a sender that carries none"
+    );
+
+    let parsed = lunalux_sdp::parse(&text).expect("the ABI writes a parsable SDP");
+    let receiver_config =
+        lunalux_stream::AudioReceiverConfig::from_stream_description(&parsed.description)
+            .expect("an L24 description is receivable");
+    let timebase: std::sync::Arc<dyn lunalux_timebase::TimeBase> =
+        std::sync::Arc::new(lunalux_timebase::SystemTimeBase::new());
+    let mut rx_engine = lunalux_stream::Engine::new(timebase);
+    let receiver = rx_engine
+        .add_audio_receiver(receiver_config)
+        .expect("the audio receiver starts");
+    let _sinks: Vec<UdpSocket> = [port + 3]
+        .iter()
+        .filter_map(|p| UdpSocket::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, *p)).ok())
+        .collect();
+
+    const CHANNELS: usize = 2;
+    const BLOCK: u32 = 480;
+    let mut pushed_from = 0u32;
+    let mut heard = 0usize;
+    let started = Instant::now();
+    while heard < 3000 && started.elapsed() < PATIENCE {
+        let due = (started.elapsed().as_secs_f64() * 48_000.0) as u32 + 2 * BLOCK;
+        while pushed_from + BLOCK <= due {
+            let block = host_block(pushed_from, BLOCK as usize, CHANNELS);
+            // SAFETY: a live handle and `BLOCK × channels` readable floats.
+            let code = unsafe { lunalux_sender_audio_push(sender, block.as_ptr(), BLOCK) };
+            assert_eq!(code, LL_OK, "push: {}", last_error());
+            pushed_from += BLOCK;
+        }
+        while let Some(frame) = receiver.audio().try_recv() {
+            heard += frame.sample_frames as usize;
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert!(
+        heard >= 3000,
+        "only {heard} sample frames arrived with no picture ever submitted"
+    );
+
+    // SAFETY: freeing each handle this test opened, exactly once.
+    unsafe {
+        lunalux_sender_free(sender);
+        lunalux_engine_free(engine);
+    }
+}
+
+/// OBS-17: the sound alone needs somewhere to send it, and says so.
+#[test]
+fn an_audio_only_sender_with_no_audio_destination_is_refused_by_name() {
+    let port = free_ports(4);
+    let plan = Plan::on(port);
+    let mut config = plan.config();
+    config.audio_only = 1;
+    let engine = lunalux_engine_new();
+    let mut sender: *mut LlSender = ptr::null_mut();
+    // SAFETY: a live engine, one readable config, writable storage.
+    assert_eq!(
+        unsafe { lunalux_sender_open(engine, &config, &mut sender) },
+        LL_ERR_CONFIG
+    );
+    assert!(sender.is_null());
+    assert!(
+        last_error().contains("audio_destination"),
+        "{}",
+        last_error()
+    );
+    // SAFETY: freeing the engine this test made, exactly once.
+    unsafe { lunalux_engine_free(engine) };
 }

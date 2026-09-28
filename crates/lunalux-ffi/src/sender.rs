@@ -339,6 +339,13 @@ pub struct LlSenderConfig {
     /// both: this, so the ring has room for it, and its own buffering
     /// ahead of [`lunalux_sender_audio_push`] to actually fill it.
     pub audio_ring_ms: u32,
+    /// Non-zero: send the **audio essence alone** — no picture on the wire,
+    /// none in the description (OBS-17: an operator's *Send video* off with
+    /// *Send audio* on). Needs `audio_destination`; the picture's fields
+    /// and `codec` are then ignored, and the host must not acquire or
+    /// submit frames. **Zero is every sender before this field existed**,
+    /// so a host that zero-initialises its config is unchanged.
+    pub audio_only: i32,
 }
 
 /// What a sender is, read once at open.
@@ -1597,6 +1604,39 @@ unsafe fn plan(config: &LlSenderConfig) -> Result<Planned, (i32, String)> {
         }
     }
 
+    let audio_ring_ms = if config.audio_ring_ms == 0 {
+        crate::audio::AUDIO_RING_MS
+    } else {
+        config.audio_ring_ms as usize
+    };
+
+    // OBS-17: the sound alone. The same audio session a tone sender runs
+    // (`SenderConfig::audio_only`), named, bound and clocked as the full
+    // sender would have been, so switching the picture off changes what is
+    // carried and nothing about how or where.
+    if config.audio_only != 0 {
+        let Some(audio) = planned.audio.clone() else {
+            return Err((
+                LL_ERR_CONFIG,
+                "an audio-only sender needs somewhere to send its audio \
+                 (`audio_destination`)"
+                    .to_string(),
+            ));
+        };
+        let only = SenderConfig::audio_only(audio)
+            .map_err(|e| (LL_ERR_CONFIG, e.to_string()))?
+            .with_name(planned.name.clone())
+            .with_interface(interface.clone())
+            .with_ttl(planned.ttl)
+            .with_multicast_loop(planned.multicast_loop)
+            .with_local_mac(planned.local_mac);
+        return Ok(Planned {
+            kind: Kind::Raw(only),
+            interface,
+            audio_ring_ms,
+        });
+    }
+
     // OBS-15: a host's own choice of how deep a stall on its side this
     // sender should absorb before it starts dropping the newest frame in
     // favour of an older one it already queued. Zero keeps the engine's own
@@ -1646,11 +1686,6 @@ unsafe fn plan(config: &LlSenderConfig) -> Result<Planned, (i32, String)> {
         }
     };
 
-    let audio_ring_ms = if config.audio_ring_ms == 0 {
-        crate::audio::AUDIO_RING_MS
-    } else {
-        config.audio_ring_ms as usize
-    };
     Ok(Planned {
         kind,
         interface,
