@@ -2361,12 +2361,20 @@ impl App {
         self.start_demo(row, request)?;
         let ok = outcomes.iter().filter(|o| o.is_ok()).count();
         if let Some(handle) = self.demo_handle_named(&this.name) {
+            let took = if live {
+                format!(
+                    "{} to stop the old one, {} to patch",
+                    millis(stopped),
+                    millis(patched)
+                )
+            } else {
+                format!("{} to patch", millis(patched))
+            };
             handle.note(format!(
-                "Routes first: {ok} of {} receiver{} patched with the new description before                  the stream started ({} to stop the old one, {} to patch).",
+                "Routes first: {ok} of {} receiver{} patched with the new description before the \
+                 stream started ({took}).",
                 routes.len(),
                 if routes.len() == 1 { "" } else { "s" },
-                millis(stopped),
-                millis(patched),
             ));
             for (route, outcome) in routes.iter().zip(&outcomes) {
                 handle.note(match outcome {
@@ -2379,7 +2387,7 @@ impl App {
         let name = this.name.clone();
         std::thread::Builder::new()
             .name("bench-apply-check".into())
-            .spawn(move || app.confirm_description(&name, &predicted, &routes, began))
+            .spawn(move || app.confirm_description(&name, &predicted, &routes, began, live))
             .map_err(|e| format!("could not check the new stream: {e}"))?;
         Ok(format!(
             "{} {restarted}. Its {ok} receiver{} had the new description first.",
@@ -2469,6 +2477,7 @@ impl App {
         predicted: &str,
         routes: &[RouteBack],
         began: Instant,
+        was_live: bool,
     ) {
         let deadline = Instant::now() + Duration::from_secs(20);
         let written = loop {
@@ -2487,8 +2496,13 @@ impl App {
         };
         let (handle, real) = written;
         handle.note(format!(
-            "The new stream was on the wire {} after the old one began to stop.",
-            millis(began.elapsed())
+            "The new stream was on the wire {} after {}.",
+            millis(began.elapsed()),
+            if was_live {
+                "the old one began to stop"
+            } else {
+                "Start"
+            }
         ));
         if !demo::same_stream(predicted, &real) {
             handle.note(
