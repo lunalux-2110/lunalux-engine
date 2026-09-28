@@ -72,9 +72,14 @@ chmod +x "$W/pkgbin/lunalux-settings-window" "$W/devbin/lunalux-settings-window"
 "$W/devbin/lunalux-settings-window" & dev_window=$!
 sleep 0.3
 rm "$W/pkgbin/lunalux-bench"
-# As a non-root user the systemctl half of prerm does nothing; the
-# process half is what is under test.
-sh "$W/prerm" remove >/dev/null 2>&1
+# The process half is what is under test. The systemctl half gets a
+# stand-in: `systemctl --user --machine=<me>@` needs no root, so the real
+# one stopped the building account's own LunaLux service on every build
+# (found by R-43, stopping the-brain's dev engine).
+mkdir -p "$W/fakebin"
+printf '#!/bin/sh\nexit 0\n' >"$W/fakebin/systemctl"
+chmod +x "$W/fakebin/systemctl"
+PATH="$W/fakebin:$PATH" sh "$W/prerm" remove >/dev/null 2>&1
 sleep 0.2
 kill -0 "$packaged" 2>/dev/null && fail "prerm left a packaged binary running"
 kill -0 "$deleted" 2>/dev/null && fail "prerm left a deleted packaged binary running"
