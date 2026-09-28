@@ -166,6 +166,16 @@ pub fn run(options: Options) -> Result<(), String> {
     // are a snapshot of this, and a window closing leaves its streams
     // rather than stopping the engine the others are using.
     let master = lunalux_view::source::start_growable(&[], ROOM, options.iface.as_deref())?;
+    // With no interface to open it on there is no shared tap to join, and
+    // each window receives on its own — which works, and is the M4-14
+    // shape on a Mac, so it is said.
+    let shared = master.patch(&[]).is_ok();
+    if !shared {
+        lunalux_log::say!(
+            "viewer-dev: this machine has no network interface set in LunaLux Settings, so each \
+             window receives on its own. Set one for one shared capture."
+        );
+    }
     if let Some(note) = master
         .streams()
         .iter()
@@ -209,6 +219,7 @@ pub fn run(options: Options) -> Result<(), String> {
         client,
         media_types,
         master,
+        shared,
         iface: options.iface.clone(),
         codec_dir: options.codec_dir.clone(),
         live: BTreeMap::new(),
@@ -216,6 +227,7 @@ pub fn run(options: Options) -> Result<(), String> {
         on_network: BTreeSet::new(),
         quitting: false,
         quit_asked: false,
+        deferred: Vec::new(),
         save_due: None,
         page_port,
         presence: None,
@@ -452,6 +464,9 @@ struct Control {
     media_types: Vec<String>,
     /// The engine every window's streams are snapshots of.
     master: RunningSources,
+    /// Whether `master` has a shared tap to join. Without one — no
+    /// interface set — each window's streams are an engine of their own.
+    shared: bool,
     iface: Option<String>,
     codec_dir: Option<PathBuf>,
     /// The windows open on the desk, by id.
@@ -463,6 +478,10 @@ struct Control {
     quitting: bool,
     /// A quit asked for before the event loop was running.
     quit_asked: bool,
+    /// The page's questions that arrived before the event loop was
+    /// running, answered once the windows are opening — so the first
+    /// answer a client gets already has them.
+    deferred: Vec<(Request, Sender<Result<Value, String>>)>,
     save_due: Option<Instant>,
     page_port: Option<u16>,
     /// The node service's last word on whether this machine can be routed
@@ -525,8 +544,15 @@ impl Control {
                 for id in waiting {
                     self.register(&id);
                 }
+                for (request, reply) in std::mem::take(&mut self.deferred) {
+                    let answer = self.request(request);
+                    let _ = reply.send(answer);
+                }
             }
             Command::Desk(event) => self.desk_event(event),
+            Command::Page(request, reply) if self.desk.is_none() && !self.quit_asked => {
+                self.deferred.push((request, reply));
+            }
             Command::Page(request, reply) => {
                 let answer = self.request(request);
                 let _ = reply.send(answer);
@@ -569,7 +595,7 @@ impl Control {
         else {
             return;
         };
-        let empty = match self.master.patch(&[]) {
+        let empty = match self.empty() {
             Ok(empty) => empty,
             Err(problem) => {
                 lunalux_log::say!("viewer-dev: {}: {problem}", window.name);
@@ -640,6 +666,15 @@ impl Control {
         self.refresh_menus();
     }
 
+    /// A set of no streams for a window to start from: a snapshot of the
+    /// shared engine, or an engine of its own when there is none to share.
+    fn empty(&self) -> Result<RunningSources, String> {
+        match self.shared {
+            true => self.master.patch(&[]),
+            false => lunalux_view::source::start(&[]),
+        }
+    }
+
     /// Where a window with no remembered place opens: a step from the last
     /// window that has one.
     fn cascade(&self) -> Option<(i32, i32)> {
@@ -659,13 +694,22 @@ impl Control {
         let Some(live) = self.live.get(id) else {
             return;
         };
-        if self.live.len() == 1 {
+        if self.open_count() <= 1 {
             if let Some(desk) = self.desk.as_ref() {
                 desk.quit();
             }
             return;
         }
         live.patcher.window().close();
+    }
+
+    /// How many windows are open and staying open — not ones already on
+    /// their way off the desk.
+    fn open_count(&self) -> usize {
+        self.live
+            .keys()
+            .filter(|id| self.settings.window(id).is_some_and(|window| window.open))
+            .count()
     }
 
     /// A new window called `name`, opened now.
@@ -699,7 +743,9 @@ impl Control {
         if self.settings.window(id).is_none() {
             return Err(format!("There is no window {id}."));
         }
-        if self.live.contains_key(id) && self.live.len() == 1 {
+        let staying = self.live.contains_key(id)
+            && self.settings.window(id).is_some_and(|window| window.open);
+        if staying && self.open_count() == 1 {
             return Err(
                 "That is the only open window. Open or make another first — or quit Viewer."
                     .to_string(),
@@ -781,12 +827,23 @@ impl Control {
 
         let mut problem = None;
         let specs: Vec<SourceSpec> = spec.into_iter().collect();
-        let next = match showing.patch(&specs) {
+        // Joined to the shared engine; or, with none to share, an engine
+        // of the window's own, which the window shuts down once it has
+        // swapped to it (V-05's way).
+        let joined = match self.shared {
+            true => showing.patch(&specs),
+            false => lunalux_view::source::start(&specs),
+        };
+        let next = match joined {
             Ok(next) => next,
             Err(why) => {
                 lunalux_log::say!("viewer-dev: {}: {why}", window.name);
                 problem = Some(why);
-                showing.patch(&[]).unwrap_or_else(|_| (*showing).clone())
+                match self.shared {
+                    true => showing.patch(&[]),
+                    false => lunalux_view::source::start(&[]),
+                }
+                .unwrap_or_else(|_| (*showing).clone())
             }
         };
         let next = match next.with_sound(sound.as_deref(), audible, iface.as_deref()) {
@@ -1270,7 +1327,18 @@ impl Control {
                 }
                 self.open(id);
             }
-            (false, true) => self.close(id),
+            (false, true) => {
+                // Closed from now on — unless it is the last one, whose
+                // close is Viewer quitting, which keeps it for next time.
+                if self.open_count() > 1 {
+                    self.close(id);
+                    if let Some(window) = self.settings.window_mut(id) {
+                        window.open = false;
+                    }
+                } else {
+                    self.close(id);
+                }
+            }
             _ => {}
         }
         if !self.live.contains_key(id) {
@@ -1334,8 +1402,11 @@ impl Control {
             .window(id)
             .map(|window| window.name.clone())
             .unwrap_or_default();
+        // Open means on the desk and staying there: a window the operator
+        // has just closed reads closed while it is still going.
+        let staying = self.settings.window(id).is_some_and(|window| window.open);
         json!({
-            "open": live.is_some(),
+            "open": live.is_some() && staying,
             "on_network": self.on_network.contains(id),
             "label": label(&name),
             "picture": picture,
@@ -1403,7 +1474,9 @@ fn quit_on_termination(commands: Sender<Command>) {
             // SAFETY: a valid set and a valid out-pointer; `sigwait` only
             // fails on an invalid set, and then waits again.
             while unsafe { libc::sigwait(&set, &mut signal) } != 0 {}
-            lunalux_log::say!("viewer-dev: asked to quit — saving the windows and leaving the network");
+            lunalux_log::say!(
+                "viewer-dev: asked to quit — saving the windows and leaving the network"
+            );
             let _ = commands.send(Command::Quit);
         });
     if let Err(e) = spawned {

@@ -822,10 +822,15 @@ fn retirement() -> Result<
                     // An empty patch is every stream of this set leaving
                     // the shared engine, and no sound is its sound
                     // stopping. A set that cannot be patched has no shared
-                    // engine to leave.
-                    let _ = sources
-                        .patch(&[])
-                        .and_then(|left| left.with_sound(None, false, None));
+                    // engine: it is an engine of its own, and stops.
+                    match sources.patch(&[]) {
+                        Ok(left) => {
+                            let _ = left.with_sound(None, false, None);
+                        }
+                        Err(_) => {
+                            sources.shutdown();
+                        }
+                    }
                 }
                 let Some(retired) = Arc::into_inner(sources) else {
                     // Only reachable if a reference outlived the handshake
@@ -2425,6 +2430,9 @@ struct Host {
     /// Whether a desk has had a window on it yet: an empty desk that never
     /// had one is starting up, not finished.
     opened_any: bool,
+    /// Whether a desk window has failed to open: an empty desk whose every
+    /// window failed — a machine with no display — is finished too.
+    failed_any: bool,
     /// [`run`]'s window, once it has closed, for its report.
     done: Vec<Viewer>,
     /// The window in front, which the menu bar speaks for.
@@ -2458,6 +2466,7 @@ impl Host {
             waiting: Vec::new(),
             resumed: false,
             opened_any: false,
+            failed_any: false,
             done: Vec::new(),
             focused: None,
             quitting: false,
@@ -2506,6 +2515,7 @@ impl Host {
             Err(error) if self.desk() => {
                 lunalux_log::say!("viewer-dev: a window could not open — {error}");
                 viewer.finish();
+                self.failed_any = true;
                 self.say(DeskEvent::Failed { window: key, error });
             }
             Err(error) => {
@@ -2578,8 +2588,8 @@ impl Host {
             }
             return;
         }
-        if self.windows.is_empty() && self.waiting.is_empty() && (self.quitting || self.opened_any)
-        {
+        let over = self.quitting || self.opened_any || self.failed_any;
+        if self.windows.is_empty() && self.waiting.is_empty() && over {
             if !self.quitting {
                 // The last window went some other way than a quit — a
                 // tool's close, a window whose render thread died. A desk

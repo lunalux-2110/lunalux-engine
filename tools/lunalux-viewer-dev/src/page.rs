@@ -100,7 +100,12 @@ impl Drop for Page {
 fn bind(port: u16) -> Result<(Server, u16), String> {
     let at = |port: u16| SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, port));
     if let Ok(server) = Server::http(at(port)) {
-        return Ok((server, port));
+        // Port 0 asks the system for one; this is the one it gave.
+        let bound = server
+            .server_addr()
+            .to_ip()
+            .map_or(port, |address| address.port());
+        return Ok((server, bound));
     }
     for next in (1..=PORT_TRIES).filter_map(|n| port.checked_add(n)) {
         if let Ok(server) = Server::http(at(next)) {
