@@ -429,6 +429,38 @@ struct PtpOpts {
 ///
 /// The clock is returned inside the timebase; there is no follower to
 /// keep alive here any more, because there is no follower here.
+/// `--sdp-only` (UI-07): the transport file a run with these flags would
+/// write, written without starting one.
+///
+/// Built the way `Engine::add_sender_with_audio` builds it, step for step:
+/// the same clock (`--ptp` or not, waited for the same way), one reading of
+/// its quality, the same `localmac` fallback, and the `o=`/source-filter
+/// address a socket bound the same way actually leaves from. Opening that
+/// socket sends nothing. Only the session id in `o=` differs from the real
+/// run's file, which no receiver reads.
+fn describe_only(config: &SenderConfig, send: &SendOpts) -> Result<(), String> {
+    let timebase = build_timebase(&send.ptp)?;
+    let mut config = config.clone();
+    if config.local_mac.is_none() {
+        config.local_mac = lunalux_stream::host_clock_identity(&config.interface);
+    }
+    let socket = lunalux_net::TxSocket::open(
+        &lunalux_net::TxSocketConfig::unicast(config.destination)
+            .with_interface(config.interface.clone())
+            .with_ttl(config.ttl)
+            .with_multicast_loop(config.multicast_loop),
+    )
+    .map_err(|e| e.to_string())?;
+    let origin = *socket.local_addr().ip();
+    drop(socket);
+    let sdp = config.to_sdp_string(origin, &timebase.quality());
+    match send.sdp_out.as_deref() {
+        Some("-") | None => print!("{sdp}"),
+        Some(path) => std::fs::write(path, &sdp).map_err(|e| format!("{path}: {e}"))?,
+    }
+    Ok(())
+}
+
 fn build_timebase(opts: &PtpOpts) -> Result<Arc<dyn TimeBase>, String> {
     if !opts.ptp {
         return Ok(Arc::new(SystemTimeBase::new()));
@@ -499,6 +531,12 @@ struct SendOpts {
     /// Where to write the generated SDP: a file path, or `-` for stdout.
     #[arg(long, value_name = "PATH")]
     sdp_out: Option<String>,
+    /// Write the SDP this run would send under, then exit — no session,
+    /// no packet. The file is the one a real run with the same flags
+    /// writes, so a controller can patch its receivers *before* the stream
+    /// starts (Bench's Apply). `--codec`'s compressed twin is not described.
+    #[arg(long)]
+    sdp_only: bool,
     /// Overlay a moving diagonal band — reassembly stress content whose
     /// payload differs every frame and crosses packet boundaries as it
     /// moves.
@@ -1163,6 +1201,10 @@ fn run_send(
         send.codec_dest
             .unwrap_or_else(|| compressed::default_destination(config.destination))
     });
+    if send.sdp_only {
+        describe_only(&config, &send)?;
+        return Ok(ExitCode::SUCCESS);
+    }
     // Opened before the session, so the header describes the run from its
     // first moment and the join itself is inside the file.
     if let Some(dest) = &send.log {
