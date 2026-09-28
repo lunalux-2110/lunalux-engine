@@ -845,6 +845,23 @@ mod tests {
         }
     }
 
+    /// R-43, the same guard for quitting: `systemctl stop`, an upgrade, a
+    /// removal and the Mac uninstaller all send SIGTERM, and an entry point
+    /// that does not take it drops off the network like a crash (LX-12).
+    #[test]
+    fn every_entry_point_quits_cleanly_on_a_termination_signal() {
+        for (what, source) in [
+            ("the CLI", include_str!("main.rs")),
+            ("the .app", include_str!("bin/app_macos.rs")),
+        ] {
+            assert!(
+                source.contains("hold_termination_signals")
+                    && source.contains("quit_cleanly_on_termination"),
+                "{what} dies on SIGTERM instead of leaving the registry first"
+            );
+        }
+    }
+
     /// A machine that follows no clock says nothing about it: off is the
     /// shipped state and not a degradation, so it costs no sentence.
     #[test]

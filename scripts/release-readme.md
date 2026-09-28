@@ -18,7 +18,8 @@ kept for developers and scripted setups.
 ```
 
 Copies the CLI binaries below to `/usr/local/bin`, copies **LunaLux
-Bench.app**, **LunaLux Viewer.app** and **LunaLux Multiview.app** to
+Settings.app**, **LunaLux Bench.app**, **LunaLux Viewer.app** and
+**LunaLux Multiview.app** to
 `/Applications`, grants this
 Mac's one-time packet-capture permission, and checks it all worked. Needs
 your password once, for the permission step. Add `--user` to install the
@@ -27,8 +28,8 @@ rights needed for either copy; the capture-permission step still asks for
 your password, since that part is a machine-wide setting no matter who
 installs).
 
-Prefer to skip the script? Drag **LunaLux Bench.app**,
-**LunaLux Viewer.app** and **LunaLux Multiview.app** straight into
+Prefer to skip the script? Drag **LunaLux Settings.app**, **LunaLux
+Bench.app**, **LunaLux Viewer.app** and **LunaLux Multiview.app** straight into
 `/Applications` yourself — they are
 ad-hoc signed and quarantine-cleared the same way either path ends up, and
 double-clicking a freshly-downloaded one still needs the one-time
@@ -49,12 +50,17 @@ To remove everything this installed: `./uninstall.sh` (or
 
 ## Using it
 
-**LunaLux Bench** — double-click it in Applications. It picks a free port,
-starts the bench server, and opens your browser on it. It sits in the
-Dock while it runs: click the icon to open the page again, and quit it
-like any app (⌘Q, or Quit from the Dock or its menu-bar item) — that
-stops the bench cleanly, with no orphaned process left holding the port. If a different build of Bench is already running, it
-asks rather than silently sharing the port with it.
+**LunaLux Settings** — double-click it in Applications. It is the page in
+a window of its own: in the Dock, brought forward by a click, closed with
+⌘Q. It starts LunaLux if it is not running.
+
+**LunaLux** itself — the engine — is the item in the menu bar. It keeps
+running when Settings is closed: patterns keep sending, windows keep
+showing. Its menu has **Open Settings…** and **Quit LunaLux**, which asks
+first when anything is on air and then stops everything cleanly, with no
+orphaned process left holding the port. (It is `LunaLux Bench.app` in
+Applications until the 0.4.0 rename.) If a different build is already
+running, it asks rather than silently sharing the port with it.
 
 **LunaLux Viewer** — double-click it in Applications. It opens on
 whichever video channel this machine's configured device is currently
