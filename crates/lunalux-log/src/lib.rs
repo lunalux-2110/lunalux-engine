@@ -436,7 +436,16 @@ pub fn say(args: std::fmt::Arguments<'_>) {
     // or not logging is on; there is no gate to win here, only a second
     // copy to avoid.
     let line = args.to_string();
-    eprintln!("{line}");
+    // Written, and a failure ignored — never `eprintln!`, which panics when
+    // the write fails. A stderr whose reader has gone (a closed terminal, a
+    // parent that piped it and died) fails every write, and a panic here
+    // unwinds whatever thread was only saying something: P-07 found it in
+    // the parent watch; V-06 found it taking down LunaLux Viewer's control
+    // thread and the thread that turns SIGTERM into a quit.
+    {
+        use std::io::Write;
+        let _ = writeln!(std::io::stderr(), "{line}");
+    }
     if is_on() {
         event("stderr").message(line).emit();
     }

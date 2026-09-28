@@ -33,9 +33,22 @@ fn scratch(name: &str) -> PathBuf {
     dir
 }
 
+/// A Viewer this test started. Killed if the test fails before quitting
+/// it, so a failed assertion never leaves a window on somebody's screen.
+struct Running(Child);
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        if let Ok(None) = self.0.try_wait() {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+}
+
 /// A running Viewer and the port its page is on — or `None` when this
 /// machine cannot open a window at all, which is a skip, not a failure.
-fn launch(config: &Path) -> Option<(Child, u16)> {
+fn launch(config: &Path) -> Option<(Running, u16)> {
     let mut child = Command::new(viewer_bin())
         .env("LUNALUX_CONFIG", config)
         .args(["--no-nmos", "--page-port", "0"])
@@ -61,7 +74,7 @@ fn launch(config: &Path) -> Option<(Child, u16)> {
             {
                 // Keep draining, so the pipe never fills.
                 std::thread::spawn(move || for _ in rx {});
-                return Some((child, port));
+                return Some((Running(child), port));
             }
             said.push(line);
         }
@@ -109,7 +122,8 @@ fn window<'a>(viewer: &'a Value, name: &str) -> &'a Value {
         .unwrap_or_else(|| panic!("no window {name} in {viewer}"))
 }
 
-fn exits_cleanly(child: &mut Child) {
+fn exits_cleanly(running: &mut Running) {
+    let child = &mut running.0;
     let until = Instant::now() + Duration::from_secs(15);
     while Instant::now() < until {
         if let Ok(Some(status)) = child.try_wait() {
@@ -202,7 +216,7 @@ fn windows_are_made_named_and_kept() {
     assert_eq!(window(&v, "Wide")["stats"], true);
     assert_eq!(window(&v, "Program")["state"]["open"], false);
     // SAFETY: a signal to a child this test started and still owns.
-    unsafe { libc::kill(viewer.id() as libc::pid_t, libc::SIGTERM) };
+    unsafe { libc::kill(viewer.0.id() as libc::pid_t, libc::SIGTERM) };
     exits_cleanly(&mut viewer);
     std::fs::remove_dir_all(dir).ok();
 }
@@ -235,6 +249,64 @@ fn a_second_launch_brings_the_first_forward() {
     let (_, v) = request(port, "GET", "/api/v1/viewer", None);
     assert_eq!(v["windows"].as_array().map(Vec::len), Some(1));
     let _ = request(port, "POST", "/api/v1/viewer/quit", None);
+    exits_cleanly(&mut viewer);
+    std::fs::remove_dir_all(dir).ok();
+}
+
+/// A Viewer whose stderr has gone — started from a terminal since closed,
+/// or by something that piped its words and died — still works and still
+/// quits on SIGTERM. Before V-06 made `lunalux_log::say` ignore a failed
+/// write, the first line Viewer said after that killed the thread saying
+/// it: the control thread, or the one that turns SIGTERM into a quit, and
+/// the app stayed up for ever with its windows on the screen.
+#[test]
+fn a_viewer_whose_stderr_died_still_works_and_quits() {
+    let dir = scratch("stderr");
+    let config = dir.join("config.toml");
+    let mut child = Command::new(viewer_bin())
+        .env("LUNALUX_CONFIG", &config)
+        .args(["--no-nmos", "--page-port", "0"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn viewer-dev");
+    let mut lines = BufReader::new(child.stderr.take().expect("piped")).lines();
+    let mut viewer = Running(child);
+    let until = Instant::now() + Duration::from_secs(15);
+    let mut port = None;
+    while port.is_none() && Instant::now() < until {
+        match lines.next() {
+            Some(Ok(line)) => {
+                port = line
+                    .split("settings at http://127.0.0.1:")
+                    .nth(1)
+                    .and_then(|rest| rest.trim_end_matches('/').parse::<u16>().ok());
+            }
+            _ => break,
+        }
+    }
+    let Some(port) = port else {
+        eprintln!("SKIPPED: viewer-dev never served its page — no display here?");
+        return;
+    };
+    // The reader goes: every write to Viewer's stderr fails from now on.
+    drop(lines);
+    // Things that make Viewer say something, and a question after them
+    // that only a living control thread can answer.
+    for name in ["Two", "Three"] {
+        let (status, _) = request(
+            port,
+            "POST",
+            "/api/v1/viewer/windows",
+            Some(json!({ "name": name })),
+        );
+        assert_eq!(status, 200);
+    }
+    let (status, v) = request(port, "GET", "/api/v1/viewer", None);
+    assert_eq!(status, 200);
+    assert_eq!(v["windows"].as_array().map(Vec::len), Some(3), "{v}");
+    // SAFETY: a signal to a child this test started and still owns.
+    unsafe { libc::kill(viewer.0.id() as libc::pid_t, libc::SIGTERM) };
     exits_cleanly(&mut viewer);
     std::fs::remove_dir_all(dir).ok();
 }

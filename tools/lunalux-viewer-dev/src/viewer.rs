@@ -1452,6 +1452,10 @@ impl Control {
     }
 }
 
+/// How long a termination signal waits for Viewer's own quit before
+/// ending the process anyway.
+const QUIT_WITHIN: Duration = Duration::from_secs(10);
+
 /// The signals that end Viewer from outside: `SIGTERM` (a logout, a
 /// package removal, the uninstaller), `SIGINT` (Ctrl-C) and `SIGHUP`.
 const TERMINATION: [libc::c_int; 3] = [libc::SIGTERM, libc::SIGINT, libc::SIGHUP];
@@ -1490,10 +1494,19 @@ fn quit_on_termination(commands: Sender<Command>) {
             // SAFETY: a valid set and a valid out-pointer; `sigwait` only
             // fails on an invalid set, and then waits again.
             while unsafe { libc::sigwait(&set, &mut signal) } != 0 {}
+            // The quit first, the words after: nothing on this path may
+            // stand between a signal and the quit it asks for.
+            let asked = commands.send(Command::Quit).is_ok();
             lunalux_log::say!(
                 "viewer-dev: asked to quit — saving the windows and leaving the network"
             );
-            let _ = commands.send(Command::Quit);
+            // A Viewer that has not gone in this long will not go on its
+            // own — its control thread is gone, or a window will not
+            // close. A signal is a promise to end, so it ends; the node
+            // takes its windows off when their lease runs out.
+            std::thread::sleep(if asked { QUIT_WITHIN } else { Duration::ZERO });
+            lunalux_log::say!("viewer-dev: did not quit within {QUIT_WITHIN:?}; ending now");
+            std::process::exit(0);
         });
     if let Err(e) = spawned {
         lunalux_log::say!("viewer-dev: no thread to quit cleanly on SIGTERM ({e})");
