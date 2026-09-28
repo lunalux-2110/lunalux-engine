@@ -194,23 +194,8 @@ pub fn run(options: Options) -> Result<(), String> {
     let media_types = lunalux_codec_host::decodable_media_types(options.codec_dir.as_deref());
 
     let (tx, rx) = mpsc::channel::<Command>();
-    let page =
-        crate::page::Page::serve(tx.clone(), options.page_port.unwrap_or(settings.page_port));
-    let page_port = match &page {
-        Ok(page) => {
-            // Where the page really is, written down: LunaLux's "Viewer
-            // settings" link reads it from the file.
-            if page.port() != settings.page_port && options.page_port.is_none() {
-                settings.page_port = page.port();
-                store.save(&settings)?;
-            }
-            Some(page.port())
-        }
-        Err(problem) => {
-            lunalux_log::say!("viewer-dev: no settings page — {problem}");
-            None
-        }
-    };
+    let page_wanted = options.page_port.unwrap_or(settings.page_port);
+    let page_given = options.page_port.is_some();
 
     let control = Control {
         settings,
@@ -229,7 +214,7 @@ pub fn run(options: Options) -> Result<(), String> {
         quit_asked: false,
         deferred: Vec::new(),
         save_due: None,
-        page_port,
+        page_port: None,
         presence: None,
         commands: tx.clone(),
     };
@@ -239,11 +224,30 @@ pub fn run(options: Options) -> Result<(), String> {
         .map_err(|e| format!("starting Viewer's control thread: {e}"))?;
     quit_on_termination(tx.clone());
 
+    // The page is served once there is an event loop to open windows on,
+    // not before: a machine that cannot show a window (no display) must
+    // not answer as if it could. Held here so it goes first at the end.
+    let page: Arc<Mutex<Option<crate::page::Page>>> = Arc::default();
     let outcome = app::run_desk(app::DeskOptions {
         app_id: Some(app::VIEWER_APP_ID.to_string()),
         on_start: {
             let tx = tx.clone();
+            let page = Arc::clone(&page);
             Box::new(move |desk| {
+                match crate::page::Page::serve(tx.clone(), page_wanted) {
+                    Ok(served) => {
+                        let _ = tx.send(Command::PageUp {
+                            port: served.port(),
+                            remember: !page_given,
+                        });
+                        if let Ok(mut slot) = page.lock() {
+                            *slot = Some(served);
+                        }
+                    }
+                    Err(problem) => {
+                        lunalux_log::say!("viewer-dev: no settings page — {problem}");
+                    }
+                }
                 let _ = tx.send(Command::Started(desk));
             })
         },
@@ -260,7 +264,7 @@ pub fn run(options: Options) -> Result<(), String> {
     // client and the engine; the windows' receivers leave the node when
     // the client goes (their routes are kept for next time), and the
     // engine is stopped last.
-    drop(page);
+    drop(page.lock().ok().and_then(|mut slot| slot.take()));
     let _ = tx.send(Command::Stop);
     if let Ok((client, master)) = thread.join() {
         drop(client);
@@ -296,6 +300,10 @@ fn bring_forward(store: &Store, port: Option<u16>) -> Result<(), String> {
 pub enum Command {
     /// The event loop is running, and this is how windows are opened on it.
     Started(Desk),
+    /// The settings page is being served on `port`. `remember` writes it
+    /// down when it is not the one asked for, so LunaLux's "Viewer
+    /// settings" link finds it.
+    PageUp { port: u16, remember: bool },
     /// Something happened to a window.
     Desk(DeskEvent),
     /// The settings page (or anything else speaking its API) is asking.
@@ -548,6 +556,14 @@ impl Control {
                     let answer = self.request(request);
                     let _ = reply.send(answer);
                 }
+            }
+            Command::PageUp { port, remember } => {
+                self.page_port = Some(port);
+                if remember && port != self.settings.page_port {
+                    self.settings.page_port = port;
+                    self.save();
+                }
+                self.refresh_menus();
             }
             Command::Desk(event) => self.desk_event(event),
             Command::Page(request, reply) if self.desk.is_none() && !self.quit_asked => {
