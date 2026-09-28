@@ -802,6 +802,15 @@ typedef struct {
    * ahead of [`lunalux_sender_audio_push`] to actually fill it.
    */
   uint32_t audio_ring_ms;
+  /**
+   * Non-zero: send the **audio essence alone** — no picture on the wire,
+   * none in the description (OBS-17: an operator's *Send video* off with
+   * *Send audio* on). Needs `audio_destination`; the picture's fields
+   * and `codec` are then ignored, and the host must not acquire or
+   * submit frames. **Zero is every sender before this field existed**,
+   * so a host that zero-initialises its config is unchanged.
+   */
+  int32_t audio_only;
 } LlSenderConfig;
 
 /**
