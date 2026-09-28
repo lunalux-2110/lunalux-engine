@@ -424,6 +424,7 @@ impl Connections {
             self.route_to(to_node, receiver)
                 .is_some_and(|route| route.started_sender)
         };
+        let followed = self.followed(from_node, sender_id, to_node, receiver_id);
         let mut patched = patch_offering(
             (&source_node, &source),
             sender_id,
@@ -432,7 +433,11 @@ impl Connections {
             target_is_self.then_some(local_media),
             offered,
             follow_audio,
+            &followed,
         )?;
+        if let Some(dropped) = &patched.dropped_audio {
+            self.forget(to_node, dropped);
+        }
         if offered.is_some() {
             patched.started_sender |= was_ours(receiver_id);
             if let Some(audio) = &mut patched.audio {
@@ -493,6 +498,45 @@ impl Connections {
             Some(sdp),
             follow_audio,
         )
+    }
+
+    /// The audio receivers on `to_node` that were carrying the sound of
+    /// `sender_id` on `from_node` — the ones that followed it (N-16).
+    ///
+    /// Two readings, like [`Connections::still_routed_from`]: the route
+    /// this controller made to `receiver_id`, which names its audio leg,
+    /// and the routing view, which credits a receiver to whatever it is
+    /// listening to and so also knows about routes made before this
+    /// controller started.
+    fn followed(
+        &self,
+        from_node: &str,
+        sender_id: &str,
+        to_node: &str,
+        receiver_id: &str,
+    ) -> Vec<String> {
+        let mut followed: Vec<String> = self
+            .route_to(to_node, receiver_id)
+            .and_then(|route| route.audio_receiver)
+            .into_iter()
+            .collect();
+        for node in self
+            .routing()
+            .nodes
+            .iter()
+            .filter(|node| node.key == to_node)
+        {
+            for destination in node.devices.iter().flat_map(|device| &device.destinations) {
+                if destination.essence == "audio"
+                    && destination.source_node.as_deref() == Some(from_node)
+                    && destination.source_id.as_deref() == Some(sender_id)
+                    && !followed.contains(&destination.id)
+                {
+                    followed.push(destination.id.clone());
+                }
+            }
+        }
+        followed
     }
 
     /// Whether re-making the route to `receiver_id` should carry its sound
@@ -709,6 +753,9 @@ struct Patched {
     destination: Option<String>,
     /// The audio that followed the video, when any did.
     audio: Option<AudioLeg>,
+    /// The audio receiver that had been following this source and was
+    /// unpatched because the source no longer carries sound (N-16).
+    dropped_audio: Option<String>,
 }
 
 /// The second half of one patch: the sound, on the destination's own audio
@@ -756,6 +803,7 @@ fn patch_between(
         target_media,
         None,
         true,
+        &[],
     )
 }
 
@@ -769,7 +817,10 @@ fn patch_between(
 /// stream start. Switching the sender on here would start the row a second
 /// time behind Apply's back, so an offered patch never does.
 ///
-/// `follow_audio: false` patches the picture alone (UI-06).
+/// `follow_audio: false` patches the picture alone (UI-06). `followed` is
+/// what [`follow_audio_of`] takes: the destination's audio receivers that
+/// were carrying this source's sound before.
+#[allow(clippy::too_many_arguments)]
 fn patch_offering(
     source: Talking<'_>,
     sender_id: &str,
@@ -778,6 +829,7 @@ fn patch_offering(
     target_media: Option<&LocalMedia>,
     offered: Option<&str>,
     follow_audio: bool,
+    followed: &[String],
 ) -> Result<Patched, String> {
     let (source_node, source_client) = source;
     let (target_node, target_client) = target;
@@ -965,6 +1017,7 @@ fn patch_offering(
     // for a route and has one, and a box that will not take the sound is
     // a sentence to read rather than a patch to roll back. Not at all
     // when the operator is routing pictures only (UI-06).
+    let mut dropped_audio = None;
     let audio = if follow_audio {
         follow_audio_of(
             (source_node, source_client),
@@ -974,7 +1027,9 @@ fn patch_offering(
             &receiver,
             &receivers,
             &sdp,
+            followed,
             &mut message,
+            &mut dropped_audio,
         )
     } else {
         None
@@ -986,6 +1041,7 @@ fn patch_offering(
         started_sender,
         destination,
         audio,
+        dropped_audio,
     })
 }
 
@@ -1003,6 +1059,11 @@ fn patch_offering(
 /// features). Nothing here fires unless the destination models audio
 /// separately, so a LunaLux viewer — one receiver, both essences in one
 /// transport file — is untouched.
+///
+/// `followed` names the audio receivers on the destination that were
+/// carrying this source's sound before this patch. When the source has
+/// none any more, the one of those this would have fed is unpatched and
+/// named in `dropped` (N-16).
 #[allow(clippy::too_many_arguments)]
 fn follow_audio_of(
     source: Talking<'_>,
@@ -1012,7 +1073,9 @@ fn follow_audio_of(
     receiver: &lunalux_nmos::Receiver,
     receivers: &[lunalux_nmos::Receiver],
     sdp: &str,
+    followed: &[String],
     message: &mut String,
+    dropped: &mut Option<String>,
 ) -> Option<AudioLeg> {
     let (source_node, source_client) = source;
     let (target_node, target_client) = target;
@@ -1027,18 +1090,33 @@ fn follow_audio_of(
     let audio_in = companion(receivers, receiver, Essence::Audio)?;
     let audio_name = listing_name(&audio_in.label, &audio_in.description).0;
 
-    // Where the sound comes from: the source's own audio sender when it
-    // has one, or the `m=audio` section of the transport file the picture
-    // just came out of. A spec 2110 device routes essences independently
-    // and has the first; LunaLux's own senders publish the second.
-    let paired = companion(senders, sender, Essence::Audio);
-    let carries_audio = lunalux_sdp::parse(sdp).ok().is_some_and(|parsed| {
-        lunalux_nmos::AudioStream::from_sdp(sdp, &parsed.description).is_some()
-    });
-    let audio_out = match (paired, carries_audio) {
-        (Some(paired), _) => paired,
-        (None, true) => sender,
-        (None, false) => {
+    let audio_out = match sound_of(senders, sender, sdp, |other| {
+        source_client.transport_file(other).ok()
+    }) {
+        Some(audio_out) => audio_out,
+        None if followed.contains(&audio_in.id) => {
+            // Audio follows video off, too (N-16, UI-07's Apply): this input
+            // was carrying this source's sound, and the source no longer
+            // has any. Left patched, it would sit on a silent group looking
+            // routed. The sender is not touched — it still feeds the
+            // picture.
+            match unpatch_on((target_node, target_client), &audio_in.id) {
+                Ok(_) => {
+                    message.push_str(&format!(
+                        " {source_node} no longer sends sound on that output, so {audio_name} on \
+                         {target_node} was unpatched rather than left listening to a silent \
+                         group."
+                    ));
+                    *dropped = Some(audio_in.id.clone());
+                }
+                Err(e) => message.push_str(&format!(
+                    " {source_node} no longer sends sound on that output, but {audio_name} on \
+                     {target_node} could not be unpatched: {e}"
+                )),
+            }
+            return None;
+        }
+        None => {
             message.push_str(&format!(
                 " {audio_name} on {target_node} was left alone: {source_node} has no audio on \
                  that output to send it."
@@ -1140,6 +1218,37 @@ fn follow_audio_of(
     })
 }
 
+/// The sender whose sound goes with the picture `sender` sends as `sdp`:
+/// its own audio sender when it has one, `sender` itself when its own
+/// transport file carries the sound, `None` when it has none.
+///
+/// A spec 2110 device routes essences independently and has the first;
+/// LunaLux's patterns publish the second. The pair is found by what the
+/// source says before what it is called (N-16): the device's grouping,
+/// then the session its transport files share — the OBS output's only word
+/// on the matter — and only then the names. The session is not asked of a
+/// picture whose own file carries sound: that file is already the answer.
+///
+/// `fetch` reads another sender's transport file; see [`in_same_session`].
+fn sound_of<'a>(
+    senders: &'a [lunalux_nmos::Sender],
+    sender: &'a lunalux_nmos::Sender,
+    sdp: &str,
+    fetch: impl Fn(&lunalux_nmos::Sender) -> Option<String>,
+) -> Option<&'a lunalux_nmos::Sender> {
+    let carries_audio = lunalux_sdp::parse(sdp).ok().is_some_and(|parsed| {
+        lunalux_nmos::AudioStream::from_sdp(sdp, &parsed.description).is_some()
+    });
+    grouped(senders, sender, Essence::Audio)
+        .or_else(|| {
+            (!carries_audio)
+                .then(|| in_same_session(senders, sender, sdp, fetch))
+                .flatten()
+        })
+        .or_else(|| named_or_alone(senders, sender, Essence::Audio))
+        .or_else(|| carries_audio.then_some(sender))
+}
+
 /// One resource of a device, as the search for "the audio that goes with
 /// this video" reads it.
 ///
@@ -1224,13 +1333,20 @@ impl Channel for lunalux_nmos::Receiver {
 /// device with several pictures on it is not a channel, so it is not
 /// answered for.
 fn companion<'a, T: Channel>(all: &'a [T], anchor: &T, want: Essence) -> Option<&'a T> {
-    if let Some(group) = anchor.group() {
-        if let Some(found) = all.iter().find(|other| {
-            other.essence() == want && other.group().is_some_and(|g| g.group == group.group)
-        }) {
-            return Some(found);
-        }
-    }
+    grouped(all, anchor, want).or_else(|| named_or_alone(all, anchor, want))
+}
+
+/// [`companion`]'s first reading on its own: the device's `grouphint`.
+fn grouped<'a, T: Channel>(all: &'a [T], anchor: &T, want: Essence) -> Option<&'a T> {
+    let group = anchor.group()?;
+    all.iter().find(|other| {
+        other.essence() == want && other.group().is_some_and(|g| g.group == group.group)
+    })
+}
+
+/// [`companion`]'s second and third readings: the channel's name, then a
+/// device that is one channel and nothing else.
+fn named_or_alone<'a, T: Channel>(all: &'a [T], anchor: &T, want: Essence) -> Option<&'a T> {
     let stem = anchor.stem();
     if let Some(found) = all.iter().find(|other| {
         other.essence() == want && other.device_id() == anchor.device_id() && other.stem() == stem
@@ -1251,6 +1367,57 @@ fn companion<'a, T: Channel>(all: &'a [T], anchor: &T, want: Essence) -> Option<
         [only] => Some(only),
         _ => None,
     }
+}
+
+/// The audio sender on `anchor`'s device whose transport file describes the
+/// same SDP session as `anchor_sdp` (N-16).
+///
+/// This is what the OBS output says about its pair, and it says nothing
+/// else: its two senders are labelled `<name> — video` and `<name> — audio`,
+/// described by two different sentences, untagged, and hang off the one
+/// device every sender on that machine shares — so neither the grouping nor
+/// the name readings of [`companion`] could answer, and the bench day of
+/// 2026-09-27 had to patch its sound by hand. But both transport files are
+/// cut from one description, so they carry one `o=` line: the same session,
+/// from the same origin. RFC 8866 makes `o=` (less its version) the
+/// session's globally unique identifier, so two files that share it are
+/// two halves of one thing by the source's own word.
+///
+/// IS-04's `source_id` would have been the other candidate, and is not
+/// one: an IS-04 source has a format, so a video flow and an audio flow
+/// never share one, and LunaLux's node mints a source per sender besides.
+///
+/// Only senders of the anchor's own device are asked, each for its file,
+/// and exactly one must agree — two answers is ambiguity, and ambiguity
+/// answers `None` here as everywhere else in the search. `fetch` is the
+/// transport-file read, passed in so the rule can be tested without a node.
+fn in_same_session<'a>(
+    all: &'a [lunalux_nmos::Sender],
+    anchor: &lunalux_nmos::Sender,
+    anchor_sdp: &str,
+    fetch: impl Fn(&lunalux_nmos::Sender) -> Option<String>,
+) -> Option<&'a lunalux_nmos::Sender> {
+    let session = session_of(anchor_sdp)?;
+    let mut matching = all.iter().filter(|other| {
+        other.essence == Essence::Audio
+            && other.id != anchor.id
+            && other.device_id == anchor.device_id
+            && fetch(other).and_then(|sdp| session_of(&sdp)).as_ref() == Some(&session)
+    });
+    match (matching.next(), matching.next()) {
+        (Some(only), None) => Some(only),
+        _ => None,
+    }
+}
+
+/// A transport file's session identity: its `o=` line without the version,
+/// which RFC 8866 §5.2 says changes whenever the description does.
+fn session_of(sdp: &str) -> Option<lunalux_sdp::model::Origin> {
+    let origin = lunalux_sdp::parse(sdp).ok()?.description.origin;
+    Some(lunalux_sdp::model::Origin {
+        sess_version: String::new(),
+        ..origin
+    })
 }
 
 /// The sentence for a sender this controller did not start.
@@ -2020,6 +2187,10 @@ mod tests {
         /// the one a converter's separate audio receiver has to be carved
         /// a description out of.
         paired_audio: Vec<(String, u16)>,
+        /// Senders whose transport files share one SDP session, by id,
+        /// with the session id — the OBS output's two senders (N-16).
+        /// Every other sender's session is its own id.
+        sessions: Vec<(String, String)>,
         /// Its receivers: (id, name).
         receivers: Vec<(String, String)>,
         /// What each receiver ended up listening to, by id.
@@ -2151,8 +2322,15 @@ mod tests {
     }
 
     fn sdp_for(group: &str, port: u16) -> String {
+        session_sdp_for("1", group, port)
+    }
+
+    /// [`sdp_for`] in the SDP session `session` — the `o=` line's
+    /// session id, which is what says two transport files are halves of
+    /// one description (N-16).
+    fn session_sdp_for(session: &str, group: &str, port: u16) -> String {
         format!(
-            "v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\ns=fake\r\nt=0 0\r\n\
+            "v=0\r\no=- {session} 1 IN IP4 127.0.0.1\r\ns=fake\r\nt=0 0\r\n\
              m=video {port} RTP/AVP 96\r\nc=IN IP4 {group}/64\r\n\
              a=rtpmap:96 raw/90000\r\n\
              a=fmtp:96 sampling=YCbCr-4:2:2; depth=10; width=1920; height=1080; \
@@ -2171,13 +2349,19 @@ mod tests {
         )
     }
 
-    /// An audio-only transport file, which is what a device with a
-    /// separate audio sender serves.
-    fn audio_sdp_for(group: &str, port: u16) -> String {
+    /// An audio-only transport file in the SDP session `session`, which is
+    /// what a device with a separate audio sender serves.
+    fn audio_session_sdp_for(session: &str, group: &str, port: u16) -> String {
         format!(
-            "v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\ns=fake\r\nt=0 0\r\n{}",
+            "v=0\r\no=- {session} 1 IN IP4 127.0.0.1\r\ns=fake\r\nt=0 0\r\n{}",
             audio_section(group, port)
         )
+    }
+
+    /// Whether a fake resource named `name` carries sound: the converter's
+    /// `SDI 1/Audio` spelling, or the OBS output's `<name> — audio`.
+    fn is_audio(name: &str) -> bool {
+        name.contains("/Audio") || name.ends_with("— audio")
     }
 
     fn respond(
@@ -2221,9 +2405,25 @@ mod tests {
                 .map(|(id, name, _, _, _)| {
                     format!(
                         r#"{{"id":"{id}","description":"{name}","label":"{name}",
-                             "device_id":"{DEVICE}",
+                             "device_id":"{DEVICE}","flow_id":"flow-{id}",
                              "manifest_href":"http://127.0.0.1:{port}/x-manifest/{id}.sdp"}}"#
                     )
+                })
+                .collect::<Vec<_>>()
+                .join(",");
+            return (200, json, format!("[{listed}]"));
+        }
+        // What each sender's flow carries — how a real node says which
+        // essence a sender is, whatever it is called.
+        if path.ends_with("/flows") {
+            let listed = state
+                .lock()
+                .unwrap()
+                .senders
+                .iter()
+                .map(|(id, name, _, _, _)| {
+                    let format = if is_audio(name) { "audio" } else { "video" };
+                    format!(r#"{{"id":"flow-{id}","format":"urn:x-nmos:format:{format}"}}"#)
                 })
                 .collect::<Vec<_>>()
                 .join(",");
@@ -2236,7 +2436,7 @@ mod tests {
                 .receivers
                 .iter()
                 .map(|(id, name)| {
-                    let format = if name.contains("/Audio") {
+                    let format = if is_audio(name) {
                         "urn:x-nmos:format:audio"
                     } else {
                         "urn:x-nmos:format:video"
@@ -2265,8 +2465,18 @@ mod tests {
                 // but there is nothing on its input" — the converter's own
                 // answer for an SDI socket with no cable in it.
                 Some((sender, name, _, group, port)) if !group.is_empty() => {
-                    let body = if name.contains("/Audio") {
-                        audio_sdp_for(group, *port)
+                    // Every sender its own session unless the test put two
+                    // in one — the fake used to share one `o=` line across
+                    // all of them, which N-16's rule would read as "all
+                    // one source".
+                    let session = state
+                        .sessions
+                        .iter()
+                        .find(|(held, _)| held == sender)
+                        .map(|(_, session)| session.clone())
+                        .unwrap_or_else(|| sender.clone());
+                    let body = if is_audio(name) {
+                        audio_session_sdp_for(&session, group, *port)
                     } else {
                         match state
                             .paired_audio
@@ -2274,9 +2484,10 @@ mod tests {
                             .find(|(paired, _)| paired == sender)
                         {
                             Some((_, audio_port)) => {
-                                sdp_for(group, *port) + &audio_section(group, *audio_port)
+                                session_sdp_for(&session, group, *port)
+                                    + &audio_section(group, *audio_port)
                             }
-                            None => sdp_for(group, *port),
+                            None => session_sdp_for(&session, group, *port),
                         }
                     };
                     (200, "application/sdp", body)
@@ -2352,7 +2563,7 @@ mod tests {
                             .unwrap()
                             .receivers
                             .iter()
-                            .any(|(receiver, name)| receiver == &id && name.contains("/Audio"));
+                            .any(|(receiver, name)| receiver == &id && is_audio(name));
                         if audio_receiver { audio } else { video }
                             .map(|destination| destination.to_string())
                     });
@@ -2557,6 +2768,7 @@ mod tests {
             None,
             None,
             false,
+            &[],
         )
         .expect("the patch must go through");
 
@@ -2619,6 +2831,7 @@ mod tests {
             None,
             Some(offered),
             true,
+            &[],
         )
         .expect("the patch must go through");
 
@@ -3268,6 +3481,379 @@ mod tests {
         assert_eq!(follows(1), Some("c1a"));
         assert_eq!(follows(3), Some("c2a"));
         assert_eq!(follows(0), None, "a viewer slot has no sound to carry");
+    }
+
+    /// N-16: the three pair shapes the bench has, each finding its own
+    /// sound by what the source says rather than by how it is spelled.
+    ///
+    /// - **Converter**: a video and an audio sender per SDI channel, tagged
+    ///   with the channel's `grouphint`.
+    /// - **Pattern**: one sender whose transport file carries both.
+    /// - **OBS output**: two senders, `<name> — video` and `<name> — audio`,
+    ///   untagged, described by two different sentences, on the device
+    ///   every sender on that machine shares — paired only by the SDP
+    ///   session their two transport files are cut from.
+    #[test]
+    fn every_pair_shape_on_the_bench_finds_its_own_sound() {
+        let sender = |id: &str,
+                      label: &str,
+                      description: &str,
+                      essence,
+                      device: &str,
+                      group: Option<&str>| lunalux_nmos::Sender {
+            id: id.into(),
+            description: description.into(),
+            label: label.into(),
+            essence,
+            device_id: device.into(),
+            group: group.map(|g| lunalux_nmos::GroupHint {
+                group: g.to_string(),
+                role: String::new(),
+            }),
+            manifest_href: String::new(),
+        };
+        let found =
+            |all: &[lunalux_nmos::Sender], anchor: usize, sdp: &str, files: &[(&str, String)]| {
+                sound_of(all, &all[anchor], sdp, |other| {
+                    files
+                        .iter()
+                        .find(|(id, _)| *id == other.id)
+                        .map(|(_, sdp)| sdp.clone())
+                })
+                .map(|s| s.id.clone())
+            };
+
+        // Converter: the channel's grouping, even where every file on the
+        // box happened to share one origin line.
+        let converter = vec![
+            sender("s1", "SDI 1", "SDI 1", Essence::Video, "ch1", Some("Send0")),
+            sender(
+                "s2a",
+                "SDI 2",
+                "SDI 2/Audio",
+                Essence::Audio,
+                "ch2",
+                Some("Send1"),
+            ),
+            sender(
+                "s1a",
+                "SDI 1",
+                "SDI 1/Audio",
+                Essence::Audio,
+                "ch1",
+                Some("Send0"),
+            ),
+        ];
+        let box_files = [
+            ("s1a", audio_session_sdp_for("1", "239.10.10.1", 5006)),
+            ("s2a", audio_session_sdp_for("1", "239.10.10.2", 5006)),
+        ];
+        assert_eq!(
+            found(
+                &converter,
+                0,
+                &session_sdp_for("1", "239.10.10.1", 5004),
+                &box_files
+            ),
+            Some("s1a".into()),
+            "converter"
+        );
+
+        // Pattern: its own file carries the sound, and a stranger's audio
+        // on the same device — the OBS output's — is never preferred.
+        let machine = vec![
+            sender(
+                "p1",
+                "Pattern 1",
+                "LunaLux test pattern",
+                Essence::Video,
+                "m",
+                None,
+            ),
+            sender(
+                "p2",
+                "Pattern 2",
+                "LunaLux test pattern",
+                Essence::Video,
+                "m",
+                None,
+            ),
+            sender(
+                "obs-v",
+                "Prawnstar OBS — video",
+                "What OBS is showing on this machine, as ST 2110-20",
+                Essence::Video,
+                "m",
+                None,
+            ),
+            sender(
+                "obs-a",
+                "Prawnstar OBS — audio",
+                "What OBS is playing on this machine, as ST 2110-30",
+                Essence::Audio,
+                "m",
+                None,
+            ),
+            sender(
+                "wall-a",
+                "Wall — audio",
+                "The wall's sound",
+                Essence::Audio,
+                "m",
+                None,
+            ),
+        ];
+        let obs_files = [
+            (
+                "obs-a",
+                audio_session_sdp_for("524605692", "239.20.20.5", 5006),
+            ),
+            ("wall-a", audio_session_sdp_for("99", "239.20.20.9", 5006)),
+        ];
+        let with_tone =
+            session_sdp_for("p1", "239.20.20.1", 5004) + &audio_section("239.20.20.1", 5006);
+        assert_eq!(
+            found(&machine, 0, &with_tone, &obs_files),
+            Some("p1".into()),
+            "pattern"
+        );
+        assert_eq!(
+            found(
+                &machine,
+                1,
+                &session_sdp_for("p2", "239.20.20.2", 5004),
+                &obs_files
+            ),
+            None,
+            "a pattern without tone has no sound, and borrows nobody's"
+        );
+
+        // OBS output: the session its two files share.
+        let obs_video = session_sdp_for("524605692", "239.20.20.5", 5004);
+        assert_eq!(
+            found(&machine, 2, &obs_video, &obs_files),
+            Some("obs-a".into()),
+            "OBS output"
+        );
+        // Without the session there is nothing else to go on — which is
+        // the bench day of 2026-09-27 exactly.
+        assert_eq!(found(&machine, 2, &obs_video, &[]), None);
+    }
+
+    /// N-16: the session rule refuses what it cannot tell apart — two audio
+    /// senders in the picture's session is ambiguity — and never reaches
+    /// across to another device, whatever its files say.
+    #[test]
+    fn a_shared_session_pairs_only_one_audio_sender_on_the_same_device() {
+        let sender = |id: &str, essence, device: &str| lunalux_nmos::Sender {
+            id: id.into(),
+            description: id.into(),
+            label: id.into(),
+            essence,
+            device_id: device.into(),
+            group: None,
+            manifest_href: String::new(),
+        };
+        let video = session_sdp_for("7", "239.1.1.1", 5004);
+        let same = audio_session_sdp_for("7", "239.1.1.1", 5006);
+        let all = vec![
+            sender("v", Essence::Video, "d"),
+            sender("a1", Essence::Audio, "d"),
+            sender("a2", Essence::Audio, "d"),
+            sender("far", Essence::Audio, "other"),
+        ];
+        let only = |ids: &'static [&'static str]| {
+            let same = same.clone();
+            move |other: &lunalux_nmos::Sender| {
+                ids.contains(&other.id.as_str()).then(|| same.clone())
+            }
+        };
+        assert_eq!(
+            in_same_session(&all, &all[0], &video, only(&["a1"])).map(|s| s.id.as_str()),
+            Some("a1")
+        );
+        assert_eq!(
+            in_same_session(&all, &all[0], &video, only(&["a1", "a2"])),
+            None,
+            "two in the session: ambiguous"
+        );
+        assert_eq!(
+            in_same_session(&all, &all[0], &video, only(&["far"])),
+            None,
+            "another device's file is not asked"
+        );
+        // The version is not the session: a description that changed
+        // since is still the same session.
+        let newer = same.replace("o=- 7 1 ", "o=- 7 2 ");
+        assert_eq!(
+            in_same_session(&all, &all[0], &video, |other: &lunalux_nmos::Sender| {
+                (other.id == "a1").then(|| newer.clone())
+            })
+            .map(|s| s.id.as_str()),
+            Some("a1")
+        );
+    }
+
+    /// N-16, the bench-day finding end to end: the OBS output's picture
+    /// patched to a converter brings its sound to the converter's audio
+    /// input, from the OBS output's own audio sender — not a pattern's, and
+    /// not another audio sender on the same machine.
+    #[test]
+    fn the_obs_outputs_sound_follows_its_picture_to_a_converter() {
+        let a = FakeNode::start(
+            "prawnstar",
+            FakeState {
+                senders: vec![
+                    (
+                        "p1".into(),
+                        "Pattern 1".into(),
+                        true,
+                        "239.20.20.1".into(),
+                        5004,
+                    ),
+                    (
+                        "obs-v".into(),
+                        "Prawnstar OBS — video".into(),
+                        true,
+                        "239.20.20.5".into(),
+                        5004,
+                    ),
+                    (
+                        "obs-a".into(),
+                        "Prawnstar OBS — audio".into(),
+                        true,
+                        "239.20.20.5".into(),
+                        5006,
+                    ),
+                    (
+                        "wall-a".into(),
+                        "Wall — audio".into(),
+                        true,
+                        "239.20.20.9".into(),
+                        5006,
+                    ),
+                ],
+                paired_audio: vec![("p1".into(), 5006)],
+                sessions: vec![
+                    ("obs-v".into(), "524605692".into()),
+                    ("obs-a".into(), "524605692".into()),
+                ],
+                routable: true,
+                ..Default::default()
+            },
+        );
+        let b = FakeNode::start(
+            "BMD_Unit_A",
+            FakeState {
+                receivers: vec![
+                    ("r1".into(), "SDI 1".into()),
+                    ("r1a".into(), "SDI 1/Audio".into()),
+                ],
+                routable: true,
+                ..Default::default()
+            },
+        );
+
+        let patched = patch_between(
+            ("prawnstar", &a.client("prawnstar")),
+            "obs-v",
+            ("BMD_Unit_A", &b.client("BMD_Unit_A")),
+            "r1",
+            None,
+        )
+        .expect("the patch must go through");
+
+        assert_eq!(b.routed("r1"), (true, Some("239.20.20.5:5004".into())));
+        assert_eq!(
+            b.routed("r1a"),
+            (true, Some("239.20.20.5:5006".into())),
+            "{}",
+            patched.message
+        );
+        let audio = patched.audio.expect("the sound followed");
+        assert_eq!(audio.sender_id, "obs-a");
+        assert!(
+            patched
+                .message
+                .contains("Its audio followed to SDI 1/Audio on BMD_Unit_A"),
+            "{}",
+            patched.message
+        );
+    }
+
+    /// N-16 (UI-07's Apply): a route whose sound followed its picture, re-made
+    /// with a description that has no sound any more — tone switched off —
+    /// unpatches the audio input rather than leaving it listening to a
+    /// silent group, says so in the sentence Apply writes to the row's log,
+    /// and leaves the sender alone, since it still feeds the picture. The
+    /// audio leg is forgotten, so a later unpatch has nothing more to undo.
+    #[test]
+    fn a_source_that_stops_carrying_sound_unpatches_the_audio_that_followed_it() {
+        let a = FakeNode::start(
+            "Pattern Mac",
+            FakeState {
+                senders: vec![(
+                    "s1".into(),
+                    "Pattern 1".into(),
+                    true,
+                    "239.20.20.1".into(),
+                    5004,
+                )],
+                paired_audio: vec![("s1".into(), 5006)],
+                routable: true,
+                ..Default::default()
+            },
+        );
+        let b = FakeNode::start(
+            "Converter",
+            FakeState {
+                receivers: vec![
+                    ("r1".into(), "SDI 1".into()),
+                    ("r1a".into(), "SDI 1/Audio".into()),
+                ],
+                routable: true,
+                ..Default::default()
+            },
+        );
+        let directory = Arc::new(NodeDirectory::for_test(vec![
+            (a.discovered("a"), false),
+            (b.discovered("b"), false),
+        ]));
+        let connections = Connections::start(Arc::clone(&directory));
+        wait_until(
+            || connections.routing().nodes.len() == 2,
+            Duration::from_secs(5),
+        );
+        let media = LocalMedia {
+            usable: true,
+            reason: None,
+        };
+
+        connections
+            .patch("a", "s1", "b", "r1", &media, true)
+            .expect("the patch must go through");
+        assert_eq!(b.routed("r1a"), (true, Some("239.20.20.1:5006".into())));
+
+        // Tone off: Apply re-patches with the picture alone.
+        let said = connections
+            .repatch("a", "s1", "b", "r1", &sdp_for("239.20.20.1", 5004), &media)
+            .expect("the re-patch must go through");
+
+        assert_eq!(b.routed("r1"), (true, Some("239.20.20.1:5004".into())));
+        assert!(!b.routed("r1a").0, "the audio input is unpatched: {said}");
+        assert!(
+            said.contains(
+                "no longer sends sound on that output, so SDI 1/Audio on Converter was unpatched"
+            ),
+            "{said}"
+        );
+        assert!(a.sending("s1"), "the sender still feeds the picture");
+
+        let undone = connections.unpatch("b", "r1").expect("the unpatch works");
+        assert!(
+            !undone.contains("SDI 1/Audio"),
+            "nothing more to undo: {undone}"
+        );
     }
 
     /// R-26, ADR 0020 §5: the question that decides whether a patch can
