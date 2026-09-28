@@ -164,23 +164,38 @@ impl Identity {
     /// its flow), and a file caught halfway through describes a sender
     /// whose flow has a different name.
     ///
+    /// **What a controller had on air moves with the id** (V-06). The
+    /// node's route memory (`<identity>.active.json`, the crate's `memory`
+    /// module) files a remembered activation under the resource key — the
+    /// `receiver:`/`sender:` line here without its prefix — so a resource
+    /// that kept its UUID but lost its route would come back to its
+    /// controller looking unrouted. For every `receiver:` or `sender:` key
+    /// that moved, the entry filed under it moves too, by the same rules:
+    /// nothing under the old key does nothing, and an entry already under
+    /// the new key wins. Only keys whose *id* moved carry a route: a route
+    /// belongs to the resource a controller saw, and one that kept its
+    /// predecessor's id is the only one that is still that resource.
+    ///
     /// Returns how many keys actually moved, which is what a host needs to
     /// decide whether the migration is worth mentioning to the operator.
     pub fn migrate_keys(&mut self, moves: &[(String, String)]) -> usize {
-        let mut moved = 0;
+        let mut moved = Vec::new();
         for (from, to) in moves {
             if from == to || self.ids.contains_key(to.as_str()) {
                 continue;
             }
             if let Some(id) = self.ids.remove(from.as_str()) {
                 self.ids.insert(to.clone(), id);
-                moved += 1;
+                moved.push((from.clone(), to.clone()));
             }
         }
-        if moved > 0 {
+        if !moved.is_empty() {
             self.save();
+            if let Some(path) = &self.path {
+                crate::memory::migrate_keys(&crate::memory::path_beside(path), &moved);
+            }
         }
-        moved
+        moved.len()
     }
 
     /// The id on file for `key`, without minting one if there is none.
