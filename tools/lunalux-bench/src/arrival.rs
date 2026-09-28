@@ -57,7 +57,8 @@ use socket2::{Domain, Protocol, Socket, Type};
 pub const ARRIVING_THRESHOLD: u32 = 1000;
 
 /// Datagrams enough to answer "is it arriving" with confidence, so a live
-/// stream does not have to be read for the whole of `sample_for` (M4-16).
+/// stream does not have to be read for the whole of `sample_for` (M4-16) —
+/// *once they also prove the rate* (TEST-05, see [`proven`]).
 ///
 /// A live stream at the rates this bench cares about clears this in low
 /// single-digit milliseconds; the guard's own recurring poll (`crate::app`)
@@ -140,7 +141,7 @@ pub fn sample(
     let mut buf = [std::mem::MaybeUninit::<u8>::uninit(); 2048];
     let started = Instant::now();
     let mut seen: u64 = 0;
-    while started.elapsed() < sample_for && seen < ENOUGH_PACKETS {
+    while started.elapsed() < sample_for && !proven(seen, started.elapsed()) {
         match socket.recv(&mut buf) {
             Ok(_) => seen += 1,
             // Timed out with nothing there: keep waiting out the sample.
@@ -150,10 +151,29 @@ pub fn sample(
             Err(e) => return Err(format!("listening for video: {e}")),
         }
     }
-    let elapsed = started.elapsed().as_secs_f64().max(0.001);
     Ok(Arrival {
-        packets_per_second: (seen as f64 / elapsed) as u32,
+        packets_per_second: rate(seen, started.elapsed()),
     })
+}
+
+/// Datagrams per second over `elapsed`, rounded down.
+fn rate(seen: u64, elapsed: Duration) -> u32 {
+    (seen as f64 / elapsed.as_secs_f64().max(0.001)) as u32
+}
+
+/// Whether what has been seen so far already answers "yes, arriving", so
+/// the rest of the window need not be read.
+///
+/// Both halves, never the count alone (TEST-05). This used to stop at
+/// [`ENOUGH_PACKETS`] whatever time they took, and report the rate over
+/// that stretch. One scheduling stall of this thread at the start of the
+/// window — 50 ms is ordinary on a loaded machine — then turned a stream
+/// arriving at 100,000 packets a second into "50 packets in 60 ms", 833 a
+/// second, under the threshold: "Nothing is arriving" about live video.
+/// Stopping early is now only ever a *yes*; a no still waits out the whole
+/// window, as a silent group always did.
+fn proven(seen: u64, elapsed: Duration) -> bool {
+    seen >= ENOUGH_PACKETS && rate(seen, elapsed) >= ARRIVING_THRESHOLD
 }
 
 #[cfg(test)]
@@ -161,6 +181,49 @@ mod tests {
     use super::*;
     use lunalux_ports::free_port;
     use std::net::UdpSocket;
+
+    /// TEST-05's bug, as arithmetic: fifty datagrams that took 60 ms to
+    /// read are not yet an answer, because they do not prove the
+    /// threshold; the same fifty in 10 ms are.
+    #[test]
+    fn enough_packets_stop_the_sample_only_once_they_prove_the_rate() {
+        assert!(!proven(ENOUGH_PACKETS, Duration::from_millis(60)));
+        assert!(proven(ENOUGH_PACKETS, Duration::from_millis(10)));
+        assert!(!proven(ENOUGH_PACKETS - 1, Duration::from_millis(1)));
+        // And a long window with the rate but not yet the count waits too.
+        assert!(!proven(ENOUGH_PACKETS - 1, Duration::from_micros(10)));
+    }
+
+    /// The same bug, on a socket: a stream that is arriving at full tilt,
+    /// but whose first datagram lands 100 ms into the window — which is
+    /// exactly what a sampler descheduled for 100 ms sees — is arriving.
+    /// Before TEST-05 this read fifty packets over ~100 ms, ~500 a second,
+    /// and said nothing was there.
+    #[test]
+    fn a_stream_that_starts_late_in_the_window_is_still_arriving() {
+        let port = free_port();
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let sending = {
+            let stop = std::sync::Arc::clone(&stop);
+            std::thread::spawn(move || {
+                let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+                std::thread::sleep(Duration::from_millis(100));
+                while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    let _ = socket.send_to(&[0u8; 64], ("127.0.0.1", port));
+                }
+            })
+        };
+        let arrival = sample(
+            Ipv4Addr::LOCALHOST,
+            port,
+            Ipv4Addr::LOCALHOST,
+            Duration::from_millis(600),
+        )
+        .expect("a unicast sample");
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        sending.join().unwrap();
+        assert!(arrival.is_arriving(), "{arrival:?}");
+    }
 
     #[test]
     fn a_silent_group_reports_nothing_arriving() {
