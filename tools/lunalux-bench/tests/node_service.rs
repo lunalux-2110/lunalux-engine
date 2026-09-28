@@ -203,6 +203,54 @@ fn an_activation_for_an_apps_receiver_goes_to_the_app_not_to_bench() {
     std::fs::remove_dir_all(dir).ok();
 }
 
+/// MV-18, through the real host: a controller patches a sender into an
+/// app's receiver, naming it by IS-04 id as IS-05 does, and the app is told
+/// what the engine's routing view calls that sender — the words its tile
+/// will say. The view is stood in for by the lookup `App::spawn_discovery`
+/// hands the service (discovery needs a network this test does not have);
+/// the view's own naming is `connections::sender_name`'s test.
+#[test]
+fn an_activation_tells_the_app_what_the_network_calls_its_sender() {
+    let (app, page, dir) = bench("sender-name");
+    const SENDER: &str = "0f7c3e1a-5b2d-4c8e-9a1f-2d3c4b5a6e7f";
+    app.node_service()
+        .name_senders(|id| (id == SENDER).then(|| "BMD Unit A · SDI 1".to_string()));
+    let client = Client::attach("lunalux-multiview", "1", port_of(&page));
+    client.register_receiver("tile-1", "multiview.Tile 1", "", None);
+    until("the tile to reach the node", || {
+        id_of(&app, "multiview.Tile 1").is_some()
+    });
+    let id = id_of(&app, "multiview.Tile 1").expect("registered");
+
+    let answer = app.node().respond(
+        "PATCH",
+        &format!("/x-nmos/connection/v1.1/single/receivers/{id}/staged"),
+        Some(
+            &json!({
+                "sender_id": SENDER,
+                "master_enable": true,
+                "transport_file": { "type": "application/sdp", "data": SDP },
+                "activation": { "mode": "activate_immediate" },
+            })
+            .to_string(),
+        ),
+    );
+    assert_eq!(answer.response.status, 200, "{}", answer.response.body);
+    for change in &answer.changes {
+        app.apply_receiver_change(change);
+    }
+
+    let mut arrived = None;
+    until("the activation to reach the app", || {
+        arrived = client.take_change("tile-1");
+        arrived.as_ref().is_some_and(|change| change.receiving)
+    });
+    let change = arrived.expect("an activation");
+    assert_eq!(change.sender_id.as_deref(), Some(SENDER));
+    assert_eq!(change.sender_name.as_deref(), Some("BMD Unit A · SDI 1"));
+    std::fs::remove_dir_all(dir).ok();
+}
+
 /// The worry a long poll always raises, answered: while an application is
 /// parked on the changes route, the page this server exists for is still
 /// answering, promptly.

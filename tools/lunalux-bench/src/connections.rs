@@ -338,6 +338,19 @@ impl Connections {
             .clone()
     }
 
+    /// What the network calls one sender, by its IS-04 id — see
+    /// [`sender_name`].
+    pub fn sender_name(&self, id: &str) -> Option<String> {
+        sender_name(
+            &self
+                .shared
+                .routing
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner),
+            id,
+        )
+    }
+
     /// Rebuilds on the next tick rather than at the next [`POLL`].
     pub fn refresh_now(&self) {
         self.shared.wanted.store(true, Ordering::Release);
@@ -1711,6 +1724,28 @@ fn cannot_decode(
         listing_name(&receiver.label, &receiver.description).0,
         receiver.media_types.join(", "),
     ))
+}
+
+/// What the network calls a sender, by its IS-04 id: its node's label and
+/// its own, as this list shows them — `BMD Unit A · SDI 1` (MV-18). The
+/// engine hands it to the node service, so a wall tile the sender is
+/// patched into reads the way discovery names it. `None` for a sender the
+/// list has not seen.
+pub fn sender_name(routing: &Routing, id: &str) -> Option<String> {
+    routing.nodes.iter().find_map(|node| {
+        node.devices
+            .iter()
+            .flat_map(|device| &device.sources)
+            .find(|source| source.id == id)
+            .map(|source| {
+                format!(
+                    "{}{}{}",
+                    node.label,
+                    lunalux_config::STREAM_NAME_SEPARATOR,
+                    source.name
+                )
+            })
+    })
 }
 
 /// Fills in "which sender is sending there" across the whole list.
@@ -3861,6 +3896,18 @@ mod tests {
             routing.nodes[1].devices[0].destinations[0].source_node,
             None
         );
+    }
+
+    /// MV-18: a sender is named the way this list shows it — its node,
+    /// then itself — for the tile it is patched into to say.
+    #[test]
+    fn a_sender_is_named_by_its_node_and_itself() {
+        let routing = routing_with_an_unattributed_receiver();
+        assert_eq!(
+            sender_name(&routing, "s1").as_deref(),
+            Some("Pattern Mac · Demo")
+        );
+        assert_eq!(sender_name(&routing, "nobody"), None);
     }
 
     /// A Mac sending, a converter receiving it, and a sender that does not
