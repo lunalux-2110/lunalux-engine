@@ -81,6 +81,9 @@ struct Cli {
 fn main() -> ExitCode {
     // First, while this process is still one thread: see the function.
     lunalux_nmos::dnssd::quiet_compat_warnings();
+    // R-43: likewise one thread, so every thread after this one inherits
+    // the mask; the waiter that uses it starts once there is an engine.
+    lunalux_bench::startup::hold_termination_signals();
 
     let cli = Cli::parse();
 
@@ -126,6 +129,14 @@ fn main() -> ExitCode {
     let path = loaded.path.clone();
     let app = App::new(config.clone(), path.clone());
     app.spawn_status_poller();
+    // R-43: `systemctl stop` (an upgrade, a removal) and Ctrl-C quit the
+    // way `/api/shutdown` does — off the registry, clock down.
+    {
+        let app = std::sync::Arc::clone(&app);
+        lunalux_bench::startup::quit_cleanly_on_termination("lunalux-bench", move || {
+            app.shut_down()
+        });
+    }
 
     // Both this binary and the .app bring NMOS up the same way, through
     // one function, because they did not once and the .app shipped without

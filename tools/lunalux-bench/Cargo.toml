@@ -23,6 +23,12 @@ path = "src/main.rs"
 name = "lunalux-bench-app"
 path = "src/bin/app_macos.rs"
 
+# R-43: LunaLux Settings.app's executable — the engine's page in a window
+# of its own. A one-line stub on every other OS, as above.
+[[bin]]
+name = "lunalux-settings-app"
+path = "src/bin/settings_macos.rs"
+
 [dependencies]
 # R-24: `kill(2)` for the Processes panel's Stop button. Already a
 # workspace dependency (lunalux-net's getifaddrs/ioctl/poll), rust-lang
@@ -66,6 +72,10 @@ lunalux-log.workspace = true
 objc2.workspace = true
 objc2-app-kit.workspace = true
 objc2-foundation.workspace = true
+# R-43: LunaLux Settings.app's window (src/bin/settings_macos.rs). See
+# the workspace Cargo.toml for the justification.
+objc2-web-kit.workspace = true
+block2.workspace = true
 
 [[test]]
 name = "smoke"
