@@ -21,7 +21,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use lunalux_stream::{Engine, ReceiverConfig};
+use lunalux_net::{RxPacket, RxStatsSnapshot};
+use lunalux_stream::{Engine, PacketSource, ReceiverConfig};
 use lunalux_timebase::{MockTimeBase, TimeBase};
 use support::{Capture, ReplaySource};
 
@@ -61,6 +62,44 @@ const SDP: &str = "bmd_1080p60_colorbars.sdp";
 const GROUP: Ipv4Addr = Ipv4Addr::new(239, 10, 10, 1);
 const PORT: u16 = 5004;
 const PACKETS_PER_FRAME: u64 = 4320;
+/// The frame queue's depth below — and how many frames the replay may run
+/// ahead of this test's consumer (see [`Lockstep`]).
+const QUEUED_FRAMES: usize = 2;
+
+/// Frames this test's consumer has taken, shared with [`Lockstep`].
+static TAKEN: AtomicU64 = AtomicU64::new(0);
+
+/// The replay, handed to the session no faster than this test takes frames
+/// back out: never more than [`QUEUED_FRAMES`] frames ahead of the consumer.
+///
+/// TEST-05. The bare replay is unpaced — thousands of packets as fast as
+/// the session thread can take them — so on a loaded machine a consumer
+/// descheduled for a few milliseconds came back to a queue that had already
+/// evicted a frame (`frames_dropped_consumer: 1`), and the run failed its
+/// "clean path" precondition for a reason that had nothing to do with
+/// allocation. A live flow cannot outrun its consumer by a whole queue in a
+/// few milliseconds; this makes the replay behave the same way. Every
+/// packet still goes through the real session, and buffers are still
+/// recycled on every frame. Allocation-free: one atomic load per packet.
+struct Lockstep(ReplaySource, u64);
+
+impl PacketSource for Lockstep {
+    fn try_recv(&mut self) -> Option<RxPacket> {
+        let allowed = (TAKEN.load(Ordering::Acquire) + QUEUED_FRAMES as u64) * PACKETS_PER_FRAME;
+        if self.1 >= allowed {
+            return None;
+        }
+        let packet = self.0.try_recv()?;
+        self.1 += 1;
+        Some(packet)
+    }
+    fn is_running(&self) -> bool {
+        self.0.is_running()
+    }
+    fn stats_snapshot(&self) -> RxStatsSnapshot {
+        self.0.stats_snapshot()
+    }
+}
 
 #[test]
 fn steady_state_frame_assembly_allocates_nothing() {
@@ -84,18 +123,21 @@ fn steady_state_frame_assembly_allocates_nothing() {
         // Deliberately tight: three frame buffers and a two-frame queue, so
         // buffers are recycled continuously rather than there being one spare
         // per frame in the capture.
-        .with_frame_buffers(3, 2);
+        .with_frame_buffers(3, QUEUED_FRAMES);
 
     let clock = Arc::new(MockTimeBase::new());
     let mut engine = Engine::new(Arc::clone(&clock) as Arc<dyn TimeBase>);
     let receiver = engine
         .add_receiver_with_source(
             config,
-            ReplaySource::new(
-                payloads,
-                clock,
-                Duration::from_nanos(3_858),
-                lunalux_net::FlowId(0),
+            Lockstep(
+                ReplaySource::new(
+                    payloads,
+                    clock,
+                    Duration::from_nanos(3_858),
+                    lunalux_net::FlowId(0),
+                ),
+                0,
             ),
             lunalux_net::FlowId(0),
         )
@@ -144,6 +186,7 @@ fn steady_state_frame_assembly_allocates_nothing() {
 /// the steady state being measured.
 fn take_frame(receiver: &lunalux_stream::Receiver) -> bool {
     if receiver.frames().try_recv().is_some() {
+        TAKEN.fetch_add(1, Ordering::Release);
         return true;
     }
     assert!(

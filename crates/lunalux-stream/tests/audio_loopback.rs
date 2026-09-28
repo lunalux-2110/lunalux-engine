@@ -198,6 +198,11 @@ struct Run {
 /// One run: start a sender with an audio essence, configure an audio
 /// receiver from the sender's own SDP, and verify every packet that comes
 /// back for `duration`.
+/// One second of 1 ms packets queued for the consumer, and a pool that can
+/// fill that queue with the session still holding buffers of its own.
+const LOOPBACK_QUEUE_PACKETS: usize = 1000;
+const LOOPBACK_POOL_PACKETS: usize = 2 * LOOPBACK_QUEUE_PACKETS;
+
 fn run_loopback(config: SenderConfig, duration: Duration) -> Run {
     let format = config.audio.as_ref().expect("an audio essence").format;
     // The offset the description declares as `a=mediaclk:direct=`, so the
@@ -231,7 +236,17 @@ fn run_loopback(config: SenderConfig, duration: Duration) -> Run {
         parsed.warnings
     );
     let receiver_config = AudioReceiverConfig::from_stream_description(&parsed.description)
-        .expect("what we send, we can receive");
+        .expect("what we send, we can receive")
+        // A second of queue rather than the default 128 ms (TEST-05). The
+        // consumer below is this test's own thread, the one thread in the
+        // run at ordinary priority — the sender, its pacer and the receive
+        // session all hold real-time reservations — and it verifies every
+        // sample against the generator in a debug build. Starved past
+        // 128 ms on a loaded machine, the newest-wins queue evicts a packet
+        // and the run reads as broken audio when the wire was perfect. The
+        // default is right for a real consumer and is the product's own
+        // business; this test is about the audio, sample for sample.
+        .with_audio_buffers(LOOPBACK_POOL_PACKETS, LOOPBACK_QUEUE_PACKETS);
     let receiver = engine
         .add_audio_receiver(receiver_config)
         .expect("receiver binds and starts");

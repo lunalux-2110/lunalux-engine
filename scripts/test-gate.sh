@@ -43,19 +43,57 @@ gate_lock_acquire
 # racing this one, or macOS's per-binary first-run malware assessment
 # (syspolicyd) degrading under load. Measured on this Mac: a freshly linked
 # binary's first exec costs ~0.18s idle and 15-37s under contention, and a
-# gate links ~77 of them. So: refuse to start into a fight we know we lose.
-# GATE_ANYWAY=1 overrides, for the rare deliberate case. (The gate lock
-# above already keeps two *gates* from racing; this still catches a
-# foreign, non-gate cargo/rustc — e.g. a manual `cargo build`.)
-if [ "${GATE_ANYWAY:-}" != "1" ]; then
+# gate links ~77 of them. So: don't start into a fight we know we lose.
+# (The gate lock above already keeps two *gates* from racing; this catches
+# a foreign, non-gate cargo/rustc — another session's `cargo build`, an
+# editor's `cargo check`.)
+#
+# TEST-05: *wait* for it rather than refuse. A gate beside another
+# session's ordinary build is normal now, and a refusal just handed the
+# wait to whoever ran the gate. Bounded (GATE_FOREIGN_WAIT, 15 min), one
+# line every 30s naming what it waits for, exit 75 only after the bound.
+# Waited for *after* taking the lock, not before: a gate queued at the lock
+# must not see the running gate's own cargo as foreign and time out on it.
+# GATE_ANYWAY=1 skips the wait, for the rare deliberate case.
+GATE_FOREIGN_WAIT="${GATE_FOREIGN_WAIT:-900}"
+
+# The foreign builds, one line each: cargo's own command and the directory
+# it runs in (which session it is), or a bare rustc count when no cargo is
+# visible. Empty when nothing is building. This shell has no children yet.
+foreign_builds() {
     # BSD pgrep: -x takes one full-match regex; a comma list matches nothing.
-    OTHERS=$(pgrep -x 'cargo|rustc' 2>/dev/null | wc -l | tr -d ' ')
-    if [ "${OTHERS:-0}" -gt 0 ]; then
-        echo "test-gate: another cargo/rustc is already running (pgrep)." >&2
-        echo "test-gate: two builds contending is the measured cause of 20-40 minute runs." >&2
-        echo "test-gate: wait for it, kill it, or GATE_ANYWAY=1 to proceed regardless." >&2
-        exit 75
+    local pids pid cwd cargos rustcs
+    pids=$(pgrep -x 'cargo|rustc' 2>/dev/null) || return 0
+    cargos=$(pgrep -x cargo 2>/dev/null)
+    for pid in $cargos; do
+        cwd=$(lsof -a -p "$pid" -d cwd -Fn 2>/dev/null | sed -n 's/^n//p')
+        echo "  pid $pid: $(ps -o command= -p "$pid" 2>/dev/null | sed "s|^[^ ]*/||" | cut -c1-70) (in ${cwd:-?})"
+    done
+    if [ -z "$cargos" ]; then
+        rustcs=$(echo "$pids" | wc -l | tr -d ' ')
+        echo "  $rustcs rustc process(es) with no cargo visible"
     fi
+}
+
+if [ "${GATE_ANYWAY:-}" != "1" ] && [ -n "$(foreign_builds)" ]; then
+    echo "test-gate: waiting for another build to finish (up to ${GATE_FOREIGN_WAIT}s):" >&2
+    foreign_builds >&2
+    WAITED=0
+    while [ -n "$(foreign_builds)" ]; do
+        if [ "$WAITED" -ge "$GATE_FOREIGN_WAIT" ]; then
+            echo "test-gate: still building after ${WAITED}s — giving up (exit 75)." >&2
+            echo "test-gate: two builds contending is the measured cause of 20-40 minute runs." >&2
+            echo "test-gate: wait for it, kill it, or GATE_ANYWAY=1 to proceed regardless." >&2
+            exit 75
+        fi
+        sleep 2
+        WAITED=$((WAITED + 2))
+        if [ $((WAITED % 30)) -eq 0 ]; then
+            echo "test-gate: still waiting (${WAITED}s) for:" >&2
+            foreign_builds >&2
+        fi
+    done
+    echo "test-gate: the other build finished after ${WAITED}s; starting." >&2
 fi
 # A target/ grown across many branches feeds both the linker and Spotlight.
 # 4-6GB is normal after a few branches; T-01 caught it at 36GB.

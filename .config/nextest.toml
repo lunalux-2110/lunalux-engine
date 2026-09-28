@@ -17,6 +17,13 @@
 # isolation without a second test phase. This is scheduling, not
 # weakening: no assertion changed.
 #
+# `latency_pair` (TEST-05) is the same shape: a debug-build latency
+# pattern whose compressed sender spends 7.7 ms of every 33 ms frame on the
+# host unpack alone, feeding a two-frame send queue. Starve it of its
+# quarter-core for 70 ms and it misses a slot — which the pattern reports
+# itself ("this machine missed frame slots", raw and compressed equal), and
+# the test rightly refuses as a reference. 3 of 4 loaded gates did that.
+#
 # The value is `num-test-threads`, not a constant: a constant is only a
 # whole-machine reservation on a machine with that many threads. At 8 it
 # locked all of an 8-thread Mac but only half of the-brain's 16, where
@@ -33,6 +40,7 @@ test(=audio::tests::a_producer_and_a_consumer_on_two_threads_keep_the_order)
 + binary(loopback_tx)
 + binary(demo_smoke)
 + test(=host_audio_crosses_the_c_abi_and_reaches_the_wire)
++ test(=the_raw_and_compressed_streams_carry_the_same_frame_in_the_same_slot)
 '''
 threads-required = "num-test-threads"
 

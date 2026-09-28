@@ -96,8 +96,10 @@ engine library crates in `crates/`, CLI tools in `tools/`.
   `target/` grown to tens of GB, or macOS's per-binary first-run malware
   assessment (`syspolicyd`) degrading under load — a freshly linked test
   binary's first exec costs ~0.18s idle and was measured at 15-37s under
-  contention, and a gate links ~77 of them. `scripts/test-gate.sh` now
-  refuses to start beside another cargo/rustc (override: `GATE_ANYWAY=1`),
+  contention, and a gate links ~77 of them. `scripts/test-gate.sh` waits
+  for another cargo/rustc to finish before starting (TEST-05: a line every
+  30s naming each build and the directory it runs in; exit 75 only after
+  15 min, `GATE_FOREIGN_WAIT` seconds; `GATE_ANYWAY=1` skips the wait),
   warns on a bloated `target/`, and names these suspects if its own wall
   clock blows past cold-run territory. If you see a slow gate: check for
   stray builds first, `du -sh target` second, and only then suspect a

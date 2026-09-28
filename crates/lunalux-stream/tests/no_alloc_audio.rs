@@ -92,19 +92,44 @@ const WARMUP: usize = 200;
 /// Sample frames in a 1 ms packet at 48 kHz.
 const FRAMES: u32 = 48;
 
+/// The delivery queue's depth below — and how many packets the replay may
+/// run ahead of this test's consumer (see [`Replay`]).
+const QUEUED_PACKETS: usize = 8;
+
+/// Packets this test's consumer has taken, shared with [`Replay`].
+static TAKEN: AtomicU64 = AtomicU64::new(0);
+
 /// A 2110-30 flow, built before the measured window and replayed through a
 /// real audio session.
 ///
 /// Everything it hands over was allocated up front: the datagrams, their
 /// pool buffers, and the queue it pops them from. Which is the point — a
 /// source that allocated per packet would be measuring itself.
+///
+/// And it hands them over no faster than this test takes them back out:
+/// never more than [`QUEUED_PACKETS`] ahead of the consumer (TEST-05).
+/// Unpaced, the session ran all twenty thousand through while a loaded
+/// machine had the consumer descheduled, the eight-deep newest-wins queue
+/// evicted all but the last few, and the warm-up waited for two hundred
+/// packets that no longer existed until the 60-second deadline — a stack
+/// sample of that run showed the session thread already gone and the
+/// consumer spinning in the warm-up. A live flow is one packet a
+/// millisecond; this replay now cannot outrun its consumer either. Every
+/// packet still crosses the real session, and the same sixteen buffers are
+/// recycled throughout. Allocation-free: one atomic load per packet.
 struct Replay {
     packets: VecDeque<RxPacket>,
+    handed: u64,
 }
 
 impl PacketSource for Replay {
     fn try_recv(&mut self) -> Option<RxPacket> {
-        self.packets.pop_front()
+        if self.handed >= TAKEN.load(Ordering::Acquire) + QUEUED_PACKETS as u64 {
+            return None;
+        }
+        let packet = self.packets.pop_front()?;
+        self.handed += 1;
+        Some(packet)
     }
     fn is_running(&self) -> bool {
         !self.packets.is_empty()
@@ -129,7 +154,7 @@ fn steady_state_audio_delivery_allocates_nothing() {
             // Deliberately tight: sixteen buffers and an eight-packet
             // queue, so buffers are recycled continuously rather than
             // there being one spare per packet in the replay.
-            .with_audio_buffers(16, 8)
+            .with_audio_buffers(16, QUEUED_PACKETS)
     };
 
     let samples = vec![1234i32; FRAMES as usize * format.channels as usize];
@@ -163,7 +188,7 @@ fn steady_state_audio_delivery_allocates_nothing() {
     let clock = Arc::new(MockTimeBase::new());
     let mut engine = Engine::new(Arc::clone(&clock) as Arc<dyn TimeBase>);
     let receiver = engine
-        .add_audio_receiver_with_source(config, Replay { packets }, FlowId(0))
+        .add_audio_receiver_with_source(config, Replay { packets, handed: 0 }, FlowId(0))
         .expect("session starts");
 
     let mut warmed = 0usize;
@@ -206,6 +231,7 @@ fn steady_state_audio_delivery_allocates_nothing() {
 /// inside the steady state being measured.
 fn take(receiver: &AudioReceiver) -> bool {
     if receiver.audio().try_recv().is_some() {
+        TAKEN.fetch_add(1, Ordering::Release);
         return true;
     }
     assert!(
