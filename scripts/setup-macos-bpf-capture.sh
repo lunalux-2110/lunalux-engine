@@ -44,8 +44,16 @@ fi
 # SUDO_USER is the human who invoked sudo — the account that gets access.
 TARGET_USER="${SUDO_USER:?run via sudo, not as a root login shell}"
 
+# Kept in sync by hand with the while-loop bound in the plist below (R-42).
+PROVISIONED=32
+
 echo "Creating access_bpf group (if missing) and adding ${TARGET_USER}..."
-dseditgroup -o create access_bpf 2>/dev/null || true
+# `dseditgroup -o create` on a group that already exists asks "Create
+# called on existing record - do you want to overwrite, y or n" on stdin —
+# a prompt inside this sudo script (R-42). Only create when missing.
+if ! dscl . -read /Groups/access_bpf >/dev/null 2>&1; then
+    dseditgroup -o create access_bpf
+fi
 dseditgroup -o edit -a "${TARGET_USER}" -t user access_bpf
 
 echo "Installing LaunchDaemon to provision the BPF devices at every boot..."
@@ -94,7 +102,11 @@ for dev in /dev/bpf*; do
 done
 
 echo
-echo "Done. ${TARGET_USER} is in access_bpf and ${usable} BPF devices are group-accessible."
+if [ "$usable" -gt "$PROVISIONED" ]; then
+    echo "Done. ${TARGET_USER} is in access_bpf. ${PROVISIONED} provisioned (${usable} group-accessible in total — the kernel had already made $((usable - PROVISIONED)) more)."
+else
+    echo "Done. ${TARGET_USER} is in access_bpf and ${usable} BPF devices are group-accessible."
+fi
 echo "IMPORTANT: if ${TARGET_USER} was not in access_bpf before, log out and back"
 echo "in so the new group membership reaches every app (OBS included), then"
 echo "verify WITHOUT sudo:   tcpdump -i en0 -c 1"
