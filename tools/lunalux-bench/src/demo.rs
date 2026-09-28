@@ -62,7 +62,7 @@ use lunalux_nmos_node::{Node, SenderRegistration};
 use serde_json::{json, Value};
 
 use crate::arrival;
-use crate::launcher::{Binary, LaunchedProcess, ProcessLauncher, ProcessState};
+use crate::launcher::{ignore, Binary, LaunchedProcess, ProcessLauncher, ProcessState};
 use crate::receiving::{Receiving, ReceivingGuard};
 use crate::results::ResultsStore;
 use crate::watch::{self, ViewerArgs};
@@ -1436,6 +1436,68 @@ impl RateWatch {
 /// Read the SDP `lunalux-pattern` writes at startup, giving it a moment to
 /// appear: the file lands a beat after the process does, and this is now on
 /// the path before any other wait.
+/// The transport file `request` will send under on this row, before
+/// anything is sending it (UI-07).
+///
+/// Asked of `lunalux-pattern` itself, with exactly the arguments the real
+/// run gets plus `--sdp-only`: the file comes from the code that writes the
+/// real one, so what receivers are patched with is what arrives — not a
+/// second description of the stream kept in step by hand. It opens a
+/// socket to learn its source address and sends nothing, so it is safe
+/// while the old stream is still on the group.
+///
+/// The clock is the one [`run`] will choose if nothing changes before it
+/// starts: PTP when the setting says so and the clock is locked now. If it
+/// locks or loses lock in between, the real file differs and Apply patches
+/// again with it (see `App::apply_demo`).
+pub(crate) fn predict_sdp(context: &DemoContext, request: &DemoRequest) -> Result<String, String> {
+    let destination = request
+        .destination
+        .or_else(|| context.send_groups.socket(request.group_index))
+        .ok_or_else(|| format!("there is no group {} to send on", request.group_index + 1))?;
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let dir = std::env::temp_dir().join(format!(
+        "lunalux-apply-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    let path = dir.join("predicted.sdp");
+    let ptp = context.ptp && host_clock_locked();
+    let mut args = pattern_args(
+        request,
+        destination,
+        &path,
+        &context.interface,
+        &context.row.stream,
+        ptp,
+    );
+    args.push("--sdp-only".to_string());
+    let predicted = context
+        .launcher
+        .spawn(Binary::Pattern, &args, ignore(), ignore())
+        .and_then(|mut process| {
+            let text = read_sdp_when_written(&path).map_err(|e| e.to_string());
+            // Already gone for a real `--sdp-only`; reaped either way.
+            process.kill();
+            text
+        });
+    let _ = std::fs::remove_dir_all(&dir);
+    predicted.map_err(|e| format!("lunalux-pattern could not describe the new stream: {e}"))
+}
+
+/// Whether two transport files describe the same stream to a receiver:
+/// equal but for the `o=` line, whose session id is new on every run and
+/// which no receiver fits itself to.
+pub(crate) fn same_stream(a: &str, b: &str) -> bool {
+    fn body(sdp: &str) -> impl Iterator<Item = &str> {
+        sdp.lines()
+            .map(str::trim_end)
+            .filter(|line| !line.starts_with("o=") && !line.is_empty())
+    }
+    body(a).eq(body(b))
+}
+
 fn read_sdp_when_written(path: &Path) -> std::io::Result<String> {
     let deadline = std::time::Instant::now() + Duration::from_secs(5);
     loop {
@@ -1743,6 +1805,29 @@ fn capitalize(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// UI-07: a new run's file differs from its prediction only in the
+    /// session id, and that is the same stream; a changed raster or clock
+    /// is not.
+    #[test]
+    fn same_stream_ignores_only_the_session_id() {
+        let a = "v=0\r\no=- 1 1 IN IP4 10.0.0.100\r\ns=P\r\nm=video 5004 RTP/AVP 96\r\n\
+                 a=fmtp:96 width=1280;height=720\r\na=ts-refclk:localmac=64-4B-F0-14-1F-50\r\n";
+        let rerun = a.replace("o=- 1 1", "o=- 99 1");
+        assert!(same_stream(a, &rerun));
+        assert!(
+            same_stream(a, &rerun.replace("\r\n", "\n")),
+            "line endings are not a stream"
+        );
+        assert!(!same_stream(a, &a.replace("height=720", "height=1080")));
+        assert!(!same_stream(
+            a,
+            &a.replace(
+                "localmac=64-4B-F0-14-1F-50",
+                "ptp=IEEE1588-2008:7C-2E-0D-FF-FE-1B-A4-74:127"
+            )
+        ));
+    }
 
     /// N-11: what a restart reads back is what the page sent, for every
     /// pattern the page can start — so a row comes back with the picture

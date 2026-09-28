@@ -364,6 +364,32 @@ impl Connections {
         receiver_id: &str,
         local_media: &LocalMedia,
     ) -> Result<String, String> {
+        self.patch_and_remember(
+            from_node,
+            sender_id,
+            to_node,
+            receiver_id,
+            local_media,
+            None,
+        )
+    }
+
+    /// [`Connections::patch`] and [`Connections::repatch`]: the PATCH, and
+    /// the record an unpatch will need.
+    ///
+    /// A re-patch never switches a sender on, so whether this controller
+    /// started it is carried over from the route it replaces — otherwise
+    /// an Apply would quietly turn "ours, stop it on unpatch" into "leave
+    /// it running".
+    fn patch_and_remember(
+        &self,
+        from_node: &str,
+        sender_id: &str,
+        to_node: &str,
+        receiver_id: &str,
+        local_media: &LocalMedia,
+        offered: Option<&str>,
+    ) -> Result<String, String> {
         let (source_node, source) = self.node(from_node)?;
         let (target_node, target) = self.node(to_node)?;
         let target_is_self = self
@@ -372,13 +398,24 @@ impl Connections {
             .iter()
             .find(|node| node.key == to_node)
             .is_some_and(|node| node.is_self);
-        let patched = patch_between(
+        let was_ours = |receiver: &str| {
+            self.route_to(to_node, receiver)
+                .is_some_and(|route| route.started_sender)
+        };
+        let mut patched = patch_offering(
             (&source_node, &source),
             sender_id,
             (&target_node, &target),
             receiver_id,
             target_is_self.then_some(local_media),
+            offered,
         )?;
+        if offered.is_some() {
+            patched.started_sender |= was_ours(receiver_id);
+            if let Some(audio) = &mut patched.audio {
+                audio.started_sender |= was_ours(&audio.receiver_id);
+            }
+        }
         // The audio leg is a route in its own right — it has a sender
         // that may have been started for it — *and* is named on the video
         // route, so one unpatch takes both halves of one gesture down.
@@ -406,6 +443,29 @@ impl Connections {
         });
         self.refresh_now();
         Ok(patched.message)
+    }
+
+    /// Points `receiver` at `sender` again with the transport file `sdp`,
+    /// before that sender is sending it — Apply's routes-first re-patch
+    /// (UI-07). The sender is never switched on here, and a receiver's
+    /// audio follows from the same file, as with [`Connections::patch`].
+    pub fn repatch(
+        &self,
+        from_node: &str,
+        sender_id: &str,
+        to_node: &str,
+        receiver_id: &str,
+        sdp: &str,
+        local_media: &LocalMedia,
+    ) -> Result<String, String> {
+        self.patch_and_remember(
+            from_node,
+            sender_id,
+            to_node,
+            receiver_id,
+            local_media,
+            Some(sdp),
+        )
     }
 
     /// Switches a receiver off, and the sender that was feeding it when
@@ -644,12 +704,33 @@ struct AudioLeg {
 /// makes it *the controller* — that both nodes came from discovery, that
 /// the transport file comes from the address the sender published, that
 /// the PATCH goes to the address the receiving device published — is here.
+#[cfg(test)]
 fn patch_between(
     source: Talking<'_>,
     sender_id: &str,
     target: Talking<'_>,
     receiver_id: &str,
     target_media: Option<&LocalMedia>,
+) -> Result<Patched, String> {
+    patch_offering(source, sender_id, target, receiver_id, target_media, None)
+}
+
+/// [`patch_between`], or — with `offered` — a patch with *that* transport
+/// file rather than the one the sender publishes, and with the sender left
+/// exactly as it is (UI-07).
+///
+/// The second is how Apply puts its routes first: the new file exists
+/// before the new stream does (`lunalux-pattern --sdp-only`), every
+/// receiver is handed it while nothing is sending, and only then does the
+/// stream start. Switching the sender on here would start the row a second
+/// time behind Apply's back, so an offered patch never does.
+fn patch_offering(
+    source: Talking<'_>,
+    sender_id: &str,
+    target: Talking<'_>,
+    receiver_id: &str,
+    target_media: Option<&LocalMedia>,
+    offered: Option<&str>,
 ) -> Result<Patched, String> {
     let (source_node, source_client) = source;
     let (target_node, target_client) = target;
@@ -682,7 +763,12 @@ fn patch_between(
     // black, and starting a sender for that route would be a change with
     // nothing to show for it. A sender that describes nothing while it is
     // off is checked again once its transport file exists, below.
-    if let Ok(stream) = source_client.sent_stream(&sender) {
+    let sent = match offered {
+        // Checked below, against the file that will actually be sent.
+        Some(_) => None,
+        None => source_client.sent_stream(&sender).ok(),
+    };
+    if let Some(stream) = sent {
         cannot_decode(
             &receiver,
             &stream.media_type(),
@@ -700,7 +786,11 @@ fn patch_between(
     // has a transport file or it has nothing, and the next step finds out
     // which.
     let mut started_sender = false;
-    if let Ok(state) = source_client.active(&sender) {
+    let current = match offered {
+        Some(_) => None,
+        None => source_client.active(&sender).ok(),
+    };
+    if let Some(state) = current {
         if !state.transmitting {
             source_client.set_transmitting(&sender, true).map_err(|e| {
                 format!(
@@ -726,7 +816,11 @@ fn patch_between(
         message
     };
 
-    let sdp = match source_client.transport_file(&sender) {
+    let fetched = match offered {
+        Some(sdp) => Ok(sdp.to_string()),
+        None => source_client.transport_file(&sender),
+    };
+    let sdp = match fetched {
         Ok(sdp) => sdp,
         // With this hardware a sender that will not describe its stream is
         // an input with nothing plugged into it. Say *that* — an operator
@@ -2346,6 +2440,68 @@ mod tests {
             "one sender carried both essences, so it is the one to settle"
         );
         assert!(!audio.started_sender);
+    }
+
+    /// UI-07, Apply's routes first: the receivers are handed a file the
+    /// sender is not sending yet — the new raster, now with 16 channels of
+    /// sound — and the sender is left off, because Apply starts it itself
+    /// once every receiver has the file. The audio still follows, from the
+    /// offered file.
+    #[test]
+    fn an_offered_file_is_patched_as_given_and_never_starts_the_sender() {
+        let a = FakeNode::start(
+            "Pattern Mac",
+            FakeState {
+                senders: vec![(
+                    "s1".into(),
+                    "Pattern 1".into(),
+                    false,
+                    "239.20.20.1".into(),
+                    6000,
+                )],
+                routable: true,
+                ..Default::default()
+            },
+        );
+        let b = FakeNode::start(
+            "Converter",
+            FakeState {
+                receivers: vec![
+                    ("r1".into(), "SDI 1".into()),
+                    ("r1a".into(), "SDI 1/Audio".into()),
+                ],
+                routable: true,
+                ..Default::default()
+            },
+        );
+        let offered = "v=0\r\no=- 7 1 IN IP4 10.0.0.100\r\ns=Pattern 1\r\nt=0 0\r\n\
+            m=video 5004 RTP/AVP 96\r\nc=IN IP4 239.30.30.1/64\r\n\
+            a=rtpmap:96 raw/90000\r\n\
+            a=fmtp:96 sampling=YCbCr-4:2:2;width=1280;height=720;exactframerate=60;depth=10;\
+            colorimetry=BT709;PM=2110GPM;SSN=ST2110-20:2017;TP=2110TPW\r\n\
+            a=mediaclk:direct=0\r\n\
+            m=audio 5006 RTP/AVP 97\r\nc=IN IP4 239.30.30.1/64\r\n\
+            a=rtpmap:97 L24/48000/16\r\na=ptime:0.125\r\na=mediaclk:direct=0\r\n";
+
+        let patched = patch_offering(
+            ("Pattern Mac", &a.client("Pattern Mac")),
+            "s1",
+            ("Converter", &b.client("Converter")),
+            "r1",
+            None,
+            Some(offered),
+        )
+        .expect("the patch must go through");
+
+        assert_eq!(b.routed("r1"), (true, Some("239.30.30.1:5004".into())));
+        assert_eq!(
+            b.routed("r1a"),
+            (true, Some("239.30.30.1:5006".into())),
+            "the audio receiver takes the sound from the offered file"
+        );
+        assert!(!a.sending("s1"), "Apply starts the sender, not the patch");
+        assert!(!patched.started_sender);
+        assert!(patched.audio.is_some_and(|audio| !audio.started_sender));
     }
 
     /// The other source shape: a box that routes its essences
