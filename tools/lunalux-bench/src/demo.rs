@@ -107,6 +107,16 @@ impl Default for ArrivalBudget {
 /// viewer) once live.
 const POLL_INTERVAL: Duration = Duration::from_millis(400);
 
+/// How long a row with nothing leaving it is still called sending (N-15):
+/// the wall's own no-signal rule, from the sending end.
+const NOT_SENDING_AFTER_S: f64 = 2.0;
+
+/// How long a PTP row waits for this machine's clock to lock before it
+/// starts free-running instead (N-15). Long enough for a follower that
+/// started with Bench to lock — about 4 s on the bench — and short enough
+/// that a machine whose grandmaster has gone still gets a picture.
+pub const PTP_LOCK_WAIT: Duration = Duration::from_secs(20);
+
 /// The pattern an operator picked, and what it needs to be generated.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PatternRequest {
@@ -598,6 +608,15 @@ pub struct DemoState {
     pub watch: bool,
     pub stats: Option<DemoStats>,
     pub log: Vec<String>,
+    /// What this session was started with — so the page shows a row the
+    /// operator did not start this time (a restart, a controller) with
+    /// its own settings, and Apply changes only what they change (N-15).
+    pub request: DemoRequest,
+    /// Why this session is not sending although its generator is running
+    /// — nothing has left it for [`NOT_SENDING_AFTER_S`] — or `None` while
+    /// it is. Judged from the generator's own byte counter, not from
+    /// whether it was started (N-15).
+    pub not_sending: Option<String>,
 }
 
 impl DemoState {
@@ -622,6 +641,8 @@ impl DemoState {
             watch: request.watch,
             stats: None,
             log: Vec::new(),
+            request: request.clone(),
+            not_sending: None,
         }
     }
 }
@@ -840,8 +861,12 @@ pub struct DemoContext {
     pub interface_bindings: Vec<String>,
     /// Whether this machine's clock setting is PTP (UI-04): a row follows
     /// it rather than carrying a flag of its own, so the stream is
-    /// launched with `--ptp` exactly when Settings says PTP is on.
+    /// launched with `--ptp` exactly when Settings says PTP is on and the
+    /// clock is locked by the time it starts (N-15).
     pub ptp: bool,
+    /// How long to wait for that clock to lock before starting
+    /// free-running instead — [`PTP_LOCK_WAIT`] outside tests.
+    pub ptp_lock_wait: Duration,
 }
 
 /// Marks this machine's standing pattern sender as no longer sending,
@@ -918,6 +943,24 @@ fn run(context: &DemoContext, request: &DemoRequest, handle: &Arc<DemoHandle>) {
         return stopped(handle);
     }
 
+    // N-15: a stream declares its clock once, in the file it starts with,
+    // so a PTP row waits for the clock it is going to declare. A row that
+    // started first and let the clock lock under it would say `localmac`
+    // for the rest of its life.
+    let ptp = match context.ptp.then(|| wait_for_ptp_lock(context, handle)) {
+        None => false,
+        Some(ClockWait::Locked) => true,
+        Some(ClockWait::NotLocked) => {
+            handle.log(format!(
+                "This machine's PTP clock did not lock within {} s, so this row is sending \
+                 free-running (its SDP says localmac). When the clock locks it restarts on PTP \
+                 by itself, and every receiver it feeds is patched again.",
+                context.ptp_lock_wait.as_secs()
+            ));
+            false
+        }
+        Some(ClockWait::Stopped) => return stopped(handle),
+    };
     let sdp_path = folder.path.join("pattern.sdp");
     let args = pattern_args(
         request,
@@ -925,7 +968,7 @@ fn run(context: &DemoContext, request: &DemoRequest, handle: &Arc<DemoHandle>) {
         &sdp_path,
         &context.interface,
         &context.row.stream,
-        context.ptp,
+        ptp,
     );
 
     let stats_handle = Arc::clone(handle);
@@ -989,7 +1032,7 @@ fn run(context: &DemoContext, request: &DemoRequest, handle: &Arc<DemoHandle>) {
     // back to this one, and that is exactly the case where being findable
     // matters most.
     let key = context.row.key.clone();
-    let _registration = match context.node.register_sender(&SenderRegistration {
+    let registration = match context.node.register_sender(&SenderRegistration {
         key: key.clone(),
         // The label a controller reads stays put across every pattern this
         // ever sends: it is the name of the *source on this machine*, and
@@ -1146,7 +1189,28 @@ fn run(context: &DemoContext, request: &DemoRequest, handle: &Arc<DemoHandle>) {
         }
     }
 
+    let mut rate = RateWatch::default();
     loop {
+        match rate.judge(handle.snapshot().stats) {
+            Some(Judged::Stopped(reason)) => {
+                handle.log(format!("Not sending: {reason}"));
+                handle.update(|s| s.not_sending = Some(reason));
+            }
+            Some(Judged::Resumed) => {
+                handle.log("Sending again.".to_string());
+                handle.update(|s| s.not_sending = None);
+                if registration.is_some() {
+                    context.node.sender_transmitting(&context.row.key, true);
+                }
+            }
+            None => {}
+        }
+        // Every pass, not once: a controller enabling the row meanwhile
+        // would otherwise leave the node saying it sends. A no-op when
+        // the node already agrees.
+        if rate.stopped {
+            context.node.sender_transmitting(&context.row.key, false);
+        }
         if handle.stopping() {
             if let Some(outcome) = disconnect(&context.device, &request.channel) {
                 handle.log(format!("Disconnecting {}…", request.channel));
@@ -1275,6 +1339,98 @@ fn wait_for_arrival(
     // result of sending to anything other than this machine — so it is
     // reported by the caller and the stream stays up.
     Arrival::NotSeen
+}
+
+/// What waiting for this machine's PTP clock came to.
+enum ClockWait {
+    Locked,
+    NotLocked,
+    Stopped,
+}
+
+/// Waits up to `context.ptp_lock_wait` for this machine's PTP clock to be
+/// locked, saying so on the row while it does. Normally the clock is
+/// already locked and this returns on its first look (ADR 0030 §2); it
+/// waits when Bench and its follower have just started together — the
+/// N-11 restart the bench day caught declaring `localmac`.
+fn wait_for_ptp_lock(context: &DemoContext, handle: &Arc<DemoHandle>) -> ClockWait {
+    let deadline = Instant::now() + context.ptp_lock_wait;
+    let mut waited = false;
+    loop {
+        if handle.stopping() {
+            return ClockWait::Stopped;
+        }
+        if host_clock_locked() {
+            if waited {
+                handle.log("This machine's PTP clock is locked — sending on it.".to_string());
+            }
+            return ClockWait::Locked;
+        }
+        if Instant::now() >= deadline {
+            return ClockWait::NotLocked;
+        }
+        if !waited {
+            waited = true;
+            handle.update(|s| {
+                s.message = format!(
+                    "Waiting up to {} s for this machine's PTP clock to lock…",
+                    context.ptp_lock_wait.as_secs()
+                );
+            });
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+/// Whether this machine's PTP clock is locked right now — the region's own
+/// answer ([`lunalux_ptp_clock::PublishedClock::is_locked`]), read the slow
+/// way so a region left by a dead service is not taken for a lock.
+pub(crate) fn host_clock_locked() -> bool {
+    lunalux_ptp_clock::HostClock::open()
+        .and_then(|clock| clock.read())
+        .is_ok_and(|clock| clock.is_locked())
+}
+
+/// What [`RateWatch`] concluded from a new stats line.
+#[derive(Debug, PartialEq)]
+enum Judged {
+    /// Nothing has left for [`NOT_SENDING_AFTER_S`]; the reason, in words.
+    Stopped(String),
+    /// Bytes are leaving again.
+    Resumed,
+}
+
+/// Whether a running generator is actually putting anything on the wire,
+/// judged from its own byte counter (N-15). A process that is alive and
+/// advertised is not a stream: the bench day had one at 10% CPU sending
+/// nothing, still called sending.
+///
+/// Measured on the generator's own clock (`elapsed_s`), so a stats line
+/// that reaches Bench late is not mistaken for a stream that stopped.
+#[derive(Debug, Default)]
+struct RateWatch {
+    /// `(elapsed_s, payload_bytes)` when the counter last moved.
+    moved: Option<(f64, u64)>,
+    stopped: bool,
+}
+
+impl RateWatch {
+    fn judge(&mut self, stats: Option<DemoStats>) -> Option<Judged> {
+        let stats = stats?;
+        let (since, bytes) = *self.moved.get_or_insert((0.0, 0));
+        if stats.payload_bytes > bytes {
+            self.moved = Some((stats.elapsed_s, stats.payload_bytes));
+            return std::mem::take(&mut self.stopped).then_some(Judged::Resumed);
+        }
+        let idle = stats.elapsed_s - since;
+        if self.stopped || idle < NOT_SENDING_AFTER_S {
+            return None;
+        }
+        self.stopped = true;
+        Some(Judged::Stopped(format!(
+            "lunalux-pattern is running but nothing has left it for {idle:.0} s."
+        )))
+    }
 }
 
 /// Read the SDP `lunalux-pattern` writes at startup, giving it a moment to
@@ -1451,8 +1607,8 @@ fn pattern_args(
     }
     if ptp {
         // The machine's clock, which the node service keeps locked
-        // (ADR 0030). Not waited on for long: a row whose clock has not
-        // settled says so in its log and in its SDP, and sends.
+        // (ADR 0030) and which the session has already waited for (N-15),
+        // so the generator's own wait returns on its first look.
         args.push("--ptp".to_string());
         args.push("--ptp-wait".to_string());
         args.push("2".to_string());
@@ -2373,5 +2529,55 @@ mod tests {
     fn messages_from_errors_are_sentences() {
         assert_eq!(capitalize("no such receiver"), "No such receiver.");
         assert_eq!(capitalize("already a sentence."), "Already a sentence.");
+    }
+
+    fn at(elapsed_s: f64, payload_bytes: u64) -> Option<DemoStats> {
+        Some(DemoStats {
+            elapsed_s,
+            payload_bytes,
+            ..DemoStats::default()
+        })
+    }
+
+    /// N-15, the bench day's shape: 1.17 Gb/s for four seconds, then
+    /// nothing, the process alive. Two seconds of nothing is not sending;
+    /// bytes again is sending again.
+    #[test]
+    fn a_generator_that_stops_putting_bytes_out_is_not_sending() {
+        let mut watch = RateWatch::default();
+        assert_eq!(watch.judge(None), None, "no stats yet is no verdict");
+        for (s, bytes) in [(1.0, 146), (2.0, 292), (3.0, 438), (4.0, 584)] {
+            assert_eq!(watch.judge(at(s, bytes)), None);
+        }
+        assert_eq!(watch.judge(at(5.0, 584)), None, "one quiet second");
+        let Some(Judged::Stopped(reason)) = watch.judge(at(6.0, 584)) else {
+            panic!("two quiet seconds are not sending");
+        };
+        assert!(reason.contains("2 s"), "{reason}");
+        assert_eq!(watch.judge(at(7.0, 584)), None, "said once");
+        assert_eq!(watch.judge(at(8.0, 730)), Some(Judged::Resumed));
+        assert_eq!(watch.judge(at(9.0, 876)), None);
+    }
+
+    /// A generator that never sent a byte is judged the same way, from
+    /// its own start.
+    #[test]
+    fn a_generator_that_never_sends_is_not_sending() {
+        let mut watch = RateWatch::default();
+        assert_eq!(watch.judge(at(1.0, 0)), None);
+        assert!(matches!(watch.judge(at(2.0, 0)), Some(Judged::Stopped(_))));
+    }
+
+    /// Measured on the generator's own clock: stats that reach Bench in a
+    /// clump after a stall on this side are not a stream that stopped.
+    #[test]
+    fn late_stats_lines_are_not_a_stopped_stream() {
+        let mut watch = RateWatch::default();
+        assert_eq!(watch.judge(at(1.0, 100)), None);
+        // The same line read again several polls later: nothing new has
+        // been said, and nothing on the generator's clock has passed.
+        for _ in 0..10 {
+            assert_eq!(watch.judge(at(1.0, 100)), None);
+        }
     }
 }

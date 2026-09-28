@@ -78,6 +78,7 @@ use crate::error::StreamError;
 use crate::frame::{FrameBuf, FramePool};
 use crate::queue::{FrameReceiver, FrameSender};
 use crate::session::SessionId;
+use crate::steady_clock::SteadyClock;
 
 /// How long the thread waits for a frame before looking at the clock and
 /// the stop flag again. The same value the uncompressed sender uses, for
@@ -175,7 +176,10 @@ impl CodedSenderSession {
         if let Some(ns) = config.burst_period_ns {
             tx_config = tx_config.with_burst_period_ns(ns);
         }
-        let tx = spawn_tx(vec![socket], pool, Arc::clone(&timebase), &tx_config)?;
+        // Each thread sees the timebase with its steps taken out — the
+        // uncompressed sender's arrangement (N-15, `crate::steady_clock`).
+        let tx_clock: Arc<dyn TimeBase> = Arc::new(SteadyClock::new(Arc::clone(&timebase)));
+        let tx = spawn_tx(vec![socket], pool, tx_clock, &tx_config)?;
 
         let stats = Arc::new(CodedSenderStats::default());
         let stop = Arc::new(AtomicBool::new(false));
@@ -250,7 +254,8 @@ impl CodedSenderSession {
         let core = Core {
             intake,
             tx,
-            timebase,
+            timebase: SteadyClock::new(timebase),
+            steps_seen: 0,
             stats: Arc::clone(&stats),
             encoder,
             // Allocated here, where a failure is a session that does not
@@ -448,7 +453,9 @@ enum Arrived {
 struct Core {
     intake: Intake,
     tx: TxSender,
-    timebase: Arc<dyn TimeBase>,
+    timebase: SteadyClock,
+    /// How many clock steps this session has re-anchored for.
+    steps_seen: u64,
     stats: Arc<CodedSenderStats>,
     config: CodedSenderConfig,
     schedule: Schedule,
@@ -551,6 +558,19 @@ impl Core {
         self.schedule.period_ns.max(1_000_000) as i64
     }
 
+    /// What makes the description's `a=mediaclk:direct=0` true when it
+    /// says so: the RTP timestamp is the reference clock's time in ticks,
+    /// with nothing session-relative in it — exactly as the uncompressed
+    /// sender anchors (OBS-10). `epoch` is on the steady clock, so the
+    /// steps it absorbed are added back; called again after each step.
+    fn anchor(&mut self, epoch: MediaTime) {
+        if self.media_clock_referenced {
+            let epoch = MediaTime(epoch.0.saturating_add(self.timebase.correction_ns()));
+            self.schedule.rtp_offset =
+                crate::sender::rtp_offset_for_epoch(epoch, VIDEO_RTP_CLOCK_HZ);
+        }
+    }
+
     /// Sleep until the next frame's slot is within the lookahead.
     fn wait_for_slot(&mut self, stop: &AtomicBool) -> bool {
         let Some(epoch) = self.epoch else {
@@ -571,21 +591,21 @@ impl Core {
     /// Encode one frame, packetize it onto the grid, hand it to the pacer.
     fn send_frame(&mut self, arrived: Arrived) {
         let now = self.timebase.now();
+        let steps = self.timebase.steps();
         let epoch = match self.epoch {
-            Some(epoch) => epoch,
+            Some(epoch) => {
+                if steps != self.steps_seen {
+                    self.anchor(epoch);
+                }
+                epoch
+            }
             None => {
                 let epoch = MediaTime(now.0 + STARTUP_LEAD.as_nanos() as i64);
-                // What makes the description's `a=mediaclk:direct=0` true
-                // when it says so: the RTP timestamp is the reference
-                // clock's time in ticks, with nothing session-relative in
-                // it — exactly as the uncompressed sender anchors (OBS-10).
-                if self.media_clock_referenced {
-                    self.schedule.rtp_offset =
-                        crate::sender::rtp_offset_for_epoch(epoch, VIDEO_RTP_CLOCK_HZ);
-                }
+                self.anchor(epoch);
                 *self.epoch.insert(epoch)
             }
         };
+        self.steps_seen = steps;
 
         // Which slot this frame belongs in: normally the next, and after a
         // producer stall the first one still ahead of us. The grid does

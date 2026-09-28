@@ -414,6 +414,7 @@
   .util-hot .bar span, .bar.util-hot span { background: var(--bad); }
   .util-unknown { color: var(--dim); }
   #util-session-rows .no-signal { color: var(--bad); }
+  .headline.not-sending { color: var(--bad); }
   #section-utilization th.num { text-align: right; }
   .util-note { font-size: 12px; color: var(--dim); margin: 8px 0 0; }
   #section-utilization h3 { font-size: 13px; color: var(--dim); margin: 18px 0 0;
@@ -3181,14 +3182,52 @@ function renderDemo(data) {
   }
 }
 
+// N-15: a running row's card shows what that row was started with — by a
+// restart, a controller or another page — not this page's defaults, so
+// Apply changes only what the operator changes. Filled once per session,
+// so it never overwrites what they are typing.
+function fillDemoCard(card, request) {
+  const value = (name, v) => { $f(card, name).value = v == null ? '' : v; };
+  const has = (key) => Object.prototype.hasOwnProperty.call(request, key);
+  value('demo-pattern', request.pattern);
+  if (has('level')) value('demo-level', request.level);
+  if (has('color')) {
+    value('demo-color', request.color);
+    if (/^#[0-9a-f]{6}$/i.test(request.color || '')) $f(card, 'demo-color-pick').value = request.color;
+  }
+  if (has('image_path')) value('demo-image-path', request.image_path);
+  if (has('pitch')) value('demo-pitch', request.pitch);
+  if (has('scroll')) value('demo-scroll', request.scroll);
+  if (has('period')) value('demo-sync-period', request.period);
+  if (has('bounce')) $f(card, 'demo-bounce').checked = !!request.bounce;
+  value('demo-width', request.width);
+  value('demo-height', request.height);
+  value('demo-rate', request.rate);
+  $f(card, 'demo-moving').checked = !!request.moving;
+  value('demo-payload-budget', request.payload_budget);
+  value('demo-channel', request.channel);
+  $f(card, 'demo-watch').checked = !!request.watch;
+  card.dataset.group = request.group_index || 0;
+  card._tone = !!request.tone;
+  card._ident = !!request.channel_id;
+  if (has('shape')) value('demo-shape', request.shape);
+  $f(card, 'demo-antiphase').checked = !!request.antiphase;
+  updateDemoFields(card);
+}
+
 function renderDemoSender(card, sender, clockSetting) {
   const state = sender.state;
   const live = !!(state && !state.finished);
+  if (live && state.request && card._filledFrom !== state.started_at) {
+    card._filledFrom = state.started_at;
+    fillDemoCard(card, state.request);
+  }
   // The clock: what the running stream's own file declares, or — before
   // there is one — what the clock setting will make it declare. A row
   // never has a clock switch of its own.
   $f(card, 'demo-where').textContent = live
-    ? 'Sending on ' + (state.destination || sender.destination)
+    ? (state.not_sending ? 'Not sending on ' : 'Sending on ')
+      + (state.destination || sender.destination)
       + (state.clock ? ' · ' + state.clock : '')
     : 'Offered to controllers as "' + sender.label + '" on ' + sender.destination
       + (clockSetting ? ' · clock: ' + clockSetting : '');
@@ -3204,8 +3243,13 @@ function renderDemoSender(card, sender, clockSetting) {
   if (!state) { running.classList.add('hidden'); return; }
   running.classList.remove('hidden');
 
-  $f(card, 'demo-message').textContent =
-    (DEMO_PHASE_WORDS[state.phase] || state.phase) + ' — ' + state.message;
+  // A generator that is running but putting nothing on the wire is not
+  // sending, whatever its phase says (N-15).
+  const message = $f(card, 'demo-message');
+  message.textContent = live && state.not_sending
+    ? 'Not sending — ' + state.not_sending
+    : (DEMO_PHASE_WORDS[state.phase] || state.phase) + ' — ' + state.message;
+  message.classList.toggle('not-sending', !!(live && state.not_sending));
   show($f(card, 'demo-advice'), state.advice);
   $f(card, 'demo-facts').textContent = [
     state.pattern, state.destination ? `to ${state.destination}` : null,

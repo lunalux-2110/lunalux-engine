@@ -1322,6 +1322,13 @@ fn demo_state_json(state: &DemoState) -> Value {
         // than the setting, so an unlocked PTP clock reads as what it is.
         "clock": state.sdp.as_deref().map(crate::demo::declared_clock),
         "watch": state.watch,
+        // What the session was started with, in the page's own shape, so a
+        // row this page did not start shows its own settings and Apply
+        // changes only what the operator changed (N-15).
+        "request": state.request.to_page(),
+        // Why a running generator is not sending, judged from its bytes
+        // (N-15); null while it is.
+        "not_sending": state.not_sending,
         "stats": state.stats.map(|s| json!({
             "elapsed_s": s.elapsed_s,
             "frames_sent": s.frames_sent,

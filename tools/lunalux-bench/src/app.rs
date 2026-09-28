@@ -184,6 +184,10 @@ pub struct App {
     /// the wire is. The same seam as `demo_arrival_budget`, for the same
     /// reason (R-09), for the one catalog test that starts its own sender.
     loopback_arrival_budget: demo::ArrivalBudget,
+    /// How long a PTP row waits for the clock to lock before it starts
+    /// free-running (N-15): [`demo::PTP_LOCK_WAIT`] unless a test says
+    /// otherwise.
+    ptp_lock_wait: Mutex<Duration>,
     /// This machine's NMOS node (ADR 0018) — one per machine, hosted here.
     ///
     /// Bench *hosts* it and nothing more: the node is
@@ -486,7 +490,15 @@ impl App {
             launcher,
             demo_arrival_budget,
             loopback_arrival_budget,
+            ptp_lock_wait: Mutex::new(demo::PTP_LOCK_WAIT),
         })
+    }
+
+    /// How long a pattern row on PTP waits for this machine's clock to lock
+    /// before it starts free-running instead — for tests, which cannot
+    /// spend [`demo::PTP_LOCK_WAIT`] finding out.
+    pub fn set_ptp_lock_wait(&self, wait: Duration) {
+        *self.ptp_lock_wait.lock().unwrap() = wait;
     }
 
     /// The device client, cloned out so nothing slow happens under the
@@ -1672,6 +1684,7 @@ impl App {
                 // N-11), and every second of that is black on somebody's
                 // output.
                 app.reconcile_receivers();
+                app.follow_host_clock();
                 app.refresh_status();
                 std::thread::sleep(POLL_INTERVAL);
             })
@@ -2269,6 +2282,7 @@ impl App {
             node: Arc::clone(&self.node),
             interface_bindings,
             ptp,
+            ptp_lock_wait: *self.ptp_lock_wait.lock().unwrap(),
         };
         // Whichever door started it, a restart puts it back (N-11).
         self.started.remember(&context.row.name, &request);
@@ -2323,6 +2337,46 @@ impl App {
             this.name,
             if count == 1 { "" } else { "s" }
         ))
+    }
+
+    /// Restarts on PTP every row that had to start free-running, once this
+    /// machine's clock has locked (N-15).
+    ///
+    /// A stream declares its clock once, in the transport file it starts
+    /// with, so a row that started before the lock says `localmac` for as
+    /// long as it runs — which a converter on the house grandmaster reads
+    /// as a clock it cannot follow. The only honest way onto PTP is a new
+    /// stream with a new file, which is exactly Apply: the row restarts
+    /// with **its own request** and every receiver it fed is patched again
+    /// (UI-04), so each one sees the change of clock as the new route it
+    /// is. Only a live row is judged, so a restart in progress is never
+    /// restarted again.
+    pub fn follow_host_clock(self: &Arc<Self>) {
+        if !self.config().ptp.enabled || !demo::host_clock_locked() {
+            return;
+        }
+        for row in self.sender_rows() {
+            let Some(state) = self.demo_state_named(&row.name) else {
+                continue;
+            };
+            let free_running = state
+                .sdp
+                .as_deref()
+                .is_some_and(|sdp| !sdp.contains("a=ts-refclk:ptp="));
+            if state.phase != demo::DemoPhase::Live || !free_running {
+                continue;
+            }
+            lunalux_log::say!(
+                "lunalux-bench: this machine's PTP clock has locked, so {} is restarting on it.",
+                row.label
+            );
+            if let Err(problem) = self.apply_demo(row.index, state.request) {
+                lunalux_log::say!(
+                    "lunalux-bench: {} could not restart on PTP: {problem}",
+                    row.label
+                );
+            }
+        }
     }
 
     /// Waits for row `name`'s new session to be on the wire with its new

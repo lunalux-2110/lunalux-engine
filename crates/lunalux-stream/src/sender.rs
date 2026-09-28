@@ -127,6 +127,7 @@ use crate::rtcp::{self, SenderReport};
 use crate::sender_config::{AudioConfig, SenderConfig};
 use crate::sender_stats::{SenderStats, SenderStatsSnapshot};
 use crate::session::SessionId;
+use crate::steady_clock::SteadyClock;
 
 /// How long the thread waits for a frame before looking at the clock and
 /// the stop flag again. Short against a frame period; long enough that an
@@ -278,7 +279,12 @@ impl SenderSession {
         if let Some(ns) = config.burst_period_ns {
             tx_config = tx_config.with_burst_period_ns(ns);
         }
-        let tx = spawn_tx(sockets, pool, Arc::clone(&timebase), &tx_config)?;
+        // The TX thread and the session thread each see the timebase with
+        // its steps taken out, so a clock that locks or steps under a
+        // running session moves neither the grid nor anything already
+        // queued (N-15; see `crate::steady_clock`).
+        let tx_clock: Arc<dyn TimeBase> = Arc::new(SteadyClock::new(Arc::clone(&timebase)));
+        let tx = spawn_tx(sockets, pool, tx_clock, &tx_config)?;
 
         let frame_pool = FramePool::for_geometry(
             &config.format,
@@ -315,7 +321,8 @@ impl SenderSession {
         let core = Core {
             frames: frames_rx,
             tx,
-            timebase,
+            timebase: SteadyClock::new(timebase),
+            steps_seen: 0,
             stats: Arc::clone(&stats),
             cname,
             schedule: Schedule::new(&config),
@@ -685,7 +692,9 @@ pub(crate) fn rtp_offset_for_epoch(epoch: MediaTime, rate_hz: u32) -> u32 {
 struct Core {
     frames: FrameReceiver,
     tx: TxSender,
-    timebase: Arc<dyn TimeBase>,
+    timebase: SteadyClock,
+    /// How many clock steps this session has re-anchored for.
+    steps_seen: u64,
     stats: Arc<SenderStats>,
     config: SenderConfig,
     schedule: Schedule,
@@ -812,13 +821,36 @@ impl Core {
     /// `a=mediaclk:direct=0` true — and what lets a receiver locked to the
     /// same grandmaster put our samples on its own timeline, which is the
     /// whole reason the converter would embed our audio.
+    ///
+    /// `epoch` is on this session's steady clock; the RTP timeline is the
+    /// reference clock's own, so the steps the steady clock has absorbed
+    /// are added back here.
     fn anchor(&mut self, epoch: MediaTime) {
         if !self.media_clock_referenced {
             return;
         }
+        let epoch = MediaTime(epoch.0.saturating_add(self.timebase.correction_ns()));
         self.schedule.rtp_offset = rtp_offset_for_epoch(epoch, VIDEO_RTP_CLOCK_HZ);
         if let Some(audio) = &mut self.audio {
             audio.config.rtp_offset = rtp_offset_for_epoch(epoch, audio.config.format.sample_rate);
+        }
+    }
+
+    /// Re-anchor after the clock stepped under this session.
+    ///
+    /// The grid needs nothing — it is on the steady clock, which ran
+    /// straight through the step. A session whose RTP timestamps are the
+    /// reference clock's time does: it re-derives them from the clock as
+    /// it now reads, so a receiver on the same grandmaster sees the
+    /// timeline it expects from the next packet on.
+    fn follow_steps(&mut self) {
+        let steps = self.timebase.steps();
+        if steps == self.steps_seen {
+            return;
+        }
+        self.steps_seen = steps;
+        if let Some(epoch) = self.epoch {
+            self.anchor(epoch);
         }
     }
 
@@ -843,6 +875,7 @@ impl Core {
     /// Packetize one frame onto the grid and hand it to the pacer.
     fn send_frame(&mut self, data: FrameBuf) {
         let now = self.timebase.now();
+        self.follow_steps();
         let epoch = match self.epoch {
             Some(epoch) => epoch,
             None => {
@@ -1099,6 +1132,7 @@ impl Core {
             return;
         }
         let now = self.timebase.now();
+        self.follow_steps();
         // An audio-only sender has no first frame to define its epoch, so
         // the first pass with something to send defines it — a little in
         // the future, exactly as the first frame does, so the first packet
