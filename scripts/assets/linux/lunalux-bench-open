@@ -1,9 +1,10 @@
 #!/bin/bash
-# LunaLux Bench's app-grid launcher (LX-06, LX-07): open the page of the
-# Bench the systemd user service runs. It never starts a second Bench — a
-# second one could not have the port anyway — it asks the service to be
-# running (a no-op when it already is), waits for the page to answer, and
-# opens it in the default browser.
+# LunaLux Settings' app-grid launcher (LX-06, LX-07, R-43): open the page
+# of the engine the systemd user service runs. It never starts a second
+# engine — a second one could not have the port anyway — it asks the
+# service to be running (a no-op when it already is), waits for the page
+# to answer, and opens it in LunaLux Settings' own window
+# (lunalux-settings-window), or the default browser without WebKitGTK.
 #
 # Installed beside `lunalux-bench` by both installs: /usr/bin by the .deb,
 # ~/.local/bin by linux-dev-update.sh, each with its own
@@ -32,11 +33,11 @@ WAIT_SECONDS=15
 tell() {
     local message="$1"
     if command -v zenity >/dev/null 2>&1; then
-        zenity --error --title="LunaLux Bench" --no-wrap --text="$message" 2>/dev/null && return
+        zenity --error --title="LunaLux Settings" --no-wrap --text="$message" 2>/dev/null && return
     fi
     if command -v notify-send >/dev/null 2>&1; then
-        notify-send --app-name="LunaLux Bench" --icon=org.lunalux.bench \
-            "LunaLux Bench" "$message" 2>/dev/null && return
+        notify-send --app-name="LunaLux Settings" --icon=org.lunalux.bench \
+            "LunaLux Settings" "$message" 2>/dev/null && return
     fi
     printf 'lunalux-bench-open: %s\n' "$message" >&2
 }
@@ -60,7 +61,7 @@ systemctl --user start "$UNIT" 2>/dev/null
 # The page's address comes from Bench itself, so a port changed in
 # Settings is followed without this script knowing where settings live.
 if ! url="$("$BENCH" --check 2>/dev/null)" || [ -z "$url" ]; then
-    tell "LunaLux Bench could not read its settings.
+    tell "LunaLux could not read its settings.
 
 Run this in a terminal to see why:
     lunalux-bench --check"
@@ -94,7 +95,7 @@ wait_for_page() {
 }
 
 not_answering() {
-    tell "LunaLux Bench is not answering at $url.
+    tell "LunaLux is not answering at $url.
 
 See what it said:
     journalctl --user -u $UNIT -n 30"
@@ -114,11 +115,19 @@ if [ "${#display_vars[@]}" -gt 0 ] && [[ "$(get /api/status)" == *'"has_display"
     systemctl --user restart "$UNIT" 2>/dev/null
     wait_for_page || not_answering
     if [[ "$(get /api/status)" == *'"has_display":false'* ]]; then
-        tell "LunaLux Bench is running, but it has no display to open viewers on.
+        tell "LunaLux is running, but it has no display to open viewers on.
 
 See how it was started:
     systemctl --user status $UNIT"
     fi
 fi
 
+# R-43: LunaLux Settings in a window of its own (WebKitGTK), beside this
+# script in both installs; it opens the browser itself when WebKitGTK is
+# not installed. `exec`, so the window inherits the desktop's launch token
+# and the Dock entry is this launcher's.
+WINDOW="$(dirname "$(readlink -f "$0")")/lunalux-settings-window"
+if [ -x "$WINDOW" ] && command -v python3 >/dev/null 2>&1; then
+    exec "$WINDOW" "$url"
+fi
 exec xdg-open "$url"

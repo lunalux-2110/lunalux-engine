@@ -133,12 +133,12 @@ fn handle(app: &Arc<App>, mut request: Request) {
             // registry's garbage collection catches up. Bounded inside the
             // registrar, so a registry that has itself gone away cannot
             // hold up the quit.
-            app.leave_registry();
             // And the machine's clock, for the same reason and with the
             // same mechanism: `exit` runs no destructors, so the region
             // has to be taken down deliberately or a clean quit looks
-            // like a crash to everything reading it (ADR 0030).
-            app.stop_ptp();
+            // like a crash to everything reading it (ADR 0030). Both in
+            // `App::shut_down`, which every way of quitting shares (R-43).
+            app.shut_down();
             std::process::exit(0);
         }
         "/api/channel" => set_channel(app, &body),
@@ -724,6 +724,7 @@ fn status_json(status: &BenchStatus, discovered: &Directory, app: &Arc<App>) -> 
     // One reading of it, so every field below describes the same moment —
     // and one pass over the registrar's lock rather than seven.
     let registration = app.registration_status();
+    let on_air = app.on_air();
     json!({
         "checked_at": status.checked_at_unix_ms,
         // The running build, not the crate version: two builds a week
@@ -736,6 +737,10 @@ fn status_json(status: &BenchStatus, discovered: &Directory, app: &Arc<App>) -> 
         // launcher reads it to replace a Bench started outside the desktop
         // session (`scripts/assets/linux/lunalux-bench-open`).
         "has_display": crate::launcher::no_display().is_none(),
+        // R-43: what quitting this engine would take off the air, for the
+        // question "Quit LunaLux" asks first (the Mac's menu-bar item and
+        // LunaLux Settings' own Quit LunaLux…, and the Linux window's).
+        "on_air": { "sending": on_air.sending, "receiving": on_air.receiving },
         "endpoint": status.endpoint,
         "interface": {
             "name": status.interface_name,

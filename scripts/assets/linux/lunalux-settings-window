@@ -1,0 +1,240 @@
+#!/usr/bin/python3
+"""LunaLux Settings' window on Linux (R-43).
+
+The engine's page in a window of its own, so the Dock and the keyboard act
+on Settings rather than on a browser tab (bench day, 2026-09-27: "there's no
+way to quit it because there's no way to select it"). GTK 4 and WebKitGTK
+6.0 through PyGObject — the system's own libraries, no toolkit of ours.
+
+- Its application id is org.lunalux.bench, the launcher's own, so GNOME
+  shows it in the Dock under the Settings icon and ends the launch spinner.
+- One window: opening Settings again brings it forward.
+- Closing it (or Ctrl+Q) quits Settings, never the engine. Quitting the
+  engine is the menu's "Quit LunaLux…", which asks first when anything is on
+  air — Linux has no menu bar for the engine to sit in.
+- The browser address keeps working (ADR 0033 §3-4): this is one more
+  client of the page.
+
+Run by lunalux-bench-open once the page answers, with the page's address.
+Without WebKitGTK (a source build on a box that lacks gir1.2-webkit-6.0)
+it opens the page in the browser instead, as before R-43.
+"""
+
+import json
+import os
+import subprocess
+import sys
+import urllib.request
+
+APP_ID = "org.lunalux.bench"
+URL = (sys.argv[1] if len(sys.argv) > 1 else "http://127.0.0.1:7810").rstrip("/")
+
+
+def in_browser(url):
+    os.execvp("xdg-open", ["xdg-open", url])
+
+
+try:
+    import gi
+
+    gi.require_version("Gtk", "4.0")
+    gi.require_version("WebKit", "6.0")
+    from gi.repository import Gio, GLib, Gtk, WebKit
+except (ImportError, ValueError):
+    in_browser(URL)
+
+
+def status():
+    """The engine's /api/status, or None when nothing answers."""
+    try:
+        with urllib.request.urlopen(URL + "/api/status", timeout=1) as answer:
+            return json.load(answer)
+    except (OSError, ValueError):
+        return None
+
+
+def listed(names):
+    return names[0] if len(names) == 1 else ", ".join(names[:-1]) + " and " + names[-1]
+
+
+def quit_question(status):
+    """What "Quit LunaLux" asks first — the Mac's words (engine.rs)."""
+    on_air = (status or {}).get("on_air") or {}
+    lines = []
+    if on_air.get("sending"):
+        lines.append("Sending: %s." % listed(on_air["sending"]))
+    if on_air.get("receiving"):
+        lines.append("Showing: %s." % listed(on_air["receiving"]))
+    if not lines:
+        return None
+    lines.append("Quitting LunaLux stops all of it.")
+    return "\n".join(lines)
+
+
+def same_engine(url):
+    return url == URL or url.startswith(URL + "/") or url.startswith(URL + "#")
+
+
+NOT_RUNNING = """<!doctype html><meta charset=utf-8><style>
+body{font:15px system-ui,sans-serif;margin:0;display:flex;align-items:center;
+justify-content:center;height:100vh;color:#1d1d1f;background:#f5f5f7}
+@media(prefers-color-scheme:dark){body{color:#f5f5f7;background:#1d1d1f}}
+div{max-width:32em;text-align:center}a{color:#0a84ff}</style>
+<div><p>LunaLux is not running.</p><p>It was quit, or it stopped.</p>
+<p><a href="lunalux-settings:start">Start LunaLux</a></p></div>"""
+
+
+class Settings(Gtk.Application):
+    def __init__(self):
+        super().__init__(application_id=APP_ID, flags=Gio.ApplicationFlags.DEFAULT_FLAGS)
+        self.window = None
+        self.web = None
+
+    def do_activate(self):
+        if self.window is not None:
+            self.window.present()
+            return
+        machine = (status() or {}).get("machine")
+        self.window = Gtk.ApplicationWindow(application=self)
+        self.window.set_title("LunaLux Settings — %s" % machine if machine else "LunaLux Settings")
+        self.window.set_default_size(1280, 860)
+
+        self.web = WebKit.WebView()
+        self.web.connect("decide-policy", self.on_decide_policy)
+        self.web.connect("load-failed", self.on_load_failed)
+        self.web.connect("create", self.on_create)
+        self.web.get_network_session().connect("download-started", self.on_download)
+        self.window.set_child(self.web)
+
+        header = Gtk.HeaderBar()
+        menu = Gio.Menu()
+        page = Gio.Menu()
+        page.append("This Machine's Settings", "app.home")
+        page.append("Reload", "app.reload")
+        page.append("Open in the Browser", "app.browser")
+        menu.append_section(None, page)
+        leave = Gio.Menu()
+        leave.append("Quit LunaLux…", "app.quit-engine")
+        leave.append("Quit LunaLux Settings", "app.quit")
+        menu.append_section(None, leave)
+        button = Gtk.MenuButton(icon_name="open-menu-symbolic", menu_model=menu)
+        header.pack_end(button)
+        back = Gtk.Button(icon_name="go-previous-symbolic", tooltip_text="Back")
+        back.connect("clicked", lambda _b: self.web.go_back())
+        header.pack_start(back)
+        self.window.set_titlebar(header)
+
+        for name, handler, keys in [
+            ("home", lambda *_: self.web.load_uri(URL), ["<Control><Shift>h"]),
+            ("reload", lambda *_: self.web.reload(), ["<Control>r", "F5"]),
+            ("browser", lambda *_: self.open_elsewhere(self.web.get_uri() or URL), []),
+            ("quit-engine", lambda *_: self.quit_engine(), []),
+            ("quit", lambda *_: self.quit(), ["<Control>q"]),
+            ("back", lambda *_: self.web.go_back(), ["<Alt>Left"]),
+            ("close", lambda *_: self.window.close(), ["<Control>w"]),
+        ]:
+            action = Gio.SimpleAction.new(name, None)
+            action.connect("activate", handler)
+            self.add_action(action)
+            if keys:
+                self.set_accels_for_action("app." + name, keys)
+
+        self.web.load_uri(URL)
+        self.window.present()
+
+    def open_elsewhere(self, url):
+        Gio.AppInfo.launch_default_for_uri(url, None)
+
+    def on_decide_policy(self, _web, decision, kind):
+        if kind == WebKit.PolicyDecisionType.RESPONSE:
+            # A file the page offers (the run log, text/plain as an
+            # attachment): saved, not shown — as a browser would.
+            headers = decision.get_response().get_http_headers()
+            disposition = (headers.get_one("Content-Disposition") if headers else None) or ""
+            if "attachment" in disposition.lower() or not decision.is_mime_type_supported():
+                decision.download()
+                return True
+            return False
+        url = decision.get_navigation_action().get_request().get_uri()
+        if url == "lunalux-settings:start":
+            decision.ignore()
+            subprocess.Popen(["systemctl", "--user", "start", "lunalux-bench.service"])
+            GLib.timeout_add(1500, lambda: self.web.load_uri(URL) and False)
+            return True
+        if kind == WebKit.PolicyDecisionType.NEW_WINDOW_ACTION:
+            decision.ignore()
+            if same_engine(url):
+                self.web.load_uri(url)
+            else:
+                self.open_elsewhere(url)
+            return True
+        if not url.startswith(("http:", "https:", "about:", "data:")):
+            decision.ignore()
+            self.open_elsewhere(url)
+            return True
+        return False
+
+    def on_create(self, _web, action):
+        # window.open(): handled by decide-policy above; no second window.
+        return None
+
+    def on_load_failed(self, web, _event, url, error):
+        # A load this window stopped itself (a download, a link sent to the
+        # browser) is not the engine going away.
+        domain = error.domain or ""
+        if "Policy" in domain or ("Network" in domain and error.code == WebKit.NetworkError.CANCELLED):
+            return False
+        if same_engine(url):
+            web.load_alternate_html(NOT_RUNNING, url, None)
+            return True
+        return False
+
+    def on_download(self, _session, download):
+        folder = GLib.get_user_special_dir(GLib.UserDirectory.DIRECTORY_DOWNLOAD) or os.path.expanduser("~")
+
+        def destination(download, suggested):
+            name = os.path.basename(suggested) or "LunaLux download"
+            stem, dot, extension = name.rpartition(".")
+            if not stem:
+                stem, dot, extension = name, "", ""
+            path, n = os.path.join(folder, name), 2
+            while os.path.exists(path):
+                path = os.path.join(folder, "%s %d%s%s" % (stem, n, dot, extension))
+                n += 1
+            download.set_destination(path)
+            return True
+
+        download.connect("decide-destination", destination)
+        download.connect("finished", lambda _d: self.open_elsewhere(GLib.filename_to_uri(folder, None)))
+
+    def quit_engine(self):
+        question = quit_question(status())
+        if question is None:
+            self.stop_engine()
+            return
+        dialog = Gtk.AlertDialog(message="Quit LunaLux?", detail=question, buttons=["Cancel", "Quit LunaLux"])
+        dialog.set_cancel_button(0)
+        dialog.set_default_button(1)
+
+        def answered(dialog, result):
+            try:
+                if dialog.choose_finish(result) == 1:
+                    self.stop_engine()
+            except GLib.Error:
+                pass
+
+        dialog.choose(self.window, None, answered)
+
+    def stop_engine(self):
+        # The page's own quit (off the registry, clock down). The service
+        # sees a clean exit and does not restart it; it starts again at the
+        # next login, or from this launcher.
+        try:
+            urllib.request.urlopen(URL + "/api/shutdown", timeout=2).read()
+        except OSError:
+            pass
+        self.quit()
+
+
+if __name__ == "__main__":
+    sys.exit(Settings().run([sys.argv[0]]))

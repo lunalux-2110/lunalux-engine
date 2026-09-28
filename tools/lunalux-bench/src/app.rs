@@ -324,6 +324,22 @@ pub struct SlotState {
     pub note: Option<String>,
 }
 
+/// What an engine has on air (R-43): see [`App::on_air`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct OnAir {
+    /// The pattern rows sending, by name.
+    pub sending: Vec<String>,
+    /// The viewer slots showing something, by name.
+    pub receiving: Vec<String>,
+}
+
+impl OnAir {
+    /// Whether quitting would take anything off the air.
+    pub fn is_empty(&self) -> bool {
+        self.sending.is_empty() && self.receiving.is_empty()
+    }
+}
+
 /// When a window a slot needs may open (V-05).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Opening {
@@ -643,6 +659,40 @@ impl App {
     /// there was no registrar: there is nothing to leave.
     pub fn leave_registry(&self) {
         drop(self.registrar.lock().unwrap().take());
+    }
+
+    /// Everything a deliberate quit owes the network before the process
+    /// goes (R-43): off the registry, and the machine's clock taken down.
+    /// `/api/shutdown`, the Mac app's Quit and a termination signal
+    /// (`systemctl stop`, an upgrade, a removal) all end through here, so
+    /// none of them looks like a crash to a controller.
+    pub fn shut_down(&self) {
+        self.leave_registry();
+        self.stop_ptp();
+    }
+
+    /// What this engine has on air right now: the rows sending and the
+    /// slots showing something. What "Quit LunaLux" asks about before it
+    /// stops them (R-43); empty means nothing would go dark.
+    pub fn on_air(&self) -> OnAir {
+        let mut sending: Vec<String> = self
+            .sender_rows()
+            .into_iter()
+            .filter(|row| self.demo_sending_named(&row.name))
+            .map(|row| row.name)
+            .collect();
+        // A generator whose row was deleted a moment ago still puts packets
+        // on the wire (see `any_demo_sending`).
+        if sending.is_empty() && self.any_demo_sending() {
+            sending.push("a test pattern".to_string());
+        }
+        let receiving = self
+            .slots()
+            .into_iter()
+            .filter(|slot| slot.source != SlotSource::Empty)
+            .map(|slot| slot.name)
+            .collect();
+        OnAir { sending, receiving }
     }
 
     /// What to tell the operator about this machine's registration.

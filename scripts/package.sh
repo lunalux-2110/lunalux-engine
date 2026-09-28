@@ -40,6 +40,8 @@ lunalux_build_stage "$STAGE"
 echo "==> Staging the .pkg payload"
 mkdir -p "$PAYLOAD/Applications" "$PAYLOAD/usr/local/bin"
 cp -R "$STAGE/LunaLux Bench.app" "$PAYLOAD/Applications/"
+# R-43: the engine's page in a window of its own; the Dock app.
+cp -R "$STAGE/LunaLux Settings.app" "$PAYLOAD/Applications/"
 cp -R "$STAGE/LunaLux Viewer.app" "$PAYLOAD/Applications/"
 cp -R "$STAGE/LunaLux Multiview.app" "$PAYLOAD/Applications/"
 # lunalux-probe / lunalux-pattern only: developer convenience per the
@@ -125,7 +127,7 @@ set -u
 # `lunalux-bench-app` shows in `ps` as `lunalux-bench-ap`, but pgrep/pkill
 # match against the untruncated name and find it (checked on this machine
 # against a running Bench).
-LUNALUX_EXES=(lunalux-bench-app lunalux-viewer-dev lunalux-multiview lunalux-bench lunalux-probe lunalux-pattern)
+LUNALUX_EXES=(lunalux-settings-app lunalux-bench-app lunalux-viewer-dev lunalux-multiview lunalux-bench lunalux-probe lunalux-pattern)
 was_running=""
 for exe in "${LUNALUX_EXES[@]}"; do
     if pkill -x "$exe" 2>/dev/null; then
@@ -157,8 +159,9 @@ fi
 keep_capture=""
 [ "${1:-}" = "keep-capture" ] && keep_capture="yes"
 {
-    rm -rf "/Applications/LunaLux Bench.app" "/Applications/LunaLux Viewer.app" \
-        "/Applications/LunaLux Multiview.app" "/Applications/LunaLux Uninstall.app"
+    rm -rf "/Applications/LunaLux Bench.app" "/Applications/LunaLux Settings.app" \
+        "/Applications/LunaLux Viewer.app" "/Applications/LunaLux Multiview.app" \
+        "/Applications/LunaLux Uninstall.app"
     rm -f /usr/local/bin/lunalux-probe /usr/local/bin/lunalux-pattern
     if [ -z "$keep_capture" ]; then
         launchctl bootout system /Library/LaunchDaemons/org.lunalux.chmodbpf.plist
@@ -177,8 +180,8 @@ keep_capture=""
 # string literal can hold neither a raw newline nor an unescaped quote.
 add_leftover() { leftovers="${leftovers:+$leftovers; }$1"; }
 leftovers=""
-for path in "/Applications/LunaLux Bench.app" "/Applications/LunaLux Viewer.app" \
-            "/Applications/LunaLux Multiview.app" \
+for path in "/Applications/LunaLux Bench.app" "/Applications/LunaLux Settings.app" \
+            "/Applications/LunaLux Viewer.app" "/Applications/LunaLux Multiview.app" \
             /usr/local/bin/lunalux-probe /usr/local/bin/lunalux-pattern; do
     [ -e "$path" ] && add_leftover "$path"
 done
@@ -459,7 +462,8 @@ cat >"$RESOURCES_DIR/readme.html" <<HTML
 <body style="font-family: -apple-system, Helvetica, sans-serif; font-size: 13px;">
 <p>After installing:</p>
 <ul>
-<li>Open <b>LunaLux Bench</b> from Applications to test a stream.</li>
+<li>Open <b>LunaLux Settings</b> from Applications. LunaLux starts with it,
+and stays in the menu bar when you close Settings.</li>
 <li>Open <b>LunaLux Viewer</b> to watch one.</li>
 <li>Open <b>LunaLux Multiview</b> for a wall of them. Its menu is &#8984;, &mdash; Settings is in there.</li>
 </ul>

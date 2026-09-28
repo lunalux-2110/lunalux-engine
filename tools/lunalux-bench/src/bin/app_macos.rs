@@ -1,4 +1,18 @@
-//! `LunaLux Bench.app`'s executable (R-02).
+//! `LunaLux Bench.app`'s executable (R-02): the engine, on screen as the
+//! menu-bar item "LunaLux" (R-43, ADR 0033 "The words").
+//!
+//! R-43 split what LX-07 had made one Dock app in two, because the owner
+//! could not select, bring forward or quit a page that lived in a browser
+//! tab (bench day, 2026-09-27):
+//!
+//! - **This process is the engine.** No Dock icon (the bundle is an agent);
+//!   a menu-bar item, "LunaLux", with *Open Settings…* and *Quit LunaLux*,
+//!   which asks first when anything is on air. Quitting it stops everything
+//!   it hosts, as `/api/shutdown` does.
+//! - **LunaLux Settings.app is the window** (`settings_macos.rs`): the page
+//!   in a WKWebView, in the Dock, closed with ⌘Q while this goes on
+//!   sending. Opening this app, or its menu's *Open Settings…*, opens that
+//!   one — never another browser tab.
 //!
 //! A menu-bar wrapper around the same `lunalux_bench` library the CLI
 //! (`lunalux-bench`, `src/main.rs`) runs — not a fork of it. Its whole job:
@@ -14,9 +28,9 @@
 //!    never a spawned child. That is what makes "quit the app" and "the
 //!    server is gone, no orphan process holding the port" the same fact:
 //!    there is nothing left to leak once this process exits.
-//! 3. Open the default browser on the page, and be an app: in the Dock
-//!    while it runs, the page again when it is opened again, and gone on
-//!    ⌘Q or Quit (LX-07). A menu-bar item offers the same two things.
+//! 3. Open LunaLux Settings on the page (the browser only when Settings.app
+//!    is not installed beside it), again whenever it is opened again, and
+//!    be gone on Quit LunaLux (LX-07, R-43).
 //!
 //! macOS only: on every other OS this binary is a one-line stub so
 //! `cargo build --workspace` stays green on Linux CI (`Cargo.toml` gates
@@ -27,6 +41,8 @@
 // treat that sibling as a *second* binary target of its own, with no
 // `main`, and fail the build). The explicit path keeps this helper module
 // out of `src/bin/`'s top level entirely.
+#[path = "app_macos/engine.rs"]
+mod engine;
 #[path = "app_macos/probe.rs"]
 mod probe;
 
@@ -63,6 +79,7 @@ mod macos {
     use lunalux_bench::app::App;
     use lunalux_config::Config;
 
+    use super::engine;
     use super::probe::{self, PortState};
 
     /// What this launch is going to do about the bench's port.
@@ -76,10 +93,15 @@ mod macos {
     }
 
     pub fn run() {
+        // R-43: first, while this process is one thread (see the function).
+        lunalux_bench::startup::hold_termination_signals();
         let Some(mtm) = MainThreadMarker::new() else {
             eprintln!("lunalux-bench-app: not on the main thread — cannot start AppKit.");
             std::process::exit(1);
         };
+        // Started by LunaLux Settings, which is already showing (or about
+        // to show) the page: do not open it a second time.
+        let from_settings = std::env::args().any(|a| a == "--from-settings");
 
         // The one tool allowed to *create* the settings file (main.rs's
         // own doc comment explains why: this is the one an operator opens
@@ -87,12 +109,7 @@ mod macos {
         let loaded = match Config::open_or_create(None) {
             Ok(loaded) => loaded,
             Err(e) => {
-                alert(
-                    mtm,
-                    "LunaLux Bench could not start",
-                    &e.to_string(),
-                    &["Quit"],
-                );
+                alert(mtm, "LunaLux could not start", &e.to_string(), &["Quit"]);
                 std::process::exit(1);
             }
         };
@@ -129,6 +146,15 @@ mod macos {
                 }
                 let app = App::new(config.clone(), config_path);
                 app.spawn_status_poller();
+                // R-43: a SIGTERM (the uninstaller, `launchctl`, a
+                // shutdown) quits the way Quit LunaLux does.
+                {
+                    let app = std::sync::Arc::clone(&app);
+                    lunalux_bench::startup::quit_cleanly_on_termination(
+                        "lunalux-bench-app",
+                        move || app.shut_down(),
+                    );
+                }
                 // The whole of M6 lives behind this call, and this binary
                 // did not make it until R-23: the operator's app served the
                 // page and nothing else, so the NMOS tab said "not
@@ -173,12 +199,55 @@ mod macos {
                     .expect("a thread for the server");
                 port
             }
-            Action::Adopt(port) => port,
+            Action::Adopt(port) => {
+                // Another process is the engine; this one only fronts it,
+                // and a signal to it has nothing of its own to let go of.
+                lunalux_bench::startup::quit_cleanly_on_termination("lunalux-bench-app", || {});
+                port
+            }
         };
 
         let url = format!("http://127.0.0.1:{port}");
-        open_url(&url);
+        if !from_settings {
+            open_settings(&url);
+        }
         run_app(mtm, url, port, served)
+    }
+
+    /// LunaLux Settings.app beside this bundle — the dev install
+    /// (~/Applications/LunaLux) and the .pkg (/Applications) both put the
+    /// two together, so a dev engine opens the dev Settings.
+    fn settings_app() -> Option<std::path::PathBuf> {
+        let exe = std::env::current_exe().ok()?;
+        // …/LunaLux Bench.app/Contents/MacOS/lunalux-bench-app
+        let folder = exe.parent()?.parent()?.parent()?.parent()?;
+        let settings = folder.join("LunaLux Settings.app");
+        settings.is_dir().then_some(settings)
+    }
+
+    /// Opens this engine's page in LunaLux Settings (R-43) — its window
+    /// comes forward if it is already open — or in the browser when
+    /// Settings is not installed beside this app (a bare `cargo run`).
+    fn open_settings(url: &str) {
+        match settings_app() {
+            Some(settings) => {
+                let mut open = std::process::Command::new("/usr/bin/open");
+                // An engine on another settings file (a test, a second
+                // engine) opens its Settings on it too.
+                if let Some(config) = std::env::var_os(lunalux_config::CONFIG_ENV) {
+                    let mut pair =
+                        std::ffi::OsString::from(format!("{}=", lunalux_config::CONFIG_ENV));
+                    pair.push(config);
+                    open.arg("--env").arg(pair);
+                }
+                let _ = open
+                    .arg("-a")
+                    .arg(settings)
+                    .args(["--args", "--url", url])
+                    .spawn();
+            }
+            None => open_url(url),
+        }
     }
 
     /// Looks at the configured port and decides what to do, asking the
@@ -314,31 +383,57 @@ mod macos {
         struct AppDelegate;
 
         impl AppDelegate {
-            #[unsafe(method(openBench:))]
-            fn open_bench(&self, _sender: Option<&AnyObject>) {
-                open_url(&self.ivars().url);
+            #[unsafe(method(openSettings:))]
+            fn open_settings_item(&self, _sender: Option<&AnyObject>) {
+                open_settings(&self.ivars().url);
+            }
+
+            /// "Quit LunaLux": asks first when anything is on air, because
+            /// quitting the engine takes every pattern and window it hosts
+            /// off with it (R-43). Nothing on air: quits at once.
+            #[unsafe(method(quitEngine:))]
+            fn quit_engine(&self, _sender: Option<&AnyObject>) {
+                let mtm = self.mtm();
+                let app = NSApplication::sharedApplication(mtm);
+                if let Some(question) = engine::status(&self.ivars().url)
+                    .as_ref()
+                    .and_then(engine::quit_question)
+                {
+                    // An agent's alert would open behind whatever app is in
+                    // front; this one has to be seen.
+                    #[allow(deprecated)]
+                    app.activateIgnoringOtherApps(true);
+                    let alert = NSAlert::new(mtm);
+                    alert.setMessageText(&NSString::from_str("Quit LunaLux?"));
+                    alert.setInformativeText(&NSString::from_str(&question));
+                    alert.setAlertStyle(NSAlertStyle::Warning);
+                    alert.addButtonWithTitle(&NSString::from_str("Quit LunaLux"));
+                    alert.addButtonWithTitle(&NSString::from_str("Cancel"));
+                    if alert.runModal() != NSAlertFirstButtonReturn {
+                        return;
+                    }
+                }
+                app.terminate(None);
             }
         }
 
         unsafe impl NSObjectProtocol for AppDelegate {}
 
         unsafe impl NSApplicationDelegate for AppDelegate {
-            /// LX-07: opening the app again while it runs — a click on its
-            /// Dock icon, a double click in Finder, `open -a` — opens the
-            /// page again. There is no window to bring forward; the page is
-            /// the window.
+            /// LX-07, R-43: opening the engine's app again while it runs — a
+            /// double click in Finder, `open -a`, Spotlight — opens LunaLux
+            /// Settings, whose window comes forward if it is already open.
             #[unsafe(method(applicationShouldHandleReopen:hasVisibleWindows:))]
             fn should_handle_reopen(&self, _sender: &NSApplication, _visible: bool) -> bool {
-                open_url(&self.ivars().url);
+                open_settings(&self.ivars().url);
                 false
             }
 
-            /// Every way of quitting — ⌘Q, the app menu, the Dock's Quit, the
-            /// menu-bar item, logging out — comes through here, so Bench is
-            /// stopped the same way each time. Quitting the app quits Bench
-            /// (LX-07: on the bench day it "ignored Quit"): a Bench this app
-            /// adopted is asked to stop too, because to the operator there
-            /// is one LunaLux Bench and they just quit it.
+            /// Every way of quitting the engine — the menu-bar item, logging
+            /// out, a shutdown — comes through here, so it stops the same
+            /// way each time. An engine this app adopted is asked to stop
+            /// too, because to the operator there is one LunaLux and they
+            /// just quit it (LX-07).
             #[unsafe(method(applicationWillTerminate:))]
             fn will_terminate(&self, _notification: &NSNotification) {
                 match &self.ivars().served {
@@ -347,10 +442,7 @@ mod macos {
                     // registry and the clock are let go deliberately or a
                     // clean quit looks like a crash to everything reading
                     // them.
-                    Some(app) => {
-                        app.leave_registry();
-                        app.stop_ptp();
-                    }
+                    Some(app) => app.shut_down(),
                     None => request_shutdown(self.ivars().port),
                 }
             }
@@ -390,61 +482,49 @@ mod macos {
         item
     }
 
-    /// Open Bench, a line, Quit — the same two things in the app menu and
-    /// the menu-bar item.
-    fn bench_menu(
-        mtm: MainThreadMarker,
-        delegate: &AppDelegate,
-        with_keys: bool,
-    ) -> Retained<NSMenu> {
-        let (open_key, quit_key) = if with_keys { ("o", "q") } else { ("", "") };
+    /// Open Settings…, a line, Quit LunaLux: the engine's whole menu.
+    fn engine_menu(mtm: MainThreadMarker, delegate: &AppDelegate) -> Retained<NSMenu> {
         let menu = NSMenu::new(mtm);
         menu.addItem(&menu_item(
             mtm,
-            "Open Bench",
-            sel!(openBench:),
-            open_key,
+            "Open Settings…",
+            sel!(openSettings:),
+            "",
             Some(delegate),
         ));
         menu.addItem(&NSMenuItem::separatorItem(mtm));
         menu.addItem(&menu_item(
             mtm,
-            "Quit LunaLux Bench",
-            sel!(terminate:),
-            quit_key,
-            None,
+            "Quit LunaLux",
+            sel!(quitEngine:),
+            "",
+            Some(delegate),
         ));
         menu
     }
 
-    /// Runs the app until the operator quits it.
+    /// Runs the engine until the operator quits it.
     ///
-    /// LX-07: a Dock app, not a menu-bar agent. On the bench day of
-    /// 2026-09-26 Bench was "not in my Dock" and could not be quit — an
-    /// agent has no Dock icon and no app menu, so ⌘Q went nowhere, and a
-    /// status item alone is easy to lose behind a MacBook's notch. The
-    /// status item stays as a second way in.
+    /// R-43: a menu-bar item, not a Dock app. LX-07 made the engine a Dock
+    /// app because it had no other handle — "not in my Dock", and ⌘Q went
+    /// nowhere — but a Dock icon whose click opened another browser tab
+    /// was the next complaint. The Dock icon and ⌘Q now belong to LunaLux
+    /// Settings, which also carries *Quit LunaLux…* in its own menu, so the
+    /// engine can still be stopped when this item is lost behind a
+    /// MacBook's notch.
     fn run_app(mtm: MainThreadMarker, url: String, port: u16, served: Option<std::sync::Arc<App>>) {
         let app = NSApplication::sharedApplication(mtm);
-        app.setActivationPolicy(NSApplicationActivationPolicy::Regular);
+        app.setActivationPolicy(NSApplicationActivationPolicy::Accessory);
 
         let delegate = AppDelegate::new(mtm, url, port, served);
         app.setDelegate(Some(ProtocolObject::from_ref(&*delegate)));
 
-        // The app menu: the first item of the main menu, which macOS titles
-        // with the app's own name whatever this one says.
-        let main_menu = NSMenu::new(mtm);
-        let app_item = NSMenuItem::new(mtm);
-        app_item.setSubmenu(Some(&bench_menu(mtm, &delegate, true)));
-        main_menu.addItem(&app_item);
-        app.setMainMenu(Some(&main_menu));
-
         let status_bar = NSStatusBar::systemStatusBar();
         let item = status_bar.statusItemWithLength(NSVariableStatusItemLength);
         if let Some(button) = item.button(mtm) {
-            button.setTitle(&NSString::from_str("LunaLux Bench"));
+            button.setTitle(&NSString::from_str("LunaLux"));
         }
-        item.setMenu(Some(&bench_menu(mtm, &delegate, false)));
+        item.setMenu(Some(&engine_menu(mtm, &delegate)));
 
         app.run();
     }

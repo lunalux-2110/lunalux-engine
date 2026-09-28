@@ -28,10 +28,25 @@ user_systemctl() {
     systemctl --user --machine="$account@" "$@"
 }
 
+# The package's scripts that run as programs of their own, found by the
+# script's path in the command line (their exe is the interpreter).
+LUNALUX_SCRIPTS="lunalux-settings-window"
+
 # The pids of processes running a binary this package installed — and
 # only those. A dev build of the same name in ~/.local/bin is a different
 # file and is left alone (dev-installs-are-not-operator-installs).
 packaged_pids() {
+    for script in $LUNALUX_SCRIPTS; do
+        for cmdline in /proc/[0-9]*/cmdline; do
+            # argv[1] is the script for `#!/usr/bin/python3 /usr/bin/x`.
+            case "$(tr '\0' ' ' <"$cmdline" 2>/dev/null)" in
+                *" /usr/bin/$script "* | *" /usr/bin/$script")
+                    pid="${cmdline#/proc/}"
+                    echo "${pid%/cmdline}"
+                    ;;
+            esac
+        done
+    done
     for link in /proc/[0-9]*/exe; do
         target=$(readlink "$link" 2>/dev/null) || continue
         # A binary replaced or removed under a running process reads back

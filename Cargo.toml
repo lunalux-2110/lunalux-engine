@@ -159,6 +159,25 @@ tiny_http = "0.12"
 objc2 = "0.6"
 objc2-app-kit = "0.3"
 objc2-foundation = "0.3"
+# R-43: LunaLux Settings.app — the page in a window of its own (a
+# WKWebView), so the Dock and ⌘Q act on Settings rather than on a browser.
+#
+# What for: hosting the engine's own page in a native window. Why not
+# std, or the browser: a browser tab is exactly what the owner could not
+# select, bring forward or quit (bench day, 2026-09-27); WebKit is the
+# system's own web view, so the window costs no bundled engine. Why not a
+# webview crate (wry, tao): those pull a second windowing stack and many
+# more crates to do what twenty lines of these bindings do.
+#
+# objc2-web-kit is **new to this tree**, with the two framework crates it
+# declares (objc2-javascript-core, objc2-security): the WebKit bindings
+# from the objc2 project — the same project, release train and licence
+# (Zlib OR Apache-2.0 OR MIT) as objc2-app-kit above, which winit already
+# resolves. block2 is **not new** (0.6, already in Cargo.lock through
+# objc2-app-kit); it is promoted to a direct dependency because WebKit's
+# delegate methods hand their answer back through a completion block.
+objc2-web-kit = "0.3"
+block2 = "0.6"
 
 # MV-02: importing an IOSurface plane into wgpu as a texture, so the
 # multiviewer's compositor writes the very surfaces the codec plugin

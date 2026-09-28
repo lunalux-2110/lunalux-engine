@@ -99,9 +99,12 @@ xattr -dr com.apple.quarantine "$WORK/lunalux-$WANT-macos-arm64" 2>/dev/null || 
 BENCH_WAS_UP=""
 if pgrep -f "$DEST/LunaLux Bench.app" >/dev/null 2>&1; then
     BENCH_WAS_UP=yes
+    # SIGTERM: the engine leaves the registry and stops its clock (R-43).
     pkill -f "$DEST/LunaLux Bench.app" || true
     sleep 1
 fi
+# R-43: the Settings window goes with the files it runs from.
+pkill -f "$DEST/LunaLux Settings.app" 2>/dev/null || true
 mkdir -p "$(dirname "$DEST")"
 rm -rf "$DEST.new"
 mv "$WORK/lunalux-$WANT-macos-arm64" "$DEST.new"
@@ -121,7 +124,8 @@ if codesign -dv "$DEST/LunaLux Bench.app" 2>&1 | grep -q '^Signature=adhoc'; the
     echo "  bash scripts/make-signing-identity.sh"
 fi
 if [ -n "$BENCH_WAS_UP" ]; then
+    # The engine opens LunaLux Settings itself.
     open "$DEST/LunaLux Bench.app"
-    echo "dev-update: LunaLux Bench relaunched."
+    echo "dev-update: LunaLux relaunched."
 fi
 bpf_check

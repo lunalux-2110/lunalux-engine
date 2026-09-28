@@ -448,6 +448,86 @@ fn bring_up_registry(
     (Some(registry), Some(address), advertisement)
 }
 
+/// The signals that end an engine from outside: `SIGTERM` (`systemctl
+/// stop`, a package upgrade or removal, `launchctl`, the Mac uninstaller),
+/// `SIGINT` (Ctrl-C in a terminal) and `SIGHUP` (the terminal closing).
+#[cfg(unix)]
+const TERMINATION: [libc::c_int; 3] = [libc::SIGTERM, libc::SIGINT, libc::SIGHUP];
+
+#[cfg(unix)]
+fn termination_set() -> libc::sigset_t {
+    // SAFETY: `sigemptyset` initialises the set it is handed, and
+    // `sigaddset` only writes into that initialised set.
+    unsafe {
+        let mut set: libc::sigset_t = std::mem::zeroed();
+        libc::sigemptyset(&mut set);
+        for signal in TERMINATION {
+            libc::sigaddset(&mut set, signal);
+        }
+        set
+    }
+}
+
+/// Holds the termination signals for [`quit_cleanly_on_termination`] to
+/// take (R-43). Call it first in `main`, while the process is still one
+/// thread: every thread started afterwards inherits the mask, so none of
+/// them can be the one a signal kills the process through.
+///
+/// Children are not affected — `std::process::Command` clears the mask in
+/// every child it starts, so a viewer or a pattern sender still stops on
+/// `SIGTERM` as it always did.
+pub fn hold_termination_signals() {
+    #[cfg(unix)]
+    {
+        let set = termination_set();
+        // SAFETY: a valid, initialised set, and no previous mask wanted.
+        unsafe { libc::pthread_sigmask(libc::SIG_BLOCK, &set, std::ptr::null_mut()) };
+    }
+}
+
+/// Makes a termination signal a clean quit (R-43): a thread waits for one
+/// of the signals [`hold_termination_signals`] held, then runs `on_quit`
+/// and exits 0.
+///
+/// Before this, `systemctl stop` — every upgrade and every removal of the
+/// .deb — killed the engine outright: it never left the NMOS registry, so
+/// to every controller it looked like a crash, still listed and offering
+/// routes until the registry's garbage collection caught up (LX-12).
+/// `on_quit` is [`App::shut_down`] for an engine, the same thing
+/// `/api/shutdown` and the Mac app's Quit do. A signal that arrived before
+/// this was called waits, pending, and is taken as soon as it is.
+pub fn quit_cleanly_on_termination(who: &'static str, on_quit: impl FnOnce() + Send + 'static) {
+    #[cfg(unix)]
+    {
+        let spawned = std::thread::Builder::new()
+            .name("termination".into())
+            .spawn(move || {
+                let set = termination_set();
+                let mut signal: libc::c_int = 0;
+                // SAFETY: a valid set and a valid out-pointer; `sigwait`
+                // only fails on an invalid set, and then waits again.
+                while unsafe { libc::sigwait(&set, &mut signal) } != 0 {}
+                let name = match signal {
+                    libc::SIGTERM => "SIGTERM",
+                    libc::SIGINT => "SIGINT",
+                    _ => "SIGHUP",
+                };
+                lunalux_log::say!(
+                    "{who}: {name} — leaving the NMOS registry and stopping the clock, then quitting"
+                );
+                on_quit();
+                std::process::exit(0);
+            });
+        if let Err(e) = spawned {
+            lunalux_log::say!("{who}: no thread to quit cleanly on SIGTERM ({e})");
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (who, on_quit);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -761,6 +841,23 @@ mod tests {
                 source.contains("bring_up_ptp"),
                 "{what} ignores the PTP switch, so an operator who turned the \
                  machine's clock on gets a free-running one"
+            );
+        }
+    }
+
+    /// R-43, the same guard for quitting: `systemctl stop`, an upgrade, a
+    /// removal and the Mac uninstaller all send SIGTERM, and an entry point
+    /// that does not take it drops off the network like a crash (LX-12).
+    #[test]
+    fn every_entry_point_quits_cleanly_on_a_termination_signal() {
+        for (what, source) in [
+            ("the CLI", include_str!("main.rs")),
+            ("the .app", include_str!("bin/app_macos.rs")),
+        ] {
+            assert!(
+                source.contains("hold_termination_signals")
+                    && source.contains("quit_cleanly_on_termination"),
+                "{what} dies on SIGTERM instead of leaving the registry first"
             );
         }
     }

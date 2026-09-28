@@ -11,7 +11,8 @@
 # What is in it (scripts/deb/README.md has the why of each):
 #   /usr/bin/                 lunalux-bench, lunalux-viewer-dev,
 #                             lunalux-multiview, lunalux-probe,
-#                             lunalux-pattern, lunalux-bench-open
+#                             lunalux-pattern, lunalux-bench-open,
+#                             lunalux-settings-window
 #   /usr/lib/systemd/user/    lunalux-bench.service (the login item)
 #   /usr/lib/udev/rules.d/    70-lunalux-ptp.rules
 #   /usr/share/applications/  Bench, Viewer, Multiviewer launchers
@@ -134,6 +135,8 @@ for i in "${!BUILT[@]}"; do
     strip --strip-unneeded "$ROOT/usr/bin/${SHIPPED[$i]}"
 done
 install -m 0755 scripts/assets/linux/lunalux-bench-open "$ROOT/usr/bin/"
+# R-43: LunaLux Settings' window (GTK 4 + WebKitGTK, through PyGObject).
+install -m 0755 scripts/assets/linux/lunalux-settings-window "$ROOT/usr/bin/"
 install -m 0644 scripts/deb/lunalux-bench.service "$ROOT/usr/lib/systemd/user/"
 install -m 0644 scripts/deb/70-lunalux-ptp.rules "$ROOT/usr/lib/udev/rules.d/"
 
@@ -211,8 +214,14 @@ MANUAL=(
     # binaries' own strings, so a new one fails this build by name).
     libwayland-client0 libwayland-egl1 libxkbcommon0 libegl1
     libx11-6 libx11-xcb1 libxcursor1 libxi6 libxkbcommon-x11-0
-    # lunalux-bench-open opens the page in the default browser.
+    # lunalux-bench-open opens the page in the default browser when
+    # Settings' own window cannot open.
     xdg-utils
+    # R-43: LunaLux Settings' window (lunalux-settings-window): GTK 4 and
+    # WebKitGTK 6.0 through PyGObject, all in 26.04's main archive. Depends,
+    # not Recommends: without them the grid's Settings is a browser tab
+    # again, which is the bench-day complaint this fixes.
+    python3 python3-gi gir1.2-gtk-4.0 gir1.2-webkit-6.0
 )
 DEPENDS="$SHLIBS"
 for dep in "${MANUAL[@]}"; do

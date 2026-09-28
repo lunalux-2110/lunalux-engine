@@ -89,7 +89,7 @@ LUNALUX_SHIP_NAMES=(lunalux-probe lunalux-pattern lunalux-viewer-dev lunalux-mul
 #
 # Builds every shipping binary --release, signs it, and populates
 # <stage-dir>/bin/* (the CLI binaries) and <stage-dir>/*.app (the Bench,
-# Viewer and Multiview bundles). Overwrites <stage-dir> if it already exists.
+# Settings, Viewer and Multiview bundles). Overwrites <stage-dir> if it already exists.
 lunalux_build_stage() {
     local STAGE="$1"
 
@@ -136,11 +136,13 @@ lunalux_build_stage() {
     # the brief, not a fork of it.
     echo "==> Building macOS app bundles"
 
-    # Both are Dock apps (LSUIElement=false). The Bench was a menu-bar-only
-    # agent until LX-07; on the bench day of 2026-09-26 the owner could not
-    # find it in the Dock or quit it, so it is an ordinary app now, whose
-    # page is its window (app_macos.rs sets the same policy at runtime).
-    _lunalux_build_app_bundle "$STAGE" "lunalux-bench-app" "lunalux-bench-app" "LunaLux Bench" "org.lunalux.bench" "false" "scripts/assets/icons/bench.png"
+    # R-43: the engine is an agent again (LSUIElement=true) — the menu-bar
+    # item "LunaLux" (app_macos.rs sets the same policy at runtime) — and
+    # LunaLux Settings is the Dock app: its page in a window of its own,
+    # with the TV icon the owner knows as Bench's. LX-07 had made the engine
+    # itself the Dock app, whose click opened another browser tab.
+    _lunalux_build_app_bundle "$STAGE" "lunalux-bench-app" "lunalux-bench-app" "LunaLux Bench" "org.lunalux.bench" "true" "scripts/assets/icons/bench.png"
+    _lunalux_build_app_bundle "$STAGE" "lunalux-settings-app" "lunalux-settings-app" "LunaLux Settings" "org.lunalux.settings" "false" "scripts/assets/icons/bench.png"
     _lunalux_build_app_bundle "$STAGE" "viewer-dev" "lunalux-viewer-dev" "LunaLux Viewer" "org.lunalux.viewer" "false" "scripts/assets/icons/viewer.png"
     # MV-10: the multiviewer is an app too — a Dock icon, a window, no
     # terminal — around the same `lunalux-multiview` binary the tarball's
