@@ -14,16 +14,29 @@ set -e
 #LUNALUX_COMMON#
 
 stop_everything() {
+    # The service first, for every account with a user manager — logged in
+    # at a desktop or over SSH. Bench, and every window and sender it
+    # started, stop with it (KillMode=control-group).
     for account in $(running_user_managers); do
-        user_systemctl "$account" stop "$LUNALUX_UNIT" 2>/dev/null || true
+        if user_systemctl "$account" is-active --quiet "$LUNALUX_UNIT" 2>/dev/null; then
+            user_systemctl "$account" stop "$LUNALUX_UNIT" 2>/dev/null || true
+            say "Stopped LunaLux for $account, and the windows it had open."
+        fi
     done
     systemctl --global disable "$LUNALUX_UNIT" >/dev/null 2>&1 || true
 
-    # Anything still running from /usr/bin: a viewer opened from the app
-    # grid, a probe in a terminal. SIGTERM first so an NMOS node withdraws
-    # its advertisement as it exits; SIGKILL only for what ignores that.
+    # Anything still running from /usr/bin, whoever started it: a viewer
+    # opened from the app grid, a probe in a terminal. SIGTERM first so an
+    # NMOS node withdraws its advertisement as it exits; SIGKILL only for
+    # what ignores that. Found through /proc/<pid>/exe, which only root can
+    # read for these: the binaries carry file capabilities (LX-12).
     pids=$(packaged_pids)
     [ -n "$pids" ] || return 0
+    for pid in $pids; do
+        name=$(readlink "/proc/$pid/exe" 2>/dev/null) || continue
+        name="${name% (deleted)}"
+        say "Closing ${name##*/} for $(ps -o user= -p "$pid" 2>/dev/null | tr -d ' ') (process $pid)."
+    done
     # shellcheck disable=SC2086 # one pid per word, on purpose
     kill -TERM $pids 2>/dev/null || true
     for _ in 1 2 3 4 5 6 7 8 9 10; do
