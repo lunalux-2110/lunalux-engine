@@ -52,8 +52,8 @@ pub mod app;
 /// measured A/V skew beside the picture.
 pub mod audio;
 pub mod autopick;
-/// MV-10: the operator's wall — its menu, hot corner, hiding pointer, quit
-/// prompt and per-tile debug block.
+/// MV-10: the operator's wall — its menu, hiding pointer, quit prompt and
+/// per-tile debug block; MV-17: its MENU button and Mac menu bar.
 pub mod chrome;
 /// MV-02: the composed wall as three 10-bit planes, written on the GPU
 /// straight into the frames the codec encodes. Darwin-only for the reason
@@ -74,6 +74,10 @@ pub mod labels;
 /// MV-01: where each stream's picture lands in the window — grid presets
 /// and the fractional rectangles a custom layout file names.
 pub mod layout;
+/// MV-17: a wall's app menu in the Mac menu bar — Settings… on ⌘, and a
+/// Quit that asks.
+#[cfg(target_os = "macos")]
+mod menubar;
 pub mod parent_watch;
 #[cfg(target_os = "linux")]
 mod planar_view;

@@ -100,3 +100,10 @@ cpal = "0.18"
 objc2.workspace = true
 objc2-io-surface.workspace = true
 objc2-metal.workspace = true
+# MV-17: a wall's own menu bar (`src/menubar.rs`) — Settings… on ⌘, and a
+# Quit that asks. The same crates, at the same resolved versions, that
+# winit's macOS backend already links and that Bench's app uses for its
+# menus (workspace manifest has the justification): nothing new in the
+# lockfile.
+objc2-app-kit.workspace = true
+objc2-foundation.workspace = true

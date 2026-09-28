@@ -289,11 +289,13 @@ pub struct RunOptions {
     /// caller's, which is why this is a callback; the window is retitled
     /// by [`Patcher::retitle`] once the rename has actually happened.
     pub rename: Option<Box<dyn Fn(String) + Send>>,
-    /// Behave as an operator's wall (MV-10): a menu on ⌘, / F1 and on the
-    /// top-left hot corner in fullscreen, a pointer that hides when still,
-    /// Escape that leaves fullscreen rather than quitting, and a quit that
-    /// asks first while tiles are showing pictures. `None` is every window
-    /// before MV-10 — a `viewer-dev` window keeps Escape-quits.
+    /// Behave as an operator's wall (MV-10, MV-17): a menu on F1 and on a
+    /// MENU button top-left, ⌘, (Ctrl+,) for the tool's settings, an app
+    /// menu of its own in the Mac menu bar, a pointer that hides when
+    /// still, Escape that leaves fullscreen rather than quitting, and a
+    /// quit that asks first while tiles are showing pictures. `None` is
+    /// every window before MV-10 — a `viewer-dev` window keeps
+    /// Escape-quits.
     pub wall: Option<crate::chrome::WallChrome>,
 }
 
@@ -355,6 +357,10 @@ enum UserEvent {
     Walls(Vec<Box<dyn crate::resend::WallSink>>),
     /// A [`Patcher`] is closing the window (MV-10).
     Close,
+    /// Something chosen in the Mac menu bar, or AppKit's own quit asking
+    /// the wall first (MV-17).
+    #[cfg(target_os = "macos")]
+    MenuBar(crate::chrome::MenuChoice),
 }
 
 /// A new set of streams for a window that is already open, and where they
@@ -683,6 +689,10 @@ pub fn run(sources: RunningSources, options: RunOptions) -> Result<RunReport, St
         rename,
         naming: None,
         wall: wall.map(crate::chrome::WallUi::new),
+        #[cfg(target_os = "macos")]
+        menu_bar: None,
+        #[cfg(target_os = "macos")]
+        menu_bar_due: Instant::now(),
         modifiers: winit::keyboard::ModifiersState::empty(),
         wall_rasters,
         wall_words: egui::Context::default(),
@@ -881,6 +891,12 @@ struct Viewer {
     naming: Option<String>,
     /// The operator's wall, when this window is one (MV-10).
     wall: Option<crate::chrome::WallUi>,
+    /// The wall's app menu in the Mac menu bar (MV-17), once the window is
+    /// open, and when it is next due a look at what the tool's lines say.
+    #[cfg(target_os = "macos")]
+    menu_bar: Option<crate::menubar::MenuBar>,
+    #[cfg(target_os = "macos")]
+    menu_bar_due: Instant,
     /// Which modifier keys are down, for ⌘Q and ⌘, — winit reports them
     /// as their own event rather than on each key.
     modifiers: winit::keyboard::ModifiersState,
@@ -1041,8 +1057,15 @@ impl Viewer {
 
         // The wall's settings say what the window now is, so a relaunch
         // that restored fullscreen reads back as fullscreen on its page.
-        if let Some(wall) = self.wall.as_ref() {
+        // The MENU button's first thirty seconds start now, when there is
+        // a window to see it on (MV-17).
+        if let Some(wall) = self.wall.as_mut() {
             wall.chrome.state.set_fullscreen(self.fullscreen);
+            wall.opened_at = Instant::now();
+        }
+        #[cfg(target_os = "macos")]
+        if self.wall.is_some() {
+            self.install_menu_bar();
         }
 
         // Come to the front. A viewer that opens behind the terminal it
@@ -1171,9 +1194,20 @@ impl Viewer {
                 }
             }
         }
-        // The wall's menu and its quit prompt go over everything else.
+        // The wall's MENU button, its menu and its quit prompt go over
+        // everything else.
         if let Some(wall) = wall.as_mut() {
-            if wall.menu.is_some() {
+            use crate::chrome::{MenuChoice, WindowItem};
+            wall.button_rect = None;
+            if wall.button_shown(now) {
+                let (clicked, rect) = crate::chrome::draw_menu_button(&ui.egui_context, wall.menu);
+                wall.button_rect = Some(rect);
+                if clicked {
+                    wall.pending.push(MenuChoice::Window(WindowItem::Menu));
+                }
+            }
+            wall.menu_rect = None;
+            if wall.menu {
                 let items = wall.chrome.menu.items();
                 let header = title.as_deref().unwrap_or("LunaLux Multiview");
                 let (chosen, rect) = crate::chrome::draw_menu(
@@ -1182,9 +1216,25 @@ impl Viewer {
                     &wall.chrome.state,
                     &items,
                     crate::chrome::menu_hint(),
+                    wall.button_rect,
                 );
-                wall.menu_rect = rect;
-                wall.pending.extend(chosen);
+                wall.menu_rect = Some(rect);
+                // A click anywhere else on the wall puts the menu away.
+                let click = ui.egui_context.input(|input| {
+                    input
+                        .pointer
+                        .primary_clicked()
+                        .then(|| input.pointer.interact_pos())
+                        .flatten()
+                });
+                let elsewhere = click.is_some_and(|at| {
+                    crate::chrome::click_closes_menu(at, wall.menu_rect, wall.button_rect)
+                });
+                match chosen {
+                    Some(chosen) => wall.pending.push(chosen),
+                    None if elsewhere => wall.pending.push(MenuChoice::Window(WindowItem::Menu)),
+                    None => {}
+                }
             }
             if wall.confirm_quit {
                 let name = title.as_deref().unwrap_or("this wall");
@@ -1451,7 +1501,6 @@ impl Viewer {
                     return false;
                 };
                 let point = position.to_logical::<f64>(ui.window.scale_factor());
-                let fullscreen = ui.window.fullscreen().is_some();
                 let Some(wall) = self.wall.as_mut() else {
                     return false;
                 };
@@ -1461,15 +1510,8 @@ impl Viewer {
                     ui.window.set_cursor_visible(true);
                     wall.cursor_hidden = false;
                 }
-                // The hot corner is a fullscreen thing: a window has a
-                // title bar in that corner, and a menu that opened every
-                // time the pointer crossed it would be a menu in the way.
-                if fullscreen
-                    && wall.menu.is_none()
-                    && crate::chrome::in_hot_corner(point.x, point.y)
-                {
-                    wall.menu = Some(crate::chrome::MenuOpen { by_corner: true });
-                }
+                // Laid out again now, not at the next tick: a pointer
+                // heading for the top-left brings the MENU button with it.
                 self.overlay_due = true;
                 false
             }
@@ -1504,7 +1546,11 @@ impl Viewer {
                 }
                 match event.logical_key.as_ref() {
                     Key::Named(NamedKey::F1) => self.toggle_menu(),
-                    Key::Character(",") if command => self.toggle_menu(),
+                    // The Mac's Settings key, and Ctrl+, elsewhere (MV-17).
+                    // On a Mac the menu bar's *Settings…* answers ⌘, before
+                    // the window sees it; this is every other platform, and
+                    // a Mac whose menu bar could not be set up.
+                    Key::Character(",") if command => self.open_settings(),
                     Key::Character("q" | "Q") if command => self.request_quit(event_loop),
                     // Plain `q` quit a wall before MV-10; on a wall it now
                     // does nothing, because nothing short of the command
@@ -1522,7 +1568,7 @@ impl Viewer {
                     // leaves fullscreen. It never quits a wall: that is the
                     // owner's "I hit escape, I think it quit".
                     Key::Named(NamedKey::Escape) => {
-                        let menu_open = self.wall.as_ref().is_some_and(|wall| wall.menu.is_some());
+                        let menu_open = self.wall.as_ref().is_some_and(|wall| wall.menu);
                         if menu_open {
                             self.toggle_menu();
                         } else {
@@ -1539,8 +1585,8 @@ impl Viewer {
         }
     }
 
-    /// The wall's housekeeping, once per trip round the loop: what the menu
-    /// and the prompt asked for, the pointer, the hot corner's menu.
+    /// The wall's housekeeping, once per trip round the loop: what the menu,
+    /// the menu bar and the prompt asked for, the menu bar, the pointer.
     /// Returns whether the run is ending.
     fn tend_wall(&mut self, event_loop: &ActiveEventLoop, now: Instant) -> bool {
         let pending = match self.wall.as_mut() {
@@ -1549,7 +1595,16 @@ impl Viewer {
         };
         for choice in pending {
             use crate::chrome::{MenuChoice, WindowItem};
+            // Choosing anything puts the menu away (MV-17: "clicking
+            // something on the menu again dismisses the menu"); the MENU
+            // button and F1 are the one thing that opens it.
+            if choice != MenuChoice::Window(WindowItem::Menu) {
+                if let Some(wall) = self.wall.as_mut() {
+                    wall.menu = false;
+                }
+            }
             match choice {
+                MenuChoice::Window(WindowItem::Menu) => self.toggle_menu(),
                 MenuChoice::Window(WindowItem::Labels) => {
                     if let Some(wall) = self.wall.as_ref() {
                         let state = &wall.chrome.state;
@@ -1575,22 +1630,19 @@ impl Viewer {
                 }
             }
             self.overlay_due = true;
+            #[cfg(target_os = "macos")]
+            {
+                self.menu_bar_due = now;
+            }
         }
+
+        #[cfg(target_os = "macos")]
+        self.refresh_menu_bar(now);
 
         let (Some(ui), Some(wall)) = (self.window.as_ref(), self.wall.as_mut()) else {
             return false;
         };
         let fullscreen = ui.window.fullscreen().is_some();
-        // A menu the hot corner opened goes when the pointer leaves it.
-        if let (Some(crate::chrome::MenuOpen { by_corner: true }), Some(rect), Some((x, y))) =
-            (wall.menu, wall.menu_rect, wall.pointer)
-        {
-            if crate::chrome::left_menu(rect, x, y) {
-                wall.menu = None;
-                wall.menu_rect = None;
-                self.overlay_due = true;
-            }
-        }
         let still_for = now.saturating_duration_since(wall.last_moved);
         let hide = crate::chrome::cursor_should_hide(fullscreen, wall.needs_pointer(), still_for);
         if hide != wall.cursor_hidden {
@@ -1602,11 +1654,7 @@ impl Viewer {
 
     fn toggle_menu(&mut self) {
         if let Some(wall) = self.wall.as_mut() {
-            wall.menu = match wall.menu {
-                Some(_) => None,
-                None => Some(crate::chrome::MenuOpen { by_corner: false }),
-            };
-            wall.menu_rect = None;
+            wall.menu = !wall.menu;
             if wall.cursor_hidden {
                 if let Some(ui) = self.window.as_ref() {
                     ui.window.set_cursor_visible(true);
@@ -1615,6 +1663,72 @@ impl Viewer {
             }
         }
         self.overlay_due = true;
+        #[cfg(target_os = "macos")]
+        {
+            self.menu_bar_due = Instant::now();
+        }
+    }
+
+    /// The tool's settings, as ⌘, (Ctrl+,) asks for them. A tool that
+    /// offers none gets the window's menu instead, which is where
+    /// everything a wall can change is.
+    fn open_settings(&mut self) {
+        let Some(wall) = self.wall.as_mut() else {
+            return;
+        };
+        let items = wall.chrome.menu.items();
+        match crate::chrome::settings_id(&items) {
+            Some(id) => {
+                wall.menu = false;
+                wall.pending
+                    .push(crate::chrome::MenuChoice::Tool(id.to_string()));
+            }
+            None => self.toggle_menu(),
+        }
+        self.overlay_due = true;
+    }
+
+    /// Put the wall's app menu in the Mac menu bar (MV-17). Its choices,
+    /// and AppKit's own quit, arrive back here as [`UserEvent::MenuBar`].
+    #[cfg(target_os = "macos")]
+    fn install_menu_bar(&mut self) {
+        let Some(mtm) = objc2::MainThreadMarker::new() else {
+            return;
+        };
+        let send = self.proxy.clone();
+        let quit = self.proxy.clone();
+        self.menu_bar = Some(crate::menubar::MenuBar::install(
+            mtm,
+            Box::new(move |choice| {
+                let _ = send.send_event(UserEvent::MenuBar(choice));
+            }),
+            Box::new(move || {
+                quit.send_event(UserEvent::MenuBar(crate::chrome::MenuChoice::Window(
+                    crate::chrome::WindowItem::Quit,
+                )))
+                .is_ok()
+            }),
+        ));
+        self.menu_bar_due = Instant::now();
+        self.refresh_menu_bar(Instant::now());
+    }
+
+    /// Bring the menu bar up to date with the switches and the tool's
+    /// lines — at once after a choice, otherwise a few times a second,
+    /// since an output can change from the settings page too.
+    #[cfg(target_os = "macos")]
+    fn refresh_menu_bar(&mut self, now: Instant) {
+        const MENU_BAR_EVERY: Duration = Duration::from_millis(250);
+        if now < self.menu_bar_due {
+            return;
+        }
+        let (Some(bar), Some(wall)) = (self.menu_bar.as_mut(), self.wall.as_ref()) else {
+            return;
+        };
+        self.menu_bar_due = now + MENU_BAR_EVERY;
+        let items = wall.chrome.menu.items();
+        let lines = crate::chrome::bar_lines(bar.app_name(), &wall.chrome.state, wall.menu, &items);
+        bar.show(lines);
     }
 
     fn toggle_fullscreen(&mut self) {
@@ -1642,10 +1756,6 @@ impl Viewer {
             wall.chrome.state.set_fullscreen(on);
             if !on {
                 wall.cursor_hidden = false;
-                // The hot corner's menu belongs to fullscreen.
-                if wall.menu.is_some_and(|menu| menu.by_corner) {
-                    wall.menu = None;
-                }
             }
         }
         self.overlay_due = true;
@@ -1657,7 +1767,7 @@ impl Viewer {
         match self.wall.as_mut() {
             Some(wall) if showing > 0 => {
                 wall.confirm_quit = true;
-                wall.menu = None;
+                wall.menu = false;
                 if wall.cursor_hidden {
                     if let Some(ui) = self.window.as_ref() {
                         ui.window.set_cursor_visible(true);
@@ -1697,6 +1807,17 @@ impl ApplicationHandler<UserEvent> for Viewer {
             }
             UserEvent::Fullscreen(on) => self.set_fullscreen(on),
             UserEvent::Close => self.begin_shutdown(event_loop),
+            #[cfg(target_os = "macos")]
+            UserEvent::MenuBar(choice) => {
+                // On the way out already: a second quit, or a click that
+                // raced the teardown, has nothing left to act on.
+                if self.stop_by.is_none() && self.final_report.is_none() {
+                    if let Some(wall) = self.wall.as_mut() {
+                        wall.pending.push(choice);
+                    }
+                    self.overlay_due = true;
+                }
+            }
             UserEvent::Walls(sinks) => {
                 // The words are laid out at whatever rasters the wall is
                 // now re-sent at (MV-09).
