@@ -29,3 +29,21 @@ clap.workspace = true
 # loopback. Already the workspace's JSON crate (MIT/Apache-2.0, the
 # ecosystem's standard); hand-parsing JSON would be the thing to justify.
 serde_json.workspace = true
+# V-06: LunaLux Viewer is an application — one process hosting every
+# viewer window — with its own settings page and API, the wall's shape
+# (MV-10). None of these is new to the workspace:
+# - `lunalux-node-service`: each window is a receiver on this machine's
+#   node through the loopback registration service (ADR 0022), the door
+#   the wall's tiles and the OBS source use.
+# - `lunalux-codec-host`: what a window can be given, asked of the codec
+#   directory it would decode with (the wall's rule, MV-07).
+# - `tiny_http` serves the page and `/api/v1/viewer`, as it serves
+#   Bench's and the wall's.
+# - `libc` for `flock` (one Viewer per machine user, released by the
+#   kernel however it ends) and `dup2` (no terminal: words to the results
+#   folder).
+lunalux-node-service.workspace = true
+lunalux-codec-host.workspace = true
+lunalux-sdp.workspace = true
+tiny_http.workspace = true
+libc.workspace = true

@@ -1635,7 +1635,7 @@ impl Viewer {
             // will draw and that the teardown has already walked past —
             // and on a desk, streams that joined the shared engine for it
             // and have to leave it again (V-06).
-            self.discard(rebind);
+            self.discard(*rebind);
             return;
         }
         if self.retiring.is_some() {
@@ -1720,7 +1720,7 @@ impl Viewer {
     /// A patch that arrived too late to show: dropped, and on a desk its
     /// streams leave the shared engine (V-06). Off this thread, like every
     /// other set let go of.
-    fn discard(&self, rebind: Box<Rebind>) {
+    fn discard(&self, rebind: Rebind) {
         if self.desk {
             let _ = self.retire.send(Retired {
                 sources: Arc::new(rebind.sources),
@@ -1846,7 +1846,7 @@ impl Viewer {
             None => Vec::new(),
         };
         if let Some(pending) = self.pending_patch.take() {
-            self.discard(pending);
+            self.discard(*pending);
         }
         self.final_report = Some(RunReport {
             input_latency: self
@@ -2663,9 +2663,11 @@ impl Host {
     #[cfg(target_os = "macos")]
     fn refresh_menu_bar(&mut self, now: Instant) {
         const MENU_BAR_EVERY: Duration = Duration::from_millis(250);
-        let dirty = self.windows.values_mut().fold(false, |dirty, viewer| {
-            std::mem::take(&mut viewer.bar_dirty) || dirty
-        });
+        // Every window's flag is taken, not just the first one set.
+        let mut dirty = false;
+        for viewer in self.windows.values_mut() {
+            dirty |= std::mem::take(&mut viewer.bar_dirty);
+        }
         if !dirty && now < self.menu_bar_due {
             return;
         }
