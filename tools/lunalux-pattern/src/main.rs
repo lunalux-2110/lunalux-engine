@@ -1358,6 +1358,23 @@ fn run_send(
             ),
         }
     }
+    // TEST-05: this thread — the frame loop below — is on the real-time
+    // path as surely as the sender threads it feeds, and until now it was
+    // the only one of them at ordinary priority. A frame this loop hands
+    // over late is a slot skipped (the two-frame queue is 66 ms of slack
+    // at 30 Hz), so on a busy machine it alone missed slots, raw and
+    // compressed by the same count, and the run declared itself no
+    // reference. Measured with the latency pair beside 24 busy loops,
+    // alternating binaries: 0 of 8 clean without this, 8 of 8 with it.
+    // The sender session thread's reservation, for the sender's reason
+    // (`lunalux-stream`'s `sender.rs`): a floor on CPU share, not a wakeup
+    // timer; it blocks every period, waiting on the queue. Read back from
+    // the kernel, never assumed (ADR 0011). No-op on Linux (see
+    // `reserve_realtime`).
+    let producer_reservation = lunalux_net::reserve_realtime(
+        PRODUCER_RESERVATION_PERIOD.as_nanos() as u64,
+        PRODUCER_RESERVATION_COMPUTATION.as_nanos() as u64,
+    );
     if lunalux_log::is_on() {
         lunalux_log::event("session_start")
             .about(sender.name())
@@ -1367,6 +1384,12 @@ fn run_send(
             .field("width", u64::from(width))
             .field("height", u64::from(height))
             .field("rate", u64::from(send.rate))
+            .field(
+                "producer_reservation",
+                producer_reservation
+                    .map(|r| r.to_string())
+                    .unwrap_or_else(|| "none".to_string()),
+            )
             .emit();
     }
     timing.mark("sdp");
@@ -1785,6 +1808,12 @@ impl StartupTiming {
         out
     }
 }
+
+/// The frame loop's real-time reservation (TEST-05): the same 500 µs /
+/// 100 µs shape the sender session thread asks for, since it is the same
+/// kind of thread — a burst of work per frame, then a wait on the queue.
+const PRODUCER_RESERVATION_PERIOD: Duration = Duration::from_micros(500);
+const PRODUCER_RESERVATION_COMPUTATION: Duration = Duration::from_micros(100);
 
 /// What an IPv4 datagram costs on the wire before any of its payload: a
 /// 20-byte IPv4 header (no options — nothing this sender emits carries
