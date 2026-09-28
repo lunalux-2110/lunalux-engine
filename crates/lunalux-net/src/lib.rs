@@ -144,6 +144,24 @@ pub use tx::{
     DEFAULT_SPIN_MARGIN_NS,
 };
 
+/// The largest kernel buffer a capture tap can be granted on this machine
+/// (`debug.bpf_maxbufsize`), in bytes — `None` off Darwin, or if it cannot
+/// be read.
+///
+/// 512 KiB out of the box, which a multi-stream wall outruns; the BPF
+/// setup's boot daemon raises it to the kernel's cap (R-44). Bench reports
+/// it so a machine still on the default says so.
+pub fn bpf_max_buffer_bytes() -> Option<usize> {
+    #[cfg(target_os = "macos")]
+    {
+        bpf::max_buffer_bytes()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        None
+    }
+}
+
 /// How many `/dev/bpf*` capture devices this process may open, busy or not
 /// — `None` where there is no BPF receive path (off Darwin).
 ///

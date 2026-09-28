@@ -638,6 +638,16 @@ fn run(cli: Cli, typed: &[String]) -> Result<(), String> {
     for stream in sources.streams() {
         lunalux_log::say!("lunalux-multiview: {}", stream.description());
     }
+    // One tap for the whole wall, so one line: which device, and the
+    // kernel buffer it was granted against what its flows wanted (R-44).
+    // The number a loss investigation starts from, in the run's own log.
+    if let Some(note) = sources
+        .streams()
+        .iter()
+        .find_map(|stream| stream.receiver()?.receive_path_note())
+    {
+        lunalux_log::say!("lunalux-multiview: {note}");
+    }
 
     // The tiles go on the machine's node before the window opens, so a
     // controller can route to a wall that is still starting up rather than
