@@ -297,6 +297,16 @@ pub struct RunOptions {
     /// every window before MV-10 — a `viewer-dev` window keeps
     /// Escape-quits.
     pub wall: Option<crate::chrome::WallChrome>,
+    /// Where the window opens — its top-left corner, in logical points —
+    /// when the tool remembers where the operator left it (V-06). Ignored
+    /// when that point is on no monitor this machine has now, so a window
+    /// left on a screen since unplugged opens where the operator can see
+    /// it.
+    pub position: Option<(i32, i32)>,
+    /// How big the window opens, inside its frame, in logical points,
+    /// when the tool remembers (V-06). `None` is the size the layout asks
+    /// for.
+    pub size: Option<(u32, u32)>,
 }
 
 /// A window that resizes itself, so that "resizing does not disturb the
@@ -336,7 +346,31 @@ impl ResizeStress {
     }
 }
 
+/// Which of the event loop's windows something is for (V-06). Handed out
+/// by whoever opens the window — [`run`] for its one window, a [`Desk`]
+/// for each it opens — so a [`Patcher`] exists before its window does.
+type WindowKey = u64;
+
 /// What reaches the event loop from a thread that is not it.
+///
+/// One event loop, many windows (V-06, MV-15): winit allows one loop per
+/// process, so a process that shows several windows shows them all from
+/// here, and every event that is about one of them says which.
+enum HostEvent {
+    /// Something for one window.
+    Window(WindowKey, UserEvent),
+    /// A [`Desk`] wants another window.
+    Open(WindowKey, Box<PendingWindow>),
+    /// A [`Desk`] is quitting: every window closes, and the loop ends.
+    Quit,
+    /// Something chosen in the Mac menu bar, or AppKit's own quit asking
+    /// first (MV-17). The menu bar is the process's, not a window's, so
+    /// this goes to whichever window is in front.
+    #[cfg(target_os = "macos")]
+    MenuBar(crate::chrome::MenuChoice),
+}
+
+/// What reaches one window from a thread that is not the event loop's.
 enum UserEvent {
     /// A wake-up posted by the input-latency probe at this instant.
     Probe(Instant),
@@ -357,10 +391,9 @@ enum UserEvent {
     Walls(Vec<Box<dyn crate::resend::WallSink>>),
     /// A [`Patcher`] is closing the window (MV-10).
     Close,
-    /// Something chosen in the Mac menu bar, or AppKit's own quit asking
-    /// the wall first (MV-17).
-    #[cfg(target_os = "macos")]
-    MenuBar(crate::chrome::MenuChoice),
+    /// A [`Patcher`] wants the window brought to the front (V-06: a second
+    /// click on Viewer's icon).
+    Raise,
 }
 
 /// A new set of streams for a window that is already open, and where they
@@ -392,7 +425,9 @@ pub struct Rebind {
 /// propose the follow-up that would make a patch touch only its own tile.
 #[derive(Clone)]
 pub struct Patcher {
-    proxy: EventLoopProxy<UserEvent>,
+    proxy: EventLoopProxy<HostEvent>,
+    /// Which window this patches (V-06).
+    key: WindowKey,
     /// What the wall is showing right now, so a patch can be computed
     /// against it (MV-03).
     ///
@@ -421,12 +456,10 @@ impl Patcher {
         // this one, and a send that fails means the window has gone —
         // at which point nothing will be computed again anyway.
         *self.showing.borrow_mut() = Arc::new(sources.clone());
-        self.proxy
-            .send_event(UserEvent::Patch(Box::new(Rebind {
-                sources,
-                composition,
-            })))
-            .is_ok()
+        self.send(UserEvent::Patch(Box::new(Rebind {
+            sources,
+            composition,
+        })))
     }
 
     /// A handle on the window alone — its title, its fullscreen, its
@@ -439,6 +472,7 @@ impl Patcher {
     pub fn window(&self) -> WindowHandle {
         WindowHandle {
             proxy: self.proxy.clone(),
+            key: self.key,
         }
     }
 
@@ -446,9 +480,7 @@ impl Patcher {
     /// the name its NO SIGNAL card leads with (V-05). `false` once the
     /// window has gone.
     pub fn retitle(&self, title: &str) -> bool {
-        self.proxy
-            .send_event(UserEvent::Retitle(title.to_string()))
-            .is_ok()
+        self.send(UserEvent::Retitle(title.to_string()))
     }
 
     /// What this window's NO SIGNAL card says under its name, replacing
@@ -456,7 +488,18 @@ impl Patcher {
     /// be yet (V-05). Short sentences, one per line. `false` once the
     /// window has gone.
     pub fn set_notes(&self, lines: Vec<String>) -> bool {
-        self.proxy.send_event(UserEvent::Notes(lines)).is_ok()
+        self.send(UserEvent::Notes(lines))
+    }
+
+    /// Which window this is, as a [`DeskEvent`] names it (V-06).
+    pub fn key(&self) -> DeskKey {
+        self.key
+    }
+
+    fn send(&self, event: UserEvent) -> bool {
+        self.proxy
+            .send_event(HostEvent::Window(self.key, event))
+            .is_ok()
     }
 }
 
@@ -464,15 +507,14 @@ impl Patcher {
 /// patch it may do to it (MV-10). See [`Patcher::window`].
 #[derive(Clone)]
 pub struct WindowHandle {
-    proxy: EventLoopProxy<UserEvent>,
+    proxy: EventLoopProxy<HostEvent>,
+    key: WindowKey,
 }
 
 impl WindowHandle {
     /// See [`Patcher::retitle`].
     pub fn retitle(&self, title: &str) -> bool {
-        self.proxy
-            .send_event(UserEvent::Retitle(title.to_string()))
-            .is_ok()
+        self.send(UserEvent::Retitle(title.to_string()))
     }
 
     /// Put the window in or out of fullscreen (MV-10) — what the wall's
@@ -480,7 +522,7 @@ impl WindowHandle {
     /// than pressing a key on the window. `false` once the window has
     /// gone.
     pub fn set_fullscreen(&self, on: bool) -> bool {
-        self.proxy.send_event(UserEvent::Fullscreen(on)).is_ok()
+        self.send(UserEvent::Fullscreen(on))
     }
 
     /// Replace the wall's re-sends, all of them, with these (MV-10): an
@@ -495,53 +537,239 @@ impl WindowHandle {
     /// frames first, so that the one it is replaced by is not sharing a
     /// destination with it for a frame.
     pub fn set_walls(&self, walls: Vec<Box<dyn crate::resend::WallSink>>) -> bool {
-        self.proxy.send_event(UserEvent::Walls(walls)).is_ok()
+        self.send(UserEvent::Walls(walls))
     }
 
     /// Close the window, exactly as the operator closing it does but
     /// without asking (MV-10: a wall restarting itself to take a setting
     /// that only applies when it opens). `false` once it has gone.
     pub fn close(&self) -> bool {
-        self.proxy.send_event(UserEvent::Close).is_ok()
+        self.send(UserEvent::Close)
+    }
+
+    /// Bring the window to the front (V-06: Viewer's icon clicked while
+    /// Viewer is already running). `false` once it has gone.
+    pub fn raise(&self) -> bool {
+        self.send(UserEvent::Raise)
+    }
+
+    /// Which window this is, as a [`DeskEvent`] names it (V-06).
+    pub fn key(&self) -> DeskKey {
+        self.key
+    }
+
+    fn send(&self, event: UserEvent) -> bool {
+        self.proxy
+            .send_event(HostEvent::Window(self.key, event))
+            .is_ok()
     }
 }
 
 /// Run the viewer until the window closes, or until `options.duration`
 /// elapses if one is given. Returns each stream's final counters and its
 /// pacer's.
-pub fn run(sources: RunningSources, options: RunOptions) -> Result<RunReport, String> {
-    let RunOptions {
-        duration,
-        snapshot,
-        who,
-        measure_input_latency,
-        resize_stress,
-        fullscreen,
-        composition,
-        title,
-        app_id,
-        on_start,
-        close_as_if_clicked,
-        walls,
-        rename,
-        wall,
-    } = options;
+///
+/// One window, and the loop ends with it: every caller before V-06, and
+/// still every window that is not LunaLux Viewer's. [`run_desk`] is the
+/// same loop hosting many.
+pub fn run(sources: RunningSources, mut options: RunOptions) -> Result<RunReport, String> {
+    // A wall takes ⌘Q itself (MV-10), so that quitting a wall with pictures
+    // on it can ask first. winit's default menu binds ⌘Q to `terminate:`,
+    // which ends the process from inside AppKit with no chance to ask and
+    // none to take the tiles off the node — so a wall goes without it.
+    let event_loop = event_loop(options.wall.is_some())?;
+    let proxy = event_loop.create_proxy();
+    let (retire, retirement) = retirement()?;
+    let on_start = options.on_start.take();
+    let app_id = options
+        .app_id
+        .clone()
+        .unwrap_or_else(|| VIEWER_APP_ID.to_string());
     // No streams is a legal window (MV-01's review): a multiviewer whose
     // tiles are all empty draws its layout's no-signal cards and waits to
     // be routed to — and, since MV-02, re-sends the honest empty wall
     // while it waits. What used to happen instead was a refusal, which
     // made "every tile empty" the one wall state this tool could not show.
+    let viewer = Viewer::new(
+        ONLY_WINDOW,
+        sources,
+        options,
+        proxy.clone(),
+        retire.clone(),
+        false,
+    );
+    if let Some(on_start) = on_start {
+        on_start(viewer.patcher());
+    }
+    let mut host = Host::new(proxy, retire, app_id, None);
+    host.waiting.push(viewer);
+    let outcome = event_loop
+        .run_app(&mut host)
+        .map_err(|e| format!("the event loop stopped: {e}"));
+    let startup_error = host.startup_error.take();
+    let finished = host.done.pop();
+    // The whole host goes before the join: it holds the last sender on
+    // the retirement channel, and that thread's loop ends when the channel
+    // closes. The wait is bounded by one shutdown, which is the same wait
+    // the teardown below would have done anyway.
+    let final_report = finished.and_then(|mut viewer| viewer.final_report.take());
+    drop(host);
+    let _ = retirement.join();
+    outcome?;
+
+    if let Some(error) = startup_error {
+        return Err(error);
+    }
+    // Every path that stops the loop (`Viewer::finish`) already built
+    // this; the fallback is only for the startup-error exit above, which
+    // returns before reaching here, and is otherwise dead but harmless.
+    Ok(final_report.unwrap_or_default())
+}
+
+/// The key [`run`]'s one window goes by.
+const ONLY_WINDOW: WindowKey = 0;
+
+/// A window's name for itself in a [`Desk`] (V-06): what a [`DeskEvent`]
+/// says it is about, and what [`Patcher::key`] answers.
+pub type DeskKey = WindowKey;
+
+/// What happened to a [`Desk`]'s windows that its tool has to know
+/// about (V-06). Handed to [`DeskOptions::on_event`] on the window
+/// thread, so the tool passes it to a thread of its own and returns.
+#[derive(Debug, Clone, PartialEq)]
+pub enum DeskEvent {
+    /// The operator closed this window — its close button, ⌘W, a menu —
+    /// and the others stay open. Not said for the windows a quit closes.
+    Closed(DeskKey),
+    /// The window moved, to this top-left corner in logical points.
+    Moved { window: DeskKey, x: i32, y: i32 },
+    /// The window is now this size inside its frame, in logical points.
+    Resized {
+        window: DeskKey,
+        width: u32,
+        height: u32,
+    },
+    /// The window could not open. It is not on the desk.
+    Failed { window: DeskKey, error: String },
+    /// The operator quit: every window is closing, and [`run_desk`]
+    /// returns once they have.
+    Quitting,
+}
+
+/// How a [`Desk`] runs.
+pub struct DeskOptions {
+    /// See [`RunOptions::app_id`]; one for the whole desk.
+    pub app_id: Option<String>,
+    /// Called once, on this thread, before the loop starts: open the first
+    /// windows here, and hand the [`Desk`] to whichever thread opens more.
+    pub on_start: Box<dyn FnOnce(Desk) + Send>,
+    /// See [`DeskEvent`].
+    pub on_event: Box<dyn Fn(DeskEvent) + Send>,
+}
+
+/// Opens windows on a running [`run_desk`] loop, from any thread (V-06).
+///
+/// **One event loop, many windows** — MV-15's design, which V-06 absorbs:
+/// LunaLux Viewer's windows are each separately draggable, named and
+/// routable, and all of them are one process, so every stream they show
+/// rides one engine and one capture tap (M4-14: three 1080p60 streams in
+/// three processes damaged 85 % of frames; in one, 0.9 %). A window here is
+/// exactly the window [`run`] opens — the same render thread, chrome and
+/// patching — and only the lifecycle differs: a window closing closes that
+/// window, and the loop ends when the operator quits or the last window
+/// goes.
+#[derive(Clone)]
+pub struct Desk {
+    proxy: EventLoopProxy<HostEvent>,
+    next: Arc<std::sync::atomic::AtomicU64>,
+}
+
+impl Desk {
+    /// Open a window showing `sources`, and return the handle that patches
+    /// it — at once, before the window is on screen (a patch sent now is
+    /// applied when it is). `None` once the desk has ended.
+    ///
+    /// Every set of streams a desk shows must be a snapshot of **one**
+    /// engine opened with room to grow (`source::start_growable`, then
+    /// [`RunningSources::patch`] for each window's own set): a window that
+    /// closes leaves its streams on that engine rather than shutting it
+    /// down, because the other windows are still receiving through it. The
+    /// tool shuts the engine down after [`run_desk`] returns.
+    /// [`RunOptions::on_start`] is not used here; this return value is the
+    /// same handle.
+    pub fn open(&self, sources: RunningSources, options: RunOptions) -> Option<Patcher> {
+        let key = self
+            .next
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let showing = Arc::new(sources.clone());
+        self.proxy
+            .send_event(HostEvent::Open(
+                key,
+                Box::new(PendingWindow { sources, options }),
+            ))
+            .ok()?;
+        Some(Patcher {
+            proxy: self.proxy.clone(),
+            key,
+            showing: std::cell::RefCell::new(showing),
+        })
+    }
+
+    /// Close every window and end the loop, without asking. `false` if it
+    /// has already ended.
+    pub fn quit(&self) -> bool {
+        self.proxy.send_event(HostEvent::Quit).is_ok()
+    }
+}
+
+/// A window a [`Desk`] has asked for, on its way to the event loop.
+struct PendingWindow {
+    sources: RunningSources,
+    options: RunOptions,
+}
+
+/// Run a desk of windows until the operator quits (V-06). See [`Desk`].
+pub fn run_desk(options: DeskOptions) -> Result<(), String> {
+    let DeskOptions {
+        app_id,
+        on_start,
+        on_event,
+    } = options;
+    // Every desk window is an operator's window with a menu of its own, so
+    // winit's menu — whose ⌘Q cannot ask — is off, as for a wall.
+    let event_loop = event_loop(true)?;
+    let proxy = event_loop.create_proxy();
+    let (retire, retirement) = retirement()?;
+    let desk = Desk {
+        proxy: proxy.clone(),
+        next: Arc::new(std::sync::atomic::AtomicU64::new(1)),
+    };
+    let mut host = Host::new(
+        proxy,
+        retire,
+        app_id.unwrap_or_else(|| VIEWER_APP_ID.to_string()),
+        Some(on_event),
+    );
+    on_start(desk);
+    let outcome = event_loop
+        .run_app(&mut host)
+        .map_err(|e| format!("the event loop stopped: {e}"));
+    drop(host);
+    let _ = retirement.join();
+    outcome
+}
+
+/// The one event loop this process may have.
+fn event_loop(without_default_menu: bool) -> Result<EventLoop<HostEvent>, String> {
     #[cfg_attr(not(target_os = "macos"), allow(unused_mut))]
-    let mut builder = EventLoop::<UserEvent>::with_user_event();
-    // A wall takes ⌘Q itself (MV-10), so that quitting a wall with pictures
-    // on it can ask first. winit's default menu binds ⌘Q to `terminate:`,
-    // which ends the process from inside AppKit with no chance to ask and
-    // none to take the tiles off the node — so a wall goes without it.
+    let mut builder = EventLoop::<HostEvent>::with_user_event();
     #[cfg(target_os = "macos")]
-    if wall.is_some() {
+    if without_default_menu {
         use winit::platform::macos::EventLoopBuilderExtMacOS;
         builder.with_default_menu(false);
     }
+    #[cfg(not(target_os = "macos"))]
+    let _ = without_default_menu;
     let event_loop = builder
         .build()
         .map_err(|e| format!("creating the event loop: {e}"))?;
@@ -550,65 +778,53 @@ pub fn run(sources: RunningSources, options: RunOptions) -> Result<RunReport, St
     // thread that answers a mouse-down immediately. `about_to_wait` sets
     // the deadline that keeps the overlay ticking.
     event_loop.set_control_flow(ControlFlow::Wait);
+    Ok(event_loop)
+}
 
-    // Held behind an `Arc` because both threads read it: this one for the
-    // labels and descriptions the overlay writes, the render thread for
-    // the frames themselves. Unwrapped again at shutdown, once the render
-    // thread has been joined, so the sessions are still stopped exactly
-    // once and in order.
-    let sources = Arc::new(sources);
-    let views: Vec<StreamView> = sources
-        .streams()
-        .iter()
-        .map(|stream| StreamView::new(stream.frame_rate()))
-        .collect();
-    let display = Arc::new(Mutex::new(
-        sources
-            .streams()
-            .iter()
-            .map(|_| StreamDisplay::default())
-            .collect(),
-    ));
-
-    // Started before the loop runs so the very first passes — the most
-    // expensive ones, with pipelines still being built — are in the
-    // measurement rather than excluded from it.
-    // One proxy, made before the loop runs and cloned by everything that
-    // has to reach this thread from outside it: the render thread, and the
-    // input-latency probe.
-    let proxy = event_loop.create_proxy();
-    let probe = measure_input_latency.then(|| {
-        let proxy = proxy.clone();
-        Probe::start(move |at| proxy.send_event(UserEvent::Probe(at)).is_ok())
-    });
-    // A window with no layout of its own is the grid this viewer has
-    // always drawn, expressed as one: from here down there is a single
-    // placement path rather than a special case.
-    // Retired snapshots are let go of here rather than on the window
-    // thread or the render thread, which is V-02's rule: neither of those
-    // may wait for anything.
-    //
-    // **It must not shut anything down.** Before MV-03 a retired set *was*
-    // the old wall — its own engine, its own tap — and shutting it down
-    // was the point. Now a snapshot shares the engine with the wall that
-    // replaced it, and `RunningSources::shutdown` would take the whole
-    // wall off the air on the first patch. The sessions whose tiles went
-    // away were already stopped by `RunningSources::patch`, on the patch
-    // thread, one at a time; all that is left here is to say what they
-    // measured and drop the handles.
-    //
-    // **Unless the set brought its own engine** (V-05). A viewer window is
-    // patched with a freshly started set per route rather than a snapshot
-    // of one engine, and the engine it replaced has nothing left using it:
-    // that one is shut down here, off both threads that may not wait, or
-    // its tap would outlive the route that opened it. The flag says which.
+/// Where retired stream sets are let go of, and the thread that does it.
+///
+/// Here rather than on the window thread or the render thread, which is
+/// V-02's rule: neither of those may wait for anything.
+///
+/// **It must not shut anything down** unless told to. Before MV-03 a
+/// retired set *was* the old wall — its own engine, its own tap — and
+/// shutting it down was the point. Now a snapshot shares the engine with
+/// the wall that replaced it, and `RunningSources::shutdown` would take the
+/// whole wall off the air on the first patch. The sessions whose tiles went
+/// away were already stopped by `RunningSources::patch`, on the patch
+/// thread, one at a time; all that is left here is to say what they
+/// measured and drop the handles.
+///
+/// **Unless the set brought its own engine** (V-05's `orphaned`): the
+/// engine it replaced has nothing left using it, and is shut down here, or
+/// its tap would outlive the route that opened it. **Or its window closed
+/// on a desk** (V-06's `leave`): the other windows are still receiving
+/// through the engine, so this window's streams leave it and the engine
+/// stays.
+fn retirement() -> Result<
+    (
+        std::sync::mpsc::Sender<Retired>,
+        std::thread::JoinHandle<()>,
+    ),
+    String,
+> {
     let (retire_tx, retire_rx) = std::sync::mpsc::channel::<Retired>();
     let retirement = std::thread::Builder::new()
         .name("lunalux-retire".into())
         .spawn(move || {
-            for Retired { sources, orphaned } in retire_rx {
+            for Retired {
+                sources,
+                orphaned,
+                leave,
+            } in retire_rx
+            {
                 if orphaned {
                     sources.shutdown();
+                } else if leave {
+                    // An empty patch is every stream of this set leaving
+                    // the shared engine. A set that cannot be patched has
+                    // no shared engine to leave.
+                    let _ = sources.patch(&[]);
                 }
                 let Some(retired) = Arc::into_inner(sources) else {
                     // Only reachable if a reference outlived the handshake
@@ -637,96 +853,7 @@ pub fn run(sources: RunningSources, options: RunOptions) -> Result<RunReport, St
             }
         })
         .map_err(|e| format!("starting the retirement thread: {e}"))?;
-
-    let streams = sources.len();
-    let tile_chrome = composition.is_some();
-    let composition = Arc::new(
-        composition.unwrap_or_else(|| Composition::in_order(Layout::grid(streams), streams)),
-    );
-    let wall_rasters = rasters_of(&walls);
-    let mut app = Viewer {
-        views,
-        proxy,
-        who,
-        composition,
-        tile_chrome,
-        title,
-        app_id: app_id.unwrap_or_else(|| VIEWER_APP_ID.to_string()),
-        retiring: None,
-        pending_patch: None,
-        retire: retire_tx,
-        sources: Some(sources),
-        display,
-        window: None,
-        render: None,
-        // **Hidden on a wall, shown on a viewer** (MV-01's review
-        // authorised this; MV-03 takes it). The stats overlay is
-        // `viewer-dev`'s, sized for a window showing one picture: on a 2x2
-        // it covers most of two tiles, which is the opposite of what a
-        // multiviewer is for. `h` brings it back, and the key's meaning is
-        // unchanged — only which way round it starts.
-        //
-        // It follows the layout rather than being its own flag, for the
-        // same reason `tile_chrome` does: supplying a composition is what
-        // says "this is a wall", and a wall and a viewer want different
-        // chrome.
-        show_overlay: !tile_chrome,
-        startup_error: None,
-        deadline: duration.map(|d| Instant::now() + d),
-        snapshot,
-        overlay_due: false,
-        next_overlay: Instant::now(),
-        resize_stress_period: resize_stress,
-        resize_stress: None,
-        fullscreen,
-        input_latency: measure_input_latency.then(InputLatency::new),
-        probe,
-        close_at: close_as_if_clicked.map(|d| Instant::now() + d),
-        stop_by: None,
-        final_report: None,
-        walls,
-        notes: Vec::new(),
-        rename,
-        naming: None,
-        wall: wall.map(crate::chrome::WallUi::new),
-        #[cfg(target_os = "macos")]
-        menu_bar: None,
-        #[cfg(target_os = "macos")]
-        menu_bar_due: Instant::now(),
-        modifiers: winit::keyboard::ModifiersState::empty(),
-        wall_rasters,
-        wall_words: egui::Context::default(),
-    };
-    if let Some(on_start) = on_start {
-        on_start(Patcher {
-            proxy: app.proxy.clone(),
-            showing: std::cell::RefCell::new(Arc::clone(
-                app.sources
-                    .as_ref()
-                    .expect("the sources were just installed"),
-            )),
-        });
-    }
-    let outcome = event_loop
-        .run_app(&mut app)
-        .map_err(|e| format!("the event loop stopped: {e}"));
-    let startup_error = app.startup_error.take();
-    let final_report = app.final_report.take();
-    // The whole `Viewer` goes before the join: it holds the last sender on
-    // the retirement channel, and that thread's loop ends when the channel
-    // closes. The wait is bounded by one shutdown, which is the same wait
-    // the teardown below would have done anyway.
-    drop(app);
-    let _ = retirement.join();
-    outcome?;
-
-    if let Some(error) = startup_error {
-        return Err(error);
-    }
-    // Every path that stops the loop (`Viewer::shutdown`) already built
-    // this; the fallback is only for the startup-error exit above, which
-    // returns before reaching here, and is otherwise dead but harmless.
-    Ok(final_report.unwrap_or_default())
+    Ok((retire_tx, retirement))
 }
 
 /// The per-stream state that outlives the window: what this display did
@@ -798,7 +925,29 @@ struct Viewer {
     /// How the render thread and the input-latency probe reach this
     /// thread. Made before the loop runs, because an `ActiveEventLoop`
     /// cannot hand one out.
-    proxy: EventLoopProxy<UserEvent>,
+    proxy: EventLoopProxy<HostEvent>,
+    /// Which of the loop's windows this is (V-06).
+    key: WindowKey,
+    /// Whether this window is one of a [`Desk`]'s (V-06): its streams are a
+    /// snapshot of an engine other windows share, so closing it leaves
+    /// them rather than shutting the engine down, and quitting is the
+    /// desk's rather than this window's.
+    desk: bool,
+    /// Set once teardown has run and the window has gone; the host takes
+    /// it off the desk (or ends the loop, for [`run`]'s one window).
+    finished: bool,
+    /// What this window has asked of the desk since the host last looked.
+    asks: Vec<Ask>,
+    /// Where the window opens and how big, when the tool remembers
+    /// (V-06). Logical points.
+    position: Option<(i32, i32)>,
+    size: Option<(u32, u32)>,
+    /// The quit prompt's words, when the desk rather than this window is
+    /// what would quit (V-06); `None` is the wall's own.
+    quit_lines: Option<Vec<String>>,
+    /// Whether the Mac menu bar should be brought up to date now, rather
+    /// than at its next look.
+    bar_dirty: bool,
     /// `Option` only so it can be taken and shut down cleanly at the end;
     /// it is `Some` for the whole run.
     sources: Option<Arc<RunningSources>>,
@@ -837,9 +986,6 @@ struct Viewer {
     window: Option<WindowUi>,
     render: Option<RenderThread>,
     show_overlay: bool,
-    /// Set when GPU or surface setup failed, so `run` can report it as an
-    /// error rather than as a window that silently never appeared.
-    startup_error: Option<String>,
     /// When to close on our own, for a scripted run. Handed to the render
     /// thread, which is the one running a clock every pass.
     deadline: Option<Instant>,
@@ -888,15 +1034,9 @@ struct Viewer {
     /// Where a rename typed into the window goes ([`RunOptions::rename`]).
     rename: Option<Box<dyn Fn(String) + Send>>,
     /// The name field, while it is open: what has been typed so far.
-    naming: Option<String>,
+    naming: Option<Naming>,
     /// The operator's wall, when this window is one (MV-10).
     wall: Option<crate::chrome::WallUi>,
-    /// The wall's app menu in the Mac menu bar (MV-17), once the window is
-    /// open, and when it is next due a look at what the tool's lines say.
-    #[cfg(target_os = "macos")]
-    menu_bar: Option<crate::menubar::MenuBar>,
-    #[cfg(target_os = "macos")]
-    menu_bar_due: Instant,
     /// Which modifier keys are down, for ⌘Q and ⌘, — winit reports them
     /// as their own event rather than on each key.
     modifiers: winit::keyboard::ModifiersState,
@@ -913,9 +1053,161 @@ struct Viewer {
 struct Retired {
     sources: Arc<RunningSources>,
     orphaned: bool,
+    /// The set's streams leave the shared engine (V-06: a desk window
+    /// closed).
+    leave: bool,
+}
+
+/// Something a desk window asks of the desk, which only the host can do.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Ask {
+    /// Quit — asking first if any window is showing a picture.
+    Quit,
+    /// Quit, already asked.
+    QuitNow,
+    /// Close this window only (⌘W, or its close button while others are
+    /// open).
+    Close,
 }
 
 impl Viewer {
+    /// One window's state, before it is open: everything [`RunOptions`]
+    /// says about it, and the streams it starts with.
+    fn new(
+        key: WindowKey,
+        sources: RunningSources,
+        options: RunOptions,
+        proxy: EventLoopProxy<HostEvent>,
+        retire: std::sync::mpsc::Sender<Retired>,
+        desk: bool,
+    ) -> Self {
+        let RunOptions {
+            duration,
+            snapshot,
+            who,
+            measure_input_latency,
+            resize_stress,
+            fullscreen,
+            composition,
+            title,
+            app_id,
+            on_start: _,
+            close_as_if_clicked,
+            walls,
+            rename,
+            wall,
+            position,
+            size,
+        } = options;
+        // Held behind an `Arc` because both threads read it: this one for
+        // the labels and descriptions the overlay writes, the render thread
+        // for the frames themselves. Unwrapped again at shutdown, once the
+        // render thread has been joined, so the sessions are still stopped
+        // exactly once and in order.
+        let sources = Arc::new(sources);
+        let views: Vec<StreamView> = sources
+            .streams()
+            .iter()
+            .map(|stream| StreamView::new(stream.frame_rate()))
+            .collect();
+        let display = Arc::new(Mutex::new(
+            sources
+                .streams()
+                .iter()
+                .map(|_| StreamDisplay::default())
+                .collect(),
+        ));
+        // Started before the loop runs so the very first passes — the most
+        // expensive ones, with pipelines still being built — are in the
+        // measurement rather than excluded from it.
+        let probe = measure_input_latency.then(|| {
+            let proxy = proxy.clone();
+            Probe::start(move |at| {
+                proxy
+                    .send_event(HostEvent::Window(key, UserEvent::Probe(at)))
+                    .is_ok()
+            })
+        });
+        // A window with no layout of its own is the grid this viewer has
+        // always drawn, expressed as one: from here down there is a single
+        // placement path rather than a special case.
+        let streams = sources.len();
+        let tile_chrome = composition.is_some();
+        let composition = Arc::new(
+            composition.unwrap_or_else(|| Composition::in_order(Layout::grid(streams), streams)),
+        );
+        let wall_rasters = rasters_of(&walls);
+        Viewer {
+            views,
+            proxy,
+            key,
+            desk,
+            finished: false,
+            asks: Vec::new(),
+            position,
+            size,
+            quit_lines: None,
+            bar_dirty: false,
+            who,
+            composition,
+            tile_chrome,
+            title,
+            app_id: app_id.unwrap_or_else(|| VIEWER_APP_ID.to_string()),
+            retiring: None,
+            pending_patch: None,
+            retire,
+            sources: Some(sources),
+            display,
+            window: None,
+            render: None,
+            // **Hidden on a wall, shown on a viewer** (MV-01's review
+            // authorised this; MV-03 takes it). The stats overlay is
+            // `viewer-dev`'s, sized for a window showing one picture: on a
+            // 2x2 it covers most of two tiles, which is the opposite of
+            // what a multiviewer is for. `h` brings it back, and the key's
+            // meaning is unchanged — only which way round it starts.
+            //
+            // It follows the layout rather than being its own flag, for the
+            // same reason `tile_chrome` does: supplying a composition is
+            // what says "this is a wall", and a wall and a viewer want
+            // different chrome.
+            show_overlay: !tile_chrome,
+            deadline: duration.map(|d| Instant::now() + d),
+            snapshot,
+            overlay_due: false,
+            next_overlay: Instant::now(),
+            resize_stress_period: resize_stress,
+            resize_stress: None,
+            fullscreen,
+            input_latency: measure_input_latency.then(InputLatency::new),
+            probe,
+            close_at: close_as_if_clicked.map(|d| Instant::now() + d),
+            stop_by: None,
+            final_report: None,
+            walls,
+            notes: Vec::new(),
+            rename,
+            naming: None,
+            wall: wall.map(crate::chrome::WallUi::new),
+            modifiers: winit::keyboard::ModifiersState::empty(),
+            wall_rasters,
+            wall_words: egui::Context::default(),
+        }
+    }
+
+    /// The handle that patches this window.
+    fn patcher(&self) -> Patcher {
+        Patcher {
+            proxy: self.proxy.clone(),
+            key: self.key,
+            showing: std::cell::RefCell::new(Arc::clone(
+                self.sources
+                    .as_ref()
+                    .expect("a window has its sources until it closes"),
+            )),
+        }
+    }
+
     /// Open the window, get a device and a surface for it, and start the
     /// render thread.
     ///
@@ -927,10 +1219,20 @@ impl Viewer {
         // The window opens at the size the layout asks for: one cell per
         // tile for a grid, capped to a laptop screen (MV-01 moved this
         // arithmetic onto `Composition` so a custom layout can answer too).
-        let (window_width, window_height) = self.composition.initial_window_size();
+        let (window_width, window_height) = self
+            .size
+            .unwrap_or_else(|| self.composition.initial_window_size());
         let mut attributes = Window::default_attributes()
             .with_title(title)
             .with_inner_size(winit::dpi::LogicalSize::new(window_width, window_height));
+        // Where the operator left it (V-06), if that is still somewhere a
+        // monitor shows: a window remembered on a screen that has since
+        // been unplugged opens where the system puts new windows instead.
+        if let Some((x, y)) = self.position {
+            if on_a_monitor(event_loop, x, y) {
+                attributes = attributes.with_position(winit::dpi::LogicalPosition::new(x, y));
+            }
+        }
         if self.fullscreen {
             // `None` is the borderless form: winit fills the window's
             // current monitor at whatever mode that monitor is already in.
@@ -1029,6 +1331,7 @@ impl Viewer {
         );
 
         let proxy = self.proxy.clone();
+        let key = self.key;
         let render = RenderThread::spawn(RenderSetup {
             window: Arc::clone(&window),
             gpu,
@@ -1044,7 +1347,11 @@ impl Viewer {
             snapshot: self.snapshot.take(),
             deadline: self.deadline,
             display: Arc::clone(&self.display),
-            notify: Box::new(move |event| proxy.send_event(UserEvent::Render(event)).is_ok()),
+            notify: Box::new(move |event| {
+                proxy
+                    .send_event(HostEvent::Window(key, UserEvent::Render(event)))
+                    .is_ok()
+            }),
             walls: std::mem::take(&mut self.walls),
         })?;
 
@@ -1063,10 +1370,7 @@ impl Viewer {
             wall.chrome.state.set_fullscreen(self.fullscreen);
             wall.opened_at = Instant::now();
         }
-        #[cfg(target_os = "macos")]
-        if self.wall.is_some() {
-            self.install_menu_bar();
-        }
+        self.bar_dirty = true;
 
         // Come to the front. A viewer that opens behind the terminal it
         // was launched from is occluded, which on macOS means the
@@ -1104,6 +1408,7 @@ impl Viewer {
             wall,
             wall_rasters,
             wall_words: wall_words_ctx,
+            quit_lines,
             ..
         } = self;
         let (Some(ui), Some(render), Some(sources)) =
@@ -1179,17 +1484,34 @@ impl Viewer {
                 now,
             );
         }
-        if let Some(typed) = naming.as_mut() {
-            match draw_name_field(&ui.egui_context, typed) {
+        if let Some(field) = naming.as_mut() {
+            let heading = match field.new_window {
+                Some(_) => "Name the new window",
+                None => "Name this viewer",
+            };
+            match draw_name_field(&ui.egui_context, heading, &mut field.typed) {
                 NameField::Editing => {}
                 NameField::Cancelled => *naming = None,
                 NameField::Done => {
-                    let name = naming.take().unwrap_or_default().trim().to_string();
-                    let unchanged = title.as_deref() == Some(name.as_str());
-                    if let (Some(rename), false, false) =
-                        (rename.as_ref(), name.is_empty(), unchanged)
-                    {
-                        rename(name);
+                    let Naming { typed, new_window } = naming.take().unwrap_or_default();
+                    let name = typed.trim().to_string();
+                    match new_window {
+                        // V-06: the new window's name goes to the tool,
+                        // which makes the window.
+                        Some(id) if !name.is_empty() => {
+                            if let Some(wall) = wall.as_ref() {
+                                wall.chrome.menu.named(&id, name);
+                            }
+                        }
+                        Some(_) => {}
+                        None => {
+                            let unchanged = title.as_deref() == Some(name.as_str());
+                            if let (Some(rename), false, false) =
+                                (rename.as_ref(), name.is_empty(), unchanged)
+                            {
+                                rename(name);
+                            }
+                        }
                     }
                 }
             }
@@ -1238,7 +1560,9 @@ impl Viewer {
             }
             if wall.confirm_quit {
                 let name = title.as_deref().unwrap_or("this wall");
-                let lines = crate::chrome::quit_prompt(name, sources.len());
+                let lines = quit_lines
+                    .clone()
+                    .unwrap_or_else(|| crate::chrome::quit_prompt(name, sources.len()));
                 match crate::chrome::draw_quit_confirm(&ui.egui_context, &lines) {
                     Some(true) => {
                         wall.confirm_quit = false;
@@ -1302,7 +1626,10 @@ impl Viewer {
     fn apply_patch(&mut self, rebind: Box<Rebind>) {
         if self.final_report.is_some() || self.stop_by.is_some() {
             // On the way out. A patch now would install streams nothing
-            // will draw and that the teardown has already walked past.
+            // will draw and that the teardown has already walked past —
+            // and on a desk, streams that joined the shared engine for it
+            // and have to leave it again (V-06).
+            self.discard(rebind);
             return;
         }
         if self.retiring.is_some() {
@@ -1313,6 +1640,36 @@ impl Viewer {
             return;
         }
         let Some(render) = self.render.as_ref() else {
+            if self.desk && self.window.is_none() {
+                // A desk window that has not opened yet (V-06): this is
+                // what it opens with. The set it replaces goes to the
+                // retirement thread like any other.
+                let Rebind {
+                    sources,
+                    composition,
+                } = *rebind;
+                self.views = sources
+                    .streams()
+                    .iter()
+                    .map(|stream| StreamView::new(stream.frame_rate()))
+                    .collect();
+                self.display = Arc::new(Mutex::new(
+                    sources
+                        .streams()
+                        .iter()
+                        .map(|_| StreamDisplay::default())
+                        .collect(),
+                ));
+                self.composition = Arc::new(composition);
+                if let Some(old) = self.sources.replace(Arc::new(sources)) {
+                    let _ = self.retire.send(Retired {
+                        sources: old,
+                        orphaned: false,
+                        leave: false,
+                    });
+                }
+                return;
+            }
             // The window has not opened yet (or has gone). Dropping the
             // set here would shut it down on this thread, so it goes to
             // the retirement thread like any other.
@@ -1323,6 +1680,7 @@ impl Viewer {
             let _ = self.retire.send(Retired {
                 sources: Arc::new(rebind.sources),
                 orphaned,
+                leave: false,
             });
             return;
         };
@@ -1353,15 +1711,28 @@ impl Viewer {
         self.overlay_due = true;
     }
 
+    /// A patch that arrived too late to show: dropped, and on a desk its
+    /// streams leave the shared engine (V-06). Off this thread, like every
+    /// other set let go of.
+    fn discard(&self, rebind: Box<Rebind>) {
+        if self.desk {
+            let _ = self.retire.send(Retired {
+                sources: Arc::new(rebind.sources),
+                orphaned: false,
+                leave: true,
+            });
+        }
+    }
+
     /// Start closing: ask the render thread to stop, and **return to the
     /// run loop** rather than waiting for it.
     ///
-    /// Every path that ends the run — the user closing the window or
-    /// quitting, a non-looping source running out, a `--duration` deadline
-    /// — comes through here or through [`Viewer::finish`], never through
-    /// `event_loop.exit()` directly, so teardown order never depends on
-    /// whatever the active event loop happens to be doing when the
-    /// decision to exit is made.
+    /// Every path that ends the window — the user closing it or quitting,
+    /// a non-looping source running out, a `--duration` deadline — comes
+    /// through here or through [`Viewer::finish`], and the host ends the
+    /// loop (or, on a desk, takes the window off it) only once `finish`
+    /// has run, so teardown order never depends on whatever the active
+    /// event loop happens to be doing when the decision to close is made.
     ///
     /// V-02 is why this is two functions rather than one. The old single
     /// `shutdown` sent `Stop` and then joined the render thread on this
@@ -1373,18 +1744,17 @@ impl Viewer {
     /// which is exactly what lets the render thread finish — and
     /// [`finish`](Self::finish) does the teardown once it reports back
     /// with [`FromRender::Stopped`].
-    fn begin_shutdown(&mut self, event_loop: &ActiveEventLoop) {
+    fn begin_shutdown(&mut self) {
         if self.final_report.is_some() {
             // Two things can decide to stop at once — the user closing the
             // window as the deadline passes. Whichever got here first did
-            // the work; this one only has to leave.
-            event_loop.exit();
+            // the work.
             return;
         }
         let Some(render) = self.render.as_ref() else {
             // No render thread to wait for: setup failed before it
             // started, or it has already been collected.
-            self.finish(event_loop);
+            self.finish();
             return;
         };
         if self.stop_by.is_some() {
@@ -1393,16 +1763,14 @@ impl Viewer {
             return;
         }
         render.request_stop();
-        let stop_by = Instant::now() + STOP_GRACE;
-        self.stop_by = Some(stop_by);
         // The window is still up and this thread is still pumping, both on
         // purpose. `about_to_wait` closes it when the render thread
         // answers, or when this deadline passes without it.
-        event_loop.set_control_flow(ControlFlow::WaitUntil(stop_by));
+        self.stop_by = Some(Instant::now() + STOP_GRACE);
     }
 
-    /// Tear down in a defined order and stop the event loop: the render
-    /// thread's counters first, so nothing is still reading frames or
+    /// Tear down in a defined order and mark the window finished: the
+    /// render thread's counters first, so nothing is still reading frames or
     /// holding the device; then the sessions, so the receive threads wind
     /// down; then the window.
     ///
@@ -1412,9 +1780,9 @@ impl Viewer {
     /// [`STOP_GRACE`] runs out. Nothing here blocks on the render thread:
     /// its counters arrive by channel, and if they have not arrived they
     /// are abandoned rather than waited for.
-    fn finish(&mut self, event_loop: &ActiveEventLoop) {
+    fn finish(&mut self) {
         if self.final_report.is_some() {
-            event_loop.exit();
+            self.finished = true;
             return;
         }
         self.stop_by = None;
@@ -1453,10 +1821,27 @@ impl Viewer {
         // its node *after* `run` returns — so waiting to be the last
         // reference would mean never shutting down, and every session
         // would be left to the process exit.
+        //
+        // **Not on a desk** (V-06): the other windows are receiving through
+        // the same engine. This window's streams leave it instead — on the
+        // retirement thread, since leaving joins session threads — and the
+        // report reads each stream's counters as they stand.
         let sessions = match self.sources.take() {
+            Some(sources) if self.desk => {
+                let finals = sources.streams().iter().map(|s| s.stats()).collect();
+                let _ = self.retire.send(Retired {
+                    sources,
+                    orphaned: false,
+                    leave: true,
+                });
+                finals
+            }
             Some(sources) => sources.shutdown(),
             None => Vec::new(),
         };
+        if let Some(pending) = self.pending_patch.take() {
+            self.discard(pending);
+        }
         self.final_report = Some(RunReport {
             input_latency: self
                 .input_latency
@@ -1478,7 +1863,7 @@ impl Viewer {
                 .collect(),
         });
         self.window = None;
-        event_loop.exit();
+        self.finished = true;
     }
 }
 
@@ -1490,7 +1875,7 @@ impl Viewer {
 impl Viewer {
     /// A window event, seen by the wall first. Returns whether the wall
     /// dealt with it, in which case the viewer's own handling is skipped.
-    fn wall_event(&mut self, event_loop: &ActiveEventLoop, event: &WindowEvent) -> bool {
+    fn wall_event(&mut self, event: &WindowEvent) -> bool {
         match event {
             WindowEvent::ModifiersChanged(modifiers) => {
                 self.modifiers = modifiers.state();
@@ -1522,9 +1907,15 @@ impl Viewer {
                 false
             }
             // Asking first, when there are pictures up: the red button is
-            // as easy to hit by accident as ⌘Q.
+            // as easy to hit by accident as ⌘Q. On a desk it closes this
+            // window, and the desk decides whether that was the last one
+            // (V-06).
             WindowEvent::CloseRequested => {
-                self.request_quit(event_loop);
+                if self.desk {
+                    self.asks.push(Ask::Close);
+                } else {
+                    self.request_quit();
+                }
                 true
             }
             WindowEvent::KeyboardInput { event, .. } if self.naming.is_none() => {
@@ -1551,7 +1942,14 @@ impl Viewer {
                     // the window sees it; this is every other platform, and
                     // a Mac whose menu bar could not be set up.
                     Key::Character(",") if command => self.open_settings(),
-                    Key::Character("q" | "Q") if command => self.request_quit(event_loop),
+                    Key::Character("q" | "Q") if command => self.request_quit(),
+                    // A new window, named first (V-06), where the tool
+                    // offers one.
+                    Key::Character("n" | "N") if command => self.new_window(),
+                    // Close this window and keep the others (V-06).
+                    Key::Character("w" | "W") if command && self.desk => {
+                        self.asks.push(Ask::Close);
+                    }
                     // Plain `q` quit a wall before MV-10; on a wall it now
                     // does nothing, because nothing short of the command
                     // key should take a wall off the air.
@@ -1575,7 +1973,7 @@ impl Viewer {
                             self.set_fullscreen(false);
                         }
                     }
-                    // Everything else — `h`, `s` — is the viewer's.
+                    // Everything else — `h`, `s`, `n` — is the viewer's.
                     _ => return false,
                 }
                 self.overlay_due = true;
@@ -1586,9 +1984,9 @@ impl Viewer {
     }
 
     /// The wall's housekeeping, once per trip round the loop: what the menu,
-    /// the menu bar and the prompt asked for, the menu bar, the pointer.
-    /// Returns whether the run is ending.
-    fn tend_wall(&mut self, event_loop: &ActiveEventLoop, now: Instant) -> bool {
+    /// the menu bar and the prompt asked for, and the pointer. Returns
+    /// whether the window is closing.
+    fn tend_wall(&mut self, now: Instant) -> bool {
         let pending = match self.wall.as_mut() {
             Some(wall) => std::mem::take(&mut wall.pending),
             None => return false,
@@ -1618,26 +2016,32 @@ impl Viewer {
                     }
                 }
                 MenuChoice::Window(WindowItem::Fullscreen) => self.toggle_fullscreen(),
-                MenuChoice::Window(WindowItem::Quit) => self.request_quit(event_loop),
+                MenuChoice::Window(WindowItem::Quit) => self.request_quit(),
+                MenuChoice::Window(WindowItem::QuitNow) if self.desk => {
+                    self.asks.push(Ask::QuitNow);
+                }
                 MenuChoice::Window(WindowItem::QuitNow) => {
-                    self.begin_shutdown(event_loop);
+                    self.begin_shutdown();
                     return true;
                 }
                 MenuChoice::Tool(id) => {
-                    if let Some(wall) = self.wall.as_ref() {
+                    let new_window = self.wall.as_ref().is_some_and(|wall| {
+                        wall.chrome
+                            .menu
+                            .items()
+                            .iter()
+                            .any(|item| item.id == id && item.kind == crate::chrome::MenuKind::NewWindow)
+                    });
+                    if new_window {
+                        self.new_window();
+                    } else if let Some(wall) = self.wall.as_ref() {
                         wall.chrome.menu.choose(&id);
                     }
                 }
             }
             self.overlay_due = true;
-            #[cfg(target_os = "macos")]
-            {
-                self.menu_bar_due = now;
-            }
+            self.bar_dirty = true;
         }
-
-        #[cfg(target_os = "macos")]
-        self.refresh_menu_bar(now);
 
         let (Some(ui), Some(wall)) = (self.window.as_ref(), self.wall.as_mut()) else {
             return false;
@@ -1663,10 +2067,7 @@ impl Viewer {
             }
         }
         self.overlay_due = true;
-        #[cfg(target_os = "macos")]
-        {
-            self.menu_bar_due = Instant::now();
-        }
+        self.bar_dirty = true;
     }
 
     /// The tool's settings, as ⌘, (Ctrl+,) asks for them. A tool that
@@ -1688,47 +2089,25 @@ impl Viewer {
         self.overlay_due = true;
     }
 
-    /// Put the wall's app menu in the Mac menu bar (MV-17). Its choices,
-    /// and AppKit's own quit, arrive back here as [`UserEvent::MenuBar`].
-    #[cfg(target_os = "macos")]
-    fn install_menu_bar(&mut self) {
-        let Some(mtm) = objc2::MainThreadMarker::new() else {
+    /// A new window, as ⌘N (Ctrl+N) and the tool's *New Window…* line ask
+    /// for one (V-06): **a deliberate act that asks for a name first**, so
+    /// the name field opens here and what is typed goes to the tool
+    /// ([`crate::chrome::WallMenu::named`]). A tool that offers no new
+    /// window has nothing to name.
+    fn new_window(&mut self) {
+        let Some(wall) = self.wall.as_mut() else {
             return;
         };
-        let send = self.proxy.clone();
-        let quit = self.proxy.clone();
-        self.menu_bar = Some(crate::menubar::MenuBar::install(
-            mtm,
-            Box::new(move |choice| {
-                let _ = send.send_event(UserEvent::MenuBar(choice));
-            }),
-            Box::new(move || {
-                quit.send_event(UserEvent::MenuBar(crate::chrome::MenuChoice::Window(
-                    crate::chrome::WindowItem::Quit,
-                )))
-                .is_ok()
-            }),
-        ));
-        self.menu_bar_due = Instant::now();
-        self.refresh_menu_bar(Instant::now());
-    }
-
-    /// Bring the menu bar up to date with the switches and the tool's
-    /// lines — at once after a choice, otherwise a few times a second,
-    /// since an output can change from the settings page too.
-    #[cfg(target_os = "macos")]
-    fn refresh_menu_bar(&mut self, now: Instant) {
-        const MENU_BAR_EVERY: Duration = Duration::from_millis(250);
-        if now < self.menu_bar_due {
-            return;
-        }
-        let (Some(bar), Some(wall)) = (self.menu_bar.as_mut(), self.wall.as_ref()) else {
-            return;
-        };
-        self.menu_bar_due = now + MENU_BAR_EVERY;
         let items = wall.chrome.menu.items();
-        let lines = crate::chrome::bar_lines(bar.app_name(), &wall.chrome.state, wall.menu, &items);
-        bar.show(lines);
+        let Some(id) = crate::chrome::new_window_id(&items) else {
+            return;
+        };
+        wall.menu = false;
+        self.naming = Some(Naming {
+            typed: String::new(),
+            new_window: Some(id.to_string()),
+        });
+        self.overlay_due = true;
     }
 
     fn toggle_fullscreen(&mut self) {
@@ -1759,33 +2138,51 @@ impl Viewer {
             }
         }
         self.overlay_due = true;
+        self.bar_dirty = true;
     }
 
-    /// Quit — after asking, if there are pictures on the wall.
-    fn request_quit(&mut self, event_loop: &ActiveEventLoop) {
-        let showing = self.sources.as_ref().map_or(0, |sources| sources.len());
-        match self.wall.as_mut() {
-            Some(wall) if showing > 0 => {
-                wall.confirm_quit = true;
-                wall.menu = false;
-                if wall.cursor_hidden {
-                    if let Some(ui) = self.window.as_ref() {
-                        ui.window.set_cursor_visible(true);
-                    }
-                    wall.cursor_hidden = false;
-                }
-                self.overlay_due = true;
-            }
-            _ => self.begin_shutdown(event_loop),
+    /// Quit — after asking, if there are pictures on the wall. On a desk
+    /// the desk asks, since quitting closes every window (V-06).
+    fn request_quit(&mut self) {
+        if self.desk {
+            self.asks.push(Ask::Quit);
+            return;
         }
+        let showing = self.sources.as_ref().map_or(0, |sources| sources.len());
+        if showing > 0 && self.wall.is_some() {
+            self.confirm_quit(None);
+        } else {
+            self.begin_shutdown();
+        }
+    }
+
+    /// Put the quit prompt up in this window — with the desk's words, when
+    /// it is the desk that would quit.
+    fn confirm_quit(&mut self, lines: Option<Vec<String>>) {
+        let Some(wall) = self.wall.as_mut() else {
+            return;
+        };
+        wall.confirm_quit = true;
+        wall.menu = false;
+        if wall.cursor_hidden {
+            if let Some(ui) = self.window.as_ref() {
+                ui.window.set_cursor_visible(true);
+            }
+            wall.cursor_hidden = false;
+        }
+        self.quit_lines = lines;
+        self.overlay_due = true;
     }
 }
 
-impl ApplicationHandler<UserEvent> for Viewer {
-    /// The two things that reach this loop from off-thread: a probe
-    /// wake-up, whose whole content is how long it waited to get here, and
-    /// the render thread asking for work or saying it has stopped.
-    fn user_event(&mut self, event_loop: &ActiveEventLoop, event: UserEvent) {
+/// One window's share of the loop: what reaches it, and what it does
+/// between events. The [`Host`] decides which window an event is for.
+impl Viewer {
+    /// What reaches this window from off the event loop's thread: a probe
+    /// wake-up, whose whole content is how long it waited to get here, the
+    /// render thread asking for work or saying it has stopped, and a
+    /// [`Patcher`] or [`WindowHandle`] changing it.
+    fn user_event(&mut self, event: UserEvent) {
         match event {
             UserEvent::Probe(posted) => {
                 if let Some(latency) = self.input_latency.as_mut() {
@@ -1806,16 +2203,11 @@ impl ApplicationHandler<UserEvent> for Viewer {
                 self.overlay_due = true;
             }
             UserEvent::Fullscreen(on) => self.set_fullscreen(on),
-            UserEvent::Close => self.begin_shutdown(event_loop),
-            #[cfg(target_os = "macos")]
-            UserEvent::MenuBar(choice) => {
-                // On the way out already: a second quit, or a click that
-                // raced the teardown, has nothing left to act on.
-                if self.stop_by.is_none() && self.final_report.is_none() {
-                    if let Some(wall) = self.wall.as_mut() {
-                        wall.pending.push(choice);
-                    }
-                    self.overlay_due = true;
+            UserEvent::Close => self.begin_shutdown(),
+            UserEvent::Raise => {
+                if let Some(ui) = self.window.as_ref() {
+                    ui.window.set_minimized(false);
+                    ui.window.focus_window();
                 }
             }
             UserEvent::Walls(sinks) => {
@@ -1841,6 +2233,7 @@ impl ApplicationHandler<UserEvent> for Viewer {
                     let _ = self.retire.send(Retired {
                         sources: retired,
                         orphaned,
+                        leave: false,
                     });
                 }
                 if let Some(pending) = self.pending_patch.take() {
@@ -1849,52 +2242,43 @@ impl ApplicationHandler<UserEvent> for Viewer {
             }
             // The render thread has let go of everything: teardown can
             // run, and the counters are on the channel waiting.
-            UserEvent::Render(FromRender::Stopped) => self.finish(event_loop),
+            UserEvent::Render(FromRender::Stopped) => self.finish(),
         }
     }
 
-    fn resumed(&mut self, event_loop: &ActiveEventLoop) {
-        if self.window.is_some() {
-            return;
-        }
+    /// What the window is called when it opens.
+    fn opening_title(&self) -> String {
         let title = self
             .sources
             .as_ref()
             .map(|s| format!("LunaLux dev viewer — {}", s.description()))
             .unwrap_or_else(|| "LunaLux dev viewer".to_string());
-        let title = self.title.clone().unwrap_or(title);
-        if let Err(error) = self.open(event_loop, &title) {
-            self.startup_error = Some(error);
-            event_loop.exit();
-        }
+        self.title.clone().unwrap_or(title)
     }
 
     /// Where the overlay cadence is decided — and the only thing this
-    /// thread does when it is not answering an event.
-    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
-        if self.render.is_none() {
-            return;
-        }
-        let now = Instant::now();
+    /// window does when it is not answering an event. Returns when it next
+    /// wants waking, if it does.
+    fn about_to_wait(&mut self, now: Instant) -> Option<Instant> {
+        self.render.as_ref()?;
         // Closing. The window is still up only because this thread has to
         // keep pumping until the render thread is out of its pass; there
         // is no reason to lay out another overlay for it, and every reason
         // to close the moment the grace runs out.
         if let Some(stop_by) = self.stop_by {
             if now >= stop_by {
-                self.finish(event_loop);
-            } else {
-                event_loop.set_control_flow(ControlFlow::WaitUntil(stop_by));
+                self.finish();
+                return None;
             }
-            return;
+            return Some(stop_by);
         }
         if self.close_at.is_some_and(|at| now >= at) {
             self.close_at = None;
-            self.begin_shutdown(event_loop);
-            return;
+            self.begin_shutdown();
+            return self.stop_by;
         }
-        if self.wall.is_some() && self.tend_wall(event_loop, now) {
-            return;
+        if self.wall.is_some() && self.tend_wall(now) {
+            return self.stop_by;
         }
         if self.overlay_due || now >= self.next_overlay {
             self.overlay_due = false;
@@ -1919,10 +2303,10 @@ impl ApplicationHandler<UserEvent> for Viewer {
             }
             wake_at = wake_at.min(stress.next);
         }
-        event_loop.set_control_flow(ControlFlow::WaitUntil(wake_at));
+        Some(wake_at)
     }
 
-    fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
+    fn window_event(&mut self, event: WindowEvent) {
         let Some(ui) = self.window.as_mut() else {
             return;
         };
@@ -1934,12 +2318,12 @@ impl ApplicationHandler<UserEvent> for Viewer {
         // mouse instead.
         let _ = ui.egui_state.on_window_event(&ui.window, &event);
 
-        if self.wall.is_some() && self.wall_event(event_loop, &event) {
+        if self.wall.is_some() && self.wall_event(&event) {
             return;
         }
 
         match event {
-            WindowEvent::CloseRequested => self.begin_shutdown(event_loop),
+            WindowEvent::CloseRequested => self.begin_shutdown(),
             WindowEvent::Resized(size) => {
                 if let Some(render) = self.render.as_ref() {
                     render.send(ToRender::Resized {
@@ -1958,6 +2342,7 @@ impl ApplicationHandler<UserEvent> for Viewer {
                     let on = ui.window.fullscreen().is_some();
                     self.fullscreen = on;
                     wall.chrome.state.set_fullscreen(on);
+                    self.bar_dirty = true;
                 }
             }
             // macOS asks for these while a window is being live-resized,
@@ -1974,8 +2359,8 @@ impl ApplicationHandler<UserEvent> for Viewer {
             }
             WindowEvent::KeyboardInput { event, .. } if event.state.is_pressed() => {
                 match event.logical_key.as_ref() {
-                    Key::Named(NamedKey::Escape) => self.begin_shutdown(event_loop),
-                    Key::Character("q") => self.begin_shutdown(event_loop),
+                    Key::Named(NamedKey::Escape) => self.begin_shutdown(),
+                    Key::Character("q") => self.begin_shutdown(),
                     Key::Character("h") => {
                         self.show_overlay = !self.show_overlay;
                         self.overlay_due = true;
@@ -1986,7 +2371,10 @@ impl ApplicationHandler<UserEvent> for Viewer {
                         }
                     }
                     Key::Character("n" | "N") if self.rename.is_some() => {
-                        self.naming = Some(self.title.clone().unwrap_or_default());
+                        self.naming = Some(Naming {
+                            typed: self.title.clone().unwrap_or_default(),
+                            new_window: None,
+                        });
                         self.overlay_due = true;
                     }
                     _ => {}
@@ -1995,6 +2383,459 @@ impl ApplicationHandler<UserEvent> for Viewer {
             _ => {}
         }
     }
+
+    /// Whether this window is open and staying open — not on its way out.
+    fn staying(&self) -> bool {
+        !self.finished && self.stop_by.is_none() && self.final_report.is_none()
+    }
+
+    /// Whether this window is showing any picture, for the quit prompt.
+    fn showing(&self) -> bool {
+        self.sources.as_ref().is_some_and(|sources| !sources.is_empty())
+    }
+}
+
+/// The event loop's side of every window (V-06): which window an event is
+/// for, which one is in front, the Mac menu bar they share, and when the
+/// loop ends.
+///
+/// For [`run`] there is one window and the loop ends with it, exactly as
+/// before V-06. For [`run_desk`] the loop ends when the operator quits or
+/// the last window closes, and each window closing on its own is said to
+/// the tool as a [`DeskEvent`].
+struct Host {
+    proxy: EventLoopProxy<HostEvent>,
+    retire: std::sync::mpsc::Sender<Retired>,
+    app_id: String,
+    /// What the operator calls a desk, for its quit prompt.
+    name: String,
+    /// Where a desk's events go. `None` is [`run`]'s one window.
+    on_event: Option<Box<dyn Fn(DeskEvent) + Send>>,
+    windows: std::collections::BTreeMap<WindowKey, Viewer>,
+    ids: std::collections::HashMap<WindowId, WindowKey>,
+    /// Windows asked for before the loop was ready to open them.
+    waiting: Vec<Viewer>,
+    resumed: bool,
+    /// Whether a desk has had a window on it yet: an empty desk that never
+    /// had one is starting up, not finished.
+    opened_any: bool,
+    /// [`run`]'s window, once it has closed, for its report.
+    done: Vec<Viewer>,
+    /// The window in front, which the menu bar speaks for.
+    focused: Option<WindowKey>,
+    quitting: bool,
+    startup_error: Option<String>,
+    /// The app menu in the Mac menu bar (MV-17) — the process's, shared by
+    /// every window — once a wall window is open, and when it is next due
+    /// a look at what the window in front says.
+    #[cfg(target_os = "macos")]
+    menu_bar: Option<crate::menubar::MenuBar>,
+    #[cfg(target_os = "macos")]
+    menu_bar_due: Instant,
+}
+
+impl Host {
+    fn new(
+        proxy: EventLoopProxy<HostEvent>,
+        retire: std::sync::mpsc::Sender<Retired>,
+        app_id: String,
+        on_event: Option<Box<dyn Fn(DeskEvent) + Send>>,
+    ) -> Self {
+        Self {
+            proxy,
+            retire,
+            app_id,
+            name: "LunaLux Viewer".to_string(),
+            on_event,
+            windows: std::collections::BTreeMap::new(),
+            ids: std::collections::HashMap::new(),
+            waiting: Vec::new(),
+            resumed: false,
+            opened_any: false,
+            done: Vec::new(),
+            focused: None,
+            quitting: false,
+            startup_error: None,
+            #[cfg(target_os = "macos")]
+            menu_bar: None,
+            #[cfg(target_os = "macos")]
+            menu_bar_due: Instant::now(),
+        }
+    }
+
+    fn desk(&self) -> bool {
+        self.on_event.is_some()
+    }
+
+    fn say(&self, event: DeskEvent) {
+        if let Some(on_event) = self.on_event.as_ref() {
+            on_event(event);
+        }
+    }
+
+    /// Open one window, or say why it could not open.
+    fn open(&mut self, event_loop: &ActiveEventLoop, mut viewer: Viewer) {
+        if self.quitting {
+            viewer.finish();
+            return;
+        }
+        if self.desk() {
+            viewer.app_id = self.app_id.clone();
+        }
+        let key = viewer.key;
+        let title = viewer.opening_title();
+        match viewer.open(event_loop, &title) {
+            Ok(()) => {
+                if let Some(ui) = viewer.window.as_ref() {
+                    self.ids.insert(ui.window.id(), key);
+                }
+                #[cfg(target_os = "macos")]
+                if viewer.wall.is_some() && self.menu_bar.is_none() {
+                    self.install_menu_bar();
+                }
+                self.focused = Some(key);
+                self.opened_any = true;
+                self.windows.insert(key, viewer);
+            }
+            Err(error) if self.desk() => {
+                lunalux_log::say!("viewer-dev: a window could not open — {error}");
+                viewer.finish();
+                self.say(DeskEvent::Failed { window: key, error });
+            }
+            Err(error) => {
+                self.startup_error = Some(error);
+                event_loop.exit();
+            }
+        }
+    }
+
+    /// What a window asked of the desk, and windows that have finished.
+    /// After every event, so a window closing ends a one-window run at
+    /// once.
+    fn tend(&mut self, event_loop: &ActiveEventLoop) {
+        let mut asks = Vec::new();
+        for (key, viewer) in self.windows.iter_mut() {
+            for ask in std::mem::take(&mut viewer.asks) {
+                asks.push((*key, ask));
+            }
+        }
+        for (key, ask) in asks {
+            match ask {
+                Ask::Close => {
+                    let others = self
+                        .windows
+                        .iter()
+                        .filter(|(k, v)| **k != key && v.staying())
+                        .count();
+                    if others > 0 {
+                        if let Some(viewer) = self.windows.get_mut(&key) {
+                            viewer.begin_shutdown();
+                        }
+                    } else {
+                        // The last window: closing it is quitting, and
+                        // asks the same way (V-06).
+                        self.request_quit(key);
+                    }
+                }
+                Ask::Quit => self.request_quit(key),
+                Ask::QuitNow => self.quit(),
+            }
+        }
+
+        let finished: Vec<WindowKey> = self
+            .windows
+            .iter()
+            .filter(|(_, viewer)| viewer.finished)
+            .map(|(key, _)| *key)
+            .collect();
+        for key in finished {
+            let Some(viewer) = self.windows.remove(&key) else {
+                continue;
+            };
+            self.ids.retain(|_, k| *k != key);
+            if self.focused == Some(key) {
+                self.focused = self.windows.keys().next().copied();
+            }
+            if self.desk() {
+                if !self.quitting {
+                    self.say(DeskEvent::Closed(key));
+                }
+            } else {
+                self.done.push(viewer);
+            }
+        }
+        self.waiting.retain(|viewer| !viewer.finished);
+
+        if !self.desk() {
+            if !self.done.is_empty() {
+                event_loop.exit();
+            }
+            return;
+        }
+        if self.windows.is_empty() && self.waiting.is_empty() && (self.quitting || self.opened_any)
+        {
+            if !self.quitting {
+                // The last window went some other way than a quit — a
+                // tool's close, a window whose render thread died. A desk
+                // with nothing on it is over.
+                self.quitting = true;
+                self.say(DeskEvent::Quitting);
+            }
+            event_loop.exit();
+        }
+    }
+
+    /// Quit the desk — after asking in `from`'s window, if any window is
+    /// showing a picture.
+    fn request_quit(&mut self, from: WindowKey) {
+        if self.quitting {
+            return;
+        }
+        let showing = self.windows.values().filter(|v| v.showing()).count();
+        let lines = crate::chrome::desk_quit_prompt(&self.name, showing);
+        match self.windows.get_mut(&from) {
+            Some(viewer) if showing > 0 && viewer.wall.is_some() => {
+                viewer.confirm_quit(Some(lines));
+            }
+            _ => self.quit(),
+        }
+    }
+
+    /// Close every window, without asking, and end the loop once they
+    /// have gone.
+    fn quit(&mut self) {
+        if self.quitting {
+            return;
+        }
+        self.quitting = true;
+        self.say(DeskEvent::Quitting);
+        for viewer in self.windows.values_mut() {
+            viewer.begin_shutdown();
+        }
+        for viewer in self.waiting.iter_mut() {
+            viewer.finish();
+        }
+    }
+
+    /// The window a menu-bar choice is for: the one in front.
+    #[cfg(target_os = "macos")]
+    fn front(&self) -> Option<WindowKey> {
+        self.focused
+            .filter(|key| self.windows.contains_key(key))
+            .or_else(|| self.windows.keys().next().copied())
+    }
+
+    /// Put the app menu in the Mac menu bar (MV-17). Its choices, and
+    /// AppKit's own quit, arrive back here as [`HostEvent::MenuBar`].
+    #[cfg(target_os = "macos")]
+    fn install_menu_bar(&mut self) {
+        let Some(mtm) = objc2::MainThreadMarker::new() else {
+            return;
+        };
+        let send = self.proxy.clone();
+        let quit = self.proxy.clone();
+        let bar = crate::menubar::MenuBar::install(
+            mtm,
+            Box::new(move |choice| {
+                let _ = send.send_event(HostEvent::MenuBar(choice));
+            }),
+            Box::new(move || {
+                quit.send_event(HostEvent::MenuBar(crate::chrome::MenuChoice::Window(
+                    crate::chrome::WindowItem::Quit,
+                )))
+                .is_ok()
+            }),
+        );
+        self.name = bar.app_name().to_string();
+        self.menu_bar = Some(bar);
+        self.menu_bar_due = Instant::now();
+    }
+
+    /// Bring the menu bar up to date with the window in front — at once
+    /// after a choice, otherwise a few times a second, since an output can
+    /// change from a settings page too.
+    #[cfg(target_os = "macos")]
+    fn refresh_menu_bar(&mut self, now: Instant) {
+        const MENU_BAR_EVERY: Duration = Duration::from_millis(250);
+        let dirty = self.windows.values_mut().fold(false, |dirty, viewer| {
+            std::mem::take(&mut viewer.bar_dirty) || dirty
+        });
+        if !dirty && now < self.menu_bar_due {
+            return;
+        }
+        let front = self.front();
+        let (Some(bar), Some(viewer)) = (
+            self.menu_bar.as_mut(),
+            front.and_then(|key| self.windows.get(&key)),
+        ) else {
+            return;
+        };
+        let Some(wall) = viewer.wall.as_ref() else {
+            return;
+        };
+        self.menu_bar_due = now + MENU_BAR_EVERY;
+        let items = wall.chrome.menu.items();
+        let lines = crate::chrome::bar_lines(bar.app_name(), &wall.chrome.state, wall.menu, &items);
+        bar.show(lines);
+    }
+
+    /// Something chosen in the menu bar: the window in front's to act on,
+    /// except a desk's Quit, which is the desk's.
+    #[cfg(target_os = "macos")]
+    fn menu_bar_choice(&mut self, choice: crate::chrome::MenuChoice) {
+        use crate::chrome::{MenuChoice, WindowItem};
+        let Some(key) = self.front() else {
+            return;
+        };
+        if self.desk() && choice == MenuChoice::Window(WindowItem::Quit) {
+            self.request_quit(key);
+            return;
+        }
+        let Some(viewer) = self.windows.get_mut(&key) else {
+            return;
+        };
+        // On the way out already: a second quit, or a click that raced the
+        // teardown, has nothing left to act on.
+        if viewer.staying() {
+            if let Some(wall) = viewer.wall.as_mut() {
+                wall.pending.push(choice);
+            }
+            viewer.overlay_due = true;
+        }
+    }
+}
+
+impl ApplicationHandler<HostEvent> for Host {
+    fn user_event(&mut self, event_loop: &ActiveEventLoop, event: HostEvent) {
+        match event {
+            HostEvent::Window(key, event) => {
+                if let Some(viewer) = self.windows.get_mut(&key) {
+                    viewer.user_event(event);
+                } else if let Some(viewer) = self.waiting.iter_mut().find(|v| v.key == key) {
+                    viewer.user_event(event);
+                } else if let UserEvent::Patch(rebind) = event {
+                    // For a window that has gone: its streams leave the
+                    // shared engine rather than being left joined to it.
+                    if self.desk() {
+                        let _ = self.retire.send(Retired {
+                            sources: Arc::new(rebind.sources),
+                            orphaned: false,
+                            leave: true,
+                        });
+                    }
+                }
+            }
+            HostEvent::Open(key, pending) => {
+                let PendingWindow { sources, options } = *pending;
+                let viewer = Viewer::new(
+                    key,
+                    sources,
+                    options,
+                    self.proxy.clone(),
+                    self.retire.clone(),
+                    true,
+                );
+                if self.resumed {
+                    self.open(event_loop, viewer);
+                } else {
+                    self.waiting.push(viewer);
+                }
+            }
+            HostEvent::Quit => self.quit(),
+            #[cfg(target_os = "macos")]
+            HostEvent::MenuBar(choice) => self.menu_bar_choice(choice),
+        }
+        self.tend(event_loop);
+    }
+
+    fn resumed(&mut self, event_loop: &ActiveEventLoop) {
+        if self.resumed {
+            return;
+        }
+        self.resumed = true;
+        for viewer in std::mem::take(&mut self.waiting) {
+            self.open(event_loop, viewer);
+        }
+        self.tend(event_loop);
+    }
+
+    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        let now = Instant::now();
+        let mut wake: Option<Instant> = None;
+        for viewer in self.windows.values_mut() {
+            if let Some(at) = viewer.about_to_wait(now) {
+                wake = Some(wake.map_or(at, |w| w.min(at)));
+            }
+        }
+        self.tend(event_loop);
+        #[cfg(target_os = "macos")]
+        if self.menu_bar.is_some() {
+            self.refresh_menu_bar(now);
+            wake = Some(wake.map_or(self.menu_bar_due, |w| w.min(self.menu_bar_due)));
+        }
+        event_loop.set_control_flow(match wake {
+            Some(at) => ControlFlow::WaitUntil(at),
+            None => ControlFlow::Wait,
+        });
+    }
+
+    fn window_event(&mut self, event_loop: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
+        let Some(&key) = self.ids.get(&id) else {
+            return;
+        };
+        match &event {
+            WindowEvent::Focused(true) => {
+                self.focused = Some(key);
+                if let Some(viewer) = self.windows.get_mut(&key) {
+                    viewer.bar_dirty = true;
+                }
+            }
+            // Where the operator put a desk window and how big they made
+            // it, for the tool to remember (V-06). Not while fullscreen:
+            // that is the monitor's size, not the window's.
+            WindowEvent::Moved(at) if self.desk() => {
+                if let Some(ui) = self.windows.get(&key).and_then(|v| v.window.as_ref()) {
+                    if ui.window.fullscreen().is_none() {
+                        let at = at.to_logical::<i32>(ui.window.scale_factor());
+                        self.say(DeskEvent::Moved {
+                            window: key,
+                            x: at.x,
+                            y: at.y,
+                        });
+                    }
+                }
+            }
+            WindowEvent::Resized(size) if self.desk() => {
+                if let Some(ui) = self.windows.get(&key).and_then(|v| v.window.as_ref()) {
+                    if ui.window.fullscreen().is_none() && size.width > 0 && size.height > 0 {
+                        let size = size.to_logical::<u32>(ui.window.scale_factor());
+                        self.say(DeskEvent::Resized {
+                            window: key,
+                            width: size.width,
+                            height: size.height,
+                        });
+                    }
+                }
+            }
+            _ => {}
+        }
+        if let Some(viewer) = self.windows.get_mut(&key) {
+            viewer.window_event(event);
+        }
+        self.tend(event_loop);
+    }
+}
+
+/// Whether the logical point `(x, y)` is on a monitor this machine has
+/// now — where a remembered window may open (V-06).
+fn on_a_monitor(event_loop: &ActiveEventLoop, x: i32, y: i32) -> bool {
+    event_loop.available_monitors().any(|monitor| {
+        let scale = monitor.scale_factor();
+        let at = monitor.position().to_logical::<f64>(scale);
+        let size = monitor.size().to_logical::<f64>(scale);
+        let (x, y) = (f64::from(x), f64::from(y));
+        x >= at.x && y >= at.y && x < at.x + size.width && y < at.y + size.height
+    })
 }
 
 /// The overlay itself: one block per stream, giving geometry, the three
@@ -2433,6 +3274,16 @@ fn empty_card_lines(name: Option<&str>, notes: &[String], renamable: bool) -> Ve
     lines
 }
 
+/// The name field, while it is open (V-05, V-06).
+#[derive(Default)]
+struct Naming {
+    /// What has been typed so far.
+    typed: String,
+    /// The tool's *New Window…* line this names a window for; `None` is a
+    /// rename of this window.
+    new_window: Option<String>,
+}
+
 /// Where the name field has got to after one pass.
 enum NameField {
     Editing,
@@ -2442,13 +3293,13 @@ enum NameField {
 
 /// The name field `n` opens (V-05): one line of text over the picture,
 /// Enter to keep it and Escape to leave the name as it was.
-fn draw_name_field(ctx: &egui::Context, typed: &mut String) -> NameField {
+fn draw_name_field(ctx: &egui::Context, heading: &str, typed: &mut String) -> NameField {
     let mut outcome = NameField::Editing;
     egui::Area::new(egui::Id::new("name-field"))
         .anchor(egui::Align2::CENTER_TOP, [0.0, 24.0])
         .show(ctx, |ui| {
             egui::Frame::window(ui.style()).show(ui, |ui| {
-                ui.label(egui::RichText::new("Name this viewer").strong());
+                ui.label(egui::RichText::new(heading).strong());
                 let field = ui.add(egui::TextEdit::singleline(typed).desired_width(260.0));
                 let (enter, escape) = ui.input(|input| {
                     (
