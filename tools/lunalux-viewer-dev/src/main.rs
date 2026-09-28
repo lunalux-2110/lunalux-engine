@@ -698,6 +698,7 @@ fn resolve(
             inputs.push(SdpInput {
                 what: format!("the saved stream \"{}\"", saved.name),
                 text: saved.sdp,
+                name: None,
             });
         }
         return Ok(inputs
@@ -827,6 +828,7 @@ fn live_spec_from_sdp(
         sdp: Some(SdpInput {
             what: format!("the configured source \"{label}\""),
             text: sdp.to_string(),
+            name: None,
         }),
         addr: None,
         port: None,
@@ -982,6 +984,7 @@ fn read_sdp_argument(path: &Path) -> Result<SdpInput, String> {
     Ok(SdpInput {
         what: "the SDP on standard input".to_string(),
         text,
+        name: None,
     })
 }
 

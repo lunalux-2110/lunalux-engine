@@ -153,6 +153,7 @@ impl CodedSource {
             sdp: Some(SdpInput {
                 what: format!("the compressed sender on port {port}"),
                 text: sdp,
+                name: None,
             }),
             addr: None,
             port: None,

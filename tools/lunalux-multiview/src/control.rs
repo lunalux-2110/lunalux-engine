@@ -608,6 +608,9 @@ impl Controller {
         if changed.iter().any(|f| f == "labels") {
             self.chrome.set_labels(self.settings.labels);
         }
+        if changed.iter().any(|f| f == "umd") {
+            self.chrome.set_umd_lines(self.settings.umd);
+        }
         if changed.iter().any(|f| f == "stats") {
             self.chrome.set_stats(self.settings.stats);
         }
@@ -957,6 +960,7 @@ impl Controller {
                 "label": tile.label,
                 "nmos_label": format!("{}.{}", self.settings.label_prefix(), tile.label),
                 "source": tile.source,
+                "address": tile.address,
                 "routed": tile.routed,
                 "packets": tile.packets,
                 "lost": tile.lost,

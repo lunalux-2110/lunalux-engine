@@ -31,12 +31,15 @@
 //!
 //! | Tile | Big line | Small line |
 //! |---|---|---|
-//! | routed | the source — `the-brain · Pattern 1` | the slot — `Tile 1` |
+//! | routed, LunaLux | `the-brain · Pattern 1` | `239.21.10.1:5004 · 10.0.0.155` |
+//! | routed, anything else | `BMD Unit A · SDI 1` | `239.1.1.1:5004 · 10.0.0.2` |
 //! | unrouted | the slot — `Tile 1` | — |
 //!
-//! "The tile name from the layout is the *slot* name, shown small; the
-//! routed source is the big text" — and an unrouted tile says its slot
-//! name and nothing else, with NO SIGNAL across its middle.
+//! One shape for every source (MV-18): the big line is `<device> ·
+//! <source>`, the small line beneath it is the group and port the tile is
+//! subscribed to and the sender's address. An unrouted tile says its slot
+//! name and nothing else, with NO SIGNAL across its middle. Each line can
+//! be switched off on the wall's page ([`UmdLines`]).
 //!
 //! # This module is the style sheet
 //!
@@ -87,60 +90,97 @@ const SMALL_INK: egui::Color32 = egui::Color32::from_gray(0xA8);
 pub struct Umd {
     /// The tile's own name, from the layout: `Tile 1`, `Program`.
     pub slot: String,
-    /// What is routed to it, when anything is: `the-brain · Pattern 1`.
+    /// What is routed to it, when anything is: `BMD Unit A · SDI 1`,
+    /// `the-brain · Pattern 1` ([`source_name`]).
     pub source: Option<String>,
+    /// Where that arrives from: `239.21.10.1:5004 · 10.0.0.2`
+    /// ([`source_address`]).
+    pub address: Option<String>,
 }
 
 impl Umd {
+    /// A tile's words: its slot, and whatever is routed to it.
+    pub fn of(slot: &str, routed: Option<&SourceSpec>) -> Self {
+        Self {
+            slot: slot.to_string(),
+            source: routed.map(source_name),
+            address: routed.and_then(source_address),
+        }
+    }
+
     /// The big line: the source when there is one, the slot when not.
     pub fn big(&self) -> &str {
         self.source.as_deref().unwrap_or(&self.slot)
     }
 
-    /// The small line: the slot, under a source — and nothing on a tile
-    /// that is only saying its slot already.
+    /// The small line: where the source arrives from — and nothing on a
+    /// tile that is only saying its slot.
     pub fn small(&self) -> Option<&str> {
-        self.source.as_ref().map(|_| self.slot.as_str())
+        self.source.as_ref().and(self.address.as_deref())
     }
 }
 
-/// What a stream is called on a wall (MV-09).
+/// Which of a UMD's lines are drawn — the page's per-line switches, and
+/// the first knob of the UMD template system to come (MV-18). Both on is
+/// the default; both off draws no plate at all.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UmdLines {
+    /// The big line: the source's name (or an unrouted tile's slot).
+    pub name: bool,
+    /// The small line: group, port and sender address.
+    pub address: bool,
+}
+
+impl UmdLines {
+    pub const ALL: Self = Self {
+        name: true,
+        address: true,
+    };
+}
+
+impl Default for UmdLines {
+    fn default() -> Self {
+        Self::ALL
+    }
+}
+
+/// What a stream is called on a wall — a UMD's big line (MV-09, MV-18).
 ///
-/// - A stream described by an SDP is its session name (`s=`). A LunaLux
-///   sender's already names its machine (`the-brain · Pattern 1`, see
-///   `lunalux_config::Config::stream_name`) and is used as it is; any
-///   other is followed by the address it comes from, which is what tells
-///   two converters' identical names apart.
-/// - One with no usable name is its address.
+/// Every source reads the same way, `<device> · <source>`:
+///
+/// - A LunaLux sender's `s=` already says it (`the-brain · Pattern 1`, see
+///   `lunalux_config::Config::stream_name`) and is used as it is.
+/// - Any other routed stream is what NMOS discovery calls it, when whoever
+///   routed it knew ([`SdpInput::name`](crate::source::SdpInput::name)):
+///   the sender's node and label, `BMD Unit A · SDI 1`.
+/// - Failing both, its `s=`; failing that, its sender's address.
 /// - A synthetic stream and a replayed capture say so.
+///
+/// Where it comes from is not part of the name any more: that is the small
+/// line, [`source_address`].
 pub fn source_name(spec: &SourceSpec) -> String {
     match spec {
-        SourceSpec::Live {
-            sdp: Some(sdp),
-            addr,
-            port,
-            ..
-        } => {
+        SourceSpec::Live { sdp: Some(sdp), .. } => {
             let Ok(parsed) = lunalux_sdp::parse(&sdp.text) else {
-                return sdp.what.clone();
+                return sdp.name.clone().unwrap_or_else(|| sdp.what.clone());
             };
-            let description = parsed.description;
-            let origin = description.origin.unicast_address.trim().to_string();
-            let origin = (!origin.is_empty() && origin != "0.0.0.0").then_some(origin);
-            let media = description.media.first();
-            let destination = media
-                .and_then(|m| m.connection.as_ref())
-                .or(description.connection.as_ref())
-                .map(|c| c.address.split('/').next().unwrap_or_default().to_string())
-                .or(addr.map(|a| a.to_string()))
-                .map(|group| match port.or(media.map(|m| m.port)) {
-                    Some(port) => format!("{group}:{port}"),
-                    None => group,
-                });
-            named(
-                description.session_name.trim(),
-                origin.or(destination).as_deref(),
-            )
+            let session = parsed.description.session_name.trim().to_string();
+            let session = (!session.is_empty() && session != "-").then_some(session);
+            let networked = sdp
+                .name
+                .as_deref()
+                .map(str::trim)
+                .filter(|name| !name.is_empty());
+            let (destination, sender) = crate::chrome::source_endpoint(spec);
+            match (session, networked) {
+                // Already carries its machine: say it as it is.
+                (Some(session), _) if session.contains(STREAM_NAME_SEPARATOR) => session,
+                (_, Some(networked)) => networked.to_string(),
+                (Some(session), None) => session,
+                (None, None) => sender
+                    .or(destination)
+                    .unwrap_or_else(|| "a routed stream".to_string()),
+            }
         }
         SourceSpec::Live {
             sdp: None,
@@ -160,17 +200,20 @@ pub fn source_name(spec: &SourceSpec) -> String {
     }
 }
 
-/// A session name and where it comes from, as the wall says them.
-fn named(session: &str, from: Option<&str>) -> String {
-    let usable = !session.is_empty() && session != "-";
-    match (usable, from) {
-        // Already carries its machine: say it as it is.
-        (true, _) if session.contains(STREAM_NAME_SEPARATOR) => session.to_string(),
-        (true, Some(from)) => format!("{session}{STREAM_NAME_SEPARATOR}{from}"),
-        (true, None) => session.to_string(),
-        (false, Some(from)) => from.to_string(),
-        (false, None) => "a routed stream".to_string(),
+/// Where a stream arrives from — a UMD's small line (MV-18): the group
+/// and port the tile is subscribed to, then the sender's address,
+/// `239.21.10.1:5004 · 10.0.0.2`. The owner: *"the multicast might
+/// actually be more useful"*, so it comes first.
+///
+/// `None` for a stream with no description, whose big line is already its
+/// address, and for one that is not on a network at all.
+pub fn source_address(spec: &SourceSpec) -> Option<String> {
+    if !matches!(spec, SourceSpec::Live { sdp: Some(_), .. }) {
+        return None;
     }
+    let (destination, sender) = crate::chrome::source_endpoint(spec);
+    let line: Vec<String> = destination.into_iter().chain(sender).collect();
+    (!line.is_empty()).then(|| line.join(STREAM_NAME_SEPARATOR))
 }
 
 // --- the style ---------------------------------------------------------
@@ -226,22 +269,38 @@ fn line(
 }
 
 /// Draw `umd` in the bottom-left of `cell` — the corner a multiviewer's
-/// UMD has always been in: a plate, the small line above the big one.
+/// UMD has always been in: a plate, the big line above the small one.
+/// `lines` says which of the two are wanted; a tile with neither gets no
+/// plate.
 ///
 /// Drawn by the window in points and by the wall in pixels, with the same
 /// arithmetic; that is the whole of "the same font and placement".
-pub fn paint_umd(painter: &egui::Painter, cell: egui::Rect, umd: &Umd, style: UmdStyle) {
+pub fn paint_umd(
+    painter: &egui::Painter,
+    cell: egui::Rect,
+    umd: &Umd,
+    style: UmdStyle,
+    lines: UmdLines,
+) {
     let room = (cell.width() - 2.0 * (style.inset + style.pad)).max(1.0);
-    if cell.height() < style.big + 2.0 * (style.inset + style.pad) {
-        // No room for even the big line: an empty tile is its own answer.
-        return;
-    }
-    let big = line(painter, umd.big(), style.big, BIG_INK, room);
+    let big = lines
+        .name
+        .then(|| line(painter, umd.big(), style.big, BIG_INK, room));
     let small = umd
         .small()
+        .filter(|_| lines.address)
         .map(|text| line(painter, text, style.small, SMALL_INK, room));
-    let text_w = big.size().x.max(small.as_ref().map_or(0.0, |s| s.size().x));
-    let text_h = big.size().y + small.as_ref().map_or(0.0, |s| s.size().y);
+    let text_w = big
+        .as_ref()
+        .map_or(0.0, |b| b.size().x)
+        .max(small.as_ref().map_or(0.0, |s| s.size().x));
+    let text_h =
+        big.as_ref().map_or(0.0, |b| b.size().y) + small.as_ref().map_or(0.0, |s| s.size().y);
+    if text_h <= 0.0 || cell.height() < text_h + 2.0 * (style.inset + style.pad) {
+        // Nothing asked for, or no room for it: an empty tile is its own
+        // answer.
+        return;
+    }
     let plate = egui::Rect::from_min_size(
         egui::pos2(
             cell.min.x + style.inset,
@@ -251,12 +310,14 @@ pub fn paint_umd(painter: &egui::Painter, cell: egui::Rect, umd: &Umd, style: Um
     );
     painter.rect_filled(plate, 0.0, PLATE);
     let mut at = plate.min + egui::vec2(style.pad, style.pad);
-    if let Some(small) = small {
-        let height = small.size().y;
-        painter.galley(at, small, SMALL_INK);
+    if let Some(big) = big {
+        let height = big.size().y;
+        painter.galley(at, big, BIG_INK);
         at.y += height;
     }
-    painter.galley(at, big, BIG_INK);
+    if let Some(small) = small {
+        painter.galley(at, small, SMALL_INK);
+    }
 }
 
 /// Draw NO SIGNAL across the middle of `cell`, on its own plate — what
@@ -296,11 +357,12 @@ mod tests {
     use super::*;
     use crate::source::SdpInput;
 
-    fn live(sdp: &str) -> SourceSpec {
+    fn live_named(sdp: &str, name: Option<&str>) -> SourceSpec {
         SourceSpec::Live {
             sdp: Some(SdpInput {
                 what: "test".to_string(),
                 text: sdp.to_string(),
+                name: name.map(str::to_string),
             }),
             addr: None,
             port: None,
@@ -312,6 +374,10 @@ mod tests {
         }
     }
 
+    fn live(sdp: &str) -> SourceSpec {
+        live_named(sdp, None)
+    }
+
     fn sdp(origin: &str, name: &str) -> String {
         format!(
             "v=0\r\no=- 1 1 IN IP4 {origin}\r\ns={name}\r\nt=0 0\r\n\
@@ -320,48 +386,84 @@ mod tests {
         )
     }
 
-    /// The owner's two machines' patterns, told apart.
+    /// The owner's acceptance, a LunaLux tile: `the-brain · Pattern 1`,
+    /// with its group and address beneath.
     #[test]
-    fn a_lunalux_stream_is_shown_by_the_name_it_carries() {
-        let a = source_name(&live(&sdp("10.0.0.12", "the-brain · Pattern 1")));
-        let b = source_name(&live(&sdp("10.0.0.100", "prawnstar · Pattern 1")));
-        assert_eq!(a, "the-brain · Pattern 1");
-        assert_eq!(b, "prawnstar · Pattern 1");
-        assert_ne!(a, b);
+    fn a_lunalux_tile_reads_host_and_pattern_over_group_and_address() {
+        let umd = Umd::of(
+            "Tile 1",
+            Some(&live(&sdp("10.0.0.155", "the-brain · Pattern 1"))),
+        );
+        assert_eq!(umd.big(), "the-brain · Pattern 1");
+        assert_eq!(umd.small(), Some("239.21.10.1:5004 · 10.0.0.155"));
+        // Two machines' patterns are still told apart.
+        let other = source_name(&live(&sdp("10.0.0.100", "prawnstar · Pattern 1")));
+        assert_ne!(umd.big(), other);
     }
 
-    /// A stream from somewhere else names itself however it likes — two
-    /// converters both called `Output 1` are told apart by where they are.
+    /// The owner's acceptance, a converter tile: the device and its input
+    /// as NMOS discovery names them, not the box's bare `s=`.
     #[test]
-    fn any_other_stream_is_its_name_and_where_it_comes_from() {
-        assert_eq!(
-            source_name(&live(&sdp("10.0.0.2", "Output 1"))),
-            "Output 1 · 10.0.0.2"
+    fn a_converter_tile_reads_device_and_input_over_group_and_address() {
+        let umd = Umd::of(
+            "Tile 2",
+            Some(&live_named(
+                &sdp("10.0.0.2", "SDI 1"),
+                Some("BMD Unit A · SDI 1"),
+            )),
         );
+        assert_eq!(umd.big(), "BMD Unit A · SDI 1");
+        assert_eq!(umd.small(), Some("239.21.10.1:5004 · 10.0.0.2"));
+    }
+
+    /// A LunaLux `s=` already says `<host> · <thing>`; NMOS's name for the
+    /// same sender (`<node label>.<row>`) is not better, so it does not win.
+    #[test]
+    fn a_name_that_carries_its_machine_beats_the_networks() {
+        let spec = live_named(
+            &sdp("10.0.0.155", "the-brain · Pattern 1"),
+            Some("LunaLux (10.0.0.155) · pattern-1"),
+        );
+        assert_eq!(source_name(&spec), "the-brain · Pattern 1");
+    }
+
+    /// Routed by hand, or by a controller that did not say: the stream's
+    /// own name, and the address it comes from on the line beneath rather
+    /// than glued to the name.
+    #[test]
+    fn with_no_network_name_a_stream_is_its_own() {
+        let spec = live(&sdp("10.0.0.2", "Output 1"));
+        assert_eq!(source_name(&spec), "Output 1");
         assert_eq!(
-            source_name(&live(&sdp("0.0.0.0", "-"))),
-            "239.21.10.1:5004",
-            "no name and no origin: where it is"
+            source_address(&spec).as_deref(),
+            Some("239.21.10.1:5004 · 10.0.0.2")
+        );
+        let nameless = live(&sdp("0.0.0.0", "-"));
+        assert_eq!(source_name(&nameless), "239.21.10.1:5004");
+        assert_eq!(
+            source_address(&nameless).as_deref(),
+            Some("239.21.10.1:5004")
         );
     }
 
+    /// The sender is the address a source-specific stream is filtered to —
+    /// the one its packets come from — ahead of whoever wrote the file.
     #[test]
-    fn a_routed_tile_says_its_source_big_and_its_slot_small() {
-        let routed = Umd {
-            slot: "Tile 1".into(),
-            source: Some("the-brain · Pattern 1".into()),
-        };
-        assert_eq!(routed.big(), "the-brain · Pattern 1");
-        assert_eq!(routed.small(), Some("Tile 1"));
+    fn the_sender_is_the_source_filters_address() {
+        let text = "v=0\r\no=- 1 1 IN IP4 10.9.9.9\r\ns=SDI 2\r\nt=0 0\r\n\
+                    m=video 5004 RTP/AVP 96\r\nc=IN IP4 239.1.1.2/64\r\n\
+                    a=source-filter: incl IN IP4 239.1.1.2 10.0.0.2\r\n\
+                    a=rtpmap:96 raw/90000\r\n";
+        assert_eq!(
+            source_address(&live(text)).as_deref(),
+            Some("239.1.1.2:5004 · 10.0.0.2")
+        );
     }
 
     /// "TILE n is what an unrouted tile says, nothing else."
     #[test]
     fn an_unrouted_tile_says_its_slot_and_nothing_else() {
-        let empty = Umd {
-            slot: "Tile 3".into(),
-            source: None,
-        };
+        let empty = Umd::of("Tile 3", None);
         assert_eq!(empty.big(), "Tile 3");
         assert_eq!(empty.small(), None);
     }
@@ -378,10 +480,9 @@ mod tests {
         assert_eq!(UmdStyle::for_cell(40.0, 11.0).big, 11.0);
     }
 
-    /// The painter, run: a routed tile's plate sits in its bottom-left
-    /// corner, inside the tile, and carries two lines.
-    #[test]
-    fn the_plate_sits_in_the_bottom_left_of_its_own_tile() {
+    /// The painter's output for one routed tile: its plates and how many
+    /// lines of text.
+    fn painted(lines: UmdLines) -> (egui::Rect, Vec<egui::Rect>, usize) {
         let ctx = egui::Context::default();
         let cell = egui::Rect::from_min_size(egui::pos2(960.0, 540.0), egui::vec2(960.0, 540.0));
         ctx.begin_pass(egui::RawInput::default());
@@ -393,8 +494,10 @@ mod tests {
                 &Umd {
                     slot: "Tile 4".into(),
                     source: Some("the-brain · Pattern 1".into()),
+                    address: Some("239.21.10.1:5004 · 10.0.0.155".into()),
                 },
                 UmdStyle::for_cell(cell.height(), 0.0),
+                lines,
             );
         }
         let mut output = ctx.end_pass();
@@ -408,16 +511,45 @@ mod tests {
                 _ => None,
             })
             .collect();
-        assert_eq!(plates.len(), 1, "one plate");
-        let plate = plates[0];
-        assert!(cell.contains_rect(plate), "{plate:?} inside {cell:?}");
-        assert!(plate.left() - cell.left() < 20.0, "at the left");
-        assert!(cell.bottom() - plate.bottom() < 20.0, "at the bottom");
         let texts = output
             .shapes
             .iter()
             .filter(|clipped| matches!(clipped.shape, egui::Shape::Text(_)))
             .count();
+        (cell, plates, texts)
+    }
+
+    /// The painter, run: a routed tile's plate sits in its bottom-left
+    /// corner, inside the tile, and carries two lines.
+    #[test]
+    fn the_plate_sits_in_the_bottom_left_of_its_own_tile() {
+        let (cell, plates, texts) = painted(UmdLines::ALL);
+        assert_eq!(plates.len(), 1, "one plate");
+        let plate = plates[0];
+        assert!(cell.contains_rect(plate), "{plate:?} inside {cell:?}");
+        assert!(plate.left() - cell.left() < 20.0, "at the left");
+        assert!(cell.bottom() - plate.bottom() < 20.0, "at the bottom");
         assert_eq!(texts, 2, "a big line and a small one");
+    }
+
+    /// The page's switches: each line goes on its own, and with both off
+    /// there is no empty plate left behind.
+    #[test]
+    fn each_line_can_be_switched_off() {
+        let (_, plates, texts) = painted(UmdLines {
+            name: true,
+            address: false,
+        });
+        assert_eq!((plates.len(), texts), (1, 1));
+        let (_, plates, texts) = painted(UmdLines {
+            name: false,
+            address: true,
+        });
+        assert_eq!((plates.len(), texts), (1, 1));
+        let (_, plates, texts) = painted(UmdLines {
+            name: false,
+            address: false,
+        });
+        assert_eq!((plates.len(), texts), (0, 0));
     }
 }

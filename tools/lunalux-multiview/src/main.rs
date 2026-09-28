@@ -680,6 +680,7 @@ fn run(cli: Cli, typed: &[String]) -> Result<(), String> {
         wall_settings.stats,
         wall_settings.fullscreen,
     ));
+    chrome.set_umd_lines(wall_settings.umd);
     let fullscreen = wall_settings.fullscreen;
     let page_port = wall_settings.page_port;
     let reopen = reopen_args(&cli, wall_settings.id.as_deref());

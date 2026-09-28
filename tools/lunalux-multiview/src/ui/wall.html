@@ -91,6 +91,8 @@
     </div>
     <div class="row">
       <label class="check"><input type="checkbox" id="labels"> Labels</label>
+      <label class="check"><input type="checkbox" id="umd-name"> Name line</label>
+      <label class="check"><input type="checkbox" id="umd-address"> Address line</label>
       <label class="check"><input type="checkbox" id="stats"> Debug stats</label>
       <label class="check"><input type="checkbox" id="fullscreen"> Fullscreen</label>
       <label class="check"><input type="checkbox" id="open_at_login"> Open at login</label>
@@ -252,6 +254,14 @@ function esc(text) {
   return String(text ?? "").replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
 }
 
+// A tile's source in the words of its UMD: the name, and beneath it
+// the group and sender it arrives from (MV-18).
+function sourceCell(t) {
+  if (!t.source) return `<span class="dim">NO SIGNAL · nothing routed</span>`;
+  return `<span class="dot on"></span>${esc(t.source)}` +
+    (t.address ? `<div class="small dim">${esc(t.address)}</div>` : "");
+}
+
 function render(next) {
   wall = next;
   const w = wall.wall;
@@ -276,6 +286,9 @@ function render(next) {
   // Wall.
   if (!dirty.has("wall")) $("name").value = w.name;
   $("labels").checked = w.labels;
+  $("umd-name").checked = w.umd.name;
+  $("umd-address").checked = w.umd.address;
+  $("umd-name").disabled = $("umd-address").disabled = !w.labels;
   $("stats").checked = w.stats;
   $("fullscreen").checked = wall.window.fullscreen;
   $("open_at_login").checked = w.open_at_login;
@@ -296,7 +309,7 @@ function render(next) {
     $("tiles").innerHTML = wall.tiles.map((t) => `<tr>
       <td><code>${esc(t.key)}</code></td>
       <td><input type="text" data-key="${esc(t.key)}" value="${esc(t.label)}"></td>
-      <td>${t.source ? `<span class="dot on"></span>${esc(t.source)}` : `<span class="dim">NO SIGNAL · nothing routed</span>`}</td>
+      <td>${sourceCell(t)}</td>
       <td class="num">${t.source ? t.lost : ""}</td>
       <td class="num">${t.source ? t.damaged : ""}</td></tr>`).join("");
     for (const input of $("tiles").querySelectorAll("input")) {
@@ -308,7 +321,7 @@ function render(next) {
     wall.tiles.forEach((t, i) => {
       const cells = rows[i] && rows[i].children;
       if (!cells || cells.length < 5) return;
-      cells[2].innerHTML = t.source ? `<span class="dot on"></span>${esc(t.source)}` : `<span class="dim">NO SIGNAL · nothing routed</span>`;
+      cells[2].innerHTML = sourceCell(t);
       cells[3].textContent = t.source ? t.lost : "";
       cells[4].textContent = t.source ? t.damaged : "";
     });
@@ -389,6 +402,9 @@ function outputPatch(key) {
 // Switches apply the moment they are clicked.
 for (const id of ["labels", "stats", "fullscreen", "open_at_login"]) {
   $(id).addEventListener("change", (e) => change({ [id]: e.target.checked }, "wall-problem"));
+}
+for (const line of ["name", "address"]) {
+  $(`umd-${line}`).addEventListener("change", (e) => change({ umd: { [line]: e.target.checked } }, "wall-problem"));
 }
 $("save-name").addEventListener("click", () => change({ name: $("name").value }, "wall-problem", "wall"));
 $("use-layout").addEventListener("click", () => change({ layout: $("layout").value }, "tiles-problem", "layout"));
