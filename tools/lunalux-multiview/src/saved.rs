@@ -45,6 +45,7 @@ use std::collections::BTreeMap;
 use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
 
+use lunalux_view::labels::UmdLines;
 use serde_json::{json, Map, Value};
 
 /// The shape this build writes. A file from a later build that says a
@@ -111,6 +112,9 @@ pub struct WallSettings {
     /// Tile names by key, over whatever the layout calls them.
     pub tile_names: BTreeMap<String, String>,
     pub labels: bool,
+    /// Which of a UMD's two lines are drawn, when `labels` are on — the
+    /// page's per-line switches (MV-18), `"umd": {"name", "address"}`.
+    pub umd: UmdLines,
     pub stats: bool,
     pub fullscreen: bool,
     pub open_at_login: bool,
@@ -137,6 +141,7 @@ impl WallSettings {
             layout: "2x2".to_string(),
             tile_names: BTreeMap::new(),
             labels: true,
+            umd: UmdLines::ALL,
             stats: false,
             fullscreen: false,
             open_at_login: false,
@@ -205,6 +210,7 @@ impl WallSettings {
             "layout": self.layout,
             "tile_names": self.tile_names,
             "labels": self.labels,
+            "umd": { "name": self.umd.name, "address": self.umd.address },
             "stats": self.stats,
             "fullscreen": self.fullscreen,
             "open_at_login": self.open_at_login,
@@ -244,6 +250,7 @@ impl WallSettings {
                 "layout" => next.layout = text(value, "layout")?,
                 "tile_names" => next.tile_names = tile_names(value)?,
                 "labels" => next.labels = boolean(value, "labels")?,
+                "umd" => apply_umd(&mut next.umd, value, unknown)?,
                 "stats" => next.stats = boolean(value, "stats")?,
                 "fullscreen" => next.fullscreen = boolean(value, "fullscreen")?,
                 "open_at_login" => next.open_at_login = boolean(value, "open_at_login")?,
@@ -288,11 +295,12 @@ pub enum Unknown {
 }
 
 /// The top-level fields, in the order the page shows them.
-const FIELDS: [&str; 12] = [
+const FIELDS: [&str; 13] = [
     "name",
     "layout",
     "tile_names",
     "labels",
+    "umd",
     "stats",
     "fullscreen",
     "open_at_login",
@@ -356,6 +364,28 @@ fn apply_output(
             other => {
                 if unknown == Unknown::Refuse {
                     return Err(format!("`{which}.{other}` is not a setting of that output"));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The UMD's line switches: either or both, the other kept.
+fn apply_umd(umd: &mut UmdLines, value: &Value, unknown: Unknown) -> Result<(), String> {
+    let Some(fields) = value.as_object() else {
+        return Err("`umd` is an object: which of the UMD's lines are drawn".to_string());
+    };
+    for (key, value) in fields {
+        let field = format!("umd.{key}");
+        match key.as_str() {
+            "name" => umd.name = boolean(value, &field)?,
+            "address" => umd.address = boolean(value, &field)?,
+            other => {
+                if unknown == Unknown::Refuse {
+                    return Err(format!(
+                        "`umd.{other}` is not one of the UMD's lines. They are: name, address"
+                    ));
                 }
             }
         }
@@ -802,6 +832,36 @@ mod tests {
             let problem = wall.apply(&patch, Unknown::Refuse).expect_err("refused");
             assert!(problem.contains(says), "{patch}: {problem}");
         }
+    }
+
+    /// MV-18's per-line switches: each line on its own, the other kept,
+    /// and a line that does not exist refused by name.
+    #[test]
+    fn a_umds_lines_are_switched_one_at_a_time() {
+        let mut wall = WallSettings::new(Some("1"));
+        assert_eq!(wall.umd, UmdLines::ALL);
+        let changed = wall
+            .apply(&json!({ "umd": { "address": false } }), Unknown::Refuse)
+            .expect("a line switched off");
+        assert_eq!(changed, ["umd"]);
+        assert_eq!(
+            wall.umd,
+            UmdLines {
+                name: true,
+                address: false
+            }
+        );
+        let back = WallSettings::from_json("1", &wall.to_json()).expect("reads back");
+        assert_eq!(back.umd, wall.umd);
+
+        let problem = wall
+            .apply(&json!({ "umd": { "tally": true } }), Unknown::Refuse)
+            .expect_err("no such line");
+        assert!(problem.contains("umd.tally"), "{problem}");
+        let problem = wall
+            .apply(&json!({ "umd": { "name": "no" } }), Unknown::Refuse)
+            .expect_err("not a switch");
+        assert!(problem.contains("umd.name"), "{problem}");
     }
 
     #[test]

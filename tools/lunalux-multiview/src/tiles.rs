@@ -64,18 +64,24 @@ pub struct Tenant {
     /// True when a controller put this here, so a later deactivation is
     /// this stream's own and may take it away again.
     routed: bool,
-    /// What the tile is showing, in words: the sender's label for a routed
-    /// stream, what the command line named for one put here by hand.
+    /// What the tile is showing, in words — its UMD's two lines, the
+    /// window's and the wire's words exactly (MV-09, MV-18).
     source: String,
+    address: Option<String>,
 }
 
 impl Tenant {
     /// Something an operator put in this tile from the command line.
     pub fn by_hand(spec: SourceSpec) -> Self {
+        Self::of(spec, false)
+    }
+
+    fn of(spec: SourceSpec, routed: bool) -> Self {
         Self {
             source: lunalux_view::labels::source_name(&spec),
+            address: lunalux_view::labels::source_address(&spec),
             spec,
-            routed: false,
+            routed,
         }
     }
 
@@ -200,9 +206,11 @@ impl Wall {
     }
 
     /// The spec for a stream a controller described with an SDP.
-    fn spec_for_sdp(&self, what: String, text: String) -> SourceSpec {
+    /// `name` is what the network calls the sender, when the activation
+    /// said (MV-18).
+    fn spec_for_sdp(&self, what: String, text: String, name: Option<String>) -> SourceSpec {
         SourceSpec::Live {
-            sdp: Some(SdpInput { what, text }),
+            sdp: Some(SdpInput { what, text, name }),
             addr: None,
             port: None,
             width: None,
@@ -221,6 +229,8 @@ pub struct TileStatus {
     pub label: String,
     /// What is in it, in words; `None` for an empty tile.
     pub source: Option<String>,
+    /// Where that arrives from: `239.21.10.1:5004 · 10.0.0.2` (MV-18).
+    pub address: Option<String>,
     /// Whether a controller put it there (rather than the command line).
     pub routed: bool,
     pub packets: u64,
@@ -425,16 +435,25 @@ fn patch_loop(
             };
             match (change.receiving, change.sdp) {
                 (true, Some(sdp)) => {
-                    let spec = wall.spec_for_sdp(format!("routed to {}", tile.key()), sdp);
+                    let spec = wall.spec_for_sdp(
+                        format!("routed to {}", tile.key()),
+                        sdp,
+                        change.sender_name,
+                    );
                     // The words the wall itself draws for this tile (MV-09),
                     // so the page and the picture say the same thing.
-                    let source = lunalux_view::labels::source_name(&spec);
-                    lunalux_log::say!("lunalux-multiview: tile {} ← {source}", tile.label());
-                    filled[index] = Some(Tenant {
-                        spec,
-                        routed: true,
-                        source,
-                    });
+                    let tenant = Tenant::of(spec, true);
+                    lunalux_log::say!(
+                        "lunalux-multiview: tile {} ← {}{}",
+                        tile.label(),
+                        tenant.source,
+                        tenant
+                            .address
+                            .as_deref()
+                            .map(|address| format!(" ({address})"))
+                            .unwrap_or_default()
+                    );
+                    filled[index] = Some(tenant);
                     changed = true;
                 }
                 (true, None) => {
@@ -545,6 +564,7 @@ fn publish(
                 key: tile.key().to_string(),
                 label: tile.label().to_string(),
                 source: tenant.map(|tenant| tenant.source.clone()),
+                address: tenant.and_then(|tenant| tenant.address.clone()),
                 routed: tenant.is_some_and(|tenant| tenant.routed),
                 packets: meter.map_or(0, |m| m.packets),
                 lost: meter.map_or(0, |m| m.packets_lost),
@@ -662,7 +682,7 @@ mod tests {
             Some("en7".to_string()),
             None,
         );
-        let spec = wall.spec_for_sdp("routed to tile-0".to_string(), "v=0\r\n".to_string());
+        let spec = wall.spec_for_sdp("routed to tile-0".to_string(), "v=0\r\n".to_string(), None);
         match spec {
             SourceSpec::Live { iface, .. } => assert_eq!(
                 iface.as_deref(),
@@ -674,19 +694,35 @@ mod tests {
     }
 
     /// The page says what a routed tile shows in the words the wall draws
-    /// on it (MV-09) — the stream's own name, not the tile's label, which
-    /// is all an activation carries.
+    /// on it (MV-09) — both lines of its UMD (MV-18): a LunaLux sender by
+    /// the name it carries, anything else by the name the activation says
+    /// the network calls it.
     #[test]
     fn a_routed_tile_is_named_as_the_wall_names_it() {
         let wall = Wall::new(Layout::preset("2x2").expect("a preset"), None, None);
         let sdp = "v=0\r\no=- 1 1 IN IP4 10.0.0.12\r\ns=the-brain · Pattern 1\r\nt=0 0\r\n\
                    m=video 5004 RTP/AVP 96\r\nc=IN IP4 239.21.10.1/64\r\n\
                    a=rtpmap:96 raw/90000\r\n";
-        let spec = wall.spec_for_sdp("routed".into(), sdp.into());
+        let tenant = Tenant::of(wall.spec_for_sdp("routed".into(), sdp.into(), None), true);
+        assert_eq!(tenant.source, "the-brain · Pattern 1");
         assert_eq!(
-            lunalux_view::labels::source_name(&spec),
-            "the-brain · Pattern 1"
+            tenant.address.as_deref(),
+            Some("239.21.10.1:5004 · 10.0.0.12")
         );
+
+        let converter = "v=0\r\no=- 1 1 IN IP4 10.0.0.2\r\ns=SDI 1\r\nt=0 0\r\n\
+                         m=video 5004 RTP/AVP 96\r\nc=IN IP4 239.1.1.1/64\r\n\
+                         a=rtpmap:96 raw/90000\r\n";
+        let tenant = Tenant::of(
+            wall.spec_for_sdp(
+                "routed".into(),
+                converter.into(),
+                Some("BMD Unit A · SDI 1".into()),
+            ),
+            true,
+        );
+        assert_eq!(tenant.source, "BMD Unit A · SDI 1");
+        assert_eq!(tenant.address.as_deref(), Some("239.1.1.1:5004 · 10.0.0.2"));
     }
 
     /// And a wall told no interface passes none on, rather than inventing
@@ -700,7 +736,7 @@ mod tests {
             None,
             None,
         );
-        match wall.spec_for_sdp("routed".to_string(), "v=0\r\n".to_string()) {
+        match wall.spec_for_sdp("routed".to_string(), "v=0\r\n".to_string(), None) {
             SourceSpec::Live { iface, .. } => assert_eq!(iface, None),
             other => panic!("a routed stream must be a live one: {other:?}"),
         }

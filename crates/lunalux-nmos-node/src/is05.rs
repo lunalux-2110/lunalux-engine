@@ -62,6 +62,14 @@ pub struct ReceiverChange {
     pub sdp: Option<String>,
     /// The group and port it has settled on, when it has one.
     pub destination: Option<(String, u16)>,
+    /// The IS-04 id of the sender the controller patched in, when it
+    /// named one (IS-05 `sender_id`).
+    pub sender_id: Option<String>,
+    /// What the network calls that sender — its node's label and its own,
+    /// `BMD Unit A · SDI 1` — so a tile can say so (MV-18). The node
+    /// cannot know it and leaves it `None`; the host fills it in from its
+    /// routing view as the change is handed to an app.
+    pub sender_name: Option<String>,
 }
 
 /// What a sender's activation asks of the host: start sending this, or
@@ -563,6 +571,8 @@ pub(crate) fn change_for(
         receiving: active.master_enable,
         sdp: active.sdp().map(str::to_string),
         destination: active.destination(),
+        sender_id: active.sender_id.map(|id| id.to_string()),
+        sender_name: None,
     }
 }
 

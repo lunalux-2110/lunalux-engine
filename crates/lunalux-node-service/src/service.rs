@@ -106,6 +106,18 @@ enum Departure {
     Leaving,
 }
 
+/// A host's answer to "what is this sender called?", by IS-04 id.
+type NameSender = dyn Fn(&str) -> Option<String> + Send + Sync;
+
+/// [`Service::name_senders`]'s lookup, boxed so the service can hold it.
+struct SenderNames(Box<NameSender>);
+
+impl std::fmt::Debug for SenderNames {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("SenderNames(..)")
+    }
+}
+
 /// A change waiting to be collected by the client that owns the resource.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Pending {
@@ -204,6 +216,9 @@ pub struct Service {
     /// node key, with the moment it was heard — so it can be handed on
     /// aged by the time since.
     reports: Mutex<HashMap<String, (ReceiverReport, Instant)>>,
+    /// The host's routing view, asked what a patched-in sender is called
+    /// (MV-18). Absent, a change crosses with no name, as it always did.
+    sender_names: Mutex<Option<SenderNames>>,
     inner: Mutex<Inner>,
     /// Signalled whenever a parked long poll might have something to
     /// collect — a change arrived, or its attachment went away.
@@ -223,6 +238,7 @@ impl Service {
             utilization: Mutex::new(None),
             host_version: Mutex::new(None),
             reports: Mutex::new(HashMap::new()),
+            sender_names: Mutex::new(None),
             inner: Mutex::new(Inner::default()),
             changed: Condvar::new(),
             lease: DEFAULT_LEASE,
@@ -279,6 +295,31 @@ impl Service {
         if let Ok(mut slot) = self.host_version.lock() {
             *slot = Some(version.trim().to_string()).filter(|v| !v.is_empty());
         }
+    }
+
+    /// How the host names a sender by its IS-04 id — its routing view's
+    /// `<node label> · <sender label>` — so an app's tile can say what the
+    /// network calls what was patched into it (MV-18).
+    ///
+    /// Asked as each activation is handed to its app and on every
+    /// `resources` resync, so the name is the view's latest. A sender the
+    /// view has not seen yet crosses unnamed, and the app falls back to the
+    /// stream's own description.
+    pub fn name_senders(&self, names: impl Fn(&str) -> Option<String> + Send + Sync + 'static) {
+        if let Ok(mut slot) = self.sender_names.lock() {
+            *slot = Some(SenderNames(Box::new(names)));
+        }
+    }
+
+    /// `change` with its sender named, when the host can name it.
+    fn named(&self, change: &ReceiverChange) -> ReceiverChange {
+        let mut change = change.clone();
+        if change.sender_name.is_none() && change.receiving {
+            if let (Some(id), Ok(names)) = (change.sender_id.as_deref(), self.sender_names.lock()) {
+                change.sender_name = names.as_ref().and_then(|names| (names.0)(id));
+            }
+        }
+        change
     }
 
     /// Replaces the document the `utilization` route serves. The host
@@ -756,7 +797,7 @@ impl Service {
             .receiver_states()
             .iter()
             .filter(|state| owned.iter().any(|(key, _)| *key == state.key))
-            .map(wire::receiver_change_json)
+            .map(|state| wire::receiver_change_json(&self.named(state)))
             .collect();
         let senders: Vec<Value> = self
             .node
@@ -777,9 +818,11 @@ impl Service {
     /// own, and the host's own actions apply. That is the routing split
     /// ADR 0022 asks for, in one call.
     pub fn claim_receiver_change(&self, change: &ReceiverChange) -> bool {
-        self.claim(&change.key, Kind::Receiver, || {
-            Pending::Receiver(change.clone())
-        })
+        // Named before the claim takes its lock: the host's view has one
+        // of its own, and the two are not worth nesting.
+        let change = self.named(change);
+        let key = change.key.clone();
+        self.claim(&key, Kind::Receiver, || Pending::Receiver(change))
     }
 
     /// The sender half of [`Service::claim_receiver_change`].
@@ -1388,6 +1431,8 @@ mod tests {
             receiving: true,
             sdp: Some(SDP.to_string()),
             destination: Some(("239.21.10.1".into(), 5004)),
+            sender_id: None,
+            sender_name: None,
         };
         assert!(
             service.claim_receiver_change(&change),
@@ -1418,6 +1463,59 @@ mod tests {
         assert_eq!(again.body["receivers"].as_array().map(Vec::len), Some(0));
     }
 
+    /// MV-18: the app is told what the network calls the sender patched
+    /// into its receiver, in the host's routing view's words, so a tile can
+    /// read `BMD Unit A · SDI 1` rather than the box's bare `s=`.
+    #[test]
+    fn an_activation_crosses_with_the_hosts_name_for_its_sender() {
+        let service = service();
+        service.name_senders(|id| {
+            (id == "0f7c3e1a-5b2d-4c8e-9a1f-2d3c4b5a6e7f").then(|| "BMD Unit A · SDI 1".to_string())
+        });
+        let token = attach(&service, "1");
+        register(&service, &token, "3f2a", "Camera 4");
+        let change = ReceiverChange {
+            key: "lunalux-obs:3f2a".into(),
+            label: "Camera 4".into(),
+            receiving: true,
+            sdp: Some(SDP.to_string()),
+            destination: Some(("239.21.10.1".into(), 5004)),
+            sender_id: Some("0f7c3e1a-5b2d-4c8e-9a1f-2d3c4b5a6e7f".into()),
+            sender_name: None,
+        };
+        assert!(service.claim_receiver_change(&change));
+        let answer = service.respond(
+            "GET",
+            &wire::url(wire::CHANGES, &format!("token={token}&wait=0")),
+            None,
+        );
+        let carried = answer.body["receivers"]
+            .as_array()
+            .expect("an array")
+            .iter()
+            .filter_map(wire::receiver_change_of)
+            .collect::<Vec<_>>();
+        assert_eq!(carried.len(), 1);
+        assert_eq!(
+            carried[0].sender_name.as_deref(),
+            Some("BMD Unit A · SDI 1")
+        );
+
+        // A sender the view does not know crosses unnamed.
+        let stranger = ReceiverChange {
+            sender_id: Some("11111111-2222-4333-8444-555555555555".into()),
+            ..change
+        };
+        assert!(service.claim_receiver_change(&stranger));
+        let answer = service.respond(
+            "GET",
+            &wire::url(wire::CHANGES, &format!("token={token}&wait=0")),
+            None,
+        );
+        let carried = wire::receiver_change_of(&answer.body["receivers"][0]).expect("a change");
+        assert_eq!(carried.sender_name, None);
+    }
+
     /// The other half of the routing split: a change for a resource no app
     /// registered is the host's own, and the host must still act on it.
     #[test]
@@ -1430,6 +1528,8 @@ mod tests {
             receiving: true,
             sdp: None,
             destination: None,
+            sender_id: None,
+            sender_name: None,
         };
         assert!(!service.claim_receiver_change(&change));
     }
@@ -1446,6 +1546,8 @@ mod tests {
                 receiving,
                 sdp: None,
                 destination: None,
+                sender_id: None,
+                sender_name: None,
             });
         }
         let answer = service.respond(
@@ -1473,6 +1575,8 @@ mod tests {
                 receiving: true,
                 sdp: None,
                 destination: None,
+                sender_id: None,
+                sender_name: None,
             });
         });
 

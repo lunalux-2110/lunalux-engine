@@ -79,6 +79,9 @@ const SAMPLE_EVERY: Duration = Duration::from_millis(500);
 #[derive(Debug, Default)]
 pub struct ChromeState {
     labels: AtomicBool,
+    /// The UMD's two lines, each switchable (MV-18).
+    umd_name: AtomicBool,
+    umd_address: AtomicBool,
     stats: AtomicBool,
     fullscreen: AtomicBool,
     generation: AtomicU64,
@@ -89,6 +92,8 @@ impl ChromeState {
     pub fn new(labels: bool, stats: bool, fullscreen: bool) -> Self {
         Self {
             labels: AtomicBool::new(labels),
+            umd_name: AtomicBool::new(true),
+            umd_address: AtomicBool::new(true),
             stats: AtomicBool::new(stats),
             fullscreen: AtomicBool::new(fullscreen),
             generation: AtomicU64::new(0),
@@ -98,6 +103,15 @@ impl ChromeState {
     /// Whether each tile's name is drawn over it (its UMD).
     pub fn labels(&self) -> bool {
         self.labels.load(Ordering::Relaxed)
+    }
+
+    /// Which of a UMD's lines are drawn, when [`Self::labels`] are on —
+    /// on the window and burnt into the wire alike.
+    pub fn umd_lines(&self) -> crate::labels::UmdLines {
+        crate::labels::UmdLines {
+            name: self.umd_name.load(Ordering::Relaxed),
+            address: self.umd_address.load(Ordering::Relaxed),
+        }
     }
 
     /// Whether each tile carries the debug block: where its stream comes
@@ -116,6 +130,11 @@ impl ChromeState {
 
     pub fn set_labels(&self, on: bool) {
         Self::set(&self.labels, on, &self.generation);
+    }
+
+    pub fn set_umd_lines(&self, lines: crate::labels::UmdLines) {
+        Self::set(&self.umd_name, lines.name, &self.generation);
+        Self::set(&self.umd_address, lines.address, &self.generation);
     }
 
     pub fn set_stats(&self, on: bool) {
@@ -505,8 +524,9 @@ pub(crate) fn sample(
 }
 
 /// Where a tile's stream comes from: its destination `address:port`, and
-/// the host that described it (the SDP's origin). `None` for whichever
-/// the source cannot say.
+/// the sender's address (the SDP's source filter, else its origin). `None`
+/// for whichever the source cannot say. The UMD's small line is these two
+/// (MV-18), so the debug block and the UMD cannot disagree.
 pub(crate) fn source_endpoint(spec: &SourceSpec) -> (Option<String>, Option<String>) {
     match spec {
         SourceSpec::Live {
@@ -531,8 +551,18 @@ pub(crate) fn source_endpoint(spec: &SourceSpec) -> (Option<String>, Option<Stri
                 (Some(address), None) => Some(address),
                 _ => None,
             };
+            // The sender: the address a source-specific stream is filtered
+            // to, which is the one the packets come from, else the host
+            // that wrote the description (MV-18).
+            let filtered = media
+                .and_then(|m| m.source_filter.as_ref())
+                .and_then(|filter| filter.src_addresses.first())
+                .map(|address| address.trim().to_string());
             let origin = description.origin.unicast_address.trim().to_string();
-            let origin = (!origin.is_empty() && origin != "0.0.0.0").then_some(origin);
+            let origin = filtered
+                .into_iter()
+                .chain(std::iter::once(origin))
+                .find(|address| !address.is_empty() && address != "0.0.0.0");
             (destination, origin)
         }
         SourceSpec::Live {
@@ -717,6 +747,7 @@ mod tests {
                        m=video 5004 RTP/AVP 96\r\nc=IN IP4 239.21.10.1/64\r\n\
                        a=rtpmap:96 raw/90000\r\n"
                     .to_string(),
+                name: None,
             }),
             addr: None,
             port: None,

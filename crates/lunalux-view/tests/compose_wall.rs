@@ -28,7 +28,7 @@
 use lunalux_stream::{PlanarFrame, PlanarFramePool};
 use lunalux_view::compose::{TileSource, WallCompositor};
 use lunalux_view::gpu::{self, GpuContext, GpuError};
-use lunalux_view::labels::{paint_umd, Umd, UmdStyle};
+use lunalux_view::labels::{paint_umd, Umd, UmdLines, UmdStyle};
 use lunalux_view::unpack::Unpacker;
 
 use st2110_core::pgroup::{self, PixelGroup, PGROUP_BYTES};
@@ -529,8 +529,10 @@ fn the_windows_umd_reaches_the_planes() {
         &Umd {
             slot: "Tile 1".into(),
             source: Some("the-brain · Pattern 1".into()),
+            address: Some("239.21.10.1:5004 · 10.0.0.155".into()),
         },
         UmdStyle::for_cell(H as f32, 0.0),
+        UmdLines::ALL,
     );
     let egui::FullOutput {
         shapes,

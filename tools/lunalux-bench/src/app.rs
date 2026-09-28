@@ -589,8 +589,13 @@ impl App {
     /// running tool does, not a thing every `App` in a test does.
     pub fn spawn_discovery(self: &Arc<Self>, directory: NodeDirectory) {
         let directory = Arc::new(directory);
-        *self.connections.lock().unwrap() =
-            Some(Arc::new(Connections::start(Arc::clone(&directory))));
+        let connections = Arc::new(Connections::start(Arc::clone(&directory)));
+        // A tile an app shows is named the way this view names its sender
+        // (MV-18). Weak: the service must not keep the controller alive.
+        let view = Arc::downgrade(&connections);
+        self.node_service
+            .name_senders(move |id| view.upgrade().and_then(|view| view.sender_name(id)));
+        *self.connections.lock().unwrap() = Some(connections);
         *self.discovery.lock().unwrap() = Some(directory);
     }
 

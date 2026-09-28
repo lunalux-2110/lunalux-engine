@@ -287,6 +287,7 @@ impl Follow {
                 sdp: Some(SdpInput {
                     what: format!("the stream routed to {name}"),
                     text: text.to_string(),
+                    name: None,
                 }),
                 addr: None,
                 port: None,

@@ -69,6 +69,12 @@ use crate::synthetic::{self, SyntheticSender};
 pub struct SdpInput {
     pub what: String,
     pub text: String,
+    /// What the network calls the stream, when whoever routed it knew:
+    /// the sender's node and label as NMOS discovery names them
+    /// (`BMD Unit A · SDI 1`), which is what a tile's UMD says in place of
+    /// a third-party sender's bare `s=` (MV-18). `None` for an SDP handed
+    /// over by itself.
+    pub name: Option<String>,
 }
 
 impl SdpInput {
@@ -79,6 +85,7 @@ impl SdpInput {
         Ok(Self {
             what: path.display().to_string(),
             text,
+            name: None,
         })
     }
 }

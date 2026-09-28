@@ -324,6 +324,8 @@ pub fn receiver_change_json(change: &ReceiverChange) -> Value {
         "receiving": change.receiving,
         "sdp": change.sdp,
         "destination": destination_json(change.destination.as_ref()),
+        "sender_id": change.sender_id,
+        "sender_name": change.sender_name,
     })
 }
 
@@ -372,6 +374,10 @@ pub fn receiver_change_of(value: &Value) -> Option<ReceiverChange> {
             .map(str::to_string)
             .filter(|sdp| !sdp.is_empty()),
         destination: destination_of(value),
+        // Both absent from a host older than MV-18, which is `None`: the
+        // tile names the stream by its own description, as it always did.
+        sender_id: optional_text(value, "sender_id"),
+        sender_name: optional_text(value, "sender_name"),
     })
 }
 
@@ -459,6 +465,8 @@ mod tests {
             receiving: true,
             sdp: Some("v=0\r\n".into()),
             destination: Some(("239.21.10.1".into(), 5004)),
+            sender_id: Some("0f7c3e1a-5b2d-4c8e-9a1f-2d3c4b5a6e7f".into()),
+            sender_name: Some("BMD Unit A · SDI 1".into()),
         };
         assert_eq!(
             receiver_change_of(&receiver_change_json(&receiver)),
@@ -469,6 +477,8 @@ mod tests {
             sdp: None,
             destination: None,
             receiving: false,
+            sender_id: None,
+            sender_name: None,
             ..receiver
         };
         assert_eq!(

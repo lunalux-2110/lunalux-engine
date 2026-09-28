@@ -1098,6 +1098,11 @@ impl Viewer {
             Err(poisoned) => poisoned.into_inner().clone(),
         };
         let now = Instant::now();
+        // Which UMD lines the wall's page asked for (MV-18): the same for
+        // the window and every raster the wall is re-sent at.
+        let umd_lines = wall.as_ref().map_or(crate::labels::UmdLines::ALL, |wall| {
+            wall.chrome.state.umd_lines()
+        });
         if *show_overlay {
             draw_overlay(&ui.egui_context, sources, &shown, now);
         }
@@ -1130,7 +1135,11 @@ impl Viewer {
                 composition,
                 who.iface.as_deref(),
                 now,
-                TileChrome { labels, meters },
+                TileChrome {
+                    labels,
+                    umd_lines,
+                    meters,
+                },
             );
         } else {
             draw_no_signal(
@@ -1216,8 +1225,15 @@ impl Viewer {
                     continue;
                 }
                 done.push(raster);
-                let (primitives, textures) =
-                    wall_words(wall_words_ctx, raster, sources, &shown, composition, now);
+                let (primitives, textures) = wall_words(
+                    wall_words_ctx,
+                    raster,
+                    sources,
+                    &shown,
+                    composition,
+                    umd_lines,
+                    now,
+                );
                 render.send(ToRender::WallWords {
                     raster,
                     primitives,
@@ -2078,10 +2094,7 @@ fn draw_tiles(
         // The UMD: the same painter, the same style and the same words the
         // wire's are drawn with (MV-09) — sized from the tile, with a floor
         // so a window dragged small keeps text it can read.
-        let umd = crate::labels::Umd {
-            slot: tile.label().to_string(),
-            source: stream.map(|(stream, _)| crate::labels::source_name(stream.spec())),
-        };
+        let umd = crate::labels::Umd::of(tile.label(), stream.map(|(stream, _)| stream.spec()));
         crate::labels::paint_umd(
             &ctx.layer_painter(egui::LayerId::new(
                 egui::Order::Background,
@@ -2090,6 +2103,7 @@ fn draw_tiles(
             rect,
             &umd,
             crate::labels::UmdStyle::for_cell(rect.height(), UMD_FLOOR_POINTS),
+            chrome.umd_lines,
         );
     }
 }
@@ -2113,6 +2127,7 @@ fn wall_words(
     sources: &RunningSources,
     display: &[StreamDisplay],
     composition: &Composition,
+    umd_lines: crate::labels::UmdLines,
     now: Instant,
 ) -> (Vec<egui::ClippedPrimitive>, egui::TexturesDelta) {
     use crate::viewstats::SignalState;
@@ -2144,11 +2159,8 @@ fn wall_words(
             if !fed {
                 crate::labels::paint_no_signal(&painter, cell, style);
             }
-            let umd = crate::labels::Umd {
-                slot: tile.label().to_string(),
-                source: stream.map(|(stream, _)| crate::labels::source_name(stream.spec())),
-            };
-            crate::labels::paint_umd(&painter, cell, &umd, style);
+            let umd = crate::labels::Umd::of(tile.label(), stream.map(|(stream, _)| stream.spec()));
+            crate::labels::paint_umd(&painter, cell, &umd, style, umd_lines);
         }
     }
     let output = ctx.end_pass();
@@ -2160,6 +2172,8 @@ fn wall_words(
 struct TileChrome<'a> {
     /// Whether each tile's UMD strip is drawn.
     labels: bool,
+    /// Which of its lines, when it is (MV-18).
+    umd_lines: crate::labels::UmdLines,
     /// Each tile's recent counters, when the debug block is on.
     meters: Option<&'a crate::chrome::TileMeters>,
 }
