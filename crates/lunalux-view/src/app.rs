@@ -2480,6 +2480,13 @@ fn stream_block(
         session.rx.drops_bpf_kernel,
         session.sequence_resyncs
     ));
+    // What the tap was granted (R-44): kernel-tap drops above mean
+    // little without the buffer they overflowed.
+    if detail {
+        if let Some(note) = source.receiver().and_then(|r| r.receive_path_note()) {
+            ui.label(format!("path       {note}"));
+        }
+    }
 }
 
 fn rate(value: Option<f64>) -> String {

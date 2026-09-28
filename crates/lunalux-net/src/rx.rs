@@ -240,12 +240,15 @@ pub struct RxConfig {
     /// a buffer sized for one would hold a third of the slack. The tap
     /// multiplies this by the flows it was given and asks for the total.
     ///
-    /// Darwin clamps the request to `debug.bpf_maxbufsize` (512 KiB out
-    /// of the box) without failing, and [`RxReceiver::receive_path_note`]
-    /// reports what was actually granted — so asking for more is harmless
-    /// today and becomes real the moment an operator raises that sysctl,
-    /// whose own ceiling (`debug.bpf_bufsize_cap`) is 32 MiB. At 1080p60
-    /// the default 512 KiB is ~1.6 ms of one flow and ~0.5 ms of three.
+    /// The flows it may *ever* carry, that is: the ones it opens with
+    /// plus [`RxConfig::flow_headroom`], because the kernel sizes the
+    /// buffer once, at open (R-44).
+    ///
+    /// The default is ~8 ms of a 1080p60 raw flow (2.5 MiB). Darwin caps
+    /// the total at `debug.bpf_maxbufsize` — 512 KiB out of the box, the
+    /// kernel's own cap (32 MiB) once the BPF setup's boot daemon has run
+    /// — and [`RxReceiver::receive_path_note`] says what was granted and,
+    /// when the cap bit, what was wanted.
     pub bpf_buffer_bytes: usize,
     /// Verify the UDP checksum of every datagram on the BPF path.
     ///
@@ -3346,22 +3349,33 @@ impl BpfBackend {
         let snaplen = pool.buffer_bytes() + BPF_HEADER_HEADROOM;
         let (immediate, read_timeout) = config.effective_bpf_read();
         let mut taps = Vec::with_capacity(interfaces.len());
+        let mut wanted = Vec::with_capacity(interfaces.len());
+        let ceiling = crate::bpf::max_buffer_bytes();
         for (interface, flows) in interfaces.iter().zip(&filters) {
             // `bpf_buffer_bytes` is per *flow*: this tap carries all of
-            // them, so its buffer has to cover all of them. Darwin clamps
-            // and reports back, so over-asking costs nothing and the note
-            // records what was granted.
+            // them, so its buffer has to cover all of them — including
+            // the ones that have not joined yet (R-44). The kernel
+            // allocates the buffer at `BIOCSETIF` and **cannot resize it
+            // afterwards**, so a wall that opens on two tiles and is
+            // routed to on four would otherwise run all afternoon on two
+            // tiles' worth; `flow_headroom` is the caller's own count of
+            // what may join, the same figure it sized the pool with.
             //
-            // `max(1)` for the flow-less tap (RX-01): the buffer is
-            // allocated by the kernel at `BIOCSETIF` and **cannot be
-            // resized afterwards**, so a tap opened for zero flows would
-            // be stuck with a zero-byte buffer for the whole life of the
-            // wall — every stream later routed onto it arriving into
-            // nothing. One flow's worth is the right floor: it is what
-            // the first tile would have asked for had it been there at
-            // startup, and every join after it draws on the headroom the
-            // caller already sized the pool for.
-            let want = config.bpf_buffer_bytes.saturating_mul(flows.len().max(1));
+            // `max(1)` for the flow-less tap with no headroom (RX-01's
+            // shape, refused upstream but cheap to keep safe): a
+            // zero-byte buffer would take every stream later routed onto
+            // it into nothing.
+            //
+            // Capped at the machine's ceiling rather than left to the
+            // kernel's silent clamp only so the note can say which of the
+            // two decided the size.
+            let slots = (flows.len() + config.flow_headroom).max(1);
+            let full = config
+                .bpf_buffer_bytes
+                .saturating_mul(slots)
+                .min(crate::bpf::MAX_TAP_BUFFER_BYTES.max(config.bpf_buffer_bytes));
+            wanted.push(full);
+            let want = ceiling.map_or(full, |max| full.min(max));
             let tap_config = crate::bpf::TapConfig {
                 buffer_bytes: want,
                 snaplen,
@@ -3376,7 +3390,7 @@ impl BpfBackend {
         let memberships = open_membership_sockets(sockets)?;
 
         let mut note = String::new();
-        for tap in &taps {
+        for (index, tap) in taps.iter().enumerate() {
             if !note.is_empty() {
                 note.push_str("; ");
             }
@@ -3398,11 +3412,11 @@ impl BpfBackend {
                 )
             };
             note.push_str(&format!(
-                "{} on {} ({:?} frames, {} KiB kernel buffer, snaplen {}, {read_mode})",
+                "{} on {} ({:?} frames, {}, snaplen {}, {read_mode})",
                 tap.device(),
                 tap.interface(),
                 tap.link(),
-                tap.buffer_bytes() / 1024,
+                buffer_phrase(tap.buffer_bytes(), wanted[index], ceiling),
                 snaplen
             ));
         }
@@ -3423,6 +3437,32 @@ impl BpfBackend {
     fn note(&self) -> Option<String> {
         Some(self.note.clone())
     }
+}
+
+/// The kernel buffer as a receive-path note says it: what was granted,
+/// and — when that is less than the flows wanted — what capped it (R-44).
+///
+/// A tap held to macOS's out-of-the-box 512 KiB is the one configuration
+/// here that works at a glance and loses packets under a wall's load, so
+/// the note names the sysctl and the fix rather than just a size.
+#[cfg(target_os = "macos")]
+fn buffer_phrase(granted: usize, wanted: usize, ceiling: Option<usize>) -> String {
+    const KIB: usize = 1024;
+    if granted >= wanted {
+        return format!("{} KiB kernel buffer", granted / KIB);
+    }
+    let why = match ceiling {
+        Some(max) if granted >= max => format!(
+            "debug.bpf_maxbufsize is {} KiB; the BPF setup raises it",
+            max / KIB
+        ),
+        _ => "the kernel granted less".to_string(),
+    };
+    format!(
+        "{} KiB kernel buffer of {} KiB wanted — {why}",
+        granted / KIB,
+        wanted / KIB
+    )
 }
 
 /// Build the join message for whichever backend this thread is running.
@@ -4100,6 +4140,31 @@ mod tests {
     use super::*;
     use crate::iface::{list_interfaces, Interface};
     use crate::rejoin::RxLinkState;
+
+    /// R-44: a tap the ceiling held short says so and names the sysctl; a
+    /// tap that got what it wanted says only its size.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_buffer_note_names_what_capped_it() {
+        const KIB: usize = 1024;
+        assert_eq!(
+            buffer_phrase(20480 * KIB, 20480 * KIB, Some(32768 * KIB)),
+            "20480 KiB kernel buffer"
+        );
+        assert_eq!(
+            buffer_phrase(512 * KIB, 20480 * KIB, Some(512 * KIB)),
+            "512 KiB kernel buffer of 20480 KiB wanted — \
+             debug.bpf_maxbufsize is 512 KiB; the BPF setup raises it"
+        );
+        assert_eq!(
+            buffer_phrase(8192 * KIB, 20480 * KIB, Some(32768 * KIB)),
+            "8192 KiB kernel buffer of 20480 KiB wanted — the kernel granted less"
+        );
+        assert_eq!(
+            buffer_phrase(512 * KIB, 2560 * KIB, None),
+            "512 KiB kernel buffer of 2560 KiB wanted — the kernel granted less"
+        );
+    }
 
     /// Wait for `condition`, or give up and let the caller say what was
     /// not true. The waits here are seconds, not milliseconds: the watch

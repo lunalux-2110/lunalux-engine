@@ -678,19 +678,34 @@ use crate::utilization::BPF_DEVICES_WANTED;
 /// This machine's BPF capture devices, and the one warning line the PTP
 /// page and this machine's Connections row show when there are too few.
 /// `usable` is `None` off Darwin, which has no BPF path to warn about.
-fn bpf_json(usable: Option<u32>, fix: &str) -> Value {
-    let warning = usable.filter(|n| *n < BPF_DEVICES_WANTED).map(|n| {
+/// Below this capture-buffer ceiling a wall outruns its tap (R-44): 16 MiB
+/// is ~24 ms of the 5.5 Gb/s the 2026-09-27 bench wall carried, where
+/// macOS's out-of-the-box 512 KiB held ~0.76 ms. The setup's boot daemon
+/// raises it to the kernel's cap, 32 MiB.
+const BPF_BUFFER_WANTED: usize = 16 * 1024 * 1024;
+
+fn bpf_json(usable: Option<u32>, max_buffer: Option<usize>, fix: &str) -> Value {
+    let few_devices = usable.filter(|n| *n < BPF_DEVICES_WANTED).map(|n| {
         let few = match n {
             0 => "No BPF capture devices are usable on this machine.".to_string(),
             1 => "Only 1 BPF capture device is usable on this machine.".to_string(),
             n => format!("Only {n} BPF capture devices are usable on this machine."),
         };
+        format!("{few} Receivers past that fall back to the socket path and lose packets.")
+    });
+    let small_buffer = max_buffer.filter(|b| *b < BPF_BUFFER_WANTED).map(|b| {
         format!(
-            "{few} Receivers past that fall back to the socket path and lose packets. \
-             Run once: {fix}"
+            "Capture buffers are capped at {} KiB on this machine. \
+             A busy wall has little room to ride out a stall.",
+            b / 1024
         )
     });
-    json!({ "usable": usable, "warning": warning })
+    let warning = match (few_devices, small_buffer) {
+        (None, None) => None,
+        (Some(one), None) | (None, Some(one)) => Some(format!("{one} Run once: {fix}")),
+        (Some(a), Some(b)) => Some(format!("{a} {b} Run once: {fix}")),
+    };
+    json!({ "usable": usable, "max_buffer_bytes": max_buffer, "warning": warning })
 }
 
 /// The setup command, naming the copy inside this Bench's own bundle when
@@ -735,7 +750,11 @@ fn status_json(status: &BenchStatus, discovered: &Directory, app: &Arc<App>) -> 
         "arrival_paused": status.arrival_paused,
         // R-40: capture devices this machine may open, busy or not. 256
         // access(2) calls, no opens: counting takes no device from anyone.
-        "bpf": bpf_json(lunalux_net::bpf_devices_usable(), &bpf_setup_command()),
+        "bpf": bpf_json(
+            lunalux_net::bpf_devices_usable(),
+            lunalux_net::bpf_max_buffer_bytes(),
+            &bpf_setup_command(),
+        ),
         "channels": status.channels.iter().map(|c| json!({
             "name": c.name,
             "sender_id": c.sender_id,
@@ -1421,21 +1440,44 @@ mod tests {
     /// and nothing to say where there is no BPF path at all.
     #[test]
     fn too_few_bpf_devices_is_one_warning_line() {
-        let four = super::bpf_json(Some(4), "FIX");
+        const ROOMY: Option<usize> = Some(32 * 1024 * 1024);
+        let four = super::bpf_json(Some(4), ROOMY, "FIX");
         assert_eq!(four["usable"], 4);
         assert_eq!(
             four["warning"],
             "Only 4 BPF capture devices are usable on this machine. Receivers past that fall \
              back to the socket path and lose packets. Run once: FIX"
         );
-        assert!(super::bpf_json(Some(0), "FIX")["warning"]
+        assert!(super::bpf_json(Some(0), ROOMY, "FIX")["warning"]
             .as_str()
             .unwrap()
             .starts_with("No BPF capture devices are usable"));
-        assert!(super::bpf_json(Some(8), "FIX")["warning"].is_null());
-        assert!(super::bpf_json(Some(33), "FIX")["warning"].is_null());
-        let linux = super::bpf_json(None, "FIX");
+        assert!(super::bpf_json(Some(8), ROOMY, "FIX")["warning"].is_null());
+        assert!(super::bpf_json(Some(33), ROOMY, "FIX")["warning"].is_null());
+        let linux = super::bpf_json(None, None, "FIX");
         assert!(linux["usable"].is_null() && linux["warning"].is_null());
+        assert!(linux["max_buffer_bytes"].is_null());
+    }
+
+    /// R-44: a machine still on macOS's 512 KiB capture-buffer ceiling
+    /// says so, with the same fix; one raised to the kernel's cap says
+    /// nothing. Both problems at once are one line with one fix.
+    #[test]
+    fn a_small_capture_buffer_is_a_warning() {
+        let stock = super::bpf_json(Some(33), Some(512 * 1024), "FIX");
+        assert_eq!(stock["max_buffer_bytes"], 512 * 1024);
+        assert_eq!(
+            stock["warning"],
+            "Capture buffers are capped at 512 KiB on this machine. \
+             A busy wall has little room to ride out a stall. Run once: FIX"
+        );
+        let raised = super::bpf_json(Some(33), Some(32 * 1024 * 1024), "FIX");
+        assert!(raised["warning"].is_null());
+        let both = super::bpf_json(Some(4), Some(512 * 1024), "FIX");
+        let both = both["warning"].as_str().unwrap();
+        assert!(both.starts_with("Only 4 BPF capture devices"));
+        assert!(both.contains("capped at 512 KiB"));
+        assert_eq!(both.matches("Run once").count(), 1);
     }
 
     use super::*;

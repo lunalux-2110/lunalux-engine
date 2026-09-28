@@ -55,26 +55,71 @@ use crate::link::LinkType;
 /// itself stops at.
 const MAX_BPF_DEVICES: u32 = 256;
 
-/// Kernel buffer to ask for, in bytes.
+/// Kernel buffer to ask for **per flow** on a tap, in bytes: ~8 ms of a
+/// 1080p60 raw flow (~327 MB/s on the wire, so 2.5 MiB is 8.0 ms).
 ///
-/// Darwin clamps this to `debug.bpf_maxbufsize` (512 KiB out of the box,
-/// and `BPF_MAXBUFSIZE` in `<net/bpf.h>` is the same 0x80000), silently —
-/// so [`BpfTap::buffer_bytes`] reports what was actually granted and the
-/// bench artifact records it. At 1080p60 (~327 MB/s of frames) 512 KiB is
-/// ~1.6 ms of slack, which is the same order as the socket path's
-/// `SO_RCVBUF` headroom and was enough for tcpdump to hold the full rate
-/// with zero drops on this bench.
+/// A tap carries every flow on its interface, so the receive path asks
+/// for this times the flows it may ever carry — the ones it opens with
+/// plus its join headroom, because the kernel allocates the buffer at
+/// `BIOCSETIF` and never resizes it. A 2x2 wall routed full asks for
+/// 8 × 2.5 = 20 MiB, held to [`MAX_TAP_BUFFER_BYTES`]: ~24 ms of the
+/// 5.5 Gb/s the 2026-09-27 bench wall carried, where macOS's
+/// out-of-the-box ceiling held ~0.76 ms.
 ///
-/// **That 1.6 ms is one flow's figure, and the tap is shared.** A
-/// multi-stream receiver opens *one* tap filtered to every flow
-/// (`Engine::add_receivers`), so the slack divides by the flow count:
-/// ~0.5 ms at the three 1080p60 streams the viewer is usually pointed at.
-/// P-05 measured whether that is why sending costs the receiver, and it is
-/// not — `drops_bpf_kernel` stayed at zero across 25 bench runs, including
-/// ones losing 10% of their packets upstream. The number is recorded here
-/// so the next person sizing this constant starts from the shared figure
-/// rather than the single-flow one.
-pub(crate) const DEFAULT_BPF_BUFFER_BYTES: usize = 512 * 1024;
+/// Darwin clamps the request to `debug.bpf_maxbufsize` silently (512 KiB
+/// out of the box; `BPF_MAXBUFSIZE` in `<net/bpf.h>` is the same 0x80000).
+/// The setup script's boot daemon raises that ceiling to the kernel's own
+/// cap, `debug.bpf_bufsize_cap` (32 MiB), since R-44; the receive path
+/// reads the ceiling with [`max_buffer_bytes`] and its note says what was
+/// granted against what was wanted, so a machine without the daemon says
+/// so rather than quietly running on 512 KiB.
+///
+/// P-05 saw `drops_bpf_kernel` stay at zero across 25 runs of three
+/// 1080p60 streams at 512 KiB, and so did R-44's bench wall at 512 KiB
+/// over 16 minutes in four runs. The 2026-09-27 wall's
+/// ~15 minutes did not (1.32 M kernel-tap drops, ~6% of what it lost):
+/// once a fanless Air throttles, the reader stalls too. Headroom is for
+/// the stall, not the average.
+///
+/// **What the kernel holds is twice this** — a store buffer and a hold
+/// buffer per device — and the tap mirrors one of them in user space. A
+/// wall is ~48 MiB all told, allocated once at open.
+pub(crate) const DEFAULT_BPF_BUFFER_BYTES: usize = 5 * 512 * 1024;
+
+/// The most one tap asks for, whatever its flows add up to: 16 MiB is
+/// ~24 ms of the 2026-09-27 bench wall's 5.5 Gb/s and ~14 ms of a full
+/// 10G link. Without it every wall would take the whole ceiling — a wall
+/// opens with room for 16 tiles (`lunalux-multiview`'s
+/// `ROOM_FOR_RELAYOUT`), so 16 × [`DEFAULT_BPF_BUFFER_BYTES`] = 40 MiB —
+/// and hold three times that between kernel and mirror, for slack R-44
+/// measured it did not use (zero kernel-tap drops at 512 KiB over 16
+/// minutes of the bench wall; the loss was the SoC throttling, below the
+/// interface).
+pub(crate) const MAX_TAP_BUFFER_BYTES: usize = 16 * 1024 * 1024;
+
+/// The largest kernel buffer a tap on this machine can be granted:
+/// `debug.bpf_maxbufsize`, or `None` if it cannot be read.
+///
+/// Read at every open rather than cached, because the boot daemon may
+/// raise it after a receiver has already started once.
+pub(crate) fn max_buffer_bytes() -> Option<usize> {
+    let name = CString::new("debug.bpf_maxbufsize").ok()?;
+    let mut value: libc::c_int = 0;
+    let mut len = std::mem::size_of::<libc::c_int>();
+    // SAFETY: `name` is NUL-terminated; `value` and `len` describe a
+    // c_int-sized output buffer, which is what this sysctl returns (an
+    // `int` in xnu's bpf.c); no new value is written.
+    let rc = unsafe {
+        libc::sysctlbyname(
+            name.as_ptr(),
+            &mut value as *mut libc::c_int as *mut libc::c_void,
+            &mut len,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    (rc == 0 && value > 0).then_some(value as usize)
+}
 
 /// Default `BIOCSRTIMEOUT`: how long a reader may be kept waiting for a
 /// batch to build up before the kernel wakes it with whatever it has.
@@ -1604,6 +1649,16 @@ mod tests {
         assert_eq!(tv.tv_usec, 500_000);
         let tv = to_timeval(DEFAULT_BPF_READ_TIMEOUT);
         assert_eq!((tv.tv_sec, tv.tv_usec), (0, 1_000));
+    }
+
+    /// The ceiling is readable without root (Bench reads it for every
+    /// operator), and it is at least the kernel's own out-of-the-box
+    /// 512 KiB — anything less would mean the wrong sysctl or a truncated
+    /// read.
+    #[test]
+    fn the_buffer_ceiling_reads_without_root() {
+        let max = max_buffer_bytes().expect("debug.bpf_maxbufsize is readable");
+        assert!(max >= 512 * 1024, "debug.bpf_maxbufsize read as {max}");
     }
 
     /// The `_IOC` arithmetic, checked against the numbers `<net/bpf.h>`
