@@ -348,6 +348,8 @@ DRIVER = r"""
       note: f('demo-audio-note').textContent,
       start: f('demo-start').textContent,
       where: f('demo-where').textContent,
+      message: {text: f('demo-message').textContent,
+                color: getComputedStyle(f('demo-message')).color},
       blocks: c.querySelectorAll('.audio-block').length,
       picker: visible(f('demo-color-pick')),
       // UI-05: where it sends — a box anything can be typed in, and the
@@ -557,17 +559,20 @@ def demo_on_base(advertised=None):
     return base
 
 
-def demo(default_shape="embed", live=False):
+def demo(default_shape="embed", live=False, request=None, not_sending=None):
     """`/api/demo`: one pattern row on a machine whose clock setting is PTP.
     `default_shape` is what the server says when a converter is configured
-    (embed) or not (standard); `live` puts a stream on the row."""
+    (embed) or not (standard); `live` puts a stream on the row, started
+    with `request` (the page's shape) and, with `not_sending`, running but
+    putting nothing on the wire (N-15)."""
     state = None
     if live:
         state = {"phase": "live", "finished": False, "message": "Sending.",
                  "advice": None, "pattern": "100% colour bars, 1920x1080@60",
                  "channel": "", "destination": "239.21.10.1:5004", "sdp": "v=0\n",
                  "clock": "PTP · grandmaster 7C-2E-0D-FF-FE-1B-A4-74 · domain 127",
-                 "watch": False, "stats": None, "log": []}
+                 "watch": False, "stats": None, "log": [], "started_at": 1,
+                 "request": request, "not_sending": not_sending}
     return {"senders": [{"index": 0, "name": "Pattern 1", "label": "prawnstar.Pattern 1",
                          "group_index": 0, "destination": "239.21.10.1:5004",
                          "state": state}],
@@ -576,6 +581,12 @@ def demo(default_shape="embed", live=False):
 
 
 PICTURES = ["bars", "grid", "sync-test", "gradient", "latency", "solid", "image"]
+
+# N-15: what a row restarted by Bench (N-11) was started with — the owner's
+# 720p grid, not the page's 1080p bars.
+GRID_720P = {"pattern": "grid", "pitch": 64, "scroll": 3, "width": 1280, "height": 720,
+             "rate": 60, "moving": False, "group_index": 0, "destination": None,
+             "channel": "", "watch": False, "payload_budget": None}
 
 
 SCENARIOS = [
@@ -593,6 +604,14 @@ SCENARIOS = [
     {"name": "sender-sync-and-back", "panel": "sender", "demo": demo(),
      "steps": [{"card": 0, "pattern": "sync-test"}, {"card": 0, "pattern": "grid"}]},
     {"name": "sender-live", "panel": "sender", "demo": demo(live=True), "steps": []},
+    {"name": "sender-restarted-apply-keeps-request", "panel": "sender",
+     "demo": demo(live=True, request=GRID_720P),
+     "steps": [{"card": 0, "type": {"field": "demo-rate", "value": "50"}},
+               {"card": 0, "refresh": True}, {"card": 0, "start": True}]},
+    {"name": "sender-not-sending", "panel": "sender",
+     "demo": demo(live=True, request=GRID_720P,
+                  not_sending="lunalux-pattern is running but nothing has left it for 2 s."),
+     "steps": []},
     {"name": "sender-destination-typed", "panel": "sender", "demo": demo_on_base(),
      "steps": [{"card": 0, "type": {"field": "demo-group", "value": "239.44.7.19:20000"}},
                {"card": 0, "refresh": True}, {"card": 0, "start": True}]},
@@ -824,6 +843,25 @@ def check(results, tokens):
             fail(s, f"a sending row offers {c['start']!r}, not Apply")
         if "PTP · grandmaster" not in c["where"]:
             fail(s, f"a sending row does not say its clock: {c['where']!r}")
+    # N-15: Apply on a row this page did not start changes only what the
+    # operator changed — the bench day sent 1080p bars instead of the grid.
+    s = "sender-restarted-apply-keeps-request"
+    if s in ran:
+        posted = results[s]["started"] or {}
+        kept = {k: posted.get(k) for k in ("pattern", "width", "height", "pitch", "scroll")}
+        if kept != {"pattern": "grid", "width": 1280, "height": 720, "pitch": 64, "scroll": 3}:
+            fail(s, f"Apply posted {kept}, not the running row's 720p grid")
+        if posted.get("rate") != 50:
+            fail(s, f"the operator's own change was lost: rate={posted.get('rate')!r}")
+    s = "sender-not-sending"
+    if s in ran:
+        c = results[s]["cards"][0]
+        if not c["message"]["text"].startswith("Not sending"):
+            fail(s, f"a row with nothing leaving it says {c['message']['text']!r}")
+        if c["message"]["color"] != tokens["bad"]:
+            fail(s, f"'not sending' is {c['message']['color']}, not red")
+        if not c["where"].startswith("Not sending on"):
+            fail(s, f"the row's line says {c['where']!r}")
     # UI-05: the multicast group is mine to choose.
     s = "sender-destination-typed"
     if s in ran:
