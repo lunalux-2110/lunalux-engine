@@ -69,6 +69,10 @@
                position: static; }
   }
   main { flex: 1; min-width: 0; max-width: 900px; padding: 24px; }
+  /* UI-06: the NMOS page is where Connections is, and Connections is two
+     lists side by side — it takes the whole window. "Tons of blank space
+     on the right side" was this 900px cap on a 1728px screen. */
+  main.wide { max-width: none; }
   section { margin-bottom: 28px; }
   h2 { font-size: 13px; text-transform: uppercase; letter-spacing: .08em;
        color: var(--dim); margin: 0 0 10px; font-weight: 600; }
@@ -209,14 +213,49 @@
      collapses to one column on a narrow window rather than truncating —
      an operator picking the wrong SDI because a name was cut off is the
      failure this panel exists to avoid. */
-  .patchbay { display: grid; gap: 12px; margin-top: 12px;
-              grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); }
+  /* UI-06: always two halves side by side, each scrolling on its own, and
+     together exactly the height of the window under the bar above them —
+     so once that bar reaches the top of the screen both lists are in view
+     whole, and a long destination list scrolls without taking the sources
+     with it (the owner: "is it possible to have the source list scroll
+     separately from the destination?"). `--patchbar-height` and
+     `--patchbay-below` (the page's own padding under the lists) are
+     measured by the page: scrolled to the end, the lists then start
+     exactly under the pinned bar and end exactly at the window's foot. */
+  .patchbay { display: grid; gap: 16px; margin-top: 8px;
+              grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+              height: calc(100vh - var(--patchbar-height, 56px) - 8px - var(--patchbay-below, 72px));
+              min-height: 360px; }
+  .patchbay .pick { overflow-y: auto; min-height: 0; padding-right: 4px; }
+  /* A window too narrow for two readable halves stacks them, in the page's
+     own scroll, rather than truncating — an operator picking the wrong SDI
+     because a name was cut off is what this panel exists to prevent. */
+  @media (max-width: 900px) {
+    .patchbay { grid-template-columns: 1fr; height: auto; min-height: 0; }
+    .patchbay .pick { overflow: visible; }
+  }
+  /* UI-06: what is chosen, what to show, and what the last action did —
+     pinned to the top of the window while the page scrolls, so it is
+     always above both lists. Always the same height whether or not a
+     source is chosen, so picking one never shifts the lists under the
+     pointer. */
+  .patchbar { position: sticky; top: 0; z-index: 2; background: var(--panel);
+              display: flex; flex-wrap: wrap; align-items: center; gap: 8px 14px;
+              padding: 8px 0; margin-top: 8px; min-height: 40px; }
+  .patchbar .chip { margin-top: 0; }
+  .patchbar .result { margin: 0; padding: 5px 12px; flex: 1 1 320px; }
+  .patchbar .empty-note { margin: 0; font-size: 13px; }
+  .essences { display: inline-flex; border: 1px solid var(--edge); border-radius: 8px;
+              overflow: hidden; flex: none; }
+  .essences button { border: none; border-radius: 0; padding: 5px 12px; font-size: 13px; }
+  .essences button + button { border-left: 1px solid var(--edge); }
+  .essences button.on { background: var(--accent); color: #08121b; font-weight: 600; }
   /* R-34: sticky group headers, so an operator scrolled deep into a long
      source or destination list still knows which half of the patchbay they
      are looking at — the sticky sidenav (R-22) sets the precedent for
      `top: 0`, and an opaque background is what keeps rows from sliding
      through the header rather than under it. */
-  .pick h3 { position: sticky; top: 0; z-index: 1; background: var(--bg);
+  .pick h3 { position: sticky; top: 0; z-index: 1; background: var(--panel);
              font-size: 13px; text-transform: uppercase; letter-spacing: .08em;
              color: var(--dim); margin: 0 0 8px; padding: 4px 0; font-weight: 600; }
   /* UI-01 Part 2: a real fleet (two Macs, two converters, several ports
@@ -252,12 +291,23 @@
                  letter-spacing: .06em; margin: 6px 0 3px; }
   .port { display: block; width: 100%; text-align: left; margin-bottom: 4px;
           padding: 6px 10px; }
+  /* UI-06: every row is two lines at most — its name and its state on the
+     first, never wrapping, and the detail on the second, cut short with
+     the whole of it on hover. The longer names a device gives (also
+     called…) live in the tooltip. */
+  .port .line { display: flex; align-items: baseline; gap: 10px; white-space: nowrap;
+                min-width: 0; font-size: inherit; color: inherit; }
+  .port .line b { overflow: hidden; text-overflow: ellipsis; min-width: 0; }
+  .port .line .state { display: inline; margin: 0 0 0 auto; flex: none; font-size: 12px;
+                       color: var(--dim); }
+  .port .sub { display: block; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+               color: var(--dim); font-size: 12px; }
   .port b { font-weight: 600; }
   .port span { display: block; color: var(--dim); font-size: 12px; }
   .port.chosen { border-color: var(--accent); box-shadow: inset 0 0 0 1px var(--accent); }
-  .port .routed { color: var(--good); }
+  .port .routed, .port .line .state.routed { color: var(--good); }
   /* N-11: patched, and its source is not sending — the wall's NO SIGNAL. */
-  .port .no-signal { color: var(--bad); }
+  .port .no-signal, .port .line .state.no-signal { color: var(--bad); }
   .port em { font-style: normal; }
   /* UI-02: a destination is one compact line — its name, what it is doing,
      and a two-word action. `align-items: center` replaces UI-01's `stretch`:
@@ -528,12 +578,10 @@
     <section id="connections-section">
       <h2>Connections</h2>
       <div class="panel">
+        <!-- UI-06: two short lines, not a paragraph. -->
         <p class="advice">
-          Everything LunaLux found on this network. Pick something to send, then press Patch
-          on any destination to send it there — one click per destination once a source is
-          chosen. Nothing here needs an address, and nothing needs starting first — patching
-          switches the source on, and unpatching switches it off again if this was the only
-          thing routed from it.
+          Pick a source, then press Patch on each destination.<br>
+          Patching starts the source. Unpatching stops it, if nothing else needs it.
         </p>
         <!-- N-04. How this machine is found, which is invisible from the
              list below: a registered machine and a peer-to-peer one look
@@ -547,10 +595,24 @@
              page — this is what turns "patch this to five destinations" into
              five clicks on five rows instead of five scroll-and-click round
              trips to a bar at the bottom. -->
-        <div class="chip hidden" id="patch-from-chip">
-          Patching from: <b id="patch-from-chip-name"></b>
-          <span id="patch-from-chip-where"></span>
-          <button id="patch-from-chip-clear">change</button>
+        <div class="patchbar" id="patchbar">
+          <!-- UI-06: which essences this copy of the page routes. Kept per
+               browser, so an audio engineer and a video engineer each keep
+               their own. -->
+          <div class="essences" id="essences" role="group" aria-label="Show">
+            <button data-essences="both"
+                    title="Video and audio. Patching a picture brings its sound.">Both</button>
+            <button data-essences="video"
+                    title="Pictures only. Patching one leaves every audio route alone.">Video</button>
+            <button data-essences="audio" title="Audio senders and receivers only.">Audio</button>
+          </div>
+          <div class="chip hidden" id="patch-from-chip">
+            Patching from: <b id="patch-from-chip-name"></b>
+            <span id="patch-from-chip-where"></span>
+            <button id="patch-from-chip-clear">change</button>
+          </div>
+          <p class="empty-note" id="patch-from-none">Pick a source to patch from.</p>
+          <p class="result hidden" id="connections-result"></p>
         </div>
         <div class="patchbay">
           <div class="pick">
@@ -562,7 +624,6 @@
             <div id="connections-destinations"></div>
           </div>
         </div>
-        <p class="result hidden" id="connections-result"></p>
       </div>
     </section>
   </section>
@@ -1365,6 +1426,10 @@ function showSection() {
   for (const link of document.querySelectorAll('#sidenav a')) {
     link.classList.toggle('active', link.dataset.section === name);
   }
+  // UI-06: Connections takes the whole window; every other page keeps
+  // its readable column.
+  document.querySelector('main').classList.toggle('wide', name === 'nmos');
+  measurePatchbar();
 }
 window.addEventListener('hashchange', () => {
   const was = currentSectionShown;
@@ -1597,6 +1662,54 @@ const COLLAPSED_NODES = new Set();
 let patchFromMissing = 0;
 const SELECTION_MISSING_LIMIT = 1;
 
+// UI-06: which essences this copy of the page routes — 'both' (the
+// default: a picture's sound follows it), 'video' (pictures only, and a
+// patch leaves every audio route alone) or 'audio'. Remembered by this
+// browser only: an audio engineer and a video engineer each keep their
+// own page, and neither changes the other's.
+const ESSENCE_CHOICES = ['both', 'video', 'audio'];
+const ESSENCES_KEY = 'lunalux.connections.essences';
+let ESSENCES = (() => {
+  try {
+    const saved = localStorage.getItem(ESSENCES_KEY);
+    return ESSENCE_CHOICES.includes(saved) ? saved : 'both';
+  } catch (e) {
+    return 'both';
+  }
+})();
+function setEssences(choice) {
+  ESSENCES = ESSENCE_CHOICES.includes(choice) ? choice : 'both';
+  try { localStorage.setItem(ESSENCES_KEY, ESSENCES); } catch (e) { /* this page only */ }
+  for (const button of document.querySelectorAll('#essences button')) {
+    button.classList.toggle('on', button.dataset.essences === ESSENCES);
+  }
+  if (CONNECTIONS) renderConnections(CONNECTIONS);
+}
+for (const button of document.querySelectorAll('#essences button')) {
+  button.onclick = () => setEssences(button.dataset.essences);
+}
+// Whether a row of this essence is shown. Ancillary data travels with the
+// picture, so it is on the video side.
+function showsEssence(essence) {
+  if (ESSENCES === 'both') return true;
+  return ESSENCES === 'audio' ? essence === 'audio' : essence !== 'audio';
+}
+
+// UI-06: the lists are exactly the window's height under the bar, so the
+// bar's own height, and whatever the page puts under the lists, are
+// measured whenever they can have changed.
+function measurePatchbar() {
+  const bar = $('patchbar');
+  if (!bar || !bar.offsetHeight) return;
+  const section = $('connections-section');
+  section.style.setProperty('--patchbar-height', `${bar.offsetHeight}px`);
+  const bay = section.querySelector('.patchbay');
+  const below = document.documentElement.scrollHeight -
+    (bay.getBoundingClientRect().bottom + window.scrollY);
+  section.style.setProperty('--patchbay-below', `${Math.max(0, Math.round(below))}px`);
+}
+window.addEventListener('resize', measurePatchbar);
+
 function renderConnections(data) {
   CONNECTIONS = data;
   const message = $('connections-message');
@@ -1631,10 +1744,37 @@ function renderConnections(data) {
   // but only once a completed refresh has failed to find it more than
   // once in a row, not on the first miss (R-29).
   [PATCH_FROM, patchFromMissing] = holdSelection(PATCH_FROM, 'sources', patchFromMissing);
+  // UI-06: the choice is judged by what the sender is *now*. It used to
+  // keep what it was when it was clicked, so after the OBS output switched
+  // codec every destination stayed greyed against the old one until the
+  // operator clicked another source and back.
+  PATCH_FROM = rejudged(PATCH_FROM);
 
+  for (const button of document.querySelectorAll('#essences button')) {
+    button.classList.toggle('on', button.dataset.essences === ESSENCES);
+  }
   drawPorts($('connections-sources'), 'sources');
   drawPorts($('connections-destinations'), 'destinations');
   updatePatchFromChip();
+  measurePatchbar();
+}
+
+// The chosen source as this refresh describes it: its name, its node's
+// label and what it sends, read again every poll. A choice that is
+// momentarily missing (held by `holdSelection`) keeps what it last had.
+function rejudged(choice) {
+  if (!choice) return null;
+  for (const node of (CONNECTIONS.nodes || [])) {
+    if (node.key !== choice.node) continue;
+    for (const device of node.devices) {
+      const source = device.sources.find((port) => port.id === choice.id);
+      if (source) {
+        return {...choice, nodeLabel: node.label, name: source.name,
+                mediaType: source.media_type || null};
+      }
+    }
+  }
+  return choice;
 }
 
 // Whether a choice still names something on the network.
@@ -1741,12 +1881,15 @@ function drawNode(node, which) {
   }
 
   let drew = 0;
+  let hidden = 0;
+  const shownPorts = (device) => device[which].filter((port) => showsEssence(port.essence));
   for (const device of node.devices) {
-    const ports = device[which];
+    const ports = shownPorts(device);
+    hidden += device[which].length - ports.length;
     if (!ports.length) continue;
     // The device name is only worth showing when a node has more than one
     // — "SDI 1" under "SDI 1" reads like a mistake.
-    if (node.devices.filter((d) => d[which].length).length > 1) {
+    if (node.devices.filter((d) => shownPorts(d).length).length > 1) {
       const name = document.createElement('p');
       name.className = 'device-name';
       name.textContent = device.name;
@@ -1759,7 +1902,13 @@ function drawNode(node, which) {
       drew += 1;
     }
   }
-  if (!drew && !node.note) {
+  if (!drew && hidden) {
+    // Filtered away, not absent (UI-06): the node stays on the list.
+    const note = document.createElement('p');
+    note.className = 'empty-note';
+    note.textContent = `No ${ESSENCES} ${which === 'sources' ? 'to send' : 'inputs'} here.`;
+    group.appendChild(note);
+  } else if (!drew && !node.note) {
     const note = document.createElement('p');
     note.className = 'empty-note';
     note.textContent = which === 'sources'
@@ -1785,15 +1934,18 @@ function drawSource(node, source) {
     ? `${source.format}${codec ? ' · ' + codec : ''}` +
       `${source.destination ? ' · ' + source.destination : ''}`
     : (source.note || 'not sending a picture');
-  // N-11: whether it is sending, said first. Nothing at all when the
-  // node cannot say, which is not the same as idle.
-  const state = source.sending === true
-    ? '<em class="routed">sending</em> · '
-    : source.sending === false ? 'idle · ' : '';
+  // N-11: whether it is sending. Nothing at all when the node cannot say,
+  // which is not the same as idle. UI-06: beside the name, on the first
+  // line; what it is on the second; the device's longer name for it only
+  // on hover.
+  const stateWord = source.sending === true
+    ? '<span class="state routed">sending</span>'
+    : source.sending === false ? '<span class="state">idle</span>' : '';
+  const sub = `${source.essence} · ${facts}`;
   button.innerHTML =
-    `<b>${escapeHtml(source.name)}</b>` +
-    `<span>${escapeHtml(source.essence)} · ${state}${escapeHtml(facts)}</span>` +
-    (source.also_called ? `<span>${escapeHtml(source.also_called)}</span>` : '');
+    `<span class="line"><b>${escapeHtml(source.name)}</b>${stateWord}</span>` +
+    `<span class="sub">${escapeHtml(sub)}</span>`;
+  button.title = [source.name, source.also_called, sub].filter(Boolean).join('\n');
   button.disabled = !sendable;
   button.onclick = () => {
     PATCH_FROM = chosen
@@ -1859,16 +2011,22 @@ function drawDestination(node, destination) {
   const routed = !destination.receiving
     ? 'free'
     : noSignal ? `no signal · patched to ${from}` : `receiving ${from}`;
+  // UI-06: name and state on the first line, never wrapping; what it is
+  // and where it is listening on the second; the device's longer name and
+  // the whole of both lines on hover.
+  const detail = [destination.essence,
+                  destination.receiving ? destination.listening_to : null,
+                  destination.note].filter(Boolean).join(' · ');
   info.innerHTML =
-    `<b>${escapeHtml(destination.name)}</b>` +
-    `<span class="${noSignal ? 'no-signal' : destination.receiving ? 'routed' : ''}"` +
+    `<div class="line"><b>${escapeHtml(destination.name)}</b>` +
+    `<span class="state ${noSignal ? 'no-signal' : destination.receiving ? 'routed' : ''}"` +
     // N-13: which end said so, for whoever wonders.
     (destination.signal_by === 'receiver' ? ' title="From the frames this receiver reports."'
       : destination.signal_by === 'sender' ? ' title="From the source\'s word that it is sending."' : '') +
-    `>` +
-    `${escapeHtml(destination.essence)} · ${escapeHtml(routed)}</span>` +
-    (destination.also_called ? `<span>${escapeHtml(destination.also_called)}</span>` : '') +
-    (destination.note ? `<span>${escapeHtml(destination.note)}</span>` : '');
+    `>${escapeHtml(routed)}</span></div>` +
+    `<div class="sub">${escapeHtml(detail)}</div>`;
+  info.title = [destination.name, destination.also_called, routed, detail]
+    .filter(Boolean).join('\n');
   row.appendChild(info);
 
   const actions = document.createElement('div');
@@ -1918,6 +2076,8 @@ function drawDestination(node, destination) {
         const answer = await postJSON('/api/connections/patch', {
           from_node: PATCH_FROM.node, sender: PATCH_FROM.id,
           to_node: node.key, receiver: destination.id,
+          // UI-06: a pictures-only page leaves the audio where it is.
+          follow_audio: ESSENCES === 'both',
         });
         showConnectionsResult(answer);
         await settleConnections();
@@ -2012,6 +2172,9 @@ async function settleConnections() {
 function updatePatchFromChip() {
   const chip = $('patch-from-chip');
   chip.classList.toggle('hidden', !PATCH_FROM);
+  // UI-06: the bar always says something in this place, so choosing a
+  // source never moves the lists.
+  $('patch-from-none').classList.toggle('hidden', !!PATCH_FROM);
   if (!PATCH_FROM) return;
   $('patch-from-chip-name').textContent = PATCH_FROM.name;
   // UI-02: which box it is on, said here because it is no longer said
@@ -2036,6 +2199,7 @@ function showConnectionsBusy(text) {
   const el = $('connections-result');
   el.classList.remove('hidden', 'ok', 'bad');
   el.textContent = text;
+  measurePatchbar();
 }
 
 function showConnectionsResult(answer) {
@@ -2048,6 +2212,7 @@ function showConnectionsResult(answer) {
     el.textContent = (answer && answer.message) || 'Done.';
     el.classList.add('ok');
   }
+  measurePatchbar();
 }
 
 async function refreshConnections() {

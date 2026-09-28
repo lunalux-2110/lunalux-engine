@@ -45,7 +45,21 @@ The scenarios are the bugs this page has actually had:
   say it cannot decode it — the converter's Patch is disabled with the
   reason, a LunaLux viewer with the decoder still patches (OBS-10);
 - a patched row whose source has stopped says NO SIGNAL in red, not
-  "receiving", and keeps its Unpatch; sources say sending or idle (N-11).
+  "receiving", and keeps its Unpatch; sources say sending or idle (N-11);
+- a chosen source is judged by what it sends *now*: after the OBS output
+  switches from PyroWave to raw, the converter's Patch comes back on the
+  next poll, with nothing clicked (UI-06);
+- Both / Video / Audio show what they say, and a pictures-only page patches
+  without moving the audio (`follow_audio: false`); Both carries it (UI-06).
+
+And the panel's layout (UI-06), each in a window of its own size — 1440 and
+2560 px wide, the owner's Mac and a big display:
+
+- both lists side by side, each half the width, the bar above them;
+- no row's first line (name and state) wraps, and none is cut short;
+- every row is at most two lines;
+- each list scrolls on its own: scrolling the destinations moves neither
+  the sources nor the page.
 
 And the Test Pattern Sender (UI-04), from `/api/demo` fixtures:
 
@@ -157,6 +171,52 @@ def fixture_compressed():
     return state
 
 
+def fixture_with_audio():
+    """The bench with sound modelled apart, the way a converter does: this
+    Mac's pattern has an audio sender, and SDI 1 has an audio input."""
+    state = fixture()
+    state["nodes"][0]["devices"][0]["sources"].append(
+        {"id": "pattern-audio", "name": "Pattern Sender audio", "essence": "audio",
+         "format": "48 kHz · 2 ch", "destination": "239.20.20.1:5006",
+         "also_called": None, "note": None, "media_type": "audio/L24"})
+    state["nodes"][2]["devices"][0]["destinations"].insert(
+        1, {"id": "sdi1a", "name": "SDI 1/Audio", "essence": "audio", "receiving": False,
+            "source": None, "source_node": None, "source_id": None, "listening_to": None,
+            "also_called": None, "note": None})
+    return state
+
+
+def fixture_tall():
+    """A fleet too long for any screen: four Macs with six outputs each, and
+    two converters with sixteen inputs each — so both lists have to scroll."""
+    state = fixture()
+    nodes = []
+    for mac in range(4):
+        nodes.append({
+            "key": f"mac{mac}", "label": f"Mac {mac + 1}", "endpoint": f"mac{mac}.local:7811",
+            "is_self": mac == 0, "reachable": True, "can_be_routed": True, "note": None,
+            "devices": [{"name": "LunaLux", "destinations": [], "sources": [
+                {"id": f"m{mac}s{n}", "name": f"Pattern {n + 1}", "essence": "video",
+                 "format": "1920x1080p60", "destination": f"239.20.{mac}.{n}:5004",
+                 "also_called": None, "note": None, "media_type": "video/raw",
+                 "sending": n % 2 == 0}
+                for n in range(6)]}]})
+    for box in range(2):
+        nodes.append({
+            "key": f"unit{box}", "label": f"BMD Unit {'AB'[box]}", "endpoint": f"10.0.0.{2 + box}:8090",
+            "is_self": False, "reachable": True, "can_be_routed": True, "note": None,
+            "devices": [{"name": f"BMD Unit {'AB'[box]}", "sources": [], "destinations": [
+                {"id": f"u{box}d{n}", "name": f"SDI {n + 1}", "essence": "video",
+                 "receiving": n % 3 == 0, "source": "Pattern 1 on Mac 1" if n % 3 == 0 else None,
+                 "source_node": "mac0" if n % 3 == 0 else None,
+                 "source_id": "m0s0" if n % 3 == 0 else None,
+                 "listening_to": "239.20.0.0:5004" if n % 3 == 0 else None,
+                 "also_called": f"SDI {n + 1} output", "note": None}
+                for n in range(16)]}]})
+    state["nodes"] = nodes
+    return state
+
+
 def fixture_no_signal():
     """The bench-day finding (N-11): Mac B's Programme has stopped, and
     SDI 3 and SDI 4 are still patched to it. This machine's pattern is
@@ -192,6 +252,7 @@ window.fetch = async function (url, options) {
   };
   if (path === '/api/connections' && state) return reply(JSON.parse(JSON.stringify(state)));
   if (path === '/api/connections/patch' && method === 'POST') {
+    window.__FAKE.lastPatch = body;
     const row = find(body.to_node, body.receiver);
     if (!row) return reply({error: 'No such receiver.'});
     // The owner's 2026-09-23 sequence: the box confirms the route, and the
@@ -297,6 +358,56 @@ DRIVER = r"""
     };
   };
 
+  // UI-06: the panel's geometry, in a window of the scenario's own size.
+  const readLayout = () => {
+    const picks = [...document.querySelectorAll('#connections-section .pick')];
+    const box = (el) => { const r = el.getBoundingClientRect();
+                          return {left: r.left, top: r.top, width: r.width, height: r.height}; };
+    const oneLine = (el) => {
+      const size = parseFloat(getComputedStyle(el).fontSize);
+      return el.getBoundingClientRect().height <= size * 1.8;
+    };
+    const lines = [...document.querySelectorAll('#connections-section .port .line')];
+    const rows = [...document.querySelectorAll(
+      '#connections-sources button.port, #connections-destinations .port-row .port')];
+    const tallest = Math.max(0, ...rows.map((row) => {
+      const size = parseFloat(getComputedStyle(row).fontSize);
+      const pad = parseFloat(getComputedStyle(row).paddingTop) +
+        parseFloat(getComputedStyle(row).paddingBottom);
+      return (row.getBoundingClientRect().height - pad) / size;
+    }));
+    // The bar reaches the top of the window; then each list scrolls.
+    window.scrollTo(0, document.documentElement.scrollHeight);
+    const [sources, destinations] = picks;
+    const pageAt = window.scrollY;
+    const before = sources.scrollTop;
+    destinations.scrollTop = 400;
+    const scrolled = {
+      destinations: destinations.scrollTop,
+      sourcesAfter: sources.scrollTop - before,
+      pageAfter: window.scrollY - pageAt,
+      sourcesOverflow: sources.scrollHeight > sources.clientHeight,
+      destinationsOverflow: destinations.scrollHeight > destinations.clientHeight,
+    };
+    sources.scrollTop = 300;
+    scrolled.sources = sources.scrollTop;
+    scrolled.destinationsAfter = destinations.scrollTop;
+    const bar = document.getElementById('patchbar');
+    return {
+      panel: 'layout',
+      window: {width: innerWidth, height: innerHeight},
+      main: box(document.querySelector('main')),
+      columns: picks.map(box),
+      bar: bar ? box(bar) : null,
+      wrapped: lines.filter((line) => !oneLine(line)).map((line) => line.textContent),
+      cut: [...document.querySelectorAll('#connections-section .port .line b')]
+        .filter((b) => b.scrollWidth > b.clientWidth + 1).map((b) => b.textContent),
+      lines: lines.length,
+      tallestRowInLines: tallest,
+      scrolled,
+    };
+  };
+
   const rowNamed = (name) => [...document.querySelectorAll('#connections-destinations .port-row')]
     .find((row) => row.querySelector('.port b').textContent === name);
   const read = () => {
@@ -365,6 +476,8 @@ DRIVER = r"""
 
   for (const scenario of SCENARIOS) {
     if (ONLY && scenario.name !== ONLY) continue;
+    // A layout scenario is measured in a window of its own size (main()).
+    if (scenario.window && !ONLY) continue;
     if (scenario.panel === 'sender') {
       const was = location.hash;
       try {
@@ -439,6 +552,9 @@ DRIVER = r"""
       STATUS = scenario.status || null;
       PATCH_FROM = null;
       patchFromMissing = 0;
+      window.__FAKE.lastPatch = null;
+      // UI-06: every scenario starts on Both, the default, unless it says.
+      if (typeof setEssences === 'function') setEssences(scenario.essences || 'both');
       const result = document.getElementById('connections-result');
       result.classList.add('hidden');
       // Rendered the way a real refresh renders it: through `changed()`,
@@ -455,6 +571,21 @@ DRIVER = r"""
             .find((b) => b.querySelector('b').textContent === step.choose);
           if (!button) throw new Error(`no source named ${step.choose}`);
           button.click();
+        } else if (step.essences) {
+          const button = document.querySelector(`#essences button[data-essences="${step.essences}"]`);
+          if (!button) throw new Error(`no ${step.essences} toggle`);
+          button.click();
+        } else if (step.change) {
+          // What the next poll says about a source: the OBS output was
+          // switched to another codec, and nobody clicked anything.
+          for (const n of window.__FAKE.state.nodes) {
+            for (const d of n.devices) {
+              for (const src of d.sources) {
+                if (src.id === step.change.source) Object.assign(src, step.change.to);
+              }
+            }
+          }
+          await refreshConnections();
         } else if (step.press) {
           const row = rowNamed(step.press.row);
           if (!row) throw new Error(`no destination named ${step.press.row}`);
@@ -469,7 +600,12 @@ DRIVER = r"""
           await sleep(3000);
         }
       }
-      results[scenario.name] = read();
+      results[scenario.name] = scenario.panel === 'layout' ? readLayout()
+        : {...read(), lastPatch: window.__FAKE.lastPatch || null,
+           destinationsShown: [...document.querySelectorAll('#connections-destinations .port-row .port b')]
+             .map((b) => b.textContent),
+           sourcesShown: [...document.querySelectorAll('#connections-sources button.port b')]
+             .map((b) => b.textContent)};
     } catch (e) {
       results[scenario.name] = {error: String(e && e.stack || e)};
     }
@@ -659,6 +795,22 @@ SCENARIOS = [
     {"name": "utilization-measuring", "panel": "utilization",
      "utilization": {"status": 503, "body": {"error": "not measured yet — ask again in a second"}}},
     {"name": "source-stopped", "fixture": fixture_no_signal(), "steps": []},
+    # UI-06: the chosen source re-judged on every poll.
+    {"name": "source-changes-codec", "fixture": fixture_compressed(),
+     "steps": [{"choose": "OBS Program"},
+               {"change": {"source": "obs-video", "to": {"media_type": "video/raw"}}}]},
+    # UI-06: which essences this page routes.
+    {"name": "both-carries-audio", "fixture": fixture_with_audio(),
+     "steps": [{"choose": SHORT_NAME}, {"press": {"row": "SDI 1", "button": "Patch"}}]},
+    {"name": "video-only", "fixture": fixture_with_audio(),
+     "steps": [{"essences": "video"}, {"choose": SHORT_NAME},
+               {"press": {"row": "SDI 1", "button": "Patch"}}]},
+    {"name": "audio-only", "fixture": fixture_with_audio(), "steps": [{"essences": "audio"}]},
+    # UI-06: the layout, each in a window of its own size.
+    {"name": "layout-1440", "panel": "layout", "window": [1440, 900],
+     "fixture": fixture_tall(), "steps": [{"choose": "Pattern 3"}]},
+    {"name": "layout-2560", "panel": "layout", "window": [2560, 1440],
+     "fixture": fixture_tall(), "steps": [{"choose": "Pattern 3"}]},
     {"name": "too-few-bpf-devices", "fixture": fixture(), "steps": [],
      "status": {"bpf": {"usable": 4, "warning": BPF_WARNING}}},
 ]
@@ -685,7 +837,7 @@ def find_chrome():
     return None
 
 
-def run_chrome(chrome, url, profile, extra, until, timeout=60):
+def run_chrome(chrome, url, profile, extra, until, timeout=60, size=(1400, 1100)):
     """Run headless Chrome and stop it once `until()` says the job is done.
 
     Current Chrome's headless mode does its `--dump-dom` or `--screenshot`
@@ -697,7 +849,7 @@ def run_chrome(chrome, url, profile, extra, until, timeout=60):
     command = [chrome, "--headless=new", "--disable-gpu", "--no-first-run",
                "--no-default-browser-check", "--disable-extensions",
                "--hide-scrollbars", f"--user-data-dir={profile}",
-               "--window-size=1400,1100", "--virtual-time-budget=60000", *extra, url]
+               f"--window-size={size[0]},{size[1]}", "--virtual-time-budget=60000", *extra, url]
     process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                                start_new_session=True)
     selector = selectors.DefaultSelector()
@@ -1139,6 +1291,73 @@ def check(results, tokens):
         if not any("Programme" in t and "idle" in t for t in sources):
             fail(s, f"Mac B's Programme does not say it is idle: {sources}")
 
+    # UI-06: the chosen source is judged by what it sends now.
+    s = "source-changes-codec"
+    if s in ran:
+        offers(s, "SDI 1", "Patch", enabled=True)
+        offers(s, "MultiviewTopLeft", "Patch", enabled=True)
+
+    # UI-06: Both carries the sound; Video routes pictures only; Audio
+    # shows audio only.
+    s = "both-carries-audio"
+    if s in ran:
+        sent = results[s].get("lastPatch") or {}
+        if sent.get("follow_audio") is not True:
+            fail(s, f"a patch on Both did not ask for the audio to follow: {sent}")
+        if "SDI 1/Audio" not in results[s].get("destinationsShown", []):
+            fail(s, "Both hides the audio inputs")
+    s = "video-only"
+    if s in ran:
+        sent = results[s].get("lastPatch") or {}
+        if sent.get("follow_audio") is not False:
+            fail(s, f"a pictures-only patch still asks for the audio to follow: {sent}")
+        shown = results[s].get("destinationsShown", []) + results[s].get("sourcesShown", [])
+        if any("Audio" in name or "audio" in name for name in shown):
+            fail(s, f"Video shows audio rows: {shown}")
+    s = "audio-only"
+    if s in ran:
+        shown = results[s].get("destinationsShown", [])
+        if shown != ["SDI 1/Audio"]:
+            fail(s, f"Audio shows {shown}, not only the audio input")
+        if results[s].get("sourcesShown") != ["Pattern Sender audio"]:
+            fail(s, f"Audio shows sources {results[s].get('sourcesShown')}")
+
+    # UI-06: the layout at the owner's width and a big display's.
+    for s in ("layout-1440", "layout-2560"):
+        if s not in ran:
+            continue
+        r = results[s]
+        if len(r["columns"]) != 2:
+            fail(s, f"{len(r['columns'])} lists, not two")
+            continue
+        left, right = r["columns"]
+        if abs(left["top"] - right["top"]) > 1 or right["left"] <= left["left"] + left["width"] - 1:
+            fail(s, f"the two lists are not side by side: {left} {right}")
+        if abs(left["width"] - right["width"]) > 2:
+            fail(s, f"the lists are not half each: {left['width']:.0f} and {right['width']:.0f}px")
+        if r["main"]["width"] < r["window"]["width"] - 260:
+            fail(s, f"the page is {r['main']['width']:.0f}px in a {r['window']['width']}px window")
+        if r["bar"] is None or r["bar"]["top"] + r["bar"]["height"] > left["top"] + 1:
+            fail(s, f"the bar is not above both lists: {r['bar']}")
+        if r["bar"] and abs(r["bar"]["top"]) > 1:
+            fail(s, f"scrolled down, the bar is at {r['bar']['top']:.0f}px, not pinned to the top")
+        if left["top"] + left["height"] > r["window"]["height"] + 1:
+            fail(s, "the lists run past the bottom of the window")
+        if r["wrapped"]:
+            fail(s, f"row titles wrap: {r['wrapped'][:3]}")
+        if r["cut"]:
+            fail(s, f"row names are cut short: {r['cut'][:3]}")
+        if r["tallestRowInLines"] > 3.2:
+            # Two lines at the page's line height is ~2.7 em.
+            fail(s, f"a row is {r['tallestRowInLines']:.1f} em tall — more than two lines")
+        sc = r["scrolled"]
+        if not (sc["sourcesOverflow"] and sc["destinationsOverflow"]):
+            fail(s, f"the fleet did not overflow both lists, so scrolling is untested: {sc}")
+        if sc["destinations"] <= 0 or sc["sources"] <= 0:
+            fail(s, f"a list does not scroll: {sc}")
+        if sc["sourcesAfter"] or sc["pageAfter"] or sc["destinationsAfter"] != sc["destinations"]:
+            fail(s, f"scrolling one list moved something else: {sc}")
+
     # The page is invariant to the chosen source's name (UI-02): every
     # character of a long name used to add height to every row.
     if {"source-chosen", "long-name-chosen"} <= ran:
@@ -1160,6 +1379,12 @@ def check(results, tokens):
 def summarise(results):
     for name, result in results.items():
         if "error" in result:
+            continue
+        if result.get("panel") == "layout":
+            cols = " | ".join(f"{c['width']:.0f}x{c['height']:.0f}" for c in result["columns"])
+            print(f"  {name:<24} window {result['window']['width']}x{result['window']['height']}"
+                  f" · columns {cols} · {result['lines']} rows · tallest "
+                  f"{result['tallestRowInLines']:.1f} em · wrapped {len(result['wrapped'])}")
             continue
         if result.get("panel") == "sender":
             c = result["cards"][0] if result["cards"] else {}
@@ -1206,6 +1431,19 @@ def main():
         results = json.loads(base64.b64decode(found.group(1)).decode("utf-8"))
         tokens = json.loads(base64.b64decode(tokens.group(1)))
 
+        # UI-06: a layout scenario is measured in a window of its own size,
+        # one Chrome each.
+        for scenario in SCENARIOS:
+            if not scenario.get("window"):
+                continue
+            name = scenario["name"]
+            dom = run_chrome(chrome, f"{url}#only={name}", os.path.join(work, f"profile-{name}"),
+                             ["--dump-dom"], until=lambda out: b"</html>" in out,
+                             size=scenario["window"])
+            found = re.search(rb'data-results="([^"]+)"', dom)
+            results[name] = (json.loads(base64.b64decode(found.group(1)).decode("utf-8")).get(name)
+                             if found else None) or {"error": "the page never reported back"}
+
         if args.screenshots:
             os.makedirs(args.screenshots, exist_ok=True)
             for scenario in SCENARIOS:
@@ -1223,7 +1461,8 @@ def main():
                     return size > 0 and size == os.path.getsize(shot)
 
                 run_chrome(chrome, f"{url}#only={scenario['name']}", profile,
-                           [f"--screenshot={shot}"], until=written)
+                           [f"--screenshot={shot}"], until=written,
+                           size=scenario.get("window") or (1400, 1100))
             print(f"screenshots: {args.screenshots}")
 
     print(f"page: {os.path.relpath(args.page)}")
