@@ -17,9 +17,11 @@
 #      and what DNS-SD found.
 #   3. Open LunaLux Viewer from the app grid (the cat): its Dock icon, and
 #      no endless busy cursor. The check says which binary the grid ran.
-#   4. Route a slot over NMOS (IS-05, as a controller would), then restart
-#      the service three times. Each time the slot's window comes back,
-#      with no crash — the bench day's "internal error" (LX-12).
+#   4. A Viewer window on the network (V-06): listed on Viewer's page and
+#      advertised by the node. Route it over NMOS (IS-05, as a controller
+#      would), quit Viewer (SIGTERM) and open it again: the window comes
+#      back routed, with no crash — the bench day's "internal error"
+#      (LX-12).
 #   5. Upgrade to a newer build of the same .deb. The capabilities are
 #      back on the new file and PTP is still hardware.
 #   6. Remove it, the way an operator does (`apt remove`). The windows the
@@ -33,7 +35,8 @@
 # routes and restart its sending rows (bench day, 2026-09-27). So for the
 # check, the routing memory (nmos-node-state.active.json) and the started
 # rows (pattern-rows.started.json) are set aside, and put back at the end.
-# The settings themselves (config.toml: PTP, interface, slots) are kept.
+# The settings themselves (config.toml: PTP, interface; viewer.json:
+# Viewer's windows) are kept.
 #
 # The dev launchers in ~/.local/share/applications have the same names as
 # the packaged ones, and win (that is how the desktop resolves them). So
@@ -260,89 +263,202 @@ elif ! grep -q '/usr/bin/lunalux-viewer-dev' "$OUT/3-viewer-process.txt"; then
     echo "   NOTE: no viewer is running now."
 fi
 
-# ------------------------------------ 4. a routed slot, and a restart
-# The bench-day crash: a service restart with a route waiting, so the
-# window's GPU start-up and the codec's start at the same moment (LX-12).
-# Routed through IS-05, as a controller does, because that is what the
-# node remembers across a restart. A PyroWave stream when this account
-# has the codec (the crash needed it), otherwise uncompressed. The group
-# is a quiet one: the window shows NO SIGNAL, which is the point — it is
-# the start-up that crashed, not the picture.
+# ------------------------- 4. a Viewer window on the network, quit, back
+# V-06: Viewer is one application. It keeps its windows (viewer.json), and
+# each window that is open is on NMOS through the node service as
+# `lunalux-viewer:window/<id>`, labelled `<machine>.viewer.<name>`. The
+# engine opens nothing for a route any more.
+#
+# What step 4 proved about slots, proved about windows: a window the
+# operator made is listed on Viewer's page and advertised by the node; a
+# route to it is made over IS-05, as a controller does; Viewer is quit
+# (SIGTERM) and opened again with that route waiting, which is the
+# bench-day crash's moment — the window's GPU start-up and the codec's at
+# once (LX-12). A PyroWave stream when this account has the codec,
+# otherwise uncompressed; a quiet group, so the window shows NO SIGNAL.
+#
+# Viewer is started with `systemd-run --user`, bare, as its icon would:
+# the user manager has the desktop session's display, and ssh does not.
+# At most 41 s of waiting on the machine, in the worst case.
 echo ""
-echo "==> 4/6  a slot routed over NMOS, then the service restarted three times"
-ROUTE_START=$(ssh "$HOST" "date '+%Y-%m-%d %H:%M:%S'")
-ssh "$HOST" "python3 - $RIFACE" > "$OUT/4-route.txt" 2>&1 <<'PY'
+echo "==> 4/6  a Viewer window on the network, routed, then Viewer quit and reopened"
+ssh "$HOST" "cat > $RDIR/viewer-check.py" <<'PY'
 import glob, json, os, subprocess, sys, urllib.request
 
-iface = sys.argv[1]
-def get(url):
-    with urllib.request.urlopen(url, timeout=3) as r:
+def get(url, timeout=2):
+    with urllib.request.urlopen(url, timeout=timeout) as r:
         return json.load(r)
-addr = subprocess.run(["ip", "-4", "-o", "addr", "show", iface], capture_output=True,
-                      text=True).stdout.split()[3].split("/")[0]
-status = get("http://127.0.0.1:7810/api/status")
-port = next(n["port"] for n in status["nodes"]["found"] if n.get("is_self"))
-# A slot with no window: the window step 3 opened took the first free one,
-# and it outlives a restart of the service — the restart has to be what
-# starts the window, as it did on the bench day.
-free = [s for s in get("http://127.0.0.1:7810/api/slots")["slots"] if not s["window"]]
-if not free:
-    sys.exit("every slot has a window open; close one (or add a slot in Settings) and re-run")
-slot = free[0]
-receiver = next(r for r in get(f"http://{addr}:{port}/x-nmos/node/v1.3/receivers")
-                if r["label"] == slot["label"])
-pyrowave = glob.glob(os.path.expanduser("~/Library/Application Support/LunaLux/codecs/*pyrowave*"))
-encoding, fmtp = (("pyrowave", "sampling=YCbCr-4:4:4;width=1920;height=1080;exactframerate=60;"
-                   "depth=10;colorimetry=BT709;SSN=ST2110-22:2019;TP=2110TPW")
-                  if pyrowave else
-                  ("raw", "sampling=YCbCr-4:2:2;width=1920;height=1080;exactframerate=60;"
-                   "depth=10;colorimetry=BT709;PM=2110GPM;SSN=ST2110-20:2017;TP=2110TPN"))
-sdp = "\r\n".join([
-    "v=0", f"o=- 1 0 IN IP4 {addr}", "s=LX-12 check (a quiet group)", "t=0 0",
-    "m=video 5004 RTP/AVP 97", "c=IN IP4 239.21.99.12/64",
-    f"a=source-filter: incl IN IP4 239.21.99.12 {addr}",
-    f"a=rtpmap:97 {encoding}/90000", f"a=fmtp:97 {fmtp}",
-    "a=ts-refclk:localmac=00-00-00-00-00-00", "a=mediaclk:direct=0", "a=sendonly", ""])
-body = json.dumps({"master_enable": True, "activation": {"mode": "activate_immediate"},
-                   "transport_file": {"type": "application/sdp", "data": sdp}}).encode()
-req = urllib.request.Request(
-    f"http://{addr}:{port}/x-nmos/connection/v1.1/single/receivers/{receiver['id']}/staged",
-    data=body, method="PATCH", headers={"Content-Type": "application/json"})
-with urllib.request.urlopen(req, timeout=5) as r:
-    print(f"slot={slot['name']}")
-    print(f"receiver={receiver['id']} patched: HTTP {r.status}, {encoding}")
+
+def address(iface):
+    return subprocess.run(["ip", "-4", "-o", "addr", "show", iface], capture_output=True,
+                          text=True).stdout.split()[3].split("/")[0]
+
+def node(iface):
+    status = get("http://127.0.0.1:7810/api/status", 3)
+    port = next(n["port"] for n in status["nodes"]["found"] if n.get("is_self"))
+    return f"http://{address(iface)}:{port}"
+
+def viewer_port():
+    # viewer.json's page_port first, then the ports after 7810 that Viewer
+    # moves up to when its own is taken (the engine's page is on 7810).
+    ports = []
+    try:
+        ports.append(int(json.load(open(os.path.expanduser(
+            "~/.config/lunalux/viewer.json"))).get("page_port", 7810)))
+    except Exception:
+        pass
+    for port in ports + [p for p in range(7810, 7831) if p not in ports]:
+        try:
+            answer = get(f"http://127.0.0.1:{port}/api/v1/viewer", 1)
+        except Exception:
+            continue
+        if isinstance(answer, dict) and isinstance(answer.get("windows"), list):
+            return port
+    return None
+
+what, *args = sys.argv[1:]
+if what == "port":
+    print(viewer_port() or "")
+elif what == "windows":
+    for w in get(f"http://127.0.0.1:{args[0]}/api/v1/viewer")["windows"]:
+        state = w.get("state") or {}
+        print(f"{w['id']}\t{'open' if w.get('open') else 'closed'}\t"
+              f"{'on-network' if state.get('on_network') else 'off-network'}\t{w['name']}")
+elif what == "advertised":
+    iface, name = args
+    for r in get(f"{node(iface)}/x-nmos/node/v1.3/receivers", 3):
+        if r["label"].endswith("viewer." + name):
+            print(f"{r['id']}\t{r['label']}")
+            break
+elif what == "route":
+    iface, receiver = args
+    addr = address(iface)
+    pyrowave = glob.glob(os.path.expanduser("~/.config/lunalux/codecs/*pyrowave*")) or \
+        glob.glob(os.path.expanduser("~/Library/Application Support/LunaLux/codecs/*pyrowave*"))
+    encoding, fmtp = (("pyrowave", "sampling=YCbCr-4:4:4;width=1920;height=1080;exactframerate=60;"
+                       "depth=10;colorimetry=BT709;SSN=ST2110-22:2019;TP=2110TPW")
+                      if pyrowave else
+                      ("raw", "sampling=YCbCr-4:2:2;width=1920;height=1080;exactframerate=60;"
+                       "depth=10;colorimetry=BT709;PM=2110GPM;SSN=ST2110-20:2017;TP=2110TPN"))
+    sdp = "\r\n".join([
+        "v=0", f"o=- 1 0 IN IP4 {addr}", "s=LX-12 check (a quiet group)", "t=0 0",
+        "m=video 5004 RTP/AVP 97", "c=IN IP4 239.21.99.12/64",
+        f"a=source-filter: incl IN IP4 239.21.99.12 {addr}",
+        f"a=rtpmap:97 {encoding}/90000", f"a=fmtp:97 {fmtp}",
+        "a=ts-refclk:localmac=00-00-00-00-00-00", "a=mediaclk:direct=0", "a=sendonly", ""])
+    body = json.dumps({"master_enable": True, "activation": {"mode": "activate_immediate"},
+                       "transport_file": {"type": "application/sdp", "data": sdp}}).encode()
+    req = urllib.request.Request(
+        f"{node(iface)}/x-nmos/connection/v1.1/single/receivers/{receiver}/staged",
+        data=body, method="PATCH", headers={"Content-Type": "application/json"})
+    with urllib.request.urlopen(req, timeout=5) as r:
+        print(f"patched: HTTP {r.status}, {encoding}")
+elif what == "active":
+    iface, receiver = args
+    active = get(f"{node(iface)}/x-nmos/connection/v1.1/single/receivers/{receiver}/active", 3)
+    print("routed" if active.get("master_enable") else "not routed")
 PY
-SLOT=$(sed -n 's/^slot=//p' "$OUT/4-route.txt")
-sed 's/^/   /' "$OUT/4-route.txt"
-if [ -z "$SLOT" ]; then
-    echo "   could not route a slot; step 4 skipped (see 4-route.txt)"
+# The Viewer app: bare, by path (systemd-run) or by name (the grid's
+# launcher). A Watch window carries --sdp and is not it.
+viewer_pid() { ssh "$HOST" "pgrep -f -- '^(/usr/bin/)?lunalux-viewer-dev\$' | head -1"; }
+viewer_check() { ssh "$HOST" "python3 $RDIR/viewer-check.py $*" 2>>"$OUT/4-errors.txt"; }
+# Viewer's page, waited for at most $1 seconds.
+viewer_page() {
+    local port=""
+    for _ in $(seq 1 "$1"); do
+        port=$(viewer_check port)
+        [ -n "$port" ] && break
+        sleep 1
+    done
+    echo "$port"
+}
+launch_viewer() {
+    ssh "$HOST" "systemd-run --user --collect --quiet /usr/bin/lunalux-viewer-dev" \
+        >>"$OUT/4-errors.txt" 2>&1
+}
+
+ROUTE_START=$(ssh "$HOST" "date '+%Y-%m-%d %H:%M:%S'")
+PID=$(viewer_pid)
+if [ -n "$PID" ]; then
+    echo "   Viewer from step 3 is running (pid $PID)."
 else
+    echo "   Opening LunaLux Viewer, bare, as its icon would."
+    launch_viewer
+fi
+VPORT=$(viewer_page 10)
+WINDOW=""
+if [ -z "$VPORT" ]; then
+    echo "   Viewer's page did not answer within 10 s (7810-7830); step 4 skipped."
+    ssh "$HOST" "ps -eo pid=,args= | grep lunalux-viewer-dev | grep -v grep" > "$OUT/4-viewer-process.txt"
+else
+    echo "   Viewer's page: http://127.0.0.1:$VPORT/"
+    viewer_check windows "$VPORT" > "$OUT/4-windows.txt"
+    if ! grep -q $'\topen\t' "$OUT/4-windows.txt"; then
+        cat <<T
+
+  Viewer has no open window yet. On $HOST: in Viewer, choose New window
+  (Ctrl+N, or on its page http://127.0.0.1:$VPORT/), and name it.
+T
+        read -r -p "  Press Enter when the window is open. > " _
+        viewer_check windows "$VPORT" > "$OUT/4-windows.txt"
+    fi
+    echo "   Viewer's windows (id, open, NMOS, name):"
+    sed 's/^/     /' "$OUT/4-windows.txt"
+    WINDOW=$(awk -F'\t' '$2 == "open" {print $4; exit}' "$OUT/4-windows.txt")
+fi
+
+RECEIVER=""
+if [ -n "$WINDOW" ]; then
+    for _ in $(seq 1 6); do
+        viewer_check advertised "$RIFACE" "'$WINDOW'" > "$OUT/4-advertised.txt"
+        [ -s "$OUT/4-advertised.txt" ] && break
+        sleep 1
+    done
+    RECEIVER=$(cut -f1 "$OUT/4-advertised.txt")
+    if [ -n "$RECEIVER" ]; then
+        echo "   the node advertises it: $(cut -f2 "$OUT/4-advertised.txt")"
+        viewer_check route "$RIFACE" "$RECEIVER" | tee "$OUT/4-route.txt" | sed 's/^/   /'
+    else
+        echo "   the node does NOT advertise a receiver labelled …viewer.$WINDOW"
+    fi
+fi
+
+if [ -n "$RECEIVER" ]; then
     cat <<T
 
-  On $HOST's screen: a window called "$SLOT" opens (NO SIGNAL — the group
-  is a quiet one). Watch it: the check now restarts LunaLux three times.
-  Each time the window closes and comes back. No "internal error" dialog.
+  On $HOST's screen: the "$WINDOW" window shows NO SIGNAL (the group is a
+  quiet one). Watch it: the check now quits Viewer, and opens it again
+  with the route waiting.
 T
-    for round in 1 2 3; do
-        sleep 4
-        ssh "$HOST" "systemctl --user restart lunalux-bench.service"
-        # Bench waits 4 s before reopening a restored route; then the
-        # window has to stay up.
-        came_back=""
-        for _ in $(seq 1 20); do
-            sleep 1
-            pid=$(ssh "$HOST" "pgrep -f -- '/usr/bin/lunalux-viewer-dev --slot $SLOT' | head -1")
-            [ -n "$pid" ] && { came_back=$pid; break; }
-        done
-        sleep 5
-        alive=$( [ -n "$came_back" ] && ssh "$HOST" "kill -0 $came_back 2>/dev/null && echo yes" )
-        echo "   restart $round: window $( [ -n "$came_back" ] && echo "came back (pid $came_back)" || echo "did NOT come back"), $( [ "$alive" = yes ] && echo "still up 5 s later" || echo "NOT up 5 s later")" \
-            | tee -a "$OUT/4-restarts.txt"
+    sleep 2
+    PID=$(viewer_pid)
+    ssh "$HOST" "kill -TERM $PID"
+    gone=""
+    for _ in $(seq 1 5); do
+        sleep 1
+        [ -z "$(viewer_pid)" ] && { gone=yes; break; }
     done
+    left=""
+    [ -z "$(viewer_check advertised "$RIFACE" "'$WINDOW'")" ] && left=yes
+    echo "   SIGTERM: Viewer $( [ "$gone" = yes ] && echo "quit" || echo "was STILL RUNNING 5 s later"), \
+its window $( [ "$left" = yes ] && echo "left the network" || echo "is STILL ADVERTISED")" \
+        | tee "$OUT/4-quit.txt"
+    launch_viewer
+    VPORT=$(viewer_page 12)
+    came_back=""
+    for _ in $(seq 1 6); do
+        [ -n "$(viewer_check advertised "$RIFACE" "'$WINDOW'")" ] && { came_back=yes; break; }
+        sleep 1
+    done
+    routed=$(viewer_check active "$RIFACE" "$RECEIVER")
+    echo "   reopened: the \"$WINDOW\" window $( [ "$came_back" = yes ] && echo "is back on the network" || echo "did NOT come back"), ${routed:-route unknown}" \
+        | tee -a "$OUT/4-quit.txt"
+    [ -n "$VPORT" ] && viewer_check windows "$VPORT" > "$OUT/4-windows-after.txt"
     crashes_since "$ROUTE_START" | tee "$OUT/4-crashes.txt" | sed 's/^/   CRASH: /'
-    [ -s "$OUT/4-crashes.txt" ] || echo "   no crash in the kernel log since the route" | tee -a "$OUT/4-restarts.txt"
-    ssh "$HOST" "curl -s --max-time 3 $BENCH_URL/api/slots" > "$OUT/4-slots.json"
-    ask "4. The \"$SLOT\" window came back after each restart, and no error dialog appeared?"
+    [ -s "$OUT/4-crashes.txt" ] || echo "   no crash in the kernel log since the route" | tee -a "$OUT/4-quit.txt"
+    ask "4. Viewer closed on the quit, the \"$WINDOW\" window came back routed, and no error dialog appeared?"
+else
+    echo "   no window to route; the rest of step 4 skipped (see $OUT/4-*.txt)"
 fi
 
 # ------------------------------------------------------------ 5. upgrade
@@ -385,8 +501,7 @@ sed -n '/## processes/,/## port/p' "$OUT/6-removed.txt" | sed 's/^/   /'
 cat <<T
 
   On $HOST's screen: every LunaLux window the package had open has
-  closed — the "${SLOT:-routed slot's}" window, and the viewer you
-  opened from the grid.
+  closed — LunaLux Viewer and its "${WINDOW:-routed}" window.
   (A browser tab showing the Bench page stays: it is the browser's.)
   Super, type LunaLux: nothing is there (your dev launchers are still
   set aside).
