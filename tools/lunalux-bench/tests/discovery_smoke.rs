@@ -202,8 +202,9 @@ fn a_second_lunalux_node_shows_up_beside_the_first_with_nothing_configured() {
     );
     assert_eq!(
         node.receivers,
-        Some(2),
-        "an unconfigured machine offers the two viewer slots it ships with (M6-08)"
+        Some(0),
+        "the engine advertises no viewer receivers of its own (V-06): LunaLux Viewer's \
+         windows register their own, and only once they exist"
     );
     assert!(node.is_self, "this is the node this process is advertising");
     assert!(node.publishes_counters, "a LunaLux node advertises ver_*");

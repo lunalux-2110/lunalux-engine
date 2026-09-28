@@ -24,7 +24,7 @@
 //!
 //! Whatever the operator said, and whatever they called them. `[sender]
 //! rows` is one comma-separated scalar of row names (ADR 0024) — exactly
-//! the shape `[viewer] slots` has for the receiving side, the count being
+//! the shape `[viewer] slots` had for the receiving side, the count being
 //! how many names are written. Each row sends on its **own multicast
 //! group** — row `n` defaults to group `n` of `send.groups` — so two rows
 //! started with the page's defaults cannot land on one address and
@@ -37,8 +37,8 @@
 //!
 //! # Three names for one row, and which is which
 //!
-//! The same three [`crate::slots`] gives a receiver, for the same reasons,
-//! in the other direction:
+//! The same three a viewer slot had (M6-08, until V-06 moved viewer windows
+//! into LunaLux Viewer), for the same reasons, in the other direction:
 //!
 //! | | Example | Who reads it |
 //! |---|---|---|
@@ -49,7 +49,7 @@
 //! **The key is the name**, which is the whole of ADR 0024 §2: a name is
 //! what keeps a UUID across a restart. Keep the name and a controller's
 //! saved route survives; rename the row and it is a *different source*,
-//! exactly as renaming a viewer slot makes a different destination. That
+//! exactly as renaming a viewer slot made a different destination. That
 //! is a property to be stated rather than apologised for — the alternative
 //! is a row whose identity drifts silently when the list is reordered.
 //!
@@ -60,8 +60,8 @@
 //! machine gets `LunaLux (10.0.0.5).Pattern 1`, which is ugly and
 //! unambiguous.
 //!
-//! A sender label carries no middle component where [`crate::slots`]
-//! writes `.viewer.` — `<machine>.<row>` is the spelling ADR 0024
+//! A sender label carries no middle component where a viewer slot's
+//! wrote `.viewer.` — `<machine>.<row>` is the spelling ADR 0024
 //! ratified, and both it and G-02's review write it out longhand as
 //! `Rack 3 Mac.Pattern 1`.
 //!
@@ -114,7 +114,7 @@ use crate::demo::{DemoRequest, PatternRequest};
 /// machine's pattern rows apart from any other kind of sender a later
 /// feature registers on the same node.
 ///
-/// The colon and the word are [`crate::slots`]'s `viewer:` convention, and
+/// The colon and the word are the viewer slots' old `viewer:` convention, and
 /// the word is the one the old positional keys already used, so a line in
 /// the identity file still reads as the same family of thing it did
 /// before.
@@ -156,10 +156,9 @@ pub struct Row {
 /// The rows this machine offers, in the order the operator listed them.
 ///
 /// `machine` is the node's label, passed in rather than read from `config`
-/// for the reason [`crate::slots::declared`] gives: the node binds its own
-/// name at startup and does not follow a later settings change, so a row
-/// must not quietly re-qualify itself against a machine name nothing else
-/// is using yet.
+/// because the node binds its own name at startup and does not follow a
+/// later settings change, so a row must not quietly re-qualify itself
+/// against a machine name nothing else is using yet.
 pub fn declared(config: &Config, machine: &str) -> Vec<Row> {
     config
         .sender_rows()
@@ -384,9 +383,8 @@ pub fn declare(node: &Node, config: &Config, machine: &str) {
 
     // Anything this node is advertising as a pattern row that the operator
     // has not named goes, so the machine offers exactly what they asked
-    // for and no more — `crate::node::declare_slots` does the same on the
-    // receiving side, and for the same reason. Its identity stays in the
-    // state file, so naming it again brings back the same resource.
+    // for and no more. Its identity stays in the state file, so naming it
+    // again brings back the same resource.
     let wanted: Vec<&str> = rows.iter().map(|row| row.key.as_str()).collect();
     for state in node.sender_states() {
         let ours = name_of_key(&state.key).is_some();
@@ -571,8 +569,8 @@ mod tests {
     }
 
     /// Two machines with the same row list are still two sets of sources
-    /// in a controller's flat list — the receive side's rule (ADR 0018,
-    /// `slots.rs`) applied to the sending side by ADR 0024 §3.
+    /// in a controller's flat list — the viewer slots' rule (ADR 0018)
+    /// applied to the sending side by ADR 0024 §3.
     #[test]
     fn a_row_says_whose_it_is_and_which_it_is() {
         assert_eq!(label_for("Rack 3 Mac", "Pattern 1"), "Rack 3 Mac.Pattern 1");

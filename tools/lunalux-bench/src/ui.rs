@@ -1246,12 +1246,18 @@ mod tests {
         );
     }
 
-    /// M6-04: a stream routed *to* this machine that could not be shown is
-    /// the one thing NMOS itself cannot say, so the page says it.
+    /// V-06: the Viewer tab opens LunaLux Viewer and links to its page;
+    /// the viewer slots — their cards, their paste door and their setting
+    /// — are gone.
     #[test]
-    fn what_this_machine_could_not_show_is_said_on_the_page() {
-        assert!(PAGE.contains("STATUS.receivers"));
-        assert!(PAGE.contains("node.is_self"));
+    fn the_viewer_tab_opens_viewer_and_offers_no_slots() {
+        assert!(PAGE.contains("Viewer windows are made in LunaLux Viewer."));
+        assert!(PAGE.contains("id=\"viewer-open\""));
+        assert!(PAGE.contains("'/api/viewer/open'"));
+        assert!(PAGE.contains("id=\"viewer-settings\""));
+        for gone in ["/api/slots", "slot-list", "set-slots", "slot-target"] {
+            assert!(!PAGE.contains(gone), "{gone} is still on the page");
+        }
     }
 
     /// R-18: a test that asks a device for a channel says so in the list,
@@ -1296,7 +1302,6 @@ mod tests {
             "refreshStatus",
             "refreshRun",
             "refreshWatch",
-            "refreshSlots",
             "refreshDemo",
             "refreshConnections",
             "refreshInterfaceList",
@@ -1374,7 +1379,6 @@ mod tests {
             ("refreshStatus", "renderStatus"),
             ("refreshRun", "renderRun"),
             ("refreshWatch", "renderWatchSection"),
-            ("refreshSlots", "renderSlots"),
             ("refreshDemo", "renderDemo"),
             ("refreshConnections", "renderConnections"),
             ("refreshPs", "renderPs"),

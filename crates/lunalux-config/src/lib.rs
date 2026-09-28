@@ -129,7 +129,11 @@ pub const DEFAULT_FIRST_GROUP: Ipv4Addr = Ipv4Addr::new(239, 21, 10, 1);
 /// How many consecutive groups the default ranges cover.
 pub const DEFAULT_GROUP_COUNT: u32 = 16;
 
-/// The viewer slots a machine advertises when nobody has said otherwise.
+/// The viewer slots a machine advertised when nobody had said otherwise.
+///
+/// **Read once since V-06** — see [`ViewerSettings`]. A list equal to this
+/// one is treated as nobody's choice by that one-time move, because the
+/// settings file writes it whether or not anyone chose it.
 ///
 /// Two, named plainly, so a fresh install is routable the moment it is
 /// installed: a controller on another machine sees somewhere to send
@@ -491,8 +495,19 @@ impl Default for PtpSettings {
 /// is a starting value rather than a rule — see [`PtpSettings::domain`].
 pub const DEFAULT_PTP_DOMAIN: u8 = 127;
 
-/// The destinations this machine offers: how many viewer slots there are,
-/// and what each one is called.
+/// The destinations this machine offered: how many viewer slots there
+/// were, and what each one was called.
+///
+/// **Read once, for V-06's migration, and no longer advertised.** LunaLux
+/// Viewer is an application now: it creates, names and keeps its own
+/// windows (`viewer.json` beside this file), and each window that exists
+/// registers its own receiver through the node service. The engine reads
+/// this list only to move an upgrading machine's slots into Viewer's
+/// windows the first time it starts without a `viewer.json`
+/// (`lunalux-bench`'s `viewer_app`), keeping their UUIDs and routes. The
+/// key stays parseable — `interfaces/configuration.md` is STABLE — and is
+/// still written, read and validated as it always was. What follows is the
+/// M6-08 contract as it stood:
 ///
 /// Machine tier (ADR 0017), and the one setting in this file that changes
 /// **this machine's advertised identity** rather than how it behaves: the

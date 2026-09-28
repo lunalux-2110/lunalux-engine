@@ -29,7 +29,7 @@ const SDP: &str = "v=0\r\n\
     exactframerate=60; colorimetry=BT709; PM=2110GPM; SSN=ST2110-20:2017; TP=2110TPN;\r\n\
     a=mediaclk:direct=0\r\n";
 
-/// A window that is always open, so a slot's feed stays put.
+/// A window that is always open, so a Watch stays on the air.
 struct Window;
 
 impl LaunchedProcess for Window {
@@ -64,7 +64,6 @@ fn config(directory: &Path) -> lunalux_config::Config {
     let mut config = lunalux_config::Config::default();
     config.bench.results = directory.join("results");
     config.streams.directory = directory.join("streams");
-    config.viewer.slots = vec!["Program".to_string(), "Preview".to_string()];
     config
 }
 
@@ -78,18 +77,17 @@ fn on_air_names_what_quitting_would_stop_and_nothing_when_nothing_is_on() {
     );
     assert!(app.on_air().is_empty(), "a fresh engine has nothing on air");
 
-    app.show_in_slot("Program", SDP).unwrap();
+    // The engine's own viewer window — a Watch — closes with it (P-03), so
+    // it is on the air as far as quitting goes. LunaLux Viewer's windows
+    // are their own application's since V-06, and are not counted.
+    app.start_watch_sdp(None, SDP).unwrap();
     let on_air = app.on_air();
-    assert_eq!(
-        on_air.receiving,
-        ["Program"],
-        "the slot showing, not the empty one"
-    );
+    assert_eq!(on_air.receiving, ["Camera 4"], "the channel being watched");
     assert!(on_air.sending.is_empty());
     assert!(!on_air.is_empty());
 
-    app.clear_slot("Program").unwrap();
-    assert!(app.on_air().is_empty(), "an emptied slot is off the air");
+    app.stop_watch("Camera 4").unwrap();
+    assert!(app.on_air().is_empty(), "a stopped Watch is off the air");
 }
 
 /// The real binary, a real signal. About a second: the engine has to be up

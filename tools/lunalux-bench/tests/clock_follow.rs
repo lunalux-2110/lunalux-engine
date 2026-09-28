@@ -173,7 +173,6 @@ fn start(directory: &Path, ptp: bool) -> (Arc<App>, Arc<Mutex<Launched>>) {
     let mut config = lunalux_config::Config::default();
     config.bench.results = directory.join("results");
     config.streams.directory = directory.join("streams");
-    config.viewer.slots = Vec::new();
     config.ptp.enabled = ptp;
     config.network.interface = Some(
         lunalux_net::list_interfaces()

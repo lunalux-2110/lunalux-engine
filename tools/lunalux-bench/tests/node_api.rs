@@ -24,7 +24,7 @@ use std::time::Duration;
 use lunalux_bench::node;
 use lunalux_config::Config;
 use lunalux_nmos::{HttpTransport, Method, NmosClient, StreamSource, TcpTransport};
-use lunalux_nmos_node::{Node, SenderRegistration};
+use lunalux_nmos_node::{Node, ReceiverRegistration, SenderRegistration};
 use lunalux_ports::free_port;
 
 /// A transport file of the shape `lunalux-pattern` writes.
@@ -93,6 +93,21 @@ impl Hosted {
             node,
             directory,
         }
+    }
+
+    /// A LunaLux Viewer window, registered the way the node service files
+    /// one (V-06): `lunalux-viewer:window/<id>`, labelled with the machine
+    /// and the name the operator gave it.
+    fn open_viewer_window(&self) {
+        self.node
+            .register_receiver(&ReceiverRegistration {
+                key: lunalux_bench::viewer_app::window_key("1"),
+                label: "LunaLux (localhost).viewer.Pikachu".into(),
+                description: "A LunaLux Viewer window on this machine.".into(),
+                interface_bindings: Vec::new(),
+                media_types: vec!["video/raw".into()],
+            })
+            .expect("a window's receiver registers");
     }
 
     fn client(&self) -> NmosClient<TcpTransport> {
@@ -182,31 +197,23 @@ fn a_sender_that_stops_stops_being_listed() {
     assert!(client.is_reachable());
 }
 
+/// V-06: the engine advertises no destinations of its own — the owner
+/// saw three patchable viewer windows when one had been opened. What a
+/// controller finds here is what applications registered: a Viewer window
+/// that exists, and nothing for one that does not.
 #[test]
-fn the_client_reads_this_machines_viewer_destinations() {
+fn the_client_reads_only_the_viewer_windows_that_exist() {
     let hosted = Hosted::start("receivers");
     let client = hosted.client();
-
-    // ADR 0018's standing destinations, present whether or not a window is
-    // open because routing is what opens one — and since M6-08 the ones
-    // the *operator* declared, which for an unconfigured machine is the
-    // two it ships with.
-    let receivers = client.receivers().expect("receivers must list");
-    // Named by IS-04's `label`, which is what a controller lists them by
-    // and what an operator on another machine reads — so it says whose
-    // machine and which slot, in the owner's `hostname.viewer.slotname`
-    // shape (`lunalux_bench::slots`). The description says what routing to
-    // one *does*, which is worth having the first time somebody sees this
-    // machine in a list.
-    let names: Vec<&str> = receivers.iter().map(|r| r.label.as_str()).collect();
-    assert_eq!(
-        names,
-        [
-            "LunaLux (localhost).viewer.Viewer 1",
-            "LunaLux (localhost).viewer.Viewer 2"
-        ]
+    assert!(
+        client.receivers().expect("receivers must list").is_empty(),
+        "a fresh engine advertises no viewer receivers of its own"
     );
-    assert!(receivers[0].description.contains("opens it"));
+
+    hosted.open_viewer_window();
+    let receivers = client.receivers().expect("receivers must list");
+    let names: Vec<&str> = receivers.iter().map(|r| r.label.as_str()).collect();
+    assert_eq!(names, ["LunaLux (localhost).viewer.Pikachu"]);
 
     // Every one of them belongs to the device that publishes the
     // connection API — which is what tells a controller where to PATCH.
@@ -236,13 +243,14 @@ fn the_client_reads_this_machines_viewer_destinations() {
 #[test]
 fn our_own_client_routes_a_stream_to_our_own_node_and_reads_it_back() {
     let hosted = Hosted::start("patch-ourselves");
+    hosted.open_viewer_window();
     let client = hosted.client();
     let receiver = client
         .receivers()
         .unwrap()
         .into_iter()
-        .find(|r| r.label.ends_with(".viewer.Viewer 2"))
-        .expect("Viewer 2 is one of this machine's destinations");
+        .find(|r| r.label.ends_with(".viewer.Pikachu"))
+        .expect("the Viewer window is one of this machine's destinations");
 
     // Nothing is routed here yet, and that reads as "off" rather than as a
     // fault.
@@ -269,7 +277,7 @@ fn our_own_client_routes_a_stream_to_our_own_node_and_reads_it_back() {
         .into_iter()
         .find(|r| r.id == receiver.id)
         .unwrap();
-    assert_eq!(listed.label, "LunaLux (localhost).viewer.Viewer 2");
+    assert_eq!(listed.label, "LunaLux (localhost).viewer.Pikachu");
 
     // And unpatching puts it back, confirmed the same way.
     client.disconnect_receiver(&receiver).unwrap();
