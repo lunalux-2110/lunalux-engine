@@ -966,7 +966,13 @@ fn patch_connection(app: &Arc<App>, body: &str) -> Result<Value, String> {
     let sender = field("sender", "Pick something to send.")?;
     let to_node = field("to_node", "Pick where to send it.")?;
     let receiver = field("receiver", "Pick where to send it.")?;
-    let outcome = app.patch_connection(&from_node, &sender, &to_node, &receiver);
+    // UI-06: absent means yes — audio follows video unless the page (or a
+    // script) is routing pictures only.
+    let follow_audio = body
+        .get("follow_audio")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    let outcome = app.patch_connection(&from_node, &sender, &to_node, &receiver, follow_audio);
     // L-01 asks for "patches made and refused with their reasons". A
     // refusal is the more interesting of the two — it is the one somebody
     // will want explained on another machine — so both go in, told apart
@@ -977,7 +983,8 @@ fn patch_connection(app: &Arc<App>, body: &str) -> Result<Value, String> {
             .field("from_node", from_node.as_str())
             .field("sender", sender.as_str())
             .field("to_node", to_node.as_str())
-            .field("receiver", receiver.as_str());
+            .field("receiver", receiver.as_str())
+            .field("follow_audio", follow_audio);
         match &outcome {
             Ok(message) => event.field("made", true).message(message.clone()).emit(),
             Err(reason) => event.field("made", false).message(reason.clone()).emit(),

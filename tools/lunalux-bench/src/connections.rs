@@ -356,6 +356,11 @@ impl Connections {
     /// machine's own node (R-26): a remote receiver's media interface is
     /// not something this controller can see, so nothing here is
     /// second-guessed on its behalf.
+    ///
+    /// `follow_audio` is whether a video patch carries its sound too
+    /// (NMOS-FIX-01), which it does unless the operator is routing
+    /// pictures only (UI-06: a video engineer's copy of the page must not
+    /// move the audio engineer's routes).
     pub fn patch(
         &self,
         from_node: &str,
@@ -363,6 +368,7 @@ impl Connections {
         to_node: &str,
         receiver_id: &str,
         local_media: &LocalMedia,
+        follow_audio: bool,
     ) -> Result<String, String> {
         self.patch_and_remember(
             from_node,
@@ -371,6 +377,7 @@ impl Connections {
             receiver_id,
             local_media,
             None,
+            follow_audio,
         )
     }
 
@@ -381,6 +388,7 @@ impl Connections {
     /// started it is carried over from the route it replaces — otherwise
     /// an Apply would quietly turn "ours, stop it on unpatch" into "leave
     /// it running".
+    #[allow(clippy::too_many_arguments)]
     fn patch_and_remember(
         &self,
         from_node: &str,
@@ -389,6 +397,7 @@ impl Connections {
         receiver_id: &str,
         local_media: &LocalMedia,
         offered: Option<&str>,
+        follow_audio: bool,
     ) -> Result<String, String> {
         let (source_node, source) = self.node(from_node)?;
         let (target_node, target) = self.node(to_node)?;
@@ -409,6 +418,7 @@ impl Connections {
             receiver_id,
             target_is_self.then_some(local_media),
             offered,
+            follow_audio,
         )?;
         if offered.is_some() {
             patched.started_sender |= was_ours(receiver_id);
@@ -448,7 +458,9 @@ impl Connections {
     /// Points `receiver` at `sender` again with the transport file `sdp`,
     /// before that sender is sending it — Apply's routes-first re-patch
     /// (UI-07). The sender is never switched on here, and a receiver's
-    /// audio follows from the same file, as with [`Connections::patch`].
+    /// audio follows from the same file, as with [`Connections::patch`] —
+    /// unless the route being re-made was made without its sound (UI-06),
+    /// which this controller knows because it held no audio leg.
     pub fn repatch(
         &self,
         from_node: &str,
@@ -458,6 +470,7 @@ impl Connections {
         sdp: &str,
         local_media: &LocalMedia,
     ) -> Result<String, String> {
+        let follow_audio = self.route_carried_audio(to_node, receiver_id);
         self.patch_and_remember(
             from_node,
             sender_id,
@@ -465,7 +478,17 @@ impl Connections {
             receiver_id,
             local_media,
             Some(sdp),
+            follow_audio,
         )
+    }
+
+    /// Whether re-making the route to `receiver_id` should carry its sound
+    /// again: yes, unless this controller made it and made it without
+    /// (UI-06's pictures-only patch, which leaves no audio leg). A route
+    /// somebody else made is re-made the way a patch is by default.
+    pub fn route_carried_audio(&self, to_node: &str, receiver_id: &str) -> bool {
+        self.route_to(to_node, receiver_id)
+            .is_none_or(|route| route.audio_receiver.is_some())
     }
 
     /// Switches a receiver off, and the sender that was feeding it when
@@ -712,7 +735,15 @@ fn patch_between(
     receiver_id: &str,
     target_media: Option<&LocalMedia>,
 ) -> Result<Patched, String> {
-    patch_offering(source, sender_id, target, receiver_id, target_media, None)
+    patch_offering(
+        source,
+        sender_id,
+        target,
+        receiver_id,
+        target_media,
+        None,
+        true,
+    )
 }
 
 /// [`patch_between`], or — with `offered` — a patch with *that* transport
@@ -724,6 +755,8 @@ fn patch_between(
 /// receiver is handed it while nothing is sending, and only then does the
 /// stream start. Switching the sender on here would start the row a second
 /// time behind Apply's back, so an offered patch never does.
+///
+/// `follow_audio: false` patches the picture alone (UI-06).
 fn patch_offering(
     source: Talking<'_>,
     sender_id: &str,
@@ -731,6 +764,7 @@ fn patch_offering(
     receiver_id: &str,
     target_media: Option<&LocalMedia>,
     offered: Option<&str>,
+    follow_audio: bool,
 ) -> Result<Patched, String> {
     let (source_node, source_client) = source;
     let (target_node, target_client) = target;
@@ -916,17 +950,22 @@ fn patch_offering(
     // Audio follows video (NMOS-FIX-01). Deliberately *after* the picture
     // is through and deliberately unable to fail it: the operator asked
     // for a route and has one, and a box that will not take the sound is
-    // a sentence to read rather than a patch to roll back.
-    let audio = follow_audio(
-        (source_node, source_client),
-        &sender,
-        &senders,
-        (target_node, target_client),
-        &receiver,
-        &receivers,
-        &sdp,
-        &mut message,
-    );
+    // a sentence to read rather than a patch to roll back. Not at all
+    // when the operator is routing pictures only (UI-06).
+    let audio = if follow_audio {
+        follow_audio_of(
+            (source_node, source_client),
+            &sender,
+            &senders,
+            (target_node, target_client),
+            &receiver,
+            &receivers,
+            &sdp,
+            &mut message,
+        )
+    } else {
+        None
+    };
 
     Ok(Patched {
         message,
@@ -952,7 +991,7 @@ fn patch_offering(
 /// separately, so a LunaLux viewer — one receiver, both essences in one
 /// transport file — is untouched.
 #[allow(clippy::too_many_arguments)]
-fn follow_audio(
+fn follow_audio_of(
     source: Talking<'_>,
     sender: &lunalux_nmos::Sender,
     senders: &[lunalux_nmos::Sender],
@@ -2442,6 +2481,60 @@ mod tests {
         assert!(!audio.started_sender);
     }
 
+    /// UI-06: a video engineer's copy of the page routes pictures only.
+    /// The same patch as above with `follow_audio: false` moves the picture
+    /// and leaves the converter's audio receiver exactly where the audio
+    /// engineer put it.
+    #[test]
+    fn a_pictures_only_patch_leaves_the_audio_where_it_was() {
+        let a = FakeNode::start(
+            "Pattern Mac",
+            FakeState {
+                senders: vec![(
+                    "s1".into(),
+                    "Sync test".into(),
+                    true,
+                    "239.20.20.1".into(),
+                    6000,
+                )],
+                paired_audio: vec![("s1".into(), 6002)],
+                routable: true,
+                ..Default::default()
+            },
+        );
+        let b = FakeNode::start(
+            "Converter",
+            FakeState {
+                receivers: vec![
+                    ("r1".into(), "SDI 1".into()),
+                    ("r1a".into(), "SDI 1/Audio".into()),
+                ],
+                routable: true,
+                ..Default::default()
+            },
+        );
+
+        let patched = patch_offering(
+            ("Pattern Mac", &a.client("Pattern Mac")),
+            "s1",
+            ("Converter", &b.client("Converter")),
+            "r1",
+            None,
+            None,
+            false,
+        )
+        .expect("the patch must go through");
+
+        assert_eq!(b.routed("r1"), (true, Some("239.20.20.1:6000".into())));
+        assert!(!b.routed("r1a").0, "the audio receiver was not touched");
+        assert!(patched.audio.is_none());
+        assert!(
+            !patched.message.contains("audio"),
+            "nothing is said about a sound nobody asked to move: {}",
+            patched.message
+        );
+    }
+
     /// UI-07, Apply's routes first: the receivers are handed a file the
     /// sender is not sending yet — the new raster, now with 16 channels of
     /// sound — and the sender is left off, because Apply starts it itself
@@ -2490,6 +2583,7 @@ mod tests {
             "r1",
             None,
             Some(offered),
+            true,
         )
         .expect("the patch must go through");
 
@@ -2790,6 +2884,7 @@ mod tests {
                     usable: true,
                     reason: None,
                 },
+                true,
             )
             .expect("the patch must go through");
         assert!(a.sending("s1") && a.sending("s1a"));
@@ -2852,6 +2947,7 @@ mod tests {
                     usable: true,
                     reason: None,
                 },
+                true,
             )
             .expect("the patch must go through");
 
@@ -4127,7 +4223,7 @@ mod tests {
             reason: Some("en5 has no IPv4 address".to_string()),
         };
         let error = connections
-            .patch("a", "s1", "b", "r1", &broken)
+            .patch("a", "s1", "b", "r1", &broken, true)
             .unwrap_err();
         assert!(
             error.contains("cannot receive: en5 has no IPv4 address"),
@@ -4168,7 +4264,7 @@ mod tests {
             reason: Some("en5 has no IPv4 address".to_string()),
         };
         let message = connections
-            .patch("a", "s1", "b", "r1", &broken)
+            .patch("a", "s1", "b", "r1", &broken, true)
             .expect("a remote node's own media is not this controller's to second-guess");
         assert!(message.starts_with("Patched"), "{message}");
     }
