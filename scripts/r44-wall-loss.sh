@@ -158,6 +158,7 @@ for name, xs in (("kernel_task", kt[1:]), ("lunalux-multiview", wall_cpu[1:])):
 # What the Utilization page showed, per 30 s of the wall's own clock: the
 # page is the operator's only window on this, so if a throttle is not in
 # these columns the page could not have shown it.
+ifname = open(f"{out}/machine.txt").read().split(" iface ")[1].split()[0]
 util_file, start = f"{out}/utilization.jsonl", None
 for line in open(f"{out}/machine.txt"):
     if line.startswith("wall_start_unix "):
@@ -172,12 +173,16 @@ if os.path.exists(util_file) and start is not None:
         k = int((u["at_unix_ms"] / 1000 - start) // 30)
         if k < 0:
             continue
-        nic = (u.get("nics") or [{}])[0]
+        # By name: under load the page's document sometimes leaves the
+        # media NIC out altogether (R-47), so "the first NIC" is not it.
+        nic = next((n for n in u.get("nics") or [] if n.get("name") == ifname), {})
         gpu = (u.get("gpus") or [{}])[0]
         util[k].append((u["cpu"]["fraction"], gpu.get("fraction"),
                         nic.get("rx_bps"), gpu.get("clock_mhz")))
     if util:
-        print("Utilization page per 30 s (CPU / GPU / media NIC in, Gb/s; GPU clock):")
+        gone = sum(1 for xs in util.values() for x in xs if x[2] is None)
+        print(f"Utilization page per 30 s (CPU / GPU / {ifname} in, Gb/s; GPU clock); "
+              f"{ifname} missing from {gone} of {sum(map(len, util.values()))} samples:")
         for k, xs in sorted(util.items()):
             mean = lambda i: statistics.mean(x[i] for x in xs if x[i] is not None) \
                 if any(x[i] is not None for x in xs) else None
