@@ -319,6 +319,40 @@ impl Memory {
     }
 }
 
+/// Moves remembered activations from one resource key to another, in the
+/// file at `path`, for [`crate::Identity::migrate_keys`].
+///
+/// `moves` are identity-file keys (`receiver:<key>`, `sender:<key>`);
+/// anything else — `source:`, `flow:` — has no route to carry and is
+/// skipped. Nothing under `from` does nothing; an entry already under `to`
+/// wins. Written once, and only when something moved, so a machine with
+/// no memory file does not grow one here.
+pub(crate) fn migrate_keys(path: &Path, moves: &[(String, String)]) {
+    let mut memory = Memory::open(Some(path.to_path_buf()), wall_clock());
+    let mut changed = false;
+    for (from, to) in moves {
+        for (prefix, section) in [
+            ("receiver:", &mut memory.receivers),
+            ("sender:", &mut memory.senders),
+        ] {
+            let (Some(from), Some(to)) = (from.strip_prefix(prefix), to.strip_prefix(prefix))
+            else {
+                continue;
+            };
+            if section.contains_key(to) {
+                continue;
+            }
+            if let Some(entry) = section.remove(from) {
+                section.insert(to.to_string(), entry);
+                changed = true;
+            }
+        }
+    }
+    if changed {
+        memory.save();
+    }
+}
+
 fn read_section(document: &Value, name: &str) -> BTreeMap<String, Remembered> {
     document
         .get(name)
@@ -406,7 +440,14 @@ mod tests {
     /// One start of the host: a node over the state files in `dir`, with
     /// the receiver an OBS source registers.
     fn start(dir: &Path) -> Node {
-        let node = Node::new(
+        let node = node_over(Identity::open(dir.join(STATE_FILE_NAME)));
+        node.register_receiver(&receiver()).unwrap();
+        node
+    }
+
+    /// The host's node over `identity`, with nothing registered yet.
+    fn node_over(identity: Identity) -> Node {
+        Node::new(
             NodeConfig {
                 label: "Test Mac".into(),
                 host: "10.0.0.100".into(),
@@ -414,10 +455,8 @@ mod tests {
                 interfaces: vec![NodeInterface::from_mac("en7", [1, 2, 3, 4, 5, 6])],
                 ..NodeConfig::default()
             },
-            Identity::open(dir.join(STATE_FILE_NAME)),
-        );
-        node.register_receiver(&receiver()).unwrap();
-        node
+            identity,
+        )
     }
 
     fn receiver() -> ReceiverRegistration {
@@ -516,6 +555,70 @@ mod tests {
             before["transport_params"][0]["multicast_ip"]
         );
         // Handed over once, like any activation.
+        assert!(node.due_activations().is_empty());
+    }
+
+    /// V-06: a host that re-keys a receiver (Bench's viewer slot becoming
+    /// a Viewer window) moves its id with `Identity::migrate_keys`, and the
+    /// route a controller made moves with it — the same UUID, routed again
+    /// on its first registration under the new key.
+    #[test]
+    fn a_rekeyed_receiver_keeps_its_id_and_its_route() {
+        let dir = scratch("rekeyed");
+        let before = {
+            let node = start(&dir);
+            route(&node, true);
+            receiver_id(&node)
+        };
+
+        let mut identity = Identity::open(dir.join(STATE_FILE_NAME));
+        let moved = identity.migrate_keys(&[(
+            "receiver:obs-studio:program".to_string(),
+            "receiver:lunalux-viewer:window/1".to_string(),
+        )]);
+        assert_eq!(moved, 1);
+        let node = node_over(identity);
+        node.register_receiver(&ReceiverRegistration {
+            key: "lunalux-viewer:window/1".into(),
+            ..receiver()
+        })
+        .unwrap();
+        // Asked before anything reads the node over its API, which
+        // would carry the restored activation out itself.
+        let changes = node.due_activations();
+        assert_eq!(changes.len(), 1, "routed again under its new key");
+        assert_eq!(changes[0].key, "lunalux-viewer:window/1");
+        assert_eq!(changes[0].sdp.as_deref(), Some(SDP));
+        assert_eq!(receiver_id(&node), before, "the same resource");
+
+        // Nothing is left under the old key to route a newcomer.
+        let text = std::fs::read_to_string(path_beside(&dir.join(STATE_FILE_NAME))).unwrap();
+        assert!(!text.contains("obs-studio:program"), "{text}");
+    }
+
+    /// A key whose id did not move (the new key already had one) does not
+    /// take the old key's route either: that route was made to a different
+    /// resource.
+    #[test]
+    fn a_route_does_not_move_onto_a_resource_that_already_had_an_id() {
+        let dir = scratch("rekey-refused");
+        {
+            let node = start(&dir);
+            route(&node, true);
+        }
+        let mut identity = Identity::open(dir.join(STATE_FILE_NAME));
+        identity.id_for("receiver:lunalux-viewer:window/1");
+        let moved = identity.migrate_keys(&[(
+            "receiver:obs-studio:program".to_string(),
+            "receiver:lunalux-viewer:window/1".to_string(),
+        )]);
+        assert_eq!(moved, 0);
+        let node = node_over(identity);
+        node.register_receiver(&ReceiverRegistration {
+            key: "lunalux-viewer:window/1".into(),
+            ..receiver()
+        })
+        .unwrap();
         assert!(node.due_activations().is_empty());
     }
 

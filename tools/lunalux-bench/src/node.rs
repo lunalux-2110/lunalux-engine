@@ -45,59 +45,6 @@ use tiny_http::{Header, Response, Server};
 /// and the answers come out of a lock held for microseconds.
 const WORKERS: usize = 2;
 
-/// The one thing about a node an operator can reshape while it is
-/// running, and how it is done.
-///
-/// M6-04 shipped four receivers as a compiled-in constant, arguing that
-/// "a setting that changes how many resources a node advertises is a
-/// setting that changes this machine's identity to every controller
-/// watching". The owner's answer (M6-08) is that this is exactly the
-/// operator's decision to make — *"i could decide i want to view 2
-/// streams, it would only advertise 2 streams"* — so the slots come from
-/// `[viewer] slots` and reshaping them is a first-class act rather than
-/// an accident to be prevented.
-///
-/// What survives from M6-04 is everything that made it right: the slots
-/// are declared up front (ADR 0018), so a controller can route here
-/// before a window exists, and identity is per slot *name*, so keeping a
-/// name keeps its UUID and a controller's saved route with it.
-///
-/// Registration is idempotent, so calling this on every launch — and
-/// again after every Save — costs nothing when nothing changed: an
-/// unchanged receiver keeps its version, its counter and whatever it is
-/// carrying. Only slots that are genuinely new, renamed or gone move
-/// `ver_rcv`, which is precisely what that counter is for.
-pub fn declare_slots(node: &Node, config: &Config, machine_label: &str) {
-    let bindings = node.interface_names();
-    let slots = crate::slots::declared(config, machine_label);
-
-    // Anything this node is advertising that the operator has not named
-    // goes, so the machine offers exactly what they asked for and no
-    // more. Its identity stays in the state file, so naming it again
-    // brings back the same resource.
-    let wanted: Vec<&str> = slots.iter().map(|slot| slot.key.as_str()).collect();
-    for state in node.receiver_states() {
-        let ours = crate::slots::name_of_key(&state.key).is_some();
-        if ours && !wanted.contains(&state.key.as_str()) {
-            node.remove_receiver(&state.key);
-        }
-    }
-
-    // Read once per declaration rather than per slot: every slot opens the
-    // same viewer, which finds its decoders in the same place.
-    let media_types = crate::slots::decodable_media_types();
-    for slot in &slots {
-        let registration = slot.registration(bindings.clone(), media_types.clone());
-        // The only way this fails is a key this file wrote, and slot names
-        // were checked for exactly that when they were saved
-        // (`lunalux_config::parse_slot_list`) — so a failure here is a bug
-        // in one of those two places rather than anything an operator did.
-        if let Err(e) = node.register_receiver(&registration) {
-            eprintln!("lunalux-bench: cannot offer {}: {e}", registration.label);
-        }
-    }
-}
-
 /// Where this machine's NMOS node runs: the one interface it is
 /// advertised on and serves IS-04/IS-05 from (ADR 0020).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -179,7 +126,7 @@ pub fn nmos_link(config: &Config) -> Result<NmosLink, String> {
 ///
 /// Public because the node's *name* is settled before the node exists:
 /// `main` needs this to name the advertisement, and the App needs it to
-/// qualify slot labels with the machine they are on. One answer, asked
+/// qualify sender labels with the machine they are on. One answer, asked
 /// for in one place, so those three cannot disagree.
 ///
 /// Note which interface this is: the **control** one. A sender's SDP
@@ -202,7 +149,7 @@ pub fn host(config: &Config) -> String {
 /// set one, and the generated `LunaLux (<address>)` otherwise (M6-02).
 ///
 /// The one place that composes it, so that the node's own name and the
-/// machine half of every sender and slot label (ADR 0024, `slots.rs`)
+/// machine half of every sender label (ADR 0024)
 /// cannot be computed two different ways.
 pub fn machine_label(config: &Config) -> String {
     config.node_label(&host(config))
@@ -283,6 +230,22 @@ pub fn build(config: &Config, config_path: &Path, port: u16) -> Arc<Node> {
              saved identities were carried over, so controllers keep the routes they have."
         );
     }
+    // V-06: the viewer slots this engine used to advertise become LunaLux
+    // Viewer's windows, once, keeping their UUIDs and their routes. Here
+    // for the same reason as the line above: before the node reads an id.
+    match crate::viewer_app::migrate_slots(config, config_path, &mut identity) {
+        Ok(moved) if !moved.is_empty() => lunalux_log::say!(
+            "lunalux-bench: this machine's viewer slots ({}) are now LunaLux Viewer windows. \
+             Their NMOS identities and routes were carried over; open and rename them in \
+             LunaLux Viewer.",
+            moved.join(", ")
+        ),
+        Ok(_) => {}
+        Err(problem) => lunalux_log::say!(
+            "lunalux-bench: this machine's viewer slots could not be moved into LunaLux Viewer \
+             yet: {problem}. The next start tries again."
+        ),
+    }
     let node = Arc::new(Node::new(
         NodeConfig {
             // Two Macs on one bench must not both be called "LunaLux",
@@ -302,13 +265,12 @@ pub fn build(config: &Config, config_path: &Path, port: u16) -> Arc<Node> {
         identity,
     ));
 
-    // This machine's standing destinations, as the operator declared
-    // them. Done here as well as on every Save so that a node is never
-    // briefly a node with nothing to route to.
+    // The sources it offers, declared before they are sending anything so
+    // a controller can route from one in one gesture (M6-07). No
+    // destinations of its own (V-06): the windows an operator opens in
+    // LunaLux Viewer, the wall's tiles and OBS sources register theirs
+    // through the node service.
     let machine_label = config.node_label(&host_for_label);
-    declare_slots(&node, config, &machine_label);
-    // …and the one source it offers, declared before it is sending
-    // anything so a controller can route from it in one gesture (M6-07).
     crate::pattern_sender::declare(&node, config, &machine_label);
     node
 }
@@ -326,7 +288,7 @@ pub fn build(config: &Config, config_path: &Path, port: u16) -> Arc<Node> {
 ///
 /// Read with [`Node::read`], which carries out nothing: this runs on the
 /// registrar's every tick, and a scheduled activation coming due here would
-/// otherwise be done on the node and never reach a slot (N-09). Bench's own
+/// otherwise be done on the node and never reach its application (N-09). Bench's own
 /// timer is what acts on it.
 ///
 /// A node that cannot answer its own `self` route has nothing worth
@@ -358,11 +320,11 @@ pub fn resource_set(node: &Node) -> ResourceSet {
 
 /// What a host does when one of its receivers changes.
 ///
-/// An IS-05 activation is a request to *open a viewer window* (ADR 0018),
-/// which only the App can do — so the doing is handed in rather than
-/// reached for. It keeps this file able to serve a node with nothing behind
-/// it, which is what the node's own tests need and what a future host that
-/// shows streams some other way would want.
+/// Every receiver on this node belongs to an application attached through
+/// the node service (V-06), and the App hands each activation to it — so
+/// the doing is handed in rather than reached for. It keeps this file able
+/// to serve a node with nothing behind it, which is what the node's own
+/// tests need.
 pub type ReceiverAction = Arc<dyn Fn(&ReceiverChange) + Send + Sync>;
 
 /// What a host does when a controller starts or stops one of its senders
@@ -384,7 +346,8 @@ pub struct Actions {
 }
 
 impl Actions {
-    /// A host that opens windows and does nothing about its senders.
+    /// A host that routes its receivers' changes and does nothing about
+    /// its senders.
     pub fn receivers(on_receiver: ReceiverAction) -> Actions {
         Actions {
             on_receiver,
@@ -442,10 +405,10 @@ fn answer(node: &Arc<Node>, on_change: &Actions, mut request: tiny_http::Request
     let _ = request.as_reader().read_to_string(&mut body);
     let answer = node.respond(request.method().as_str(), request.url(), Some(&body));
 
-    // The window opens (or closes) — and the sender starts (or stops) —
-    // before the controller is told the activation landed, so a controller
-    // that immediately reads `active` and looks at the screen sees the
-    // same story from both.
+    // The receiver's application hears of it — and the sender starts (or
+    // stops) — before the controller is told the activation landed, so a
+    // controller that immediately reads `active` and looks at the screen
+    // sees the same story from both.
     for change in &answer.changes {
         (on_change.on_receiver)(change);
     }

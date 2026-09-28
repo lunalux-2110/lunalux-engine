@@ -42,8 +42,7 @@ pub fn start(config: &Config, settings_path: &Path) -> Result<PathBuf, String> {
             .maybe_setting("registry", config.registry.address.clone())
             .maybe_setting("device", config.device.endpoint())
             .setting("send_groups", config.send.groups.describe())
-            .setting("receive_groups", config.receive.groups.describe())
-            .setting("viewer_slots", config.viewer.to_setting());
+            .setting("receive_groups", config.receive.groups.describe());
     lunalux_log::start(options).map_err(|e| e.to_string())
 }
 

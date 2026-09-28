@@ -15,7 +15,7 @@ use lunalux_nmos::registration::RegistrationState;
 use serde_json::{json, Value};
 use tiny_http::{Header, Request, Response, Server};
 
-use crate::app::{App, SlotState};
+use crate::app::App;
 use crate::catalog::{self, Requirement};
 use crate::connections::Routing;
 use crate::demo::{DemoRequest, DemoState};
@@ -26,7 +26,6 @@ use crate::settings;
 use crate::status::BenchStatus;
 use crate::ui;
 use crate::verdict::Verdict;
-use crate::viewers::Claimed;
 use crate::watch::WatchState;
 
 /// How many of a configured send range's groups the Test Pattern Sender panel offers —
@@ -161,26 +160,17 @@ fn handle(app: &Arc<App>, mut request: Request) {
         "/api/streams" => Ok(streams_json(app)),
         "/api/streams/save" => save_stream(app, &body),
         "/api/streams/forget" => forget_stream(app, &body),
-        // This machine's viewer slots (M6-08). One list for both doors:
-        // a slot filled by a controller and one filled from the panel
-        // below it are the same tile, and read the same here.
-        "/api/slots" => Ok(slots_json(&app.slots())),
-        "/api/slots/show" => show_in_slot(app, &body),
-        "/api/slots/clear" => clear_slot(app, &body),
-        "/api/slots/open" => open_slot_window(app, &body),
-        // V-05: a slot's window, asking for a slot, asking what to show,
-        // renaming itself and letting go. Loopback like the rest of this
-        // page — they are this machine's windows talking to its engine.
-        "/api/viewers/open" => open_viewer(app, &body),
-        "/api/viewers/ask" => ask_viewer(app, &body),
-        "/api/viewers/release" => release_viewer(app, &body),
-        "/api/viewers/rename" => rename_viewer(app, &body),
+        // V-06: LunaLux Viewer is an application of its own; this page
+        // links to its page and opens it, and nothing more.
+        "/api/viewer" => Ok(json!({ "page": app.viewer_page() })),
+        "/api/viewer/open" => app
+            .open_viewer_app()
+            .map(|message| json!({ "ok": true, "message": message })),
         "/api/watch" => Ok(watch_json(&app.watch_states(), &app.results())),
         "/api/watch/start" => start_watch(app, &body),
         "/api/watch/stop" => stop_watch(app, &body),
-        // N-14: a standalone Watch window's own half-second report, the
-        // same idea as `/api/viewers/ask`'s counters but with nothing to
-        // ask — the window already knows what to show.
+        // N-14: a standalone Watch window's own half-second report of
+        // what it is receiving — it already knows what to show.
         "/api/watch/report" => report_watch(app, &body),
         "/api/demo" => Ok(demo_json(app)),
         "/api/demo/start" => start_demo(app, &body),
@@ -579,31 +569,6 @@ fn start_watch(app: &Arc<App>, body: &str) -> Result<Value, String> {
     Ok(json!({ "ok": true }))
 }
 
-/// Puts a stream the operator has in hand into a named slot — the manual
-/// door of M6-08's "one slot, two doors".
-fn show_in_slot(app: &Arc<App>, body: &str) -> Result<Value, String> {
-    let body: Value = serde_json::from_str(body).unwrap_or(Value::Null);
-    let slot = body
-        .get("slot")
-        .and_then(Value::as_str)
-        .ok_or("No slot was named.")?;
-    let sdp = body
-        .get("sdp")
-        .and_then(Value::as_str)
-        .filter(|sdp| !sdp.trim().is_empty())
-        .ok_or("There is no SDP to show — paste one, or pick a saved stream.")?;
-    Ok(json!({ "ok": true, "message": app.show_in_slot(slot, sdp)? }))
-}
-
-fn clear_slot(app: &Arc<App>, body: &str) -> Result<Value, String> {
-    let body: Value = serde_json::from_str(body).unwrap_or(Value::Null);
-    let slot = body
-        .get("slot")
-        .and_then(Value::as_str)
-        .ok_or("No slot was named.")?;
-    Ok(json!({ "ok": true, "message": app.clear_slot(slot)? }))
-}
-
 /// Stops one LunaLux process by pid (R-24).
 ///
 /// The pid is checked against this machine's own process table by
@@ -770,14 +735,6 @@ fn status_json(status: &BenchStatus, discovered: &Directory, app: &Arc<App>) -> 
             "expected_packet_rate": c.expected_packet_rate,
             "arriving_packet_rate": c.arriving_packet_rate,
             "note": c.note,
-        })).collect::<Vec<_>>(),
-        // What has been routed *to* this machine, when there is something
-        // to say about it (M6-04). Almost always empty: it carries the one
-        // thing NMOS itself cannot express, which is why a stream that was
-        // routed here could not be shown.
-        "receivers": app.receiver_notes().iter().map(|(label, note)| json!({
-            "label": label,
-            "note": note,
         })).collect::<Vec<_>>(),
         // Whether this machine is on an NMOS registry, and which one
         // (N-04). Said rather than left to be inferred from the node list:
@@ -1129,87 +1086,10 @@ fn watch_json(states: &[WatchState], results: &ResultsStore) -> Value {
     })
 }
 
-/// This machine's slots, as the Viewer tab draws them.
-///
-/// The advertised label travels with every one of them: it is what a
-/// controller on another machine will be looking at, and the operator who
-/// named the slot is the only person who can tell whether that reads
-/// right (M6-08).
-fn slots_json(slots: &[SlotState]) -> Value {
-    json!({
-        "slots": slots.iter().map(|slot| json!({
-            "name": slot.name,
-            "label": slot.label,
-            "source": slot.source.as_str(),
-            // V-05: each slot is a window of its own, open or not.
-            "window": slot.window_open,
-            "problem": slot.problem,
-            "note": slot.note,
-        })).collect::<Vec<_>>(),
-    })
-}
-
-/// What a slot's window is told (V-05) — see `crate::viewers`.
-fn viewer_json(answer: &crate::app::ViewerAnswer) -> Value {
-    let (yours, held_by) = match answer.answer.claimed {
-        Claimed::Yours => (true, None),
-        Claimed::Taken { by } => (false, Some(by)),
-    };
-    json!({
-        "name": answer.name,
-        "label": answer.label,
-        "yours": yours,
-        "held_by": held_by,
-        "feed": answer.answer.feed.as_ref().map(|feed| json!({
-            "sdp": feed.sdp,
-            "via": feed.via.as_str(),
-        })),
-    })
-}
-
-/// The window's process id, which is what a slot's claim is held by.
-fn pid_of(body: &Value) -> Result<u32, String> {
-    body.get("pid")
-        .and_then(Value::as_u64)
-        .and_then(|pid| u32::try_from(pid).ok())
-        .ok_or_else(|| "A viewer window must say which process it is.".to_string())
-}
-
-fn name_of(body: &Value) -> Result<&str, String> {
-    body.get("name")
-        .and_then(Value::as_str)
-        .ok_or_else(|| "No viewer was named.".to_string())
-}
-
-/// A window opening from the app icon asks for a slot to be.
-fn open_viewer(app: &Arc<App>, body: &str) -> Result<Value, String> {
-    let body: Value = serde_json::from_str(body).unwrap_or(Value::Null);
-    Ok(viewer_json(&app.open_viewer(pid_of(&body)?)?))
-}
-
-/// A slot's window asking what to show. A slot that is no longer one of
-/// this machine's is not an error to the window but an answer — it was
-/// deleted in Settings, and its window closes.
-fn ask_viewer(app: &Arc<App>, body: &str) -> Result<Value, String> {
-    let body: Value = serde_json::from_str(body).unwrap_or(Value::Null);
-    let problem = body
-        .get("problem")
-        .and_then(Value::as_str)
-        .map(str::to_string);
-    // N-13: absent from a window older than the report; `null` from one
-    // receiving nothing.
-    let counters = body.get("counters").map(counters_of);
-    match app.ask_viewer(name_of(&body)?, pid_of(&body)?, problem, counters) {
-        Ok(answer) => Ok(viewer_json(&answer)),
-        Err(message) => Ok(json!({ "gone": true, "error": message })),
-    }
-}
-
-/// A standalone Watch window's own half-second report (N-14): the same
-/// shape a slot window's ask carries its counters in, but one-way — a
+/// A standalone Watch window's own half-second report (N-14), one-way — a
 /// Watch window already knows what to show, so there is nothing to answer.
 /// Every channel the window's process is showing goes in one request, the
-/// way `lunalux-viewer-dev`'s `slot::Follow` sends one window's counters.
+/// way `lunalux-viewer-dev` sends one window's counters.
 ///
 /// A key this machine's Watch session is not currently showing is quietly
 /// ignored (`App::report_watch`): a channel just dropped from the set, or
@@ -1245,33 +1125,6 @@ fn counters_of(value: &Value) -> Option<lunalux_node_service::Counters> {
         packets_lost: count("packets_lost"),
         frames_damaged: count("frames_damaged"),
     })
-}
-
-fn release_viewer(app: &Arc<App>, body: &str) -> Result<Value, String> {
-    let body: Value = serde_json::from_str(body).unwrap_or(Value::Null);
-    Ok(json!({ "released": app.release_viewer(name_of(&body)?, pid_of(&body)?) }))
-}
-
-fn rename_viewer(app: &Arc<App>, body: &str) -> Result<Value, String> {
-    let body: Value = serde_json::from_str(body).unwrap_or(Value::Null);
-    let to = body
-        .get("to")
-        .and_then(Value::as_str)
-        .ok_or("No new name was given.")?;
-    Ok(viewer_json(&app.rename_viewer(
-        name_of(&body)?,
-        to,
-        pid_of(&body)?,
-    )?))
-}
-
-fn open_slot_window(app: &Arc<App>, body: &str) -> Result<Value, String> {
-    let body: Value = serde_json::from_str(body).unwrap_or(Value::Null);
-    let slot = body
-        .get("slot")
-        .and_then(Value::as_str)
-        .ok_or("No slot was named.")?;
-    Ok(json!({ "ok": true, "message": app.open_slot_window(slot)? }))
 }
 
 /// The Test Pattern Sender panel's state, plus the destination groups it can offer —

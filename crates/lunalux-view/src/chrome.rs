@@ -199,6 +199,11 @@ pub enum MenuKind {
     /// most one; a second is drawn in the window's menu and otherwise
     /// ignored.
     Settings,
+    /// A new window (V-06): a command, and the one ⌘N (Ctrl+N off macOS)
+    /// chooses. Choosing it opens a name field in the window first — a new
+    /// window is a deliberate act that asks for its name — and the name
+    /// goes to [`WallMenu::named`], not [`WallMenu::choose`].
+    NewWindow,
     /// Shown, greyed, and not clickable: the detail line says why.
     Unavailable,
 }
@@ -213,6 +218,13 @@ pub trait WallMenu: Send {
     /// The operator clicked `id`. Called on the window thread, so it must
     /// hand the work to a thread of the tool's and return at once (V-02).
     fn choose(&self, id: &str);
+
+    /// The operator chose the [`MenuKind::NewWindow`] line `id` and typed
+    /// `name` for the window (V-06). On the window thread, like
+    /// [`WallMenu::choose`]. A tool with no such line never hears this.
+    fn named(&self, id: &str, name: String) {
+        let _ = (id, name);
+    }
 }
 
 /// Everything a window needs to behave as an operator's wall (MV-10).
@@ -413,7 +425,7 @@ pub(crate) fn draw_menu(
                             let mut value = on;
                             ui.checkbox(&mut value, item.label.as_str()).clicked()
                         }
-                        MenuKind::Action | MenuKind::Settings => {
+                        MenuKind::Action | MenuKind::Settings | MenuKind::NewWindow => {
                             ui.button(item.label.as_str()).clicked()
                         }
                         MenuKind::Unavailable => {
@@ -452,6 +464,14 @@ pub(crate) fn menu_hint() -> &'static str {
 pub(crate) fn settings_id(tool: &[MenuItem]) -> Option<&str> {
     tool.iter()
         .find(|item| item.kind == MenuKind::Settings)
+        .map(|item| item.id.as_str())
+}
+
+/// The tool's new-window line, if it offers one: what ⌘N and the menu
+/// bar's *New Window…* choose (V-06).
+pub(crate) fn new_window_id(tool: &[MenuItem]) -> Option<&str> {
+    tool.iter()
+        .find(|item| item.kind == MenuKind::NewWindow)
         .map(|item| item.id.as_str())
 }
 
@@ -525,6 +545,21 @@ pub(crate) fn bar_lines(
         ));
         lines.push(BarLine::Separator);
     }
+    // V-06: a new window, on the key every Mac app has it on.
+    let new_window = new_window_id(tool);
+    if let Some(line) = tool
+        .iter()
+        .find(|line| Some(line.id.as_str()) == new_window)
+    {
+        lines.push(item(
+            &line.label,
+            BarKey::Command('n'),
+            false,
+            true,
+            line.detail.as_ref(),
+            MenuChoice::Tool(line.id.clone()),
+        ));
+    }
     lines.push(item(
         if menu_open { "Hide Menu" } else { "Show Menu" },
         BarKey::F1,
@@ -543,7 +578,7 @@ pub(crate) fn bar_lines(
     ));
     let rest: Vec<&MenuItem> = tool
         .iter()
-        .filter(|line| Some(line.id.as_str()) != settings)
+        .filter(|line| Some(line.id.as_str()) != settings && Some(line.id.as_str()) != new_window)
         .collect();
     if !rest.is_empty() {
         lines.push(BarLine::Separator);
@@ -551,7 +586,7 @@ pub(crate) fn bar_lines(
     for line in rest {
         let (checked, enabled) = match line.kind {
             MenuKind::Toggle(on) => (on, true),
-            MenuKind::Action | MenuKind::Settings => (false, true),
+            MenuKind::Action | MenuKind::Settings | MenuKind::NewWindow => (false, true),
             MenuKind::Unavailable => (false, false),
         };
         lines.push(item(
@@ -585,6 +620,19 @@ pub(crate) fn quit_prompt(name: &str, showing: usize) -> Vec<String> {
             n => format!("{n} tiles are showing pictures."),
         },
         "The wall leaves the network until it is opened again.".to_string(),
+    ]
+}
+
+/// What quitting a desk of windows asks (V-06), when any is showing a
+/// picture. `app` is what the operator calls it: "LunaLux Viewer".
+pub(crate) fn desk_quit_prompt(app: &str, showing: usize) -> Vec<String> {
+    vec![
+        format!("Quit {app}?"),
+        match showing {
+            1 => "1 window is showing a picture.".to_string(),
+            n => format!("{n} windows are showing pictures."),
+        },
+        format!("Its windows leave the network until {app} is opened again."),
     ]
 }
 
@@ -834,9 +882,47 @@ pub(crate) fn debug_lines(
     lines
 }
 
+/// The debug block's raster line (V-06): the raster the stream is sent
+/// at, and the pixels this window actually has for it — the answer to
+/// "is it really 4K?". The picture is letterboxed into the tile, so the
+/// second figure is the tile's size in device pixels, and the scale says
+/// how far the picture was shrunk (or grown) to fit.
+pub(crate) fn raster_line(stream: Option<(u32, u32)>, tile: (u32, u32)) -> String {
+    let (tw, th) = tile;
+    match stream {
+        None => format!("raster — · tile {tw}x{th} px"),
+        Some((w, h)) if w == 0 || h == 0 => format!("raster — · tile {tw}x{th} px"),
+        Some((w, h)) => {
+            let scale = (f64::from(tw) / f64::from(w)).min(f64::from(th) / f64::from(h));
+            if (scale - 1.0).abs() < 0.005 {
+                format!("raster {w}x{h} · shown 1:1")
+            } else {
+                format!(
+                    "raster {w}x{h} · tile {tw}x{th} px ({:.0} %)",
+                    scale * 100.0
+                )
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// V-06: "is it really 4K?" has an answer on the window.
+    #[test]
+    fn the_raster_line_says_what_is_sent_and_what_it_is_shown_at() {
+        assert_eq!(
+            raster_line(Some((3840, 2160)), (1920, 1080)),
+            "raster 3840x2160 · tile 1920x1080 px (50 %)"
+        );
+        assert_eq!(
+            raster_line(Some((1920, 1080)), (1920, 1080)),
+            "raster 1920x1080 · shown 1:1"
+        );
+        assert_eq!(raster_line(None, (960, 540)), "raster — · tile 960x540 px");
+    }
 
     fn at(start: Instant, ms: u64) -> Instant {
         start + Duration::from_millis(ms)
@@ -1199,5 +1285,33 @@ mod tests {
         );
         assert_eq!(settings_id(&[]), None);
         assert_eq!(settings_id(&tool_lines()), Some("page"));
+    }
+
+    /// V-06: a tool that makes windows gets *New Window…* on ⌘N, right
+    /// under Settings, and not again among its other lines.
+    #[test]
+    fn a_new_window_line_is_on_command_n() {
+        let state = ChromeState::new(true, false, false);
+        let mut tool = tool_lines();
+        tool.push(MenuItem {
+            id: "new".to_string(),
+            label: "New Window…".to_string(),
+            detail: None,
+            kind: MenuKind::NewWindow,
+        });
+        let lines = bar_lines("LunaLux Viewer", &state, false, &tool);
+        let (title, key) = match &lines[2] {
+            BarLine::Item { title, key, .. } => (title.as_str(), *key),
+            other => panic!("{other:?}"),
+        };
+        assert_eq!((title, key), ("New Window…", BarKey::Command('n')));
+        assert_eq!(
+            titles(&lines)
+                .iter()
+                .filter(|t| t.as_str() == "New Window…")
+                .count(),
+            1
+        );
+        assert_eq!(new_window_id(&tool), Some("new"));
     }
 }

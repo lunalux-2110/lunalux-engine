@@ -1907,13 +1907,18 @@ name = "lunalux-viewer-dev"
 version = "0.0.1"
 dependencies = [
  "clap",
+ "libc",
+ "lunalux-codec-host",
  "lunalux-config",
  "lunalux-log",
  "lunalux-nmos",
+ "lunalux-node-service",
  "lunalux-pcap",
+ "lunalux-sdp",
  "lunalux-stream",
  "lunalux-view",
  "serde_json",
+ "tiny_http",
 ]
 
 [[package]]

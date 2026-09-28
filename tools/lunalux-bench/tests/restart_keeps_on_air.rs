@@ -2,20 +2,17 @@
 //! air here either.
 //!
 //! ADR 0022's addendum §2 is about the node's host, and Bench *is* the
-//! host — so its own viewer slots and its own pattern-sender rows must come
-//! back the way a controller left them, exactly as an OBS source does
-//! (`crates/lunalux-node-service/tests/loopback.rs` has that half). A
-//! controller routes a stream to the Program slot and starts a pattern
-//! row; Bench quits — its viewer closes and its generator stops as it
-//! goes, which it reports — and a new Bench over the same settings
-//! directory opens the same window and starts the same generator, with
-//! nobody having asked again.
+//! host — so its own pattern-sender rows must come back the way a
+//! controller left them, exactly as an OBS source does
+//! (`crates/lunalux-node-service/tests/loopback.rs` has that half; since
+//! V-06 viewer windows are LunaLux Viewer's, and come back the same way).
+//! A controller starts a pattern row; Bench quits — its generator stops as
+//! it goes, which it reports — and a new Bench over the same settings
+//! directory starts the same generator, with nobody having asked again.
 //!
-//! No socket, no window, no generator: the node is driven the way Bench's
-//! own server drives it (a request in, each change handed to the App), and
-//! a fake launcher stands in for `viewer-dev` and `lunalux-pattern`. The
-//! window's own half — asking Bench what its slot should show (V-05) — is
-//! played by the test, through the same `App` call the page's route makes.
+//! No socket, no generator: the node is driven the way Bench's own server
+//! drives it (a request in, each change handed to the App), and a fake
+//! launcher stands in for `lunalux-pattern`.
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -37,11 +34,9 @@ const SDP: &str = "v=0\r\n\
     exactframerate=60; colorimetry=BT709; PM=2110GPM; SSN=ST2110-20:2017; TP=2110TPN;\r\n\
     a=mediaclk:direct=0\r\n";
 
-/// What each start of Bench asked to launch: the slot each window was
-/// opened for, and how many generators.
+/// What each start of Bench asked to launch: how many generators.
 #[derive(Default)]
 struct Launched {
-    viewers: Vec<String>,
     patterns: usize,
     /// Each `lunalux-pattern`'s command line, in launch order (N-11).
     pattern_args: Vec<Vec<String>>,
@@ -79,10 +74,7 @@ impl ProcessLauncher for FakeLauncher {
     ) -> Result<Box<dyn LaunchedProcess>, String> {
         let mut launched = self.0.lock().unwrap();
         match binary {
-            Binary::Viewer => {
-                let slot = arg(args, "--slot").first().map(|s| s.to_string());
-                launched.viewers.push(slot.unwrap_or_default());
-            }
+            Binary::Viewer => panic!("Bench opens no viewer windows for routes (V-06)"),
             Binary::Pattern if launched.refuse_patterns => {
                 return Err("lunalux-pattern is not installed on this machine".to_string());
             }
@@ -105,7 +97,6 @@ fn start(directory: &Path) -> (Arc<App>, Arc<Mutex<Launched>>) {
     let mut config = lunalux_config::Config::default();
     config.bench.results = directory.join("results");
     config.streams.directory = directory.join("streams");
-    config.viewer.slots = vec!["Program".to_string()];
     let launched = Arc::new(Mutex::new(Launched::default()));
     let app = App::new_with_launcher(
         config,
@@ -174,15 +165,6 @@ fn until(what: &str, mut done: impl FnMut() -> bool) {
     panic!("waited ten seconds for {what}");
 }
 
-/// A window was opened for Program, and — asked the way that window asks
-/// (V-05) — Program is showing `sdp`.
-fn shows(app: &App, launched: &Mutex<Launched>, sdp: &str) -> bool {
-    launched.lock().unwrap().viewers.last().map(String::as_str) == Some("Program")
-        && app
-            .ask_viewer("Program", 4242, None, None)
-            .is_ok_and(|asked| asked.answer.feed.is_some_and(|feed| feed.sdp == sdp))
-}
-
 fn scratch(name: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("lunalux-bench-n07-{}-{name}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
@@ -191,26 +173,11 @@ fn scratch(name: &str) -> PathBuf {
 }
 
 #[test]
-fn a_restarted_bench_puts_its_own_slots_and_rows_back_on_air() {
+fn a_restarted_bench_puts_its_own_rows_back_on_air() {
     let dir = scratch("own");
 
-    // The first Bench: a controller routes a stream to the Program slot
-    // and starts a pattern row.
+    // The first Bench: a controller starts a pattern row.
     let (first, launched) = start(&dir);
-    let receiver = listed(&first, "receivers")
-        .into_iter()
-        .next()
-        .expect("the Program slot is a destination");
-    patch(
-        &first,
-        "receivers",
-        &receiver,
-        json!({
-            "master_enable": true,
-            "transport_file": { "type": "application/sdp", "data": SDP },
-            "activation": { "mode": "activate_immediate" },
-        }),
-    );
     let sender = listed(&first, "senders")
         .into_iter()
         .next()
@@ -221,82 +188,49 @@ fn a_restarted_bench_puts_its_own_slots_and_rows_back_on_air() {
         &sender,
         json!({ "master_enable": true, "activation": { "mode": "activate_immediate" } }),
     );
-    until("the first Bench to open the slot", || {
-        shows(&first, &launched, SDP)
-    });
     until("the first Bench to start the row", || {
         launched.lock().unwrap().patterns == 1
     });
 
-    // Quitting: the window and the generator go with the process, and
-    // Bench says so — which is not a controller unrouting anything.
-    for state in first.node().receiver_states() {
-        first.node().receiver_closed(&state.key);
-    }
+    // Quitting: the generator goes with the process, and Bench says so —
+    // which is not a controller switching anything off.
     for state in first.node().sender_states() {
         first.node().sender_transmitting(&state.key, false);
     }
     drop(first);
 
     // The second Bench, same settings directory. Its ticks hand it what
-    // was on air; nobody has asked again. The window waits out the startup
-    // grace (V-05), which is a window from before the restart's chance to
-    // claim its slot first — this test has none, so one is opened.
+    // was on air; nobody has asked again.
     let (second, launched) = start(&dir);
-    until("the Program slot to open on the same stream", || {
-        second.reconcile_receivers();
-        shows(&second, &launched, SDP)
-    });
     until("the pattern row to start again", || {
+        second.reconcile_receivers();
         launched.lock().unwrap().patterns == 1
     });
-    let program = second
-        .node()
-        .receiver_states()
-        .into_iter()
-        .next()
-        .expect("the slot");
-    assert!(program.receiving);
-    assert_eq!(program.destination, Some(("239.21.10.4".to_string(), 5004)));
     drop(second);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// N-09: a **scheduled** activation reaches Bench's own slot and row even
-/// when something inside Bench reads the node as it comes due.
+/// N-09: a **scheduled** activation reaches Bench's own row even when
+/// something inside Bench reads the node as it comes due.
 ///
 /// The node carries out a due activation for whoever reads it first. The
 /// registrar re-reads this machine's node on every tick
 /// (`lunalux_bench::node::resource_set`) and has no use for a route — so
 /// before N-09 a controller's activation that came due during that read
-/// was done *on the node* and then dropped: the node said routed, and no
-/// window opened. Bench's own timer must be the one that acts on it.
+/// was done *on the node* and then dropped: the node said sending, and no
+/// generator started. Bench's own timer must be the one that acts on it.
 #[test]
 fn a_scheduled_activation_reaches_bench_even_if_the_advertiser_reads_first() {
     let dir = scratch("scheduled");
     let (app, launched) = start(&dir);
-    let receiver = listed(&app, "receivers")
-        .into_iter()
-        .next()
-        .expect("the Program slot is a destination");
     let sender = listed(&app, "senders")
         .into_iter()
         .next()
         .expect("a pattern row is a source");
 
-    // A few hundred milliseconds out, so neither request carries out the
-    // other's: every request to the node first does whatever is due.
+    // A few hundred milliseconds out, so the request does not carry it
+    // out itself: every request to the node first does whatever is due.
     let soon = json!({ "mode": "activate_scheduled_relative", "requested_time": "0:300000000" });
-    patch(
-        &app,
-        "receivers",
-        &receiver,
-        json!({
-            "master_enable": true,
-            "transport_file": { "type": "application/sdp", "data": SDP },
-            "activation": soon,
-        }),
-    );
     patch(
         &app,
         "senders",
@@ -307,13 +241,9 @@ fn a_scheduled_activation_reaches_bench_even_if_the_advertiser_reads_first() {
     std::thread::sleep(std::time::Duration::from_millis(400));
     // Due now. The advertiser's tick lands first…
     let _ = lunalux_bench::node::resource_set(&app.node());
-    // …then Bench's own, which keeps ticking: a window this early in
-    // Bench's life waits out the startup grace (V-05).
-    until("the Program slot to open on the stream", || {
-        app.reconcile_receivers();
-        shows(&app, &launched, SDP)
-    });
+    // …then Bench's own.
     until("the pattern row to start", || {
+        app.reconcile_receivers();
         launched.lock().unwrap().patterns == 1
     });
     drop(app);

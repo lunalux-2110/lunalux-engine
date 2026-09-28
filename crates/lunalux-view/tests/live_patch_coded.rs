@@ -261,6 +261,11 @@ fn run_for(sources: &RunningSources, how_long: Duration) {
     while Instant::now() < until {
         for stream in sources.streams() {
             while stream.frames().try_recv().is_some() {}
+            // A compressed tile's frames arrive as GPU planes where the
+            // window takes them that way (LX-09, V-06).
+            if let Some(frames) = stream.gpu_frames() {
+                while frames.try_recv().is_some() {}
+            }
         }
         thread::sleep(Duration::from_millis(2));
     }

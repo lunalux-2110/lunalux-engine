@@ -87,8 +87,8 @@ pub struct LiveOptions {
 /// Which consumer path a compressed `probe live` measures (LX-09).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
 pub enum Consumer {
-    /// What this platform's viewer takes: GPU planes on Linux, packed
-    /// frames on macOS — so the numbers are the ones a window pays.
+    /// What this platform's viewer takes: GPU planes on Linux and macOS
+    /// — so the numbers are the ones a window pays.
     Auto,
     /// Decoded frames left on the GPU (dma-bufs on Linux, IOSurfaces on
     /// macOS). Nothing is packed and nothing is read back.

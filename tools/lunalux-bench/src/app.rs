@@ -45,7 +45,6 @@ use crate::sdp_paste::{self, Understood};
 use crate::settings;
 use crate::started::StartedRows;
 use crate::status::{self, BenchStatus};
-use crate::viewers::{self, Answer, Claimed, Feed, Happened, Via, Viewers};
 use crate::watch::{self, WatchHandle, WatchState};
 
 /// How often the bench status refreshes when nobody is running a test.
@@ -122,25 +121,11 @@ pub struct App {
     /// exactly the reason above: a row that vanishes when the window
     /// closes takes its snapshot link with it.
     finished_watches: Mutex<HashMap<String, WatchState>>,
-    /// Every viewer slot's window and what it is showing (V-05). Not the
-    /// Watch session above: a slot's window is its own process, opened by
-    /// the operator or by a route, and closed only by the operator.
-    viewers: Mutex<Viewers>,
-    /// What each slot's window says it is receiving, by slot key (N-13):
-    /// a window sends its stream's running totals every time it asks, and
-    /// these turn them into the report the node service files for that
-    /// slot's receiver.
-    viewer_meters: Mutex<HashMap<String, lunalux_node_service::Meter>>,
     /// What a standalone Watch window says it is receiving, by channel
-    /// label (N-14): the same idea as `viewer_meters`, for `viewer-dev
-    /// --sdp`, which is not a viewer slot and asks nothing of `self.viewers`
-    /// — it already knows what to show, and only reports what arrived.
+    /// label (N-14): `viewer-dev --sdp` already knows what to show, and
+    /// only reports what arrived, which these turn into the report the
+    /// utilization page reads.
     watch_meters: Mutex<HashMap<String, lunalux_node_service::Meter>>,
-    /// The port this page is served on, fixed at startup — what a window
-    /// this machine starts is told to ask for its feed on. The settings'
-    /// own port can be changed by a Save and only takes effect on the next
-    /// start, so it is not the same thing.
-    page_port: u16,
     /// This machine's Test Pattern Sender rows — one continuous
     /// `lunalux-pattern` session each, optionally patched onto a box's
     /// receiver (M4-11, N of them at G-02, named at ADR 0024).
@@ -233,18 +218,14 @@ pub struct App {
     /// that change it (M6-05). Starts with discovery, since a controller
     /// with nothing to control is not worth a thread.
     connections: Mutex<Option<Arc<Connections>>>,
-    /// What this machine's own receivers are doing, in words, for the one
-    /// case NMOS cannot express: a stream was routed here that this
-    /// machine could not open a window for (M6-04). Keyed by slot name.
-    receiver_notes: Mutex<Vec<(String, String)>>,
     /// The name this machine goes by on the network, fixed at startup for
     /// the same reason the node's own label is (`interfaces/
     /// configuration.md`): a node that renames itself mid-session is a
     /// different node to everything watching it.
     ///
-    /// Every slot's advertised label is built from this, so it is settled
-    /// once here rather than recomputed per slot against settings that
-    /// may have been saved since (M6-08, `crate::slots`).
+    /// Every sender row's advertised label is built from this, so it is
+    /// settled once here rather than recomputed per row against settings
+    /// that may have been saved since (ADR 0024).
     machine_label: String,
     /// The address this machine's node was built with — what a controller
     /// reads back in `href`, `manifest_href` and the generated
@@ -279,57 +260,14 @@ pub struct App {
     hosted_registry: Mutex<Option<SocketAddr>>,
 }
 
-/// Which door filled a slot — or that nothing has.
-///
-/// The distinction is worth drawing because the two are undone
-/// differently from the operator's side: a stream a controller routed
-/// here goes when that controller unroutes it (or when this machine
-/// closes the window and says so), while one pasted in here is this
-/// machine's own to stop.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SlotSource {
-    /// Nothing is in it. Still a destination — that is the whole point of
-    /// declaring slots up front (ADR 0018).
-    Empty,
-    /// Fed here, from a pasted or saved SDP.
-    Manual,
-    /// Routed here by a controller over IS-05.
-    Nmos,
-}
-
-impl SlotSource {
-    pub fn as_str(&self) -> &'static str {
-        match self {
-            SlotSource::Empty => "empty",
-            SlotSource::Manual => "manual",
-            SlotSource::Nmos => "nmos",
-        }
-    }
-}
-
-/// One slot as the Viewer tab draws it.
-#[derive(Debug, Clone)]
-pub struct SlotState {
-    /// What the operator called it.
-    pub name: String,
-    /// What a controller on another machine sees (`crate::slots`).
-    pub label: String,
-    pub source: SlotSource,
-    /// Whether this slot's window is open (V-05) — or one is on its way.
-    pub window_open: bool,
-    /// What the window said it could not do with what it was given.
-    pub problem: Option<String>,
-    /// The one thing NMOS cannot express: a sentence about a route that
-    /// arrived and could not be shown (M6-04).
-    pub note: Option<String>,
-}
-
 /// What an engine has on air (R-43): see [`App::on_air`].
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct OnAir {
     /// The pattern rows sending, by name.
     pub sending: Vec<String>,
-    /// The viewer slots showing something, by name.
+    /// The Watch channels this engine's own viewer window is showing, by
+    /// name — it closes with the engine (P-03). LunaLux Viewer's windows
+    /// are an application of their own and are not counted (V-06).
     pub receiving: Vec<String>,
 }
 
@@ -338,25 +276,6 @@ impl OnAir {
     pub fn is_empty(&self) -> bool {
         self.sending.is_empty() && self.receiving.is_empty()
     }
-}
-
-/// When a window a slot needs may open (V-05).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Opening {
-    /// At once: a controller has just routed here.
-    Now,
-    /// On the status tick, once Bench has been up long enough — see
-    /// [`App::apply_receiver_change_then`].
-    OnTick,
-}
-
-/// What a slot's window is told when it asks (V-05): which slot it is,
-/// what the network calls it, and what to show.
-#[derive(Debug, Clone)]
-pub struct ViewerAnswer {
-    pub name: String,
-    pub label: String,
-    pub answer: Answer,
 }
 
 /// Whether `requested` actually asks to change `setting` from what
@@ -478,7 +397,6 @@ impl App {
         // the same string `/api/status` reports.
         node_service.set_host_version(crate::VERSION);
         let started = StartedRows::beside(&config_path);
-        let page_port = settings.config.bench.port;
         Arc::new(Self {
             node,
             node_service,
@@ -488,7 +406,6 @@ impl App {
             discovery: Mutex::new(None),
             registrar: Mutex::new(None),
             connections: Mutex::new(None),
-            receiver_notes: Mutex::new(Vec::new()),
             settings: Mutex::new(settings),
             config_path,
             status: Mutex::new(status),
@@ -496,10 +413,7 @@ impl App {
             receiving: Receiving::new(),
             watch: Mutex::new(None),
             finished_watches: Mutex::new(HashMap::new()),
-            viewers: Mutex::new(Viewers::new(std::time::Instant::now())),
-            viewer_meters: Mutex::new(HashMap::new()),
             watch_meters: Mutex::new(HashMap::new()),
-            page_port,
             demos: Mutex::new(HashMap::new()),
             started,
             resumed: AtomicBool::new(false),
@@ -544,6 +458,20 @@ impl App {
     /// the poller that expires its leases.
     pub fn node_service(&self) -> Arc<Service> {
         Arc::clone(&self.node_service)
+    }
+
+    /// LunaLux Viewer's settings page (V-06), where its windows are made,
+    /// named and removed — the port its own file names, or its default.
+    pub fn viewer_page(&self) -> String {
+        crate::viewer_app::page_url(&self.config_path)
+    }
+
+    /// Opens LunaLux Viewer as the operator would from its icon (V-06).
+    /// Viewer is an application of its own: it is not this engine's child
+    /// and does not close when the engine does.
+    pub fn open_viewer_app(&self) -> Result<String, String> {
+        self.launcher.open_app(crate::launcher::Binary::Viewer)?;
+        Ok("Opening LunaLux Viewer.".to_string())
     }
 
     /// Brings this machine's PTP follower into line with `config`
@@ -672,7 +600,7 @@ impl App {
     }
 
     /// What this engine has on air right now: the rows sending and the
-    /// slots showing something. What "Quit LunaLux" asks about before it
+    /// channels its Watch window is showing. What "Quit LunaLux" asks about before it
     /// stops them (R-43); empty means nothing would go dark.
     pub fn on_air(&self) -> OnAir {
         let mut sending: Vec<String> = self
@@ -687,10 +615,9 @@ impl App {
             sending.push("a test pattern".to_string());
         }
         let receiving = self
-            .slots()
-            .into_iter()
-            .filter(|slot| slot.source != SlotSource::Empty)
-            .map(|slot| slot.name)
+            .live_watch_sources()
+            .iter()
+            .map(|source| source.label().to_string())
             .collect();
         OnAir { sending, receiving }
     }
@@ -946,403 +873,17 @@ impl App {
             })
     }
 
-    /// This machine's viewer slots, as the Viewer tab draws them: what
-    /// each one is called here, what it is called to everybody else, and
-    /// what — if anything — it is showing.
-    ///
-    /// Built from the settings rather than from the node, so a slot the
-    /// operator has just named appears immediately and in the order they
-    /// listed it; the node is then asked what each one is *doing*. A slot
-    /// with no answer from either is empty, which is a state worth drawing
-    /// rather than an absence (ADR 0018: the destination stands whether or
-    /// not a window is open).
-    pub fn slots(&self) -> Vec<SlotState> {
-        let declared = crate::slots::declared(&self.config(), &self.machine_label);
-        let routed: HashMap<String, ReceiverChange> = self
-            .node()
-            .receiver_states()
-            .into_iter()
-            .map(|state| (state.key.clone(), state))
-            .collect();
-        let notes = self.receiver_notes();
-        let now = std::time::Instant::now();
-        let viewers = self.viewers.lock().unwrap();
-
-        declared
-            .into_iter()
-            .map(|slot| {
-                let window = viewers.state(&slot.name, now);
-                // Which door this arrived through. NMOS is the authority
-                // on itself: if a controller has this receiver enabled,
-                // that is what the window is showing, whatever else was
-                // pointed at it earlier.
-                let filled_by_nmos = routed.get(&slot.key).is_some_and(|r| r.receiving);
-                // A route the window could not show is no longer received,
-                // and is not this machine's own picture either.
-                let source = match (filled_by_nmos, window.feed.map(|feed| feed.via)) {
-                    (true, _) => SlotSource::Nmos,
-                    (false, Some(Via::Manual)) => SlotSource::Manual,
-                    (false, _) => SlotSource::Empty,
-                };
-                SlotState {
-                    label: slot.label,
-                    source,
-                    window_open: window.open,
-                    problem: window.problem,
-                    note: notes
-                        .iter()
-                        .find(|(who, _)| *who == slot.name)
-                        .map(|(_, note)| note.clone()),
-                    name: slot.name,
-                }
-            })
-            .collect()
-    }
-
-    /// Puts a stream the operator already has in hand into a named slot —
-    /// the manual door, and the reason a slot is not merely an NMOS
-    /// receiver.
-    ///
-    /// The brief's *"one slot, two doors, same window tile"*: this and an
-    /// IS-05 activation both end up in [`App::start_watch_sdp`] under the
-    /// slot's name, so the tile, the Watch list and the slot card are one
-    /// thing seen from three places. Whatever the slot was showing stops
-    /// first, because pointing a tile somewhere else is a stop and a
-    /// start.
-    ///
-    /// No device is consulted, which is the whole point of the manual
-    /// path (`goals/app-family.md`: manual paths are permanent
-    /// first-class features): the receiving half of a two-machine test has
-    /// no box in the chain at all.
-    pub fn show_in_slot(&self, slot: &str, sdp: &str) -> Result<String, String> {
-        let slot = self.find_slot(slot)?;
-        // Understood before anything is stopped: text no viewer could open
-        // must not cost the operator the picture that was already there.
-        pasted_source(Some(&slot.name), sdp)?;
-        self.feed_slot(
-            &slot.name,
-            Some(Feed {
-                sdp: sdp.to_string(),
-                via: Via::Manual,
-            }),
-        );
-        self.note_receiver(&slot.name, None);
-        Ok(format!("{} is showing the stream you gave it.", slot.name))
-    }
-
-    /// Empties a slot, whichever door filled it.
-    ///
-    /// Its window, if it has one, stays open and shows NO SIGNAL (V-05):
-    /// only the operator closes a window. The receiver goes inactive rather
-    /// than being deleted (ADR 0018), so the slot is still a destination a
-    /// controller can route to a second later.
-    pub fn clear_slot(&self, slot: &str) -> Result<String, String> {
-        let slot = self.find_slot(slot)?;
-        let stopped = self.feed_slot(&slot.name, None);
-        let deactivated = self.node().receiver_closed(&slot.key);
-        self.note_receiver(&slot.name, None);
-        if !stopped && !deactivated {
-            return Err(format!("{} is not showing anything.", slot.name));
-        }
-        Ok(format!("{} is empty again.", slot.name))
-    }
-
-    /// Shows `feed` in `slot`'s window from now on, or NO SIGNAL — and
-    /// opens a window for it if it has a picture and no window (M6-04's
-    /// "routing opens the window", kept as the controller convenience).
-    /// `true` if that changed what the slot shows.
-    fn feed_slot(&self, slot: &str, feed: Option<Feed>) -> bool {
-        self.feed_slot_then(slot, feed, Opening::Now)
-    }
-
-    /// [`App::feed_slot`], saying when a window it needs may open.
-    fn feed_slot_then(&self, slot: &str, feed: Option<Feed>, opening: Opening) -> bool {
-        let now = std::time::Instant::now();
-        let (changed, open) = {
-            let mut viewers = self.viewers.lock().unwrap();
-            let changed = viewers.set_feed(slot, feed, now);
-            let open = opening == Opening::Now && viewers.take_open(slot, now);
-            (changed, open)
-        };
-        if open {
-            self.open_window(slot);
-        }
-        changed
-    }
-
-    /// Starts a window for `slot`, which [`Viewers::take_open`] has
-    /// already reserved for this caller. Never with the viewers lock held:
-    /// finding the binary can mean building it.
-    fn open_window(&self, slot: &str) {
-        let interface = self.interface();
-        let mut args = vec![
-            "--slot".to_string(),
-            slot.to_string(),
-            "--engine-port".to_string(),
-            self.page_port.to_string(),
-        ];
-        if !interface.is_empty() {
-            args.push("--iface".to_string());
-            args.push(interface);
-        }
-        let last_words: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
-        let heard = Arc::clone(&last_words);
-        let said_by = slot.to_string();
-        let on_stderr: crate::launcher::LineSink = Arc::new(move |line: String| {
-            lunalux_log::say!("lunalux-bench: {said_by}'s window: {line}");
-            *heard.lock().unwrap() = Some(line);
-        });
-        match self.launcher.spawn(
-            crate::launcher::Binary::Viewer,
-            &args,
-            on_stderr,
-            crate::launcher::ignore(),
-        ) {
-            Ok(process) => self
-                .viewers
-                .lock()
-                .unwrap()
-                .started(slot, process, last_words),
-            Err(problem) => {
-                self.viewers.lock().unwrap().could_not_start(slot);
-                self.node().receiver_closed(&crate::slots::key_for(slot));
-                self.note_receiver(
-                    slot,
-                    Some(format!("{slot}'s window could not be opened: {problem}")),
-                );
-            }
-        }
-    }
-
-    /// A window that is opening from the app icon and needs a slot to be
-    /// (V-05): the first slot with no window, or — when every slot has one
-    /// — a new slot with the next free `Viewer N` name, added to this
-    /// machine's settings and advertised at once.
-    ///
-    /// ADR 0033 §2's "an app icon is a request to the engine to create a
-    /// node", for the node Bench hosts today. The window that asked is the
-    /// slot's window from this moment.
-    pub fn open_viewer(&self, pid: u32) -> Result<ViewerAnswer, String> {
-        let config = self.config();
-        let declared = config.viewer_slots();
-        let now = std::time::Instant::now();
-        // Chosen and claimed under one lock, so two windows opened in the
-        // same instant are two slots rather than one slot and a refusal.
-        let free = {
-            let mut viewers = self.viewers.lock().unwrap();
-            let free = viewers.free_slot(&declared, now).cloned();
-            if let Some(name) = &free {
-                viewers.claim(name, pid, now);
-            }
-            free
-        };
-        let name = match free {
-            Some(name) => name,
-            None => {
-                let name = viewers::next_name(&declared);
-                let mut slots = declared.clone();
-                slots.push(name.clone());
-                self.set_viewer_slots(slots)?;
-                name
-            }
-        };
-        self.ask_viewer(&name, pid, None, None)
-    }
-
-    /// A slot's window asking what to show — and, by asking, saying it is
-    /// still open (V-05). `problem` is what it could not do with the last
-    /// answer, if anything.
-    ///
-    /// `counters` is what the window's stream has delivered so far (N-13):
-    /// `None` from a window too old to say, `Some(None)` from one receiving
-    /// nothing. The slot's receiver reports what they add up to.
-    pub fn ask_viewer(
-        &self,
-        name: &str,
-        pid: u32,
-        problem: Option<String>,
-        counters: Option<Option<lunalux_node_service::Counters>>,
-    ) -> Result<ViewerAnswer, String> {
-        let slot = self.find_slot(name)?;
-        let now = std::time::Instant::now();
-        let answer = self
-            .viewers
-            .lock()
-            .unwrap()
-            .ask(&slot.name, pid, problem.clone(), now);
-        if answer.claimed == Claimed::Yours {
-            if let Some(counters) = counters {
-                let report = {
-                    let mut meters = self.viewer_meters.lock().unwrap();
-                    let meter = meters.entry(slot.key.clone()).or_default();
-                    meter.sample(now, counters);
-                    meter.report(now)
-                };
-                self.node_service.report_receiver(&slot.key, report);
-            }
-            if let Some(problem) = problem {
-                // A picture this window was given and cannot show is not
-                // being received, whatever the activation said. The feed
-                // stays, so the window keeps saying why rather than trying
-                // the same description again every half second.
-                self.node().receiver_closed(&slot.key);
-                self.note_receiver(
-                    &slot.name,
-                    Some(format!(
-                        "{} could not show what it was given: {problem}",
-                        slot.name
-                    )),
-                );
-            }
-        }
-        Ok(ViewerAnswer {
-            name: slot.name,
-            label: slot.label,
-            answer,
-        })
-    }
-
-    /// A slot's window closing. Only the window that holds the slot can let
-    /// it go; the next status tick then does what a closed window means.
-    pub fn release_viewer(&self, name: &str, pid: u32) -> bool {
-        self.viewers.lock().unwrap().release(name.trim(), pid)
-    }
-
-    /// Renames a slot from its own window (V-05). The window keeps its
-    /// place on the operator's desk, and the settings list keeps the slot's
-    /// place in the order.
-    ///
-    /// A new name is a new destination to the network, exactly as a rename
-    /// in Settings has been since M6-08: the node's identity is keyed by
-    /// the name, so a route to the old name does not follow and the window
-    /// shows NO SIGNAL until something is routed to the new one. The old
-    /// name's identity stays on file, so naming it back restores it.
-    pub fn rename_viewer(&self, name: &str, to: &str, pid: u32) -> Result<ViewerAnswer, String> {
-        let slot = self.find_slot(name)?;
-        let to = to.trim().to_string();
-        if to == slot.name {
-            return self.ask_viewer(&slot.name, pid, None, None);
-        }
-        let config = self.config();
-        let mut slots = config.viewer_slots();
-        if slots.contains(&to) {
-            return Err(format!(
-                "There is already a viewer called \"{to}\" on this machine."
-            ));
-        }
-        if let Some(place) = slots.iter_mut().find(|other| **other == slot.name) {
-            *place = to.clone();
-        }
-        // Checked before anything moves, so a name the settings file would
-        // refuse leaves the window and the slot exactly as they were.
-        check_slot_list(&slots)?;
-        self.viewers.lock().unwrap().rename(&slot.name, &to);
-        self.note_receiver(&slot.name, None);
-        self.set_viewer_slots(slots)?;
-        self.ask_viewer(&to, pid, None, None)
-    }
-
-    /// Asks for a window for a slot that has none, from the page (V-05).
-    pub fn open_slot_window(&self, name: &str) -> Result<String, String> {
-        let slot = self.find_slot(name)?;
-        let now = std::time::Instant::now();
-        let open = {
-            let mut viewers = self.viewers.lock().unwrap();
-            if !viewers.want_window(&slot.name, now) {
-                return Err(format!("{}'s window is already open.", slot.name));
-            }
-            viewers.take_open(&slot.name, now)
-        };
-        if open {
-            self.open_window(&slot.name);
-        }
-        Ok(format!("Opening {}.", slot.name))
-    }
-
-    /// Writes a new list of viewer slots and advertises it — the narrow
-    /// save a window opening or being renamed needs.
-    ///
-    /// Not [`App::save_settings`], for the reason [`App::set_logging`]
-    /// is not: that one refuses while a test runs or a pattern sends,
-    /// because a Save can change what this machine *is*. Opening a TV on
-    /// the desk changes nothing a running test measures, and an operator
-    /// who opens one mid-run must not be told no.
-    fn set_viewer_slots(&self, slots: Vec<String>) -> Result<(), String> {
-        check_slot_list(&slots)?;
-        let config = {
-            let mut settings = self.settings.lock().unwrap();
-            let mut config = settings.config.clone();
-            config.viewer.slots = slots;
-            config.write(&self.config_path).map_err(|e| e.to_string())?;
-            settings.config = config.clone();
-            config
-        };
-        self.reshape_slots(&config);
-        Ok(())
-    }
-
-    /// The declared slot of this name, or a sentence saying it is not one
-    /// of this machine's.
-    ///
-    /// Every slot action goes through here so that nothing can open a
-    /// window for a destination this machine does not advertise — the
-    /// local half of ADR 0018's rule that slots are configured, not
-    /// conjured.
-    fn find_slot(&self, name: &str) -> Result<crate::slots::Slot, String> {
-        let name = name.trim();
-        crate::slots::declared(&self.config(), &self.machine_label)
-            .into_iter()
-            .find(|slot| slot.name == name)
-            .ok_or_else(|| {
-                format!(
-                    "There is no viewer slot called \"{name}\" on this machine. Name one in \
-                     Settings first."
-                )
-            })
-    }
-
-    /// Re-declares this machine's destinations after a Save.
-    ///
-    /// The acceptance criterion M6-08 exists for: reshape from two slots
-    /// to four and the node advertises four, without a restart and without
-    /// the two kept names changing identity. Unlike the node's own label
-    /// and address — which are frozen for the session, because a node that
-    /// moves mid-session is a different node to everything watching — the
-    /// slots *are* resources on that node, and `ver_rcv` is the counter
-    /// that exists to announce them changing.
-    ///
-    /// A slot that has gone stops showing whatever it had first: a window
-    /// belonging to a destination this machine no longer offers is a
-    /// window nothing can close.
-    fn reshape_slots(&self, config: &Config) {
-        let kept: Vec<String> = config.viewer_slots();
-        // What this machine was offering a moment ago is read off the
-        // *node*, not off the settings: by the time a save gets here the
-        // new configuration is already in place, so the settings can no
-        // longer say what is being replaced. The node still can — it is
-        // what the network has been looking at.
-        let gone: Vec<String> = self
-            .node()
-            .receiver_states()
-            .iter()
-            .filter_map(|state| crate::slots::name_of_key(&state.key))
-            .filter(|name| !kept.iter().any(|k| k == name))
-            .map(str::to_string)
-            .collect();
-        for name in gone {
-            // Its window, if this machine started it, goes with it; one the
-            // operator opened is told it no longer has a slot the next
-            // time it asks, and closes (V-05).
-            self.viewers.lock().unwrap().forget(&name);
-            self.note_receiver(&name, None);
-        }
-        crate::node::declare_slots(&self.node(), config, &self.machine_label);
-
-        // The same reshape on the sending side (ADR 0024). A row the
-        // operator has just deleted takes its NMOS sender with it, and its
-        // generator has to go too: a `lunalux-pattern` still running for a
-        // row with no card and no advertised sender is packets on the wire
-        // that nothing on this machine admits to sending.
+    /// Re-declares this machine's sources after a Save — its pattern
+    /// rows, the one part of its advertised identity an operator reshapes
+    /// without restarting (ADR 0024). The node's own label and address are
+    /// frozen for the session, because a node that moves mid-session is a
+    /// different node to everything watching; its senders are resources on
+    /// it, and `ver_snd` is the counter that announces them changing.
+    fn reshape_rows(&self, config: &Config) {
+        // A row the operator has just deleted takes its NMOS sender with it,
+        // and its generator has to go too: a `lunalux-pattern` still running
+        // for a row with no card and no advertised sender is packets on the
+        // wire that nothing on this machine admits to sending.
         let kept: Vec<String> = config.sender_rows();
         let gone: Vec<String> = self
             .node()
@@ -1362,129 +903,16 @@ impl App {
         crate::pattern_sender::declare(&self.node(), config, &self.machine_label);
     }
 
-    /// Carries out one change to one of this machine's own receivers: opens
-    /// a viewer window, retargets it, or closes it.
+    /// Hands one change to one of this node's receivers to whoever owns it.
     ///
-    /// ADR 0018's whole point — *"an IS-05 PATCH on such a receiver causes
-    /// Bench to open (or retarget) a viewer window with the patched
-    /// transport parameters"* — and it goes through the same launcher path
-    /// R-19 fixed and the Watch panel already uses. A retarget is a stop
-    /// and a start, because that is what pointing a window somewhere else
-    /// is.
-    ///
-    /// Failure is reported *back into NMOS*: the receiver is marked as no
-    /// longer receiving, so a controller reading `active` a moment later
-    /// sees the truth rather than an activation that claimed to work. The
-    /// sentence is kept for the page as well, because "master_enable went
-    /// false again" is not something an operator can act on.
+    /// Every receiver on this node belongs to an application attached
+    /// through the node service — a LunaLux Viewer window, a wall tile, an
+    /// OBS source — which carries out its own activations (ADR 0022). The
+    /// engine has no receivers of its own since V-06: Viewer's windows are
+    /// Viewer's, and a receiver nobody claims is nobody's to open a window
+    /// for.
     pub fn apply_receiver_change(&self, change: &ReceiverChange) {
-        self.apply_receiver_change_then(change, Opening::Now);
-    }
-
-    /// [`App::apply_receiver_change`], for a change the status tick found
-    /// rather than one a controller just made — a route put back after a
-    /// restart (N-07) or a scheduled one coming due. A window it needs
-    /// opens on the tick's own schedule, which waits out
-    /// [`viewers::STARTUP_GRACE`] so a window that outlived the last Bench
-    /// claims its slot before a second is opened for it (V-05).
-    fn apply_receiver_change_then(&self, change: &ReceiverChange, opening: Opening) {
-        // Not every receiver on this node is Bench's. An application that
-        // registered one through the node service owns its activations, and
-        // they go to it rather than here (ADR 0022) — the routing split,
-        // done once at the top of both paths a change can arrive by (an
-        // IS-05 request, and the poller below finding a scheduled one due).
-        if self.node_service.claim_receiver_change(change) {
-            return;
-        }
-        // Everything this machine says to its own operator about a slot
-        // uses the name they gave it, not the qualified label a controller
-        // elsewhere reads (`crate::slots`). A receiver that is not one of
-        // our slots is not ours to open a window for.
-        let Some(slot) = crate::slots::name_of_key(&change.key).map(str::to_string) else {
-            return;
-        };
-        match self.show_receiver(&slot, change, opening) {
-            Ok(note) => self.note_receiver(&slot, note),
-            Err(problem) => {
-                // The window did not open, so this machine is not
-                // receiving, whatever the activation said.
-                self.node().receiver_closed(&change.key);
-                self.note_receiver(&slot, Some(problem));
-            }
-        }
-    }
-
-    fn show_receiver(
-        &self,
-        slot: &str,
-        change: &ReceiverChange,
-        opening: Opening,
-    ) -> Result<Option<String>, String> {
-        // Unrouted: the window stays and shows NO SIGNAL (V-05).
-        if !change.receiving {
-            self.feed_slot(slot, None);
-            return Ok(None);
-        }
-        let Some(sdp) = &change.sdp else {
-            self.feed_slot(slot, None);
-            // Transport parameters alone say which group to join and
-            // nothing about what is in it, and a 2110 receiver cannot size
-            // a picture it has not been told the shape of. This is a real
-            // limitation, said plainly rather than shown as an empty window.
-            return Err(format!(
-                concat!(
-                    "{} was routed to {}, but no stream description came with it, so LunaLux ",
-                    "does not know what shape the picture is. Route it from a controller that ",
-                    "sends the stream description.",
-                ),
-                slot,
-                change
-                    .destination
-                    .as_ref()
-                    .map(|(group, port)| format!("{group}:{port}"))
-                    .unwrap_or_else(|| "nowhere in particular".to_string()),
-            ));
-        };
-        if let Err(problem) = pasted_source(Some(slot), sdp) {
-            // A description this machine cannot open is not something to
-            // keep showing the old picture under: the controller has
-            // re-pointed this receiver, and the slot follows.
-            self.feed_slot(slot, None);
-            return Err(problem);
-        }
-        // A route to a slot whose window is open changes its picture; to
-        // one with no window, it opens one (M6-04, kept by V-05).
-        self.feed_slot_then(
-            slot,
-            Some(Feed {
-                sdp: sdp.clone(),
-                via: Via::Nmos,
-            }),
-            opening,
-        );
-        Ok(Some(format!(
-            "{} is showing {}.",
-            slot,
-            change
-                .destination
-                .as_ref()
-                .map(|(group, port)| format!("{group}:{port}"))
-                .unwrap_or_else(|| "the stream it was given".to_string())
-        )))
-    }
-
-    fn note_receiver(&self, slot: &str, note: Option<String>) {
-        let mut notes = self.receiver_notes.lock().unwrap();
-        notes.retain(|(who, _)| who != slot);
-        if let Some(note) = note {
-            notes.push((slot.to_string(), note));
-        }
-    }
-
-    /// What this machine's receivers are doing, in words — slot name and
-    /// sentence, for the page.
-    pub fn receiver_notes(&self) -> Vec<(String, String)> {
-        self.receiver_notes.lock().unwrap().clone()
+        self.node_service.claim_receiver_change(change);
     }
 
     /// Carries out one change to one of this machine's own pattern
@@ -1539,16 +967,13 @@ impl App {
     }
 
     /// Catches up with anything that happened without a request: a
-    /// scheduled activation coming due, a viewer window an operator closed
-    /// by hand, and a pattern sender that started or stopped from the page
-    /// rather than from a controller.
+    /// scheduled activation coming due, an application that stopped
+    /// renewing its lease, and a pattern sender that started or stopped
+    /// from the page rather than from a controller.
     ///
-    /// ADR 0018 again: *"closing the window sets the receiver inactive
-    /// rather than deleting it — the receiver is a standing destination,
-    /// not the window"*. Nothing tells us the window closed, so this is
-    /// where it is noticed. The sender is the same shape of problem: the
-    /// generator can die on its own, and a node still advertising it as
-    /// sending would be lying to every controller watching.
+    /// The generator can die on its own, and a node still advertising it
+    /// as sending would be lying to every controller watching — nothing
+    /// tells us, so this is where it is noticed.
     pub fn reconcile_receivers(&self) {
         // An application that has stopped renewing its lease has gone — a
         // crash and a `kill -9` look exactly like a half-open socket, which
@@ -1562,7 +987,7 @@ impl App {
         // controller's restore then finds it sending and agrees.
         self.resume_started_rows();
         for change in self.node().due_activations() {
-            self.apply_receiver_change_then(&change, Opening::OnTick);
+            self.apply_receiver_change(&change);
         }
         for change in self.node().due_sender_activations() {
             self.apply_sender_change(&change);
@@ -1579,79 +1004,13 @@ impl App {
                 self.node().sender_transmitting(&row.key, false);
             }
         }
-        // The windows (V-05): one the operator closed, one this machine
-        // started that never opened, and slots owed a window.
-        let now = std::time::Instant::now();
-        let (happened, due) = {
-            let mut viewers = self.viewers.lock().unwrap();
-            let happened = viewers.tick(now);
-            (happened, viewers.take_due(now))
-        };
-        for event in happened {
-            match event {
-                Happened::Closed { slot, was_showing } => {
-                    let key = crate::slots::key_for(&slot);
-                    if was_showing && self.node().receiver_closed(&key) {
-                        self.note_receiver(
-                            &slot,
-                            Some(format!(
-                                "{slot}'s window was closed, so nothing is being received there \
-                                 now."
-                            )),
-                        );
-                    }
-                }
-                Happened::Stopped { slot, why } => {
-                    self.node().receiver_closed(&crate::slots::key_for(&slot));
-                    self.note_receiver(&slot, Some(format!("{slot}'s window stopped: {why}")));
-                }
-                Happened::CouldNotOpen { slot, why } => {
-                    self.node().receiver_closed(&crate::slots::key_for(&slot));
-                    self.note_receiver(
-                        &slot,
-                        Some(match why {
-                            Some(why) => format!("{slot}'s window could not open: {why}"),
-                            None => format!("{slot}'s window could not open."),
-                        }),
-                    );
-                }
-            }
-        }
-        for slot in due {
-            self.open_window(&slot);
-        }
-        self.forget_windowless_reports(now);
         self.forget_stale_watch_reports();
-    }
-
-    /// A slot whose window has gone reports nothing any more (N-13): what
-    /// its window last said was true of a window, and there is none. The
-    /// slot's receiver then goes back to being judged the old way — which,
-    /// for a slot with no window, is that it is not receiving at all.
-    fn forget_windowless_reports(&self, now: std::time::Instant) {
-        let gone: Vec<String> = {
-            let viewers = self.viewers.lock().unwrap();
-            self.viewer_meters
-                .lock()
-                .unwrap()
-                .keys()
-                .filter(|key| {
-                    crate::slots::name_of_key(key).is_none_or(|name| !viewers.state(name, now).open)
-                })
-                .cloned()
-                .collect()
-        };
-        for key in gone {
-            self.viewer_meters.lock().unwrap().remove(&key);
-            self.node_service.clear_receiver_report(&key);
-        }
     }
 
     /// A channel a Watch window is no longer showing reports nothing any
     /// more (N-14): the session ended, or the set of channels it shows
     /// changed underneath it (M4-14 restarts the one process rather than
-    /// opening a second window on a re-pick). Mirrors
-    /// `forget_windowless_reports` for viewer slots.
+    /// opening a second window on a re-pick).
     fn forget_stale_watch_reports(&self) {
         let gone: Vec<String> = {
             let watch = self.watch.lock().unwrap();
@@ -1680,9 +1039,8 @@ impl App {
     }
 
     /// A standalone Watch window reporting what one of its channels is
-    /// receiving (N-14) — `ask_viewer`'s counters idea, without a slot to
-    /// claim: a Watch window already knows what to show, and only reports
-    /// what arrived. `key` is the channel's own label
+    /// receiving (N-14): a Watch window already knows what to show, and
+    /// only reports what arrived. `key` is the channel's own label
     /// ([`watch::WatchSource::label`]), the one [`Self::live_watch_sources`]
     /// gives out and the utilization sampler looks the report up by.
     ///
@@ -2919,12 +2277,10 @@ impl App {
             *settings = Settings::from_config(requested.clone());
             changed
         };
-        // The slots are the one part of this machine's advertised identity
-        // an operator reshapes without restarting (M6-08): the node's own
-        // name and address are frozen for the session, but its receivers
-        // are resources on it, and `ver_rcv` is how a reshape is announced.
-        self.reshape_slots(&requested);
-        // The clock follows the save, like the slots do and unlike the
+        // The pattern rows are the one part of this machine's advertised
+        // identity an operator reshapes without restarting (ADR 0024).
+        self.reshape_rows(&requested);
+        // The clock follows the save, like the rows do and unlike the
         // node's own identity: turning PTP on is meant to take effect now
         // (ADR 0030 §2), and applying settings that did not change leaves
         // the running follower exactly where it was.
@@ -3159,10 +2515,9 @@ fn interface_of(config: &Config) -> String {
 /// and die.
 ///
 /// Free rather than a method, and separate from the act of showing it, so
-/// that every door into a slot can check the description *before* it stops
-/// whatever that slot was already showing (R-35): a controller sending
-/// nonsense must not be able to blank a working picture on its way to
-/// being refused.
+/// the description is checked *before* anything already showing is stopped
+/// (R-35): nonsense must not be able to blank a working picture on its way
+/// to being refused.
 fn pasted_source(name: Option<&str>, sdp: &str) -> Result<watch::WatchSource, String> {
     let understood = crate::sdp_paste::understand("The pasted SDP", sdp)?;
     let name = name
@@ -3179,18 +2534,6 @@ fn pasted_source(name: Option<&str>, sdp: &str) -> Result<watch::WatchSource, St
         name,
         sdp: sdp.to_string(),
     })
-}
-
-/// The rules a Save applies to `[viewer] slots`, applied to a list built
-/// here rather than typed — and one more that only a built list can break:
-/// a name with a comma in it would come back from the settings file as two
-/// slots.
-fn check_slot_list(slots: &[String]) -> Result<(), String> {
-    let parsed = lunalux_config::parse_slot_list(&slots.join(", "))?;
-    if parsed != slots {
-        return Err("A viewer's name cannot contain a comma.".to_string());
-    }
-    Ok(())
 }
 
 /// A path or a name, quoted, for use in a refusal — so a message reads

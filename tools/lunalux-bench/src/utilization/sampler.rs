@@ -237,8 +237,8 @@ pub fn sessions(app: &App) -> Vec<SessionTraffic> {
     }
     for source in app.live_watch_sources() {
         let label = source.label().to_string();
-        // N-14: a Watch window reports the same half-second ask a slot
-        // window does (`crate::app::App::report_watch`), under its own
+        // N-14: a Watch window reports what it gets every half second
+        // (`crate::app::App::report_watch`), under its own
         // `watch:` key so it never collides with an NMOS receiver's. Once
         // that report has arrived the row is measured, same as any other
         // receiver; until then (a window that just opened, or an older

@@ -65,7 +65,9 @@ pub mod compose;
 pub mod gpu;
 /// MV-02: an `IOSurface` plane imported into `wgpu` as a writable texture,
 /// so the composed wall is written straight into the frames the codec
-/// reads. Darwin-only, like the surfaces themselves (ADR 0025).
+/// reads; V-06: a decoded plane imported read-only, so a compressed stream
+/// reaches the window with nothing copied. Darwin-only, like the surfaces
+/// themselves (ADR 0025).
 #[cfg(target_os = "macos")]
 pub mod interop;
 /// MV-09: a tile's UMD — what it says and how it is drawn, one painter
@@ -79,7 +81,9 @@ pub mod layout;
 #[cfg(target_os = "macos")]
 mod menubar;
 pub mod parent_watch;
-#[cfg(target_os = "linux")]
+/// LX-09 / V-06: a compressed stream's decoded GPU planes (dma-bufs on
+/// Linux, `IOSurface`s on macOS) imported into the window's own device.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 mod planar_view;
 pub mod profile;
 // The GPU thread P-02 moved the frame path onto. Internal: nothing

@@ -62,10 +62,17 @@ orphaned process left holding the port. (It is `LunaLux Bench.app` in
 Applications until the 0.4.0 rename.) If a different build is already
 running, it asks rather than silently sharing the port with it.
 
-**LunaLux Viewer** — double-click it in Applications. It opens on
-whichever video channel this machine's configured device is currently
-sending, or asks which one if more than one is live, or explains what's
-missing (no device configured, nothing transmitting) if it can't tell.
+**LunaLux Viewer** — double-click it in Applications. Your windows open
+as you left them: names, places, and what was routed to each.
+Each window is on the network by its name, ready to be routed to.
+Nothing routed shows NO SIGNAL; the window stays.
+⌘N makes another window, and asks its name first.
+⌘, opens Viewer's own page — also **Settings…** in the menu bar.
+There you make, rename, open, close and remove windows,
+choose the one window whose sound plays, and turn on "Open at login".
+Renaming a window keeps its route. A closed window is off the network
+until you open it again. Closing the last one quits Viewer.
+The ⚙ MENU button, F1, Esc and the hiding pointer work as on the wall.
 
 **LunaLux Multiview** — double-click it in Applications. It opens your
 wall as you left it: layout, names, fullscreen, outputs. Nothing routed
@@ -89,7 +96,7 @@ exact same binaries the apps wrap, for scripting or development.
 | `lunalux-bench` | The hardware bench: a local web app for testing a stream. Run it, then open the URL it prints. |
 | `lunalux-probe` | CLI analyzer: pcap or live ST 2110 streams → stats and PNG frame dumps. |
 | `lunalux-pattern` | Test-pattern / static-image ST 2110 sender. |
-| `lunalux-viewer-dev` | A stream in a window — pcap replay or live, one or several at once. |
+| `lunalux-viewer-dev` | LunaLux Viewer with no arguments; with `--sdp`, `--stream` or a pcap, those streams in a window. |
 | `lunalux-multiview` | A wall of streams in a layout, routable over NMOS, re-sent as 2110 if asked. `--wall N` opens a saved wall; its page is on 7819+N. |
 
 Things to try first:

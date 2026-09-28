@@ -74,6 +74,9 @@ pub struct ProcessInfo {
     /// Present only when this process's own command line names a
     /// `--dest` — a sender, as opposed to a viewer or the bench itself.
     pub sender: Option<SenderTarget>,
+    /// Whether this is the LunaLux Viewer *application* (V-06) — see
+    /// [`is_viewer_app`].
+    viewer_app: bool,
 }
 
 impl ProcessInfo {
@@ -88,9 +91,50 @@ impl ProcessInfo {
     /// sender is never launched that way by Bench (it launches them as its
     /// own children, `launcher.rs`), so launchd as *their* parent means the
     /// thing that started them is gone.
+    ///
+    /// The LunaLux Viewer application (V-06) is the same case as Bench's
+    /// own `.app`: the operator opened it from its icon, and launchd is
+    /// its parent because that is what opening an app does.
     pub fn unwatched(&self) -> bool {
-        self.orphaned && !is_bench(&self.name)
+        self.orphaned && !is_bench(&self.name) && !self.viewer_app
     }
+}
+
+/// What a `viewer-dev` command line names when it is a *tool* showing one
+/// thing — a Watch window, a capture replay, a test picture — rather than
+/// the Viewer application. Each one picks a source; the application picks
+/// none, because its windows are its own.
+const VIEWER_SOURCE_FLAGS: [&str; 10] = [
+    "--sdp",
+    "--stream",
+    "--synthetic",
+    "--auto",
+    "--slot",
+    "--addr",
+    "--width",
+    "--drift-test",
+    "--profile-upload",
+    "--watch-parent",
+];
+
+/// Whether a process is the LunaLux Viewer application (V-06): a viewer
+/// started bare, as its icon starts it — no source on its command line, no
+/// capture file, and not launched by a Bench (`--watch-parent`). Such a
+/// process was opened by the operator and is never a leftover.
+fn is_viewer_app(ucomm: &str, args: &str) -> bool {
+    let name = basename(ucomm);
+    let viewer = name.starts_with("lunalux-viewer") || name.starts_with("viewer-dev");
+    viewer
+        && !args.split_whitespace().any(|token| {
+            token.ends_with(".pcap")
+                || token.ends_with(".pcapng")
+                || VIEWER_SOURCE_FLAGS.iter().any(|flag| {
+                    token == *flag
+                        || token
+                            .strip_prefix(flag)
+                            .is_some_and(|rest| rest.starts_with('='))
+                })
+        })
 }
 
 /// Whether a `ps` name is LunaLux Bench itself rather than one of the
@@ -273,21 +317,27 @@ fn parse(text: &str, interfaces: &[Interface]) -> Vec<ProcessInfo> {
             name: basename(&r.ucomm).to_string(),
             runtime: r.etime.clone(),
             cpu_percent: r.pcpu,
-            started_by: describe_parent(&r.ucomm, r.ppid, &names),
+            started_by: describe_parent(
+                is_bench(&r.ucomm) || is_viewer_app(&r.ucomm, &r.args),
+                r.ppid,
+                &names,
+            ),
             orphaned: r.ppid == 1,
             watching: arg_value(&r.args, "--watch-parent").and_then(|pid| pid.parse().ok()),
             sender: sender_target(&r.args, interfaces),
+            viewer_app: is_viewer_app(&r.ucomm, &r.args),
         })
         .collect()
 }
 
-fn describe_parent(name: &str, ppid: u32, names: &HashMap<u32, String>) -> String {
+fn describe_parent(app: bool, ppid: u32, names: &HashMap<u32, String>) -> String {
     if ppid == 1 {
         // Bench's own `.app` is *always* here, on every machine, because
-        // LaunchServices is what starts a double-clicked app — calling
-        // that orphaned spends the word on the one process it never
-        // applies to, and R-35 needs it to mean something.
-        return if is_bench(name) {
+        // LaunchServices is what starts a double-clicked app — and so is
+        // the Viewer application (V-06). Calling that orphaned spends the
+        // word on the processes it never applies to, and R-35 needs it to
+        // mean something.
+        return if app {
             "launchd (pid 1) — this app was opened normally".to_string()
         } else {
             "orphaned — its parent is launchd (pid 1)".to_string()
@@ -880,6 +930,54 @@ mod tests {
         assert_eq!(finder.watching, None);
         let ours = processes.iter().find(|p| p.pid == 44628).unwrap();
         assert!(!ours.orphaned);
+    }
+
+    /// V-06: the Viewer application, opened from its icon, is launchd's
+    /// child exactly as a double-clicked Bench is — never a leftover, and
+    /// never a row nobody is watching. A viewer showing one thing (a Watch
+    /// window, a replay, a test picture) with nothing watching it still is.
+    const VIEWER_APP: &str = "\
+50001     1 00:10:00   3.0 lunalux-viewer-d /Applications/LunaLux Viewer.app/Contents/MacOS/lunalux-viewer-dev
+50002     1 00:10:00   3.0 lunalux-viewer-dev /usr/bin/lunalux-viewer-dev
+50003     1 00:10:00   3.0 viewer-dev /home/me/.local/bin/viewer-dev --log
+50004     1 00:10:00   3.0 lunalux-viewer-dev lunalux-viewer-dev --sdp /tmp/a.sdp
+50005     1 00:10:00   3.0 lunalux-viewer-dev lunalux-viewer-dev fixtures/bmd_1080p60_colorbars.pcap
+50006     1 00:10:00   3.0 lunalux-viewer-dev lunalux-viewer-dev --synthetic --streams 3
+50007     1 00:10:00   3.0 lunalux-viewer-dev lunalux-viewer-dev --stream=Camera
+50008     1 00:10:00   3.0 lunalux-pattern lunalux-pattern bars --dest 239.20.20.1:6000
+";
+
+    #[test]
+    fn the_viewer_app_is_opened_not_left_over() {
+        let processes = parse(VIEWER_APP, &[]);
+        let (stale, unproven) = leftovers(&processes, 44000, &alive_except_the_dead_bench);
+        assert!(stale.is_empty(), "{stale:?}");
+        assert_eq!(
+            unproven.iter().map(|p| p.pid).collect::<Vec<_>>(),
+            [50004, 50005, 50006, 50007, 50008],
+            "only the tools with nothing watching them are said"
+        );
+        for pid in [50001, 50002, 50003] {
+            let app = processes.iter().find(|p| p.pid == pid).unwrap();
+            assert!(app.orphaned && !app.unwatched(), "{app:?}");
+            assert_eq!(
+                app.started_by,
+                "launchd (pid 1) — this app was opened normally"
+            );
+        }
+        let watch = processes.iter().find(|p| p.pid == 50004).unwrap();
+        assert_eq!(watch.started_by, "orphaned — its parent is launchd (pid 1)");
+    }
+
+    #[test]
+    fn a_viewer_a_bench_launched_is_not_the_viewer_app() {
+        assert!(is_viewer_app("lunalux-viewer-dev", "lunalux-viewer-dev"));
+        assert!(!is_viewer_app(
+            "lunalux-viewer-dev",
+            "lunalux-viewer-dev --sdp /tmp/a.sdp --watch-parent 4242"
+        ));
+        assert!(!is_viewer_app("lunalux-pattern", "lunalux-pattern bars"));
+        assert!(!is_viewer_app("lunalux-bench", "lunalux-bench"));
     }
 
     /// `kill(pid, 0)` against two pids nothing can be wrong about: this

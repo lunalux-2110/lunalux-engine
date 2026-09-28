@@ -45,7 +45,7 @@ use lunalux_net::{FlowId, InterfaceSelector};
 use lunalux_sdp::model::Rational;
 use lunalux_stream::{
     AudioReceiverConfig, AvSync, CodedReceiver, CodedReceiverConfig, ConsumerFrames, Engine,
-    FrameReceiver, GpuVideoFrame, Receiver, ReceiverConfig, RtcpReceiverConfig, RxGroup,
+    FrameReceiver, GpuVideoFrame, Receiver, ReceiverConfig, RtcpReceiverConfig, RxGroup, SessionId,
     SessionStatsSnapshot, StreamError, DEFAULT_FRAME_POOL_FRAMES, DEFAULT_FRAME_QUEUE_CAPACITY,
     DEFAULT_PACKET_BUFFER_BYTES, DEFAULT_PACKET_POOL_BUFFERS, DEFAULT_PACKET_QUEUE_CAPACITY,
 };
@@ -302,8 +302,8 @@ impl RunningSource {
     }
 
     /// The decoded frames as GPU planes, for a compressed stream this
-    /// window took that way (LX-09, Linux); `None` otherwise, when
-    /// [`frames`](Self::frames) carries everything.
+    /// window took that way (LX-09 on Linux, V-06 on macOS); `None`
+    /// otherwise, when [`frames`](Self::frames) carries everything.
     pub fn gpu_frames(&self) -> Option<&FrameReceiver<GpuVideoFrame>> {
         match &self.feed {
             Feed::Raw(_) => None,
@@ -449,6 +449,15 @@ pub struct RunningSources {
     /// that is heard, and the overlay names it so the choice is visible
     /// rather than mysterious.
     audio: Option<Arc<AudioMonitor>>,
+    /// The engine sessions `audio` is fed by — its audio session and its
+    /// RTCP reader, if any — so a window's sound can be stopped on an
+    /// engine other windows share (V-06) rather than only with the whole
+    /// engine.
+    audio_sessions: Vec<SessionId>,
+    /// The description `audio` was started from, when it came separately
+    /// from the picture's — a window's routed sound (V-06) — so asking for
+    /// the same sound again changes nothing.
+    sound: Option<String>,
 }
 
 /// What belongs to the run rather than to any one tile.
@@ -832,9 +841,119 @@ impl RunningSources {
             // patch that removed that stream leaves the wall silent until
             // one is opened again, which is the honest behaviour while
             // "what does a wall sound like" is still undecided (MV-01).
+            // A window's routed sound (V-06) is its own route, and stays
+            // until `with_sound` says otherwise.
             audio: self.audio.clone(),
+            audio_sessions: self.audio_sessions.clone(),
+            sound: self.sound.clone(),
         })
     }
+}
+
+impl RunningSources {
+    /// **This set's sound** (V-06): receive `sound` — a description of an
+    /// audio flow, routed on its own — with the first stream's picture,
+    /// or receive nothing. `audible` is whether it starts on the machine's
+    /// output; [`AudioMonitor::set_audible`] changes that later without
+    /// touching the session.
+    ///
+    /// A LunaLux Viewer window has an audio receiver beside its video one
+    /// (N-10's pattern), and a controller routes the two separately; so the
+    /// sound is started and stopped on the engine the pictures share
+    /// without touching them. The returned snapshot has the same streams,
+    /// the very same sessions, and only its sound changed — patched into a
+    /// window, the picture does not blink.
+    ///
+    /// The picture's own description is read beside the sound's, so the
+    /// A/V skew is measured between the two (`AvSync` pairs essences of one
+    /// description) and a routed sound wins over any `m=audio` the
+    /// picture's description carried. Asking for the sound already playing
+    /// changes nothing. Like [`RunningSources::patch`], never called from
+    /// the window or render thread: stopping a session joins its thread.
+    pub fn with_sound(
+        &self,
+        sound: Option<&str>,
+        audible: bool,
+        iface: Option<&str>,
+    ) -> Result<RunningSources, String> {
+        if self.sound.as_deref() == sound && (sound.is_some() || self.audio.is_none()) {
+            return Ok(self.clone());
+        }
+        let mut engine = self.lock_engine();
+        if let Some(audio) = &self.audio {
+            audio.stop();
+        }
+        for id in &self.audio_sessions {
+            engine.stop_audio_session(*id);
+            engine.stop_rtcp_session(*id);
+        }
+        let mut next = RunningSources {
+            shared: Arc::clone(&self.shared),
+            streams: self.streams.clone(),
+            audio: None,
+            audio_sessions: Vec::new(),
+            sound: None,
+        };
+        let Some(text) = sound else {
+            return Ok(next);
+        };
+        let audio = lunalux_sdp::parse(text)
+            .map_err(|e| format!("parsing the sound routed here: {e}"))?
+            .description;
+        let picture = self.streams.first().and_then(|stream| match stream.spec() {
+            SourceSpec::Live { sdp: Some(sdp), .. } => lunalux_sdp::parse(&sdp.text)
+                .ok()
+                .map(|parsed| parsed.description),
+            _ => None,
+        });
+        let paired = with_audio_of(picture.as_ref(), &audio);
+        let Some(side) = audio_side_of(&paired, iface) else {
+            return Err(
+                "what was routed here as sound describes no audio this machine can receive"
+                    .to_string(),
+            );
+        };
+        let label = if audio.session_name.trim().is_empty() {
+            "sound".to_string()
+        } else {
+            audio.session_name.clone()
+        };
+        if let Some((monitor, sessions)) = start_audio(&mut engine, 0, label, side, audible) {
+            next.audio = Some(monitor);
+            next.audio_sessions = sessions;
+        }
+        next.sound = Some(text.to_string());
+        Ok(next)
+    }
+}
+
+/// `picture`'s description with `sound`'s audio in place of any of its
+/// own: one description with both essences, which is what `AvSync` pairs
+/// (V-06). A sound whose connection is stated at its session level keeps
+/// it, moved onto its media sections, since the picture's session level
+/// says where the picture is. With no picture, the sound alone.
+fn with_audio_of(
+    picture: Option<&lunalux_sdp::model::StreamDescription>,
+    sound: &lunalux_sdp::model::StreamDescription,
+) -> lunalux_sdp::model::StreamDescription {
+    use lunalux_sdp::model::MediaType;
+    let Some(picture) = picture else {
+        return sound.clone();
+    };
+    let mut paired = picture.clone();
+    paired.media.retain(|m| m.media_type != MediaType::Audio);
+    for media in sound
+        .media
+        .iter()
+        .filter(|m| m.media_type == MediaType::Audio)
+    {
+        let mut media = media.clone();
+        if media.connection.is_none() {
+            media.connection = sound.connection.clone();
+        }
+        paired.media.push(media);
+    }
+    paired
 }
 
 /// A compressed session's counters in the one shape every consumer of this
@@ -1252,9 +1371,18 @@ pub fn start_growable(
 
     // Started last, after every picture is running: a sound device that
     // will not open must not be the reason a viewer shows nothing.
-    let audio = audio_side.and_then(|(index, side)| {
-        start_audio(&mut engine, index, streams[index].label().to_string(), side)
-    });
+    let (audio, audio_sessions) = match audio_side.and_then(|(index, side)| {
+        start_audio(
+            &mut engine,
+            index,
+            streams[index].label().to_string(),
+            side,
+            true,
+        )
+    }) {
+        Some((monitor, sessions)) => (Some(monitor), sessions),
+        None => (None, Vec::new()),
+    };
 
     Ok(RunningSources {
         shared: Arc::new(Shared {
@@ -1264,6 +1392,8 @@ pub fn start_growable(
         }),
         streams: streams.into_iter().map(Arc::new).collect(),
         audio,
+        audio_sessions,
+        sound: None,
     })
 }
 
@@ -1383,7 +1513,8 @@ fn start_audio(
     index: usize,
     label: String,
     side: AudioSide,
-) -> Option<Arc<AudioMonitor>> {
+    audible: bool,
+) -> Option<(Arc<AudioMonitor>, Vec<SessionId>)> {
     let audio = match engine.add_audio_receiver(side.config) {
         Ok(audio) => audio,
         Err(e) => {
@@ -1404,22 +1535,27 @@ fn start_audio(
         }
     });
     lunalux_log::say!("viewer-dev: {label}: playing {}", audio.format());
-    Some(AudioMonitor::start(index, label, audio, rtcp, side.sync))
+    let mut sessions = vec![audio.id()];
+    sessions.extend(rtcp.as_ref().map(|rtcp| rtcp.id()));
+    Some((
+        AudioMonitor::start_with(index, label, audio, rtcp, side.sync, audible),
+        sessions,
+    ))
 }
 
 #[allow(clippy::too_many_arguments)]
-/// How this platform's window takes a compressed stream's frames (LX-09).
+/// How this platform's window takes a compressed stream's frames (LX-09,
+/// V-06).
 ///
-/// **On Linux, as GPU planes**: the decoder writes dma-bufs and the window
-/// imports them, so nothing is read back across PCIe, converted on the CPU
-/// or uploaded again — the-brain measured that round trip at more than a
-/// frame interval at 1080p60. On macOS, packed frames as before: the Mac's
-/// window has no planar import yet, and a unified-memory Mac keeps up
-/// without one. `LUNALUX_CODED_CONSUMER=packed` takes the packed path on
-/// Linux too, for an A/B against the path this replaces.
+/// **As GPU planes**: the decoder writes dma-bufs (Linux) or `IOSurface`s
+/// (macOS) and the window imports them, so nothing is packed on the CPU,
+/// read back or uploaded again — the-brain measured that round trip at
+/// more than a frame interval at 1080p60, and on a unified-memory Mac it
+/// was CPU work for nothing. `LUNALUX_CODED_CONSUMER=packed` takes the
+/// packed path instead, for an A/B against the path this replaces.
 fn preferred_consumer() -> ConsumerFrames {
     let forced_packed = std::env::var("LUNALUX_CODED_CONSUMER").is_ok_and(|v| v == "packed");
-    if cfg!(target_os = "linux") && !forced_packed {
+    if cfg!(any(target_os = "linux", target_os = "macos")) && !forced_packed {
         ConsumerFrames::Gpu
     } else {
         ConsumerFrames::Packed

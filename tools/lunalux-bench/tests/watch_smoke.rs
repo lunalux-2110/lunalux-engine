@@ -950,10 +950,9 @@ fn pasted_sdp_is_watched_with_no_device_anywhere_in_the_chain() {
 }
 
 /// N-14: a Watch window's own report makes its Utilization row measured,
-/// the same as a slot window's counters do (`viewer_slots.rs`'s
-/// `a_windows_counters_become_its_slots_report_of_what_it_gets`) — before
-/// any report has arrived the row is still the SDP-format estimate TOOL-06
-/// always gave it.
+/// the same as an application's receiver report does — before any report
+/// has arrived the row is still the SDP-format estimate TOOL-06 always gave
+/// it.
 #[test]
 fn a_watch_windows_report_makes_its_utilization_row_measured() {
     let results = temp_dir("watch-reports");

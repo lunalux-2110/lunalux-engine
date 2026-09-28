@@ -485,7 +485,7 @@ struct Tile {
     /// `None` until the first frame says what geometry to allocate for.
     unpacker: Option<Unpacker>,
     /// A compressed stream's GPU planes, imported into this window (LX-09).
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     planes: crate::planar_view::TilePlanes,
     /// Rebuilt whenever this tile's texture is (re)allocated.
     bind_group: Option<wgpu::BindGroup>,
@@ -498,7 +498,7 @@ impl Tile {
     fn new() -> Self {
         Self {
             unpacker: None,
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
             planes: crate::planar_view::TilePlanes::new(),
             bind_group: None,
             has_picture: false,
@@ -529,7 +529,7 @@ struct WindowState {
     composition: Arc<Composition>,
     blit: Blit,
     /// The GPU consumer's conversion pass (LX-09).
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     planar: crate::planar_view::PlanarPass,
     egui_renderer: egui_wgpu::Renderer,
     /// The most recent overlay geometry, redrawn as-is on any pass the
@@ -711,7 +711,7 @@ impl WindowState {
         #[cfg(target_os = "macos")]
         let words = WallWords::new(&gpu.device);
         let blit = Blit::new(&gpu.device, format);
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         let planar = crate::planar_view::PlanarPass::new(&gpu.device);
         let egui_renderer =
             egui_wgpu::Renderer::new(&gpu.device, format, egui_wgpu::RendererOptions::default());
@@ -723,7 +723,7 @@ impl WindowState {
             tiles: (0..streams.max(1)).map(|_| Tile::new()).collect(),
             composition,
             blit,
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
             planar,
             egui_renderer,
             overlay: Vec::new(),
@@ -1231,7 +1231,7 @@ impl WindowState {
         let media_now = stream.timebase().now();
         // A compressed stream whose frames arrive as GPU planes (LX-09):
         // everything below is the packed path's, so it goes its own way.
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         if let Some(frames) = stream.gpu_frames() {
             self.advance_gpu_picture(index, stream, frames, view, now, media_now, audio);
             return;
@@ -1334,11 +1334,12 @@ impl WindowState {
         tile.has_picture = true;
     }
 
-    /// [`advance_picture`](Self::advance_picture) for GPU planes (LX-09):
-    /// the same pacing, statistics and A/V note, then one compute pass from
-    /// the decoder's dma-bufs into the tile's texture — no upload, which is
-    /// why the upload half of the recorded cost is zero.
-    #[cfg(target_os = "linux")]
+    /// [`advance_picture`](Self::advance_picture) for GPU planes (LX-09,
+    /// V-06): the same pacing, statistics and A/V note, then one compute
+    /// pass from the decoder's planes (dma-bufs, `IOSurface`s) into the
+    /// tile's texture — no upload, which is why the upload half of the
+    /// recorded cost is zero.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[allow(clippy::too_many_arguments)]
     fn advance_gpu_picture(
         &mut self,
@@ -1365,8 +1366,16 @@ impl WindowState {
             tiles,
             blit,
             planar,
+            #[cfg(target_os = "macos")]
+            resends,
             ..
         } = self;
+        // A wall that re-sends composes from each tile's pgroups, which a
+        // tile fed GPU planes only has if they are packed for it (V-06).
+        #[cfg(target_os = "macos")]
+        let pack = !resends.is_empty();
+        #[cfg(not(target_os = "macos"))]
+        let pack = false;
         let tile = &mut tiles[index];
         let reallocated = match tile.unpacker.as_mut() {
             Some(unpacker)
@@ -1406,6 +1415,12 @@ impl WindowState {
         if reallocated {
             tile.bind_group = Some(blit.bind_group(&gpu.device, unpacker.texture_view()));
             tile.planes.invalidate();
+            // The compose pass's bind group names the source buffer a
+            // resize replaced, as in `advance_picture`.
+            #[cfg(target_os = "macos")]
+            for resend in resends.iter_mut() {
+                resend.invalidate(index);
+            }
         }
 
         let started = Instant::now();
@@ -1414,10 +1429,15 @@ impl WindowState {
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("unpack_planar"),
             });
-        if let Err(e) =
-            tile.planes
-                .record(gpu, planar, &mut encoder, unpacker, &frame, stream.label())
-        {
+        if let Err(e) = tile.planes.record(
+            gpu,
+            planar,
+            &mut encoder,
+            unpacker,
+            &frame,
+            stream.label(),
+            pack,
+        ) {
             lunalux_log::say!("viewer-dev: {}: dropping a frame: {e}", stream.label());
             return;
         }

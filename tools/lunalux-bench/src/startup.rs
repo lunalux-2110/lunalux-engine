@@ -127,9 +127,10 @@ pub fn bring_up_ptp(app: &Arc<App>, config: &Config) -> Vec<String> {
 /// [`crate::procs::leftovers`]: a LunaLux process orphaned onto launchd
 /// that carries the `--watch-parent <pid>` flag Bench puts on everything
 /// it launches, for a Bench that is no longer running. Anything else
-/// orphaned is *named and left alone*, because a `LunaLux Viewer.app`
-/// double-clicked in the Finder is orphaned in exactly the same way and is
-/// somebody's deliberate window.
+/// orphaned is *named and left alone*, because a viewer started by hand is
+/// orphaned in exactly the same way and is somebody's deliberate window.
+/// The LunaLux Viewer application itself (V-06) is not even named: it is
+/// an app the operator opened, like Bench's own.
 ///
 /// Never fatal, like everything else here: a machine whose `ps` cannot be
 /// read is still a bench.
