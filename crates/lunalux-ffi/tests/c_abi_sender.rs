@@ -1134,6 +1134,39 @@ fn an_audio_essence_can_be_carved_for_the_converters_embed_shape() {
     );
 }
 
+/// **N-16: one sender, one session.** The OBS output advertises its
+/// picture and its sound as two NMOS senders, each with the description
+/// cut to its essence. Those two files must keep the one `o=` line they
+/// were cut from: it is the only thing that tells a controller they are
+/// two halves of one source (Bench's audio-follow pairs them by it — the
+/// names and descriptions differ, and every sender on the machine shares
+/// one device). Two sessions here would silently stop a converter's sound
+/// following OBS's picture.
+#[test]
+fn the_video_and_audio_cuts_of_one_sender_share_its_session() {
+    let sender = Plan::on(41_120).with_audio(41_120);
+    let config = sender.config();
+
+    let origin = |essence| {
+        // SAFETY: one readable config whose strings are NUL-terminated.
+        let described = unsafe { lunalux_sender_describe(std::ptr::null(), &config, essence) };
+        assert!(!described.is_null(), "{}", last_error());
+        // SAFETY: a string this library returned, read before it is freed.
+        let sdp = unsafe { CStr::from_ptr(described) }
+            .to_str()
+            .expect("utf-8")
+            .to_string();
+        // SAFETY: the pointer `lunalux_sender_describe` returned, freed once.
+        unsafe { lunalux_string_free(described) };
+        sdp.lines()
+            .find(|line| line.starts_with("o="))
+            .map(str::to_string)
+            .unwrap_or_else(|| panic!("no origin line: {sdp}"))
+    };
+
+    assert_eq!(origin(LlEssence::Video), origin(LlEssence::Audio));
+}
+
 /// Zero is ST 2110-30's own 1 ms, so a consumer that has not thought
 /// about packet time gets the shape every ordinary receiver expects.
 #[test]
