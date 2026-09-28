@@ -1,11 +1,12 @@
 [Desktop Entry]
 Type=Application
-Name=LunaLux Bench
-GenericName=ST 2110 Bench
-Comment=Run the LunaLux bench from your browser
+Name=LunaLux Settings
+GenericName=ST 2110 Settings
+Comment=Settings for LunaLux on this machine and the network
 Exec=lunalux-bench-open
 Icon=org.lunalux.bench
 Terminal=false
 Categories=AudioVideo;Video;
-Keywords=2110;SMPTE;NMOS;PTP;bench;LunaLux;
-StartupNotify=false
+Keywords=2110;SMPTE;NMOS;PTP;bench;settings;LunaLux;
+StartupNotify=true
+StartupWMClass=org.lunalux.bench

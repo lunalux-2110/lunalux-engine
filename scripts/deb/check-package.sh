@@ -13,8 +13,9 @@
 #      libraries it links are found).
 #   3. The unit, the udev rule and the launchers pass their own validators.
 #   4. prerm stops exactly what runs from the package's /usr/bin — a
-#      binary deleted while running included — and leaves a dev copy of
-#      the same name, and anything else, alone.
+#      binary deleted while running included, and the Settings window,
+#      a script — and leaves a dev copy of the same name, and anything
+#      else, alone.
 #   5. On a box stripped of avahi, Vulkan and the rest, apt would pull
 #      them in through Depends.
 set -euo pipefail
@@ -63,6 +64,12 @@ cp "$W/sleeper" "$W/devbin/lunalux-pattern"
 "$W/pkgbin/not-ours" & other=$!
 "$W/devbin/lunalux-pattern" & dev=$!
 "$W/pkgbin/lunalux-bench" & deleted=$!
+# R-43: LunaLux Settings' window is a script; its exe is the interpreter.
+printf '#!/usr/bin/python3\nimport time\ntime.sleep(60)\n' >"$W/pkgbin/lunalux-settings-window"
+cp "$W/pkgbin/lunalux-settings-window" "$W/devbin/lunalux-settings-window"
+chmod +x "$W/pkgbin/lunalux-settings-window" "$W/devbin/lunalux-settings-window"
+"$W/pkgbin/lunalux-settings-window" & window=$!
+"$W/devbin/lunalux-settings-window" & dev_window=$!
 sleep 0.3
 rm "$W/pkgbin/lunalux-bench"
 # As a non-root user the systemctl half of prerm does nothing; the
@@ -71,7 +78,9 @@ sh "$W/prerm" remove >/dev/null 2>&1
 sleep 0.2
 kill -0 "$packaged" 2>/dev/null && fail "prerm left a packaged binary running"
 kill -0 "$deleted" 2>/dev/null && fail "prerm left a deleted packaged binary running"
+kill -0 "$window" 2>/dev/null && fail "prerm left the Settings window open"
 kill -0 "$dev" 2>/dev/null || fail "prerm stopped a dev copy of the same name"
+kill -0 "$dev_window" 2>/dev/null || fail "prerm closed a dev Settings window"
 kill -0 "$other" 2>/dev/null || fail "prerm stopped a binary the package does not own"
 
 echo "  5. a bare box gets its dependencies from Depends"

@@ -148,6 +148,12 @@ if [ "${1:-}" = "setup" ]; then
         say "Prerequisites: all present ($(cargo --version))."
         say ""
     fi
+    # R-43: optional. Without it LunaLux Settings opens in the browser.
+    if ! python3 -c 'import gi; gi.require_version("WebKit", "6.0"); gi.require_version("Gtk", "4.0"); from gi.repository import WebKit' 2>/dev/null; then
+        say "Optional: LunaLux Settings opens in the browser on this box, not a window of its own."
+        say "  sudo apt install python3-gi gir1.2-gtk-4.0 gir1.2-webkit-6.0"
+        say ""
+    fi
     if dnssd_library_present; then
         if systemctl is-active --quiet avahi-daemon 2>/dev/null; then
             say "Discovery: libdns_sd linked, avahi-daemon running — this box is an NMOS node."
@@ -354,6 +360,11 @@ if [ -d "$ASSETS" ]; then
     chmod +x "$BIN_DIR/.lunalux-bench-open.new"
     mv -f "$BIN_DIR/.lunalux-bench-open.new" "$BIN_DIR/lunalux-bench-open"
     say "    lunalux-bench-open (to $BIN_DIR)"
+    # R-43: LunaLux Settings' own window, which the launcher runs.
+    cp "$ASSETS/lunalux-settings-window" "$BIN_DIR/.lunalux-settings-window.new"
+    chmod +x "$BIN_DIR/.lunalux-settings-window.new"
+    mv -f "$BIN_DIR/.lunalux-settings-window.new" "$BIN_DIR/lunalux-settings-window"
+    say "    lunalux-settings-window (to $BIN_DIR)"
 fi
 
 # ----------------------------------------------------------- Bench service

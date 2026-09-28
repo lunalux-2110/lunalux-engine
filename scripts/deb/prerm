@@ -35,7 +35,10 @@ stop_everything() {
     for pid in $pids; do
         name=$(readlink "/proc/$pid/exe" 2>/dev/null) || continue
         name="${name% (deleted)}"
-        say "Closing ${name##*/} for $(ps -o user= -p "$pid" 2>/dev/null | tr -d ' ') (process $pid)."
+        name="${name##*/}"
+        # A script's exe is its interpreter; say which of ours it is.
+        case " $LUNALUX_EXES " in *" $name "*) ;; *) name="LunaLux Settings" ;; esac
+        say "Closing $name for $(ps -o user= -p "$pid" 2>/dev/null | tr -d ' ') (process $pid)."
     done
     # shellcheck disable=SC2086 # one pid per word, on purpose
     kill -TERM $pids 2>/dev/null || true
