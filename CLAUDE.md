@@ -46,7 +46,8 @@ engine library crates in `crates/`, CLI tools in `tools/`.
   the failures are false.
 - **`scripts/test-gate.sh` is the one command "the suite" means** (T-01).
   It runs the same tests CI trusts — `cargo nextest run --workspace
-  --all-features` plus `cargo test --doc --workspace --all-features`
+  --all-features --no-fail-fast` plus `cargo test --doc --workspace
+  --all-features --no-fail-fast`
   (nextest does not execute doc-tests), falling back to plain `cargo
   test --workspace --all-features --no-fail-fast` if `cargo-nextest`
   isn't installed (`brew install cargo-nextest` or `cargo install
