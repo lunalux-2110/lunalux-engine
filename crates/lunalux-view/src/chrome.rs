@@ -1286,4 +1286,32 @@ mod tests {
         assert_eq!(settings_id(&[]), None);
         assert_eq!(settings_id(&tool_lines()), Some("page"));
     }
+
+    /// V-06: a tool that makes windows gets *New Window…* on ⌘N, right
+    /// under Settings, and not again among its other lines.
+    #[test]
+    fn a_new_window_line_is_on_command_n() {
+        let state = ChromeState::new(true, false, false);
+        let mut tool = tool_lines();
+        tool.push(MenuItem {
+            id: "new".to_string(),
+            label: "New Window…".to_string(),
+            detail: None,
+            kind: MenuKind::NewWindow,
+        });
+        let lines = bar_lines("LunaLux Viewer", &state, false, &tool);
+        let (title, key) = match &lines[2] {
+            BarLine::Item { title, key, .. } => (title.as_str(), *key),
+            other => panic!("{other:?}"),
+        };
+        assert_eq!((title, key), ("New Window…", BarKey::Command('n')));
+        assert_eq!(
+            titles(&lines)
+                .iter()
+                .filter(|t| t.as_str() == "New Window…")
+                .count(),
+            1
+        );
+        assert_eq!(new_window_id(&tool), Some("new"));
+    }
 }
