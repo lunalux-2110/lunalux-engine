@@ -144,7 +144,7 @@ fn the_page_opens_viewer_and_links_to_its_page() {
     let page = serve_for_test(&app);
 
     let viewer = get(&page, "/api/viewer").expect("the Viewer card answers");
-    assert_eq!(viewer["page"], "http://127.0.0.1:7810/");
+    assert_eq!(viewer["page"], "http://127.0.0.1:7815/");
 
     let opened = post(&page, "/api/viewer/open", "{}").expect("Open Viewer answers");
     assert_eq!(opened["ok"], true, "{opened}");

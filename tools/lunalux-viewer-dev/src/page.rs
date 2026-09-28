@@ -9,6 +9,7 @@
 //!                                         stats, open_on_route, pair, sdp
 //!   DELETE /api/v1/viewer/windows/<id>    remove one
 //!   POST   /api/v1/viewer/raise           bring the windows to the front
+//!   POST   /api/v1/viewer/quit            quit, keeping every window as it is
 //! ```
 //!
 //! **The page is the API's first client and has no private one** (ADR
@@ -155,6 +156,7 @@ fn respond(control: &Sender<Command>, mut request: tiny_http::Request) {
             body(&mut request).and_then(|new| ask(control, Request::Create(new)))
         }
         (Method::Post, "/api/v1/viewer/raise", _) => ask(control, Request::Raise),
+        (Method::Post, "/api/v1/viewer/quit", _) => ask(control, Request::Quit),
         (Method::Patch | Method::Post, _, Some(id)) => {
             body(&mut request).and_then(|patch| ask(control, Request::Window(id, patch)))
         }

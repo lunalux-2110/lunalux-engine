@@ -119,6 +119,11 @@ pub struct Options {
 
 /// Run LunaLux Viewer until the operator quits it.
 pub fn run(options: Options) -> Result<(), String> {
+    // Before any thread starts, so every thread inherits the mask (R-43's
+    // rule): a SIGTERM — a logout, `apt remove`, the uninstaller — is a
+    // quit, with every window saved and its receivers off the node, not a
+    // death a controller reads as a crash.
+    hold_termination_signals();
     let store = Store::beside(&options.config_path);
     let Some(lock) = store.claim()? else {
         return bring_forward(&store, options.page_port);
@@ -210,6 +215,7 @@ pub fn run(options: Options) -> Result<(), String> {
         routes: BTreeMap::new(),
         on_network: BTreeSet::new(),
         quitting: false,
+        quit_asked: false,
         save_due: None,
         page_port,
         presence: None,
@@ -219,6 +225,7 @@ pub fn run(options: Options) -> Result<(), String> {
         .name("lunalux-viewer-control".into())
         .spawn(move || control.run(rx))
         .map_err(|e| format!("starting Viewer's control thread: {e}"))?;
+    quit_on_termination(tx.clone());
 
     let outcome = app::run_desk(app::DeskOptions {
         app_id: Some(app::VIEWER_APP_ID.to_string()),
@@ -287,6 +294,9 @@ pub enum Command {
     NewWindow { from: String, name: String },
     /// A window was renamed from inside it (the `N` key).
     Rename { window: String, name: String },
+    /// Quit, as the menu's Quit does but without asking: a termination
+    /// signal, or `POST /api/v1/viewer/quit`.
+    Quit,
     /// Viewer is quitting: save, and hand back the node and the engine.
     Stop,
 }
@@ -299,6 +309,7 @@ pub enum Request {
     Window(String, Value),
     Remove(String),
     Raise,
+    Quit,
 }
 
 /// What the network has routed to one window, open or not.
@@ -450,6 +461,8 @@ struct Control {
     /// The windows whose receivers are on the node.
     on_network: BTreeSet<String>,
     quitting: bool,
+    /// A quit asked for before the event loop was running.
+    quit_asked: bool,
     save_due: Option<Instant>,
     page_port: Option<u16>,
     /// The node service's last word on whether this machine can be routed
@@ -485,6 +498,10 @@ impl Control {
     fn handle(&mut self, command: Command) {
         match command {
             Command::Started(desk) => {
+                if self.quit_asked {
+                    desk.quit();
+                    return;
+                }
                 self.desk = Some(desk);
                 let open: Vec<String> = self
                     .settings
@@ -525,7 +542,18 @@ impl Control {
                     self.flash(&window, problem);
                 }
             }
+            Command::Quit => self.quit(),
             Command::Stop => {}
+        }
+    }
+
+    /// Close every window and end Viewer, keeping each window as it was.
+    fn quit(&mut self) {
+        match self.desk.as_ref() {
+            Some(desk) => {
+                desk.quit();
+            }
+            None => self.quit_asked = true,
         }
     }
 
@@ -708,16 +736,20 @@ impl Control {
         // The picture: what a controller routed here wins over what the
         // operator gave the window by hand, which is shown whenever
         // nothing is routed (both doors permanent, as on the wall).
+        //
+        // Described by the window's id, not its name: the description is
+        // part of the stream's spec, and a spec that changed is a stream
+        // joined again — a rename must not blink the picture.
         let spec = match (&route.video, &window.sdp) {
             (Some((sdp, sender)), _) => Some(live_spec(
-                format!("the stream routed to {}", window.name),
+                format!("the stream routed to window {id}"),
                 sdp.clone(),
                 sender.clone(),
                 iface.clone(),
                 codec_dir,
             )),
             (None, Some(sdp)) => Some(live_spec(
-                format!("the stream given to {} by hand", window.name),
+                format!("the stream given to window {id} by hand"),
                 sdp.clone(),
                 None,
                 iface.clone(),
@@ -1176,6 +1208,11 @@ impl Control {
             }
             Request::Window(id, patch) => self.change_window(&id, &patch)?,
             Request::Remove(id) => self.remove(&id)?,
+            Request::Quit => {
+                let answer = self.describe();
+                self.quit();
+                return Ok(answer);
+            }
             Request::Raise => {
                 if self.live.is_empty() {
                     if let Some(first) = self.settings.windows.first().map(|w| w.id.clone()) {
@@ -1285,6 +1322,7 @@ impl Control {
                 "description": stream.description(),
                 "packets": stats.packets_placed,
                 "lost": stats.packets_lost,
+                "frames": stats.frames_completed + stats.frames_damaged,
                 "damaged": stats.frames_damaged,
             })
         });
@@ -1324,6 +1362,52 @@ impl Control {
         if self.save_due.is_none() {
             self.save_due = Some(Instant::now() + SAVE_AFTER);
         }
+    }
+}
+
+/// The signals that end Viewer from outside: `SIGTERM` (a logout, a
+/// package removal, the uninstaller), `SIGINT` (Ctrl-C) and `SIGHUP`.
+const TERMINATION: [libc::c_int; 3] = [libc::SIGTERM, libc::SIGINT, libc::SIGHUP];
+
+fn termination_set() -> libc::sigset_t {
+    // SAFETY: `sigemptyset` initialises the set it is handed, and
+    // `sigaddset` only writes into that initialised set.
+    unsafe {
+        let mut set: libc::sigset_t = std::mem::zeroed();
+        libc::sigemptyset(&mut set);
+        for signal in TERMINATION {
+            libc::sigaddset(&mut set, signal);
+        }
+        set
+    }
+}
+
+/// Hold the termination signals for [`quit_on_termination`]'s thread to
+/// take — the engine's R-43 arrangement (`lunalux-bench`'s `startup.rs`).
+/// Children started later are not affected: `std::process::Command`
+/// clears the mask in every child.
+fn hold_termination_signals() {
+    let set = termination_set();
+    // SAFETY: a valid, initialised set, and no previous mask wanted.
+    unsafe { libc::pthread_sigmask(libc::SIG_BLOCK, &set, std::ptr::null_mut()) };
+}
+
+/// A thread that waits for a termination signal and asks for a quit — the
+/// same quit the menu's Quit is, with every window saved as it was.
+fn quit_on_termination(commands: Sender<Command>) {
+    let spawned = std::thread::Builder::new()
+        .name("termination".into())
+        .spawn(move || {
+            let set = termination_set();
+            let mut signal: libc::c_int = 0;
+            // SAFETY: a valid set and a valid out-pointer; `sigwait` only
+            // fails on an invalid set, and then waits again.
+            while unsafe { libc::sigwait(&set, &mut signal) } != 0 {}
+            lunalux_log::say!("viewer-dev: asked to quit — saving the windows and leaving the network");
+            let _ = commands.send(Command::Quit);
+        });
+    if let Err(e) = spawned {
+        lunalux_log::say!("viewer-dev: no thread to quit cleanly on SIGTERM ({e})");
     }
 }
 

@@ -46,8 +46,12 @@ use serde_json::{json, Value};
 /// Viewer's saved windows, beside the settings file.
 pub const STATE_FILE: &str = "viewer.json";
 
-/// Where Viewer serves its page when its file does not say otherwise.
-pub const DEFAULT_PAGE_PORT: u16 = 7810;
+/// Where Viewer serves its page when its file does not say otherwise —
+/// `lunalux-viewer-dev`'s `saved::DEFAULT_PAGE_PORT`, between this
+/// engine's page and NMOS API (7810, 7811) and the walls' (7820 on).
+/// Viewer writes the port it really got into its file when this one was
+/// taken.
+pub const DEFAULT_PAGE_PORT: u16 = 7815;
 
 /// The node-service namespace Viewer's windows register under — the app
 /// name it attaches as (`lunalux-viewer`), which the service keeps as is.
@@ -328,14 +332,14 @@ mod tests {
     }
 
     #[test]
-    fn viewers_page_is_where_its_file_says_or_7810() {
+    fn viewers_page_is_where_its_file_says_or_7815() {
         let dir = scratch("page");
         let config_path = dir.join("config.toml");
-        assert_eq!(page_url(&config_path), "http://127.0.0.1:7810/");
+        assert_eq!(page_url(&config_path), "http://127.0.0.1:7815/");
         std::fs::write(dir.join("viewer.json"), "{\"schema\":1,\"page_port\":7900}").unwrap();
         assert_eq!(page_url(&config_path), "http://127.0.0.1:7900/");
         std::fs::write(dir.join("viewer.json"), "not json").unwrap();
-        assert_eq!(page_url(&config_path), "http://127.0.0.1:7810/");
+        assert_eq!(page_url(&config_path), "http://127.0.0.1:7815/");
         std::fs::remove_dir_all(dir).ok();
     }
 

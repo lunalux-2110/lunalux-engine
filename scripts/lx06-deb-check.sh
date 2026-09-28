@@ -299,15 +299,15 @@ def node(iface):
     return f"http://{address(iface)}:{port}"
 
 def viewer_port():
-    # viewer.json's page_port first, then the ports after 7810 that Viewer
-    # moves up to when its own is taken (the engine's page is on 7810).
+    # viewer.json's page_port first (Viewer writes down the port it really
+    # got), then 7815 and the ports after it.
     ports = []
     try:
         ports.append(int(json.load(open(os.path.expanduser(
-            "~/.config/lunalux/viewer.json"))).get("page_port", 7810)))
+            "~/.config/lunalux/viewer.json"))).get("page_port", 7815)))
     except Exception:
         pass
-    for port in ports + [p for p in range(7810, 7831) if p not in ports]:
+    for port in ports + [p for p in range(7815, 7836) if p not in ports]:
         try:
             answer = get(f"http://127.0.0.1:{port}/api/v1/viewer", 1)
         except Exception:
@@ -388,7 +388,7 @@ fi
 VPORT=$(viewer_page 10)
 WINDOW=""
 if [ -z "$VPORT" ]; then
-    echo "   Viewer's page did not answer within 10 s (7810-7830); step 4 skipped."
+    echo "   Viewer's page did not answer within 10 s (7815-7835); step 4 skipped."
     ssh "$HOST" "ps -eo pid=,args= | grep lunalux-viewer-dev | grep -v grep" > "$OUT/4-viewer-process.txt"
 else
     echo "   Viewer's page: http://127.0.0.1:$VPORT/"
