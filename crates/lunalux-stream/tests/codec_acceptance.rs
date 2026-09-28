@@ -71,6 +71,9 @@ const FRAMES: u64 = 24;
 
 const FRAME_WAIT: Duration = Duration::from_millis(500);
 const SETTLE: Duration = Duration::from_millis(600);
+/// How long the sender may go without taking the next frame before the run
+/// is called hung.
+const STALL: Duration = Duration::from_secs(20);
 
 // ---------------------------------------------------------------------
 // The pattern
@@ -332,8 +335,16 @@ fn run(
         .expect("the consumer thread starts");
 
     let mut submitted = 0u64;
-    let deadline = Instant::now() + Duration::from_secs(20);
-    while submitted < FRAMES && Instant::now() < deadline {
+    // A hang guard, and only that (TEST-05): the sender must take the
+    // *next* frame within `STALL`, not all of them within a total. The
+    // total was a speed limit in disguise — this file asserts no timings —
+    // and what it limited was the debug build's host unpack, a mean 207 ms
+    // a frame on the dev Mac alone (worst 584; the panel prints it): nine
+    // to twelve seconds against twenty, so a machine running at half speed
+    // stopped at 17 or 18 of 24, which is every failure on record. A sender
+    // that stops taking frames still fails here, after `STALL`.
+    let mut last_taken = Instant::now();
+    while submitted < FRAMES && last_taken.elapsed() < STALL {
         let Some(mut buf) = sender.acquire() else {
             thread::sleep(Duration::from_micros(200));
             continue;
@@ -344,12 +355,18 @@ fn run(
             thread::sleep(Duration::from_micros(200));
         }
         match sender.submit(buf) {
-            Delivery::Queued => submitted += 1,
+            Delivery::Queued => {
+                submitted += 1;
+                last_taken = Instant::now();
+            }
             Delivery::EvictedOldest => panic!("frame {submitted} cost an older one"),
             Delivery::NoConsumer => break,
         }
     }
-    assert_eq!(submitted, FRAMES, "the producer kept up");
+    assert_eq!(
+        submitted, FRAMES,
+        "the producer kept up (the sender took no frame for {STALL:?})"
+    );
 
     thread::sleep(SETTLE);
     done.store(true, Ordering::Release);
