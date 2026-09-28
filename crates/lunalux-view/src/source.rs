@@ -851,9 +851,11 @@ impl RunningSources {
 }
 
 impl RunningSources {
-    /// **This set's sound** (V-06): play `sound` — a description of an
+    /// **This set's sound** (V-06): receive `sound` — a description of an
     /// audio flow, routed on its own — with the first stream's picture,
-    /// or play nothing.
+    /// or receive nothing. `audible` is whether it starts on the machine's
+    /// output; [`AudioMonitor::set_audible`] changes that later without
+    /// touching the session.
     ///
     /// A LunaLux Viewer window has an audio receiver beside its video one
     /// (N-10's pattern), and a controller routes the two separately; so the
@@ -871,6 +873,7 @@ impl RunningSources {
     pub fn with_sound(
         &self,
         sound: Option<&str>,
+        audible: bool,
         iface: Option<&str>,
     ) -> Result<RunningSources, String> {
         if self.sound.as_deref() == sound && (sound.is_some() || self.audio.is_none()) {
@@ -915,7 +918,7 @@ impl RunningSources {
         } else {
             audio.session_name.clone()
         };
-        if let Some((monitor, sessions)) = start_audio(&mut engine, 0, label, side) {
+        if let Some((monitor, sessions)) = start_audio(&mut engine, 0, label, side, audible) {
             next.audio = Some(monitor);
             next.audio_sessions = sessions;
         }
@@ -1369,7 +1372,13 @@ pub fn start_growable(
     // Started last, after every picture is running: a sound device that
     // will not open must not be the reason a viewer shows nothing.
     let (audio, audio_sessions) = match audio_side.and_then(|(index, side)| {
-        start_audio(&mut engine, index, streams[index].label().to_string(), side)
+        start_audio(
+            &mut engine,
+            index,
+            streams[index].label().to_string(),
+            side,
+            true,
+        )
     }) {
         Some((monitor, sessions)) => (Some(monitor), sessions),
         None => (None, Vec::new()),
@@ -1504,6 +1513,7 @@ fn start_audio(
     index: usize,
     label: String,
     side: AudioSide,
+    audible: bool,
 ) -> Option<(Arc<AudioMonitor>, Vec<SessionId>)> {
     let audio = match engine.add_audio_receiver(side.config) {
         Ok(audio) => audio,
@@ -1528,7 +1538,7 @@ fn start_audio(
     let mut sessions = vec![audio.id()];
     sessions.extend(rtcp.as_ref().map(|rtcp| rtcp.id()));
     Some((
-        AudioMonitor::start(index, label, audio, rtcp, side.sync),
+        AudioMonitor::start_with(index, label, audio, rtcp, side.sync, audible),
         sessions,
     ))
 }

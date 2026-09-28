@@ -825,7 +825,7 @@ fn retirement() -> Result<
                     // engine to leave.
                     let _ = sources
                         .patch(&[])
-                        .and_then(|left| left.with_sound(None, None));
+                        .and_then(|left| left.with_sound(None, false, None));
                 }
                 let Some(retired) = Arc::into_inner(sources) else {
                     // Only reachable if a reference outlived the handshake

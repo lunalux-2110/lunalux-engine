@@ -355,6 +355,11 @@ struct OutState {
     /// (V-06, OBS-09's selector): 0 is channels 1–2, 1 is 3–4. Read by the
     /// callback once per block.
     pair: AtomicU32,
+    /// Whether this sound goes to the device at all (V-06). A LunaLux
+    /// Viewer window receives the sound routed to it whether or not it is
+    /// the one window playing, so a controller sees it received; only the
+    /// one playing holds the device.
+    audible: AtomicBool,
 }
 
 impl AudioMonitor {
@@ -373,7 +378,22 @@ impl AudioMonitor {
         rtcp: Option<RtcpReceiver>,
         sync: AvSync,
     ) -> Arc<Self> {
+        Self::start_with(stream_index, label, audio, rtcp, sync, true)
+    }
+
+    /// [`AudioMonitor::start`], audible or not from the first packet —
+    /// so a window that is not the one playing never opens the device,
+    /// even for a moment (V-06).
+    pub(crate) fn start_with(
+        stream_index: usize,
+        label: String,
+        audio: AudioReceiver,
+        rtcp: Option<RtcpReceiver>,
+        sync: AvSync,
+        audible: bool,
+    ) -> Arc<Self> {
         let out = Arc::new(OutState::default());
+        out.audible.store(audible, Ordering::Relaxed);
         let stop = Arc::new(AtomicBool::new(false));
         let essence_channels = audio.format().channels;
         let monitor = Arc::new(Self {
@@ -434,6 +454,18 @@ impl AudioMonitor {
                 .unwrap_or_else(|poisoned| poisoned.into_inner().snapshot()),
             out: self.out.snapshot(),
         }
+    }
+
+    /// Send this sound to the device, or stop (V-06). Receiving goes on
+    /// either way; only the device is opened or closed, on the pump
+    /// thread's next pass.
+    pub fn set_audible(&self, on: bool) {
+        self.out.audible.store(on, Ordering::Relaxed);
+    }
+
+    /// Whether this sound is going to the device.
+    pub fn audible(&self) -> bool {
+        self.out.audible.load(Ordering::Relaxed)
     }
 
     /// Play this pair of the essence's channels — 0 for 1–2, 1 for 3–4 —
@@ -523,20 +555,16 @@ fn pump(
         RESERVATION_COMPUTATION.as_nanos() as u64,
     );
     let format = audio.format();
-    let ring = Arc::new(Ring::new(
-        (format.sample_rate as u64 * RING_MS / 1000) as usize * format.channels.max(1) as usize,
-    ));
-    if let Ok(mut slot) = monitor.out.ring.lock() {
-        *slot = Some(Arc::clone(&ring));
-    }
+    let ring_samples =
+        (format.sample_rate as u64 * RING_MS / 1000) as usize * format.channels.max(1) as usize;
 
     // The device, and with it the only `!Send` value in this module. It
-    // lives and dies on this thread — see the module docs. Bound with a
-    // leading underscore rather than dropped explicitly at the end: it
-    // must stay open for the whole loop below and close when this function
-    // returns, which is exactly what a binding does, on every platform and
-    // whether or not there turned out to be a device at all.
-    let _device = device::open(&monitor.out, &ring, format.sample_rate, format.channels);
+    // lives and dies on this thread — see the module docs — and closes
+    // when this function returns. Opened while the sound is audible and
+    // closed while it is not (V-06), each time with a ring of its own, so
+    // a sound made audible again starts from what is arriving now rather
+    // than from what was left in a ring nobody was playing.
+    let mut output: Option<(Arc<Ring>, device::Handle)> = None;
 
     // Wire-native big-endian samples unpack into this and go straight into
     // the ring: allocated once, here, and reused for every packet.
@@ -546,6 +574,22 @@ fn pump(
     let full_scale = format.sample.full_scale() as f32;
 
     while !stop.load(Ordering::Acquire) {
+        let audible = monitor.out.audible.load(Ordering::Relaxed);
+        if audible && output.is_none() {
+            let ring = Arc::new(Ring::new(ring_samples));
+            if let Ok(mut slot) = monitor.out.ring.lock() {
+                *slot = Some(Arc::clone(&ring));
+            }
+            monitor.out.playing.store(false, Ordering::Relaxed);
+            let handle = device::open(&monitor.out, &ring, format.sample_rate, format.channels);
+            output = Some((ring, handle));
+        } else if !audible && output.is_some() {
+            output = None;
+            monitor.out.playing.store(false, Ordering::Relaxed);
+            if let Ok(mut slot) = monitor.out.ring.lock() {
+                *slot = None;
+            }
+        }
         // Recomputed every pass rather than once: the device's block size
         // is not known until it has asked for one, and a device can be
         // reconfigured under a running stream.
@@ -566,6 +610,11 @@ fn pump(
                 sync.note_audio(&frame);
             }
             seen += 1;
+            let Some((ring, _)) = output.as_ref() else {
+                // Received and measured, and not played: this window is
+                // not the one on the speakers.
+                continue;
+            };
             let samples = frame.samples();
             if ring.len() + samples > max_samples {
                 // Further behind the picture than MAX_BUFFER_MS allows.
@@ -576,7 +625,7 @@ fn pump(
                     .fetch_add(samples as u64, Ordering::Relaxed);
                 continue;
             }
-            push_frame(&frame, &ring, &mut scratch, &mut floats, full_scale);
+            push_frame(&frame, ring, &mut scratch, &mut floats, full_scale);
             if seen >= MAX_PACKETS_PER_PASS {
                 break;
             }
@@ -586,14 +635,16 @@ fn pump(
         // stall into one gap of silence and a re-prime, instead of a
         // dribble of half-full callbacks clicking all the way back up.
         // The two thresholds are deliberately far apart for that reason.
-        let buffered = ring.len();
-        if monitor.out.playing.load(Ordering::Relaxed) {
-            if buffered == 0 {
-                monitor.out.playing.store(false, Ordering::Relaxed);
-                monitor.out.reprimes.fetch_add(1, Ordering::Relaxed);
+        if let Some((ring, _)) = output.as_ref() {
+            let buffered = ring.len();
+            if monitor.out.playing.load(Ordering::Relaxed) {
+                if buffered == 0 {
+                    monitor.out.playing.store(false, Ordering::Relaxed);
+                    monitor.out.reprimes.fetch_add(1, Ordering::Relaxed);
+                }
+            } else if buffered >= prime_samples {
+                monitor.out.playing.store(true, Ordering::Relaxed);
             }
-        } else if buffered >= prime_samples {
-            monitor.out.playing.store(true, Ordering::Relaxed);
         }
 
         // The counters the overlay reads, refreshed once per pass rather
@@ -610,7 +661,7 @@ fn pump(
             thread::sleep(IDLE_SLEEP);
         }
     }
-    // `_device` drops here, which is what closes the sound device.
+    // `output` drops here, which is what closes the sound device.
 }
 
 /// Packets the pump handles before it comes up for air to publish counters
