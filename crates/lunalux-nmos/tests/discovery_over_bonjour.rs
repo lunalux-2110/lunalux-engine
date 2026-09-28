@@ -44,8 +44,13 @@ const TEST_SERVICE: &str = "_lunaluxdisc._tcp";
 
 /// How long to wait for the daemon to tell us about a change. Local mDNS
 /// on one machine answers in milliseconds; this is the bound on a machine
-/// under load, not an expected wait.
-const PATIENCE: Duration = Duration::from_secs(10);
+/// under load, not an expected wait. TEST-04: measured climbing to 6-7s
+/// under a gate's own parallelism plus two other sessions building, up
+/// from ~5s idle — 10s was already being eaten into. 30s is an honest
+/// bound for the daemon on a busy machine, not a weaker check: the test
+/// still fails the moment the browser answers wrongly, it just stops
+/// mistaking "busy" for "wrong".
+const PATIENCE: Duration = Duration::from_secs(30);
 
 /// The interfaces a DNS-SD operation can honestly be pinned to on this
 /// machine, in kernel order: up, running, multicast-capable, addressed and
