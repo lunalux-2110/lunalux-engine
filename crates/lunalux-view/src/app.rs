@@ -359,6 +359,7 @@ enum UserEvent {
     Close,
     /// Something chosen in the Mac menu bar, or AppKit's own quit asking
     /// the wall first (MV-17).
+    #[cfg(target_os = "macos")]
     MenuBar(crate::chrome::MenuChoice),
 }
 
@@ -1790,6 +1791,7 @@ impl ApplicationHandler<UserEvent> for Viewer {
             }
             UserEvent::Fullscreen(on) => self.set_fullscreen(on),
             UserEvent::Close => self.begin_shutdown(event_loop),
+            #[cfg(target_os = "macos")]
             UserEvent::MenuBar(choice) => {
                 // On the way out already: a second quit, or a click that
                 // raced the teardown, has nothing left to act on.

@@ -438,6 +438,7 @@ pub(crate) fn settings_id(tool: &[MenuItem]) -> Option<&str> {
 
 /// A key a menu-bar line answers to, whatever it is already bound to in
 /// the window.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum BarKey {
     None,
@@ -452,6 +453,7 @@ pub(crate) enum BarKey {
 /// One line of the Mac menu bar's app menu (MV-17). Platform-neutral so
 /// what it says is testable anywhere; `menubar.rs` turns these into
 /// `NSMenuItem`s.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum BarLine {
     Separator,
@@ -473,6 +475,10 @@ pub(crate) enum BarLine {
 /// app's settings are always there), then the window's menu and
 /// fullscreen, the tool's outputs and commands, and Quit ⌘Q last.
 /// `app` is the name the menu bar shows ("LunaLux Multiview").
+///
+/// Built only on macOS, where `menubar.rs` shows it; compiled and tested
+/// everywhere so what the menu bar says is checked on Linux too.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub(crate) fn bar_lines(
     app: &str,
     state: &ChromeState,
