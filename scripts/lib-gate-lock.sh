@@ -7,9 +7,10 @@
 # schedules within one run, so two sessions' gates racing on the same
 # machine contend for real CPU and fail tests like `codec_acceptance`'s
 # "the producer kept up" that assert no timing headroom. `test-gate.sh`'s
-# pgrep preflight refuses to *start* beside a running cargo/rustc, but a
-# neighbour that starts second walks straight past a check that already
-# passed. A lock queues the second gate instead of racing it.
+# pgrep preflight holds a gate back from *starting* beside a running
+# cargo/rustc (it refused, and since TEST-05 waits), but a neighbour that
+# starts second walks straight past a check that already passed. A lock
+# queues the second gate instead of racing it.
 #
 # The lock is machine-wide, not per-worktree: two sessions on different
 # branches still contend for the same CPU, which is the actual resource

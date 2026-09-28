@@ -22,9 +22,10 @@
 # ones are warm.
 #
 # Notes:
-# - The remote gate refuses to start if another cargo/rustc is running
-#   there. That is deliberate: two sessions gating the same box is the
-#   measured cause of 20-40 minute runs, and this box is shared.
+# - The remote gate waits for another cargo/rustc running there to finish
+#   (up to 15 min, then exit 75 — TEST-05; it used to refuse outright).
+#   Deliberate: two builds on the same box is the measured cause of 20-40
+#   minute runs, and this box is shared.
 # - TOOL-07: this box also holds a machine-wide gate lock across the
 #   whole trip (test-gate.sh + clippy), so a second session's
 #   linux-gate.sh *waits* for this one instead of contending with it —
