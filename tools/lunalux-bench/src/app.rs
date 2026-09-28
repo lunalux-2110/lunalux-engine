@@ -1537,6 +1537,10 @@ impl App {
                         );
                     }
                 }
+                Happened::Stopped { slot, why } => {
+                    self.node().receiver_closed(&crate::slots::key_for(&slot));
+                    self.note_receiver(&slot, Some(format!("{slot}'s window stopped: {why}")));
+                }
                 Happened::CouldNotOpen { slot, why } => {
                     self.node().receiver_closed(&crate::slots::key_for(&slot));
                     self.note_receiver(
